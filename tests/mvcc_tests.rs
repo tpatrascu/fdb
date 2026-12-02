@@ -194,3 +194,43 @@ fn storage_native_mvcc_diff_zset_and_self_cancellation() {
     let _ = OrdValue(Value::Int64(0));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn abort_follows_versions_moved_by_a_leaf_split() {
+    let dir = test_dir("abort_split");
+    let cfg = DbConfig {
+        page_size: 8192,
+        sync_on_commit: false,
+        ..Default::default()
+    };
+    let db = Database::open(&dir, cfg).unwrap();
+    let tid = db
+        .create_table("items", vec![ColumnDef::new("v", DataType::Int64, false)])
+        .unwrap();
+    let mut seed = db.begin_txn();
+    let mut committed: Vec<_> = (0..180)
+        .map(|v| seed.insert(tid, vec![Value::Int64(v)]).unwrap())
+        .collect();
+    seed.commit().unwrap();
+    let mut writer = db.begin_txn();
+    let deleted = committed[179];
+    writer.delete(tid, deleted).unwrap();
+    let moved = writer.insert(tid, vec![Value::Int64(1000)]).unwrap();
+    writer
+        .update(tid, moved, &[(0, Value::Int64(1001))])
+        .unwrap();
+    writer.add_weight(tid, moved, 3).unwrap();
+    let mut splitter = db.begin_txn();
+    committed.extend((180..400).map(|v| splitter.insert(tid, vec![Value::Int64(v)]).unwrap()));
+    splitter.commit().unwrap();
+    writer.abort().unwrap();
+    let reader = db.begin_txn();
+    assert!(reader.get(tid, moved).unwrap().is_none());
+    for (v, rid) in committed.into_iter().enumerate() {
+        let row = reader.get(tid, rid).unwrap().unwrap();
+        assert_eq!((row.values, row.weight), (vec![Value::Int64(v as i64)], 1));
+    }
+    drop(reader);
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}

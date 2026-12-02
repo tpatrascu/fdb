@@ -1,7 +1,7 @@
 //! Top-level `Database` and `Transaction` orchestration uniting the Arrow CoW BufferPool,
 //! clustered PAX B+ trees, MVCC, WAL + Checkpointing, and DBSP Materialized Views.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::Read;
 use std::ops::Range;
@@ -11,8 +11,8 @@ use std::sync::{Arc, Mutex, RwLock};
 use arrow_array::Int64Array;
 
 use crate::btree::{
-    TableHandle, UndoAction, VacuumStats, add_weight, apply_undo_actions, delete_row,
-    init_empty_table_root, insert_row, point_get, update_row, vacuum_table,
+    TableHandle, VacuumStats, add_weight, delete_row, init_empty_table_root, insert_row, point_get,
+    undo_row, update_row, vacuum_table,
 };
 use crate::dbsp::operator::AggSpec;
 use crate::dbsp::view::{DistinctView, GroupByView, JoinView, ViewRegistry};
@@ -379,9 +379,8 @@ impl Database {
             db: self,
             snapshot,
             finished: false,
-            undo_actions: Vec::new(),
+            written_rows: HashSet::new(),
             pending_deltas: HashMap::new(),
-            root_changed: false,
         }
     }
 
@@ -660,9 +659,8 @@ pub struct Transaction<'db> {
     db: &'db Database,
     snapshot: Snapshot,
     finished: bool,
-    undo_actions: Vec<UndoAction>,
+    written_rows: HashSet<(TableId, RowId)>,
     pending_deltas: HashMap<TableId, Vec<(Vec<Value>, Weight)>>,
-    root_changed: bool,
 }
 
 impl<'db> Transaction<'db> {
@@ -682,6 +680,16 @@ impl<'db> Transaction<'db> {
         } else {
             Ok(())
         }
+    }
+
+    fn write_row<T>(
+        &mut self,
+        table: &TableHandle,
+        row_id: RowId,
+        write: impl FnOnce(&Database, &Snapshot) -> Result<T>,
+    ) -> Result<T> {
+        self.written_rows.insert((table.table_id, row_id));
+        write(self.db, &self.snapshot)
     }
 
     /// Insert a new row (weight = +1) and return its stable clustered `RowId`.
@@ -705,24 +713,21 @@ impl<'db> Transaction<'db> {
         }
         let handle = self.db.get_table_handle(table_id)?;
         let row_id = handle.allocate_row_id();
-        let outcome = insert_row(
-            &self.db.bp,
-            &self.db.txn_mgr,
-            &handle,
-            row_id,
-            weight,
-            &values,
-            self.snapshot.own_txn_id,
-        )?;
-        if outcome.root_changed {
-            self.root_changed = true;
-            self.db.persist_catalog()?;
-        }
-        self.undo_actions.push(UndoAction::ClearInsertedSlot {
-            table_id,
-            page_id: outcome.page_id,
-            slot: outcome.slot,
-        });
+        self.write_row(&handle, row_id, |db, snap| {
+            let outcome = insert_row(
+                &db.bp,
+                &db.txn_mgr,
+                &handle,
+                row_id,
+                weight,
+                &values,
+                snap.own_txn_id,
+            )?;
+            if outcome.root_changed {
+                db.persist_catalog()?;
+            }
+            Ok(())
+        })?;
         self.pending_deltas
             .entry(table_id)
             .or_default()
@@ -766,22 +771,16 @@ impl<'db> Transaction<'db> {
         self.ensure_active()?;
         let _checkpoint = self.db.checkpoint_gate.read().unwrap();
         let handle = self.db.get_table_handle(table_id)?;
-        let Some(outcome) = update_row(
-            &self.db.bp,
-            &self.db.txn_mgr,
-            &handle,
-            row_id,
-            updates,
-            &self.snapshot,
-        )?
-        else {
+        let outcome = self.write_row(&handle, row_id, |db, snap| {
+            let result = update_row(&db.bp, &db.txn_mgr, &handle, row_id, updates, snap)?;
+            if result.as_ref().is_some_and(|update| update.root_changed) {
+                db.persist_catalog()?;
+            }
+            Ok(result)
+        })?;
+        let Some(outcome) = outcome else {
             return Ok(false);
         };
-        if outcome.root_changed {
-            self.root_changed = true;
-            self.db.persist_catalog()?;
-        }
-        self.undo_actions.extend(outcome.undo_actions);
         let deltas = self.pending_deltas.entry(table_id).or_default();
         deltas.push((outcome.old_values, -outcome.weight));
         deltas.push((outcome.new_values, outcome.weight));
@@ -799,22 +798,16 @@ impl<'db> Transaction<'db> {
         self.ensure_active()?;
         let _checkpoint = self.db.checkpoint_gate.read().unwrap();
         let handle = self.db.get_table_handle(table_id)?;
-        let Some(outcome) = add_weight(
-            &self.db.bp,
-            &self.db.txn_mgr,
-            &handle,
-            row_id,
-            delta_w,
-            &self.snapshot,
-        )?
-        else {
+        let outcome = self.write_row(&handle, row_id, |db, snap| {
+            let result = add_weight(&db.bp, &db.txn_mgr, &handle, row_id, delta_w, snap)?;
+            if result.as_ref().is_some_and(|update| update.root_changed) {
+                db.persist_catalog()?;
+            }
+            Ok(result)
+        })?;
+        let Some(outcome) = outcome else {
             return Ok(None);
         };
-        if outcome.root_changed {
-            self.root_changed = true;
-            self.db.persist_catalog()?;
-        }
-        self.undo_actions.extend(outcome.undo_actions);
         self.pending_deltas
             .entry(table_id)
             .or_default()
@@ -827,17 +820,12 @@ impl<'db> Transaction<'db> {
         self.ensure_active()?;
         let _checkpoint = self.db.checkpoint_gate.read().unwrap();
         let handle = self.db.get_table_handle(table_id)?;
-        let Some(outcome) = delete_row(
-            &self.db.bp,
-            &self.db.txn_mgr,
-            &handle,
-            row_id,
-            &self.snapshot,
-        )?
-        else {
+        let outcome = self.write_row(&handle, row_id, |db, snap| {
+            delete_row(&db.bp, &db.txn_mgr, &handle, row_id, snap)
+        })?;
+        let Some(outcome) = outcome else {
             return Ok(false);
         };
-        self.undo_actions.push(outcome.undo_action);
         self.pending_deltas
             .entry(table_id)
             .or_default()
@@ -916,14 +904,12 @@ impl<'db> Transaction<'db> {
         self.finished = true;
         let db = self.db;
         let _checkpoint = db.checkpoint_gate.read().unwrap();
-        apply_undo_actions(
-            &db.bp,
-            |tid| db.table_schema(tid).ok(),
-            &self.undo_actions,
-            self.snapshot.own_txn_id,
-        )?;
-        db.txn_mgr.abort(self.snapshot.own_txn_id, &db.wal)?;
-        self.undo_actions.clear();
+        let txn_id = self.snapshot.own_txn_id;
+        db.txn_mgr.abort(txn_id, &db.wal)?;
+        for (table_id, row_id) in self.written_rows.drain() {
+            let handle = db.get_table_handle(table_id)?;
+            undo_row(&db.bp, &handle, row_id, txn_id)?;
+        }
         self.pending_deltas.clear();
         Ok(())
     }

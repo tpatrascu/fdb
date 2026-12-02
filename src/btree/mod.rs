@@ -63,33 +63,6 @@ impl TableHandle {
     }
 }
 
-/// Undo action recorded by an active `Transaction` so `abort()` cleans up immediately.
-#[derive(Debug, Clone)]
-pub enum UndoAction {
-    ClearInsertedSlot {
-        table_id: TableId,
-        page_id: PageId,
-        slot: u16,
-    },
-    ClearXmax {
-        table_id: TableId,
-        page_id: PageId,
-        slot: u16,
-    },
-    RestoreInPlace {
-        table_id: TableId,
-        page_id: PageId,
-        slot: u16,
-        old_values: Vec<Value>,
-    },
-    RestoreWeight {
-        table_id: TableId,
-        page_id: PageId,
-        slot: u16,
-        old_weight: Weight,
-    },
-}
-
 #[derive(Debug, Clone)]
 pub struct InsertOutcome {
     pub page_id: PageId,
@@ -103,7 +76,6 @@ pub struct UpdateOutcome {
     pub new_values: Vec<Value>,
     pub weight: Weight,
     pub in_place: bool,
-    pub undo_actions: Vec<UndoAction>,
     pub root_changed: bool,
 }
 
@@ -112,7 +84,6 @@ pub struct WeightUpdateOutcome {
     pub values: Vec<Value>,
     pub old_weight: Weight,
     pub new_weight: Weight,
-    pub undo_actions: Vec<UndoAction>,
     pub root_changed: bool,
 }
 
@@ -120,7 +91,6 @@ pub struct WeightUpdateOutcome {
 pub struct DeleteOutcome {
     pub old_values: Vec<Value>,
     pub old_weight: Weight,
-    pub undo_action: UndoAction,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -671,7 +641,7 @@ pub fn update_row(
         val.validate_for_column(&schema.columns[col_idx])?;
     }
 
-    let (old_page_id, old_slot, old_values, new_values, weight, is_same_txn) = {
+    let (old_values, new_values, weight) = {
         let _smo = table.smo_lock.read().unwrap();
         let (leaf_id, _) = descend_to_leaf(bp, table.root_page(), row_id)?;
         let mut guard = bp.fetch_write(leaf_id)?;
@@ -728,12 +698,6 @@ pub fn update_row(
                     new_values: new_vals,
                     weight: old_w,
                     in_place: true,
-                    undo_actions: vec![UndoAction::RestoreInPlace {
-                        table_id: table.table_id,
-                        page_id: leaf_id,
-                        slot: found_slot,
-                        old_values: old_vals,
-                    }],
                     root_changed: false,
                 }));
             }
@@ -781,26 +745,13 @@ pub fn update_row(
                 new_values: new_vals,
                 weight: old_w,
                 in_place: false,
-                undo_actions: vec![
-                    UndoAction::ClearXmax {
-                        table_id: table.table_id,
-                        page_id: leaf_id,
-                        slot: found_slot,
-                    },
-                    UndoAction::ClearInsertedSlot {
-                        table_id: table.table_id,
-                        page_id: leaf_id,
-                        slot: new_slot,
-                    },
-                ],
                 root_changed: false,
             }));
         }
 
-        (leaf_id, found_slot, old_vals, new_vals, old_w, same_txn)
+        (old_vals, new_vals, old_w)
     };
 
-    let _ = is_same_txn;
     // Slow path: leaf was full -> insert new MVCC version via compaction/split.
     let ins = insert_row(bp, txn_mgr, table, row_id, weight, &new_values, snap.own_txn_id)?;
     Ok(Some(UpdateOutcome {
@@ -808,18 +759,6 @@ pub fn update_row(
         new_values,
         weight,
         in_place: false,
-        undo_actions: vec![
-            UndoAction::ClearXmax {
-                table_id: table.table_id,
-                page_id: old_page_id,
-                slot: old_slot,
-            },
-            UndoAction::ClearInsertedSlot {
-                table_id: table.table_id,
-                page_id: ins.page_id,
-                slot: ins.slot,
-            },
-        ],
         root_changed: ins.root_changed,
     }))
 }
@@ -839,7 +778,7 @@ pub fn add_weight(
         return Ok(None);
     }
 
-    let (old_page_id, old_slot, values, old_weight, new_weight) = {
+    let (values, old_weight, new_weight) = {
         let _smo = table.smo_lock.read().unwrap();
         let (leaf_id, _) = descend_to_leaf(bp, table.root_page(), row_id)?;
         let mut guard = bp.fetch_write(leaf_id)?;
@@ -890,11 +829,6 @@ pub fn add_weight(
                 values: vals,
                 old_weight: old_w,
                 new_weight: 0,
-                undo_actions: vec![UndoAction::ClearXmax {
-                    table_id: table.table_id,
-                    page_id: leaf_id,
-                    slot: found_slot,
-                }],
                 root_changed: false,
             }));
         }
@@ -921,12 +855,6 @@ pub fn add_weight(
                 values: vals,
                 old_weight: old_w,
                 new_weight: new_w,
-                undo_actions: vec![UndoAction::RestoreWeight {
-                    table_id: table.table_id,
-                    page_id: leaf_id,
-                    slot: found_slot,
-                    old_weight: old_w,
-                }],
                 root_changed: false,
             }));
         }
@@ -970,23 +898,11 @@ pub fn add_weight(
                 values: vals,
                 old_weight: old_w,
                 new_weight: new_w,
-                undo_actions: vec![
-                    UndoAction::ClearXmax {
-                        table_id: table.table_id,
-                        page_id: leaf_id,
-                        slot: found_slot,
-                    },
-                    UndoAction::ClearInsertedSlot {
-                        table_id: table.table_id,
-                        page_id: leaf_id,
-                        slot: new_slot,
-                    },
-                ],
                 root_changed: false,
             }));
         }
 
-        (leaf_id, found_slot, vals, old_w, new_w)
+        (vals, old_w, new_w)
     };
 
     let ins = insert_row(bp, txn_mgr, table, row_id, new_weight, &values, snap.own_txn_id)?;
@@ -994,18 +910,6 @@ pub fn add_weight(
         values,
         old_weight,
         new_weight,
-        undo_actions: vec![
-            UndoAction::ClearXmax {
-                table_id: table.table_id,
-                page_id: old_page_id,
-                slot: old_slot,
-            },
-            UndoAction::ClearInsertedSlot {
-                table_id: table.table_id,
-                page_id: ins.page_id,
-                slot: ins.slot,
-            },
-        ],
         root_changed: ins.root_changed,
     }))
 }
@@ -1065,140 +969,59 @@ pub fn delete_row(
     Ok(Some(DeleteOutcome {
         old_values: old_vals,
         old_weight: old_w,
-        undo_action: UndoAction::ClearXmax {
-            table_id: table.table_id,
-            page_id: leaf_id,
-            slot: found_slot,
-        },
     }))
 }
 
 /// Immediately undo an aborted transaction's in-page modifications (in reverse order).
-pub fn apply_undo_actions(
+pub(crate) fn undo_row(
     bp: &BufferPool,
-    get_schema: impl Fn(TableId) -> Option<TableSchema>,
-    actions: &[UndoAction],
+    table: &TableHandle,
+    row_id: RowId,
     txn_id: TxnId,
 ) -> Result<()> {
-    for action in actions.iter().rev() {
-        match action {
-            UndoAction::ClearInsertedSlot {
-                table_id,
-                page_id,
-                slot,
-            } => {
-                let Some(schema) = get_schema(*table_id) else {
-                    continue;
-                };
-                if let Ok(mut guard) = bp.fetch_write(*page_id) {
-                    let mut freed_ovfs = Vec::new();
-                    let cleared = guard.with_mut(|b| -> Result<bool> {
-                        let mut leaf = PaxLeafMut::open(b)?;
-                        let s = *slot as usize;
-                        if s < leaf.as_ref().slot_capacity()
-                            && leaf.as_ref().is_occupied(s)
-                            && leaf.as_ref().xmins()[s] == txn_id.0
-                        {
-                            leaf.clear_slot(&schema, *slot, &mut freed_ovfs);
-                            Ok(true)
-                        } else {
-                            Ok(false)
-                        }
-                    })?;
-                    if cleared {
-                        let lsn = bp.wal().append(
-                            TxnId::NONE,
-                            WalRecord::ClearSlot {
-                                table_id: *table_id,
-                                page_id: *page_id,
-                                slot: *slot,
-                            },
-                        )?;
-                        guard.set_lsn(lsn);
-                        drop(guard);
-                        for ovf in freed_ovfs {
-                            let _ = bp.free_overflow_chain(ovf, lsn);
-                        }
-                    }
-                }
-            }
-            UndoAction::ClearXmax { page_id, slot, .. } => {
-                if let Ok(mut guard) = bp.fetch_write(*page_id) {
-                    let cleared = guard.with_mut(|b| -> Result<bool> {
-                        let mut leaf = PaxLeafMut::open(b)?;
-                        let s = *slot as usize;
-                        if s < leaf.as_ref().slot_capacity()
-                            && leaf.as_ref().is_occupied(s)
-                            && leaf.as_ref().xmaxs()[s] == txn_id.0
-                        {
-                            leaf.clear_xmax(*slot);
-                            Ok(true)
-                        } else {
-                            Ok(false)
-                        }
-                    })?;
-                    if cleared {
-                        let lsn = bp.wal().append(
-                            TxnId::NONE,
-                            WalRecord::PageImage {
-                                page_id: *page_id,
-                                image: guard.to_vec(),
-                            },
-                        )?;
-                        guard.set_lsn(lsn);
-                    }
-                }
-            }
-            UndoAction::RestoreInPlace {
-                table_id,
-                page_id,
-                slot,
-                old_values,
-            } => {
-                let Some(schema) = get_schema(*table_id) else {
-                    continue;
-                };
-                if let Ok(mut guard) = bp.fetch_write(*page_id) {
-                    let updates: Vec<(usize, Value)> =
-                        old_values.iter().cloned().enumerate().collect();
-                    let mut ovf = bp.overflow_store();
-                    let _ = guard.with_mut(|b| -> Result<()> {
-                        let mut leaf = PaxLeafMut::open(b)?;
-                        leaf.update_in_place(&schema, *slot, &updates, &mut ovf)
-                    });
-                    let lsn = bp.wal().append(
-                        TxnId::NONE,
-                        WalRecord::PageImage {
-                            page_id: *page_id,
-                            image: guard.to_vec(),
-                        },
-                    )?;
-                    guard.set_lsn(lsn);
-                }
-            }
-            UndoAction::RestoreWeight {
-                page_id,
-                slot,
-                old_weight,
-                ..
-            } => {
-                if let Ok(mut guard) = bp.fetch_write(*page_id) {
-                    let _ = guard.with_mut(|b| -> Result<()> {
-                        let mut leaf = PaxLeafMut::open(b)?;
-                        leaf.set_weight(*slot, *old_weight);
-                        Ok(())
-                    });
-                    let lsn = bp.wal().append(
-                        TxnId::NONE,
-                        WalRecord::PageImage {
-                            page_id: *page_id,
-                            image: guard.to_vec(),
-                        },
-                    )?;
-                    guard.set_lsn(lsn);
-                }
+    let _smo = table.smo_lock.write().unwrap();
+    let schema = table.schema_snapshot();
+    let (page_id, _) = descend_to_leaf(bp, table.root_page(), row_id)?;
+    let mut guard = bp.fetch_write(page_id)?;
+    let page = PaxLeafRef::new(&guard)?;
+    let mut matches = Vec::new();
+    page.find_slots_for_row_id(row_id, &mut matches);
+    matches.retain(|&slot| {
+        let slot = usize::from(slot);
+        page.xmins()[slot] == txn_id.0 || page.xmaxs()[slot] == txn_id.0
+    });
+    if matches.is_empty() {
+        return Ok(());
+    }
+
+    let mut image = PageBuf::from_bytes(&guard);
+    let mut freed_overflows = Vec::new();
+    image.with_mut(|buf| -> Result<()> {
+        let mut leaf = PaxLeafMut::open(buf)?;
+        for slot in matches {
+            if leaf.as_ref().xmins()[usize::from(slot)] == txn_id.0 {
+                leaf.clear_slot(&schema, slot, &mut freed_overflows);
+            } else {
+                leaf.clear_xmax(slot);
             }
         }
+        Ok(())
+    })?;
+    let lsn = bp.wal().append(
+        TxnId::NONE,
+        WalRecord::PageImage {
+            page_id,
+            image: image.to_vec(),
+        },
+    )?;
+    image.with_mut(|buf| {
+        PageHeader::write_lsn(buf, lsn);
+        stamp_page_checksum(buf);
+    });
+    guard.replace_buf(image, lsn);
+    drop(guard);
+    for page_id in freed_overflows {
+        bp.free_overflow_chain(page_id, lsn)?;
     }
     Ok(())
 }
