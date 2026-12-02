@@ -3,7 +3,7 @@
 `fdb` is an OLTP/HTAP storage engine written in Rust that unifies four core ideas into a single cohesive storage layer:
 
 1. **Mutable PAX (Partition Attributes Across) leaf pages** inside a **`RowId`-clustered B+ tree** (configurable 16 KB / 32 KB default / 64 KB pages).
-2. **Apache Arrow `Buffer`-backed Copy-on-Write (CoW) buffer pool**, enabling zero-copy `RecordBatch` / `StringViewArray` scans that release page latches immediately while keeping OLTP writes in-place.
+2. **Apache Arrow `Buffer`-backed Copy-on-Write (CoW) buffer pool**, supporting short page latches, private Arrow projections, and in-place OLTP writes.
 3. **Append-only in-page MVCC** (`xmin`/`xmax` arrays + hint bitmaps) with Snapshot Isolation, First-Updater-Wins conflict detection, and vectorized visibility mask generation.
 4. **Native DBSP Z-sets & Incremental View Maintenance (IVM)** baked uniformly into every table: every PAX leaf carries a 16-byte aligned `weights: [i64; N]` array, every commit emits an `ArrowZSetBatch` delta stream, and MVCC `diff_zset(from_ts, to_ts)` extracts historical deltas directly from storage.
 
@@ -112,14 +112,14 @@ A classic conflict in HTAP engines is that Apache Arrow `Buffer`s / `RecordBatch
 
 ```mermaid
 sequenceDiagram
-    participant Scanner as Wait-Free Arrow Scanner
+    participant Scanner as Arrow Scanner
     participant BP as Arrow CoW BufferPool
     participant Writer as OLTP Writer
 
     Scanner->>BP: fetch_arrow_snapshot(page_id)
     BP->>BP: Shared latch -> Buffer::clone() (O(1) refcount++)
     BP-->>Scanner: Owned arrow_buffer::Buffer (latch RELEASED!)
-    Note over Scanner: Builds RecordBatch zero-copy & runs Arrow compute wait-free
+    Note over Scanner: Copies visible values into a dense Arrow batch
 
     Writer->>BP: fetch_write(page_id) -> with_mut()
     alt strong_count == 1 (no active scan on this page)

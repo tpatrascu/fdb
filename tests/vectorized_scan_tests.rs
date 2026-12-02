@@ -1,4 +1,4 @@
-//! Tests for zero-copy Arrow vectorized scans, projection, NULL handling,
+//! Tests for Arrow vectorized scans, projection, NULL handling,
 //! Arrow compute predicates/aggregations, range scans, and `ALTER TABLE ADD COLUMN` schema evolution.
 
 use arrow_array::{Array, Int64Array, StringViewArray};
@@ -223,4 +223,62 @@ fn schema_evolution_add_column_reads_old_and_new_pax_pages() {
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn scans_materialize_only_the_requested_visible_rows() {
+    let dir = test_dir("dense_scan");
+    let db = Database::open(&dir, DbConfig::default()).unwrap();
+    let tid = db
+        .create_table(
+            "labels",
+            vec![ColumnDef::new("text", DataType::VarChar, true)],
+        )
+        .unwrap();
+    let mut writer = db.begin_txn();
+    let first = writer
+        .insert(
+            tid,
+            vec![Value::VarChar("first long inline-page value".into())],
+        )
+        .unwrap();
+    let second = writer
+        .insert(
+            tid,
+            vec![Value::VarChar("second long inline-page value".into())],
+        )
+        .unwrap();
+    writer.commit().unwrap();
+
+    let reader = db.begin_txn();
+    let range = first..second;
+    let batches = reader
+        .scan_arrow(tid, range.clone(), Some(&[0]), false, false)
+        .unwrap();
+    let batch = batches[0].filter_visible().unwrap();
+    let text = batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<StringViewArray>()
+        .unwrap();
+    assert_eq!(
+        text.iter().collect::<Vec<_>>(),
+        vec![Some("first long inline-page value")]
+    );
+    assert_eq!(
+        text.data_buffers()
+            .iter()
+            .map(|buf| buf.len())
+            .sum::<usize>(),
+        text.value(0).len()
+    );
+
+    let empty_projection = reader
+        .scan_arrow(tid, range, Some(&[]), false, false)
+        .unwrap();
+    let batch = empty_projection[0].filter_visible().unwrap();
+    assert_eq!((batch.num_rows(), batch.num_columns()), (1, 0));
+    drop(reader);
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
 }

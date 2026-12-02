@@ -1,16 +1,18 @@
-//! Wait-free Apache Arrow vectorized scan & compute engine over PAX leaf pages,
+//! Apache Arrow vectorized scans and compute over PAX leaf pages,
 //! plus storage-native MVCC `diff_zset` batch extraction.
 
 use std::ops::Range;
 use std::sync::Arc;
 
 use arrow_array::{
-    Array, BooleanArray, Float32Array, Float64Array, Int32Array, Int64Array, RecordBatch,
-    StringViewArray, UInt32Array, UInt64Array,
+    Array, ArrayRef, BinaryViewArray, BooleanArray, Float32Array, Float64Array, Int32Array,
+    Int64Array, RecordBatch, RecordBatchOptions, StringViewArray, TimestampMicrosecondArray,
+    UInt64Array,
 };
 use arrow_arith::aggregate;
 use arrow_ord::cmp;
-use arrow_select::{filter, take};
+use arrow_schema::{DataType, TimeUnit};
+use arrow_select::filter;
 
 use crate::btree::{TableHandle, collect_leaves_in_range};
 use crate::dbsp::zset::ArrowZSetBatch;
@@ -20,48 +22,79 @@ use crate::page::pax_leaf::PaxLeafRef;
 use crate::storage::buffer_pool::BufferPool;
 use crate::types::{PageId, RowId, Value};
 
-/// Zero-copy Apache Arrow batch projected directly from a PAX leaf page's CoW `Buffer`,
-/// paired with its MVCC visibility `BooleanArray` and compact `SelectionVector`.
+/// Dense Apache Arrow batch containing the rows visible to the scan.
 #[derive(Debug, Clone)]
 pub struct ArrowPaxBatch {
     pub page_id: PageId,
-    /// Full-page Arrow `RecordBatch` (length = `slot_capacity`) backed zero-copy by the page's `Buffer`.
-    pub raw_batch: RecordBatch,
-    /// MVCC visibility mask (`len == slot_capacity`) ready for `arrow_select::filter::filter_record_batch`.
-    pub visibility: BooleanArray,
-    /// Compact selection vector of visible slot indices (`0..slot_capacity`).
-    pub selection: Vec<u16>,
+    batch: RecordBatch,
 }
 
 impl ArrowPaxBatch {
     #[inline]
     pub fn visible_count(&self) -> usize {
-        self.selection.len()
+        self.batch.num_rows()
     }
 
-    /// Materialize a dense Arrow `RecordBatch` containing only MVCC-visible rows.
+    /// Return the dense batch of MVCC-visible rows.
     pub fn filter_visible(&self) -> Result<RecordBatch> {
-        if self.selection.is_empty() {
-            return Ok(RecordBatch::new_empty(self.raw_batch.schema()));
-        }
-        Ok(filter::filter_record_batch(&self.raw_batch, &self.visibility)?)
+        Ok(self.batch.clone())
     }
 
-    /// Filter this batch using both MVCC visibility and an Arrow `ColumnPredicate` in one pass.
+    /// Apply a predicate to the MVCC-visible rows.
     pub fn filter_with_predicate(&self, pred: &ColumnPredicate) -> Result<RecordBatch> {
-        if self.selection.is_empty() {
-            return Ok(RecordBatch::new_empty(self.raw_batch.schema()));
-        }
-        let pred_mask = pred.eval(&self.raw_batch)?;
-        let combined = arrow_arith::boolean::and(&self.visibility, &pred_mask)?;
-        Ok(filter::filter_record_batch(&self.raw_batch, &combined)?)
+        let mask = pred.eval(&self.batch)?;
+        Ok(filter::filter_record_batch(&self.batch, &mask)?)
     }
 }
 
-/// Wait-free zero-copy scan returning one `ArrowPaxBatch` per PAX leaf overlapping `range`.
-///
-/// Each page's buffer pool latch is held only for an O(1) `arrow_buffer::Buffer::clone()` and
-/// released before projecting the `RecordBatch` or evaluating visibility.
+/// Copy selected values, including varlen payloads, out of the private page buffer.
+fn copy_selected_rows(
+    batch: &RecordBatch,
+    slots: impl Iterator<Item = usize>,
+) -> Result<RecordBatch> {
+    let slots: Vec<_> = slots.collect();
+    let mut columns = Vec::with_capacity(batch.num_columns());
+    for column in batch.columns() {
+        macro_rules! copy_column {
+            ($array:ty) => {{
+                let source = column.as_any().downcast_ref::<$array>().unwrap();
+                let values = slots
+                    .iter()
+                    .map(|&slot| (!source.is_null(slot)).then(|| source.value(slot)));
+                Arc::new(<$array>::from_iter(values)) as ArrayRef
+            }};
+        }
+
+        let detached = match column.data_type() {
+            DataType::Boolean => copy_column!(BooleanArray),
+            DataType::Int32 => copy_column!(Int32Array),
+            DataType::Int64 => copy_column!(Int64Array),
+            DataType::UInt64 => copy_column!(UInt64Array),
+            DataType::Float32 => copy_column!(Float32Array),
+            DataType::Float64 => copy_column!(Float64Array),
+            DataType::Timestamp(TimeUnit::Microsecond, None) => {
+                copy_column!(TimestampMicrosecondArray)
+            }
+            DataType::Utf8View => copy_column!(StringViewArray),
+            DataType::BinaryView => copy_column!(BinaryViewArray),
+            other => {
+                return Err(Error::Unsupported(format!(
+                    "cannot project Arrow type {other}"
+                )));
+            }
+        };
+        columns.push(detached);
+    }
+
+    let options = RecordBatchOptions::new().with_row_count(Some(slots.len()));
+    Ok(RecordBatch::try_new_with_options(
+        batch.schema(),
+        columns,
+        &options,
+    )?)
+}
+
+/// Scan the visible rows in the half-open row ID range.
 #[allow(clippy::too_many_arguments)]
 pub fn scan_arrow_batches(
     bp: &BufferPool,
@@ -83,28 +116,11 @@ pub fn scan_arrow_batches(
         let page_buf = bp.fetch_arrow_snapshot(leaf_id)?;
         let leaf = PaxLeafRef::new(page_buf.as_slice())?;
         let mut vis = txn_mgr.build_visibility(&leaf, snap);
-
-        // Trim boundary leaves to exact `range.start..range.end`.
-        let needs_range_trim = leaf.min_key() < range.start || leaf.max_key() > range.end;
-        if needs_range_trim && !vis.selection.is_empty() {
+        if leaf.min_key() < range.start || leaf.max_key() > range.end {
             let row_ids = leaf.row_ids();
-            let cap = leaf.slot_capacity();
-            let mut filtered_sel = Vec::with_capacity(vis.selection.len());
-            let mut filtered_bm = vec![0u64; leaf.bitmap_words()];
-            for &s in &vis.selection {
-                let rid = RowId(row_ids[s as usize]);
-                if rid >= range.start && rid < range.end {
-                    filtered_sel.push(s);
-                    crate::page::pax_leaf::bitmap_set(&mut filtered_bm, s as usize);
-                }
-            }
-            let buf = arrow_buffer::Buffer::from_vec(filtered_bm.clone());
-            vis.arrow_mask =
-                BooleanArray::new(arrow_buffer::BooleanBuffer::new(buf, 0, cap), None);
-            vis.selection = filtered_sel;
-            vis.bitmap = filtered_bm;
+            vis.selection
+                .retain(|&slot| range.contains(&RowId(row_ids[usize::from(slot)])));
         }
-
         if vis.selection.is_empty() {
             continue;
         }
@@ -117,11 +133,10 @@ pub fn scan_arrow_batches(
             include_weight,
             &ovf_reader,
         )?;
+        let batch = copy_selected_rows(&raw_batch, vis.selection.into_iter().map(usize::from))?;
         out.push(ArrowPaxBatch {
             page_id: leaf_id,
-            raw_batch,
-            visibility: vis.arrow_mask,
-            selection: vis.selection,
+            batch,
         });
     }
 
@@ -162,8 +177,8 @@ pub fn diff_zset_batches(
             false,
             &ovf_reader,
         )?;
-        let indices = UInt32Array::from(diff.slots);
-        let taken = take::take_record_batch(&raw_batch, &indices)?;
+        let taken =
+            copy_selected_rows(&raw_batch, diff.slots.into_iter().map(|slot| slot as usize))?;
         let weights = Int64Array::from(diff.weights);
         out.push(ArrowZSetBatch::new(taken, weights)?);
     }

@@ -792,7 +792,7 @@ impl<'db> Transaction<'db> {
         Ok(true)
     }
 
-    /// Wait-free zero-copy Apache Arrow vectorized scan over `range`.
+    /// Apache Arrow vectorized scan of visible rows over `range`.
     pub fn scan_arrow(
         &self,
         table_id: TableId,
@@ -815,7 +815,7 @@ impl<'db> Transaction<'db> {
         )
     }
 
-    /// Full-table wait-free Arrow vectorized scan.
+    /// Full-table Arrow vectorized scan.
     pub fn scan_all_arrow(
         &self,
         table_id: TableId,

@@ -4,7 +4,7 @@ An OLTP/HTAP database storage engine in Rust combining **mutable PAX (Partition 
 
 ## Key Features
 - **Arrow-Native Mutable PAX Pages**: 16-byte aligned typed column arrays (`i32`, `i64`, `u64`, `f32`, `f64`, `Timestamp`, 1-bit packed `Bool`, Arrow validity bitmaps, and 16-byte Arrow `ByteView` / `StringView` descriptors with inline `≤ 12 B`, in-page `buf_idx = 0` heap, and chained overflow pages).
-- **Apache Arrow CoW Buffer Pool**: Frames wrap 64-byte aligned `arrow_buffer::Buffer`s. Scans take O(1) ref-counted snapshots and release page latches immediately for wait-free `RecordBatch` execution; writers mutate in-place via `Buffer::into_mutable()` (>99.6% in-place under HTAP load).
+- **Apache Arrow CoW Buffer Pool**: Frames wrap 64-byte aligned `arrow_buffer::Buffer`s. Scans take ref-counted page snapshots and return dense Arrow batches with independently owned visible values. Writers use `Buffer::into_mutable()` for in-place writes when the buffer is uniquely owned.
 - **Clustered B+ Tree with Stable `RowId`s**: Keyed by monotonic `u64` `RowId`, eliminating indirection tables across compactions and splits (with 80/20 sequential-append splits achieving ~89.8% fill factor).
 - **Append-Only In-Page MVCC**: Snapshot Isolation, First-Updater-Wins conflict detection, same-txn in-place updates, Arrow `BooleanArray` visibility masks, and GC-horizon vacuuming.
 - **Native DBSP Z-Sets Everywhere**: Every table is natively a DBSP Z-set table with a 16-byte aligned `weights: [i64; N]` column on every PAX leaf (projecting zero-copy as an Arrow `Int64Array`), alongside algebraic `ZSet`/`IndexedZSet`, columnar `ArrowZSetBatch`, storage-native MVCC `diff_zset(from_ts, to_ts)`, and live $O(|\Delta|)$ `DistinctView`, `GroupByView`, and bilinear `JoinView`.
