@@ -8,7 +8,8 @@ use std::sync::Mutex;
 
 use crate::error::{Error, Result};
 use crate::page::{
-    PageBuf, init_free_page, read_free_page_next, stamp_page_checksum, verify_page_checksum,
+    PageBuf, PageHeader, PageType, init_free_page, read_free_page_next, stamp_page_checksum,
+    verify_page_checksum,
 };
 use crate::types::{Lsn, PageId};
 
@@ -148,11 +149,17 @@ impl DiskManager {
         let mut guard = self.alloc.lock().unwrap();
         if !guard.free_list_head.is_none() {
             let recycled = guard.free_list_head;
-            if let Ok(buf) = self.read_page_raw(recycled) {
-                guard.free_list_head = read_free_page_next(&buf);
+            guard.free_list_head = PageId::NONE;
+            if recycled.0 >= 2
+                && recycled.0 < guard.next_page_id
+                && let Ok(buf) = self.read_page(recycled)
+                && PageHeader::read_from(&buf, Some(recycled))?.page_type == PageType::Free
+            {
+                let next = read_free_page_next(&buf);
+                if next != recycled {
+                    guard.free_list_head = next;
+                }
                 return Ok(recycled);
-            } else {
-                guard.free_list_head = PageId::NONE;
             }
         }
         let pid = PageId(guard.next_page_id);

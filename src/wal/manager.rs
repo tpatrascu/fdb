@@ -7,13 +7,14 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::Result;
-use crate::types::{Lsn, TxnId};
+use crate::types::{Lsn, PageId, TxnId};
 use crate::wal::record::{WalFrame, WalRecord, decode_wal_frame, encode_wal_frame};
 
 struct WalInner {
     file: File,
     pending: Vec<u8>,
     next_lsn: u64,
+    pending_dir_sync: Option<File>,
 }
 
 pub struct WalManager {
@@ -41,6 +42,7 @@ impl WalManager {
                 file,
                 pending: Vec::with_capacity(64 * 1024),
                 next_lsn: 1,
+                pending_dir_sync: None,
             }),
             flushed_lsn: AtomicU64::new(0),
             durable_lsn: AtomicU64::new(0),
@@ -131,6 +133,10 @@ impl WalManager {
         self.flushed_lsn.fetch_max(last.0, Ordering::Release);
         if do_sync {
             guard.file.sync_data()?;
+            if let Some(directory) = &guard.pending_dir_sync {
+                directory.sync_all()?;
+                guard.pending_dir_sync = None;
+            }
             self.durable_lsn.fetch_max(last.0, Ordering::Release);
         }
         Ok(())
@@ -171,23 +177,65 @@ impl WalManager {
         Ok(())
     }
 
-    /// Rewrite `wal.log` containing only a single fresh `Checkpoint` frame (safe after full flush).
-    pub fn reset_with_checkpoint(&self, checkpoint_record: WalRecord) -> Result<Lsn> {
+    /// Atomically replace the fully flushed WAL with the checkpoint and its meta page backup.
+    pub(crate) fn reset_with_checkpoint(
+        &self,
+        checkpoint_record: WalRecord,
+        meta_image: Vec<u8>,
+    ) -> Result<Lsn> {
         let mut guard = self.inner.lock().unwrap();
-        // Flush any remaining pending bytes first to be clean, then reset.
-        guard.pending.clear();
+        if !guard.pending.is_empty() {
+            return Err(crate::error::Error::InvalidConfig(
+                "checkpoint replacement requires a flushed WAL".into(),
+            ));
+        }
         let lsn = Lsn(guard.next_lsn);
-        guard.next_lsn += 1;
-
         let mut frame_bytes = Vec::new();
         encode_wal_frame(lsn, TxnId::NONE, &checkpoint_record, &mut frame_bytes);
+        let meta_lsn = Lsn(lsn.0 + 1);
+        encode_wal_frame(
+            meta_lsn,
+            TxnId::NONE,
+            &WalRecord::PageImage {
+                page_id: PageId::META,
+                image: meta_image,
+            },
+            &mut frame_bytes,
+        );
 
-        guard.file.set_len(0)?;
-        guard.file.seek(SeekFrom::Start(0))?;
-        guard.file.write_all(&frame_bytes)?;
-        guard.file.sync_data()?;
-        self.flushed_lsn.store(lsn.0, Ordering::Release);
-        self.durable_lsn.store(lsn.0, Ordering::Release);
+        let parent = self
+            .path
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let directory = File::open(parent)?;
+        static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+        let (temp_path, mut replacement) = loop {
+            let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+            let path =
+                self.path
+                    .with_extension(format!("checkpoint.{}.{}", std::process::id(), id));
+            match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(file) => break (path, file),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err.into()),
+            }
+        };
+
+        let install = (|| -> std::io::Result<()> {
+            replacement.write_all(&frame_bytes)?;
+            replacement.sync_all()?;
+            std::fs::rename(&temp_path, &self.path)
+        })();
+        if let Err(err) = install {
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(err.into());
+        }
+
+        guard.file = replacement;
+        guard.next_lsn = meta_lsn.0 + 1;
+        guard.pending_dir_sync = Some(directory);
+        self.flush_locked(&mut guard, true, meta_lsn)?;
         Ok(lsn)
     }
 

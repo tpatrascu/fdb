@@ -204,12 +204,14 @@ A transaction starts with `Snapshot { own_txn_id, read_ts, active_txns }`. An oc
 | Overflow-Containing Row Insert | `InsertSlot(txn_id, values=[])` + `PageImage(leaf)` | Undo anchor (`txn_id`, `slot`) paired with exact `VarSlot::overflow` page image guarantees both Redo and Undo safety without allocating duplicate overflow chains |
 | Compaction / Leaf Split / Internal Node / Overflow / Catalog | `PageImage`, `LeafSplit` | Idempotent FPIs for rare SMOs eliminate fragile partial-SMO crash recovery bugs |
 | Transaction Outcome | `TxnCommit { txn_id, commit_ts }`, `TxnAbort { txn_id }` | Defines exact MVCC commit visibility and recovery undo set |
-| Checkpoint | `Checkpoint { lsn, next_txn_id, next_commit_ts, statuses }` | Captures committed/aborted `TxnStatus` table and enables WAL truncation |
+| Checkpoint | `Checkpoint` and meta `PageImage` | Persist transaction outcomes and a backup of the meta page |
 
 ### 3-Phase Crash Recovery (`wal::recovery::recover`)
 1. **Analysis**: Reads `MetaPage` and scans CRC32C-verified WAL frames forward. Any torn/corrupted tail bytes from mid-write power loss are detected and cleanly truncated (`wal.truncate_to(valid_len)`). Rebuilds `TxnStatus` map and identifies in-flight `uncommitted_txns`.
 2. **Redo**: Replays every WAL record with `frame.lsn > page.lsn` (strict LSN idempotency) into a recovery page cache, reloading table schemas dynamically as `CatalogPage` images are redone.
 3. **Undo**: Walks WAL frames belonging to `uncommitted_txns` in **reverse LSN order**, undoing `InsertSlot` (`clear_slot`), `MarkDeleted` (`clear_xmax`), `UpdateInPlace` (restore `old_values`), and `UpdateWeight` (restore `old_weight`), then flushes all dirty pages and syncs `data.pax`.
+
+A writable handle holds an exclusive `fdb.lock` file lock for the database lifetime. Checkpointing holds a database-wide write gate while it flushes the WAL and data pages, captures transaction outcomes, and installs the checkpoint. With active transactions, the checkpoint is appended. Otherwise, a synced replacement WAL is renamed into place and the directory is synced before updating the data-file meta page.
 
 ---
 

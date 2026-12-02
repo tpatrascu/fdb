@@ -205,3 +205,51 @@ fn writable_database_is_exclusive_until_the_handle_closes() {
     drop(reopened);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn checkpoint_wal_can_restore_the_meta_page() {
+    use std::os::unix::fs::FileExt;
+
+    let dir = test_dir("checkpoint_meta");
+    let cfg = DbConfig {
+        page_size: 8192,
+        ..Default::default()
+    };
+    let db = Database::open(&dir, cfg.clone()).unwrap();
+    let data = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(dir.join("data.pax"))
+        .unwrap();
+    let mut old_meta = vec![0; cfg.page_size];
+    data.read_exact_at(&mut old_meta, 0).unwrap();
+    let tid = db
+        .create_table("items", vec![ColumnDef::new("v", DataType::Int64, false)])
+        .unwrap();
+    let mut writer = db.begin_txn();
+    let rid = writer.insert(tid, vec![Value::Int64(48)]).unwrap();
+    let committed = writer.commit().unwrap();
+    db.checkpoint().unwrap();
+    let mut new_meta = vec![0; cfg.page_size];
+    data.read_exact_at(&mut new_meta, 0).unwrap();
+    assert_ne!(old_meta, new_meta);
+    drop(db);
+
+    // Represent a crash after the WAL rename and before the data-file meta write.
+    data.write_all_at(&old_meta, 0).unwrap();
+    data.sync_all().unwrap();
+    let reopened = Database::open(&dir, cfg).unwrap();
+    let reader = reopened.begin_txn();
+    assert_eq!(reader.read_ts(), committed);
+    assert_eq!(
+        reader.get(tid, rid).unwrap().unwrap().values,
+        vec![Value::Int64(48)]
+    );
+    let mut restored = vec![0; new_meta.len()];
+    data.read_exact_at(&mut restored, 0).unwrap();
+    assert_eq!(restored, new_meta);
+    drop(reader);
+    drop(reopened);
+    drop(data);
+    std::fs::remove_dir_all(dir).unwrap();
+}

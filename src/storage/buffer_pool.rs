@@ -407,6 +407,7 @@ impl BufferPool {
 
     /// Free all pages in an overflow chain back to `DiskManager`.
     pub fn free_overflow_chain(&self, first_page: PageId, lsn: Lsn) -> Result<()> {
+        self.wal.flush_sync()?;
         let mut cur = first_page;
         while !cur.is_none() {
             let next = {

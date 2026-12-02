@@ -35,7 +35,7 @@ use crate::types::{
 };
 use crate::wal::manager::WalManager;
 use crate::wal::record::WalRecord;
-use crate::wal::recovery::{RecoveryResult, recover};
+use crate::wal::recovery::{RecoveryResult, checkpoint_meta, recover};
 
 #[derive(Debug, Clone)]
 pub struct DbConfig {
@@ -110,14 +110,8 @@ impl Database {
         let data_path = dir.join("data.pax");
         let wal_path = dir.join("wal.log");
 
-        // If data.pax already exists, read the persisted page_size from MetaPage offset 44..48.
-        if data_path.exists() && std::fs::metadata(&data_path)?.len() >= 88 {
-            let mut f = OpenOptions::new().read(true).open(&data_path)?;
-            let mut hdr = [0u8; 88];
-            f.read_exact(&mut hdr)?;
-            let persisted_ps = u32::from_le_bytes(hdr[44..48].try_into().unwrap()) as usize;
-            validate_page_size(persisted_ps)?;
-            config.page_size = persisted_ps;
+        if data_path.exists() && std::fs::metadata(&data_path)?.len() > 0 {
+            config.page_size = stored_page_size(&data_path, &wal_path)?;
         }
 
         let (disk_raw, created) = DiskManager::open_or_create(&data_path, config.page_size)?;
@@ -135,6 +129,7 @@ impl Database {
             cat_buf.with_mut(|b| cat.write_to(b))?;
             disk.write_page_prechecksummed(PageId::CATALOG, &cat_buf)?;
             disk.sync()?;
+            File::open(&dir)?.sync_all()?;
             (None, meta, cat)
         } else {
             let rec = recover(&disk, &wal)?;
@@ -556,14 +551,6 @@ impl Database {
             aborted_txns,
         };
 
-        let ck_lsn = if no_active_txns {
-            self.wal.reset_with_checkpoint(ck_record)?
-        } else {
-            let lsn = self.wal.append(TxnId::NONE, ck_record)?;
-            self.wal.flush_sync()?;
-            lsn
-        };
-
         let (next_page_id, free_list_head) = self.disk.alloc_state();
         let next_table_id = self.catalog.read().unwrap().next_table_id;
         let meta = MetaPageData {
@@ -572,18 +559,62 @@ impl Database {
             free_list_head,
             catalog_page_id: PageId::CATALOG,
             next_table_id,
-            checkpoint_lsn: ck_lsn,
+            checkpoint_lsn: approx_lsn,
             next_txn_id,
             next_commit_ts,
-            lsn: ck_lsn,
+            lsn: Lsn(approx_lsn.0 + 1),
         };
         let mut meta_buf = PageBuf::new(self.config.page_size);
         meta_buf.with_mut(|b| meta.write_to(b));
+        let image = meta_buf.to_vec();
+
+        let ck_lsn = if no_active_txns {
+            self.wal.reset_with_checkpoint(ck_record, image)?
+        } else {
+            let lsn = self.wal.append(TxnId::NONE, ck_record)?;
+            self.wal.append(
+                TxnId::NONE,
+                WalRecord::PageImage {
+                    page_id: PageId::META,
+                    image,
+                },
+            )?;
+            self.wal.flush_sync()?;
+            lsn
+        };
+
         self.disk
             .write_page_prechecksummed(PageId::META, &meta_buf)?;
         self.disk.sync()?;
 
         Ok(ck_lsn)
+    }
+}
+
+fn stored_page_size(data: &Path, wal: &Path) -> Result<usize> {
+    let read_disk_meta = || -> Result<usize> {
+        let mut file = File::open(data)?;
+        let mut prefix = [0; 88];
+        file.read_exact(&mut prefix)?;
+        let page_size = u32::from_le_bytes(prefix[44..48].try_into().unwrap()) as usize;
+        validate_page_size(page_size)?;
+        let mut page = vec![0; page_size];
+        page[..prefix.len()].copy_from_slice(&prefix);
+        file.read_exact(&mut page[prefix.len()..])?;
+        MetaPageData::read_from(&page)?;
+        Ok(page_size)
+    };
+    match read_disk_meta() {
+        Ok(size) => Ok(size),
+        Err(disk_error) => {
+            let (frames, _) = WalManager::inspect_file(wal).map_err(|_| disk_error)?;
+            checkpoint_meta(&frames)?
+                .map(|(_, meta)| meta.page_size as usize)
+                .ok_or_else(|| Error::CorruptPage {
+                    page_id: PageId::META,
+                    reason: "no valid checkpoint backup for the meta page".into(),
+                })
+        }
     }
 }
 

@@ -2,10 +2,10 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::page::meta::{CatalogData, MetaPageData};
 use crate::page::pax_leaf::{NoOverflowWriter, PaxLeafMut};
-use crate::page::{PageBuf, PageHeader, stamp_page_checksum};
+use crate::page::{PageBuf, PageHeader, stamp_page_checksum, validate_page_size};
 use crate::storage::disk::DiskManager;
 use crate::types::{Lsn, PageId, TableId, TableSchema, TxnId};
 use crate::wal::manager::WalManager;
@@ -35,7 +35,25 @@ pub fn recover(disk: &DiskManager, wal: &WalManager) -> Result<RecoveryResult> {
         wal.truncate_to(valid_len)?;
     }
 
-    let meta = MetaPageData::read_from(&disk.read_page(PageId::META)?)?;
+    let disk_meta = disk
+        .read_page(PageId::META)
+        .and_then(|buf| MetaPageData::read_from(&buf));
+    let (meta, restore_meta) = match checkpoint_meta(&frames)? {
+        Some((image, backup))
+            if disk_meta
+                .as_ref()
+                .map_or(true, |meta| meta.lsn < backup.lsn) =>
+        {
+            if image.len() != disk.page_size() {
+                return Err(Error::CorruptPage {
+                    page_id: PageId::META,
+                    reason: "checkpoint page size differs from the database".into(),
+                });
+            }
+            (backup, Some(image))
+        }
+        _ => (disk_meta?, None),
+    };
     let mut next_txn_id = meta.next_txn_id.0;
     let mut next_commit_ts = meta.next_commit_ts;
     let mut max_lsn = meta.lsn.0.max(meta.checkpoint_lsn.0);
@@ -129,6 +147,7 @@ pub fn recover(disk: &DiskManager, wal: &WalManager) -> Result<RecoveryResult> {
 
     for frame in &frames {
         match &frame.record {
+            WalRecord::PageImage { page_id: PageId::META, .. } => continue,
             WalRecord::PageImage { page_id, image } => {
                 max_page_id_seen = max_page_id_seen.max(page_id.0 + 1);
                 let should_apply = match page_cache.get(page_id) {
@@ -359,14 +378,10 @@ pub fn recover(disk: &DiskManager, wal: &WalManager) -> Result<RecoveryResult> {
     // Ensure disk allocator knows about all recovered page IDs.
     let disk_pages = disk.num_pages_on_disk()?;
     let final_next_page_id = max_page_id_seen.max(disk_pages).max(2);
-    let mut final_meta = MetaPageData::read_from(&disk.read_page(PageId::META)?)?;
-    final_meta.next_page_id = final_next_page_id;
-    final_meta.next_txn_id = TxnId(next_txn_id);
-    final_meta.next_commit_ts = next_commit_ts;
-    let mut meta_buf = PageBuf::new(disk.page_size());
-    meta_buf.with_mut(|b| final_meta.write_to(b));
-    disk.write_page_prechecksummed(PageId::META, &meta_buf)?;
-    disk.set_alloc_state(final_next_page_id, final_meta.free_list_head);
+    if let Some(image) = restore_meta {
+        disk.write_page_prechecksummed(PageId::META, image)?;
+    }
+    disk.set_alloc_state(final_next_page_id, meta.free_list_head);
     disk.sync()?;
 
     let next_lsn = Lsn(max_lsn + 1);
@@ -381,6 +396,27 @@ pub fn recover(disk: &DiskManager, wal: &WalManager) -> Result<RecoveryResult> {
         undone_txns: uncommitted_txns.len(),
         truncated_corrupt_tail: had_corrupt_tail,
     })
+}
+
+pub(crate) fn checkpoint_meta(frames: &[WalFrame]) -> Result<Option<(&[u8], MetaPageData)>> {
+    for frame in frames.iter().rev() {
+        if let WalRecord::PageImage {
+            page_id: PageId::META,
+            image,
+        } = &frame.record
+        {
+            validate_page_size(image.len())?;
+            let meta = MetaPageData::read_from(image)?;
+            if meta.page_size as usize != image.len() || meta.lsn != frame.lsn {
+                return Err(Error::CorruptPage {
+                    page_id: PageId::META,
+                    reason: "invalid checkpoint meta image".into(),
+                });
+            }
+            return Ok(Some((image, meta)));
+        }
+    }
+    Ok(None)
 }
 
 fn apply_undo_record(
