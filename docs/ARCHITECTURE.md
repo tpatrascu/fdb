@@ -182,7 +182,7 @@ A transaction starts with `Snapshot { own_txn_id, read_ts, active_txns }`. An oc
 ### Updates, Deletes & Conflicts
 - **First-Updater-Wins conflict detection**: Before modifying a visible slot, `check_modifiable` verifies `xmax` is `0` or `Aborted`. If another `Active` transaction or a `Committed(ts > snap.read_ts)` transaction already wrote `xmax`, the operation immediately returns `Err(Error::WriteConflict)` (deadlock-free Snapshot Isolation).
 - **Same-transaction in-place update**: If `xmin[slot] == own_txn_id && xmax[slot] == 0` and the new values fit locally, `update_row` mutates the slot **in-place** (logging `WalRecord::UpdateInPlace` with before/after values), avoiding slot churn within a single transaction.
-- **Cross-transaction MVCC update**: Marks the old slot's `xmax = own_txn_id` (`WalRecord::MarkDeleted`) and appends a new slot with `xmin = own_txn_id` on the same leaf (or splits if full).
+- **Cross-transaction MVCC update**: Marks the old slot's `xmax = own_txn_id` (`WalRecord::MarkDeleted`) and appends a new slot with `xmin = own_txn_id` on the same leaf (or splits if full). An operational failure during this sequence requires transaction abort.
 - **Deletes**: Set `xmax[slot] = own_txn_id` without moving column data.
 - **Explicit abort**: Mark the transaction aborted and resolve each touched row by table and `RowId` to clear its inserts and deletion marks on their current page.
 - **Garbage Collection Horizon**: `TxnManager::oldest_active_read_ts()` computes the minimum `read_ts` across all active transactions. Vacuum only reclaims slots where `xmin` is `Aborted` or `xmax` committed strictly before `oldest_active_read_ts()`.

@@ -381,6 +381,7 @@ impl Database {
             finished: false,
             written_rows: HashSet::new(),
             pending_deltas: HashMap::new(),
+            abort_only: false,
         }
     }
 
@@ -661,6 +662,7 @@ pub struct Transaction<'db> {
     finished: bool,
     written_rows: HashSet<(TableId, RowId)>,
     pending_deltas: HashMap<TableId, Vec<(Vec<Value>, Weight)>>,
+    abort_only: bool,
 }
 
 impl<'db> Transaction<'db> {
@@ -677,6 +679,8 @@ impl<'db> Transaction<'db> {
     fn ensure_active(&self) -> Result<()> {
         if self.finished {
             Err(Error::TxnNotActive(self.snapshot.own_txn_id))
+        } else if self.abort_only {
+            Err(Error::TxnNeedsAbort(self.snapshot.own_txn_id))
         } else {
             Ok(())
         }
@@ -689,7 +693,14 @@ impl<'db> Transaction<'db> {
         write: impl FnOnce(&Database, &Snapshot) -> Result<T>,
     ) -> Result<T> {
         self.written_rows.insert((table.table_id, row_id));
-        write(self.db, &self.snapshot)
+        let result = write(self.db, &self.snapshot);
+        if matches!(&result, Err(err) if !matches!(
+            err, Error::WriteConflict { .. } | Error::InvalidSchema(_)
+                | Error::TypeMismatch { .. } | Error::NotNullViolation { .. }
+        )) {
+            self.abort_only = true;
+        }
+        result
     }
 
     /// Insert a new row (weight = +1) and return its stable clustered `RowId`.

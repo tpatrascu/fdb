@@ -234,3 +234,57 @@ fn abort_follows_versions_moved_by_a_leaf_split() {
     drop(db);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn failed_version_append_cannot_commit_a_deletion() {
+    let dir = test_dir("failed_version");
+    let cfg = DbConfig {
+        page_size: 8192,
+        sync_on_commit: false,
+        ..Default::default()
+    };
+    let db = Database::open(&dir, cfg).unwrap();
+    let tid = db
+        .create_table("items", vec![ColumnDef::new("v", DataType::Int64, false)])
+        .unwrap();
+    let mut seed = db.begin_txn();
+    let rid = seed.insert(tid, vec![Value::Int64(0)]).unwrap();
+    seed.commit().unwrap();
+    let oldest_snapshot = db.begin_txn();
+
+    let mut last_value = 0;
+    for value in 1..8192 {
+        let mut writer = db.begin_txn();
+        match writer.update(tid, rid, &[(0, Value::Int64(value))]) {
+            Ok(true) => {
+                writer.commit().unwrap();
+                last_value = value;
+            }
+            Err(Error::PageVersionChainFull { .. }) => {
+                assert!(matches!(writer.commit(), Err(Error::TxnNeedsAbort(_))));
+                break;
+            }
+            result => panic!("unexpected update outcome {result:?}"),
+        }
+    }
+    assert!(last_value < 8191, "the version chain never filled");
+    let mut writer = db.begin_txn();
+    assert!(matches!(
+        writer.add_weight(tid, rid, 5),
+        Err(Error::PageVersionChainFull { .. })
+    ));
+    assert!(matches!(writer.commit(), Err(Error::TxnNeedsAbort(_))));
+    let reader = db.begin_txn();
+    assert_eq!(
+        reader.get(tid, rid).unwrap().unwrap().values,
+        vec![Value::Int64(last_value)]
+    );
+    assert_eq!(
+        oldest_snapshot.get(tid, rid).unwrap().unwrap().values,
+        vec![Value::Int64(0)]
+    );
+    drop(reader);
+    drop(oldest_snapshot);
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}

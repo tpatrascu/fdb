@@ -20,6 +20,7 @@ pub enum Error {
     TableAlreadyExists(String),
     WriteConflict { row_id: u64, holder: TxnId },
     TxnNotActive(TxnId),
+    TxnNeedsAbort(TxnId),
     PageFull { page_id: PageId },
     PageVersionChainFull { page_id: PageId, row_id: u64 },
     BufferPoolFull,
@@ -52,6 +53,9 @@ impl fmt::Display for Error {
                 write!(f, "MVCC write-write conflict on row {row_id} (conflicting txn {})", holder.0)
             }
             Error::TxnNotActive(txn) => write!(f, "transaction {} is not active", txn.0),
+            Error::TxnNeedsAbort(txn) => {
+                write!(f, "transaction {} must abort after a failed write", txn.0)
+            }
             Error::PageFull { page_id } => write!(f, "page {} is full", page_id.0),
             Error::PageVersionChainFull { page_id, row_id } => {
                 write!(f, "page {} cannot split single row {} MVCC version chain", page_id.0, row_id)
