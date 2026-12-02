@@ -9,14 +9,14 @@
 //! 6. Crash recovery latency
 
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use fdb::{
-    AggSpec, ColumnDef, ColumnPredicate, DataType, Database, DbConfig, RowId, Value,
-    aggregate_f64_batches,
+    AggSpec, ColumnDef, ColumnPredicate, DataType, Database, DbConfig, GroupCommitConfig, RowId,
+    Value, aggregate_f64_batches,
 };
 
 fn main() -> fdb::Result<()> {
@@ -38,6 +38,107 @@ fn main() -> fdb::Result<()> {
         }
     }
 
+    run_group_commit_benchmark()?;
+
+    Ok(())
+}
+
+fn run_group_commit_benchmark() -> fdb::Result<()> {
+    let workers = 8usize;
+    let commits_per_worker = 40usize;
+    let total_commits = workers * commits_per_worker;
+    println!(
+        "--- Durable Group Commit WAL (32 KB pages, {workers} writers x {commits_per_worker} txns, sync_on_commit=true) ---"
+    );
+
+    let run_mode = |slug: &str,
+                    label: &str,
+                    group_commit: GroupCommitConfig|
+     -> fdb::Result<(f64, fdb::WalStats)> {
+        let dir = PathBuf::from(format!("/tmp/fdb_bench_group_commit_{slug}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg = DbConfig {
+            page_size: 32_768,
+            buffer_pool_pages: 256,
+            sync_on_commit: true,
+            group_commit,
+            ..Default::default()
+        };
+        let db = Arc::new(Database::open(&dir, cfg)?);
+        let tid = db.create_table(
+            "txns",
+            vec![
+                ColumnDef::new("worker", DataType::Int32, false),
+                ColumnDef::new("seq", DataType::Int64, false),
+                ColumnDef::new("payload", DataType::VarChar, false),
+            ],
+        )?;
+
+        let barrier = Arc::new(Barrier::new(workers + 1));
+        let mut handles = Vec::with_capacity(workers);
+        for w in 0..workers {
+            let db = Arc::clone(&db);
+            let barrier = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                barrier.wait();
+                for i in 0..commits_per_worker {
+                    let mut txn = db.begin_txn();
+                    txn.insert(
+                        tid,
+                        vec![
+                            Value::Int32(w as i32),
+                            Value::Int64(i as i64),
+                            Value::VarChar(format!("durable-commit-w{w}-i{i:04}")),
+                        ],
+                    )
+                    .unwrap();
+                    txn.commit().unwrap();
+                }
+            }));
+        }
+        barrier.wait();
+        let t0 = Instant::now();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let elapsed = t0.elapsed();
+        let wal = db.wal_stats();
+        let cps = total_commits as f64 / elapsed.as_secs_f64();
+        let avg_batch = if wal.sync_epochs > 0 {
+            wal.synced_commits as f64 / wal.sync_epochs as f64
+        } else {
+            0.0
+        };
+        println!(
+            "  {label:<28}      : {:>7.2} ms  ({:>8.0} commits/s | epochs={}, avg={:.2}, max={})",
+            elapsed.as_secs_f64() * 1000.0,
+            cps,
+            wal.sync_epochs,
+            avg_batch,
+            wal.max_commits_per_sync
+        );
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok((cps, wal))
+    };
+
+    let (serial_cps, _) = run_mode(
+        "serial",
+        "Serial fdatasync (disabled)",
+        GroupCommitConfig {
+            enabled: false,
+            ..Default::default()
+        },
+    )?;
+    let (grouped_cps, _) = run_mode(
+        "grouped",
+        "Group Commit (enabled)",
+        GroupCommitConfig::default(),
+    )?;
+    println!(
+        "  Group Commit Speedup              : {:.2}x durable commit throughput\n",
+        grouped_cps / serial_cps.max(1e-9)
+    );
     Ok(())
 }
 

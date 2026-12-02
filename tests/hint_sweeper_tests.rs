@@ -25,6 +25,7 @@ fn no_bg_config(quiet_read_stamping: bool) -> DbConfig {
             quiet_read_stamping,
             ..Default::default()
         },
+        ..Default::default()
     }
 }
 

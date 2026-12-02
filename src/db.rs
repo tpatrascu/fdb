@@ -6,7 +6,7 @@ use std::fs::{File, OpenOptions};
 use std::io::Read;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 
 use arrow_array::{Int64Array, RecordBatch};
 
@@ -51,7 +51,7 @@ use crate::types::{
     ColumnDef, IndexDef, IndexId, Lsn, PageId, Row, RowId, TableId, TableSchema, TxnId, Value,
     Weight,
 };
-use crate::wal::manager::WalManager;
+use crate::wal::manager::{GroupCommitConfig, WalManager, WalStats};
 use crate::wal::record::WalRecord;
 use crate::wal::recovery::{RecoveryResult, checkpoint_meta, recover};
 
@@ -67,6 +67,8 @@ pub struct DbConfig {
     pub sync_on_commit: bool,
     /// Configuration for lazy quiet-read and background MVCC hint-bit sweeping.
     pub hint_sweeper: HintSweeperConfig,
+    /// Configuration for epoch-based WAL group commit batching when `sync_on_commit` is enabled.
+    pub group_commit: GroupCommitConfig,
 }
 
 impl Default for DbConfig {
@@ -77,6 +79,7 @@ impl Default for DbConfig {
             avg_varlen_budget: DEFAULT_AVG_VARLEN_BUDGET,
             sync_on_commit: true,
             hint_sweeper: HintSweeperConfig::default(),
+            group_commit: GroupCommitConfig::default(),
         }
     }
 }
@@ -92,6 +95,11 @@ pub struct DatabaseStats {
     pub visibility_fast_path_hits: u64,
     pub visibility_slow_path_scans: u64,
     pub hint_sweeper: HintSweeperStats,
+    pub wal: WalStats,
+}
+
+struct CommitPublishState {
+    next_publish_ts: u64,
 }
 
 struct CatalogState {
@@ -117,7 +125,16 @@ pub struct Database {
     catalog: RwLock<CatalogState>,
     catalog_persist_lock: Mutex<()>,
     checkpoint_gate: Arc<RwLock<()>>,
-    commit_order_lock: Mutex<()>,
+    /// Shared read lock held by concurrent commits; exclusive write lock held by DDL and view
+    /// registration/drop to drain in-flight commits cleanly.
+    commit_ddl_gate: RwLock<()>,
+    /// Stage 1 lock: assigns monotonic `commit_ts` and appends `WalRecord::TxnCommit` in order.
+    commit_assign_lock: Mutex<()>,
+    /// Stage 3 sequencer: publishes `TxnStatus::Committed` and applies DBSP views in strict `commit_ts` order.
+    commit_publish_state: Mutex<CommitPublishState>,
+    commit_publish_cv: Condvar,
+    /// Serializes rare `GroupByView` near-`i64::MIN`/`i64::MAX` exact overflow validation fallback.
+    group_by_fallback_lock: Mutex<()>,
     views: ViewRegistry,
     last_recovery: Option<RecoveryResult>,
     _directory_lock: File,
@@ -146,7 +163,11 @@ impl Database {
 
         let (disk_raw, created) = DiskManager::open_or_create(&data_path, config.page_size)?;
         let disk = Arc::new(disk_raw);
-        let wal = Arc::new(WalManager::open_or_create(&wal_path, config.sync_on_commit)?);
+        let wal = Arc::new(WalManager::open_or_create_with_config(
+            &wal_path,
+            config.sync_on_commit,
+            config.group_commit,
+        )?);
 
         let (recovery_opt, meta, catalog_data) = if created {
             let meta = MetaPageData::new(config.page_size);
@@ -238,6 +259,8 @@ impl Database {
             Arc::clone(&checkpoint_gate),
         );
 
+        let next_publish_ts = txn_mgr.watermarks().1;
+
         Ok(Self {
             hint_sweeper,
             dir,
@@ -258,7 +281,11 @@ impl Database {
             }),
             catalog_persist_lock: Mutex::new(()),
             checkpoint_gate,
-            commit_order_lock: Mutex::new(()),
+            commit_ddl_gate: RwLock::new(()),
+            commit_assign_lock: Mutex::new(()),
+            commit_publish_state: Mutex::new(CommitPublishState { next_publish_ts }),
+            commit_publish_cv: Condvar::new(),
+            group_by_fallback_lock: Mutex::new(()),
             views: ViewRegistry::new(),
             last_recovery: recovery_opt,
             _directory_lock: directory_lock,
@@ -285,6 +312,10 @@ impl Database {
         self.hint_sweeper.stats()
     }
 
+    pub fn wal_stats(&self) -> WalStats {
+        self.wal.stats()
+    }
+
     pub fn stats(&self) -> DatabaseStats {
         let (next_page_id, _) = self.disk.alloc_state();
         let table_count = self.catalog.read().unwrap().tables_by_id.len();
@@ -300,6 +331,7 @@ impl Database {
             visibility_fast_path_hits,
             visibility_slow_path_scans,
             hint_sweeper: self.hint_sweeper.stats(),
+            wal: self.wal.stats(),
         }
     }
 
@@ -490,7 +522,7 @@ impl Database {
         is_primary: bool,
     ) -> Result<IndexId> {
         let _checkpoint = self.checkpoint_gate.write().unwrap();
-        let _commit_order = self.commit_order_lock.lock().unwrap();
+        let _commit_order = self.commit_ddl_gate.write().unwrap();
         let _persist = self.catalog_persist_lock.lock().unwrap();
         let name = name.into();
         if self.txn_mgr.has_active_txns() {
@@ -612,7 +644,7 @@ impl Database {
     /// Rejects dropping while any transaction is active or if the index backs a PRIMARY KEY.
     pub fn drop_index(&self, name: &str) -> Result<()> {
         let _checkpoint = self.checkpoint_gate.write().unwrap();
-        let _commit_order = self.commit_order_lock.lock().unwrap();
+        let _commit_order = self.commit_ddl_gate.write().unwrap();
         let _persist = self.catalog_persist_lock.lock().unwrap();
         if self.txn_mgr.has_active_txns() {
             return Err(Error::SqlExec(format!(
@@ -714,7 +746,7 @@ impl Database {
     /// Existing PAX leaf pages remain readable without eager rewrite and upgrade lazily on write/vacuum.
     pub fn alter_table_add_column(&self, table_id: TableId, col: ColumnDef) -> Result<u32> {
         let _checkpoint = self.checkpoint_gate.read().unwrap();
-        let _commit_order = self.commit_order_lock.lock().unwrap();
+        let _commit_order = self.commit_ddl_gate.write().unwrap();
         let _persist = self.catalog_persist_lock.lock().unwrap();
         let handle = self.get_table_handle(table_id)?;
         let new_version = {
@@ -777,7 +809,7 @@ impl Database {
         // Exclude transaction admission, commits and abort cleanup, as well as
         // standalone scans and maintenance, through physical reclamation.
         let _checkpoint = self.checkpoint_gate.write().unwrap();
-        let _commit_order = self.commit_order_lock.lock().unwrap();
+        let _commit_order = self.commit_ddl_gate.write().unwrap();
         let _persist = self.catalog_persist_lock.lock().unwrap();
         if self.txn_mgr.has_active_txns() {
             return Err(Error::SqlExec(format!(
@@ -842,7 +874,7 @@ impl Database {
     }
 
     pub fn drop_view(&self, name: &str) -> bool {
-        let _commit_order = self.commit_order_lock.lock().unwrap();
+        let _commit_order = self.commit_ddl_gate.write().unwrap();
         self.views.drop_view(name)
     }
 
@@ -1089,7 +1121,7 @@ impl Database {
         column_names: Option<Vec<String>>,
     ) -> Result<Arc<DistinctView>> {
         let _checkpoint = self.checkpoint_gate.read().unwrap();
-        let _commit_lock = self.commit_order_lock.lock().unwrap();
+        let _commit_lock = self.commit_ddl_gate.write().unwrap();
         let schema = self.validate_view(
             table_id,
             predicate.as_ref(),
@@ -1140,7 +1172,7 @@ impl Database {
         column_names: Option<Vec<String>>,
     ) -> Result<Arc<GroupByView>> {
         let _checkpoint = self.checkpoint_gate.read().unwrap();
-        let _commit_lock = self.commit_order_lock.lock().unwrap();
+        let _commit_lock = self.commit_ddl_gate.write().unwrap();
         let aggregate_columns = specs.iter().filter_map(AggSpec::column);
         self.validate_view(
             table_id,
@@ -1185,7 +1217,7 @@ impl Database {
         map_key: Option<JoinKeyTransform>,
     ) -> Result<Arc<JoinView>> {
         let _checkpoint = self.checkpoint_gate.read().unwrap();
-        let _commit_lock = self.commit_order_lock.lock().unwrap();
+        let _commit_lock = self.commit_ddl_gate.write().unwrap();
         let (left_table_id, left_key_col) = left;
         let (right_table_id, right_key_col) = right;
         let left_schema = self.validate_view(left_table_id, None, [left_key_col])?;
@@ -1363,6 +1395,100 @@ impl Database {
         self.disk.sync()?;
 
         Ok(ck_lsn)
+    }
+
+    /// Execute the 3-stage group commit pipeline:
+    /// 1. Stage 1 (`commit_assign_lock`): reserve monotonic `commit_ts` and append `TxnCommit`.
+    /// 2. Stage 2 (unlocked when group commit is enabled): durable WAL `fdatasync` epoch.
+    /// 3. Stage 3 (`commit_publish_state`): publish `Committed` and apply DBSP views in strict `commit_ts` order.
+    fn execute_commit_stages(
+        &self,
+        txn_id: TxnId,
+        serialize_sync: bool,
+        apply_views: impl FnOnce(),
+    ) -> Result<u64> {
+        let mut assign_guard = Some(self.commit_assign_lock.lock().unwrap());
+        let commit_ts = self.txn_mgr.reserve_commit_ts(txn_id)?;
+        let mut slot_guard = CommitSlotGuard {
+            db: self,
+            txn_id,
+            commit_ts,
+            resolved: false,
+        };
+        let lsn = match self
+            .wal
+            .append(txn_id, WalRecord::TxnCommit { txn_id, commit_ts })
+        {
+            Ok(lsn) => lsn,
+            Err(err) => {
+                drop(assign_guard.take());
+                slot_guard.finish_err();
+                return Err(err);
+            }
+        };
+
+        if !serialize_sync {
+            drop(assign_guard.take());
+        }
+
+        if let Err(err) = self.wal.flush_up_to(lsn) {
+            drop(assign_guard.take());
+            slot_guard.finish_err();
+            return Err(err);
+        }
+
+        slot_guard.finish_ok(lsn, apply_views);
+        drop(assign_guard);
+        Ok(commit_ts)
+    }
+}
+
+struct CommitSlotGuard<'a> {
+    db: &'a Database,
+    txn_id: TxnId,
+    commit_ts: u64,
+    resolved: bool,
+}
+
+impl CommitSlotGuard<'_> {
+    fn finish_ok(&mut self, lsn: Lsn, apply_views: impl FnOnce()) {
+        let mut pub_st = self.db.commit_publish_state.lock().unwrap();
+        while pub_st.next_publish_ts < self.commit_ts {
+            pub_st = self.db.commit_publish_cv.wait(pub_st).unwrap();
+        }
+        debug_assert_eq!(pub_st.next_publish_ts, self.commit_ts);
+        self.db
+            .txn_mgr
+            .publish_commit(self.txn_id, self.commit_ts, lsn);
+        apply_views();
+        pub_st.next_publish_ts = self.commit_ts + 1;
+        self.resolved = true;
+        self.db.commit_publish_cv.notify_all();
+    }
+
+    fn finish_err(&mut self) {
+        if self.resolved {
+            return;
+        }
+        let mut pub_st = self.db.commit_publish_state.lock().unwrap();
+        while pub_st.next_publish_ts < self.commit_ts {
+            pub_st = self.db.commit_publish_cv.wait(pub_st).unwrap();
+        }
+        debug_assert_eq!(pub_st.next_publish_ts, self.commit_ts);
+        self.db
+            .txn_mgr
+            .abort_committing(self.txn_id, self.commit_ts);
+        pub_st.next_publish_ts = self.commit_ts + 1;
+        self.resolved = true;
+        self.db.commit_publish_cv.notify_all();
+    }
+}
+
+impl Drop for CommitSlotGuard<'_> {
+    fn drop(&mut self) {
+        if !self.resolved {
+            self.finish_err();
+        }
     }
 }
 
@@ -1885,17 +2011,15 @@ impl TxnState {
         self.check_unique_prefix(db, &table, &index, &prefix, None)
     }
 
-    fn commit(&mut self, db: &Database) -> Result<u64> {
-        self.ensure_active()?;
-        let _checkpoint = db.checkpoint_gate.read().unwrap();
-        let _order = db.commit_order_lock.lock().unwrap();
+    fn build_arrow_deltas(&self, db: &Database) -> Result<HashMap<TableId, ArrowZSetBatch>> {
         let mut arrow_deltas = HashMap::new();
-        for (tid, mut rows) in self.pending_deltas.drain() {
+        for (&tid, rows) in &self.pending_deltas {
             if rows.is_empty() {
                 continue;
             }
             let schema = db.table_schema(tid)?;
-            for (values, _) in &mut rows {
+            let mut normalized = rows.clone();
+            for (values, _) in &mut normalized {
                 if values.len() < schema.columns.len() {
                     values.extend(
                         schema.columns[values.len()..]
@@ -1904,14 +2028,49 @@ impl TxnState {
                     );
                 }
             }
-            let batch = ArrowZSetBatch::from_weighted_rows(&schema, &rows)?;
+            let batch = ArrowZSetBatch::from_weighted_rows(&schema, &normalized)?;
             arrow_deltas.insert(tid, batch);
         }
-        let commit_ts = db.views.commit_deltas(&arrow_deltas, || {
-            let (commit_ts, _lsn) = db.txn_mgr.commit(self.snapshot.own_txn_id, &db.wal)?;
-            self.finished = true;
-            Ok(commit_ts)
-        })?;
+        Ok(arrow_deltas)
+    }
+
+    fn commit(&mut self, db: &Database) -> Result<u64> {
+        self.ensure_active()?;
+        let _checkpoint = db.checkpoint_gate.read().unwrap();
+        let _ddl_gate = db.commit_ddl_gate.read().unwrap();
+        let txn_id = self.snapshot.own_txn_id;
+        let serialize_sync = !db.config.group_commit.enabled;
+
+        let has_subscribed_views = !self.pending_deltas.is_empty()
+            && db
+                .views
+                .has_views_for_any(self.pending_deltas.keys().copied());
+
+        let commit_ts = if !has_subscribed_views {
+            db.execute_commit_stages(txn_id, serialize_sync, || {})?
+        } else {
+            let arrow_deltas = self.build_arrow_deltas(db)?;
+            if serialize_sync {
+                let _fallback = db.group_by_fallback_lock.lock().unwrap();
+                db.views
+                    .commit_deltas_with_publish(&arrow_deltas, |apply_views| {
+                        db.execute_commit_stages(txn_id, true, apply_views)
+                    })?
+            } else if let Some(prepared) = db.views.prepare_for_group_commit(&arrow_deltas)? {
+                db.execute_commit_stages(txn_id, false, || prepared.apply())?
+            } else {
+                // Near i64::MIN/i64::MAX on a checked GroupByView: serialize exact overflow
+                // validation before appending TxnCommit to WAL.
+                let _fallback = db.group_by_fallback_lock.lock().unwrap();
+                db.views
+                    .commit_deltas_with_publish(&arrow_deltas, |apply_views| {
+                        db.execute_commit_stages(txn_id, false, apply_views)
+                    })?
+            }
+        };
+
+        self.finished = true;
+        self.pending_deltas.clear();
         if !self.written_leaf_pages.is_empty() {
             db.hint_sweeper
                 .enqueue_pages(self.written_leaf_pages.drain());

@@ -39,3 +39,4 @@ pub use types::{
     ColumnDef, DataType, IndexDef, IndexId, Lsn, OrdValue, PageId, Row, RowId, RowTuple, TableId,
     TableSchema, TxnId, Value, Weight, values_to_tuple,
 };
+pub use wal::manager::{GroupCommitConfig, WalStats};

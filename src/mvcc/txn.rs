@@ -100,6 +100,10 @@ pub struct DiffSelection {
 struct TxnManagerState {
     next_txn_id: u64,
     next_commit_ts: u64,
+    /// Highest `commit_ts` slot contiguously resolved (committed or failed) in commit order.
+    publish_cursor: u64,
+    /// Highest actually-committed `commit_ts` at or below `publish_cursor`.
+    published_commit_ts: u64,
     /// Active transactions mapped to their snapshot `read_ts`.
     active: HashMap<TxnId, u64>,
     /// Transactions currently flushing `TxnCommit` to WAL, mapped to their assigned `commit_ts`.
@@ -136,10 +140,14 @@ impl TxnManager {
                 }
             }
         }
+        let next_commit_ts = next_commit_ts.max(1);
+        let initial_published = next_commit_ts.saturating_sub(1);
         Self {
             state: RwLock::new(TxnManagerState {
                 next_txn_id: next_txn_id.0.max(1),
-                next_commit_ts: next_commit_ts.max(1),
+                next_commit_ts,
+                publish_cursor: initial_published,
+                published_commit_ts: initial_published,
                 active: HashMap::new(),
                 committing: HashMap::new(),
                 statuses,
@@ -162,7 +170,9 @@ impl TxnManager {
         let mut st = self.state.write().unwrap();
         let txn_id = TxnId(st.next_txn_id);
         st.next_txn_id += 1;
-        let read_ts = st.next_commit_ts.saturating_sub(1);
+        // Anchor snapshots to the contiguously published commit prefix so in-flight group
+        // commits never create visibility holes and never degrade `all_visible_ts`.
+        let read_ts = st.published_commit_ts;
         let all_visible_ts = st
             .committing
             .values()
@@ -190,25 +200,55 @@ impl TxnManager {
         }
     }
 
-    /// Current highest committed timestamp (`0` if no transaction has committed yet).
+    /// Current highest contiguously published commit timestamp (`0` if none committed yet).
     pub fn latest_commit_ts(&self) -> u64 {
         let st = self.state.read().unwrap();
-        st.next_commit_ts.saturating_sub(1)
+        st.published_commit_ts
+    }
+
+    /// Stage 1 of pipelined group commit: reserve a monotonic `commit_ts` and record `txn_id`
+    /// as committing before appending `WalRecord::TxnCommit` and syncing WAL.
+    pub(crate) fn reserve_commit_ts(&self, txn_id: TxnId) -> Result<u64> {
+        let mut st = self.state.write().unwrap();
+        if st.statuses.get(&txn_id) != Some(&TxnStatus::Active)
+            || st.committing.contains_key(&txn_id)
+        {
+            return Err(Error::TxnNotActive(txn_id));
+        }
+        let ts = st.next_commit_ts;
+        st.next_commit_ts += 1;
+        st.committing.insert(txn_id, ts);
+        Ok(ts)
+    }
+
+    /// Stage 3 of pipelined group commit (success): publish `txn_id` as `Committed` in strict
+    /// `commit_ts` order and advance the contiguously published visibility frontier.
+    pub(crate) fn publish_commit(&self, txn_id: TxnId, commit_ts: u64, commit_lsn: Lsn) {
+        let mut st = self.state.write().unwrap();
+        st.committing.remove(&txn_id);
+        st.active.remove(&txn_id);
+        st.statuses.insert(
+            txn_id,
+            TxnStatus::Committed {
+                commit_ts,
+                commit_lsn,
+            },
+        );
+        st.publish_cursor = st.publish_cursor.max(commit_ts);
+        st.published_commit_ts = st.published_commit_ts.max(commit_ts);
+    }
+
+    /// Stage 3 of pipelined group commit (failure): clear `committing` without publishing
+    /// `Committed` or advancing `published_commit_ts`, while advancing `publish_cursor`.
+    pub(crate) fn abort_committing(&self, txn_id: TxnId, commit_ts: u64) {
+        let mut st = self.state.write().unwrap();
+        st.committing.remove(&txn_id);
+        st.publish_cursor = st.publish_cursor.max(commit_ts);
     }
 
     /// Commit `txn_id`, persisting `WalRecord::TxnCommit` and flushing WAL before making visible.
     pub fn commit(&self, txn_id: TxnId, wal: &WalManager) -> Result<(u64, Lsn)> {
-        // Assign commit_ts while holding write lock briefly, then flush WAL, then publish Committed.
-        let commit_ts = {
-            let mut st = self.state.write().unwrap();
-            if st.statuses.get(&txn_id) != Some(&TxnStatus::Active) {
-                return Err(Error::TxnNotActive(txn_id));
-            }
-            let ts = st.next_commit_ts;
-            st.next_commit_ts += 1;
-            st.committing.insert(txn_id, ts);
-            ts
-        };
+        let commit_ts = self.reserve_commit_ts(txn_id)?;
 
         let wal_res = (|| -> Result<Lsn> {
             let lsn = wal.append(txn_id, WalRecord::TxnCommit { txn_id, commit_ts })?;
@@ -218,21 +258,11 @@ impl TxnManager {
 
         match wal_res {
             Ok(lsn) => {
-                let mut st = self.state.write().unwrap();
-                st.committing.remove(&txn_id);
-                st.active.remove(&txn_id);
-                st.statuses.insert(
-                    txn_id,
-                    TxnStatus::Committed {
-                        commit_ts,
-                        commit_lsn: lsn,
-                    },
-                );
+                self.publish_commit(txn_id, commit_ts, lsn);
                 Ok((commit_ts, lsn))
             }
             Err(err) => {
-                let mut st = self.state.write().unwrap();
-                st.committing.remove(&txn_id);
+                self.abort_committing(txn_id, commit_ts);
                 Err(err)
             }
         }

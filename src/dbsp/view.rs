@@ -2,7 +2,9 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock, RwLockWriteGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockWriteGuard};
+
+use arrow_buffer::i256;
 
 use crate::dbsp::AbelianGroup;
 use crate::dbsp::operator::{
@@ -115,7 +117,16 @@ pub struct GroupByView {
     pub specs: Vec<AggSpec>,
     pub(crate) sql_column_names: Option<Vec<String>>,
     registration_id: u64,
+    // Lock order: `reservations` -> `inner` (strictly acyclic).
+    reservations: Mutex<GroupByReservationState>,
+    reservations_cv: Condvar,
     inner: RwLock<GroupByViewState>,
+}
+
+struct GroupByReservationState {
+    in_flight: usize,
+    reserved_pos: Vec<i256>,
+    reserved_neg: Vec<i256>,
 }
 
 struct GroupByViewState {
@@ -125,7 +136,9 @@ struct GroupByViewState {
 }
 
 struct PreparedGroupByViewDelta<'a> {
+    // Field drop order: `state` drops before `_reservations`, matching `reservations -> inner`.
     state: RwLockWriteGuard<'a, GroupByViewState>,
+    _reservations: MutexGuard<'a, GroupByReservationState>,
     step: PreparedGroupByStep,
     rows: BTreeMap<RowTuple, i128>,
 }
@@ -140,6 +153,80 @@ impl PreparedGroupByViewDelta<'_> {
     }
 }
 
+/// Lock-free headroom reservation held across WAL group commit `fdatasync` and applied in Stage 3.
+struct ReservedGroupByDelta {
+    view: Arc<GroupByView>,
+    rows: BTreeMap<RowTuple, i128>,
+    max_pos: Vec<i256>,
+    max_neg: Vec<i256>,
+    released: bool,
+}
+
+impl ReservedGroupByDelta {
+    fn release_locked(
+        res: &mut GroupByReservationState,
+        max_pos: &[i256],
+        max_neg: &[i256],
+        cv: &Condvar,
+    ) {
+        for (slot, &delta) in res.reserved_pos.iter_mut().zip(max_pos.iter()) {
+            *slot -= delta;
+        }
+        for (slot, &delta) in res.reserved_neg.iter_mut().zip(max_neg.iter()) {
+            *slot -= delta;
+        }
+        res.in_flight = res.in_flight.saturating_sub(1);
+        if res.in_flight == 0 {
+            cv.notify_all();
+        }
+    }
+
+    fn apply(mut self) {
+        let mut res = self.view.reservations.lock().unwrap();
+        {
+            let mut state = self.view.inner.write().unwrap();
+            let prepared = state
+                .op
+                .prepare_step(self.rows.iter().map(|(row, &weight)| (row, weight)))
+                .expect("reserved group-by headroom guarantees valid output");
+            state.last_delta = state.op.apply_step(
+                prepared,
+                self.rows.iter().map(|(row, &weight)| (row, weight)),
+            );
+            state.steps += 1;
+        }
+        Self::release_locked(
+            &mut res,
+            &self.max_pos,
+            &self.max_neg,
+            &self.view.reservations_cv,
+        );
+        self.released = true;
+    }
+}
+
+impl Drop for ReservedGroupByDelta {
+    fn drop(&mut self) {
+        if !self.released
+            && let Ok(mut res) = self.view.reservations.lock()
+        {
+            Self::release_locked(
+                &mut res,
+                &self.max_pos,
+                &self.max_neg,
+                &self.view.reservations_cv,
+            );
+            self.released = true;
+        }
+    }
+}
+
+enum GroupByReserveOutcome {
+    Empty,
+    Reserved(ReservedGroupByDelta),
+    NeedsExactFallback,
+}
+
 impl GroupByView {
     pub fn new(
         name: impl Into<String>,
@@ -148,6 +235,7 @@ impl GroupByView {
         group_cols: Vec<usize>,
         specs: Vec<AggSpec>,
     ) -> Self {
+        let checked_len = IncrementalGroupBy::checked_spec_count(&specs);
         Self {
             name: name.into(),
             table_id,
@@ -156,6 +244,12 @@ impl GroupByView {
             specs: specs.clone(),
             sql_column_names: None,
             registration_id: NEXT_VIEW_ID.fetch_add(1, Ordering::Relaxed),
+            reservations: Mutex::new(GroupByReservationState {
+                in_flight: 0,
+                reserved_pos: vec![i256::ZERO; checked_len],
+                reserved_neg: vec![i256::ZERO; checked_len],
+            }),
+            reservations_cv: Condvar::new(),
             inner: RwLock::new(GroupByViewState {
                 op: IncrementalGroupBy::new(group_cols, specs),
                 last_delta: ZSet::new(),
@@ -175,10 +269,7 @@ impl GroupByView {
         Ok(())
     }
 
-    fn prepare_batches(
-        &self,
-        batches: &[ArrowZSetBatch],
-    ) -> Result<Option<PreparedGroupByViewDelta<'_>>> {
+    fn extract_rows(&self, batches: &[ArrowZSetBatch]) -> Result<BTreeMap<RowTuple, i128>> {
         let mut rows = BTreeMap::new();
         for batch in batches {
             if batch.num_rows() != batch.weights.values().len() {
@@ -198,17 +289,85 @@ impl GroupByView {
             }
         }
         rows.retain(|_, weight| *weight != 0);
+        Ok(rows)
+    }
+
+    fn prepare_batches(
+        &self,
+        batches: &[ArrowZSetBatch],
+    ) -> Result<Option<PreparedGroupByViewDelta<'_>>> {
+        let rows = self.extract_rows(batches)?;
         if rows.is_empty() {
             return Ok(None);
         }
 
-        // The guard keeps the validated inputs and the previous group state paired until
-        // publication, including when a native caller holds a direct handle to this view.
+        // Wait for any lock-free group-commit headroom reservations on this view to finish
+        // before locking `inner` so validated inputs and published state remain paired.
+        let mut res = self.reservations.lock().unwrap();
+        while res.in_flight > 0 {
+            res = self.reservations_cv.wait(res).unwrap();
+        }
         let state = self.inner.write().unwrap();
         let step = state
             .op
             .prepare_step(rows.iter().map(|(row, &weight)| (row, weight)))?;
-        Ok(Some(PreparedGroupByViewDelta { state, step, rows }))
+        Ok(Some(PreparedGroupByViewDelta {
+            state,
+            _reservations: res,
+            step,
+            rows,
+        }))
+    }
+
+    fn try_reserve_for_group_commit(
+        self: &Arc<Self>,
+        batches: &[ArrowZSetBatch],
+    ) -> Result<GroupByReserveOutcome> {
+        let rows = self.extract_rows(batches)?;
+        if rows.is_empty() {
+            return Ok(GroupByReserveOutcome::Empty);
+        }
+        let bounds = IncrementalGroupBy::compute_checked_bounds(
+            &self.group_cols,
+            &self.specs,
+            rows.iter().map(|(row, &weight)| (row, weight)),
+        )?;
+
+        let mut res = self.reservations.lock().unwrap();
+        let state = self.inner.read().unwrap();
+        if !state
+            .op
+            .can_reserve_checked(&bounds, &res.reserved_pos, &res.reserved_neg)
+        {
+            return Ok(GroupByReserveOutcome::NeedsExactFallback);
+        }
+        let mut next_pos = Vec::with_capacity(res.reserved_pos.len());
+        let mut next_neg = Vec::with_capacity(res.reserved_neg.len());
+        for (&cur, &delta) in res.reserved_pos.iter().zip(bounds.max_pos.iter()) {
+            let Some(sum) = cur.checked_add(delta) else {
+                return Ok(GroupByReserveOutcome::NeedsExactFallback);
+            };
+            next_pos.push(sum);
+        }
+        for (&cur, &delta) in res.reserved_neg.iter().zip(bounds.max_neg.iter()) {
+            let Some(sum) = cur.checked_add(delta) else {
+                return Ok(GroupByReserveOutcome::NeedsExactFallback);
+            };
+            next_neg.push(sum);
+        }
+        res.reserved_pos = next_pos;
+        res.reserved_neg = next_neg;
+        res.in_flight += 1;
+        drop(state);
+        drop(res);
+
+        Ok(GroupByReserveOutcome::Reserved(ReservedGroupByDelta {
+            view: Arc::clone(self),
+            rows,
+            max_pos: bounds.max_pos,
+            max_neg: bounds.max_neg,
+            released: false,
+        }))
     }
 
     pub fn snapshot(&self) -> BTreeMap<RowTuple, Vec<AggValue>> {
@@ -353,6 +512,37 @@ struct ViewRegistryInner {
     sql_column_names: HashMap<String, Vec<String>>,
 }
 
+enum DeferredViewDelta {
+    Distinct(Arc<DistinctView>, ZSet<RowTuple>),
+    GroupBy(ReservedGroupByDelta),
+    Join(Arc<JoinView>, JoinInput, JoinInput),
+}
+
+impl DeferredViewDelta {
+    fn apply(self) {
+        match self {
+            Self::Distinct(view, delta) => view.apply_prepared(delta),
+            Self::GroupBy(delta) => delta.apply(),
+            Self::Join(view, left, right) => view.apply_prepared(left, right),
+        }
+    }
+}
+
+/// Validated, lock-free view deltas carried across WAL group commit `fdatasync` and applied
+/// in strict `commit_ts` order during Stage 3 publication.
+#[derive(Default)]
+pub(crate) struct PreparedGroupCommitViews {
+    deltas: Vec<DeferredViewDelta>,
+}
+
+impl PreparedGroupCommitViews {
+    pub(crate) fn apply(self) {
+        for delta in self.deltas {
+            delta.apply();
+        }
+    }
+}
+
 enum PreparedViewDelta<'a> {
     Distinct(Arc<DistinctView>, ZSet<RowTuple>),
     GroupBy(PreparedGroupByViewDelta<'a>),
@@ -487,6 +677,117 @@ impl ViewRegistry {
                 .any(|v| v.left_table_id == table_id || v.right_table_id == table_id)
     }
 
+    pub(crate) fn has_views_for_any(&self, tables: impl IntoIterator<Item = TableId>) -> bool {
+        let guard = self.inner.read().unwrap();
+        if guard.distinct_views.is_empty()
+            && guard.group_by_views.is_empty()
+            && guard.join_views.is_empty()
+        {
+            return false;
+        }
+        for table_id in tables {
+            if guard.distinct_views.iter().any(|v| v.table_id == table_id)
+                || guard.group_by_views.iter().any(|v| v.table_id == table_id)
+                || guard
+                    .join_views
+                    .iter()
+                    .any(|v| v.left_table_id == table_id || v.right_table_id == table_id)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Validate and reserve all view deltas without holding view locks across WAL `fdatasync`.
+    ///
+    /// Returns:
+    /// - `Ok(Some(prepared))` when all subscribed views passed validation and (for `GroupByView`)
+    ///   have safe `i64` headroom for concurrent group commit.
+    /// - `Ok(None)` when at least one `GroupByView` is near `i64::MIN`/`i64::MAX` and requires
+    ///   the serialized exact-validation fallback (`commit_deltas`).
+    pub(crate) fn prepare_for_group_commit(
+        &self,
+        deltas: &HashMap<TableId, ArrowZSetBatch>,
+    ) -> Result<Option<PreparedGroupCommitViews>> {
+        if deltas.is_empty() {
+            return Ok(Some(PreparedGroupCommitViews::default()));
+        }
+
+        // Snapshot subscribed Arc handles briefly under `inner.read()` so no registry lock is
+        // held during delta conversion or headroom reservation.
+        let (distinct_views, mut group_by_views, join_views) = {
+            let guard = self.inner.read().unwrap();
+            let distinct: Vec<Arc<DistinctView>> = guard
+                .distinct_views
+                .iter()
+                .filter(|v| deltas.contains_key(&v.table_id))
+                .cloned()
+                .collect();
+            let group_by: Vec<Arc<GroupByView>> = guard
+                .group_by_views
+                .iter()
+                .filter(|v| deltas.contains_key(&v.table_id))
+                .cloned()
+                .collect();
+            let joins: Vec<Arc<JoinView>> = guard
+                .join_views
+                .iter()
+                .filter(|v| {
+                    deltas.contains_key(&v.left_table_id) || deltas.contains_key(&v.right_table_id)
+                })
+                .cloned()
+                .collect();
+            (distinct, group_by, joins)
+        };
+
+        if distinct_views.is_empty() && group_by_views.is_empty() && join_views.is_empty() {
+            return Ok(Some(PreparedGroupCommitViews::default()));
+        }
+
+        let mut prepared =
+            Vec::with_capacity(distinct_views.len() + group_by_views.len() + join_views.len());
+
+        for view in distinct_views {
+            if let Some(batch) = deltas.get(&view.table_id) {
+                prepared.push(DeferredViewDelta::Distinct(
+                    Arc::clone(&view),
+                    view.prepare_delta(batch)?,
+                ));
+            }
+        }
+
+        // Acquire optimistic reservations in canonical `Arc::as_ptr` order and deduplicate shared
+        // native handles, matching `commit_deltas`.
+        group_by_views.sort_unstable_by_key(Arc::as_ptr);
+        group_by_views.dedup_by_key(|v| Arc::as_ptr(v));
+        for view in group_by_views {
+            if let Some(batch) = deltas.get(&view.table_id) {
+                match view.try_reserve_for_group_commit(std::slice::from_ref(batch))? {
+                    GroupByReserveOutcome::Empty => {}
+                    GroupByReserveOutcome::Reserved(reserved) => {
+                        prepared.push(DeferredViewDelta::GroupBy(reserved));
+                    }
+                    GroupByReserveOutcome::NeedsExactFallback => {
+                        // Dropping `prepared` automatically releases any earlier reservations.
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+
+        for view in join_views {
+            let left = deltas.get(&view.left_table_id);
+            let right = deltas.get(&view.right_table_id);
+            if left.is_some() || right.is_some() {
+                let (left, right) = view.prepare_deltas(left, right)?;
+                prepared.push(DeferredViewDelta::Join(Arc::clone(&view), left, right));
+            }
+        }
+
+        Ok(Some(PreparedGroupCommitViews { deltas: prepared }))
+    }
+
     /// Dispatch a committed transaction's per-table deltas to all subscribed views.
     pub fn dispatch_commit_deltas(&self, deltas: &HashMap<TableId, ArrowZSetBatch>) -> Result<()> {
         self.commit_deltas(deltas, || Ok(()))
@@ -498,8 +799,22 @@ impl ViewRegistry {
         deltas: &HashMap<TableId, ArrowZSetBatch>,
         commit: impl FnOnce() -> Result<T>,
     ) -> Result<T> {
+        self.commit_deltas_with_publish(deltas, |apply_views| {
+            let result = commit()?;
+            apply_views();
+            Ok(result)
+        })
+    }
+
+    /// Validate view work before committing and hand the infallible apply closure to `commit`
+    /// so Stage 3 publication can apply views while holding the publish sequencer lock.
+    pub(crate) fn commit_deltas_with_publish<T>(
+        &self,
+        deltas: &HashMap<TableId, ArrowZSetBatch>,
+        commit: impl FnOnce(Box<dyn FnOnce() + '_>) -> Result<T>,
+    ) -> Result<T> {
         if deltas.is_empty() {
-            return commit();
+            return commit(Box::new(|| {}));
         }
         let guard = self.inner.read().unwrap();
         let mut prepared = Vec::new();
@@ -536,10 +851,10 @@ impl ViewRegistry {
                 prepared.push(PreparedViewDelta::Join(Arc::clone(view), left, right));
             }
         }
-        let result = commit()?;
-        for delta in prepared {
-            delta.apply();
-        }
-        Ok(result)
+        commit(Box::new(move || {
+            for delta in prepared {
+                delta.apply();
+            }
+        }))
     }
 }

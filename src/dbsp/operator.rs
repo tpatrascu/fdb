@@ -328,6 +328,14 @@ impl AggAcc {
         )
     }
 
+    fn checked_i256_value(&self) -> Option<i256> {
+        match self {
+            Self::Count(c) | Self::CountNonNull { count: c, .. } => Some(i256::from_i128(*c)),
+            Self::SumI64 { sum, .. } => Some(*sum),
+            _ => None,
+        }
+    }
+
     fn apply(&mut self, row: &RowTuple, weight: i128) {
         match self {
             AggAcc::Count(c) => *c += weight,
@@ -462,6 +470,14 @@ pub(crate) struct PreparedGroupByStep {
     old_outputs: BTreeMap<RowTuple, Option<Vec<AggValue>>>,
 }
 
+/// Per-group net deltas and worst-case positive/negative bounds for checked (`COUNT`/`SUM(INT64)`)
+/// aggregates, used to safely reserve `i64` headroom during concurrent group commits.
+pub(crate) struct GroupByCheckedBounds {
+    pub(crate) group_deltas: BTreeMap<RowTuple, Vec<i256>>,
+    pub(crate) max_pos: Vec<i256>,
+    pub(crate) max_neg: Vec<i256>,
+}
+
 /// Retraction-safe DBSP Incremental Group-By / Aggregation operator.
 /// Processes only groups touched by `delta` in $O(|\Delta| \log |G|)$ time and emits exact
 /// output deltas `(-1, (key, old_agg)) + (+1, (key, new_agg))`.
@@ -479,6 +495,154 @@ impl IncrementalGroupBy {
             specs,
             groups: BTreeMap::new(),
         }
+    }
+
+    pub(crate) fn checked_spec_count(specs: &[AggSpec]) -> usize {
+        specs
+            .iter()
+            .filter(|spec| {
+                matches!(
+                    spec,
+                    AggSpec::Count | AggSpec::CountNonNull { .. } | AggSpec::SumI64 { .. }
+                )
+            })
+            .count()
+    }
+
+    /// Compute checked-aggregate net deltas per touched group without locking view state.
+    pub(crate) fn compute_checked_bounds<'a>(
+        group_cols: &[usize],
+        specs: &[AggSpec],
+        rows: impl Iterator<Item = (&'a RowTuple, i128)>,
+    ) -> Result<GroupByCheckedBounds> {
+        let last_column = group_cols
+            .iter()
+            .copied()
+            .chain(specs.iter().filter_map(AggSpec::column))
+            .max();
+        let checked_specs: Vec<&AggSpec> = specs
+            .iter()
+            .filter(|spec| {
+                matches!(
+                    spec,
+                    AggSpec::Count | AggSpec::CountNonNull { .. } | AggSpec::SumI64 { .. }
+                )
+            })
+            .collect();
+        let checked_len = checked_specs.len();
+        let mut group_deltas: BTreeMap<RowTuple, Vec<i256>> = BTreeMap::new();
+
+        for (row, weight) in rows {
+            if last_column.is_some_and(|index| index >= row.len()) {
+                return Err(Error::InvalidSchema("group-by column out of bounds".into()));
+            }
+            if checked_len == 0 {
+                continue;
+            }
+            let key: RowTuple = group_cols.iter().map(|&c| row[c].clone()).collect();
+            let entry = group_deltas
+                .entry(key)
+                .or_insert_with(|| vec![i256::ZERO; checked_len]);
+            for (i, spec) in checked_specs.iter().enumerate() {
+                let term = match spec {
+                    AggSpec::Count => i256::from_i128(weight),
+                    AggSpec::CountNonNull { col } => {
+                        if matches!(row[*col].0, Value::Null) {
+                            i256::ZERO
+                        } else {
+                            i256::from_i128(weight)
+                        }
+                    }
+                    AggSpec::SumI64 { col } => match row[*col].0 {
+                        Value::Int32(v) => i256::from(v) * i256::from_i128(weight),
+                        Value::Int64(v) => i256::from(v) * i256::from_i128(weight),
+                        _ => i256::ZERO,
+                    },
+                    _ => i256::ZERO,
+                };
+                entry[i] += term;
+            }
+        }
+
+        let mut max_pos = vec![i256::ZERO; checked_len];
+        let mut max_neg = vec![i256::ZERO; checked_len];
+        for deltas in group_deltas.values() {
+            for (i, &d) in deltas.iter().enumerate() {
+                if d > max_pos[i] {
+                    max_pos[i] = d;
+                }
+                if d < max_neg[i] {
+                    max_neg[i] = d;
+                }
+            }
+        }
+
+        Ok(GroupByCheckedBounds {
+            group_deltas,
+            max_pos,
+            max_neg,
+        })
+    }
+
+    /// Return `true` iff every touched group's checked accumulators remain strictly within
+    /// `i64::MIN..=i64::MAX` under any subset/ordering of already-reserved in-flight commits
+    /// plus `bounds`.
+    pub(crate) fn can_reserve_checked(
+        &self,
+        bounds: &GroupByCheckedBounds,
+        reserved_pos: &[i256],
+        reserved_neg: &[i256],
+    ) -> bool {
+        if bounds.max_pos.is_empty() {
+            return true;
+        }
+        let min_i64 = i256::from(i64::MIN);
+        let max_i64 = i256::from(i64::MAX);
+
+        for (key, deltas) in &bounds.group_deltas {
+            if let Some(group) = self.groups.get(key) {
+                let mut checked_idx = 0usize;
+                for acc in &group.accs {
+                    let Some(cur) = acc.checked_i256_value() else {
+                        continue;
+                    };
+                    let d = deltas[checked_idx];
+                    let my_pos = if d > i256::ZERO { d } else { i256::ZERO };
+                    let my_neg = if d < i256::ZERO { d } else { i256::ZERO };
+                    let Some(hi) = cur
+                        .checked_add(reserved_pos[checked_idx])
+                        .and_then(|v| v.checked_add(my_pos))
+                    else {
+                        return false;
+                    };
+                    let Some(lo) = cur
+                        .checked_add(reserved_neg[checked_idx])
+                        .and_then(|v| v.checked_add(my_neg))
+                    else {
+                        return false;
+                    };
+                    if hi > max_i64 || lo < min_i64 {
+                        return false;
+                    }
+                    checked_idx += 1;
+                }
+            } else {
+                for (i, &d) in deltas.iter().enumerate() {
+                    let my_pos = if d > i256::ZERO { d } else { i256::ZERO };
+                    let my_neg = if d < i256::ZERO { d } else { i256::ZERO };
+                    let Some(hi) = reserved_pos[i].checked_add(my_pos) else {
+                        return false;
+                    };
+                    let Some(lo) = reserved_neg[i].checked_add(my_neg) else {
+                        return false;
+                    };
+                    if hi > max_i64 || lo < min_i64 {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
     }
 
     pub fn step(&mut self, delta: &ZSet<RowTuple>) -> ZSet<(RowTuple, Vec<AggValue>)> {

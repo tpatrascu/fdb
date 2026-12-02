@@ -96,6 +96,6 @@ Design and implement an on-disk storage format and Rust OLTP/HTAP storage engine
 ## 5. Future Extension Roadmap
 
 1. ~~**Background Hint-Bit Sweeper**~~ *(Implemented in `src/mvcc/hint_sweeper.rs`)*: Lazily stamps `xmin_committed_hint` / `max_commit_ts` during vacuum, quiet reads, and background sweeps (with `Snapshot::all_visible_ts` and WAL-before-data frame LSN tracking) to maximize hits on the $O(N/64)$ all-visible fast path.
-2. **Group Commit WAL**: Batch concurrent `Transaction::commit()` `fdatasync` calls into a single disk sync per epoch for high-concurrency durable throughput.
+2. ~~**Group Commit WAL**~~ *(Implemented in `src/wal/manager.rs`, `src/mvcc/txn.rs`, `src/dbsp/view.rs`, and `src/db.rs`)*: Double-buffered leader-follower epoch `fdatasync` batching (`GroupCommitConfig`, `WalStats`) paired with a 3-stage concurrent commit pipeline, prefix-consistent MVCC publication, and optimistic `GroupByView` headroom reservations.
 3. **SQL Engine Extensions & Wire Protocol**: Add CTEs (`WITH`), subqueries, window functions, optional Arrow Flight SQL integration, and an optional feature-gated Apache DataFusion OLAP path for heavy multi-GB analytical queries.
 4. **General Multi-Operator DBSP Circuits & Durable View Checkpoints**: Compose arbitrary DAGs of DBSP operators (e.g., `Filter -> Join -> GroupBy -> Distinct`), persist SQL view definitions in `CatalogPage`, and store view integrals directly inside `fdb` tables for instant restart without view re-seeding.
