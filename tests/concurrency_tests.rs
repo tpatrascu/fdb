@@ -28,6 +28,7 @@ fn concurrent_htap_oltp_writers_arrow_scans_and_dbsp_view() {
         buffer_pool_pages: 128,
         avg_varlen_budget: 24,
         sync_on_commit: false,
+        ..Default::default()
     };
     let db = Arc::new(Database::open(&dir, cfg.clone()).unwrap());
 

@@ -29,6 +29,7 @@ pub use error::{Error, Result};
 pub use exec::{
     ArrowPaxBatch, ColumnPredicate, NumericAggSummary, aggregate_f64_batches, aggregate_i64_batches,
 };
+pub use mvcc::hint_sweeper::{HintSweepResult, HintSweeperConfig, HintSweeperStats};
 pub use page::DEFAULT_PAGE_SIZE;
 pub use sql::planner::PreparedStatement;
 pub use sql::types::ColumnMeta;

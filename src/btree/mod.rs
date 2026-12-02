@@ -13,9 +13,10 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use crate::error::{Error, Result};
 use crate::index::key::encode_key_prefix;
+use crate::mvcc::hint_sweeper::{HintSweepResult, HintSweeper};
 use crate::mvcc::txn::{Snapshot, TxnManager, UniqueSlotState};
 use crate::page::btree_internal::{BTreeInternalMut, BTreeInternalRef};
-use crate::page::pax_leaf::{PaxLayout, PaxLeafMut, PaxLeafRef};
+use crate::page::pax_leaf::{PaxLayout, PaxLeafMut, PaxLeafRef, bitmap_get};
 use crate::page::varlen::{VarKind, overflow_threshold, read_overflow_page};
 use crate::page::{PageBuf, PageHeader, PageType, stamp_page_checksum};
 use crate::storage::buffer_pool::BufferPool;
@@ -85,6 +86,7 @@ pub struct InsertOutcome {
 
 #[derive(Debug, Clone)]
 pub struct UpdateOutcome {
+    pub page_id: PageId,
     pub old_values: Vec<Value>,
     pub new_values: Vec<Value>,
     pub weight: Weight,
@@ -94,6 +96,7 @@ pub struct UpdateOutcome {
 
 #[derive(Debug, Clone)]
 pub struct WeightUpdateOutcome {
+    pub page_id: PageId,
     pub values: Vec<Value>,
     pub old_weight: Weight,
     pub new_weight: Weight,
@@ -113,6 +116,8 @@ pub struct VacuumStats {
     pub pages_compacted: usize,
     pub overflow_chains_freed: usize,
     pub index_entries_reclaimed: usize,
+    pub pages_hinted: usize,
+    pub hints_stamped: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -242,31 +247,61 @@ pub fn point_get(
     projection: Option<&[usize]>,
     snap: &Snapshot,
 ) -> Result<Option<Row>> {
+    point_get_with_sweeper(bp, txn_mgr, table, row_id, projection, snap, None)
+}
+
+pub(crate) fn point_get_with_sweeper(
+    bp: &BufferPool,
+    txn_mgr: &TxnManager,
+    table: &TableHandle,
+    row_id: RowId,
+    projection: Option<&[usize]>,
+    snap: &Snapshot,
+    hint_sweeper: Option<&HintSweeper>,
+) -> Result<Option<Row>> {
     let _smo = table.smo_lock.read().unwrap();
     let schema = table.schema_snapshot();
     let (leaf_id, _) = descend_to_leaf(bp, table, row_id)?;
-    let guard = bp.fetch_read(leaf_id)?;
-    let leaf = PaxLeafRef::new(&guard)?;
+    let (found_row, enqueue_for_hints) = {
+        let guard = bp.fetch_read(leaf_id)?;
+        let leaf = PaxLeafRef::new(&guard)?;
 
-    let mut matches = Vec::new();
-    leaf.find_slots_for_row_id(row_id, &mut matches);
+        let mut matches = Vec::new();
+        leaf.find_slots_for_row_id(row_id, &mut matches);
 
-    let ovf_reader = bp.overflow_store();
-    for slot in matches {
-        let s = slot as usize;
-        let xmin = TxnId(leaf.xmins()[s]);
-        let xmax = TxnId(leaf.xmaxs()[s]);
-        if txn_mgr.is_visible(xmin, xmax, snap) {
-            let values = leaf.read_row(&schema, s, projection, &ovf_reader)?;
-            let weight = leaf.weight_at(s);
-            return Ok(Some(Row {
-                row_id,
-                values,
-                weight,
-            }));
+        let ovf_reader = bp.overflow_store();
+        let mut out = None;
+        let mut unhinted_committed = false;
+        for slot in matches {
+            let s = slot as usize;
+            let xmin = TxnId(leaf.xmins()[s]);
+            let xmax = TxnId(leaf.xmaxs()[s]);
+            if txn_mgr.is_visible(xmin, xmax, snap) {
+                if hint_sweeper.is_some()
+                    && leaf.active_delete_count() == 0
+                    && xmin != snap.own_txn_id
+                    && (leaf.max_commit_ts() == 0 || !bitmap_get(leaf.xmin_hint_bitmap(), s))
+                {
+                    unhinted_committed = true;
+                }
+                let values = leaf.read_row(&schema, s, projection, &ovf_reader)?;
+                let weight = leaf.weight_at(s);
+                out = Some(Row {
+                    row_id,
+                    values,
+                    weight,
+                });
+                break;
+            }
         }
+        (out, unhinted_committed)
+    };
+    if enqueue_for_hints
+        && let Some(sweeper) = hint_sweeper
+    {
+        sweeper.on_point_read_unhinted_leaf(leaf_id);
     }
-    Ok(None)
+    Ok(found_row)
 }
 
 /// Inspect all occupied PAX slots of `candidate_row_id` to determine whether any live or
@@ -507,26 +542,53 @@ fn insert_row_under_smo_write(
 
             // Step 1: Vacuum dead MVCC versions + compact heap & upgrade schema if needed.
             let gc_horizon = txn_mgr.oldest_active_read_ts();
+            let vplan = txn_mgr.classify_vacuum_slots(&PaxLeafRef::new(&guard)?, gc_horizon);
             let mut freed_ovfs = Vec::new();
-            let reclaimed = guard.with_mut(|b| -> Result<usize> {
-                let mut leaf = PaxLeafMut::open(b)?;
-                Ok(leaf.vacuum_dead_slots(
-                    schema,
-                    txn_mgr.dead_slot_predicate(gc_horizon),
-                    &mut freed_ovfs,
-                ))
-            })?;
+            let reclaimed = vplan.dead_slots.len();
+            let aborted_xmax_cleared = vplan.aborted_xmax_slots.len();
+            if reclaimed > 0 || aborted_xmax_cleared > 0 {
+                guard.with_mut(|b| -> Result<()> {
+                    let mut leaf = PaxLeafMut::open(b)?;
+                    for slot in vplan.dead_slots {
+                        leaf.clear_slot(schema, slot, &mut freed_ovfs);
+                    }
+                    for slot in vplan.aborted_xmax_slots {
+                        leaf.clear_xmax(slot);
+                    }
+                    Ok(())
+                })?;
+            }
             let needs_compact = reclaimed > 0
+                || aborted_xmax_cleared > 0
                 || PaxLeafRef::new(&guard)?.heap_dead_bytes() > 0
                 || PaxLeafRef::new(&guard)?.num_columns() < schema.columns.len();
 
             if needs_compact {
-                let compacted = PaxLeafRef::new(&guard)?.build_compacted(
+                let hint_plan = txn_mgr.plan_hint_stamps_exact(&PaxLeafRef::new(&guard)?);
+                if hint_plan.slots_hinted > 0 || hint_plan.max_commit_ts > 0 {
+                    guard.with_mut(|b| -> Result<()> {
+                        let mut leaf = PaxLeafMut::open(b)?;
+                        if hint_plan.slots_hinted > 0 {
+                            leaf.apply_xmin_hints(&hint_plan.hint_words, hint_plan.max_commit_ts);
+                        } else {
+                            leaf.bump_max_commit_ts(hint_plan.max_commit_ts);
+                        }
+                        Ok(())
+                    })?;
+                }
+                let mut compacted = PaxLeafRef::new(&guard)?.build_compacted(
                     schema,
                     table.avg_varlen_budget,
                     true,
                     Lsn::ZERO,
                 )?;
+                if hint_plan.all_slots_committed {
+                    compacted.with_mut(|b| -> Result<()> {
+                        PaxLeafMut::open(b)?.set_max_commit_ts(hint_plan.exact_max_commit_ts);
+                        stamp_page_checksum(b);
+                        Ok(())
+                    })?;
+                }
                 let compact_lsn = bp.wal().append(
                     TxnId::NONE,
                     WalRecord::PageImage {
@@ -534,7 +596,6 @@ fn insert_row_under_smo_write(
                         image: compacted.as_slice().to_vec(),
                     },
                 )?;
-                let mut compacted = compacted;
                 compacted.with_mut(|b| {
                     PageHeader::write_lsn(b, compact_lsn);
                     stamp_page_checksum(b);
@@ -750,6 +811,7 @@ pub fn update_row(
                 )?;
                 guard.set_lsn(lsn);
                 return Ok(Some(UpdateOutcome {
+                    page_id: leaf_id,
                     old_values: old_vals.clone(),
                     new_values: new_vals,
                     weight: old_w,
@@ -797,6 +859,7 @@ pub fn update_row(
                 snap.own_txn_id,
             )?;
             return Ok(Some(UpdateOutcome {
+                page_id: leaf_id,
                 old_values: old_vals,
                 new_values: new_vals,
                 weight: old_w,
@@ -811,6 +874,7 @@ pub fn update_row(
     // Slow path: leaf was full -> insert new MVCC version via compaction/split.
     let ins = insert_row(bp, txn_mgr, table, row_id, weight, &new_values, snap.own_txn_id)?;
     Ok(Some(UpdateOutcome {
+        page_id: ins.page_id,
         old_values,
         new_values,
         weight,
@@ -882,6 +946,7 @@ pub fn add_weight(
             )?;
             guard.set_lsn(lsn);
             return Ok(Some(WeightUpdateOutcome {
+                page_id: leaf_id,
                 values: vals,
                 old_weight: old_w,
                 new_weight: 0,
@@ -908,6 +973,7 @@ pub fn add_weight(
             )?;
             guard.set_lsn(lsn);
             return Ok(Some(WeightUpdateOutcome {
+                page_id: leaf_id,
                 values: vals,
                 old_weight: old_w,
                 new_weight: new_w,
@@ -951,6 +1017,7 @@ pub fn add_weight(
                 snap.own_txn_id,
             )?;
             return Ok(Some(WeightUpdateOutcome {
+                page_id: leaf_id,
                 values: vals,
                 old_weight: old_w,
                 new_weight: new_w,
@@ -963,6 +1030,7 @@ pub fn add_weight(
 
     let ins = insert_row(bp, txn_mgr, table, row_id, new_weight, &values, snap.own_txn_id)?;
     Ok(Some(WeightUpdateOutcome {
+        page_id: ins.page_id,
         values,
         old_weight,
         new_weight,
@@ -1082,12 +1150,21 @@ pub(crate) fn undo_row(
     Ok(())
 }
 
-/// Vacuum all dead MVCC versions below `gc_horizon`, reclaim overflow chains, and compact
-/// fragmented or older-schema-version PAX leaf pages across a table.
+/// Vacuum all dead MVCC versions below `gc_horizon`, reclaim overflow chains, compact
+/// fragmented or older-schema-version PAX leaf pages, and stamp committed `xmin` hint bits.
 pub fn vacuum_table(
     bp: &BufferPool,
     txn_mgr: &TxnManager,
     table: &TableHandle,
+) -> Result<VacuumStats> {
+    vacuum_table_with_sweeper(bp, txn_mgr, table, None)
+}
+
+pub(crate) fn vacuum_table_with_sweeper(
+    bp: &BufferPool,
+    txn_mgr: &TxnManager,
+    table: &TableHandle,
+    hint_sweeper: Option<&HintSweeper>,
 ) -> Result<VacuumStats> {
     let _smo = table.smo_lock.write().unwrap();
     let schema = table.schema_snapshot();
@@ -1101,15 +1178,22 @@ pub fn vacuum_table(
         let mut guard = bp.fetch_write(cur)?;
         let next_leaf = PaxLeafRef::new(&guard)?.next_leaf();
 
+        let vplan = txn_mgr.classify_vacuum_slots(&PaxLeafRef::new(&guard)?, gc_horizon);
+        let reclaimed = vplan.dead_slots.len();
+        let aborted_xmax_cleared = vplan.aborted_xmax_slots.len();
         let mut freed_ovfs = Vec::new();
-        let reclaimed = guard.with_mut(|b| -> Result<usize> {
-            let mut leaf = PaxLeafMut::open(b)?;
-            Ok(leaf.vacuum_dead_slots(
-                &schema,
-                txn_mgr.dead_slot_predicate(gc_horizon),
-                &mut freed_ovfs,
-            ))
-        })?;
+        if reclaimed > 0 || aborted_xmax_cleared > 0 {
+            guard.with_mut(|b| -> Result<()> {
+                let mut leaf = PaxLeafMut::open(b)?;
+                for slot in vplan.dead_slots {
+                    leaf.clear_slot(&schema, slot, &mut freed_ovfs);
+                }
+                for slot in vplan.aborted_xmax_slots {
+                    leaf.clear_xmax(slot);
+                }
+                Ok(())
+            })?;
+        }
         stats.slots_reclaimed += reclaimed;
         stats.overflow_chains_freed += freed_ovfs.len();
 
@@ -1118,13 +1202,40 @@ pub fn vacuum_table(
             (r.heap_dead_bytes(), r.num_columns() < schema.columns.len())
         };
 
-        if reclaimed > 0 || dead_bytes >= bp.page_size() / 8 || old_schema {
+        if reclaimed > 0
+            || aborted_xmax_cleared > 0
+            || dead_bytes >= bp.page_size() / 8
+            || old_schema
+        {
+            let hint_plan = txn_mgr.plan_hint_stamps_exact(&PaxLeafRef::new(&guard)?);
+            if hint_plan.slots_hinted > 0 || hint_plan.max_commit_ts > 0 {
+                guard.with_mut(|b| -> Result<()> {
+                    let mut leaf = PaxLeafMut::open(b)?;
+                    if hint_plan.slots_hinted > 0 {
+                        leaf.apply_xmin_hints(&hint_plan.hint_words, hint_plan.max_commit_ts);
+                    } else {
+                        leaf.bump_max_commit_ts(hint_plan.max_commit_ts);
+                    }
+                    Ok(())
+                })?;
+            }
             let mut compacted = PaxLeafRef::new(&guard)?.build_compacted(
                 &schema,
                 table.avg_varlen_budget,
                 true,
                 Lsn::ZERO,
             )?;
+            if hint_plan.all_slots_committed {
+                compacted.with_mut(|b| -> Result<()> {
+                    PaxLeafMut::open(b)?.set_max_commit_ts(hint_plan.exact_max_commit_ts);
+                    stamp_page_checksum(b);
+                    Ok(())
+                })?;
+            }
+            if hint_plan.needs_update {
+                stats.pages_hinted += 1;
+                stats.hints_stamped += hint_plan.slots_hinted;
+            }
             let lsn = bp.wal().append(
                 TxnId::NONE,
                 WalRecord::PageImage {
@@ -1143,12 +1254,70 @@ pub fn vacuum_table(
                 bp.free_overflow_chain(ovf, lsn)?;
             }
             stats.pages_compacted += 1;
+        } else {
+            let hint_plan = txn_mgr.plan_hint_stamps(&PaxLeafRef::new(&guard)?);
+            if hint_plan.needs_update {
+                guard.with_mut(|b| -> Result<()> {
+                    PaxLeafMut::open(b)?
+                        .apply_xmin_hints(&hint_plan.hint_words, hint_plan.max_commit_ts);
+                    Ok(())
+                })?;
+                guard.bump_wal_lsn(hint_plan.max_commit_lsn);
+                stats.pages_hinted += 1;
+                stats.hints_stamped += hint_plan.slots_hinted;
+            }
         }
 
         cur = next_leaf;
     }
 
+    if let Some(sweeper) = hint_sweeper {
+        sweeper.record_vacuum_stamps(
+            stats.pages_scanned as u64,
+            stats.pages_hinted as u64,
+            stats.hints_stamped as u64,
+        );
+    }
+
     Ok(stats)
+}
+
+/// Synchronously sweep all PAX leaf pages of `table`, stamping committed `xmin_committed_hint`
+/// bits and `max_commit_ts` in-place without writing WAL records.
+pub fn sweep_table_hints(
+    bp: &BufferPool,
+    txn_mgr: &TxnManager,
+    table: &TableHandle,
+    hint_sweeper: Option<&HintSweeper>,
+) -> Result<HintSweepResult> {
+    let _smo = table.smo_lock.read().unwrap();
+    let leaf_ids = collect_leaves_locked(bp, table, RowId(0)..RowId(u64::MAX))?;
+    let mut res = HintSweepResult::default();
+
+    for leaf_id in leaf_ids {
+        res.pages_scanned += 1;
+        let mut guard = bp.fetch_write(leaf_id)?;
+        let plan = txn_mgr.plan_hint_stamps(&PaxLeafRef::new(&guard)?);
+        if plan.needs_update {
+            guard.with_mut(|b| -> Result<()> {
+                PaxLeafMut::open(b)?.apply_xmin_hints(&plan.hint_words, plan.max_commit_ts);
+                Ok(())
+            })?;
+            guard.bump_wal_lsn(plan.max_commit_lsn);
+            res.pages_hinted += 1;
+            res.slots_hinted += plan.slots_hinted;
+        }
+    }
+
+    if let Some(sweeper) = hint_sweeper {
+        sweeper.record_explicit_sweep(
+            res.pages_scanned as u64,
+            res.pages_hinted as u64,
+            res.slots_hinted as u64,
+        );
+    }
+
+    Ok(res)
 }
 
 /// Reclaim all B+ tree internal pages, PAX leaf pages, and overflow chains belonging to `table`.

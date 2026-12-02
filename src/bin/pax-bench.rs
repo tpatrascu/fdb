@@ -49,6 +49,7 @@ fn run_suite_for_page_size(dir: &PathBuf, page_size: usize, num_rows: usize) -> 
         buffer_pool_pages: 512,
         avg_varlen_budget: 24,
         sync_on_commit: false, // Isolate engine throughput from SSD fsync latency
+        ..Default::default()
     };
     let db = Arc::new(Database::open(dir, cfg.clone())?);
 
@@ -258,6 +259,22 @@ fn run_suite_for_page_size(dir: &PathBuf, page_size: usize, num_rows: usize) -> 
         st.buffer_pool.inplace_mutations,
         st.buffer_pool.cow_clones,
         cow_pct
+    );
+    let total_vis = st.visibility_fast_path_hits + st.visibility_slow_path_scans;
+    let fast_pct = if total_vis > 0 {
+        (st.visibility_fast_path_hits as f64 / total_vis as f64) * 100.0
+    } else {
+        0.0
+    };
+    println!(
+        "  MVCC Hint-Bit Fast Path           : {}/{} ({:.2}%) | hinted_pages={} (bg={}, quiet={}, vac={})",
+        st.visibility_fast_path_hits,
+        total_vis,
+        fast_pct,
+        st.hint_sweeper.pages_hinted,
+        st.hint_sweeper.bg_pages_hinted,
+        st.hint_sweeper.quiet_read_pages_hinted,
+        st.hint_sweeper.vacuum_pages_hinted
     );
 
     // 7. Checkpoint + Reopen Crash Recovery Timing

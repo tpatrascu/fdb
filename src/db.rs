@@ -13,7 +13,8 @@ use arrow_array::{Int64Array, RecordBatch};
 use crate::btree::{
     TableHandle, UniqueCheckOutcome, VacuumStats, add_weight, check_row_unique_conflict,
     collect_leaves_in_range, collect_table_pages, delete_row, init_empty_table_root, insert_row,
-    point_get, row_has_live_key, undo_row, update_row, vacuum_table,
+    point_get, point_get_with_sweeper, row_has_live_key, sweep_table_hints, undo_row, update_row,
+    vacuum_table_with_sweeper,
 };
 use crate::dbsp::operator::AggSpec;
 use crate::dbsp::view::{
@@ -22,8 +23,8 @@ use crate::dbsp::view::{
 use crate::dbsp::zset::ArrowZSetBatch;
 use crate::error::{Error, Result};
 use crate::exec::{
-    ArrowPaxBatch, ColumnPredicate, diff_zset_batches, scan_arrow_batches,
-    scan_arrow_batches_streaming,
+    ArrowPaxBatch, ColumnPredicate, diff_zset_batches, scan_arrow_batches_streaming_with_sweeper,
+    scan_arrow_batches_with_sweeper,
 };
 use crate::index::key::{
     decode_entry_row_id, encode_index_entry, encode_key_prefix, encode_row_index_entry,
@@ -33,6 +34,9 @@ use crate::index::{
     IndexHandle, collect_index_leaf_pages, collect_index_pages, index_delete, index_insert,
     index_lookup_prefix, index_scan_range, init_empty_index_root, prune_index_entries,
     snapshot_index_leaf_entries,
+};
+use crate::mvcc::hint_sweeper::{
+    HintSweepResult, HintSweeper, HintSweeperConfig, HintSweeperStats,
 };
 use crate::mvcc::txn::{Snapshot, TxnManager};
 use crate::page::btree_internal::BTreeInternalRef;
@@ -61,6 +65,8 @@ pub struct DbConfig {
     pub avg_varlen_budget: u32,
     /// Whether WAL flushes call `fdatasync` on commit.
     pub sync_on_commit: bool,
+    /// Configuration for lazy quiet-read and background MVCC hint-bit sweeping.
+    pub hint_sweeper: HintSweeperConfig,
 }
 
 impl Default for DbConfig {
@@ -70,6 +76,7 @@ impl Default for DbConfig {
             buffer_pool_pages: 512,
             avg_varlen_budget: DEFAULT_AVG_VARLEN_BUDGET,
             sync_on_commit: true,
+            hint_sweeper: HintSweeperConfig::default(),
         }
     }
 }
@@ -82,6 +89,9 @@ pub struct DatabaseStats {
     pub latest_commit_ts: u64,
     pub current_lsn: Lsn,
     pub buffer_pool: BufferPoolStats,
+    pub visibility_fast_path_hits: u64,
+    pub visibility_slow_path_scans: u64,
+    pub hint_sweeper: HintSweeperStats,
 }
 
 struct CatalogState {
@@ -96,6 +106,8 @@ struct CatalogState {
 }
 
 pub struct Database {
+    // Dropped first so the background sweeper thread exits before storage handles close.
+    hint_sweeper: HintSweeper,
     dir: PathBuf,
     config: DbConfig,
     disk: Arc<DiskManager>,
@@ -104,7 +116,7 @@ pub struct Database {
     txn_mgr: Arc<TxnManager>,
     catalog: RwLock<CatalogState>,
     catalog_persist_lock: Mutex<()>,
-    checkpoint_gate: RwLock<()>,
+    checkpoint_gate: Arc<RwLock<()>>,
     commit_order_lock: Mutex<()>,
     views: ViewRegistry,
     last_recovery: Option<RecoveryResult>,
@@ -218,7 +230,16 @@ impl Database {
             ids.sort_unstable();
         }
 
+        let checkpoint_gate = Arc::new(RwLock::new(()));
+        let hint_sweeper = HintSweeper::start(
+            config.hint_sweeper,
+            Arc::clone(&bp),
+            Arc::clone(&txn_mgr),
+            Arc::clone(&checkpoint_gate),
+        );
+
         Ok(Self {
+            hint_sweeper,
             dir,
             config,
             disk,
@@ -236,7 +257,7 @@ impl Database {
                 table_indexes,
             }),
             catalog_persist_lock: Mutex::new(()),
-            checkpoint_gate: RwLock::new(()),
+            checkpoint_gate,
             commit_order_lock: Mutex::new(()),
             views: ViewRegistry::new(),
             last_recovery: recovery_opt,
@@ -260,9 +281,15 @@ impl Database {
         self.txn_mgr.latest_commit_ts()
     }
 
+    pub fn hint_sweeper_stats(&self) -> HintSweeperStats {
+        self.hint_sweeper.stats()
+    }
+
     pub fn stats(&self) -> DatabaseStats {
         let (next_page_id, _) = self.disk.alloc_state();
         let table_count = self.catalog.read().unwrap().tables_by_id.len();
+        let (visibility_fast_path_hits, visibility_slow_path_scans) =
+            self.txn_mgr.visibility_stats();
         DatabaseStats {
             page_size: self.config.page_size,
             total_pages_allocated: next_page_id,
@@ -270,6 +297,9 @@ impl Database {
             latest_commit_ts: self.txn_mgr.latest_commit_ts(),
             current_lsn: self.wal.current_lsn(),
             buffer_pool: self.bp.stats(),
+            visibility_fast_path_hits,
+            visibility_slow_path_scans,
+            hint_sweeper: self.hint_sweeper.stats(),
         }
     }
 
@@ -984,7 +1014,7 @@ impl Database {
     ) -> Result<Vec<ArrowZSetBatch>> {
         let handle = self.get_table_handle(table_id)?;
         let snap = self.txn_mgr.snapshot_at(at_ts);
-        let batches = scan_arrow_batches(
+        let batches = scan_arrow_batches_with_sweeper(
             &self.bp,
             &self.txn_mgr,
             &handle,
@@ -993,6 +1023,7 @@ impl Database {
             include_row_id,
             true, // Always project zero-copy `_weight` Int64Array from PAX leaf
             &snap,
+            Some(&self.hint_sweeper),
         )?;
 
         let mut out = Vec::with_capacity(batches.len());
@@ -1193,12 +1224,13 @@ impl Database {
         Ok(view)
     }
 
-    /// Vacuum dead MVCC versions, compact fragmented PAX leaf pages, and prune dead secondary
-    /// index entries for a table.
+    /// Vacuum dead MVCC versions, compact fragmented PAX leaf pages, stamp committed hint bits,
+    /// and prune dead secondary index entries for a table.
     pub fn vacuum(&self, table_id: TableId) -> Result<VacuumStats> {
         let _checkpoint = self.checkpoint_gate.read().unwrap();
         let handle = self.get_table_handle(table_id)?;
-        let mut stats = vacuum_table(&self.bp, &self.txn_mgr, &handle)?;
+        let mut stats =
+            vacuum_table_with_sweeper(&self.bp, &self.txn_mgr, &handle, Some(&self.hint_sweeper))?;
 
         let indexes = self.table_index_handles(table_id);
         for index in indexes {
@@ -1224,6 +1256,36 @@ impl Database {
         }
 
         Ok(stats)
+    }
+
+    /// Synchronously stamp `xmin_committed_hint` and `max_commit_ts` across all PAX leaf pages
+    /// of `table_id` without writing WAL records.
+    pub fn sweep_hints(&self, table_id: TableId) -> Result<HintSweepResult> {
+        let _checkpoint = self.checkpoint_gate.read().unwrap();
+        let handle = self.get_table_handle(table_id)?;
+        sweep_table_hints(&self.bp, &self.txn_mgr, &handle, Some(&self.hint_sweeper))
+    }
+
+    /// Synchronously stamp `xmin_committed_hint` and `max_commit_ts` across all tables.
+    pub fn sweep_all_hints(&self) -> Result<HintSweepResult> {
+        let _checkpoint = self.checkpoint_gate.read().unwrap();
+        let handles: Vec<Arc<TableHandle>> = self
+            .catalog
+            .read()
+            .unwrap()
+            .tables_by_id
+            .values()
+            .cloned()
+            .collect();
+        let mut total = HintSweepResult::default();
+        for handle in handles {
+            let res =
+                sweep_table_hints(&self.bp, &self.txn_mgr, &handle, Some(&self.hint_sweeper))?;
+            total.pages_scanned += res.pages_scanned;
+            total.pages_hinted += res.pages_hinted;
+            total.slots_hinted += res.slots_hinted;
+        }
+        Ok(total)
     }
 
     /// Flush dirty pages to `data.pax`, record a durable WAL `Checkpoint`, update `MetaPage`,
@@ -1372,6 +1434,7 @@ struct TxnState {
     snapshot: Snapshot,
     finished: bool,
     written_rows: HashSet<(TableId, RowId)>,
+    written_leaf_pages: HashSet<PageId>,
     inserted_rows: HashSet<(TableId, RowId)>,
     written_index_entries: Vec<(IndexId, TableId, RowId, Vec<u8>)>,
     pending_deltas: HashMap<TableId, Vec<(Vec<Value>, Weight)>>,
@@ -1384,6 +1447,7 @@ impl TxnState {
             snapshot,
             finished: false,
             written_rows: HashSet::new(),
+            written_leaf_pages: HashSet::new(),
             inserted_rows: HashSet::new(),
             written_index_entries: Vec::new(),
             pending_deltas: HashMap::new(),
@@ -1520,7 +1584,7 @@ impl TxnState {
             }
         }
 
-        self.write_row(db, &handle, row_id, |db, snap| {
+        let inserted_page = self.write_row(db, &handle, row_id, |db, snap| {
             let outcome = insert_row(
                 &db.bp,
                 &db.txn_mgr,
@@ -1538,8 +1602,9 @@ impl TxnState {
             if catalog_dirty {
                 db.persist_catalog()?;
             }
-            Ok(())
+            Ok(outcome.page_id)
         })?;
+        self.written_leaf_pages.insert(inserted_page);
         self.inserted_rows.insert((table_id, row_id));
         for (idx, entry, _) in prepared_entries {
             self.written_index_entries
@@ -1561,13 +1626,14 @@ impl TxnState {
     ) -> Result<Option<Row>> {
         self.ensure_active()?;
         let handle = db.get_table_handle(table_id)?;
-        point_get(
+        point_get_with_sweeper(
             &db.bp,
             &db.txn_mgr,
             &handle,
             row_id,
             projection,
             &self.snapshot,
+            Some(&db.hint_sweeper),
         )
     }
 
@@ -1594,6 +1660,7 @@ impl TxnState {
             let Some(outcome) = outcome else {
                 return Ok(false);
             };
+            self.written_leaf_pages.insert(outcome.page_id);
             let deltas = self.pending_deltas.entry(table_id).or_default();
             deltas.push((outcome.old_values, -outcome.weight));
             deltas.push((outcome.new_values, outcome.weight));
@@ -1675,6 +1742,7 @@ impl TxnState {
         let Some(outcome) = outcome else {
             return Ok(false);
         };
+        self.written_leaf_pages.insert(outcome.page_id);
         for (idx, entry, _) in changed_indexes {
             self.written_index_entries
                 .push((idx.index_id(), table_id, row_id, entry));
@@ -1705,6 +1773,7 @@ impl TxnState {
         let Some(outcome) = outcome else {
             return Ok(None);
         };
+        self.written_leaf_pages.insert(outcome.page_id);
         self.pending_deltas
             .entry(table_id)
             .or_default()
@@ -1740,7 +1809,7 @@ impl TxnState {
     ) -> Result<Vec<ArrowPaxBatch>> {
         self.ensure_active()?;
         let handle = db.get_table_handle(table_id)?;
-        scan_arrow_batches(
+        scan_arrow_batches_with_sweeper(
             &db.bp,
             &db.txn_mgr,
             &handle,
@@ -1749,6 +1818,7 @@ impl TxnState {
             include_row_id,
             include_weight,
             &self.snapshot,
+            Some(&db.hint_sweeper),
         )
     }
 
@@ -1765,7 +1835,7 @@ impl TxnState {
     ) -> Result<()> {
         self.ensure_active()?;
         let handle = db.get_table_handle(table_id)?;
-        scan_arrow_batches_streaming(
+        scan_arrow_batches_streaming_with_sweeper(
             &db.bp,
             &db.txn_mgr,
             &handle,
@@ -1774,6 +1844,7 @@ impl TxnState {
             include_row_id,
             include_weight,
             &self.snapshot,
+            Some(&db.hint_sweeper),
             on_batch,
         )
     }
@@ -1836,11 +1907,16 @@ impl TxnState {
             let batch = ArrowZSetBatch::from_weighted_rows(&schema, &rows)?;
             arrow_deltas.insert(tid, batch);
         }
-        db.views.commit_deltas(&arrow_deltas, || {
+        let commit_ts = db.views.commit_deltas(&arrow_deltas, || {
             let (commit_ts, _lsn) = db.txn_mgr.commit(self.snapshot.own_txn_id, &db.wal)?;
             self.finished = true;
             Ok(commit_ts)
-        })
+        })?;
+        if !self.written_leaf_pages.is_empty() {
+            db.hint_sweeper
+                .enqueue_pages(self.written_leaf_pages.drain());
+        }
+        Ok(commit_ts)
     }
 
     fn abort_internal(&mut self, db: &Database) -> Result<()> {
@@ -1848,6 +1924,7 @@ impl TxnState {
             return Ok(());
         }
         self.finished = true;
+        self.written_leaf_pages.clear();
         let _checkpoint = db.checkpoint_gate.read().unwrap();
         let txn_id = self.snapshot.own_txn_id;
         db.txn_mgr.abort(txn_id, &db.wal)?;

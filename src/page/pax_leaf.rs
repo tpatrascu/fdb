@@ -385,6 +385,25 @@ impl<'a> PaxLeafRef<'a> {
         aligned_slice(self.buf, off, self.bitmap_words())
     }
 
+    /// Return `true` iff every occupied slot on this page has its `xmin_committed_hint` bit set.
+    #[inline]
+    pub fn all_occupied_xmin_hinted(&self) -> bool {
+        let occ = self.occupancy_bitmap();
+        let hints = self.xmin_hint_bitmap();
+        occ.iter().zip(hints.iter()).all(|(&o, &h)| (o & h) == o)
+    }
+
+    /// Count how many occupied slots currently have `xmin_committed_hint` set.
+    #[inline]
+    pub fn hinted_xmin_count(&self) -> usize {
+        let occ = self.occupancy_bitmap();
+        let hints = self.xmin_hint_bitmap();
+        occ.iter()
+            .zip(hints.iter())
+            .map(|(&o, &h)| (o & h).count_ones() as usize)
+            .sum()
+    }
+
     /// Arrow-native validity bitmap (`1 = valid / non-null`, `0 = NULL`).
     #[inline]
     pub fn validity_bitmap(&self, col_idx: usize) -> Option<&'a [u64]> {
@@ -1086,6 +1105,13 @@ impl<'a> PaxLeafMut<'a> {
         }
     }
 
+    /// Explicitly set the page's `max_commit_ts` upper bound (used when tightening during
+    /// compaction after verifying all surviving slots are committed and hinted).
+    #[inline]
+    pub fn set_max_commit_ts(&mut self, ts: u64) {
+        self.buf[80..88].copy_from_slice(&ts.to_le_bytes());
+    }
+
     fn occupancy_bitmap_mut(&mut self) -> &mut [u64] {
         let off = self.as_ref().bitmaps_start();
         let words = self.as_ref().bitmap_words();
@@ -1494,6 +1520,16 @@ impl<'a> PaxLeafMut<'a> {
         self.bump_max_commit_ts(commit_ts);
     }
 
+    /// OR a batch of committed `xmin` hint words into `xmin_committed_hint` and bump `max_commit_ts`.
+    pub fn apply_xmin_hints(&mut self, hint_words: &[u64], max_commit_ts: u64) {
+        let hints = self.xmin_hint_bitmap_mut();
+        debug_assert_eq!(hints.len(), hint_words.len());
+        for (dst, &src) in hints.iter_mut().zip(hint_words.iter()) {
+            *dst |= src;
+        }
+        self.bump_max_commit_ts(max_commit_ts);
+    }
+
     /// Reclaim a dead/aborted slot, resetting validity & VarSlot so Arrow arrays stay valid.
     pub fn clear_slot(
         &mut self,
@@ -1585,6 +1621,43 @@ impl<'a> PaxLeafMut<'a> {
         let count = to_clear.len();
         for slot in to_clear {
             self.clear_slot(schema, slot, freed_overflows);
+        }
+        count
+    }
+
+    /// Clear `xmax` on occupied slots whose `xmax` transaction aborted (e.g. after crash recovery
+    /// logical undo), decrementing `active_delete_count` so pages can regain the all-visible fast path.
+    pub fn clear_aborted_xmax_slots<F>(&mut self, is_aborted: F) -> usize
+    where
+        F: Fn(TxnId) -> bool,
+    {
+        let mut to_clear = Vec::new();
+        {
+            let r = self.as_ref();
+            if r.active_delete_count() == 0 {
+                return 0;
+            }
+            let occ = r.occupancy_bitmap();
+            let cap = r.slot_capacity();
+            let xmaxs = r.xmaxs();
+            for (word_idx, &w) in occ.iter().enumerate() {
+                let mut word = w;
+                let base = word_idx * 64;
+                while word != 0 {
+                    let slot = base + word.trailing_zeros() as usize;
+                    if slot < cap {
+                        let xmax = TxnId(xmaxs[slot]);
+                        if !xmax.is_none() && is_aborted(xmax) {
+                            to_clear.push(slot as u16);
+                        }
+                    }
+                    word &= word - 1;
+                }
+            }
+        }
+        let count = to_clear.len();
+        for slot in to_clear {
+            self.clear_xmax(slot);
         }
         count
     }

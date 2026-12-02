@@ -194,6 +194,7 @@ fn overflow_values_compaction_and_splits_end_to_end() {
             buffer_pool_pages: 64,
             avg_varlen_budget: 24,
             sync_on_commit: false,
+            ..Default::default()
         },
     )
     .unwrap();

@@ -17,6 +17,7 @@ use arrow_select::filter;
 use crate::btree::{TableHandle, collect_leaves_locked};
 use crate::dbsp::zset::ArrowZSetBatch;
 use crate::error::{Error, Result};
+use crate::mvcc::hint_sweeper::HintSweeper;
 use crate::mvcc::txn::{Snapshot, TxnManager};
 use crate::page::pax_leaf::PaxLeafRef;
 use crate::storage::buffer_pool::BufferPool;
@@ -106,6 +107,31 @@ pub fn scan_arrow_batches(
     include_weight: bool,
     snap: &Snapshot,
 ) -> Result<Vec<ArrowPaxBatch>> {
+    scan_arrow_batches_with_sweeper(
+        bp,
+        txn_mgr,
+        table,
+        range,
+        projection,
+        include_row_id,
+        include_weight,
+        snap,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn scan_arrow_batches_with_sweeper(
+    bp: &BufferPool,
+    txn_mgr: &TxnManager,
+    table: &TableHandle,
+    range: Range<RowId>,
+    projection: Option<&[usize]>,
+    include_row_id: bool,
+    include_weight: bool,
+    snap: &Snapshot,
+    hint_sweeper: Option<&HintSweeper>,
+) -> Result<Vec<ArrowPaxBatch>> {
     let _structure = table.smo_lock.read().unwrap();
     let schema = table.schema_snapshot();
     let leaf_ids = collect_leaves_locked(bp, table, range.clone())?;
@@ -113,32 +139,46 @@ pub fn scan_arrow_batches(
     let mut out = Vec::with_capacity(leaf_ids.len());
 
     for leaf_id in leaf_ids {
-        // O(1) atomic refcount bump; page latch released immediately!
-        let page_buf = bp.fetch_arrow_snapshot(leaf_id)?;
-        let leaf = PaxLeafRef::new(page_buf.as_slice())?;
-        let mut vis = txn_mgr.build_visibility(&leaf, snap);
-        if leaf.min_key() < range.start || leaf.max_key() > range.end {
-            let row_ids = leaf.row_ids();
-            vis.selection
-                .retain(|&slot| range.contains(&RowId(row_ids[usize::from(slot)])));
+        let (batch_opt, has_unhinted_committed) = {
+            // O(1) atomic refcount bump; page latch released immediately!
+            let page_buf = bp.fetch_arrow_snapshot(leaf_id)?;
+            let leaf = PaxLeafRef::new(page_buf.as_slice())?;
+            let mut vis = txn_mgr.build_visibility(&leaf, snap);
+            if leaf.min_key() < range.start || leaf.max_key() > range.end {
+                let row_ids = leaf.row_ids();
+                vis.selection
+                    .retain(|&slot| range.contains(&RowId(row_ids[usize::from(slot)])));
+            }
+            let batch_opt = if vis.selection.is_empty() {
+                None
+            } else {
+                let raw_batch = leaf.to_arrow_record_batch(
+                    &page_buf,
+                    &schema,
+                    projection,
+                    include_row_id,
+                    include_weight,
+                    &ovf_reader,
+                )?;
+                Some(copy_selected_rows(
+                    &raw_batch,
+                    vis.selection.into_iter().map(usize::from),
+                )?)
+            };
+            (batch_opt, vis.has_unhinted_committed)
+        };
+        // `page_buf` is dropped above so quiet scans see `strong_count == 1` (zero CoW!).
+        if has_unhinted_committed
+            && let Some(sweeper) = hint_sweeper
+        {
+            sweeper.on_quiet_scan_leaf(leaf_id);
         }
-        if vis.selection.is_empty() {
-            continue;
+        if let Some(batch) = batch_opt {
+            out.push(ArrowPaxBatch {
+                page_id: leaf_id,
+                batch,
+            });
         }
-
-        let raw_batch = leaf.to_arrow_record_batch(
-            &page_buf,
-            &schema,
-            projection,
-            include_row_id,
-            include_weight,
-            &ovf_reader,
-        )?;
-        let batch = copy_selected_rows(&raw_batch, vis.selection.into_iter().map(usize::from))?;
-        out.push(ArrowPaxBatch {
-            page_id: leaf_id,
-            batch,
-        });
     }
 
     Ok(out)
@@ -156,6 +196,33 @@ pub fn scan_arrow_batches_streaming(
     include_row_id: bool,
     include_weight: bool,
     snap: &Snapshot,
+    on_batch: impl FnMut(ArrowPaxBatch) -> Result<bool>,
+) -> Result<()> {
+    scan_arrow_batches_streaming_with_sweeper(
+        bp,
+        txn_mgr,
+        table,
+        range,
+        projection,
+        include_row_id,
+        include_weight,
+        snap,
+        None,
+        on_batch,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn scan_arrow_batches_streaming_with_sweeper(
+    bp: &BufferPool,
+    txn_mgr: &TxnManager,
+    table: &TableHandle,
+    range: Range<RowId>,
+    projection: Option<&[usize]>,
+    include_row_id: bool,
+    include_weight: bool,
+    snap: &Snapshot,
+    hint_sweeper: Option<&HintSweeper>,
     mut on_batch: impl FnMut(ArrowPaxBatch) -> Result<bool>,
 ) -> Result<()> {
     let _structure = table.smo_lock.read().unwrap();
@@ -164,33 +231,46 @@ pub fn scan_arrow_batches_streaming(
     let ovf_reader = bp.overflow_store();
 
     for leaf_id in leaf_ids {
-        let page_buf = bp.fetch_arrow_snapshot(leaf_id)?;
-        let leaf = PaxLeafRef::new(page_buf.as_slice())?;
-        let mut vis = txn_mgr.build_visibility(&leaf, snap);
-        if leaf.min_key() < range.start || leaf.max_key() > range.end {
-            let row_ids = leaf.row_ids();
-            vis.selection
-                .retain(|&slot| range.contains(&RowId(row_ids[usize::from(slot)])));
+        let (batch_opt, has_unhinted_committed) = {
+            let page_buf = bp.fetch_arrow_snapshot(leaf_id)?;
+            let leaf = PaxLeafRef::new(page_buf.as_slice())?;
+            let mut vis = txn_mgr.build_visibility(&leaf, snap);
+            if leaf.min_key() < range.start || leaf.max_key() > range.end {
+                let row_ids = leaf.row_ids();
+                vis.selection
+                    .retain(|&slot| range.contains(&RowId(row_ids[usize::from(slot)])));
+            }
+            let batch_opt = if vis.selection.is_empty() {
+                None
+            } else {
+                let raw_batch = leaf.to_arrow_record_batch(
+                    &page_buf,
+                    &schema,
+                    projection,
+                    include_row_id,
+                    include_weight,
+                    &ovf_reader,
+                )?;
+                Some(copy_selected_rows(
+                    &raw_batch,
+                    vis.selection.into_iter().map(usize::from),
+                )?)
+            };
+            (batch_opt, vis.has_unhinted_committed)
+        };
+        if has_unhinted_committed
+            && let Some(sweeper) = hint_sweeper
+        {
+            sweeper.on_quiet_scan_leaf(leaf_id);
         }
-        if vis.selection.is_empty() {
-            continue;
-        }
-
-        let raw_batch = leaf.to_arrow_record_batch(
-            &page_buf,
-            &schema,
-            projection,
-            include_row_id,
-            include_weight,
-            &ovf_reader,
-        )?;
-        let batch = copy_selected_rows(&raw_batch, vis.selection.into_iter().map(usize::from))?;
-        let keep_going = on_batch(ArrowPaxBatch {
-            page_id: leaf_id,
-            batch,
-        })?;
-        if !keep_going {
-            break;
+        if let Some(batch) = batch_opt {
+            let keep_going = on_batch(ArrowPaxBatch {
+                page_id: leaf_id,
+                batch,
+            })?;
+            if !keep_going {
+                break;
+            }
         }
     }
 

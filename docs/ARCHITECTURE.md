@@ -196,11 +196,15 @@ A transaction starts with `Snapshot { own_txn_id, read_ts, active_txns }`. An oc
 - **Explicit abort**: Mark the transaction aborted and resolve each touched row by table and `RowId` to clear its inserts and deletion marks on their current page.
 - **Garbage Collection Horizon**: `TxnManager::oldest_active_read_ts()` computes the minimum `read_ts` across all active transactions. Vacuum only reclaims slots where `xmin` is `Aborted` or `xmax` committed strictly before `oldest_active_read_ts()`.
 
-### Vectorized Visibility Generation
+### Vectorized Visibility Generation & Background Hint-Bit Sweeper
 `TxnManager::build_visibility(leaf, snap)` acquires the `TxnManager` read lock **once per page** (not per row!) and outputs:
 - `arrow_mask: BooleanArray` (backed by a packed `u64` bitmap) directly consumable by `arrow_select::filter::filter_record_batch`.
 - `selection: Vec<u16>` compact selection vector of visible slot indices.
-- **All-visible fast path**: If `active_delete_count == 0`, `max_commit_ts <= snap.read_ts`, and all occupied slots have `xmin_committed_hint` set, the page's `occupancy_bitmap` is copied directly in $O(N/64)$ word ops.
+- **All-visible fast path ($O(N/64)$)**: Each `Snapshot` records `all_visible_ts = min(read_ts, min_committing_ts - 1)`, guaranteeing no transaction in `snap.active_txns` can ever commit at `<= all_visible_ts`. If `active_delete_count == 0`, `max_commit_ts > 0 && max_commit_ts <= snap.all_visible_ts`, and every occupied slot has `xmin_committed_hint` set, `build_visibility` skips the `TxnManager` lock and per-row `HashMap` lookups completely—copying `occupancy_bitmap` directly in $O(N/64)$ word ops even during concurrent HTAP scans.
+- **Lazy & Background Hint-Bit Sweeper ([`src/mvcc/hint_sweeper.rs`](../src/mvcc/hint_sweeper.rs))**:
+  - **Vacuum & compaction** stamp committed `xmin_committed_hint` / `max_commit_ts` (and clear crash-aborted `xmax` marks) while already holding the exclusive leaf latch.
+  - **Quiet reads** (`scan_arrow_batches` / `scan_arrow_batches_streaming`) attempt a non-blocking, zero-CoW in-place stamp (`try_fetch_write_if_quiet` + `try_with_mut_inplace`) after dropping their `arrow_buffer::Buffer` snapshot, falling back to the background candidate queue if the page is busy.
+  - **Background sweeper thread** drains committed/read-queued candidate leaves and periodically sweeps resident buffer-pool frames via clock hand without loading evicted pages from disk or writing WAL records. WAL-before-data durability is preserved even when `sync_on_commit == false` by advancing only the in-memory `Frame::lsn` watermark (`bump_wal_lsn`) to the highest stamped `commit_lsn` without mutating `PageHeader::lsn`.
 
 ---
 

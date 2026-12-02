@@ -3,12 +3,13 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::RwLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use arrow_array::BooleanArray;
 use arrow_buffer::{BooleanBuffer, Buffer};
 
 use crate::error::{Error, Result};
-use crate::page::pax_leaf::{PaxLeafRef, bitmap_set};
+use crate::page::pax_leaf::{PaxLeafRef, bitmap_get, bitmap_set};
 use crate::types::{Lsn, TxnId, Weight};
 use crate::wal::manager::WalManager;
 use crate::wal::record::WalRecord;
@@ -17,7 +18,7 @@ use crate::wal::recovery::RecoveredTxnStatus;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TxnStatus {
     Active,
-    Committed(u64),
+    Committed { commit_ts: u64, commit_lsn: Lsn },
     Aborted,
 }
 
@@ -37,6 +38,9 @@ pub enum UniqueSlotState {
 pub struct Snapshot {
     pub own_txn_id: TxnId,
     pub read_ts: u64,
+    /// Strict upper bound on `page.max_commit_ts` for which an all-hinted, delete-free leaf is
+    /// guaranteed 100% visible under this snapshot even when `active_txns` is non-empty.
+    pub all_visible_ts: u64,
     pub active_txns: HashSet<TxnId>,
 }
 
@@ -49,6 +53,39 @@ pub struct VisibilityMask {
     pub arrow_mask: BooleanArray,
     /// Raw packed LSB-first `u64` visibility bitmap.
     pub bitmap: Vec<u64>,
+    /// `true` iff this page took the $O(N/64)$ all-visible fast path (or was empty).
+    pub used_fast_path: bool,
+    /// `true` iff the slow path saw a delete-free page with at least one committed slot missing
+    /// `xmin_committed_hint` (or `max_commit_ts == 0`), making it a candidate for quiet stamping.
+    pub has_unhinted_committed: bool,
+}
+
+/// Computed set of `xmin_committed_hint` updates for a single PAX leaf page.
+#[derive(Debug, Clone, Default)]
+pub struct HintStampPlan {
+    /// Bitmask words to OR into `PaxLeafMut::xmin_hint_bitmap`.
+    pub hint_words: Vec<u64>,
+    /// Number of newly hinted slots in `hint_words`.
+    pub slots_hinted: usize,
+    /// Highest `commit_ts` among newly hinted (or inspected) committed slots.
+    pub max_commit_ts: u64,
+    /// Highest `commit_lsn` among newly hinted slots (for WAL-before-data frame LSN bump).
+    pub max_commit_lsn: Lsn,
+    /// Whether every occupied slot on the inspected page is committed (valid when `exact` is computed).
+    pub all_slots_committed: bool,
+    /// Exact max `commit_ts` across all occupied slots (valid when `all_slots_committed` is true).
+    pub exact_max_commit_ts: u64,
+    /// Whether applying this plan changes the page's hint bits or `max_commit_ts`.
+    pub needs_update: bool,
+}
+
+/// Batch vacuum classification for a single PAX leaf page.
+#[derive(Debug, Clone, Default)]
+pub struct VacuumLeafPlan {
+    /// Slots whose `xmin` aborted or whose `xmax` committed strictly before `gc_horizon`.
+    pub dead_slots: Vec<u16>,
+    /// Live slots whose `xmax` belongs to an aborted transaction (e.g. after crash logical undo).
+    pub aborted_xmax_slots: Vec<u16>,
 }
 
 /// Storage-native MVCC DBSP delta extraction result for one PAX leaf over `(from_ts, to_ts]`.
@@ -65,11 +102,15 @@ struct TxnManagerState {
     next_commit_ts: u64,
     /// Active transactions mapped to their snapshot `read_ts`.
     active: HashMap<TxnId, u64>,
+    /// Transactions currently flushing `TxnCommit` to WAL, mapped to their assigned `commit_ts`.
+    committing: HashMap<TxnId, u64>,
     statuses: HashMap<TxnId, TxnStatus>,
 }
 
 pub struct TxnManager {
     state: RwLock<TxnManagerState>,
+    visibility_fast_path_hits: AtomicU64,
+    visibility_slow_path_scans: AtomicU64,
 }
 
 impl TxnManager {
@@ -82,7 +123,13 @@ impl TxnManager {
         for (tid, st) in recovered {
             match st {
                 RecoveredTxnStatus::Committed(ts) => {
-                    statuses.insert(tid, TxnStatus::Committed(ts));
+                    statuses.insert(
+                        tid,
+                        TxnStatus::Committed {
+                            commit_ts: ts,
+                            commit_lsn: Lsn::ZERO,
+                        },
+                    );
                 }
                 RecoveredTxnStatus::Aborted => {
                     statuses.insert(tid, TxnStatus::Aborted);
@@ -94,9 +141,20 @@ impl TxnManager {
                 next_txn_id: next_txn_id.0.max(1),
                 next_commit_ts: next_commit_ts.max(1),
                 active: HashMap::new(),
+                committing: HashMap::new(),
                 statuses,
             }),
+            visibility_fast_path_hits: AtomicU64::new(0),
+            visibility_slow_path_scans: AtomicU64::new(0),
         }
+    }
+
+    /// Return `(fast_path_hits, slow_path_scans)` recorded by `build_visibility`.
+    pub fn visibility_stats(&self) -> (u64, u64) {
+        (
+            self.visibility_fast_path_hits.load(Ordering::Relaxed),
+            self.visibility_slow_path_scans.load(Ordering::Relaxed),
+        )
     }
 
     /// Begin a new Snapshot Isolation transaction.
@@ -105,12 +163,19 @@ impl TxnManager {
         let txn_id = TxnId(st.next_txn_id);
         st.next_txn_id += 1;
         let read_ts = st.next_commit_ts.saturating_sub(1);
+        let all_visible_ts = st
+            .committing
+            .values()
+            .copied()
+            .min()
+            .map_or(read_ts, |min_c| read_ts.min(min_c.saturating_sub(1)));
         let active_txns: HashSet<TxnId> = st.active.keys().copied().collect();
         st.active.insert(txn_id, read_ts);
         st.statuses.insert(txn_id, TxnStatus::Active);
         Snapshot {
             own_txn_id: txn_id,
             read_ts,
+            all_visible_ts,
             active_txns,
         }
     }
@@ -120,6 +185,7 @@ impl TxnManager {
         Snapshot {
             own_txn_id: TxnId::NONE,
             read_ts: at_ts,
+            all_visible_ts: at_ts,
             active_txns: HashSet::new(),
         }
     }
@@ -140,16 +206,36 @@ impl TxnManager {
             }
             let ts = st.next_commit_ts;
             st.next_commit_ts += 1;
+            st.committing.insert(txn_id, ts);
             ts
         };
 
-        let lsn = wal.append(txn_id, WalRecord::TxnCommit { txn_id, commit_ts })?;
-        wal.flush_up_to(lsn)?;
+        let wal_res = (|| -> Result<Lsn> {
+            let lsn = wal.append(txn_id, WalRecord::TxnCommit { txn_id, commit_ts })?;
+            wal.flush_up_to(lsn)?;
+            Ok(lsn)
+        })();
 
-        let mut st = self.state.write().unwrap();
-        st.active.remove(&txn_id);
-        st.statuses.insert(txn_id, TxnStatus::Committed(commit_ts));
-        Ok((commit_ts, lsn))
+        match wal_res {
+            Ok(lsn) => {
+                let mut st = self.state.write().unwrap();
+                st.committing.remove(&txn_id);
+                st.active.remove(&txn_id);
+                st.statuses.insert(
+                    txn_id,
+                    TxnStatus::Committed {
+                        commit_ts,
+                        commit_lsn: lsn,
+                    },
+                );
+                Ok((commit_ts, lsn))
+            }
+            Err(err) => {
+                let mut st = self.state.write().unwrap();
+                st.committing.remove(&txn_id);
+                Err(err)
+            }
+        }
     }
 
     /// Abort `txn_id` and log `WalRecord::TxnAbort`.
@@ -159,6 +245,7 @@ impl TxnManager {
             if st.statuses.get(&txn_id) != Some(&TxnStatus::Active) {
                 return Ok(());
             }
+            st.committing.remove(&txn_id);
             st.active.remove(&txn_id);
             st.statuses.insert(txn_id, TxnStatus::Aborted);
         }
@@ -169,6 +256,7 @@ impl TxnManager {
     /// End a read-only transaction (no writes performed) without writing a WAL frame.
     pub fn finish_readonly(&self, txn_id: TxnId) {
         let mut st = self.state.write().unwrap();
+        st.committing.remove(&txn_id);
         st.active.remove(&txn_id);
         st.statuses.remove(&txn_id);
     }
@@ -201,7 +289,7 @@ impl TxnManager {
         let mut aborted = Vec::new();
         for (&tid, &status) in &st.statuses {
             match status {
-                TxnStatus::Committed(ts) => committed.push((tid, ts)),
+                TxnStatus::Committed { commit_ts, .. } => committed.push((tid, commit_ts)),
                 TxnStatus::Aborted => aborted.push(tid),
                 TxnStatus::Active => {}
             }
@@ -236,14 +324,14 @@ impl TxnManager {
                     UniqueSlotState::Concurrent(xmin)
                 }
             }
-            Some(TxnStatus::Committed(ts))
-                if *ts > snap.read_ts || snap.active_txns.contains(&xmin) =>
+            Some(TxnStatus::Committed { commit_ts, .. })
+                if *commit_ts > snap.read_ts || snap.active_txns.contains(&xmin) =>
             {
                 if xmax.is_none() {
                     UniqueSlotState::Concurrent(xmin)
                 } else {
                     match st.statuses.get(&xmax) {
-                        Some(TxnStatus::Committed(_)) => UniqueSlotState::Ignored,
+                        Some(TxnStatus::Committed { .. }) => UniqueSlotState::Ignored,
                         Some(TxnStatus::Active) | Some(TxnStatus::Aborted) | None => {
                             UniqueSlotState::Concurrent(xmin)
                         }
@@ -267,7 +355,10 @@ impl TxnManager {
         } else if snap.active_txns.contains(&xmin) {
             false
         } else {
-            matches!(st.statuses.get(&xmin), Some(TxnStatus::Committed(ts)) if *ts <= snap.read_ts)
+            matches!(
+                st.statuses.get(&xmin),
+                Some(TxnStatus::Committed { commit_ts, .. }) if *commit_ts <= snap.read_ts
+            )
         };
         if !created {
             return false;
@@ -284,7 +375,7 @@ impl TxnManager {
             return true;
         }
         match st.statuses.get(&xmax) {
-            Some(TxnStatus::Committed(ts)) => *ts > snap.read_ts,
+            Some(TxnStatus::Committed { commit_ts, .. }) => *commit_ts > snap.read_ts,
             Some(TxnStatus::Active) | Some(TxnStatus::Aborted) | None => true,
         }
     }
@@ -317,11 +408,13 @@ impl TxnManager {
                 row_id,
                 holder: xmax,
             }),
-            Some(TxnStatus::Committed(ts)) if *ts > snap.read_ts => Err(Error::WriteConflict {
-                row_id,
-                holder: xmax,
-            }),
-            Some(TxnStatus::Committed(_)) => Ok(false),
+            Some(TxnStatus::Committed { commit_ts, .. }) if *commit_ts > snap.read_ts => {
+                Err(Error::WriteConflict {
+                    row_id,
+                    holder: xmax,
+                })
+            }
+            Some(TxnStatus::Committed { .. }) => Ok(false),
         }
     }
 
@@ -339,7 +432,10 @@ impl TxnManager {
         }
         // Deleter committed strictly before the oldest active snapshot's read_ts -> dead.
         if !xmax.is_none()
-            && matches!(st.statuses.get(&xmax), Some(TxnStatus::Committed(ts)) if *ts < gc_horizon)
+            && matches!(
+                st.statuses.get(&xmax),
+                Some(TxnStatus::Committed { commit_ts, .. }) if *commit_ts < gc_horizon
+            )
         {
             return true;
         }
@@ -351,6 +447,194 @@ impl TxnManager {
         move |xmin, xmax| self.is_dead_slot(xmin, xmax, gc_horizon)
     }
 
+    /// Classify all dead slots and aborted-`xmax` slots on `leaf` under a single `TxnManager` read lock.
+    pub fn classify_vacuum_slots(&self, leaf: &PaxLeafRef<'_>, gc_horizon: u64) -> VacuumLeafPlan {
+        let mut plan = VacuumLeafPlan::default();
+        if leaf.occupied_count() == 0 {
+            return plan;
+        }
+        let st = self.state.read().unwrap();
+        let occ = leaf.occupancy_bitmap();
+        let cap = leaf.slot_capacity();
+        let xmins = leaf.xmins();
+        let xmaxs = leaf.xmaxs();
+        for (word_idx, &w) in occ.iter().enumerate() {
+            let mut word = w;
+            let base = word_idx * 64;
+            while word != 0 {
+                let slot = base + word.trailing_zeros() as usize;
+                if slot < cap {
+                    let xmin = TxnId(xmins[slot]);
+                    let xmax = TxnId(xmaxs[slot]);
+                    if Self::is_dead_locked(&st, xmin, xmax, gc_horizon) {
+                        plan.dead_slots.push(slot as u16);
+                    } else if !xmax.is_none()
+                        && matches!(st.statuses.get(&xmax), Some(TxnStatus::Aborted))
+                    {
+                        plan.aborted_xmax_slots.push(slot as u16);
+                    }
+                }
+                word &= word - 1;
+            }
+        }
+        plan
+    }
+
+    /// Compute a read-only plan of `xmin_committed_hint` bits to stamp on `leaf`.
+    ///
+    /// Fast-exits in $O(N/64)$ without locking `TxnManager` when every occupied slot is already
+    /// hinted and `max_commit_ts > 0`.
+    pub fn plan_hint_stamps(&self, leaf: &PaxLeafRef<'_>) -> HintStampPlan {
+        let occ_cnt = leaf.occupied_count();
+        if occ_cnt == 0 {
+            return HintStampPlan {
+                all_slots_committed: true,
+                ..Default::default()
+            };
+        }
+        let cur_max_ts = leaf.max_commit_ts();
+        if cur_max_ts > 0 && leaf.all_occupied_xmin_hinted() {
+            return HintStampPlan {
+                max_commit_ts: cur_max_ts,
+                all_slots_committed: true,
+                exact_max_commit_ts: cur_max_ts,
+                ..Default::default()
+            };
+        }
+
+        let words = leaf.bitmap_words();
+        let occ = leaf.occupancy_bitmap();
+        let existing_hints = leaf.xmin_hint_bitmap();
+        let cap = leaf.slot_capacity();
+        let xmins = leaf.xmins();
+
+        let mut hint_words = vec![0u64; words];
+        let mut slots_hinted = 0usize;
+        let mut max_commit_ts = 0u64;
+        let mut max_commit_lsn = Lsn::ZERO;
+        let mut all_unhinted_committed = true;
+
+        let st = self.state.read().unwrap();
+        for (word_idx, (&o, &h)) in occ.iter().zip(existing_hints.iter()).enumerate() {
+            // If `cur_max_ts == 0`, inspect all occupied slots so `max_commit_ts` is guaranteed valid.
+            let mut word = if cur_max_ts == 0 { o } else { o & !h };
+            let base = word_idx * 64;
+            while word != 0 {
+                let slot = base + word.trailing_zeros() as usize;
+                if slot < cap {
+                    match st.statuses.get(&TxnId(xmins[slot])) {
+                        Some(TxnStatus::Committed {
+                            commit_ts,
+                            commit_lsn,
+                        }) => {
+                            if !bitmap_get(existing_hints, slot) {
+                                bitmap_set(&mut hint_words, slot);
+                                slots_hinted += 1;
+                            }
+                            if *commit_ts > max_commit_ts {
+                                max_commit_ts = *commit_ts;
+                            }
+                            if *commit_lsn > max_commit_lsn {
+                                max_commit_lsn = *commit_lsn;
+                            }
+                        }
+                        _ => {
+                            all_unhinted_committed = false;
+                        }
+                    }
+                }
+                word &= word - 1;
+            }
+        }
+
+        let needs_update = slots_hinted > 0 || max_commit_ts > cur_max_ts;
+        let exact_max_commit_ts = if cur_max_ts == 0 {
+            max_commit_ts
+        } else {
+            cur_max_ts.max(max_commit_ts)
+        };
+        HintStampPlan {
+            hint_words,
+            slots_hinted,
+            max_commit_ts,
+            max_commit_lsn,
+            all_slots_committed: all_unhinted_committed,
+            exact_max_commit_ts,
+            needs_update,
+        }
+    }
+
+    /// Compute an exact hint-stamp plan inspecting ALL occupied slots (used during compaction so
+    /// `max_commit_ts` can be tightened after dead newer versions are reclaimed).
+    pub fn plan_hint_stamps_exact(&self, leaf: &PaxLeafRef<'_>) -> HintStampPlan {
+        let occ_cnt = leaf.occupied_count();
+        if occ_cnt == 0 {
+            return HintStampPlan {
+                all_slots_committed: true,
+                exact_max_commit_ts: 0,
+                ..Default::default()
+            };
+        }
+
+        let words = leaf.bitmap_words();
+        let occ = leaf.occupancy_bitmap();
+        let existing_hints = leaf.xmin_hint_bitmap();
+        let cap = leaf.slot_capacity();
+        let xmins = leaf.xmins();
+        let cur_max_ts = leaf.max_commit_ts();
+
+        let mut hint_words = vec![0u64; words];
+        let mut slots_hinted = 0usize;
+        let mut max_commit_ts = 0u64;
+        let mut max_commit_lsn = Lsn::ZERO;
+        let mut all_slots_committed = true;
+
+        let st = self.state.read().unwrap();
+        for (word_idx, &o) in occ.iter().enumerate() {
+            let mut word = o;
+            let base = word_idx * 64;
+            while word != 0 {
+                let slot = base + word.trailing_zeros() as usize;
+                if slot < cap {
+                    match st.statuses.get(&TxnId(xmins[slot])) {
+                        Some(TxnStatus::Committed {
+                            commit_ts,
+                            commit_lsn,
+                        }) => {
+                            if !bitmap_get(existing_hints, slot) {
+                                bitmap_set(&mut hint_words, slot);
+                                slots_hinted += 1;
+                            }
+                            if *commit_ts > max_commit_ts {
+                                max_commit_ts = *commit_ts;
+                            }
+                            if *commit_lsn > max_commit_lsn {
+                                max_commit_lsn = *commit_lsn;
+                            }
+                        }
+                        _ => {
+                            all_slots_committed = false;
+                        }
+                    }
+                }
+                word &= word - 1;
+            }
+        }
+
+        let needs_update = slots_hinted > 0
+            || max_commit_ts > cur_max_ts
+            || (all_slots_committed && max_commit_ts != cur_max_ts);
+        HintStampPlan {
+            hint_words,
+            slots_hinted,
+            max_commit_ts,
+            max_commit_lsn,
+            all_slots_committed,
+            exact_max_commit_ts: max_commit_ts,
+            needs_update,
+        }
+    }
+
     /// Vectorized visibility mask generator for a PAX leaf page.
     /// Produces an Arrow `BooleanArray` mask + compact `SelectionVector` (`Vec<u16>`).
     pub fn build_visibility(&self, leaf: &PaxLeafRef<'_>, snap: &Snapshot) -> VisibilityMask {
@@ -358,19 +642,36 @@ impl TxnManager {
         let words = leaf.bitmap_words();
         let occ = leaf.occupancy_bitmap();
         let mut vis_bm = vec![0u64; words];
+
+        if leaf.occupied_count() == 0 {
+            self.visibility_fast_path_hits
+                .fetch_add(1, Ordering::Relaxed);
+            let buf = Buffer::from_vec(vis_bm.clone());
+            let arrow_mask = BooleanArray::new(BooleanBuffer::new(buf, 0, cap), None);
+            return VisibilityMask {
+                selection: Vec::new(),
+                arrow_mask,
+                bitmap: vis_bm,
+                used_fast_path: true,
+                has_unhinted_committed: false,
+            };
+        }
+
         let mut selection = Vec::with_capacity(leaf.occupied_count());
 
-        // Fast path: all occupied slots are committed before snapshot and no deletes exist on page.
+        // All-visible fast path: no active deletes, all occupied slots have `xmin_committed_hint`
+        // set, and `max_commit_ts <= snap.all_visible_ts` (guaranteed no concurrent/in-flight
+        // transaction in `snap.active_txns` committed at `<= max_commit_ts`).
         let can_fast_path = leaf.active_delete_count() == 0
             && leaf.max_commit_ts() > 0
-            && leaf.max_commit_ts() <= snap.read_ts
-            && snap.active_txns.is_empty()
-            && {
-                let hints = leaf.xmin_hint_bitmap();
-                occ.iter().zip(hints.iter()).all(|(&o, &h)| (o & h) == o)
-            };
+            && leaf.max_commit_ts() <= snap.all_visible_ts
+            && leaf.all_occupied_xmin_hinted();
+
+        let mut has_unhinted_committed = false;
 
         if can_fast_path {
+            self.visibility_fast_path_hits
+                .fetch_add(1, Ordering::Relaxed);
             vis_bm.copy_from_slice(occ);
             for (word_idx, &w) in occ.iter().enumerate() {
                 let mut word = w;
@@ -384,6 +685,11 @@ impl TxnManager {
                 }
             }
         } else {
+            self.visibility_slow_path_scans
+                .fetch_add(1, Ordering::Relaxed);
+            let check_hints = leaf.active_delete_count() == 0;
+            let hints = leaf.xmin_hint_bitmap();
+            let cur_max_ts = leaf.max_commit_ts();
             let st = self.state.read().unwrap();
             let xmins = leaf.xmins();
             let xmaxs = leaf.xmaxs();
@@ -392,16 +698,20 @@ impl TxnManager {
                 let base = word_idx * 64;
                 while word != 0 {
                     let slot = base + word.trailing_zeros() as usize;
-                    if slot < cap
-                        && Self::is_visible_locked(
-                            &st,
-                            TxnId(xmins[slot]),
-                            TxnId(xmaxs[slot]),
-                            snap,
-                        )
-                    {
-                        bitmap_set(&mut vis_bm, slot);
-                        selection.push(slot as u16);
+                    if slot < cap {
+                        let xmin = TxnId(xmins[slot]);
+                        let xmax = TxnId(xmaxs[slot]);
+                        if Self::is_visible_locked(&st, xmin, xmax, snap) {
+                            bitmap_set(&mut vis_bm, slot);
+                            selection.push(slot as u16);
+                        }
+                        if check_hints
+                            && !has_unhinted_committed
+                            && (cur_max_ts == 0 || !bitmap_get(hints, slot))
+                            && matches!(st.statuses.get(&xmin), Some(TxnStatus::Committed { .. }))
+                        {
+                            has_unhinted_committed = true;
+                        }
                     }
                     word &= word - 1;
                 }
@@ -414,6 +724,8 @@ impl TxnManager {
             selection,
             arrow_mask,
             bitmap: vis_bm,
+            used_fast_path: can_fast_path,
+            has_unhinted_committed,
         }
     }
 
@@ -447,12 +759,12 @@ impl TxnManager {
                 if slot < cap {
                     let created_in = matches!(
                         st.statuses.get(&TxnId(xmins[slot])),
-                        Some(TxnStatus::Committed(ts)) if *ts > from_ts && *ts <= to_ts
+                        Some(TxnStatus::Committed { commit_ts, .. }) if *commit_ts > from_ts && *commit_ts <= to_ts
                     );
                     let deleted_in = !TxnId(xmaxs[slot]).is_none()
                         && matches!(
                             st.statuses.get(&TxnId(xmaxs[slot])),
-                            Some(TxnStatus::Committed(ts)) if *ts > from_ts && *ts <= to_ts
+                            Some(TxnStatus::Committed { commit_ts, .. }) if *commit_ts > from_ts && *commit_ts <= to_ts
                         );
                     let base_w = leaf.weight_at(slot);
                     let net_w = match (created_in, deleted_in) {

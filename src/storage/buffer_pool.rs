@@ -242,6 +242,65 @@ impl BufferPool {
         })
     }
 
+    /// Non-blocking quiet write latch for a page that is ALREADY resident and unpinned.
+    ///
+    /// Returns `None` immediately (without disk I/O, without touching `ref_bit`, and without
+    /// blocking) if the page is not resident, is pinned by any other reader/writer, or its frame
+    /// latch is currently held (e.g. by `flush_all` or a writer).
+    pub fn try_fetch_write_if_quiet(&self, page_id: PageId) -> Option<PageWriteGuard<'_>> {
+        let fid = {
+            let st = self.state.lock().ok()?;
+            let &fid = st.page_table.get(&page_id)?;
+            if self.frames[fid].pin_count.load(Ordering::Acquire) != 0 {
+                return None;
+            }
+            self.frames[fid].pin_count.fetch_add(1, Ordering::AcqRel);
+            fid
+        };
+
+        match self.frames[fid].data.try_write() {
+            Ok(guard) => {
+                if self.frames[fid].page_id.load(Ordering::Acquire) != page_id.0 {
+                    drop(guard);
+                    self.frames[fid].pin_count.fetch_sub(1, Ordering::AcqRel);
+                    return None;
+                }
+                Some(PageWriteGuard {
+                    pool: self,
+                    frame_id: fid,
+                    guard,
+                })
+            }
+            Err(_) => {
+                self.frames[fid].pin_count.fetch_sub(1, Ordering::AcqRel);
+                None
+            }
+        }
+    }
+
+    /// Sample up to `max_count` currently-resident `PageId`s starting from `*cursor`, advancing
+    /// `*cursor` clock-style across buffer pool frames without holding `PoolState` across I/O.
+    pub fn sample_resident_pages(&self, cursor: &mut usize, max_count: usize) -> Vec<PageId> {
+        let n = self.frames.len();
+        if n == 0 || max_count == 0 {
+            return Vec::new();
+        }
+        let scan_len = max_count.min(n);
+        let mut out = Vec::with_capacity(scan_len);
+        for _ in 0..scan_len {
+            let idx = *cursor % n;
+            *cursor = (idx + 1) % n;
+            let raw = self.frames[idx].page_id.load(Ordering::Acquire);
+            if raw != INVALID_PAGE_RAW
+                && raw >= 2
+                && self.frames[idx].pin_count.load(Ordering::Acquire) == 0
+            {
+                out.push(PageId(raw));
+            }
+        }
+        out
+    }
+
     /// Allocate a brand-new page in the buffer pool (without reading from disk).
     pub fn new_page(&self, page_id: PageId) -> Result<PageWriteGuard<'_>> {
         let fid = self.pin_frame(page_id, false)?;
@@ -566,12 +625,39 @@ impl<'a> PageWriteGuard<'a> {
         res
     }
 
+    /// Mutate the pinned page bytes in-place ONLY if uniquely owned (no active Arrow snapshot
+    /// shares this buffer). Returns `None` without copying or dirtying the frame when shared.
+    ///
+    /// Used by WAL-free hint-bit stamping so quiet/background updates never trigger CoW clones
+    /// and never skew OLTP `inplace_mutations` / `cow_clones` counters.
+    pub fn try_with_mut_inplace<R>(&mut self, f: impl FnOnce(&mut [u8]) -> R) -> Option<R> {
+        let res = self.guard.try_with_mut_inplace(f)?;
+        self.pool.frames[self.frame_id]
+            .dirty
+            .store(true, Ordering::Release);
+        Some(res)
+    }
+
     /// Update the frame's tracked LSN (also writing it into the page header).
     pub fn set_lsn(&mut self, lsn: Lsn) {
         self.with_mut(|b| PageHeader::write_lsn(b, lsn));
         self.pool.frames[self.frame_id]
             .lsn
             .store(lsn.0, Ordering::Release);
+    }
+
+    /// Advance only the in-memory frame WAL LSN watermark (`max(frame.lsn, lsn)`) without
+    /// modifying `PageHeader::lsn` on the page bytes.
+    ///
+    /// Enforces WAL-before-data for WAL-free hint-bit updates: before the frame can be flushed to
+    /// `data.pax`, `BufferPool` will sync `wal.log` through `lsn` (making every referenced
+    /// `TxnCommit` durable) while leaving `PageHeader::lsn` untouched for physiological WAL redo.
+    pub fn bump_wal_lsn(&mut self, lsn: Lsn) {
+        if lsn > Lsn::ZERO {
+            self.pool.frames[self.frame_id]
+                .lsn
+                .fetch_max(lsn.0, Ordering::AcqRel);
+        }
     }
 
     /// Replace the entire `PageBuf` while holding the exclusive latch.
@@ -679,6 +765,63 @@ mod tests {
         );
         assert_eq!(read_overflow_page(&guard, reused).unwrap().1, b"new owner");
         drop(guard);
+        drop(pool);
+        drop(wal);
+        drop(disk);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn quiet_write_skips_pinned_shared_and_tracks_wal_lsn() {
+        let dir = std::env::temp_dir().join(format!("fdb_quiet_write_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (disk, _) = DiskManager::open_or_create(dir.join("data.pax"), 8192).unwrap();
+        let disk = Arc::new(disk);
+        let wal = Arc::new(WalManager::open_or_create(dir.join("wal.log"), false).unwrap());
+        let pool = BufferPool::new(16, Arc::clone(&disk), Arc::clone(&wal));
+
+        let pid = pool.write_overflow_chain(TableId(1), b"hello").unwrap();
+        let orig_header_lsn = PageHeader::read_lsn(&pool.fetch_read(pid).unwrap());
+
+        // While pinned by a reader, quiet write returns None immediately.
+        let r = pool.fetch_read(pid).unwrap();
+        assert!(pool.try_fetch_write_if_quiet(pid).is_none());
+        drop(r);
+
+        // While an Arrow snapshot shares the buffer, try_with_mut_inplace skips with 0 CoW clones.
+        let snap = pool.fetch_arrow_snapshot(pid).unwrap();
+        let stats_before = pool.stats();
+        {
+            let mut w = pool.try_fetch_write_if_quiet(pid).unwrap();
+            assert!(w.try_with_mut_inplace(|b| b[40] = b'X').is_none());
+        }
+        let stats_after = pool.stats();
+        assert_eq!(stats_after.cow_clones, stats_before.cow_clones);
+        assert_eq!(stats_after.inplace_mutations, stats_before.inplace_mutations);
+        drop(snap);
+
+        // Once quiet and unshared, try_with_mut_inplace mutates in place and bump_wal_lsn
+        // updates only the frame's WAL watermark without touching PageHeader::lsn.
+        let commit_lsn = wal
+            .append(
+                crate::types::TxnId(7),
+                WalRecord::TxnCommit {
+                    txn_id: crate::types::TxnId(7),
+                    commit_ts: 1,
+                },
+            )
+            .unwrap();
+        {
+            let mut w = pool.try_fetch_write_if_quiet(pid).unwrap();
+            assert!(w.try_with_mut_inplace(|b| b[40] = b'H').is_some());
+            w.bump_wal_lsn(commit_lsn);
+            assert_eq!(PageHeader::read_lsn(&w), orig_header_lsn);
+        }
+        // Flushing all dirty pages must sync WAL up to commit_lsn before disk write-back.
+        pool.flush_all().unwrap();
+        assert!(wal.flushed_lsn() >= commit_lsn);
+
         drop(pool);
         drop(wal);
         drop(disk);

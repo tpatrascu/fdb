@@ -23,6 +23,7 @@ fn crash_recovery_redo_committed_and_undo_uncommitted_with_splits() {
         buffer_pool_pages: 32,
         avg_varlen_budget: 24,
         sync_on_commit: true,
+        ..Default::default()
     };
 
     let (tid, committed_rids, deleted_rid) = {

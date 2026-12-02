@@ -429,9 +429,11 @@ fn cmd_page(db_dir: &Path, page_id: PageId) -> fdb::Result<()> {
                 leaf.overflow_ref_count()
             );
             println!(
-                "│ MVCC: active_deletes={} max_commit_ts={}              │",
+                "│ MVCC: active_deletes={} max_commit_ts={} xmin_hinted={}/{} │",
                 leaf.active_delete_count(),
-                leaf.max_commit_ts()
+                leaf.max_commit_ts(),
+                leaf.hinted_xmin_count(),
+                leaf.occupied_count()
             );
             println!("├──────────────────────────────────────────────────────────┤");
             println!("│ Column Directory (16-byte Arrow aligned):                │");

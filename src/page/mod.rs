@@ -145,6 +145,24 @@ impl PageBuf {
         (result, did_cow)
     }
 
+    /// Mutate the page bytes in-place ONLY if uniquely owned (no concurrent Arrow snapshot holds a
+    /// refcount). Returns `None` without copying when shared.
+    pub fn try_with_mut_inplace<R>(&mut self, f: impl FnOnce(&mut [u8]) -> R) -> Option<R> {
+        let placeholder = Buffer::from_vec(Vec::<u8>::new());
+        let current = std::mem::replace(&mut self.inner, placeholder);
+        match current.into_mutable() {
+            Ok(mut mutable) => {
+                let result = f(mutable.as_slice_mut());
+                self.inner = Buffer::from(mutable);
+                Some(result)
+            }
+            Err(shared) => {
+                self.inner = shared;
+                None
+            }
+        }
+    }
+
     pub fn zero(&mut self) {
         self.with_mut(|b| b.fill(0));
     }
@@ -372,4 +390,39 @@ pub fn init_free_page(buf: &mut [u8], page_id: PageId, next_free: PageId, lsn: L
 
 pub fn read_free_page_next(buf: &[u8]) -> PageId {
     PageId(u32::from_le_bytes(buf[32..36].try_into().unwrap()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn try_with_mut_inplace_skips_when_shared_without_copying() {
+        let mut buf = PageBuf::new(8192);
+        let orig_ptr = buf.as_slice().as_ptr();
+
+        // Unique owner -> mutates in-place without reallocating.
+        assert_eq!(
+            buf.try_with_mut_inplace(|b| {
+                b[0] = 0xAA;
+                42
+            }),
+            Some(42)
+        );
+        assert_eq!(buf.as_slice().as_ptr(), orig_ptr);
+        assert_eq!(buf[0], 0xAA);
+
+        // Shared with an Arrow snapshot -> returns None and keeps original buffer intact.
+        let snap = buf.arrow_buffer();
+        assert!(buf.try_with_mut_inplace(|b| b[0] = 0xBB).is_none());
+        assert_eq!(buf.as_slice().as_ptr(), orig_ptr);
+        assert_eq!(buf[0], 0xAA);
+        assert_eq!(snap.as_slice()[0], 0xAA);
+
+        // Dropping the snapshot restores unique ownership.
+        drop(snap);
+        assert!(buf.try_with_mut_inplace(|b| b[0] = 0xCC).is_some());
+        assert_eq!(buf.as_slice().as_ptr(), orig_ptr);
+        assert_eq!(buf[0], 0xCC);
+    }
 }
