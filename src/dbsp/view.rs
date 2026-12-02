@@ -88,6 +88,8 @@ pub struct GroupByView {
     pub name: String,
     pub table_id: TableId,
     pub predicate: Option<ColumnPredicate>,
+    pub group_cols: Vec<usize>,
+    pub specs: Vec<AggSpec>,
     inner: RwLock<GroupByViewState>,
 }
 
@@ -109,6 +111,8 @@ impl GroupByView {
             name: name.into(),
             table_id,
             predicate,
+            group_cols: group_cols.clone(),
+            specs: specs.clone(),
             inner: RwLock::new(GroupByViewState {
                 op: IncrementalGroupBy::new(group_cols, specs),
                 last_delta: ZSet::new(),
@@ -255,6 +259,7 @@ struct ViewRegistryInner {
     distinct_views: Vec<Arc<DistinctView>>,
     group_by_views: Vec<Arc<GroupByView>>,
     join_views: Vec<Arc<JoinView>>,
+    sql_column_names: HashMap<String, Vec<String>>,
 }
 
 pub(crate) enum PreparedViewDelta {
@@ -269,6 +274,24 @@ impl PreparedViewDelta {
             Self::Distinct(view, delta) => view.apply_prepared(delta),
             Self::GroupBy(view, delta) => view.apply_prepared(delta),
             Self::Join(view, left, right) => view.apply_prepared(left, right),
+        }
+    }
+}
+
+/// Handle to any registered DBSP materialized view.
+#[derive(Clone)]
+pub enum RegisteredView {
+    Distinct(Arc<DistinctView>),
+    GroupBy(Arc<GroupByView>),
+    Join(Arc<JoinView>),
+}
+
+impl RegisteredView {
+    pub fn name(&self) -> &str {
+        match self {
+            RegisteredView::Distinct(v) => &v.name,
+            RegisteredView::GroupBy(v) => &v.name,
+            RegisteredView::Join(v) => &v.name,
         }
     }
 }
@@ -288,6 +311,73 @@ impl ViewRegistry {
 
     pub fn register_join(&self, view: Arc<JoinView>) {
         self.inner.write().unwrap().join_views.push(view);
+    }
+
+    pub fn get_view(&self, name: &str) -> Option<RegisteredView> {
+        let guard = self.inner.read().unwrap();
+        if let Some(v) = guard.distinct_views.iter().find(|v| v.name == name) {
+            return Some(RegisteredView::Distinct(Arc::clone(v)));
+        }
+        if let Some(v) = guard.group_by_views.iter().find(|v| v.name == name) {
+            return Some(RegisteredView::GroupBy(Arc::clone(v)));
+        }
+        if let Some(v) = guard.join_views.iter().find(|v| v.name == name) {
+            return Some(RegisteredView::Join(Arc::clone(v)));
+        }
+        None
+    }
+
+    pub fn list_views(&self) -> Vec<String> {
+        let guard = self.inner.read().unwrap();
+        let mut names: Vec<String> = guard
+            .distinct_views
+            .iter()
+            .map(|v| v.name.clone())
+            .chain(guard.group_by_views.iter().map(|v| v.name.clone()))
+            .chain(guard.join_views.iter().map(|v| v.name.clone()))
+            .collect();
+        names.sort();
+        names
+    }
+
+    pub fn drop_view(&self, name: &str) -> bool {
+        let mut guard = self.inner.write().unwrap();
+        let before =
+            guard.distinct_views.len() + guard.group_by_views.len() + guard.join_views.len();
+        guard.distinct_views.retain(|v| v.name != name);
+        guard.group_by_views.retain(|v| v.name != name);
+        guard.join_views.retain(|v| v.name != name);
+        guard.sql_column_names.remove(name);
+        let after =
+            guard.distinct_views.len() + guard.group_by_views.len() + guard.join_views.len();
+        after < before
+    }
+
+    pub fn set_sql_column_names(&self, name: impl Into<String>, cols: Vec<String>) {
+        self.inner
+            .write()
+            .unwrap()
+            .sql_column_names
+            .insert(name.into(), cols);
+    }
+
+    pub fn sql_column_names(&self, name: &str) -> Option<Vec<String>> {
+        self.inner
+            .read()
+            .unwrap()
+            .sql_column_names
+            .get(name)
+            .cloned()
+    }
+
+    pub fn has_views_for_table(&self, table_id: TableId) -> bool {
+        let guard = self.inner.read().unwrap();
+        guard.distinct_views.iter().any(|v| v.table_id == table_id)
+            || guard.group_by_views.iter().any(|v| v.table_id == table_id)
+            || guard
+                .join_views
+                .iter()
+                .any(|v| v.left_table_id == table_id || v.right_table_id == table_id)
     }
 
     /// Dispatch a committed transaction's per-table deltas to all subscribed views.

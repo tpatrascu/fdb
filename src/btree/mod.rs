@@ -14,7 +14,7 @@ use crate::error::{Error, Result};
 use crate::mvcc::txn::{Snapshot, TxnManager};
 use crate::page::btree_internal::{BTreeInternalMut, BTreeInternalRef};
 use crate::page::pax_leaf::{PaxLayout, PaxLeafMut, PaxLeafRef};
-use crate::page::varlen::overflow_threshold;
+use crate::page::varlen::{VarKind, overflow_threshold};
 use crate::page::{PageBuf, PageHeader, PageType, stamp_page_checksum};
 use crate::storage::buffer_pool::BufferPool;
 use crate::types::{Lsn, PageId, Row, RowId, TableId, TableSchema, TxnId, Value, Weight};
@@ -1052,4 +1052,76 @@ pub fn vacuum_table(
     }
 
     Ok(stats)
+}
+
+/// Reclaim all B+ tree internal pages, PAX leaf pages, and overflow chains belonging to `table`.
+/// Caller must ensure the table is already removed from the catalog and no readers/writers remain.
+pub fn free_table_pages(bp: &BufferPool, table: &TableHandle, lsn: Lsn) -> Result<()> {
+    let _smo = table.smo_lock.write().unwrap();
+    let schema = table.schema_snapshot();
+    let root = table.root_page();
+    if root.is_none() {
+        return Ok(());
+    }
+
+    let mut stack = vec![root];
+    let mut tree_pages = Vec::new();
+    let mut overflow_heads = Vec::new();
+
+    while let Some(pid) = stack.pop() {
+        if pid.is_none() {
+            continue;
+        }
+        tree_pages.push(pid);
+        let guard = bp.fetch_read(pid)?;
+        let hdr = PageHeader::read_from(&guard, Some(pid))?;
+        match hdr.page_type {
+            PageType::BTreeInternal => {
+                let internal = BTreeInternalRef::new(&guard)?;
+                let left = internal.leftmost_child();
+                if !left.is_none() {
+                    stack.push(left);
+                }
+                for entry in internal.entries() {
+                    let child = PageId(entry.child);
+                    if !child.is_none() {
+                        stack.push(child);
+                    }
+                }
+            }
+            PageType::PaxLeaf => {
+                let leaf = PaxLeafRef::new(&guard)?;
+                if leaf.overflow_ref_count() > 0 {
+                    let n_cols = leaf.num_columns().min(schema.columns.len());
+                    let cap = leaf.slot_capacity();
+                    for col_idx in 0..n_cols {
+                        if !schema.columns[col_idx].data_type.is_varlen() {
+                            continue;
+                        }
+                        let slots = leaf.var_slots(col_idx);
+                        for (slot, vs) in slots.iter().enumerate().take(cap) {
+                            if leaf.is_occupied(slot)
+                                && !leaf.is_null(col_idx, slot)
+                                && vs.kind() == VarKind::Overflow
+                            {
+                                let ovf = vs.overflow_page();
+                                if !ovf.is_none() {
+                                    overflow_heads.push(ovf);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for ovf in overflow_heads {
+        bp.free_overflow_chain(ovf, lsn)?;
+    }
+    for pid in tree_pages {
+        bp.free_page(pid, lsn)?;
+    }
+    Ok(())
 }

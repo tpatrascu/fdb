@@ -10,24 +10,28 @@ pub mod error;
 pub mod exec;
 pub mod mvcc;
 pub mod page;
+pub mod sql;
 pub mod storage;
 pub mod types;
 pub mod wal;
 
 pub use btree::VacuumStats;
-pub use db::{Database, DatabaseStats, DbConfig, Transaction};
+pub use db::{Database, DatabaseStats, DbConfig, OwnedTransaction, Transaction};
 pub use dbsp::AbelianGroup;
 pub use dbsp::operator::{
     AggSpec, AggValue, Delay, Differentiate, IncrementalDistinct, IncrementalFilter,
     IncrementalGroupBy, IncrementalJoin, IncrementalMap, Integrate,
 };
-pub use dbsp::view::{DistinctView, GroupByView, JoinView};
+pub use dbsp::view::{DistinctView, GroupByView, JoinView, RegisteredView};
 pub use dbsp::zset::{ArrowZSetBatch, IndexedZSet, ZSet};
 pub use error::{Error, Result};
 pub use exec::{
     ArrowPaxBatch, ColumnPredicate, NumericAggSummary, aggregate_f64_batches, aggregate_i64_batches,
 };
 pub use page::DEFAULT_PAGE_SIZE;
+pub use sql::planner::PreparedStatement;
+pub use sql::types::ColumnMeta;
+pub use sql::{SqlResult, SqlSession};
 pub use storage::buffer_pool::BufferPoolStats;
 pub use types::{
     ColumnDef, DataType, Lsn, OrdValue, PageId, Row, RowId, RowTuple, TableId, TableSchema, TxnId,

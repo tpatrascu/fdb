@@ -11,6 +11,7 @@ arrow-buffer = "60"
 arrow-ord = "60"
 arrow-schema = "60"
 arrow-select = "60"
+sqlparser = "0.64"
 
 [lib]
 name = "fdb"
@@ -23,6 +24,10 @@ path = "src/bin/pax-inspect.rs"
 [[bin]]
 name = "pax-bench"
 path = "src/bin/pax-bench.rs"
+
+[[bin]]
+name = "fdb-sql"
+path = "src/bin/fdb-sql.rs"
 
 [profile.release]
 opt-level = 3

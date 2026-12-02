@@ -1,0 +1,182 @@
+//! Synchronous OLTP-first SQL engine for `fdb` built on `sqlparser`.
+//!
+//! Pipeline: `sqlparser` AST -> [`binder`] -> [`planner`] (OLTP fast paths & pushdown)
+//! -> [`executor`] (direct `OwnedTransaction` & vectorized Arrow PAX scans).
+
+pub mod binder;
+pub mod executor;
+pub mod expr;
+pub mod join;
+pub mod planner;
+pub mod types;
+pub mod views;
+
+use std::sync::Arc;
+
+use crate::db::{Database, OwnedTransaction};
+use crate::error::{Error, Result};
+use crate::sql::binder::{parse_and_bind, parse_sql_statements};
+use crate::sql::executor::execute_plan;
+use crate::sql::planner::{PreparedStatement, plan_statement};
+use crate::sql::types::{ColumnMeta, format_value};
+use crate::types::Value;
+
+/// Result of executing a single SQL statement through [`SqlSession`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum SqlResult {
+    /// Tabular result set (`SELECT`, `SHOW TABLES`, `DESCRIBE`, `EXPLAIN`, or DML `RETURNING`).
+    Query {
+        columns: Vec<ColumnMeta>,
+        rows: Vec<Vec<Value>>,
+    },
+    /// Row count from `INSERT` / `UPDATE` / `DELETE` without `RETURNING`.
+    Mutation { rows_affected: u64 },
+    /// Command status from DDL, transaction control, `VACUUM`, or `CHECKPOINT`.
+    CommandOk { tag: String },
+}
+
+impl SqlResult {
+    /// Format any `SqlResult` as a human-readable ASCII table or status line (used by `fdb-sql`).
+    pub fn format_pretty(&self) -> String {
+        match self {
+            SqlResult::CommandOk { tag } => tag.clone(),
+            SqlResult::Mutation { rows_affected } => format!("{rows_affected} row(s) affected"),
+            SqlResult::Query { columns, rows } => format_ascii_table(columns, rows),
+        }
+    }
+}
+
+/// Stateful SQL session managing an optional explicit MVCC transaction (`BEGIN`..`COMMIT`/`ROLLBACK`)
+/// and autocommit execution for standalone statements.
+pub struct SqlSession {
+    db: Arc<Database>,
+    active_txn: Option<OwnedTransaction>,
+}
+
+impl SqlSession {
+    pub fn new(db: Arc<Database>) -> Self {
+        Self {
+            db,
+            active_txn: None,
+        }
+    }
+
+    pub fn db(&self) -> &Arc<Database> {
+        &self.db
+    }
+
+    pub fn in_transaction(&self) -> bool {
+        self.active_txn.is_some()
+    }
+
+    /// Parse, bind, plan, and execute a single SQL statement.
+    pub fn execute(&mut self, sql: &str) -> Result<SqlResult> {
+        self.execute_params(sql, &[])
+    }
+
+    /// Parse, bind, plan, and execute a single SQL statement with positional parameters (`$1`, `$2`, ...).
+    pub fn execute_params(&mut self, sql: &str, params: &[Value]) -> Result<SqlResult> {
+        let prepared = self.prepare(sql)?;
+        self.execute_prepared(&prepared, params)
+    }
+
+    /// Execute one or more semicolon-separated SQL statements sequentially, returning all results.
+    pub fn execute_batch(&mut self, sql: &str) -> Result<Vec<SqlResult>> {
+        let stmts = parse_sql_statements(sql)?;
+        let mut results = Vec::with_capacity(stmts.len());
+        for s in stmts {
+            results.push(self.execute(&s)?);
+        }
+        Ok(results)
+    }
+
+    /// Parse, bind, and plan a SQL statement once for repeated zero-replan execution.
+    pub fn prepare(&self, sql: &str) -> Result<PreparedStatement> {
+        let bound = parse_and_bind(&self.db, sql)?;
+        plan_statement(bound)
+    }
+
+    /// Execute a previously prepared statement with positional parameters (`$1`, `$2`, ...).
+    /// Fails cleanly if any referenced table's schema changed or was dropped since `prepare`.
+    pub fn execute_prepared(
+        &mut self,
+        stmt: &PreparedStatement,
+        params: &[Value],
+    ) -> Result<SqlResult> {
+        for &(tid, expected_ver) in &stmt.schema_stamps {
+            let schema = self.db.table_schema(tid).map_err(|_| {
+                Error::SqlExec(format!(
+                    "prepared statement invalidated: table id {} no longer exists",
+                    tid.0
+                ))
+            })?;
+            if schema.version != expected_ver {
+                return Err(Error::SqlExec(format!(
+                    "prepared statement invalidated: schema of table '{}' changed (v{} -> v{})",
+                    schema.name, expected_ver, schema.version
+                )));
+            }
+        }
+        execute_plan(&self.db, &mut self.active_txn, &stmt.plan, params)
+    }
+}
+
+/// Format query columns and rows as a clean box-bordered ASCII table.
+pub fn format_ascii_table(columns: &[ColumnMeta], rows: &[Vec<Value>]) -> String {
+    if columns.is_empty() {
+        return "(0 columns)".to_string();
+    }
+    let formatted_rows: Vec<Vec<String>> = rows
+        .iter()
+        .map(|row| row.iter().map(format_value).collect())
+        .collect();
+
+    let mut widths: Vec<usize> = columns.iter().map(|c| c.name.len()).collect();
+    for row in &formatted_rows {
+        for (i, cell) in row.iter().enumerate() {
+            if i < widths.len() {
+                widths[i] = widths[i].max(cell.len());
+            }
+        }
+    }
+
+    let make_border = |widths: &[usize]| -> String {
+        let mut line = String::from("+");
+        for &w in widths {
+            line.push_str(&"-".repeat(w + 2));
+            line.push('+');
+        }
+        line
+    };
+
+    let border = make_border(&widths);
+    let mut out = String::new();
+    out.push_str(&border);
+    out.push('\n');
+
+    out.push('|');
+    for (col, &w) in columns.iter().zip(&widths) {
+        out.push(' ');
+        out.push_str(&col.name);
+        out.push_str(&" ".repeat(w - col.name.len() + 1));
+        out.push('|');
+    }
+    out.push('\n');
+    out.push_str(&border);
+    out.push('\n');
+
+    for row in &formatted_rows {
+        out.push('|');
+        for (cell, &w) in row.iter().zip(&widths) {
+            out.push(' ');
+            out.push_str(cell);
+            out.push_str(&" ".repeat(w - cell.len() + 1));
+            out.push('|');
+        }
+        out.push('\n');
+    }
+
+    out.push_str(&border);
+    out.push_str(&format!("\n({} row(s))", rows.len()));
+    out
+}

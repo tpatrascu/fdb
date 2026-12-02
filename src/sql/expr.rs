@@ -1,0 +1,1123 @@
+//! Typed SQL expressions (`BoundExpr`), strict SQL 3-valued NULL evaluation,
+//! scalar functions, and predicate pushdown extraction.
+
+use std::cmp::Ordering;
+use std::collections::BTreeSet;
+use std::fmt;
+
+use crate::error::{Error, Result};
+use crate::exec::ColumnPredicate;
+use crate::sql::types::{coerce_value, format_value, promote_numeric_type, value_data_type};
+use crate::types::{DataType, TableSchema, Value};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnaryOp {
+    Neg,
+    Pos,
+    Not,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinaryOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    And,
+    Or,
+    Concat,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScalarFunc {
+    Lower,
+    Upper,
+    Length,
+    Substring,
+    Trim,
+    Concat,
+    Coalesce,
+    NullIf,
+    Abs,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum BoundExpr {
+    ColumnRef {
+        index: usize,
+        name: String,
+        data_type: DataType,
+    },
+    /// 0-based positional parameter (`$1` -> index 0).
+    Param {
+        index: usize,
+    },
+    Literal(Value),
+    Unary {
+        op: UnaryOp,
+        expr: Box<BoundExpr>,
+    },
+    Binary {
+        left: Box<BoundExpr>,
+        op: BinaryOp,
+        right: Box<BoundExpr>,
+    },
+    IsNull(Box<BoundExpr>),
+    IsNotNull(Box<BoundExpr>),
+    Between {
+        expr: Box<BoundExpr>,
+        low: Box<BoundExpr>,
+        high: Box<BoundExpr>,
+        negated: bool,
+    },
+    InList {
+        expr: Box<BoundExpr>,
+        list: Vec<BoundExpr>,
+        negated: bool,
+    },
+    Like {
+        expr: Box<BoundExpr>,
+        pattern: Box<BoundExpr>,
+        negated: bool,
+        case_insensitive: bool,
+    },
+    Case {
+        operand: Option<Box<BoundExpr>>,
+        when_then: Vec<(BoundExpr, BoundExpr)>,
+        else_expr: Option<Box<BoundExpr>>,
+    },
+    Cast {
+        expr: Box<BoundExpr>,
+        target: DataType,
+    },
+    ScalarFunc {
+        func: ScalarFunc,
+        args: Vec<BoundExpr>,
+    },
+}
+
+impl BoundExpr {
+    /// Infer the static `DataType` of an expression if known at bind/plan time.
+    pub fn inferred_type(&self) -> Option<DataType> {
+        match self {
+            BoundExpr::ColumnRef { data_type, .. } => Some(*data_type),
+            BoundExpr::Param { .. } => None,
+            BoundExpr::Literal(v) => value_data_type(v),
+            BoundExpr::Unary {
+                op: UnaryOp::Not, ..
+            } => Some(DataType::Bool),
+            BoundExpr::Unary { expr, .. } => expr.inferred_type(),
+            BoundExpr::Binary { op, left, right } => match op {
+                BinaryOp::Eq
+                | BinaryOp::Ne
+                | BinaryOp::Lt
+                | BinaryOp::Le
+                | BinaryOp::Gt
+                | BinaryOp::Ge
+                | BinaryOp::And
+                | BinaryOp::Or => Some(DataType::Bool),
+                BinaryOp::Concat => Some(DataType::VarChar),
+                BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
+                    match (left.inferred_type(), right.inferred_type()) {
+                        (Some(a), Some(b)) => promote_numeric_type(a, b),
+                        (Some(t), None) | (None, Some(t)) => Some(t),
+                        (None, None) => None,
+                    }
+                }
+            },
+            BoundExpr::IsNull(_)
+            | BoundExpr::IsNotNull(_)
+            | BoundExpr::Between { .. }
+            | BoundExpr::InList { .. }
+            | BoundExpr::Like { .. } => Some(DataType::Bool),
+            BoundExpr::Case {
+                when_then,
+                else_expr,
+                ..
+            } => {
+                for (_, then_e) in when_then {
+                    if let Some(t) = then_e.inferred_type() {
+                        return Some(t);
+                    }
+                }
+                else_expr.as_deref().and_then(BoundExpr::inferred_type)
+            }
+            BoundExpr::Cast { target, .. } => Some(*target),
+            BoundExpr::ScalarFunc { func, args } => match func {
+                ScalarFunc::Lower
+                | ScalarFunc::Upper
+                | ScalarFunc::Substring
+                | ScalarFunc::Trim
+                | ScalarFunc::Concat => Some(DataType::VarChar),
+                ScalarFunc::Length => Some(DataType::Int64),
+                ScalarFunc::Coalesce => args.iter().find_map(BoundExpr::inferred_type),
+                ScalarFunc::NullIf | ScalarFunc::Abs => {
+                    args.first().and_then(BoundExpr::inferred_type)
+                }
+            },
+        }
+    }
+
+    /// Collect all referenced column indices in `self`.
+    pub fn collect_col_refs(&self, out: &mut BTreeSet<usize>) {
+        match self {
+            BoundExpr::ColumnRef { index, .. } => {
+                out.insert(*index);
+            }
+            BoundExpr::Param { .. } | BoundExpr::Literal(_) => {}
+            BoundExpr::Unary { expr, .. }
+            | BoundExpr::IsNull(expr)
+            | BoundExpr::IsNotNull(expr)
+            | BoundExpr::Cast { expr, .. } => expr.collect_col_refs(out),
+            BoundExpr::Binary { left, right, .. } => {
+                left.collect_col_refs(out);
+                right.collect_col_refs(out);
+            }
+            BoundExpr::Between {
+                expr, low, high, ..
+            } => {
+                expr.collect_col_refs(out);
+                low.collect_col_refs(out);
+                high.collect_col_refs(out);
+            }
+            BoundExpr::InList { expr, list, .. } => {
+                expr.collect_col_refs(out);
+                for item in list {
+                    item.collect_col_refs(out);
+                }
+            }
+            BoundExpr::Like { expr, pattern, .. } => {
+                expr.collect_col_refs(out);
+                pattern.collect_col_refs(out);
+            }
+            BoundExpr::Case {
+                operand,
+                when_then,
+                else_expr,
+            } => {
+                if let Some(op) = operand {
+                    op.collect_col_refs(out);
+                }
+                for (w, t) in when_then {
+                    w.collect_col_refs(out);
+                    t.collect_col_refs(out);
+                }
+                if let Some(e) = else_expr {
+                    e.collect_col_refs(out);
+                }
+            }
+            BoundExpr::ScalarFunc { args, .. } => {
+                for arg in args {
+                    arg.collect_col_refs(out);
+                }
+            }
+        }
+    }
+
+    /// Remap all `ColumnRef` indices using `remap` (returns `None` if an index is unmapped).
+    pub fn remap_columns(&self, remap: &[Option<usize>]) -> Option<BoundExpr> {
+        Some(match self {
+            BoundExpr::ColumnRef {
+                index,
+                name,
+                data_type,
+            } => BoundExpr::ColumnRef {
+                index: (*remap.get(*index)?)?,
+                name: name.clone(),
+                data_type: *data_type,
+            },
+            BoundExpr::Param { index } => BoundExpr::Param { index: *index },
+            BoundExpr::Literal(v) => BoundExpr::Literal(v.clone()),
+            BoundExpr::Unary { op, expr } => BoundExpr::Unary {
+                op: *op,
+                expr: Box::new(expr.remap_columns(remap)?),
+            },
+            BoundExpr::Binary { left, op, right } => BoundExpr::Binary {
+                left: Box::new(left.remap_columns(remap)?),
+                op: *op,
+                right: Box::new(right.remap_columns(remap)?),
+            },
+            BoundExpr::IsNull(e) => BoundExpr::IsNull(Box::new(e.remap_columns(remap)?)),
+            BoundExpr::IsNotNull(e) => BoundExpr::IsNotNull(Box::new(e.remap_columns(remap)?)),
+            BoundExpr::Between {
+                expr,
+                low,
+                high,
+                negated,
+            } => BoundExpr::Between {
+                expr: Box::new(expr.remap_columns(remap)?),
+                low: Box::new(low.remap_columns(remap)?),
+                high: Box::new(high.remap_columns(remap)?),
+                negated: *negated,
+            },
+            BoundExpr::InList {
+                expr,
+                list,
+                negated,
+            } => {
+                let mut new_list = Vec::with_capacity(list.len());
+                for item in list {
+                    new_list.push(item.remap_columns(remap)?);
+                }
+                BoundExpr::InList {
+                    expr: Box::new(expr.remap_columns(remap)?),
+                    list: new_list,
+                    negated: *negated,
+                }
+            }
+            BoundExpr::Like {
+                expr,
+                pattern,
+                negated,
+                case_insensitive,
+            } => BoundExpr::Like {
+                expr: Box::new(expr.remap_columns(remap)?),
+                pattern: Box::new(pattern.remap_columns(remap)?),
+                negated: *negated,
+                case_insensitive: *case_insensitive,
+            },
+            BoundExpr::Case {
+                operand,
+                when_then,
+                else_expr,
+            } => {
+                let operand = match operand {
+                    Some(op) => Some(Box::new(op.remap_columns(remap)?)),
+                    None => None,
+                };
+                let mut wt = Vec::with_capacity(when_then.len());
+                for (w, t) in when_then {
+                    wt.push((w.remap_columns(remap)?, t.remap_columns(remap)?));
+                }
+                let else_expr = match else_expr {
+                    Some(e) => Some(Box::new(e.remap_columns(remap)?)),
+                    None => None,
+                };
+                BoundExpr::Case {
+                    operand,
+                    when_then: wt,
+                    else_expr,
+                }
+            }
+            BoundExpr::Cast { expr, target } => BoundExpr::Cast {
+                expr: Box::new(expr.remap_columns(remap)?),
+                target: *target,
+            },
+            BoundExpr::ScalarFunc { func, args } => {
+                let mut new_args = Vec::with_capacity(args.len());
+                for a in args {
+                    new_args.push(a.remap_columns(remap)?);
+                }
+                BoundExpr::ScalarFunc {
+                    func: *func,
+                    args: new_args,
+                }
+            }
+        })
+    }
+}
+
+impl fmt::Display for BoundExpr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            BoundExpr::ColumnRef { name, .. } => write!(f, "{name}"),
+            BoundExpr::Param { index } => write!(f, "${}", index + 1),
+            BoundExpr::Literal(v) => match v {
+                Value::VarChar(s) => write!(f, "'{s}'"),
+                _ => write!(f, "{}", format_value(v)),
+            },
+            BoundExpr::Unary { op, expr } => match op {
+                UnaryOp::Neg => write!(f, "-({expr})"),
+                UnaryOp::Pos => write!(f, "+({expr})"),
+                UnaryOp::Not => write!(f, "NOT ({expr})"),
+            },
+            BoundExpr::Binary { left, op, right } => {
+                let sym = match op {
+                    BinaryOp::Add => "+",
+                    BinaryOp::Sub => "-",
+                    BinaryOp::Mul => "*",
+                    BinaryOp::Div => "/",
+                    BinaryOp::Mod => "%",
+                    BinaryOp::Eq => "=",
+                    BinaryOp::Ne => "!=",
+                    BinaryOp::Lt => "<",
+                    BinaryOp::Le => "<=",
+                    BinaryOp::Gt => ">",
+                    BinaryOp::Ge => ">=",
+                    BinaryOp::And => "AND",
+                    BinaryOp::Or => "OR",
+                    BinaryOp::Concat => "||",
+                };
+                write!(f, "({left} {sym} {right})")
+            }
+            BoundExpr::IsNull(e) => write!(f, "({e} IS NULL)"),
+            BoundExpr::IsNotNull(e) => write!(f, "({e} IS NOT NULL)"),
+            BoundExpr::Between {
+                expr,
+                low,
+                high,
+                negated,
+            } => {
+                if *negated {
+                    write!(f, "({expr} NOT BETWEEN {low} AND {high})")
+                } else {
+                    write!(f, "({expr} BETWEEN {low} AND {high})")
+                }
+            }
+            BoundExpr::InList {
+                expr,
+                list,
+                negated,
+            } => {
+                let items: Vec<String> = list.iter().map(ToString::to_string).collect();
+                if *negated {
+                    write!(f, "({expr} NOT IN ({}))", items.join(", "))
+                } else {
+                    write!(f, "({expr} IN ({}))", items.join(", "))
+                }
+            }
+            BoundExpr::Like {
+                expr,
+                pattern,
+                negated,
+                case_insensitive,
+            } => {
+                let kw = match (*negated, *case_insensitive) {
+                    (false, false) => "LIKE",
+                    (true, false) => "NOT LIKE",
+                    (false, true) => "ILIKE",
+                    (true, true) => "NOT ILIKE",
+                };
+                write!(f, "({expr} {kw} {pattern})")
+            }
+            BoundExpr::Case { .. } => write!(f, "CASE ... END"),
+            BoundExpr::Cast { expr, target } => write!(f, "CAST({expr} AS {})", target.name()),
+            BoundExpr::ScalarFunc { func, args } => {
+                let items: Vec<String> = args.iter().map(ToString::to_string).collect();
+                write!(f, "{func:?}({})", items.join(", "))
+            }
+        }
+    }
+}
+
+/// Evaluate `expr` over `row` and `params` with SQL 3-valued NULL semantics.
+pub fn eval_expr(expr: &BoundExpr, row: &[Value], params: &[Value]) -> Result<Value> {
+    match expr {
+        BoundExpr::ColumnRef { index, .. } => row
+            .get(*index)
+            .cloned()
+            .ok_or_else(|| Error::SqlExec(format!("column index {index} out of bounds"))),
+        BoundExpr::Param { index } => params
+            .get(*index)
+            .cloned()
+            .ok_or_else(|| Error::SqlExec(format!("missing SQL parameter ${}", index + 1))),
+        BoundExpr::Literal(v) => Ok(v.clone()),
+        BoundExpr::Unary { op, expr } => {
+            let v = eval_expr(expr, row, params)?;
+            match (op, v) {
+                (_, Value::Null) => Ok(Value::Null),
+                (UnaryOp::Not, Value::Bool(b)) => Ok(Value::Bool(!b)),
+                (
+                    UnaryOp::Pos,
+                    v @ (Value::Int32(_)
+                    | Value::Int64(_)
+                    | Value::UInt64(_)
+                    | Value::Float32(_)
+                    | Value::Float64(_)),
+                ) => Ok(v),
+                (UnaryOp::Neg, Value::Int32(x)) => x
+                    .checked_neg()
+                    .map(Value::Int32)
+                    .ok_or_else(|| Error::SqlExec("INT32 negation overflow".into())),
+                (UnaryOp::Neg, Value::Int64(x)) => x
+                    .checked_neg()
+                    .map(Value::Int64)
+                    .ok_or_else(|| Error::SqlExec("INT64 negation overflow".into())),
+                (UnaryOp::Neg, Value::UInt64(x)) => i64::try_from(x)
+                    .ok()
+                    .and_then(i64::checked_neg)
+                    .map(Value::Int64)
+                    .ok_or_else(|| Error::SqlExec("UINT64 negation overflow".into())),
+                (UnaryOp::Neg, Value::Float32(x)) => Ok(Value::Float32(-x)),
+                (UnaryOp::Neg, Value::Float64(x)) => Ok(Value::Float64(-x)),
+                (op, other) => Err(Error::SqlExec(format!(
+                    "unary operator {op:?} unsupported for {}",
+                    other.type_name()
+                ))),
+            }
+        }
+        BoundExpr::Binary { left, op, right } => match op {
+            BinaryOp::And => {
+                let lv = eval_bool_opt(left, row, params)?;
+                if lv == Some(false) {
+                    return Ok(Value::Bool(false));
+                }
+                let rv = eval_bool_opt(right, row, params)?;
+                Ok(match (lv, rv) {
+                    (Some(true), Some(true)) => Value::Bool(true),
+                    (Some(false), _) | (_, Some(false)) => Value::Bool(false),
+                    _ => Value::Null,
+                })
+            }
+            BinaryOp::Or => {
+                let lv = eval_bool_opt(left, row, params)?;
+                if lv == Some(true) {
+                    return Ok(Value::Bool(true));
+                }
+                let rv = eval_bool_opt(right, row, params)?;
+                Ok(match (lv, rv) {
+                    (Some(true), _) | (_, Some(true)) => Value::Bool(true),
+                    (Some(false), Some(false)) => Value::Bool(false),
+                    _ => Value::Null,
+                })
+            }
+            BinaryOp::Concat => {
+                let lv = eval_expr(left, row, params)?;
+                let rv = eval_expr(right, row, params)?;
+                if matches!(lv, Value::Null) || matches!(rv, Value::Null) {
+                    return Ok(Value::Null);
+                }
+                Ok(Value::VarChar(format!(
+                    "{}{}",
+                    format_value(&lv),
+                    format_value(&rv)
+                )))
+            }
+            BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
+                let lv = eval_expr(left, row, params)?;
+                let rv = eval_expr(right, row, params)?;
+                eval_arith(&lv, *op, &rv)
+            }
+            BinaryOp::Eq
+            | BinaryOp::Ne
+            | BinaryOp::Lt
+            | BinaryOp::Le
+            | BinaryOp::Gt
+            | BinaryOp::Ge => {
+                let lv = eval_expr(left, row, params)?;
+                let rv = eval_expr(right, row, params)?;
+                match sql_compare(&lv, &rv)? {
+                    None => Ok(Value::Null),
+                    Some(ord) => {
+                        let b = match op {
+                            BinaryOp::Eq => ord == Ordering::Equal,
+                            BinaryOp::Ne => ord != Ordering::Equal,
+                            BinaryOp::Lt => ord == Ordering::Less,
+                            BinaryOp::Le => ord != Ordering::Greater,
+                            BinaryOp::Gt => ord == Ordering::Greater,
+                            BinaryOp::Ge => ord != Ordering::Less,
+                            _ => unreachable!(),
+                        };
+                        Ok(Value::Bool(b))
+                    }
+                }
+            }
+        },
+        BoundExpr::IsNull(e) => {
+            let v = eval_expr(e, row, params)?;
+            Ok(Value::Bool(matches!(v, Value::Null)))
+        }
+        BoundExpr::IsNotNull(e) => {
+            let v = eval_expr(e, row, params)?;
+            Ok(Value::Bool(!matches!(v, Value::Null)))
+        }
+        BoundExpr::Between {
+            expr,
+            low,
+            high,
+            negated,
+        } => {
+            let v = eval_expr(expr, row, params)?;
+            let lo = eval_expr(low, row, params)?;
+            let hi = eval_expr(high, row, params)?;
+            let ge_lo = sql_compare(&v, &lo)?.map(|o| o != Ordering::Less);
+            let le_hi = sql_compare(&v, &hi)?.map(|o| o != Ordering::Greater);
+            let res = match (ge_lo, le_hi) {
+                (Some(true), Some(true)) => Some(true),
+                (Some(false), _) | (_, Some(false)) => Some(false),
+                _ => None,
+            };
+            Ok(match res {
+                Some(b) => Value::Bool(if *negated { !b } else { b }),
+                None => Value::Null,
+            })
+        }
+        BoundExpr::InList {
+            expr,
+            list,
+            negated,
+        } => {
+            let v = eval_expr(expr, row, params)?;
+            if matches!(v, Value::Null) {
+                return Ok(Value::Null);
+            }
+            let mut saw_null = false;
+            for item in list {
+                let iv = eval_expr(item, row, params)?;
+                match sql_compare(&v, &iv)? {
+                    Some(Ordering::Equal) => return Ok(Value::Bool(!*negated)),
+                    Some(_) => {}
+                    None => saw_null = true,
+                }
+            }
+            if saw_null {
+                Ok(Value::Null)
+            } else {
+                Ok(Value::Bool(*negated))
+            }
+        }
+        BoundExpr::Like {
+            expr,
+            pattern,
+            negated,
+            case_insensitive,
+        } => {
+            let v = eval_expr(expr, row, params)?;
+            let p = eval_expr(pattern, row, params)?;
+            match (v, p) {
+                (Value::Null, _) | (_, Value::Null) => Ok(Value::Null),
+                (Value::VarChar(s), Value::VarChar(pat)) => {
+                    let matched = like_match(&s, &pat, *case_insensitive);
+                    Ok(Value::Bool(if *negated { !matched } else { matched }))
+                }
+                (a, b) => Err(Error::SqlExec(format!(
+                    "LIKE expects VARCHAR arguments, got {} and {}",
+                    a.type_name(),
+                    b.type_name()
+                ))),
+            }
+        }
+        BoundExpr::Case {
+            operand,
+            when_then,
+            else_expr,
+        } => {
+            let op_val = match operand {
+                Some(e) => Some(eval_expr(e, row, params)?),
+                None => None,
+            };
+            for (w, t) in when_then {
+                let matched = match &op_val {
+                    Some(lhs) => {
+                        let rhs = eval_expr(w, row, params)?;
+                        matches!(sql_compare(lhs, &rhs)?, Some(Ordering::Equal))
+                    }
+                    None => eval_predicate(w, row, params)?,
+                };
+                if matched {
+                    return eval_expr(t, row, params);
+                }
+            }
+            match else_expr {
+                Some(e) => eval_expr(e, row, params),
+                None => Ok(Value::Null),
+            }
+        }
+        BoundExpr::Cast { expr, target } => {
+            let v = eval_expr(expr, row, params)?;
+            coerce_value(v, *target)
+        }
+        BoundExpr::ScalarFunc { func, args } => eval_scalar_func(*func, args, row, params),
+    }
+}
+
+/// Evaluate a boolean predicate (`WHERE` / `HAVING` / `CASE WHEN`); `NULL` is falsy.
+pub fn eval_predicate(expr: &BoundExpr, row: &[Value], params: &[Value]) -> Result<bool> {
+    Ok(eval_bool_opt(expr, row, params)? == Some(true))
+}
+
+fn eval_bool_opt(expr: &BoundExpr, row: &[Value], params: &[Value]) -> Result<Option<bool>> {
+    match eval_expr(expr, row, params)? {
+        Value::Null => Ok(None),
+        Value::Bool(b) => Ok(Some(b)),
+        other => Err(Error::SqlExec(format!(
+            "expected boolean expression, got {}",
+            other.type_name()
+        ))),
+    }
+}
+
+/// SQL 3-valued comparison: returns `Ok(None)` if either side is `NULL`.
+pub fn sql_compare(lhs: &Value, rhs: &Value) -> Result<Option<Ordering>> {
+    if matches!(lhs, Value::Null) || matches!(rhs, Value::Null) {
+        return Ok(None);
+    }
+    match (lhs, rhs) {
+        (Value::Bool(a), Value::Bool(b)) => Ok(Some(a.cmp(b))),
+        (Value::Int32(a), Value::Int32(b)) => Ok(Some(a.cmp(b))),
+        (Value::Int64(a), Value::Int64(b)) => Ok(Some(a.cmp(b))),
+        (Value::UInt64(a), Value::UInt64(b)) => Ok(Some(a.cmp(b))),
+        (Value::Float32(a), Value::Float32(b)) => Ok(Some(a.total_cmp(b))),
+        (Value::Float64(a), Value::Float64(b)) => Ok(Some(a.total_cmp(b))),
+        (Value::Timestamp(a), Value::Timestamp(b)) => Ok(Some(a.cmp(b))),
+        (Value::VarChar(a), Value::VarChar(b)) => Ok(Some(a.cmp(b))),
+        (Value::VarBytes(a), Value::VarBytes(b)) => Ok(Some(a.cmp(b))),
+        (Value::Timestamp(a), Value::VarChar(s)) => {
+            let b = crate::sql::types::parse_timestamp_micros(s)?;
+            Ok(Some(a.cmp(&b)))
+        }
+        (Value::VarChar(s), Value::Timestamp(b)) => {
+            let a = crate::sql::types::parse_timestamp_micros(s)?;
+            Ok(Some(a.cmp(b)))
+        }
+        (a, b) => {
+            let Some(ta) = value_data_type(a) else {
+                return Ok(None);
+            };
+            let Some(tb) = value_data_type(b) else {
+                return Ok(None);
+            };
+            if let Some(common) = promote_numeric_type(ta, tb) {
+                let ca = coerce_value(a.clone(), common)?;
+                let cb = coerce_value(b.clone(), common)?;
+                return sql_compare(&ca, &cb);
+            }
+            Err(Error::SqlExec(format!(
+                "cannot compare {} and {}",
+                a.type_name(),
+                b.type_name()
+            )))
+        }
+    }
+}
+
+fn eval_arith(lhs: &Value, op: BinaryOp, rhs: &Value) -> Result<Value> {
+    if matches!(lhs, Value::Null) || matches!(rhs, Value::Null) {
+        return Ok(Value::Null);
+    }
+    let ta = value_data_type(lhs).unwrap();
+    let tb = value_data_type(rhs).unwrap();
+    let common = promote_numeric_type(ta, tb).ok_or_else(|| {
+        Error::SqlExec(format!(
+            "arithmetic {op:?} unsupported for {} and {}",
+            lhs.type_name(),
+            rhs.type_name()
+        ))
+    })?;
+    let a = coerce_value(lhs.clone(), common)?;
+    let b = coerce_value(rhs.clone(), common)?;
+    match (a, b) {
+        (Value::Int32(x), Value::Int32(y)) => {
+            let r = match op {
+                BinaryOp::Add => x.checked_add(y),
+                BinaryOp::Sub => x.checked_sub(y),
+                BinaryOp::Mul => x.checked_mul(y),
+                BinaryOp::Div => {
+                    if y == 0 {
+                        return Err(Error::SqlExec("division by zero".into()));
+                    }
+                    x.checked_div(y)
+                }
+                BinaryOp::Mod => {
+                    if y == 0 {
+                        return Err(Error::SqlExec("modulo by zero".into()));
+                    }
+                    x.checked_rem(y)
+                }
+                _ => unreachable!(),
+            };
+            r.map(Value::Int32)
+                .ok_or_else(|| Error::SqlExec("INT32 arithmetic overflow".into()))
+        }
+        (Value::Int64(x), Value::Int64(y)) => {
+            let r = match op {
+                BinaryOp::Add => x.checked_add(y),
+                BinaryOp::Sub => x.checked_sub(y),
+                BinaryOp::Mul => x.checked_mul(y),
+                BinaryOp::Div => {
+                    if y == 0 {
+                        return Err(Error::SqlExec("division by zero".into()));
+                    }
+                    x.checked_div(y)
+                }
+                BinaryOp::Mod => {
+                    if y == 0 {
+                        return Err(Error::SqlExec("modulo by zero".into()));
+                    }
+                    x.checked_rem(y)
+                }
+                _ => unreachable!(),
+            };
+            r.map(Value::Int64)
+                .ok_or_else(|| Error::SqlExec("INT64 arithmetic overflow".into()))
+        }
+        (Value::UInt64(x), Value::UInt64(y)) => {
+            let r = match op {
+                BinaryOp::Add => x.checked_add(y),
+                BinaryOp::Sub => x.checked_sub(y),
+                BinaryOp::Mul => x.checked_mul(y),
+                BinaryOp::Div => {
+                    if y == 0 {
+                        return Err(Error::SqlExec("division by zero".into()));
+                    }
+                    x.checked_div(y)
+                }
+                BinaryOp::Mod => {
+                    if y == 0 {
+                        return Err(Error::SqlExec("modulo by zero".into()));
+                    }
+                    x.checked_rem(y)
+                }
+                _ => unreachable!(),
+            };
+            r.map(Value::UInt64)
+                .ok_or_else(|| Error::SqlExec("UINT64 arithmetic overflow".into()))
+        }
+        (Value::Float32(x), Value::Float32(y)) => {
+            if matches!(op, BinaryOp::Div | BinaryOp::Mod) && y == 0.0 {
+                return Err(Error::SqlExec("division by zero".into()));
+            }
+            let r = match op {
+                BinaryOp::Add => x + y,
+                BinaryOp::Sub => x - y,
+                BinaryOp::Mul => x * y,
+                BinaryOp::Div => x / y,
+                BinaryOp::Mod => x % y,
+                _ => unreachable!(),
+            };
+            Ok(Value::Float32(r))
+        }
+        (Value::Float64(x), Value::Float64(y)) => {
+            if matches!(op, BinaryOp::Div | BinaryOp::Mod) && y == 0.0 {
+                return Err(Error::SqlExec("division by zero".into()));
+            }
+            let r = match op {
+                BinaryOp::Add => x + y,
+                BinaryOp::Sub => x - y,
+                BinaryOp::Mul => x * y,
+                BinaryOp::Div => x / y,
+                BinaryOp::Mod => x % y,
+                _ => unreachable!(),
+            };
+            Ok(Value::Float64(r))
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn eval_scalar_func(
+    func: ScalarFunc,
+    args: &[BoundExpr],
+    row: &[Value],
+    params: &[Value],
+) -> Result<Value> {
+    match func {
+        ScalarFunc::Coalesce => {
+            for arg in args {
+                let v = eval_expr(arg, row, params)?;
+                if !matches!(v, Value::Null) {
+                    return Ok(v);
+                }
+            }
+            Ok(Value::Null)
+        }
+        ScalarFunc::NullIf => {
+            let a = eval_expr(&args[0], row, params)?;
+            let b = eval_expr(&args[1], row, params)?;
+            if matches!(sql_compare(&a, &b)?, Some(Ordering::Equal)) {
+                Ok(Value::Null)
+            } else {
+                Ok(a)
+            }
+        }
+        ScalarFunc::Lower => match eval_expr(&args[0], row, params)? {
+            Value::Null => Ok(Value::Null),
+            Value::VarChar(s) => Ok(Value::VarChar(s.to_lowercase())),
+            other => Err(Error::SqlExec(format!(
+                "LOWER expects VARCHAR, got {}",
+                other.type_name()
+            ))),
+        },
+        ScalarFunc::Upper => match eval_expr(&args[0], row, params)? {
+            Value::Null => Ok(Value::Null),
+            Value::VarChar(s) => Ok(Value::VarChar(s.to_uppercase())),
+            other => Err(Error::SqlExec(format!(
+                "UPPER expects VARCHAR, got {}",
+                other.type_name()
+            ))),
+        },
+        ScalarFunc::Trim => match eval_expr(&args[0], row, params)? {
+            Value::Null => Ok(Value::Null),
+            Value::VarChar(s) => Ok(Value::VarChar(s.trim().to_string())),
+            other => Err(Error::SqlExec(format!(
+                "TRIM expects VARCHAR, got {}",
+                other.type_name()
+            ))),
+        },
+        ScalarFunc::Length => match eval_expr(&args[0], row, params)? {
+            Value::Null => Ok(Value::Null),
+            Value::VarChar(s) => Ok(Value::Int64(s.chars().count() as i64)),
+            Value::VarBytes(b) => Ok(Value::Int64(b.len() as i64)),
+            other => Err(Error::SqlExec(format!(
+                "LENGTH expects VARCHAR or VARBYTES, got {}",
+                other.type_name()
+            ))),
+        },
+        ScalarFunc::Concat => {
+            let mut out = String::new();
+            for arg in args {
+                let v = eval_expr(arg, row, params)?;
+                if !matches!(v, Value::Null) {
+                    out.push_str(&format_value(&v));
+                }
+            }
+            Ok(Value::VarChar(out))
+        }
+        ScalarFunc::Substring => {
+            let s = match eval_expr(&args[0], row, params)? {
+                Value::Null => return Ok(Value::Null),
+                Value::VarChar(s) => s,
+                other => {
+                    return Err(Error::SqlExec(format!(
+                        "SUBSTRING expects VARCHAR, got {}",
+                        other.type_name()
+                    )));
+                }
+            };
+            let start = match eval_expr(&args[1], row, params)? {
+                Value::Null => return Ok(Value::Null),
+                v => match coerce_value(v, DataType::Int64)? {
+                    Value::Int64(n) => n,
+                    _ => unreachable!(),
+                },
+            };
+            let start_idx = (start.max(1) - 1) as usize;
+            let chars: Vec<char> = s.chars().collect();
+            if start_idx >= chars.len() {
+                return Ok(Value::VarChar(String::new()));
+            }
+            let slice = if args.len() == 3 {
+                let len = match eval_expr(&args[2], row, params)? {
+                    Value::Null => return Ok(Value::Null),
+                    v => match coerce_value(v, DataType::Int64)? {
+                        Value::Int64(n) => n.max(0) as usize,
+                        _ => unreachable!(),
+                    },
+                };
+                &chars[start_idx..(start_idx + len).min(chars.len())]
+            } else {
+                &chars[start_idx..]
+            };
+            Ok(Value::VarChar(slice.iter().collect()))
+        }
+        ScalarFunc::Abs => match eval_expr(&args[0], row, params)? {
+            Value::Null => Ok(Value::Null),
+            Value::Int32(x) => x
+                .checked_abs()
+                .map(Value::Int32)
+                .ok_or_else(|| Error::SqlExec("ABS(INT32) overflow".into())),
+            Value::Int64(x) => x
+                .checked_abs()
+                .map(Value::Int64)
+                .ok_or_else(|| Error::SqlExec("ABS(INT64) overflow".into())),
+            Value::UInt64(x) => Ok(Value::UInt64(x)),
+            Value::Float32(x) => Ok(Value::Float32(x.abs())),
+            Value::Float64(x) => Ok(Value::Float64(x.abs())),
+            other => Err(Error::SqlExec(format!(
+                "ABS expects numeric argument, got {}",
+                other.type_name()
+            ))),
+        },
+    }
+}
+
+/// Linear-time SQL `LIKE` / `ILIKE` matcher supporting `%` (0+ chars), `_` (1 char), and `\`.
+pub fn like_match(text: &str, pattern: &str, case_insensitive: bool) -> bool {
+    let t: Vec<char> = if case_insensitive {
+        text.to_lowercase().chars().collect()
+    } else {
+        text.chars().collect()
+    };
+    let p: Vec<char> = if case_insensitive {
+        pattern.to_lowercase().chars().collect()
+    } else {
+        pattern.chars().collect()
+    };
+
+    let (mut ti, mut pi) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti: usize = 0;
+
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == '\\' && pi + 1 < p.len() {
+            if t[ti] == p[pi + 1] {
+                ti += 1;
+                pi += 2;
+                continue;
+            }
+        } else if pi < p.len() && p[pi] == '%' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_ti = ti;
+            continue;
+        } else if pi < p.len() && (p[pi] == '_' || p[pi] == t[ti]) {
+            ti += 1;
+            pi += 1;
+            continue;
+        }
+
+        if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+
+    while pi < p.len() && p[pi] == '%' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// Split top-level `AND` conjuncts into a flat list.
+pub fn split_conjuncts(expr: &BoundExpr) -> Vec<BoundExpr> {
+    let mut out = Vec::new();
+    fn rec(e: &BoundExpr, out: &mut Vec<BoundExpr>) {
+        if let BoundExpr::Binary {
+            left,
+            op: BinaryOp::And,
+            right,
+        } = e
+        {
+            rec(left, out);
+            rec(right, out);
+        } else {
+            out.push(e.clone());
+        }
+    }
+    rec(expr, &mut out);
+    out
+}
+
+/// Combine conjuncts back into a single `AND` expression.
+pub fn combine_conjuncts(mut exprs: Vec<BoundExpr>) -> Option<BoundExpr> {
+    if exprs.is_empty() {
+        return None;
+    }
+    let mut iter = exprs.drain(..);
+    let mut acc = iter.next().unwrap();
+    for e in iter {
+        acc = BoundExpr::Binary {
+            left: Box::new(acc),
+            op: BinaryOp::And,
+            right: Box::new(e),
+        };
+    }
+    Some(acc)
+}
+
+/// Try converting a `BoundExpr` (whose `ColumnRef` indices already match the projected Arrow batch
+/// columns) into a vectorized `ColumnPredicate` for `ArrowPaxBatch::filter_with_predicate`.
+pub fn try_to_column_predicate(
+    expr: &BoundExpr,
+    batch_col_types: &[DataType],
+    params: &[Value],
+) -> Option<ColumnPredicate> {
+    match expr {
+        BoundExpr::IsNull(inner) => match inner.as_ref() {
+            BoundExpr::ColumnRef { index, .. } => Some(ColumnPredicate::IsNull { col: *index }),
+            _ => None,
+        },
+        BoundExpr::IsNotNull(inner) => match inner.as_ref() {
+            BoundExpr::ColumnRef { index, .. } => Some(ColumnPredicate::IsNotNull { col: *index }),
+            _ => None,
+        },
+        BoundExpr::Binary {
+            left,
+            op: BinaryOp::And,
+            right,
+        } => Some(ColumnPredicate::And(
+            Box::new(try_to_column_predicate(left, batch_col_types, params)?),
+            Box::new(try_to_column_predicate(right, batch_col_types, params)?),
+        )),
+        BoundExpr::Binary {
+            left,
+            op: BinaryOp::Or,
+            right,
+        } => Some(ColumnPredicate::Or(
+            Box::new(try_to_column_predicate(left, batch_col_types, params)?),
+            Box::new(try_to_column_predicate(right, batch_col_types, params)?),
+        )),
+        BoundExpr::Binary { left, op, right } => {
+            let (col_idx, raw_val, effective_op) = match (left.as_ref(), right.as_ref()) {
+                (BoundExpr::ColumnRef { index, .. }, rhs) => {
+                    let v = eval_constant_expr(rhs, params)?;
+                    (*index, v, *op)
+                }
+                (lhs, BoundExpr::ColumnRef { index, .. }) => {
+                    let v = eval_constant_expr(lhs, params)?;
+                    let flipped = match op {
+                        BinaryOp::Eq => BinaryOp::Eq,
+                        BinaryOp::Ne => BinaryOp::Ne,
+                        BinaryOp::Lt => BinaryOp::Gt,
+                        BinaryOp::Le => BinaryOp::Ge,
+                        BinaryOp::Gt => BinaryOp::Lt,
+                        BinaryOp::Ge => BinaryOp::Le,
+                        _ => return None,
+                    };
+                    (*index, v, flipped)
+                }
+                _ => return None,
+            };
+            if matches!(raw_val, Value::Null) {
+                return None;
+            }
+            let target_ty = *batch_col_types.get(col_idx)?;
+            let coerced = coerce_value(raw_val, target_ty).ok()?;
+            Some(match effective_op {
+                BinaryOp::Eq => ColumnPredicate::Eq {
+                    col: col_idx,
+                    value: coerced,
+                },
+                BinaryOp::Ne => ColumnPredicate::Ne {
+                    col: col_idx,
+                    value: coerced,
+                },
+                BinaryOp::Lt => ColumnPredicate::Lt {
+                    col: col_idx,
+                    value: coerced,
+                },
+                BinaryOp::Le => ColumnPredicate::Le {
+                    col: col_idx,
+                    value: coerced,
+                },
+                BinaryOp::Gt => ColumnPredicate::Gt {
+                    col: col_idx,
+                    value: coerced,
+                },
+                BinaryOp::Ge => ColumnPredicate::Ge {
+                    col: col_idx,
+                    value: coerced,
+                },
+                _ => return None,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Try converting a `BoundExpr` targeting a base table schema into a `ColumnPredicate`
+/// for DBSP materialized views (no runtime params allowed).
+pub fn try_to_view_predicate(expr: &BoundExpr, schema: &TableSchema) -> Option<ColumnPredicate> {
+    let col_types: Vec<DataType> = schema.columns.iter().map(|c| c.data_type).collect();
+    try_to_column_predicate(expr, &col_types, &[])
+}
+
+/// Evaluate an expression if it contains no `ColumnRef`s.
+pub fn eval_constant_expr(expr: &BoundExpr, params: &[Value]) -> Option<Value> {
+    let mut cols = BTreeSet::new();
+    expr.collect_col_refs(&mut cols);
+    if !cols.is_empty() {
+        return None;
+    }
+    eval_expr(expr, &[], params).ok()
+}

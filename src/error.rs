@@ -26,6 +26,9 @@ pub enum Error {
     BufferPoolFull,
     RecoveryRequired(TableId),
     Unsupported(String),
+    SqlParse(String),
+    SqlPlan(String),
+    SqlExec(String),
 }
 
 impl fmt::Display for Error {
@@ -68,6 +71,9 @@ impl fmt::Display for Error {
                 table.0
             ),
             Error::Unsupported(msg) => write!(f, "unsupported: {msg}"),
+            Error::SqlParse(msg) => write!(f, "SQL parse error: {msg}"),
+            Error::SqlPlan(msg) => write!(f, "SQL plan error: {msg}"),
+            Error::SqlExec(msg) => write!(f, "SQL execution error: {msg}"),
         }
     }
 }

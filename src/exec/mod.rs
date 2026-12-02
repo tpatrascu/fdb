@@ -144,6 +144,59 @@ pub fn scan_arrow_batches(
     Ok(out)
 }
 
+/// Stream visible rows leaf-by-leaf over `range`, calling `on_batch` for each non-empty leaf.
+/// Returning `Ok(false)` from `on_batch` stops the scan early (e.g. for `LIMIT` queries).
+#[allow(clippy::too_many_arguments)]
+pub fn scan_arrow_batches_streaming(
+    bp: &BufferPool,
+    txn_mgr: &TxnManager,
+    table: &TableHandle,
+    range: Range<RowId>,
+    projection: Option<&[usize]>,
+    include_row_id: bool,
+    include_weight: bool,
+    snap: &Snapshot,
+    mut on_batch: impl FnMut(ArrowPaxBatch) -> Result<bool>,
+) -> Result<()> {
+    let _structure = table.smo_lock.read().unwrap();
+    let schema = table.schema_snapshot();
+    let leaf_ids = collect_leaves_locked(bp, table, range.clone())?;
+    let ovf_reader = bp.overflow_store();
+
+    for leaf_id in leaf_ids {
+        let page_buf = bp.fetch_arrow_snapshot(leaf_id)?;
+        let leaf = PaxLeafRef::new(page_buf.as_slice())?;
+        let mut vis = txn_mgr.build_visibility(&leaf, snap);
+        if leaf.min_key() < range.start || leaf.max_key() > range.end {
+            let row_ids = leaf.row_ids();
+            vis.selection
+                .retain(|&slot| range.contains(&RowId(row_ids[usize::from(slot)])));
+        }
+        if vis.selection.is_empty() {
+            continue;
+        }
+
+        let raw_batch = leaf.to_arrow_record_batch(
+            &page_buf,
+            &schema,
+            projection,
+            include_row_id,
+            include_weight,
+            &ovf_reader,
+        )?;
+        let batch = copy_selected_rows(&raw_batch, vis.selection.into_iter().map(usize::from))?;
+        let keep_going = on_batch(ArrowPaxBatch {
+            page_id: leaf_id,
+            batch,
+        })?;
+        if !keep_going {
+            break;
+        }
+    }
+
+    Ok(())
+}
+
 /// Storage-native DBSP MVCC delta extractor: scans PAX leaves over `(from_ts, to_ts]` and
 /// yields columnar `ArrowZSetBatch`es (`RecordBatch` + `Int64Array` signed delta weights).
 pub fn diff_zset_batches(

@@ -1,0 +1,537 @@
+//! SQL type mapping, literal/runtime coercions, ISO-8601 timestamp helpers,
+//! and batch-level Arrow `RecordBatch` extraction.
+
+use arrow_array::{
+    Array, BinaryViewArray, BooleanArray, Float32Array, Float64Array, Int32Array, Int64Array,
+    RecordBatch, StringViewArray, TimestampMicrosecondArray, UInt64Array,
+};
+use arrow_schema::{DataType as ArrowDataType, TimeUnit};
+use sqlparser::ast;
+
+use crate::error::{Error, Result};
+use crate::types::{DataType, Value};
+
+/// Metadata describing one output column of a SQL query result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColumnMeta {
+    pub name: String,
+    pub data_type: DataType,
+    pub nullable: bool,
+}
+
+impl ColumnMeta {
+    pub fn new(name: impl Into<String>, data_type: DataType, nullable: bool) -> Self {
+        Self {
+            name: name.into(),
+            data_type,
+            nullable,
+        }
+    }
+}
+
+/// Normalize an identifier according to PostgreSQL rules:
+/// unquoted identifiers fold to ASCII lowercase; quoted identifiers keep exact case.
+pub fn normalize_ident(ident: &ast::Ident) -> String {
+    if ident.quote_style.is_some() {
+        ident.value.clone()
+    } else {
+        ident.value.to_ascii_lowercase()
+    }
+}
+
+/// Normalize a single-part `ObjectName` (e.g., table or view name).
+pub fn normalize_object_name(name: &ast::ObjectName) -> Result<String> {
+    if name.0.is_empty() {
+        return Err(Error::SqlPlan("empty object name".into()));
+    }
+    let last = name.0.last().unwrap();
+    match last.as_ident() {
+        Some(ident) => Ok(normalize_ident(ident)),
+        None => Ok(last.to_string().to_ascii_lowercase()),
+    }
+}
+
+/// Map a `sqlparser` SQL data type to an `fdb::DataType`.
+pub fn sql_data_type_to_fdb(dt: &ast::DataType) -> Result<DataType> {
+    match dt {
+        ast::DataType::Bool | ast::DataType::Boolean => Ok(DataType::Bool),
+        ast::DataType::Int(_)
+        | ast::DataType::Integer(_)
+        | ast::DataType::Int4(_)
+        | ast::DataType::SmallInt(_)
+        | ast::DataType::Int2(_)
+        | ast::DataType::TinyInt(_)
+        | ast::DataType::Int16
+        | ast::DataType::Int32 => Ok(DataType::Int32),
+        ast::DataType::BigInt(_) | ast::DataType::Int8(_) | ast::DataType::Int64 => {
+            Ok(DataType::Int64)
+        }
+        ast::DataType::BigIntUnsigned(_)
+        | ast::DataType::Int8Unsigned(_)
+        | ast::DataType::UInt64 => Ok(DataType::UInt64),
+        ast::DataType::Float(_)
+        | ast::DataType::Real
+        | ast::DataType::Float4
+        | ast::DataType::Float32 => Ok(DataType::Float32),
+        ast::DataType::Double(_)
+        | ast::DataType::DoublePrecision
+        | ast::DataType::Float8
+        | ast::DataType::Float64 => Ok(DataType::Float64),
+        ast::DataType::Timestamp(_, _) | ast::DataType::Datetime(_) => Ok(DataType::Timestamp),
+        ast::DataType::Varchar(_)
+        | ast::DataType::Char(_)
+        | ast::DataType::Character(_)
+        | ast::DataType::CharacterVarying(_)
+        | ast::DataType::CharVarying(_)
+        | ast::DataType::Nvarchar(_)
+        | ast::DataType::Text
+        | ast::DataType::String(_) => Ok(DataType::VarChar),
+        ast::DataType::Varbinary(_)
+        | ast::DataType::Binary(_)
+        | ast::DataType::Blob(_)
+        | ast::DataType::Bytea
+        | ast::DataType::Bytes(_) => Ok(DataType::VarBytes),
+        ast::DataType::Custom(obj, _) => {
+            let name = normalize_object_name(obj)?;
+            match name.as_str() {
+                "bool" | "boolean" => Ok(DataType::Bool),
+                "int" | "int4" | "int32" | "integer" | "smallint" => Ok(DataType::Int32),
+                "bigint" | "int8" | "int64" => Ok(DataType::Int64),
+                "uint64" | "ubigint" | "u64" => Ok(DataType::UInt64),
+                "float" | "float4" | "float32" | "real" => Ok(DataType::Float32),
+                "double" | "float8" | "float64" => Ok(DataType::Float64),
+                "timestamp" => Ok(DataType::Timestamp),
+                "varchar" | "text" | "string" => Ok(DataType::VarChar),
+                "varbytes" | "bytea" | "blob" | "bytes" => Ok(DataType::VarBytes),
+                _ => Err(Error::SqlPlan(format!("unsupported SQL data type '{dt}'"))),
+            }
+        }
+        other => Err(Error::SqlPlan(format!(
+            "unsupported SQL data type '{other}'"
+        ))),
+    }
+}
+
+/// Return the `DataType` of a non-null `Value`.
+pub fn value_data_type(v: &Value) -> Option<DataType> {
+    match v {
+        Value::Null => None,
+        Value::Bool(_) => Some(DataType::Bool),
+        Value::Int32(_) => Some(DataType::Int32),
+        Value::Int64(_) => Some(DataType::Int64),
+        Value::UInt64(_) => Some(DataType::UInt64),
+        Value::Float32(_) => Some(DataType::Float32),
+        Value::Float64(_) => Some(DataType::Float64),
+        Value::Timestamp(_) => Some(DataType::Timestamp),
+        Value::VarChar(_) => Some(DataType::VarChar),
+        Value::VarBytes(_) => Some(DataType::VarBytes),
+    }
+}
+
+/// Promote two numeric `DataType`s to a common type for arithmetic/comparison.
+pub fn promote_numeric_type(a: DataType, b: DataType) -> Option<DataType> {
+    use DataType::*;
+    match (a, b) {
+        (Int32, Int32) => Some(Int32),
+        (Int64, Int64) | (Int32, Int64) | (Int64, Int32) => Some(Int64),
+        (UInt64, UInt64) => Some(UInt64),
+        (UInt64, Int32) | (Int32, UInt64) | (UInt64, Int64) | (Int64, UInt64) => Some(Int64),
+        (Float32, Float32) => Some(Float32),
+        (Float64, Float64)
+        | (Float32, Float64)
+        | (Float64, Float32)
+        | (Int32 | Int64 | UInt64, Float32 | Float64)
+        | (Float32 | Float64, Int32 | Int64 | UInt64) => Some(Float64),
+        _ => None,
+    }
+}
+
+/// Implicitly coerce a `Value` to `target` (e.g., for `INSERT`, `UPDATE`, `CAST`, or literals).
+pub fn coerce_value(val: Value, target: DataType) -> Result<Value> {
+    if matches!(val, Value::Null) {
+        return Ok(Value::Null);
+    }
+    match (val, target) {
+        (v @ Value::Bool(_), DataType::Bool) => Ok(v),
+        (v @ Value::Int32(_), DataType::Int32) => Ok(v),
+        (v @ Value::Int64(_), DataType::Int64) => Ok(v),
+        (v @ Value::UInt64(_), DataType::UInt64) => Ok(v),
+        (v @ Value::Float32(_), DataType::Float32) => Ok(v),
+        (v @ Value::Float64(_), DataType::Float64) => Ok(v),
+        (v @ Value::Timestamp(_), DataType::Timestamp) => Ok(v),
+        (v @ Value::VarChar(_), DataType::VarChar) => Ok(v),
+        (v @ Value::VarBytes(_), DataType::VarBytes) => Ok(v),
+
+        // Integer conversions
+        (Value::Int32(x), DataType::Int64) => Ok(Value::Int64(i64::from(x))),
+        (Value::Int32(x), DataType::UInt64) => u64::try_from(x)
+            .map(Value::UInt64)
+            .map_err(|_| Error::SqlExec(format!("integer {x} out of range for UINT64"))),
+        (Value::Int32(x), DataType::Float32) => Ok(Value::Float32(x as f32)),
+        (Value::Int32(x), DataType::Float64) => Ok(Value::Float64(f64::from(x))),
+        (Value::Int32(x), DataType::Timestamp) => Ok(Value::Timestamp(i64::from(x))),
+
+        (Value::Int64(x), DataType::Int32) => i32::try_from(x)
+            .map(Value::Int32)
+            .map_err(|_| Error::SqlExec(format!("integer {x} out of range for INT32"))),
+        (Value::Int64(x), DataType::UInt64) => u64::try_from(x)
+            .map(Value::UInt64)
+            .map_err(|_| Error::SqlExec(format!("integer {x} out of range for UINT64"))),
+        (Value::Int64(x), DataType::Float32) => Ok(Value::Float32(x as f32)),
+        (Value::Int64(x), DataType::Float64) => Ok(Value::Float64(x as f64)),
+        (Value::Int64(x), DataType::Timestamp) => Ok(Value::Timestamp(x)),
+
+        (Value::UInt64(x), DataType::Int32) => i32::try_from(x)
+            .map(Value::Int32)
+            .map_err(|_| Error::SqlExec(format!("integer {x} out of range for INT32"))),
+        (Value::UInt64(x), DataType::Int64) => i64::try_from(x)
+            .map(Value::Int64)
+            .map_err(|_| Error::SqlExec(format!("integer {x} out of range for INT64"))),
+        (Value::UInt64(x), DataType::Float32) => Ok(Value::Float32(x as f32)),
+        (Value::UInt64(x), DataType::Float64) => Ok(Value::Float64(x as f64)),
+        (Value::UInt64(x), DataType::Timestamp) => i64::try_from(x)
+            .map(Value::Timestamp)
+            .map_err(|_| Error::SqlExec(format!("integer {x} out of range for TIMESTAMP"))),
+
+        // Float conversions
+        (Value::Float32(x), DataType::Float64) => Ok(Value::Float64(f64::from(x))),
+        (Value::Float32(x), DataType::Int32) => Ok(Value::Int32(x as i32)),
+        (Value::Float32(x), DataType::Int64) => Ok(Value::Int64(x as i64)),
+        (Value::Float64(x), DataType::Float32) => Ok(Value::Float32(x as f32)),
+        (Value::Float64(x), DataType::Int32) => Ok(Value::Int32(x as i32)),
+        (Value::Float64(x), DataType::Int64) => Ok(Value::Int64(x as i64)),
+        (Value::Float64(x), DataType::UInt64) if x >= 0.0 => Ok(Value::UInt64(x as u64)),
+
+        // Timestamp <-> Int64
+        (Value::Timestamp(x), DataType::Int64) => Ok(Value::Int64(x)),
+
+        // String parsing & formatting
+        (Value::VarChar(s), DataType::Bool) => match s.trim().to_ascii_lowercase().as_str() {
+            "true" | "t" | "1" | "yes" => Ok(Value::Bool(true)),
+            "false" | "f" | "0" | "no" => Ok(Value::Bool(false)),
+            _ => Err(Error::SqlExec(format!("cannot cast '{s}' to BOOL"))),
+        },
+        (Value::VarChar(s), DataType::Int32) => s
+            .trim()
+            .parse::<i32>()
+            .map(Value::Int32)
+            .map_err(|_| Error::SqlExec(format!("cannot cast '{s}' to INT32"))),
+        (Value::VarChar(s), DataType::Int64) => s
+            .trim()
+            .parse::<i64>()
+            .map(Value::Int64)
+            .map_err(|_| Error::SqlExec(format!("cannot cast '{s}' to INT64"))),
+        (Value::VarChar(s), DataType::UInt64) => s
+            .trim()
+            .parse::<u64>()
+            .map(Value::UInt64)
+            .map_err(|_| Error::SqlExec(format!("cannot cast '{s}' to UINT64"))),
+        (Value::VarChar(s), DataType::Float32) => s
+            .trim()
+            .parse::<f32>()
+            .map(Value::Float32)
+            .map_err(|_| Error::SqlExec(format!("cannot cast '{s}' to FLOAT32"))),
+        (Value::VarChar(s), DataType::Float64) => s
+            .trim()
+            .parse::<f64>()
+            .map(Value::Float64)
+            .map_err(|_| Error::SqlExec(format!("cannot cast '{s}' to FLOAT64"))),
+        (Value::VarChar(s), DataType::Timestamp) => {
+            parse_timestamp_micros(&s).map(Value::Timestamp)
+        }
+        (Value::VarChar(s), DataType::VarBytes) => Ok(Value::VarBytes(s.into_bytes())),
+        (Value::VarBytes(b), DataType::VarChar) => String::from_utf8(b)
+            .map(Value::VarChar)
+            .map_err(|e| Error::SqlExec(format!("invalid UTF-8 casting VARBYTES to VARCHAR: {e}"))),
+        (v, DataType::VarChar) => Ok(Value::VarChar(format_value(&v))),
+
+        (v, target) => Err(Error::SqlExec(format!(
+            "cannot convert {} to {}",
+            v.type_name(),
+            target.name()
+        ))),
+    }
+}
+
+/// Parse an ISO-8601 timestamp (`YYYY-MM-DD[T| ]HH:MM:SS[.ffffff][Z]`) or raw microsecond integer
+/// into microseconds since Unix epoch.
+pub fn parse_timestamp_micros(input: &str) -> Result<i64> {
+    let s = input.trim();
+    if let Ok(raw) = s.parse::<i64>() {
+        return Ok(raw);
+    }
+    let s = s
+        .strip_suffix('Z')
+        .or_else(|| s.strip_suffix('z'))
+        .unwrap_or(s);
+    let (date_part, time_part) = match s.find(['T', 't', ' ']) {
+        Some(idx) => (&s[..idx], Some(s[idx + 1..].trim())),
+        None => (s, None),
+    };
+
+    let date_fields: Vec<&str> = date_part.split('-').collect();
+    if date_fields.len() != 3 {
+        return Err(Error::SqlExec(format!(
+            "invalid TIMESTAMP literal '{input}'"
+        )));
+    }
+    let year: i64 = date_fields[0]
+        .parse()
+        .map_err(|_| Error::SqlExec(format!("invalid year in TIMESTAMP '{input}'")))?;
+    let month: u32 = date_fields[1]
+        .parse()
+        .map_err(|_| Error::SqlExec(format!("invalid month in TIMESTAMP '{input}'")))?;
+    let day: u32 = date_fields[2]
+        .parse()
+        .map_err(|_| Error::SqlExec(format!("invalid day in TIMESTAMP '{input}'")))?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return Err(Error::SqlExec(format!(
+            "invalid date in TIMESTAMP '{input}'"
+        )));
+    }
+
+    let (hour, minute, second, micros) = if let Some(tp) = time_part {
+        let (hms, frac) = match tp.split_once('.') {
+            Some((a, b)) => (a, Some(b)),
+            None => (tp, None),
+        };
+        let parts: Vec<&str> = hms.split(':').collect();
+        if parts.len() < 2 || parts.len() > 3 {
+            return Err(Error::SqlExec(format!(
+                "invalid time in TIMESTAMP '{input}'"
+            )));
+        }
+        let h: u32 = parts[0]
+            .parse()
+            .map_err(|_| Error::SqlExec(format!("invalid hour in TIMESTAMP '{input}'")))?;
+        let m: u32 = parts[1]
+            .parse()
+            .map_err(|_| Error::SqlExec(format!("invalid minute in TIMESTAMP '{input}'")))?;
+        let sec: u32 = if parts.len() == 3 {
+            parts[2]
+                .parse()
+                .map_err(|_| Error::SqlExec(format!("invalid second in TIMESTAMP '{input}'")))?
+        } else {
+            0
+        };
+        if h >= 24 || m >= 60 || sec >= 60 {
+            return Err(Error::SqlExec(format!(
+                "out-of-range time in TIMESTAMP '{input}'"
+            )));
+        }
+        let us: u32 = if let Some(f) = frac {
+            if f.is_empty() || !f.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(Error::SqlExec(format!(
+                    "invalid fractional seconds in TIMESTAMP '{input}'"
+                )));
+            }
+            let padded = if f.len() >= 6 {
+                f[..6].to_string()
+            } else {
+                format!("{f:0<6}")
+            };
+            padded.parse().unwrap_or(0)
+        } else {
+            0
+        };
+        (h, m, sec, us)
+    } else {
+        (0, 0, 0, 0)
+    };
+
+    let days = days_from_civil(year, month, day);
+    let secs = days * 86_400 + i64::from(hour) * 3_600 + i64::from(minute) * 60 + i64::from(second);
+    Ok(secs * 1_000_000 + i64::from(micros))
+}
+
+/// Howard Hinnant's proleptic Gregorian `days_from_civil` (days since 1970-01-01).
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = y - i64::from(m <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = u64::from(m);
+    let d = u64::from(d);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + (doe as i64) - 719_468
+}
+
+/// Inverse of `days_from_civil`: `(year, month, day)` from days since 1970-01-01.
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (y + i64::from(m <= 2), m as u32, d as u32)
+}
+
+/// Format microseconds since Unix epoch as an ISO-8601 UTC timestamp string.
+pub fn format_timestamp_micros(us: i64) -> String {
+    let secs = us.div_euclid(1_000_000);
+    let rem_us = us.rem_euclid(1_000_000);
+    let days = secs.div_euclid(86_400);
+    let sod = secs.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    let hour = sod / 3_600;
+    let minute = (sod % 3_600) / 60;
+    let second = sod % 60;
+    if rem_us == 0 {
+        format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}")
+    } else {
+        format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}.{rem_us:06}")
+    }
+}
+
+/// Format a `Value` for display in CLI tables or `CAST(... AS VARCHAR)`.
+pub fn format_value(v: &Value) -> String {
+    match v {
+        Value::Null => "NULL".to_string(),
+        Value::Bool(b) => b.to_string(),
+        Value::Int32(x) => x.to_string(),
+        Value::Int64(x) => x.to_string(),
+        Value::UInt64(x) => x.to_string(),
+        Value::Float32(x) => x.to_string(),
+        Value::Float64(x) => x.to_string(),
+        Value::Timestamp(us) => format_timestamp_micros(*us),
+        Value::VarChar(s) => s.clone(),
+        Value::VarBytes(b) => {
+            let mut out = String::with_capacity(2 + b.len() * 2);
+            out.push_str("\\x");
+            for byte in b {
+                use std::fmt::Write;
+                let _ = write!(&mut out, "{byte:02x}");
+            }
+            out
+        }
+    }
+}
+
+/// Downcasted Arrow column accessor to extract rows from a `RecordBatch` without per-cell downcasting.
+enum ColumnReader<'a> {
+    Bool(&'a BooleanArray),
+    Int32(&'a Int32Array),
+    Int64(&'a Int64Array),
+    UInt64(&'a UInt64Array),
+    Float32(&'a Float32Array),
+    Float64(&'a Float64Array),
+    Timestamp(&'a TimestampMicrosecondArray),
+    VarChar(&'a StringViewArray),
+    VarBytes(&'a BinaryViewArray),
+}
+
+impl<'a> ColumnReader<'a> {
+    fn from_array(arr: &'a dyn Array) -> Result<Self> {
+        match arr.data_type() {
+            ArrowDataType::Boolean => Ok(Self::Bool(arr.as_any().downcast_ref().unwrap())),
+            ArrowDataType::Int32 => Ok(Self::Int32(arr.as_any().downcast_ref().unwrap())),
+            ArrowDataType::Int64 => Ok(Self::Int64(arr.as_any().downcast_ref().unwrap())),
+            ArrowDataType::UInt64 => Ok(Self::UInt64(arr.as_any().downcast_ref().unwrap())),
+            ArrowDataType::Float32 => Ok(Self::Float32(arr.as_any().downcast_ref().unwrap())),
+            ArrowDataType::Float64 => Ok(Self::Float64(arr.as_any().downcast_ref().unwrap())),
+            ArrowDataType::Timestamp(TimeUnit::Microsecond, None) => {
+                Ok(Self::Timestamp(arr.as_any().downcast_ref().unwrap()))
+            }
+            ArrowDataType::Utf8View => Ok(Self::VarChar(arr.as_any().downcast_ref().unwrap())),
+            ArrowDataType::BinaryView => Ok(Self::VarBytes(arr.as_any().downcast_ref().unwrap())),
+            other => Err(Error::Unsupported(format!(
+                "unsupported Arrow column type in SQL scan: {other}"
+            ))),
+        }
+    }
+
+    #[inline]
+    fn get(&self, row: usize) -> Value {
+        match self {
+            Self::Bool(a) => {
+                if a.is_null(row) {
+                    Value::Null
+                } else {
+                    Value::Bool(a.value(row))
+                }
+            }
+            Self::Int32(a) => {
+                if a.is_null(row) {
+                    Value::Null
+                } else {
+                    Value::Int32(a.value(row))
+                }
+            }
+            Self::Int64(a) => {
+                if a.is_null(row) {
+                    Value::Null
+                } else {
+                    Value::Int64(a.value(row))
+                }
+            }
+            Self::UInt64(a) => {
+                if a.is_null(row) {
+                    Value::Null
+                } else {
+                    Value::UInt64(a.value(row))
+                }
+            }
+            Self::Float32(a) => {
+                if a.is_null(row) {
+                    Value::Null
+                } else {
+                    Value::Float32(a.value(row))
+                }
+            }
+            Self::Float64(a) => {
+                if a.is_null(row) {
+                    Value::Null
+                } else {
+                    Value::Float64(a.value(row))
+                }
+            }
+            Self::Timestamp(a) => {
+                if a.is_null(row) {
+                    Value::Null
+                } else {
+                    Value::Timestamp(a.value(row))
+                }
+            }
+            Self::VarChar(a) => {
+                if a.is_null(row) {
+                    Value::Null
+                } else {
+                    Value::VarChar(a.value(row).to_string())
+                }
+            }
+            Self::VarBytes(a) => {
+                if a.is_null(row) {
+                    Value::Null
+                } else {
+                    Value::VarBytes(a.value(row).to_vec())
+                }
+            }
+        }
+    }
+}
+
+/// Extract all rows from an Arrow `RecordBatch` into `out` (appending).
+pub fn append_record_batch_rows(batch: &RecordBatch, out: &mut Vec<Vec<Value>>) -> Result<()> {
+    let n_rows = batch.num_rows();
+    if n_rows == 0 {
+        return Ok(());
+    }
+    let n_cols = batch.num_columns();
+    let mut readers = Vec::with_capacity(n_cols);
+    for col in batch.columns() {
+        readers.push(ColumnReader::from_array(col.as_ref())?);
+    }
+    out.reserve(n_rows);
+    for r in 0..n_rows {
+        let mut row = Vec::with_capacity(n_cols);
+        for reader in &readers {
+            row.push(reader.get(r));
+        }
+        out.push(row);
+    }
+    Ok(())
+}

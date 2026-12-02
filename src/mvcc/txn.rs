@@ -155,6 +155,13 @@ impl TxnManager {
         Ok(())
     }
 
+    /// End a read-only transaction (no writes performed) without writing a WAL frame.
+    pub fn finish_readonly(&self, txn_id: TxnId) {
+        let mut st = self.state.write().unwrap();
+        st.active.remove(&txn_id);
+        st.statuses.remove(&txn_id);
+    }
+
     /// Garbage collection horizon: the smallest `read_ts` among all active transactions
     /// (or `next_commit_ts` if no transactions are active).
     /// Any version whose `xmax` committed with `commit_ts < oldest_active_read_ts()` is dead.
@@ -165,6 +172,10 @@ impl TxnManager {
             .copied()
             .min()
             .unwrap_or(st.next_commit_ts)
+    }
+
+    pub fn has_active_txns(&self) -> bool {
+        !self.state.read().unwrap().active.is_empty()
     }
 
     pub fn watermarks(&self) -> (TxnId, u64) {

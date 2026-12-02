@@ -417,6 +417,25 @@ impl BufferPool {
         Ok(out)
     }
 
+    /// Evict an unpinned page from the buffer pool (if resident) and return it to `DiskManager`'s free list.
+    pub fn free_page(&self, page_id: PageId, lsn: Lsn) -> Result<()> {
+        self.wal.flush_sync()?;
+        {
+            let mut st = self.state.lock().unwrap();
+            if let Some(&fid) = st.page_table.get(&page_id)
+                && self.frames[fid].pin_count.load(Ordering::Acquire) == 0
+            {
+                st.page_table.remove(&page_id);
+                self.frames[fid]
+                    .page_id
+                    .store(INVALID_PAGE_RAW, Ordering::Release);
+                self.frames[fid].dirty.store(false, Ordering::Release);
+                st.free_frames.push(fid);
+            }
+        }
+        self.disk.free_page(page_id, lsn)
+    }
+
     /// Free all pages in an overflow chain back to `DiskManager`.
     pub fn free_overflow_chain(&self, first_page: PageId, lsn: Lsn) -> Result<()> {
         self.wal.flush_sync()?;

@@ -11,15 +11,16 @@ use std::sync::{Arc, Mutex, RwLock};
 use arrow_array::{Int64Array, RecordBatch};
 
 use crate::btree::{
-    TableHandle, VacuumStats, add_weight, delete_row, init_empty_table_root, insert_row, point_get,
-    undo_row, update_row, vacuum_table,
+    TableHandle, VacuumStats, add_weight, delete_row, free_table_pages, init_empty_table_root,
+    insert_row, point_get, undo_row, update_row, vacuum_table,
 };
 use crate::dbsp::operator::AggSpec;
-use crate::dbsp::view::{DistinctView, GroupByView, JoinView, ViewRegistry};
+use crate::dbsp::view::{DistinctView, GroupByView, JoinView, RegisteredView, ViewRegistry};
 use crate::dbsp::zset::ArrowZSetBatch;
 use crate::error::{Error, Result};
 use crate::exec::{
     ArrowPaxBatch, ColumnPredicate, diff_zset_batches, scan_arrow_batches,
+    scan_arrow_batches_streaming,
 };
 use crate::mvcc::txn::{Snapshot, TxnManager};
 use crate::page::btree_internal::BTreeInternalRef;
@@ -317,6 +318,77 @@ impl Database {
         Ok(self.get_table_handle(table_id)?.schema_snapshot())
     }
 
+    pub fn list_tables(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .catalog
+            .read()
+            .unwrap()
+            .table_ids_by_name
+            .keys()
+            .cloned()
+            .collect();
+        names.sort();
+        names
+    }
+
+    pub fn table_exists(&self, name: &str) -> bool {
+        self.catalog
+            .read()
+            .unwrap()
+            .table_ids_by_name
+            .contains_key(name)
+    }
+
+    /// Drop a table, persist the updated catalog, and reclaim its B+ tree and overflow pages.
+    /// Rejects dropping while any transaction is active or while DBSP materialized views depend on it.
+    pub fn drop_table(&self, name: &str) -> Result<()> {
+        let _checkpoint = self.checkpoint_gate.read().unwrap();
+        let _commit_order = self.commit_order_lock.lock().unwrap();
+        let _persist = self.catalog_persist_lock.lock().unwrap();
+        if self.txn_mgr.has_active_txns() {
+            return Err(Error::SqlExec(format!(
+                "cannot drop table '{name}' while transactions are active"
+            )));
+        }
+        let table_id = self.table_id(name)?;
+        if self.views.has_views_for_table(table_id) {
+            return Err(Error::SqlExec(format!(
+                "cannot drop table '{name}' because materialized views depend on it"
+            )));
+        }
+        let handle = {
+            let mut cat = self.catalog.write().unwrap();
+            cat.table_ids_by_name.remove(name);
+            cat.tables_by_id
+                .remove(&table_id)
+                .ok_or(Error::TableIdNotFound(table_id))?
+        };
+        let lsn = self.persist_catalog_locked()?;
+        free_table_pages(&self.bp, &handle, lsn)?;
+        Ok(())
+    }
+
+    pub fn get_view(&self, name: &str) -> Option<RegisteredView> {
+        self.views.get_view(name)
+    }
+
+    pub fn list_views(&self) -> Vec<String> {
+        self.views.list_views()
+    }
+
+    pub fn drop_view(&self, name: &str) -> bool {
+        let _commit_order = self.commit_order_lock.lock().unwrap();
+        self.views.drop_view(name)
+    }
+
+    pub(crate) fn set_view_column_names(&self, name: impl Into<String>, cols: Vec<String>) {
+        self.views.set_sql_column_names(name, cols);
+    }
+
+    pub(crate) fn view_column_names(&self, name: &str) -> Option<Vec<String>> {
+        self.views.sql_column_names(name)
+    }
+
     fn get_table_handle(&self, table_id: TableId) -> Result<Arc<TableHandle>> {
         self.catalog
             .read()
@@ -329,10 +401,11 @@ impl Database {
 
     fn persist_catalog(&self) -> Result<()> {
         let _guard = self.catalog_persist_lock.lock().unwrap();
-        self.persist_catalog_locked()
+        self.persist_catalog_locked()?;
+        Ok(())
     }
 
-    fn persist_catalog_locked(&self) -> Result<()> {
+    fn persist_catalog_locked(&self) -> Result<Lsn> {
         let entries = {
             let cat = self.catalog.read().unwrap();
             let mut v = Vec::with_capacity(cat.tables_by_id.len());
@@ -368,20 +441,26 @@ impl Database {
         });
         self.bp.replace_page(PageId::CATALOG, buf, lsn)?;
         self.wal.flush_up_to(lsn)?;
-        Ok(())
+        Ok(lsn)
     }
 
-    /// Begin a Snapshot Isolation read/write transaction.
+    /// Begin a Snapshot Isolation read/write transaction borrowed from `&self`.
     pub fn begin_txn(&self) -> Transaction<'_> {
         let _checkpoint = self.checkpoint_gate.read().unwrap();
         let snapshot = self.txn_mgr.begin();
         Transaction {
             db: self,
-            snapshot,
-            finished: false,
-            written_rows: HashSet::new(),
-            pending_deltas: HashMap::new(),
-            abort_only: false,
+            inner: TxnState::new(snapshot),
+        }
+    }
+
+    /// Begin an owned Snapshot Isolation read/write transaction holding `Arc<Database>`.
+    pub fn begin_owned_txn(self: &Arc<Self>) -> OwnedTransaction {
+        let _checkpoint = self.checkpoint_gate.read().unwrap();
+        let snapshot = self.txn_mgr.begin();
+        OwnedTransaction {
+            db: Arc::clone(self),
+            inner: TxnState::new(snapshot),
         }
     }
 
@@ -699,9 +778,7 @@ fn find_max_row_id_in_tree(bp: &BufferPool, root: PageId) -> Result<u64> {
     }
 }
 
-/// Snapshot Isolation read/write transaction handle. Automatically aborts on `Drop` if uncommitted.
-pub struct Transaction<'db> {
-    db: &'db Database,
+struct TxnState {
     snapshot: Snapshot,
     finished: bool,
     written_rows: HashSet<(TableId, RowId)>,
@@ -709,15 +786,15 @@ pub struct Transaction<'db> {
     abort_only: bool,
 }
 
-impl<'db> Transaction<'db> {
-    #[inline]
-    pub fn txn_id(&self) -> TxnId {
-        self.snapshot.own_txn_id
-    }
-
-    #[inline]
-    pub fn read_ts(&self) -> u64 {
-        self.snapshot.read_ts
+impl TxnState {
+    fn new(snapshot: Snapshot) -> Self {
+        Self {
+            snapshot,
+            finished: false,
+            written_rows: HashSet::new(),
+            pending_deltas: HashMap::new(),
+            abort_only: false,
+        }
     }
 
     fn ensure_active(&self) -> Result<()> {
@@ -732,12 +809,13 @@ impl<'db> Transaction<'db> {
 
     fn write_row<T>(
         &mut self,
+        db: &Database,
         table: &TableHandle,
         row_id: RowId,
         write: impl FnOnce(&Database, &Snapshot) -> Result<T>,
     ) -> Result<T> {
         self.written_rows.insert((table.table_id, row_id));
-        let result = write(self.db, &self.snapshot);
+        let result = write(db, &self.snapshot);
         if matches!(&result, Err(err) if !matches!(
             err, Error::WriteConflict { .. } | Error::InvalidSchema(_)
                 | Error::TypeMismatch { .. } | Error::NotNullViolation { .. }
@@ -747,28 +825,23 @@ impl<'db> Transaction<'db> {
         result
     }
 
-    /// Insert a new row (weight = +1) and return its stable clustered `RowId`.
-    pub fn insert(&mut self, table_id: TableId, values: Vec<Value>) -> Result<RowId> {
-        self.insert_weighted(table_id, values, 1)
-    }
-
-    /// Insert a weighted row (weight must be non-zero).
-    pub fn insert_weighted(
+    fn insert_weighted(
         &mut self,
+        db: &Database,
         table_id: TableId,
         values: Vec<Value>,
         weight: Weight,
     ) -> Result<RowId> {
         self.ensure_active()?;
-        let _checkpoint = self.db.checkpoint_gate.read().unwrap();
+        let _checkpoint = db.checkpoint_gate.read().unwrap();
         if weight == 0 {
             return Err(Error::InvalidConfig(
                 "Z-set insert weight cannot be 0".into(),
             ));
         }
-        let handle = self.db.get_table_handle(table_id)?;
+        let handle = db.get_table_handle(table_id)?;
         let row_id = handle.allocate_row_id();
-        self.write_row(&handle, row_id, |db, snap| {
+        self.write_row(db, &handle, row_id, |db, snap| {
             let outcome = insert_row(
                 &db.bp,
                 &db.txn_mgr,
@@ -790,23 +863,18 @@ impl<'db> Transaction<'db> {
         Ok(row_id)
     }
 
-    /// Point lookup by stable `RowId`.
-    pub fn get(&self, table_id: TableId, row_id: RowId) -> Result<Option<Row>> {
-        self.get_projected(table_id, row_id, None)
-    }
-
-    /// Projected point lookup reading only the requested column indices.
-    pub fn get_projected(
+    fn get_projected(
         &self,
+        db: &Database,
         table_id: TableId,
         row_id: RowId,
         projection: Option<&[usize]>,
     ) -> Result<Option<Row>> {
         self.ensure_active()?;
-        let handle = self.db.get_table_handle(table_id)?;
+        let handle = db.get_table_handle(table_id)?;
         point_get(
-            &self.db.bp,
-            &self.db.txn_mgr,
+            &db.bp,
+            &db.txn_mgr,
             &handle,
             row_id,
             projection,
@@ -814,19 +882,17 @@ impl<'db> Transaction<'db> {
         )
     }
 
-    /// Point update of one or more columns on `row_id`.
-    /// Returns `Ok(true)` if the row existed and was updated, `Ok(false)` if not visible,
-    /// or `Err(Error::WriteConflict)` on concurrent write-write conflict.
-    pub fn update(
+    fn update(
         &mut self,
+        db: &Database,
         table_id: TableId,
         row_id: RowId,
         updates: &[(usize, Value)],
     ) -> Result<bool> {
         self.ensure_active()?;
-        let _checkpoint = self.db.checkpoint_gate.read().unwrap();
-        let handle = self.db.get_table_handle(table_id)?;
-        let outcome = self.write_row(&handle, row_id, |db, snap| {
+        let _checkpoint = db.checkpoint_gate.read().unwrap();
+        let handle = db.get_table_handle(table_id)?;
+        let outcome = self.write_row(db, &handle, row_id, |db, snap| {
             let result = update_row(&db.bp, &db.txn_mgr, &handle, row_id, updates, snap)?;
             if result.as_ref().is_some_and(|update| update.root_changed) {
                 db.persist_catalog()?;
@@ -842,18 +908,17 @@ impl<'db> Transaction<'db> {
         Ok(true)
     }
 
-    /// Adjust the signed DBSP Z-set multiplicity of `row_id` by `delta_w`.
-    /// Automatically deletes the row when net weight reaches `0`.
-    pub fn add_weight(
+    fn add_weight(
         &mut self,
+        db: &Database,
         table_id: TableId,
         row_id: RowId,
         delta_w: Weight,
     ) -> Result<Option<Weight>> {
         self.ensure_active()?;
-        let _checkpoint = self.db.checkpoint_gate.read().unwrap();
-        let handle = self.db.get_table_handle(table_id)?;
-        let outcome = self.write_row(&handle, row_id, |db, snap| {
+        let _checkpoint = db.checkpoint_gate.read().unwrap();
+        let handle = db.get_table_handle(table_id)?;
+        let outcome = self.write_row(db, &handle, row_id, |db, snap| {
             let result = add_weight(&db.bp, &db.txn_mgr, &handle, row_id, delta_w, snap)?;
             if result.as_ref().is_some_and(|update| update.root_changed) {
                 db.persist_catalog()?;
@@ -870,12 +935,11 @@ impl<'db> Transaction<'db> {
         Ok(Some(outcome.new_weight))
     }
 
-    /// Logically delete `row_id` under MVCC without moving data.
-    pub fn delete(&mut self, table_id: TableId, row_id: RowId) -> Result<bool> {
+    fn delete(&mut self, db: &Database, table_id: TableId, row_id: RowId) -> Result<bool> {
         self.ensure_active()?;
-        let _checkpoint = self.db.checkpoint_gate.read().unwrap();
-        let handle = self.db.get_table_handle(table_id)?;
-        let outcome = self.write_row(&handle, row_id, |db, snap| {
+        let _checkpoint = db.checkpoint_gate.read().unwrap();
+        let handle = db.get_table_handle(table_id)?;
+        let outcome = self.write_row(db, &handle, row_id, |db, snap| {
             delete_row(&db.bp, &db.txn_mgr, &handle, row_id, snap)
         })?;
         let Some(outcome) = outcome else {
@@ -888,6 +952,179 @@ impl<'db> Transaction<'db> {
         Ok(true)
     }
 
+    fn scan_arrow(
+        &self,
+        db: &Database,
+        table_id: TableId,
+        range: Range<RowId>,
+        projection: Option<&[usize]>,
+        include_row_id: bool,
+        include_weight: bool,
+    ) -> Result<Vec<ArrowPaxBatch>> {
+        self.ensure_active()?;
+        let handle = db.get_table_handle(table_id)?;
+        scan_arrow_batches(
+            &db.bp,
+            &db.txn_mgr,
+            &handle,
+            range,
+            projection,
+            include_row_id,
+            include_weight,
+            &self.snapshot,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn scan_arrow_streaming(
+        &self,
+        db: &Database,
+        table_id: TableId,
+        range: Range<RowId>,
+        projection: Option<&[usize]>,
+        include_row_id: bool,
+        include_weight: bool,
+        on_batch: impl FnMut(ArrowPaxBatch) -> Result<bool>,
+    ) -> Result<()> {
+        self.ensure_active()?;
+        let handle = db.get_table_handle(table_id)?;
+        scan_arrow_batches_streaming(
+            &db.bp,
+            &db.txn_mgr,
+            &handle,
+            range,
+            projection,
+            include_row_id,
+            include_weight,
+            &self.snapshot,
+            on_batch,
+        )
+    }
+
+    fn commit(&mut self, db: &Database) -> Result<u64> {
+        self.ensure_active()?;
+        let _checkpoint = db.checkpoint_gate.read().unwrap();
+        let _order = db.commit_order_lock.lock().unwrap();
+        let mut arrow_deltas = HashMap::new();
+        for (tid, mut rows) in self.pending_deltas.drain() {
+            if rows.is_empty() {
+                continue;
+            }
+            let schema = db.table_schema(tid)?;
+            for (values, _) in &mut rows {
+                if values.len() < schema.columns.len() {
+                    values.extend(
+                        schema.columns[values.len()..]
+                            .iter()
+                            .map(|column| column.default.clone().unwrap_or(Value::Null)),
+                    );
+                }
+            }
+            let batch = ArrowZSetBatch::from_weighted_rows(&schema, &rows)?;
+            arrow_deltas.insert(tid, batch);
+        }
+        let prepared = db.views.prepare_commit_deltas(&arrow_deltas)?;
+        let (commit_ts, _lsn) = db.txn_mgr.commit(self.snapshot.own_txn_id, &db.wal)?;
+        self.finished = true;
+        for delta in prepared {
+            delta.apply();
+        }
+        Ok(commit_ts)
+    }
+
+    fn abort_internal(&mut self, db: &Database) -> Result<()> {
+        if self.finished {
+            return Ok(());
+        }
+        self.finished = true;
+        let _checkpoint = db.checkpoint_gate.read().unwrap();
+        let txn_id = self.snapshot.own_txn_id;
+        db.txn_mgr.abort(txn_id, &db.wal)?;
+        for (table_id, row_id) in self.written_rows.drain() {
+            let handle = db.get_table_handle(table_id)?;
+            undo_row(&db.bp, &handle, row_id, txn_id)?;
+        }
+        self.pending_deltas.clear();
+        Ok(())
+    }
+}
+
+/// Snapshot Isolation read/write transaction handle. Automatically aborts on `Drop` if uncommitted.
+pub struct Transaction<'db> {
+    db: &'db Database,
+    inner: TxnState,
+}
+
+impl<'db> Transaction<'db> {
+    #[inline]
+    pub fn txn_id(&self) -> TxnId {
+        self.inner.snapshot.own_txn_id
+    }
+
+    #[inline]
+    pub fn read_ts(&self) -> u64 {
+        self.inner.snapshot.read_ts
+    }
+
+    /// Insert a new row (weight = +1) and return its stable clustered `RowId`.
+    pub fn insert(&mut self, table_id: TableId, values: Vec<Value>) -> Result<RowId> {
+        self.insert_weighted(table_id, values, 1)
+    }
+
+    /// Insert a weighted row (weight must be non-zero).
+    pub fn insert_weighted(
+        &mut self,
+        table_id: TableId,
+        values: Vec<Value>,
+        weight: Weight,
+    ) -> Result<RowId> {
+        self.inner.insert_weighted(self.db, table_id, values, weight)
+    }
+
+    /// Point lookup by stable `RowId`.
+    pub fn get(&self, table_id: TableId, row_id: RowId) -> Result<Option<Row>> {
+        self.get_projected(table_id, row_id, None)
+    }
+
+    /// Projected point lookup reading only the requested column indices.
+    pub fn get_projected(
+        &self,
+        table_id: TableId,
+        row_id: RowId,
+        projection: Option<&[usize]>,
+    ) -> Result<Option<Row>> {
+        self.inner
+            .get_projected(self.db, table_id, row_id, projection)
+    }
+
+    /// Point update of one or more columns on `row_id`.
+    /// Returns `Ok(true)` if the row existed and was updated, `Ok(false)` if not visible,
+    /// or `Err(Error::WriteConflict)` on concurrent write-write conflict.
+    pub fn update(
+        &mut self,
+        table_id: TableId,
+        row_id: RowId,
+        updates: &[(usize, Value)],
+    ) -> Result<bool> {
+        self.inner.update(self.db, table_id, row_id, updates)
+    }
+
+    /// Adjust the signed DBSP Z-set multiplicity of `row_id` by `delta_w`.
+    /// Automatically deletes the row when net weight reaches `0`.
+    pub fn add_weight(
+        &mut self,
+        table_id: TableId,
+        row_id: RowId,
+        delta_w: Weight,
+    ) -> Result<Option<Weight>> {
+        self.inner.add_weight(self.db, table_id, row_id, delta_w)
+    }
+
+    /// Logically delete `row_id` under MVCC without moving data.
+    pub fn delete(&mut self, table_id: TableId, row_id: RowId) -> Result<bool> {
+        self.inner.delete(self.db, table_id, row_id)
+    }
+
     /// Apache Arrow vectorized scan of visible rows over `range`.
     pub fn scan_arrow(
         &self,
@@ -897,17 +1134,34 @@ impl<'db> Transaction<'db> {
         include_row_id: bool,
         include_weight: bool,
     ) -> Result<Vec<ArrowPaxBatch>> {
-        self.ensure_active()?;
-        let handle = self.db.get_table_handle(table_id)?;
-        scan_arrow_batches(
-            &self.db.bp,
-            &self.db.txn_mgr,
-            &handle,
+        self.inner.scan_arrow(
+            self.db,
+            table_id,
             range,
             projection,
             include_row_id,
             include_weight,
-            &self.snapshot,
+        )
+    }
+
+    /// Streaming leaf-by-leaf Arrow scan over `range`; return `Ok(false)` to stop early.
+    pub fn scan_arrow_streaming(
+        &self,
+        table_id: TableId,
+        range: Range<RowId>,
+        projection: Option<&[usize]>,
+        include_row_id: bool,
+        include_weight: bool,
+        on_batch: impl FnMut(ArrowPaxBatch) -> Result<bool>,
+    ) -> Result<()> {
+        self.inner.scan_arrow_streaming(
+            self.db,
+            table_id,
+            range,
+            projection,
+            include_row_id,
+            include_weight,
+            on_batch,
         )
     }
 
@@ -923,66 +1177,169 @@ impl<'db> Transaction<'db> {
     /// Commit the transaction durably to WAL and dispatch consolidated `ArrowZSetBatch` deltas
     /// to all registered DBSP materialized views in commit timestamp order.
     pub fn commit(mut self) -> Result<u64> {
-        self.ensure_active()?;
-        let _checkpoint = self.db.checkpoint_gate.read().unwrap();
-        let _order = self.db.commit_order_lock.lock().unwrap();
-        let mut arrow_deltas = HashMap::new();
-        for (tid, mut rows) in self.pending_deltas.drain() {
-            if rows.is_empty() {
-                continue;
-            }
-            let schema = self.db.table_schema(tid)?;
-            for (values, _) in &mut rows {
-                if values.len() < schema.columns.len() {
-                    values.extend(
-                        schema.columns[values.len()..]
-                            .iter()
-                            .map(|column| column.default.clone().unwrap_or(Value::Null)),
-                    );
-                }
-            }
-            let batch = ArrowZSetBatch::from_weighted_rows(&schema, &rows)?;
-            arrow_deltas.insert(tid, batch);
-        }
-        let prepared = self.db.views.prepare_commit_deltas(&arrow_deltas)?;
-        let (commit_ts, _lsn) = self
-            .db
-            .txn_mgr
-            .commit(self.snapshot.own_txn_id, &self.db.wal)?;
-        self.finished = true;
-        for delta in prepared {
-            delta.apply();
-        }
-        Ok(commit_ts)
+        self.inner.commit(self.db)
     }
 
     /// Abort the transaction, immediately undoing all in-page writes and logging `TxnAbort`.
     pub fn abort(mut self) -> Result<()> {
-        self.abort_internal()
-    }
-
-    fn abort_internal(&mut self) -> Result<()> {
-        if self.finished {
-            return Ok(());
-        }
-        self.finished = true;
-        let db = self.db;
-        let _checkpoint = db.checkpoint_gate.read().unwrap();
-        let txn_id = self.snapshot.own_txn_id;
-        db.txn_mgr.abort(txn_id, &db.wal)?;
-        for (table_id, row_id) in self.written_rows.drain() {
-            let handle = db.get_table_handle(table_id)?;
-            undo_row(&db.bp, &handle, row_id, txn_id)?;
-        }
-        self.pending_deltas.clear();
-        Ok(())
+        self.inner.abort_internal(self.db)
     }
 }
 
 impl Drop for Transaction<'_> {
     fn drop(&mut self) {
-        if !self.finished {
-            let _ = self.abort_internal();
+        if !self.inner.finished {
+            let _ = self.inner.abort_internal(self.db);
+        }
+    }
+}
+
+/// Owned Snapshot Isolation transaction handle holding `Arc<Database>` (for stateful sessions).
+/// Automatically aborts on `Drop` if uncommitted.
+pub struct OwnedTransaction {
+    db: Arc<Database>,
+    inner: TxnState,
+}
+
+impl OwnedTransaction {
+    #[inline]
+    pub fn txn_id(&self) -> TxnId {
+        self.inner.snapshot.own_txn_id
+    }
+
+    #[inline]
+    pub fn read_ts(&self) -> u64 {
+        self.inner.snapshot.read_ts
+    }
+
+    #[inline]
+    pub fn db(&self) -> &Arc<Database> {
+        &self.db
+    }
+
+    pub fn insert(&mut self, table_id: TableId, values: Vec<Value>) -> Result<RowId> {
+        self.insert_weighted(table_id, values, 1)
+    }
+
+    pub fn insert_weighted(
+        &mut self,
+        table_id: TableId,
+        values: Vec<Value>,
+        weight: Weight,
+    ) -> Result<RowId> {
+        self.inner
+            .insert_weighted(&self.db, table_id, values, weight)
+    }
+
+    pub fn get(&self, table_id: TableId, row_id: RowId) -> Result<Option<Row>> {
+        self.get_projected(table_id, row_id, None)
+    }
+
+    pub fn get_projected(
+        &self,
+        table_id: TableId,
+        row_id: RowId,
+        projection: Option<&[usize]>,
+    ) -> Result<Option<Row>> {
+        self.inner
+            .get_projected(&self.db, table_id, row_id, projection)
+    }
+
+    pub fn update(
+        &mut self,
+        table_id: TableId,
+        row_id: RowId,
+        updates: &[(usize, Value)],
+    ) -> Result<bool> {
+        self.inner.update(&self.db, table_id, row_id, updates)
+    }
+
+    pub fn add_weight(
+        &mut self,
+        table_id: TableId,
+        row_id: RowId,
+        delta_w: Weight,
+    ) -> Result<Option<Weight>> {
+        self.inner.add_weight(&self.db, table_id, row_id, delta_w)
+    }
+
+    pub fn delete(&mut self, table_id: TableId, row_id: RowId) -> Result<bool> {
+        self.inner.delete(&self.db, table_id, row_id)
+    }
+
+    pub fn scan_arrow(
+        &self,
+        table_id: TableId,
+        range: Range<RowId>,
+        projection: Option<&[usize]>,
+        include_row_id: bool,
+        include_weight: bool,
+    ) -> Result<Vec<ArrowPaxBatch>> {
+        self.inner.scan_arrow(
+            &self.db,
+            table_id,
+            range,
+            projection,
+            include_row_id,
+            include_weight,
+        )
+    }
+
+    pub fn scan_arrow_streaming(
+        &self,
+        table_id: TableId,
+        range: Range<RowId>,
+        projection: Option<&[usize]>,
+        include_row_id: bool,
+        include_weight: bool,
+        on_batch: impl FnMut(ArrowPaxBatch) -> Result<bool>,
+    ) -> Result<()> {
+        self.inner.scan_arrow_streaming(
+            &self.db,
+            table_id,
+            range,
+            projection,
+            include_row_id,
+            include_weight,
+            on_batch,
+        )
+    }
+
+    pub fn scan_all_arrow(
+        &self,
+        table_id: TableId,
+        projection: Option<&[usize]>,
+    ) -> Result<Vec<ArrowPaxBatch>> {
+        self.scan_arrow(table_id, RowId(0)..RowId(u64::MAX), projection, false, false)
+    }
+
+    pub fn commit(mut self) -> Result<u64> {
+        self.inner.commit(&self.db)
+    }
+
+    pub fn abort(mut self) -> Result<()> {
+        self.inner.abort_internal(&self.db)
+    }
+
+    /// Finish a read-only transaction without writing a WAL record.
+    /// Falls back to normal abort if any writes were performed.
+    pub fn finish_readonly(mut self) -> Result<()> {
+        if self.inner.finished {
+            return Ok(());
+        }
+        if !self.inner.written_rows.is_empty() {
+            return self.inner.abort_internal(&self.db);
+        }
+        self.inner.finished = true;
+        self.db.txn_mgr.finish_readonly(self.inner.snapshot.own_txn_id);
+        Ok(())
+    }
+}
+
+impl Drop for OwnedTransaction {
+    fn drop(&mut self) {
+        if !self.inner.finished {
+            let _ = self.inner.abort_internal(&self.db);
         }
     }
 }
