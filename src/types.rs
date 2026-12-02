@@ -51,6 +51,105 @@ pub struct RowId(pub u64);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct TableId(pub u32);
 
+/// Secondary index identifier in the catalog. `IndexId(0)` denotes "no index".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct IndexId(pub u32);
+
+impl IndexId {
+    pub const NONE: IndexId = IndexId(0);
+
+    #[inline]
+    pub fn is_none(self) -> bool {
+        self.0 == 0
+    }
+}
+
+/// Secondary B+ tree index definition persisted in the catalog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexDef {
+    pub index_id: IndexId,
+    pub table_id: TableId,
+    pub name: String,
+    pub column_indices: Vec<usize>,
+    pub unique: bool,
+    pub is_primary: bool,
+}
+
+impl IndexDef {
+    pub fn validate(&self, schema: &TableSchema) -> Result<()> {
+        if self.name.is_empty() {
+            return Err(Error::InvalidSchema("index name cannot be empty".into()));
+        }
+        if self.column_indices.is_empty() {
+            return Err(Error::InvalidSchema(
+                "index must reference at least one column".into(),
+            ));
+        }
+        if self.column_indices.len() > u16::MAX as usize {
+            return Err(Error::InvalidSchema("too many index columns".into()));
+        }
+        if self.is_primary && !self.unique {
+            return Err(Error::InvalidSchema(
+                "primary key index must be unique".into(),
+            ));
+        }
+        for (i, &col_idx) in self.column_indices.iter().enumerate() {
+            let col = schema.columns.get(col_idx).ok_or_else(|| {
+                Error::InvalidSchema(format!(
+                    "index '{}' column index {col_idx} out of bounds for table '{}'",
+                    self.name, schema.name
+                ))
+            })?;
+            if self.column_indices[..i].contains(&col_idx) {
+                return Err(Error::InvalidSchema(format!(
+                    "duplicate column '{}' in index '{}'",
+                    col.name, self.name
+                )));
+            }
+            if self.is_primary && col.nullable {
+                return Err(Error::InvalidSchema(format!(
+                    "primary key column '{}' in table '{}' must be NOT NULL",
+                    col.name, schema.name
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn encode(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.index_id.0.to_le_bytes());
+        out.extend_from_slice(&self.table_id.0.to_le_bytes());
+        encode_str(&self.name, out);
+        out.extend_from_slice(&(self.column_indices.len() as u16).to_le_bytes());
+        for &col_idx in &self.column_indices {
+            out.extend_from_slice(&(col_idx as u16).to_le_bytes());
+        }
+        out.push(u8::from(self.unique));
+        out.push(u8::from(self.is_primary));
+    }
+
+    pub fn decode(input: &mut &[u8]) -> Result<Self> {
+        let index_id = IndexId(read_u32(input)?);
+        let table_id = TableId(read_u32(input)?);
+        let name = decode_str(input)?;
+        let col_count = read_u16(input)? as usize;
+        let mut column_indices = Vec::with_capacity(col_count);
+        for _ in 0..col_count {
+            column_indices.push(usize::from(read_u16(input)?));
+        }
+        let unique = read_u8(input)? != 0;
+        let is_primary = read_u8(input)? != 0;
+        Ok(Self {
+            index_id,
+            table_id,
+            name,
+            column_indices,
+            unique,
+            is_primary,
+        })
+    }
+}
+
 /// Signed multiplicity weight for DBSP Z-sets (`+1` insert, `-1` delete, `0` absent).
 pub type Weight = i64;
 

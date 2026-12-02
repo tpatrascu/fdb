@@ -2,13 +2,15 @@
 //! and exact numeric join keys.
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use crate::error::Result;
+use crate::db::OwnedTransaction;
+use crate::error::{Error, Result};
+use crate::index::key::encode_scan_bounds;
 use crate::sql::binder::JoinKind;
 use crate::sql::expr::{BoundExpr, eval_expr, eval_predicate, sql_compare};
-use crate::sql::types::{SqlNumber, value_data_type};
-use crate::types::{DataType, OrdValue, Value};
+use crate::sql::types::{SqlNumber, coerce_value, numeric_comparison_pivot, value_data_type};
+use crate::types::{DataType, IndexId, OrdValue, RowId, TableId, Value};
 
 #[allow(clippy::too_many_arguments)]
 pub fn execute_hash_join(
@@ -123,6 +125,217 @@ pub fn execute_nested_loop_join(
             out.push(combined);
         }
     }
+    Ok(out)
+}
+
+/// Coerce a runtime value to an index column's exact `DataType` for equality probing.
+/// Returns `Ok(None)` if `val` is `NULL` or mathematically impossible to equal any value of `col_type`.
+pub(crate) fn coerce_index_eq_value(val: Value, col_type: DataType) -> Result<Option<Value>> {
+    if matches!(val, Value::Null) {
+        return Ok(None);
+    }
+    if matches!(
+        col_type,
+        DataType::Int32 | DataType::Int64 | DataType::UInt64 | DataType::Float32 | DataType::Float64
+    ) {
+        let Some((pivot, order)) = numeric_comparison_pivot(&val, col_type) else {
+            return Err(Error::SqlExec(format!(
+                "cannot compare {} and {}",
+                col_type.name(),
+                val.type_name()
+            )));
+        };
+        return Ok((order == Ordering::Equal).then_some(pivot));
+    }
+    if col_type == DataType::Timestamp {
+        return match val {
+            v @ Value::Timestamp(_) => Ok(Some(v)),
+            v @ Value::VarChar(_) => Ok(Some(coerce_value(v, DataType::Timestamp)?)),
+            other => Err(Error::SqlExec(format!(
+                "cannot compare TIMESTAMP and {}",
+                other.type_name()
+            ))),
+        };
+    }
+    if value_data_type(&val) == Some(col_type) {
+        Ok(Some(val))
+    } else {
+        Err(Error::SqlExec(format!(
+            "cannot compare {} and {}",
+            col_type.name(),
+            val.type_name()
+        )))
+    }
+}
+
+/// Coerce a runtime bound value to an index column's `DataType` for range scanning,
+/// preserving exact SQL inequality semantics across numeric types.
+pub(crate) fn coerce_index_range_bound(
+    val: Value,
+    inclusive: bool,
+    is_lower: bool,
+    col_type: DataType,
+) -> Result<Option<(Value, bool)>> {
+    if matches!(val, Value::Null) {
+        return Ok(None);
+    }
+    if matches!(
+        col_type,
+        DataType::Int32 | DataType::Int64 | DataType::UInt64 | DataType::Float32 | DataType::Float64
+    ) {
+        let Some((pivot, order)) = numeric_comparison_pivot(&val, col_type) else {
+            return Err(Error::SqlExec(format!(
+                "cannot compare {} and {}",
+                col_type.name(),
+                val.type_name()
+            )));
+        };
+        let eff_inclusive = if is_lower {
+            match order {
+                Ordering::Less => false,    // pivot < val => strictly > pivot
+                Ordering::Greater => true,  // pivot > val => >= pivot
+                Ordering::Equal => inclusive,
+            }
+        } else {
+            match order {
+                Ordering::Less => true,     // pivot < val => <= pivot
+                Ordering::Greater => false, // pivot > val => strictly < pivot
+                Ordering::Equal => inclusive,
+            }
+        };
+        return Ok(Some((pivot, eff_inclusive)));
+    }
+    if col_type == DataType::Timestamp {
+        let coerced = match val {
+            v @ Value::Timestamp(_) => v,
+            v @ Value::VarChar(_) => coerce_value(v, DataType::Timestamp)?,
+            other => {
+                return Err(Error::SqlExec(format!(
+                    "cannot compare TIMESTAMP and {}",
+                    other.type_name()
+                )));
+            }
+        };
+        return Ok(Some((coerced, inclusive)));
+    }
+    if value_data_type(&val) == Some(col_type) {
+        Ok(Some((val, inclusive)))
+    } else {
+        Err(Error::SqlExec(format!(
+            "cannot compare {} and {}",
+            col_type.name(),
+            val.type_name()
+        )))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn execute_index_nested_loop_join(
+    txn: &OwnedTransaction,
+    left_rows: Vec<Vec<Value>>,
+    kind: JoinKind,
+    right_width: usize,
+    right_table_id: TableId,
+    right_index_id: IndexId,
+    key_col_types: &[DataType],
+    probe_exprs: &[BoundExpr],
+    right_projection: &[usize],
+    right_include_row_id: bool,
+    right_include_weight: bool,
+    right_widen_exprs: &[BoundExpr],
+    right_filters: &[BoundExpr],
+    residual_on: Option<&BoundExpr>,
+    params: &[Value],
+) -> Result<Vec<Vec<Value>>> {
+    let mut out = Vec::new();
+    let mut probe_vals = Vec::with_capacity(probe_exprs.len());
+    let mut seen_rids: HashSet<RowId> = HashSet::new();
+
+    for l_row in left_rows {
+        probe_vals.clear();
+        let mut satisfiable = true;
+        for (expr, &col_type) in probe_exprs.iter().zip(key_col_types.iter()) {
+            let raw = eval_expr(expr, &l_row, params)?;
+            match coerce_index_eq_value(raw, col_type)? {
+                Some(v) => probe_vals.push(v),
+                None => {
+                    satisfiable = false;
+                    break;
+                }
+            }
+        }
+
+        let mut matched_any = false;
+        if satisfiable
+            && let Some((lower, upper)) = encode_scan_bounds(&probe_vals, None, None)
+        {
+            seen_rids.clear();
+            let mut candidate_rids = Vec::new();
+            txn.index_scan_range(right_index_id, &lower, upper.as_deref(), |rid| {
+                if seen_rids.insert(rid) {
+                    candidate_rids.push(rid);
+                }
+                Ok(true)
+            })?;
+
+            for rid in candidate_rids {
+                let Some(row) =
+                    txn.get_projected(right_table_id, rid, Some(right_projection))?
+                else {
+                    continue;
+                };
+                let mut compact = Vec::with_capacity(
+                    usize::from(right_include_row_id)
+                        + usize::from(right_include_weight)
+                        + row.values.len(),
+                );
+                if right_include_row_id {
+                    compact.push(Value::UInt64(row.row_id.0));
+                }
+                if right_include_weight {
+                    compact.push(Value::Int64(row.weight));
+                }
+                compact.extend(row.values);
+
+                let mut r_row = Vec::with_capacity(right_width);
+                for expr in right_widen_exprs {
+                    r_row.push(eval_expr(expr, &compact, params)?);
+                }
+
+                let mut right_ok = true;
+                for rf in right_filters {
+                    if !eval_predicate(rf, &r_row, params)? {
+                        right_ok = false;
+                        break;
+                    }
+                }
+                if !right_ok {
+                    continue;
+                }
+
+                let mut combined = Vec::with_capacity(l_row.len() + right_width);
+                combined.extend_from_slice(&l_row);
+                combined.extend(r_row);
+
+                let on_ok = match residual_on {
+                    Some(pred) => eval_predicate(pred, &combined, params)?,
+                    None => true,
+                };
+                if on_ok {
+                    matched_any = true;
+                    out.push(combined);
+                }
+            }
+        }
+
+        if !matched_any && kind == JoinKind::Left {
+            let mut combined = Vec::with_capacity(l_row.len() + right_width);
+            combined.extend(l_row);
+            combined.resize(combined.len() + right_width, Value::Null);
+            out.push(combined);
+        }
+    }
+
     Ok(out)
 }
 

@@ -1,0 +1,535 @@
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use fdb::index::key::encode_scan_bounds;
+use fdb::{ColumnDef, DataType, Database, DbConfig, Error, RowId, Value};
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "fdb_index_{tag}_{}_{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir
+}
+
+fn run_pax_inspect_verify(dir: &Path) {
+    let bin = env!("CARGO_BIN_EXE_pax-inspect");
+    let out = Command::new(bin)
+        .arg(dir)
+        .arg("verify")
+        .output()
+        .expect("failed to execute pax-inspect");
+    assert!(
+        out.status.success(),
+        "pax-inspect verify failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn secondary_index_multi_level_splits_composite_and_pax_inspect_verify() {
+    let dir = temp_dir("splits");
+    let cfg = DbConfig {
+        page_size: 8192,
+        buffer_pool_pages: 64,
+        sync_on_commit: false,
+        ..Default::default()
+    };
+
+    let (tid, idx_code, idx_cat_score) = {
+        let db = Database::open(&dir, cfg.clone()).unwrap();
+        let tid = db
+            .create_table(
+                "products",
+                vec![
+                    ColumnDef::new("code", DataType::VarChar, false),
+                    ColumnDef::new("category", DataType::Int32, false),
+                    ColumnDef::new("score", DataType::Int64, false),
+                    ColumnDef::new("payload", DataType::VarChar, false),
+                ],
+            )
+            .unwrap();
+        let idx_code = db
+            .create_index("idx_products_code", tid, vec![0], true)
+            .unwrap();
+        let idx_cat_score = db
+            .create_index("idx_products_cat_score", tid, vec![1, 2], false)
+            .unwrap();
+
+        // Insert 1,200 rows with wide-ish string keys on 8 KiB pages to force multi-level splits.
+        let mut txn = db.begin_txn();
+        for i in 0..1200i64 {
+            let code = format!("sku-{:05}-{}", i, "k".repeat(48));
+            let cat = (i % 7) as i32;
+            let score = (i * 13) % 500;
+            let payload = format!("item-{i}");
+            txn.insert(
+                tid,
+                vec![
+                    Value::VarChar(code),
+                    Value::Int32(cat),
+                    Value::Int64(score),
+                    Value::VarChar(payload),
+                ],
+            )
+            .unwrap();
+        }
+        txn.commit().unwrap();
+
+        // Duplicate unique key must fail cleanly.
+        let mut txn = db.begin_txn();
+        let dup = format!("sku-{:05}-{}", 42, "k".repeat(48));
+        assert!(matches!(
+            txn.insert(
+                tid,
+                vec![
+                    Value::VarChar(dup),
+                    Value::Int32(0),
+                    Value::Int64(0),
+                    Value::VarChar("dup".into()),
+                ],
+            ),
+            Err(Error::UniqueViolation { .. })
+        ));
+        txn.abort().unwrap();
+
+        // Verify composite range scan: category = 3 AND 100 <= score < 200
+        let txn = db.begin_txn();
+        let lo_val = Value::Int64(100);
+        let hi_val = Value::Int64(200);
+        let (lo, hi) = encode_scan_bounds(
+            &[Value::Int32(3)],
+            Some((&lo_val, true)),
+            Some((&hi_val, false)),
+        )
+        .unwrap();
+        let mut found = Vec::new();
+        txn.index_scan_range(idx_cat_score, &lo, hi.as_deref(), |rid| {
+            found.push(rid);
+            Ok(true)
+        })
+        .unwrap();
+        let expected_count = (0..1200i64)
+            .filter(|&i| {
+                (i % 7) == 3 && {
+                    let s = (i * 13) % 500;
+                    (100..200).contains(&s)
+                }
+            })
+            .count();
+        assert_eq!(found.len(), expected_count);
+        for rid in found {
+            let row = txn.get(tid, rid).unwrap().unwrap();
+            assert_eq!(row.values[1], Value::Int32(3));
+            let Value::Int64(s) = row.values[2] else {
+                panic!("expected i64");
+            };
+            assert!((100..200).contains(&s));
+        }
+
+        // Exact lookup via unique string index
+        let target_code = format!("sku-{:05}-{}", 999, "k".repeat(48));
+        let rids = txn
+            .index_get(idx_code, &[Value::VarChar(target_code.clone())])
+            .unwrap();
+        assert_eq!(rids.len(), 1);
+        let row = txn.get(tid, rids[0]).unwrap().unwrap();
+        assert_eq!(row.values[0], Value::VarChar(target_code));
+        assert_eq!(row.values[3], Value::VarChar("item-999".into()));
+
+        drop(txn);
+        db.checkpoint().unwrap();
+        (tid, idx_code, idx_cat_score)
+    };
+
+    run_pax_inspect_verify(&dir);
+
+    // Reopen and verify indexes survived checkpoint intact
+    {
+        let db = Database::open(&dir, cfg).unwrap();
+        let idxs = db.list_indexes(tid).unwrap();
+        assert_eq!(idxs.len(), 2);
+        let txn = db.begin_txn();
+        let target_code = format!("sku-{:05}-{}", 500, "k".repeat(48));
+        let rids = txn
+            .index_get(idx_code, &[Value::VarChar(target_code)])
+            .unwrap();
+        assert_eq!(rids.len(), 1);
+        assert_eq!(
+            txn.get(tid, rids[0]).unwrap().unwrap().values[3],
+            Value::VarChar("item-500".into())
+        );
+        let cat_rids = txn.index_get(idx_cat_score, &[Value::Int32(0)]).unwrap();
+        assert_eq!(cat_rids.len(), (0..1200).filter(|i| i % 7 == 0).count());
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn secondary_index_immune_to_pax_compaction_splits_and_alter_table() {
+    let dir = temp_dir("pax_immunity");
+    let cfg = DbConfig {
+        page_size: 8192,
+        buffer_pool_pages: 64,
+        sync_on_commit: false,
+        ..Default::default()
+    };
+
+    let db = Database::open(&dir, cfg).unwrap();
+    let tid = db
+        .create_table(
+            "docs",
+            vec![
+                ColumnDef::new("slug", DataType::VarChar, false),
+                ColumnDef::new("body", DataType::VarChar, false),
+            ],
+        )
+        .unwrap();
+    let idx_slug = db
+        .create_index("idx_docs_slug", tid, vec![0], true)
+        .unwrap();
+
+    // Insert 200 rows -> forces multiple PAX leaf splits on 8 KiB pages.
+    let mut rids = Vec::new();
+    {
+        let mut txn = db.begin_txn();
+        for i in 0..200 {
+            let rid = txn
+                .insert(
+                    tid,
+                    vec![
+                        Value::VarChar(format!("doc-{i:04}")),
+                        Value::VarChar(format!("v1-{}", "a".repeat(200))),
+                    ],
+                )
+                .unwrap();
+            rids.push(rid);
+        }
+        txn.commit().unwrap();
+    }
+
+    // Repeatedly update the non-indexed `body` column to force PAX compactions, splits, and overflow.
+    for round in 2..=5 {
+        let mut txn = db.begin_txn();
+        for (i, &rid) in rids.iter().enumerate() {
+            let body = if round == 4 && i % 20 == 0 {
+                format!("overflow-{round}-{i}-{}", "z".repeat(2500))
+            } else {
+                format!("v{round}-{i}-{}", "b".repeat(220))
+            };
+            txn.update(tid, rid, &[(1, Value::VarChar(body))]).unwrap();
+        }
+        txn.commit().unwrap();
+        db.vacuum(tid).unwrap();
+    }
+
+    // Lazy schema evolution: ADD COLUMN with default value
+    db.alter_table_add_column(
+        tid,
+        ColumnDef::new("tag", DataType::VarChar, false)
+            .with_default(Value::VarChar("general".into())),
+    )
+    .unwrap();
+
+    // Secondary index lookups must still resolve every single RowId accurately!
+    let txn = db.begin_txn();
+    for (i, &expected_rid) in rids.iter().enumerate() {
+        let slug = format!("doc-{i:04}");
+        let found = txn
+            .index_get(idx_slug, &[Value::VarChar(slug.clone())])
+            .unwrap();
+        assert_eq!(found, vec![expected_rid]);
+        let row = txn.get(tid, found[0]).unwrap().unwrap();
+        assert_eq!(row.values[0], Value::VarChar(slug));
+        assert!(matches!(&row.values[1], Value::VarChar(s) if s.starts_with("v5-")));
+        assert_eq!(row.values[2], Value::VarChar("general".into()));
+    }
+    drop(txn);
+    db.checkpoint().unwrap();
+    drop(db);
+
+    run_pax_inspect_verify(&dir);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn secondary_index_mvcc_snapshot_recheck_abort_and_vacuum() {
+    let dir = temp_dir("mvcc_vacuum");
+    let cfg = DbConfig {
+        page_size: 8192,
+        sync_on_commit: false,
+        ..Default::default()
+    };
+    let db = Database::open(&dir, cfg).unwrap();
+    let tid = db
+        .create_table(
+            "users",
+            vec![
+                ColumnDef::new("email", DataType::VarChar, false),
+                ColumnDef::new("score", DataType::Int64, false),
+            ],
+        )
+        .unwrap();
+    let idx_email = db
+        .create_index("idx_users_email", tid, vec![0], true)
+        .unwrap();
+    let idx_score = db
+        .create_index("idx_users_score", tid, vec![1], false)
+        .unwrap();
+
+    let rid = {
+        let mut t = db.begin_txn();
+        let rid = t
+            .insert(
+                tid,
+                vec![Value::VarChar("alice@old".into()), Value::Int64(10)],
+            )
+            .unwrap();
+        t.commit().unwrap();
+        rid
+    };
+
+    // Snapshot S1 sees old email & score
+    let s1 = db.begin_txn();
+
+    // Writer commits update changing both indexed columns
+    {
+        let mut w = db.begin_txn();
+        w.update(
+            tid,
+            rid,
+            &[
+                (0, Value::VarChar("alice@new".into())),
+                (1, Value::Int64(90)),
+            ],
+        )
+        .unwrap();
+        w.commit().unwrap();
+    }
+
+    // Aborted insert must not leak into index
+    {
+        let mut aborted = db.begin_txn();
+        let _ = aborted
+            .insert(
+                tid,
+                vec![Value::VarChar("ghost@none".into()), Value::Int64(50)],
+            )
+            .unwrap();
+        aborted.abort().unwrap();
+    }
+
+    // S1 sees old version when looking up old key, and rejects new key upon MVCC recheck
+    let s1_old_rids = s1
+        .index_get(idx_email, &[Value::VarChar("alice@old".into())])
+        .unwrap();
+    assert_eq!(s1_old_rids, vec![rid]);
+    assert_eq!(
+        s1.get(tid, s1_old_rids[0]).unwrap().unwrap().values[0],
+        Value::VarChar("alice@old".into())
+    );
+    let s1_new_rids = s1
+        .index_get(idx_email, &[Value::VarChar("alice@new".into())])
+        .unwrap();
+    assert_eq!(s1_new_rids, vec![rid]);
+    // MVCC recheck sees `alice@old != alice@new`!
+    assert_eq!(
+        s1.get(tid, s1_new_rids[0]).unwrap().unwrap().values[0],
+        Value::VarChar("alice@old".into())
+    );
+    // Ghost aborted entry was cleaned on abort
+    assert!(
+        s1.index_get(idx_email, &[Value::VarChar("ghost@none".into())])
+            .unwrap()
+            .is_empty()
+    );
+
+    // Vacuum while S1 is active must NOT reclaim old version or old index entries!
+    let stats_while_active = db.vacuum(tid).unwrap();
+    assert_eq!(stats_while_active.index_entries_reclaimed, 0);
+    assert_eq!(
+        s1.index_get(idx_email, &[Value::VarChar("alice@old".into())])
+            .unwrap(),
+        vec![rid]
+    );
+    drop(s1);
+
+    // Once S1 closes, vacuum reclaims the dead PAX version AND dead index entries!
+    let stats_after = db.vacuum(tid).unwrap();
+    assert!(
+        stats_after.index_entries_reclaimed >= 2,
+        "expected >= 2 dead index entries reclaimed (old email + old score), got {}",
+        stats_after.index_entries_reclaimed
+    );
+
+    let s2 = db.begin_txn();
+    assert!(
+        s2.index_get(idx_email, &[Value::VarChar("alice@old".into())])
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        s2.index_get(idx_email, &[Value::VarChar("alice@new".into())])
+            .unwrap(),
+        vec![rid]
+    );
+    assert!(
+        s2.index_get(idx_score, &[Value::Int64(10)])
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        s2.index_get(idx_score, &[Value::Int64(90)]).unwrap(),
+        vec![rid]
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn secondary_index_crash_recovery_without_checkpoint_and_drop_reclamation() {
+    let dir = temp_dir("recovery");
+    let cfg = DbConfig {
+        page_size: 8192,
+        buffer_pool_pages: 32,
+        sync_on_commit: true,
+        ..Default::default()
+    };
+
+    let (tid, idx_keep) = {
+        let db = Database::open(&dir, cfg.clone()).unwrap();
+        let tid = db
+            .create_table(
+                "orders",
+                vec![
+                    ColumnDef::new("order_no", DataType::Int64, false),
+                    ColumnDef::new("customer", DataType::VarChar, false),
+                ],
+            )
+            .unwrap();
+        let idx_keep = db.create_index("idx_order_no", tid, vec![0], true).unwrap();
+        let _idx_temp = db
+            .create_index("idx_customer_tmp", tid, vec![1], false)
+            .unwrap();
+
+        let mut txn = db.begin_txn();
+        for i in 0..400i64 {
+            txn.insert(
+                tid,
+                vec![
+                    Value::Int64(i),
+                    Value::VarChar(format!("cust-{:04}-{}", i % 50, "c".repeat(32))),
+                ],
+            )
+            .unwrap();
+        }
+        txn.commit().unwrap();
+
+        // Drop one index without checkpointing -> WAL DropIndex + IndexTreeSplit + IndexInsert replay
+        db.drop_index("idx_customer_tmp").unwrap();
+
+        // Also insert another batch after drop without checkpointing
+        let mut txn = db.begin_txn();
+        for i in 400..500i64 {
+            txn.insert(
+                tid,
+                vec![Value::Int64(i), Value::VarChar(format!("cust-{i:04}"))],
+            )
+            .unwrap();
+        }
+        txn.commit().unwrap();
+
+        // Simulate crash (drop without checkpoint)
+        (tid, idx_keep)
+    };
+
+    // Reopen -> runs WAL recovery!
+    {
+        let db = Database::open(&dir, cfg.clone()).unwrap();
+        assert!(!db.index_exists("idx_customer_tmp"));
+        assert!(db.index_exists("idx_order_no"));
+        let txn = db.begin_txn();
+        for i in [0i64, 199, 399, 400, 499] {
+            let rids = txn.index_get(idx_keep, &[Value::Int64(i)]).unwrap();
+            assert_eq!(rids.len(), 1, "missing recovered key {i}");
+            let row = txn.get(tid, rids[0]).unwrap().unwrap();
+            assert_eq!(row.values[0], Value::Int64(i));
+        }
+        drop(txn);
+        db.checkpoint().unwrap();
+    }
+    run_pax_inspect_verify(&dir);
+
+    // Drop the entire table (with its remaining secondary index) and reopen
+    {
+        let db = Database::open(&dir, cfg.clone()).unwrap();
+        db.drop_table("orders").unwrap();
+        // Drop without checkpoint -> WAL DropTable recovery must reclaim table + index pages
+    }
+    {
+        let db = Database::open(&dir, cfg).unwrap();
+        assert!(!db.table_exists("orders"));
+        assert!(!db.index_exists("idx_order_no"));
+        assert!(db.all_indexes().is_empty());
+        db.checkpoint().unwrap();
+    }
+    run_pax_inspect_verify(&dir);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn secondary_index_unique_nulls_and_cross_txn_write_conflict() {
+    let dir = temp_dir("unique_nulls");
+    let db = Database::open(&dir, DbConfig::default()).unwrap();
+    let tid = db
+        .create_table(
+            "profiles",
+            vec![ColumnDef::new("handle", DataType::VarChar, true)],
+        )
+        .unwrap();
+    let _idx = db.create_index("idx_handle", tid, vec![0], true).unwrap();
+
+    // Multiple NULLs are distinct in UNIQUE indexes
+    {
+        let mut t = db.begin_txn();
+        t.insert(tid, vec![Value::Null]).unwrap();
+        t.insert(tid, vec![Value::Null]).unwrap();
+        t.commit().unwrap();
+    }
+
+    // Two concurrent transactions inserting the same unique non-NULL key: second gets WriteConflict
+    let mut t1 = db.begin_txn();
+    let mut t2 = db.begin_txn();
+    t1.insert(tid, vec![Value::VarChar("ada".into())]).unwrap();
+    assert!(matches!(
+        t2.insert(tid, vec![Value::VarChar("ada".into())]),
+        Err(Error::WriteConflict { .. })
+    ));
+    t1.commit().unwrap();
+    // Even after t1 commits, t2's older snapshot still gets WriteConflict
+    assert!(matches!(
+        t2.insert(tid, vec![Value::VarChar("ada".into())]),
+        Err(Error::WriteConflict { .. })
+    ));
+    t2.abort().unwrap();
+
+    // A fresh snapshot sees t1's committed row -> UniqueViolation
+    let mut t3 = db.begin_txn();
+    assert!(matches!(
+        t3.insert(tid, vec![Value::VarChar("ada".into())]),
+        Err(Error::UniqueViolation { .. })
+    ));
+    // And t3 is still usable after a clean UniqueViolation!
+    let r = t3
+        .insert(tid, vec![Value::VarChar("grace".into())])
+        .unwrap();
+    assert!(r > RowId(0));
+    t3.commit().unwrap();
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

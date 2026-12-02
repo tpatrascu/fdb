@@ -131,6 +131,20 @@ impl SqlSession {
         for (name, registration_id) in &stmt.view_stamps {
             prepared_view(&self.db, name, *registration_id)?;
         }
+        for &(iid, expected_tid) in &stmt.index_stamps {
+            let def = self.db.index_def(iid).map_err(|_| {
+                Error::SqlExec(format!(
+                    "prepared statement invalidated: index id {} no longer exists",
+                    iid.0
+                ))
+            })?;
+            if def.table_id != expected_tid {
+                return Err(Error::SqlExec(format!(
+                    "prepared statement invalidated: index '{}' no longer belongs to table {}",
+                    def.name, expected_tid.0
+                )));
+            }
+        }
         execute_plan(&self.db, &mut self.active_txn, &stmt.plan, params)
     }
 }

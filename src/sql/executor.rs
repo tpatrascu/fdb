@@ -9,12 +9,19 @@ use crate::db::{Database, OwnedTransaction};
 use crate::dbsp::view::RegisteredView;
 use crate::error::{Error, Result};
 use crate::exec::ColumnPredicate;
+use crate::index::key::encode_scan_bounds;
 use crate::sql::SqlResult;
-use crate::sql::binder::{AggKind, BoundAggregate, BoundOrderBy, BoundReturning};
+use crate::sql::binder::{
+    AggKind, BoundAggregate, BoundConflictAction, BoundConflictTarget, BoundOnConflict,
+    BoundOrderBy, BoundReturning,
+};
 use crate::sql::expr::{
     BoundExpr, eval_expr, eval_predicate, sql_compare, try_to_column_predicate,
 };
-use crate::sql::join::{execute_hash_join, execute_nested_loop_join};
+use crate::sql::join::{
+    coerce_index_eq_value, coerce_index_range_bound, execute_hash_join,
+    execute_index_nested_loop_join, execute_nested_loop_join,
+};
 use crate::sql::planner::{PhysicalPlan, QueryNode, RowIdBounds};
 use crate::sql::types::{
     ColumnMeta, append_record_batch_rows, coerce_value, format_value, numeric_comparison_pivot,
@@ -150,6 +157,7 @@ pub fn execute_plan(
         PhysicalPlan::CreateTable {
             name,
             columns,
+            indexes,
             if_not_exists,
         } => {
             ensure_no_open_txn(active_txn, "CREATE TABLE")?;
@@ -166,9 +174,96 @@ pub fn execute_plan(
                     "a materialized view named '{name}' already exists"
                 )));
             }
-            db.create_table(name.clone(), columns.clone())?;
+            if indexes.is_empty() {
+                db.create_table(name.clone(), columns.clone())?;
+            } else {
+                let specs = indexes
+                    .iter()
+                    .map(|idx| {
+                        (
+                            idx.name.clone(),
+                            idx.column_indices.clone(),
+                            idx.unique,
+                            idx.is_primary,
+                        )
+                    })
+                    .collect();
+                db.create_table_with_indexes(name.clone(), columns.clone(), specs)?;
+            }
             Ok(SqlResult::CommandOk {
                 tag: "CREATE TABLE".into(),
+            })
+        }
+        PhysicalPlan::CreateIndex {
+            name,
+            table_id,
+            column_indices,
+            unique,
+            if_not_exists,
+            ..
+        } => {
+            ensure_no_open_txn(active_txn, "CREATE INDEX")?;
+            if db.index_exists(name) {
+                if *if_not_exists {
+                    return Ok(SqlResult::CommandOk {
+                        tag: "CREATE INDEX".into(),
+                    });
+                }
+                return Err(Error::IndexAlreadyExists(name.clone()));
+            }
+            db.create_index(name.clone(), *table_id, column_indices.clone(), *unique)?;
+            Ok(SqlResult::CommandOk {
+                tag: "CREATE INDEX".into(),
+            })
+        }
+        PhysicalPlan::DropIndex { name, if_exists } => {
+            ensure_no_open_txn(active_txn, "DROP INDEX")?;
+            if !db.index_exists(name) {
+                if *if_exists {
+                    return Ok(SqlResult::CommandOk {
+                        tag: "DROP INDEX".into(),
+                    });
+                }
+                return Err(Error::IndexNotFound(name.clone()));
+            }
+            db.drop_index(name)?;
+            Ok(SqlResult::CommandOk {
+                tag: "DROP INDEX".into(),
+            })
+        }
+        PhysicalPlan::ShowIndexes { table_name } => {
+            let defs = match table_name {
+                Some(tname) => {
+                    let tid = db.table_id(tname)?;
+                    db.list_indexes(tid)?
+                }
+                None => db.all_indexes(),
+            };
+            let mut rows = Vec::with_capacity(defs.len());
+            for def in defs {
+                let schema = db.table_schema(def.table_id)?;
+                let col_names: Vec<&str> = def
+                    .column_indices
+                    .iter()
+                    .filter_map(|&idx| schema.columns.get(idx).map(|c| c.name.as_str()))
+                    .collect();
+                rows.push(vec![
+                    Value::VarChar(def.name),
+                    Value::VarChar(schema.name),
+                    Value::VarChar(col_names.join(", ")),
+                    Value::Bool(def.unique),
+                    Value::Bool(def.is_primary),
+                ]);
+            }
+            Ok(SqlResult::Query {
+                columns: vec![
+                    ColumnMeta::new("index_name", DataType::VarChar, false),
+                    ColumnMeta::new("table_name", DataType::VarChar, false),
+                    ColumnMeta::new("columns", DataType::VarChar, false),
+                    ColumnMeta::new("unique", DataType::Bool, false),
+                    ColumnMeta::new("primary", DataType::Bool, false),
+                ],
+                rows,
             })
         }
         PhysicalPlan::AlterTableAddColumn {
@@ -394,46 +489,66 @@ fn execute_write_plan(
             schema,
             col_mapping,
             rows,
+            on_conflict,
             returning,
             ..
         } => {
-            let mut inserted = 0u64;
+            let mut affected = 0u64;
             let mut ret_rows = Vec::new();
+            let mut updated_in_stmt = HashSet::new();
             for expr_row in rows {
                 let mut evaled = Vec::with_capacity(expr_row.len());
                 for e in expr_row {
                     evaled.push(eval_expr(e, &[], params)?);
                 }
                 let values = build_insert_row(schema, col_mapping, &evaled)?;
-                let row_id = txn.insert(*table_id, values.clone())?;
-                inserted += 1;
-                if let Some(ret) = returning {
-                    ret_rows.push(eval_returning_row(ret, values, row_id, 1, params)?);
-                }
+                execute_insert_or_upsert_row(
+                    db,
+                    txn,
+                    *table_id,
+                    schema,
+                    values,
+                    on_conflict.as_ref(),
+                    returning.as_ref(),
+                    params,
+                    &mut updated_in_stmt,
+                    &mut affected,
+                    &mut ret_rows,
+                )?;
             }
-            finish_dml_result(inserted, returning.as_ref(), ret_rows)
+            finish_dml_result(affected, returning.as_ref(), ret_rows)
         }
         PhysicalPlan::InsertSelect {
             table_id,
             schema,
             col_mapping,
             input,
+            on_conflict,
             returning,
             ..
         } => {
             // Materialize SELECT first so `INSERT INTO t SELECT * FROM t` never loops forever.
             let src_rows = eval_query_node(db, txn, input, params)?;
-            let mut inserted = 0u64;
+            let mut affected = 0u64;
             let mut ret_rows = Vec::new();
+            let mut updated_in_stmt = HashSet::new();
             for src in src_rows {
                 let values = build_insert_row(schema, col_mapping, &src)?;
-                let row_id = txn.insert(*table_id, values.clone())?;
-                inserted += 1;
-                if let Some(ret) = returning {
-                    ret_rows.push(eval_returning_row(ret, values, row_id, 1, params)?);
-                }
+                execute_insert_or_upsert_row(
+                    db,
+                    txn,
+                    *table_id,
+                    schema,
+                    values,
+                    on_conflict.as_ref(),
+                    returning.as_ref(),
+                    params,
+                    &mut updated_in_stmt,
+                    &mut affected,
+                    &mut ret_rows,
+                )?;
             }
-            finish_dml_result(inserted, returning.as_ref(), ret_rows)
+            finish_dml_result(affected, returning.as_ref(), ret_rows)
         }
         PhysicalPlan::PointUpdate {
             table_id,
@@ -594,6 +709,115 @@ fn execute_write_plan(
             finish_dml_result(deleted_count, returning.as_ref(), ret_rows)
         }
         _ => unreachable!(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_insert_or_upsert_row(
+    db: &Database,
+    txn: &mut OwnedTransaction,
+    table_id: crate::types::TableId,
+    schema: &TableSchema,
+    values: Vec<Value>,
+    on_conflict: Option<&BoundOnConflict>,
+    returning: Option<&BoundReturning>,
+    params: &[Value],
+    updated_in_stmt: &mut HashSet<RowId>,
+    affected: &mut u64,
+    ret_rows: &mut Vec<Vec<Value>>,
+) -> Result<()> {
+    let Some(oc) = on_conflict else {
+        let row_id = txn.insert(table_id, values.clone())?;
+        *affected += 1;
+        if let Some(ret) = returning {
+            ret_rows.push(eval_returning_row(ret, values, row_id, 1, params)?);
+        }
+        return Ok(());
+    };
+
+    let conflict_row_id = match &oc.target {
+        BoundConflictTarget::Index {
+            index_id,
+            column_indices,
+        } => {
+            let key_vals: Vec<Value> = column_indices.iter().map(|&i| values[i].clone()).collect();
+            txn.find_unique_conflict(*index_id, &key_vals)?
+        }
+        BoundConflictTarget::AnyUnique => {
+            let mut found = None;
+            for idx in db.list_indexes(table_id)? {
+                if !idx.unique {
+                    continue;
+                }
+                let key_vals: Vec<Value> = idx
+                    .column_indices
+                    .iter()
+                    .map(|&i| values[i].clone())
+                    .collect();
+                if let Some(rid) = txn.find_unique_conflict(idx.index_id, &key_vals)? {
+                    found = Some(rid);
+                    break;
+                }
+            }
+            found
+        }
+    };
+
+    let Some(conflict_rid) = conflict_row_id else {
+        let row_id = txn.insert(table_id, values.clone())?;
+        updated_in_stmt.insert(row_id);
+        *affected += 1;
+        if let Some(ret) = returning {
+            ret_rows.push(eval_returning_row(ret, values, row_id, 1, params)?);
+        }
+        return Ok(());
+    };
+
+    match &oc.action {
+        BoundConflictAction::DoNothing => Ok(()),
+        BoundConflictAction::DoUpdate {
+            assignments,
+            selection,
+        } => {
+            if updated_in_stmt.contains(&conflict_rid) {
+                return Err(Error::SqlExec(
+                    "ON CONFLICT DO UPDATE command cannot affect row a second time".into(),
+                ));
+            }
+            let Some(existing) = txn.get(table_id, conflict_rid)? else {
+                return Err(Error::SqlExec(
+                    "conflicting row is no longer visible during ON CONFLICT DO UPDATE".into(),
+                ));
+            };
+            let weight = existing.weight;
+            let mut combined = Vec::with_capacity(schema.columns.len() * 2 + 2);
+            combined.extend_from_slice(&existing.values);
+            combined.push(Value::UInt64(conflict_rid.0));
+            combined.push(Value::Int64(weight));
+            combined.extend_from_slice(&values);
+
+            if let Some(pred) = selection
+                && !eval_predicate(pred, &combined, params)?
+            {
+                return Ok(());
+            }
+
+            let updates = eval_assignments(schema, assignments, &combined, params)?;
+            let updated = txn.update(table_id, conflict_rid, &updates)?;
+            if !updated {
+                return Ok(());
+            }
+            updated_in_stmt.insert(conflict_rid);
+            *affected += 1;
+            if let Some(ret) = returning {
+                let mut new_vals = existing.values;
+                for (cidx, val) in updates {
+                    new_vals[cidx] = val;
+                }
+                ret_rows.push(eval_returning_row(ret, new_vals, conflict_rid, weight, params)?);
+            }
+            Ok(())
+        }
     }
 }
 
@@ -840,6 +1064,108 @@ fn eval_query_node(
             Ok(out)
         }
 
+        QueryNode::IndexScan {
+            table_id,
+            index_id,
+            key_col_types,
+            eq_prefix,
+            range_lower,
+            range_upper,
+            projection,
+            include_row_id,
+            include_weight,
+            filters,
+            limit_hint,
+            ..
+        } => {
+            let max_rows = limit_hint
+                .as_ref()
+                .map(|e| eval_usize_limit(e, params, "LIMIT"))
+                .transpose()?;
+            if max_rows == Some(0) {
+                return Ok(Vec::new());
+            }
+
+            let mut eq_vals = Vec::with_capacity(eq_prefix.len());
+            for (expr, &col_type) in eq_prefix.iter().zip(key_col_types.iter()) {
+                let raw = eval_expr(expr, &[], params)?;
+                let Some(val) = coerce_index_eq_value(raw, col_type)? else {
+                    return Ok(Vec::new());
+                };
+                eq_vals.push(val);
+            }
+
+            let range_col_type = key_col_types.get(eq_prefix.len()).copied();
+            let lo_bound = match (range_lower, range_col_type) {
+                (Some((expr, incl)), Some(col_type)) => {
+                    let raw = eval_expr(expr, &[], params)?;
+                    let Some(bound) = coerce_index_range_bound(raw, *incl, true, col_type)? else {
+                        return Ok(Vec::new());
+                    };
+                    Some(bound)
+                }
+                _ => None,
+            };
+            let hi_bound = match (range_upper, range_col_type) {
+                (Some((expr, incl)), Some(col_type)) => {
+                    let raw = eval_expr(expr, &[], params)?;
+                    let Some(bound) = coerce_index_range_bound(raw, *incl, false, col_type)? else {
+                        return Ok(Vec::new());
+                    };
+                    Some(bound)
+                }
+                _ => None,
+            };
+
+            let Some((lower, upper)) = encode_scan_bounds(
+                &eq_vals,
+                lo_bound.as_ref().map(|(v, i)| (v, *i)),
+                hi_bound.as_ref().map(|(v, i)| (v, *i)),
+            ) else {
+                return Ok(Vec::new());
+            };
+
+            let mut out = Vec::new();
+            let mut seen_rids: HashSet<RowId> = HashSet::new();
+            txn.index_scan_range(*index_id, &lower, upper.as_deref(), |rid| {
+                if !seen_rids.insert(rid) {
+                    return Ok(true);
+                }
+                let Some(row) = txn.get_projected(*table_id, rid, Some(projection.as_slice()))?
+                else {
+                    return Ok(true);
+                };
+                let mut compact = Vec::with_capacity(
+                    usize::from(*include_row_id)
+                        + usize::from(*include_weight)
+                        + row.values.len(),
+                );
+                if *include_row_id {
+                    compact.push(Value::UInt64(row.row_id.0));
+                }
+                if *include_weight {
+                    compact.push(Value::Int64(row.weight));
+                }
+                compact.extend(row.values);
+
+                // Always evaluate filters (includes MVCC recheck of indexed columns!).
+                for f in filters {
+                    if !eval_predicate(f, &compact, params)? {
+                        return Ok(true);
+                    }
+                }
+                out.push(compact);
+                if let Some(lim) = max_rows
+                    && out.len() >= lim
+                {
+                    return Ok(false);
+                }
+                Ok(true)
+            })?;
+
+            Ok(out)
+        }
+
         QueryNode::ViewScan {
             view_name,
             registration_id,
@@ -911,6 +1237,42 @@ fn eval_query_node(
                 *right_width,
                 left_keys,
                 right_keys,
+                residual_on.as_ref(),
+                params,
+            )
+        }
+
+        QueryNode::IndexNestedLoopJoin {
+            left,
+            kind,
+            right_width,
+            right_table_id,
+            right_index_id,
+            key_col_types,
+            probe_exprs,
+            right_projection,
+            right_include_row_id,
+            right_include_weight,
+            right_widen_exprs,
+            right_filters,
+            residual_on,
+            ..
+        } => {
+            let l_rows = eval_query_node(db, txn, left, params)?;
+            execute_index_nested_loop_join(
+                txn,
+                l_rows,
+                *kind,
+                *right_width,
+                *right_table_id,
+                *right_index_id,
+                key_col_types,
+                probe_exprs,
+                right_projection,
+                *right_include_row_id,
+                *right_include_weight,
+                right_widen_exprs,
+                right_filters,
                 residual_on.as_ref(),
                 params,
             )

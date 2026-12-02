@@ -3,8 +3,8 @@
 use crate::checksum::crc32c;
 use crate::error::{Error, Result};
 use crate::types::{
-    Lsn, PageId, RowId, TableId, TxnId, Value, Weight, decode_bytes, decode_values, encode_bytes,
-    encode_values, read_i64, read_u16, read_u32, read_u64,
+    IndexId, Lsn, PageId, RowId, TableId, TxnId, Value, Weight, decode_bytes, decode_values,
+    encode_bytes, encode_values, read_i64, read_u16, read_u32, read_u64,
 };
 
 pub const WAL_MAGIC: u32 = 0x5741_4C31; // "WAL1"
@@ -26,6 +26,10 @@ pub enum WalRecordType {
     TreeSplit = 11,
     UpdateColumns = 12,
     DropTable = 13,
+    IndexInsert = 14,
+    IndexDelete = 15,
+    IndexTreeSplit = 16,
+    DropIndex = 17,
 }
 
 impl WalRecordType {
@@ -44,6 +48,10 @@ impl WalRecordType {
             11 => Ok(WalRecordType::TreeSplit),
             12 => Ok(WalRecordType::UpdateColumns),
             13 => Ok(WalRecordType::DropTable),
+            14 => Ok(WalRecordType::IndexInsert),
+            15 => Ok(WalRecordType::IndexDelete),
+            16 => Ok(WalRecordType::IndexTreeSplit),
+            17 => Ok(WalRecordType::DropIndex),
             _ => Err(Error::CorruptWal {
                 offset,
                 reason: format!("unknown WAL record type {v}"),
@@ -114,6 +122,31 @@ pub enum WalRecord {
         pages: Vec<PageId>,
         catalog_image: Vec<u8>,
     },
+    IndexInsert {
+        table_id: TableId,
+        index_id: IndexId,
+        page_id: PageId,
+        key: Vec<u8>,
+    },
+    IndexDelete {
+        table_id: TableId,
+        index_id: IndexId,
+        page_id: PageId,
+        key: Vec<u8>,
+    },
+    IndexTreeSplit {
+        table_id: TableId,
+        index_id: IndexId,
+        new_root: PageId,
+        pages: Vec<(PageId, Vec<u8>)>,
+    },
+    DropIndex {
+        table_id: TableId,
+        index_id: IndexId,
+        /// Unique index pages in ascending order.
+        pages: Vec<PageId>,
+        catalog_image: Vec<u8>,
+    },
     TxnCommit {
         txn_id: TxnId,
         commit_ts: u64,
@@ -150,6 +183,10 @@ impl WalRecord {
             WalRecord::TreeSplit { .. } => WalRecordType::TreeSplit,
             WalRecord::UpdateColumns { .. } => WalRecordType::UpdateColumns,
             WalRecord::DropTable { .. } => WalRecordType::DropTable,
+            WalRecord::IndexInsert { .. } => WalRecordType::IndexInsert,
+            WalRecord::IndexDelete { .. } => WalRecordType::IndexDelete,
+            WalRecord::IndexTreeSplit { .. } => WalRecordType::IndexTreeSplit,
+            WalRecord::DropIndex { .. } => WalRecordType::DropIndex,
             WalRecord::TxnCommit { .. } => WalRecordType::TxnCommit,
             WalRecord::TxnAbort { .. } => WalRecordType::TxnAbort,
             WalRecord::Checkpoint { .. } => WalRecordType::Checkpoint,
@@ -168,6 +205,10 @@ impl WalRecord {
             WalRecord::TreeSplit { .. } => "TreeSplit",
             WalRecord::UpdateColumns { .. } => "UpdateColumns",
             WalRecord::DropTable { .. } => "DropTable",
+            WalRecord::IndexInsert { .. } => "IndexInsert",
+            WalRecord::IndexDelete { .. } => "IndexDelete",
+            WalRecord::IndexTreeSplit { .. } => "IndexTreeSplit",
+            WalRecord::DropIndex { .. } => "DropIndex",
             WalRecord::TxnCommit { .. } => "TxnCommit",
             WalRecord::TxnAbort { .. } => "TxnAbort",
             WalRecord::Checkpoint { .. } => "Checkpoint",
@@ -287,25 +328,50 @@ impl WalRecord {
             } => {
                 out.extend_from_slice(&table_id.0.to_le_bytes());
                 encode_bytes(catalog_image, out);
-                // A bitmap bounds the frame size for dense drops even when a
-                // fixed-width page list would exceed the u32 WAL payload length.
-                let max_page = pages.last().map_or(0, |id| id.0 as usize);
-                let bitmap_len = max_page / 8 + 1;
-                if pages.len() <= bitmap_len / 4 {
-                    out.push(0);
-                    out.extend_from_slice(&(pages.len() as u32).to_le_bytes());
-                    for page_id in pages {
-                        out.extend_from_slice(&page_id.0.to_le_bytes());
-                    }
-                } else {
-                    out.push(1);
-                    let start = out.len();
-                    out.resize(start + bitmap_len, 0);
-                    for page_id in pages {
-                        let id = page_id.0 as usize;
-                        out[start + id / 8] |= 1 << (id % 8);
-                    }
+                encode_drop_page_list(pages, out);
+            }
+            WalRecord::IndexInsert {
+                table_id,
+                index_id,
+                page_id,
+                key,
+            }
+            | WalRecord::IndexDelete {
+                table_id,
+                index_id,
+                page_id,
+                key,
+            } => {
+                out.extend_from_slice(&table_id.0.to_le_bytes());
+                out.extend_from_slice(&index_id.0.to_le_bytes());
+                out.extend_from_slice(&page_id.0.to_le_bytes());
+                encode_bytes(key, out);
+            }
+            WalRecord::IndexTreeSplit {
+                table_id,
+                index_id,
+                new_root,
+                pages,
+            } => {
+                out.extend_from_slice(&table_id.0.to_le_bytes());
+                out.extend_from_slice(&index_id.0.to_le_bytes());
+                out.extend_from_slice(&new_root.0.to_le_bytes());
+                out.extend_from_slice(&(pages.len() as u32).to_le_bytes());
+                for (page_id, image) in pages {
+                    out.extend_from_slice(&page_id.0.to_le_bytes());
+                    encode_bytes(image, out);
                 }
+            }
+            WalRecord::DropIndex {
+                table_id,
+                index_id,
+                pages,
+                catalog_image,
+            } => {
+                out.extend_from_slice(&table_id.0.to_le_bytes());
+                out.extend_from_slice(&index_id.0.to_le_bytes());
+                encode_bytes(catalog_image, out);
+                encode_drop_page_list(pages, out);
             }
             WalRecord::TxnCommit { txn_id, commit_ts } => {
                 out.extend_from_slice(&txn_id.0.to_le_bytes());
@@ -475,52 +541,81 @@ impl WalRecord {
             WalRecordType::DropTable => {
                 let table_id = TableId(read_u32(&mut input).map_err(map_err)?);
                 let catalog_image = decode_bytes(&mut input).map_err(map_err)?;
-                let invalid = |reason: &str| Error::CorruptWal {
-                    offset,
-                    reason: reason.into(),
-                };
-                let (&encoding, mut page_bytes) = input
-                    .split_first()
-                    .ok_or_else(|| invalid("missing drop page encoding"))?;
-                let mut pages = Vec::new();
-                match encoding {
-                    0 => {
-                        let count = read_u32(&mut page_bytes).map_err(map_err)? as usize;
-                        if !page_bytes.len().is_multiple_of(4) || count != page_bytes.len() / 4 {
-                            return Err(invalid("invalid drop page count"));
-                        }
-                        let mut previous = PageId::CATALOG;
-                        for _ in 0..count {
-                            let page_id = PageId(read_u32(&mut page_bytes).map_err(map_err)?);
-                            if page_id <= previous {
-                                return Err(invalid("drop page ids must be ascending and unique"));
-                            }
-                            pages.push(page_id);
-                            previous = page_id;
-                        }
-                    }
-                    1 => {
-                        if page_bytes.len() > u32::MAX as usize / 8 + 1
-                            || page_bytes.first().is_none_or(|first| first & 0b11 != 0)
-                        {
-                            return Err(invalid("invalid drop page bitmap"));
-                        }
-                        for (index, &byte) in page_bytes.iter().enumerate() {
-                            let mut remaining = byte;
-                            while remaining != 0 {
-                                let bit = remaining.trailing_zeros();
-                                pages.push(PageId((index as u32) * 8 + bit));
-                                remaining &= remaining - 1;
-                            }
-                        }
-                    }
-                    _ => return Err(invalid("unknown drop page encoding")),
-                }
+                let pages = decode_drop_page_list(input, offset)?;
                 if table_id.0 == 0 || pages.is_empty() {
-                    return Err(invalid("missing drop table or page ids"));
+                    return Err(Error::CorruptWal {
+                        offset,
+                        reason: "missing drop table or page ids".into(),
+                    });
                 }
                 Ok(WalRecord::DropTable {
                     table_id,
+                    pages,
+                    catalog_image,
+                })
+            }
+            WalRecordType::IndexInsert => {
+                let table_id = TableId(read_u32(&mut input).map_err(map_err)?);
+                let index_id = IndexId(read_u32(&mut input).map_err(map_err)?);
+                let page_id = PageId(read_u32(&mut input).map_err(map_err)?);
+                let key = decode_bytes(&mut input).map_err(map_err)?;
+                Ok(WalRecord::IndexInsert {
+                    table_id,
+                    index_id,
+                    page_id,
+                    key,
+                })
+            }
+            WalRecordType::IndexDelete => {
+                let table_id = TableId(read_u32(&mut input).map_err(map_err)?);
+                let index_id = IndexId(read_u32(&mut input).map_err(map_err)?);
+                let page_id = PageId(read_u32(&mut input).map_err(map_err)?);
+                let key = decode_bytes(&mut input).map_err(map_err)?;
+                Ok(WalRecord::IndexDelete {
+                    table_id,
+                    index_id,
+                    page_id,
+                    key,
+                })
+            }
+            WalRecordType::IndexTreeSplit => {
+                let table_id = TableId(read_u32(&mut input).map_err(map_err)?);
+                let index_id = IndexId(read_u32(&mut input).map_err(map_err)?);
+                let new_root = PageId(read_u32(&mut input).map_err(map_err)?);
+                let count = read_u32(&mut input).map_err(map_err)? as usize;
+                if count < 2 || count > input.len() / 8 {
+                    return Err(Error::CorruptWal {
+                        offset,
+                        reason: "invalid index split page count".into(),
+                    });
+                }
+                let mut pages = Vec::new();
+                for _ in 0..count {
+                    let page_id = PageId(read_u32(&mut input).map_err(map_err)?);
+                    let image = decode_bytes(&mut input).map_err(map_err)?;
+                    pages.push((page_id, image));
+                }
+                Ok(WalRecord::IndexTreeSplit {
+                    table_id,
+                    index_id,
+                    new_root,
+                    pages,
+                })
+            }
+            WalRecordType::DropIndex => {
+                let table_id = TableId(read_u32(&mut input).map_err(map_err)?);
+                let index_id = IndexId(read_u32(&mut input).map_err(map_err)?);
+                let catalog_image = decode_bytes(&mut input).map_err(map_err)?;
+                let pages = decode_drop_page_list(input, offset)?;
+                if table_id.0 == 0 || index_id.0 == 0 || pages.is_empty() {
+                    return Err(Error::CorruptWal {
+                        offset,
+                        reason: "missing drop index or page ids".into(),
+                    });
+                }
+                Ok(WalRecord::DropIndex {
+                    table_id,
+                    index_id,
                     pages,
                     catalog_image,
                 })
@@ -560,6 +655,77 @@ impl WalRecord {
             }
         }
     }
+}
+
+fn encode_drop_page_list(pages: &[PageId], out: &mut Vec<u8>) {
+    // A bitmap bounds the frame size for dense drops even when a
+    // fixed-width page list would exceed the u32 WAL payload length.
+    let max_page = pages.last().map_or(0, |id| id.0 as usize);
+    let bitmap_len = max_page / 8 + 1;
+    if pages.len() <= bitmap_len / 4 {
+        out.push(0);
+        out.extend_from_slice(&(pages.len() as u32).to_le_bytes());
+        for page_id in pages {
+            out.extend_from_slice(&page_id.0.to_le_bytes());
+        }
+    } else {
+        out.push(1);
+        let start = out.len();
+        out.resize(start + bitmap_len, 0);
+        for page_id in pages {
+            let id = page_id.0 as usize;
+            out[start + id / 8] |= 1 << (id % 8);
+        }
+    }
+}
+
+fn decode_drop_page_list(input: &[u8], offset: u64) -> Result<Vec<PageId>> {
+    let map_err = |e: Error| Error::CorruptWal {
+        offset,
+        reason: format!("payload decode error: {e}"),
+    };
+    let invalid = |reason: &str| Error::CorruptWal {
+        offset,
+        reason: reason.into(),
+    };
+    let (&encoding, mut page_bytes) = input
+        .split_first()
+        .ok_or_else(|| invalid("missing drop page encoding"))?;
+    let mut pages = Vec::new();
+    match encoding {
+        0 => {
+            let count = read_u32(&mut page_bytes).map_err(map_err)? as usize;
+            if !page_bytes.len().is_multiple_of(4) || count != page_bytes.len() / 4 {
+                return Err(invalid("invalid drop page count"));
+            }
+            let mut previous = PageId::CATALOG;
+            for _ in 0..count {
+                let page_id = PageId(read_u32(&mut page_bytes).map_err(map_err)?);
+                if page_id <= previous {
+                    return Err(invalid("drop page ids must be ascending and unique"));
+                }
+                pages.push(page_id);
+                previous = page_id;
+            }
+        }
+        1 => {
+            if page_bytes.len() > u32::MAX as usize / 8 + 1
+                || page_bytes.first().is_none_or(|first| first & 0b11 != 0)
+            {
+                return Err(invalid("invalid drop page bitmap"));
+            }
+            for (index, &byte) in page_bytes.iter().enumerate() {
+                let mut remaining = byte;
+                while remaining != 0 {
+                    let bit = remaining.trailing_zeros();
+                    pages.push(PageId((index as u32) * 8 + bit));
+                    remaining &= remaining - 1;
+                }
+            }
+        }
+        _ => return Err(invalid("unknown drop page encoding")),
+    }
+    Ok(pages)
 }
 
 /// Encode a complete checksummed WAL frame into `out`.
@@ -658,6 +824,43 @@ mod tests {
             let mut bytes = Vec::new();
             encode_wal_frame(Lsn(7), TxnId::NONE, &record, &mut bytes);
             assert_eq!(bytes[WAL_FRAME_HEADER_SIZE + 8 + catalog.len()], encoding);
+            let (decoded, end) = decode_wal_frame(&bytes, 0).unwrap().unwrap();
+            assert_eq!(decoded.record, record);
+            assert_eq!(end, bytes.len());
+        }
+    }
+
+    #[test]
+    fn index_wal_records_round_trip() {
+        let records = vec![
+            WalRecord::IndexInsert {
+                table_id: TableId(2),
+                index_id: IndexId(5),
+                page_id: PageId(11),
+                key: vec![1, 2, 3, 4, 5, 6, 7, 8, 9],
+            },
+            WalRecord::IndexDelete {
+                table_id: TableId(2),
+                index_id: IndexId(5),
+                page_id: PageId(11),
+                key: vec![1, 2, 3, 4, 5, 6, 7, 8, 9],
+            },
+            WalRecord::IndexTreeSplit {
+                table_id: TableId(2),
+                index_id: IndexId(5),
+                new_root: PageId(14),
+                pages: vec![(PageId(11), vec![0xAA; 64]), (PageId(14), vec![0xBB; 64])],
+            },
+            WalRecord::DropIndex {
+                table_id: TableId(2),
+                index_id: IndexId(5),
+                pages: vec![PageId(11), PageId(12), PageId(14)],
+                catalog_image: vec![0; 128],
+            },
+        ];
+        for (i, record) in records.into_iter().enumerate() {
+            let mut bytes = Vec::new();
+            encode_wal_frame(Lsn(i as u64 + 1), TxnId::NONE, &record, &mut bytes);
             let (decoded, end) = decode_wal_frame(&bytes, 0).unwrap().unwrap();
             assert_eq!(decoded.record, record);
             assert_eq!(end, bytes.len());

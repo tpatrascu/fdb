@@ -13,13 +13,15 @@ use std::io::Read;
 use std::path::Path;
 use std::process;
 
+use fdb::index::key::decode_entry_row_id;
 use fdb::page::btree_internal::BTreeInternalRef;
+use fdb::page::index_page::{IndexInternalRef, IndexLeafRef};
 use fdb::page::meta::{CatalogData, MetaPageData};
 use fdb::page::pax_leaf::{NoOverflowReader, PaxLeafRef};
 use fdb::page::varlen::{VarKind, read_overflow_page};
 use fdb::page::{PageHeader, PageType, read_free_page_next, verify_page_checksum};
 use fdb::storage::disk::DiskManager;
-use fdb::types::{PageId, RowId};
+use fdb::types::{IndexId, PageId, RowId, TableId};
 use fdb::wal::manager::WalManager;
 
 fn main() {
@@ -92,6 +94,7 @@ fn cmd_summary(db_dir: &Path) -> fdb::Result<()> {
     println!("Next TxnId       : {}", meta.next_txn_id.0);
     println!("Next Commit TS   : {}", meta.next_commit_ts);
     println!("Tables           : {}", catalog.tables.len());
+    println!("Indexes          : {}", catalog.indexes.len());
 
     for entry in &catalog.tables {
         let mut leaf_count = 0usize;
@@ -134,6 +137,96 @@ fn cmd_summary(db_dir: &Path) -> fdb::Result<()> {
                 if col.nullable { "NULL" } else { "NOT NULL" }
             );
         }
+        for idx in catalog
+            .indexes
+            .iter()
+            .filter(|i| i.def.table_id == entry.schema.table_id)
+        {
+            let mut idx_leaves = 0usize;
+            let mut idx_internals = 0usize;
+            let mut idx_entries = 0usize;
+            let mut idx_height = 1usize;
+            walk_index_stats(
+                &disk,
+                idx.root_page_id,
+                1,
+                &mut idx_height,
+                &mut idx_leaves,
+                &mut idx_internals,
+                &mut idx_entries,
+            )?;
+            let cols: Vec<&str> = idx
+                .def
+                .column_indices
+                .iter()
+                .filter_map(|&c| entry.schema.columns.get(c).map(|col| col.name.as_str()))
+                .collect();
+            let kind = if idx.def.is_primary {
+                "PRIMARY KEY"
+            } else if idx.def.unique {
+                "UNIQUE"
+            } else {
+                "INDEX"
+            };
+            println!(
+                "    index '{}' ({kind}, id={}, cols=({}), root=Page {}, height={}, internal={}, leaves={}, entries={})",
+                idx.def.name,
+                idx.def.index_id.0,
+                cols.join(", "),
+                idx.root_page_id.0,
+                idx_height,
+                idx_internals,
+                idx_leaves,
+                idx_entries
+            );
+        }
+    }
+    Ok(())
+}
+
+fn walk_index_stats(
+    disk: &DiskManager,
+    page_id: PageId,
+    depth: usize,
+    max_depth: &mut usize,
+    leaf_count: &mut usize,
+    internal_count: &mut usize,
+    total_entries: &mut usize,
+) -> fdb::Result<()> {
+    *max_depth = (*max_depth).max(depth);
+    let buf = disk.read_page(page_id)?;
+    let hdr = PageHeader::read_from(&buf, Some(page_id))?;
+    match hdr.page_type {
+        PageType::IndexLeaf => {
+            let leaf = IndexLeafRef::new(&buf)?;
+            *leaf_count += 1;
+            *total_entries += leaf.entry_count();
+        }
+        PageType::IndexInternal => {
+            let internal = IndexInternalRef::new(&buf)?;
+            *internal_count += 1;
+            walk_index_stats(
+                disk,
+                internal.leftmost_child(),
+                depth + 1,
+                max_depth,
+                leaf_count,
+                internal_count,
+                total_entries,
+            )?;
+            for i in 0..internal.entry_count() {
+                walk_index_stats(
+                    disk,
+                    internal.child_at(i),
+                    depth + 1,
+                    max_depth,
+                    leaf_count,
+                    internal_count,
+                    total_entries,
+                )?;
+            }
+        }
+        _ => {}
     }
     Ok(())
 }
@@ -190,15 +283,66 @@ fn walk_tree_stats(
     Ok(())
 }
 
-fn cmd_tree(db_dir: &Path, table_name: &str) -> fdb::Result<()> {
+fn cmd_tree(db_dir: &Path, target_name: &str) -> fdb::Result<()> {
     let (disk, _meta, catalog) = open_disk_and_meta(db_dir)?;
-    let entry = catalog
-        .tables
-        .iter()
-        .find(|t| t.schema.name == table_name)
-        .ok_or_else(|| fdb::Error::TableNotFound(table_name.to_string()))?;
-    println!("=== B+ Tree for '{}' (root=Page {}) ===", entry.schema.name, entry.root_page_id.0);
-    print_tree_node(&disk, entry.root_page_id, 0)
+    if let Some(entry) = catalog.tables.iter().find(|t| t.schema.name == target_name) {
+        println!(
+            "=== B+ Tree for table '{}' (root=Page {}) ===",
+            entry.schema.name, entry.root_page_id.0
+        );
+        return print_tree_node(&disk, entry.root_page_id, 0);
+    }
+    if let Some(idx) = catalog.indexes.iter().find(|i| i.def.name == target_name) {
+        println!(
+            "=== Secondary Index B+ Tree for '{}' (root=Page {}) ===",
+            idx.def.name, idx.root_page_id.0
+        );
+        return print_index_tree_node(&disk, idx.root_page_id, 0);
+    }
+    Err(fdb::Error::TableNotFound(target_name.to_string()))
+}
+
+fn print_index_tree_node(disk: &DiskManager, page_id: PageId, indent: usize) -> fdb::Result<()> {
+    let pad = "  ".repeat(indent);
+    let buf = disk.read_page(page_id)?;
+    let hdr = PageHeader::read_from(&buf, Some(page_id))?;
+    match hdr.page_type {
+        PageType::IndexInternal => {
+            let internal = IndexInternalRef::new(&buf)?;
+            println!(
+                "{pad}[IndexInternal Page {} | index_id={} | level={} | keys={} | free={}B]",
+                page_id.0,
+                internal.index_id().0,
+                internal.level(),
+                internal.entry_count(),
+                internal.free_bytes()
+            );
+            print_index_tree_node(disk, internal.leftmost_child(), indent + 1)?;
+            for i in 0..internal.entry_count() {
+                println!(
+                    "{pad}  -- sep[{i}] ({}B) -->",
+                    internal.key_at(i).len()
+                );
+                print_index_tree_node(disk, internal.child_at(i), indent + 1)?;
+            }
+        }
+        PageType::IndexLeaf => {
+            let leaf = IndexLeafRef::new(&buf)?;
+            println!(
+                "{pad}[IndexLeaf Page {} | index_id={} | entries={} | free={}B dead={}B | prev={} next={} | high_key={}]",
+                page_id.0,
+                leaf.index_id().0,
+                leaf.entry_count(),
+                leaf.free_bytes(),
+                leaf.dead_bytes(),
+                leaf.prev_leaf().0,
+                leaf.next_leaf().0,
+                leaf.high_key().map_or_else(|| "+inf".to_string(), |hk| format!("{}B", hk.len()))
+            );
+        }
+        other => println!("{pad}[Unexpected {:?} Page {}]", other, page_id.0),
+    }
+    Ok(())
 }
 
 fn print_tree_node(disk: &DiskManager, page_id: PageId, indent: usize) -> fdb::Result<()> {
@@ -372,6 +516,46 @@ fn cmd_page(db_dir: &Path, page_id: PageId) -> fdb::Result<()> {
                 println!("  entry[{i}]: key={} -> child=Page {}", e.key, e.child);
             }
         }
+        PageType::IndexInternal => {
+            let internal = IndexInternalRef::new(&buf)?;
+            println!(
+                "IndexInternal: index_id={} level={} keys={} leftmost={} free={}B high_key={}",
+                internal.index_id().0,
+                internal.level(),
+                internal.entry_count(),
+                internal.leftmost_child().0,
+                internal.free_bytes(),
+                internal
+                    .high_key()
+                    .map_or_else(|| "+inf".to_string(), |hk| format!("{}B", hk.len()))
+            );
+            for i in 0..internal.entry_count().min(16) {
+                println!(
+                    "  entry[{i}]: key_len={}B -> child=Page {}",
+                    internal.key_at(i).len(),
+                    internal.child_at(i).0
+                );
+            }
+        }
+        PageType::IndexLeaf => {
+            let leaf = IndexLeafRef::new(&buf)?;
+            println!(
+                "IndexLeaf: index_id={} entries={} prev={} next={} free={}B dead={}B high_key={}",
+                leaf.index_id().0,
+                leaf.entry_count(),
+                leaf.prev_leaf().0,
+                leaf.next_leaf().0,
+                leaf.free_bytes(),
+                leaf.dead_bytes(),
+                leaf.high_key()
+                    .map_or_else(|| "+inf".to_string(), |hk| format!("{}B", hk.len()))
+            );
+            for i in 0..leaf.entry_count().min(16) {
+                let k = leaf.key_at(i);
+                let rid = decode_entry_row_id(k).map(|r| r.0).unwrap_or(0);
+                println!("  entry[{i}]: key_len={}B row_id={rid}", k.len());
+            }
+        }
         PageType::Overflow => {
             let (next, data) = read_overflow_page(&buf, page_id)?;
             println!("Overflow: next_page={} data_len={} bytes", next.0, data.len());
@@ -437,6 +621,41 @@ fn cmd_verify(db_dir: &Path) -> fdb::Result<()> {
         println!(
             "  [OK] Table '{}' B+ tree verified ({} leaves, fence keys & sibling links intact).",
             entry.schema.name,
+            leaves.len()
+        );
+    }
+
+    // 2b. Verify every secondary index B+ tree's key bounds, sorted order, and leaf sibling chain.
+    for idx in &catalog.indexes {
+        let mut leaves = Vec::new();
+        verify_index_tree_node(
+            &disk,
+            idx.root_page_id,
+            idx.def.table_id,
+            idx.def.index_id,
+            None,
+            None,
+            &mut leaves,
+        )?;
+        for i in 0..leaves.len() {
+            let (pid, prev, next, high_key) = &leaves[i];
+            if i == 0 {
+                assert!(prev.is_none(), "first index leaf {} has non-zero prev {}", pid.0, prev.0);
+            } else {
+                let (prev_pid, _, _, _) = &leaves[i - 1];
+                assert_eq!(prev, prev_pid, "broken prev_leaf pointer at index leaf {}", pid.0);
+            }
+            if i + 1 < leaves.len() {
+                assert_eq!(*next, leaves[i + 1].0, "broken next_leaf pointer at index leaf {}", pid.0);
+                assert!(high_key.is_some(), "non-rightmost index leaf {} missing high_key", pid.0);
+            } else {
+                assert!(next.is_none(), "last index leaf {} has non-zero next {}", pid.0, next.0);
+                assert!(high_key.is_none(), "last index leaf {} has unexpected high_key", pid.0);
+            }
+        }
+        println!(
+            "  [OK] Index '{}' B+ tree verified ({} leaves, key bounds & sibling links intact).",
+            idx.def.name,
             leaves.len()
         );
     }
@@ -551,6 +770,148 @@ fn verify_tree_node(
             return Err(fdb::Error::CorruptPage {
                 page_id,
                 reason: format!("unexpected page type {:?} in B+ tree", other),
+            });
+        }
+    }
+    Ok(())
+}
+
+type IndexLeafMeta = (PageId, PageId, PageId, Option<Vec<u8>>);
+
+fn verify_index_tree_node(
+    disk: &DiskManager,
+    page_id: PageId,
+    expected_table: TableId,
+    expected_index: IndexId,
+    expected_min: Option<&[u8]>,
+    expected_max: Option<&[u8]>,
+    leaves: &mut Vec<IndexLeafMeta>,
+) -> fdb::Result<()> {
+    let buf = disk.read_page(page_id)?;
+    let hdr = PageHeader::read_from(&buf, Some(page_id))?;
+    if hdr.table_id != expected_table {
+        return Err(fdb::Error::CorruptPage {
+            page_id,
+            reason: format!(
+                "index page table_id mismatch: expected {}, got {}",
+                expected_table.0, hdr.table_id.0
+            ),
+        });
+    }
+    match hdr.page_type {
+        PageType::IndexLeaf => {
+            let leaf = IndexLeafRef::new(&buf)?;
+            if leaf.index_id() != expected_index {
+                return Err(fdb::Error::CorruptPage {
+                    page_id,
+                    reason: format!(
+                        "index leaf index_id mismatch: expected {}, got {}",
+                        expected_index.0,
+                        leaf.index_id().0
+                    ),
+                });
+            }
+            if leaf.high_key() != expected_max {
+                return Err(fdb::Error::CorruptPage {
+                    page_id,
+                    reason: "index leaf high_key does not match parent upper bound".into(),
+                });
+            }
+            for i in 0..leaf.entry_count() {
+                let k = leaf.key_at(i);
+                if i > 0 && leaf.key_at(i - 1) >= k {
+                    return Err(fdb::Error::CorruptPage {
+                        page_id,
+                        reason: "unsorted or duplicate keys in IndexLeaf".into(),
+                    });
+                }
+                if let Some(lo) = expected_min
+                    && k < lo
+                {
+                    return Err(fdb::Error::CorruptPage {
+                        page_id,
+                        reason: "IndexLeaf key below parent lower bound".into(),
+                    });
+                }
+                if let Some(hi) = expected_max
+                    && k >= hi
+                {
+                    return Err(fdb::Error::CorruptPage {
+                        page_id,
+                        reason: "IndexLeaf key >= high_key upper bound".into(),
+                    });
+                }
+            }
+            leaves.push((
+                page_id,
+                leaf.prev_leaf(),
+                leaf.next_leaf(),
+                leaf.high_key().map(|h| h.to_vec()),
+            ));
+        }
+        PageType::IndexInternal => {
+            let internal = IndexInternalRef::new(&buf)?;
+            if internal.index_id() != expected_index {
+                return Err(fdb::Error::CorruptPage {
+                    page_id,
+                    reason: format!(
+                        "index internal index_id mismatch: expected {}, got {}",
+                        expected_index.0,
+                        internal.index_id().0
+                    ),
+                });
+            }
+            if internal.high_key() != expected_max {
+                return Err(fdb::Error::CorruptPage {
+                    page_id,
+                    reason: "IndexInternal high_key does not match parent upper bound".into(),
+                });
+            }
+            let count = internal.entry_count();
+            for i in 1..count {
+                if internal.key_at(i - 1) >= internal.key_at(i) {
+                    return Err(fdb::Error::CorruptPage {
+                        page_id,
+                        reason: "unsorted separator keys in IndexInternal".into(),
+                    });
+                }
+            }
+            let first_upper = if count > 0 {
+                Some(internal.key_at(0))
+            } else {
+                expected_max
+            };
+            verify_index_tree_node(
+                disk,
+                internal.leftmost_child(),
+                expected_table,
+                expected_index,
+                expected_min,
+                first_upper,
+                leaves,
+            )?;
+            for i in 0..count {
+                let lower = Some(internal.key_at(i));
+                let upper = if i + 1 < count {
+                    Some(internal.key_at(i + 1))
+                } else {
+                    expected_max
+                };
+                verify_index_tree_node(
+                    disk,
+                    internal.child_at(i),
+                    expected_table,
+                    expected_index,
+                    lower,
+                    upper,
+                    leaves,
+                )?;
+            }
+        }
+        other => {
+            return Err(fdb::Error::CorruptPage {
+                page_id,
+                reason: format!("unexpected page type {:?} in secondary index B+ tree", other),
             });
         }
     }

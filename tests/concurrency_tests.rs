@@ -225,6 +225,127 @@ fn a_reader_keeps_all_snapshot_rows_during_leaf_splits() {
 }
 
 #[test]
+fn concurrent_unique_index_contention_and_indexed_htap() {
+    use fdb::{Error, SqlResult, SqlSession};
+
+    let dir = test_dir("unique_contention");
+    let cfg = DbConfig {
+        page_size: 8192,
+        buffer_pool_pages: 64,
+        sync_on_commit: false,
+        ..Default::default()
+    };
+    let db = Arc::new(Database::open(&dir, cfg.clone()).unwrap());
+    {
+        let mut s = SqlSession::new(Arc::clone(&db));
+        s.execute(
+            "CREATE TABLE accounts (
+                id BIGINT PRIMARY KEY,
+                owner VARCHAR NOT NULL,
+                balance BIGINT NOT NULL
+            )",
+        )
+        .unwrap();
+        s.execute("CREATE INDEX idx_accounts_owner ON accounts (owner)")
+            .unwrap();
+    }
+
+    let key_space = 150i64;
+    let total_inserted = Arc::new(AtomicUsize::new(0));
+    let done = Arc::new(AtomicBool::new(false));
+    let start = Arc::new(std::sync::Barrier::new(6));
+
+    let mut handles = Vec::new();
+    // 4 concurrent writers racing on the exact same 150 primary keys!
+    for worker in 0..4usize {
+        let db = Arc::clone(&db);
+        let total = Arc::clone(&total_inserted);
+        let start = Arc::clone(&start);
+        handles.push(thread::spawn(move || {
+            let mut session = SqlSession::new(db);
+            start.wait();
+            for step in 0..key_space {
+                // Distinct traversal order per worker maximizes key collisions
+                let id = (step + (worker as i64) * 37) % key_space;
+                let sql = format!(
+                    "INSERT INTO accounts VALUES ({id}, 'owner_{}', 100)",
+                    id % 10
+                );
+                match session.execute(&sql) {
+                    Ok(_) => {
+                        total.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(Error::UniqueViolation { .. } | Error::WriteConflict { .. }) => {}
+                    Err(other) => panic!("unexpected error on worker {worker}: {other}"),
+                }
+            }
+        }));
+    }
+
+    // 2 concurrent readers running IndexScan queries while writers hammer unique index splits
+    for _ in 0..2 {
+        let db = Arc::clone(&db);
+        let done = Arc::clone(&done);
+        let start = Arc::clone(&start);
+        handles.push(thread::spawn(move || {
+            let mut session = SqlSession::new(db);
+            start.wait();
+            while !done.load(Ordering::Acquire) {
+                let res = session
+                    .execute("SELECT id, balance FROM accounts WHERE owner = 'owner_3'")
+                    .unwrap();
+                if let SqlResult::Query { rows, .. } = res {
+                    for row in rows {
+                        assert_eq!(row[1], Value::Int64(100));
+                    }
+                }
+            }
+        }));
+    }
+
+    for h in handles.drain(..4) {
+        h.join().unwrap();
+    }
+    done.store(true, Ordering::Release);
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    // Every single key in 0..key_space must have been inserted EXACTLY ONCE!
+    assert_eq!(total_inserted.load(Ordering::Relaxed), key_space as usize);
+
+    {
+        let mut s = SqlSession::new(Arc::clone(&db));
+        let SqlResult::Query { rows, .. } = s
+            .execute("SELECT COUNT(*), COUNT(DISTINCT id) FROM accounts")
+            .unwrap()
+        else {
+            unreachable!();
+        };
+        assert_eq!(rows[0][0], Value::Int64(key_space));
+        assert_eq!(rows[0][1], Value::Int64(key_space));
+        s.execute("VACUUM accounts").unwrap();
+        s.execute("CHECKPOINT").unwrap();
+    }
+    drop(db);
+
+    // Reopen and verify every key via IndexScan
+    let reopened = Arc::new(Database::open(&dir, cfg).unwrap());
+    let mut s = SqlSession::new(reopened);
+    for id in 0..key_space {
+        let SqlResult::Query { rows, .. } = s
+            .execute(&format!("SELECT balance FROM accounts WHERE id = {id}"))
+            .unwrap()
+        else {
+            unreachable!();
+        };
+        assert_eq!(rows, vec![vec![Value::Int64(100)]]);
+    }
+    drop(s);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn checkpoint_and_concurrent_commits_survive_reopen() {
     let dir = test_dir("checkpoint_commits");
     let cfg = DbConfig {

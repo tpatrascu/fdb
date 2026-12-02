@@ -1,11 +1,13 @@
-//! MetaPage (Page 0 superblock) and CatalogPage (Page 1 table & schema directory).
+//! MetaPage (Page 0 superblock) and CatalogPage (Page 1 table, index & schema directory).
 
 use crate::error::{Error, Result};
-use crate::page::{PAGE_HEADER_SIZE, PageHeader, PageType, stamp_page_checksum, verify_page_checksum};
-use crate::types::{Lsn, PageId, RowId, TableId, TableSchema, TxnId, read_u32, read_u64};
+use crate::page::{
+    PAGE_HEADER_SIZE, PageHeader, PageType, stamp_page_checksum, verify_page_checksum,
+};
+use crate::types::{IndexDef, Lsn, PageId, RowId, TableId, TableSchema, TxnId, read_u32, read_u64};
 
 pub const FILE_MAGIC: &[u8; 8] = b"PAXDB001";
-pub const FORMAT_VERSION: u32 = 1;
+pub const FORMAT_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MetaPageData {
@@ -14,6 +16,7 @@ pub struct MetaPageData {
     pub free_list_head: PageId,
     pub catalog_page_id: PageId,
     pub next_table_id: u32,
+    pub next_index_id: u32,
     pub checkpoint_lsn: Lsn,
     pub next_txn_id: TxnId,
     pub next_commit_ts: u64,
@@ -28,6 +31,7 @@ impl MetaPageData {
             free_list_head: PageId::NONE,
             catalog_page_id: PageId::CATALOG,
             next_table_id: 1,
+            next_index_id: 1,
             checkpoint_lsn: Lsn::ZERO,
             next_txn_id: TxnId(1),
             next_commit_ts: 1,
@@ -57,6 +61,7 @@ impl MetaPageData {
         buf[64..72].copy_from_slice(&self.checkpoint_lsn.0.to_le_bytes());
         buf[72..80].copy_from_slice(&self.next_txn_id.0.to_le_bytes());
         buf[80..88].copy_from_slice(&self.next_commit_ts.to_le_bytes());
+        buf[88..92].copy_from_slice(&self.next_index_id.to_le_bytes());
         stamp_page_checksum(buf);
     }
 
@@ -87,6 +92,7 @@ impl MetaPageData {
             free_list_head: PageId(u32::from_le_bytes(buf[52..56].try_into().unwrap())),
             catalog_page_id: PageId(u32::from_le_bytes(buf[56..60].try_into().unwrap())),
             next_table_id: u32::from_le_bytes(buf[60..64].try_into().unwrap()),
+            next_index_id: u32::from_le_bytes(buf[88..92].try_into().unwrap()),
             checkpoint_lsn: Lsn(u64::from_le_bytes(buf[64..72].try_into().unwrap())),
             next_txn_id: TxnId(u64::from_le_bytes(buf[72..80].try_into().unwrap())),
             next_commit_ts: u64::from_le_bytes(buf[80..88].try_into().unwrap()),
@@ -104,9 +110,17 @@ pub struct TableCatalogEntry {
     pub avg_varlen_budget: u32,
 }
 
+/// Persistent catalog entry for one secondary index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexCatalogEntry {
+    pub def: IndexDef,
+    pub root_page_id: PageId,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct CatalogData {
     pub tables: Vec<TableCatalogEntry>,
+    pub indexes: Vec<IndexCatalogEntry>,
     pub lsn: Lsn,
 }
 
@@ -119,6 +133,11 @@ impl CatalogData {
             payload.extend_from_slice(&entry.root_page_id.0.to_le_bytes());
             payload.extend_from_slice(&entry.next_row_id.0.to_le_bytes());
             payload.extend_from_slice(&entry.avg_varlen_budget.to_le_bytes());
+        }
+        payload.extend_from_slice(&(self.indexes.len() as u32).to_le_bytes());
+        for entry in &self.indexes {
+            entry.def.encode(&mut payload);
+            payload.extend_from_slice(&entry.root_page_id.0.to_le_bytes());
         }
         let max_payload = buf.len() - PAGE_HEADER_SIZE - 4;
         if payload.len() > max_payload {
@@ -173,8 +192,16 @@ impl CatalogData {
                 avg_varlen_budget,
             });
         }
+        let index_count = read_u32(&mut slice)? as usize;
+        let mut indexes = Vec::with_capacity(index_count);
+        for _ in 0..index_count {
+            let def = IndexDef::decode(&mut slice)?;
+            let root_page_id = PageId(read_u32(&mut slice)?);
+            indexes.push(IndexCatalogEntry { def, root_page_id });
+        }
         Ok(Self {
             tables,
+            indexes,
             lsn: hdr.lsn,
         })
     }

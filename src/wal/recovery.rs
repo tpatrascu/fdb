@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet, hash_map::Entry};
 
 use crate::error::{Error, Result};
+use crate::page::index_page::IndexLeafMut;
 use crate::page::meta::{CatalogData, MetaPageData};
 use crate::page::pax_leaf::{NoOverflowWriter, PaxLeafMut};
 use crate::page::{
@@ -10,7 +11,7 @@ use crate::page::{
     validate_page_size,
 };
 use crate::storage::disk::DiskManager;
-use crate::types::{Lsn, PageId, TableId, TableSchema, TxnId, Value};
+use crate::types::{IndexId, Lsn, PageId, TableId, TableSchema, TxnId, Value};
 use crate::wal::manager::WalManager;
 use crate::wal::record::{WalFrame, WalRecord};
 
@@ -26,6 +27,7 @@ pub struct RecoveryResult {
     pub next_txn_id: TxnId,
     pub next_commit_ts: u64,
     pub next_table_id: u32,
+    pub next_index_id: u32,
     pub txn_statuses: HashMap<TxnId, RecoveredTxnStatus>,
     pub replayed_records: usize,
     pub undone_txns: usize,
@@ -61,6 +63,7 @@ pub fn recover(disk: &DiskManager, wal: &WalManager) -> Result<RecoveryResult> {
     let mut next_txn_id = meta.next_txn_id.0;
     let mut next_commit_ts = meta.next_commit_ts;
     let mut next_table_id = meta.next_table_id;
+    let mut next_index_id = meta.next_index_id;
     let mut max_lsn = meta.lsn.0.max(meta.checkpoint_lsn.0);
 
     // --- Phase 1: Analysis ---
@@ -124,7 +127,9 @@ pub fn recover(disk: &DiskManager, wal: &WalManager) -> Result<RecoveryResult> {
     let mut dirty_pages = HashSet::new();
     let mut max_page_id_seen = meta.next_page_id;
     let mut root_changes = HashMap::new();
+    let mut index_root_changes = HashMap::<IndexId, (PageId, Lsn)>::new();
     let mut dropped_tables = HashMap::<TableId, Lsn>::new();
+    let mut dropped_indexes = HashMap::<IndexId, Lsn>::new();
     let mut retired_pages = HashMap::<PageId, (TableId, Lsn)>::new();
     let mut replayed = 0usize;
 
@@ -154,6 +159,10 @@ pub fn recover(disk: &DiskManager, wal: &WalManager) -> Result<RecoveryResult> {
                     .tables
                     .iter()
                     .any(|entry| entry.schema.table_id == *table_id)
+                    || after_drop
+                        .indexes
+                        .iter()
+                        .any(|entry| entry.def.table_id == *table_id)
                     || dropped_tables.insert(*table_id, frame.lsn).is_some()
                 {
                     return Err(Error::CorruptPage {
@@ -162,6 +171,43 @@ pub fn recover(disk: &DiskManager, wal: &WalManager) -> Result<RecoveryResult> {
                     });
                 }
                 next_table_id = next_table_id.max(table_id.0.saturating_add(1));
+                if apply_page_image(
+                    disk,
+                    &mut page_cache,
+                    PageId::CATALOG,
+                    catalog_image,
+                    frame.lsn,
+                )? {
+                    dirty_pages.insert(PageId::CATALOG);
+                    replayed += 1;
+                }
+                if frame.lsn > meta.lsn {
+                    for &page_id in pages {
+                        retired_pages.insert(page_id, (*table_id, frame.lsn));
+                        max_page_id_seen = max_page_id_seen.max(page_id.0.saturating_add(1));
+                    }
+                }
+                continue;
+            }
+            WalRecord::DropIndex {
+                table_id,
+                index_id,
+                pages,
+                catalog_image,
+            } => {
+                let after_drop = CatalogData::read_from(catalog_image)?;
+                if after_drop
+                    .indexes
+                    .iter()
+                    .any(|entry| entry.def.index_id == *index_id)
+                    || dropped_indexes.insert(*index_id, frame.lsn).is_some()
+                {
+                    return Err(Error::CorruptPage {
+                        page_id: PageId::CATALOG,
+                        reason: "invalid dropped index in WAL".into(),
+                    });
+                }
+                next_index_id = next_index_id.max(index_id.0.saturating_add(1));
                 if apply_page_image(
                     disk,
                     &mut page_cache,
@@ -211,6 +257,23 @@ pub fn recover(disk: &DiskManager, wal: &WalManager) -> Result<RecoveryResult> {
                 }
                 pages
             }
+            WalRecord::IndexTreeSplit {
+                index_id,
+                new_root,
+                pages,
+                ..
+            } => {
+                if !new_root.is_none() {
+                    if !pages.iter().any(|(id, _)| id == new_root) {
+                        return Err(Error::CorruptPage {
+                            page_id: *new_root,
+                            reason: "index split is missing its new root image".into(),
+                        });
+                    }
+                    index_root_changes.insert(*index_id, (*new_root, frame.lsn));
+                }
+                pages
+            }
             _ => continue,
         };
         for (page_id, image) in images {
@@ -224,13 +287,29 @@ pub fn recover(disk: &DiskManager, wal: &WalManager) -> Result<RecoveryResult> {
 
     let catalog_buf = load_page(disk, &mut page_cache, PageId::CATALOG)?;
     let mut catalog = CatalogData::read_from(catalog_buf)?;
+    let mut catalog_updated = false;
     if !root_changes.is_empty() {
         for entry in &mut catalog.tables {
             if let Some((root, lsn)) = root_changes.remove(&entry.schema.table_id) {
                 entry.root_page_id = root;
                 catalog.lsn = catalog.lsn.max(lsn);
+                catalog_updated = true;
             }
         }
+    }
+    if !index_root_changes.is_empty() {
+        for entry in &mut catalog.indexes {
+            if let Some((root, lsn)) = index_root_changes.remove(&entry.def.index_id) {
+                entry.root_page_id = root;
+                catalog.lsn = catalog.lsn.max(lsn);
+                catalog_updated = true;
+            }
+        }
+    }
+    for entry in &catalog.indexes {
+        next_index_id = next_index_id.max(entry.def.index_id.0.saturating_add(1));
+    }
+    if catalog_updated {
         catalog_buf.with_mut(|buf| catalog.write_to(buf))?;
         dirty_pages.insert(PageId::CATALOG);
     }
@@ -241,6 +320,57 @@ pub fn recover(disk: &DiskManager, wal: &WalManager) -> Result<RecoveryResult> {
         .collect();
 
     for frame in &frames {
+        match &frame.record {
+            WalRecord::IndexInsert {
+                table_id,
+                index_id,
+                page_id,
+                key,
+            }
+            | WalRecord::IndexDelete {
+                table_id,
+                index_id,
+                page_id,
+                key,
+            } => {
+                if dropped_tables
+                    .get(table_id)
+                    .is_some_and(|drop_lsn| frame.lsn < *drop_lsn)
+                    || dropped_indexes
+                        .get(index_id)
+                        .is_some_and(|drop_lsn| frame.lsn < *drop_lsn)
+                {
+                    continue;
+                }
+                let buf = load_page(disk, &mut page_cache, *page_id)?;
+                if PageHeader::read_lsn(buf) >= frame.lsn {
+                    continue;
+                }
+                let is_insert = matches!(&frame.record, WalRecord::IndexInsert { .. });
+                buf.with_mut(|b| -> Result<()> {
+                    let mut leaf = IndexLeafMut::open(b)?;
+                    let page = leaf.as_ref();
+                    if page.table_id() != *table_id || page.index_id() != *index_id {
+                        return Err(Error::CorruptPage {
+                            page_id: *page_id,
+                            reason: "WAL index record does not match index leaf owner".into(),
+                        });
+                    }
+                    if is_insert {
+                        leaf.insert_key(key)?;
+                    } else {
+                        leaf.delete_key(key)?;
+                    }
+                    leaf.set_lsn(frame.lsn);
+                    stamp_page_checksum(b);
+                    Ok(())
+                })?;
+                dirty_pages.insert(*page_id);
+                replayed += 1;
+                continue;
+            }
+            _ => {}
+        }
         let (table_id, page_id, slot) = match &frame.record {
             WalRecord::InsertSlot { values, .. } if values.is_empty() => {
                 // Overflow inserts are installed by a full image. An insert without
@@ -430,6 +560,7 @@ pub fn recover(disk: &DiskManager, wal: &WalManager) -> Result<RecoveryResult> {
         next_txn_id: TxnId(next_txn_id),
         next_commit_ts,
         next_table_id,
+        next_index_id,
         txn_statuses,
         replayed_records: replayed,
         undone_txns: uncommitted_txns.len(),

@@ -12,7 +12,15 @@ use crate::sql::types::{
     ColumnMeta, coerce_value, normalize_ident, normalize_object_name, sql_data_type_to_fdb,
 };
 use crate::sql::views::view_columns;
-use crate::types::{ColumnDef, DataType, TableId, TableSchema, Value};
+use crate::types::{ColumnDef, DataType, IndexDef, IndexId, TableId, TableSchema, Value};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoundTableIndexSpec {
+    pub name: String,
+    pub column_indices: Vec<usize>,
+    pub unique: bool,
+    pub is_primary: bool,
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum BoundStatement {
@@ -20,6 +28,7 @@ pub enum BoundStatement {
     CreateTable {
         name: String,
         columns: Vec<ColumnDef>,
+        indexes: Vec<BoundTableIndexSpec>,
         if_not_exists: bool,
     },
     AlterTableAddColumn {
@@ -31,6 +40,22 @@ pub enum BoundStatement {
     DropTable {
         name: String,
         if_exists: bool,
+    },
+    CreateIndex {
+        name: String,
+        table_name: String,
+        table_id: TableId,
+        schema_version: u32,
+        column_indices: Vec<usize>,
+        unique: bool,
+        if_not_exists: bool,
+    },
+    DropIndex {
+        name: String,
+        if_exists: bool,
+    },
+    ShowIndexes {
+        table_name: Option<String>,
     },
     CreateMaterializedView {
         name: String,
@@ -76,6 +101,7 @@ pub struct BoundRelation {
     pub user_col_count: usize,
     pub columns: Vec<ScopeColumn>,
     pub schema_version: Option<u32>,
+    pub indexes: Vec<IndexDef>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -187,6 +213,34 @@ pub enum BoundInsertSource {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub enum BoundConflictTarget {
+    /// Matches a conflict on any unique/primary-key index of the table (`DO NOTHING` only).
+    AnyUnique,
+    /// Matches a conflict on a specific unique/primary-key index resolved at bind time.
+    Index {
+        index_id: IndexId,
+        column_indices: Vec<usize>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum BoundConflictAction {
+    DoNothing,
+    DoUpdate {
+        /// `(target_user_col_idx, rhs_expr)` bound against `[target_cols..., _row_id, _weight, excluded_cols...]`.
+        assignments: Vec<(usize, BoundExpr)>,
+        /// Optional `WHERE` predicate bound against the same combined row.
+        selection: Option<BoundExpr>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BoundOnConflict {
+    pub target: BoundConflictTarget,
+    pub action: BoundConflictAction,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct BoundInsert {
     pub table_id: TableId,
     pub table_name: String,
@@ -194,6 +248,7 @@ pub struct BoundInsert {
     /// For each target table column `0..schema.columns.len()`, either `Some(src_pos)` or `None` (use default/null).
     pub col_mapping: Vec<Option<usize>>,
     pub source: BoundInsertSource,
+    pub on_conflict: Option<BoundOnConflict>,
     pub returning: Option<BoundReturning>,
 }
 
@@ -231,15 +286,37 @@ pub fn parse_and_bind(db: &Database, sql: &str) -> Result<BoundStatement> {
     let tokens = Tokenizer::new(&dialect, sql.trim())
         .tokenize_with_location()
         .map_err(|e| Error::SqlParse(e.to_string()))?;
-    let mut significant = tokens
+    let significant: Vec<&Token> = tokens
         .iter()
         .map(|token| &token.token)
-        .filter(|token| !matches!(token, Token::Whitespace(_) | Token::SemiColon));
-    if matches!(significant.next(), Some(Token::Word(word))
-        if word.quote_style.is_none() && word.value.eq_ignore_ascii_case("checkpoint"))
-        && significant.next().is_none()
+        .filter(|token| !matches!(token, Token::Whitespace(_) | Token::SemiColon))
+        .collect();
+    if let [Token::Word(word)] = significant.as_slice()
+        && word.quote_style.is_none()
+        && word.value.eq_ignore_ascii_case("checkpoint")
     {
         return Ok(BoundStatement::Checkpoint);
+    }
+    if significant.len() >= 2
+        && matches!(significant[0], Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("show"))
+        && matches!(significant[1], Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("indexes"))
+    {
+        if significant.len() == 2 {
+            return Ok(BoundStatement::ShowIndexes { table_name: None });
+        }
+        if significant.len() == 4
+            && matches!(significant[2], Token::Word(w) if w.quote_style.is_none() && (w.value.eq_ignore_ascii_case("on") || w.value.eq_ignore_ascii_case("from")))
+            && let Token::Word(tbl) = significant[3]
+        {
+            let name = if tbl.quote_style.is_some() {
+                tbl.value.clone()
+            } else {
+                tbl.value.to_ascii_lowercase()
+            };
+            return Ok(BoundStatement::ShowIndexes {
+                table_name: Some(name),
+            });
+        }
     }
 
     let mut stmts = Parser::new(&dialect)
@@ -322,6 +399,7 @@ pub fn bind_statement(db: &Database, stmt: AstStmt) -> Result<BoundStatement> {
     match stmt {
         AstStmt::Query(q) => Ok(BoundStatement::Query(bind_query(db, *q)?)),
         AstStmt::CreateTable(ct) => bind_create_table(ct),
+        AstStmt::CreateIndex(ci) => bind_create_index(db, ci),
         AstStmt::AlterTable(at) => bind_alter_table(db, at),
         AstStmt::Drop {
             object_type,
@@ -337,6 +415,7 @@ pub fn bind_statement(db: &Database, stmt: AstStmt) -> Result<BoundStatement> {
             let name = normalize_object_name(&names[0])?;
             match object_type {
                 ast::ObjectType::Table => Ok(BoundStatement::DropTable { name, if_exists }),
+                ast::ObjectType::Index => Ok(BoundStatement::DropIndex { name, if_exists }),
                 ast::ObjectType::MaterializedView | ast::ObjectType::View => {
                     Ok(BoundStatement::DropMaterializedView { name, if_exists })
                 }
@@ -384,7 +463,13 @@ pub fn bind_statement(db: &Database, stmt: AstStmt) -> Result<BoundStatement> {
     }
 }
 
-fn bind_column_def(c: ast::ColumnDef) -> Result<ColumnDef> {
+struct InlineColumnConstraint {
+    name: Option<String>,
+    unique: bool,
+    is_primary: bool,
+}
+
+fn bind_column_def(c: ast::ColumnDef) -> Result<(ColumnDef, Vec<InlineColumnConstraint>)> {
     let name = normalize_ident(&c.name);
     if name == "_row_id" || name == "_weight" {
         return Err(Error::SqlPlan(format!(
@@ -394,7 +479,9 @@ fn bind_column_def(c: ast::ColumnDef) -> Result<ColumnDef> {
     let data_type = sql_data_type_to_fdb(&c.data_type)?;
     let mut nullable = true;
     let mut default = None;
+    let mut col_constraints = Vec::new();
     for opt in c.options {
+        let opt_name = opt.name.as_ref().map(normalize_ident);
         match opt.option {
             ast::ColumnOption::NotNull => nullable = false,
             ast::ColumnOption::Null => nullable = true,
@@ -403,8 +490,27 @@ fn bind_column_def(c: ast::ColumnDef) -> Result<ColumnDef> {
                 let raw = eval_expr(&bound, &[], &[])?;
                 default = Some(coerce_value(raw, data_type)?);
             }
-            ast::ColumnOption::PrimaryKey(_) => {
+            ast::ColumnOption::PrimaryKey(pk) => {
                 nullable = false;
+                let cname = opt_name.or_else(|| pk.name.as_ref().map(normalize_ident));
+                col_constraints.push(InlineColumnConstraint {
+                    name: cname,
+                    unique: true,
+                    is_primary: true,
+                });
+            }
+            ast::ColumnOption::Unique(u) => {
+                if matches!(u.nulls_distinct, ast::NullsDistinctOption::NotDistinct) {
+                    return Err(Error::SqlPlan(
+                        "UNIQUE NULLS NOT DISTINCT is not supported".into(),
+                    ));
+                }
+                let cname = opt_name.or_else(|| u.name.as_ref().map(normalize_ident));
+                col_constraints.push(InlineColumnConstraint {
+                    name: cname,
+                    unique: true,
+                    is_primary: false,
+                });
             }
             _ => {}
         }
@@ -413,19 +519,239 @@ fn bind_column_def(c: ast::ColumnDef) -> Result<ColumnDef> {
     if let Some(v) = default {
         def = def.with_default(v);
     }
-    Ok(def)
+    Ok((def, col_constraints))
+}
+
+fn extract_index_column_name(ic: &ast::IndexColumn) -> Result<String> {
+    if matches!(ic.column.options.sort, Some(ast::OrderBySort::Desc)) {
+        return Err(Error::SqlPlan(
+            "DESC index key ordering is not yet supported".into(),
+        ));
+    }
+    if ic.column.options.nulls_first == Some(true) {
+        return Err(Error::SqlPlan(
+            "NULLS FIRST index ordering is not supported (indexes use NULLS LAST)".into(),
+        ));
+    }
+    if ic.operator_class.is_some() {
+        return Err(Error::SqlPlan(
+            "index operator classes are not supported".into(),
+        ));
+    }
+    match &ic.column.expr {
+        AstExpr::Identifier(ident) => Ok(normalize_ident(ident)),
+        other => Err(Error::SqlPlan(format!(
+            "expression index '{other}' is not supported; specify plain column names"
+        ))),
+    }
 }
 
 fn bind_create_table(ct: ast::CreateTable) -> Result<BoundStatement> {
     let name = normalize_object_name(&ct.name)?;
     let mut columns = Vec::with_capacity(ct.columns.len());
+    let mut indexes: Vec<BoundTableIndexSpec> = Vec::new();
+    let mut has_primary = false;
+
     for col in ct.columns {
-        columns.push(bind_column_def(col)?);
+        let col_idx = columns.len();
+        let (col_def, col_constraints) = bind_column_def(col)?;
+        let col_name = col_def.name.clone();
+        columns.push(col_def);
+        for InlineColumnConstraint {
+            name: opt_name,
+            unique,
+            is_primary,
+        } in col_constraints
+        {
+            if is_primary {
+                if has_primary {
+                    return Err(Error::SqlPlan(format!(
+                        "multiple primary keys are not allowed on table '{name}'"
+                    )));
+                }
+                has_primary = true;
+            }
+            let idx_name = opt_name.unwrap_or_else(|| {
+                if is_primary {
+                    format!("{name}_pkey")
+                } else {
+                    format!("{name}_{col_name}_key")
+                }
+            });
+            indexes.push(BoundTableIndexSpec {
+                name: idx_name,
+                column_indices: vec![col_idx],
+                unique,
+                is_primary,
+            });
+        }
     }
+
+    for constraint in ct.constraints {
+        match constraint {
+            ast::TableConstraint::PrimaryKey(pk) => {
+                if has_primary {
+                    return Err(Error::SqlPlan(format!(
+                        "multiple primary keys are not allowed on table '{name}'"
+                    )));
+                }
+                has_primary = true;
+                if pk.columns.is_empty() {
+                    return Err(Error::SqlPlan(
+                        "PRIMARY KEY constraint must specify at least one column".into(),
+                    ));
+                }
+                let mut col_indices = Vec::with_capacity(pk.columns.len());
+                for ic in &pk.columns {
+                    let cname = extract_index_column_name(ic)?;
+                    let idx = columns
+                        .iter()
+                        .position(|c| c.name == cname)
+                        .ok_or_else(|| {
+                            Error::SqlPlan(format!(
+                                "PRIMARY KEY references unknown column '{cname}' in table '{name}'"
+                            ))
+                        })?;
+                    if col_indices.contains(&idx) {
+                        return Err(Error::SqlPlan(format!(
+                            "duplicate column '{cname}' in PRIMARY KEY"
+                        )));
+                    }
+                    columns[idx].nullable = false;
+                    col_indices.push(idx);
+                }
+                let idx_name = pk
+                    .name
+                    .as_ref()
+                    .or(pk.index_name.as_ref())
+                    .map(normalize_ident)
+                    .unwrap_or_else(|| format!("{name}_pkey"));
+                indexes.push(BoundTableIndexSpec {
+                    name: idx_name,
+                    column_indices: col_indices,
+                    unique: true,
+                    is_primary: true,
+                });
+            }
+            ast::TableConstraint::Unique(u) => {
+                if matches!(u.nulls_distinct, ast::NullsDistinctOption::NotDistinct) {
+                    return Err(Error::SqlPlan(
+                        "UNIQUE NULLS NOT DISTINCT is not supported".into(),
+                    ));
+                }
+                if u.columns.is_empty() {
+                    return Err(Error::SqlPlan(
+                        "UNIQUE constraint must specify at least one column".into(),
+                    ));
+                }
+                let mut col_indices = Vec::with_capacity(u.columns.len());
+                let mut col_names = Vec::with_capacity(u.columns.len());
+                for ic in &u.columns {
+                    let cname = extract_index_column_name(ic)?;
+                    let idx = columns
+                        .iter()
+                        .position(|c| c.name == cname)
+                        .ok_or_else(|| {
+                            Error::SqlPlan(format!(
+                                "UNIQUE references unknown column '{cname}' in table '{name}'"
+                            ))
+                        })?;
+                    if col_indices.contains(&idx) {
+                        return Err(Error::SqlPlan(format!(
+                            "duplicate column '{cname}' in UNIQUE constraint"
+                        )));
+                    }
+                    col_indices.push(idx);
+                    col_names.push(cname);
+                }
+                let idx_name = u
+                    .name
+                    .as_ref()
+                    .or(u.index_name.as_ref())
+                    .map(normalize_ident)
+                    .unwrap_or_else(|| format!("{name}_{}_key", col_names.join("_")));
+                indexes.push(BoundTableIndexSpec {
+                    name: idx_name,
+                    column_indices: col_indices,
+                    unique: true,
+                    is_primary: false,
+                });
+            }
+            other => {
+                return Err(Error::SqlPlan(format!(
+                    "unsupported table constraint: {other}"
+                )));
+            }
+        }
+    }
+
     Ok(BoundStatement::CreateTable {
         name,
         columns,
+        indexes,
         if_not_exists: ct.if_not_exists,
+    })
+}
+
+fn bind_create_index(db: &Database, ci: ast::CreateIndex) -> Result<BoundStatement> {
+    if ci.predicate.is_some() {
+        return Err(Error::SqlPlan(
+            "partial indexes (CREATE INDEX ... WHERE) are not supported".into(),
+        ));
+    }
+    if !ci.include.is_empty() {
+        return Err(Error::SqlPlan(
+            "CREATE INDEX ... INCLUDE is not supported".into(),
+        ));
+    }
+    if ci.nulls_distinct == Some(false) {
+        return Err(Error::SqlPlan(
+            "NULLS NOT DISTINCT indexes are not supported".into(),
+        ));
+    }
+    let table_name = normalize_object_name(&ci.table_name)?;
+    let table_id = db.table_id(&table_name)?;
+    let schema = db.table_schema(table_id)?;
+    if ci.columns.is_empty() {
+        return Err(Error::SqlPlan(
+            "CREATE INDEX must specify at least one column".into(),
+        ));
+    }
+    let mut column_indices = Vec::with_capacity(ci.columns.len());
+    let mut col_names = Vec::with_capacity(ci.columns.len());
+    for ic in &ci.columns {
+        let cname = extract_index_column_name(ic)?;
+        if cname == "_row_id" || cname == "_weight" {
+            return Err(Error::SqlPlan(format!(
+                "cannot create secondary index on system column '{cname}'"
+            )));
+        }
+        let idx = schema.column_index(&cname).ok_or_else(|| {
+            Error::SqlPlan(format!(
+                "unknown column '{cname}' in table '{}'",
+                schema.name
+            ))
+        })?;
+        if column_indices.contains(&idx) {
+            return Err(Error::SqlPlan(format!(
+                "duplicate column '{cname}' in CREATE INDEX"
+            )));
+        }
+        column_indices.push(idx);
+        col_names.push(cname);
+    }
+    let name = match ci.name {
+        Some(obj) => normalize_object_name(&obj)?,
+        None => format!("{table_name}_{}_idx", col_names.join("_")),
+    };
+    Ok(BoundStatement::CreateIndex {
+        name,
+        table_name,
+        table_id,
+        schema_version: schema.version,
+        column_indices,
+        unique: ci.unique,
+        if_not_exists: ci.if_not_exists,
     })
 }
 
@@ -440,7 +766,12 @@ fn bind_alter_table(db: &Database, at: ast::AlterTable) -> Result<BoundStatement
     }
     match at.operations.into_iter().next().unwrap() {
         ast::AlterTableOperation::AddColumn { column_def, .. } => {
-            let column = bind_column_def(column_def)?;
+            let (column, col_constraints) = bind_column_def(column_def)?;
+            if !col_constraints.is_empty() {
+                return Err(Error::SqlPlan(
+                    "PRIMARY KEY / UNIQUE constraints in ALTER TABLE ADD COLUMN are not supported; use CREATE UNIQUE INDEX".into(),
+                ));
+            }
             Ok(BoundStatement::AlterTableAddColumn {
                 table_name,
                 table_id,
@@ -457,11 +788,11 @@ fn bind_alter_table(db: &Database, at: ast::AlterTable) -> Result<BoundStatement
 fn bind_relation(
     db: &Database,
     name: &str,
-    alias: Option<&ast::TableAlias>,
+    alias: Option<&ast::Ident>,
     offset: usize,
 ) -> Result<BoundRelation> {
     let rel_alias = alias
-        .map(|a| normalize_ident(&a.name))
+        .map(normalize_ident)
         .unwrap_or_else(|| name.to_string());
 
     if let Ok(table_id) = db.table_id(name) {
@@ -489,6 +820,7 @@ fn bind_relation(
             is_system: true,
         });
         let width = columns.len();
+        let indexes = db.list_indexes(table_id)?;
         return Ok(BoundRelation {
             source: BoundSource::Table(table_id),
             name: schema.name,
@@ -498,6 +830,7 @@ fn bind_relation(
             user_col_count,
             columns,
             schema_version: Some(schema.version),
+            indexes,
         });
     }
 
@@ -525,6 +858,7 @@ fn bind_relation(
             user_col_count,
             columns,
             schema_version: None,
+            indexes: Vec::new(),
         });
     }
 
@@ -539,7 +873,7 @@ fn bind_table_factor(
     match factor {
         ast::TableFactor::Table { name, alias, .. } => {
             let tname = normalize_object_name(&name)?;
-            bind_relation(db, &tname, alias.as_ref(), offset)
+            bind_relation(db, &tname, alias.as_ref().map(|a| &a.name), offset)
         }
         other => Err(Error::SqlPlan(format!(
             "unsupported FROM table factor: {other}"
@@ -549,18 +883,30 @@ fn bind_table_factor(
 
 struct Scope<'a> {
     relations: Vec<&'a BoundRelation>,
+    /// When `true` (used in `ON CONFLICT DO UPDATE`), unqualified column names resolve
+    /// exclusively against `relations[0]` (the target table) rather than `excluded`.
+    unqualified_primary_only: bool,
 }
 
 impl<'a> Scope<'a> {
     fn empty() -> Self {
         Self {
             relations: Vec::new(),
+            unqualified_primary_only: false,
         }
     }
 
     fn from_single(rel: &'a BoundRelation) -> Self {
         Self {
             relations: vec![rel],
+            unqualified_primary_only: false,
+        }
+    }
+
+    fn for_on_conflict_update(target: &'a BoundRelation, excluded: &'a BoundRelation) -> Self {
+        Self {
+            relations: vec![target, excluded],
+            unqualified_primary_only: true,
         }
     }
 
@@ -576,7 +922,12 @@ impl<'a> Scope<'a> {
 
     fn resolve_unqualified(&self, col_name: &str) -> Result<(usize, &ScopeColumn)> {
         let mut found: Option<(usize, &ScopeColumn)> = None;
-        for rel in &self.relations {
+        let search_rels = if self.unqualified_primary_only {
+            &self.relations[..self.relations.len().min(1)]
+        } else {
+            self.relations.as_slice()
+        };
+        for rel in search_rels {
             for (local_idx, col) in rel.columns.iter().enumerate() {
                 if col.name == col_name {
                     if found.is_some() {
@@ -707,8 +1058,22 @@ fn bind_insert(db: &Database, ins: ast::Insert) -> Result<BoundInsert> {
         }
     };
 
+    let target_alias = ins.table_alias.as_ref().map(|a| &a.alias);
+    let on_conflict = match ins.on {
+        None => None,
+        Some(ast::OnInsert::OnConflict(oc)) => {
+            let rel = bind_relation(db, &table_name, target_alias, 0)?;
+            Some(bind_on_conflict(&schema, &rel, oc)?)
+        }
+        Some(other) => {
+            return Err(Error::SqlPlan(format!(
+                "unsupported INSERT ON clause: {other} (use ON CONFLICT)"
+            )));
+        }
+    };
+
     let returning = if let Some(items) = ins.returning {
-        let rel = bind_relation(db, &table_name, None, 0)?;
+        let rel = bind_relation(db, &table_name, target_alias, 0)?;
         Some(bind_returning(&rel, items)?)
     } else {
         None
@@ -720,8 +1085,158 @@ fn bind_insert(db: &Database, ins: ast::Insert) -> Result<BoundInsert> {
         schema,
         col_mapping,
         source,
+        on_conflict,
         returning,
     })
+}
+
+fn bind_on_conflict(
+    schema: &TableSchema,
+    target_rel: &BoundRelation,
+    oc: ast::OnConflict,
+) -> Result<BoundOnConflict> {
+    let target = match oc.conflict_target {
+        None => {
+            if matches!(oc.action, ast::OnConflictAction::DoUpdate(_)) {
+                return Err(Error::SqlPlan(
+                    "ON CONFLICT DO UPDATE requires a conflict target (columns or ON CONSTRAINT)"
+                        .into(),
+                ));
+            }
+            BoundConflictTarget::AnyUnique
+        }
+        Some(ast::ConflictTarget::Columns { columns, predicate }) => {
+            if predicate.is_some() {
+                return Err(Error::SqlPlan(
+                    "partial index predicates in ON CONFLICT are not supported".into(),
+                ));
+            }
+            if columns.is_empty() {
+                return Err(Error::SqlPlan(
+                    "ON CONFLICT target must specify at least one column".into(),
+                ));
+            }
+            let mut target_cols = Vec::with_capacity(columns.len());
+            for ident in &columns {
+                let cname = normalize_ident(ident);
+                let idx = schema.column_index(&cname).ok_or_else(|| {
+                    Error::SqlPlan(format!(
+                        "unknown column '{cname}' in ON CONFLICT target for table '{}'",
+                        schema.name
+                    ))
+                })?;
+                if target_cols.contains(&idx) {
+                    return Err(Error::SqlPlan(format!(
+                        "duplicate column '{cname}' in ON CONFLICT target"
+                    )));
+                }
+                target_cols.push(idx);
+            }
+            let matched = target_rel.indexes.iter().find(|idx| {
+                idx.unique
+                    && idx.column_indices.len() == target_cols.len()
+                    && target_cols.iter().all(|c| idx.column_indices.contains(c))
+            });
+            let idx = matched.ok_or_else(|| {
+                Error::SqlPlan(
+                    "there is no unique or exclusion constraint matching the ON CONFLICT specification"
+                        .into(),
+                )
+            })?;
+            BoundConflictTarget::Index {
+                index_id: idx.index_id,
+                column_indices: idx.column_indices.clone(),
+            }
+        }
+        Some(ast::ConflictTarget::OnConstraint(obj)) => {
+            let cname = normalize_object_name(&obj)?;
+            let idx = target_rel
+                .indexes
+                .iter()
+                .find(|idx| idx.unique && idx.name == cname)
+                .ok_or_else(|| {
+                    Error::SqlPlan(format!(
+                        "unique constraint '{cname}' for table '{}' does not exist",
+                        schema.name
+                    ))
+                })?;
+            BoundConflictTarget::Index {
+                index_id: idx.index_id,
+                column_indices: idx.column_indices.clone(),
+            }
+        }
+    };
+
+    let action = match oc.action {
+        ast::OnConflictAction::DoNothing => BoundConflictAction::DoNothing,
+        ast::OnConflictAction::DoUpdate(do_upd) => {
+            let excluded_cols = schema
+                .columns
+                .iter()
+                .map(|c| ScopeColumn {
+                    name: c.name.clone(),
+                    data_type: c.data_type,
+                    nullable: c.nullable,
+                    is_system: false,
+                })
+                .collect::<Vec<_>>();
+            let excluded_rel = BoundRelation {
+                source: target_rel.source.clone(),
+                name: "excluded".to_string(),
+                alias: "excluded".to_string(),
+                offset: target_rel.width,
+                width: excluded_cols.len(),
+                user_col_count: excluded_cols.len(),
+                columns: excluded_cols,
+                schema_version: target_rel.schema_version,
+                indexes: Vec::new(),
+            };
+            let scope = Scope::for_on_conflict_update(target_rel, &excluded_rel);
+
+            let mut assignments = Vec::with_capacity(do_upd.assignments.len());
+            let mut seen_cols = Vec::new();
+            for asgn in do_upd.assignments {
+                let cname = match asgn.target {
+                    ast::AssignmentTarget::ColumnName(obj) => normalize_object_name(&obj)?,
+                    ast::AssignmentTarget::Tuple(_) => {
+                        return Err(Error::SqlPlan(
+                            "tuple assignment in ON CONFLICT DO UPDATE is not supported".into(),
+                        ));
+                    }
+                };
+                if cname == "_row_id" || cname == "_weight" {
+                    return Err(Error::SqlPlan(format!(
+                        "cannot UPDATE system column '{cname}'"
+                    )));
+                }
+                let col_idx = schema.column_index(&cname).ok_or_else(|| {
+                    Error::SqlPlan(format!(
+                        "unknown column '{cname}' in table '{}'",
+                        schema.name
+                    ))
+                })?;
+                if seen_cols.contains(&col_idx) {
+                    return Err(Error::SqlPlan(format!(
+                        "column '{cname}' assigned multiple times in ON CONFLICT DO UPDATE"
+                    )));
+                }
+                seen_cols.push(col_idx);
+                let rhs = bind_scalar_expr(&asgn.value, &scope)?;
+                assignments.push((col_idx, rhs));
+            }
+            let selection = do_upd
+                .selection
+                .as_ref()
+                .map(|e| bind_scalar_expr(e, &scope))
+                .transpose()?;
+            BoundConflictAction::DoUpdate {
+                assignments,
+                selection,
+            }
+        }
+    };
+
+    Ok(BoundOnConflict { target, action })
 }
 
 fn bind_update(db: &Database, upd: ast::Update) -> Result<BoundUpdate> {
@@ -940,6 +1455,7 @@ fn bind_query(db: &Database, query: ast::Query) -> Result<BoundQuery> {
             rel_refs.push(&right);
             let join_scope = Scope {
                 relations: rel_refs,
+                unqualified_primary_only: false,
             };
             let on = on_ast
                 .as_ref()
@@ -975,6 +1491,7 @@ fn bind_query(db: &Database, query: ast::Query) -> Result<BoundQuery> {
     let scope = match &bound_from {
         Some(f) => Scope {
             relations: f.relations().collect(),
+            unqualified_primary_only: false,
         },
         None => Scope::empty(),
     };

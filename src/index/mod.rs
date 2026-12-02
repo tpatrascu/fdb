@@ -1,0 +1,645 @@
+//! Secondary B+ tree indexes mapping order-preserving `(indexed_cols || RowId)` byte keys.
+//!
+//! Concurrency protocol mirrors `src/btree/mod.rs`:
+//! - Reads and non-splitting writes acquire `smo_lock.read()` + per-page latches.
+//! - Structural modifications (compaction, leaf/internal splits, page collection) acquire
+//!   `smo_lock.write()`, making secondary B+ tree latching deadlock-free.
+
+pub mod key;
+
+use std::collections::HashSet;
+use std::sync::RwLock;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+use crate::error::{Error, Result};
+use crate::index::key::{decode_entry_row_id, max_index_key_len, prefix_successor};
+use crate::page::index_page::{IndexInternalMut, IndexInternalRef, IndexLeafMut, IndexLeafRef};
+use crate::page::{PageBuf, PageHeader, PageType, stamp_page_checksum};
+use crate::storage::buffer_pool::BufferPool;
+use crate::types::{IndexDef, IndexId, Lsn, PageId, RowId, TableId, TxnId};
+use crate::wal::record::WalRecord;
+
+/// Live in-memory handle for a secondary B+ tree index.
+pub struct IndexHandle {
+    pub def: IndexDef,
+    pub root_page_id: AtomicU32,
+    pub smo_lock: RwLock<()>,
+    structure_failed: AtomicBool,
+}
+
+impl IndexHandle {
+    pub fn new(def: IndexDef, root_page_id: PageId) -> Self {
+        Self {
+            def,
+            root_page_id: AtomicU32::new(root_page_id.0),
+            smo_lock: RwLock::new(()),
+            structure_failed: AtomicBool::new(false),
+        }
+    }
+
+    #[inline]
+    pub fn index_id(&self) -> IndexId {
+        self.def.index_id
+    }
+
+    #[inline]
+    pub fn table_id(&self) -> TableId {
+        self.def.table_id
+    }
+
+    #[inline]
+    pub fn root_page(&self) -> PageId {
+        PageId(self.root_page_id.load(Ordering::Acquire))
+    }
+
+    pub(crate) fn ensure_structure_ready(&self) -> Result<()> {
+        if self.structure_failed.load(Ordering::Acquire) {
+            return Err(Error::RecoveryRequired(self.def.table_id));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct IndexInsertOutcome {
+    pub inserted: bool,
+    pub root_changed: bool,
+}
+
+/// Create and persist an initial empty `IndexLeaf` root page for a new secondary index.
+pub fn init_empty_index_root(
+    bp: &BufferPool,
+    table_id: TableId,
+    index_id: IndexId,
+) -> Result<PageId> {
+    let root_id = bp.disk().allocate_page()?;
+    let mut buf = PageBuf::new(bp.page_size());
+    buf.with_mut(|b| -> Result<()> {
+        IndexLeafMut::init(
+            b,
+            root_id,
+            table_id,
+            index_id,
+            PageId::NONE,
+            PageId::NONE,
+            None,
+            Lsn::ZERO,
+        )?;
+        stamp_page_checksum(b);
+        Ok(())
+    })?;
+    let lsn = bp.wal().append(
+        TxnId::NONE,
+        WalRecord::PageImage {
+            page_id: root_id,
+            image: buf.as_slice().to_vec(),
+        },
+    )?;
+    buf.with_mut(|b| {
+        PageHeader::write_lsn(b, lsn);
+        stamp_page_checksum(b);
+    });
+    bp.replace_page(root_id, buf, lsn)?;
+    Ok(root_id)
+}
+
+/// Descend from `root` to the `IndexLeaf` responsible for `target`, recording internal path pages.
+fn descend_to_leaf(
+    bp: &BufferPool,
+    index: &IndexHandle,
+    target: &[u8],
+) -> Result<(PageId, Vec<PageId>)> {
+    index.ensure_structure_ready()?;
+    let mut cur = index.root_page();
+    let mut path = Vec::new();
+    loop {
+        let guard = bp.fetch_read(cur)?;
+        let hdr = PageHeader::read_from(&guard, Some(cur))?;
+        match hdr.page_type {
+            PageType::IndexLeaf => return Ok((cur, path)),
+            PageType::IndexInternal => {
+                let internal = IndexInternalRef::new(&guard)?;
+                let next = internal.find_child(target);
+                path.push(cur);
+                drop(guard);
+                cur = next;
+            }
+            other => {
+                return Err(Error::CorruptPage {
+                    page_id: cur,
+                    reason: format!(
+                        "unexpected page type {:?} in secondary index descent",
+                        other
+                    ),
+                });
+            }
+        }
+    }
+}
+
+/// Insert an encoded entry `(indexed_cols || row_id_be)` into `index` (idempotent).
+pub fn index_insert(
+    bp: &BufferPool,
+    index: &IndexHandle,
+    entry_key: &[u8],
+) -> Result<IndexInsertOutcome> {
+    let max = max_index_key_len(bp.page_size());
+    if entry_key.len() > max {
+        return Err(Error::IndexKeyTooLarge {
+            len: entry_key.len(),
+            max,
+        });
+    }
+
+    // Fast path: optimistic shared SMO lock + exclusive leaf latch.
+    {
+        let _smo = index.smo_lock.read().unwrap();
+        let (leaf_id, _) = descend_to_leaf(bp, index, entry_key)?;
+        let mut guard = bp.fetch_write(leaf_id)?;
+        let res = guard.with_mut(|b| IndexLeafMut::open(b)?.insert_key(entry_key));
+        match res {
+            Ok(false) => {
+                return Ok(IndexInsertOutcome {
+                    inserted: false,
+                    root_changed: false,
+                });
+            }
+            Ok(true) => {
+                let lsn = bp.wal().append(
+                    TxnId::NONE,
+                    WalRecord::IndexInsert {
+                        table_id: index.table_id(),
+                        index_id: index.index_id(),
+                        page_id: leaf_id,
+                        key: entry_key.to_vec(),
+                    },
+                )?;
+                guard.set_lsn(lsn);
+                return Ok(IndexInsertOutcome {
+                    inserted: true,
+                    root_changed: false,
+                });
+            }
+            Err(Error::PageFull { .. }) => {
+                // Fall through to exclusive SMO compaction/split path.
+            }
+            Err(e) => return Err(e),
+        }
+    }
+
+    // Slow path: exclusive SMO lock for compaction and/or multi-level split.
+    let _smo = index.smo_lock.write().unwrap();
+    insert_under_smo_write(bp, index, entry_key)
+}
+
+fn insert_under_smo_write(
+    bp: &BufferPool,
+    index: &IndexHandle,
+    entry_key: &[u8],
+) -> Result<IndexInsertOutcome> {
+    let mut root_changed = false;
+    let (leaf_id, path) = descend_to_leaf(bp, index, entry_key)?;
+
+    // Try direct insert or compaction first.
+    {
+        let mut guard = bp.fetch_write(leaf_id)?;
+        let direct = guard.with_mut(|b| IndexLeafMut::open(b)?.insert_key(entry_key));
+        match direct {
+            Ok(false) => {
+                return Ok(IndexInsertOutcome {
+                    inserted: false,
+                    root_changed,
+                });
+            }
+            Ok(true) => {
+                let lsn = bp.wal().append(
+                    TxnId::NONE,
+                    WalRecord::IndexInsert {
+                        table_id: index.table_id(),
+                        index_id: index.index_id(),
+                        page_id: leaf_id,
+                        key: entry_key.to_vec(),
+                    },
+                )?;
+                guard.set_lsn(lsn);
+                return Ok(IndexInsertOutcome {
+                    inserted: true,
+                    root_changed,
+                });
+            }
+            Err(Error::PageFull { .. }) => {}
+            Err(e) => return Err(e),
+        }
+
+        let dead = IndexLeafRef::new(&guard)?.dead_bytes();
+        if dead > 0 {
+            let mut compacted = IndexLeafRef::new(&guard)?.build_compacted(Lsn::ZERO)?;
+            let compact_lsn = bp.wal().append(
+                TxnId::NONE,
+                WalRecord::PageImage {
+                    page_id: leaf_id,
+                    image: compacted.as_slice().to_vec(),
+                },
+            )?;
+            compacted.with_mut(|b| {
+                PageHeader::write_lsn(b, compact_lsn);
+                stamp_page_checksum(b);
+            });
+            guard.replace_buf(compacted, compact_lsn);
+
+            let after = guard.with_mut(|b| IndexLeafMut::open(b)?.insert_key(entry_key));
+            match after {
+                Ok(false) => {
+                    return Ok(IndexInsertOutcome {
+                        inserted: false,
+                        root_changed,
+                    });
+                }
+                Ok(true) => {
+                    let lsn = bp.wal().append(
+                        TxnId::NONE,
+                        WalRecord::IndexInsert {
+                            table_id: index.table_id(),
+                            index_id: index.index_id(),
+                            page_id: leaf_id,
+                            key: entry_key.to_vec(),
+                        },
+                    )?;
+                    guard.set_lsn(lsn);
+                    return Ok(IndexInsertOutcome {
+                        inserted: true,
+                        root_changed,
+                    });
+                }
+                Err(Error::PageFull { .. }) => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    // Leaf is still full after compaction -> split the leaf (including `entry_key` directly!).
+    let right_page_id = bp.disk().allocate_page()?;
+    let (split_key, left_buf, right_buf, old_next_leaf) = {
+        let guard = bp.fetch_read(leaf_id)?;
+        let leaf = IndexLeafRef::new(&guard)?;
+        let old_next = leaf.next_leaf();
+        let (sk, lb, rb) = leaf.split_with_insert(right_page_id, entry_key, Lsn::ZERO)?;
+        (sk, lb, rb, old_next)
+    };
+
+    let mut pages = vec![(leaf_id, left_buf), (right_page_id, right_buf)];
+    if !old_next_leaf.is_none() {
+        let guard = bp.fetch_read(old_next_leaf)?;
+        let mut next = PageBuf::from_bytes(&guard);
+        next.with_mut(|buf| -> Result<()> {
+            IndexLeafMut::open(buf)?.set_prev_leaf(right_page_id);
+            Ok(())
+        })?;
+        pages.push((old_next_leaf, next));
+    }
+
+    let new_root = plan_parent_insert(
+        bp,
+        index,
+        &path,
+        leaf_id,
+        split_key,
+        right_page_id,
+        &mut pages,
+    )?;
+    let split_lsn = bp.wal().append(
+        TxnId::NONE,
+        WalRecord::IndexTreeSplit {
+            table_id: index.table_id(),
+            index_id: index.index_id(),
+            new_root,
+            pages: pages.iter().map(|(id, buf)| (*id, buf.to_vec())).collect(),
+        },
+    )?;
+    for (page_id, mut buf) in pages {
+        buf.with_mut(|bytes| {
+            PageHeader::write_lsn(bytes, split_lsn);
+            stamp_page_checksum(bytes);
+        });
+        if let Err(err) = bp.replace_page(page_id, buf, split_lsn) {
+            index.structure_failed.store(true, Ordering::Release);
+            return Err(err);
+        }
+    }
+    if !new_root.is_none() {
+        index.root_page_id.store(new_root.0, Ordering::Release);
+        root_changed = true;
+    }
+    // `split_with_insert` already placed `entry_key` into left or right leaf.
+    Ok(IndexInsertOutcome {
+        inserted: true,
+        root_changed,
+    })
+}
+
+fn plan_parent_insert(
+    bp: &BufferPool,
+    index: &IndexHandle,
+    path: &[PageId],
+    mut left_child: PageId,
+    mut key: Vec<u8>,
+    mut right_child: PageId,
+    pages: &mut Vec<(PageId, PageBuf)>,
+) -> Result<PageId> {
+    let mut level = 1u16;
+    for &parent_id in path.iter().rev() {
+        let guard = bp.fetch_read(parent_id)?;
+        let internal = IndexInternalRef::new(&guard)?;
+        if internal.can_insert(key.len()) {
+            let mut parent = PageBuf::from_bytes(&guard);
+            parent
+                .with_mut(|buf| IndexInternalMut::open(buf)?.insert_separator(&key, right_child))?;
+            pages.push((parent_id, parent));
+            return Ok(PageId::NONE);
+        }
+
+        let new_right_id = bp.disk().allocate_page()?;
+        let (promoted, left, right) =
+            internal.split_with_insert(new_right_id, &key, right_child, Lsn::ZERO)?;
+        pages.extend([(parent_id, left), (new_right_id, right)]);
+        left_child = parent_id;
+        key = promoted;
+        right_child = new_right_id;
+        level += 1;
+    }
+
+    let new_root_id = bp.disk().allocate_page()?;
+    let mut root = PageBuf::new(bp.page_size());
+    root.with_mut(|buf| -> Result<()> {
+        let mut r = IndexInternalMut::init(
+            buf,
+            new_root_id,
+            index.table_id(),
+            index.index_id(),
+            level,
+            left_child,
+            None,
+            Lsn::ZERO,
+        )?;
+        r.insert_separator(&key, right_child)?;
+        Ok(())
+    })?;
+    pages.push((new_root_id, root));
+    Ok(new_root_id)
+}
+
+/// Delete an exact physical entry `(indexed_cols || row_id_be)` from `index` (idempotent).
+pub fn index_delete(bp: &BufferPool, index: &IndexHandle, entry_key: &[u8]) -> Result<bool> {
+    let _smo = index.smo_lock.read().unwrap();
+    let (leaf_id, _) = descend_to_leaf(bp, index, entry_key)?;
+    let mut guard = bp.fetch_write(leaf_id)?;
+    let deleted = guard.with_mut(|b| IndexLeafMut::open(b)?.delete_key(entry_key))?;
+    if !deleted {
+        return Ok(false);
+    }
+    let lsn = bp.wal().append(
+        TxnId::NONE,
+        WalRecord::IndexDelete {
+            table_id: index.table_id(),
+            index_id: index.index_id(),
+            page_id: leaf_id,
+            key: entry_key.to_vec(),
+        },
+    )?;
+    guard.set_lsn(lsn);
+    Ok(true)
+}
+
+/// Stream matching `RowId`s in the half-open byte range `[lower, upper)`.
+/// Callback `on_row_id` returns `Ok(true)` to continue or `Ok(false)` to stop early.
+pub fn index_scan_range(
+    bp: &BufferPool,
+    index: &IndexHandle,
+    lower: &[u8],
+    upper: Option<&[u8]>,
+    mut on_row_id: impl FnMut(RowId) -> Result<bool>,
+) -> Result<()> {
+    if let Some(hi) = upper
+        && lower >= hi
+    {
+        return Ok(());
+    }
+    let _smo = index.smo_lock.read().unwrap();
+    let (mut cur, _) = descend_to_leaf(bp, index, lower)?;
+    let mut first_leaf = true;
+    let mut hops = 0usize;
+
+    while !cur.is_none() {
+        hops += 1;
+        if hops > 10_000_000 {
+            return Err(Error::CorruptPage {
+                page_id: cur,
+                reason: "cycle detected in secondary index leaf sibling chain".into(),
+            });
+        }
+        let guard = bp.fetch_read(cur)?;
+        let leaf = IndexLeafRef::new(&guard)?;
+        let start_idx = if first_leaf {
+            first_leaf = false;
+            leaf.lower_bound(lower)
+        } else {
+            0
+        };
+        let count = leaf.entry_count();
+        let next = leaf.next_leaf();
+        let mut hit_upper = false;
+        let mut entries_rids = Vec::new();
+        for i in start_idx..count {
+            let k = leaf.key_at(i);
+            if let Some(hi) = upper
+                && k >= hi
+            {
+                hit_upper = true;
+                break;
+            }
+            entries_rids.push(decode_entry_row_id(k)?);
+        }
+        drop(guard);
+
+        for rid in entries_rids {
+            if !on_row_id(rid)? {
+                return Ok(());
+            }
+        }
+        if hit_upper {
+            break;
+        }
+        cur = next;
+    }
+    Ok(())
+}
+
+/// Lookup all `RowId`s matching an exact logical key prefix (`[prefix, prefix_successor(prefix))`).
+pub fn index_lookup_prefix(
+    bp: &BufferPool,
+    index: &IndexHandle,
+    prefix: &[u8],
+) -> Result<Vec<RowId>> {
+    let upper = prefix_successor(prefix);
+    let mut out = Vec::new();
+    index_scan_range(bp, index, prefix, upper.as_deref(), |rid| {
+        out.push(rid);
+        Ok(true)
+    })?;
+    Ok(out)
+}
+
+/// Collect all entries on each leaf page (used by index vacuum without holding nested locks).
+pub(crate) fn collect_index_leaf_pages(
+    bp: &BufferPool,
+    index: &IndexHandle,
+) -> Result<Vec<PageId>> {
+    let _smo = index.smo_lock.read().unwrap();
+    let (mut cur, _) = descend_to_leaf(bp, index, &[])?;
+    let mut leaves = Vec::new();
+    let mut hops = 0usize;
+    while !cur.is_none() {
+        hops += 1;
+        if hops > 10_000_000 {
+            return Err(Error::CorruptPage {
+                page_id: cur,
+                reason: "cycle detected in secondary index leaf sibling chain".into(),
+            });
+        }
+        leaves.push(cur);
+        let guard = bp.fetch_read(cur)?;
+        let leaf = IndexLeafRef::new(&guard)?;
+        cur = leaf.next_leaf();
+    }
+    Ok(leaves)
+}
+
+/// Snapshot all raw entry keys on a single index leaf page.
+pub(crate) fn snapshot_index_leaf_entries(
+    bp: &BufferPool,
+    index: &IndexHandle,
+    leaf_id: PageId,
+) -> Result<Vec<Vec<u8>>> {
+    let _smo = index.smo_lock.read().unwrap();
+    let guard = bp.fetch_read(leaf_id)?;
+    let leaf = IndexLeafRef::new(&guard)?;
+    let mut entries = Vec::with_capacity(leaf.entry_count());
+    for i in 0..leaf.entry_count() {
+        entries.push(leaf.key_at(i).to_vec());
+    }
+    Ok(entries)
+}
+
+/// Delete dead entries from `index` and compact any leaf page whose `dead_bytes >= page_size / 8`.
+pub(crate) fn prune_index_entries(
+    bp: &BufferPool,
+    index: &IndexHandle,
+    dead_keys: &[Vec<u8>],
+) -> Result<usize> {
+    if dead_keys.is_empty() {
+        return Ok(0);
+    }
+    let _smo = index.smo_lock.write().unwrap();
+    let mut reclaimed = 0usize;
+    let mut touched_leaves = HashSet::new();
+    for key in dead_keys {
+        let (leaf_id, _) = descend_to_leaf(bp, index, key)?;
+        let mut guard = bp.fetch_write(leaf_id)?;
+        let deleted = guard.with_mut(|b| IndexLeafMut::open(b)?.delete_key(key))?;
+        if deleted {
+            let lsn = bp.wal().append(
+                TxnId::NONE,
+                WalRecord::IndexDelete {
+                    table_id: index.table_id(),
+                    index_id: index.index_id(),
+                    page_id: leaf_id,
+                    key: key.clone(),
+                },
+            )?;
+            guard.set_lsn(lsn);
+            reclaimed += 1;
+            touched_leaves.insert(leaf_id);
+        }
+    }
+
+    let threshold = bp.page_size() / 8;
+    for leaf_id in touched_leaves {
+        let mut guard = bp.fetch_write(leaf_id)?;
+        let dead = IndexLeafRef::new(&guard)?.dead_bytes();
+        if dead >= threshold {
+            let mut compacted = IndexLeafRef::new(&guard)?.build_compacted(Lsn::ZERO)?;
+            let lsn = bp.wal().append(
+                TxnId::NONE,
+                WalRecord::PageImage {
+                    page_id: leaf_id,
+                    image: compacted.as_slice().to_vec(),
+                },
+            )?;
+            compacted.with_mut(|b| {
+                PageHeader::write_lsn(b, lsn);
+                stamp_page_checksum(b);
+            });
+            guard.replace_buf(compacted, lsn);
+        }
+    }
+    Ok(reclaimed)
+}
+
+/// Collect all internal and leaf `PageId`s belonging to `index` in ascending order.
+pub(crate) fn collect_index_pages(bp: &BufferPool, index: &IndexHandle) -> Result<Vec<PageId>> {
+    let _smo = index.smo_lock.write().unwrap();
+    index.ensure_structure_ready()?;
+    let mut stack = vec![index.root_page()];
+    let mut pages = HashSet::new();
+
+    while let Some(pid) = stack.pop() {
+        if pid.0 < 2 || !pages.insert(pid) {
+            return Err(Error::CorruptPage {
+                page_id: pid,
+                reason: "invalid or repeated page in secondary index tree".into(),
+            });
+        }
+        let guard = bp.fetch_read(pid)?;
+        let hdr = PageHeader::read_from(&guard, Some(pid))?;
+        if hdr.table_id != index.table_id() {
+            return Err(Error::CorruptPage {
+                page_id: pid,
+                reason: "secondary index page belongs to a different table".into(),
+            });
+        }
+        match hdr.page_type {
+            PageType::IndexInternal => {
+                let internal = IndexInternalRef::new(&guard)?;
+                if internal.index_id() != index.index_id() {
+                    return Err(Error::CorruptPage {
+                        page_id: pid,
+                        reason: "secondary index internal page has mismatched index_id".into(),
+                    });
+                }
+                stack.push(internal.leftmost_child());
+                for i in 0..internal.entry_count() {
+                    stack.push(internal.child_at(i));
+                }
+            }
+            PageType::IndexLeaf => {
+                let leaf = IndexLeafRef::new(&guard)?;
+                if leaf.index_id() != index.index_id() {
+                    return Err(Error::CorruptPage {
+                        page_id: pid,
+                        reason: "secondary index leaf page has mismatched index_id".into(),
+                    });
+                }
+            }
+            other => {
+                return Err(Error::CorruptPage {
+                    page_id: pid,
+                    reason: format!("unexpected page type {:?} in secondary index tree", other),
+                });
+            }
+        }
+    }
+
+    let mut out: Vec<PageId> = pages.into_iter().collect();
+    out.sort_unstable();
+    Ok(out)
+}

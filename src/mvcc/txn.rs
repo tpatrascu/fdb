@@ -21,6 +21,17 @@ pub enum TxnStatus {
     Aborted,
 }
 
+/// Classification of a candidate PAX slot `(xmin, xmax)` during MVCC unique-constraint checking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UniqueSlotState {
+    /// Slot is aborted or already visibly deleted; cannot cause a unique violation.
+    Ignored,
+    /// Slot is visibly live in the caller's snapshot (`UniqueViolation` / `ON CONFLICT` target).
+    Visible,
+    /// Slot is owned by another active txn or committed after `snap.read_ts` (`WriteConflict`).
+    Concurrent(TxnId),
+}
+
 /// Snapshot Isolation view taken at `begin()` (or a historical timestamp for time-travel queries).
 #[derive(Debug, Clone)]
 pub struct Snapshot {
@@ -207,6 +218,40 @@ impl TxnManager {
     pub fn is_visible(&self, xmin: TxnId, xmax: TxnId, snap: &Snapshot) -> bool {
         let st = self.state.read().unwrap();
         Self::is_visible_locked(&st, xmin, xmax, snap)
+    }
+
+    /// Classify a slot `(xmin, xmax)` for MVCC-safe unique constraint enforcement.
+    pub fn classify_unique_slot(&self, xmin: TxnId, xmax: TxnId, snap: &Snapshot) -> UniqueSlotState {
+        let st = self.state.read().unwrap();
+        if Self::is_visible_locked(&st, xmin, xmax, snap) {
+            return UniqueSlotState::Visible;
+        }
+        // Not visible in `snap`: check if it is live in another active txn or committed after `snap.read_ts`.
+        match st.statuses.get(&xmin) {
+            Some(TxnStatus::Active) => {
+                // If the same active txn also deleted its own slot, ignore it.
+                if xmax == xmin {
+                    UniqueSlotState::Ignored
+                } else {
+                    UniqueSlotState::Concurrent(xmin)
+                }
+            }
+            Some(TxnStatus::Committed(ts))
+                if *ts > snap.read_ts || snap.active_txns.contains(&xmin) =>
+            {
+                if xmax.is_none() {
+                    UniqueSlotState::Concurrent(xmin)
+                } else {
+                    match st.statuses.get(&xmax) {
+                        Some(TxnStatus::Committed(_)) => UniqueSlotState::Ignored,
+                        Some(TxnStatus::Active) | Some(TxnStatus::Aborted) | None => {
+                            UniqueSlotState::Concurrent(xmin)
+                        }
+                    }
+                }
+            }
+            _ => UniqueSlotState::Ignored,
+        }
     }
 
     #[inline]

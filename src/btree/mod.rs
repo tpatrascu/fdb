@@ -8,11 +8,12 @@
 
 use std::collections::HashSet;
 use std::ops::Range;
-use std::sync::RwLock;
+use std::sync::{Mutex, RwLock};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use crate::error::{Error, Result};
-use crate::mvcc::txn::{Snapshot, TxnManager};
+use crate::index::key::encode_key_prefix;
+use crate::mvcc::txn::{Snapshot, TxnManager, UniqueSlotState};
 use crate::page::btree_internal::{BTreeInternalMut, BTreeInternalRef};
 use crate::page::pax_leaf::{PaxLayout, PaxLeafMut, PaxLeafRef};
 use crate::page::varlen::{VarKind, overflow_threshold, read_overflow_page};
@@ -28,6 +29,7 @@ pub struct TableHandle {
     pub root_page_id: AtomicU32,
     pub next_row_id: AtomicU64,
     pub avg_varlen_budget: u32,
+    pub unique_lock: Mutex<()>,
     pub smo_lock: RwLock<()>,
     structure_failed: AtomicBool,
 }
@@ -46,6 +48,7 @@ impl TableHandle {
             root_page_id: AtomicU32::new(root_page_id.0),
             next_row_id: AtomicU64::new(next_row_id.0.max(1)),
             avg_varlen_budget,
+            unique_lock: Mutex::new(()),
             smo_lock: RwLock::new(()),
             structure_failed: AtomicBool::new(false),
         }
@@ -109,6 +112,14 @@ pub struct VacuumStats {
     pub slots_reclaimed: usize,
     pub pages_compacted: usize,
     pub overflow_chains_freed: usize,
+    pub index_entries_reclaimed: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UniqueCheckOutcome {
+    NoConflict,
+    VisibleConflict(RowId),
+    ConcurrentConflict { row_id: RowId, holder: TxnId },
 }
 
 /// Create and persist an initial empty `PaxLeaf` root page for a new table.
@@ -256,6 +267,91 @@ pub fn point_get(
         }
     }
     Ok(None)
+}
+
+/// Inspect all occupied PAX slots of `candidate_row_id` to determine whether any live or
+/// concurrently-written version holds the exact encoded key prefix `target_prefix` on `column_indices`.
+pub(crate) fn check_row_unique_conflict(
+    bp: &BufferPool,
+    txn_mgr: &TxnManager,
+    table: &TableHandle,
+    candidate_row_id: RowId,
+    column_indices: &[usize],
+    target_prefix: &[u8],
+    snap: &Snapshot,
+) -> Result<UniqueCheckOutcome> {
+    let _smo = table.smo_lock.read().unwrap();
+    let schema = table.schema_snapshot();
+    let (leaf_id, _) = descend_to_leaf(bp, table, candidate_row_id)?;
+    let guard = bp.fetch_read(leaf_id)?;
+    let leaf = PaxLeafRef::new(&guard)?;
+
+    let mut matches = Vec::new();
+    leaf.find_slots_for_row_id(candidate_row_id, &mut matches);
+    if matches.is_empty() {
+        return Ok(UniqueCheckOutcome::NoConflict);
+    }
+
+    let ovf_reader = bp.overflow_store();
+    let mut concurrent: Option<TxnId> = None;
+    for slot in matches {
+        let s = slot as usize;
+        let xmin = TxnId(leaf.xmins()[s]);
+        let xmax = TxnId(leaf.xmaxs()[s]);
+        let state = txn_mgr.classify_unique_slot(xmin, xmax, snap);
+        if state == UniqueSlotState::Ignored {
+            continue;
+        }
+        let vals = leaf.read_row(&schema, s, Some(column_indices), &ovf_reader)?;
+        if encode_key_prefix(&vals) != target_prefix {
+            continue;
+        }
+        match state {
+            UniqueSlotState::Visible => return Ok(UniqueCheckOutcome::VisibleConflict(candidate_row_id)),
+            UniqueSlotState::Concurrent(holder) => {
+                concurrent = Some(holder);
+            }
+            UniqueSlotState::Ignored => {}
+        }
+    }
+    if let Some(holder) = concurrent {
+        Ok(UniqueCheckOutcome::ConcurrentConflict {
+            row_id: candidate_row_id,
+            holder,
+        })
+    } else {
+        Ok(UniqueCheckOutcome::NoConflict)
+    }
+}
+
+/// Return `true` iff `row_id` currently has at least one occupied slot on its PAX leaf
+/// whose projected `column_indices` encode to `target_prefix`. Used by secondary index `VACUUM`.
+pub(crate) fn row_has_live_key(
+    bp: &BufferPool,
+    table: &TableHandle,
+    row_id: RowId,
+    column_indices: &[usize],
+    target_prefix: &[u8],
+) -> Result<bool> {
+    let _smo = table.smo_lock.read().unwrap();
+    let schema = table.schema_snapshot();
+    let (leaf_id, _) = descend_to_leaf(bp, table, row_id)?;
+    let guard = bp.fetch_read(leaf_id)?;
+    let leaf = PaxLeafRef::new(&guard)?;
+
+    let mut matches = Vec::new();
+    leaf.find_slots_for_row_id(row_id, &mut matches);
+    if matches.is_empty() {
+        return Ok(false);
+    }
+    let ovf_reader = bp.overflow_store();
+    for slot in matches {
+        let vals = leaf.read_row(&schema, slot as usize, Some(column_indices), &ovf_reader)?;
+        if encode_key_prefix(&vals) == target_prefix {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn row_has_overflow(page_size: usize, schema: &TableSchema, values: &[Value]) -> bool {

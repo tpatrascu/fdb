@@ -1,4 +1,4 @@
-# `fdb` On-Disk Storage Format Specification (v1 — Arrow-Native PAX + DBSP Z-Sets)
+# `fdb` On-Disk Storage Format Specification (v2 — Arrow-Native PAX + Secondary B+ Trees + DBSP Z-Sets)
 
 All multi-byte integers and IEEE-754 floats are encoded in **little-endian** byte order.
 All pages in `data.pax` have a fixed runtime-configured `page_size` (power of 2 in `8192..=65536`; default `32768`), stored in 64-byte aligned `arrow_buffer::Buffer` frames in the Copy-on-Write buffer pool.
@@ -26,6 +26,8 @@ Every page is located at byte offset `page_id * page_size`.
 - `3`: `Overflow`
 - `4`: `Catalog` (always `PageId(1)`)
 - `5`: `Free` (linked list of reusable pages)
+- `6`: `IndexInternal` (secondary B+ tree internal node)
+- `7`: `IndexLeaf` (secondary B+ tree leaf node)
 
 ---
 
@@ -36,7 +38,7 @@ Starts immediately after the 32-byte common header (offset `32`):
 | Offset | Size | Field              | Description |
 |-------:|-----:|--------------------|-------------|
 | 32     | 8    | `file_magic`       | ASCII `"PAXDB001"` |
-| 40     | 4    | `format_version`   | `1` |
+| 40     | 4    | `format_version`   | `2` |
 | 44     | 4    | `page_size`        | Page size in bytes (e.g. `16384`, `32768`, `65536`) |
 | 48     | 4    | `next_page_id`     | Total allocated page count (high-water mark) |
 | 52     | 4    | `free_list_head`   | Head `PageId` of free list (`0` = empty) |
@@ -45,6 +47,11 @@ Starts immediately after the 32-byte common header (offset `32`):
 | 64     | 8    | `checkpoint_lsn`   | Last completed checkpoint LSN |
 | 72     | 8    | `next_txn_id`      | Next `TxnId` watermark at checkpoint |
 | 80     | 8    | `next_commit_ts`   | Next `commit_ts` watermark at checkpoint |
+| 88     | 4    | `next_index_id`    | Next `IndexId` to allocate |
+
+### Catalog Page (`PageId(1)`, `PageType::Catalog`)
+- Bytes `32..36`: `payload_len: u32`
+- Bytes `36..36 + payload_len`: `table_count: u32`, followed by `TableCatalogEntry` records (`TableSchema`, `root_page_id: u32`, `next_row_id: u64`, `avg_varlen_budget: u32`), immediately followed by `index_count: u32` and `IndexCatalogEntry` records (`IndexDef`, `root_page_id: u32`).
 
 ---
 
@@ -154,7 +161,31 @@ Unoccupied slots always hold `0u128` (valid 0-length inline view).
 
 ---
 
-## 6. Write-Ahead Log (`wal.log`) Framing
+## 6. Secondary Index B+ Tree Pages (`PageType::IndexInternal = 6`, `PageType::IndexLeaf = 7`)
+
+Both secondary index page types share a 32-byte index header at offset `32..64` (with `PageHeader::table_id` set to the owning table's `TableId`), a sorted slot directory starting at offset `64`, and a downward-growing variable-length key heap from `page_size`:
+
+| Offset | Size | Field              | Description |
+|-------:|-----:|--------------------|-------------|
+| 32     | 4    | `index_id`         | Owning `IndexId` (`u32`) |
+| 36     | 2    | `entry_count`      | Number of sorted slots on this page |
+| 38     | 2    | `level`            | `0` for `IndexLeaf`, `>= 1` for `IndexInternal` |
+| 40     | 4    | `prev_or_leftmost` | `prev_leaf` (`IndexLeaf`) or `leftmost_child` (`IndexInternal`) |
+| 44     | 4    | `next_leaf`        | Right sibling `PageId` (`IndexLeaf`), `0` (`IndexInternal`) |
+| 48     | 4    | `free_end`         | Lowest byte offset of the downward-growing key heap |
+| 52     | 4    | `dead_bytes`       | Reclaimable heap bytes from deleted slots |
+| 56     | 2    | `high_key_offset`  | Heap offset of the page's exclusive `high_key` |
+| 58     | 2    | `high_key_len`     | Byte length of `high_key` |
+| 60     | 2    | `high_key_flags`   | `0` = +∞ (rightmost node), `1` = `high_key` present |
+| 62     | 2    | `reserved`         | Zero |
+
+- **`IndexLeaf` slots (4 bytes each)**: `{ offset: u16, len: u16 }` referencing order-preserving encoded `(col_0 || ... || col_{k-1} || row_id_u64_be)` entries (`0x01` non-null tag, `0x02` NULL tag for `NULLS LAST`, sign-flipped big-endian ints, canonicalized `-0.0 -> +0.0` IEEE-754 floats, `0x00 -> 0x00 0xFF` escaped bytes terminated by `0x00 0x00`).
+- **`IndexInternal` slots (8 bytes each)**: `{ offset: u16, len: u16, child: u32 }` referencing separator keys and right-child `PageId`s.
+- **Max encoded key length**: `(page_size - 128) / 4` (8,160 B on 32 KiB pages), guaranteeing every internal and leaf node fits at least 3 max-sized entries + `high_key` for non-degenerate splits.
+
+---
+
+## 7. Write-Ahead Log (`wal.log`) Framing
 
 Sequential stream of CRC32C-checksummed frames:
 
@@ -176,6 +207,10 @@ New WAL record types use the existing framing and little-endian fields:
 | ---: | --- | --- |
 | 11 | `TreeSplit` | `table_id: u32`, `new_root: u32` (`PageId::NONE` if unchanged), `page_count: u32`, then `(page_id: u32, image_len: u32, image)` for each changed page |
 | 12 | `UpdateColumns` | `table_id: u32`, `page_id: u32`, `slot: u16`, `update_count: u32`, then `(column_index: u16, encoded Value)` in write order |
-| 13 | `DropTable` | `table_id: u32`, `catalog_image_len: u32`, the catalog image, and `page_encoding: u8`. Encoding 0 stores `page_count: u32` and ascending `page_id: u32` entries. Encoding 1 stores a bitmap through the end of the frame with low-bit-first indexing by page ID. |
+| 13 | `DropTable` | `table_id: u32`, `catalog_image_len: u32`, the catalog image, and `page_encoding: u8`. Encoding 0 stores `page_count: u32` and ascending `page_id: u32` entries. Encoding 1 stores a bitmap through the end of the frame with low-bit-first indexing by page ID. Includes both table and dependent secondary index pages. |
+| 14 | `IndexInsert` | `table_id: u32`, `index_id: u32`, `page_id: u32`, `key_len: u32`, `key` bytes |
+| 15 | `IndexDelete` | `table_id: u32`, `index_id: u32`, `page_id: u32`, `key_len: u32`, `key` bytes |
+| 16 | `IndexTreeSplit` | `table_id: u32`, `index_id: u32`, `new_root: u32` (`PageId::NONE` if unchanged), `page_count: u32`, then `(page_id: u32, image_len: u32, image)` |
+| 17 | `DropIndex` | `table_id: u32`, `index_id: u32`, `catalog_image_len: u32`, catalog image, and `page_encoding: u8` + retired index page list/bitmap |
 
 The current reader accepts legacy `LeafSplit` and `UpdateInPlace` frames. A `DropTable` frame atomically records catalog removal and the set of retired tree and overflow pages. Recovery keeps later page owners and reconstructs the free list when redo invalidates it. The disk page format is compatible with older readers. Older binaries cannot read the new WAL records. Run a checkpoint with the current binary while idle before opening an updated database with an older binary. Checkpoint WALs also retain a checksummed `PageImage` for page 0 so recovery can restore the meta page.

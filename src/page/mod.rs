@@ -1,4 +1,5 @@
 pub mod btree_internal;
+pub mod index_page;
 pub mod meta;
 pub mod pax_leaf;
 pub mod varlen;
@@ -41,6 +42,8 @@ pub enum PageType {
     Overflow = 3,
     Catalog = 4,
     Free = 5,
+    IndexInternal = 6,
+    IndexLeaf = 7,
 }
 
 impl PageType {
@@ -52,6 +55,8 @@ impl PageType {
             3 => Ok(PageType::Overflow),
             4 => Ok(PageType::Catalog),
             5 => Ok(PageType::Free),
+            6 => Ok(PageType::IndexInternal),
+            7 => Ok(PageType::IndexLeaf),
             _ => Err(Error::CorruptPage {
                 page_id,
                 reason: format!("unknown PageType {v}"),

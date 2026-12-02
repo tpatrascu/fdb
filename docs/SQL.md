@@ -89,23 +89,29 @@ flowchart TB
 - Both system columns are **excluded from `SELECT *`** and rejected as `CREATE TABLE` / `INSERT` / `UPDATE` target columns, but can be explicitly projected, filtered (`WHERE _row_id = 42`), joined (`ON o.user_id = u._row_id`), or returned (`RETURNING _row_id, *`).
 
 ### 3.3 DDL & Maintenance
-- `CREATE TABLE [IF NOT EXISTS] name (col type [NOT NULL | NULL] [DEFAULT literal], ...)`
+- `CREATE TABLE [IF NOT EXISTS] name (col type [NOT NULL | NULL] [DEFAULT literal] [PRIMARY KEY | UNIQUE], ... [, PRIMARY KEY (...)] [, [CONSTRAINT name] UNIQUE (...)])`
+  - `PRIMARY KEY` forces `NOT NULL` on all key columns and creates a unique primary-key B+ tree index (`<table>_pkey`).
+  - `UNIQUE` creates a unique secondary B+ tree index with standard SQL `NULL` distinctness (multiple `NULL`s allowed).
+- `CREATE [UNIQUE] INDEX [IF NOT EXISTS] [name] ON table (col1, col2, ...)` — builds a secondary B+ tree index mapping `(indexed_cols -> RowId)` and backfills existing visible rows.
+- `DROP INDEX [IF EXISTS] name` — removes a secondary index and reclaims its pages (primary-key indexes are dropped with their table).
 - `ALTER TABLE name ADD COLUMN col type [NOT NULL DEFAULT literal | NULL [DEFAULT literal]]` — leverages `fdb`'s lazy schema evolution without rewriting existing PAX leaf pages.
-- `DROP TABLE [IF EXISTS] name` — persists the updated catalog and reclaims all internal, leaf, and overflow pages to `DiskManager`'s free list. Blocked while transactions are active or materialized views depend on the table.
+- `DROP TABLE [IF EXISTS] name` — persists the updated catalog and reclaims all internal, leaf, overflow, and secondary index pages to `DiskManager`'s free list. Blocked while transactions are active or materialized views depend on the table.
 - `SHOW TABLES` — lists all base tables and live DBSP materialized views.
+- `SHOW INDEXES [ON <table>]` — lists secondary, `UNIQUE`, and `PRIMARY KEY` indexes.
 - `DESCRIBE <table_or_view>` — lists column names, data types, nullability, and defaults.
 - `EXPLAIN <statement>` — prints the physical execution plan tree.
-- `VACUUM [table]` — reclaims dead MVCC versions below `oldest_active_read_ts()` and compacts fragmented PAX leaves.
+- `VACUUM [table]` — reclaims dead MVCC versions below `oldest_active_read_ts()`, compacts fragmented PAX leaves, and prunes dead secondary index entries.
 - `CHECKPOINT` — flushes dirty frames, writes a durable WAL checkpoint, and truncates the WAL when idle.
 
 > **DDL inside transactions:** Because `CatalogPage` writes commit immediately, DDL (`CREATE`/`ALTER`/`DROP`), `VACUUM`, and `CHECKPOINT` are rejected inside an explicit `BEGIN ... COMMIT` block.
 
-### 3.4 DML (`INSERT`, `UPDATE`, `DELETE`) & `RETURNING`
-- `INSERT INTO t [(c1, c2, ...)] VALUES (...), (...) [RETURNING ...]`
-- `INSERT INTO t [(c1, c2, ...)] SELECT ... [RETURNING ...]` — materializes the `SELECT` input before inserting so self-inserts (`INSERT INTO t SELECT * FROM t`) terminate safely.
-- `UPDATE t SET c1 = expr1, c2 = expr2 [WHERE pred] [RETURNING ...]` — collects matching `(RowId, updates)` before mutating (protecting against the Halloween problem such as `UPDATE t SET x = x + 1`).
-- `DELETE FROM t [WHERE pred] [RETURNING ...]`
-- Omitted columns on `INSERT` receive their `DEFAULT` value (or `NULL` if nullable); `NOT NULL` and type constraints are enforced with automatic literal coercion.
+### 3.4 DML (`INSERT`, `ON CONFLICT`, `UPDATE`, `DELETE`) & `RETURNING`
+- `INSERT INTO t [(c1, c2, ...)] VALUES (...), (...) [ON CONFLICT [(cols) | ON CONSTRAINT name] DO NOTHING | DO UPDATE SET ... [WHERE cond]] [RETURNING ...]`
+- `INSERT INTO t [(c1, c2, ...)] SELECT ... [ON CONFLICT ...] [RETURNING ...]` — materializes the `SELECT` input before inserting so self-inserts (`INSERT INTO t SELECT * FROM t`) terminate safely.
+  - Inside `ON CONFLICT ... DO UPDATE`, unqualified columns (and `table.col`) reference the existing conflicting row, while `EXCLUDED.col` references the proposed inserted row. Upserts maintain all secondary indexes and dispatch exact retraction/insertion deltas to live DBSP materialized views.
+- `UPDATE t SET c1 = expr1, c2 = expr2 [WHERE pred] [RETURNING ...]` — collects matching `(RowId, updates)` before mutating (protecting against the Halloween problem such as `UPDATE t SET x = x + 1`), uses `IndexScan` when `WHERE` matches a secondary index, and skips secondary index writes when indexed columns do not change.
+- `DELETE FROM t [WHERE pred] [RETURNING ...]` — uses `IndexScan` when `WHERE` matches a secondary index.
+- Omitted columns on `INSERT` receive their `DEFAULT` value (or `NULL` if nullable); `NOT NULL`, `PRIMARY KEY`, `UNIQUE`, and type constraints are enforced with automatic literal coercion.
 
 ### 3.5 Queries, Expressions, Joins & Aggregates
 - **Clauses:** `SELECT [DISTINCT]`, `FROM`, `INNER JOIN`, `LEFT [OUTER] JOIN`, `CROSS JOIN` (and comma joins), `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY ... [ASC | DESC] [NULLS FIRST | NULLS LAST]` (supporting output aliases and 1-based ordinals; PostgreSQL defaults `ASC → NULLS LAST`, `DESC → NULLS FIRST`), `LIMIT`, `OFFSET`.
@@ -128,15 +134,17 @@ The physical planner ([`src/sql/planner.rs`](../src/sql/planner.rs)) automatical
 | `SELECT ... WHERE _row_id = <expr>` | `PointGet` | Calls `OwnedTransaction::get_projected()` directly with only referenced columns; zero Arrow scan overhead |
 | `UPDATE t SET ... WHERE _row_id = <expr>` | `PointUpdate` | Single-row lookup + `OwnedTransaction::update()` (hits `fdb`'s same-txn in-place fast path when applicable) |
 | `DELETE FROM t WHERE _row_id = <expr>` | `PointDelete` | Calls `OwnedTransaction::delete()` directly (fetches row only if residual predicate or `RETURNING` requires it) |
-| `INSERT INTO t VALUES (...)` | `ValuesInsert` | Evaluates scalar expressions directly into `Vec<Value>` and calls `OwnedTransaction::insert()` |
+| `INSERT INTO t VALUES (...)` | `ValuesInsert` | Evaluates scalar expressions directly into `Vec<Value>` and calls `OwnedTransaction::insert()` (or MVCC conflict-checked upsert for `ON CONFLICT`) |
+| Indexed equality / prefix / range predicates | `IndexScan` | Leftmost-prefix secondary B+ tree lookup (`=`, `<`, `<=`, `>`, `>=`, `BETWEEN`) + projected PAX `get_projected()` + MVCC recheck (also used by `UPDATE`/`DELETE`) |
 | Range / filtered table scans | `PaxScan` | Minimal column projection, B+ tree `RowId` range bounds (`_row_id >= a AND _row_id < b`), vectorized `ArrowPaxBatch::filter_with_predicate` pushdown, and streaming leaf early-stop on `LIMIT` |
+| Indexed equi-joins | `IndexNestedLoopJoin` | Probes right-side secondary B+ tree index per outer row (selected for full `PRIMARY KEY`/`UNIQUE` key lookups or selective outer inputs), fetching minimal projected right columns + MVCC recheck |
 | Equi-joins (`ON a.k = b.k`) | `HashJoin` | Build-right hash join with numeric type promotion across mismatched integer key types (e.g., `INT64` = `UINT64` `_row_id`) and single-table `WHERE` pushdown to children |
 | Non-equi / `CROSS` joins | `NestedLoopJoin` | Full 3-valued `ON` evaluation with `LEFT JOIN` NULL-padding |
 
 ### Prepared Statements (`SqlSession::prepare`)
-`prepare()` parses, binds, and plans once, storing a `(TableId, schema_version)` stamp for every referenced base table and a registration identity for every referenced materialized view.
-- `execute_prepared(&stmt, params)` validates the referenced relations and executes directly with zero re-parsing or re-planning.
-- If a referenced table is altered (`ALTER TABLE`) or dropped (`DROP TABLE`) after `prepare()`, `execute_prepared` returns `Error::SqlExec` instead of reading stale column indices.
+`prepare()` parses, binds, and plans once, storing a `(TableId, schema_version)` stamp for every referenced base table, `(IndexId, TableId)` stamps for every referenced secondary index (`IndexScan`, `IndexNestedLoopJoin`, `ON CONFLICT`), and a registration identity for every referenced materialized view.
+- `execute_prepared(&stmt, params)` validates the referenced relations and indexes and executes directly with zero re-parsing or re-planning.
+- If a referenced table is altered (`ALTER TABLE`) or dropped (`DROP TABLE`), or a referenced index is dropped (`DROP INDEX`) after `prepare()`, `execute_prepared` returns `Error::SqlExec` instead of reading stale metadata.
 - Dropping or replacing a referenced materialized view also invalidates the plan. Incremental changes to its rows preserve the binding.
 
 ---
@@ -238,6 +246,7 @@ cargo run --locked --bin fdb-sql -- /tmp/my_fdb < schema_and_seed.sql
 - **Dot-commands:**
   - `.help` — display help and supported SQL summary
   - `.tables` — list tables and live DBSP materialized views
+  - `.indexes [table]` — list secondary, `UNIQUE`, and `PRIMARY KEY` indexes
   - `.schema [name]` — describe a specific table/view or all tables/views
   - `.stats` — show page size, allocated pages, commit timestamp, LSN, and buffer pool metrics (`hits`, `misses`, `inplace_mutations`, `cow_clones`, `evictions`)
   - `.timing` — toggle per-statement execution timing (`µs` / `ms`)

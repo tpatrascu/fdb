@@ -11,8 +11,9 @@ use std::sync::{Arc, Mutex, RwLock};
 use arrow_array::{Int64Array, RecordBatch};
 
 use crate::btree::{
-    TableHandle, VacuumStats, add_weight, collect_table_pages, delete_row, init_empty_table_root,
-    insert_row, point_get, undo_row, update_row, vacuum_table,
+    TableHandle, UniqueCheckOutcome, VacuumStats, add_weight, check_row_unique_conflict,
+    collect_leaves_in_range, collect_table_pages, delete_row, init_empty_table_root, insert_row,
+    point_get, row_has_live_key, undo_row, update_row, vacuum_table,
 };
 use crate::dbsp::operator::AggSpec;
 use crate::dbsp::view::{
@@ -24,9 +25,18 @@ use crate::exec::{
     ArrowPaxBatch, ColumnPredicate, diff_zset_batches, scan_arrow_batches,
     scan_arrow_batches_streaming,
 };
+use crate::index::key::{
+    decode_entry_row_id, encode_index_entry, encode_key_prefix, encode_row_index_entry,
+    encode_row_key_prefix, row_key_has_null, strip_row_id,
+};
+use crate::index::{
+    IndexHandle, collect_index_leaf_pages, collect_index_pages, index_delete, index_insert,
+    index_lookup_prefix, index_scan_range, init_empty_index_root, prune_index_entries,
+    snapshot_index_leaf_entries,
+};
 use crate::mvcc::txn::{Snapshot, TxnManager};
 use crate::page::btree_internal::BTreeInternalRef;
-use crate::page::meta::{CatalogData, MetaPageData, TableCatalogEntry};
+use crate::page::meta::{CatalogData, IndexCatalogEntry, MetaPageData, TableCatalogEntry};
 use crate::page::pax_leaf::{DEFAULT_AVG_VARLEN_BUDGET, PaxLeafRef};
 use crate::page::{
     DEFAULT_PAGE_SIZE, PageBuf, PageHeader, PageType, stamp_page_checksum, validate_page_size,
@@ -34,7 +44,8 @@ use crate::page::{
 use crate::storage::buffer_pool::{BufferPool, BufferPoolStats};
 use crate::storage::disk::DiskManager;
 use crate::types::{
-    ColumnDef, Lsn, PageId, Row, RowId, TableId, TableSchema, TxnId, Value, Weight,
+    ColumnDef, IndexDef, IndexId, Lsn, PageId, Row, RowId, TableId, TableSchema, TxnId, Value,
+    Weight,
 };
 use crate::wal::manager::WalManager;
 use crate::wal::record::WalRecord;
@@ -75,9 +86,13 @@ pub struct DatabaseStats {
 
 struct CatalogState {
     next_table_id: u32,
+    next_index_id: u32,
     incomplete_drop: Option<TableId>,
     tables_by_id: HashMap<TableId, Arc<TableHandle>>,
     table_ids_by_name: HashMap<String, TableId>,
+    indexes_by_id: HashMap<IndexId, Arc<IndexHandle>>,
+    index_ids_by_name: HashMap<String, IndexId>,
+    table_indexes: HashMap<TableId, Vec<IndexId>>,
 }
 
 pub struct Database {
@@ -162,9 +177,15 @@ impl Database {
 
         let mut tables_by_id = HashMap::new();
         let mut table_ids_by_name = HashMap::new();
+        let mut indexes_by_id = HashMap::new();
+        let mut index_ids_by_name = HashMap::new();
+        let mut table_indexes: HashMap<TableId, Vec<IndexId>> = HashMap::new();
         let mut max_tid = recovery_opt
             .as_ref()
             .map_or(meta.next_table_id, |recovery| recovery.next_table_id);
+        let mut max_iid = recovery_opt
+            .as_ref()
+            .map_or(meta.next_index_id, |recovery| recovery.next_index_id);
 
         for entry in catalog_data.tables {
             let tid = entry.schema.table_id;
@@ -183,6 +204,20 @@ impl Database {
             table_ids_by_name.insert(name, tid);
         }
 
+        for entry in catalog_data.indexes {
+            let iid = entry.def.index_id;
+            let tid = entry.def.table_id;
+            max_iid = max_iid.max(iid.0 + 1);
+            let name = entry.def.name.clone();
+            let handle = Arc::new(IndexHandle::new(entry.def, entry.root_page_id));
+            indexes_by_id.insert(iid, handle);
+            index_ids_by_name.insert(name, iid);
+            table_indexes.entry(tid).or_default().push(iid);
+        }
+        for ids in table_indexes.values_mut() {
+            ids.sort_unstable();
+        }
+
         Ok(Self {
             dir,
             config,
@@ -191,10 +226,14 @@ impl Database {
             bp,
             txn_mgr,
             catalog: RwLock::new(CatalogState {
-                next_table_id: max_tid,
+                next_table_id: max_tid.max(1),
+                next_index_id: max_iid.max(1),
                 incomplete_drop: None,
                 tables_by_id,
                 table_ids_by_name,
+                indexes_by_id,
+                index_ids_by_name,
+                table_indexes,
             }),
             catalog_persist_lock: Mutex::new(()),
             checkpoint_gate: RwLock::new(()),
@@ -287,6 +326,360 @@ impl Database {
         Ok(table_id)
     }
 
+    /// Create a new table along with initial secondary / primary-key / unique indexes atomically.
+    /// Each index spec is `(name, column_indices, unique, is_primary)`.
+    pub fn create_table_with_indexes(
+        &self,
+        name: impl Into<String>,
+        columns: Vec<ColumnDef>,
+        index_specs: Vec<(String, Vec<usize>, bool, bool)>,
+    ) -> Result<(TableId, Vec<IndexId>)> {
+        let _checkpoint = self.checkpoint_gate.read().unwrap();
+        let name = name.into();
+        let _persist = self.catalog_persist_lock.lock().unwrap();
+
+        {
+            let cat = self.catalog.read().unwrap();
+            if cat.table_ids_by_name.contains_key(&name) {
+                return Err(Error::TableAlreadyExists(name));
+            }
+            let mut seen_names = HashSet::new();
+            for (idx_name, _, _, _) in &index_specs {
+                if cat.index_ids_by_name.contains_key(idx_name) || !seen_names.insert(idx_name) {
+                    return Err(Error::IndexAlreadyExists(idx_name.clone()));
+                }
+            }
+        }
+
+        let (table_id, index_ids) = {
+            let cat = self.catalog.read().unwrap();
+            let tid = TableId(cat.next_table_id);
+            let mut next_iid = cat.next_index_id;
+            let mut iids = Vec::with_capacity(index_specs.len());
+            for _ in &index_specs {
+                iids.push(IndexId(next_iid));
+                next_iid = next_iid
+                    .checked_add(1)
+                    .ok_or_else(|| Error::InvalidSchema("index IDs have been exhausted".into()))?;
+            }
+            let _ = cat
+                .next_table_id
+                .checked_add(1)
+                .ok_or_else(|| Error::InvalidSchema("table IDs have been exhausted".into()))?;
+            (tid, iids)
+        };
+
+        let schema = TableSchema {
+            table_id,
+            name: name.clone(),
+            version: 1,
+            columns,
+        };
+        schema.validate()?;
+
+        let mut index_defs = Vec::with_capacity(index_specs.len());
+        let mut saw_primary = false;
+        for ((idx_name, col_indices, unique, is_primary), &index_id) in
+            index_specs.into_iter().zip(&index_ids)
+        {
+            if is_primary {
+                if saw_primary {
+                    return Err(Error::InvalidSchema(format!(
+                        "table '{name}' cannot have multiple primary keys"
+                    )));
+                }
+                saw_primary = true;
+            }
+            let def = IndexDef {
+                index_id,
+                table_id,
+                name: idx_name,
+                column_indices: col_indices,
+                unique: unique || is_primary,
+                is_primary,
+            };
+            def.validate(&schema)?;
+            index_defs.push(def);
+        }
+
+        let root_page_id = init_empty_table_root(&self.bp, &schema, self.config.avg_varlen_budget)?;
+        let handle = Arc::new(TableHandle::new(
+            schema,
+            root_page_id,
+            RowId(1),
+            self.config.avg_varlen_budget,
+        ));
+
+        let mut index_handles = Vec::with_capacity(index_defs.len());
+        for def in index_defs {
+            let idx_root = init_empty_index_root(&self.bp, table_id, def.index_id)?;
+            index_handles.push(Arc::new(IndexHandle::new(def, idx_root)));
+        }
+
+        {
+            let mut cat = self.catalog.write().unwrap();
+            cat.next_table_id = cat.next_table_id.max(table_id.0 + 1);
+            if let Some(last) = index_ids.last() {
+                cat.next_index_id = cat.next_index_id.max(last.0 + 1);
+            }
+            cat.tables_by_id.insert(table_id, handle);
+            cat.table_ids_by_name.insert(name, table_id);
+            for ih in index_handles {
+                let iid = ih.index_id();
+                cat.index_ids_by_name.insert(ih.def.name.clone(), iid);
+                cat.indexes_by_id.insert(iid, ih);
+                cat.table_indexes.entry(table_id).or_default().push(iid);
+            }
+            if let Some(list) = cat.table_indexes.get_mut(&table_id) {
+                list.sort_unstable();
+            }
+        }
+
+        self.persist_catalog_locked()?;
+        Ok((table_id, index_ids))
+    }
+
+    /// Create a secondary B+ tree index on an existing table and backfill all visible rows.
+    /// Rejects while any transaction is active.
+    pub fn create_index(
+        &self,
+        name: impl Into<String>,
+        table_id: TableId,
+        column_indices: Vec<usize>,
+        unique: bool,
+    ) -> Result<IndexId> {
+        self.create_index_with_kind(name, table_id, column_indices, unique, false)
+    }
+
+    pub(crate) fn create_index_with_kind(
+        &self,
+        name: impl Into<String>,
+        table_id: TableId,
+        column_indices: Vec<usize>,
+        unique: bool,
+        is_primary: bool,
+    ) -> Result<IndexId> {
+        let _checkpoint = self.checkpoint_gate.write().unwrap();
+        let _commit_order = self.commit_order_lock.lock().unwrap();
+        let _persist = self.catalog_persist_lock.lock().unwrap();
+        let name = name.into();
+        if self.txn_mgr.has_active_txns() {
+            return Err(Error::SqlExec(format!(
+                "cannot create index '{name}' while transactions are active"
+            )));
+        }
+        if let Some(tid) = self.catalog.read().unwrap().incomplete_drop {
+            return Err(Error::RecoveryRequired(tid));
+        }
+
+        let table_handle = self.get_table_handle(table_id)?;
+        let schema = table_handle.schema_snapshot();
+        {
+            let cat = self.catalog.read().unwrap();
+            if cat.index_ids_by_name.contains_key(&name) {
+                return Err(Error::IndexAlreadyExists(name));
+            }
+            if is_primary
+                && cat.table_indexes.get(&table_id).is_some_and(|ids| {
+                    ids.iter()
+                        .filter_map(|id| cat.indexes_by_id.get(id))
+                        .any(|ih| ih.def.is_primary)
+                })
+            {
+                return Err(Error::InvalidSchema(format!(
+                    "table '{}' already has a primary key",
+                    schema.name
+                )));
+            }
+        }
+
+        let index_id = {
+            let cat = self.catalog.read().unwrap();
+            let iid = IndexId(cat.next_index_id);
+            let _ = cat
+                .next_index_id
+                .checked_add(1)
+                .ok_or_else(|| Error::InvalidSchema("index IDs have been exhausted".into()))?;
+            iid
+        };
+
+        let def = IndexDef {
+            index_id,
+            table_id,
+            name: name.clone(),
+            column_indices: column_indices.clone(),
+            unique: unique || is_primary,
+            is_primary,
+        };
+        def.validate(&schema)?;
+
+        let root_page_id = init_empty_index_root(&self.bp, table_id, index_id)?;
+        let index_handle = Arc::new(IndexHandle::new(def, root_page_id));
+
+        // Backfill all visible rows at latest committed timestamp.
+        let backfill_res: Result<()> = (|| {
+            let snap = self.txn_mgr.snapshot_at(self.txn_mgr.latest_commit_ts());
+            let leaves = collect_leaves_in_range(&self.bp, &table_handle, RowId(0)..RowId(u64::MAX))?;
+            let ovf_reader = self.bp.overflow_store();
+            let page_size = self.config.page_size;
+
+            for leaf_pid in leaves {
+                let guard = self.bp.fetch_read(leaf_pid)?;
+                let leaf = PaxLeafRef::new(&guard)?;
+                let vis = self.txn_mgr.build_visibility(&leaf, &snap);
+                let rids = leaf.row_ids();
+                let mut batch_entries = Vec::with_capacity(vis.selection.len());
+                for &slot in &vis.selection {
+                    let s = slot as usize;
+                    let rid = RowId(rids[s]);
+                    let vals = leaf.read_row(&schema, s, Some(&column_indices), &ovf_reader)?;
+                    let has_null = vals.iter().any(|v| matches!(v, Value::Null));
+                    let entry = encode_index_entry(&vals, rid, page_size)?;
+                    batch_entries.push((entry, has_null));
+                }
+                drop(guard);
+
+                for (entry, has_null) in batch_entries {
+                    if index_handle.def.unique && !has_null {
+                        let prefix = strip_row_id(&entry);
+                        let existing = index_lookup_prefix(&self.bp, &index_handle, prefix)?;
+                        if !existing.is_empty() {
+                            return Err(Error::UniqueViolation {
+                                index: name.clone(),
+                                table: schema.name.clone(),
+                            });
+                        }
+                    }
+                    index_insert(&self.bp, &index_handle, &entry)?;
+                }
+            }
+            Ok(())
+        })();
+
+        if let Err(err) = backfill_res {
+            // Reclaim any pages allocated during the failed index build so nothing leaks.
+            if let Ok(pages) = collect_index_pages(&self.bp, &index_handle) {
+                let _ = self.bp.free_pages(&pages, self.wal.current_lsn());
+            }
+            return Err(err);
+        }
+
+        {
+            let mut cat = self.catalog.write().unwrap();
+            cat.next_index_id = cat.next_index_id.max(index_id.0 + 1);
+            cat.index_ids_by_name.insert(name, index_id);
+            cat.indexes_by_id.insert(index_id, index_handle);
+            let list = cat.table_indexes.entry(table_id).or_default();
+            list.push(index_id);
+            list.sort_unstable();
+        }
+
+        self.persist_catalog_locked()?;
+        Ok(index_id)
+    }
+
+    /// Drop a secondary index, persist the updated catalog, and reclaim all its B+ tree pages.
+    /// Rejects dropping while any transaction is active or if the index backs a PRIMARY KEY.
+    pub fn drop_index(&self, name: &str) -> Result<()> {
+        let _checkpoint = self.checkpoint_gate.write().unwrap();
+        let _commit_order = self.commit_order_lock.lock().unwrap();
+        let _persist = self.catalog_persist_lock.lock().unwrap();
+        if self.txn_mgr.has_active_txns() {
+            return Err(Error::SqlExec(format!(
+                "cannot drop index '{name}' while transactions are active"
+            )));
+        }
+        if let Some(table_id) = self.catalog.read().unwrap().incomplete_drop {
+            return Err(Error::RecoveryRequired(table_id));
+        }
+
+        let (index_id, handle) = {
+            let cat = self.catalog.read().unwrap();
+            let iid = *cat
+                .index_ids_by_name
+                .get(name)
+                .ok_or_else(|| Error::IndexNotFound(name.to_string()))?;
+            let h = Arc::clone(cat.indexes_by_id.get(&iid).unwrap());
+            (iid, h)
+        };
+        if handle.def.is_primary {
+            return Err(Error::SqlExec(format!(
+                "cannot drop index '{name}' because primary key constraint requires it"
+            )));
+        }
+
+        let table_id = handle.table_id();
+        let pages = collect_index_pages(&self.bp, &handle)?;
+        let catalog_page = self.catalog_page(None, Some(index_id))?;
+        let lsn = self.bp.free_pages_with_wal(&pages, || {
+            {
+                let mut cat = self.catalog.write().unwrap();
+                cat.incomplete_drop = Some(table_id);
+                cat.index_ids_by_name.remove(name);
+                cat.indexes_by_id.remove(&index_id);
+                if let Some(list) = cat.table_indexes.get_mut(&table_id) {
+                    list.retain(|&id| id != index_id);
+                }
+            }
+            self.wal.append(
+                TxnId::NONE,
+                WalRecord::DropIndex {
+                    table_id,
+                    index_id,
+                    pages: pages.clone(),
+                    catalog_image: catalog_page.to_vec(),
+                },
+            )
+        })?;
+        self.install_catalog_page(catalog_page, lsn)?;
+        self.catalog.write().unwrap().incomplete_drop = None;
+        Ok(())
+    }
+
+    pub fn index_exists(&self, name: &str) -> bool {
+        self.catalog
+            .read()
+            .unwrap()
+            .index_ids_by_name
+            .contains_key(name)
+    }
+
+    pub fn index_by_name(&self, name: &str) -> Result<IndexDef> {
+        let cat = self.catalog.read().unwrap();
+        let iid = *cat
+            .index_ids_by_name
+            .get(name)
+            .ok_or_else(|| Error::IndexNotFound(name.to_string()))?;
+        Ok(cat.indexes_by_id.get(&iid).unwrap().def.clone())
+    }
+
+    pub fn index_def(&self, index_id: IndexId) -> Result<IndexDef> {
+        Ok(self.get_index_handle(index_id)?.def.clone())
+    }
+
+    pub fn list_indexes(&self, table_id: TableId) -> Result<Vec<IndexDef>> {
+        let cat = self.catalog.read().unwrap();
+        if !cat.tables_by_id.contains_key(&table_id) {
+            return Err(Error::TableIdNotFound(table_id));
+        }
+        let mut out = Vec::new();
+        if let Some(ids) = cat.table_indexes.get(&table_id) {
+            for id in ids {
+                if let Some(h) = cat.indexes_by_id.get(id) {
+                    out.push(h.def.clone());
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn all_indexes(&self) -> Vec<IndexDef> {
+        let cat = self.catalog.read().unwrap();
+        let mut out: Vec<IndexDef> = cat.indexes_by_id.values().map(|h| h.def.clone()).collect();
+        out.sort_by_key(|d| d.index_id.0);
+        out
+    }
+
     /// Schema evolution: append a new column (with optional default value) and increment `schema_version`.
     /// Existing PAX leaf pages remain readable without eager rewrite and upgrade lazily on write/vacuum.
     pub fn alter_table_add_column(&self, table_id: TableId, col: ColumnDef) -> Result<u32> {
@@ -371,8 +764,14 @@ impl Database {
             )));
         }
         let handle = self.get_table_handle(table_id)?;
-        let pages = collect_table_pages(&self.bp, &handle)?;
-        let catalog_page = self.catalog_page(Some(table_id))?;
+        let index_handles = self.table_index_handles(table_id);
+        let mut pages = collect_table_pages(&self.bp, &handle)?;
+        for ih in &index_handles {
+            pages.extend(collect_index_pages(&self.bp, ih)?);
+        }
+        pages.sort_unstable();
+        pages.dedup();
+        let catalog_page = self.catalog_page(Some(table_id), None)?;
         let lsn = self.bp.free_pages_with_wal(&pages, || {
             {
                 let mut cat = self.catalog.write().unwrap();
@@ -382,6 +781,13 @@ impl Database {
                 cat.incomplete_drop = Some(table_id);
                 cat.table_ids_by_name.remove(name);
                 cat.tables_by_id.remove(&table_id);
+                if let Some(iids) = cat.table_indexes.remove(&table_id) {
+                    for iid in iids {
+                        if let Some(ih) = cat.indexes_by_id.remove(&iid) {
+                            cat.index_ids_by_name.remove(&ih.def.name);
+                        }
+                    }
+                }
             }
             self.wal.append(
                 TxnId::NONE,
@@ -420,34 +826,72 @@ impl Database {
             .ok_or(Error::TableIdNotFound(table_id))
     }
 
+    fn get_index_handle(&self, index_id: IndexId) -> Result<Arc<IndexHandle>> {
+        self.catalog
+            .read()
+            .unwrap()
+            .indexes_by_id
+            .get(&index_id)
+            .cloned()
+            .ok_or(Error::IndexIdNotFound(index_id))
+    }
+
+    fn table_index_handles(&self, table_id: TableId) -> Vec<Arc<IndexHandle>> {
+        let cat = self.catalog.read().unwrap();
+        let Some(ids) = cat.table_indexes.get(&table_id) else {
+            return Vec::new();
+        };
+        ids.iter()
+            .filter_map(|id| cat.indexes_by_id.get(id).cloned())
+            .collect()
+    }
+
     fn persist_catalog(&self) -> Result<()> {
         let _guard = self.catalog_persist_lock.lock().unwrap();
         self.persist_catalog_locked()?;
         Ok(())
     }
 
-    fn catalog_page(&self, excluding: Option<TableId>) -> Result<PageBuf> {
-        let entries = {
+    fn catalog_page(
+        &self,
+        excluding_table: Option<TableId>,
+        excluding_index: Option<IndexId>,
+    ) -> Result<PageBuf> {
+        let (entries, index_entries) = {
             let cat = self.catalog.read().unwrap();
             let mut v = Vec::with_capacity(cat.tables_by_id.len());
             for handle in cat
                 .tables_by_id
                 .values()
-                .filter(|h| Some(h.table_id) != excluding)
+                .filter(|h| Some(h.table_id) != excluding_table)
             {
                 v.push(TableCatalogEntry {
                     schema: handle.schema_snapshot(),
                     root_page_id: handle.root_page(),
-                    next_row_id: RowId(handle.next_row_id.load(std::sync::atomic::Ordering::Acquire)),
+                    next_row_id: RowId(
+                        handle.next_row_id.load(std::sync::atomic::Ordering::Acquire),
+                    ),
                     avg_varlen_budget: handle.avg_varlen_budget,
                 });
             }
             v.sort_by_key(|e| e.schema.table_id.0);
-            v
+
+            let mut idx = Vec::with_capacity(cat.indexes_by_id.len());
+            for handle in cat.indexes_by_id.values().filter(|h| {
+                Some(h.table_id()) != excluding_table && Some(h.index_id()) != excluding_index
+            }) {
+                idx.push(IndexCatalogEntry {
+                    def: handle.def.clone(),
+                    root_page_id: handle.root_page(),
+                });
+            }
+            idx.sort_by_key(|e| e.def.index_id.0);
+            (v, idx)
         };
 
         let cat_data = CatalogData {
             tables: entries,
+            indexes: index_entries,
             lsn: Lsn::ZERO,
         };
         let mut buf = PageBuf::new(self.config.page_size);
@@ -456,7 +900,7 @@ impl Database {
     }
 
     fn persist_catalog_locked(&self) -> Result<Lsn> {
-        let buf = self.catalog_page(None)?;
+        let buf = self.catalog_page(None, None)?;
         let lsn = self.wal.append(
             TxnId::NONE,
             WalRecord::PageImage {
@@ -749,11 +1193,37 @@ impl Database {
         Ok(view)
     }
 
-    /// Vacuum dead MVCC versions and compact fragmented PAX leaf pages for a table.
+    /// Vacuum dead MVCC versions, compact fragmented PAX leaf pages, and prune dead secondary
+    /// index entries for a table.
     pub fn vacuum(&self, table_id: TableId) -> Result<VacuumStats> {
         let _checkpoint = self.checkpoint_gate.read().unwrap();
         let handle = self.get_table_handle(table_id)?;
-        vacuum_table(&self.bp, &self.txn_mgr, &handle)
+        let mut stats = vacuum_table(&self.bp, &self.txn_mgr, &handle)?;
+
+        let indexes = self.table_index_handles(table_id);
+        for index in indexes {
+            let leaves = collect_index_leaf_pages(&self.bp, &index)?;
+            let mut dead_keys = Vec::new();
+            for leaf_id in leaves {
+                let entries = snapshot_index_leaf_entries(&self.bp, &index, leaf_id)?;
+                for entry in entries {
+                    let rid = decode_entry_row_id(&entry)?;
+                    let prefix = strip_row_id(&entry);
+                    if !row_has_live_key(
+                        &self.bp,
+                        &handle,
+                        rid,
+                        &index.def.column_indices,
+                        prefix,
+                    )? {
+                        dead_keys.push(entry);
+                    }
+                }
+            }
+            stats.index_entries_reclaimed += prune_index_entries(&self.bp, &index, &dead_keys)?;
+        }
+
+        Ok(stats)
     }
 
     /// Flush dirty pages to `data.pax`, record a durable WAL `Checkpoint`, update `MetaPage`,
@@ -767,6 +1237,9 @@ impl Database {
             }
             for table in catalog.tables_by_id.values() {
                 table.ensure_structure_ready()?;
+            }
+            for index in catalog.indexes_by_id.values() {
+                index.ensure_structure_ready()?;
             }
         }
         self.persist_catalog()?;
@@ -788,13 +1261,17 @@ impl Database {
         };
 
         let (next_page_id, free_list_head) = self.disk.alloc_state();
-        let next_table_id = self.catalog.read().unwrap().next_table_id;
+        let (next_table_id, next_index_id) = {
+            let cat = self.catalog.read().unwrap();
+            (cat.next_table_id, cat.next_index_id)
+        };
         let meta = MetaPageData {
             page_size: self.config.page_size as u32,
             next_page_id,
             free_list_head,
             catalog_page_id: PageId::CATALOG,
             next_table_id,
+            next_index_id,
             checkpoint_lsn: approx_lsn,
             next_txn_id,
             next_commit_ts,
@@ -895,6 +1372,8 @@ struct TxnState {
     snapshot: Snapshot,
     finished: bool,
     written_rows: HashSet<(TableId, RowId)>,
+    inserted_rows: HashSet<(TableId, RowId)>,
+    written_index_entries: Vec<(IndexId, TableId, RowId, Vec<u8>)>,
     pending_deltas: HashMap<TableId, Vec<(Vec<Value>, Weight)>>,
     abort_only: bool,
 }
@@ -905,6 +1384,8 @@ impl TxnState {
             snapshot,
             finished: false,
             written_rows: HashSet::new(),
+            inserted_rows: HashSet::new(),
+            written_index_entries: Vec::new(),
             pending_deltas: HashMap::new(),
             abort_only: false,
         }
@@ -930,12 +1411,61 @@ impl TxnState {
         self.written_rows.insert((table.table_id, row_id));
         let result = write(db, &self.snapshot);
         if matches!(&result, Err(err) if !matches!(
-            err, Error::WriteConflict { .. } | Error::InvalidSchema(_)
-                | Error::TypeMismatch { .. } | Error::NotNullViolation { .. }
+            err, Error::WriteConflict { .. }
+                | Error::InvalidSchema(_)
+                | Error::TypeMismatch { .. }
+                | Error::NotNullViolation { .. }
+                | Error::UniqueViolation { .. }
+                | Error::IndexKeyTooLarge { .. }
         )) {
             self.abort_only = true;
         }
         result
+    }
+
+    /// Check whether `prefix` conflicts with any visible or concurrent row in unique `index`.
+    /// Returns `Ok(Some(row_id))` on visible conflict, `Err(WriteConflict)` on concurrent conflict,
+    /// or `Ok(None)` if clear.
+    fn check_unique_prefix(
+        &self,
+        db: &Database,
+        table: &TableHandle,
+        index: &IndexHandle,
+        prefix: &[u8],
+        exclude_row_id: Option<RowId>,
+    ) -> Result<Option<RowId>> {
+        let candidates = index_lookup_prefix(&db.bp, index, prefix)?;
+        let mut concurrent: Option<(RowId, TxnId)> = None;
+        let mut seen = HashSet::new();
+        for rid in candidates {
+            if Some(rid) == exclude_row_id || !seen.insert(rid) {
+                continue;
+            }
+            match check_row_unique_conflict(
+                &db.bp,
+                &db.txn_mgr,
+                table,
+                rid,
+                &index.def.column_indices,
+                prefix,
+                &self.snapshot,
+            )? {
+                UniqueCheckOutcome::VisibleConflict(conflict_rid) => {
+                    return Ok(Some(conflict_rid));
+                }
+                UniqueCheckOutcome::ConcurrentConflict { row_id, holder } => {
+                    concurrent = Some((row_id, holder));
+                }
+                UniqueCheckOutcome::NoConflict => {}
+            }
+        }
+        if let Some((row_id, holder)) = concurrent {
+            return Err(Error::WriteConflict {
+                row_id: row_id.0,
+                holder,
+            });
+        }
+        Ok(None)
     }
 
     fn insert_weighted(
@@ -953,7 +1483,43 @@ impl TxnState {
             ));
         }
         let handle = db.get_table_handle(table_id)?;
+        let schema = handle.schema_snapshot();
+        schema.validate_row(&values)?;
+
+        let indexes = db.table_index_handles(table_id);
         let row_id = handle.allocate_row_id();
+        let page_size = db.config.page_size;
+
+        // Pre-encode all index entries cleanly before any storage mutation.
+        let mut prepared_entries = Vec::with_capacity(indexes.len());
+        let mut has_unique = false;
+        for idx in &indexes {
+            if idx.def.unique {
+                has_unique = true;
+            }
+            let entry = encode_row_index_entry(&values, &idx.def.column_indices, row_id, page_size)?;
+            let has_null = row_key_has_null(&values, &idx.def.column_indices);
+            prepared_entries.push((Arc::clone(idx), entry, has_null));
+        }
+
+        let _unique_guard = has_unique.then(|| handle.unique_lock.lock().unwrap());
+        if has_unique {
+            for (idx, entry, has_null) in &prepared_entries {
+                if idx.def.unique && !*has_null {
+                    let prefix = strip_row_id(entry);
+                    if self
+                        .check_unique_prefix(db, &handle, idx, prefix, None)?
+                        .is_some()
+                    {
+                        return Err(Error::UniqueViolation {
+                            index: idx.def.name.clone(),
+                            table: schema.name.clone(),
+                        });
+                    }
+                }
+            }
+        }
+
         self.write_row(db, &handle, row_id, |db, snap| {
             let outcome = insert_row(
                 &db.bp,
@@ -964,11 +1530,21 @@ impl TxnState {
                 &values,
                 snap.own_txn_id,
             )?;
-            if outcome.root_changed {
+            let mut catalog_dirty = outcome.root_changed;
+            for (idx, entry, _) in &prepared_entries {
+                let idx_out = index_insert(&db.bp, idx, entry)?;
+                catalog_dirty |= idx_out.root_changed;
+            }
+            if catalog_dirty {
                 db.persist_catalog()?;
             }
             Ok(())
         })?;
+        self.inserted_rows.insert((table_id, row_id));
+        for (idx, entry, _) in prepared_entries {
+            self.written_index_entries
+                .push((idx.index_id(), table_id, row_id, entry));
+        }
         self.pending_deltas
             .entry(table_id)
             .or_default()
@@ -1005,16 +1581,104 @@ impl TxnState {
         self.ensure_active()?;
         let _checkpoint = db.checkpoint_gate.read().unwrap();
         let handle = db.get_table_handle(table_id)?;
+        let indexes = db.table_index_handles(table_id);
+
+        if indexes.is_empty() {
+            let outcome = self.write_row(db, &handle, row_id, |db, snap| {
+                let result = update_row(&db.bp, &db.txn_mgr, &handle, row_id, updates, snap)?;
+                if result.as_ref().is_some_and(|update| update.root_changed) {
+                    db.persist_catalog()?;
+                }
+                Ok(result)
+            })?;
+            let Some(outcome) = outcome else {
+                return Ok(false);
+            };
+            let deltas = self.pending_deltas.entry(table_id).or_default();
+            deltas.push((outcome.old_values, -outcome.weight));
+            deltas.push((outcome.new_values, outcome.weight));
+            return Ok(true);
+        }
+
+        let schema = handle.schema_snapshot();
+        for &(col_idx, ref val) in updates {
+            if col_idx >= schema.columns.len() {
+                return Err(Error::InvalidSchema(format!(
+                    "column index {col_idx} out of bounds"
+                )));
+            }
+            val.validate_for_column(&schema.columns[col_idx])?;
+        }
+
+        let has_unique = indexes.iter().any(|idx| idx.def.unique);
+        let _unique_guard = has_unique.then(|| handle.unique_lock.lock().unwrap());
+
+        let Some(existing) = point_get(
+            &db.bp,
+            &db.txn_mgr,
+            &handle,
+            row_id,
+            None,
+            &self.snapshot,
+        )?
+        else {
+            return Ok(false);
+        };
+        let mut new_vals = existing.values.clone();
+        for &(col_idx, ref val) in updates {
+            new_vals[col_idx] = val.clone();
+        }
+
+        // Only update indexes whose indexed columns actually changed (HOT-like skip).
+        let page_size = db.config.page_size;
+        let mut changed_indexes = Vec::new();
+        for idx in &indexes {
+            let old_prefix = encode_row_key_prefix(&existing.values, &idx.def.column_indices);
+            let new_prefix = encode_row_key_prefix(&new_vals, &idx.def.column_indices);
+            if old_prefix != new_prefix {
+                let entry =
+                    encode_row_index_entry(&new_vals, &idx.def.column_indices, row_id, page_size)?;
+                let has_null = row_key_has_null(&new_vals, &idx.def.column_indices);
+                changed_indexes.push((Arc::clone(idx), entry, has_null));
+            }
+        }
+
+        for (idx, entry, has_null) in &changed_indexes {
+            if idx.def.unique && !*has_null {
+                let prefix = strip_row_id(entry);
+                if self
+                    .check_unique_prefix(db, &handle, idx, prefix, Some(row_id))?
+                    .is_some()
+                {
+                    return Err(Error::UniqueViolation {
+                        index: idx.def.name.clone(),
+                        table: schema.name.clone(),
+                    });
+                }
+            }
+        }
+
         let outcome = self.write_row(db, &handle, row_id, |db, snap| {
             let result = update_row(&db.bp, &db.txn_mgr, &handle, row_id, updates, snap)?;
-            if result.as_ref().is_some_and(|update| update.root_changed) {
-                db.persist_catalog()?;
+            if let Some(ref upd) = result {
+                let mut catalog_dirty = upd.root_changed;
+                for (idx, entry, _) in &changed_indexes {
+                    let idx_out = index_insert(&db.bp, idx, entry)?;
+                    catalog_dirty |= idx_out.root_changed;
+                }
+                if catalog_dirty {
+                    db.persist_catalog()?;
+                }
             }
             Ok(result)
         })?;
         let Some(outcome) = outcome else {
             return Ok(false);
         };
+        for (idx, entry, _) in changed_indexes {
+            self.written_index_entries
+                .push((idx.index_id(), table_id, row_id, entry));
+        }
         let deltas = self.pending_deltas.entry(table_id).or_default();
         deltas.push((outcome.old_values, -outcome.weight));
         deltas.push((outcome.new_values, outcome.weight));
@@ -1114,6 +1778,42 @@ impl TxnState {
         )
     }
 
+    fn index_scan_range(
+        &self,
+        db: &Database,
+        index_id: IndexId,
+        lower: &[u8],
+        upper: Option<&[u8]>,
+        on_row_id: impl FnMut(RowId) -> Result<bool>,
+    ) -> Result<()> {
+        self.ensure_active()?;
+        let index = db.get_index_handle(index_id)?;
+        index_scan_range(&db.bp, &index, lower, upper, on_row_id)
+    }
+
+    fn index_get(&self, db: &Database, index_id: IndexId, key_values: &[Value]) -> Result<Vec<RowId>> {
+        self.ensure_active()?;
+        let index = db.get_index_handle(index_id)?;
+        let prefix = encode_key_prefix(key_values);
+        index_lookup_prefix(&db.bp, &index, &prefix)
+    }
+
+    fn find_unique_conflict(
+        &self,
+        db: &Database,
+        index_id: IndexId,
+        key_values: &[Value],
+    ) -> Result<Option<RowId>> {
+        self.ensure_active()?;
+        if key_values.iter().any(|v| matches!(v, Value::Null)) {
+            return Ok(None);
+        }
+        let index = db.get_index_handle(index_id)?;
+        let table = db.get_table_handle(index.table_id())?;
+        let prefix = encode_key_prefix(key_values);
+        self.check_unique_prefix(db, &table, &index, &prefix, None)
+    }
+
     fn commit(&mut self, db: &Database) -> Result<u64> {
         self.ensure_active()?;
         let _checkpoint = db.checkpoint_gate.read().unwrap();
@@ -1155,6 +1855,14 @@ impl TxnState {
             let handle = db.get_table_handle(table_id)?;
             undo_row(&db.bp, &handle, row_id, txn_id)?;
         }
+        for (index_id, table_id, row_id, key) in self.written_index_entries.drain(..) {
+            if self.inserted_rows.contains(&(table_id, row_id))
+                && let Ok(index) = db.get_index_handle(index_id)
+            {
+                let _ = index_delete(&db.bp, &index, &key);
+            }
+        }
+        self.inserted_rows.clear();
         self.pending_deltas.clear();
         Ok(())
     }
@@ -1283,6 +1991,34 @@ impl<'db> Transaction<'db> {
         projection: Option<&[usize]>,
     ) -> Result<Vec<ArrowPaxBatch>> {
         self.scan_arrow(table_id, RowId(0)..RowId(u64::MAX), projection, false, false)
+    }
+
+    /// Stream candidate `RowId`s from a secondary index within encoded byte bounds `[lower, upper)`.
+    /// Callers must verify MVCC visibility (and recheck predicates) via `get` / `get_projected`.
+    pub fn index_scan_range(
+        &self,
+        index_id: IndexId,
+        lower: &[u8],
+        upper: Option<&[u8]>,
+        on_row_id: impl FnMut(RowId) -> Result<bool>,
+    ) -> Result<()> {
+        self.inner
+            .index_scan_range(self.db, index_id, lower, upper, on_row_id)
+    }
+
+    /// Lookup candidate `RowId`s matching an exact key (or leading prefix) in a secondary index.
+    pub fn index_get(&self, index_id: IndexId, key_values: &[Value]) -> Result<Vec<RowId>> {
+        self.inner.index_get(self.db, index_id, key_values)
+    }
+
+    /// Check whether a unique index already has a visible conflicting row for `key_values`.
+    pub fn find_unique_conflict(
+        &self,
+        index_id: IndexId,
+        key_values: &[Value],
+    ) -> Result<Option<RowId>> {
+        self.inner
+            .find_unique_conflict(self.db, index_id, key_values)
     }
 
     /// Commit the transaction durably to WAL and dispatch consolidated `ArrowZSetBatch` deltas
@@ -1441,6 +2177,30 @@ impl OwnedTransaction {
         projection: Option<&[usize]>,
     ) -> Result<Vec<ArrowPaxBatch>> {
         self.scan_arrow(table_id, RowId(0)..RowId(u64::MAX), projection, false, false)
+    }
+
+    pub fn index_scan_range(
+        &self,
+        index_id: IndexId,
+        lower: &[u8],
+        upper: Option<&[u8]>,
+        on_row_id: impl FnMut(RowId) -> Result<bool>,
+    ) -> Result<()> {
+        self.inner
+            .index_scan_range(&self.db, index_id, lower, upper, on_row_id)
+    }
+
+    pub fn index_get(&self, index_id: IndexId, key_values: &[Value]) -> Result<Vec<RowId>> {
+        self.inner.index_get(&self.db, index_id, key_values)
+    }
+
+    pub fn find_unique_conflict(
+        &self,
+        index_id: IndexId,
+        key_values: &[Value],
+    ) -> Result<Option<RowId>> {
+        self.inner
+            .find_unique_conflict(&self.db, index_id, key_values)
     }
 
     pub fn commit(mut self) -> Result<u64> {

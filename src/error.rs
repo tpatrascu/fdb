@@ -1,7 +1,7 @@
 use std::fmt;
 use std::io;
 
-use crate::types::{PageId, TableId, TxnId};
+use crate::types::{IndexId, PageId, TableId, TxnId};
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -18,6 +18,11 @@ pub enum Error {
     TableNotFound(String),
     TableIdNotFound(TableId),
     TableAlreadyExists(String),
+    IndexNotFound(String),
+    IndexIdNotFound(IndexId),
+    IndexAlreadyExists(String),
+    UniqueViolation { index: String, table: String },
+    IndexKeyTooLarge { len: usize, max: usize },
     WriteConflict { row_id: u64, holder: TxnId },
     TxnNotActive(TxnId),
     TxnNeedsAbort(TxnId),
@@ -54,6 +59,18 @@ impl fmt::Display for Error {
             Error::TableNotFound(name) => write!(f, "table '{name}' not found"),
             Error::TableIdNotFound(id) => write!(f, "table id {} not found", id.0),
             Error::TableAlreadyExists(name) => write!(f, "table '{name}' already exists"),
+            Error::IndexNotFound(name) => write!(f, "index '{name}' not found"),
+            Error::IndexIdNotFound(id) => write!(f, "index id {} not found", id.0),
+            Error::IndexAlreadyExists(name) => write!(f, "index '{name}' already exists"),
+            Error::UniqueViolation { index, table } => {
+                write!(
+                    f,
+                    "duplicate key value violates unique constraint '{index}' on table '{table}'"
+                )
+            }
+            Error::IndexKeyTooLarge { len, max } => {
+                write!(f, "index key length {len} bytes exceeds maximum {max} bytes")
+            }
             Error::WriteConflict { row_id, holder } => {
                 write!(f, "MVCC write-write conflict on row {row_id} (conflicting txn {})", holder.0)
             }

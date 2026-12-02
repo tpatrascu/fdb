@@ -8,6 +8,7 @@ pub mod db;
 pub mod dbsp;
 pub mod error;
 pub mod exec;
+pub mod index;
 pub mod mvcc;
 pub mod page;
 pub mod sql;
@@ -34,6 +35,6 @@ pub use sql::types::ColumnMeta;
 pub use sql::{SqlResult, SqlSession};
 pub use storage::buffer_pool::BufferPoolStats;
 pub use types::{
-    ColumnDef, DataType, Lsn, OrdValue, PageId, Row, RowId, RowTuple, TableId, TableSchema, TxnId,
-    Value, Weight, values_to_tuple,
+    ColumnDef, DataType, IndexDef, IndexId, Lsn, OrdValue, PageId, Row, RowId, RowTuple, TableId,
+    TableSchema, TxnId, Value, Weight, values_to_tuple,
 };

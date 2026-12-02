@@ -211,20 +211,30 @@ fn handle_dot_command(session: &mut SqlSession, cmd: &str, show_timing: &mut boo
             println!(
                 "Commands:\n\
                  \x20 .tables           List tables and live DBSP materialized views\n\
+                 \x20 .indexes [table]  List secondary, UNIQUE, and PRIMARY KEY indexes\n\
                  \x20 .schema [name]    Describe one table/view or all tables\n\
                  \x20 .stats            Show database & buffer pool statistics\n\
                  \x20 .timing           Toggle per-query timing display\n\
                  \x20 .checkpoint       Run durable WAL checkpoint\n\
                  \x20 .quit / .exit     Exit REPL\n\
                  \n\
-                 SQL statements end with ';'. Supports CREATE/ALTER/DROP TABLE,\n\
-                 CREATE/DROP MATERIALIZED VIEW (DBSP), INSERT/UPDATE/DELETE [RETURNING],\n\
+                 SQL statements end with ';'. Supports CREATE/ALTER/DROP TABLE (PRIMARY KEY, UNIQUE),\n\
+                 CREATE [UNIQUE] INDEX, DROP INDEX, CREATE/DROP MATERIALIZED VIEW (DBSP),\n\
+                 INSERT [... ON CONFLICT DO NOTHING/UPDATE] / UPDATE / DELETE [RETURNING],\n\
                  SELECT (JOIN, GROUP BY, HAVING, ORDER BY, LIMIT/OFFSET, DISTINCT),\n\
-                 BEGIN/COMMIT/ROLLBACK, EXPLAIN, SHOW TABLES, DESCRIBE, VACUUM, CHECKPOINT."
+                 BEGIN/COMMIT/ROLLBACK, EXPLAIN, SHOW TABLES/INDEXES, DESCRIBE, VACUUM, CHECKPOINT."
             );
         }
         ".tables" => {
             let _ = run_sql_chunk(session, "SHOW TABLES", *show_timing);
+        }
+        ".indexes" => {
+            let sql = if parts.len() >= 2 {
+                format!("SHOW INDEXES ON {}", parts[1])
+            } else {
+                "SHOW INDEXES".to_string()
+            };
+            let _ = run_sql_chunk(session, &sql, *show_timing);
         }
         ".schema" => {
             if parts.len() >= 2 {
