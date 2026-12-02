@@ -1,0 +1,196 @@
+//! Tests for append-only in-page MVCC: Snapshot Isolation, dirty-read/non-repeatable-read
+//! prevention, First-Updater-Wins write-write conflicts, same-txn in-place updates,
+//! GC horizon vacuuming, and storage-native `diff_zset(from_ts, to_ts)`.
+
+use fdb::dbsp::AbelianGroup;
+use fdb::{
+    ColumnDef, DataType, Database, DbConfig, Error, OrdValue, Value, ZSet, values_to_tuple,
+};
+
+fn test_dir(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("fdb_test_{name}_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir
+}
+
+#[test]
+fn snapshot_isolation_and_write_conflicts() {
+    let dir = test_dir("mvcc_si");
+    let db = Database::open(&dir, DbConfig { sync_on_commit: false, ..Default::default() }).unwrap();
+    let tid = db
+        .create_table(
+            "accounts",
+            vec![
+                ColumnDef::new("name", DataType::VarChar, false),
+                ColumnDef::new("balance", DataType::Int64, false),
+            ],
+        )
+        .unwrap();
+
+    // Seed initial row
+    let mut t0 = db.begin_txn();
+    let alice = t0
+        .insert(tid, vec![Value::VarChar("Alice".into()), Value::Int64(100)])
+        .unwrap();
+    // Same-transaction in-place update should be visible to self immediately
+    assert!(t0.update(tid, alice, &[(1, Value::Int64(150))]).unwrap());
+    assert_eq!(
+        t0.get(tid, alice).unwrap().unwrap().values[1],
+        Value::Int64(150)
+    );
+    t0.commit().unwrap();
+
+    // T1 opens snapshot at balance=150
+    let t1 = db.begin_txn();
+
+    // T2 updates Alice to 200 (uncommitted)
+    let mut t2 = db.begin_txn();
+    assert!(t2.update(tid, alice, &[(1, Value::Int64(200))]).unwrap());
+
+    // T1 must NOT see T2's dirty write
+    assert_eq!(
+        t1.get(tid, alice).unwrap().unwrap().values[1],
+        Value::Int64(150)
+    );
+
+    // T3 concurrently attempting to update Alice must get WriteConflict (first-updater-wins)
+    let mut t3 = db.begin_txn();
+    match t3.update(tid, alice, &[(1, Value::Int64(300))]) {
+        Err(Error::WriteConflict { .. }) => {}
+        other => panic!("expected WriteConflict, got {other:?}"),
+    }
+    t3.abort().unwrap();
+
+    // T2 commits -> T1 still sees repeatable snapshot value 150!
+    t2.commit().unwrap();
+    assert_eq!(
+        t1.get(tid, alice).unwrap().unwrap().values[1],
+        Value::Int64(150)
+    );
+
+    // Even after T2 commits, T1 trying to update Alice (modified after T1's read_ts) conflicts!
+    let mut t1_mut = t1;
+    match t1_mut.update(tid, alice, &[(1, Value::Int64(999))]) {
+        Err(Error::WriteConflict { .. }) => {}
+        other => panic!("expected WriteConflict on stale snapshot, got {other:?}"),
+    }
+
+    // Vacuum while T1 is still active must NOT reclaim the old version needed by T1!
+    let v_while_active = db.vacuum(tid).unwrap();
+    assert_eq!(v_while_active.slots_reclaimed, 0);
+    assert_eq!(
+        t1_mut.get(tid, alice).unwrap().unwrap().values[1],
+        Value::Int64(150)
+    );
+
+    t1_mut.abort().unwrap();
+
+    // Now no snapshot needs balance=150; vacuum reclaims the superseded version!
+    let v_after = db.vacuum(tid).unwrap();
+    assert_eq!(v_after.slots_reclaimed, 1);
+
+    // New transaction sees 200
+    let t4 = db.begin_txn();
+    assert_eq!(
+        t4.get(tid, alice).unwrap().unwrap().values[1],
+        Value::Int64(200)
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn aborted_txn_cleans_up_immediately_and_unblocks_writers() {
+    let dir = test_dir("mvcc_abort");
+    let db = Database::open(&dir, DbConfig { sync_on_commit: false, ..Default::default() }).unwrap();
+    let tid = db
+        .create_table("kv", vec![ColumnDef::new("v", DataType::Int64, false)])
+        .unwrap();
+
+    let mut t1 = db.begin_txn();
+    let r1 = t1.insert(tid, vec![Value::Int64(10)]).unwrap();
+    t1.commit().unwrap();
+
+    // T2 deletes r1 and inserts r2, then drops without committing (auto-abort!)
+    let r2 = {
+        let mut t2 = db.begin_txn();
+        assert!(t2.delete(tid, r1).unwrap());
+        let r2 = t2.insert(tid, vec![Value::Int64(20)]).unwrap();
+        r2
+    };
+
+    // T3 should see r1 intact, NOT see r2, and be able to update r1 with no conflict!
+    let mut t3 = db.begin_txn();
+    assert_eq!(t3.get(tid, r1).unwrap().unwrap().values[0], Value::Int64(10));
+    assert!(t3.get(tid, r2).unwrap().is_none());
+    assert!(t3.update(tid, r1, &[(0, Value::Int64(99))]).unwrap());
+    t3.commit().unwrap();
+
+    let t4 = db.begin_txn();
+    assert_eq!(t4.get(tid, r1).unwrap().unwrap().values[0], Value::Int64(99));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn storage_native_mvcc_diff_zset_and_self_cancellation() {
+    let dir = test_dir("mvcc_diff_zset");
+    let db = Database::open(&dir, DbConfig { sync_on_commit: false, ..Default::default() }).unwrap();
+    let tid = db
+        .create_table(
+            "events",
+            vec![
+                ColumnDef::new("k", DataType::VarChar, false),
+                ColumnDef::new("v", DataType::Int64, false),
+            ],
+        )
+        .unwrap();
+
+    // ts1: insert A=1, B=2
+    let mut t1 = db.begin_txn();
+    let ra = t1.insert(tid, vec![Value::VarChar("A".into()), Value::Int64(1)]).unwrap();
+    let rb = t1.insert(tid, vec![Value::VarChar("B".into()), Value::Int64(2)]).unwrap();
+    let ts1 = t1.commit().unwrap();
+
+    // ts2: update A: 1 -> 10, insert C=3
+    let mut t2 = db.begin_txn();
+    t2.update(tid, ra, &[(1, Value::Int64(10))]).unwrap();
+    let rc = t2.insert(tid, vec![Value::VarChar("C".into()), Value::Int64(3)]).unwrap();
+    let _ts2 = t2.commit().unwrap();
+
+    // ts3: delete B=2 AND delete C=3 (note C was created at ts2 and deleted at ts3!)
+    let mut t3 = db.begin_txn();
+    t3.delete(tid, rb).unwrap();
+    t3.delete(tid, rc).unwrap();
+    let ts3 = t3.commit().unwrap();
+
+    // Diff over (ts1, ts3]:
+    // - A=1 deleted (-1), A=10 inserted (+1)
+    // - B=2 deleted (-1)
+    // - C=3 was inserted at ts2 and deleted at ts3 -> SELF-CANCELS to 0!
+    let batches = db.diff_zset(tid, ts1, ts3, None, false).unwrap();
+    let mut net = ZSet::new();
+    for b in batches {
+        net.add_assign(&b.to_zset().unwrap());
+    }
+
+    assert_eq!(net.weight(&values_to_tuple(&[Value::VarChar("A".into()), Value::Int64(1)])), -1);
+    assert_eq!(net.weight(&values_to_tuple(&[Value::VarChar("A".into()), Value::Int64(10)])), 1);
+    assert_eq!(net.weight(&values_to_tuple(&[Value::VarChar("B".into()), Value::Int64(2)])), -1);
+    assert_eq!(net.weight(&values_to_tuple(&[Value::VarChar("C".into()), Value::Int64(3)])), 0);
+    assert_eq!(net.len(), 3);
+
+    // Verify Fundamental Theorem: snapshot(ts1) + diff(ts1, ts3) == snapshot(ts3)!
+    let mut snap1 = ZSet::new();
+    for b in db.snapshot_zset(tid, ts1, None, false).unwrap() {
+        snap1.add_assign(&b.to_zset().unwrap());
+    }
+    let mut snap3 = ZSet::new();
+    for b in db.snapshot_zset(tid, ts3, None, false).unwrap() {
+        snap3.add_assign(&b.to_zset().unwrap());
+    }
+    assert_eq!(snap1.add(&net), snap3);
+
+    let _ = OrdValue(Value::Int64(0));
+    let _ = std::fs::remove_dir_all(&dir);
+}

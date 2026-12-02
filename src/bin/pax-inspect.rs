@@ -1,0 +1,558 @@
+//! `pax-inspect`: On-disk inspection and integrity verification CLI for `fdb` databases.
+//!
+//! Usage:
+//!   pax-inspect <db_dir> summary
+//!   pax-inspect <db_dir> verify
+//!   pax-inspect <db_dir> tree <table_name>
+//!   pax-inspect <db_dir> page <page_id>
+//!   pax-inspect <db_dir> wal
+
+use std::env;
+use std::fs::OpenOptions;
+use std::io::Read;
+use std::path::Path;
+use std::process;
+
+use fdb::page::btree_internal::BTreeInternalRef;
+use fdb::page::meta::{CatalogData, MetaPageData};
+use fdb::page::pax_leaf::{NoOverflowReader, PaxLeafRef};
+use fdb::page::varlen::{VarKind, read_overflow_page};
+use fdb::page::{PageHeader, PageType, read_free_page_next, verify_page_checksum};
+use fdb::storage::disk::DiskManager;
+use fdb::types::{PageId, RowId};
+use fdb::wal::manager::WalManager;
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    if args.len() < 3 {
+        print_usage(&args[0]);
+        process::exit(1);
+    }
+    let db_dir = Path::new(&args[1]);
+    let cmd = args[2].as_str();
+
+    if let Err(e) = run(db_dir, cmd, &args[3..]) {
+        eprintln!("error: {e}");
+        process::exit(1);
+    }
+}
+
+fn print_usage(prog: &str) {
+    eprintln!("Usage:");
+    eprintln!("  {prog} <db_dir> summary");
+    eprintln!("  {prog} <db_dir> verify");
+    eprintln!("  {prog} <db_dir> tree <table_name>");
+    eprintln!("  {prog} <db_dir> page <page_id>");
+    eprintln!("  {prog} <db_dir> wal");
+}
+
+fn open_disk_and_meta(db_dir: &Path) -> fdb::Result<(DiskManager, MetaPageData, CatalogData)> {
+    let data_path = db_dir.join("data.pax");
+    let mut f = OpenOptions::new().read(true).open(&data_path)?;
+    let mut hdr = [0u8; 88];
+    f.read_exact(&mut hdr)?;
+    let page_size = u32::from_le_bytes(hdr[44..48].try_into().unwrap()) as usize;
+    let disk = DiskManager::open_readonly(&data_path, page_size)?;
+    let meta = MetaPageData::read_from(&disk.read_page(PageId::META)?)?;
+    let catalog = CatalogData::read_from(&disk.read_page(PageId::CATALOG)?)?;
+    Ok((disk, meta, catalog))
+}
+
+fn run(db_dir: &Path, cmd: &str, rest: &[String]) -> fdb::Result<()> {
+    match cmd {
+        "summary" => cmd_summary(db_dir),
+        "verify" => cmd_verify(db_dir),
+        "tree" => {
+            let table_name = rest.first().map(|s| s.as_str()).unwrap_or("");
+            cmd_tree(db_dir, table_name)
+        }
+        "page" => {
+            let pid: u32 = rest
+                .first()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            cmd_page(db_dir, PageId(pid))
+        }
+        "wal" => cmd_wal(db_dir),
+        other => {
+            eprintln!("unknown subcommand '{other}'");
+            process::exit(1);
+        }
+    }
+}
+
+fn cmd_summary(db_dir: &Path) -> fdb::Result<()> {
+    let (disk, meta, catalog) = open_disk_and_meta(db_dir)?;
+    let total_pages = disk.num_pages_on_disk()?;
+    println!("=== fdb Database Summary: {} ===", db_dir.display());
+    println!("Page Size        : {} bytes", meta.page_size);
+    println!("Pages on Disk    : {} (next_page_id={})", total_pages, meta.next_page_id);
+    println!("Free List Head   : {}", meta.free_list_head.0);
+    println!("Checkpoint LSN   : {}", meta.checkpoint_lsn.0);
+    println!("Next TxnId       : {}", meta.next_txn_id.0);
+    println!("Next Commit TS   : {}", meta.next_commit_ts);
+    println!("Tables           : {}", catalog.tables.len());
+
+    for entry in &catalog.tables {
+        let mut leaf_count = 0usize;
+        let mut internal_count = 0usize;
+        let mut total_slots = 0usize;
+        let mut total_cap = 0usize;
+        let mut height = 1usize;
+        walk_tree_stats(
+            &disk,
+            entry.root_page_id,
+            1,
+            &mut height,
+            &mut leaf_count,
+            &mut internal_count,
+            &mut total_slots,
+            &mut total_cap,
+        )?;
+        let fill = if total_cap > 0 {
+            (total_slots as f64 / total_cap as f64) * 100.0
+        } else {
+            0.0
+        };
+        println!(
+            "\n  Table '{}' (id={}, schema_v={}, root=Page {}, height={})",
+            entry.schema.name,
+            entry.schema.table_id.0,
+            entry.schema.version,
+            entry.root_page_id.0,
+            height
+        );
+        println!(
+            "    Nodes: {} internal, {} PAX leaves | Occupied slots: {}/{} ({:.1}% fill)",
+            internal_count, leaf_count, total_slots, total_cap, fill
+        );
+        for (i, col) in entry.schema.columns.iter().enumerate() {
+            println!(
+                "    col[{i}]: {} {} {}",
+                col.name,
+                col.data_type.name(),
+                if col.nullable { "NULL" } else { "NOT NULL" }
+            );
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_tree_stats(
+    disk: &DiskManager,
+    page_id: PageId,
+    depth: usize,
+    max_depth: &mut usize,
+    leaf_count: &mut usize,
+    internal_count: &mut usize,
+    total_slots: &mut usize,
+    total_cap: &mut usize,
+) -> fdb::Result<()> {
+    *max_depth = (*max_depth).max(depth);
+    let buf = disk.read_page(page_id)?;
+    let hdr = PageHeader::read_from(&buf, Some(page_id))?;
+    match hdr.page_type {
+        PageType::PaxLeaf => {
+            let leaf = PaxLeafRef::new(&buf)?;
+            *leaf_count += 1;
+            *total_slots += leaf.occupied_count();
+            *total_cap += leaf.slot_capacity();
+        }
+        PageType::BTreeInternal => {
+            let internal = BTreeInternalRef::new(&buf)?;
+            *internal_count += 1;
+            walk_tree_stats(
+                disk,
+                internal.leftmost_child(),
+                depth + 1,
+                max_depth,
+                leaf_count,
+                internal_count,
+                total_slots,
+                total_cap,
+            )?;
+            for e in internal.entries() {
+                walk_tree_stats(
+                    disk,
+                    PageId(e.child),
+                    depth + 1,
+                    max_depth,
+                    leaf_count,
+                    internal_count,
+                    total_slots,
+                    total_cap,
+                )?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn cmd_tree(db_dir: &Path, table_name: &str) -> fdb::Result<()> {
+    let (disk, _meta, catalog) = open_disk_and_meta(db_dir)?;
+    let entry = catalog
+        .tables
+        .iter()
+        .find(|t| t.schema.name == table_name)
+        .ok_or_else(|| fdb::Error::TableNotFound(table_name.to_string()))?;
+    println!("=== B+ Tree for '{}' (root=Page {}) ===", entry.schema.name, entry.root_page_id.0);
+    print_tree_node(&disk, entry.root_page_id, 0)
+}
+
+fn print_tree_node(disk: &DiskManager, page_id: PageId, indent: usize) -> fdb::Result<()> {
+    let pad = "  ".repeat(indent);
+    let buf = disk.read_page(page_id)?;
+    let hdr = PageHeader::read_from(&buf, Some(page_id))?;
+    match hdr.page_type {
+        PageType::BTreeInternal => {
+            let internal = BTreeInternalRef::new(&buf)?;
+            println!(
+                "{pad}[Internal Page {} | level={} | keys={} | fence=[{}, {}]]",
+                page_id.0,
+                internal.level(),
+                internal.key_count(),
+                internal.min_key().0,
+                internal.max_key().0
+            );
+            print_tree_node(disk, internal.leftmost_child(), indent + 1)?;
+            for e in internal.entries() {
+                println!("{pad}  -- key >= {} -->", e.key);
+                print_tree_node(disk, PageId(e.child), indent + 1)?;
+            }
+        }
+        PageType::PaxLeaf => {
+            let leaf = PaxLeafRef::new(&buf)?;
+            println!(
+                "{pad}[PaxLeaf Page {} | slots={}/{} | heap_used={}B free={}B dead={}B | fence=[{}, {}) | prev={} next={}]",
+                page_id.0,
+                leaf.occupied_count(),
+                leaf.slot_capacity(),
+                leaf.used_heap_bytes(),
+                leaf.free_heap_bytes(),
+                leaf.heap_dead_bytes(),
+                leaf.min_key().0,
+                leaf.max_key().0,
+                leaf.prev_leaf().0,
+                leaf.next_leaf().0
+            );
+        }
+        other => println!("{pad}[Unexpected {:?} Page {}]", other, page_id.0),
+    }
+    Ok(())
+}
+
+fn cmd_page(db_dir: &Path, page_id: PageId) -> fdb::Result<()> {
+    let (disk, _meta, catalog) = open_disk_and_meta(db_dir)?;
+    let buf = disk.read_page_raw(page_id)?;
+    let crc_status = match verify_page_checksum(&buf, Some(page_id)) {
+        Ok(_) => "OK",
+        Err(_) => "INVALID CRC32C",
+    };
+    let hdr = PageHeader::read_from(&buf, None)?;
+    println!("=== Page {} ({:?}) | CRC32C: {} ===", page_id.0, hdr.page_type, crc_status);
+    println!(
+        "LSN={} | table_id={} | schema_version={} | flags=0x{:04x}",
+        hdr.lsn.0, hdr.table_id.0, hdr.schema_version, hdr.flags
+    );
+
+    match hdr.page_type {
+        PageType::PaxLeaf => {
+            let leaf = PaxLeafRef::new(&buf)?;
+            println!("┌──────────────────────────────────────────────────────────┐");
+            println!(
+                "│ PAX Leaf: N={:<5} occupied={:<5} cols={:<3} weights_off={:<5} │",
+                leaf.slot_capacity(),
+                leaf.occupied_count(),
+                leaf.num_columns(),
+                leaf.weights_offset()
+            );
+            println!(
+                "│ Fence: [{}, {}) | prev={} next={}  │",
+                leaf.min_key().0,
+                leaf.max_key().0,
+                leaf.prev_leaf().0,
+                leaf.next_leaf().0
+            );
+            println!(
+                "│ Heap: lower={} upper={} free={}B used={}B dead={}B ovf_refs={} │",
+                leaf.heap_lower(),
+                leaf.heap_upper(),
+                leaf.free_heap_bytes(),
+                leaf.used_heap_bytes(),
+                leaf.heap_dead_bytes(),
+                leaf.overflow_ref_count()
+            );
+            println!(
+                "│ MVCC: active_deletes={} max_commit_ts={}              │",
+                leaf.active_delete_count(),
+                leaf.max_commit_ts()
+            );
+            println!("├──────────────────────────────────────────────────────────┤");
+            println!("│ Column Directory (16-byte Arrow aligned):                │");
+            let schema_opt = catalog
+                .tables
+                .iter()
+                .find(|t| t.schema.table_id == hdr.table_id)
+                .map(|t| &t.schema);
+
+            for (i, entry) in leaf.col_dir().iter().enumerate() {
+                let col_label = schema_opt
+                    .and_then(|s| s.columns.get(i))
+                    .map(|c| format!("{} ({})", c.name, c.data_type.name()))
+                    .unwrap_or_else(|| format!("col_{i}"));
+                println!(
+                    "│   [{i}] {:<24} val_off={:<6} valid_bm_off={:<6} │",
+                    col_label, entry.value_offset, entry.validity_bitmap_offset
+                );
+            }
+            println!("└──────────────────────────────────────────────────────────┘");
+
+            if let Some(schema) = schema_opt {
+                // Varlen tier breakdown
+                let mut inline_cnt = 0usize;
+                let mut heap_cnt = 0usize;
+                let mut ovf_cnt = 0usize;
+                for (c, col) in schema.columns.iter().enumerate().take(leaf.num_columns()) {
+                    if !col.data_type.is_varlen() {
+                        continue;
+                    }
+                    let vs = leaf.var_slots(c);
+                    for s in 0..leaf.slot_capacity() {
+                        if leaf.is_occupied(s) && !leaf.is_null(c, s) {
+                            match vs[s].kind() {
+                                VarKind::Inline => inline_cnt += 1,
+                                VarKind::Heap => heap_cnt += 1,
+                                VarKind::Overflow => ovf_cnt += 1,
+                            }
+                        }
+                    }
+                }
+                if inline_cnt + heap_cnt + ovf_cnt > 0 {
+                    println!(
+                        "Arrow ByteView Breakdown: inline(<=12B)={}, heap(buf0)={}, overflow={}",
+                        inline_cnt, heap_cnt, ovf_cnt
+                    );
+                }
+
+                println!("Sample occupied slots (up to 10):");
+                let mut shown = 0;
+                for s in 0..leaf.slot_capacity() {
+                    if !leaf.is_occupied(s) {
+                        continue;
+                    }
+                    let rid = leaf.row_ids()[s];
+                    let xmin = leaf.xmins()[s];
+                    let xmax = leaf.xmaxs()[s];
+                    let w = leaf.weight_at(s);
+                    let vals = leaf
+                        .read_row(schema, s, None, &NoOverflowReader)
+                        .map(|v| format!("{v:?}"))
+                        .unwrap_or_else(|_| "<contains overflow>".into());
+                    println!("  slot[{s}]: row_id={rid} xmin={xmin} xmax={xmax} w={w} => {vals}");
+                    shown += 1;
+                    if shown >= 10 {
+                        break;
+                    }
+                }
+            }
+        }
+        PageType::BTreeInternal => {
+            let internal = BTreeInternalRef::new(&buf)?;
+            println!(
+                "Internal: level={} keys={} leftmost={} fence=[{}, {})",
+                internal.level(),
+                internal.key_count(),
+                internal.leftmost_child().0,
+                internal.min_key().0,
+                internal.max_key().0
+            );
+            for (i, e) in internal.entries().iter().take(16).enumerate() {
+                println!("  entry[{i}]: key={} -> child=Page {}", e.key, e.child);
+            }
+        }
+        PageType::Overflow => {
+            let (next, data) = read_overflow_page(&buf, page_id)?;
+            println!("Overflow: next_page={} data_len={} bytes", next.0, data.len());
+        }
+        PageType::Free => {
+            println!("Free page -> next_free=Page {}", read_free_page_next(&buf).0);
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn cmd_wal(db_dir: &Path) -> fdb::Result<()> {
+    let wal_path = db_dir.join("wal.log");
+    let (frames, tail_err) = WalManager::inspect_file(&wal_path)?;
+    println!("=== WAL Dump: {} ({} valid frames) ===", wal_path.display(), frames.len());
+    for f in &frames {
+        println!("  LSN={:<6} txn={:<5} type={}", f.lsn.0, f.txn_id.0, f.record.type_name());
+    }
+    if let Some((off, msg)) = tail_err {
+        println!("  [TAIL WARNING] offset {off}: {msg}");
+    }
+    Ok(())
+}
+
+fn cmd_verify(db_dir: &Path) -> fdb::Result<()> {
+    let (disk, meta, catalog) = open_disk_and_meta(db_dir)?;
+    let num_pages = disk.num_pages_on_disk()?;
+    println!("Verifying {} pages in {}...", num_pages, db_dir.display());
+
+    // 1. Verify CRC32C of every page on disk.
+    for pid in 0..num_pages {
+        disk.read_page(PageId(pid))?;
+    }
+    println!("  [OK] All {} pages passed CRC32C verification.", num_pages);
+
+    // 2. Verify B+ tree fence keys, sorted order, and leaf sibling doubly-linked chain per table.
+    for entry in &catalog.tables {
+        let mut leaves = Vec::new();
+        verify_tree_node(
+            &disk,
+            entry.root_page_id,
+            RowId(0),
+            RowId(u64::MAX),
+            &mut leaves,
+        )?;
+        for i in 0..leaves.len() {
+            let (pid, prev, next, min_k, max_k) = leaves[i];
+            if i == 0 {
+                assert!(prev.is_none(), "first leaf {} has non-zero prev {}", pid.0, prev.0);
+            } else {
+                let (prev_pid, _, _, _, prev_max) = leaves[i - 1];
+                assert_eq!(prev, prev_pid, "broken prev_leaf pointer at leaf {}", pid.0);
+                assert_eq!(min_k, prev_max, "gap/overlap between leaves {} and {}", prev_pid.0, pid.0);
+            }
+            if i + 1 < leaves.len() {
+                assert_eq!(next, leaves[i + 1].0, "broken next_leaf pointer at leaf {}", pid.0);
+            } else {
+                assert!(next.is_none(), "last leaf {} has non-zero next {}", pid.0, next.0);
+                assert_eq!(max_k, RowId(u64::MAX));
+            }
+        }
+        println!(
+            "  [OK] Table '{}' B+ tree verified ({} leaves, fence keys & sibling links intact).",
+            entry.schema.name,
+            leaves.len()
+        );
+    }
+
+    // 3. Verify free list chain has no cycles.
+    let mut cur = meta.free_list_head;
+    let mut free_count = 0usize;
+    while !cur.is_none() {
+        free_count += 1;
+        if free_count > num_pages as usize {
+            return Err(fdb::Error::CorruptPage {
+                page_id: cur,
+                reason: "cycle detected in free list".into(),
+            });
+        }
+        let buf = disk.read_page(cur)?;
+        let hdr = PageHeader::read_from(&buf, Some(cur))?;
+        if hdr.page_type != PageType::Free {
+            return Err(fdb::Error::CorruptPage {
+                page_id: cur,
+                reason: format!("non-Free page {:?} in free list", hdr.page_type),
+            });
+        }
+        cur = read_free_page_next(&buf);
+    }
+    println!("  [OK] Free list verified ({} free pages).", free_count);
+
+    // 4. Verify WAL frames.
+    let wal_path = db_dir.join("wal.log");
+    if wal_path.exists() {
+        let (frames, tail_err) = WalManager::inspect_file(&wal_path)?;
+        if let Some((off, err)) = tail_err {
+            println!("  [WARN] WAL has {} valid frames + corrupt tail at {}: {}", frames.len(), off, err);
+        } else {
+            println!("  [OK] WAL verified ({} frames, all CRC32C valid).", frames.len());
+        }
+    }
+
+    println!("Verification PASSED.");
+    Ok(())
+}
+
+fn verify_tree_node(
+    disk: &DiskManager,
+    page_id: PageId,
+    expected_min: RowId,
+    expected_max: RowId,
+    leaves: &mut Vec<(PageId, PageId, PageId, RowId, RowId)>,
+) -> fdb::Result<()> {
+    let buf = disk.read_page(page_id)?;
+    let hdr = PageHeader::read_from(&buf, Some(page_id))?;
+    match hdr.page_type {
+        PageType::PaxLeaf => {
+            let leaf = PaxLeafRef::new(&buf)?;
+            if leaf.min_key() != expected_min || leaf.max_key() != expected_max {
+                return Err(fdb::Error::CorruptPage {
+                    page_id,
+                    reason: format!(
+                        "leaf fence mismatch: expected [{}, {}), got [{}, {})",
+                        expected_min.0,
+                        expected_max.0,
+                        leaf.min_key().0,
+                        leaf.max_key().0
+                    ),
+                });
+            }
+            let rids = leaf.row_ids();
+            for s in 0..leaf.slot_capacity() {
+                if leaf.is_occupied(s) {
+                    let k = RowId(rids[s]);
+                    if k < expected_min || k >= expected_max {
+                        return Err(fdb::Error::CorruptPage {
+                            page_id,
+                            reason: format!(
+                                "slot {s} row_id {} outside fence [{}, {})",
+                                k.0, expected_min.0, expected_max.0
+                            ),
+                        });
+                    }
+                }
+            }
+            leaves.push((
+                page_id,
+                leaf.prev_leaf(),
+                leaf.next_leaf(),
+                leaf.min_key(),
+                leaf.max_key(),
+            ));
+        }
+        PageType::BTreeInternal => {
+            let internal = BTreeInternalRef::new(&buf)?;
+            let entries = internal.entries();
+            for w in entries.windows(2) {
+                if w[0].key >= w[1].key {
+                    return Err(fdb::Error::CorruptPage {
+                        page_id,
+                        reason: "unsorted separator keys in BTreeInternal".into(),
+                    });
+                }
+            }
+            let first_upper = entries.first().map(|e| RowId(e.key)).unwrap_or(expected_max);
+            verify_tree_node(disk, internal.leftmost_child(), expected_min, first_upper, leaves)?;
+            for (i, e) in entries.iter().enumerate() {
+                let upper = entries
+                    .get(i + 1)
+                    .map(|n| RowId(n.key))
+                    .unwrap_or(expected_max);
+                verify_tree_node(disk, PageId(e.child), RowId(e.key), upper, leaves)?;
+            }
+        }
+        other => {
+            return Err(fdb::Error::CorruptPage {
+                page_id,
+                reason: format!("unexpected page type {:?} in B+ tree", other),
+            });
+        }
+    }
+    Ok(())
+}

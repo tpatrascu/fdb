@@ -1,0 +1,181 @@
+//! Paged disk manager over `data.pax` using positional I/O (`pread`/`pwrite`)
+//! into 64-byte aligned Arrow-backed `PageBuf`s.
+
+use std::fs::{File, OpenOptions};
+use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use crate::error::{Error, Result};
+use crate::page::{
+    PageBuf, init_free_page, read_free_page_next, stamp_page_checksum, verify_page_checksum,
+};
+use crate::types::{Lsn, PageId};
+
+#[derive(Debug, Clone, Copy)]
+struct AllocState {
+    next_page_id: u32,
+    free_list_head: PageId,
+}
+
+pub struct DiskManager {
+    path: PathBuf,
+    file: File,
+    page_size: usize,
+    alloc: Mutex<AllocState>,
+}
+
+impl DiskManager {
+    /// Open an existing `data.pax` file or create a new empty one.
+    /// Returns `(DiskManager, created_new)`.
+    pub fn open_or_create(path: impl AsRef<Path>, page_size: usize) -> Result<(Self, bool)> {
+        let path = path.as_ref().to_path_buf();
+        let exists = path.exists() && std::fs::metadata(&path)?.len() > 0;
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)?;
+
+        let file_len = file.metadata()?.len();
+        let next_page_id = if exists {
+            (file_len / page_size as u64) as u32
+        } else {
+            2 // Page 0 = Meta, Page 1 = Catalog
+        };
+
+        Ok((
+            Self {
+                path,
+                file,
+                page_size,
+                alloc: Mutex::new(AllocState {
+                    next_page_id,
+                    free_list_head: PageId::NONE,
+                }),
+            },
+            !exists,
+        ))
+    }
+
+    pub fn open_readonly(path: impl AsRef<Path>, page_size: usize) -> Result<Self> {
+        let path = path.as_ref().to_path_buf();
+        let file = OpenOptions::new().read(true).open(&path)?;
+        let file_len = file.metadata()?.len();
+        let next_page_id = (file_len / page_size as u64) as u32;
+        Ok(Self {
+            path,
+            file,
+            page_size,
+            alloc: Mutex::new(AllocState {
+                next_page_id,
+                free_list_head: PageId::NONE,
+            }),
+        })
+    }
+
+    #[inline]
+    pub fn page_size(&self) -> usize {
+        self.page_size
+    }
+
+    #[inline]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn alloc_state(&self) -> (u32, PageId) {
+        let guard = self.alloc.lock().unwrap();
+        (guard.next_page_id, guard.free_list_head)
+    }
+
+    pub fn set_alloc_state(&self, next_page_id: u32, free_list_head: PageId) {
+        let mut guard = self.alloc.lock().unwrap();
+        guard.next_page_id = next_page_id;
+        guard.free_list_head = free_list_head;
+    }
+
+    pub fn ensure_next_page_id_at_least(&self, min_next: u32) {
+        let mut guard = self.alloc.lock().unwrap();
+        if guard.next_page_id < min_next {
+            guard.next_page_id = min_next;
+        }
+    }
+
+    pub fn num_pages_on_disk(&self) -> Result<u32> {
+        let len = self.file.metadata()?.len();
+        Ok((len / self.page_size as u64) as u32)
+    }
+
+    /// Read a page from disk into a fresh 64-byte aligned Arrow-backed `PageBuf` and verify CRC32C.
+    pub fn read_page(&self, page_id: PageId) -> Result<PageBuf> {
+        let offset = (page_id.0 as u64) * (self.page_size as u64);
+        let mut buf = PageBuf::new(self.page_size);
+        buf.with_mut(|b| self.file.read_exact_at(b, offset))
+            .map_err(|e| Error::CorruptPage {
+                page_id,
+                reason: format!("disk read failed at offset {offset}: {e}"),
+            })?;
+        verify_page_checksum(&buf, Some(page_id))?;
+        Ok(buf)
+    }
+
+    /// Read raw page bytes without verifying CRC (used by `pax-inspect` diagnostics).
+    pub fn read_page_raw(&self, page_id: PageId) -> Result<PageBuf> {
+        let offset = (page_id.0 as u64) * (self.page_size as u64);
+        let mut buf = PageBuf::new(self.page_size);
+        buf.with_mut(|b| self.file.read_exact_at(b, offset))?;
+        Ok(buf)
+    }
+
+    /// Stamp CRC32C checksum and write a page to disk at `page_id * page_size`.
+    pub fn write_page(&self, page_id: PageId, buf: &mut PageBuf) -> Result<()> {
+        buf.with_mut(stamp_page_checksum);
+        self.write_page_prechecksummed(page_id, buf)
+    }
+
+    /// Write an already-checksummed page buffer directly to disk.
+    pub fn write_page_prechecksummed(&self, page_id: PageId, buf: &[u8]) -> Result<()> {
+        debug_assert_eq!(buf.len(), self.page_size);
+        let offset = (page_id.0 as u64) * (self.page_size as u64);
+        self.file.write_all_at(buf, offset)?;
+        Ok(())
+    }
+
+    /// Allocate a new page ID, reusing from the free list when available.
+    pub fn allocate_page(&self) -> Result<PageId> {
+        let mut guard = self.alloc.lock().unwrap();
+        if !guard.free_list_head.is_none() {
+            let recycled = guard.free_list_head;
+            if let Ok(buf) = self.read_page_raw(recycled) {
+                guard.free_list_head = read_free_page_next(&buf);
+                return Ok(recycled);
+            } else {
+                guard.free_list_head = PageId::NONE;
+            }
+        }
+        let pid = PageId(guard.next_page_id);
+        guard.next_page_id += 1;
+        Ok(pid)
+    }
+
+    /// Push a freed page onto the on-disk free list.
+    pub fn free_page(&self, page_id: PageId, lsn: Lsn) -> Result<()> {
+        if page_id.0 < 2 {
+            return Ok(());
+        }
+        let mut guard = self.alloc.lock().unwrap();
+        let next = guard.free_list_head;
+        let mut buf = PageBuf::new(self.page_size);
+        buf.with_mut(|b| init_free_page(b, page_id, next, lsn));
+        self.write_page_prechecksummed(page_id, &buf)?;
+        guard.free_list_head = page_id;
+        Ok(())
+    }
+
+    pub fn sync(&self) -> Result<()> {
+        self.file.sync_data()?;
+        Ok(())
+    }
+}

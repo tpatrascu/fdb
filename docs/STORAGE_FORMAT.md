@@ -1,0 +1,170 @@
+# `fdb` On-Disk Storage Format Specification (v1 — Arrow-Native PAX + DBSP Z-Sets)
+
+All multi-byte integers and IEEE-754 floats are encoded in **little-endian** byte order.
+All pages in `data.pax` have a fixed runtime-configured `page_size` (power of 2 in `8192..=65536`; default `32768`), stored in 64-byte aligned `arrow_buffer::Buffer` frames in the Copy-on-Write buffer pool.
+Every page is located at byte offset `page_id * page_size`.
+
+---
+
+## 1. Common Page Header (32 bytes, offset `0..32`)
+
+| Offset | Size | Field            | Description |
+|-------:|-----:|------------------|-------------|
+| 0      | 2    | `page_magic_type`| Low byte = `0x50` (`'P'`), high byte = `PageType` enum |
+| 2      | 2    | `flags`          | Reserved page-type bitflags (`0`) |
+| 4      | 4    | `checksum`       | CRC32C of entire page with bytes `4..8` zeroed |
+| 8      | 4    | `page_id`        | Logical `PageId` (`u32`) |
+| 12     | 4    | `table_id`       | Owning `TableId` (`0` for Meta/Catalog/Free) |
+| 16     | 8    | `lsn`            | Log Sequence Number of last WAL record applied to this page |
+| 24     | 4    | `schema_version` | Table schema version when this page was formatted |
+| 28     | 4    | `reserved`       | Reserved (zero) |
+
+### `PageType` Enum
+- `0`: `Meta` (always `PageId(0)`)
+- `1`: `BTreeInternal`
+- `2`: `PaxLeaf`
+- `3`: `Overflow`
+- `4`: `Catalog` (always `PageId(1)`)
+- `5`: `Free` (linked list of reusable pages)
+
+---
+
+## 2. Meta Page (`PageId(0)`, `PageType::Meta`)
+
+Starts immediately after the 32-byte common header (offset `32`):
+
+| Offset | Size | Field              | Description |
+|-------:|-----:|--------------------|-------------|
+| 32     | 8    | `file_magic`       | ASCII `"PAXDB001"` |
+| 40     | 4    | `format_version`   | `1` |
+| 44     | 4    | `page_size`        | Page size in bytes (e.g. `16384`, `32768`, `65536`) |
+| 48     | 4    | `next_page_id`     | Total allocated page count (high-water mark) |
+| 52     | 4    | `free_list_head`   | Head `PageId` of free list (`0` = empty) |
+| 56     | 4    | `catalog_page_id`  | Root `PageId` of catalog (`1`) |
+| 60     | 4    | `next_table_id`    | Next `TableId` to allocate |
+| 64     | 8    | `checkpoint_lsn`   | Last completed checkpoint LSN |
+| 72     | 8    | `next_txn_id`      | Next `TxnId` watermark at checkpoint |
+| 80     | 8    | `next_commit_ts`   | Next `commit_ts` watermark at checkpoint |
+
+---
+
+## 3. Arrow-Native Mutable PAX Leaf Page (`PageType::PaxLeaf`)
+
+Every bitmap and column array inside a `PaxLeaf` page is **16-byte aligned**, matching Apache Arrow `ScalarBuffer` / `BooleanBuffer` / `StringViewArray` alignment directly inside the 64-byte aligned `arrow_buffer::Buffer` frame.
+
+### 3.1 PAX Leaf Header (56 bytes, offset `32..88`)
+
+| Offset | Size | Field                 | Description |
+|-------:|-----:|-----------------------|-------------|
+| 32     | 4    | `prev_leaf`           | Left sibling `PageId` (`0` = none) |
+| 36     | 4    | `next_leaf`           | Right sibling `PageId` (`0` = none) |
+| 40     | 8    | `min_key`             | Inclusive lower `RowId` fence key |
+| 48     | 8    | `max_key`             | Exclusive upper `RowId` fence key (`u64::MAX` = +∞) |
+| 56     | 2    | `slot_capacity`       | `N`: maximum slots in this page's column arrays |
+| 58     | 2    | `occupied_count`      | Number of occupied slots (live + unvacuumed MVCC versions) |
+| 60     | 2    | `num_columns`         | Number of user columns stored on this page |
+| 62     | 2    | `overflow_ref_count`  | Number of live `VarSlot` entries referencing overflow pages (`0` => 100% zero-copy `StringViewArray`) |
+| 64     | 4    | `heap_lower`          | End of fixed column arrays (start of free space) |
+| 68     | 4    | `heap_upper`          | Current lowest byte offset of downward-growing varlen heap |
+| 72     | 4    | `heap_dead_bytes`     | Reclaimable bytes in varlen heap from deleted/overwritten slots |
+| 76     | 4    | `active_delete_cnt`   | Count of occupied slots with `xmax != 0` (`0` enables all-visible fast path) |
+| 80     | 8    | `max_commit_ts`       | Upper bound on commit timestamps of versions on this page |
+
+### 3.2 Column Directory (offset `88`, `8 * num_columns` bytes)
+
+Each `ColumnDirEntry` (8 bytes):
+- `value_offset: u32` — 16-byte aligned byte offset from page start to column value array.
+- `validity_bitmap_offset: u32` — 16-byte aligned offset to Arrow validity bitmap (`1 = valid`, `0 = null`), or `0` if `NOT NULL`.
+
+### 3.3 Bitmaps Section (each 16-byte aligned, `W = ceil(N / 64)` `u64` words; stride = `align_up(W * 8, 16)`)
+
+1. `occupancy_bitmap: [u64; W]` — bit `i` is `1` iff slot `i` holds a row version.
+2. `xmin_committed_hint: [u64; W]` — hint bit: `xmin[i]` is known committed.
+3. `xmax_committed_hint: [u64; W]` — hint bit: `xmax[i]` is known committed.
+4. Per-column Arrow `validity_bitmap: [u64; W]` for every nullable column (`1 = non-null / valid`, `0 = NULL` or unoccupied slot).
+
+### 3.4 Typed Column Arrays (each 16-byte aligned, length `N`)
+
+1. `row_ids: [u64; N]` -> zero-copy Arrow `UInt64Array`
+2. `xmin: [u64; N]` (creating `TxnId`)
+3. `xmax: [u64; N]` (deleting/updating `TxnId`, or `0` if live)
+4. `weights: [i64; N]` -> zero-copy Arrow `Int64Array` (DBSP Z-set signed multiplicity per slot, unconditionally present on every PAX leaf page)
+5. User columns `0..num_columns`:
+   - `Bool`: `[u64; W]` LSB-first 1-bit packed -> zero-copy Arrow `BooleanArray`
+   - `Int32`: `[i32; N]` -> zero-copy Arrow `Int32Array`
+   - `Int64`: `[i64; N]` -> zero-copy Arrow `Int64Array`
+   - `UInt64`: `[u64; N]` -> zero-copy Arrow `UInt64Array`
+   - `Float32`: `[f32; N]` -> zero-copy Arrow `Float32Array`
+   - `Float64`: `[f64; N]` -> zero-copy Arrow `Float64Array`
+   - `Timestamp`: `[i64; N]` -> zero-copy Arrow `TimestampMicrosecondArray`
+   - `VarChar` / `VarBytes`: `[VarSlot(16 B); N]` (`u128` Arrow `ByteView`) -> zero-copy Arrow `StringViewArray` / `BinaryViewArray`
+
+### 3.5 Free Space & Variable-Length Heap
+
+- Free space spans `heap_lower..heap_upper`.
+- New heap allocations (`12 < len <= page_size / 8`) decrement `heap_upper` by `len` and write raw bytes at `heap_upper..heap_upper + len`.
+- Compaction copies only live heap payloads into a contiguous region at the top of the page (`page_size` downward), resetting `heap_dead_bytes = 0` and optionally adapting `slot_capacity` `N` to observed average varlen size.
+
+### 3.6 16-Byte Arrow `ByteView` (`VarSlot`) Descriptor
+
+Matches Apache Arrow's 16-byte `ByteView` (`u128`) specification bit-for-bit:
+
+```text
+If len <= 12 (Inline):
+  bytes  0..4  : len: u32
+  bytes  4..16 : inline payload bytes (zero-padded to byte 16)
+
+If 12 < len <= page_size / 8 (In-Page Heap):
+  bytes  0..4  : len: u32
+  bytes  4..8  : prefix: [u8; 4]   (first 4 bytes for fast vectorized filtering)
+  bytes  8..12 : buf_idx: u32 = 0  (references buffers[0] == this page's Arrow Buffer!)
+  bytes 12..16 : offset: u32       (byte offset within this page buffer)
+
+If len > page_size / 8 (Overflow Chain):
+  bytes  0..4  : len: u32
+  bytes  4..8  : prefix: [u8; 4]
+  bytes  8..12 : buf_idx: u32 = 0xFFFF_FFFF (OVERFLOW_BUF_IDX sentinel on disk)
+  bytes 12..16 : first_overflow_page_id: u32
+```
+
+Unoccupied slots always hold `0u128` (valid 0-length inline view).
+
+---
+
+## 4. Overflow Page (`PageType::Overflow`)
+
+| Offset | Size | Field        | Description |
+|-------:|-----:|--------------|-------------|
+| 32     | 4    | `next_page`  | Next `OverflowPage` in chain (`0` = end) |
+| 36     | 4    | `data_len`   | Payload byte length stored on this page |
+| 40     | `data_len` | `data` | Raw payload slice |
+
+---
+
+## 5. B+ Tree Internal Page (`PageType::BTreeInternal`)
+
+| Offset | Size | Field            | Description |
+|-------:|-----:|------------------|-------------|
+| 32     | 2    | `key_count`      | Number of `(key, right_child)` separator entries |
+| 34     | 2    | `level`          | Tree height above leaf (`1` = parent of leaves) |
+| 36     | 4    | `leftmost_child` | `PageId` for keys `< keys[0]` |
+| 40     | 8    | `min_key`        | Inclusive lower fence key |
+| 48     | 8    | `max_key`        | Exclusive upper fence key |
+| 56     | `16 * key_count` | `entries` | Sorted `[InternalEntry { key: u64, child: u32, pad: u32 }]` |
+
+---
+
+## 6. Write-Ahead Log (`wal.log`) Framing
+
+Sequential stream of CRC32C-checksummed frames:
+
+| Offset | Size | Field         | Description |
+|-------:|-----:|---------------|-------------|
+| 0      | 4    | `magic`       | `0x57414C31` (`"WAL1"`) |
+| 4      | 4    | `crc32c`      | CRC32C of bytes `8..32 + payload_len` |
+| 8      | 8    | `lsn`         | Monotonic Log Sequence Number |
+| 16     | 8    | `txn_id`      | Originating `TxnId` (`0` for system/checkpoint/SMO) |
+| 24     | 1    | `record_type` | `WalRecordType` discriminator |
+| 25     | 3    | `reserved`    | Zero |
+| 28     | 4    | `payload_len` | Length of serialized record payload |
+| 32     | `payload_len` | `payload` | Record-specific binary payload |

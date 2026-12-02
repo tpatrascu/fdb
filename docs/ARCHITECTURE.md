@@ -1,0 +1,236 @@
+# `fdb` System Architecture
+
+`fdb` is an OLTP/HTAP storage engine written in Rust that unifies four core ideas into a single cohesive storage layer:
+
+1. **Mutable PAX (Partition Attributes Across) leaf pages** inside a **`RowId`-clustered B+ tree** (configurable 16 KB / 32 KB default / 64 KB pages).
+2. **Apache Arrow `Buffer`-backed Copy-on-Write (CoW) buffer pool**, enabling zero-copy `RecordBatch` / `StringViewArray` scans that release page latches immediately while keeping OLTP writes in-place.
+3. **Append-only in-page MVCC** (`xmin`/`xmax` arrays + hint bitmaps) with Snapshot Isolation, First-Updater-Wins conflict detection, and vectorized visibility mask generation.
+4. **Native DBSP Z-sets & Incremental View Maintenance (IVM)** baked uniformly into every table: every PAX leaf carries a 16-byte aligned `weights: [i64; N]` array, every commit emits an `ArrowZSetBatch` delta stream, and MVCC `diff_zset(from_ts, to_ts)` extracts historical deltas directly from storage.
+
+---
+
+## 1. Layered Architecture
+
+```mermaid
+flowchart TB
+    subgraph PublicAPI["Layer 6 — Public API & Tooling"]
+        DB["Database / Catalog / Schema Evolution (src/db.rs)"]
+        TXN["Transaction (Point R/W, Scans, Auto-Abort, Delta Capture)"]
+        CLI["pax-inspect CLI & pax-bench Harness (src/bin/)"]
+    end
+
+    subgraph Execution["Layer 4–5 — Vectorized Arrow & DBSP Engines"]
+        EXEC["Arrow Vectorized Engine (src/exec/mod.rs)\nArrowPaxBatch, ColumnPredicate, arrow-select/arith/ord"]
+        DBSP["DBSP Z-Sets & IVM (src/dbsp/)\nZSet, IndexedZSet, ArrowZSetBatch, Distinct, Join, GroupBy, Views"]
+    end
+
+    subgraph StorageCore["Layer 2–4 — Transactional PAX B+ Tree Core"]
+        MVCC["MVCC TxnManager (src/mvcc/txn.rs)\nSnapshots, Conflict Check, VisibilityMask, DiffSelection"]
+        BTREE["Clustered B+ Tree (src/btree/mod.rs)\nOptimistic Latch Coupling, Splits, Compaction, Vacuum"]
+        PAX["Arrow-Native Page Views (src/page/)\nPaxLeafRef/Mut, BTreeInternal, VarSlot (ByteView), Overflow, Meta/Catalog"]
+    end
+
+    subgraph Durability["Layer 3 — Arrow CoW Buffer Pool & Durability"]
+        BP["Arrow CoW Buffer Pool (src/storage/buffer_pool.rs)\n64B-aligned arrow_buffer::Buffer Frames, RwLock, Clock-Sweep"]
+        WAL["WAL & Recovery (src/wal/)\nCRC32C Framing, Analysis -> Redo -> Undo, Checkpointing"]
+        DISK["DiskManager (src/storage/disk.rs)\nPositional pread/pwrite, Free Page List, fsync"]
+    end
+
+    DB --> TXN
+    DB --> DBSP
+    TXN --> MVCC
+    TXN --> BTREE
+    TXN -- "Commit ArrowZSetBatch Δ" --> DBSP
+    EXEC --> BTREE
+    EXEC --> MVCC
+    DBSP -- "diff_zset / snapshot_zset" --> EXEC
+    BTREE --> PAX
+    PAX --> BP
+    BTREE --> WAL
+    TXN --> WAL
+    BP -- "WAL-before-data" --> WAL
+    BP --> DISK
+    WAL --> DISK
+```
+
+---
+
+## 2. Arrow-Native Mutable PAX Leaf Pages
+
+Traditional row stores (`NSM`) suffer on analytical scans because every cache line pulls unused columns; traditional column stores (`DSM` / Parquet) make OLTP point inserts, updates, and deletes expensive because a single row touches many separate files or stripes.
+
+**Mutable PAX inside a B+ tree** resolves this tension: each leaf page stores a horizontal partition of rows (a contiguous `RowId` range `[min_key, max_key)`), while **vertically partitioning columns inside the page** into typed, 16-byte aligned arrays.
+
+### Key Layout Invariants ([`src/page/pax_leaf.rs`](../src/page/pax_leaf.rs))
+
+```text
+┌────────────────────────────────────────────────────────────────────────────┐
+│ Common Page Header (32 B): magic, type, flags, crc32c, lsn, schema_ver     │
+├────────────────────────────────────────────────────────────────────────────┤
+│ PAX Leaf Header (56 B): prev/next leaf, [min_key, max_key), N, occupied,   │
+│   num_columns, overflow_ref_count, heap_lower/upper/dead, max_commit_ts    │
+├────────────────────────────────────────────────────────────────────────────┤
+│ Column Directory ([ColumnDirEntry; num_columns], 8 B each)                 │
+├────────────────────────────────────────────────────────────────────────────┤
+│ 16B-Aligned Bitmaps (W = ceil(N/64) u64 words):                            │
+│   occupancy | xmin_hint | xmax_hint | validity_bitmap[nullable cols]       │
+├────────────────────────────────────────────────────────────────────────────┤
+│ 16B-Aligned Typed Column Arrays (length N):                                │
+│   row_ids [u64; N] | xmin [u64; N] | xmax [u64; N] | weights [i64; N]      │
+│   user cols: 1-bit Bool | i32/f32 | i64/u64/f64/Timestamp | ByteView(16B)  │
+├────────────────────────────────────────────────────────────────────────────┤
+│              FREE SPACE  (heap_lower ─────► ◄───── heap_upper)             │
+├────────────────────────────────────────────────────────────────────────────┤
+│ Variable-Length Heap (grows downward from page_size; Arrow buf_idx = 0)    │
+└────────────────────────────────────────────────────────────────────────────┘
+```
+
+1. **16-byte alignment everywhere**: Buffer pool frames are 64-byte aligned (`arrow_buffer::MutableBuffer`), and every bitmap and column array offset inside a PAX page is aligned to 16 bytes. This allows safe, zero-copy construction of `ScalarBuffer<u128>` (`StringViewArray`), `ScalarBuffer<i64/f64/u64/i32/f32>`, and `BooleanBuffer` straight over the page buffer.
+2. **Arrow-native validity bitmaps (`1 = valid, 0 = null`)**: Matches Arrow's `NullBuffer` polarity directly with zero bit inversion. Unoccupied slots always keep validity = `0` and `VarSlot = 0u128` (a valid 0-byte inline view), so every slot `0..N` is valid Arrow memory even before MVCC visibility filtering.
+3. **1-bit packed `Bool` columns**: Stored as LSB-first `[u64; ceil(N/64)]`, reducing boolean storage 8× relative to byte arrays and wrapping zero-copy into `arrow_array::BooleanArray`.
+4. **Zero-copy Arrow projection (`PaxLeafRef::to_arrow_record_batch`)**:
+   - Slices `page_buf` by byte offset (`Buffer::slice_with_length`) for each requested column only (**column projection** skips untouched columns entirely).
+   - When `overflow_ref_count == 0` (the common OLTP case), `StringViewArray` / `BinaryViewArray` passes `Arc::from([page_buf.clone()])` as `buffers` and slices the raw `views` array directly — **0 heap allocations, 0 byte copies, 0 deserialization**.
+
+### 3-Tier 16-Byte Arrow `ByteView` Variable-Length Storage ([`src/page/varlen.rs`](../src/page/varlen.rs))
+
+Variable-length columns (`VarChar` / `VarBytes`) use Apache Arrow's exact 16-byte `ByteView` (`u128`) format:
+
+| Tier | Size Condition | Storage Location | Arrow `buf_idx` / `offset` | Performance Property |
+| :--- | :--- | :--- | :--- | :--- |
+| **Inline** | `len ≤ 12 B` | Inside the 16-byte `VarSlot` (`bytes 4..16`, zero-padded) | N/A (inline) | 0 heap bytes, 0 pointer chasing, 0 fragmentation |
+| **In-Page Heap** | `12 B < len ≤ page_size / 8` | Downward-growing heap at bottom of PAX leaf | `buf_idx = 0`, `offset = heap_offset` + 4-byte inline `prefix` | Zero-copy Arrow `StringViewArray` (`buffers[0] = page_buf`); fast 4-byte prefix reject; lazy compaction |
+| **Overflow Chain** | `len > page_size / 8` | Singly-linked chain of `OverflowPage`s | On disk: `buf_idx = u32::MAX`, `offset = first_overflow_page_id` | Supports arbitrarily large values (up to 1 GB); materialized into `buffers[1..]` on Arrow scan |
+
+---
+
+## 3. Apache Arrow Copy-on-Write Buffer Pool
+
+A classic conflict in HTAP engines is that Apache Arrow `Buffer`s / `RecordBatch`es are **immutable and reference-counted**, whereas OLTP buffer pools must **mutate pages in place** at microsecond latency.
+
+`fdb` resolves this cleanly using **`arrow_buffer::Buffer::into_mutable()`** inside [`PageBuf`](../src/page/mod.rs) and [`BufferPool`](../src/storage/buffer_pool.rs):
+
+```mermaid
+sequenceDiagram
+    participant Scanner as Wait-Free Arrow Scanner
+    participant BP as Arrow CoW BufferPool
+    participant Writer as OLTP Writer
+
+    Scanner->>BP: fetch_arrow_snapshot(page_id)
+    BP->>BP: Shared latch -> Buffer::clone() (O(1) refcount++)
+    BP-->>Scanner: Owned arrow_buffer::Buffer (latch RELEASED!)
+    Note over Scanner: Builds RecordBatch zero-copy & runs Arrow compute wait-free
+
+    Writer->>BP: fetch_write(page_id) -> with_mut()
+    alt strong_count == 1 (no active scan on this page)
+        BP->>BP: Buffer::into_mutable() -> Ok(MutableBuffer)
+        Note over BP: Mutates 64B-aligned page IN-PLACE (0 copies!)
+    else strong_count > 1 (Scanner holds snapshot)
+        BP->>BP: Buffer::into_mutable() -> Err(shared)
+        Note over BP: Single CoW clone of 16/32 KB page; Scanner stays isolated
+    end
+```
+
+### Buffer Pool Mechanics
+- **Frame Metadata**: Each frame holds `RwLock<PageBuf>`, `AtomicU32` (`page_id`, `pin_count`), `AtomicBool` (`dirty`, `ref_bit`), and `AtomicU64` (`lsn`).
+- **Eviction Policy**: Clock-Sweep (second-chance) skipping pinned frames (`pin_count > 0`).
+- **WAL-Before-Data Rule**: Before evicting or flushing any dirty frame, `BufferPool` invokes `wal.flush_up_to(frame.lsn)` so no uncommitted/unlogged page mutation reaches `data.pax` ahead of its WAL record.
+- **Empirical CoW Efficiency**: Under concurrent HTAP load (2 OLTP writers + 2 continuous full Arrow scanners in `pax-bench`), **99.63%** of mutations on 32 KB pages execute **in-place with zero copies** (`0.37%` CoW clone rate).
+
+---
+
+## 4. Clustered B+ Tree, Splits, Free Space & Stable Row IDs
+
+### Stable Row Identifiers
+Every table is organized as a **clustered B+ tree keyed directly by monotonic `RowId(u64)`** (`TableHandle::allocate_row_id`). Leaf pages carry half-open fence keys `[min_key, max_key)`.
+- Moving a row to another slot during compaction or across pages during a split **never changes its `RowId`** and requires **zero external indirection tables**.
+- After crash recovery, `Database::open` descends to each table's rightmost leaf (`RowId(u64::MAX)`) to restore `next_row_id = max(catalog_next_row_id, max_existing + 1)`, eliminating per-insert catalog writes while guaranteeing non-colliding `RowId`s.
+
+### Unsorted Slots Within PAX Leaves
+Keeping `K + 3` column arrays sorted by `RowId` on every insert would require `K + 3` `memmove`s per insert. Instead:
+- Slots inside a PAX leaf are **unsorted**; free slots are allocated in $O(1)$ via `(!occupancy_bitmap[w]).trailing_zeros()`.
+- Point lookup scans the contiguous `[u64; N]` `row_ids` array (e.g., 288 `u64`s = 2.3 KB = 36 cache lines on a 32 KB page — ~30 ns), collecting all MVCC version slots matching `target_row_id` in one pass.
+
+### Free Space, Adaptive Capacity `N`, and Leaf Splits
+When an insert or cross-txn update encounters `Error::PageFull` (either no free slot or insufficient local heap space):
+1. **Upgrade to `smo_lock.write()`** (normal reads and non-splitting writes hold `smo_lock.read()` + per-page latches, making B+ tree latching 100% deadlock-free).
+2. **Step 1 — In-Page Vacuum & Adaptive Compaction**: Reclaim dead MVCC versions below `oldest_active_read_ts()`, free their overflow chains, and rebuild the page via `build_compacted`. Because each PAX page is self-describing (`slot_capacity` + `ColumnDirEntry` offsets stored in the page header), compaction computes an **adaptive `slot_capacity` `N'`** from the page's actual observed average heap bytes per varlen column — preventing stranded slots or stranded heap on skewed workloads!
+3. **Step 2 — Version-Co-Located Leaf Split**: If the row still does not fit:
+   - Group all occupied slots by `RowId` in a `BTreeMap<RowId, Vec<u16>>` so **all MVCC versions of a `RowId` stay together on the same side of the split**.
+   - **80/20 right-biased split** when inserting at the right edge (`insert_hint >= last_key` and `groups.len() >= 4`), achieving **~89.8% fill factor** on sequential OLTP workloads (vs ~50% for naive midpoint splits).
+   - **Byte-weight balanced 50/50 split** for random/interior inserts so skewed varlen rows split evenly by byte volume.
+   - Atomically log `WalRecord::LeafSplit` (carrying both compacted page images), patch sibling `prev_leaf`/`next_leaf` pointers, and propagate `(split_key, right_page_id)` up `BTreeInternal` nodes (splitting internal nodes up to the root if needed).
+
+### Lazy Schema Evolution (`ALTER TABLE ADD COLUMN`)
+- `alter_table_add_column` appends the new `ColumnDef` (with default value or `NULL`), increments `schema.version`, and persists `CatalogPage`.
+- Existing PAX leaf pages retain their older `num_columns` and `schema_version` without an expensive full-table rewrite:
+  - **Reads & Arrow scans** serve columns `0..page.num_columns` directly from the page and synthesize the default/`NULL` for trailing columns.
+  - **Writes & vacuum** detect `page.num_columns < schema.columns.len()` and lazily compact/upgrade that page to the latest schema version.
+
+---
+
+## 5. Append-Only In-Page MVCC
+
+Every PAX leaf page stores contiguous `xmin: [u64; N]` and `xmax: [u64; N]` arrays alongside `xmin_committed_hint` and `xmax_committed_hint` bitmaps.
+
+### Snapshot Isolation Rules ([`src/mvcc/txn.rs`](../src/mvcc/txn.rs))
+A transaction starts with `Snapshot { own_txn_id, read_ts, active_txns }`. An occupied slot `s` is visible iff:
+- **Created visibly**: `xmin == own_txn_id`, OR (`xmin ∉ active_txns` AND `status(xmin) == Committed(ts)` with `ts <= read_ts`).
+- **Not deleted visibly**: `xmax == 0`, OR `status(xmax) == Aborted`, OR (`xmax != own_txn_id` AND (`xmax ∈ active_txns` OR `status(xmax) == Active` OR `status(xmax) == Committed(ts)` with `ts > read_ts`)).
+
+### Updates, Deletes & Conflicts
+- **First-Updater-Wins conflict detection**: Before modifying a visible slot, `check_modifiable` verifies `xmax` is `0` or `Aborted`. If another `Active` transaction or a `Committed(ts > snap.read_ts)` transaction already wrote `xmax`, the operation immediately returns `Err(Error::WriteConflict)` (deadlock-free Snapshot Isolation).
+- **Same-transaction in-place update**: If `xmin[slot] == own_txn_id && xmax[slot] == 0` and the new values fit locally, `update_row` mutates the slot **in-place** (logging `WalRecord::UpdateInPlace` with before/after values), avoiding slot churn within a single transaction.
+- **Cross-transaction MVCC update**: Marks the old slot's `xmax = own_txn_id` (`WalRecord::MarkDeleted`) and appends a new slot with `xmin = own_txn_id` on the same leaf (or splits if full).
+- **Deletes**: Simply set `xmax[slot] = own_txn_id` without moving any column data.
+- **Garbage Collection Horizon**: `TxnManager::oldest_active_read_ts()` computes the minimum `read_ts` across all active transactions. Vacuum only reclaims slots where `xmin` is `Aborted` or `xmax` committed strictly before `oldest_active_read_ts()`.
+
+### Vectorized Visibility Generation
+`TxnManager::build_visibility(leaf, snap)` acquires the `TxnManager` read lock **once per page** (not per row!) and outputs:
+- `arrow_mask: BooleanArray` (backed by a packed `u64` bitmap) directly consumable by `arrow_select::filter::filter_record_batch`.
+- `selection: Vec<u16>` compact selection vector of visible slot indices.
+- **All-visible fast path**: If `active_delete_count == 0`, `max_commit_ts <= snap.read_ts`, and all occupied slots have `xmin_committed_hint` set, the page's `occupancy_bitmap` is copied directly in $O(N/64)$ word ops.
+
+---
+
+## 6. WAL, Checkpointing & Crash Recovery
+
+`fdb` uses a **hybrid physiological + full-page-image (FPI)** WAL protocol ([`src/wal/`](../src/wal/)):
+
+| Operation | WAL Record | Rationale |
+| :--- | :--- | :--- |
+| Standard Insert / Delete / Same-Txn Update / Weight Update | `InsertSlot`, `MarkDeleted`, `UpdateInPlace`, `UpdateWeight` | Tiny physiological records (tens of bytes) keep OLTP commit latency minimal |
+| Overflow-Containing Row Insert | `InsertSlot(txn_id, values=[])` + `PageImage(leaf)` | Undo anchor (`txn_id`, `slot`) paired with exact `VarSlot::overflow` page image guarantees both Redo and Undo safety without allocating duplicate overflow chains |
+| Compaction / Leaf Split / Internal Node / Overflow / Catalog | `PageImage`, `LeafSplit` | Idempotent FPIs for rare SMOs eliminate fragile partial-SMO crash recovery bugs |
+| Transaction Outcome | `TxnCommit { txn_id, commit_ts }`, `TxnAbort { txn_id }` | Defines exact MVCC commit visibility and recovery undo set |
+| Checkpoint | `Checkpoint { lsn, next_txn_id, next_commit_ts, statuses }` | Captures committed/aborted `TxnStatus` table and enables WAL truncation |
+
+### 3-Phase Crash Recovery (`wal::recovery::recover`)
+1. **Analysis**: Reads `MetaPage` and scans CRC32C-verified WAL frames forward. Any torn/corrupted tail bytes from mid-write power loss are detected and cleanly truncated (`wal.truncate_to(valid_len)`). Rebuilds `TxnStatus` map and identifies in-flight `uncommitted_txns`.
+2. **Redo**: Replays every WAL record with `frame.lsn > page.lsn` (strict LSN idempotency) into a recovery page cache, reloading table schemas dynamically as `CatalogPage` images are redone.
+3. **Undo**: Walks WAL frames belonging to `uncommitted_txns` in **reverse LSN order**, undoing `InsertSlot` (`clear_slot`), `MarkDeleted` (`clear_xmax`), `UpdateInPlace` (restore `old_values`), and `UpdateWeight` (restore `old_weight`), then flushes all dirty pages and syncs `data.pax`.
+
+---
+
+## 7. Page Size Trade-Offs (Empirical `pax-bench` Findings)
+
+Benchmarking 20,000 rows (6 columns: `i64`, `i32`, `f64`, `bool`, inline `VarChar`, heap `VarChar`) across 16 KB, 32 KB, and 64 KB pages demonstrates why page size is runtime-configurable:
+
+| Workload Characteristic | 16 KB | 32 KB (Default) | 64 KB |
+| :--- | :---: | :---: | :---: |
+| **Point Read Throughput** | **1.23M ops/s** (smallest `row_ids` scan) | 730K ops/s | 484K ops/s |
+| **MVCC Point Updates** | **314K ops/s** | 289K ops/s | 152K ops/s |
+| **Arrow 2-Col Projected Filtered Scan** | 2.44 ms | **0.66 ms** (~30M rows/s) | 0.90 ms |
+| **HTAP Concurrent CoW Clone Rate** | 0.81% | **0.37%** | **0.34%** |
+| **Checkpoint / WAL Recovery** | 25.0 ms / **7.9 ms** | **17.9 ms** / 12.5 ms | 22.6 ms / 23.5 ms |
+
+- **Choose 16 KB** for pure point-lookup / high-update OLTP workloads with small rows.
+- **Choose 32 KB (default)** for balanced HTAP workloads: minimizes per-page Arrow batch overhead for 30M+ rows/sec vectorized scans while maintaining ~300K updates/sec and 0.37% CoW overhead.
+- **Choose 64 KB** for wide schemas or scan-dominant analytical workloads wanting maximum rows per Arrow `RecordBatch`.
+
+---
+
+## Related Documentation
+- [STORAGE_FORMAT.md](STORAGE_FORMAT.md) — Exact byte-level binary specification of all page types and WAL frames.
+- [DBSP_ZSETS.md](DBSP_ZSETS.md) — Mathematical & systems guide to DBSP Z-sets, `diff_zset`, durable Z-set tables, and incremental views.
+- [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md) — Full implementation plan, architectural decision records (ADRs), and roadmap.

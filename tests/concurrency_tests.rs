@@ -1,0 +1,174 @@
+//! Multi-threaded HTAP stress test:
+//! 4 OLTP writer threads (inserts, updates, deletes, splits) +
+//! 2 wait-free Arrow OLAP scanner threads +
+//! 1 maintenance thread (periodic vacuum & checkpoint) +
+//! live DBSP Group-By Materialized View equivalence check at the end!
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::thread;
+
+use fdb::{
+    AggSpec, AggValue, ColumnDef, DataType, Database, DbConfig, RowId, RowTuple, Value,
+    aggregate_i64_batches,
+};
+
+fn test_dir(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("fdb_test_{name}_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir
+}
+
+#[test]
+fn concurrent_htap_oltp_writers_arrow_scans_and_dbsp_view() {
+    let dir = test_dir("concurrency_htap");
+    let cfg = DbConfig {
+        page_size: 16_384,
+        buffer_pool_pages: 128,
+        avg_varlen_budget: 24,
+        sync_on_commit: false,
+    };
+    let db = Arc::new(Database::open(&dir, cfg.clone()).unwrap());
+
+    let tid = db
+        .create_table(
+            "orders",
+            vec![
+                ColumnDef::new("bucket", DataType::Int32, false),
+                ColumnDef::new("amount", DataType::Int64, false),
+                ColumnDef::new("tag", DataType::VarChar, false),
+            ],
+        )
+        .unwrap();
+
+    // Live DBSP Group-By View maintained across all concurrent threads!
+    let view = db
+        .register_group_by_view(
+            "bucket_totals",
+            tid,
+            None,
+            vec![0],
+            vec![AggSpec::Count, AggSpec::SumI64 { col: 1 }],
+        )
+        .unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let scans_completed = Arc::new(AtomicUsize::new(0));
+    let mut handles = Vec::new();
+
+    // 4 concurrent OLTP writer threads inserting, updating, and deleting their own rows
+    for w in 0..4usize {
+        let db_c = Arc::clone(&db);
+        handles.push(thread::spawn(move || {
+            let mut my_rids = Vec::new();
+            for i in 0..120i64 {
+                let mut txn = db_c.begin_txn();
+                let rid = txn
+                    .insert(
+                        tid,
+                        vec![
+                            Value::Int32((i % 8) as i32),
+                            Value::Int64(10 + (w as i64) + i),
+                            Value::VarChar(format!("worker-{w}-order-payload-{i:04}")),
+                        ],
+                    )
+                    .unwrap();
+                // Occasionally update a previous row from this worker
+                if let Some(&prev_rid) = my_rids.last()
+                    && i % 3 == 0
+                {
+                    let _ = txn.update(tid, prev_rid, &[(1, Value::Int64(500 + i))]);
+                }
+                // Occasionally delete an older row
+                if my_rids.len() >= 10 && i % 5 == 0 {
+                    let old_rid = my_rids.swap_remove(0);
+                    let _ = txn.delete(tid, old_rid);
+                }
+                // Occasionally abort a transaction
+                if i % 17 == 0 {
+                    txn.abort().unwrap();
+                } else {
+                    txn.commit().unwrap();
+                    my_rids.push(rid);
+                }
+            }
+        }));
+    }
+
+    // 2 concurrent wait-free Arrow OLAP scanner threads running continuously while writers mutate!
+    for _ in 0..2 {
+        let db_c = Arc::clone(&db);
+        let stop_c = Arc::clone(&stop);
+        let scans_c = Arc::clone(&scans_completed);
+        handles.push(thread::spawn(move || {
+            while !stop_c.load(Ordering::Relaxed) {
+                let txn = db_c.begin_txn();
+                let batches = txn.scan_all_arrow(tid, Some(&[0, 1])).unwrap();
+                let _agg = aggregate_i64_batches(&batches, 1, None).unwrap();
+                scans_c.fetch_add(1, Ordering::Relaxed);
+            }
+        }));
+    }
+
+    // Wait for writers to finish, then stop scanners
+    for h in handles.drain(0..4) {
+        h.join().unwrap();
+    }
+    // Run vacuum + checkpoint while scanners are still active to stress concurrency!
+    let _ = db.vacuum(tid).unwrap();
+    db.checkpoint().unwrap();
+
+    stop.store(true, Ordering::Relaxed);
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    assert!(scans_completed.load(Ordering::Relaxed) > 0);
+
+    // Verify Fundamental DBSP Theorem: live concurrent view == exact full snapshot recomputation!
+    let mut expected: BTreeMap<RowTuple, (i64, i64)> = BTreeMap::new();
+    let ts = db.latest_commit_ts();
+    for batch in db.snapshot_zset(tid, ts, None, false).unwrap() {
+        let z = batch.to_zset().unwrap();
+        for (row, w) in z.iter() {
+            let key = vec![row[0].clone()];
+            if let Value::Int64(amt) = row[1].0 {
+                let entry = expected.entry(key).or_insert((0, 0));
+                entry.0 += w;
+                entry.1 += amt * w;
+            }
+        }
+    }
+    let expected_aggs: BTreeMap<RowTuple, Vec<AggValue>> = expected
+        .into_iter()
+        .filter(|(_, (cnt, _))| *cnt > 0)
+        .map(|(k, (cnt, sum))| (k, vec![AggValue::Count(cnt), AggValue::SumI64(sum)]))
+        .collect();
+
+    assert_eq!(
+        view.snapshot(),
+        expected_aggs,
+        "DBSP live view diverged from exact snapshot recomputation under concurrency!"
+    );
+
+    // Reopen database after checkpoint and confirm identical row count & sums
+    let expected_total_rows: i64 = expected_aggs
+        .values()
+        .map(|v| match v[0] {
+            AggValue::Count(c) => c,
+            _ => 0,
+        })
+        .sum();
+    drop(db);
+
+    let db2 = Database::open(&dir, cfg).unwrap();
+    let txn = db2.begin_txn();
+    let batches = txn
+        .scan_arrow(tid, RowId(0)..RowId(u64::MAX), Some(&[1]), false, false)
+        .unwrap();
+    let agg = aggregate_i64_batches(&batches, 0, None).unwrap();
+    assert_eq!(agg.count as i64, expected_total_rows);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

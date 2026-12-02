@@ -1,0 +1,85 @@
+use std::fmt;
+use std::io;
+
+use crate::types::{PageId, TableId, TxnId};
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Debug)]
+pub enum Error {
+    Io(io::Error),
+    Arrow(arrow_schema::ArrowError),
+    InvalidConfig(String),
+    CorruptPage { page_id: PageId, reason: String },
+    CorruptWal { offset: u64, reason: String },
+    InvalidSchema(String),
+    TypeMismatch { column: String, expected: &'static str, actual: &'static str },
+    NotNullViolation { column: String },
+    TableNotFound(String),
+    TableIdNotFound(TableId),
+    TableAlreadyExists(String),
+    WriteConflict { row_id: u64, holder: TxnId },
+    TxnNotActive(TxnId),
+    PageFull { page_id: PageId },
+    PageVersionChainFull { page_id: PageId, row_id: u64 },
+    BufferPoolFull,
+    Unsupported(String),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Io(e) => write!(f, "I/O error: {e}"),
+            Error::Arrow(e) => write!(f, "Arrow error: {e}"),
+            Error::InvalidConfig(msg) => write!(f, "invalid configuration: {msg}"),
+            Error::CorruptPage { page_id, reason } => {
+                write!(f, "corrupt page {}: {reason}", page_id.0)
+            }
+            Error::CorruptWal { offset, reason } => {
+                write!(f, "corrupt WAL at offset {offset}: {reason}")
+            }
+            Error::InvalidSchema(msg) => write!(f, "invalid schema: {msg}"),
+            Error::TypeMismatch { column, expected, actual } => {
+                write!(f, "type mismatch for column '{column}': expected {expected}, got {actual}")
+            }
+            Error::NotNullViolation { column } => {
+                write!(f, "NOT NULL constraint violated for column '{column}'")
+            }
+            Error::TableNotFound(name) => write!(f, "table '{name}' not found"),
+            Error::TableIdNotFound(id) => write!(f, "table id {} not found", id.0),
+            Error::TableAlreadyExists(name) => write!(f, "table '{name}' already exists"),
+            Error::WriteConflict { row_id, holder } => {
+                write!(f, "MVCC write-write conflict on row {row_id} (conflicting txn {})", holder.0)
+            }
+            Error::TxnNotActive(txn) => write!(f, "transaction {} is not active", txn.0),
+            Error::PageFull { page_id } => write!(f, "page {} is full", page_id.0),
+            Error::PageVersionChainFull { page_id, row_id } => {
+                write!(f, "page {} cannot split single row {} MVCC version chain", page_id.0, row_id)
+            }
+            Error::BufferPoolFull => write!(f, "buffer pool has no unpinned frames to evict"),
+            Error::Unsupported(msg) => write!(f, "unsupported: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Error::Io(e) => Some(e),
+            Error::Arrow(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+impl From<io::Error> for Error {
+    fn from(e: io::Error) -> Self {
+        Error::Io(e)
+    }
+}
+
+impl From<arrow_schema::ArrowError> for Error {
+    fn from(e: arrow_schema::ArrowError) -> Self {
+        Error::Arrow(e)
+    }
+}

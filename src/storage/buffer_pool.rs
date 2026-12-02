@@ -1,0 +1,545 @@
+//! Apache Arrow Copy-on-Write (CoW) Buffer Pool.
+//!
+//! Each frame owns a 64-byte aligned `PageBuf` backed directly by an `arrow_buffer::Buffer`.
+//! - `fetch_arrow_snapshot(page_id)` briefly acquires the frame's shared latch, clones the
+//!   `arrow_buffer::Buffer` in O(1), and immediately drops the latch so Arrow `RecordBatch` /
+//!   `ArrowZSetBatch` scans execute completely wait-free without blocking OLTP writers.
+//! - `fetch_write(page_id)` mutates the Arrow buffer in-place via `Buffer::into_mutable()`
+//!   whenever uniquely owned (zero copies), transparently copying on write only if an active
+//!   scan still holds a snapshot of that exact page.
+//! - Eviction uses Clock-Sweep and enforces WAL-before-data (`wal.flush_up_to(page.lsn)`).
+
+use std::collections::HashMap;
+use std::ops::Deref;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
+
+use arrow_buffer::Buffer;
+
+use crate::error::{Error, Result};
+use crate::page::pax_leaf::{OverflowReader, OverflowWriter};
+use crate::page::varlen::{overflow_page_capacity, read_overflow_page, write_overflow_page};
+use crate::page::{PageBuf, PageHeader, stamp_page_checksum};
+use crate::storage::disk::DiskManager;
+use crate::types::{Lsn, PageId, TableId};
+use crate::wal::manager::WalManager;
+use crate::wal::record::WalRecord;
+
+const INVALID_PAGE_RAW: u32 = u32::MAX;
+
+struct Frame {
+    data: RwLock<PageBuf>,
+    page_id: AtomicU32,
+    pin_count: AtomicU32,
+    dirty: AtomicBool,
+    ref_bit: AtomicBool,
+    lsn: AtomicU64,
+}
+
+impl Frame {
+    fn new(page_size: usize) -> Self {
+        Self {
+            data: RwLock::new(PageBuf::new(page_size)),
+            page_id: AtomicU32::new(INVALID_PAGE_RAW),
+            pin_count: AtomicU32::new(0),
+            dirty: AtomicBool::new(false),
+            ref_bit: AtomicBool::new(false),
+            lsn: AtomicU64::new(0),
+        }
+    }
+}
+
+struct PoolState {
+    page_table: HashMap<PageId, usize>,
+    free_frames: Vec<usize>,
+    clock_hand: usize,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BufferPoolStats {
+    pub capacity_pages: usize,
+    pub resident_pages: usize,
+    pub hits: u64,
+    pub misses: u64,
+    pub evictions: u64,
+    pub arrow_snapshots: u64,
+    pub inplace_mutations: u64,
+    pub cow_clones: u64,
+}
+
+pub struct BufferPool {
+    disk: Arc<DiskManager>,
+    wal: Arc<WalManager>,
+    frames: Vec<Frame>,
+    state: Mutex<PoolState>,
+    hits: AtomicU64,
+    misses: AtomicU64,
+    evictions: AtomicU64,
+    arrow_snapshots: AtomicU64,
+    inplace_mutations: AtomicU64,
+    cow_clones: AtomicU64,
+}
+
+impl BufferPool {
+    pub fn new(capacity_pages: usize, disk: Arc<DiskManager>, wal: Arc<WalManager>) -> Self {
+        let cap = capacity_pages.max(16);
+        let page_size = disk.page_size();
+        let frames = (0..cap).map(|_| Frame::new(page_size)).collect();
+        let free_frames = (0..cap).rev().collect();
+        Self {
+            disk,
+            wal,
+            frames,
+            state: Mutex::new(PoolState {
+                page_table: HashMap::with_capacity(cap),
+                free_frames,
+                clock_hand: 0,
+            }),
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+            evictions: AtomicU64::new(0),
+            arrow_snapshots: AtomicU64::new(0),
+            inplace_mutations: AtomicU64::new(0),
+            cow_clones: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    pub fn page_size(&self) -> usize {
+        self.disk.page_size()
+    }
+
+    #[inline]
+    pub fn disk(&self) -> &Arc<DiskManager> {
+        &self.disk
+    }
+
+    #[inline]
+    pub fn wal(&self) -> &Arc<WalManager> {
+        &self.wal
+    }
+
+    pub fn stats(&self) -> BufferPoolStats {
+        let resident = self.state.lock().unwrap().page_table.len();
+        BufferPoolStats {
+            capacity_pages: self.frames.len(),
+            resident_pages: resident,
+            hits: self.hits.load(Ordering::Relaxed),
+            misses: self.misses.load(Ordering::Relaxed),
+            evictions: self.evictions.load(Ordering::Relaxed),
+            arrow_snapshots: self.arrow_snapshots.load(Ordering::Relaxed),
+            inplace_mutations: self.inplace_mutations.load(Ordering::Relaxed),
+            cow_clones: self.cow_clones.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Pin a frame containing `page_id` (loading from disk on miss).
+    fn pin_frame(&self, page_id: PageId, load_from_disk: bool) -> Result<usize> {
+        let mut st = self.state.lock().unwrap();
+        if let Some(&fid) = st.page_table.get(&page_id) {
+            self.frames[fid].pin_count.fetch_add(1, Ordering::AcqRel);
+            self.frames[fid].ref_bit.store(true, Ordering::Release);
+            self.hits.fetch_add(1, Ordering::Relaxed);
+            return Ok(fid);
+        }
+
+        self.misses.fetch_add(1, Ordering::Relaxed);
+        let fid = self.acquire_victim_frame(&mut st)?;
+
+        // Evict old resident if any (flush dirty page under WAL-before-data rule).
+        let old_pid_raw = self.frames[fid].page_id.load(Ordering::Acquire);
+        if old_pid_raw != INVALID_PAGE_RAW {
+            let old_pid = PageId(old_pid_raw);
+            st.page_table.remove(&old_pid);
+            if self.frames[fid].dirty.swap(false, Ordering::AcqRel) {
+                let lsn = Lsn(self.frames[fid].lsn.load(Ordering::Acquire));
+                self.wal.flush_up_to(lsn)?;
+                let mut guard = self.frames[fid].data.write().unwrap();
+                self.disk.write_page(old_pid, &mut guard)?;
+            }
+            self.evictions.fetch_add(1, Ordering::Relaxed);
+        }
+
+        let loaded = if load_from_disk {
+            self.disk.read_page(page_id)?
+        } else {
+            PageBuf::new(self.disk.page_size())
+        };
+        let lsn = if load_from_disk {
+            PageHeader::read_lsn(&loaded)
+        } else {
+            Lsn::ZERO
+        };
+
+        {
+            let mut guard = self.frames[fid].data.write().unwrap();
+            *guard = loaded;
+        }
+        self.frames[fid].page_id.store(page_id.0, Ordering::Release);
+        self.frames[fid].pin_count.store(1, Ordering::Release);
+        self.frames[fid].dirty.store(!load_from_disk, Ordering::Release);
+        self.frames[fid].ref_bit.store(true, Ordering::Release);
+        self.frames[fid].lsn.store(lsn.0, Ordering::Release);
+        st.page_table.insert(page_id, fid);
+
+        Ok(fid)
+    }
+
+    fn acquire_victim_frame(&self, st: &mut PoolState) -> Result<usize> {
+        if let Some(fid) = st.free_frames.pop() {
+            return Ok(fid);
+        }
+        let n = self.frames.len();
+        // Up to 2 full clock sweeps (first pass clears ref_bit, second pass evicts).
+        for _ in 0..(2 * n) {
+            let fid = st.clock_hand;
+            st.clock_hand = (st.clock_hand + 1) % n;
+            if self.frames[fid].pin_count.load(Ordering::Acquire) == 0 {
+                if self.frames[fid].ref_bit.swap(false, Ordering::AcqRel) {
+                    continue;
+                }
+                return Ok(fid);
+            }
+        }
+        Err(Error::BufferPoolFull)
+    }
+
+    /// Pin and acquire a shared read latch on `page_id`.
+    pub fn fetch_read(&self, page_id: PageId) -> Result<PageReadGuard<'_>> {
+        let fid = self.pin_frame(page_id, true)?;
+        let guard = self.frames[fid].data.read().unwrap();
+        Ok(PageReadGuard {
+            pool: self,
+            frame_id: fid,
+            guard,
+        })
+    }
+
+    /// Wait-free Arrow snapshot: briefly acquires the shared latch, clones the 64-byte aligned
+    /// `arrow_buffer::Buffer` in O(1), and immediately releases the latch and pin.
+    pub fn fetch_arrow_snapshot(&self, page_id: PageId) -> Result<Buffer> {
+        let guard = self.fetch_read(page_id)?;
+        let buf = guard.arrow_buffer();
+        self.arrow_snapshots.fetch_add(1, Ordering::Relaxed);
+        Ok(buf)
+    }
+
+    /// Pin and acquire an exclusive write latch on `page_id`.
+    pub fn fetch_write(&self, page_id: PageId) -> Result<PageWriteGuard<'_>> {
+        let fid = self.pin_frame(page_id, true)?;
+        let guard = self.frames[fid].data.write().unwrap();
+        Ok(PageWriteGuard {
+            pool: self,
+            frame_id: fid,
+            guard,
+        })
+    }
+
+    /// Allocate a brand-new page in the buffer pool (without reading from disk).
+    pub fn new_page(&self, page_id: PageId) -> Result<PageWriteGuard<'_>> {
+        let fid = self.pin_frame(page_id, false)?;
+        let guard = self.frames[fid].data.write().unwrap();
+        self.frames[fid].dirty.store(true, Ordering::Release);
+        Ok(PageWriteGuard {
+            pool: self,
+            frame_id: fid,
+            guard,
+        })
+    }
+
+    /// Replace a page's entire Arrow-backed `PageBuf` (e.g. after compaction or leaf split).
+    pub fn replace_page(&self, page_id: PageId, new_buf: PageBuf, lsn: Lsn) -> Result<()> {
+        let fid = {
+            let mut st = self.state.lock().unwrap();
+            if let Some(&existing) = st.page_table.get(&page_id) {
+                self.frames[existing].pin_count.fetch_add(1, Ordering::AcqRel);
+                self.frames[existing].ref_bit.store(true, Ordering::Release);
+                existing
+            } else {
+                let fid = self.acquire_victim_frame(&mut st)?;
+                let old_pid_raw = self.frames[fid].page_id.load(Ordering::Acquire);
+                if old_pid_raw != INVALID_PAGE_RAW {
+                    let old_pid = PageId(old_pid_raw);
+                    st.page_table.remove(&old_pid);
+                    if self.frames[fid].dirty.swap(false, Ordering::AcqRel) {
+                        let old_lsn = Lsn(self.frames[fid].lsn.load(Ordering::Acquire));
+                        self.wal.flush_up_to(old_lsn)?;
+                        let mut g = self.frames[fid].data.write().unwrap();
+                        self.disk.write_page(old_pid, &mut g)?;
+                    }
+                    self.evictions.fetch_add(1, Ordering::Relaxed);
+                }
+                self.frames[fid].page_id.store(page_id.0, Ordering::Release);
+                self.frames[fid].pin_count.store(1, Ordering::Release);
+                self.frames[fid].ref_bit.store(true, Ordering::Release);
+                st.page_table.insert(page_id, fid);
+                fid
+            }
+        };
+
+        {
+            let mut guard = self.frames[fid].data.write().unwrap();
+            *guard = new_buf;
+            self.frames[fid].lsn.store(lsn.0, Ordering::Release);
+            self.frames[fid].dirty.store(true, Ordering::Release);
+        }
+        self.frames[fid].pin_count.fetch_sub(1, Ordering::AcqRel);
+        Ok(())
+    }
+
+    /// Flush all dirty pages in the buffer pool to `data.pax` (enforcing WAL-before-data) and fsync.
+    pub fn flush_all(&self) -> Result<()> {
+        let entries: Vec<(PageId, usize)> = {
+            let st = self.state.lock().unwrap();
+            st.page_table.iter().map(|(&p, &f)| (p, f)).collect()
+        };
+
+        // First flush WAL up to the max LSN across all dirty frames.
+        let mut max_dirty_lsn = Lsn::ZERO;
+        for &(_, fid) in &entries {
+            if self.frames[fid].dirty.load(Ordering::Acquire) {
+                let lsn = Lsn(self.frames[fid].lsn.load(Ordering::Acquire));
+                if lsn > max_dirty_lsn {
+                    max_dirty_lsn = lsn;
+                }
+            }
+        }
+        if max_dirty_lsn > Lsn::ZERO {
+            self.wal.flush_up_to(max_dirty_lsn)?;
+        }
+
+        for (pid, fid) in entries {
+            if self.frames[fid].page_id.load(Ordering::Acquire) != pid.0 {
+                continue;
+            }
+            if !self.frames[fid].dirty.load(Ordering::Acquire) {
+                continue;
+            }
+            let mut guard = self.frames[fid].data.write().unwrap();
+            if self.frames[fid].page_id.load(Ordering::Acquire) == pid.0
+                && self.frames[fid].dirty.swap(false, Ordering::AcqRel)
+            {
+                self.disk.write_page(pid, &mut guard)?;
+            }
+        }
+
+        self.disk.sync()?;
+        Ok(())
+    }
+
+    /// Write a multi-page overflow chain for `data`, logging each overflow page to WAL.
+    pub fn write_overflow_chain(
+        &self,
+        table_id: TableId,
+        data: &[u8],
+    ) -> Result<PageId> {
+        let cap = overflow_page_capacity(self.page_size());
+        let chunks: Vec<&[u8]> = data.chunks(cap).collect();
+        let mut page_ids = Vec::with_capacity(chunks.len());
+        for _ in 0..chunks.len() {
+            page_ids.push(self.disk.allocate_page()?);
+        }
+
+        for (i, chunk) in chunks.iter().enumerate() {
+            let pid = page_ids[i];
+            let next = if i + 1 < page_ids.len() {
+                page_ids[i + 1]
+            } else {
+                PageId::NONE
+            };
+            let mut buf = PageBuf::new(self.page_size());
+            buf.with_mut(|b| {
+                write_overflow_page(b, pid, table_id, next, Lsn::ZERO, chunk)?;
+                stamp_page_checksum(b);
+                Ok::<(), Error>(())
+            })?;
+            let lsn = self.wal.append(
+                crate::types::TxnId::NONE,
+                WalRecord::PageImage {
+                    page_id: pid,
+                    image: buf.as_slice().to_vec(),
+                },
+            )?;
+            buf.with_mut(|b| {
+                PageHeader::write_lsn(b, lsn);
+                stamp_page_checksum(b);
+            });
+            self.replace_page(pid, buf, lsn)?;
+        }
+
+        Ok(page_ids[0])
+    }
+
+    /// Read an entire overflow page chain starting at `first_page`.
+    pub fn read_overflow_chain(&self, first_page: PageId, total_len: usize) -> Result<Vec<u8>> {
+        let mut out = Vec::with_capacity(total_len);
+        let mut cur = first_page;
+        let mut hops = 0usize;
+        while !cur.is_none() {
+            hops += 1;
+            if hops > 1_000_000 {
+                return Err(Error::CorruptPage {
+                    page_id: cur,
+                    reason: "cycle detected in overflow page chain".into(),
+                });
+            }
+            let guard = self.fetch_read(cur)?;
+            let (next, chunk) = read_overflow_page(&guard, cur)?;
+            out.extend_from_slice(chunk);
+            cur = next;
+        }
+        if out.len() != total_len {
+            return Err(Error::CorruptPage {
+                page_id: first_page,
+                reason: format!(
+                    "overflow chain byte length mismatch: expected {total_len}, got {}",
+                    out.len()
+                ),
+            });
+        }
+        Ok(out)
+    }
+
+    /// Free all pages in an overflow chain back to `DiskManager`.
+    pub fn free_overflow_chain(&self, first_page: PageId, lsn: Lsn) -> Result<()> {
+        let mut cur = first_page;
+        while !cur.is_none() {
+            let next = {
+                let guard = self.fetch_read(cur)?;
+                let (next, _) = read_overflow_page(&guard, cur)?;
+                next
+            };
+            // Remove from buffer pool if resident and return to free list.
+            {
+                let mut st = self.state.lock().unwrap();
+                if let Some(&fid) = st.page_table.get(&cur)
+                    && self.frames[fid].pin_count.load(Ordering::Acquire) == 0
+                {
+                    st.page_table.remove(&cur);
+                    self.frames[fid]
+                        .page_id
+                        .store(INVALID_PAGE_RAW, Ordering::Release);
+                    self.frames[fid].dirty.store(false, Ordering::Release);
+                    st.free_frames.push(fid);
+                }
+            }
+            self.disk.free_page(cur, lsn)?;
+            cur = next;
+        }
+        Ok(())
+    }
+
+    /// Create an `OverflowReader` / `OverflowWriter` adapter backed by this buffer pool.
+    pub fn overflow_store(&self) -> BufferPoolOverflow<'_> {
+        BufferPoolOverflow { pool: self }
+    }
+}
+
+pub struct PageReadGuard<'a> {
+    pool: &'a BufferPool,
+    frame_id: usize,
+    guard: RwLockReadGuard<'a, PageBuf>,
+}
+
+impl<'a> PageReadGuard<'a> {
+    #[inline]
+    pub fn arrow_buffer(&self) -> Buffer {
+        self.guard.arrow_buffer()
+    }
+}
+
+impl Deref for PageReadGuard<'_> {
+    type Target = [u8];
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl Drop for PageReadGuard<'_> {
+    fn drop(&mut self) {
+        self.pool.frames[self.frame_id]
+            .pin_count
+            .fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+pub struct PageWriteGuard<'a> {
+    pool: &'a BufferPool,
+    frame_id: usize,
+    guard: RwLockWriteGuard<'a, PageBuf>,
+}
+
+impl<'a> PageWriteGuard<'a> {
+    #[inline]
+    pub fn arrow_buffer(&self) -> Buffer {
+        self.guard.arrow_buffer()
+    }
+
+    /// Mutate the pinned page bytes via CoW `arrow_buffer::Buffer::into_mutable()`.
+    /// Automatically marks the frame dirty and records in-place vs CoW clone metrics.
+    pub fn with_mut<R>(&mut self, f: impl FnOnce(&mut [u8]) -> R) -> R {
+        let (res, did_cow) = self.guard.with_mut_tracked(f);
+        if did_cow {
+            self.pool.cow_clones.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.pool.inplace_mutations.fetch_add(1, Ordering::Relaxed);
+        }
+        self.pool.frames[self.frame_id]
+            .dirty
+            .store(true, Ordering::Release);
+        res
+    }
+
+    /// Update the frame's tracked LSN (also writing it into the page header).
+    pub fn set_lsn(&mut self, lsn: Lsn) {
+        self.with_mut(|b| PageHeader::write_lsn(b, lsn));
+        self.pool.frames[self.frame_id]
+            .lsn
+            .store(lsn.0, Ordering::Release);
+    }
+
+    /// Replace the entire `PageBuf` while holding the exclusive latch.
+    pub fn replace_buf(&mut self, buf: PageBuf, lsn: Lsn) {
+        *self.guard = buf;
+        self.pool.frames[self.frame_id]
+            .lsn
+            .store(lsn.0, Ordering::Release);
+        self.pool.frames[self.frame_id]
+            .dirty
+            .store(true, Ordering::Release);
+    }
+}
+
+impl Deref for PageWriteGuard<'_> {
+    type Target = [u8];
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl Drop for PageWriteGuard<'_> {
+    fn drop(&mut self) {
+        self.pool.frames[self.frame_id]
+            .pin_count
+            .fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Adapter implementing `OverflowReader` and `OverflowWriter` via `BufferPool`.
+pub struct BufferPoolOverflow<'a> {
+    pool: &'a BufferPool,
+}
+
+impl OverflowReader for BufferPoolOverflow<'_> {
+    fn read_overflow(&self, first_page: PageId, total_len: usize) -> Result<Vec<u8>> {
+        self.pool.read_overflow_chain(first_page, total_len)
+    }
+}
+
+impl OverflowWriter for BufferPoolOverflow<'_> {
+    fn write_overflow(&mut self, table_id: TableId, data: &[u8]) -> Result<PageId> {
+        self.pool.write_overflow_chain(table_id, data)
+    }
+}

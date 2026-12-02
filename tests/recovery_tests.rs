@@ -1,0 +1,182 @@
+//! Crash recovery and checkpointing tests:
+//! - Crash without checkpoint -> committed writes survive, uncommitted writes undone
+//! - Crash after B+ tree leaf splits, compactions, overflow pages, and ALTER TABLE ADD COLUMN
+//! - Torn/corrupted WAL tail bytes handled gracefully without losing prior committed txns
+//! - Checkpoint + WAL truncation + post-checkpoint writes + crash recovery
+
+use std::fs::OpenOptions;
+use std::io::Write;
+
+use fdb::{ColumnDef, DataType, Database, DbConfig, RowId, Value};
+
+fn test_dir(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("fdb_test_{name}_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir
+}
+
+#[test]
+fn crash_recovery_redo_committed_and_undo_uncommitted_with_splits() {
+    let dir = test_dir("recovery_basic");
+    let cfg = DbConfig {
+        page_size: 16_384,
+        buffer_pool_pages: 32,
+        avg_varlen_budget: 24,
+        sync_on_commit: true,
+    };
+
+    let (tid, committed_rids, deleted_rid) = {
+        let db = Database::open(&dir, cfg.clone()).unwrap();
+        let tid = db
+            .create_table(
+                "ledger",
+                vec![
+                    ColumnDef::new("seq", DataType::Int64, false),
+                    ColumnDef::new("memo", DataType::VarChar, false),
+                ],
+            )
+            .unwrap();
+
+        // Insert 500 rows across multiple committed txns (triggers multiple leaf splits!)
+        let mut rids = Vec::new();
+        for batch in 0..10 {
+            let mut txn = db.begin_txn();
+            for i in 0..50 {
+                let seq = (batch * 50 + i) as i64;
+                let rid = txn
+                    .insert(
+                        tid,
+                        vec![
+                            Value::Int64(seq),
+                            Value::VarChar(format!("committed-ledger-entry-number-{seq:05}")),
+                        ],
+                    )
+                    .unwrap();
+                rids.push(rid);
+            }
+            txn.commit().unwrap();
+        }
+
+        // Update row 0 and delete row 1 in a committed txn
+        {
+            let mut txn = db.begin_txn();
+            txn.update(tid, rids[0], &[(0, Value::Int64(999_999))]).unwrap();
+            txn.delete(tid, rids[1]).unwrap();
+            txn.commit().unwrap();
+        }
+
+        // Simulate a crash with an UNCOMMITTED transaction that wrote WAL records:
+        // we deliberately leak `txn` via `std::mem::forget` so its Drop doesn't abort it!
+        {
+            let mut crashed_txn = db.begin_txn();
+            crashed_txn
+                .insert(
+                    tid,
+                    vec![Value::Int64(-1), Value::VarChar("uncommitted-ghost".into())],
+                )
+                .unwrap();
+            crashed_txn.delete(tid, rids[2]).unwrap();
+            // Flush WAL by committing a separate tiny txn on another handle? No, force flush via
+            // leaking crashed_txn before another commit flushes WAL to disk!
+            std::mem::forget(crashed_txn);
+
+            let mut flusher = db.begin_txn();
+            flusher
+                .insert(
+                    tid,
+                    vec![Value::Int64(500), Value::VarChar("flusher-committed".into())],
+                )
+                .unwrap();
+            flusher.commit().unwrap();
+        }
+
+        // Drop DB WITHOUT calling checkpoint -> simulates sudden crash!
+        let deleted_rid = rids[1];
+        (tid, rids, deleted_rid)
+    };
+
+    // Append corrupted/torn bytes to the tail of wal.log to simulate mid-write power loss
+    {
+        let mut wal_file = OpenOptions::new()
+            .append(true)
+            .open(dir.join("wal.log"))
+            .unwrap();
+        wal_file.write_all(&[0x31, 0x4C, 0x41, 0x57, 0xDE, 0xAD, 0xBE, 0xEF, 0x01]).unwrap();
+        wal_file.sync_data().unwrap();
+    }
+
+    // Reopen and verify full crash recovery!
+    let db2 = Database::open(&dir, cfg.clone()).unwrap();
+    let rec = db2.last_recovery().expect("recovery must have run");
+    assert!(rec.truncated_corrupt_tail, "torn WAL tail should be detected & truncated");
+    assert_eq!(rec.undone_txns, 1, "leaked uncommitted txn should be undone");
+
+    let txn = db2.begin_txn();
+    assert_eq!(
+        txn.get(tid, committed_rids[0]).unwrap().unwrap().values[0],
+        Value::Int64(999_999)
+    );
+    assert!(txn.get(tid, deleted_rid).unwrap().is_none());
+    // Row 2 was deleted by the crashed uncommitted txn -> MUST be restored!
+    assert_eq!(
+        txn.get(tid, committed_rids[2]).unwrap().unwrap().values[0],
+        Value::Int64(2)
+    );
+
+    // Total visible rows: 500 - 1 (deleted) + 1 (flusher) = 500 (uncommitted ghost excluded!)
+    let total: usize = txn
+        .scan_all_arrow(tid, Some(&[0]))
+        .unwrap()
+        .iter()
+        .map(|b| b.visible_count())
+        .sum();
+    assert_eq!(total, 500);
+    drop(txn);
+
+    // Verify new inserts after recovery allocate non-colliding RowIds cleanly
+    {
+        let mut txn = db2.begin_txn();
+        let new_rid = txn
+            .insert(
+                tid,
+                vec![Value::Int64(1000), Value::VarChar("post-recovery".into())],
+            )
+            .unwrap();
+        assert!(new_rid > *committed_rids.last().unwrap());
+        txn.commit().unwrap();
+    }
+
+    // Now test checkpoint + WAL truncation + subsequent writes + reopen!
+    db2.checkpoint().unwrap();
+    let wal_len_after_ck = std::fs::metadata(dir.join("wal.log")).unwrap().len();
+    assert!(wal_len_after_ck < 64 * 1024, "WAL should be truncated on checkpoint");
+
+    let post_ck_rid = {
+        let mut txn = db2.begin_txn();
+        let rid = txn
+            .insert(
+                tid,
+                vec![Value::Int64(2000), Value::VarChar("after-checkpoint".into())],
+            )
+            .unwrap();
+        txn.commit().unwrap();
+        rid
+    };
+    drop(db2);
+
+    let db3 = Database::open(&dir, cfg).unwrap();
+    let txn = db3.begin_txn();
+    assert_eq!(
+        txn.get(tid, post_ck_rid).unwrap().unwrap().values[0],
+        Value::Int64(2000)
+    );
+    let total3: usize = txn
+        .scan_arrow(tid, RowId(0)..RowId(u64::MAX), Some(&[0]), false, false)
+        .unwrap()
+        .iter()
+        .map(|b| b.visible_count())
+        .sum();
+    assert_eq!(total3, 502);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

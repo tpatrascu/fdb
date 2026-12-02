@@ -1,0 +1,30 @@
+[package]
+name = "fdb"
+version = "0.1.0"
+edition = "2024"
+description = "OLTP/HTAP storage engine with Arrow-native mutable PAX pages in a RowId-clustered B+ tree, CoW Arrow buffer pool, in-page MVCC, WAL recovery, and DBSP Z-sets"
+
+[dependencies]
+arrow-array = "60"
+arrow-arith = "60"
+arrow-buffer = "60"
+arrow-ord = "60"
+arrow-schema = "60"
+arrow-select = "60"
+
+[lib]
+name = "fdb"
+path = "src/lib.rs"
+
+[[bin]]
+name = "pax-inspect"
+path = "src/bin/pax-inspect.rs"
+
+[[bin]]
+name = "pax-bench"
+path = "src/bin/pax-bench.rs"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

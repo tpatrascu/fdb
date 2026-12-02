@@ -1,0 +1,35 @@
+//! `fdb`: OLTP/HTAP storage engine with Arrow-native mutable PAX pages inside a
+//! `RowId`-clustered B+ tree, CoW Apache Arrow buffer pool, append-only in-page MVCC,
+//! WAL + checkpoint recovery, and native DBSP Z-sets & incremental materialized views.
+
+pub mod btree;
+pub mod checksum;
+pub mod db;
+pub mod dbsp;
+pub mod error;
+pub mod exec;
+pub mod mvcc;
+pub mod page;
+pub mod storage;
+pub mod types;
+pub mod wal;
+
+pub use btree::VacuumStats;
+pub use db::{Database, DatabaseStats, DbConfig, Transaction};
+pub use dbsp::AbelianGroup;
+pub use dbsp::operator::{
+    AggSpec, AggValue, Delay, Differentiate, IncrementalDistinct, IncrementalFilter,
+    IncrementalGroupBy, IncrementalJoin, IncrementalMap, Integrate,
+};
+pub use dbsp::view::{DistinctView, GroupByView, JoinView};
+pub use dbsp::zset::{ArrowZSetBatch, IndexedZSet, ZSet};
+pub use error::{Error, Result};
+pub use exec::{
+    ArrowPaxBatch, ColumnPredicate, NumericAggSummary, aggregate_f64_batches, aggregate_i64_batches,
+};
+pub use page::DEFAULT_PAGE_SIZE;
+pub use storage::buffer_pool::BufferPoolStats;
+pub use types::{
+    ColumnDef, DataType, Lsn, OrdValue, PageId, Row, RowId, RowTuple, TableId, TableSchema, TxnId,
+    Value, Weight, values_to_tuple,
+};

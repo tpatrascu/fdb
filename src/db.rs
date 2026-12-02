@@ -1,0 +1,883 @@
+//! Top-level `Database` and `Transaction` orchestration uniting the Arrow CoW BufferPool,
+//! clustered PAX B+ trees, MVCC, WAL + Checkpointing, and DBSP Materialized Views.
+
+use std::collections::HashMap;
+use std::fs::OpenOptions;
+use std::io::Read;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock};
+
+use arrow_array::Int64Array;
+
+use crate::btree::{
+    TableHandle, UndoAction, VacuumStats, add_weight, apply_undo_actions, delete_row,
+    init_empty_table_root, insert_row, point_get, update_row, vacuum_table,
+};
+use crate::dbsp::operator::AggSpec;
+use crate::dbsp::view::{DistinctView, GroupByView, JoinView, ViewRegistry};
+use crate::dbsp::zset::ArrowZSetBatch;
+use crate::error::{Error, Result};
+use crate::exec::{
+    ArrowPaxBatch, ColumnPredicate, diff_zset_batches, scan_arrow_batches,
+};
+use crate::mvcc::txn::{Snapshot, TxnManager};
+use crate::page::btree_internal::BTreeInternalRef;
+use crate::page::meta::{CatalogData, MetaPageData, TableCatalogEntry};
+use crate::page::pax_leaf::{DEFAULT_AVG_VARLEN_BUDGET, PaxLeafRef};
+use crate::page::{
+    DEFAULT_PAGE_SIZE, PageBuf, PageHeader, PageType, stamp_page_checksum, validate_page_size,
+};
+use crate::storage::buffer_pool::{BufferPool, BufferPoolStats};
+use crate::storage::disk::DiskManager;
+use crate::types::{
+    ColumnDef, Lsn, PageId, Row, RowId, TableId, TableSchema, TxnId, Value, Weight,
+};
+use crate::wal::manager::WalManager;
+use crate::wal::record::WalRecord;
+use crate::wal::recovery::{RecoveryResult, recover};
+
+#[derive(Debug, Clone)]
+pub struct DbConfig {
+    /// Page size in bytes (power of 2 in `8192..=65536`; default 32 KB).
+    pub page_size: usize,
+    /// Number of 64-byte aligned Arrow buffer frames in the buffer pool.
+    pub buffer_pool_pages: usize,
+    /// Default estimated local heap bytes reserved per varlen column per slot.
+    pub avg_varlen_budget: u32,
+    /// Whether WAL flushes call `fdatasync` on commit.
+    pub sync_on_commit: bool,
+}
+
+impl Default for DbConfig {
+    fn default() -> Self {
+        Self {
+            page_size: DEFAULT_PAGE_SIZE,
+            buffer_pool_pages: 512,
+            avg_varlen_budget: DEFAULT_AVG_VARLEN_BUDGET,
+            sync_on_commit: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DatabaseStats {
+    pub page_size: usize,
+    pub total_pages_allocated: u32,
+    pub table_count: usize,
+    pub latest_commit_ts: u64,
+    pub current_lsn: Lsn,
+    pub buffer_pool: BufferPoolStats,
+}
+
+struct CatalogState {
+    next_table_id: u32,
+    tables_by_id: HashMap<TableId, Arc<TableHandle>>,
+    table_ids_by_name: HashMap<String, TableId>,
+}
+
+pub struct Database {
+    dir: PathBuf,
+    config: DbConfig,
+    disk: Arc<DiskManager>,
+    wal: Arc<WalManager>,
+    bp: Arc<BufferPool>,
+    txn_mgr: Arc<TxnManager>,
+    catalog: RwLock<CatalogState>,
+    catalog_persist_lock: Mutex<()>,
+    commit_order_lock: Mutex<()>,
+    views: ViewRegistry,
+    last_recovery: Option<RecoveryResult>,
+}
+
+impl Database {
+    /// Open an existing database directory (running crash recovery) or create a new one.
+    pub fn open(dir: impl AsRef<Path>, mut config: DbConfig) -> Result<Self> {
+        validate_page_size(config.page_size)?;
+        let dir = dir.as_ref().to_path_buf();
+        std::fs::create_dir_all(&dir)?;
+
+        let data_path = dir.join("data.pax");
+        let wal_path = dir.join("wal.log");
+
+        // If data.pax already exists, read the persisted page_size from MetaPage offset 44..48.
+        if data_path.exists() && std::fs::metadata(&data_path)?.len() >= 88 {
+            let mut f = OpenOptions::new().read(true).open(&data_path)?;
+            let mut hdr = [0u8; 88];
+            f.read_exact(&mut hdr)?;
+            let persisted_ps = u32::from_le_bytes(hdr[44..48].try_into().unwrap()) as usize;
+            validate_page_size(persisted_ps)?;
+            config.page_size = persisted_ps;
+        }
+
+        let (disk_raw, created) = DiskManager::open_or_create(&data_path, config.page_size)?;
+        let disk = Arc::new(disk_raw);
+        let wal = Arc::new(WalManager::open_or_create(&wal_path, config.sync_on_commit)?);
+
+        let (recovery_opt, meta, catalog_data) = if created {
+            let meta = MetaPageData::new(config.page_size);
+            let mut meta_buf = PageBuf::new(config.page_size);
+            meta_buf.with_mut(|b| meta.write_to(b));
+            disk.write_page_prechecksummed(PageId::META, &meta_buf)?;
+
+            let cat = CatalogData::default();
+            let mut cat_buf = PageBuf::new(config.page_size);
+            cat_buf.with_mut(|b| cat.write_to(b))?;
+            disk.write_page_prechecksummed(PageId::CATALOG, &cat_buf)?;
+            disk.sync()?;
+            (None, meta, cat)
+        } else {
+            let rec = recover(&disk, &wal)?;
+            let meta = MetaPageData::read_from(&disk.read_page(PageId::META)?)?;
+            let cat = CatalogData::read_from(&disk.read_page(PageId::CATALOG)?)?;
+            (Some(rec), meta, cat)
+        };
+
+        let bp = Arc::new(BufferPool::new(
+            config.buffer_pool_pages,
+            Arc::clone(&disk),
+            Arc::clone(&wal),
+        ));
+
+        let txn_mgr = match &recovery_opt {
+            Some(rec) => Arc::new(TxnManager::new(
+                rec.next_txn_id,
+                rec.next_commit_ts,
+                rec.txn_statuses.clone(),
+            )),
+            None => Arc::new(TxnManager::new(
+                meta.next_txn_id,
+                meta.next_commit_ts,
+                HashMap::new(),
+            )),
+        };
+
+        let mut tables_by_id = HashMap::new();
+        let mut table_ids_by_name = HashMap::new();
+        let mut max_tid = meta.next_table_id;
+
+        for entry in catalog_data.tables {
+            let tid = entry.schema.table_id;
+            max_tid = max_tid.max(tid.0 + 1);
+            // Recover exact max RowId from the rightmost leaf so RowIds never collide after crash.
+            let max_existing = find_max_row_id_in_tree(&bp, entry.root_page_id).unwrap_or(0);
+            let next_row_id = RowId(entry.next_row_id.0.max(max_existing + 1).max(1));
+            let name = entry.schema.name.clone();
+            let handle = Arc::new(TableHandle::new(
+                entry.schema,
+                entry.root_page_id,
+                next_row_id,
+                entry.avg_varlen_budget,
+            ));
+            tables_by_id.insert(tid, handle);
+            table_ids_by_name.insert(name, tid);
+        }
+
+        Ok(Self {
+            dir,
+            config,
+            disk,
+            wal,
+            bp,
+            txn_mgr,
+            catalog: RwLock::new(CatalogState {
+                next_table_id: max_tid,
+                tables_by_id,
+                table_ids_by_name,
+            }),
+            catalog_persist_lock: Mutex::new(()),
+            commit_order_lock: Mutex::new(()),
+            views: ViewRegistry::new(),
+            last_recovery: recovery_opt,
+        })
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    pub fn config(&self) -> &DbConfig {
+        &self.config
+    }
+
+    pub fn last_recovery(&self) -> Option<&RecoveryResult> {
+        self.last_recovery.as_ref()
+    }
+
+    pub fn latest_commit_ts(&self) -> u64 {
+        self.txn_mgr.latest_commit_ts()
+    }
+
+    pub fn stats(&self) -> DatabaseStats {
+        let (next_page_id, _) = self.disk.alloc_state();
+        let table_count = self.catalog.read().unwrap().tables_by_id.len();
+        DatabaseStats {
+            page_size: self.config.page_size,
+            total_pages_allocated: next_page_id,
+            table_count,
+            latest_commit_ts: self.txn_mgr.latest_commit_ts(),
+            current_lsn: self.wal.current_lsn(),
+            buffer_pool: self.bp.stats(),
+        }
+    }
+
+    /// Create a new table (every table in `fdb` is natively a DBSP Z-set table with a
+    /// 16-byte aligned `weights: [i64; N]` column stored directly inside every PAX leaf page).
+    pub fn create_table(
+        &self,
+        name: impl Into<String>,
+        columns: Vec<ColumnDef>,
+    ) -> Result<TableId> {
+        let name = name.into();
+        let _persist = self.catalog_persist_lock.lock().unwrap();
+        {
+            let cat = self.catalog.read().unwrap();
+            if cat.table_ids_by_name.contains_key(&name) {
+                return Err(Error::TableAlreadyExists(name));
+            }
+        }
+
+        let table_id = {
+            let mut cat = self.catalog.write().unwrap();
+            let tid = TableId(cat.next_table_id);
+            cat.next_table_id += 1;
+            tid
+        };
+
+        let schema = TableSchema {
+            table_id,
+            name: name.clone(),
+            version: 1,
+            columns,
+        };
+        schema.validate()?;
+
+        let root_page_id = init_empty_table_root(&self.bp, &schema, self.config.avg_varlen_budget)?;
+        let handle = Arc::new(TableHandle::new(
+            schema,
+            root_page_id,
+            RowId(1),
+            self.config.avg_varlen_budget,
+        ));
+
+        {
+            let mut cat = self.catalog.write().unwrap();
+            cat.tables_by_id.insert(table_id, handle);
+            cat.table_ids_by_name.insert(name, table_id);
+        }
+
+        self.persist_catalog_locked()?;
+        Ok(table_id)
+    }
+
+    /// Schema evolution: append a new column (with optional default value) and increment `schema_version`.
+    /// Existing PAX leaf pages remain readable without eager rewrite and upgrade lazily on write/vacuum.
+    pub fn alter_table_add_column(&self, table_id: TableId, col: ColumnDef) -> Result<u32> {
+        let _persist = self.catalog_persist_lock.lock().unwrap();
+        let handle = self.get_table_handle(table_id)?;
+        let new_version = {
+            let mut schema = handle.schema.write().unwrap();
+            if !col.nullable && col.default.is_none() {
+                return Err(Error::InvalidSchema(format!(
+                    "added NOT NULL column '{}' must specify a default value",
+                    col.name
+                )));
+            }
+            let mut candidate = schema.clone();
+            candidate.columns.push(col);
+            candidate.version += 1;
+            candidate.validate()?;
+            *schema = candidate;
+            schema.version
+        };
+        self.persist_catalog_locked()?;
+        Ok(new_version)
+    }
+
+    pub fn table_id(&self, name: &str) -> Result<TableId> {
+        self.catalog
+            .read()
+            .unwrap()
+            .table_ids_by_name
+            .get(name)
+            .copied()
+            .ok_or_else(|| Error::TableNotFound(name.to_string()))
+    }
+
+    pub fn table_schema(&self, table_id: TableId) -> Result<TableSchema> {
+        Ok(self.get_table_handle(table_id)?.schema_snapshot())
+    }
+
+    fn get_table_handle(&self, table_id: TableId) -> Result<Arc<TableHandle>> {
+        self.catalog
+            .read()
+            .unwrap()
+            .tables_by_id
+            .get(&table_id)
+            .cloned()
+            .ok_or(Error::TableIdNotFound(table_id))
+    }
+
+    fn persist_catalog(&self) -> Result<()> {
+        let _guard = self.catalog_persist_lock.lock().unwrap();
+        self.persist_catalog_locked()
+    }
+
+    fn persist_catalog_locked(&self) -> Result<()> {
+        let entries = {
+            let cat = self.catalog.read().unwrap();
+            let mut v = Vec::with_capacity(cat.tables_by_id.len());
+            for handle in cat.tables_by_id.values() {
+                v.push(TableCatalogEntry {
+                    schema: handle.schema_snapshot(),
+                    root_page_id: handle.root_page(),
+                    next_row_id: RowId(handle.next_row_id.load(std::sync::atomic::Ordering::Acquire)),
+                    avg_varlen_budget: handle.avg_varlen_budget,
+                });
+            }
+            v.sort_by_key(|e| e.schema.table_id.0);
+            v
+        };
+
+        let cat_data = CatalogData {
+            tables: entries,
+            lsn: Lsn::ZERO,
+        };
+        let mut buf = PageBuf::new(self.config.page_size);
+        buf.with_mut(|b| cat_data.write_to(b))?;
+
+        let lsn = self.wal.append(
+            TxnId::NONE,
+            WalRecord::PageImage {
+                page_id: PageId::CATALOG,
+                image: buf.as_slice().to_vec(),
+            },
+        )?;
+        buf.with_mut(|b| {
+            PageHeader::write_lsn(b, lsn);
+            stamp_page_checksum(b);
+        });
+        self.bp.replace_page(PageId::CATALOG, buf, lsn)?;
+        self.wal.flush_up_to(lsn)?;
+        Ok(())
+    }
+
+    /// Begin a Snapshot Isolation read/write transaction.
+    pub fn begin_txn(&self) -> Transaction<'_> {
+        let snapshot = self.txn_mgr.begin();
+        Transaction {
+            db: self,
+            snapshot,
+            finished: false,
+            undo_actions: Vec::new(),
+            pending_deltas: HashMap::new(),
+            root_changed: false,
+        }
+    }
+
+    /// Storage-native DBSP MVCC delta extraction over `(from_ts, to_ts]`.
+    pub fn diff_zset(
+        &self,
+        table_id: TableId,
+        from_ts: u64,
+        to_ts: u64,
+        projection: Option<&[usize]>,
+        include_row_id: bool,
+    ) -> Result<Vec<ArrowZSetBatch>> {
+        let handle = self.get_table_handle(table_id)?;
+        diff_zset_batches(
+            &self.bp,
+            &self.txn_mgr,
+            &handle,
+            from_ts,
+            to_ts,
+            projection,
+            include_row_id,
+        )
+    }
+
+    /// Extract a historical point-in-time table snapshot at `at_ts` as columnar `ArrowZSetBatch`es.
+    pub fn snapshot_zset(
+        &self,
+        table_id: TableId,
+        at_ts: u64,
+        projection: Option<&[usize]>,
+        include_row_id: bool,
+    ) -> Result<Vec<ArrowZSetBatch>> {
+        let handle = self.get_table_handle(table_id)?;
+        let snap = self.txn_mgr.snapshot_at(at_ts);
+        let batches = scan_arrow_batches(
+            &self.bp,
+            &self.txn_mgr,
+            &handle,
+            RowId(0)..RowId(u64::MAX),
+            projection,
+            include_row_id,
+            true, // Always project zero-copy `_weight` Int64Array from PAX leaf
+            &snap,
+        )?;
+
+        let mut out = Vec::with_capacity(batches.len());
+        let weight_col_idx = usize::from(include_row_id);
+        for b in batches {
+            let visible = b.filter_visible()?;
+            if visible.num_rows() == 0 {
+                continue;
+            }
+            let weights = visible
+                .column(weight_col_idx)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .clone();
+            let keep_cols: Vec<usize> = (0..visible.num_columns())
+                .filter(|&i| i != weight_col_idx)
+                .collect();
+            let data_batch = visible.project(&keep_cols)?;
+            out.push(ArrowZSetBatch::new(data_batch, weights)?);
+        }
+        Ok(out)
+    }
+
+    /// Register and seed a live DBSP Incremental Distinct Materialized View.
+    pub fn register_distinct_view(
+        &self,
+        name: impl Into<String>,
+        table_id: TableId,
+        predicate: Option<ColumnPredicate>,
+        projection: Option<Vec<usize>>,
+    ) -> Result<Arc<DistinctView>> {
+        let _commit_lock = self.commit_order_lock.lock().unwrap();
+        let view = Arc::new(DistinctView::new(name, table_id, predicate, projection));
+        let cur_ts = self.latest_commit_ts();
+        if cur_ts > 0 {
+            for batch in self.snapshot_zset(table_id, cur_ts, None, false)? {
+                view.apply_delta(&batch)?;
+            }
+        }
+        self.views.register_distinct(Arc::clone(&view));
+        Ok(view)
+    }
+
+    /// Register and seed a live DBSP Incremental Group-By Materialized View.
+    pub fn register_group_by_view(
+        &self,
+        name: impl Into<String>,
+        table_id: TableId,
+        predicate: Option<ColumnPredicate>,
+        group_cols: Vec<usize>,
+        specs: Vec<AggSpec>,
+    ) -> Result<Arc<GroupByView>> {
+        let _commit_lock = self.commit_order_lock.lock().unwrap();
+        let view = Arc::new(GroupByView::new(
+            name, table_id, predicate, group_cols, specs,
+        ));
+        let cur_ts = self.latest_commit_ts();
+        if cur_ts > 0 {
+            for batch in self.snapshot_zset(table_id, cur_ts, None, false)? {
+                view.apply_delta(&batch)?;
+            }
+        }
+        self.views.register_group_by(Arc::clone(&view));
+        Ok(view)
+    }
+
+    /// Register and seed a live DBSP Incremental Equi-Join Materialized View across two tables.
+    pub fn register_join_view(
+        &self,
+        name: impl Into<String>,
+        left_table_id: TableId,
+        left_key_col: usize,
+        right_table_id: TableId,
+        right_key_col: usize,
+    ) -> Result<Arc<JoinView>> {
+        let _commit_lock = self.commit_order_lock.lock().unwrap();
+        let view = Arc::new(JoinView::new(
+            name,
+            left_table_id,
+            left_key_col,
+            right_table_id,
+            right_key_col,
+        ));
+        let cur_ts = self.latest_commit_ts();
+        if cur_ts > 0 {
+            for batch in self.snapshot_zset(left_table_id, cur_ts, None, false)? {
+                view.apply_deltas(Some(&batch), None)?;
+            }
+            for batch in self.snapshot_zset(right_table_id, cur_ts, None, false)? {
+                view.apply_deltas(None, Some(&batch))?;
+            }
+        }
+        self.views.register_join(Arc::clone(&view));
+        Ok(view)
+    }
+
+    /// Vacuum dead MVCC versions and compact fragmented PAX leaf pages for a table.
+    pub fn vacuum(&self, table_id: TableId) -> Result<VacuumStats> {
+        let handle = self.get_table_handle(table_id)?;
+        vacuum_table(&self.bp, &self.txn_mgr, &handle)
+    }
+
+    /// Flush dirty pages to `data.pax`, record a durable WAL `Checkpoint`, update `MetaPage`,
+    /// and truncate old WAL frames when no active transactions are in-flight.
+    pub fn checkpoint(&self) -> Result<Lsn> {
+        self.persist_catalog()?;
+        self.bp.flush_all()?;
+
+        let (next_txn_id, next_commit_ts, committed_txns, aborted_txns) =
+            self.txn_mgr.checkpoint_snapshot();
+        let oldest_active = self.txn_mgr.oldest_active_read_ts();
+        let no_active_txns = oldest_active >= next_commit_ts;
+
+        let approx_lsn = Lsn(self.wal.current_lsn().0 + 1);
+        let ck_record = WalRecord::Checkpoint {
+            checkpoint_lsn: approx_lsn,
+            next_txn_id,
+            next_commit_ts,
+            committed_txns,
+            aborted_txns,
+        };
+
+        let ck_lsn = if no_active_txns {
+            self.wal.reset_with_checkpoint(ck_record)?
+        } else {
+            let lsn = self.wal.append(TxnId::NONE, ck_record)?;
+            self.wal.flush_sync()?;
+            lsn
+        };
+
+        let (next_page_id, free_list_head) = self.disk.alloc_state();
+        let next_table_id = self.catalog.read().unwrap().next_table_id;
+        let meta = MetaPageData {
+            page_size: self.config.page_size as u32,
+            next_page_id,
+            free_list_head,
+            catalog_page_id: PageId::CATALOG,
+            next_table_id,
+            checkpoint_lsn: ck_lsn,
+            next_txn_id,
+            next_commit_ts,
+            lsn: ck_lsn,
+        };
+        let mut meta_buf = PageBuf::new(self.config.page_size);
+        meta_buf.with_mut(|b| meta.write_to(b));
+        self.disk
+            .write_page_prechecksummed(PageId::META, &meta_buf)?;
+        self.disk.sync()?;
+
+        Ok(ck_lsn)
+    }
+}
+
+/// Descend to the rightmost leaf of a B+ tree to recover the highest existing `RowId`.
+fn find_max_row_id_in_tree(bp: &BufferPool, root: PageId) -> Result<u64> {
+    let mut cur = root;
+    loop {
+        let guard = bp.fetch_read(cur)?;
+        let hdr = PageHeader::read_from(&guard, Some(cur))?;
+        match hdr.page_type {
+            PageType::PaxLeaf => {
+                let leaf = PaxLeafRef::new(&guard)?;
+                let occ = leaf.occupancy_bitmap();
+                let rids = leaf.row_ids();
+                let cap = leaf.slot_capacity();
+                let mut mx = 0u64;
+                for (wi, &w) in occ.iter().enumerate() {
+                    let mut word = w;
+                    let base = wi * 64;
+                    while word != 0 {
+                        let s = base + word.trailing_zeros() as usize;
+                        if s < cap && rids[s] > mx {
+                            mx = rids[s];
+                        }
+                        word &= word - 1;
+                    }
+                }
+                return Ok(mx);
+            }
+            PageType::BTreeInternal => {
+                let internal = BTreeInternalRef::new(&guard)?;
+                let next = internal.find_child(RowId(u64::MAX));
+                drop(guard);
+                cur = next;
+            }
+            _ => return Ok(0),
+        }
+    }
+}
+
+/// Snapshot Isolation read/write transaction handle. Automatically aborts on `Drop` if uncommitted.
+pub struct Transaction<'db> {
+    db: &'db Database,
+    snapshot: Snapshot,
+    finished: bool,
+    undo_actions: Vec<UndoAction>,
+    pending_deltas: HashMap<TableId, Vec<(Vec<Value>, Weight)>>,
+    root_changed: bool,
+}
+
+impl<'db> Transaction<'db> {
+    #[inline]
+    pub fn txn_id(&self) -> TxnId {
+        self.snapshot.own_txn_id
+    }
+
+    #[inline]
+    pub fn read_ts(&self) -> u64 {
+        self.snapshot.read_ts
+    }
+
+    fn ensure_active(&self) -> Result<()> {
+        if self.finished {
+            Err(Error::TxnNotActive(self.snapshot.own_txn_id))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Insert a new row (weight = +1) and return its stable clustered `RowId`.
+    pub fn insert(&mut self, table_id: TableId, values: Vec<Value>) -> Result<RowId> {
+        self.insert_weighted(table_id, values, 1)
+    }
+
+    /// Insert a weighted row (weight must be non-zero).
+    pub fn insert_weighted(
+        &mut self,
+        table_id: TableId,
+        values: Vec<Value>,
+        weight: Weight,
+    ) -> Result<RowId> {
+        self.ensure_active()?;
+        if weight == 0 {
+            return Err(Error::InvalidConfig(
+                "Z-set insert weight cannot be 0".into(),
+            ));
+        }
+        let handle = self.db.get_table_handle(table_id)?;
+        let row_id = handle.allocate_row_id();
+        let outcome = insert_row(
+            &self.db.bp,
+            &self.db.txn_mgr,
+            &handle,
+            row_id,
+            weight,
+            &values,
+            self.snapshot.own_txn_id,
+        )?;
+        if outcome.root_changed {
+            self.root_changed = true;
+            self.db.persist_catalog()?;
+        }
+        self.undo_actions.push(UndoAction::ClearInsertedSlot {
+            table_id,
+            page_id: outcome.page_id,
+            slot: outcome.slot,
+        });
+        self.pending_deltas
+            .entry(table_id)
+            .or_default()
+            .push((values, weight));
+        Ok(row_id)
+    }
+
+    /// Point lookup by stable `RowId`.
+    pub fn get(&self, table_id: TableId, row_id: RowId) -> Result<Option<Row>> {
+        self.get_projected(table_id, row_id, None)
+    }
+
+    /// Projected point lookup reading only the requested column indices.
+    pub fn get_projected(
+        &self,
+        table_id: TableId,
+        row_id: RowId,
+        projection: Option<&[usize]>,
+    ) -> Result<Option<Row>> {
+        self.ensure_active()?;
+        let handle = self.db.get_table_handle(table_id)?;
+        point_get(
+            &self.db.bp,
+            &self.db.txn_mgr,
+            &handle,
+            row_id,
+            projection,
+            &self.snapshot,
+        )
+    }
+
+    /// Point update of one or more columns on `row_id`.
+    /// Returns `Ok(true)` if the row existed and was updated, `Ok(false)` if not visible,
+    /// or `Err(Error::WriteConflict)` on concurrent write-write conflict.
+    pub fn update(
+        &mut self,
+        table_id: TableId,
+        row_id: RowId,
+        updates: &[(usize, Value)],
+    ) -> Result<bool> {
+        self.ensure_active()?;
+        let handle = self.db.get_table_handle(table_id)?;
+        let Some(outcome) = update_row(
+            &self.db.bp,
+            &self.db.txn_mgr,
+            &handle,
+            row_id,
+            updates,
+            &self.snapshot,
+        )?
+        else {
+            return Ok(false);
+        };
+        if outcome.root_changed {
+            self.root_changed = true;
+            self.db.persist_catalog()?;
+        }
+        self.undo_actions.extend(outcome.undo_actions);
+        let deltas = self.pending_deltas.entry(table_id).or_default();
+        deltas.push((outcome.old_values, -outcome.weight));
+        deltas.push((outcome.new_values, outcome.weight));
+        Ok(true)
+    }
+
+    /// Adjust the signed DBSP Z-set multiplicity of `row_id` by `delta_w`.
+    /// Automatically deletes the row when net weight reaches `0`.
+    pub fn add_weight(
+        &mut self,
+        table_id: TableId,
+        row_id: RowId,
+        delta_w: Weight,
+    ) -> Result<Option<Weight>> {
+        self.ensure_active()?;
+        let handle = self.db.get_table_handle(table_id)?;
+        let Some(outcome) = add_weight(
+            &self.db.bp,
+            &self.db.txn_mgr,
+            &handle,
+            row_id,
+            delta_w,
+            &self.snapshot,
+        )?
+        else {
+            return Ok(None);
+        };
+        if outcome.root_changed {
+            self.root_changed = true;
+            self.db.persist_catalog()?;
+        }
+        self.undo_actions.extend(outcome.undo_actions);
+        self.pending_deltas
+            .entry(table_id)
+            .or_default()
+            .push((outcome.values, delta_w));
+        Ok(Some(outcome.new_weight))
+    }
+
+    /// Logically delete `row_id` under MVCC without moving data.
+    pub fn delete(&mut self, table_id: TableId, row_id: RowId) -> Result<bool> {
+        self.ensure_active()?;
+        let handle = self.db.get_table_handle(table_id)?;
+        let Some(outcome) = delete_row(
+            &self.db.bp,
+            &self.db.txn_mgr,
+            &handle,
+            row_id,
+            &self.snapshot,
+        )?
+        else {
+            return Ok(false);
+        };
+        self.undo_actions.push(outcome.undo_action);
+        self.pending_deltas
+            .entry(table_id)
+            .or_default()
+            .push((outcome.old_values, -outcome.old_weight));
+        Ok(true)
+    }
+
+    /// Wait-free zero-copy Apache Arrow vectorized scan over `range`.
+    pub fn scan_arrow(
+        &self,
+        table_id: TableId,
+        range: Range<RowId>,
+        projection: Option<&[usize]>,
+        include_row_id: bool,
+        include_weight: bool,
+    ) -> Result<Vec<ArrowPaxBatch>> {
+        self.ensure_active()?;
+        let handle = self.db.get_table_handle(table_id)?;
+        scan_arrow_batches(
+            &self.db.bp,
+            &self.db.txn_mgr,
+            &handle,
+            range,
+            projection,
+            include_row_id,
+            include_weight,
+            &self.snapshot,
+        )
+    }
+
+    /// Full-table wait-free Arrow vectorized scan.
+    pub fn scan_all_arrow(
+        &self,
+        table_id: TableId,
+        projection: Option<&[usize]>,
+    ) -> Result<Vec<ArrowPaxBatch>> {
+        self.scan_arrow(table_id, RowId(0)..RowId(u64::MAX), projection, false, false)
+    }
+
+    /// Commit the transaction durably to WAL and dispatch consolidated `ArrowZSetBatch` deltas
+    /// to all registered DBSP materialized views in commit timestamp order.
+    pub fn commit(mut self) -> Result<u64> {
+        self.ensure_active()?;
+        self.finished = true;
+
+        // Pre-build ArrowZSetBatch deltas before acquiring commit_order_lock.
+        let mut arrow_deltas: HashMap<TableId, ArrowZSetBatch> = HashMap::new();
+        for (tid, rows) in self.pending_deltas.drain() {
+            if rows.is_empty() {
+                continue;
+            }
+            let schema = self.db.table_schema(tid)?;
+            let batch = ArrowZSetBatch::from_weighted_rows(&schema, &rows)?;
+            arrow_deltas.insert(tid, batch);
+        }
+
+        let _order = self.db.commit_order_lock.lock().unwrap();
+        let (commit_ts, _lsn) = self
+            .db
+            .txn_mgr
+            .commit(self.snapshot.own_txn_id, &self.db.wal)?;
+        self.db.views.dispatch_commit_deltas(&arrow_deltas)?;
+        Ok(commit_ts)
+    }
+
+    /// Abort the transaction, immediately undoing all in-page writes and logging `TxnAbort`.
+    pub fn abort(mut self) -> Result<()> {
+        self.abort_internal()
+    }
+
+    fn abort_internal(&mut self) -> Result<()> {
+        if self.finished {
+            return Ok(());
+        }
+        self.finished = true;
+        let db = self.db;
+        apply_undo_actions(
+            &db.bp,
+            |tid| db.table_schema(tid).ok(),
+            &self.undo_actions,
+            self.snapshot.own_txn_id,
+        )?;
+        db.txn_mgr.abort(self.snapshot.own_txn_id, &db.wal)?;
+        self.undo_actions.clear();
+        self.pending_deltas.clear();
+        Ok(())
+    }
+}
+
+impl Drop for Transaction<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            let _ = self.abort_internal();
+        }
+    }
+}
