@@ -14,7 +14,7 @@ use arrow_ord::cmp;
 use arrow_schema::{DataType, TimeUnit};
 use arrow_select::filter;
 
-use crate::btree::{TableHandle, collect_leaves_in_range};
+use crate::btree::{TableHandle, collect_leaves_locked};
 use crate::dbsp::zset::ArrowZSetBatch;
 use crate::error::{Error, Result};
 use crate::mvcc::txn::{Snapshot, TxnManager};
@@ -106,8 +106,9 @@ pub fn scan_arrow_batches(
     include_weight: bool,
     snap: &Snapshot,
 ) -> Result<Vec<ArrowPaxBatch>> {
+    let _structure = table.smo_lock.read().unwrap();
     let schema = table.schema_snapshot();
-    let leaf_ids = collect_leaves_in_range(bp, table, range.clone())?;
+    let leaf_ids = collect_leaves_locked(bp, table, range.clone())?;
     let ovf_reader = bp.overflow_store();
     let mut out = Vec::with_capacity(leaf_ids.len());
 
@@ -157,8 +158,9 @@ pub fn diff_zset_batches(
     if to_ts <= from_ts {
         return Ok(Vec::new());
     }
+    let _structure = table.smo_lock.read().unwrap();
     let schema = table.schema_snapshot();
-    let leaf_ids = collect_leaves_in_range(bp, table, RowId(0)..RowId(u64::MAX))?;
+    let leaf_ids = collect_leaves_locked(bp, table, RowId(0)..RowId(u64::MAX))?;
     let ovf_reader = bp.overflow_store();
     let mut out = Vec::new();
 

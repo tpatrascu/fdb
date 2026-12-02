@@ -202,6 +202,15 @@ pub fn collect_leaves_in_range(
     range: Range<RowId>,
 ) -> Result<Vec<PageId>> {
     let _smo = table.smo_lock.read().unwrap();
+    collect_leaves_locked(bp, table, range)
+}
+
+/// Caller holds the table's structure lock for reading or writing.
+pub(crate) fn collect_leaves_locked(
+    bp: &BufferPool,
+    table: &TableHandle,
+    range: Range<RowId>,
+) -> Result<Vec<PageId>> {
     if range.start >= range.end {
         return Ok(Vec::new());
     }

@@ -172,3 +172,54 @@ fn concurrent_htap_oltp_writers_arrow_scans_and_dbsp_view() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_reader_keeps_all_snapshot_rows_during_leaf_splits() {
+    let dir = test_dir("scan_splits");
+    let db = Database::open(
+        &dir,
+        DbConfig {
+            page_size: 8192,
+            sync_on_commit: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let tid = db
+        .create_table(
+            "events",
+            vec![ColumnDef::new("value", DataType::Int64, false)],
+        )
+        .unwrap();
+    let mut seed = db.begin_txn();
+    for value in 0..180 {
+        seed.insert(tid, vec![Value::Int64(value)]).unwrap();
+    }
+    seed.commit().unwrap();
+    let reader = db.begin_txn();
+    let start = std::sync::Barrier::new(2);
+    thread::scope(|scope| {
+        let writer = scope.spawn(|| {
+            start.wait();
+            for batch in 0..12 {
+                let mut txn = db.begin_txn();
+                for value in 0..80 {
+                    txn.insert(tid, vec![Value::Int64(180 + batch * 80 + value)])
+                        .unwrap();
+                }
+                txn.commit().unwrap();
+            }
+        });
+        start.wait();
+        for _ in 0..40 {
+            let batches = reader.scan_all_arrow(tid, Some(&[0])).unwrap();
+            let summary = aggregate_i64_batches(&batches, 0, None).unwrap();
+            assert_eq!(summary.count, 180);
+            assert_eq!(summary.sum_i64, (0..180).sum());
+        }
+        writer.join().unwrap();
+    });
+    drop(reader);
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}

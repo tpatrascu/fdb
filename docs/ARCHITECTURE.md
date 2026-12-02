@@ -132,6 +132,7 @@ sequenceDiagram
 ```
 
 ### Buffer Pool Mechanics
+- **Scan consistency**: Scans hold the table structure lock for reading while collecting and projecting leaf snapshots. Concurrent leaf splits are excluded until the scan has copied its results. Public Arrow batches own their projected values, including string and binary payloads.
 - **Frame Metadata**: Each frame holds `RwLock<PageBuf>`, `AtomicU32` (`page_id`, `pin_count`), `AtomicBool` (`dirty`, `ref_bit`), and `AtomicU64` (`lsn`).
 - **Eviction Policy**: Clock-Sweep (second-chance) skipping pinned frames (`pin_count > 0`).
 - **WAL-Before-Data Rule**: Before evicting or flushing any dirty frame, `BufferPool` invokes `wal.flush_up_to(frame.lsn)` so no uncommitted/unlogged page mutation reaches `data.pax` ahead of its WAL record.
