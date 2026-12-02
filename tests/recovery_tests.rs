@@ -180,3 +180,28 @@ fn crash_recovery_redo_committed_and_undo_uncommitted_with_splits() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn writable_database_is_exclusive_until_the_handle_closes() {
+    let dir = test_dir("exclusive_open");
+    let cfg = DbConfig::default();
+    let db = Database::open(&dir, cfg.clone()).unwrap();
+    assert!(Database::open(&dir, cfg.clone()).is_err());
+    let tid = db
+        .create_table("items", vec![ColumnDef::new("v", DataType::Int64, false)])
+        .unwrap();
+    let mut writer = db.begin_txn();
+    let rid = writer.insert(tid, vec![Value::Int64(25)]).unwrap();
+    writer.commit().unwrap();
+    drop(db);
+
+    let reopened = Database::open(&dir, cfg).unwrap();
+    let reader = reopened.begin_txn();
+    assert_eq!(
+        reader.get(tid, rid).unwrap().unwrap().values,
+        vec![Value::Int64(25)]
+    );
+    drop(reader);
+    drop(reopened);
+    std::fs::remove_dir_all(dir).unwrap();
+}

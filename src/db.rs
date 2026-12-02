@@ -2,7 +2,7 @@
 //! clustered PAX B+ trees, MVCC, WAL + Checkpointing, and DBSP Materialized Views.
 
 use std::collections::HashMap;
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::io::Read;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -88,6 +88,7 @@ pub struct Database {
     commit_order_lock: Mutex<()>,
     views: ViewRegistry,
     last_recovery: Option<RecoveryResult>,
+    _directory_lock: File,
 }
 
 impl Database {
@@ -96,6 +97,14 @@ impl Database {
         validate_page_size(config.page_size)?;
         let dir = dir.as_ref().to_path_buf();
         std::fs::create_dir_all(&dir)?;
+
+        let directory_lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join("fdb.lock"))?;
+        directory_lock.try_lock().map_err(std::io::Error::from)?;
 
         let data_path = dir.join("data.pax");
         let wal_path = dir.join("wal.log");
@@ -189,6 +198,7 @@ impl Database {
             commit_order_lock: Mutex::new(()),
             views: ViewRegistry::new(),
             last_recovery: recovery_opt,
+            _directory_lock: directory_lock,
         })
     }
 
