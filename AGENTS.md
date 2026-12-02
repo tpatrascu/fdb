@@ -1,0 +1,27 @@
+# Repository Guidelines
+
+## Project Structure
+
+`fdb` is a Rust 2024 storage engine. `src/lib.rs` exposes the library API, and `src/db.rs` coordinates databases and transactions. `src/page/`, `src/storage/`, and `src/btree/` implement the PAX page layout, disk and buffer pool, and clustered index. Transaction visibility lives in `src/mvcc/`, logging and recovery in `src/wal/`, Arrow scans in `src/exec/`, and incremental views in `src/dbsp/`.
+
+Integration tests live in `tests/`. The `pax-inspect` and `pax-bench` binaries are in `src/bin/`. See `docs/ARCHITECTURE.md` for design context and `docs/STORAGE_FORMAT.md` before changing persisted page or WAL layouts.
+
+## Build and Development Commands
+
+- `cargo build --locked` builds the library and both binaries using `Cargo.lock`.
+- `cargo test --locked --all-targets` runs unit and integration tests.
+- `cargo clippy --locked --all-targets` lints the library, binaries, and tests.
+- `cargo run --bin pax-inspect -- /path/to/db verify` checks an existing database’s on-disk pages.
+- `cargo run --release --bin pax-bench` compares 16, 32, and 64 KiB pages. It replaces its fixed `/tmp/fdb_bench_*` directories.
+
+## Coding Style and Naming
+
+Use four-space indentation and standard `rustfmt` formatting. Run `cargo fmt --all -- --check` to check formatting, and keep formatting changes scoped to your patch. Use `snake_case` for modules and functions, `UpperCamelCase` for types, and `SCREAMING_SNAKE_CASE` for constants. Document the invariants that justify any new `unsafe` block.
+
+## Testing
+
+Use Rust’s built-in `#[test]` harness. Put end-to-end cases in the matching `tests/*_tests.rs` suite and name each test for the behavior it checks. For example, run `cargo test --locked --test recovery_tests` for recovery changes. Add a regression test for behavior changes. For durability fixes, verify state after reopening the database. For concurrency changes, also run `cargo test --locked --release --test concurrency_tests`.
+
+## Commits and Pull Requests
+
+The current history contains one short subject, `storage`, so there is no established commit prefix. Use a concise, descriptive subject such as `Fix WAL replay after a page split`. In pull requests, describe the behavior change and list the checks you ran. Link a relevant issue when one exists, and call out any on-disk format or compatibility changes.
