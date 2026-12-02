@@ -593,7 +593,14 @@ impl<'a> PaxLeafRef<'a> {
         include_weight: bool,
         overflow: &dyn OverflowReader,
     ) -> Result<RecordBatch> {
-        debug_assert_eq!(page_buf.as_ptr(), self.buf.as_ptr());
+        if page_buf.as_slice().as_ptr() != self.buf.as_ptr() || page_buf.len() != self.buf.len() {
+            return Err(Error::InvalidConfig(
+                "Arrow projection requires the buffer used to open the leaf".into(),
+            ));
+        }
+        if projection.is_some_and(|cols| cols.iter().any(|&col| col >= schema.columns.len())) {
+            return Err(Error::InvalidSchema("projection column is out of bounds".into()));
+        }
         let cap = self.slot_capacity();
         let arrow_schema = schema.to_arrow_schema(projection, include_row_id, include_weight);
         let mut arrays: Vec<ArrayRef> = Vec::with_capacity(arrow_schema.fields().len());
@@ -704,11 +711,9 @@ impl<'a> PaxLeafRef<'a> {
                     };
 
                     if col.data_type == DataType::VarChar {
-                        // SAFETY: UTF-8 and bounds validated on write; unoccupied slots hold VarSlot::EMPTY ("").
-                        Arc::new(unsafe { StringViewArray::new_unchecked(views, buffers, nulls) })
+                        Arc::new(StringViewArray::try_new(views, buffers, nulls)?)
                     } else {
-                        // SAFETY: bounds validated on write; unoccupied slots hold VarSlot::EMPTY (b"").
-                        Arc::new(unsafe { BinaryViewArray::new_unchecked(views, buffers, nulls) })
+                        Arc::new(BinaryViewArray::try_new(views, buffers, nulls)?)
                     }
                 }
             };
@@ -716,7 +721,8 @@ impl<'a> PaxLeafRef<'a> {
             arrays.push(array);
         }
 
-        Ok(RecordBatch::try_new(arrow_schema, arrays)?)
+        let options = arrow_array::RecordBatchOptions::new().with_row_count(Some(cap));
+        Ok(RecordBatch::try_new_with_options(arrow_schema, arrays, &options)?)
     }
 
     /// Rebuild this page into a compacted Arrow-backed `PageBuf`, upgrading to the latest `schema`
