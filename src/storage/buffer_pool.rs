@@ -7,7 +7,7 @@
 //! - `fetch_write(page_id)` mutates the Arrow buffer in-place via `Buffer::into_mutable()`
 //!   whenever uniquely owned (zero copies), transparently copying on write only if an active
 //!   scan still holds a snapshot of that exact page.
-//! - Eviction uses Clock-Sweep and enforces WAL-before-data (`wal.flush_up_to(page.lsn)`).
+//! - Eviction uses Clock-Sweep and enforces WAL-before-data (`wal.sync_up_to(page.lsn)`).
 
 use std::collections::HashMap;
 use std::ops::Deref;
@@ -150,13 +150,8 @@ impl BufferPool {
         let old_pid_raw = self.frames[fid].page_id.load(Ordering::Acquire);
         if old_pid_raw != INVALID_PAGE_RAW {
             let old_pid = PageId(old_pid_raw);
+            self.flush_victim(fid, old_pid)?;
             st.page_table.remove(&old_pid);
-            if self.frames[fid].dirty.swap(false, Ordering::AcqRel) {
-                let lsn = Lsn(self.frames[fid].lsn.load(Ordering::Acquire));
-                self.wal.flush_up_to(lsn)?;
-                let mut guard = self.frames[fid].data.write().unwrap();
-                self.disk.write_page(old_pid, &mut guard)?;
-            }
             self.evictions.fetch_add(1, Ordering::Relaxed);
         }
 
@@ -183,6 +178,18 @@ impl BufferPool {
         st.page_table.insert(page_id, fid);
 
         Ok(fid)
+    }
+
+    fn flush_victim(&self, fid: usize, page_id: PageId) -> Result<()> {
+        let frame = &self.frames[fid];
+        if frame.dirty.load(Ordering::Acquire) {
+            let mut page = frame.data.write().unwrap();
+            self.wal
+                .sync_up_to(Lsn(frame.lsn.load(Ordering::Acquire)))?;
+            self.disk.write_page(page_id, &mut page)?;
+            frame.dirty.store(false, Ordering::Release);
+        }
+        Ok(())
     }
 
     fn acquire_victim_frame(&self, st: &mut PoolState) -> Result<usize> {
@@ -260,13 +267,8 @@ impl BufferPool {
                 let old_pid_raw = self.frames[fid].page_id.load(Ordering::Acquire);
                 if old_pid_raw != INVALID_PAGE_RAW {
                     let old_pid = PageId(old_pid_raw);
+                    self.flush_victim(fid, old_pid)?;
                     st.page_table.remove(&old_pid);
-                    if self.frames[fid].dirty.swap(false, Ordering::AcqRel) {
-                        let old_lsn = Lsn(self.frames[fid].lsn.load(Ordering::Acquire));
-                        self.wal.flush_up_to(old_lsn)?;
-                        let mut g = self.frames[fid].data.write().unwrap();
-                        self.disk.write_page(old_pid, &mut g)?;
-                    }
                     self.evictions.fetch_add(1, Ordering::Relaxed);
                 }
                 self.frames[fid].page_id.store(page_id.0, Ordering::Release);
@@ -305,7 +307,7 @@ impl BufferPool {
             }
         }
         if max_dirty_lsn > Lsn::ZERO {
-            self.wal.flush_up_to(max_dirty_lsn)?;
+            self.wal.sync_up_to(max_dirty_lsn)?;
         }
 
         for (pid, fid) in entries {
@@ -317,9 +319,12 @@ impl BufferPool {
             }
             let mut guard = self.frames[fid].data.write().unwrap();
             if self.frames[fid].page_id.load(Ordering::Acquire) == pid.0
-                && self.frames[fid].dirty.swap(false, Ordering::AcqRel)
+                && self.frames[fid].dirty.load(Ordering::Acquire)
             {
+                self.wal
+                    .sync_up_to(Lsn(self.frames[fid].lsn.load(Ordering::Acquire)))?;
                 self.disk.write_page(pid, &mut guard)?;
+                self.frames[fid].dirty.store(false, Ordering::Release);
             }
         }
 

@@ -223,3 +223,51 @@ fn a_reader_keeps_all_snapshot_rows_during_leaf_splits() {
     drop(db);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn checkpoint_and_concurrent_commits_survive_reopen() {
+    let dir = test_dir("checkpoint_commits");
+    let cfg = DbConfig {
+        page_size: 8192,
+        buffer_pool_pages: 4,
+        ..Default::default()
+    };
+    let db = Database::open(&dir, cfg.clone()).unwrap();
+    let tid = db
+        .create_table(
+            "events",
+            vec![ColumnDef::new("value", DataType::Int64, false)],
+        )
+        .unwrap();
+    let start = std::sync::Barrier::new(2);
+    let rids = thread::scope(|scope| {
+        let writer = scope.spawn(|| {
+            start.wait();
+            let mut rids = Vec::new();
+            for value in 0..64 {
+                let mut txn = db.begin_txn();
+                rids.push(txn.insert(tid, vec![Value::Int64(value)]).unwrap());
+                txn.commit().unwrap();
+            }
+            rids
+        });
+        start.wait();
+        for _ in 0..16 {
+            db.checkpoint().unwrap();
+        }
+        writer.join().unwrap()
+    });
+    drop(db);
+
+    let reopened = Database::open(&dir, cfg).unwrap();
+    let reader = reopened.begin_txn();
+    for (value, rid) in rids.into_iter().enumerate() {
+        assert_eq!(
+            reader.get(tid, rid).unwrap().unwrap().values,
+            vec![Value::Int64(value as i64)]
+        );
+    }
+    drop(reader);
+    drop(reopened);
+    std::fs::remove_dir_all(dir).unwrap();
+}

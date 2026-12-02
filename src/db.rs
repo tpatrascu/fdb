@@ -85,6 +85,7 @@ pub struct Database {
     txn_mgr: Arc<TxnManager>,
     catalog: RwLock<CatalogState>,
     catalog_persist_lock: Mutex<()>,
+    checkpoint_gate: RwLock<()>,
     commit_order_lock: Mutex<()>,
     views: ViewRegistry,
     last_recovery: Option<RecoveryResult>,
@@ -195,6 +196,7 @@ impl Database {
                 table_ids_by_name,
             }),
             catalog_persist_lock: Mutex::new(()),
+            checkpoint_gate: RwLock::new(()),
             commit_order_lock: Mutex::new(()),
             views: ViewRegistry::new(),
             last_recovery: recovery_opt,
@@ -238,6 +240,7 @@ impl Database {
         name: impl Into<String>,
         columns: Vec<ColumnDef>,
     ) -> Result<TableId> {
+        let _checkpoint = self.checkpoint_gate.read().unwrap();
         let name = name.into();
         let _persist = self.catalog_persist_lock.lock().unwrap();
         {
@@ -283,6 +286,7 @@ impl Database {
     /// Schema evolution: append a new column (with optional default value) and increment `schema_version`.
     /// Existing PAX leaf pages remain readable without eager rewrite and upgrade lazily on write/vacuum.
     pub fn alter_table_add_column(&self, table_id: TableId, col: ColumnDef) -> Result<u32> {
+        let _checkpoint = self.checkpoint_gate.read().unwrap();
         let _persist = self.catalog_persist_lock.lock().unwrap();
         let handle = self.get_table_handle(table_id)?;
         let new_version = {
@@ -374,6 +378,7 @@ impl Database {
 
     /// Begin a Snapshot Isolation read/write transaction.
     pub fn begin_txn(&self) -> Transaction<'_> {
+        let _checkpoint = self.checkpoint_gate.read().unwrap();
         let snapshot = self.txn_mgr.begin();
         Transaction {
             db: self,
@@ -524,6 +529,7 @@ impl Database {
 
     /// Vacuum dead MVCC versions and compact fragmented PAX leaf pages for a table.
     pub fn vacuum(&self, table_id: TableId) -> Result<VacuumStats> {
+        let _checkpoint = self.checkpoint_gate.read().unwrap();
         let handle = self.get_table_handle(table_id)?;
         vacuum_table(&self.bp, &self.txn_mgr, &handle)
     }
@@ -531,7 +537,9 @@ impl Database {
     /// Flush dirty pages to `data.pax`, record a durable WAL `Checkpoint`, update `MetaPage`,
     /// and truncate old WAL frames when no active transactions are in-flight.
     pub fn checkpoint(&self) -> Result<Lsn> {
+        let _checkpoint = self.checkpoint_gate.write().unwrap();
         self.persist_catalog()?;
+        self.wal.flush_sync()?;
         self.bp.flush_all()?;
 
         let (next_txn_id, next_commit_ts, committed_txns, aborted_txns) =
@@ -658,6 +666,7 @@ impl<'db> Transaction<'db> {
         weight: Weight,
     ) -> Result<RowId> {
         self.ensure_active()?;
+        let _checkpoint = self.db.checkpoint_gate.read().unwrap();
         if weight == 0 {
             return Err(Error::InvalidConfig(
                 "Z-set insert weight cannot be 0".into(),
@@ -724,6 +733,7 @@ impl<'db> Transaction<'db> {
         updates: &[(usize, Value)],
     ) -> Result<bool> {
         self.ensure_active()?;
+        let _checkpoint = self.db.checkpoint_gate.read().unwrap();
         let handle = self.db.get_table_handle(table_id)?;
         let Some(outcome) = update_row(
             &self.db.bp,
@@ -756,6 +766,7 @@ impl<'db> Transaction<'db> {
         delta_w: Weight,
     ) -> Result<Option<Weight>> {
         self.ensure_active()?;
+        let _checkpoint = self.db.checkpoint_gate.read().unwrap();
         let handle = self.db.get_table_handle(table_id)?;
         let Some(outcome) = add_weight(
             &self.db.bp,
@@ -783,6 +794,7 @@ impl<'db> Transaction<'db> {
     /// Logically delete `row_id` under MVCC without moving data.
     pub fn delete(&mut self, table_id: TableId, row_id: RowId) -> Result<bool> {
         self.ensure_active()?;
+        let _checkpoint = self.db.checkpoint_gate.read().unwrap();
         let handle = self.db.get_table_handle(table_id)?;
         let Some(outcome) = delete_row(
             &self.db.bp,
@@ -851,6 +863,7 @@ impl<'db> Transaction<'db> {
             arrow_deltas.insert(tid, batch);
         }
 
+        let _checkpoint = self.db.checkpoint_gate.read().unwrap();
         let _order = self.db.commit_order_lock.lock().unwrap();
         let (commit_ts, _lsn) = self
             .db
@@ -871,6 +884,7 @@ impl<'db> Transaction<'db> {
         }
         self.finished = true;
         let db = self.db;
+        let _checkpoint = db.checkpoint_gate.read().unwrap();
         apply_undo_actions(
             &db.bp,
             |tid| db.table_schema(tid).ok(),

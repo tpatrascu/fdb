@@ -21,6 +21,7 @@ pub struct WalManager {
     sync_on_flush: bool,
     inner: Mutex<WalInner>,
     flushed_lsn: AtomicU64,
+    durable_lsn: AtomicU64,
 }
 
 impl WalManager {
@@ -42,6 +43,7 @@ impl WalManager {
                 next_lsn: 1,
             }),
             flushed_lsn: AtomicU64::new(0),
+            durable_lsn: AtomicU64::new(0),
         })
     }
 
@@ -53,8 +55,9 @@ impl WalManager {
     pub fn set_next_lsn(&self, next_lsn: Lsn) {
         let mut guard = self.inner.lock().unwrap();
         guard.next_lsn = next_lsn.0.max(1);
-        self.flushed_lsn
-            .store(next_lsn.0.saturating_sub(1), Ordering::Release);
+        let last = next_lsn.0.saturating_sub(1);
+        self.flushed_lsn.store(last, Ordering::Release);
+        self.durable_lsn.store(last, Ordering::Release);
     }
 
     pub fn current_lsn(&self) -> Lsn {
@@ -75,46 +78,61 @@ impl WalManager {
         // Auto-flush if buffer exceeds 1 MB to bound memory usage.
         if guard.pending.len() >= 1024 * 1024 {
             let last = Lsn(guard.next_lsn - 1);
-            Self::flush_locked(&mut guard, self.sync_on_flush, &self.flushed_lsn, last)?;
+            self.flush_locked(&mut guard, self.sync_on_flush, last)?;
         }
         Ok(lsn)
     }
 
     /// Ensure all records up to and including `target` are written (and fsynced if enabled).
     pub fn flush_up_to(&self, target: Lsn) -> Result<()> {
-        if self.flushed_lsn.load(Ordering::Acquire) >= target.0 {
+        self.flush_to(target, self.sync_on_flush)
+    }
+
+    /// Enforce WAL durability before a data page can reach disk.
+    pub(crate) fn sync_up_to(&self, target: Lsn) -> Result<()> {
+        self.flush_to(target, true)
+    }
+
+    fn flush_to(&self, target: Lsn, sync: bool) -> Result<()> {
+        let watermark = if sync {
+            &self.durable_lsn
+        } else {
+            &self.flushed_lsn
+        };
+        if watermark.load(Ordering::Acquire) >= target.0 {
             return Ok(());
         }
         let mut guard = self.inner.lock().unwrap();
-        if self.flushed_lsn.load(Ordering::Acquire) >= target.0 {
+        if watermark.load(Ordering::Acquire) >= target.0 {
             return Ok(());
         }
         let last = Lsn(guard.next_lsn.saturating_sub(1));
-        Self::flush_locked(&mut guard, self.sync_on_flush, &self.flushed_lsn, last)
+        self.flush_locked(&mut guard, sync, last)
     }
 
     /// Force flush and fsync of all currently buffered WAL records.
     pub fn flush_sync(&self) -> Result<Lsn> {
         let mut guard = self.inner.lock().unwrap();
         let last = Lsn(guard.next_lsn.saturating_sub(1));
-        Self::flush_locked(&mut guard, true, &self.flushed_lsn, last)?;
+        self.flush_locked(&mut guard, true, last)?;
         Ok(last)
     }
 
-    fn flush_locked(
-        guard: &mut WalInner,
-        do_sync: bool,
-        flushed_lsn: &AtomicU64,
-        last: Lsn,
-    ) -> Result<()> {
+    fn flush_locked(&self, guard: &mut WalInner, do_sync: bool, last: Lsn) -> Result<()> {
         if !guard.pending.is_empty() {
-            guard.file.write_all(&guard.pending)?;
-            guard.pending.clear();
-            if do_sync {
-                guard.file.sync_data()?;
+            let start = guard.file.stream_position()?;
+            if let Err(err) = guard.file.write_all(&guard.pending) {
+                guard.file.set_len(start)?;
+                guard.file.seek(SeekFrom::Start(start))?;
+                return Err(err.into());
             }
+            guard.pending.clear();
         }
-        flushed_lsn.fetch_max(last.0, Ordering::Release);
+        self.flushed_lsn.fetch_max(last.0, Ordering::Release);
+        if do_sync {
+            guard.file.sync_data()?;
+            self.durable_lsn.fetch_max(last.0, Ordering::Release);
+        }
         Ok(())
     }
 
@@ -169,6 +187,7 @@ impl WalManager {
         guard.file.write_all(&frame_bytes)?;
         guard.file.sync_data()?;
         self.flushed_lsn.store(lsn.0, Ordering::Release);
+        self.durable_lsn.store(lsn.0, Ordering::Release);
         Ok(lsn)
     }
 
