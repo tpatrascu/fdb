@@ -13,20 +13,25 @@
 
 ```mermaid
 flowchart TB
+    subgraph SQLInterface["Layer 7 — Synchronous OLTP-First SQL Engine & REPL"]
+        SQL["SQL Engine (src/sql/)\nsqlparser -> Binder -> Planner (OLTP Fast Paths) -> Executor, Joins, DBSP Views"]
+        REPL["fdb-sql Interactive CLI REPL & Script Runner (src/bin/fdb-sql.rs)"]
+    end
+
     subgraph PublicAPI["Layer 6 — Public API & Tooling"]
-        DB["Database / Catalog / Schema Evolution (src/db.rs)"]
-        TXN["Transaction (Point R/W, Scans, Auto-Abort, Delta Capture)"]
+        DB["Database / Catalog / Schema Evolution / DROP TABLE (src/db.rs)"]
+        TXN["Transaction & OwnedTransaction (Point R/W, Streaming Scans, Auto-Abort, Delta Capture)"]
         CLI["pax-inspect CLI & pax-bench Harness (src/bin/)"]
     end
 
     subgraph Execution["Layer 4–5 — Vectorized Arrow & DBSP Engines"]
-        EXEC["Arrow Vectorized Engine (src/exec/mod.rs)\nArrowPaxBatch, ColumnPredicate, arrow-select/arith/ord"]
+        EXEC["Arrow Vectorized Engine (src/exec/mod.rs)\nArrowPaxBatch, Streaming Leaf Scanner, ColumnPredicate, arrow-select/arith/ord"]
         DBSP["DBSP Z-Sets & IVM (src/dbsp/)\nZSet, IndexedZSet, ArrowZSetBatch, Distinct, Join, GroupBy, Views"]
     end
 
     subgraph StorageCore["Layer 2–4 — Transactional PAX B+ Tree Core"]
         MVCC["MVCC TxnManager (src/mvcc/txn.rs)\nSnapshots, Conflict Check, VisibilityMask, DiffSelection"]
-        BTREE["Clustered B+ Tree (src/btree/mod.rs)\nOptimistic Latch Coupling, Splits, Compaction, Vacuum"]
+        BTREE["Clustered B+ Tree (src/btree/mod.rs)\nOptimistic Latch Coupling, Splits, Compaction, Vacuum, Page Reclamation"]
         PAX["Arrow-Native Page Views (src/page/)\nPaxLeafRef/Mut, BTreeInternal, VarSlot (ByteView), Overflow, Meta/Catalog"]
     end
 
@@ -36,6 +41,10 @@ flowchart TB
         DISK["DiskManager (src/storage/disk.rs)\nPositional pread/pwrite, Free Page List, fsync"]
     end
 
+    REPL --> SQL
+    SQL --> DB
+    SQL --> TXN
+    SQL --> DBSP
     DB --> TXN
     DB --> DBSP
     TXN --> MVCC
@@ -236,7 +245,20 @@ Benchmarking 20,000 rows (6 columns: `i64`, `i32`, `f64`, `bool`, inline `VarCha
 
 ---
 
+## 8. Synchronous OLTP-First SQL Layer & `fdb-sql` CLI
+
+Layer 7 ([`src/sql/`](../src/sql/) and [`src/bin/fdb-sql.rs`](../src/bin/fdb-sql.rs)) provides a 100% synchronous SQL front-end and execution engine built on `sqlparser` (`PostgreSqlDialect`) with zero async runtime overhead:
+- **OLTP Fast Paths & Prepared Statements**: Single-row `_row_id` predicates (`PointGet`, `PointUpdate`, `PointDelete`) and `ValuesInsert` execute directly against `OwnedTransaction` without constructing Arrow `RecordBatch`es. `SqlSession::prepare()` caches planned `PhysicalPlan`s with per-table `(TableId, schema_version)` invalidation stamps.
+- **Vectorized PAX Scan Pushdown**: Table scans push minimal column projections, B+ tree `RowId` range bounds, vectorized `ColumnPredicate` filters, and early `LIMIT` termination into `scan_arrow_batches_streaming`.
+- **Zero-WAL Autocommit Reads & MVCC Sessions**: Explicit `BEGIN`/`COMMIT`/`ROLLBACK` blocks share a single `OwnedTransaction` Snapshot Isolation view (with First-Updater-Wins conflict detection and Halloween-safe bulk `UPDATE`/`DELETE`), while autocommit `SELECT`s pin the GC horizon and release via `TxnManager::finish_readonly()` without writing WAL frames.
+- **Live DBSP Views**: `CREATE MATERIALIZED VIEW` compiles `SELECT DISTINCT`, `GROUP BY` aggregations, and two-table `INNER JOIN`s directly into live `DistinctView`, `GroupByView`, and `JoinView` instances queryable as normal SQL tables.
+
+See [SQL.md](SQL.md) for the complete SQL dialect reference, planner rules, library examples, and `fdb-sql` REPL documentation.
+
+---
+
 ## Related Documentation
+- [SQL.md](SQL.md) — Synchronous OLTP-first SQL engine architecture, dialect reference, OLTP fast paths, SQL ↔ DBSP views, and `fdb-sql` CLI REPL guide.
 - [STORAGE_FORMAT.md](STORAGE_FORMAT.md) — Exact byte-level binary specification of all page types and WAL frames.
 - [DBSP_ZSETS.md](DBSP_ZSETS.md) — Mathematical & systems guide to DBSP Z-sets, `diff_zset`, durable Z-set tables, and incremental views.
 - [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md) — Full implementation plan, architectural decision records (ADRs), and roadmap.

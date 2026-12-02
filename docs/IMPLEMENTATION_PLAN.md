@@ -44,18 +44,27 @@ Design and implement an on-disk storage format and Rust OLTP/HTAP storage engine
 - **Decision**: Make **every** table natively a DBSP Z-set table by unconditionally storing the 16-byte aligned `weights: [i64; N]` system column on every PAX leaf page, combined with MVCC `diff_zset(from_ts, to_ts)`, columnar `ArrowZSetBatch`, and commit-ordered `ViewRegistry` dispatch (`commit_order_lock`).
 - **Rationale**: Eliminates API and binary-format bifurcation (`TableKind` / `PAX_FLAG_HAS_WEIGHTS` / `create_zset_table`), makes base OLTP tables, SQL bags, CDC streams, and persisted materialized view traces one uniform storage primitive, and guarantees zero-copy Arrow `_weight` projection on every table.
 
+### ADR-7: Synchronous OLTP-First Custom SQL Engine (`sqlparser`) vs. Apache DataFusion
+- **Decision**: Implement SQL directly in `src/sql/` using `sqlparser` (`0.64`, `PostgreSqlDialect`) + a custom synchronous binder, rule-based planner, and executor (always compiled, zero `tokio` / async runtime) alongside an interactive `fdb-sql` REPL (`src/bin/fdb-sql.rs`).
+- **Alternatives Considered**:
+  - *Full Apache DataFusion `56`* (Arrow 60 compatible): Delivers broad OLAP SQL immediately, but imposes ~200 µs–1+ ms per-query planning/async-stream/RecordBatch-roundtrip overhead (100×–1,000× slower than `fdb`'s ~1.4 µs point reads), introduces `tokio` async vs. synchronous blocking storage friction, lacks OLTP index-aware cost planning / physical prepared plan caching / `RETURNING` / transaction management, and adds ~200+ crates.
+  - *Modular DataFusion front-end (`datafusion-sql`/`expr`/`optimizer`) + custom sync executor*: Synchronous, but still requires implementing physical operators while pulling ~60–90 crates.
+  - *GlueSQL / Polars SQL*: Row-oriented (`gluesql-core`) or DataFrame/OLAP-only (`polars-sql`), poorly aligned with Arrow PAX scans and transactional MVCC DML.
+- **Rationale**: A synchronous `sqlparser`-backed engine preserves `fdb`'s microsecond OLTP latency through dedicated `PointGet`/`PointUpdate`/`PointDelete`/`ValuesInsert` fast paths and cached `PreparedStatement`s, pushes projections/`RowId` ranges/`ColumnPredicate`s into streaming Arrow PAX scans, integrates `BEGIN`/`COMMIT`/`ROLLBACK` MVCC transactions (`OwnedTransaction` + zero-WAL `finish_readonly` autocommit reads), compiles `CREATE MATERIALIZED VIEW` directly into DBSP `DistinctView`/`GroupByView`/`JoinView`, and provides a clean path for future secondary B+ tree `IndexScan` / `IndexNestedLoopJoin` operators.
+
 ---
 
 ## 3. Module Dependency Blueprint
 
 | Layer | Module(s) | Responsibility |
 | :---: | :--- | :--- |
-| **1** | `error.rs`, `checksum.rs`, `types.rs` | Typed errors, pure-Rust CRC32C table, identifiers, versioned `TableSchema`, `Value`, `OrdValue`, Arrow schema mapping |
+| **1** | `error.rs`, `checksum.rs`, `types.rs` | Typed errors (incl. SQL parse/plan/exec), pure-Rust CRC32C table, identifiers, versioned `TableSchema`, `Value`, `OrdValue`, Arrow schema mapping |
 | **2** | `page/{mod,varlen,meta,btree_internal,pax_leaf}.rs` | CoW `PageBuf` (`arrow_buffer::Buffer`), 16-byte `ByteView` + overflow framing, Meta/Catalog, B+ tree internal nodes, Arrow-native mutable PAX leaf pages |
-| **3** | `storage/{disk,buffer_pool}.rs`, `wal/{record,manager,recovery}.rs` | Paged positional disk I/O, Arrow CoW BufferPool with Clock-Sweep eviction, CRC32C WAL, Analysis->Redo->Undo recovery, checkpointing |
-| **4** | `mvcc/txn.rs`, `btree/mod.rs`, `exec/mod.rs` | Snapshot Isolation, visibility masks, `diff_zset` weights, clustered B+ tree with optimistic latch coupling & splits, wait-free Arrow scans & compute |
-| **5** | `dbsp/{mod,zset,operator,view}.rs` | `AbelianGroup`, `ZSet`, `IndexedZSet`, `ArrowZSetBatch`, `Delay`/`Integrate`/`Differentiate`, linear/distinct/join/group-by operators, live `MaterializedView`s |
-| **6** | `db.rs`, `lib.rs`, `bin/{pax-inspect,pax-bench}.rs` | `Database` & `Transaction` public facade, schema evolution, diagnostics CLI, and page-size HTAP benchmark harness |
+| **3** | `storage/{disk,buffer_pool}.rs`, `wal/{record,manager,recovery}.rs` | Paged positional disk I/O, Arrow CoW BufferPool with Clock-Sweep eviction & page freeing, CRC32C WAL, Analysis->Redo->Undo recovery, checkpointing |
+| **4** | `mvcc/txn.rs`, `btree/mod.rs`, `exec/mod.rs` | Snapshot Isolation, zero-WAL read-only finish, visibility masks, `diff_zset` weights, clustered B+ tree with optimistic latch coupling/splits/page reclamation, wait-free & streaming Arrow scans |
+| **5** | `dbsp/{mod,zset,operator,view}.rs` | `AbelianGroup`, `ZSet`, `IndexedZSet`, `ArrowZSetBatch`, `Delay`/`Integrate`/`Differentiate`, linear/distinct/join/group-by operators, live `MaterializedView`s & named `ViewRegistry` lookup/drop |
+| **6** | `db.rs`, `lib.rs`, `bin/{pax-inspect,pax-bench}.rs` | `Database`, `Transaction`, `OwnedTransaction` facade, schema evolution, `DROP TABLE`, diagnostics CLI, and page-size HTAP benchmark harness |
+| **7** | `sql/{mod,types,expr,binder,planner,executor,join,views}.rs`, `bin/fdb-sql.rs` | Synchronous OLTP-first SQL engine (`SqlSession`, `PreparedStatement`, OLTP fast paths, vectorized scan pushdown, joins, aggregates, 3-valued NULLs, SQL ↔ DBSP materialized views) and interactive `fdb-sql` CLI REPL |
 
 ---
 
@@ -69,6 +78,7 @@ Design and implement an on-disk storage format and Rust OLTP/HTAP storage engine
 | `tests/dbsp_tests.rs` | Abelian group laws, $I(D(s))=s$ & $D(I(s))=s$, `IncrementalDistinct`, live `GroupByView` (incl. `Max` retraction & group removal), live bilinear `JoinView`, unified on-disk Z-set weights (`insert`/`insert_weighted`/`add_weight`), zero-elimination & crash recovery |
 | `tests/recovery_tests.rs` | Crash without checkpoint, torn WAL tail truncation, uncommitted txn undo, split recovery, post-recovery `RowId` monotonicity, checkpoint + WAL truncation + post-checkpoint recovery |
 | `tests/vectorized_scan_tests.rs` | Zero-copy Arrow range scans, column projection, NULLs, `StringView` predicates, Arrow `sum`/`min`/`max`, `ALTER TABLE ADD COLUMN` across old & new PAX pages |
+| `tests/sql_tests.rs` | End-to-end SQL DDL (all 9 types, `ALTER TABLE ADD COLUMN`, `DROP TABLE` + reopen), OLTP fast paths (`PointGet`/`PointUpdate`/`PointDelete`/`ValuesInsert` via `EXPLAIN`) & `PreparedStatement` parameter binding/invalidation, 3-valued NULL logic & scalar functions, `GROUP BY`/`HAVING`/aggregates/`DISTINCT`/`ORDER BY`/`LIMIT`/`OFFSET`, MVCC transactions (`BEGIN`/`COMMIT`/`ROLLBACK`, isolation, `WriteConflict`, zero-WAL autocommit reads, Halloween protection), `INNER`/`LEFT`/`CROSS`/multi-way joins, and live SQL `CREATE MATERIALIZED VIEW` over DBSP |
 | `tests/concurrency_tests.rs` | Multi-threaded HTAP stress test (4 OLTP writers + 2 wait-free Arrow scanners + vacuum + checkpoint), checking live DBSP view equivalence and post-reopen row counts |
 | `pax-inspect verify` | Full-file CRC32C audit, B+ tree fence-key bounds, leaf doubly-linked sibling pointers, free-list acyclicity, and WAL frame integrity |
 
@@ -76,8 +86,8 @@ Design and implement an on-disk storage format and Rust OLTP/HTAP storage engine
 
 ## 5. Future Extension Roadmap
 
-1. **Secondary Indexes**: B+ tree secondary indexes mapping `(indexed_cols -> RowId)` — naturally immune to PAX leaf compactions and splits thanks to stable `RowId`s.
+1. **Secondary Indexes & Primary Keys (`CREATE INDEX`, `ON CONFLICT`)**: B+ tree secondary indexes mapping `(indexed_cols -> RowId)` — naturally immune to PAX leaf compactions and splits thanks to stable `RowId`s — plus SQL `IndexScan` / `IndexNestedLoopJoin` planner rules and `INSERT ... ON CONFLICT DO UPDATE` upserts.
 2. **Background Hint-Bit Sweeper**: Lazily stamp `xmin_committed_hint` / `max_commit_ts` during vacuum or quiet reads to maximize hits on the $O(N/64)$ all-visible fast path.
 3. **Group Commit WAL**: Batch concurrent `Transaction::commit()` `fdatasync` calls into a single disk sync per epoch for high-concurrency durable throughput.
-4. **Apache DataFusion Integration**: Implement DataFusion's `TableProvider` over `scan_arrow_batches` to unlock full SQL queries directly over `fdb`'s zero-copy Arrow PAX pages.
-5. **General Multi-Operator DBSP Circuits & Durable View Checkpoints**: Compose arbitrary DAGs of DBSP operators (e.g., `Filter -> Join -> GroupBy -> Distinct`) and persist view integrals directly inside `fdb` tables (since every table is natively a Z-set!) for instant restart without view re-seeding.
+4. **SQL Engine Extensions & Wire Protocol**: Add CTEs (`WITH`), subqueries, window functions, optional 	Arrow Flight SQL integration, and an optional feature-gated Apache DataFusion OLAP path for heavy multi-GB analytical queries.
+5. **General Multi-Operator DBSP Circuits & Durable View Checkpoints**: Compose arbitrary DAGs of DBSP operators (e.g., `Filter -> Join -> GroupBy -> Distinct`), persist SQL view definitions in `CatalogPage`, and store view integrals directly inside `fdb` tables for instant restart without view re-seeding.

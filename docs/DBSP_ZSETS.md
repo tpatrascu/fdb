@@ -142,3 +142,26 @@ txn.commit()?;
 // Query the materialized aggregate state instantaneously:
 let results = view.snapshot();
 ```
+
+---
+
+## 5. SQL Integration (`CREATE MATERIALIZED VIEW`)
+
+Live DBSP views are also directly accessible from SQL via [`src/sql/views.rs`](../src/sql/views.rs) (see [SQL.md](SQL.md) for full details):
+
+```sql
+CREATE MATERIALIZED VIEW active_dept_stats AS
+SELECT dept, COUNT(*) AS cnt, SUM(amount) AS total, MAX(amount) AS peak
+FROM sales
+WHERE active = true
+GROUP BY dept;
+
+-- Subsequent committed SQL INSERT/UPDATE/DELETE statements update the view in O(|Δ|)
+INSERT INTO sales VALUES ('eng', 250, true);
+SELECT * FROM active_dept_stats ORDER BY total DESC;
+
+-- Remove the live view
+DROP MATERIALIZED VIEW active_dept_stats;
+```
+
+Supported SQL materialized view forms map 1-to-1 onto `DistinctView` (`SELECT DISTINCT ...`), `GroupByView` (`SELECT <group_cols>, <agg> ... GROUP BY ...`), and `JoinView` (`SELECT * FROM t1 JOIN t2 ON t1.k = t2.k`). Any view registered either via SQL or via `Database::register_*_view` is immediately queryable via `SELECT * FROM <view_name>` and listed by `SHOW TABLES`.
