@@ -160,7 +160,7 @@ When an insert or cross-txn update encounters `Error::PageFull` (either no free 
    - Group all occupied slots by `RowId` in a `BTreeMap<RowId, Vec<u16>>` so **all MVCC versions of a `RowId` stay together on the same side of the split**.
    - **80/20 right-biased split** when inserting at the right edge (`insert_hint >= last_key` and `groups.len() >= 4`), achieving **~89.8% fill factor** on sequential OLTP workloads (vs ~50% for naive midpoint splits).
    - **Byte-weight balanced 50/50 split** for random/interior inserts so skewed varlen rows split evenly by byte volume.
-   - Atomically log `WalRecord::LeafSplit` (carrying both compacted page images), patch sibling `prev_leaf`/`next_leaf` pointers, and propagate `(split_key, right_page_id)` up `BTreeInternal` nodes (splitting internal nodes up to the root if needed).
+   - Stage the leaf, sibling, and internal page changes. Log their full images and any new root together in one `WalRecord::TreeSplit` frame before installing the pages.
 
 ### Lazy Schema Evolution (`ALTER TABLE ADD COLUMN`)
 - `alter_table_add_column` appends the new `ColumnDef` (with default value or `NULL`), increments `schema.version`, and persists `CatalogPage`.
@@ -203,7 +203,8 @@ A transaction starts with `Snapshot { own_txn_id, read_ts, active_txns }`. An oc
 | :--- | :--- | :--- |
 | Standard Insert / Delete / Same-Txn Update / Weight Update | `InsertSlot`, `MarkDeleted`, `UpdateInPlace`, `UpdateWeight` | Tiny physiological records (tens of bytes) keep OLTP commit latency minimal |
 | Overflow-Containing Row Insert | `InsertSlot(txn_id, values=[])` + `PageImage(leaf)` | Undo anchor (`txn_id`, `slot`) paired with exact `VarSlot::overflow` page image guarantees both Redo and Undo safety without allocating duplicate overflow chains |
-| Compaction / Leaf Split / Internal Node / Overflow / Catalog | `PageImage`, `LeafSplit` | Idempotent FPIs for rare SMOs eliminate fragile partial-SMO crash recovery bugs |
+| Compaction, overflow, and catalog | `PageImage` | Full images allow idempotent replay |
+| B+ tree split | `TreeSplit` | A single frame records the full structural change |
 | Transaction Outcome | `TxnCommit { txn_id, commit_ts }`, `TxnAbort { txn_id }` | Defines exact MVCC commit visibility and recovery undo set |
 | Checkpoint | `Checkpoint` and meta `PageImage` | Persist transaction outcomes and a backup of the meta page |
 

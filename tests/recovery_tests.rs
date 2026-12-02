@@ -253,3 +253,68 @@ fn checkpoint_wal_can_restore_the_meta_page() {
     drop(data);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn recovering_at_the_split_frame_restores_the_new_root_and_existing_rows() {
+    use fdb::wal::record::{WalRecord, decode_wal_frame};
+
+    let dir = test_dir("split_root");
+    let cfg = DbConfig {
+        page_size: 8192,
+        ..Default::default()
+    };
+    let db = Database::open(&dir, cfg.clone()).unwrap();
+    let tid = db
+        .create_table("items", vec![ColumnDef::new("v", DataType::Int64, false)])
+        .unwrap();
+    let mut seed = db.begin_txn();
+    let committed: Vec<_> = (0..180)
+        .map(|v| seed.insert(tid, vec![Value::Int64(v)]).unwrap())
+        .collect();
+    seed.commit().unwrap();
+    db.checkpoint().unwrap();
+
+    let mut writer = db.begin_txn();
+    for v in 180..260 {
+        writer.insert(tid, vec![Value::Int64(v)]).unwrap();
+    }
+    writer.commit().unwrap();
+    drop(db);
+
+    let wal = dir.join("wal.log");
+    let log = std::fs::read(&wal).unwrap();
+    let mut offset = 0;
+    let split_end = loop {
+        let (frame, next) = decode_wal_frame(&log, offset)
+            .unwrap()
+            .expect("expected root split");
+        if let WalRecord::TreeSplit {
+            new_root, pages, ..
+        } = frame.record
+            && !new_root.is_none()
+        {
+            assert!(pages.iter().any(|(id, _)| *id == new_root));
+            break next;
+        }
+        offset = next;
+    };
+    // Retain the complete split frame and simulate loss of later writes.
+    OpenOptions::new()
+        .write(true)
+        .open(&wal)
+        .unwrap()
+        .set_len(split_end as u64)
+        .unwrap();
+    let reopened = Database::open(&dir, cfg).unwrap();
+    let reader = reopened.begin_txn();
+    for (v, rid) in committed.into_iter().enumerate() {
+        assert_eq!(
+            reader.get(tid, rid).unwrap().unwrap().values,
+            vec![Value::Int64(v as i64)]
+        );
+    }
+    assert!(reader.get(tid, RowId(181)).unwrap().is_none());
+    drop(reader);
+    drop(reopened);
+    std::fs::remove_dir_all(dir).unwrap();
+}

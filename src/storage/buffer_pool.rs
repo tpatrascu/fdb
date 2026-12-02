@@ -263,19 +263,31 @@ impl BufferPool {
                 self.frames[existing].ref_bit.store(true, Ordering::Release);
                 existing
             } else {
-                let fid = self.acquire_victim_frame(&mut st)?;
-                let old_pid_raw = self.frames[fid].page_id.load(Ordering::Acquire);
+                let fid = match self.acquire_victim_frame(&mut st) {
+                    Ok(fid) => fid,
+                    Err(Error::BufferPoolFull) => {
+                        // This page is not resident. Write through without waiting for a frame.
+                        self.wal.sync_up_to(lsn)?;
+                        self.disk.write_page_prechecksummed(page_id, &new_buf)?;
+                        return Ok(());
+                    }
+                    Err(err) => return Err(err),
+                };
+                let frame = &self.frames[fid];
+                let old_pid_raw = frame.page_id.load(Ordering::Acquire);
                 if old_pid_raw != INVALID_PAGE_RAW {
                     let old_pid = PageId(old_pid_raw);
                     self.flush_victim(fid, old_pid)?;
                     st.page_table.remove(&old_pid);
                     self.evictions.fetch_add(1, Ordering::Relaxed);
                 }
-                self.frames[fid].page_id.store(page_id.0, Ordering::Release);
-                self.frames[fid].pin_count.store(1, Ordering::Release);
-                self.frames[fid].ref_bit.store(true, Ordering::Release);
+                *frame.data.write().unwrap() = new_buf;
+                frame.lsn.store(lsn.0, Ordering::Release);
+                frame.dirty.store(true, Ordering::Release);
+                frame.page_id.store(page_id.0, Ordering::Release);
+                frame.ref_bit.store(true, Ordering::Release);
                 st.page_table.insert(page_id, fid);
-                fid
+                return Ok(());
             }
         };
 

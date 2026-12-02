@@ -23,6 +23,7 @@ pub enum WalRecordType {
     TxnCommit = 8,
     TxnAbort = 9,
     Checkpoint = 10,
+    TreeSplit = 11,
 }
 
 impl WalRecordType {
@@ -38,6 +39,7 @@ impl WalRecordType {
             8 => Ok(WalRecordType::TxnCommit),
             9 => Ok(WalRecordType::TxnAbort),
             10 => Ok(WalRecordType::Checkpoint),
+            11 => Ok(WalRecordType::TreeSplit),
             _ => Err(Error::CorruptWal {
                 offset,
                 reason: format!("unknown WAL record type {v}"),
@@ -91,6 +93,11 @@ pub enum WalRecord {
         left_image: Vec<u8>,
         right_image: Vec<u8>,
     },
+    TreeSplit {
+        table_id: TableId,
+        new_root: PageId,
+        pages: Vec<(PageId, Vec<u8>)>,
+    },
     TxnCommit {
         txn_id: TxnId,
         commit_ts: u64,
@@ -124,6 +131,7 @@ impl WalRecord {
             WalRecord::ClearSlot { .. } => WalRecordType::ClearSlot,
             WalRecord::PageImage { .. } => WalRecordType::PageImage,
             WalRecord::LeafSplit { .. } => WalRecordType::LeafSplit,
+            WalRecord::TreeSplit { .. } => WalRecordType::TreeSplit,
             WalRecord::TxnCommit { .. } => WalRecordType::TxnCommit,
             WalRecord::TxnAbort { .. } => WalRecordType::TxnAbort,
             WalRecord::Checkpoint { .. } => WalRecordType::Checkpoint,
@@ -139,6 +147,7 @@ impl WalRecord {
             WalRecord::ClearSlot { .. } => "ClearSlot",
             WalRecord::PageImage { .. } => "PageImage",
             WalRecord::LeafSplit { .. } => "LeafSplit",
+            WalRecord::TreeSplit { .. } => "TreeSplit",
             WalRecord::TxnCommit { .. } => "TxnCommit",
             WalRecord::TxnAbort { .. } => "TxnAbort",
             WalRecord::Checkpoint { .. } => "Checkpoint",
@@ -222,6 +231,19 @@ impl WalRecord {
                 out.extend_from_slice(&right_page_id.0.to_le_bytes());
                 encode_bytes(left_image, out);
                 encode_bytes(right_image, out);
+            }
+            WalRecord::TreeSplit {
+                table_id,
+                new_root,
+                pages,
+            } => {
+                out.extend_from_slice(&table_id.0.to_le_bytes());
+                out.extend_from_slice(&new_root.0.to_le_bytes());
+                out.extend_from_slice(&(pages.len() as u32).to_le_bytes());
+                for (page_id, image) in pages {
+                    out.extend_from_slice(&page_id.0.to_le_bytes());
+                    encode_bytes(image, out);
+                }
             }
             WalRecord::TxnCommit { txn_id, commit_ts } => {
                 out.extend_from_slice(&txn_id.0.to_le_bytes());
@@ -340,6 +362,28 @@ impl WalRecord {
                     right_page_id,
                     left_image,
                     right_image,
+                })
+            }
+            WalRecordType::TreeSplit => {
+                let table_id = TableId(read_u32(&mut input).map_err(map_err)?);
+                let new_root = PageId(read_u32(&mut input).map_err(map_err)?);
+                let count = read_u32(&mut input).map_err(map_err)? as usize;
+                if count < 2 || count > input.len() / 8 {
+                    return Err(Error::CorruptWal {
+                        offset,
+                        reason: "invalid split page count".into(),
+                    });
+                }
+                let mut pages = Vec::new();
+                for _ in 0..count {
+                    let page_id = PageId(read_u32(&mut input).map_err(map_err)?);
+                    let image = decode_bytes(&mut input).map_err(map_err)?;
+                    pages.push((page_id, image));
+                }
+                Ok(WalRecord::TreeSplit {
+                    table_id,
+                    new_root,
+                    pages,
                 })
             }
             WalRecordType::TxnCommit => {

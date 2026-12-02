@@ -533,6 +533,9 @@ impl Database {
     /// and truncate old WAL frames when no active transactions are in-flight.
     pub fn checkpoint(&self) -> Result<Lsn> {
         let _checkpoint = self.checkpoint_gate.write().unwrap();
+        for table in self.catalog.read().unwrap().tables_by_id.values() {
+            table.ensure_structure_ready()?;
+        }
         self.persist_catalog()?;
         self.wal.flush_sync()?;
         self.bp.flush_all()?;

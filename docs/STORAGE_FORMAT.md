@@ -169,4 +169,6 @@ Sequential stream of CRC32C-checksummed frames:
 | 28     | 4    | `payload_len` | Length of serialized record payload |
 | 32     | `payload_len` | `payload` | Record-specific binary payload |
 
+WAL type 11, `TreeSplit`, records a table ID, an optional new root page ID, and the full images of every page changed by the split in one frame.
+
 Checkpoint WALs retain a checksummed `PageImage` for page 0 so recovery can restore the meta page.

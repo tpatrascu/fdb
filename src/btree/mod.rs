@@ -8,7 +8,7 @@
 
 use std::ops::Range;
 use std::sync::RwLock;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use crate::error::{Error, Result};
 use crate::mvcc::txn::{Snapshot, TxnManager};
@@ -28,6 +28,7 @@ pub struct TableHandle {
     pub next_row_id: AtomicU64,
     pub avg_varlen_budget: u32,
     pub smo_lock: RwLock<()>,
+    structure_failed: AtomicBool,
 }
 
 impl TableHandle {
@@ -45,6 +46,7 @@ impl TableHandle {
             next_row_id: AtomicU64::new(next_row_id.0.max(1)),
             avg_varlen_budget,
             smo_lock: RwLock::new(()),
+            structure_failed: AtomicBool::new(false),
         }
     }
 
@@ -56,6 +58,13 @@ impl TableHandle {
     #[inline]
     pub fn allocate_row_id(&self) -> RowId {
         RowId(self.next_row_id.fetch_add(1, Ordering::AcqRel))
+    }
+
+    pub(crate) fn ensure_structure_ready(&self) -> Result<()> {
+        if self.structure_failed.load(Ordering::Acquire) {
+            return Err(Error::RecoveryRequired(self.table_id));
+        }
+        Ok(())
     }
 
     pub fn schema_snapshot(&self) -> TableSchema {
@@ -140,8 +149,13 @@ pub fn init_empty_table_root(
 }
 
 /// Descend from `root` to the leaf `PageId` responsible for `row_id`, recording the internal path.
-fn descend_to_leaf(bp: &BufferPool, root: PageId, row_id: RowId) -> Result<(PageId, Vec<PageId>)> {
-    let mut cur = root;
+fn descend_to_leaf(
+    bp: &BufferPool,
+    table: &TableHandle,
+    row_id: RowId,
+) -> Result<(PageId, Vec<PageId>)> {
+    table.ensure_structure_ready()?;
+    let mut cur = table.root_page();
     let mut path = Vec::new();
     loop {
         let guard = bp.fetch_read(cur)?;
@@ -184,7 +198,7 @@ pub(crate) fn collect_leaves_locked(
     if range.start >= range.end {
         return Ok(Vec::new());
     }
-    let (start_leaf, _) = descend_to_leaf(bp, table.root_page(), range.start)?;
+    let (start_leaf, _) = descend_to_leaf(bp, table, range.start)?;
     let mut leaves = Vec::new();
     let mut cur = start_leaf;
     let mut hops = 0usize;
@@ -218,7 +232,7 @@ pub fn point_get(
 ) -> Result<Option<Row>> {
     let _smo = table.smo_lock.read().unwrap();
     let schema = table.schema_snapshot();
-    let (leaf_id, _) = descend_to_leaf(bp, table.root_page(), row_id)?;
+    let (leaf_id, _) = descend_to_leaf(bp, table, row_id)?;
     let guard = bp.fetch_read(leaf_id)?;
     let leaf = PaxLeafRef::new(&guard)?;
 
@@ -274,7 +288,7 @@ pub fn insert_row(
     // Fast path: optimistic shared SMO lock + exclusive leaf latch.
     {
         let _smo = table.smo_lock.read().unwrap();
-        let (leaf_id, _) = descend_to_leaf(bp, table.root_page(), row_id)?;
+        let (leaf_id, _) = descend_to_leaf(bp, table, row_id)?;
         let mut guard = bp.fetch_write(leaf_id)?;
         let can_fit = {
             let leaf = PaxLeafRef::new(&guard)?;
@@ -375,7 +389,7 @@ fn insert_row_under_smo_write(
     let mut root_changed = false;
 
     for _attempt in 0..8 {
-        let (leaf_id, path) = descend_to_leaf(bp, table.root_page(), row_id)?;
+        let (leaf_id, path) = descend_to_leaf(bp, table, row_id)?;
 
         // Try direct insert first (another thread may have just split before we got SMO lock).
         {
@@ -453,7 +467,7 @@ fn insert_row_under_smo_write(
 
         // Step 2: Leaf is still full after vacuum/compaction -> split the PAX leaf page!
         let right_page_id = bp.disk().allocate_page()?;
-        let (split_key, mut left_buf, mut right_buf, old_next_leaf) = {
+        let (split_key, left_buf, right_buf, old_next_leaf) = {
             let guard = bp.fetch_read(leaf_id)?;
             let leaf = PaxLeafRef::new(&guard)?;
             let old_next = leaf.next_leaf();
@@ -462,48 +476,46 @@ fn insert_row_under_smo_write(
             (sk, lb, rb, old_next)
         };
 
-        let split_lsn = bp.wal().append(
-            TxnId::NONE,
-            WalRecord::LeafSplit {
-                left_page_id: leaf_id,
-                right_page_id,
-                left_image: left_buf.as_slice().to_vec(),
-                right_image: right_buf.as_slice().to_vec(),
-            },
-        )?;
-        left_buf.with_mut(|b| {
-            PageHeader::write_lsn(b, split_lsn);
-            stamp_page_checksum(b);
-        });
-        right_buf.with_mut(|b| {
-            PageHeader::write_lsn(b, split_lsn);
-            stamp_page_checksum(b);
-        });
-
-        bp.replace_page(leaf_id, left_buf, split_lsn)?;
-        bp.replace_page(right_page_id, right_buf, split_lsn)?;
-
-        // Update old right sibling's `prev_leaf` pointer to `right_page_id`.
+        let mut pages = vec![(leaf_id, left_buf), (right_page_id, right_buf)];
         if !old_next_leaf.is_none() {
-            let mut next_guard = bp.fetch_write(old_next_leaf)?;
-            next_guard.with_mut(|b| -> Result<()> {
-                let mut nl = PaxLeafMut::open(b)?;
-                nl.set_prev_leaf(right_page_id);
-                stamp_page_checksum(b);
+            let guard = bp.fetch_read(old_next_leaf)?;
+            let mut next = PageBuf::from_bytes(&guard);
+            next.with_mut(|buf| -> Result<()> {
+                PaxLeafMut::open(buf)?.set_prev_leaf(right_page_id);
                 Ok(())
             })?;
-            let nl_lsn = bp.wal().append(
-                TxnId::NONE,
-                WalRecord::PageImage {
-                    page_id: old_next_leaf,
-                    image: next_guard.to_vec(),
-                },
-            )?;
-            next_guard.set_lsn(nl_lsn);
+            pages.push((old_next_leaf, next));
         }
 
-        // Propagate `(split_key, right_page_id)` up internal nodes (creating new root if needed).
-        if insert_into_parent(bp, table, &path, leaf_id, split_key, right_page_id)? {
+        let new_root = plan_parent_insert(
+            bp,
+            table,
+            &path,
+            leaf_id,
+            split_key,
+            right_page_id,
+            &mut pages,
+        )?;
+        let split_lsn = bp.wal().append(
+            TxnId::NONE,
+            WalRecord::TreeSplit {
+                table_id: table.table_id,
+                new_root,
+                pages: pages.iter().map(|(id, buf)| (*id, buf.to_vec())).collect(),
+            },
+        )?;
+        for (page_id, mut buf) in pages {
+            buf.with_mut(|bytes| {
+                PageHeader::write_lsn(bytes, split_lsn);
+                stamp_page_checksum(bytes);
+            });
+            if let Err(err) = bp.replace_page(page_id, buf, split_lsn) {
+                table.structure_failed.store(true, Ordering::Release);
+                return Err(err);
+            }
+        }
+        if !new_root.is_none() {
+            table.root_page_id.store(new_root.0, Ordering::Release);
             root_changed = true;
         }
     }
@@ -513,84 +525,43 @@ fn insert_row_under_smo_write(
     })
 }
 
-/// Insert `(key, right_child)` into the parent internal node, splitting recursively to root if full.
-/// Returns `Ok(true)` iff the table's `root_page_id` changed.
-fn insert_into_parent(
+/// Stage the routing changes for the split before writing any of them to the WAL.
+fn plan_parent_insert(
     bp: &BufferPool,
     table: &TableHandle,
     path: &[PageId],
     mut left_child: PageId,
     mut key: RowId,
     mut right_child: PageId,
-) -> Result<bool> {
+    pages: &mut Vec<(PageId, PageBuf)>,
+) -> Result<PageId> {
     let mut level = 1u16;
     for &parent_id in path.iter().rev() {
-        let mut guard = bp.fetch_write(parent_id)?;
-        let is_full = BTreeInternalRef::new(&guard)?.is_full();
-        if !is_full {
-            guard.with_mut(|b| -> Result<()> {
-                let mut internal = BTreeInternalMut::open(b)?;
-                internal.insert_separator(key, right_child)?;
-                stamp_page_checksum(b);
-                Ok(())
-            })?;
-            let lsn = bp.wal().append(
-                TxnId::NONE,
-                WalRecord::PageImage {
-                    page_id: parent_id,
-                    image: guard.to_vec(),
-                },
-            )?;
-            guard.set_lsn(lsn);
-            return Ok(false);
+        let guard = bp.fetch_read(parent_id)?;
+        let internal = BTreeInternalRef::new(&guard)?;
+        if !internal.is_full() {
+            let mut parent = PageBuf::from_bytes(&guard);
+            parent
+                .with_mut(|buf| BTreeInternalMut::open(buf)?.insert_separator(key, right_child))?;
+            pages.push((parent_id, parent));
+            return Ok(PageId::NONE);
         }
 
-        // Internal node is full -> split it and continue climbing!
         let new_right_id = bp.disk().allocate_page()?;
-        let (promoted_key, mut left_buf, mut right_buf) = {
-            let internal = BTreeInternalRef::new(&guard)?;
-            internal.split_with_insert(new_right_id, key, right_child, Lsn::ZERO)?
-        };
-        drop(guard);
-
-        let l_lsn = bp.wal().append(
-            TxnId::NONE,
-            WalRecord::PageImage {
-                page_id: parent_id,
-                image: left_buf.as_slice().to_vec(),
-            },
-        )?;
-        left_buf.with_mut(|b| {
-            PageHeader::write_lsn(b, l_lsn);
-            stamp_page_checksum(b);
-        });
-        let r_lsn = bp.wal().append(
-            TxnId::NONE,
-            WalRecord::PageImage {
-                page_id: new_right_id,
-                image: right_buf.as_slice().to_vec(),
-            },
-        )?;
-        right_buf.with_mut(|b| {
-            PageHeader::write_lsn(b, r_lsn);
-            stamp_page_checksum(b);
-        });
-
-        bp.replace_page(parent_id, left_buf, l_lsn)?;
-        bp.replace_page(new_right_id, right_buf, r_lsn)?;
-
+        let (promoted, left, right) =
+            internal.split_with_insert(new_right_id, key, right_child, Lsn::ZERO)?;
+        pages.extend([(parent_id, left), (new_right_id, right)]);
         left_child = parent_id;
-        key = promoted_key;
+        key = promoted;
         right_child = new_right_id;
         level += 1;
     }
 
-    // Reached above the old root -> allocate a brand-new root internal page!
     let new_root_id = bp.disk().allocate_page()?;
-    let mut root_buf = PageBuf::new(bp.page_size());
-    root_buf.with_mut(|b| -> Result<()> {
-        let mut root = BTreeInternalMut::init(
-            b,
+    let mut root = PageBuf::new(bp.page_size());
+    root.with_mut(|buf| {
+        BTreeInternalMut::init(
+            buf,
             new_root_id,
             table.table_id,
             level,
@@ -598,25 +569,11 @@ fn insert_into_parent(
             RowId(0),
             RowId(u64::MAX),
             Lsn::ZERO,
-        );
-        root.insert_separator(key, right_child)?;
-        stamp_page_checksum(b);
-        Ok(())
+        )
+        .insert_separator(key, right_child)
     })?;
-    let root_lsn = bp.wal().append(
-        TxnId::NONE,
-        WalRecord::PageImage {
-            page_id: new_root_id,
-            image: root_buf.as_slice().to_vec(),
-        },
-    )?;
-    root_buf.with_mut(|b| {
-        PageHeader::write_lsn(b, root_lsn);
-        stamp_page_checksum(b);
-    });
-    bp.replace_page(new_root_id, root_buf, root_lsn)?;
-    table.root_page_id.store(new_root_id.0, Ordering::Release);
-    Ok(true)
+    pages.push((new_root_id, root));
+    Ok(new_root_id)
 }
 
 /// Point update of one or more columns on `row_id`.
@@ -643,7 +600,7 @@ pub fn update_row(
 
     let (old_values, new_values, weight) = {
         let _smo = table.smo_lock.read().unwrap();
-        let (leaf_id, _) = descend_to_leaf(bp, table.root_page(), row_id)?;
+        let (leaf_id, _) = descend_to_leaf(bp, table, row_id)?;
         let mut guard = bp.fetch_write(leaf_id)?;
         let ovf_reader = bp.overflow_store();
 
@@ -780,7 +737,7 @@ pub fn add_weight(
 
     let (values, old_weight, new_weight) = {
         let _smo = table.smo_lock.read().unwrap();
-        let (leaf_id, _) = descend_to_leaf(bp, table.root_page(), row_id)?;
+        let (leaf_id, _) = descend_to_leaf(bp, table, row_id)?;
         let mut guard = bp.fetch_write(leaf_id)?;
         let ovf_reader = bp.overflow_store();
 
@@ -924,7 +881,7 @@ pub fn delete_row(
 ) -> Result<Option<DeleteOutcome>> {
     let _smo = table.smo_lock.read().unwrap();
     let schema = table.schema_snapshot();
-    let (leaf_id, _) = descend_to_leaf(bp, table.root_page(), row_id)?;
+    let (leaf_id, _) = descend_to_leaf(bp, table, row_id)?;
     let mut guard = bp.fetch_write(leaf_id)?;
     let ovf_reader = bp.overflow_store();
 
@@ -981,7 +938,7 @@ pub(crate) fn undo_row(
 ) -> Result<()> {
     let _smo = table.smo_lock.write().unwrap();
     let schema = table.schema_snapshot();
-    let (page_id, _) = descend_to_leaf(bp, table.root_page(), row_id)?;
+    let (page_id, _) = descend_to_leaf(bp, table, row_id)?;
     let mut guard = bp.fetch_write(page_id)?;
     let page = PaxLeafRef::new(&guard)?;
     let mut matches = Vec::new();
@@ -1037,7 +994,7 @@ pub fn vacuum_table(
     let schema = table.schema_snapshot();
     let gc_horizon = txn_mgr.oldest_active_read_ts();
 
-    let (mut cur, _) = descend_to_leaf(bp, table.root_page(), RowId(0))?;
+    let (mut cur, _) = descend_to_leaf(bp, table, RowId(0))?;
     let mut stats = VacuumStats::default();
 
     while !cur.is_none() {

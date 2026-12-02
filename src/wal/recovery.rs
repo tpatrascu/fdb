@@ -141,6 +141,37 @@ pub fn recover(disk: &DiskManager, wal: &WalManager) -> Result<RecoveryResult> {
         Ok(cache.get_mut(&pid).unwrap())
     }
 
+    let mut root_changes = HashMap::new();
+
+    fn apply_split_image(
+        disk: &DiskManager,
+        cache: &mut HashMap<PageId, PageBuf>,
+        page_id: PageId,
+        image: &[u8],
+        lsn: Lsn,
+    ) -> Result<bool> {
+        if image.len() != disk.page_size() {
+            return Err(Error::CorruptPage {
+                page_id,
+                reason: "invalid WAL image length".into(),
+            });
+        }
+        PageHeader::read_from(image, Some(page_id))?;
+        if let Ok(existing) = load_page(disk, page_id, cache)
+            && PageHeader::read_lsn(existing) >= lsn
+        {
+            return Ok(false);
+        }
+        let mut page = PageBuf::from_bytes(image);
+        page.with_mut(|bytes| {
+            PageHeader::write_lsn(bytes, lsn);
+            stamp_page_checksum(bytes);
+        });
+        cache.insert(page_id, page);
+        Ok(true)
+    }
+
+
     // --- Phase 2: Redo ---
     let mut replayed = 0usize;
     let mut max_page_id_seen = meta.next_page_id;
@@ -210,6 +241,23 @@ pub fn recover(disk: &DiskManager, wal: &WalManager) -> Result<RecoveryResult> {
                         dirty_pages.insert(pid);
                         replayed += 1;
                     }
+                }
+            }
+            WalRecord::TreeSplit { table_id, new_root, pages } => {
+                if !new_root.is_none() {
+                    if !pages.iter().any(|(id, _)| id == new_root) {
+                        return Err(Error::CorruptPage {
+                            page_id: *new_root, reason: "split is missing its new root image".into(),
+                        });
+                    }
+                    root_changes.insert(*table_id, (*new_root, frame.lsn));
+                }
+                for (page_id, image) in pages {
+                    if apply_split_image(disk, &mut page_cache, *page_id, image, frame.lsn)? {
+                        dirty_pages.insert(*page_id);
+                        replayed += 1;
+                    }
+                    max_page_id_seen = max_page_id_seen.max(page_id.0.saturating_add(1));
                 }
             }
             WalRecord::InsertSlot {
@@ -352,6 +400,18 @@ pub fn recover(disk: &DiskManager, wal: &WalManager) -> Result<RecoveryResult> {
     // their deletes are ignored. Vacuum reclaims their storage by transaction ID.
     // Replaying old slot addresses backwards could overwrite a later row version.
 
+    let catalog_buf = load_page(disk, PageId::CATALOG, &mut page_cache)?;
+    let mut catalog = CatalogData::read_from(catalog_buf)?;
+    if !root_changes.is_empty() {
+        for entry in &mut catalog.tables {
+            if let Some((root, lsn)) = root_changes.remove(&entry.schema.table_id) {
+                entry.root_page_id = root;
+                catalog.lsn = catalog.lsn.max(lsn);
+            }
+        }
+        catalog_buf.with_mut(|buf| catalog.write_to(buf))?;
+        dirty_pages.insert(PageId::CATALOG);
+    }
     // Flush all dirty recovered pages to disk.
     for pid in dirty_pages {
         if let Some(buf) = page_cache.get_mut(&pid) {

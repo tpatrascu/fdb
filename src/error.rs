@@ -24,6 +24,7 @@ pub enum Error {
     PageFull { page_id: PageId },
     PageVersionChainFull { page_id: PageId, row_id: u64 },
     BufferPoolFull,
+    RecoveryRequired(TableId),
     Unsupported(String),
 }
 
@@ -61,6 +62,11 @@ impl fmt::Display for Error {
                 write!(f, "page {} cannot split single row {} MVCC version chain", page_id.0, row_id)
             }
             Error::BufferPoolFull => write!(f, "buffer pool has no unpinned frames to evict"),
+            Error::RecoveryRequired(table) => write!(
+                f,
+                "table {} requires reopening the database for recovery",
+                table.0
+            ),
             Error::Unsupported(msg) => write!(f, "unsupported: {msg}"),
         }
     }
