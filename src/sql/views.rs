@@ -3,20 +3,19 @@
 
 use crate::db::Database;
 use crate::dbsp::operator::{AggSpec, AggValue};
-use crate::dbsp::view::RegisteredView;
+use crate::dbsp::view::{JoinKeyTransform, RegisteredView};
 use crate::error::{Error, Result};
 use crate::sql::binder::{AggKind, BoundFrom, BoundQuery, BoundSelectExpr, BoundSource, JoinKind};
 use crate::sql::expr::{BinaryOp, BoundExpr, split_conjuncts, try_to_view_predicate};
-use crate::sql::types::ColumnMeta;
-use crate::types::{DataType, TableId, Value};
+use crate::sql::types::{ColumnMeta, SqlNumber, coerce_value, promote_numeric_type};
+use crate::types::{DataType, OrdValue, TableId, Value};
 
 /// Inspect the SQL output columns of any registered DBSP materialized view.
 pub fn view_columns(db: &Database, view: &RegisteredView) -> Result<Vec<ColumnMeta>> {
-    let custom_names = db.view_column_names(view.name());
     let mut cols = match view {
         RegisteredView::Distinct(v) => {
             let schema = db.table_schema(v.table_id)?;
-            match &v.projection {
+            match v.bound_projection() {
                 Some(proj) => proj
                     .iter()
                     .map(|&idx| {
@@ -41,6 +40,11 @@ pub fn view_columns(db: &Database, view: &RegisteredView) -> Result<Vec<ColumnMe
             for spec in &v.specs {
                 match *spec {
                     AggSpec::Count => out.push(ColumnMeta::new("count", DataType::Int64, false)),
+                    AggSpec::CountNonNull { col } => out.push(ColumnMeta::new(
+                        format!("count_{}", schema.columns[col].name),
+                        DataType::Int64,
+                        false,
+                    )),
                     AggSpec::SumI64 { col } => out.push(ColumnMeta::new(
                         format!("sum_{}", schema.columns[col].name),
                         DataType::Int64,
@@ -73,11 +77,15 @@ pub fn view_columns(db: &Database, view: &RegisteredView) -> Result<Vec<ColumnMe
         RegisteredView::Join(v) => {
             let left = db.table_schema(v.left_table_id)?;
             let right = db.table_schema(v.right_table_id)?;
-            let mut out = Vec::with_capacity(left.columns.len() + right.columns.len());
-            for c in &left.columns {
+            let [left_count, right_count] = v.source_projections.as_ref().map_or(
+                [left.columns.len(), right.columns.len()],
+                |[left, right]| [left.len(), right.len()],
+            );
+            let mut out = Vec::with_capacity(left_count + right_count);
+            for c in left.columns.iter().take(left_count) {
                 out.push(ColumnMeta::new(&c.name, c.data_type, c.nullable));
             }
-            for c in &right.columns {
+            for c in right.columns.iter().take(right_count) {
                 let name = if out.iter().any(|existing| existing.name == c.name) {
                     format!("{}_{}", right.name, c.name)
                 } else {
@@ -89,11 +97,11 @@ pub fn view_columns(db: &Database, view: &RegisteredView) -> Result<Vec<ColumnMe
         }
     };
 
-    if let Some(names) = custom_names
+    if let Some(names) = view.sql_column_names()
         && names.len() == cols.len()
     {
         for (col, alias) in cols.iter_mut().zip(names) {
-            col.name = alias;
+            col.name.clone_from(alias);
         }
     }
     Ok(cols)
@@ -203,7 +211,8 @@ pub fn create_dbsp_materialized_view(
     // Single base table required for DistinctView and GroupByView
     let table_id = match &from.base.source {
         BoundSource::Table(tid) => *tid,
-        BoundSource::View(vn) => {
+        BoundSource::View { .. } => {
+            let vn = &from.base.name;
             return Err(Error::SqlPlan(format!(
                 "CREATE MATERIALIZED VIEW over another view '{vn}' is not yet supported"
             )));
@@ -283,7 +292,9 @@ pub fn create_dbsp_materialized_view(
                     }
                     let spec = match agg.kind {
                         AggKind::CountStar => AggSpec::Count,
-                        AggKind::Count => AggSpec::Count,
+                        AggKind::Count => AggSpec::CountNonNull {
+                            col: extract_plain_col(agg.arg.as_ref(), n_user_cols)?,
+                        },
                         AggKind::Sum => {
                             let col = extract_plain_col(agg.arg.as_ref(), n_user_cols)?;
                             match schema.columns[col].data_type {
@@ -326,8 +337,14 @@ pub fn create_dbsp_materialized_view(
             ));
         }
 
-        db.register_group_by_view(name, table_id, predicate, group_cols, specs)?;
-        db.set_view_column_names(name, col_names);
+        db.register_group_by_view_with_names(
+            name,
+            table_id,
+            predicate,
+            group_cols,
+            specs,
+            Some(col_names),
+        )?;
         return Ok(());
     }
 
@@ -356,8 +373,13 @@ pub fn create_dbsp_materialized_view(
             } else {
                 Some(proj)
             };
-        db.register_distinct_view(name, table_id, predicate, projection)?;
-        db.set_view_column_names(name, col_names);
+        db.register_distinct_view_with_names(
+            name,
+            table_id,
+            predicate,
+            projection,
+            Some(col_names),
+        )?;
         return Ok(());
     }
 
@@ -463,29 +485,66 @@ fn register_join_mv(db: &Database, name: &str, from: &BoundFrom, query: &BoundQu
         }
     };
 
-    db.register_join_view(name, left_tid, left_key, right_tid, right_key)?;
-    // If SELECT listed exact columns in default left+right order, preserve any custom aliases.
+    // The incremental join returns all columns in source order.
     let expected_len = left_schema.columns.len() + right_schema.columns.len();
-    if query.select_items.len() == expected_len {
-        let mut matches_default = true;
-        for (pos, item) in query.select_items.iter().enumerate() {
+    let matches_default = query.select_items.len() == expected_len
+        && query.select_items.iter().enumerate().all(|(pos, item)| {
             let expected_idx = if pos < left_schema.columns.len() {
                 pos
             } else {
                 left_width + (pos - left_schema.columns.len())
             };
-            if !matches!(
+            matches!(
                 &item.expr,
                 BoundSelectExpr::Expr(BoundExpr::ColumnRef { index, .. }) if *index == expected_idx
-            ) {
-                matches_default = false;
-                break;
-            }
-        }
-        if matches_default {
-            let aliases: Vec<String> = query.select_items.iter().map(|i| i.alias.clone()).collect();
-            db.set_view_column_names(name, aliases);
-        }
+            )
+        });
+    if !matches_default {
+        return Err(Error::SqlPlan(
+            "CREATE MATERIALIZED VIEW join must select all source columns in order".into(),
+        ));
     }
+    let aliases = query.select_items.iter().map(|i| i.alias.clone()).collect();
+    let left_type = left_schema.columns[left_key].data_type;
+    let right_type = right_schema.columns[right_key].data_type;
+    let key: JoinKeyTransform = match (left_type, right_type) {
+        (left, right) if left == right || promote_numeric_type(left, right).is_some() => {
+            sql_join_key
+        }
+        (DataType::Timestamp, DataType::VarChar) | (DataType::VarChar, DataType::Timestamp) => {
+            sql_timestamp_join_key
+        }
+        _ => {
+            return Err(Error::SqlPlan(format!(
+                "cannot join {} and {} in a materialized view",
+                left_type.name(),
+                right_type.name()
+            )));
+        }
+    };
+    db.register_join_view_with_names(
+        name,
+        (left_tid, left_key),
+        (right_tid, right_key),
+        Some(aliases),
+        Some(key),
+    )?;
     Ok(())
+}
+
+fn sql_join_key(OrdValue(value): OrdValue) -> Result<Option<OrdValue>> {
+    if matches!(value, Value::Null) {
+        return Ok(None);
+    }
+    let key = SqlNumber::from_value(&value).map_or(value, SqlNumber::canonical_value);
+    Ok(Some(OrdValue(key)))
+}
+
+fn sql_timestamp_join_key(OrdValue(value): OrdValue) -> Result<Option<OrdValue>> {
+    if matches!(value, Value::Null) {
+        return Ok(None);
+    }
+    coerce_value(value, DataType::Timestamp)
+        .map(OrdValue)
+        .map(Some)
 }

@@ -134,9 +134,10 @@ The physical planner ([`src/sql/planner.rs`](../src/sql/planner.rs)) automatical
 | Non-equi / `CROSS` joins | `NestedLoopJoin` | Full 3-valued `ON` evaluation with `LEFT JOIN` NULL-padding |
 
 ### Prepared Statements (`SqlSession::prepare`)
-`prepare()` parses, binds, and plans once, storing a `(TableId, schema_version)` stamp for every referenced base table:
-- `execute_prepared(&stmt, params)` validates stamps in $O(\text{tables})$ and executes directly with zero re-parsing or re-planning.
+`prepare()` parses, binds, and plans once, storing a `(TableId, schema_version)` stamp for every referenced base table and a registration identity for every referenced materialized view.
+- `execute_prepared(&stmt, params)` validates the referenced relations and executes directly with zero re-parsing or re-planning.
 - If a referenced table is altered (`ALTER TABLE`) or dropped (`DROP TABLE`) after `prepare()`, `execute_prepared` returns `Error::SqlExec` instead of reading stale column indices.
+- Dropping or replacing a referenced materialized view also invalidates the plan. Incremental changes to its rows preserve the binding.
 
 ---
 
@@ -149,6 +150,7 @@ Each `SqlSession` holds an `Arc<Database>` and `active_txn: Option<OwnedTransact
 - **Explicit transactions (`BEGIN` ... `COMMIT` / `ROLLBACK`):**
   - All statements inside the block share the same Snapshot Isolation transaction (no dirty reads, repeatable reads across concurrent commits).
   - Concurrent updates to the same row surface `Error::WriteConflict` (First-Updater-Wins).
+  - If a write statement fails after changing rows, the explicit transaction requires `ROLLBACK`. Reads, writes, and `COMMIT` fail with `Error::TxnNeedsAbort` until rollback. A recoverable error before the statement changes any rows leaves the transaction usable.
   - `ROLLBACK` (or dropping `SqlSession` while in a transaction) immediately undoes all uncommitted row versions and discards pending DBSP deltas.
 
 ---
@@ -178,6 +180,8 @@ Each `SqlSession` holds an `Arc<Database>` and `active_txn: Option<OwnedTransact
    ```
 
 Subsequent committed SQL `INSERT`, `UPDATE`, and `DELETE` statements automatically dispatch `ArrowZSetBatch` deltas to all dependent views in commit-timestamp order (rolled-back transactions never mutate views). Views can be queried directly like read-only tables (`SELECT * FROM dept_stats ORDER BY payroll DESC`), inspected with `SHOW TABLES` / `DESCRIBE`, and removed with `DROP MATERIALIZED VIEW [IF EXISTS] name`.
+
+The view's output columns are fixed at creation. Adding columns to a source table keeps existing view bindings and applies subsequent changes using the view's original columns.
 
 ---
 

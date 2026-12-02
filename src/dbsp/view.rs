@@ -1,14 +1,21 @@
 //! Live DBSP `MaterializedView`s subscribed to transactional `ArrowZSetBatch` commit streams.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock, RwLockWriteGuard};
 
 use crate::dbsp::AbelianGroup;
-use crate::dbsp::operator::{AggSpec, AggValue, IncrementalDistinct, IncrementalGroupBy, IncrementalJoin};
-use crate::dbsp::zset::{ArrowZSetBatch, IndexedZSet, ZSet};
-use crate::error::Result;
+use crate::dbsp::operator::{
+    AggSpec, AggValue, IncrementalDistinct, IncrementalGroupBy, IncrementalJoin,
+    PreparedGroupByStep,
+};
+use crate::dbsp::zset::{ArrowZSetBatch, IndexedZSet, ZSet, extract_row_tuple};
+use crate::error::{Error, Result};
 use crate::exec::ColumnPredicate;
 use crate::types::{OrdValue, RowTuple, TableId};
+
+// A prepared statement can be passed between sessions and databases.
+static NEXT_VIEW_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Live DBSP Incremental Distinct View over a table (with optional Arrow predicate + projection).
 pub struct DistinctView {
@@ -16,6 +23,9 @@ pub struct DistinctView {
     pub table_id: TableId,
     pub predicate: Option<ColumnPredicate>,
     pub projection: Option<Vec<usize>>,
+    pub(crate) full_projection: Option<Vec<usize>>,
+    pub(crate) sql_column_names: Option<Vec<String>>,
+    registration_id: u64,
     inner: RwLock<DistinctViewState>,
 }
 
@@ -37,6 +47,9 @@ impl DistinctView {
             table_id,
             predicate,
             projection,
+            full_projection: None,
+            sql_column_names: None,
+            registration_id: NEXT_VIEW_ID.fetch_add(1, Ordering::Relaxed),
             inner: RwLock::new(DistinctViewState {
                 op: IncrementalDistinct::new(),
                 last_delta: ZSet::new(),
@@ -55,10 +68,20 @@ impl DistinctView {
             Some(p) => batch.filter_by_predicate(p)?,
             None => batch.clone(),
         };
-        match &self.projection {
-            Some(cols) => filtered.project(cols)?.to_zset(),
-            None => filtered.to_zset(),
+        match self.bound_projection() {
+            Some(cols)
+                if self.projection.is_some() || cols.len() != filtered.batch.num_columns() =>
+            {
+                filtered.project(cols)?.to_zset()
+            }
+            _ => filtered.to_zset(),
         }
+    }
+
+    pub(crate) fn bound_projection(&self) -> Option<&[usize]> {
+        self.projection
+            .as_deref()
+            .or(self.full_projection.as_deref())
     }
 
     fn apply_prepared(&self, delta: ZSet<RowTuple>) {
@@ -90,6 +113,8 @@ pub struct GroupByView {
     pub predicate: Option<ColumnPredicate>,
     pub group_cols: Vec<usize>,
     pub specs: Vec<AggSpec>,
+    pub(crate) sql_column_names: Option<Vec<String>>,
+    registration_id: u64,
     inner: RwLock<GroupByViewState>,
 }
 
@@ -97,6 +122,22 @@ struct GroupByViewState {
     op: IncrementalGroupBy,
     last_delta: ZSet<(RowTuple, Vec<AggValue>)>,
     steps: u64,
+}
+
+struct PreparedGroupByViewDelta<'a> {
+    state: RwLockWriteGuard<'a, GroupByViewState>,
+    step: PreparedGroupByStep,
+    rows: BTreeMap<RowTuple, i128>,
+}
+
+impl PreparedGroupByViewDelta<'_> {
+    fn apply(mut self) {
+        self.state.last_delta = self.state.op.apply_step(
+            self.step,
+            self.rows.iter().map(|(row, &weight)| (row, weight)),
+        );
+        self.state.steps += 1;
+    }
 }
 
 impl GroupByView {
@@ -113,6 +154,8 @@ impl GroupByView {
             predicate,
             group_cols: group_cols.clone(),
             specs: specs.clone(),
+            sql_column_names: None,
+            registration_id: NEXT_VIEW_ID.fetch_add(1, Ordering::Relaxed),
             inner: RwLock::new(GroupByViewState {
                 op: IncrementalGroupBy::new(group_cols, specs),
                 last_delta: ZSet::new(),
@@ -122,24 +165,50 @@ impl GroupByView {
     }
 
     pub fn apply_delta(&self, batch: &ArrowZSetBatch) -> Result<()> {
-        self.apply_prepared(self.prepare_delta(batch)?);
+        self.apply_batches(std::slice::from_ref(batch))
+    }
+
+    pub(crate) fn apply_batches(&self, batches: &[ArrowZSetBatch]) -> Result<()> {
+        if let Some(prepared) = self.prepare_batches(batches)? {
+            prepared.apply();
+        }
         Ok(())
     }
 
-    fn prepare_delta(&self, batch: &ArrowZSetBatch) -> Result<ZSet<RowTuple>> {
-        match &self.predicate {
-            Some(p) => batch.filter_by_predicate(p)?.to_zset(),
-            None => batch.to_zset(),
+    fn prepare_batches(
+        &self,
+        batches: &[ArrowZSetBatch],
+    ) -> Result<Option<PreparedGroupByViewDelta<'_>>> {
+        let mut rows = BTreeMap::new();
+        for batch in batches {
+            if batch.num_rows() != batch.weights.values().len() {
+                return Err(Error::InvalidSchema(
+                    "group-by batch and weights have different lengths".into(),
+                ));
+            }
+            let filtered = match &self.predicate {
+                Some(predicate) => batch.filter_by_predicate(predicate)?,
+                None => batch.clone(),
+            };
+            for (index, &weight) in filtered.weights.values().iter().enumerate() {
+                if weight != 0 {
+                    let row = extract_row_tuple(&filtered.batch, index)?;
+                    *rows.entry(row).or_insert(0) += i128::from(weight);
+                }
+            }
         }
-    }
+        rows.retain(|_, weight| *weight != 0);
+        if rows.is_empty() {
+            return Ok(None);
+        }
 
-    fn apply_prepared(&self, delta: ZSet<RowTuple>) {
-        if delta.is_zero() {
-            return;
-        }
-        let mut st = self.inner.write().unwrap();
-        st.last_delta = st.op.step(&delta);
-        st.steps += 1;
+        // The guard keeps the validated inputs and the previous group state paired until
+        // publication, including when a native caller holds a direct handle to this view.
+        let state = self.inner.write().unwrap();
+        let step = state
+            .op
+            .prepare_step(rows.iter().map(|(row, &weight)| (row, weight)))?;
+        Ok(Some(PreparedGroupByViewDelta { state, step, rows }))
     }
 
     pub fn snapshot(&self) -> BTreeMap<RowTuple, Vec<AggValue>> {
@@ -162,10 +231,15 @@ pub struct JoinView {
     pub left_key_col: usize,
     pub right_table_id: TableId,
     pub right_key_col: usize,
+    pub(crate) source_projections: Option<[Vec<usize>; 2]>,
+    pub(crate) sql_column_names: Option<Vec<String>>,
+    pub(crate) map_key: Option<JoinKeyTransform>,
+    registration_id: u64,
     inner: RwLock<JoinViewState>,
 }
 
 type JoinInput = IndexedZSet<OrdValue, RowTuple>;
+pub(crate) type JoinKeyTransform = fn(OrdValue) -> Result<Option<OrdValue>>;
 
 struct JoinViewState {
     op: IncrementalJoin<OrdValue, RowTuple, RowTuple>,
@@ -188,6 +262,10 @@ impl JoinView {
             left_key_col,
             right_table_id,
             right_key_col,
+            source_projections: None,
+            sql_column_names: None,
+            map_key: None,
+            registration_id: NEXT_VIEW_ID.fetch_add(1, Ordering::Relaxed),
             inner: RwLock::new(JoinViewState {
                 op: IncrementalJoin::new(),
                 materialized: ZSet::new(),
@@ -212,14 +290,27 @@ impl JoinView {
         left_batch: Option<&ArrowZSetBatch>,
         right_batch: Option<&ArrowZSetBatch>,
     ) -> Result<(JoinInput, JoinInput)> {
-        let d_left = match left_batch {
-            Some(b) if !b.is_empty() => b.to_indexed_zset(self.left_key_col)?,
-            _ => IndexedZSet::new(),
+        let convert = |batch: Option<&ArrowZSetBatch>, key_col, side: usize| {
+            let Some(batch) = batch.filter(|batch| !batch.is_empty()) else {
+                return Ok(IndexedZSet::new());
+            };
+            let projected;
+            let batch = if let Some(projections) = &self.source_projections
+                && let columns = &projections[side]
+                && columns.len() != batch.batch.num_columns()
+            {
+                projected = batch.project(columns)?;
+                &projected
+            } else {
+                batch
+            };
+            match self.map_key {
+                Some(map_key) => batch.to_indexed_zset_with_key(key_col, map_key),
+                None => batch.to_indexed_zset(key_col),
+            }
         };
-        let d_right = match right_batch {
-            Some(b) if !b.is_empty() => b.to_indexed_zset(self.right_key_col)?,
-            _ => IndexedZSet::new(),
-        };
+        let d_left = convert(left_batch, self.left_key_col, 0)?;
+        let d_right = convert(right_batch, self.right_key_col, 1)?;
         Ok((d_left, d_right))
     }
 
@@ -262,17 +353,17 @@ struct ViewRegistryInner {
     sql_column_names: HashMap<String, Vec<String>>,
 }
 
-pub(crate) enum PreparedViewDelta {
+enum PreparedViewDelta<'a> {
     Distinct(Arc<DistinctView>, ZSet<RowTuple>),
-    GroupBy(Arc<GroupByView>, ZSet<RowTuple>),
+    GroupBy(PreparedGroupByViewDelta<'a>),
     Join(Arc<JoinView>, JoinInput, JoinInput),
 }
 
-impl PreparedViewDelta {
-    pub(crate) fn apply(self) {
+impl PreparedViewDelta<'_> {
+    fn apply(self) {
         match self {
             Self::Distinct(view, delta) => view.apply_prepared(delta),
-            Self::GroupBy(view, delta) => view.apply_prepared(delta),
+            Self::GroupBy(delta) => delta.apply(),
             Self::Join(view, left, right) => view.apply_prepared(left, right),
         }
     }
@@ -292,6 +383,22 @@ impl RegisteredView {
             RegisteredView::Distinct(v) => &v.name,
             RegisteredView::GroupBy(v) => &v.name,
             RegisteredView::Join(v) => &v.name,
+        }
+    }
+
+    pub(crate) fn registration_id(&self) -> u64 {
+        match self {
+            Self::Distinct(v) => v.registration_id,
+            Self::GroupBy(v) => v.registration_id,
+            Self::Join(v) => v.registration_id,
+        }
+    }
+
+    pub(crate) fn sql_column_names(&self) -> Option<&[String]> {
+        match self {
+            Self::Distinct(v) => v.sql_column_names.as_deref(),
+            Self::GroupBy(v) => v.sql_column_names.as_deref(),
+            Self::Join(v) => v.sql_column_names.as_deref(),
         }
     }
 }
@@ -382,23 +489,20 @@ impl ViewRegistry {
 
     /// Dispatch a committed transaction's per-table deltas to all subscribed views.
     pub fn dispatch_commit_deltas(&self, deltas: &HashMap<TableId, ArrowZSetBatch>) -> Result<()> {
-        for delta in self.prepare_commit_deltas(deltas)? {
-            delta.apply();
-        }
-        Ok(())
+        self.commit_deltas(deltas, || Ok(()))
     }
 
-    /// Run fallible conversions before publishing a transaction or changing a view.
-    pub(crate) fn prepare_commit_deltas(
+    /// Validate view work before committing, then publish the prepared changes on success.
+    pub(crate) fn commit_deltas<T>(
         &self,
         deltas: &HashMap<TableId, ArrowZSetBatch>,
-    ) -> Result<Vec<PreparedViewDelta>> {
-        let mut prepared = Vec::new();
+        commit: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
         if deltas.is_empty() {
-            return Ok(prepared);
+            return commit();
         }
-
         let guard = self.inner.read().unwrap();
+        let mut prepared = Vec::new();
         for view in &guard.distinct_views {
             if let Some(batch) = deltas.get(&view.table_id) {
                 prepared.push(PreparedViewDelta::Distinct(
@@ -407,12 +511,21 @@ impl ViewRegistry {
                 ));
             }
         }
-        for view in &guard.group_by_views {
-            if let Some(batch) = deltas.get(&view.table_id) {
-                prepared.push(PreparedViewDelta::GroupBy(
-                    Arc::clone(view),
-                    view.prepare_delta(batch)?,
-                ));
+        let mut groups = guard
+            .group_by_views
+            .iter()
+            .filter_map(|view| {
+                let batch = deltas.get(&view.table_id)?;
+                Some((view, batch))
+            })
+            .collect::<Vec<_>>();
+        // Registries can share native view handles. Take their write locks in a consistent
+        // order and prepare a shared view only once per commit.
+        groups.sort_unstable_by_key(|(view, _)| Arc::as_ptr(view));
+        groups.dedup_by_key(|(view, _)| Arc::as_ptr(view));
+        for (view, batch) in groups {
+            if let Some(delta) = view.prepare_batches(std::slice::from_ref(batch))? {
+                prepared.push(PreparedViewDelta::GroupBy(delta));
             }
         }
         for view in &guard.join_views {
@@ -423,6 +536,10 @@ impl ViewRegistry {
                 prepared.push(PreparedViewDelta::Join(Arc::clone(view), left, right));
             }
         }
-        Ok(prepared)
+        let result = commit()?;
+        for delta in prepared {
+            delta.apply();
+        }
+        Ok(result)
     }
 }

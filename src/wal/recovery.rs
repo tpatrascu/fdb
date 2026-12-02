@@ -5,9 +5,12 @@ use std::collections::{HashMap, HashSet, hash_map::Entry};
 use crate::error::{Error, Result};
 use crate::page::meta::{CatalogData, MetaPageData};
 use crate::page::pax_leaf::{NoOverflowWriter, PaxLeafMut};
-use crate::page::{PageBuf, PageHeader, stamp_page_checksum, validate_page_size};
+use crate::page::{
+    PageBuf, PageHeader, PageType, init_free_page, read_free_page_next, stamp_page_checksum,
+    validate_page_size,
+};
 use crate::storage::disk::DiskManager;
-use crate::types::{Lsn, PageId, TableSchema, TxnId, Value};
+use crate::types::{Lsn, PageId, TableId, TableSchema, TxnId, Value};
 use crate::wal::manager::WalManager;
 use crate::wal::record::{WalFrame, WalRecord};
 
@@ -22,6 +25,7 @@ pub struct RecoveryResult {
     pub next_lsn: Lsn,
     pub next_txn_id: TxnId,
     pub next_commit_ts: u64,
+    pub next_table_id: u32,
     pub txn_statuses: HashMap<TxnId, RecoveredTxnStatus>,
     pub replayed_records: usize,
     pub undone_txns: usize,
@@ -56,6 +60,7 @@ pub fn recover(disk: &DiskManager, wal: &WalManager) -> Result<RecoveryResult> {
     };
     let mut next_txn_id = meta.next_txn_id.0;
     let mut next_commit_ts = meta.next_commit_ts;
+    let mut next_table_id = meta.next_table_id;
     let mut max_lsn = meta.lsn.0.max(meta.checkpoint_lsn.0);
 
     // --- Phase 1: Analysis ---
@@ -119,6 +124,8 @@ pub fn recover(disk: &DiskManager, wal: &WalManager) -> Result<RecoveryResult> {
     let mut dirty_pages = HashSet::new();
     let mut max_page_id_seen = meta.next_page_id;
     let mut root_changes = HashMap::new();
+    let mut dropped_tables = HashMap::<TableId, Lsn>::new();
+    let mut retired_pages = HashMap::<PageId, (TableId, Lsn)>::new();
     let mut replayed = 0usize;
 
     // A later full image includes all earlier changes to its page. Install images first
@@ -135,6 +142,42 @@ pub fn recover(disk: &DiskManager, wal: &WalManager) -> Result<RecoveryResult> {
                     replayed += 1;
                 }
                 max_page_id_seen = max_page_id_seen.max(page_id.0.saturating_add(1));
+                continue;
+            }
+            WalRecord::DropTable {
+                table_id,
+                pages,
+                catalog_image,
+            } => {
+                let after_drop = CatalogData::read_from(catalog_image)?;
+                if after_drop
+                    .tables
+                    .iter()
+                    .any(|entry| entry.schema.table_id == *table_id)
+                    || dropped_tables.insert(*table_id, frame.lsn).is_some()
+                {
+                    return Err(Error::CorruptPage {
+                        page_id: PageId::CATALOG,
+                        reason: "invalid dropped table in WAL".into(),
+                    });
+                }
+                next_table_id = next_table_id.max(table_id.0.saturating_add(1));
+                if apply_page_image(
+                    disk,
+                    &mut page_cache,
+                    PageId::CATALOG,
+                    catalog_image,
+                    frame.lsn,
+                )? {
+                    dirty_pages.insert(PageId::CATALOG);
+                    replayed += 1;
+                }
+                if frame.lsn > meta.lsn {
+                    for &page_id in pages {
+                        retired_pages.insert(page_id, (*table_id, frame.lsn));
+                        max_page_id_seen = max_page_id_seen.max(page_id.0.saturating_add(1));
+                    }
+                }
                 continue;
             }
             WalRecord::LeafSplit {
@@ -242,6 +285,14 @@ pub fn recover(disk: &DiskManager, wal: &WalManager) -> Result<RecoveryResult> {
             _ => continue,
         };
 
+        // The atomic drop record retires the whole table, including slot
+        // changes that were never written to its data pages.
+        if dropped_tables
+            .get(&table_id)
+            .is_some_and(|drop_lsn| frame.lsn < *drop_lsn)
+        {
+            continue;
+        }
         let buf = load_page(disk, &mut page_cache, page_id)?;
         if PageHeader::read_lsn(buf) >= frame.lsn {
             continue;
@@ -358,21 +409,112 @@ pub fn recover(disk: &DiskManager, wal: &WalManager) -> Result<RecoveryResult> {
     if let Some(image) = restore_meta {
         disk.write_page_prechecksummed(PageId::META, image)?;
     }
-    disk.set_alloc_state(final_next_page_id, meta.free_list_head);
+    wal.set_next_lsn(Lsn(max_lsn + 1));
+    if !retired_pages.is_empty() || (!meta.free_list_head.is_none() && max_lsn > meta.lsn.0) {
+        recover_free_list(
+            disk,
+            wal,
+            final_next_page_id,
+            !meta.free_list_head.is_none(),
+            retired_pages,
+        )?;
+    } else {
+        disk.set_alloc_state(final_next_page_id, meta.free_list_head);
+    }
     disk.sync()?;
 
-    let next_lsn = Lsn(max_lsn + 1);
-    wal.set_next_lsn(next_lsn);
+    let next_lsn = Lsn(wal.current_lsn().0 + 1);
 
     Ok(RecoveryResult {
         next_lsn,
         next_txn_id: TxnId(next_txn_id),
         next_commit_ts,
+        next_table_id,
         txn_statuses,
         replayed_records: replayed,
         undone_txns: uncommitted_txns.len(),
         truncated_corrupt_tail: had_corrupt_tail,
     })
+}
+
+fn recover_free_list(
+    disk: &DiskManager,
+    wal: &WalManager,
+    next_page_id: u32,
+    had_checkpointed_free_pages: bool,
+    retired_pages: HashMap<PageId, (TableId, Lsn)>,
+) -> Result<()> {
+    // Redo may have overwritten the checkpoint's head (and its next link)
+    // with an image for a later owner. Rebuild from surviving pages and WAL
+    // retirements now that the final ownership of every page is known.
+    let mut free_pages = if had_checkpointed_free_pages {
+        disk.find_free_pages(&retired_pages)?
+    } else {
+        Vec::new()
+    };
+    for (&page_id, &(table_id, drop_lsn)) in &retired_pages {
+        let free_lsn = match disk.read_page(page_id) {
+            Ok(page) => {
+                let header = PageHeader::read_from(&page, Some(page_id))?;
+                if header.page_type == PageType::Free {
+                    header.lsn.max(drop_lsn)
+                } else if header.lsn > drop_lsn {
+                    continue;
+                } else if header.table_id == table_id {
+                    drop_lsn
+                } else {
+                    return Err(Error::CorruptPage {
+                        page_id,
+                        reason: "retired page belongs to a different table".into(),
+                    });
+                }
+            }
+            // The checksummed drop frame provides the page's retirement
+            // independently of whether a previous free-page write tore.
+            Err(Error::CorruptPage { .. }) => drop_lsn,
+            Err(error) => return Err(error),
+        };
+        free_pages.push((page_id, free_lsn));
+    }
+    free_pages.sort_unstable_by_key(|&(page_id, _)| page_id);
+    let mut free_list_head = PageId::NONE;
+    let mut rewrites = Vec::new();
+    let mut image = PageBuf::new(disk.page_size());
+    for (page_id, mut lsn) in free_pages {
+        let link_matches = disk.read_page(page_id).is_ok_and(|page| {
+            PageHeader::read_from(&page, Some(page_id)).is_ok_and(|header| {
+                header.page_type == PageType::Free
+                    && header.lsn == lsn
+                    && read_free_page_next(&page) == free_list_head
+            })
+        });
+        if !link_matches {
+            // A DropTable record already protects its retired pages. A checkpointed
+            // free page has no such redo source if recovery tears while relinking it.
+            if !retired_pages.contains_key(&page_id) {
+                image.with_mut(|buf| init_free_page(buf, page_id, free_list_head, lsn));
+                lsn = wal.append(
+                    TxnId::NONE,
+                    WalRecord::PageImage {
+                        page_id,
+                        image: image.to_vec(),
+                    },
+                )?;
+            }
+            rewrites.push((page_id, free_list_head, lsn));
+        }
+        free_list_head = page_id;
+    }
+
+    if !rewrites.is_empty() {
+        wal.flush_sync()?;
+        for (page_id, next, lsn) in rewrites {
+            image.with_mut(|buf| init_free_page(buf, page_id, next, lsn));
+            disk.write_page_prechecksummed(page_id, &image)?;
+        }
+    }
+    disk.set_alloc_state(next_page_id, free_list_head);
+    Ok(())
 }
 
 pub(crate) fn checkpoint_meta(frames: &[WalFrame]) -> Result<Option<(&[u8], MetaPageData)>> {

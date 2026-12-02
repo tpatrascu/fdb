@@ -1,0 +1,454 @@
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use fdb::{Database, DbConfig, Error, SqlResult, SqlSession, Value};
+
+static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct TestDir(PathBuf);
+
+impl TestDir {
+    fn new() -> Self {
+        let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let dir = std::env::temp_dir().join(format!("fdb_sql_query_{pid}_{id}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        Self(dir)
+    }
+
+    fn session(&self) -> SqlSession {
+        SqlSession::new(Arc::new(
+            Database::open(&self.0, DbConfig::default()).unwrap(),
+        ))
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn query_rows(result: SqlResult) -> Vec<Vec<Value>> {
+    let SqlResult::Query { rows, .. } = result else {
+        panic!("expected query result, got {result:?}");
+    };
+    rows
+}
+
+#[test]
+fn left_join_metadata_marks_null_padded_columns() {
+    let dir = TestDir::new();
+    let mut session = dir.session();
+    session
+        .execute_batch(
+            "CREATE TABLE a (a_id INT NOT NULL);
+             CREATE TABLE b (b_id INT NOT NULL);
+             INSERT INTO a VALUES (1), (2);
+             INSERT INTO b VALUES (1);",
+        )
+        .unwrap();
+
+    let SqlResult::Query { columns, rows } = session
+        .execute(
+            "SELECT a.*, b.*, b._row_id, b._weight, b.b_id + 1
+             FROM a LEFT JOIN b ON a.a_id = b.b_id ORDER BY a.a_id",
+        )
+        .unwrap()
+    else {
+        panic!("expected query result");
+    };
+    assert_eq!(
+        columns
+            .iter()
+            .map(|column| column.nullable)
+            .collect::<Vec<_>>(),
+        vec![false, true, true, true, true]
+    );
+    assert_eq!(
+        rows[1],
+        vec![
+            Value::Int32(2),
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::Null
+        ]
+    );
+
+    let SqlResult::Query { columns, .. } = session
+        .execute("SELECT * FROM a INNER JOIN b ON a.a_id = b.b_id")
+        .unwrap()
+    else {
+        panic!("expected query result");
+    };
+    assert!(columns.iter().all(|column| !column.nullable));
+}
+
+#[test]
+fn avg_accumulates_integer_values_before_converting_to_float() {
+    let dir = TestDir::new();
+    let mut session = dir.session();
+    session
+        .execute_batch(
+            "CREATE TABLE t (x BIGINT, y UINT64, z DOUBLE);
+             INSERT INTO t VALUES (9007199254740993, 18446744073709551615, 2.5),
+                                  (-9007199254740992, 18446744073709551615, 4.5),
+                                  (NULL, NULL, NULL);",
+        )
+        .unwrap();
+
+    assert_eq!(
+        query_rows(
+            session
+                .execute("SELECT AVG(x), SUM(x)::DOUBLE / COUNT(x), AVG(y), AVG(z) FROM t")
+                .unwrap()
+        ),
+        vec![vec![
+            Value::Float64(0.5),
+            Value::Float64(0.5),
+            Value::Float64(u64::MAX as f64),
+            Value::Float64(3.5),
+        ]]
+    );
+    assert_eq!(
+        query_rows(
+            session
+                .execute("SELECT AVG(x) FROM t WHERE x IS NULL")
+                .unwrap()
+        ),
+        vec![vec![Value::Null]]
+    );
+}
+
+#[test]
+fn incremental_avg_preserves_large_integer_weights_and_retractions() {
+    let dir = TestDir::new();
+    let mut session = dir.session();
+    session
+        .execute_batch(
+            "CREATE TABLE t (g INT, x BIGINT, y UINT64);
+             INSERT INTO t VALUES (1, 9007199254740993, 17);
+             CREATE MATERIALIZED VIEW v AS SELECT g, AVG(x), AVG(y) FROM t GROUP BY g;
+             INSERT INTO t VALUES (1, -9007199254740992, 11);",
+        )
+        .unwrap();
+
+    let avg = |session: &mut SqlSession| query_rows(session.execute("SELECT * FROM v").unwrap());
+    assert_eq!(
+        avg(&mut session),
+        vec![vec![
+            Value::Int32(1),
+            Value::Float64(0.5),
+            Value::Float64(14.0)
+        ]]
+    );
+
+    let db = session.db();
+    let tid = db.table_id("t").unwrap();
+    let mut txn = db.begin_txn();
+    txn.insert_weighted(
+        tid,
+        vec![Value::Int32(1), Value::Int64(2), Value::UInt64(4)],
+        2,
+    )
+    .unwrap();
+    txn.commit().unwrap();
+    assert_eq!(
+        avg(&mut session),
+        vec![vec![
+            Value::Int32(1),
+            Value::Float64(1.25),
+            Value::Float64(9.0)
+        ]]
+    );
+
+    session.execute("DELETE FROM t WHERE x = 2").unwrap();
+    assert_eq!(
+        avg(&mut session),
+        vec![vec![
+            Value::Int32(1),
+            Value::Float64(0.5),
+            Value::Float64(14.0)
+        ]]
+    );
+}
+
+#[test]
+fn incremental_avg_keeps_exact_weighted_sum_beyond_i128() {
+    let dir = TestDir::new();
+    let mut session = dir.session();
+    session
+        .execute_batch(
+            "CREATE TABLE t (g INT, x UINT64);
+             INSERT INTO t VALUES (1, 1);
+             CREATE MATERIALIZED VIEW v AS SELECT g, AVG(x) FROM t GROUP BY g;",
+        )
+        .unwrap();
+
+    let db = session.db();
+    let tid = db.table_id("t").unwrap();
+    let weight = i64::MAX - 1;
+    for i in 0..2 {
+        let mut txn = db.begin_txn();
+        txn.insert_weighted(tid, vec![Value::Int32(1), Value::UInt64(i)], -weight)
+            .unwrap();
+        txn.insert_weighted(
+            tid,
+            vec![Value::Int32(1), Value::UInt64(u64::MAX - i)],
+            weight,
+        )
+        .unwrap();
+        txn.commit().unwrap();
+    }
+
+    // Total weight is still 1. The exact weighted sum exceeds i128::MAX and rounds to 2^128.
+    assert_eq!(
+        query_rows(session.execute("SELECT * FROM v").unwrap()),
+        vec![vec![Value::Int32(1), Value::Float64(2.0_f64.powi(128))]]
+    );
+}
+
+#[test]
+fn grouped_order_by_can_sort_on_unprojected_aggregates() {
+    let dir = TestDir::new();
+    let mut session = dir.session();
+    session
+        .execute_batch(
+            "CREATE TABLE sales (dept TEXT, amount INT);
+             INSERT INTO sales VALUES ('a', 1), ('b', 4), ('b', 7), ('c', 1);",
+        )
+        .unwrap();
+
+    let SqlResult::Query { columns, rows } = session
+        .execute(
+            "SELECT dept AS d FROM sales GROUP BY dept
+             ORDER BY SUM(amount) DESC, d DESC LIMIT 2",
+        )
+        .unwrap()
+    else {
+        panic!("expected query result");
+    };
+    assert_eq!(columns.len(), 1);
+    assert_eq!(
+        rows,
+        vec![
+            vec![Value::VarChar("b".into())],
+            vec![Value::VarChar("c".into())]
+        ]
+    );
+    assert_eq!(
+        query_rows(
+            session
+                .execute("SELECT 1 FROM sales ORDER BY COUNT(*)")
+                .unwrap()
+        ),
+        vec![vec![Value::Int64(1)]]
+    );
+    assert!(matches!(
+        session.execute("SELECT DISTINCT dept FROM sales GROUP BY dept ORDER BY SUM(amount)"),
+        Err(Error::SqlPlan(_))
+    ));
+    assert_eq!(
+        query_rows(
+            session.execute("SELECT DISTINCT SUM(amount) AS total FROM sales GROUP BY dept ORDER BY SUM(amount)")
+                .unwrap()
+        ),
+        vec![vec![Value::Int64(1)], vec![Value::Int64(11)]]
+    );
+    assert!(matches!(
+        session.execute("SELECT dept FROM sales GROUP BY dept ORDER BY amount"),
+        Err(Error::SqlPlan(_))
+    ));
+    session
+        .execute_batch(
+            "CREATE TABLE winners (dept TEXT);
+             INSERT INTO winners SELECT dept FROM sales GROUP BY dept ORDER BY SUM(amount) DESC LIMIT 1;",
+        )
+        .unwrap();
+    assert_eq!(
+        query_rows(session.execute("SELECT dept FROM winners").unwrap()),
+        vec![vec![Value::VarChar("b".into())]]
+    );
+}
+
+#[test]
+fn sql_scripts_split_comments_and_quoted_semicolons() {
+    let dir = TestDir::new();
+    let mut session = dir.session();
+    let results = session
+        .execute_batch(
+            "/* don't split; \"quoted\" /* inner ; ' */ here */\r\n
+             CREATE TABLE t (x TEXT); -- '; ignored\r\n
+             INSERT INTO t VALUES ('ű;it''s ok'); /* separator ; */
+             SELECT x FROM t; /* trailing only */",
+        )
+        .unwrap();
+    assert_eq!(results.len(), 3);
+    assert_eq!(
+        query_rows(results.into_iter().last().unwrap()),
+        vec![vec![Value::VarChar("ű;it's ok".into())]]
+    );
+
+    let err = session.execute_batch("INSERT INTO t VALUES ('earlier'); /* unclosed comment");
+    assert!(matches!(err, Err(Error::SqlParse(_))));
+    assert_eq!(
+        query_rows(session.execute("SELECT COUNT(*) FROM t").unwrap()),
+        vec![vec![Value::Int64(2)]]
+    );
+}
+
+#[test]
+fn sql_cli_accepts_block_comments_around_statements_and_across_lines() {
+    let dir = TestDir::new();
+    let bin = env!("CARGO_BIN_EXE_fdb-sql");
+    let command = Command::new(bin)
+        .arg(&dir.0)
+        .args([
+            "-c",
+            "/* don't; */ CHECKPOINT /* still ' ; */; SELECT 'ok';",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        command.status.success(),
+        "{}",
+        String::from_utf8_lossy(&command.stderr)
+    );
+    assert!(String::from_utf8_lossy(&command.stdout).contains("CHECKPOINT (lsn="));
+    assert!(String::from_utf8_lossy(&command.stdout).contains("| ok "));
+
+    let mut child = Command::new(bin)
+        .arg(&dir.0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(
+        b"/* this is just a comment */\nSELECT 'first' /* do not end at ;\n nested /* ' */ and done */;\nSELECT 'second'; -- ignored ;\n"
+    ).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("| first "));
+    assert!(stdout.contains("| second "));
+}
+
+#[test]
+fn materialized_view_counts_only_non_null_argument_weights() {
+    let dir = TestDir::new();
+    let mut session = dir.session();
+    session
+        .execute_batch(
+            "CREATE TABLE t (g INT, x INT);
+             INSERT INTO t VALUES (1, NULL), (2, NULL), (2, 7);
+             CREATE MATERIALIZED VIEW counted AS
+             SELECT g, COUNT(*) AS all_rows, COUNT(x) AS valued_rows FROM t GROUP BY g;",
+        )
+        .unwrap();
+    let counts = |session: &mut SqlSession| {
+        query_rows(session.execute("SELECT * FROM counted ORDER BY g").unwrap())
+    };
+    assert_eq!(
+        counts(&mut session),
+        vec![
+            vec![Value::Int32(1), Value::Int64(1), Value::Int64(0)],
+            vec![Value::Int32(2), Value::Int64(2), Value::Int64(1)],
+        ]
+    );
+    assert!(matches!(
+        session.execute(
+            "CREATE MATERIALIZED VIEW invalid AS SELECT g, COUNT(x + 1) FROM t GROUP BY g"
+        ),
+        Err(Error::SqlPlan(_))
+    ));
+
+    let db = session.db();
+    let tid = db.table_id("t").unwrap();
+    let mut txn = db.begin_txn();
+    txn.insert_weighted(tid, vec![Value::Int32(1), Value::Int32(9)], 3)
+        .unwrap();
+    txn.commit().unwrap();
+    assert_eq!(
+        counts(&mut session)[0],
+        vec![Value::Int32(1), Value::Int64(4), Value::Int64(3)]
+    );
+
+    session
+        .execute("UPDATE t SET x = NULL WHERE x = 9")
+        .unwrap();
+    assert_eq!(
+        counts(&mut session)[0],
+        vec![Value::Int32(1), Value::Int64(4), Value::Int64(0)]
+    );
+    session.execute("DELETE FROM t WHERE g = 1").unwrap();
+    assert_eq!(
+        counts(&mut session),
+        vec![vec![Value::Int32(2), Value::Int64(2), Value::Int64(1)]]
+    );
+}
+
+#[test]
+fn materialized_view_sum_overflow_aborts_the_table_write_before_commit() {
+    let dir = TestDir::new();
+    {
+        let mut session = dir.session();
+        session
+            .execute_batch(
+                "CREATE TABLE t (g INT, x BIGINT);
+                 INSERT INTO t VALUES (1, 9223372036854775807);
+                 CREATE MATERIALIZED VIEW totals AS SELECT g, SUM(x) AS total FROM t GROUP BY g;
+                 CREATE MATERIALIZED VIEW visible AS SELECT DISTINCT x FROM t;",
+            )
+            .unwrap();
+        assert!(matches!(
+            session.execute("INSERT INTO t VALUES (1, 1)"),
+            Err(Error::SqlExec(message)) if message.contains("SUM(INT64) overflow")
+        ));
+        assert_eq!(
+            query_rows(session.execute("SELECT total FROM totals").unwrap()),
+            vec![vec![Value::Int64(i64::MAX)]]
+        );
+        assert_eq!(
+            query_rows(session.execute("SELECT x FROM visible").unwrap()),
+            vec![vec![Value::Int64(i64::MAX)]]
+        );
+        session.execute("INSERT INTO t VALUES (1, -1)").unwrap();
+        assert_eq!(
+            query_rows(session.execute("SELECT total FROM totals").unwrap()),
+            vec![vec![Value::Int64(i64::MAX - 1)]]
+        );
+    }
+
+    let mut session = dir.session();
+    assert_eq!(
+        query_rows(session.execute("SELECT x FROM t ORDER BY x").unwrap()),
+        vec![vec![Value::Int64(-1)], vec![Value::Int64(i64::MAX)]]
+    );
+}
+
+#[test]
+fn materialized_view_sum_accepts_a_commit_with_cancelling_integer_weights() {
+    let dir = TestDir::new();
+    let mut session = dir.session();
+    session
+        .execute_batch(
+            "CREATE TABLE t (g INT, x BIGINT);
+             INSERT INTO t VALUES (1, -9223372036854775803);
+             CREATE MATERIALIZED VIEW totals AS SELECT g, SUM(x) AS total FROM t GROUP BY g;
+             INSERT INTO t VALUES (1, -10), (1, 30);",
+        )
+        .unwrap();
+    assert_eq!(
+        query_rows(session.execute("SELECT total FROM totals").unwrap()),
+        vec![vec![Value::Int64(i64::MIN + 25)]]
+    );
+}

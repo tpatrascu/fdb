@@ -1,6 +1,8 @@
 //! SQL type mapping, literal/runtime coercions, ISO-8601 timestamp helpers,
 //! and batch-level Arrow `RecordBatch` extraction.
 
+use std::cmp::Ordering;
+
 use arrow_array::{
     Array, BinaryViewArray, BooleanArray, Float32Array, Float64Array, Int32Array, Int64Array,
     RecordBatch, StringViewArray, TimestampMicrosecondArray, UInt64Array,
@@ -128,7 +130,7 @@ pub fn value_data_type(v: &Value) -> Option<DataType> {
     }
 }
 
-/// Promote two numeric `DataType`s to a common type for arithmetic/comparison.
+/// Promote two numeric `DataType`s to a common type for arithmetic.
 pub fn promote_numeric_type(a: DataType, b: DataType) -> Option<DataType> {
     use DataType::*;
     match (a, b) {
@@ -144,6 +146,146 @@ pub fn promote_numeric_type(a: DataType, b: DataType) -> Option<DataType> {
         | (Float32 | Float64, Int32 | Int64 | UInt64) => Some(Float64),
         _ => None,
     }
+}
+
+/// A numeric comparison key shared by scalar comparisons and hash joins. An
+/// integral float uses the same key as the corresponding integer. Other floats
+/// retain their IEEE total-order identity, including negative zero and NaNs.
+#[derive(Clone, Copy)]
+pub(crate) enum SqlNumber {
+    Integer(i128),
+    Float(u64),
+}
+
+impl SqlNumber {
+    pub(crate) fn from_value(value: &Value) -> Option<Self> {
+        Some(match value {
+            Value::Int32(n) => Self::Integer(i128::from(*n)),
+            Value::Int64(n) => Self::Integer(i128::from(*n)),
+            Value::UInt64(n) => Self::Integer(i128::from(*n)),
+            Value::Float32(n) => Self::from_float(widen_float(*n)),
+            Value::Float64(n) => Self::from_float(*n),
+            _ => return None,
+        })
+    }
+
+    fn from_float(n: f64) -> Self {
+        if (i64::MIN as f64..U64_FLOAT_END).contains(&n)
+            && n == n.trunc()
+            && n.to_bits() != (-0.0f64).to_bits()
+        {
+            Self::Integer(n as i128)
+        } else {
+            Self::Float(n.to_bits())
+        }
+    }
+
+    pub(crate) fn cmp(self, other: Self) -> Ordering {
+        match (self, other) {
+            (Self::Integer(a), Self::Integer(b)) => a.cmp(&b),
+            (Self::Float(a), Self::Float(b)) => f64::from_bits(a).total_cmp(&f64::from_bits(b)),
+            (Self::Integer(a), Self::Float(b)) => compare_integer_float(a, f64::from_bits(b)),
+            (Self::Float(a), Self::Integer(b)) => {
+                compare_integer_float(b, f64::from_bits(a)).reverse()
+            }
+        }
+    }
+
+    pub(crate) fn canonical_value(self) -> Value {
+        match self {
+            Self::Integer(n) => match i64::try_from(n) {
+                Ok(n) => Value::Int64(n),
+                Err(_) => Value::UInt64(n as u64),
+            },
+            Self::Float(bits) => Value::Float64(f64::from_bits(bits)),
+        }
+    }
+}
+
+const U64_FLOAT_END: f64 = 18_446_744_073_709_551_616.0;
+
+fn widen_float(n: f32) -> f64 {
+    if n.is_nan() {
+        // A hardware cast can quiet signaling NaNs. Preserve the sign and payload
+        // so comparison and hashing keep the same total ordering for Float32 keys.
+        let bits = u64::from(n.to_bits());
+        let sign = (bits & 0x8000_0000) << 32;
+        let payload = (bits & 0x007f_ffff) << 29;
+        f64::from_bits(sign | f64::INFINITY.to_bits() | payload)
+    } else {
+        f64::from(n)
+    }
+}
+
+fn float32_comparison_pivot(n: f64) -> f32 {
+    if n.is_nan() {
+        let bits = n.to_bits();
+        let sign = (bits >> 32) as u32 & 0x8000_0000;
+        // Reverse the widening transform, rounding the payload down so the
+        // result is at most one Float32 comparison boundary away.
+        let payload = (bits >> 29) as u32 & 0x007f_ffff;
+        f32::from_bits(sign | f32::INFINITY.to_bits() | payload)
+    } else {
+        n as f32
+    }
+}
+
+fn compare_integer_float(integer: i128, float: f64) -> Ordering {
+    if float < i64::MIN as f64 || (float.is_nan() && float.is_sign_negative()) {
+        return Ordering::Greater;
+    }
+    if float >= U64_FLOAT_END || float.is_nan() {
+        return Ordering::Less;
+    }
+    // At this point the float is finite and in range. Compare the integral
+    // part first to avoid rounding large integers to floating point.
+    let truncated = float as i128;
+    integer
+        .cmp(&truncated)
+        .then_with(|| (truncated as f64).total_cmp(&float))
+}
+
+/// Choose an exact or adjacent representable boundary for a typed numeric
+/// column. The ordering tells callers how to adjust a comparison at that pivot.
+pub(crate) fn numeric_comparison_pivot(
+    value: &Value,
+    target: DataType,
+) -> Option<(Value, Ordering)> {
+    use DataType::*;
+
+    let number = SqlNumber::from_value(value)?;
+    let pivot = match (number, target) {
+        (SqlNumber::Integer(n), Int32) => {
+            Value::Int32(n.clamp(i128::from(i32::MIN), i128::from(i32::MAX)) as i32)
+        }
+        (SqlNumber::Integer(n), Int64) => {
+            Value::Int64(n.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64)
+        }
+        (SqlNumber::Integer(n), UInt64) => Value::UInt64(n.clamp(0, i128::from(u64::MAX)) as u64),
+        (SqlNumber::Integer(n), Float32) => Value::Float32(n as f32),
+        (SqlNumber::Integer(n), Float64) => Value::Float64(n as f64),
+        (SqlNumber::Float(bits), ty) => {
+            let n = f64::from_bits(bits);
+            // Saturation is intentional for comparison boundaries outside a
+            // column's range. NaNs sort outside the integer range too.
+            let integer_pivot = if n.is_nan() {
+                f64::INFINITY.copysign(n)
+            } else {
+                n
+            };
+            match ty {
+                Int32 => Value::Int32(integer_pivot as i32),
+                Int64 => Value::Int64(integer_pivot as i64),
+                UInt64 => Value::UInt64(integer_pivot as u64),
+                Float32 => Value::Float32(float32_comparison_pivot(n)),
+                Float64 => Value::Float64(n),
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    let order = SqlNumber::from_value(&pivot)?.cmp(number);
+    Some((pivot, order))
 }
 
 /// Implicitly coerce a `Value` to `target` (e.g., for `INSERT`, `UPDATE`, `CAST`, or literals).
@@ -195,12 +337,13 @@ pub fn coerce_value(val: Value, target: DataType) -> Result<Value> {
 
         // Float conversions
         (Value::Float32(x), DataType::Float64) => Ok(Value::Float64(f64::from(x))),
-        (Value::Float32(x), DataType::Int32) => Ok(Value::Int32(x as i32)),
-        (Value::Float32(x), DataType::Int64) => Ok(Value::Int64(x as i64)),
+        (Value::Float32(x), ty @ (DataType::Int32 | DataType::Int64 | DataType::UInt64)) => {
+            float_to_integer(f64::from(x), ty)
+        }
         (Value::Float64(x), DataType::Float32) => Ok(Value::Float32(x as f32)),
-        (Value::Float64(x), DataType::Int32) => Ok(Value::Int32(x as i32)),
-        (Value::Float64(x), DataType::Int64) => Ok(Value::Int64(x as i64)),
-        (Value::Float64(x), DataType::UInt64) if x >= 0.0 => Ok(Value::UInt64(x as u64)),
+        (Value::Float64(x), ty @ (DataType::Int32 | DataType::Int64 | DataType::UInt64)) => {
+            float_to_integer(x, ty)
+        }
 
         // Timestamp <-> Int64
         (Value::Timestamp(x), DataType::Int64) => Ok(Value::Int64(x)),
@@ -253,6 +396,25 @@ pub fn coerce_value(val: Value, target: DataType) -> Result<Value> {
     }
 }
 
+fn float_to_integer(value: f64, target: DataType) -> Result<Value> {
+    let truncated = value.trunc();
+    match target {
+        DataType::Int32 if (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&truncated) => {
+            Ok(Value::Int32(truncated as i32))
+        }
+        DataType::Int64 if (i64::MIN as f64..-(i64::MIN as f64)).contains(&truncated) => {
+            Ok(Value::Int64(truncated as i64))
+        }
+        DataType::UInt64 if (0.0..U64_FLOAT_END).contains(&value) => {
+            Ok(Value::UInt64(truncated as u64))
+        }
+        _ => Err(Error::SqlExec(format!(
+            "float {value} out of range for {}",
+            target.name()
+        ))),
+    }
+}
+
 /// Parse an ISO-8601 timestamp (`YYYY-MM-DD[T| ]HH:MM:SS[.ffffff][Z]`) or raw microsecond integer
 /// into microseconds since Unix epoch.
 pub fn parse_timestamp_micros(input: &str) -> Result<i64> {
@@ -284,7 +446,14 @@ pub fn parse_timestamp_micros(input: &str) -> Result<i64> {
     let day: u32 = date_fields[2]
         .parse()
         .map_err(|_| Error::SqlExec(format!("invalid day in TIMESTAMP '{input}'")))?;
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days_in_month = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => 28 + u32::from(leap),
+        _ => 0,
+    };
+    if !(1..=days_in_month).contains(&day) {
         return Err(Error::SqlExec(format!(
             "invalid date in TIMESTAMP '{input}'"
         )));
@@ -339,21 +508,23 @@ pub fn parse_timestamp_micros(input: &str) -> Result<i64> {
         (0, 0, 0, 0)
     };
 
-    let days = days_from_civil(year, month, day);
-    let secs = days * 86_400 + i64::from(hour) * 3_600 + i64::from(minute) * 60 + i64::from(second);
-    Ok(secs * 1_000_000 + i64::from(micros))
+    let days = days_from_civil(i128::from(year), month, day);
+    let secs =
+        days * 86_400 + i128::from(hour) * 3_600 + i128::from(minute) * 60 + i128::from(second);
+    i64::try_from(secs * 1_000_000 + i128::from(micros))
+        .map_err(|_| Error::SqlExec(format!("TIMESTAMP '{input}' out of range")))
 }
 
 /// Howard Hinnant's proleptic Gregorian `days_from_civil` (days since 1970-01-01).
-fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
-    let y = y - i64::from(m <= 2);
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = (y - era * 400) as u64;
-    let m = u64::from(m);
-    let d = u64::from(d);
+fn days_from_civil(y: i128, m: u32, d: u32) -> i128 {
+    let y = y - i128::from(m <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let m = i128::from(m);
+    let d = i128::from(d);
     let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + (doe as i64) - 719_468
+    era * 146_097 + doe - 719_468
 }
 
 /// Inverse of `days_from_civil`: `(year, month, day)` from days since 1970-01-01.

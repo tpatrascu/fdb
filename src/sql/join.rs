@@ -1,12 +1,13 @@
 //! Synchronous Hash Join and Nested-Loop Join operators with SQL NULL-key semantics
-//! and numeric join-key promotion.
+//! and exact numeric join keys.
 
+use std::cmp::Ordering;
 use std::collections::HashMap;
 
 use crate::error::Result;
 use crate::sql::binder::JoinKind;
-use crate::sql::expr::{BoundExpr, eval_expr, eval_predicate};
-use crate::sql::types::{coerce_value, promote_numeric_type, value_data_type};
+use crate::sql::expr::{BoundExpr, eval_expr, eval_predicate, sql_compare};
+use crate::sql::types::{SqlNumber, value_data_type};
 use crate::types::{DataType, OrdValue, Value};
 
 #[allow(clippy::too_many_arguments)]
@@ -21,67 +22,60 @@ pub fn execute_hash_join(
     residual_on: Option<&BoundExpr>,
     params: &[Value],
 ) -> Result<Vec<Vec<Value>>> {
-    // Determine common key types when left & right key types differ (e.g. INT64 = UINT64).
-    let key_targets: Vec<Option<DataType>> = left_keys
-        .iter()
-        .zip(right_keys.iter())
-        .map(|(lk, rk)| match (lk.inferred_type(), rk.inferred_type()) {
-            (Some(a), Some(b)) if a != b => promote_numeric_type(a, b),
-            (Some(a), Some(_)) => Some(a),
-            _ => None,
-        })
-        .collect();
-
-    // Build hash table over right side (skip rows with any NULL key since NULL != NULL).
     let mut hash_table: HashMap<Vec<OrdValue>, Vec<usize>> =
         HashMap::with_capacity(right_rows.len());
+    let mut right_families = None;
+    let mut mixed_families = false;
     for (r_idx, r_row) in right_rows.iter().enumerate() {
         let mut key = Vec::with_capacity(right_keys.len());
-        let mut has_null = false;
-        for (k_expr, target_ty) in right_keys.iter().zip(&key_targets) {
-            let v = eval_expr(k_expr, r_row, params)?;
-            if matches!(v, Value::Null) {
-                has_null = true;
-                break;
-            }
-            let normalized = normalize_join_key(v, *target_ty)?;
-            key.push(OrdValue(normalized));
-        }
-        if !has_null {
+        if evaluate_hash_key(&mut key, right_keys, r_row, params)? {
+            let families = right_families.get_or_insert_with(|| {
+                key.iter()
+                    .map(|value| key_family(&value.0))
+                    .collect::<Vec<_>>()
+            });
+            mixed_families |= !has_families(&key, families);
             hash_table.entry(key).or_default().push(r_idx);
         }
     }
 
     let mut out = Vec::new();
     let mut probe_key = Vec::with_capacity(left_keys.len());
+    let mut scalar_matches = Vec::new();
 
     for l_row in left_rows {
-        probe_key.clear();
-        let mut has_null = false;
-        for (k_expr, target_ty) in left_keys.iter().zip(&key_targets) {
-            let v = eval_expr(k_expr, &l_row, params)?;
-            if matches!(v, Value::Null) {
-                has_null = true;
-                break;
-            }
-            let normalized = normalize_join_key(v, *target_ty)?;
-            probe_key.push(OrdValue(normalized));
-        }
-
-        let mut matched_any = false;
-        if !has_null && let Some(matches) = hash_table.get(&probe_key) {
-            for &r_idx in matches {
-                let mut combined = Vec::with_capacity(l_row.len() + right_width);
-                combined.extend_from_slice(&l_row);
-                combined.extend_from_slice(&right_rows[r_idx]);
-                let ok = match residual_on {
-                    Some(pred) => eval_predicate(pred, &combined, params)?,
-                    None => true,
-                };
-                if ok {
-                    matched_any = true;
-                    out.push(combined);
+        let matches: &[usize] = if !evaluate_hash_key(&mut probe_key, left_keys, &l_row, params)? {
+            &[]
+        } else if mixed_families
+            || right_families
+                .as_ref()
+                .is_some_and(|families| !has_families(&probe_key, families))
+        {
+            // A runtime key can have different types across rows, such as a
+            // CASE returning either a timestamp or a string. In this case SQL
+            // comparisons may coerce or reject a pair that a hash lookup misses.
+            scalar_matches.clear();
+            for (r_idx, r_row) in right_rows.iter().enumerate() {
+                if keys_match(&probe_key, right_keys, r_row, params)? {
+                    scalar_matches.push(r_idx);
                 }
+            }
+            scalar_matches.as_slice()
+        } else {
+            hash_table.get(&probe_key).map_or(&[], Vec::as_slice)
+        };
+        let mut matched_any = false;
+        for &r_idx in matches {
+            let mut combined = Vec::with_capacity(l_row.len() + right_width);
+            combined.extend_from_slice(&l_row);
+            combined.extend_from_slice(&right_rows[r_idx]);
+            let ok = match residual_on {
+                Some(pred) => eval_predicate(pred, &combined, params)?,
+                None => true,
+            };
+            if ok {
+                matched_any = true;
+                out.push(combined);
             }
         }
 
@@ -132,9 +126,58 @@ pub fn execute_nested_loop_join(
     Ok(out)
 }
 
-fn normalize_join_key(v: Value, target_ty: Option<DataType>) -> Result<Value> {
-    match target_ty {
-        Some(t) if value_data_type(&v) != Some(t) => coerce_value(v, t),
-        _ => Ok(v),
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KeyFamily {
+    Numeric,
+    Other(DataType),
+}
+
+fn key_family(value: &Value) -> KeyFamily {
+    match value {
+        Value::Int32(_)
+        | Value::Int64(_)
+        | Value::UInt64(_)
+        | Value::Float32(_)
+        | Value::Float64(_) => KeyFamily::Numeric,
+        other => KeyFamily::Other(value_data_type(other).expect("join keys exclude NULL")),
     }
+}
+
+fn has_families(key: &[OrdValue], expected: &[KeyFamily]) -> bool {
+    key.iter()
+        .zip(expected)
+        .all(|(value, family)| key_family(&value.0) == *family)
+}
+
+fn evaluate_hash_key(
+    key: &mut Vec<OrdValue>,
+    expressions: &[BoundExpr],
+    row: &[Value],
+    params: &[Value],
+) -> Result<bool> {
+    key.clear();
+    for expr in expressions {
+        let value = eval_expr(expr, row, params)?;
+        if matches!(value, Value::Null) {
+            return Ok(false);
+        }
+        let normalized = SqlNumber::from_value(&value).map_or(value, SqlNumber::canonical_value);
+        key.push(OrdValue(normalized));
+    }
+    Ok(true)
+}
+
+fn keys_match(
+    probe_key: &[OrdValue],
+    right_keys: &[BoundExpr],
+    right_row: &[Value],
+    params: &[Value],
+) -> Result<bool> {
+    for (left_key, right_expr) in probe_key.iter().zip(right_keys) {
+        let right_key = eval_expr(right_expr, right_row, params)?;
+        if sql_compare(&left_key.0, &right_key)? != Some(Ordering::Equal) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }

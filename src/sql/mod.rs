@@ -16,7 +16,7 @@ use std::sync::Arc;
 use crate::db::{Database, OwnedTransaction};
 use crate::error::{Error, Result};
 use crate::sql::binder::{parse_and_bind, parse_sql_statements};
-use crate::sql::executor::execute_plan;
+use crate::sql::executor::{execute_plan, prepared_view};
 use crate::sql::planner::{PreparedStatement, plan_statement};
 use crate::sql::types::{ColumnMeta, format_value};
 use crate::types::Value;
@@ -93,16 +93,27 @@ impl SqlSession {
     /// Parse, bind, and plan a SQL statement once for repeated zero-replan execution.
     pub fn prepare(&self, sql: &str) -> Result<PreparedStatement> {
         let bound = parse_and_bind(&self.db, sql)?;
-        plan_statement(bound)
+        let mut statement = plan_statement(bound)?;
+        statement.database = Some(Arc::downgrade(&self.db));
+        Ok(statement)
     }
 
     /// Execute a previously prepared statement with positional parameters (`$1`, `$2`, ...).
-    /// Fails cleanly if any referenced table's schema changed or was dropped since `prepare`.
+    /// Fails if a referenced table's schema changed, or a referenced table or view was dropped.
     pub fn execute_prepared(
         &mut self,
         stmt: &PreparedStatement,
         params: &[Value],
     ) -> Result<SqlResult> {
+        if stmt
+            .database
+            .as_ref()
+            .is_some_and(|db| db.as_ptr() != Arc::as_ptr(&self.db))
+        {
+            return Err(Error::SqlExec(
+                "prepared statement belongs to a different database handle".into(),
+            ));
+        }
         for &(tid, expected_ver) in &stmt.schema_stamps {
             let schema = self.db.table_schema(tid).map_err(|_| {
                 Error::SqlExec(format!(
@@ -116,6 +127,9 @@ impl SqlSession {
                     schema.name, expected_ver, schema.version
                 )));
             }
+        }
+        for (name, registration_id) in &stmt.view_stamps {
+            prepared_view(&self.db, name, *registration_id)?;
         }
         execute_plan(&self.db, &mut self.active_txn, &stmt.plan, params)
     }

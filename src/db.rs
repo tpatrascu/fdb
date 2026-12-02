@@ -11,11 +11,13 @@ use std::sync::{Arc, Mutex, RwLock};
 use arrow_array::{Int64Array, RecordBatch};
 
 use crate::btree::{
-    TableHandle, VacuumStats, add_weight, delete_row, free_table_pages, init_empty_table_root,
+    TableHandle, VacuumStats, add_weight, collect_table_pages, delete_row, init_empty_table_root,
     insert_row, point_get, undo_row, update_row, vacuum_table,
 };
 use crate::dbsp::operator::AggSpec;
-use crate::dbsp::view::{DistinctView, GroupByView, JoinView, RegisteredView, ViewRegistry};
+use crate::dbsp::view::{
+    DistinctView, GroupByView, JoinKeyTransform, JoinView, RegisteredView, ViewRegistry,
+};
 use crate::dbsp::zset::ArrowZSetBatch;
 use crate::error::{Error, Result};
 use crate::exec::{
@@ -73,6 +75,7 @@ pub struct DatabaseStats {
 
 struct CatalogState {
     next_table_id: u32,
+    incomplete_drop: Option<TableId>,
     tables_by_id: HashMap<TableId, Arc<TableHandle>>,
     table_ids_by_name: HashMap<String, TableId>,
 }
@@ -159,7 +162,9 @@ impl Database {
 
         let mut tables_by_id = HashMap::new();
         let mut table_ids_by_name = HashMap::new();
-        let mut max_tid = meta.next_table_id;
+        let mut max_tid = recovery_opt
+            .as_ref()
+            .map_or(meta.next_table_id, |recovery| recovery.next_table_id);
 
         for entry in catalog_data.tables {
             let tid = entry.schema.table_id;
@@ -187,6 +192,7 @@ impl Database {
             txn_mgr,
             catalog: RwLock::new(CatalogState {
                 next_table_id: max_tid,
+                incomplete_drop: None,
                 tables_by_id,
                 table_ids_by_name,
             }),
@@ -248,7 +254,10 @@ impl Database {
         let table_id = {
             let mut cat = self.catalog.write().unwrap();
             let tid = TableId(cat.next_table_id);
-            cat.next_table_id += 1;
+            cat.next_table_id = cat
+                .next_table_id
+                .checked_add(1)
+                .ok_or_else(|| Error::InvalidSchema("table IDs have been exhausted".into()))?;
             tid
         };
 
@@ -342,7 +351,9 @@ impl Database {
     /// Drop a table, persist the updated catalog, and reclaim its B+ tree and overflow pages.
     /// Rejects dropping while any transaction is active or while DBSP materialized views depend on it.
     pub fn drop_table(&self, name: &str) -> Result<()> {
-        let _checkpoint = self.checkpoint_gate.read().unwrap();
+        // Exclude transaction admission, commits and abort cleanup, as well as
+        // standalone scans and maintenance, through physical reclamation.
+        let _checkpoint = self.checkpoint_gate.write().unwrap();
         let _commit_order = self.commit_order_lock.lock().unwrap();
         let _persist = self.catalog_persist_lock.lock().unwrap();
         if self.txn_mgr.has_active_txns() {
@@ -350,21 +361,39 @@ impl Database {
                 "cannot drop table '{name}' while transactions are active"
             )));
         }
+        if let Some(table_id) = self.catalog.read().unwrap().incomplete_drop {
+            return Err(Error::RecoveryRequired(table_id));
+        }
         let table_id = self.table_id(name)?;
         if self.views.has_views_for_table(table_id) {
             return Err(Error::SqlExec(format!(
                 "cannot drop table '{name}' because materialized views depend on it"
             )));
         }
-        let handle = {
-            let mut cat = self.catalog.write().unwrap();
-            cat.table_ids_by_name.remove(name);
-            cat.tables_by_id
-                .remove(&table_id)
-                .ok_or(Error::TableIdNotFound(table_id))?
-        };
-        let lsn = self.persist_catalog_locked()?;
-        free_table_pages(&self.bp, &handle, lsn)?;
+        let handle = self.get_table_handle(table_id)?;
+        let pages = collect_table_pages(&self.bp, &handle)?;
+        let catalog_page = self.catalog_page(Some(table_id))?;
+        let lsn = self.bp.free_pages_with_wal(&pages, || {
+            {
+                let mut cat = self.catalog.write().unwrap();
+                // A failed append or fsync can leave an intact DROP in the WAL.
+                // Keep the table inaccessible and preserve the log until reopen
+                // if publication or reclamation does not complete.
+                cat.incomplete_drop = Some(table_id);
+                cat.table_ids_by_name.remove(name);
+                cat.tables_by_id.remove(&table_id);
+            }
+            self.wal.append(
+                TxnId::NONE,
+                WalRecord::DropTable {
+                    table_id,
+                    pages: pages.clone(),
+                    catalog_image: catalog_page.to_vec(),
+                },
+            )
+        })?;
+        self.install_catalog_page(catalog_page, lsn)?;
+        self.catalog.write().unwrap().incomplete_drop = None;
         Ok(())
     }
 
@@ -379,14 +408,6 @@ impl Database {
     pub fn drop_view(&self, name: &str) -> bool {
         let _commit_order = self.commit_order_lock.lock().unwrap();
         self.views.drop_view(name)
-    }
-
-    pub(crate) fn set_view_column_names(&self, name: impl Into<String>, cols: Vec<String>) {
-        self.views.set_sql_column_names(name, cols);
-    }
-
-    pub(crate) fn view_column_names(&self, name: &str) -> Option<Vec<String>> {
-        self.views.sql_column_names(name)
     }
 
     fn get_table_handle(&self, table_id: TableId) -> Result<Arc<TableHandle>> {
@@ -405,11 +426,15 @@ impl Database {
         Ok(())
     }
 
-    fn persist_catalog_locked(&self) -> Result<Lsn> {
+    fn catalog_page(&self, excluding: Option<TableId>) -> Result<PageBuf> {
         let entries = {
             let cat = self.catalog.read().unwrap();
             let mut v = Vec::with_capacity(cat.tables_by_id.len());
-            for handle in cat.tables_by_id.values() {
+            for handle in cat
+                .tables_by_id
+                .values()
+                .filter(|h| Some(h.table_id) != excluding)
+            {
                 v.push(TableCatalogEntry {
                     schema: handle.schema_snapshot(),
                     root_page_id: handle.root_page(),
@@ -427,7 +452,11 @@ impl Database {
         };
         let mut buf = PageBuf::new(self.config.page_size);
         buf.with_mut(|b| cat_data.write_to(b))?;
+        Ok(buf)
+    }
 
+    fn persist_catalog_locked(&self) -> Result<Lsn> {
+        let buf = self.catalog_page(None)?;
         let lsn = self.wal.append(
             TxnId::NONE,
             WalRecord::PageImage {
@@ -435,13 +464,17 @@ impl Database {
                 image: buf.as_slice().to_vec(),
             },
         )?;
+        self.install_catalog_page(buf, lsn)?;
+        self.wal.flush_up_to(lsn)?;
+        Ok(lsn)
+    }
+
+    fn install_catalog_page(&self, mut buf: PageBuf, lsn: Lsn) -> Result<()> {
         buf.with_mut(|b| {
             PageHeader::write_lsn(b, lsn);
             stamp_page_checksum(b);
         });
-        self.bp.replace_page(PageId::CATALOG, buf, lsn)?;
-        self.wal.flush_up_to(lsn)?;
-        Ok(lsn)
+        self.bp.replace_page(PageId::CATALOG, buf, lsn)
     }
 
     /// Begin a Snapshot Isolation read/write transaction borrowed from `&self`.
@@ -473,6 +506,7 @@ impl Database {
         projection: Option<&[usize]>,
         include_row_id: bool,
     ) -> Result<Vec<ArrowZSetBatch>> {
+        let _checkpoint = self.checkpoint_gate.read().unwrap();
         let handle = self.get_table_handle(table_id)?;
         diff_zset_batches(
             &self.bp,
@@ -487,6 +521,17 @@ impl Database {
 
     /// Extract a historical point-in-time table snapshot at `at_ts` as columnar `ArrowZSetBatch`es.
     pub fn snapshot_zset(
+        &self,
+        table_id: TableId,
+        at_ts: u64,
+        projection: Option<&[usize]>,
+        include_row_id: bool,
+    ) -> Result<Vec<ArrowZSetBatch>> {
+        let _checkpoint = self.checkpoint_gate.read().unwrap();
+        self.snapshot_zset_locked(table_id, at_ts, projection, include_row_id)
+    }
+
+    fn snapshot_zset_locked(
         &self,
         table_id: TableId,
         at_ts: u64,
@@ -533,7 +578,7 @@ impl Database {
         table_id: TableId,
         predicate: Option<&ColumnPredicate>,
         columns: impl IntoIterator<Item = usize>,
-    ) -> Result<()> {
+    ) -> Result<TableSchema> {
         let schema = self.table_schema(table_id)?;
         for column in columns {
             if column >= schema.columns.len() {
@@ -546,7 +591,7 @@ impl Database {
             let empty = RecordBatch::new_empty(schema.to_arrow_schema(None, false, false));
             predicate.eval(&empty)?;
         }
-        Ok(())
+        Ok(schema)
     }
 
     /// Register and seed a live DBSP Incremental Distinct Materialized View.
@@ -557,16 +602,40 @@ impl Database {
         predicate: Option<ColumnPredicate>,
         projection: Option<Vec<usize>>,
     ) -> Result<Arc<DistinctView>> {
+        self.register_distinct_view_with_names(name, table_id, predicate, projection, None)
+    }
+
+    pub(crate) fn register_distinct_view_with_names(
+        &self,
+        name: impl Into<String>,
+        table_id: TableId,
+        predicate: Option<ColumnPredicate>,
+        projection: Option<Vec<usize>>,
+        column_names: Option<Vec<String>>,
+    ) -> Result<Arc<DistinctView>> {
+        let _checkpoint = self.checkpoint_gate.read().unwrap();
         let _commit_lock = self.commit_order_lock.lock().unwrap();
-        self.validate_view(
+        let schema = self.validate_view(
             table_id,
             predicate.as_ref(),
             projection.iter().flatten().copied(),
         )?;
-        let view = Arc::new(DistinctView::new(name, table_id, predicate, projection));
+        let mut view = DistinctView::new(name, table_id, predicate, projection);
+        if view.projection.is_none() {
+            view.full_projection = Some((0..schema.columns.len()).collect());
+        }
+        if let (Some(names), Some(projection)) = (&column_names, view.bound_projection())
+            && names.len() != projection.len()
+        {
+            return Err(Error::SqlExec(
+                "source schema changed while creating the materialized view".into(),
+            ));
+        }
+        view.sql_column_names = column_names;
+        let view = Arc::new(view);
         let cur_ts = self.latest_commit_ts();
         if cur_ts > 0 {
-            for batch in self.snapshot_zset(table_id, cur_ts, None, false)? {
+            for batch in self.snapshot_zset_locked(table_id, cur_ts, None, false)? {
                 view.apply_delta(&batch)?;
             }
         }
@@ -583,28 +652,32 @@ impl Database {
         group_cols: Vec<usize>,
         specs: Vec<AggSpec>,
     ) -> Result<Arc<GroupByView>> {
+        self.register_group_by_view_with_names(name, table_id, predicate, group_cols, specs, None)
+    }
+
+    pub(crate) fn register_group_by_view_with_names(
+        &self,
+        name: impl Into<String>,
+        table_id: TableId,
+        predicate: Option<ColumnPredicate>,
+        group_cols: Vec<usize>,
+        specs: Vec<AggSpec>,
+        column_names: Option<Vec<String>>,
+    ) -> Result<Arc<GroupByView>> {
+        let _checkpoint = self.checkpoint_gate.read().unwrap();
         let _commit_lock = self.commit_order_lock.lock().unwrap();
-        let aggregate_columns = specs.iter().filter_map(|spec| match *spec {
-            AggSpec::Count => None,
-            AggSpec::SumI64 { col }
-            | AggSpec::SumF64 { col }
-            | AggSpec::AvgF64 { col }
-            | AggSpec::Min { col }
-            | AggSpec::Max { col } => Some(col),
-        });
+        let aggregate_columns = specs.iter().filter_map(AggSpec::column);
         self.validate_view(
             table_id,
             predicate.as_ref(),
             group_cols.iter().copied().chain(aggregate_columns),
         )?;
-        let view = Arc::new(GroupByView::new(
-            name, table_id, predicate, group_cols, specs,
-        ));
+        let mut view = GroupByView::new(name, table_id, predicate, group_cols, specs);
+        view.sql_column_names = column_names;
+        let view = Arc::new(view);
         let cur_ts = self.latest_commit_ts();
         if cur_ts > 0 {
-            for batch in self.snapshot_zset(table_id, cur_ts, None, false)? {
-                view.apply_delta(&batch)?;
-            }
+            view.apply_batches(&self.snapshot_zset_locked(table_id, cur_ts, None, false)?)?;
         }
         self.views.register_group_by(Arc::clone(&view));
         Ok(view)
@@ -619,22 +692,56 @@ impl Database {
         right_table_id: TableId,
         right_key_col: usize,
     ) -> Result<Arc<JoinView>> {
+        self.register_join_view_with_names(
+            name,
+            (left_table_id, left_key_col),
+            (right_table_id, right_key_col),
+            None,
+            None,
+        )
+    }
+
+    pub(crate) fn register_join_view_with_names(
+        &self,
+        name: impl Into<String>,
+        left: (TableId, usize),
+        right: (TableId, usize),
+        column_names: Option<Vec<String>>,
+        map_key: Option<JoinKeyTransform>,
+    ) -> Result<Arc<JoinView>> {
+        let _checkpoint = self.checkpoint_gate.read().unwrap();
         let _commit_lock = self.commit_order_lock.lock().unwrap();
-        self.validate_view(left_table_id, None, [left_key_col])?;
-        self.validate_view(right_table_id, None, [right_key_col])?;
-        let view = Arc::new(JoinView::new(
+        let (left_table_id, left_key_col) = left;
+        let (right_table_id, right_key_col) = right;
+        let left_schema = self.validate_view(left_table_id, None, [left_key_col])?;
+        let right_schema = self.validate_view(right_table_id, None, [right_key_col])?;
+        if let Some(names) = &column_names
+            && names.len() != left_schema.columns.len() + right_schema.columns.len()
+        {
+            return Err(Error::SqlExec(
+                "source schema changed while creating the materialized view".into(),
+            ));
+        }
+        let mut view = JoinView::new(
             name,
             left_table_id,
             left_key_col,
             right_table_id,
             right_key_col,
-        ));
+        );
+        view.source_projections = Some([
+            (0..left_schema.columns.len()).collect(),
+            (0..right_schema.columns.len()).collect(),
+        ]);
+        view.sql_column_names = column_names;
+        view.map_key = map_key;
+        let view = Arc::new(view);
         let cur_ts = self.latest_commit_ts();
         if cur_ts > 0 {
-            for batch in self.snapshot_zset(left_table_id, cur_ts, None, false)? {
+            for batch in self.snapshot_zset_locked(left_table_id, cur_ts, None, false)? {
                 view.apply_deltas(Some(&batch), None)?;
             }
-            for batch in self.snapshot_zset(right_table_id, cur_ts, None, false)? {
+            for batch in self.snapshot_zset_locked(right_table_id, cur_ts, None, false)? {
                 view.apply_deltas(None, Some(&batch))?;
             }
         }
@@ -653,8 +760,14 @@ impl Database {
     /// and truncate old WAL frames when no active transactions are in-flight.
     pub fn checkpoint(&self) -> Result<Lsn> {
         let _checkpoint = self.checkpoint_gate.write().unwrap();
-        for table in self.catalog.read().unwrap().tables_by_id.values() {
-            table.ensure_structure_ready()?;
+        {
+            let catalog = self.catalog.read().unwrap();
+            if let Some(table_id) = catalog.incomplete_drop {
+                return Err(Error::RecoveryRequired(table_id));
+            }
+            for table in catalog.tables_by_id.values() {
+                table.ensure_structure_ready()?;
+            }
         }
         self.persist_catalog()?;
         self.wal.flush_sync()?;
@@ -1023,13 +1136,11 @@ impl TxnState {
             let batch = ArrowZSetBatch::from_weighted_rows(&schema, &rows)?;
             arrow_deltas.insert(tid, batch);
         }
-        let prepared = db.views.prepare_commit_deltas(&arrow_deltas)?;
-        let (commit_ts, _lsn) = db.txn_mgr.commit(self.snapshot.own_txn_id, &db.wal)?;
-        self.finished = true;
-        for delta in prepared {
-            delta.apply();
-        }
-        Ok(commit_ts)
+        db.views.commit_deltas(&arrow_deltas, || {
+            let (commit_ts, _lsn) = db.txn_mgr.commit(self.snapshot.own_txn_id, &db.wal)?;
+            self.finished = true;
+            Ok(commit_ts)
+        })
     }
 
     fn abort_internal(&mut self, db: &Database) -> Result<()> {
@@ -1202,6 +1313,25 @@ pub struct OwnedTransaction {
 }
 
 impl OwnedTransaction {
+    pub(crate) fn ensure_active(&self) -> Result<()> {
+        self.inner.ensure_active()
+    }
+
+    pub(crate) fn write_statement<T>(
+        &mut self,
+        execute: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        let delta_count = |txn: &TxnState| txn.pending_deltas.values().map(Vec::len).sum::<usize>();
+        let before = delta_count(&self.inner);
+        let result = execute(self);
+        // Every successful row mutation has a pending delta, including repeated
+        // writes to the same RowId. An incomplete storage write marks itself.
+        if result.is_err() && delta_count(&self.inner) != before {
+            self.inner.abort_only = true;
+        }
+        result
+    }
+
     #[inline]
     pub fn txn_id(&self) -> TxnId {
         self.inner.snapshot.own_txn_id
@@ -1341,5 +1471,70 @@ impl Drop for OwnedTransaction {
         if !self.inner.finished {
             let _ = self.inner.abort_internal(&self.db);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pinned_root_rejects_drop_before_logging_or_changing_catalog() {
+        let dir = std::env::temp_dir().join(format!("fdb_drop_preflight_{}", std::process::id()));
+        let db = Database::open(&dir, DbConfig::default()).unwrap();
+        let table_id = db
+            .create_table(
+                "items",
+                vec![ColumnDef::new("x", crate::DataType::Int32, false)],
+            )
+            .unwrap();
+        let root = db.get_table_handle(table_id).unwrap().root_page();
+        let pin = db.bp.fetch_read(root).unwrap();
+        let before = db.wal.current_lsn();
+        assert!(matches!(db.drop_table("items"), Err(Error::PagePinned(id)) if id == root));
+        assert_eq!(db.table_id("items").unwrap(), table_id);
+        assert_eq!(db.wal.current_lsn(), before);
+        drop(pin);
+        db.drop_table("items").unwrap();
+        db.checkpoint().unwrap();
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn drop_excludes_transaction_admission_until_catalog_removal() {
+        let dir = std::env::temp_dir().join(format!("fdb_drop_admission_{}", std::process::id()));
+        let db = Database::open(&dir, DbConfig::default()).unwrap();
+        db.create_table(
+            "items",
+            vec![ColumnDef::new("x", crate::DataType::Int32, false)],
+        )
+        .unwrap();
+
+        let excludes_admission = std::thread::scope(|scope| {
+            // Park DROP before the catalog write, with its transaction check underneath
+            // the admission gate. That is the interval in which the old shared gate
+            // allowed either begin method to register a new transaction.
+            let catalog = db.catalog.read().unwrap();
+            let dropper = scope.spawn(|| db.drop_table("items"));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let mut drop_started = false;
+            while std::time::Instant::now() < deadline {
+                if db.catalog_persist_lock.try_lock().is_err() {
+                    drop_started = true;
+                    break;
+                }
+                std::thread::yield_now();
+            }
+            let excludes_admission = db.checkpoint_gate.try_read().is_err();
+            drop(catalog);
+            dropper.join().unwrap().unwrap();
+            assert!(drop_started, "DROP did not reach the catalog update");
+            excludes_admission
+        });
+
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(excludes_admission);
     }
 }

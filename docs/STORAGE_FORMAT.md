@@ -176,5 +176,6 @@ New WAL record types use the existing framing and little-endian fields:
 | ---: | --- | --- |
 | 11 | `TreeSplit` | `table_id: u32`, `new_root: u32` (`PageId::NONE` if unchanged), `page_count: u32`, then `(page_id: u32, image_len: u32, image)` for each changed page |
 | 12 | `UpdateColumns` | `table_id: u32`, `page_id: u32`, `slot: u16`, `update_count: u32`, then `(column_index: u16, encoded Value)` in write order |
+| 13 | `DropTable` | `table_id: u32`, `catalog_image_len: u32`, the catalog image, and `page_encoding: u8`. Encoding 0 stores `page_count: u32` and ascending `page_id: u32` entries. Encoding 1 stores a bitmap through the end of the frame with low-bit-first indexing by page ID. |
 
-The current reader accepts legacy `LeafSplit` and `UpdateInPlace` frames. Use an updated reader for WAL files containing the new types. Checkpoint WALs also retain a checksummed `PageImage` for page 0 so recovery can restore the meta page.
+The current reader accepts legacy `LeafSplit` and `UpdateInPlace` frames. A `DropTable` frame atomically records catalog removal and the set of retired tree and overflow pages. Recovery keeps later page owners and reconstructs the free list when redo invalidates it. The disk page format is compatible with older readers. Older binaries cannot read the new WAL records. Run a checkpoint with the current binary while idle before opening an updated database with an older binary. Checkpoint WALs also retain a checksummed `PageImage` for page 0 so recovery can restore the meta page.

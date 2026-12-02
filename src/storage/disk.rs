@@ -8,10 +8,10 @@ use std::sync::Mutex;
 
 use crate::error::{Error, Result};
 use crate::page::{
-    PageBuf, PageHeader, PageType, init_free_page, read_free_page_next, stamp_page_checksum,
-    verify_page_checksum,
+    PAGE_HEADER_SIZE, PageBuf, PageHeader, PageType, init_free_page, read_free_page_next,
+    stamp_page_checksum, verify_page_checksum,
 };
-use crate::types::{Lsn, PageId};
+use crate::types::{Lsn, PageId, TableId};
 
 #[derive(Debug, Clone, Copy)]
 struct AllocState {
@@ -120,6 +120,31 @@ impl DiskManager {
             })?;
         verify_page_checksum(&buf, Some(page_id))?;
         Ok(buf)
+    }
+
+    /// Discover on-disk free pages when redo invalidates the checkpoint's list head.
+    pub(crate) fn find_free_pages(
+        &self,
+        retired: &std::collections::HashMap<PageId, (TableId, Lsn)>,
+    ) -> Result<Vec<(PageId, Lsn)>> {
+        let page_count = self.num_pages_on_disk()?;
+        let mut free = Vec::new();
+        let mut header = [0; PAGE_HEADER_SIZE];
+        for id in (2..page_count)
+            .map(PageId)
+            .filter(|id| !retired.contains_key(id))
+        {
+            let offset = u64::from(id.0) * self.page_size as u64;
+            self.file.read_exact_at(&mut header, offset)?;
+            if header[1] == PageType::Free as u8 {
+                let page = self.read_page(id)?;
+                let header = PageHeader::read_from(&page, Some(id))?;
+                if header.page_type == PageType::Free {
+                    free.push((id, header.lsn));
+                }
+            }
+        }
+        Ok(free)
     }
 
     /// Read raw page bytes without verifying CRC (used by `pax-inspect` diagnostics).

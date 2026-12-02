@@ -6,6 +6,7 @@
 //! - Structural modifications (compaction, leaf split, internal node split) acquire
 //!   `smo_lock.write()`, completely eliminating B+ tree latch deadlocks.
 
+use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -14,7 +15,7 @@ use crate::error::{Error, Result};
 use crate::mvcc::txn::{Snapshot, TxnManager};
 use crate::page::btree_internal::{BTreeInternalMut, BTreeInternalRef};
 use crate::page::pax_leaf::{PaxLayout, PaxLeafMut, PaxLeafRef};
-use crate::page::varlen::{VarKind, overflow_threshold};
+use crate::page::varlen::{VarKind, overflow_threshold, read_overflow_page};
 use crate::page::{PageBuf, PageHeader, PageType, stamp_page_checksum};
 use crate::storage::buffer_pool::BufferPool;
 use crate::types::{Lsn, PageId, Row, RowId, TableId, TableSchema, TxnId, Value, Weight};
@@ -445,7 +446,7 @@ fn insert_row_under_smo_write(
                 guard.replace_buf(compacted, compact_lsn);
 
                 for ovf_pid in freed_ovfs {
-                    let _ = bp.free_overflow_chain(ovf_pid, compact_lsn);
+                    bp.free_overflow_chain(ovf_pid, compact_lsn)?;
                 }
 
                 // Retry insert after compaction!
@@ -1043,7 +1044,7 @@ pub fn vacuum_table(
             drop(guard);
 
             for ovf in freed_ovfs {
-                let _ = bp.free_overflow_chain(ovf, lsn);
+                bp.free_overflow_chain(ovf, lsn)?;
             }
             stats.pages_compacted += 1;
         }
@@ -1057,37 +1058,38 @@ pub fn vacuum_table(
 /// Reclaim all B+ tree internal pages, PAX leaf pages, and overflow chains belonging to `table`.
 /// Caller must ensure the table is already removed from the catalog and no readers/writers remain.
 pub fn free_table_pages(bp: &BufferPool, table: &TableHandle, lsn: Lsn) -> Result<()> {
-    let _smo = table.smo_lock.write().unwrap();
-    let schema = table.schema_snapshot();
-    let root = table.root_page();
-    if root.is_none() {
-        return Ok(());
-    }
+    bp.free_pages(&collect_table_pages(bp, table)?, lsn)
+}
 
-    let mut stack = vec![root];
-    let mut tree_pages = Vec::new();
+/// Caller keeps the table quiescent through catalog publication and reclamation.
+pub(crate) fn collect_table_pages(bp: &BufferPool, table: &TableHandle) -> Result<Vec<PageId>> {
+    let _smo = table.smo_lock.write().unwrap();
+    table.ensure_structure_ready()?;
+    let schema = table.schema_snapshot();
+    let mut stack = vec![table.root_page()];
+    let mut pages = HashSet::new();
     let mut overflow_heads = Vec::new();
 
     while let Some(pid) = stack.pop() {
-        if pid.is_none() {
-            continue;
+        if pid.0 < 2 || !pages.insert(pid) {
+            return Err(Error::CorruptPage {
+                page_id: pid,
+                reason: "invalid or repeated page in table tree".into(),
+            });
         }
-        tree_pages.push(pid);
         let guard = bp.fetch_read(pid)?;
         let hdr = PageHeader::read_from(&guard, Some(pid))?;
+        if hdr.table_id != table.table_id {
+            return Err(Error::CorruptPage {
+                page_id: pid,
+                reason: "tree page belongs to a different table".into(),
+            });
+        }
         match hdr.page_type {
             PageType::BTreeInternal => {
                 let internal = BTreeInternalRef::new(&guard)?;
-                let left = internal.leftmost_child();
-                if !left.is_none() {
-                    stack.push(left);
-                }
-                for entry in internal.entries() {
-                    let child = PageId(entry.child);
-                    if !child.is_none() {
-                        stack.push(child);
-                    }
-                }
+                stack.push(internal.leftmost_child());
+                stack.extend(internal.entries().iter().map(|entry| PageId(entry.child)));
             }
             PageType::PaxLeaf => {
                 let leaf = PaxLeafRef::new(&guard)?;
@@ -1104,24 +1106,47 @@ pub fn free_table_pages(bp: &BufferPool, table: &TableHandle, lsn: Lsn) -> Resul
                                 && !leaf.is_null(col_idx, slot)
                                 && vs.kind() == VarKind::Overflow
                             {
-                                let ovf = vs.overflow_page();
-                                if !ovf.is_none() {
-                                    overflow_heads.push(ovf);
-                                }
+                                overflow_heads.push(vs.overflow_page());
                             }
                         }
                     }
                 }
             }
-            _ => {}
+            _ => {
+                return Err(Error::CorruptPage {
+                    page_id: pid,
+                    reason: "unexpected page type in table tree".into(),
+                });
+            }
         }
     }
 
-    for ovf in overflow_heads {
-        bp.free_overflow_chain(ovf, lsn)?;
+    for head in overflow_heads {
+        let mut pid = head;
+        if pid.is_none() {
+            return Err(Error::CorruptPage {
+                page_id: table.root_page(),
+                reason: "overflow reference has no first page".into(),
+            });
+        }
+        while !pid.is_none() {
+            if pid.0 < 2 || !pages.insert(pid) {
+                return Err(Error::CorruptPage {
+                    page_id: pid,
+                    reason: "invalid or repeated overflow page in table".into(),
+                });
+            }
+            let guard = bp.fetch_read(pid)?;
+            if PageHeader::read_from(&guard, Some(pid))?.table_id != table.table_id {
+                return Err(Error::CorruptPage {
+                    page_id: pid,
+                    reason: "overflow page belongs to a different table".into(),
+                });
+            }
+            pid = read_overflow_page(&guard, pid)?.0;
+        }
     }
-    for pid in tree_pages {
-        bp.free_page(pid, lsn)?;
-    }
-    Ok(())
+    let mut pages: Vec<_> = pages.into_iter().collect();
+    pages.sort_unstable();
+    Ok(pages)
 }

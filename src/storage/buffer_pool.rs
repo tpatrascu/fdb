@@ -9,7 +9,7 @@
 //!   scan still holds a snapshot of that exact page.
 //! - Eviction uses Clock-Sweep and enforces WAL-before-data (`wal.sync_up_to(page.lsn)`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -417,53 +417,91 @@ impl BufferPool {
         Ok(out)
     }
 
-    /// Evict an unpinned page from the buffer pool (if resident) and return it to `DiskManager`'s free list.
+    /// Evict an unpinned page and return it to the disk free list.
     pub fn free_page(&self, page_id: PageId, lsn: Lsn) -> Result<()> {
-        self.wal.flush_sync()?;
-        {
-            let mut st = self.state.lock().unwrap();
-            if let Some(&fid) = st.page_table.get(&page_id)
-                && self.frames[fid].pin_count.load(Ordering::Acquire) == 0
-            {
-                st.page_table.remove(&page_id);
-                self.frames[fid]
-                    .page_id
-                    .store(INVALID_PAGE_RAW, Ordering::Release);
-                self.frames[fid].dirty.store(false, Ordering::Release);
-                st.free_frames.push(fid);
-            }
-        }
-        self.disk.free_page(page_id, lsn)
+        self.free_pages(&[page_id], lsn)
     }
 
-    /// Free all pages in an overflow chain back to `DiskManager`.
-    pub fn free_overflow_chain(&self, first_page: PageId, lsn: Lsn) -> Result<()> {
-        self.wal.flush_sync()?;
-        let mut cur = first_page;
-        while !cur.is_none() {
-            let next = {
-                let guard = self.fetch_read(cur)?;
-                let (next, _) = read_overflow_page(&guard, cur)?;
-                next
-            };
-            // Remove from buffer pool if resident and return to free list.
-            {
-                let mut st = self.state.lock().unwrap();
-                if let Some(&fid) = st.page_table.get(&cur)
-                    && self.frames[fid].pin_count.load(Ordering::Acquire) == 0
-                {
-                    st.page_table.remove(&cur);
-                    self.frames[fid]
-                        .page_id
-                        .store(INVALID_PAGE_RAW, Ordering::Release);
-                    self.frames[fid].dirty.store(false, Ordering::Release);
-                    st.free_frames.push(fid);
-                }
-            }
-            self.disk.free_page(cur, lsn)?;
-            cur = next;
+    pub(crate) fn free_pages(&self, pages: &[PageId], lsn: Lsn) -> Result<()> {
+        self.free_pages_with_wal(pages, || Ok(lsn)).map(|_| ())
+    }
+
+    /// Check for pins before logging a retirement, keeping new pins out through reclamation.
+    pub(crate) fn free_pages_with_wal(
+        &self,
+        pages: &[PageId],
+        log_retirement: impl FnOnce() -> Result<Lsn>,
+    ) -> Result<Lsn> {
+        let mut state = self.state.lock().unwrap();
+        for &page_id in pages {
+            self.ensure_unpinned(&state, page_id)?;
+        }
+        let lsn = log_retirement()?;
+        self.reclaim_pages_locked(&mut state, pages, lsn)?;
+        Ok(lsn)
+    }
+
+    fn ensure_unpinned(&self, state: &PoolState, page_id: PageId) -> Result<()> {
+        if let Some(&fid) = state.page_table.get(&page_id)
+            && self.frames[fid].pin_count.load(Ordering::Acquire) != 0
+        {
+            return Err(Error::PagePinned(page_id));
         }
         Ok(())
+    }
+
+    fn reclaim_pages_locked(
+        &self,
+        state: &mut PoolState,
+        pages: &[PageId],
+        lsn: Lsn,
+    ) -> Result<()> {
+        self.wal.sync_up_to(lsn)?;
+        for &page_id in pages {
+            if let Some(&fid) = state.page_table.get(&page_id) {
+                let frame = &self.frames[fid];
+                // Flush-all can latch a frame without a pin. Exclude its write-back
+                // until the disk page is free and the cache entry is retired.
+                let _data = frame.data.write().unwrap();
+                self.disk.free_page(page_id, lsn)?;
+                frame.page_id.store(INVALID_PAGE_RAW, Ordering::Release);
+                frame.dirty.store(false, Ordering::Release);
+                state.page_table.remove(&page_id);
+                state.free_frames.push(fid);
+            } else {
+                self.disk.free_page(page_id, lsn)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Return an overflow chain to the free list after checking every page for pins.
+    pub fn free_overflow_chain(&self, first_page: PageId, lsn: Lsn) -> Result<()> {
+        let mut state = self.state.lock().unwrap();
+        let mut pages = Vec::new();
+        let mut seen = HashSet::new();
+        let mut cur = first_page;
+        while !cur.is_none() {
+            if !seen.insert(cur) {
+                return Err(Error::CorruptPage {
+                    page_id: cur,
+                    reason: "cycle detected in overflow page chain".into(),
+                });
+            }
+            // Avoid taking a data latch on a page already pinned by the caller
+            // and keep new pins out of the entire chain until it is reclaimed.
+            self.ensure_unpinned(&state, cur)?;
+            let next = if let Some(&fid) = state.page_table.get(&cur) {
+                let data = self.frames[fid].data.read().unwrap();
+                read_overflow_page(&data, cur)?.0
+            } else {
+                let data = self.disk.read_page(cur)?;
+                read_overflow_page(&data, cur)?.0
+            };
+            pages.push(cur);
+            cur = next;
+        }
+        self.reclaim_pages_locked(&mut state, &pages, lsn)
     }
 
     /// Create an `OverflowReader` / `OverflowWriter` adapter backed by this buffer pool.
@@ -578,5 +616,72 @@ impl OverflowReader for BufferPoolOverflow<'_> {
 impl OverflowWriter for BufferPoolOverflow<'_> {
     fn write_overflow(&mut self, table_id: TableId, data: &[u8]) -> Result<PageId> {
         self.pool.write_overflow_chain(table_id, data)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::page::PageType;
+
+    #[test]
+    fn reclamation_preserves_pinned_pages_and_reuses_them_after_release() {
+        let dir = std::env::temp_dir().join(format!("fdb_pinned_reclaim_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (disk, _) = DiskManager::open_or_create(dir.join("data.pax"), 8192).unwrap();
+        let disk = Arc::new(disk);
+        let wal = Arc::new(WalManager::open_or_create(dir.join("wal.log"), true).unwrap());
+        let pool = BufferPool::new(16, Arc::clone(&disk), Arc::clone(&wal));
+
+        let head = pool
+            .write_overflow_chain(TableId(1), b"first owner")
+            .unwrap();
+        let pinned = pool.fetch_read(head).unwrap();
+        assert!(matches!(
+            pool.free_page(head, wal.current_lsn()),
+            Err(Error::PagePinned(id)) if id == head
+        ));
+        assert_eq!(disk.alloc_state().1, PageId::NONE);
+        assert_eq!(read_overflow_page(&pinned, head).unwrap().1, b"first owner");
+        drop(pinned);
+        pool.free_page(head, wal.current_lsn()).unwrap();
+
+        let value = vec![b'x'; disk.page_size()];
+        let head = pool.write_overflow_chain(TableId(2), &value).unwrap();
+        let tail = read_overflow_page(&pool.fetch_read(head).unwrap(), head)
+            .unwrap()
+            .0;
+        assert!(!tail.is_none());
+        let pinned_tail = pool.fetch_write(tail).unwrap();
+        assert!(matches!(
+            pool.free_overflow_chain(head, wal.current_lsn()),
+            Err(Error::PagePinned(id)) if id == tail
+        ));
+        assert_eq!(disk.alloc_state().1, PageId::NONE);
+        drop(pinned_tail);
+        assert_eq!(pool.read_overflow_chain(head, value.len()).unwrap(), value);
+        pool.free_overflow_chain(head, wal.current_lsn()).unwrap();
+
+        assert_eq!(
+            PageHeader::read_from(&disk.read_page(tail).unwrap(), Some(tail))
+                .unwrap()
+                .page_type,
+            PageType::Free
+        );
+        let reused = pool.write_overflow_chain(TableId(3), b"new owner").unwrap();
+        assert_eq!(reused, tail);
+        let guard = pool.fetch_read(reused).unwrap();
+        assert_eq!(
+            PageHeader::read_from(&guard, Some(reused))
+                .unwrap()
+                .table_id,
+            TableId(3)
+        );
+        assert_eq!(read_overflow_page(&guard, reused).unwrap().1, b"new owner");
+        drop(guard);
+        drop(pool);
+        drop(wal);
+        drop(disk);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -275,12 +275,12 @@ impl ColumnPredicate {
             ColumnPredicate::And(a, b) => {
                 let ma = a.eval(batch)?;
                 let mb = b.eval(batch)?;
-                Ok(arrow_arith::boolean::and(&ma, &mb)?)
+                Ok(arrow_arith::boolean::and_kleene(&ma, &mb)?)
             }
             ColumnPredicate::Or(a, b) => {
                 let ma = a.eval(batch)?;
                 let mb = b.eval(batch)?;
-                Ok(arrow_arith::boolean::or(&ma, &mb)?)
+                Ok(arrow_arith::boolean::or_kleene(&ma, &mb)?)
             }
             ColumnPredicate::Eq { col, value } => eval_cmp(column(*col)?, value, CmpOp::Eq),
             ColumnPredicate::Ne { col, value } => eval_cmp(column(*col)?, value, CmpOp::Ne),

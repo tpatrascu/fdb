@@ -7,7 +7,10 @@ use std::fmt;
 
 use crate::error::{Error, Result};
 use crate::exec::ColumnPredicate;
-use crate::sql::types::{coerce_value, format_value, promote_numeric_type, value_data_type};
+use crate::sql::types::{
+    SqlNumber, coerce_value, format_value, numeric_comparison_pivot, promote_numeric_type,
+    value_data_type,
+};
 use crate::types::{DataType, TableSchema, Value};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -668,16 +671,8 @@ pub fn sql_compare(lhs: &Value, rhs: &Value) -> Result<Option<Ordering>> {
             Ok(Some(a.cmp(b)))
         }
         (a, b) => {
-            let Some(ta) = value_data_type(a) else {
-                return Ok(None);
-            };
-            let Some(tb) = value_data_type(b) else {
-                return Ok(None);
-            };
-            if let Some(common) = promote_numeric_type(ta, tb) {
-                let ca = coerce_value(a.clone(), common)?;
-                let cb = coerce_value(b.clone(), common)?;
-                return sql_compare(&ca, &cb);
+            if let (Some(a), Some(b)) = (SqlNumber::from_value(a), SqlNumber::from_value(b)) {
+                return Ok(Some(a.cmp(b)));
             }
             Err(Error::SqlExec(format!(
                 "cannot compare {} and {}",
@@ -888,24 +883,28 @@ fn eval_scalar_func(
                     _ => unreachable!(),
                 },
             };
-            let start_idx = (start.max(1) - 1) as usize;
-            let chars: Vec<char> = s.chars().collect();
-            if start_idx >= chars.len() {
-                return Ok(Value::VarChar(String::new()));
-            }
-            let slice = if args.len() == 3 {
+            let start_offset = i128::from(start) - 1;
+            let first = start_offset.max(0);
+            let chars = s.chars().skip(usize::try_from(first).unwrap_or(usize::MAX));
+            let result = if args.len() == 3 {
                 let len = match eval_expr(&args[2], row, params)? {
                     Value::Null => return Ok(Value::Null),
                     v => match coerce_value(v, DataType::Int64)? {
-                        Value::Int64(n) => n.max(0) as usize,
+                        Value::Int64(n) => n,
                         _ => unreachable!(),
                     },
                 };
-                &chars[start_idx..(start_idx + len).min(chars.len())]
+                if len < 0 {
+                    return Err(Error::SqlExec("negative substring length".into()));
+                }
+                let count = (start_offset + i128::from(len)).max(0) - first;
+                chars
+                    .take(usize::try_from(count).unwrap_or(usize::MAX))
+                    .collect()
             } else {
-                &chars[start_idx..]
+                chars.collect()
             };
-            Ok(Value::VarChar(slice.iter().collect()))
+            Ok(Value::VarChar(result))
         }
         ScalarFunc::Abs => match eval_expr(&args[0], row, params)? {
             Value::Null => Ok(Value::Null),
@@ -1068,35 +1067,66 @@ pub fn try_to_column_predicate(
                 }
                 _ => return None,
             };
-            if matches!(raw_val, Value::Null) {
-                return None;
-            }
             let target_ty = *batch_col_types.get(col_idx)?;
-            let coerced = coerce_value(raw_val, target_ty).ok()?;
-            Some(match effective_op {
+            let source_ty = value_data_type(&raw_val)?;
+            let (value, order) = match (source_ty, target_ty) {
+                (source, target) if source == target => (raw_val, Ordering::Equal),
+                (DataType::VarChar, DataType::Timestamp) => {
+                    (coerce_value(raw_val, target_ty).ok()?, Ordering::Equal)
+                }
+                _ => numeric_comparison_pivot(&raw_val, target_ty)?,
+            };
+            let adjusted_op = match (order, effective_op) {
+                (Ordering::Equal, op) => op,
+                // No typed column value between the pivot and the original
+                // constant exists. Translate comparison bounds accordingly.
+                (Ordering::Less, BinaryOp::Lt | BinaryOp::Le) => BinaryOp::Le,
+                (Ordering::Less, BinaryOp::Gt | BinaryOp::Ge) => BinaryOp::Gt,
+                (Ordering::Greater, BinaryOp::Lt | BinaryOp::Le) => BinaryOp::Lt,
+                (Ordering::Greater, BinaryOp::Gt | BinaryOp::Ge) => BinaryOp::Ge,
+                (_, BinaryOp::Eq | BinaryOp::Ne) => {
+                    // This constant cannot equal any non-NULL value of the
+                    // column type. Keep a NULL result for NULL inputs.
+                    let eq = Box::new(ColumnPredicate::Eq {
+                        col: col_idx,
+                        value: value.clone(),
+                    });
+                    let ne = Box::new(ColumnPredicate::Ne {
+                        col: col_idx,
+                        value,
+                    });
+                    return Some(if effective_op == BinaryOp::Eq {
+                        ColumnPredicate::And(eq, ne)
+                    } else {
+                        ColumnPredicate::Or(eq, ne)
+                    });
+                }
+                _ => return None,
+            };
+            Some(match adjusted_op {
                 BinaryOp::Eq => ColumnPredicate::Eq {
                     col: col_idx,
-                    value: coerced,
+                    value,
                 },
                 BinaryOp::Ne => ColumnPredicate::Ne {
                     col: col_idx,
-                    value: coerced,
+                    value,
                 },
                 BinaryOp::Lt => ColumnPredicate::Lt {
                     col: col_idx,
-                    value: coerced,
+                    value,
                 },
                 BinaryOp::Le => ColumnPredicate::Le {
                     col: col_idx,
-                    value: coerced,
+                    value,
                 },
                 BinaryOp::Gt => ColumnPredicate::Gt {
                     col: col_idx,
-                    value: coerced,
+                    value,
                 },
                 BinaryOp::Ge => ColumnPredicate::Ge {
                     col: col_idx,
-                    value: coerced,
+                    value,
                 },
                 _ => return None,
             })

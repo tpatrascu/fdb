@@ -371,6 +371,14 @@ impl ArrowZSetBatch {
 
     /// Convert and index this batch by `key_col` into an `IndexedZSet<OrdValue, RowTuple>`.
     pub fn to_indexed_zset(&self, key_col: usize) -> Result<IndexedZSet<OrdValue, RowTuple>> {
+        self.to_indexed_zset_with_key(key_col, |key| Ok(Some(key)))
+    }
+
+    pub(crate) fn to_indexed_zset_with_key(
+        &self,
+        key_col: usize,
+        mut map_key: impl FnMut(OrdValue) -> Result<Option<OrdValue>>,
+    ) -> Result<IndexedZSet<OrdValue, RowTuple>> {
         if key_col >= self.batch.num_columns() {
             return Err(Error::InvalidSchema(format!(
                 "join column {key_col} is out of bounds"
@@ -382,8 +390,9 @@ impl ArrowZSetBatch {
             let w = w_slice[r];
             if w != 0 {
                 let tuple = extract_row_tuple(&self.batch, r)?;
-                let key = tuple[key_col].clone();
-                idx.insert(key, tuple, w);
+                if let Some(key) = map_key(tuple[key_col].clone())? {
+                    idx.insert(key, tuple, w);
+                }
             }
         }
         Ok(idx)

@@ -5,11 +5,14 @@
 //! - Bilinear `IncrementalJoin` ($\Delta(A \bowtie B) = \Delta A \bowtie \Delta B + I(A)_{t-1} \bowtie \Delta B + \Delta A \bowtie I(B)_{t-1}$)
 //! - Retraction-safe `IncrementalGroupBy` (`Count`, `SumI64`, `SumF64`, `AvgF64`, `Min`, `Max`)
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+
+use arrow_buffer::i256;
 
 use crate::dbsp::AbelianGroup;
 use crate::dbsp::zset::{IndexedZSet, ZSet};
-use crate::types::{OrdValue, RowTuple, Value, Weight};
+use crate::error::{Error, Result};
+use crate::types::{OrdValue, RowTuple, Value};
 
 /// DBSP Delay operator ($z^{-1}$): outputs the previous step's value (starting at `zero`).
 #[derive(Debug, Clone)]
@@ -226,11 +229,26 @@ impl<K: Ord + Clone, V1: Ord + Clone, V2: Ord + Clone> IncrementalJoin<K, V1, V2
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AggSpec {
     Count,
+    CountNonNull { col: usize },
     SumI64 { col: usize },
     SumF64 { col: usize },
     AvgF64 { col: usize },
     Min { col: usize },
     Max { col: usize },
+}
+
+impl AggSpec {
+    pub(crate) fn column(&self) -> Option<usize> {
+        match *self {
+            Self::Count => None,
+            Self::CountNonNull { col }
+            | Self::SumI64 { col }
+            | Self::SumF64 { col }
+            | Self::AvgF64 { col }
+            | Self::Min { col }
+            | Self::Max { col } => Some(col),
+        }
+    }
 }
 
 /// Materialized aggregate output value (totally ordered so it can live in a `ZSet`).
@@ -247,23 +265,49 @@ pub enum AggValue {
 
 #[derive(Debug, Clone)]
 enum AggAcc {
-    Count(i64),
-    SumI64 { col: usize, sum: i64 },
-    SumF64 { col: usize, sum: f64 },
-    AvgF64 { col: usize, sum: f64, non_null_weight: i64 },
-    Min { col: usize, multiset: BTreeMap<OrdValue, Weight> },
-    Max { col: usize, multiset: BTreeMap<OrdValue, Weight> },
+    Count(i128),
+    CountNonNull {
+        col: usize,
+        count: i128,
+    },
+    SumI64 {
+        col: usize,
+        sum: i256,
+    },
+    SumF64 {
+        col: usize,
+        sum: f64,
+    },
+    AvgF64 {
+        col: usize,
+        int_sum: i256,
+        float_sum: f64,
+        non_null_weight: i128,
+    },
+    Min {
+        col: usize,
+        multiset: BTreeMap<OrdValue, i128>,
+    },
+    Max {
+        col: usize,
+        multiset: BTreeMap<OrdValue, i128>,
+    },
 }
 
 impl AggAcc {
     fn from_spec(spec: &AggSpec) -> Self {
         match *spec {
             AggSpec::Count => AggAcc::Count(0),
-            AggSpec::SumI64 { col } => AggAcc::SumI64 { col, sum: 0 },
+            AggSpec::CountNonNull { col } => AggAcc::CountNonNull { col, count: 0 },
+            AggSpec::SumI64 { col } => AggAcc::SumI64 {
+                col,
+                sum: i256::ZERO,
+            },
             AggSpec::SumF64 { col } => AggAcc::SumF64 { col, sum: 0.0 },
             AggSpec::AvgF64 { col } => AggAcc::AvgF64 {
                 col,
-                sum: 0.0,
+                int_sum: i256::ZERO,
+                float_sum: 0.0,
                 non_null_weight: 0,
             },
             AggSpec::Min { col } => AggAcc::Min {
@@ -277,16 +321,26 @@ impl AggAcc {
         }
     }
 
-    fn apply(&mut self, row: &RowTuple, weight: Weight) {
+    fn has_checked_output(&self) -> bool {
+        matches!(
+            self,
+            Self::Count(_) | Self::CountNonNull { .. } | Self::SumI64 { .. }
+        )
+    }
+
+    fn apply(&mut self, row: &RowTuple, weight: i128) {
         match self {
             AggAcc::Count(c) => *c += weight,
-            AggAcc::SumI64 { col, sum } => {
-                if let Value::Int64(v) = row[*col].0 {
-                    *sum += v * weight;
-                } else if let Value::Int32(v) = row[*col].0 {
-                    *sum += (v as i64) * weight;
+            AggAcc::CountNonNull { col, count } => {
+                if !matches!(row[*col].0, Value::Null) {
+                    *count += weight;
                 }
             }
+            AggAcc::SumI64 { col, sum } => match row[*col].0 {
+                Value::Int32(v) => *sum += i256::from(v) * i256::from(weight),
+                Value::Int64(v) => *sum += i256::from(v) * i256::from(weight),
+                _ => {}
+            },
             AggAcc::SumF64 { col, sum } => {
                 if let Value::Float64(v) = row[*col].0 {
                     *sum += v * (weight as f64);
@@ -298,20 +352,21 @@ impl AggAcc {
             }
             AggAcc::AvgF64 {
                 col,
-                sum,
+                int_sum,
+                float_sum,
                 non_null_weight,
             } => {
-                let maybe_v = match row[*col].0 {
-                    Value::Float64(v) => Some(v),
-                    Value::Float32(v) => Some(v as f64),
-                    Value::Int64(v) => Some(v as f64),
-                    Value::Int32(v) => Some(v as f64),
-                    _ => None,
-                };
-                if let Some(v) = maybe_v {
-                    *sum += v * (weight as f64);
-                    *non_null_weight += weight;
+                // Wide signed weights can cancel in the denominator while contributing
+                // large integer terms to the numerator.
+                match row[*col].0 {
+                    Value::Int32(v) => *int_sum += i256::from(v) * i256::from(weight),
+                    Value::Int64(v) => *int_sum += i256::from(v) * i256::from(weight),
+                    Value::UInt64(v) => *int_sum += i256::from(i128::from(v)) * i256::from(weight),
+                    Value::Float32(v) => *float_sum += f64::from(v) * weight as f64,
+                    Value::Float64(v) => *float_sum += v * weight as f64,
+                    _ => return,
                 }
+                *non_null_weight += weight;
             }
             AggAcc::Min { col, multiset } | AggAcc::Max { col, multiset } => {
                 if !matches!(row[*col].0, Value::Null) {
@@ -327,21 +382,35 @@ impl AggAcc {
         }
     }
 
-    fn value(&self) -> AggValue {
-        match self {
-            AggAcc::Count(c) => AggValue::Count(*c),
-            AggAcc::SumI64 { sum, .. } => AggValue::SumI64(*sum),
+    fn value(&self) -> Result<AggValue> {
+        Ok(match self {
+            AggAcc::Count(count) | AggAcc::CountNonNull { count, .. } => AggValue::Count(
+                i64::try_from(*count).map_err(|_| Error::SqlExec("COUNT overflow".into()))?,
+            ),
+            AggAcc::SumI64 { sum, .. } => AggValue::SumI64(
+                sum.to_i128()
+                    .and_then(|sum| i64::try_from(sum).ok())
+                    .ok_or_else(|| Error::SqlExec("SUM(INT64) overflow".into()))?,
+            ),
             AggAcc::SumF64 { sum, .. } => AggValue::SumF64(OrdValue(Value::Float64(*sum))),
             AggAcc::AvgF64 {
-                sum,
+                int_sum,
+                float_sum,
                 non_null_weight,
                 ..
             } => {
                 if *non_null_weight <= 0 {
                     AggValue::AvgF64(None)
                 } else {
+                    let int_sum = match int_sum.to_i128() {
+                        Some(sum) => sum as f64,
+                        None => int_sum
+                            .to_string()
+                            .parse::<f64>()
+                            .expect("a decimal i256 fits in f64"),
+                    };
                     AggValue::AvgF64(Some(OrdValue(Value::Float64(
-                        *sum / (*non_null_weight as f64),
+                        (int_sum + *float_sum) / *non_null_weight as f64,
                     ))))
                 }
             }
@@ -360,13 +429,13 @@ impl AggAcc {
                     .map(|(k, _)| k.clone());
                 AggValue::Max(mx)
             }
-        }
+        })
     }
 }
 
 #[derive(Debug, Clone)]
 struct GroupEntry {
-    total_weight: Weight,
+    total_weight: i128,
     accs: Vec<AggAcc>,
 }
 
@@ -379,8 +448,18 @@ impl GroupEntry {
     }
 
     fn current_values(&self) -> Vec<AggValue> {
-        self.accs.iter().map(AggAcc::value).collect()
+        self.accs
+            .iter()
+            .map(|acc| {
+                acc.value()
+                    .expect("group outputs were validated before publication")
+            })
+            .collect()
     }
+}
+
+pub(crate) struct PreparedGroupByStep {
+    old_outputs: BTreeMap<RowTuple, Option<Vec<AggValue>>>,
 }
 
 /// Retraction-safe DBSP Incremental Group-By / Aggregation operator.
@@ -403,53 +482,110 @@ impl IncrementalGroupBy {
     }
 
     pub fn step(&mut self, delta: &ZSet<RowTuple>) -> ZSet<(RowTuple, Vec<AggValue>)> {
-        // Snapshot old aggregate values for every group key touched by this delta.
-        let mut touched_keys: BTreeSet<RowTuple> = BTreeSet::new();
-        let mut old_outputs: BTreeMap<RowTuple, Option<Vec<AggValue>>> = BTreeMap::new();
+        self.try_step(delta)
+            .expect("invalid incremental group-by delta")
+    }
 
-        for (row, _) in delta.iter() {
+    /// Apply a group-by delta only if all changed groups have representable outputs.
+    pub fn try_step(&mut self, delta: &ZSet<RowTuple>) -> Result<ZSet<(RowTuple, Vec<AggValue>)>> {
+        let rows = || delta.iter().map(|(row, weight)| (row, i128::from(weight)));
+        let prepared = self.prepare_step(rows())?;
+        Ok(self.apply_step(prepared, rows()))
+    }
+
+    pub(crate) fn prepare_step<'a>(
+        &self,
+        rows: impl Iterator<Item = (&'a RowTuple, i128)>,
+    ) -> Result<PreparedGroupByStep> {
+        let last_column = self
+            .group_cols
+            .iter()
+            .copied()
+            .chain(self.specs.iter().filter_map(AggSpec::column))
+            .max();
+        let mut candidates = BTreeMap::new();
+        let mut old_outputs = BTreeMap::new();
+        for (row, weight) in rows {
+            if last_column.is_some_and(|index| index >= row.len()) {
+                return Err(Error::InvalidSchema("group-by column out of bounds".into()));
+            }
             let key: RowTuple = self.group_cols.iter().map(|&c| row[c].clone()).collect();
-            if touched_keys.insert(key.clone()) {
-                let prev = self
-                    .groups
-                    .get(&key)
-                    .filter(|g| g.total_weight > 0)
-                    .map(GroupEntry::current_values);
-                old_outputs.insert(key, prev);
+            let candidate = candidates.entry(key).or_insert_with_key(|key| {
+                let existing = self.groups.get(key);
+                old_outputs.insert(
+                    key.clone(),
+                    existing
+                        .filter(|group| group.total_weight > 0)
+                        .map(GroupEntry::current_values),
+                );
+                // Only COUNT and integer SUM can fail output validation. Copy their small
+                // accumulators and leave the large MIN/MAX multisets in the published state.
+                let accs = match existing {
+                    Some(group) => group
+                        .accs
+                        .iter()
+                        .filter(|acc| acc.has_checked_output())
+                        .cloned()
+                        .collect(),
+                    None => self
+                        .specs
+                        .iter()
+                        .map(AggAcc::from_spec)
+                        .filter(AggAcc::has_checked_output)
+                        .collect(),
+                };
+                GroupEntry {
+                    total_weight: existing.map_or(0, |group| group.total_weight),
+                    accs,
+                }
+            });
+            candidate.total_weight += weight;
+            for acc in &mut candidate.accs {
+                acc.apply(row, weight);
             }
         }
+        for candidate in candidates.values().filter(|group| group.total_weight > 0) {
+            for acc in &candidate.accs {
+                acc.value()?;
+            }
+        }
+        Ok(PreparedGroupByStep { old_outputs })
+    }
 
-        // Apply all weighted row updates to affected groups.
-        for (row, w) in delta.iter() {
+    /// Apply the same rows against the same group state used during preparation.
+    pub(crate) fn apply_step<'a>(
+        &mut self,
+        prepared: PreparedGroupByStep,
+        rows: impl Iterator<Item = (&'a RowTuple, i128)>,
+    ) -> ZSet<(RowTuple, Vec<AggValue>)> {
+        for (row, weight) in rows {
             let key: RowTuple = self.group_cols.iter().map(|&c| row[c].clone()).collect();
             let entry = self
                 .groups
                 .entry(key)
                 .or_insert_with(|| GroupEntry::new(&self.specs));
-            entry.total_weight += w;
+            entry.total_weight += weight;
             for acc in &mut entry.accs {
-                acc.apply(row, w);
+                acc.apply(row, weight);
             }
         }
 
-        // Emit exact output delta Z-set and prune vanished groups (`total_weight == 0`).
         let mut out_delta = ZSet::new();
-        for key in touched_keys {
-            let old = old_outputs.remove(&key).flatten();
+        for (key, old) in prepared.old_outputs {
             let new_val = match self.groups.get(&key) {
-                Some(g) if g.total_weight > 0 => Some(g.current_values()),
-                Some(g) if g.total_weight == 0 => {
+                Some(group) if group.total_weight > 0 => Some(group.current_values()),
+                Some(group) if group.total_weight == 0 => {
                     self.groups.remove(&key);
                     None
                 }
                 _ => None,
             };
             if old != new_val {
-                if let Some(o) = old {
-                    out_delta.insert((key.clone(), o), -1);
+                if let Some(old) = old {
+                    out_delta.insert((key.clone(), old), -1);
                 }
-                if let Some(n) = new_val {
-                    out_delta.insert((key, n), 1);
+                if let Some(new) = new_val {
+                    out_delta.insert((key, new), 1);
                 }
             }
         }

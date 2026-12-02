@@ -6,6 +6,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use crate::db::{Database, OwnedTransaction};
+use crate::dbsp::view::RegisteredView;
 use crate::error::{Error, Result};
 use crate::exec::ColumnPredicate;
 use crate::sql::SqlResult;
@@ -15,7 +16,9 @@ use crate::sql::expr::{
 };
 use crate::sql::join::{execute_hash_join, execute_nested_loop_join};
 use crate::sql::planner::{PhysicalPlan, QueryNode, RowIdBounds};
-use crate::sql::types::{ColumnMeta, append_record_batch_rows, coerce_value, format_value};
+use crate::sql::types::{
+    ColumnMeta, append_record_batch_rows, coerce_value, format_value, numeric_comparison_pivot,
+};
 use crate::sql::views::{create_dbsp_materialized_view, materialize_view_rows, view_columns};
 use crate::types::{DataType, OrdValue, RowId, RowTuple, TableSchema, Value};
 
@@ -25,6 +28,11 @@ pub fn execute_plan(
     plan: &PhysicalPlan,
     params: &[Value],
 ) -> Result<SqlResult> {
+    if !matches!(plan, PhysicalPlan::RollbackTxn)
+        && let Some(txn) = active_txn.as_ref()
+    {
+        txn.ensure_active()?;
+    }
     match plan {
         // --- Transaction control ---
         PhysicalPlan::BeginTxn => {
@@ -251,7 +259,7 @@ pub fn execute_plan(
             } else {
                 let txn = db.begin_owned_txn();
                 let res = execute_read_plan(db, &txn, plan, params);
-                let _ = txn.finish_readonly();
+                txn.finish_readonly()?;
                 res
             }
         }
@@ -264,7 +272,7 @@ pub fn execute_plan(
         | PhysicalPlan::PointDelete { .. }
         | PhysicalPlan::ScanDelete { .. } => {
             if let Some(txn) = active_txn.as_mut() {
-                execute_write_plan(db, txn, plan, params)
+                txn.write_statement(|txn| execute_write_plan(db, txn, plan, params))
             } else {
                 let mut txn = db.begin_owned_txn();
                 let res = execute_write_plan(db, &mut txn, plan, params);
@@ -274,7 +282,7 @@ pub fn execute_plan(
                         Ok(result)
                     }
                     Err(err) => {
-                        let _ = txn.abort();
+                        txn.abort()?;
                         Err(err)
                     }
                 }
@@ -290,6 +298,20 @@ fn ensure_no_open_txn(active_txn: &Option<OwnedTransaction>, op: &str) -> Result
         )));
     }
     Ok(())
+}
+
+pub(crate) fn prepared_view(
+    db: &Database,
+    name: &str,
+    registration_id: u64,
+) -> Result<RegisteredView> {
+    db.get_view(name)
+        .filter(|view| view.registration_id() == registration_id)
+        .ok_or_else(|| {
+            Error::SqlExec(format!(
+                "prepared statement invalidated: materialized view '{name}' was dropped or replaced"
+            ))
+        })
 }
 
 fn execute_read_plan(
@@ -642,16 +664,31 @@ fn eval_returning_row(
 
 fn eval_row_id(expr: &BoundExpr, params: &[Value]) -> Result<Option<RowId>> {
     let v = eval_expr(expr, &[], params)?;
-    match v {
-        Value::Null => Ok(None),
-        Value::UInt64(id) => Ok(Some(RowId(id))),
-        Value::Int64(id) => Ok(u64::try_from(id).ok().map(RowId)),
-        Value::Int32(id) => Ok(u64::try_from(id).ok().map(RowId)),
-        other => match coerce_value(other, DataType::UInt64) {
-            Ok(Value::UInt64(id)) => Ok(Some(RowId(id))),
-            _ => Ok(None),
-        },
+    if matches!(v, Value::Null) {
+        return Ok(None);
     }
+    let (id, order) = row_id_comparison_pivot(&v)
+        .ok_or_else(|| Error::SqlExec(format!("cannot compare UINT64 and {}", v.type_name())))?;
+    Ok((order == Ordering::Equal).then_some(RowId(id)))
+}
+
+fn row_id_comparison_pivot(value: &Value) -> Option<(u64, Ordering)> {
+    let signed = match value {
+        Value::UInt64(id) => return Some((*id, Ordering::Equal)),
+        Value::Int32(id) => i64::from(*id),
+        Value::Int64(id) => *id,
+        other => {
+            let (Value::UInt64(id), order) = numeric_comparison_pivot(other, DataType::UInt64)?
+            else {
+                unreachable!("UInt64 comparison pivot has UInt64 type");
+            };
+            return Some((id, order));
+        }
+    };
+    Some(match u64::try_from(signed) {
+        Ok(id) => (id, Ordering::Equal),
+        Err(_) => (0, Ordering::Greater),
+    })
 }
 
 fn eval_row_id_range(bounds: &RowIdBounds, params: &[Value]) -> Result<Option<Range<RowId>>> {
@@ -663,23 +700,13 @@ fn eval_row_id_range(bounds: &RowIdBounds, params: &[Value]) -> Result<Option<Ra
         if matches!(v, Value::Null) {
             return Ok(None);
         }
-        let coerced = match v {
-            Value::Int64(n) if n < 0 => 0u64,
-            Value::Int32(n) if n < 0 => 0u64,
-            other => match coerce_value(other, DataType::UInt64)? {
-                Value::UInt64(u) => u,
-                _ => unreachable!(),
-            },
-        };
-        let lo = if inclusive {
-            coerced
-        } else {
-            match coerced.checked_add(1) {
-                Some(v) => v,
-                None => return Ok(None),
-            }
-        };
-        start = start.max(lo);
+        if let Some((pivot, order)) = row_id_comparison_pivot(&v) {
+            let after_pivot = order == Ordering::Less || (order == Ordering::Equal && !inclusive);
+            let Some(lo) = pivot.checked_add(u64::from(after_pivot)) else {
+                return Ok(None);
+            };
+            start = start.max(lo);
+        }
     }
 
     if let Some((ref expr, inclusive)) = bounds.upper {
@@ -687,20 +714,10 @@ fn eval_row_id_range(bounds: &RowIdBounds, params: &[Value]) -> Result<Option<Ra
         if matches!(v, Value::Null) {
             return Ok(None);
         }
-        let coerced = match v {
-            Value::Int64(n) if n < 0 => return Ok(None),
-            Value::Int32(n) if n < 0 => return Ok(None),
-            other => match coerce_value(other, DataType::UInt64)? {
-                Value::UInt64(u) => u,
-                _ => unreachable!(),
-            },
-        };
-        let hi = if inclusive {
-            coerced.saturating_add(1)
-        } else {
-            coerced
-        };
-        end = end.min(hi);
+        if let Some((pivot, order)) = row_id_comparison_pivot(&v) {
+            let include_pivot = order == Ordering::Less || (order == Ordering::Equal && inclusive);
+            end = end.min(pivot.saturating_add(u64::from(include_pivot)));
+        }
     }
 
     if start >= end {
@@ -824,12 +841,18 @@ fn eval_query_node(
         }
 
         QueryNode::ViewScan {
-            view_name, filter, ..
+            view_name,
+            registration_id,
+            filter,
+            width,
         } => {
-            let view = db.get_view(view_name).ok_or_else(|| {
-                Error::SqlExec(format!("materialized view '{view_name}' not found"))
-            })?;
+            let view = prepared_view(db, view_name, *registration_id)?;
             let rows = materialize_view_rows(&view);
+            if rows.iter().any(|row| row.len() != *width) {
+                return Err(Error::SqlExec(format!(
+                    "materialized view '{view_name}' returned a different row width than the bound schema"
+                )));
+            }
             match filter {
                 None => Ok(rows),
                 Some(pred) => {
@@ -979,10 +1002,23 @@ fn eval_query_node(
 enum AggAcc {
     Count(i64),
     CountDistinct(HashSet<OrdValue>),
-    SumI64 { sum: i64, saw_any: bool },
-    SumU64 { sum: u64, saw_any: bool },
-    SumF64 { sum: f64, saw_any: bool },
-    Avg { sum: f64, count: u64 },
+    SumI64 {
+        sum: i64,
+        saw_any: bool,
+    },
+    SumU64 {
+        sum: u64,
+        saw_any: bool,
+    },
+    SumF64 {
+        sum: f64,
+        saw_any: bool,
+    },
+    Avg {
+        int_sum: i128,
+        float_sum: f64,
+        count: u64,
+    },
     Min(Option<Value>),
     Max(Option<Value>),
 }
@@ -1012,7 +1048,11 @@ impl AggAcc {
                     saw_any: false,
                 },
             },
-            AggKind::Avg => Self::Avg { sum: 0.0, count: 0 },
+            AggKind::Avg => Self::Avg {
+                int_sum: 0,
+                float_sum: 0.0,
+                count: 0,
+            },
             AggKind::Min => Self::Min(None),
             AggKind::Max => Self::Max(None),
         }
@@ -1061,14 +1101,26 @@ impl AggAcc {
                     *saw_any = true;
                 }
             }
-            Self::Avg { sum, count } => {
-                if !matches!(val, Value::Null) {
-                    let Value::Float64(x) = coerce_value(val, DataType::Float64)? else {
-                        unreachable!()
-                    };
-                    *sum += x;
-                    *count += 1;
+            Self::Avg {
+                int_sum,
+                float_sum,
+                count,
+            } => {
+                // The input row vector has fewer than i64::MAX rows, so even summing u64::MAX
+                // for every row fits in i128.
+                match val {
+                    Value::Null => return Ok(()),
+                    Value::Int32(x) => *int_sum += i128::from(x),
+                    Value::Int64(x) => *int_sum += i128::from(x),
+                    Value::UInt64(x) => *int_sum += i128::from(x),
+                    other => {
+                        let Value::Float64(x) = coerce_value(other, DataType::Float64)? else {
+                            unreachable!()
+                        };
+                        *float_sum += x;
+                    }
                 }
+                *count += 1;
             }
             Self::Min(cur) => {
                 if !matches!(val, Value::Null) {
@@ -1125,11 +1177,15 @@ impl AggAcc {
                     Value::Null
                 }
             }
-            Self::Avg { sum, count } => {
+            Self::Avg {
+                int_sum,
+                float_sum,
+                count,
+            } => {
                 if count == 0 {
                     Value::Null
                 } else {
-                    Value::Float64(sum / (count as f64))
+                    Value::Float64((int_sum as f64 + float_sum) / count as f64)
                 }
             }
             Self::Min(v) | Self::Max(v) => v.unwrap_or(Value::Null),

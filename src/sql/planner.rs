@@ -3,7 +3,9 @@
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
+use std::sync::Weak;
 
+use crate::db::Database;
 use crate::error::Result;
 use crate::sql::binder::{
     BoundAggregate, BoundDelete, BoundFrom, BoundInsert, BoundInsertSource, BoundOrderBy,
@@ -19,6 +21,9 @@ pub struct PreparedStatement {
     pub plan: PhysicalPlan,
     /// `(table_id, schema_version)` pairs validated before execution.
     pub schema_stamps: Vec<(TableId, u32)>,
+    /// Named view registrations referenced by the bound statement.
+    pub view_stamps: Vec<(String, u64)>,
+    pub(crate) database: Option<Weak<Database>>,
 }
 
 #[derive(Debug, Clone)]
@@ -161,6 +166,7 @@ pub enum QueryNode {
     /// Scan a registered live DBSP materialized view snapshot.
     ViewScan {
         view_name: String,
+        registration_id: u64,
         width: usize,
         filter: Option<BoundExpr>,
     },
@@ -212,12 +218,38 @@ pub enum QueryNode {
 }
 
 pub fn plan_statement(stmt: BoundStatement) -> Result<PreparedStatement> {
+    let view_stamps = statement_view_stamps(&stmt);
     let mut stamps = Vec::new();
     let plan = plan_stmt_inner(stmt, &mut stamps)?;
     Ok(PreparedStatement {
         plan,
         schema_stamps: stamps,
+        view_stamps,
+        database: None,
     })
+}
+
+fn statement_view_stamps(stmt: &BoundStatement) -> Vec<(String, u64)> {
+    let query = match stmt {
+        BoundStatement::Query(query) | BoundStatement::CreateMaterializedView { query, .. } => {
+            query
+        }
+        BoundStatement::Insert(BoundInsert {
+            source: BoundInsertSource::Query(query),
+            ..
+        }) => query,
+        BoundStatement::Explain(inner) => return statement_view_stamps(inner),
+        _ => return Vec::new(),
+    };
+    query
+        .from
+        .iter()
+        .flat_map(BoundFrom::relations)
+        .filter_map(|relation| match relation.source {
+            BoundSource::View { registration_id } => Some((relation.name.clone(), registration_id)),
+            BoundSource::Table(_) => None,
+        })
+        .collect()
 }
 
 fn push_stamp(stamps: &mut Vec<(TableId, u32)>, tid: TableId, ver: u32) {
@@ -244,12 +276,16 @@ fn plan_stmt_inner(stmt: BoundStatement, stamps: &mut Vec<(TableId, u32)>) -> Re
         BoundStatement::AlterTableAddColumn {
             table_name,
             table_id,
+            schema_version,
             column,
-        } => Ok(PhysicalPlan::AlterTableAddColumn {
-            table_name,
-            table_id,
-            column,
-        }),
+        } => {
+            push_stamp(stamps, table_id, schema_version);
+            Ok(PhysicalPlan::AlterTableAddColumn {
+                table_name,
+                table_id,
+                column,
+            })
+        }
         BoundStatement::DropTable { name, if_exists } => {
             Ok(PhysicalPlan::DropTable { name, if_exists })
         }
@@ -257,11 +293,20 @@ fn plan_stmt_inner(stmt: BoundStatement, stamps: &mut Vec<(TableId, u32)>) -> Re
             name,
             query,
             if_not_exists,
-        } => Ok(PhysicalPlan::CreateMaterializedView {
-            name,
-            query: Box::new(query),
-            if_not_exists,
-        }),
+        } => {
+            for relation in query.from.iter().flat_map(BoundFrom::relations) {
+                if let BoundSource::Table(id) = relation.source
+                    && let Some(version) = relation.schema_version
+                {
+                    push_stamp(stamps, id, version);
+                }
+            }
+            Ok(PhysicalPlan::CreateMaterializedView {
+                name,
+                query: Box::new(query),
+                if_not_exists,
+            })
+        }
         BoundStatement::DropMaterializedView { name, if_exists } => {
             Ok(PhysicalPlan::DropMaterializedView { name, if_exists })
         }
@@ -548,6 +593,7 @@ fn plan_query_node(q: BoundQuery, stamps: &mut Vec<(TableId, u32)>) -> Result<Qu
     };
 
     if is_grouped {
+        let has_hidden_sort_keys = q.post_agg_select.len() > q.output_columns.len();
         node = QueryNode::HashAggregate {
             input: Box::new(node),
             group_by: q.group_by,
@@ -564,6 +610,21 @@ fn plan_query_node(q: BoundQuery, stamps: &mut Vec<(TableId, u32)>) -> Result<Qu
             node = QueryNode::Sort {
                 input: Box::new(node),
                 order_by: q.order_by,
+            };
+        }
+        if has_hidden_sort_keys {
+            node = QueryNode::Project {
+                input: Box::new(node),
+                exprs: q
+                    .output_columns
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, column)| BoundExpr::ColumnRef {
+                        index,
+                        name: column.name,
+                        data_type: column.data_type,
+                    })
+                    .collect(),
             };
         }
     } else {
@@ -828,8 +889,9 @@ fn plan_single_relation(
     stamps: &mut Vec<(TableId, u32)>,
 ) -> QueryNode {
     match &rel.source {
-        BoundSource::View(view_name) => QueryNode::ViewScan {
-            view_name: view_name.clone(),
+        BoundSource::View { registration_id } => QueryNode::ViewScan {
+            view_name: rel.name.clone(),
+            registration_id: *registration_id,
             width: rel.width,
             filter: combine_conjuncts(local_filters.to_vec()),
         },

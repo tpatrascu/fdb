@@ -3,6 +3,7 @@
 use sqlparser::ast::{self, Expr as AstExpr, Statement as AstStmt, Value as AstValue};
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
+use sqlparser::tokenizer::{Location, Token, Tokenizer};
 
 use crate::db::Database;
 use crate::error::{Error, Result};
@@ -24,6 +25,7 @@ pub enum BoundStatement {
     AlterTableAddColumn {
         table_name: String,
         table_id: TableId,
+        schema_version: u32,
         column: ColumnDef,
     },
     DropTable {
@@ -59,7 +61,7 @@ pub enum BoundStatement {
 #[derive(Debug, Clone, PartialEq)]
 pub enum BoundSource {
     Table(TableId),
-    View(String),
+    View { registration_id: u64 },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -164,13 +166,14 @@ pub struct BoundQuery {
     pub group_by: Vec<BoundExpr>,
     pub aggregates: Vec<BoundAggregate>,
     pub has_aggregates: bool,
-    /// Expressions evaluated against `[group_keys..., agg_results...]` when grouped/aggregated.
+    /// Projected expressions followed by any hidden sort keys, evaluated against
+    /// `[group_keys..., agg_results...]` when grouped/aggregated.
     pub post_agg_select: Vec<BoundExpr>,
     /// `HAVING` predicate evaluated against `[group_keys..., agg_results...]`.
     pub having: Option<BoundExpr>,
-    /// `ORDER BY` evaluated against the final `SELECT` output columns (or pre-projection when not grouped).
+    /// `ORDER BY` evaluated against the projected row (including hidden keys) or input row.
     pub order_by: Vec<BoundOrderBy>,
-    /// Whether `order_by` references output columns (true) or input `FROM` columns (false).
+    /// Whether `order_by` references projected columns (true) or input `FROM` columns (false).
     pub order_by_uses_output: bool,
     pub limit: Option<BoundExpr>,
     pub offset: Option<BoundExpr>,
@@ -224,17 +227,25 @@ pub struct BoundReturning {
 
 /// Parse a SQL string into a single `BoundStatement`.
 pub fn parse_and_bind(db: &Database, sql: &str) -> Result<BoundStatement> {
-    let trimmed = sql.trim().trim_end_matches(';').trim();
-    if trimmed.is_empty() {
-        return Err(Error::SqlParse("empty SQL statement".into()));
-    }
-    if trimmed.eq_ignore_ascii_case("checkpoint") {
+    let dialect = PostgreSqlDialect {};
+    let tokens = Tokenizer::new(&dialect, sql.trim())
+        .tokenize_with_location()
+        .map_err(|e| Error::SqlParse(e.to_string()))?;
+    let mut significant = tokens
+        .iter()
+        .map(|token| &token.token)
+        .filter(|token| !matches!(token, Token::Whitespace(_) | Token::SemiColon));
+    if matches!(significant.next(), Some(Token::Word(word))
+        if word.quote_style.is_none() && word.value.eq_ignore_ascii_case("checkpoint"))
+        && significant.next().is_none()
+    {
         return Ok(BoundStatement::Checkpoint);
     }
 
-    let dialect = PostgreSqlDialect {};
-    let mut stmts =
-        Parser::parse_sql(&dialect, trimmed).map_err(|e| Error::SqlParse(e.to_string()))?;
+    let mut stmts = Parser::new(&dialect)
+        .with_tokens_with_locations(tokens)
+        .parse_statements()
+        .map_err(|e| Error::SqlParse(e.to_string()))?;
     if stmts.is_empty() {
         return Err(Error::SqlParse("empty SQL statement".into()));
     }
@@ -246,60 +257,65 @@ pub fn parse_and_bind(db: &Database, sql: &str) -> Result<BoundStatement> {
     bind_statement(db, stmts.remove(0))
 }
 
-/// Parse a SQL string containing one or more `;`-separated statements into `BoundStatement`s
-/// (used by scripts/CLI).
+/// Split a SQL script into statement text for sequential execution.
 pub fn parse_sql_statements(sql: &str) -> Result<Vec<String>> {
-    let trimmed = sql.trim();
-    if trimmed.is_empty() {
-        return Ok(Vec::new());
-    }
-    // Split on semicolons outside single/double quotes and line comments.
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut chars = trimmed.chars().peekable();
-    let mut in_single = false;
-    let mut in_double = false;
-    while let Some(c) = chars.next() {
-        if !in_single && !in_double && c == '-' && chars.peek() == Some(&'-') {
-            chars.next();
-            for nc in chars.by_ref() {
-                if nc == '\n' {
-                    cur.push('\n');
-                    break;
+    let mut tokens = Vec::new();
+    let lexed = Tokenizer::new(&PostgreSqlDialect {}, sql)
+        .tokenize_with_location_into_buf(&mut tokens)
+        .is_ok();
+    // The tokenizer measures columns in characters. Map delimiter spans back to byte offsets
+    // in the original UTF-8 input without reserializing literals or identifiers.
+    let mut semicolons = sql
+        .char_indices()
+        .scan(Location::from((1, 1)), |location, (offset, ch)| {
+            let start = *location;
+            if ch == '\n' {
+                location.line += 1;
+                location.column = 1;
+            } else {
+                location.column += 1;
+            }
+            Some((start, offset, ch))
+        })
+        .filter(|(_, _, ch)| *ch == ';');
+    let mut statements = Vec::new();
+    let mut start = 0;
+    let mut has_statement = false;
+    for token in tokens {
+        match token.token {
+            Token::SemiColon => {
+                let (_, offset, _) = semicolons
+                    .find(|(loc, _, _)| *loc == token.span.start)
+                    .ok_or_else(|| {
+                        Error::SqlParse(format!("cannot locate delimiter{}", token.span.start))
+                    })?;
+                if has_statement {
+                    statements.push(sql[start..offset].trim().to_owned());
                 }
+                start = offset + 1;
+                has_statement = false;
             }
-            continue;
-        }
-        if c == '\'' && !in_double {
-            if in_single && chars.peek() == Some(&'\'') {
-                cur.push(c);
-                cur.push(chars.next().unwrap());
-                continue;
-            }
-            in_single = !in_single;
-            cur.push(c);
-            continue;
-        }
-        if c == '"' && !in_single {
-            in_double = !in_double;
-            cur.push(c);
-            continue;
-        }
-        if c == ';' && !in_single && !in_double {
-            let s = cur.trim();
-            if !s.is_empty() {
-                out.push(s.to_string());
-            }
-            cur.clear();
-        } else {
-            cur.push(c);
+            Token::Whitespace(_) => {}
+            _ => has_statement = true,
         }
     }
-    let tail = cur.trim();
-    if !tail.is_empty() {
-        out.push(tail.to_string());
+    // Leave lexical errors in the tail so prior complete statements can still execute in order.
+    if has_statement || !lexed {
+        statements.push(sql[start..].trim().to_owned());
     }
-    Ok(out)
+    Ok(statements)
+}
+
+/// Whether a SQL input buffer has no pending statement or ends at a statement delimiter.
+pub fn statement_buffer_complete(sql: &str) -> bool {
+    Tokenizer::new(&PostgreSqlDialect {}, sql)
+        .tokenize()
+        .is_ok_and(|tokens| {
+            tokens
+                .iter()
+                .rfind(|token| !matches!(token, Token::Whitespace(_)))
+                .is_none_or(|token| matches!(token, Token::SemiColon))
+        })
 }
 
 pub fn bind_statement(db: &Database, stmt: AstStmt) -> Result<BoundStatement> {
@@ -416,6 +432,7 @@ fn bind_create_table(ct: ast::CreateTable) -> Result<BoundStatement> {
 fn bind_alter_table(db: &Database, at: ast::AlterTable) -> Result<BoundStatement> {
     let table_name = normalize_object_name(&at.name)?;
     let table_id = db.table_id(&table_name)?;
+    let schema_version = db.table_schema(table_id)?.version;
     if at.operations.len() != 1 {
         return Err(Error::SqlPlan(
             "ALTER TABLE supports one operation per statement".into(),
@@ -427,6 +444,7 @@ fn bind_alter_table(db: &Database, at: ast::AlterTable) -> Result<BoundStatement
             Ok(BoundStatement::AlterTableAddColumn {
                 table_name,
                 table_id,
+                schema_version,
                 column,
             })
         }
@@ -497,7 +515,9 @@ fn bind_relation(
             .collect();
         let width = columns.len();
         return Ok(BoundRelation {
-            source: BoundSource::View(name.to_string()),
+            source: BoundSource::View {
+                registration_id: view.registration_id(),
+            },
             name: name.to_string(),
             alias: rel_alias,
             offset,
@@ -542,6 +562,16 @@ impl<'a> Scope<'a> {
         Self {
             relations: vec![rel],
         }
+    }
+
+    fn expr_is_nullable(&self, expr: &BoundExpr) -> bool {
+        let BoundExpr::ColumnRef { index, .. } = expr else {
+            return true;
+        };
+        self.relations
+            .iter()
+            .find_map(|rel| rel.columns.get(index.checked_sub(rel.offset)?))
+            .is_none_or(|column| column.nullable)
     }
 
     fn resolve_unqualified(&self, col_name: &str) -> Result<(usize, &ScopeColumn)> {
@@ -703,9 +733,10 @@ fn bind_update(db: &Database, upd: ast::Update) -> Result<BoundUpdate> {
     let rel = bind_table_factor(db, upd.table.relation, 0)?;
     let table_id = match rel.source {
         BoundSource::Table(tid) => tid,
-        BoundSource::View(ref vn) => {
+        BoundSource::View { .. } => {
             return Err(Error::SqlPlan(format!(
-                "cannot UPDATE materialized view '{vn}'"
+                "cannot UPDATE materialized view '{}'",
+                rel.name
             )));
         }
     };
@@ -781,9 +812,10 @@ fn bind_delete(db: &Database, del: ast::Delete) -> Result<BoundDelete> {
     let rel = bind_table_factor(db, from_tables.into_iter().next().unwrap().relation, 0)?;
     let table_id = match rel.source {
         BoundSource::Table(tid) => tid,
-        BoundSource::View(ref vn) => {
+        BoundSource::View { .. } => {
             return Err(Error::SqlPlan(format!(
-                "cannot DELETE from materialized view '{vn}'"
+                "cannot DELETE from materialized view '{}'",
+                rel.name
             )));
         }
     };
@@ -885,7 +917,7 @@ fn bind_query(db: &Database, query: ast::Query) -> Result<BoundQuery> {
         let mut joins: Vec<BoundJoin> = Vec::new();
 
         for j in first.joins {
-            let right = bind_table_factor(db, j.relation, next_offset)?;
+            let mut right = bind_table_factor(db, j.relation, next_offset)?;
             next_offset += right.width;
             let (kind, on_ast) = match j.join_operator {
                 ast::JoinOperator::Inner(c) | ast::JoinOperator::Join(c) => {
@@ -913,6 +945,11 @@ fn bind_query(db: &Database, query: ast::Query) -> Result<BoundQuery> {
                 .as_ref()
                 .map(|e| bind_scalar_expr(e, &join_scope))
                 .transpose()?;
+            if kind == JoinKind::Left {
+                for column in &mut right.columns {
+                    column.nullable = true;
+                }
+            }
             joins.push(BoundJoin { kind, right, on });
         }
 
@@ -961,8 +998,19 @@ fn bind_query(db: &Database, query: ast::Query) -> Result<BoundQuery> {
         group_by.push(bind_scalar_expr(g, &scope)?);
     }
 
+    let order_by_asts = match query.order_by.map(|order| order.kind) {
+        Some(ast::OrderByKind::Expressions(exprs)) => exprs,
+        Some(ast::OrderByKind::All(_)) => {
+            return Err(Error::SqlPlan("ORDER BY ALL is not supported".into()));
+        }
+        None => Vec::new(),
+    };
+
     // Detect if this is an aggregate/grouped query
-    let mut has_aggregates = select.having.is_some()
+    let has_aggregates = select.having.is_some()
+        || order_by_asts
+            .iter()
+            .any(|order| expr_contains_aggregate(&order.expr))
         || select.projection.iter().any(|item| match item {
             ast::SelectItem::UnnamedExpr(e) | ast::SelectItem::ExprWithAlias { expr: e, .. } => {
                 expr_contains_aggregate(e)
@@ -1057,7 +1105,6 @@ fn bind_query(db: &Database, query: ast::Query) -> Result<BoundQuery> {
                     is_grouped,
                     &group_by,
                     &mut aggregates,
-                    &mut has_aggregates,
                     &mut select_items,
                     &mut post_agg_select,
                     &mut output_columns,
@@ -1071,7 +1118,6 @@ fn bind_query(db: &Database, query: ast::Query) -> Result<BoundQuery> {
                     is_grouped,
                     &group_by,
                     &mut aggregates,
-                    &mut has_aggregates,
                     &mut select_items,
                     &mut post_agg_select,
                     &mut output_columns,
@@ -1095,93 +1141,72 @@ fn bind_query(db: &Database, query: ast::Query) -> Result<BoundQuery> {
     // Bind ORDER BY
     let mut order_by = Vec::new();
     let order_by_uses_output = is_grouped || distinct;
-    if let Some(ob) = query.order_by {
-        let exprs = match ob.kind {
-            ast::OrderByKind::Expressions(v) => v,
-            ast::OrderByKind::All(_) => {
-                return Err(Error::SqlPlan("ORDER BY ALL is not supported".into()));
-            }
-        };
-        for oe in exprs {
-            let asc = !matches!(oe.options.sort, Some(ast::OrderBySort::Desc));
-            // PostgreSQL convention: ASC -> NULLS LAST, DESC -> NULLS FIRST.
-            let nulls_first = oe.options.nulls_first.unwrap_or(!asc);
+    for oe in order_by_asts {
+        let asc = !matches!(oe.options.sort, Some(ast::OrderBySort::Desc));
+        // PostgreSQL convention: ASC -> NULLS LAST, DESC -> NULLS FIRST.
+        let nulls_first = oe.options.nulls_first.unwrap_or(!asc);
+        let output_pos = try_order_by_ordinal(&oe.expr, output_columns.len())
+            .or_else(|| try_order_by_alias(&oe.expr, &output_columns));
 
-            let bound_ob = if let Some(ord) = try_order_by_ordinal(&oe.expr, output_columns.len()) {
-                let col = &output_columns[ord];
-                if order_by_uses_output {
-                    BoundExpr::ColumnRef {
-                        index: ord,
-                        name: col.name.clone(),
-                        data_type: col.data_type,
-                    }
-                } else {
-                    match &select_items[ord].expr {
-                        BoundSelectExpr::Expr(e) => e.clone(),
-                        _ => unreachable!(),
-                    }
-                }
-            } else if let Some(out_idx) = try_order_by_alias(&oe.expr, &output_columns) {
-                let col = &output_columns[out_idx];
-                if order_by_uses_output {
-                    BoundExpr::ColumnRef {
-                        index: out_idx,
-                        name: col.name.clone(),
-                        data_type: col.data_type,
-                    }
-                } else {
-                    match &select_items[out_idx].expr {
-                        BoundSelectExpr::Expr(e) => e.clone(),
-                        _ => unreachable!(),
-                    }
-                }
-            } else if order_by_uses_output {
-                // Allow ordering by an aggregate/group expression or output column
-                if is_grouped {
-                    let post_expr =
-                        bind_post_agg_expr(&oe.expr, &scope, &group_by, &mut aggregates)?;
-                    // Match against post_agg_select if possible
-                    if let Some(pos) = post_agg_select.iter().position(|e| e == &post_expr) {
-                        BoundExpr::ColumnRef {
-                            index: pos,
-                            name: output_columns[pos].name.clone(),
-                            data_type: output_columns[pos].data_type,
-                        }
-                    } else {
-                        return Err(Error::SqlPlan(format!(
-                            "ORDER BY expression '{}' must appear in SELECT list for grouped/DISTINCT queries",
-                            oe.expr
-                        )));
-                    }
-                } else {
-                    let e = bind_scalar_expr(&oe.expr, &scope)?;
-                    let pos = select_items
-                        .iter()
-                        .position(
-                            |item| matches!(&item.expr, BoundSelectExpr::Expr(se) if se == &e),
-                        )
-                        .ok_or_else(|| {
-                            Error::SqlPlan(format!(
-                                "ORDER BY expression '{}' must appear in SELECT DISTINCT list",
-                                oe.expr
-                            ))
-                        })?;
-                    BoundExpr::ColumnRef {
-                        index: pos,
-                        name: output_columns[pos].name.clone(),
-                        data_type: output_columns[pos].data_type,
-                    }
+        let bound_ob = if let Some(pos) = output_pos {
+            if order_by_uses_output {
+                BoundExpr::ColumnRef {
+                    index: pos,
+                    name: output_columns[pos].name.clone(),
+                    data_type: output_columns[pos].data_type,
                 }
             } else {
-                bind_scalar_expr(&oe.expr, &scope)?
+                match &select_items[pos].expr {
+                    BoundSelectExpr::Expr(expr) => expr.clone(),
+                    _ => unreachable!(),
+                }
+            }
+        } else if order_by_uses_output {
+            let (expr, projected_pos) = if is_grouped {
+                let expr = bind_post_agg_expr(&oe.expr, &scope, &group_by, &mut aggregates)?;
+                let pos = post_agg_select
+                    .iter()
+                    .position(|selected| selected == &expr);
+                (expr, pos)
+            } else {
+                let expr = bind_scalar_expr(&oe.expr, &scope)?;
+                let pos = select_items.iter().position(
+                    |item| matches!(&item.expr, BoundSelectExpr::Expr(selected) if selected == &expr),
+                );
+                (expr, pos)
             };
+            if let Some(pos) = projected_pos.filter(|&pos| pos < output_columns.len()) {
+                BoundExpr::ColumnRef {
+                    index: pos,
+                    name: output_columns[pos].name.clone(),
+                    data_type: output_columns[pos].data_type,
+                }
+            } else if distinct {
+                return Err(Error::SqlPlan(format!(
+                    "ORDER BY expression '{}' must appear in SELECT DISTINCT list",
+                    oe.expr
+                )));
+            } else {
+                let data_type = expr.inferred_type().unwrap_or(DataType::VarChar);
+                let index = projected_pos.unwrap_or(post_agg_select.len());
+                if projected_pos.is_none() {
+                    post_agg_select.push(expr);
+                }
+                BoundExpr::ColumnRef {
+                    index,
+                    name: oe.expr.to_string(),
+                    data_type,
+                }
+            }
+        } else {
+            bind_scalar_expr(&oe.expr, &scope)?
+        };
 
-            order_by.push(BoundOrderBy {
-                expr: bound_ob,
-                asc,
-                nulls_first,
-            });
-        }
+        order_by.push(BoundOrderBy {
+            expr: bound_ob,
+            asc,
+            nulls_first,
+        });
     }
 
     // Bind LIMIT / OFFSET
@@ -1227,7 +1252,6 @@ fn bind_select_expr_item(
     is_grouped: bool,
     group_by: &[BoundExpr],
     aggregates: &mut Vec<BoundAggregate>,
-    has_aggregates: &mut bool,
     select_items: &mut Vec<BoundSelectItem>,
     post_agg_select: &mut Vec<BoundExpr>,
     output_columns: &mut Vec<ColumnMeta>,
@@ -1235,25 +1259,21 @@ fn bind_select_expr_item(
     if is_grouped {
         // Also record clean direct form (for DBSP materialized view compiler)
         let direct = if let Some(agg) = try_bind_aggregate(expr, scope)? {
-            *has_aggregates = true;
             let idx = push_or_find_agg(aggregates, agg.clone());
             let post_expr = BoundExpr::ColumnRef {
                 index: group_by.len() + idx,
-                name: alias.clone(),
+                name: format!("__agg_{idx}"),
                 data_type: agg.output_type,
             };
             post_agg_select.push(post_expr);
             let ty = agg.output_type;
-            output_columns.push(ColumnMeta::new(
-                &alias,
-                ty,
-                !matches!(agg.kind, AggKind::CountStar | AggKind::Count),
-            ));
+            let nullable = !matches!(agg.kind, AggKind::CountStar | AggKind::Count);
+            output_columns.push(ColumnMeta::new(&alias, ty, nullable));
             select_items.push(BoundSelectItem {
                 expr: BoundSelectExpr::Aggregate(agg),
                 alias,
                 data_type: ty,
-                nullable: true,
+                nullable,
             });
             return Ok(());
         } else {
@@ -1270,22 +1290,27 @@ fn bind_select_expr_item(
             post_agg_select.push(post_expr);
             (sel_expr, ty)
         };
-        output_columns.push(ColumnMeta::new(&alias, direct.1, true));
+        let nullable = match &direct.0 {
+            BoundSelectExpr::Expr(expr) => scope.expr_is_nullable(expr),
+            _ => true,
+        };
+        output_columns.push(ColumnMeta::new(&alias, direct.1, nullable));
         select_items.push(BoundSelectItem {
             expr: direct.0,
             alias,
             data_type: direct.1,
-            nullable: true,
+            nullable,
         });
     } else {
         let bound = bind_scalar_expr(expr, scope)?;
         let ty = bound.inferred_type().unwrap_or(DataType::VarChar);
-        output_columns.push(ColumnMeta::new(&alias, ty, true));
+        let nullable = scope.expr_is_nullable(&bound);
+        output_columns.push(ColumnMeta::new(&alias, ty, nullable));
         select_items.push(BoundSelectItem {
             expr: BoundSelectExpr::Expr(bound),
             alias,
             data_type: ty,
-            nullable: true,
+            nullable,
         });
     }
     Ok(())

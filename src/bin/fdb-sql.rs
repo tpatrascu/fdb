@@ -9,7 +9,7 @@ use std::process;
 use std::sync::Arc;
 use std::time::Instant;
 
-use fdb::sql::binder::parse_sql_statements;
+use fdb::sql::binder::{parse_sql_statements, statement_buffer_complete};
 use fdb::{DEFAULT_PAGE_SIZE, Database, DbConfig, SqlSession};
 
 fn usage() {
@@ -277,41 +277,4 @@ fn handle_dot_command(session: &mut SqlSession, cmd: &str, show_timing: &mut boo
         }
     }
     false
-}
-
-/// Returns true once `buf` ends with a semicolon outside quotes and `--` comments.
-fn statement_buffer_complete(buf: &str) -> bool {
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut last_non_ws = None;
-    let mut chars = buf.chars().peekable();
-    while let Some(c) = chars.next() {
-        if !in_single && !in_double && c == '-' && chars.peek() == Some(&'-') {
-            chars.next();
-            for nc in chars.by_ref() {
-                if nc == '\n' {
-                    break;
-                }
-            }
-            continue;
-        }
-        if c == '\'' && !in_double {
-            if in_single && chars.peek() == Some(&'\'') {
-                chars.next();
-                continue;
-            }
-            in_single = !in_single;
-            last_non_ws = Some(c);
-            continue;
-        }
-        if c == '"' && !in_single {
-            in_double = !in_double;
-            last_non_ws = Some(c);
-            continue;
-        }
-        if !c.is_whitespace() {
-            last_non_ws = Some(c);
-        }
-    }
-    !in_single && !in_double && last_non_ws == Some(';')
 }

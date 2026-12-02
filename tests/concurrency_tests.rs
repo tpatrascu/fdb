@@ -271,3 +271,75 @@ fn checkpoint_and_concurrent_commits_survive_reopen() {
     drop(reopened);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn active_reader_blocks_drop_and_retained_batch_survives_page_reuse() {
+    use arrow_array::StringViewArray;
+
+    let dir = test_dir("active_reader_blocks_drop");
+    let cfg = DbConfig {
+        page_size: 8192,
+        ..DbConfig::default()
+    };
+    let db = Arc::new(Database::open(&dir, cfg.clone()).unwrap());
+    let schema = vec![ColumnDef::new("memo", DataType::VarChar, false)];
+    let old = db.create_table("old", schema.clone()).unwrap();
+    let payload = "old owner".repeat(1000);
+    let mut writer = db.begin_txn();
+    writer
+        .insert(old, vec![Value::VarChar(payload.clone())])
+        .unwrap();
+    writer.commit().unwrap();
+    let allocated = db.stats().total_pages_allocated;
+
+    let retained_batch = thread::scope(|scope| {
+        let (ready, wait_until_read) = std::sync::mpsc::channel();
+        let (finish, wait_until_drop_attempted) = std::sync::mpsc::channel();
+        let db = &db;
+        let reader = scope.spawn(move || {
+            let txn = db.begin_owned_txn();
+            let batches = txn.scan_all_arrow(old, None).unwrap();
+            ready.send(()).unwrap();
+            wait_until_drop_attempted.recv().unwrap();
+            txn.finish_readonly().unwrap();
+            batches[0].filter_visible().unwrap()
+        });
+        wait_until_read.recv().unwrap();
+        let result = db.drop_table("old");
+        finish.send(()).unwrap();
+        assert!(
+            matches!(result, Err(fdb::Error::SqlExec(message)) if message.contains("transactions are active"))
+        );
+        reader.join().unwrap()
+    });
+
+    db.drop_table("old").unwrap();
+    let replacement = db.create_table("replacement", schema).unwrap();
+    let new_payload = "new owner".repeat(1000);
+    let mut writer = db.begin_txn();
+    let rid = writer
+        .insert(replacement, vec![Value::VarChar(new_payload.clone())])
+        .unwrap();
+    writer.commit().unwrap();
+    assert_eq!(db.stats().total_pages_allocated, allocated);
+
+    let column = retained_batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<StringViewArray>()
+        .unwrap();
+    assert_eq!(column.value(0), payload);
+    drop(db);
+
+    let reopened = Database::open(&dir, cfg).unwrap();
+    let reader = reopened.begin_txn();
+    assert!(!reopened.table_exists("old"));
+    assert_eq!(
+        reader.get(replacement, rid).unwrap().unwrap().values,
+        vec![Value::VarChar(new_payload)]
+    );
+    reader.abort().unwrap();
+    reopened.checkpoint().unwrap();
+    drop(reopened);
+    std::fs::remove_dir_all(dir).unwrap();
+}
