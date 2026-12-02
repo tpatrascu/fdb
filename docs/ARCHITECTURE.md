@@ -136,7 +136,7 @@ sequenceDiagram
         Note over BP: Mutates 64B-aligned page IN-PLACE (0 copies!)
     else strong_count > 1 (Scanner holds snapshot)
         BP->>BP: Buffer::into_mutable() -> Err(shared)
-        Note over BP: Single CoW clone of 16/32 KB page; Scanner stays isolated
+        Note over BP: Single CoW clone of 16/32 KB page — Scanner stays isolated
     end
 ```
 
