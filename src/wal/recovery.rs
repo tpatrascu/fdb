@@ -1,13 +1,13 @@
 //! ARIES-inspired Crash Recovery (Analysis -> Redo -> Undo) and Checkpointing.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, hash_map::Entry};
 
 use crate::error::{Error, Result};
 use crate::page::meta::{CatalogData, MetaPageData};
 use crate::page::pax_leaf::{NoOverflowWriter, PaxLeafMut};
 use crate::page::{PageBuf, PageHeader, stamp_page_checksum, validate_page_size};
 use crate::storage::disk::DiskManager;
-use crate::types::{Lsn, PageId, TableId, TableSchema, TxnId};
+use crate::types::{Lsn, PageId, TableSchema, TxnId, Value};
 use crate::wal::manager::WalManager;
 use crate::wal::record::{WalFrame, WalRecord};
 
@@ -115,100 +115,27 @@ pub fn recover(disk: &DiskManager, wal: &WalManager) -> Result<RecoveryResult> {
         }
     }
 
-    // In-memory recovery page cache so Redo + Undo coalesce cleanly before flushing to disk.
-    let mut page_cache: HashMap<PageId, PageBuf> = HashMap::new();
-    let mut dirty_pages: HashSet<PageId> = HashSet::new();
-    let mut schemas: HashMap<TableId, TableSchema> = HashMap::new();
-
-    if let Ok(cat_buf) = disk.read_page(PageId::CATALOG)
-        && let Ok(cat) = CatalogData::read_from(&cat_buf)
-    {
-        for entry in cat.tables {
-            schemas.insert(entry.schema.table_id, entry.schema);
-        }
-        page_cache.insert(PageId::CATALOG, cat_buf);
-    }
-
-    fn load_page<'a>(
-        disk: &DiskManager,
-        pid: PageId,
-        cache: &'a mut HashMap<PageId, PageBuf>,
-    ) -> Result<&'a mut PageBuf> {
-        if !cache.contains_key(&pid) {
-            let buf = disk.read_page(pid)?;
-            cache.insert(pid, buf);
-        }
-        Ok(cache.get_mut(&pid).unwrap())
-    }
-
-    let mut root_changes = HashMap::new();
-
-    fn apply_split_image(
-        disk: &DiskManager,
-        cache: &mut HashMap<PageId, PageBuf>,
-        page_id: PageId,
-        image: &[u8],
-        lsn: Lsn,
-    ) -> Result<bool> {
-        if image.len() != disk.page_size() {
-            return Err(Error::CorruptPage {
-                page_id,
-                reason: "invalid WAL image length".into(),
-            });
-        }
-        PageHeader::read_from(image, Some(page_id))?;
-        if let Ok(existing) = load_page(disk, page_id, cache)
-            && PageHeader::read_lsn(existing) >= lsn
-        {
-            return Ok(false);
-        }
-        let mut page = PageBuf::from_bytes(image);
-        page.with_mut(|bytes| {
-            PageHeader::write_lsn(bytes, lsn);
-            stamp_page_checksum(bytes);
-        });
-        cache.insert(page_id, page);
-        Ok(true)
-    }
-
-
-    // --- Phase 2: Redo ---
-    let mut replayed = 0usize;
+    let mut page_cache = HashMap::new();
+    let mut dirty_pages = HashSet::new();
     let mut max_page_id_seen = meta.next_page_id;
+    let mut root_changes = HashMap::new();
+    let mut replayed = 0usize;
 
+    // A later full image includes all earlier changes to its page. Install images first
+    // so slot records only replay against the page layout that originally received them.
     for frame in &frames {
-        match &frame.record {
-            WalRecord::PageImage { page_id: PageId::META, .. } => continue,
+        let images: &[(_, _)] = match &frame.record {
+            WalRecord::PageImage {
+                page_id: PageId::META,
+                ..
+            } => continue,
             WalRecord::PageImage { page_id, image } => {
-                max_page_id_seen = max_page_id_seen.max(page_id.0 + 1);
-                let should_apply = match page_cache.get(page_id) {
-                    Some(existing) => PageHeader::read_lsn(existing) < frame.lsn,
-                    None => match disk.read_page(*page_id) {
-                        Ok(on_disk) => {
-                            let apply = PageHeader::read_lsn(&on_disk) < frame.lsn;
-                            page_cache.insert(*page_id, on_disk);
-                            apply
-                        }
-                        Err(_) => true, // New page never flushed before crash
-                    },
-                };
-                if should_apply {
-                    let mut buf = PageBuf::from_bytes(image);
-                    buf.with_mut(|b| {
-                        PageHeader::write_lsn(b, frame.lsn);
-                        stamp_page_checksum(b);
-                    });
-                    if *page_id == PageId::CATALOG
-                        && let Ok(cat) = CatalogData::read_from(&buf)
-                    {
-                        for entry in cat.tables {
-                            schemas.insert(entry.schema.table_id, entry.schema);
-                        }
-                    }
-                    page_cache.insert(*page_id, buf);
+                if apply_page_image(disk, &mut page_cache, *page_id, image, frame.lsn)? {
                     dirty_pages.insert(*page_id);
                     replayed += 1;
                 }
+                max_page_id_seen = max_page_id_seen.max(page_id.0.saturating_add(1));
+                continue;
             }
             WalRecord::LeafSplit {
                 left_page_id,
@@ -216,191 +143,43 @@ pub fn recover(disk: &DiskManager, wal: &WalManager) -> Result<RecoveryResult> {
                 left_image,
                 right_image,
             } => {
-                max_page_id_seen = max_page_id_seen
-                    .max(left_page_id.0 + 1)
-                    .max(right_page_id.0 + 1);
-                for (pid, img) in [(*left_page_id, left_image), (*right_page_id, right_image)] {
-                    let should_apply = match page_cache.get(&pid) {
-                        Some(existing) => PageHeader::read_lsn(existing) < frame.lsn,
-                        None => match disk.read_page(pid) {
-                            Ok(on_disk) => {
-                                let apply = PageHeader::read_lsn(&on_disk) < frame.lsn;
-                                page_cache.insert(pid, on_disk);
-                                apply
-                            }
-                            Err(_) => true,
-                        },
-                    };
-                    if should_apply {
-                        let mut buf = PageBuf::from_bytes(img);
-                        buf.with_mut(|b| {
-                            PageHeader::write_lsn(b, frame.lsn);
-                            stamp_page_checksum(b);
-                        });
-                        page_cache.insert(pid, buf);
-                        dirty_pages.insert(pid);
+                for (id, image) in [(*left_page_id, left_image), (*right_page_id, right_image)] {
+                    if apply_page_image(disk, &mut page_cache, id, image, frame.lsn)? {
+                        dirty_pages.insert(id);
                         replayed += 1;
                     }
+                    max_page_id_seen = max_page_id_seen.max(id.0.saturating_add(1));
                 }
+                continue;
             }
-            WalRecord::TreeSplit { table_id, new_root, pages } => {
+            WalRecord::TreeSplit {
+                table_id,
+                new_root,
+                pages,
+            } => {
                 if !new_root.is_none() {
                     if !pages.iter().any(|(id, _)| id == new_root) {
                         return Err(Error::CorruptPage {
-                            page_id: *new_root, reason: "split is missing its new root image".into(),
+                            page_id: *new_root,
+                            reason: "split is missing its new root image".into(),
                         });
                     }
                     root_changes.insert(*table_id, (*new_root, frame.lsn));
                 }
-                for (page_id, image) in pages {
-                    if apply_split_image(disk, &mut page_cache, *page_id, image, frame.lsn)? {
-                        dirty_pages.insert(*page_id);
-                        replayed += 1;
-                    }
-                    max_page_id_seen = max_page_id_seen.max(page_id.0.saturating_add(1));
-                }
+                pages
             }
-            WalRecord::InsertSlot {
-                table_id,
-                page_id,
-                slot,
-                row_id,
-                weight,
-                values,
-            } => {
-                let Some(schema) = schemas.get(table_id).cloned() else {
-                    continue;
-                };
-                if let Ok(buf) = load_page(disk, *page_id, &mut page_cache)
-                    && PageHeader::read_lsn(buf) < frame.lsn
-                {
-                    buf.with_mut(|b| -> Result<()> {
-                        let mut leaf = PaxLeafMut::open(b)?;
-                        let mut no_ovf = NoOverflowWriter;
-                        // If a value exceeded overflow threshold, redo would have logged the
-                        // Overflow PageImage earlier; for local/inline values insert directly.
-                        let _ = leaf.insert_row_at_slot(
-                            &schema,
-                            *slot,
-                            *row_id,
-                            frame.txn_id,
-                            TxnId::NONE,
-                            *weight,
-                            values,
-                            &mut no_ovf,
-                        );
-                        leaf.set_lsn(frame.lsn);
-                        stamp_page_checksum(b);
-                        Ok(())
-                    })?;
-                    dirty_pages.insert(*page_id);
-                    replayed += 1;
-                }
+            _ => continue,
+        };
+        for (page_id, image) in images {
+            if apply_page_image(disk, &mut page_cache, *page_id, image, frame.lsn)? {
+                dirty_pages.insert(*page_id);
+                replayed += 1;
             }
-            WalRecord::UpdateInPlace {
-                table_id,
-                page_id,
-                slot,
-                new_values,
-                ..
-            } => {
-                let Some(schema) = schemas.get(table_id).cloned() else {
-                    continue;
-                };
-                if let Ok(buf) = load_page(disk, *page_id, &mut page_cache)
-                    && PageHeader::read_lsn(buf) < frame.lsn
-                {
-                    let updates: Vec<(usize, _)> = new_values
-                        .iter()
-                        .cloned()
-                        .enumerate()
-                        .collect();
-                    buf.with_mut(|b| -> Result<()> {
-                        let mut leaf = PaxLeafMut::open(b)?;
-                        let mut no_ovf = NoOverflowWriter;
-                        let _ = leaf.update_in_place(&schema, *slot, &updates, &mut no_ovf);
-                        leaf.set_lsn(frame.lsn);
-                        stamp_page_checksum(b);
-                        Ok(())
-                    })?;
-                    dirty_pages.insert(*page_id);
-                    replayed += 1;
-                }
-            }
-            WalRecord::UpdateWeight {
-                page_id,
-                slot,
-                new_weight,
-                ..
-            } => {
-                if let Ok(buf) = load_page(disk, *page_id, &mut page_cache)
-                    && PageHeader::read_lsn(buf) < frame.lsn
-                {
-                    buf.with_mut(|b| -> Result<()> {
-                        let mut leaf = PaxLeafMut::open(b)?;
-                        leaf.set_weight(*slot, *new_weight);
-                        leaf.set_lsn(frame.lsn);
-                        stamp_page_checksum(b);
-                        Ok(())
-                    })?;
-                    dirty_pages.insert(*page_id);
-                    replayed += 1;
-                }
-            }
-            WalRecord::MarkDeleted {
-                page_id,
-                slot,
-                xmax,
-                ..
-            } => {
-                if let Ok(buf) = load_page(disk, *page_id, &mut page_cache)
-                    && PageHeader::read_lsn(buf) < frame.lsn
-                {
-                    buf.with_mut(|b| -> Result<()> {
-                        let mut leaf = PaxLeafMut::open(b)?;
-                        leaf.mark_deleted(*slot, *xmax);
-                        leaf.set_lsn(frame.lsn);
-                        stamp_page_checksum(b);
-                        Ok(())
-                    })?;
-                    dirty_pages.insert(*page_id);
-                    replayed += 1;
-                }
-            }
-            WalRecord::ClearSlot {
-                table_id,
-                page_id,
-                slot,
-            } => {
-                let Some(schema) = schemas.get(table_id).cloned() else {
-                    continue;
-                };
-                if let Ok(buf) = load_page(disk, *page_id, &mut page_cache)
-                    && PageHeader::read_lsn(buf) < frame.lsn
-                {
-                    buf.with_mut(|b| -> Result<()> {
-                        let mut leaf = PaxLeafMut::open(b)?;
-                        let mut freed = Vec::new();
-                        leaf.clear_slot(&schema, *slot, &mut freed);
-                        leaf.set_lsn(frame.lsn);
-                        stamp_page_checksum(b);
-                        Ok(())
-                    })?;
-                    dirty_pages.insert(*page_id);
-                    replayed += 1;
-                }
-            }
-            WalRecord::TxnCommit { .. }
-            | WalRecord::TxnAbort { .. }
-            | WalRecord::Checkpoint { .. } => {}
+            max_page_id_seen = max_page_id_seen.max(page_id.0.saturating_add(1));
         }
     }
 
-    // Undo is logical: versions created by aborted transactions are invisible, and
-    // their deletes are ignored. Vacuum reclaims their storage by transaction ID.
-    // Replaying old slot addresses backwards could overwrite a later row version.
-
-    let catalog_buf = load_page(disk, PageId::CATALOG, &mut page_cache)?;
+    let catalog_buf = load_page(disk, &mut page_cache, PageId::CATALOG)?;
     let mut catalog = CatalogData::read_from(catalog_buf)?;
     if !root_changes.is_empty() {
         for entry in &mut catalog.tables {
@@ -412,6 +191,160 @@ pub fn recover(disk: &DiskManager, wal: &WalManager) -> Result<RecoveryResult> {
         catalog_buf.with_mut(|buf| catalog.write_to(buf))?;
         dirty_pages.insert(PageId::CATALOG);
     }
+    let schemas: HashMap<_, _> = catalog
+        .tables
+        .into_iter()
+        .map(|entry| (entry.schema.table_id, entry.schema))
+        .collect();
+
+    for frame in &frames {
+        let (table_id, page_id, slot) = match &frame.record {
+            WalRecord::InsertSlot { values, .. } if values.is_empty() => {
+                // Overflow inserts are installed by a full image. An insert without
+                // values is a legacy marker and does not change the page on its own.
+                continue;
+            }
+            WalRecord::InsertSlot {
+                table_id,
+                page_id,
+                slot,
+                ..
+            }
+            | WalRecord::UpdateInPlace {
+                table_id,
+                page_id,
+                slot,
+                ..
+            }
+            | WalRecord::UpdateColumns {
+                table_id,
+                page_id,
+                slot,
+                ..
+            }
+            | WalRecord::UpdateWeight {
+                table_id,
+                page_id,
+                slot,
+                ..
+            }
+            | WalRecord::MarkDeleted {
+                table_id,
+                page_id,
+                slot,
+                ..
+            }
+            | WalRecord::ClearSlot {
+                table_id,
+                page_id,
+                slot,
+            } => (*table_id, *page_id, *slot),
+            _ => continue,
+        };
+
+        let buf = load_page(disk, &mut page_cache, page_id)?;
+        if PageHeader::read_lsn(buf) >= frame.lsn {
+            continue;
+        }
+        let schema = schemas.get(&table_id).ok_or_else(|| Error::CorruptPage {
+            page_id,
+            reason: "WAL references a missing table".into(),
+        })?;
+        buf.with_mut(|b| -> Result<()> {
+            let mut leaf = PaxLeafMut::open(b)?;
+            let page = leaf.as_ref();
+            if page.table_id() != table_id
+                || usize::from(slot) >= page.slot_capacity()
+                || page.num_columns() > schema.columns.len()
+            {
+                return Err(Error::CorruptPage {
+                    page_id,
+                    reason: "WAL record does not match the leaf layout".into(),
+                });
+            }
+
+            // ADD COLUMN is append-only. Replay old records with the prefix stored on the page.
+            let page_schema;
+            let schema = if page.num_columns() == schema.columns.len() {
+                schema
+            } else {
+                page_schema = TableSchema {
+                    columns: schema.columns[..page.num_columns()].to_vec(),
+                    version: page.schema_version(),
+                    ..schema.clone()
+                };
+                &page_schema
+            };
+
+            match &frame.record {
+                WalRecord::InsertSlot {
+                    row_id,
+                    weight,
+                    values,
+                    ..
+                } => {
+                    schema.validate_row(values)?;
+                    leaf.insert_row_at_slot(
+                        schema,
+                        slot,
+                        *row_id,
+                        frame.txn_id,
+                        TxnId::NONE,
+                        *weight,
+                        values,
+                        &mut NoOverflowWriter,
+                    )?;
+                }
+                WalRecord::UpdateInPlace {
+                    old_values,
+                    new_values,
+                    ..
+                } => {
+                    // Legacy records contain both rows. Compare their encodings to preserve
+                    // differences such as signed zero and NaN payloads.
+                    schema.validate_row(old_values)?;
+                    schema.validate_row(new_values)?;
+                    let mut before = Vec::new();
+                    let mut after = Vec::new();
+                    let mut updates = Vec::new();
+                    for (col, (old, new)) in old_values.iter().zip(new_values).enumerate() {
+                        before.clear();
+                        after.clear();
+                        old.encode(&mut before);
+                        new.encode(&mut after);
+                        if before != after {
+                            updates.push((col, new.clone()));
+                        }
+                    }
+                    replay_columns(&mut leaf, schema, slot, frame.txn_id, &updates)?;
+                }
+                WalRecord::UpdateColumns { updates, .. } => {
+                    let updates = updates
+                        .iter()
+                        .map(|(col, value)| (usize::from(*col), value.clone()))
+                        .collect::<Vec<_>>();
+                    replay_columns(&mut leaf, schema, slot, frame.txn_id, &updates)?;
+                }
+                WalRecord::UpdateWeight { new_weight, .. } => {
+                    verify_update_owner(&leaf, slot, frame.txn_id)?;
+                    leaf.set_weight(slot, *new_weight);
+                }
+                WalRecord::MarkDeleted { xmax, .. } => leaf.mark_deleted(slot, *xmax),
+                WalRecord::ClearSlot { .. } => leaf.clear_slot(schema, slot, &mut Vec::new()),
+                _ => unreachable!(),
+            }
+            leaf.set_lsn(frame.lsn);
+            stamp_page_checksum(b);
+            Ok(())
+        })?;
+        dirty_pages.insert(page_id);
+        replayed += 1;
+    }
+
+    // Undo is logical: versions created by aborted transactions are invisible, and
+    // their deletes are ignored. Vacuum reclaims their storage by transaction ID.
+    // Replaying old slot addresses backwards could overwrite a later row version.
+
     // Flush all dirty recovered pages to disk.
     for pid in dirty_pages {
         if let Some(buf) = page_cache.get_mut(&pid) {
@@ -461,4 +394,73 @@ pub(crate) fn checkpoint_meta(frames: &[WalFrame]) -> Result<Option<(&[u8], Meta
         }
     }
     Ok(None)
+}
+
+fn load_page<'a>(
+    disk: &DiskManager,
+    cache: &'a mut HashMap<PageId, PageBuf>,
+    page_id: PageId,
+) -> Result<&'a mut PageBuf> {
+    Ok(match cache.entry(page_id) {
+        Entry::Occupied(entry) => entry.into_mut(),
+        Entry::Vacant(entry) => entry.insert(disk.read_page(page_id)?),
+    })
+}
+
+fn apply_page_image(
+    disk: &DiskManager,
+    cache: &mut HashMap<PageId, PageBuf>,
+    page_id: PageId,
+    image: &[u8],
+    lsn: Lsn,
+) -> Result<bool> {
+    if image.len() != disk.page_size() {
+        return Err(Error::CorruptPage {
+            page_id,
+            reason: "invalid WAL image length".into(),
+        });
+    }
+    PageHeader::read_from(image, Some(page_id))?;
+    if let Ok(existing) = load_page(disk, cache, page_id)
+        && PageHeader::read_lsn(existing) >= lsn
+    {
+        return Ok(false);
+    }
+    let mut page = PageBuf::from_bytes(image);
+    page.with_mut(|bytes| {
+        PageHeader::write_lsn(bytes, lsn);
+        stamp_page_checksum(bytes);
+    });
+    cache.insert(page_id, page);
+    Ok(true)
+}
+
+fn verify_update_owner(leaf: &PaxLeafMut<'_>, slot: u16, txn_id: TxnId) -> Result<()> {
+    let page = leaf.as_ref();
+    let slot = usize::from(slot);
+    if !page.is_occupied(slot) || page.xmins()[slot] != txn_id.0 {
+        return Err(Error::CorruptPage {
+            page_id: page.page_id(),
+            reason: "WAL update targets a different row version".into(),
+        });
+    }
+    Ok(())
+}
+
+fn replay_columns(
+    leaf: &mut PaxLeafMut<'_>,
+    schema: &TableSchema,
+    slot: u16,
+    txn_id: TxnId,
+    updates: &[(usize, Value)],
+) -> Result<()> {
+    verify_update_owner(leaf, slot, txn_id)?;
+    for (col, value) in updates {
+        let column = schema.columns.get(*col).ok_or_else(|| Error::CorruptPage {
+            page_id: leaf.as_ref().page_id(),
+            reason: "WAL update column is out of bounds".into(),
+        })?;
+        value.validate_for_column(column)?;
+    }
+    leaf.update_in_place(schema, slot, updates, &mut NoOverflowWriter)
 }

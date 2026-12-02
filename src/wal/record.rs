@@ -24,6 +24,7 @@ pub enum WalRecordType {
     TxnAbort = 9,
     Checkpoint = 10,
     TreeSplit = 11,
+    UpdateColumns = 12,
 }
 
 impl WalRecordType {
@@ -40,6 +41,7 @@ impl WalRecordType {
             9 => Ok(WalRecordType::TxnAbort),
             10 => Ok(WalRecordType::Checkpoint),
             11 => Ok(WalRecordType::TreeSplit),
+            12 => Ok(WalRecordType::UpdateColumns),
             _ => Err(Error::CorruptWal {
                 offset,
                 reason: format!("unknown WAL record type {v}"),
@@ -98,6 +100,12 @@ pub enum WalRecord {
         new_root: PageId,
         pages: Vec<(PageId, Vec<u8>)>,
     },
+    UpdateColumns {
+        table_id: TableId,
+        page_id: PageId,
+        slot: u16,
+        updates: Vec<(u16, Value)>,
+    },
     TxnCommit {
         txn_id: TxnId,
         commit_ts: u64,
@@ -132,6 +140,7 @@ impl WalRecord {
             WalRecord::PageImage { .. } => WalRecordType::PageImage,
             WalRecord::LeafSplit { .. } => WalRecordType::LeafSplit,
             WalRecord::TreeSplit { .. } => WalRecordType::TreeSplit,
+            WalRecord::UpdateColumns { .. } => WalRecordType::UpdateColumns,
             WalRecord::TxnCommit { .. } => WalRecordType::TxnCommit,
             WalRecord::TxnAbort { .. } => WalRecordType::TxnAbort,
             WalRecord::Checkpoint { .. } => WalRecordType::Checkpoint,
@@ -148,6 +157,7 @@ impl WalRecord {
             WalRecord::PageImage { .. } => "PageImage",
             WalRecord::LeafSplit { .. } => "LeafSplit",
             WalRecord::TreeSplit { .. } => "TreeSplit",
+            WalRecord::UpdateColumns { .. } => "UpdateColumns",
             WalRecord::TxnCommit { .. } => "TxnCommit",
             WalRecord::TxnAbort { .. } => "TxnAbort",
             WalRecord::Checkpoint { .. } => "Checkpoint",
@@ -243,6 +253,21 @@ impl WalRecord {
                 for (page_id, image) in pages {
                     out.extend_from_slice(&page_id.0.to_le_bytes());
                     encode_bytes(image, out);
+                }
+            }
+            WalRecord::UpdateColumns {
+                table_id,
+                page_id,
+                slot,
+                updates,
+            } => {
+                out.extend_from_slice(&table_id.0.to_le_bytes());
+                out.extend_from_slice(&page_id.0.to_le_bytes());
+                out.extend_from_slice(&slot.to_le_bytes());
+                out.extend_from_slice(&(updates.len() as u32).to_le_bytes());
+                for (col, value) in updates {
+                    out.extend_from_slice(&col.to_le_bytes());
+                    value.encode(out);
                 }
             }
             WalRecord::TxnCommit { txn_id, commit_ts } => {
@@ -384,6 +409,30 @@ impl WalRecord {
                     table_id,
                     new_root,
                     pages,
+                })
+            }
+            WalRecordType::UpdateColumns => {
+                let table_id = TableId(read_u32(&mut input).map_err(map_err)?);
+                let page_id = PageId(read_u32(&mut input).map_err(map_err)?);
+                let slot = read_u16(&mut input).map_err(map_err)?;
+                let count = read_u32(&mut input).map_err(map_err)? as usize;
+                if count > input.len() / 3 {
+                    return Err(Error::CorruptWal {
+                        offset,
+                        reason: "invalid update column count".into(),
+                    });
+                }
+                let mut updates = Vec::new();
+                for _ in 0..count {
+                    let col = read_u16(&mut input).map_err(map_err)?;
+                    let value = Value::decode(&mut input).map_err(map_err)?;
+                    updates.push((col, value));
+                }
+                Ok(WalRecord::UpdateColumns {
+                    table_id,
+                    page_id,
+                    slot,
+                    updates,
                 })
             }
             WalRecordType::TxnCommit => {

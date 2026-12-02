@@ -181,7 +181,7 @@ A transaction starts with `Snapshot { own_txn_id, read_ts, active_txns }`. An oc
 
 ### Updates, Deletes & Conflicts
 - **First-Updater-Wins conflict detection**: Before modifying a visible slot, `check_modifiable` verifies `xmax` is `0` or `Aborted`. If another `Active` transaction or a `Committed(ts > snap.read_ts)` transaction already wrote `xmax`, the operation immediately returns `Err(Error::WriteConflict)` (deadlock-free Snapshot Isolation).
-- **Same-transaction in-place update**: If `xmin[slot] == own_txn_id && xmax[slot] == 0` and the new values fit locally, `update_row` mutates the slot **in-place** (logging `WalRecord::UpdateInPlace` with before/after values), avoiding slot churn within a single transaction.
+- **Same-transaction in-place update**: If `xmin[slot] == own_txn_id && xmax[slot] == 0` and the new values fit locally, `update_row` mutates the slot **in-place** (logging `WalRecord::UpdateColumns` with the changed column indices and values), avoiding slot churn within a single transaction.
 - **Cross-transaction MVCC update**: Marks the old slot's `xmax = own_txn_id` (`WalRecord::MarkDeleted`) and appends a new slot with `xmin = own_txn_id` on the same leaf (or splits if full). An operational failure during this sequence requires transaction abort.
 - **Deletes**: Set `xmax[slot] = own_txn_id` without moving column data.
 - **Explicit abort**: Mark the transaction aborted and resolve each touched row by table and `RowId` to clear its inserts and deletion marks on their current page.
@@ -201,16 +201,17 @@ A transaction starts with `Snapshot { own_txn_id, read_ts, active_txns }`. An oc
 
 | Operation | WAL Record | Rationale |
 | :--- | :--- | :--- |
-| Standard Insert / Delete / Same-Txn Update / Weight Update | `InsertSlot`, `MarkDeleted`, `UpdateInPlace`, `UpdateWeight` | Tiny physiological records (tens of bytes) keep OLTP commit latency minimal |
-| Overflow-Containing Row Insert | `InsertSlot(txn_id, values=[])` + `PageImage(leaf)` | Undo anchor (`txn_id`, `slot`) paired with exact `VarSlot::overflow` page image guarantees both Redo and Undo safety without allocating duplicate overflow chains |
+| Standard Insert / Delete / Same-Txn Update / Weight Update | `InsertSlot`, `MarkDeleted`, `UpdateColumns`, `UpdateWeight` | Tiny physiological records (tens of bytes) keep OLTP commit latency minimal |
+| Overflow-Containing Row Insert | `InsertSlot(txn_id, values=[])` + `PageImage(leaf)` | The full image preserves exact overflow references. Transaction status governs visibility. |
 | Compaction, overflow, and catalog | `PageImage` | Full images allow idempotent replay |
 | B+ tree split | `TreeSplit` | A single frame records the full structural change |
 | Transaction Outcome | `TxnCommit { txn_id, commit_ts }`, `TxnAbort { txn_id }` | Defines exact MVCC commit visibility and recovery undo set |
 | Checkpoint | `Checkpoint` and meta `PageImage` | Persist transaction outcomes and a backup of the meta page |
 
-### 3-Phase Crash Recovery (`wal::recovery::recover`)
-1. **Analysis**: Reads `MetaPage` and scans CRC32C-verified WAL frames forward. Any torn/corrupted tail bytes from mid-write power loss are detected and cleanly truncated (`wal.truncate_to(valid_len)`). Rebuilds `TxnStatus` map and identifies in-flight `uncommitted_txns`.
-2. **Redo**: Replays every WAL record with `frame.lsn > page.lsn` (strict LSN idempotency) into a recovery page cache, reloading table schemas dynamically as `CatalogPage` images are redone.
+### Crash Recovery and Checkpointing
+
+1. **Analysis** reconstructs transaction outcomes from valid WAL frames and classifies incomplete transactions as aborted.
+2. **Redo** restores page images and tree roots, then applies slot records newer than each page’s LSN. A page’s LSN advances after successful replay.
 3. **Undo** uses MVCC ownership. Aborted inserts are invisible, aborted deletes have no effect, and vacuum reclaims the aborted versions.
 
 A writable handle holds an exclusive `fdb.lock` file lock for the database lifetime. Checkpointing holds a database-wide write gate while it flushes the WAL and data pages, captures transaction outcomes, and installs the checkpoint. With active transactions, the checkpoint is appended. Otherwise, a synced replacement WAL is renamed into place and the directory is synced before updating the data-file meta page.

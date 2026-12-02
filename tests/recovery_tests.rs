@@ -318,3 +318,56 @@ fn recovering_at_the_split_frame_restores_the_new_root_and_existing_rows() {
     drop(reopened);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn redo_of_a_fixed_column_update_needs_no_additional_varlen_space() {
+    use fdb::page::pax_leaf::PaxLayout;
+    use fdb::page::varlen::overflow_threshold;
+
+    let dir = test_dir("redo_columns");
+    let cfg = DbConfig {
+        page_size: 8192,
+        avg_varlen_budget: 128,
+        ..Default::default()
+    };
+    let db = Database::open(&dir, cfg.clone()).unwrap();
+    let tid = db
+        .create_table(
+            "items",
+            vec![
+                ColumnDef::new("name", DataType::VarChar, false),
+                ColumnDef::new("v", DataType::Int64, false),
+            ],
+        )
+        .unwrap();
+    let layout = PaxLayout::compute(
+        cfg.page_size,
+        &db.table_schema(tid).unwrap(),
+        cfg.avg_varlen_budget,
+    )
+    .unwrap();
+    let len = overflow_threshold(cfg.page_size);
+    let count = (cfg.page_size - layout.heap_lower) / len;
+    assert!((1..layout.slot_capacity).contains(&count));
+    let payload = Value::VarChar("x".repeat(len));
+    let mut writer = db.begin_txn();
+    let mut rid = RowId(0);
+    for _ in 0..count {
+        rid = writer
+            .insert(tid, vec![payload.clone(), Value::Int64(0)])
+            .unwrap();
+    }
+    writer.update(tid, rid, &[(1, Value::Int64(81))]).unwrap();
+    writer.commit().unwrap();
+    drop(db);
+
+    let reopened = Database::open(&dir, cfg).unwrap();
+    let reader = reopened.begin_txn();
+    assert_eq!(
+        reader.get(tid, rid).unwrap().unwrap().values,
+        vec![payload, Value::Int64(81)]
+    );
+    drop(reader);
+    drop(reopened);
+    std::fs::remove_dir_all(dir).unwrap();
+}

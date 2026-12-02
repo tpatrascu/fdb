@@ -641,12 +641,14 @@ pub fn update_row(
             if inplace_res.is_ok() {
                 let lsn = bp.wal().append(
                     snap.own_txn_id,
-                    WalRecord::UpdateInPlace {
+                    WalRecord::UpdateColumns {
                         table_id: table.table_id,
                         page_id: leaf_id,
                         slot: found_slot,
-                        old_values: old_vals.clone(),
-                        new_values: new_vals.clone(),
+                        updates: updates
+                            .iter()
+                            .map(|(col, value)| (*col as u16, value.clone()))
+                            .collect(),
                     },
                 )?;
                 guard.set_lsn(lsn);

@@ -169,6 +169,12 @@ Sequential stream of CRC32C-checksummed frames:
 | 28     | 4    | `payload_len` | Length of serialized record payload |
 | 32     | `payload_len` | `payload` | Record-specific binary payload |
 
-WAL type 11, `TreeSplit`, records a table ID, an optional new root page ID, and the full images of every page changed by the split in one frame.
 
-Checkpoint WALs retain a checksummed `PageImage` for page 0 so recovery can restore the meta page.
+New WAL record types use the existing framing and little-endian fields:
+
+| Type | Record | Payload |
+| ---: | --- | --- |
+| 11 | `TreeSplit` | `table_id: u32`, `new_root: u32` (`PageId::NONE` if unchanged), `page_count: u32`, then `(page_id: u32, image_len: u32, image)` for each changed page |
+| 12 | `UpdateColumns` | `table_id: u32`, `page_id: u32`, `slot: u16`, `update_count: u32`, then `(column_index: u16, encoded Value)` in write order |
+
+The current reader accepts legacy `LeafSplit` and `UpdateInPlace` frames. Use an updated reader for WAL files containing the new types. Checkpoint WALs also retain a checksummed `PageImage` for page 0 so recovery can restore the meta page.
