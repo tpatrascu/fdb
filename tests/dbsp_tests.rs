@@ -362,3 +362,53 @@ fn durable_on_disk_zset_table_weights_and_zero_elimination() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn validate_view_before_registration_and_commit_across_added_columns() {
+    let dir = test_dir("view_preflight");
+    let db = Database::open(&dir, DbConfig::default()).unwrap();
+    let tid = db
+        .create_table("items", vec![ColumnDef::new("v", DataType::Int64, false)])
+        .unwrap();
+    assert!(
+        db.register_distinct_view("bad_projection", tid, None, Some(vec![1]))
+            .is_err()
+    );
+    assert!(
+        db.register_distinct_view(
+            "bad_predicate",
+            tid,
+            Some(ColumnPredicate::IsNull { col: 1 }),
+            None
+        )
+        .is_err()
+    );
+    assert!(
+        db.register_group_by_view(
+            "bad_aggregate",
+            tid,
+            None,
+            vec![0],
+            vec![AggSpec::SumI64 { col: 1 }]
+        )
+        .is_err()
+    );
+    assert!(db.register_join_view("bad_join", tid, 0, tid, 1).is_err());
+
+    let mut writer = db.begin_txn();
+    let rid = writer.insert(tid, vec![Value::Int64(32)]).unwrap();
+    let added = ColumnDef::new("published", DataType::Bool, false).with_default(Value::Bool(true));
+    db.alter_table_add_column(tid, added).unwrap();
+    let view = db
+        .register_distinct_view("valid", tid, None, Some(vec![0, 1]))
+        .unwrap();
+    let ts = writer.commit().unwrap();
+    assert_eq!(db.latest_commit_ts(), ts);
+    let expected = vec![Value::Int64(32), Value::Bool(true)];
+    assert_eq!(view.snapshot().weight(&values_to_tuple(&expected)), 1);
+    let reader = db.begin_txn();
+    assert_eq!(reader.get(tid, rid).unwrap().unwrap().values, expected);
+    drop(reader);
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}

@@ -205,13 +205,18 @@ pub enum ColumnPredicate {
 
 impl ColumnPredicate {
     pub fn eval(&self, batch: &RecordBatch) -> Result<BooleanArray> {
+        let column = |index: usize| {
+            batch.columns().get(index).ok_or_else(|| {
+                Error::InvalidSchema(format!("predicate column {index} is out of bounds"))
+            })
+        };
         match self {
             ColumnPredicate::IsNull { col } => {
-                let arr = batch.column(*col);
+                let arr = column(*col)?;
                 Ok(arrow_arith::boolean::is_null(arr)?)
             }
             ColumnPredicate::IsNotNull { col } => {
-                let arr = batch.column(*col);
+                let arr = column(*col)?;
                 Ok(arrow_arith::boolean::is_not_null(arr)?)
             }
             ColumnPredicate::And(a, b) => {
@@ -224,12 +229,12 @@ impl ColumnPredicate {
                 let mb = b.eval(batch)?;
                 Ok(arrow_arith::boolean::or(&ma, &mb)?)
             }
-            ColumnPredicate::Eq { col, value } => eval_cmp(batch.column(*col), value, CmpOp::Eq),
-            ColumnPredicate::Ne { col, value } => eval_cmp(batch.column(*col), value, CmpOp::Ne),
-            ColumnPredicate::Lt { col, value } => eval_cmp(batch.column(*col), value, CmpOp::Lt),
-            ColumnPredicate::Le { col, value } => eval_cmp(batch.column(*col), value, CmpOp::Le),
-            ColumnPredicate::Gt { col, value } => eval_cmp(batch.column(*col), value, CmpOp::Gt),
-            ColumnPredicate::Ge { col, value } => eval_cmp(batch.column(*col), value, CmpOp::Ge),
+            ColumnPredicate::Eq { col, value } => eval_cmp(column(*col)?, value, CmpOp::Eq),
+            ColumnPredicate::Ne { col, value } => eval_cmp(column(*col)?, value, CmpOp::Ne),
+            ColumnPredicate::Lt { col, value } => eval_cmp(column(*col)?, value, CmpOp::Lt),
+            ColumnPredicate::Le { col, value } => eval_cmp(column(*col)?, value, CmpOp::Le),
+            ColumnPredicate::Gt { col, value } => eval_cmp(column(*col)?, value, CmpOp::Gt),
+            ColumnPredicate::Ge { col, value } => eval_cmp(column(*col)?, value, CmpOp::Ge),
         }
     }
 }
@@ -259,11 +264,13 @@ fn eval_cmp(col: &Arc<dyn Array>, val: &Value, op: CmpOp) -> Result<BooleanArray
     match val {
         Value::Bool(v) => apply(col, &BooleanArray::new_scalar(*v)),
         Value::Int32(v) => apply(col, &Int32Array::new_scalar(*v)),
-        Value::Int64(v) | Value::Timestamp(v) => apply(col, &Int64Array::new_scalar(*v)),
+        Value::Int64(v) => apply(col, &Int64Array::new_scalar(*v)),
+        Value::Timestamp(v) => apply(col, &TimestampMicrosecondArray::new_scalar(*v)),
         Value::UInt64(v) => apply(col, &UInt64Array::new_scalar(*v)),
         Value::Float32(v) => apply(col, &Float32Array::new_scalar(*v)),
         Value::Float64(v) => apply(col, &Float64Array::new_scalar(*v)),
         Value::VarChar(s) => apply(col, &StringViewArray::new_scalar(s.as_str())),
+        Value::VarBytes(bytes) => apply(col, &BinaryViewArray::new_scalar(bytes.as_slice())),
         _ => Err(Error::Unsupported(format!(
             "predicate comparison unsupported for {:?}",
             val.type_name()

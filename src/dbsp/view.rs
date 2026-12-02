@@ -46,26 +46,28 @@ impl DistinctView {
     }
 
     pub fn apply_delta(&self, batch: &ArrowZSetBatch) -> Result<()> {
+        self.apply_prepared(self.prepare_delta(batch)?);
+        Ok(())
+    }
+
+    fn prepare_delta(&self, batch: &ArrowZSetBatch) -> Result<ZSet<RowTuple>> {
         let filtered = match &self.predicate {
             Some(p) => batch.filter_by_predicate(p)?,
             None => batch.clone(),
         };
-        let projected = match &self.projection {
-            Some(cols) => filtered.project(cols)?,
-            None => filtered,
-        };
-        if projected.is_empty() {
-            return Ok(());
+        match &self.projection {
+            Some(cols) => filtered.project(cols)?.to_zset(),
+            None => filtered.to_zset(),
         }
-        let z = projected.to_zset()?;
-        if z.is_zero() {
-            return Ok(());
+    }
+
+    fn apply_prepared(&self, delta: ZSet<RowTuple>) {
+        if delta.is_zero() {
+            return;
         }
         let mut st = self.inner.write().unwrap();
-        let out_delta = st.op.step(&z);
-        st.last_delta = out_delta;
+        st.last_delta = st.op.step(&delta);
         st.steps += 1;
-        Ok(())
     }
 
     pub fn snapshot(&self) -> ZSet<RowTuple> {
@@ -116,22 +118,24 @@ impl GroupByView {
     }
 
     pub fn apply_delta(&self, batch: &ArrowZSetBatch) -> Result<()> {
-        let filtered = match &self.predicate {
-            Some(p) => batch.filter_by_predicate(p)?,
-            None => batch.clone(),
-        };
-        if filtered.is_empty() {
-            return Ok(());
+        self.apply_prepared(self.prepare_delta(batch)?);
+        Ok(())
+    }
+
+    fn prepare_delta(&self, batch: &ArrowZSetBatch) -> Result<ZSet<RowTuple>> {
+        match &self.predicate {
+            Some(p) => batch.filter_by_predicate(p)?.to_zset(),
+            None => batch.to_zset(),
         }
-        let z = filtered.to_zset()?;
-        if z.is_zero() {
-            return Ok(());
+    }
+
+    fn apply_prepared(&self, delta: ZSet<RowTuple>) {
+        if delta.is_zero() {
+            return;
         }
         let mut st = self.inner.write().unwrap();
-        let out_delta = st.op.step(&z);
-        st.last_delta = out_delta;
+        st.last_delta = st.op.step(&delta);
         st.steps += 1;
-        Ok(())
     }
 
     pub fn snapshot(&self) -> BTreeMap<RowTuple, Vec<AggValue>> {
@@ -156,6 +160,8 @@ pub struct JoinView {
     pub right_key_col: usize,
     inner: RwLock<JoinViewState>,
 }
+
+type JoinInput = IndexedZSet<OrdValue, RowTuple>;
 
 struct JoinViewState {
     op: IncrementalJoin<OrdValue, RowTuple, RowTuple>,
@@ -192,6 +198,16 @@ impl JoinView {
         left_batch: Option<&ArrowZSetBatch>,
         right_batch: Option<&ArrowZSetBatch>,
     ) -> Result<()> {
+        let (left, right) = self.prepare_deltas(left_batch, right_batch)?;
+        self.apply_prepared(left, right);
+        Ok(())
+    }
+
+    fn prepare_deltas(
+        &self,
+        left_batch: Option<&ArrowZSetBatch>,
+        right_batch: Option<&ArrowZSetBatch>,
+    ) -> Result<(JoinInput, JoinInput)> {
         let d_left = match left_batch {
             Some(b) if !b.is_empty() => b.to_indexed_zset(self.left_key_col)?,
             _ => IndexedZSet::new(),
@@ -200,15 +216,18 @@ impl JoinView {
             Some(b) if !b.is_empty() => b.to_indexed_zset(self.right_key_col)?,
             _ => IndexedZSet::new(),
         };
+        Ok((d_left, d_right))
+    }
+
+    fn apply_prepared(&self, d_left: JoinInput, d_right: JoinInput) {
         if d_left.is_zero() && d_right.is_zero() {
-            return Ok(());
+            return;
         }
         let mut st = self.inner.write().unwrap();
         let out_delta = st.op.step(&d_left, &d_right);
         st.materialized.add_assign(&out_delta);
         st.last_delta = out_delta;
         st.steps += 1;
-        Ok(())
     }
 
     pub fn snapshot(&self) -> ZSet<(OrdValue, RowTuple, RowTuple)> {
@@ -238,6 +257,22 @@ struct ViewRegistryInner {
     join_views: Vec<Arc<JoinView>>,
 }
 
+pub(crate) enum PreparedViewDelta {
+    Distinct(Arc<DistinctView>, ZSet<RowTuple>),
+    GroupBy(Arc<GroupByView>, ZSet<RowTuple>),
+    Join(Arc<JoinView>, JoinInput, JoinInput),
+}
+
+impl PreparedViewDelta {
+    pub(crate) fn apply(self) {
+        match self {
+            Self::Distinct(view, delta) => view.apply_prepared(delta),
+            Self::GroupBy(view, delta) => view.apply_prepared(delta),
+            Self::Join(view, left, right) => view.apply_prepared(left, right),
+        }
+    }
+}
+
 impl ViewRegistry {
     pub fn new() -> Self {
         Self::default()
@@ -255,37 +290,49 @@ impl ViewRegistry {
         self.inner.write().unwrap().join_views.push(view);
     }
 
-    /// Dispatch a committed transaction's per-table `ArrowZSetBatch` deltas to all subscribed views.
+    /// Dispatch a committed transaction's per-table deltas to all subscribed views.
     pub fn dispatch_commit_deltas(&self, deltas: &HashMap<TableId, ArrowZSetBatch>) -> Result<()> {
-        if deltas.is_empty() {
-            return Ok(());
-        }
-        let (distinct_views, group_by_views, join_views) = {
-            let guard = self.inner.read().unwrap();
-            (
-                guard.distinct_views.clone(),
-                guard.group_by_views.clone(),
-                guard.join_views.clone(),
-            )
-        };
-
-        for v in &distinct_views {
-            if let Some(batch) = deltas.get(&v.table_id) {
-                v.apply_delta(batch)?;
-            }
-        }
-        for v in &group_by_views {
-            if let Some(batch) = deltas.get(&v.table_id) {
-                v.apply_delta(batch)?;
-            }
-        }
-        for v in &join_views {
-            let left = deltas.get(&v.left_table_id);
-            let right = deltas.get(&v.right_table_id);
-            if left.is_some() || right.is_some() {
-                v.apply_deltas(left, right)?;
-            }
+        for delta in self.prepare_commit_deltas(deltas)? {
+            delta.apply();
         }
         Ok(())
+    }
+
+    /// Run fallible conversions before publishing a transaction or changing a view.
+    pub(crate) fn prepare_commit_deltas(
+        &self,
+        deltas: &HashMap<TableId, ArrowZSetBatch>,
+    ) -> Result<Vec<PreparedViewDelta>> {
+        let mut prepared = Vec::new();
+        if deltas.is_empty() {
+            return Ok(prepared);
+        }
+
+        let guard = self.inner.read().unwrap();
+        for view in &guard.distinct_views {
+            if let Some(batch) = deltas.get(&view.table_id) {
+                prepared.push(PreparedViewDelta::Distinct(
+                    Arc::clone(view),
+                    view.prepare_delta(batch)?,
+                ));
+            }
+        }
+        for view in &guard.group_by_views {
+            if let Some(batch) = deltas.get(&view.table_id) {
+                prepared.push(PreparedViewDelta::GroupBy(
+                    Arc::clone(view),
+                    view.prepare_delta(batch)?,
+                ));
+            }
+        }
+        for view in &guard.join_views {
+            let left = deltas.get(&view.left_table_id);
+            let right = deltas.get(&view.right_table_id);
+            if left.is_some() || right.is_some() {
+                let (left, right) = view.prepare_deltas(left, right)?;
+                prepared.push(PreparedViewDelta::Join(Arc::clone(view), left, right));
+            }
+        }
+        Ok(prepared)
     }
 }

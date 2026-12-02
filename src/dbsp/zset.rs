@@ -371,6 +371,11 @@ impl ArrowZSetBatch {
 
     /// Convert and index this batch by `key_col` into an `IndexedZSet<OrdValue, RowTuple>`.
     pub fn to_indexed_zset(&self, key_col: usize) -> Result<IndexedZSet<OrdValue, RowTuple>> {
+        if key_col >= self.batch.num_columns() {
+            return Err(Error::InvalidSchema(format!(
+                "join column {key_col} is out of bounds"
+            )));
+        }
         let mut idx = IndexedZSet::new();
         let w_slice = self.weights.values();
         for r in 0..self.batch.num_rows() {
@@ -397,6 +402,9 @@ impl ArrowZSetBatch {
             });
         }
 
+        for (row, _) in rows {
+            schema.validate_row(row)?;
+        }
         let n = rows.len();
         let mut arrays: Vec<ArrayRef> = Vec::with_capacity(schema.columns.len());
         for (c, col) in schema.columns.iter().enumerate() {

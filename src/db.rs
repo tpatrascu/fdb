@@ -8,7 +8,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
-use arrow_array::Int64Array;
+use arrow_array::{Int64Array, RecordBatch};
 
 use crate::btree::{
     TableHandle, VacuumStats, add_weight, delete_row, init_empty_table_root, insert_row, point_get,
@@ -98,7 +98,6 @@ impl Database {
         validate_page_size(config.page_size)?;
         let dir = dir.as_ref().to_path_buf();
         std::fs::create_dir_all(&dir)?;
-
         let directory_lock = OpenOptions::new()
             .read(true)
             .write(true)
@@ -282,6 +281,7 @@ impl Database {
     /// Existing PAX leaf pages remain readable without eager rewrite and upgrade lazily on write/vacuum.
     pub fn alter_table_add_column(&self, table_id: TableId, col: ColumnDef) -> Result<u32> {
         let _checkpoint = self.checkpoint_gate.read().unwrap();
+        let _commit_order = self.commit_order_lock.lock().unwrap();
         let _persist = self.catalog_persist_lock.lock().unwrap();
         let handle = self.get_table_handle(table_id)?;
         let new_version = {
@@ -449,6 +449,27 @@ impl Database {
         Ok(out)
     }
 
+    fn validate_view(
+        &self,
+        table_id: TableId,
+        predicate: Option<&ColumnPredicate>,
+        columns: impl IntoIterator<Item = usize>,
+    ) -> Result<()> {
+        let schema = self.table_schema(table_id)?;
+        for column in columns {
+            if column >= schema.columns.len() {
+                return Err(Error::InvalidSchema(format!(
+                    "view column {column} is out of bounds"
+                )));
+            }
+        }
+        if let Some(predicate) = predicate {
+            let empty = RecordBatch::new_empty(schema.to_arrow_schema(None, false, false));
+            predicate.eval(&empty)?;
+        }
+        Ok(())
+    }
+
     /// Register and seed a live DBSP Incremental Distinct Materialized View.
     pub fn register_distinct_view(
         &self,
@@ -458,6 +479,11 @@ impl Database {
         projection: Option<Vec<usize>>,
     ) -> Result<Arc<DistinctView>> {
         let _commit_lock = self.commit_order_lock.lock().unwrap();
+        self.validate_view(
+            table_id,
+            predicate.as_ref(),
+            projection.iter().flatten().copied(),
+        )?;
         let view = Arc::new(DistinctView::new(name, table_id, predicate, projection));
         let cur_ts = self.latest_commit_ts();
         if cur_ts > 0 {
@@ -479,6 +505,19 @@ impl Database {
         specs: Vec<AggSpec>,
     ) -> Result<Arc<GroupByView>> {
         let _commit_lock = self.commit_order_lock.lock().unwrap();
+        let aggregate_columns = specs.iter().filter_map(|spec| match *spec {
+            AggSpec::Count => None,
+            AggSpec::SumI64 { col }
+            | AggSpec::SumF64 { col }
+            | AggSpec::AvgF64 { col }
+            | AggSpec::Min { col }
+            | AggSpec::Max { col } => Some(col),
+        });
+        self.validate_view(
+            table_id,
+            predicate.as_ref(),
+            group_cols.iter().copied().chain(aggregate_columns),
+        )?;
         let view = Arc::new(GroupByView::new(
             name, table_id, predicate, group_cols, specs,
         ));
@@ -502,6 +541,8 @@ impl Database {
         right_key_col: usize,
     ) -> Result<Arc<JoinView>> {
         let _commit_lock = self.commit_order_lock.lock().unwrap();
+        self.validate_view(left_table_id, None, [left_key_col])?;
+        self.validate_view(right_table_id, None, [right_key_col])?;
         let view = Arc::new(JoinView::new(
             name,
             left_table_id,
@@ -883,26 +924,35 @@ impl<'db> Transaction<'db> {
     /// to all registered DBSP materialized views in commit timestamp order.
     pub fn commit(mut self) -> Result<u64> {
         self.ensure_active()?;
-        self.finished = true;
-
-        // Pre-build ArrowZSetBatch deltas before acquiring commit_order_lock.
-        let mut arrow_deltas: HashMap<TableId, ArrowZSetBatch> = HashMap::new();
-        for (tid, rows) in self.pending_deltas.drain() {
+        let _checkpoint = self.db.checkpoint_gate.read().unwrap();
+        let _order = self.db.commit_order_lock.lock().unwrap();
+        let mut arrow_deltas = HashMap::new();
+        for (tid, mut rows) in self.pending_deltas.drain() {
             if rows.is_empty() {
                 continue;
             }
             let schema = self.db.table_schema(tid)?;
+            for (values, _) in &mut rows {
+                if values.len() < schema.columns.len() {
+                    values.extend(
+                        schema.columns[values.len()..]
+                            .iter()
+                            .map(|column| column.default.clone().unwrap_or(Value::Null)),
+                    );
+                }
+            }
             let batch = ArrowZSetBatch::from_weighted_rows(&schema, &rows)?;
             arrow_deltas.insert(tid, batch);
         }
-
-        let _checkpoint = self.db.checkpoint_gate.read().unwrap();
-        let _order = self.db.commit_order_lock.lock().unwrap();
+        let prepared = self.db.views.prepare_commit_deltas(&arrow_deltas)?;
         let (commit_ts, _lsn) = self
             .db
             .txn_mgr
             .commit(self.snapshot.own_txn_id, &self.db.wal)?;
-        self.db.views.dispatch_commit_deltas(&arrow_deltas)?;
+        self.finished = true;
+        for delta in prepared {
+            delta.apply();
+        }
         Ok(commit_ts)
     }
 
