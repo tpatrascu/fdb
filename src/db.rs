@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::Read;
 use std::ops::Range;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::Duration;
@@ -134,8 +135,8 @@ pub struct Database {
     /// Stage 3 sequencer: publishes `TxnStatus::Committed` and applies DBSP views in strict `commit_ts` order.
     commit_publish_state: Mutex<CommitPublishState>,
     commit_publish_cv: Condvar,
-    /// Serializes rare `GroupByView` near-`i64::MIN`/`i64::MAX` exact overflow validation fallback.
-    group_by_fallback_lock: Mutex<()>,
+    /// Serializes exact view overflow validation when optimistic bounds are insufficient.
+    view_fallback_lock: Mutex<()>,
     views: ViewRegistry,
     last_recovery: Option<RecoveryResult>,
     /// One-shot test hook fired inside `vacuum`'s index maintenance exclusion, between the
@@ -144,6 +145,8 @@ pub struct Database {
     /// window lives in this module's `tests` submodule, and compiled out of release builds.
     #[cfg(test)]
     test_vacuum_prune_hook: Mutex<Option<VacuumPruneHook>>,
+    #[cfg(test)]
+    test_apply_views_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     _directory_lock: File,
 }
 
@@ -206,12 +209,12 @@ impl Database {
         ));
 
         let txn_mgr = match &recovery_opt {
-            Some(rec) => Arc::new(TxnManager::new(
+            Some(rec) => Arc::new(TxnManager::new_for_database(
                 rec.next_txn_id,
                 rec.next_commit_ts,
                 rec.txn_statuses.clone(),
             )),
-            None => Arc::new(TxnManager::new(
+            None => Arc::new(TxnManager::new_for_database(
                 meta.next_txn_id,
                 meta.next_commit_ts,
                 HashMap::new(),
@@ -295,11 +298,13 @@ impl Database {
             commit_assign_lock: Mutex::new(()),
             commit_publish_state: Mutex::new(CommitPublishState { next_publish_ts }),
             commit_publish_cv: Condvar::new(),
-            group_by_fallback_lock: Mutex::new(()),
+            view_fallback_lock: Mutex::new(()),
             views: ViewRegistry::new(),
             last_recovery: recovery_opt,
             #[cfg(test)]
             test_vacuum_prune_hook: Mutex::new(None),
+            #[cfg(test)]
+            test_apply_views_hook: Mutex::new(None),
             _directory_lock: directory_lock,
         })
     }
@@ -1444,12 +1449,16 @@ impl Database {
         let view = Arc::new(view);
         let cur_ts = self.latest_commit_ts();
         if cur_ts > 0 {
-            for batch in self.snapshot_zset_locked(left_table_id, cur_ts, None, false)? {
-                view.apply_deltas(Some(&batch), None)?;
-            }
-            for batch in self.snapshot_zset_locked(right_table_id, cur_ts, None, false)? {
-                view.apply_deltas(None, Some(&batch))?;
-            }
+            // Consolidate a side across every leaf before narrowing its weights.
+            // Opposing signed inputs can sit on different pages.
+            view.apply_batches(
+                &self.snapshot_zset_locked(left_table_id, cur_ts, None, false)?,
+                [],
+            )?;
+            view.apply_batches(
+                [],
+                &self.snapshot_zset_locked(right_table_id, cur_ts, None, false)?,
+            )?;
         }
         self.views.register_join(Arc::clone(&view));
         Ok(view)
@@ -1633,8 +1642,9 @@ impl Database {
         &self,
         txn_id: TxnId,
         serialize_sync: bool,
+        finished: &mut bool,
         apply_views: impl FnOnce(),
-    ) -> Result<u64> {
+    ) -> Result<(u64, std::thread::Result<()>)> {
         let mut assign_guard = Some(self.commit_assign_lock.lock().unwrap());
         let commit_ts = self.txn_mgr.reserve_commit_ts(txn_id)?;
         let mut slot_guard = CommitSlotGuard {
@@ -1643,31 +1653,36 @@ impl Database {
             commit_ts,
             resolved: false,
         };
-        let lsn = match self
-            .wal
-            .append(txn_id, WalRecord::TxnCommit { txn_id, commit_ts })
-        {
-            Ok(lsn) => lsn,
-            Err(err) => {
+        let durability = catch_unwind(AssertUnwindSafe(|| {
+            let lsn = self
+                .wal
+                .append(txn_id, WalRecord::TxnCommit { txn_id, commit_ts })?;
+            if !serialize_sync {
                 drop(assign_guard.take());
-                slot_guard.finish_err();
-                return Err(err);
             }
+            self.wal.flush_up_to(lsn)?;
+            Ok(lsn)
+        }));
+        let (error, panic) = match durability {
+            Ok(Ok(lsn)) => {
+                let view_outcome = slot_guard.finish_ok(lsn, finished, apply_views);
+                return Ok((commit_ts, view_outcome));
+            }
+            Ok(Err(err)) => (err, None),
+            Err(payload) => (
+                std::io::Error::other("WAL commit I/O unwound").into(),
+                Some(payload),
+            ),
         };
-
-        if !serialize_sync {
-            drop(assign_guard.take());
-        }
-
-        if let Err(err) = self.wal.flush_up_to(lsn) {
-            drop(assign_guard.take());
-            slot_guard.finish_err();
-            return Err(err);
-        }
-
-        slot_guard.finish_ok(lsn, apply_views);
         drop(assign_guard);
-        Ok(commit_ts)
+        drop(apply_views);
+        let error = slot_guard.finish_failed_commit(error, finished);
+        if !*finished && let Some(payload) = panic {
+            // Cancellation is durable. Resume the panic after the caller has
+            // released the outer guards, so transaction Drop can safely undo.
+            return Ok((commit_ts, Err(payload)));
+        }
+        Err(error)
     }
 }
 
@@ -1679,7 +1694,45 @@ struct CommitSlotGuard<'a> {
 }
 
 impl CommitSlotGuard<'_> {
-    fn finish_ok(&mut self, lsn: Lsn, apply_views: impl FnOnce()) {
+    fn finish_failed_commit(&mut self, commit_error: Error, finished: &mut bool) -> Error {
+        // A failed append can leave a buffered commit marker, and a failed sync
+        // can leave a replayable one on disk. Persist its cancellation before
+        // reporting a definite failure or allowing Drop to undo row versions.
+        let cancellation = catch_unwind(AssertUnwindSafe(|| {
+            let abort_lsn = self.db.wal.append_buffered(
+                self.txn_id,
+                WalRecord::TxnAbort {
+                    txn_id: self.txn_id,
+                },
+            );
+            self.db.wal.sync_up_to(abort_lsn)
+        }))
+        .unwrap_or_else(|_| Err(std::io::Error::other("WAL cancellation I/O unwound").into()));
+        self.finish_err();
+        match cancellation {
+            Ok(()) => {
+                self.db.txn_mgr.mark_aborted(self.txn_id);
+                commit_error
+            }
+            Err(abort_error) => {
+                // Keep the unresolved transaction out of live snapshots and leave its
+                // row versions intact for recovery. Drop must not physically undo them.
+                *finished = true;
+                Error::CommitOutcomeUnknown {
+                    txn_id: self.txn_id,
+                    commit_error: Box::new(commit_error),
+                    abort_error: Box::new(abort_error),
+                }
+            }
+        }
+    }
+
+    fn finish_ok(
+        &mut self,
+        lsn: Lsn,
+        finished: &mut bool,
+        apply_views: impl FnOnce(),
+    ) -> std::thread::Result<()> {
         let mut pub_st = self.db.commit_publish_state.lock().unwrap();
         while pub_st.next_publish_ts < self.commit_ts {
             pub_st = self.db.commit_publish_cv.wait(pub_st).unwrap();
@@ -1688,10 +1741,25 @@ impl CommitSlotGuard<'_> {
         self.db
             .txn_mgr
             .publish_commit(self.txn_id, self.commit_ts, lsn);
-        apply_views();
+        // The WAL and MVCC outcome are committed. Transaction Drop must never undo
+        // the base rows if applying an already prepared view panics.
+        *finished = true;
+        // Keep publication ordered until apply returns or unwinds, then move the
+        // sequencer forward before the caller resumes the panic outside its locks.
+        let view_outcome = catch_unwind(AssertUnwindSafe(|| {
+            #[cfg(test)]
+            {
+                let hook = self.db.test_apply_views_hook.lock().unwrap().take();
+                if let Some(hook) = hook {
+                    hook();
+                }
+            }
+            apply_views();
+        }));
         pub_st.next_publish_ts = self.commit_ts + 1;
         self.resolved = true;
         self.db.commit_publish_cv.notify_all();
+        view_outcome
     }
 
     fn finish_err(&mut self) {
@@ -2324,39 +2392,46 @@ impl TxnState {
         let txn_id = self.snapshot.own_txn_id;
         let serialize_sync = !db.config.group_commit.enabled;
 
+        // Row writes validate against the storage schema before mutation. Arrow
+        // conversion validates the delta representation used by subscribers.
         let has_subscribed_views = !self.pending_deltas.is_empty()
             && db
                 .views
                 .has_views_for_any(self.pending_deltas.keys().copied());
 
-        let commit_ts = if !has_subscribed_views {
-            db.execute_commit_stages(txn_id, serialize_sync, || {})?
+        let (commit_ts, view_outcome) = if !has_subscribed_views {
+            db.execute_commit_stages(txn_id, serialize_sync, &mut self.finished, || {})?
         } else {
             let arrow_deltas = self.build_arrow_deltas(db)?;
             if serialize_sync {
-                let _fallback = db.group_by_fallback_lock.lock().unwrap();
+                let _fallback = db.view_fallback_lock.lock().unwrap();
                 db.views
                     .commit_deltas_with_publish(&arrow_deltas, |apply_views| {
-                        db.execute_commit_stages(txn_id, true, apply_views)
+                        db.execute_commit_stages(txn_id, true, &mut self.finished, apply_views)
                     })?
             } else if let Some(prepared) = db.views.prepare_for_group_commit(&arrow_deltas)? {
-                db.execute_commit_stages(txn_id, false, || prepared.apply())?
+                db.execute_commit_stages(txn_id, false, &mut self.finished, || prepared.apply())?
             } else {
-                // Near i64::MIN/i64::MAX on a checked GroupByView: serialize exact overflow
-                // validation before appending TxnCommit to WAL.
-                let _fallback = db.group_by_fallback_lock.lock().unwrap();
+                // Serialize exact view overflow validation before appending TxnCommit.
+                let _fallback = db.view_fallback_lock.lock().unwrap();
                 db.views
                     .commit_deltas_with_publish(&arrow_deltas, |apply_views| {
-                        db.execute_commit_stages(txn_id, false, apply_views)
+                        db.execute_commit_stages(txn_id, false, &mut self.finished, apply_views)
                     })?
             }
         };
 
-        self.finished = true;
-        self.pending_deltas.clear();
-        if !self.written_leaf_pages.is_empty() {
-            db.hint_sweeper
-                .enqueue_pages(self.written_leaf_pages.drain());
+        if self.finished {
+            self.pending_deltas.clear();
+            if !self.written_leaf_pages.is_empty() {
+                db.hint_sweeper
+                    .enqueue_pages(self.written_leaf_pages.drain());
+            }
+        }
+        drop(_ddl_gate);
+        drop(_checkpoint);
+        if let Err(payload) = view_outcome {
+            resume_unwind(payload);
         }
         Ok(commit_ts)
     }
@@ -2760,6 +2835,356 @@ impl Drop for OwnedTransaction {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wal_sync_unwind_cancels_the_commit_and_preserves_later_view_updates() {
+        for enabled in [true, false] {
+            let dir = std::env::temp_dir().join(format!(
+                "fdb_cancel_wal_unwind_{enabled}_{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let config = DbConfig {
+                sync_on_commit: true,
+                group_commit: GroupCommitConfig {
+                    enabled,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let db = Database::open(&dir, config.clone()).unwrap();
+            let table = db
+                .create_table(
+                    "t",
+                    vec![ColumnDef::new("n", crate::DataType::Int64, false)],
+                )
+                .unwrap();
+            let view = db
+                .register_group_by_view("counts", table, None, vec![], vec![AggSpec::Count])
+                .unwrap();
+            let mut failed = db.begin_txn();
+            let failed_row = failed.insert(table, vec![Value::Int64(11)]).unwrap();
+            *db.wal.test_sync_hook.lock().unwrap() =
+                Some(Box::new(|| panic!("injected commit sync panic")));
+            assert!(catch_unwind(AssertUnwindSafe(|| failed.commit())).is_err());
+            assert!(!db.txn_mgr.has_active_txns());
+            assert_eq!(view.in_flight_reservations(), 0);
+            assert_eq!(db.latest_commit_ts(), 0);
+
+            let mut next = db.begin_txn();
+            let next_row = next.insert(table, vec![Value::Int64(22)]).unwrap();
+            assert_eq!(next.commit().unwrap(), 2);
+            assert_eq!(view.steps(), 1);
+            drop(db);
+            let reopened = Database::open(&dir, config).unwrap();
+            let reader = reopened.begin_txn();
+            assert!(reader.get(table, failed_row).unwrap().is_none());
+            assert!(reader.get(table, next_row).unwrap().is_some());
+            drop(reader);
+            drop(reopened);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn exact_group_by_commit_allows_view_reads_while_wal_syncs() {
+        let dir = std::env::temp_dir().join(format!("fdb_exact_view_read_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = DbConfig {
+            sync_on_commit: true,
+            group_commit: GroupCommitConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let db = Database::open(&dir, config).unwrap();
+        let table = db
+            .create_table(
+                "t",
+                vec![ColumnDef::new("n", crate::DataType::Int64, false)],
+            )
+            .unwrap();
+        let view = db
+            .register_group_by_view("counts", table, None, vec![], vec![AggSpec::Count])
+            .unwrap();
+        let mut writer = db.begin_txn();
+        writer.insert(table, vec![Value::Int64(11)]).unwrap();
+        let (entered, syncing) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let released = Mutex::new(released);
+        *db.wal.test_sync_hook.lock().unwrap() = Some(Box::new(move || {
+            entered.send(()).unwrap();
+            released
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            Ok(())
+        }));
+        std::thread::scope(|scope| {
+            let commit = scope.spawn(move || writer.commit().unwrap());
+            syncing.recv_timeout(Duration::from_secs(5)).unwrap();
+            let (send_snapshot, snapshot_ready) = std::sync::mpsc::channel();
+            let reader = Arc::clone(&view);
+            scope.spawn(move || {
+                send_snapshot.send(reader.snapshot()).unwrap();
+            });
+            let snapshot = snapshot_ready.recv_timeout(Duration::from_secs(2));
+            release.send(()).unwrap();
+            assert!(snapshot.unwrap().is_empty());
+            assert_eq!(commit.join().unwrap(), 1);
+        });
+        assert_eq!(view.steps(), 1);
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn stage_one_and_two_failures_release_view_reservations_and_publish_slots() {
+        for fail_spill in [true, false] {
+            let dir = std::env::temp_dir().join(format!(
+                "fdb_release_commit_slot_{fail_spill}_{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let config = DbConfig {
+                sync_on_commit: true,
+                group_commit: GroupCommitConfig {
+                    auto_flush_bytes: 4096,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let db = Database::open(&dir, config).unwrap();
+            let table = db
+                .create_table(
+                    "t",
+                    vec![ColumnDef::new("n", crate::DataType::Int64, false)],
+                )
+                .unwrap();
+            let view = db
+                .register_group_by_view("counts", table, None, vec![], vec![AggSpec::Count])
+                .unwrap();
+            let mut failed = db.begin_txn();
+            let failed_row = failed.insert(table, vec![Value::Int64(11)]).unwrap();
+            let hook = if fail_spill {
+                for id in 100..210 {
+                    let txn_id = TxnId(id);
+                    db.wal
+                        .append_buffered(txn_id, WalRecord::TxnAbort { txn_id });
+                }
+                &db.wal.test_write_hook
+            } else {
+                &db.wal.test_sync_hook
+            };
+            *hook.lock().unwrap() = Some(Box::new(|| {
+                Err(std::io::Error::from(std::io::ErrorKind::StorageFull))
+            }));
+
+            assert!(matches!(failed.commit(), Err(Error::Io(_))));
+            assert_eq!(db.wal_stats().sync_epoch_errors, u64::from(!fail_spill));
+            assert_eq!(db.latest_commit_ts(), 0);
+            assert_eq!(view.in_flight_reservations(), 0);
+            assert!(view.snapshot().is_empty());
+
+            let mut writer = db.begin_txn();
+            writer.insert(table, vec![Value::Int64(22)]).unwrap();
+            assert_eq!(writer.commit().unwrap(), 2);
+            assert_eq!(view.steps(), 1);
+            assert!(db.begin_txn().get(table, failed_row).unwrap().is_none());
+            drop(db);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn database_manager_rejects_direct_commit_without_consuming_a_slot() {
+        let dir = std::env::temp_dir().join(format!("fdb_staged_only_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = Database::open(&dir, DbConfig::default()).unwrap();
+        let txn = db.begin_txn();
+        let watermarks = db.txn_mgr.watermarks();
+        let wal_lsn = db.wal.current_lsn();
+        assert!(matches!(
+            db.txn_mgr.commit(txn.txn_id(), &db.wal),
+            Err(Error::InvalidConfig(_))
+        ));
+        assert_eq!(db.txn_mgr.watermarks(), watermarks);
+        assert_eq!(db.wal.current_lsn(), wal_lsn);
+        assert_eq!(txn.commit().unwrap(), 1);
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn reopen_keeps_an_aborted_tail_slot_out_of_the_commit_frontier() {
+        let dir = std::env::temp_dir().join(format!("fdb_aborted_tail_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = DbConfig::default();
+        let db = Database::open(&dir, config.clone()).unwrap();
+        assert_eq!(db.begin_txn().commit().unwrap(), 1);
+        let txn = db.begin_txn();
+        let txn_id = txn.txn_id();
+        db.wal
+            .append(
+                txn_id,
+                WalRecord::TxnCommit {
+                    txn_id,
+                    commit_ts: 2,
+                },
+            )
+            .unwrap();
+        txn.abort().unwrap();
+        db.wal.flush_sync().unwrap();
+        drop(db);
+
+        let reopened = Database::open(&dir, config).unwrap();
+        assert_eq!(reopened.latest_commit_ts(), 1);
+        let txn = reopened.begin_txn();
+        assert_eq!(txn.read_ts(), 1);
+        assert_eq!(txn.commit().unwrap(), 3);
+        drop(reopened);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_commit_is_canceled_durably_or_reports_an_unknown_outcome() {
+        for double_failure in [false, true] {
+            let dir = std::env::temp_dir().join(format!(
+                "fdb_cancel_commit_{double_failure}_{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let config = DbConfig {
+                sync_on_commit: true,
+                ..Default::default()
+            };
+            let db = Database::open(&dir, config.clone()).unwrap();
+            let table = db
+                .create_table(
+                    "t",
+                    vec![ColumnDef::new("n", crate::DataType::Int64, false)],
+                )
+                .unwrap();
+            let mut failed = db.begin_txn();
+            let failed_id = failed.txn_id();
+            let failed_row = failed.insert(table, vec![Value::Int64(11)]).unwrap();
+            let wal = Arc::clone(&db.wal);
+            *db.wal.test_sync_hook.lock().unwrap() = Some(Box::new(move || {
+                if double_failure {
+                    *wal.test_sync_hook.lock().unwrap() =
+                        Some(Box::new(|| Err(std::io::Error::other("abort sync failed"))));
+                }
+                Err(std::io::Error::other("commit sync failed"))
+            }));
+
+            let err = failed.commit().unwrap_err();
+            let (frames, _, corrupt) = db.wal.read_all_frames().unwrap();
+            assert!(!corrupt);
+            let outcomes = frames
+                .iter()
+                .filter(|frame| frame.txn_id == failed_id)
+                .filter(|frame| {
+                    matches!(
+                        frame.record,
+                        WalRecord::TxnCommit { .. } | WalRecord::TxnAbort { .. }
+                    )
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(outcomes.len(), 2);
+            assert!(matches!(outcomes[0].record, WalRecord::TxnCommit { .. }));
+            assert!(matches!(outcomes[1].record, WalRecord::TxnAbort { .. }));
+            if double_failure {
+                assert!(
+                    matches!(err, Error::CommitOutcomeUnknown { txn_id, .. } if txn_id == failed_id)
+                );
+                assert!(db.wal.durable_lsn() < outcomes[1].lsn);
+                assert!(db.txn_mgr.has_active_txns());
+            } else {
+                assert!(matches!(err, Error::Io(_)));
+                assert!(db.wal.durable_lsn() >= outcomes[1].lsn);
+                assert!(!db.txn_mgr.has_active_txns());
+            }
+            assert_eq!(db.latest_commit_ts(), 0);
+            let mut next = db.begin_txn();
+            let next_row = next.insert(table, vec![Value::Int64(22)]).unwrap();
+            assert_eq!(next.commit().unwrap(), 2);
+            drop(db);
+
+            let reopened = Database::open(&dir, config).unwrap();
+            let reader = reopened.begin_txn();
+            assert!(reader.get(table, failed_row).unwrap().is_none());
+            assert!(reader.get(table, next_row).unwrap().is_some());
+            drop(reader);
+            drop(reopened);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn view_apply_unwind_preserves_committed_rows_and_releases_publish_slot() {
+        for enabled in [true, false] {
+            let dir = std::env::temp_dir().join(format!(
+                "fdb_publish_unwind_{enabled}_{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let config = DbConfig {
+                sync_on_commit: true,
+                group_commit: GroupCommitConfig {
+                    enabled,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let db = Database::open(&dir, config.clone()).unwrap();
+            let table = db
+                .create_table(
+                    "t",
+                    vec![ColumnDef::new("n", crate::DataType::Int64, false)],
+                )
+                .unwrap();
+            let mut first = db.begin_txn();
+            let first_row = first.insert(table, vec![Value::Int64(11)]).unwrap();
+            let mut second = db.begin_txn();
+            let second_row = second.insert(table, vec![Value::Int64(22)]).unwrap();
+
+            let (applying, start) = std::sync::mpsc::channel();
+            *db.test_apply_views_hook.lock().unwrap() = Some(Box::new(move || {
+                applying.send(()).unwrap();
+                panic!("injected view apply panic");
+            }));
+            std::thread::scope(|scope| {
+                let first = scope.spawn(move || first.commit());
+                start.recv_timeout(Duration::from_secs(5)).unwrap();
+                let second = scope.spawn(move || second.commit());
+                assert!(first.join().is_err());
+                assert_eq!(second.join().unwrap().unwrap(), 2);
+            });
+            assert_eq!(db.latest_commit_ts(), 2);
+
+            {
+                let reader = db.begin_txn();
+                assert_eq!(
+                    reader.get(table, first_row).unwrap().unwrap().values,
+                    vec![Value::Int64(11)]
+                );
+                assert_eq!(
+                    reader.get(table, second_row).unwrap().unwrap().values,
+                    vec![Value::Int64(22)]
+                );
+            }
+            drop(db);
+            let reopened = Database::open(&dir, config).unwrap();
+            let reader = reopened.begin_txn();
+            assert!(reader.get(table, first_row).unwrap().is_some());
+            assert!(reader.get(table, second_row).unwrap().is_some());
+            drop(reader);
+            drop(reopened);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
 
     #[test]
     fn failed_schema_compaction_preserves_unhinted_leaf_until_reopen() {

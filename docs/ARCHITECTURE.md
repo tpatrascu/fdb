@@ -223,11 +223,21 @@ A transaction starts with `Snapshot { own_txn_id, read_ts, active_txns }`. An oc
 
 ### Group Commit WAL & Pipelined Commits ([`src/wal/manager.rs`](../src/wal/manager.rs), [`src/db.rs`](../src/db.rs))
 
+If commit I/O fails after the commit marker is buffered, FDB syncs an abort marker before
+returning a definite failure and undoing the transaction's row versions. A second I/O failure
+returns `CommitOutcomeUnknown` and leaves the affected versions for reopen and WAL replay.
+The abort marker can reach storage after the error, so callers should determine the outcome
+after recovery before retrying the transaction.
+
 When `sync_on_commit` is enabled (the default), concurrent `Transaction::commit()` and `OwnedTransaction::commit()` calls batch their `fdatasync` syscalls into a single disk sync per epoch:
 
-1. **Double-Buffered Leader-Follower `WalManager`**: Separates the short-lived `append_buf` lock from disk I/O (`io_file`) and epoch coordination (`sync_coord` + `Condvar`). Threads freely append WAL frames while an epoch leader executes `write_all` + `fdatasync`; followers piggyback on the in-flight or next epoch without running redundant disk syncs (with an optional `GroupCommitConfig::max_delay_us` + `max_batch_size` coalescing window).
-2. **Three-Stage Concurrent Commit Pipeline**: `Database` uses a shared/exclusive `commit_ddl_gate` (draining in-flight commits only for rare DDL and view registration/drop), assigns monotonic `(commit_ts, lsn)` pairs under a brief Stage 1 lock, runs Stage 2 (`wal.flush_up_to`) unlocked across all concurrent committers, and publishes `TxnStatus::Committed` + DBSP view deltas in strict `commit_ts` order in Stage 3.
+1. **Double-Buffered Leader-Follower `WalManager`**: Separates the short-lived `append_buf` lock from disk I/O (`io_file`) and epoch coordination (`sync_coord` + `Condvar`). Threads buffer WAL frames during `fdatasync`. A write-only spill waits for the file lock if the buffer crosses its threshold. Followers can share sync epochs, and the optional linger window starts when there is already evidence of another arrival.
+2. **Three-Stage Concurrent Commit Pipeline**: `Database` uses a shared/exclusive `commit_ddl_gate` (draining in-flight commits for DDL and view registration/drop), assigns monotonic `(commit_ts, lsn)` pairs in Stage 1, syncs WAL in Stage 2, and publishes MVCC status and DBSP deltas in `commit_ts` order in Stage 3. Group commit releases the assignment lock before sync. The disabled mode holds it through publication.
 3. **Prefix-Consistent MVCC & DBSP View Headroom**: `TxnManager` anchors `begin()` snapshots and `latest_commit_ts()` to the contiguously published commit frontier (preserving hole-free `snapshot_zset`/`diff_zset` and the $O(N/64)$ hint-bit fast path), while `GroupByView` reserves checked `i64` headroom optimistically (falling back to serialized exact validation near `i64::MIN`/`i64::MAX`) so tables with live `COUNT`/`SUM(BIGINT)` views still batch `fdatasync`s cleanly.
+
+The exact aggregate fallback drains prior reservations before preparing and keeps the view's
+writer reservation and registry subscription stable through publication. View readers can still
+take a snapshot during the WAL sync.
 
 ### Crash Recovery and Checkpointing
 

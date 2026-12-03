@@ -8,6 +8,7 @@
 .env
 .env.*
 !.env.example
+/.claude/settings.local.json
 
 # Editor and OS files
 .idea/

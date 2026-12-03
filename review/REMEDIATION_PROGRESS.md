@@ -46,3 +46,7 @@ The integration report records compatibility changes and the scope of independen
 ## Independent final review
 
 Four fresh reviewers assessed storage/recovery, numeric expressions and optimizations, SQL binding and transaction contracts, and live aggregate/view publication sequentially. Review found NEW-10, which the primary agent fixed and its original reviewer then independently confirmed. All 13 original findings and NEW-01 through NEW-10 have documented dispositions and regression evidence. The final debug suite passed all 65 tests. Build, type check, Clippy, scoped SQL formatting and diff checks passed, with the baseline Clippy warnings retained. All four final release concurrency tests passed. Remediation and independent final review are complete for the audited scope.
+
+## Group commit audit
+
+See the [current progress for 6424f75](6424f75/REMEDIATION_PROGRESS.md).

@@ -65,3 +65,103 @@
 - The final source state passed all 65 debug tests, the build, all-targets type checking, Clippy with baseline warnings, scoped SQL/CLI/test formatting, and the diff check. Original audit SHA-256 checks all matched. Final release concurrency build remains in progress.
 
 - Final release gate passed all four concurrency tests. The final tree has 65 passing debug tests, four passing release concurrency tests, passing build/type-check/Clippy/scoped-format/diff gates, and preserved original audit checksums. Independent component review is complete and NEW-10 was verified after its fix.
+
+## Group commit baseline
+
+The product baseline is `73b3030` on `main`. It added the original audit during initial inspection, with product source identical to `958d02c`. Build and 139 debug tests passed. Clippy exited 0 with ten existing warning sites. Rustfmt exited 1 with 133 existing diff hunks. Two independent inspections stopped before implementation when the user requested one issue at a time.
+
+### GC-01 — publication unwind
+
+Stage 3 catches view unwind while it owns the slot, marks the base transaction finished at MVCC publication, advances the slot, and resumes the panic after releasing serialization guards. The regression verifies the first transaction's base rows and the next commit before and after reopen in enabled and disabled modes. Group commit 6/6, Clippy exited 0 with baseline sites, rustfmt differences match baseline and `git diff --check` passed. GC-N02 tracks reachable view arithmetic that can trigger the panic.
+
+### GC-05 — contiguous cursor
+
+The manager checks the next timestamp and transaction reservation before resolution. A failed slot advances the cursor alone. The standalone commit entry point serializes assignment and resolution to obey that invariant. Concurrent abort and read-only finish preserve an existing commit reservation. MVCC unit 7/7 and group commit 6/6 passed. The reopen frontier is tracked separately as GC-N01.
+
+### GC-06 — direct commit routing
+
+The public standalone entry point remains available. A database-owned manager rejects the direct path before WAL or timestamp allocation. The audit claim about absent callers was stale at HEAD. The routing regression and MVCC unit suite passed, along with type checking, Clippy and the diff check.
+
+### GC-N01 — recovered cursor
+
+Recovery initializes the resolved cursor from the timestamp allocation watermark and initializes visibility from actual committed outcomes. A trailing aborted slot survives replay as a resolved slot without appearing in live visibility. The targeted reopen regression and recovery 13/13 passed. Clippy and diff checks passed.
+
+### GC-13 — checkpoint replacement barrier
+
+The replacement file is synced before rename. The remaining directory barrier becomes visible to the lock-free sync path before rename, and successful retry clears it only after publishing the durable watermark. The prior redundant sync of the renamed file was removed. Fault injection twice failed the directory sync before succeeding on an old target, in both modes. Recovery 13/13, Clippy and diff checks passed.
+
+### GC-03 — epoch errors
+
+The original plan explicitly reports epoch failures to enrolled waiters, including post-drain arrivals. Each waiter now retains the first failure observed by its enrollment even if a later epoch succeeds. A failure counter and public config documentation expose the behavior. The scripted late-arrival test and WAL unit 6/6 passed. Type checking, Clippy and diff checks passed.
+
+### GC-15 — cancellation and recovery
+
+A failed database commit now syncs its abort marker before returning a definite error. This covers both auto-spill failure with a buffered commit marker and sync failure with a written marker. If cancellation itself fails, the caller receives `CommitOutcomeUnknown` with both errors, the live snapshot omits the row versions, and the versions stay available for recovery. The recovery test checks physical WAL order, both reported outcomes, and visibility after reopening. Recovery 13/13, Clippy and diff checks passed.
+
+### GC-04 — failure and unwind coverage
+
+The library tests inject an auto-spill write error, a Stage 2 sync error, and panics in WAL writes and syncs. They verify released group-by reservations, a stable visibility frontier, follower notification, and successful retry. The write path restores drained frames before unwinding and remembers a failed cursor repair so later writes retry it before touching the stream. This also addresses the discovered write rollback weakness GC-N03. WAL unit 7/7, group commit 6/6, Clippy and diff checks passed.
+
+### GC-02 — optional linger
+
+The leader lingers only if another waiter is queued or a more recent append exists. Tests confirmed a lone sync bypasses the configured delay and a staged four-waiter epoch exits as soon as the threshold is met. WAL unit 8/8, group commit 6/6, Clippy and diff checks passed.
+
+### GC-12 and GC-T06 — deterministic coalescence
+
+A WAL sync hook holds the first epoch open until eight followers enroll. The test verifies two epochs, exactly eight commits in the second, monotonic frames, seven piggybacks, and one deliberate fast-path hit. The end-to-end tests independently verify every successful transaction counted, views and reopen. Both test suites passed on CPU 0 using `taskset`. Clippy and diff checks passed.
+
+### GC-09 — checkpoint accounting
+
+Installed checkpoint frames update record and byte counters at rename. Directory retry cannot double-count them. The regression checks exactly two records and the exact installed file size in both sync modes. Clippy and diff checks passed.
+
+### GC-07 — write-only spill
+
+The append contract now distinguishes buffering and draining. The scripted test buffers a large record during an active sync, observes the spill wait, then verifies a contiguous write-only suffix and an unchanged durable watermark until the next sync. Clippy and diff checks passed.
+
+### GC-10 — reusable WAL capacity
+
+Oversized drained buffers shrink to the cap before returning to the swap pair. The regression checks retained capacity and the next pending buffer swap. WAL unit 10/10, Clippy and diff checks passed.
+
+### GC-11 — local settings
+
+Removed the settings file from the Git index and added a narrow ignore entry. Verified the local file still exists, Git ignores it, and the staged diff contains only the requested removal.
+
+### GC-08 — viewless writes
+
+The audit's malformed row example is excluded by eager row-schema validation. The viewless commit retains the planned fast path. The regression rejects incompatible input, commits a valid row, and checks the exact seeded view. Clippy and diff checks passed.
+
+### GC-14 — exact fallback read availability
+
+Every group-by writer already takes the reservation mutex before touching state. Exact preparation can therefore retain that exclusion while dropping the state lock through Stage 2. Stage 3 reacquires the state write lock to apply the validated step. The regression blocks WAL sync and verifies that a reader obtains the previous view and publication later advances. The registry subscription remains stable through the commit. Group commit 7/7, Clippy and diff checks passed.
+
+### GC-T05 — aggregate boundaries
+
+The new integration test walks a weighted `COUNT` from `i64::MAX` toward overflow and a `SUM` from `i64::MIN` toward underflow. Both are rejected before the failed transaction can append a commit marker. The view and reopened base table preserve their prior values. Clippy and diff checks passed.
+
+### GC-T07 — checkpoint replacement
+
+The WAL replacement runs between two concurrent commit waves, when no transactions are active. The test verifies the exact two replacement frames, successful later appends, and all rows after reopen. Group commit 9/9, Clippy and diff checks passed.
+
+### GC-N02 — weighted DISTINCT
+
+The operator keeps a wider integrated multiplicity and consolidates projected deltas with the same width. Only the membership transition uses the public Z-set weight type. Regression coverage includes an oversized single-transaction delta, a subsequent increment, view reseeding after reopen, and exact retractions. DBSP 6/6, Clippy and diff checks passed. The separate join issue is GC-N04.
+
+### GC-N04 — weighted JOIN
+
+Ordinary joins reserve absolute input weight per side to bound the maximum intermediate and final multiplicity while retaining concurrent WAL sync. If the bound cannot prove safety, exact preparation checks input sums, then computes wide bilinear terms and validates both public output weights and deltas before appending the commit marker. The independent reviewer found and helped close a split-page seed issue. Registration now consolidates an entire side before narrowing weights. Both new regressions passed, alongside group commit 12/12, DBSP and SQL 20/20, Clippy and the diff check.
+
+### GC-N05 — database I/O unwind
+
+A WAL I/O unwind now releases assignment and view preparation, then uses the same durable cancellation routine as a returned I/O error. If cancellation succeeds, the caller unwinds after the database guards have been released. If cancellation fails, the typed unknown outcome prevents physical undo. The regression tested both commit modes, live view updates, and reopened rows. Group commit 12/12, Clippy and diff checks passed.
+
+### GC-T10 — device-level fault testing
+
+The local workspace is on NFS, while `/tmp` uses ext4 on the guest disk. The shell lacks CAP_SYS_ADMIN and `dmsetup version` returns permission denied for `/dev/mapper/control`. No QEMU or virsh executable was available. Reopen, checkpoint replacement and scripted I/O faults were verified. A physical power cut remains unverified.
+
+### Scope notes
+
+The original findings retain their GC IDs. Prior SQL, secondary-index and hint-sweeper audit records were historical context. Transactional JOIN validation retains the algebraic `ZSet` API. GC-X01 tracks native physical row arithmetic at the extreme signed weight endpoints. The public row-update and delete paths can negate `i64::MIN`, and the B-tree weight update adds signed values in the stored weight type. That behavior predates the audited group commit change and is recorded for a separate storage review.
+
+## Group commit integration results
+
+The final build, type check, debug suite (160/160), release gate (79/79), audit probes (2/2), single-CPU suites, Clippy and diff checks passed. Rustfmt retained the same 133 baseline hunks. The initial benchmark link failed during overlapping release linking on the NFS checkout. The serial retry ran successfully and measured 797 serial versus 3,021 grouped commits/s. No source changes were made to recover the build. The local settings file remains on disk and untracked; the two clean inspection worktrees were removed.

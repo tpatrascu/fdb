@@ -135,7 +135,9 @@ impl<K1: Ord + Clone, K2: Ord + Clone, F: Fn(&K1) -> K2> IncrementalMap<K1, K2, 
 /// in $O(|\Delta|)$ time whenever a key crosses the $0 \leftrightarrow >0$ boundary.
 #[derive(Debug, Clone)]
 pub struct IncrementalDistinct<K: Ord + Clone> {
-    integral: ZSet<K>,
+    // Consolidating several physical rows can exceed the public Z-set weight type.
+    // DISTINCT only emits the sign transition, so retain the wider input sum here.
+    integral: BTreeMap<K, i128>,
 }
 
 impl<K: Ord + Clone> Default for IncrementalDistinct<K> {
@@ -147,16 +149,30 @@ impl<K: Ord + Clone> Default for IncrementalDistinct<K> {
 impl<K: Ord + Clone> IncrementalDistinct<K> {
     pub fn new() -> Self {
         Self {
-            integral: ZSet::new(),
+            integral: BTreeMap::new(),
         }
     }
 
     pub fn step(&mut self, delta: &ZSet<K>) -> ZSet<K> {
+        self.step_weights(delta.iter().map(|(key, weight)| (key, i128::from(weight))))
+    }
+
+    pub(crate) fn step_weights<'a>(
+        &mut self,
+        delta: impl IntoIterator<Item = (&'a K, i128)>,
+    ) -> ZSet<K>
+    where
+        K: 'a,
+    {
         let mut out_delta = ZSet::new();
-        for (k, dw) in delta.iter() {
-            let old_w = self.integral.weight(k);
+        for (k, dw) in delta {
+            let old_w = self.integral.get(k).copied().unwrap_or(0);
             let new_w = old_w + dw;
-            self.integral.insert(k.clone(), dw);
+            if new_w == 0 {
+                self.integral.remove(k);
+            } else {
+                self.integral.insert(k.clone(), new_w);
+            }
             let old_present = if old_w > 0 { 1 } else { 0 };
             let new_present = if new_w > 0 { 1 } else { 0 };
             let diff = new_present - old_present;
@@ -169,7 +185,12 @@ impl<K: Ord + Clone> IncrementalDistinct<K> {
 
     /// Return the current distinct set snapshot (keys with integrated weight > 0, weight = 1).
     pub fn current_distinct(&self) -> ZSet<K> {
-        self.integral.distinct()
+        ZSet::from_pairs(
+            self.integral
+                .iter()
+                .filter(|&(_, weight)| *weight > 0)
+                .map(|(key, _)| (key.clone(), 1)),
+        )
     }
 }
 
@@ -211,9 +232,13 @@ impl<K: Ord + Clone, V1: Ord + Clone, V2: Ord + Clone> IncrementalJoin<K, V1, V2
         if !d_left.is_empty() && !self.right_integral.is_empty() {
             out.add_assign(&d_left.equi_join(&self.right_integral));
         }
-        self.left_integral.add_assign(d_left);
-        self.right_integral.add_assign(d_right);
+        self.apply_inputs(d_left, d_right);
         out
+    }
+
+    pub(crate) fn apply_inputs(&mut self, left: &IndexedZSet<K, V1>, right: &IndexedZSet<K, V2>) {
+        self.left_integral.add_assign(left);
+        self.right_integral.add_assign(right);
     }
 
     pub fn left_state(&self) -> &IndexedZSet<K, V1> {

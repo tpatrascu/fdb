@@ -8,9 +8,10 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result};
@@ -24,12 +25,14 @@ const MAX_RETAINED_SPARE_CAP: usize = 256 * 1024;
 pub struct GroupCommitConfig {
     /// Enable batching concurrent durable `fdatasync` calls into a single disk sync per epoch.
     /// When `false`, commits serialize their WAL syncs (useful for A/B benchmarking).
+    /// A failed epoch reports the error to callers already waiting on WAL durability,
+    /// including callers whose frames arrived after its drain. Later callers can retry.
     pub enabled: bool,
     /// Optional leader coalescing window in microseconds before calling `write_all` + `fdatasync`.
     /// - `0` (default): Zero added latency for single-threaded commits; concurrent committers
     ///   still batch naturally while an active `fdatasync` is in flight.
-    /// - `> 0`: The epoch leader waits up to `max_delay_us` for additional waiters (stopping early
-    ///   as soon as `max_batch_size` waiters are queued).
+    /// - `> 0`: When another waiter or a newer append is already present, the leader
+    ///   waits up to `max_delay_us` for arrivals, stopping at `max_batch_size` waiters.
     pub max_delay_us: u64,
     /// Early-exit waiter count threshold when `max_delay_us > 0`.
     pub max_batch_size: usize,
@@ -51,14 +54,16 @@ impl Default for GroupCommitConfig {
 /// Cumulative WAL and Group Commit metrics.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct WalStats {
-    /// Total WAL records appended.
+    /// Total WAL records appended, including installed checkpoint replacement frames.
     pub records_appended: u64,
-    /// Total WAL frame bytes written to `wal.log`.
+    /// Total WAL frame bytes written to `wal.log`, including installed replacements.
     pub bytes_written: u64,
     /// Total non-sync write-only flushes executed.
     pub write_flushes: u64,
     /// Total durable `fdatasync` epochs executed (1 `fdatasync` syscall per epoch).
     pub sync_epochs: u64,
+    /// WAL sync attempts that returned an error, including abandoned group epochs.
+    pub sync_epoch_errors: u64,
     /// Total `WalRecord::TxnCommit` frames made durable across all sync epochs.
     pub synced_commits: u64,
     /// Largest number of `TxnCommit` frames persisted in a single `fdatasync` epoch.
@@ -82,6 +87,7 @@ struct AppendState {
 
 struct WalFileState {
     file: File,
+    repair_offset: Option<u64>,
     pending_dir_sync: Option<File>,
     written_lsn: u64,
     synced_lsn: u64,
@@ -93,7 +99,15 @@ struct SyncCoord {
     leader_active: bool,
     lingering: bool,
     waiting_syncers: usize,
-    last_error: Option<(u64, std::io::ErrorKind, String)>,
+    // Each waiter keeps its subscription even if later epochs run before it wakes.
+    next_error: Arc<OnceLock<SyncEpochError>>,
+}
+
+struct SyncEpochError {
+    epoch: u64,
+    kind: std::io::ErrorKind,
+    message: String,
+    durable_through: Lsn,
 }
 
 #[cfg(test)]
@@ -109,10 +123,12 @@ pub struct WalManager {
     append_buf: Mutex<AppendState>,
     flushed_lsn: AtomicU64,
     durable_lsn: AtomicU64,
+    dir_sync_pending: AtomicBool,
     records_appended: AtomicU64,
     bytes_written: AtomicU64,
     write_flushes: AtomicU64,
     sync_epochs: AtomicU64,
+    sync_epoch_errors: AtomicU64,
     synced_commits: AtomicU64,
     max_commits_per_sync: AtomicU64,
     synced_waiters: AtomicU64,
@@ -123,6 +139,8 @@ pub struct WalManager {
     pub(crate) test_write_hook: Mutex<Option<SyncHook>>,
     #[cfg(test)]
     pub(crate) test_sync_hook: Mutex<Option<SyncHook>>,
+    #[cfg(test)]
+    test_directory_sync_hook: Mutex<Option<SyncHook>>,
 }
 
 struct LeaderGuard<'a> {
@@ -132,40 +150,51 @@ struct LeaderGuard<'a> {
 
 impl LeaderGuard<'_> {
     fn finish(&mut self, res: &Result<Lsn>) {
+        let error = res.as_ref().err().map(|err| match err {
+            Error::Io(err) => (err.kind(), err.to_string()),
+            other => (std::io::ErrorKind::Other, other.to_string()),
+        });
+        self.complete(error);
+    }
+
+    fn complete(&mut self, error: Option<(std::io::ErrorKind, String)>) {
         self.finished = true;
-        let mut coord = self.wal.sync_coord.lock().unwrap();
+        let mut coord = self
+            .wal
+            .sync_coord
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         coord.completed_epoch += 1;
         coord.leader_active = false;
         coord.lingering = false;
         coord.waiting_syncers = coord.waiting_syncers.saturating_sub(1);
-        coord.last_error = match res {
-            Ok(_) => None,
-            Err(Error::Io(e)) => Some((coord.completed_epoch, e.kind(), e.to_string())),
-            Err(other) => Some((
-                coord.completed_epoch,
-                std::io::ErrorKind::Other,
-                other.to_string(),
-            )),
-        };
+        if let Some((kind, message)) = error {
+            let durable_through = if self.wal.dir_sync_pending.load(Ordering::Acquire) {
+                Lsn::ZERO
+            } else {
+                self.wal.durable_lsn()
+            };
+            let epoch = coord.completed_epoch;
+            let subscription = std::mem::take(&mut coord.next_error);
+            subscription.get_or_init(|| SyncEpochError {
+                epoch,
+                kind,
+                message,
+                durable_through,
+            });
+            self.wal.sync_epoch_errors.fetch_add(1, Ordering::Relaxed);
+        }
         self.wal.sync_cv.notify_all();
     }
 }
 
 impl Drop for LeaderGuard<'_> {
     fn drop(&mut self) {
-        if !self.finished
-            && let Ok(mut coord) = self.wal.sync_coord.lock()
-        {
-            coord.completed_epoch += 1;
-            coord.leader_active = false;
-            coord.lingering = false;
-            coord.waiting_syncers = coord.waiting_syncers.saturating_sub(1);
-            coord.last_error = Some((
-                coord.completed_epoch,
+        if !self.finished {
+            self.complete(Some((
                 std::io::ErrorKind::Other,
                 "WAL group commit leader panicked".into(),
-            ));
-            self.wal.sync_cv.notify_all();
+            )));
         }
     }
 }
@@ -197,11 +226,12 @@ impl WalManager {
                 leader_active: false,
                 lingering: false,
                 waiting_syncers: 0,
-                last_error: None,
+                next_error: Arc::default(),
             }),
             sync_cv: Condvar::new(),
             io_file: Mutex::new(WalFileState {
                 file,
+                repair_offset: None,
                 pending_dir_sync: None,
                 written_lsn: 0,
                 synced_lsn: 0,
@@ -215,10 +245,12 @@ impl WalManager {
             }),
             flushed_lsn: AtomicU64::new(0),
             durable_lsn: AtomicU64::new(0),
+            dir_sync_pending: AtomicBool::new(false),
             records_appended: AtomicU64::new(0),
             bytes_written: AtomicU64::new(0),
             write_flushes: AtomicU64::new(0),
             sync_epochs: AtomicU64::new(0),
+            sync_epoch_errors: AtomicU64::new(0),
             synced_commits: AtomicU64::new(0),
             max_commits_per_sync: AtomicU64::new(0),
             synced_waiters: AtomicU64::new(0),
@@ -229,6 +261,8 @@ impl WalManager {
             test_write_hook: Mutex::new(None),
             #[cfg(test)]
             test_sync_hook: Mutex::new(None),
+            #[cfg(test)]
+            test_directory_sync_hook: Mutex::new(None),
         })
     }
 
@@ -246,6 +280,7 @@ impl WalManager {
             bytes_written: self.bytes_written.load(Ordering::Relaxed),
             write_flushes: self.write_flushes.load(Ordering::Relaxed),
             sync_epochs: self.sync_epochs.load(Ordering::Relaxed),
+            sync_epoch_errors: self.sync_epoch_errors.load(Ordering::Relaxed),
             synced_commits: self.synced_commits.load(Ordering::Relaxed),
             max_commits_per_sync: self.max_commits_per_sync.load(Ordering::Relaxed),
             synced_waiters: self.synced_waiters.load(Ordering::Relaxed),
@@ -282,7 +317,8 @@ impl WalManager {
     }
 
     /// Append a record to the WAL buffer and return its assigned monotonic `Lsn`.
-    /// Never blocks on an in-flight `fdatasync`.
+    /// Buffering can proceed during `fdatasync`. At the configured spill threshold,
+    /// the write-only drain waits for the file lock if a sync is in progress.
     pub fn append(&self, txn_id: TxnId, record: WalRecord) -> Result<Lsn> {
         let (lsn, auto_flush_target) = self.buffer_record(txn_id, record);
         // Auto-spill pending bytes to the OS page cache when the buffer grows large,
@@ -339,43 +375,45 @@ impl WalManager {
         if self.flushed_lsn.load(Ordering::Acquire) >= target.0 {
             return Ok(());
         }
-        let mut file_state = self.io_file.lock().unwrap();
-        if file_state.written_lsn >= target.0 {
-            return Ok(());
-        }
-        self.drain_and_write_locked(&mut file_state)?;
-        self.write_flushes.fetch_add(1, Ordering::Relaxed);
-        Ok(())
+        self.with_file_lock(|file_state| {
+            if file_state.written_lsn >= target.0 {
+                return Ok(());
+            }
+            self.drain_and_write_locked(file_state)?;
+            self.write_flushes.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        })
     }
 
     fn sync_up_to_impl(&self, target: Lsn) -> Result<()> {
         // Lock-free fast path: an earlier epoch already persisted `target`.
-        if self.durable_lsn.load(Ordering::Acquire) >= target.0 {
+        if self.is_durable(target) {
             self.fast_path_syncs.fetch_add(1, Ordering::Relaxed);
             self.synced_waiters.fetch_add(1, Ordering::Relaxed);
             return Ok(());
         }
 
         if !self.group_commit.enabled {
-            let mut file_state = self.io_file.lock().unwrap();
-            if file_state.synced_lsn >= target.0 {
-                self.fast_path_syncs.fetch_add(1, Ordering::Relaxed);
+            return self.with_file_lock(|file_state| {
+                if self.is_durable(target) {
+                    self.fast_path_syncs.fetch_add(1, Ordering::Relaxed);
+                } else if let Err(err) = self.sync_epoch_io_locked(file_state, 1) {
+                    self.sync_epoch_errors.fetch_add(1, Ordering::Relaxed);
+                    return Err(err);
+                }
                 self.synced_waiters.fetch_add(1, Ordering::Relaxed);
-                return Ok(());
-            }
-            self.sync_epoch_io_locked(&mut file_state, 1)?;
-            self.synced_waiters.fetch_add(1, Ordering::Relaxed);
-            return Ok(());
+                Ok(())
+            });
         }
 
         let mut coord = self.sync_coord.lock().unwrap();
-        if self.durable_lsn.load(Ordering::Acquire) >= target.0 {
+        if self.is_durable(target) {
             self.fast_path_syncs.fetch_add(1, Ordering::Relaxed);
             self.synced_waiters.fetch_add(1, Ordering::Relaxed);
             return Ok(());
         }
 
-        let entry_epoch = coord.completed_epoch;
+        let mut next_error = Arc::clone(&coord.next_error);
         coord.waiting_syncers += 1;
         let max_batch = self.group_commit.max_batch_size.max(1);
         if coord.lingering && coord.waiting_syncers >= max_batch {
@@ -383,23 +421,30 @@ impl WalManager {
         }
 
         loop {
-            if self.durable_lsn.load(Ordering::Acquire) >= target.0 {
+            if let Some(err) = next_error.get() {
+                if target > err.durable_through {
+                    coord.waiting_syncers -= 1;
+                    return Err(std::io::Error::new(
+                        err.kind,
+                        format!("WAL sync epoch {}: {}", err.epoch, err.message),
+                    )
+                    .into());
+                }
+                next_error = Arc::clone(&coord.next_error);
+            }
+            if self.is_durable(target) {
                 coord.waiting_syncers = coord.waiting_syncers.saturating_sub(1);
                 self.piggybacked_waiters.fetch_add(1, Ordering::Relaxed);
                 self.synced_waiters.fetch_add(1, Ordering::Relaxed);
                 return Ok(());
             }
-            if let Some((err_epoch, kind, ref msg)) = coord.last_error
-                && err_epoch > entry_epoch
-            {
-                let io_err = std::io::Error::new(kind, msg.clone());
-                coord.waiting_syncers = coord.waiting_syncers.saturating_sub(1);
-                return Err(io_err.into());
-            }
             if !coord.leader_active {
                 // Elect this thread as the epoch leader.
                 coord.leader_active = true;
-                if self.group_commit.max_delay_us > 0 && coord.waiting_syncers < max_batch {
+                if self.group_commit.max_delay_us > 0
+                    && coord.waiting_syncers < max_batch
+                    && (coord.waiting_syncers > 1 || self.current_lsn() > target)
+                {
                     coord.lingering = true;
                     let deadline =
                         Instant::now() + Duration::from_micros(self.group_commit.max_delay_us);
@@ -438,8 +483,22 @@ impl WalManager {
     }
 
     fn sync_epoch_io(&self, waiters_in_epoch: u64) -> Result<Lsn> {
+        self.with_file_lock(|file_state| self.sync_epoch_io_locked(file_state, waiters_in_epoch))
+    }
+
+    fn with_file_lock<T>(&self, io: impl FnOnce(&mut WalFileState) -> T) -> T {
         let mut file_state = self.io_file.lock().unwrap();
-        self.sync_epoch_io_locked(&mut file_state, waiters_in_epoch)
+        // The write helper restores an interrupted drain. A sync unwind leaves
+        // the written prefix available for retry. Release the file lock before
+        // the leader unwinds and notifies followers.
+        let result = catch_unwind(AssertUnwindSafe(|| io(&mut file_state)));
+        drop(file_state);
+        result.unwrap_or_else(|payload| resume_unwind(payload))
+    }
+
+    fn is_durable(&self, target: Lsn) -> bool {
+        self.durable_lsn.load(Ordering::Acquire) >= target.0
+            && !self.dir_sync_pending.load(Ordering::Acquire)
     }
 
     fn sync_epoch_io_locked(
@@ -448,21 +507,19 @@ impl WalManager {
         waiters_in_epoch: u64,
     ) -> Result<Lsn> {
         self.drain_and_write_locked(file_state)?;
-        if file_state.synced_lsn < file_state.written_lsn || file_state.pending_dir_sync.is_some() {
+        if file_state.synced_lsn < file_state.written_lsn {
             #[cfg(test)]
-            if let Some(hook) = self.test_sync_hook.lock().unwrap().take() {
-                hook()?;
+            {
+                let hook = self.test_sync_hook.lock().unwrap().take();
+                if let Some(hook) = hook {
+                    hook()?;
+                }
             }
             file_state.file.sync_data()?;
-            if let Some(directory) = &file_state.pending_dir_sync {
-                directory.sync_all()?;
-                file_state.pending_dir_sync = None;
-            }
             let synced = file_state.written_lsn;
             let commits = file_state.written_unsynced_commits;
             file_state.synced_lsn = synced;
             file_state.written_unsynced_commits = 0;
-            self.durable_lsn.fetch_max(synced, Ordering::Release);
             self.sync_epochs.fetch_add(1, Ordering::Relaxed);
             self.synced_commits.fetch_add(commits, Ordering::Relaxed);
             self.max_commits_per_sync
@@ -470,12 +527,38 @@ impl WalManager {
             self.max_waiters_per_sync
                 .fetch_max(waiters_in_epoch, Ordering::Relaxed);
         }
+        self.publish_durable_lsn(file_state)?;
         Ok(Lsn(file_state.synced_lsn))
+    }
+
+    fn publish_durable_lsn(&self, file_state: &mut WalFileState) -> Result<()> {
+        let directory_was_pending = if let Some(directory) = &file_state.pending_dir_sync {
+            #[cfg(test)]
+            {
+                let hook = self.test_directory_sync_hook.lock().unwrap().take();
+                if let Some(hook) = hook {
+                    hook()?;
+                }
+            }
+            directory.sync_all()?;
+            file_state.pending_dir_sync = None;
+            true
+        } else {
+            false
+        };
+        self.durable_lsn
+            .fetch_max(file_state.synced_lsn, Ordering::Release);
+        if directory_was_pending {
+            self.dir_sync_pending.store(false, Ordering::Release);
+        }
+        Ok(())
     }
 
     /// Drain currently buffered WAL frames under a brief `append_buf` lock and write them
     /// sequentially to `wal.log` while `append_buf` remains unlocked for concurrent appenders.
     fn drain_and_write_locked(&self, file_state: &mut WalFileState) -> Result<Lsn> {
+        Self::repair_write_cursor(file_state)?;
+        let start = file_state.file.stream_position()?;
         let (mut write_buf, drained_lsn, drained_commits) = {
             let mut app = self.append_buf.lock().unwrap();
             let drained_lsn = Lsn(app.next_lsn.saturating_sub(1));
@@ -490,12 +573,12 @@ impl WalManager {
             (buf, drained_lsn, commits)
         };
 
-        let start = file_state.file.stream_position()?;
-        let write_res = self.write_buf_to_file(&mut file_state.file, &write_buf);
-
-        if let Err(err) = write_res {
-            let _ = file_state.file.set_len(start);
-            let _ = file_state.file.seek(SeekFrom::Start(start));
+        let write_res = catch_unwind(AssertUnwindSafe(|| {
+            self.write_buf_to_file(&mut file_state.file, &write_buf)
+        }));
+        if !matches!(write_res, Ok(Ok(()))) {
+            file_state.repair_offset = Some(start);
+            let repair = Self::repair_write_cursor(file_state);
             // Restore the failed batch ahead of any frames appended while `write_all` ran.
             let mut app = self.append_buf.lock().unwrap();
             if !app.pending.is_empty() {
@@ -503,7 +586,12 @@ impl WalManager {
             }
             std::mem::swap(&mut app.pending, &mut write_buf);
             app.pending_commits += drained_commits;
-            return Err(err.into());
+            drop(app);
+            let write_err = write_res
+                .unwrap_or_else(|payload| resume_unwind(payload))
+                .unwrap_err();
+            repair?;
+            return Err(write_err.into());
         }
 
         let written_bytes = write_buf.len() as u64;
@@ -514,20 +602,34 @@ impl WalManager {
             .fetch_add(written_bytes, Ordering::Relaxed);
 
         write_buf.clear();
-        if write_buf.capacity() <= MAX_RETAINED_SPARE_CAP {
-            let mut app = self.append_buf.lock().unwrap();
-            if app.spare.capacity() < write_buf.capacity() {
-                app.spare = write_buf;
-            }
+        if write_buf.capacity() > MAX_RETAINED_SPARE_CAP {
+            write_buf.shrink_to(MAX_RETAINED_SPARE_CAP);
+        }
+        // The I/O lock serializes drains, so this is the only spare in flight.
+        let mut app = self.append_buf.lock().unwrap();
+        if app.spare.capacity() < write_buf.capacity() {
+            app.spare = write_buf;
         }
 
         Ok(Lsn(file_state.written_lsn))
     }
 
+    fn repair_write_cursor(file_state: &mut WalFileState) -> std::io::Result<()> {
+        if let Some(start) = file_state.repair_offset {
+            file_state.file.set_len(start)?;
+            file_state.file.seek(SeekFrom::Start(start))?;
+            file_state.repair_offset = None;
+        }
+        Ok(())
+    }
+
     fn write_buf_to_file(&self, file: &mut File, buf: &[u8]) -> std::io::Result<()> {
         #[cfg(test)]
-        if let Some(hook) = self.test_write_hook.lock().unwrap().take() {
-            hook()?;
+        {
+            let hook = self.test_write_hook.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook()?;
+            }
         }
         file.write_all(buf)
     }
@@ -538,11 +640,6 @@ impl WalManager {
         if target > Lsn::ZERO {
             self.sync_up_to_impl(target)?;
             return Ok(target);
-        }
-        let mut file_state = self.io_file.lock().unwrap();
-        if let Some(directory) = &file_state.pending_dir_sync {
-            directory.sync_all()?;
-            file_state.pending_dir_sync = None;
         }
         Ok(Lsn::ZERO)
     }
@@ -590,7 +687,7 @@ impl WalManager {
     ) -> Result<Lsn> {
         let mut file_state = self.io_file.lock().unwrap();
         let mut app = self.append_buf.lock().unwrap();
-        if !app.pending.is_empty() {
+        if !app.pending.is_empty() || !self.is_durable(Lsn(file_state.written_lsn)) {
             return Err(Error::InvalidConfig(
                 "checkpoint replacement requires a flushed WAL".into(),
             ));
@@ -630,29 +727,34 @@ impl WalManager {
 
         let install = (|| -> std::io::Result<()> {
             replacement.write_all(&frame_bytes)?;
-            replacement.sync_all()?;
-            std::fs::rename(&temp_path, &self.path)
+            replacement.sync_all()
         })();
         if let Err(err) = install {
             let _ = std::fs::remove_file(&temp_path);
             return Err(err.into());
         }
 
+        // Publish the flag before rename so a sync of an older LSN cannot bypass
+        // a replacement whose directory entry still needs to reach disk.
+        self.dir_sync_pending.store(true, Ordering::Release);
+        if let Err(err) = std::fs::rename(&temp_path, &self.path) {
+            self.dir_sync_pending.store(false, Ordering::Release);
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(err.into());
+        }
         file_state.file = replacement;
         file_state.pending_dir_sync = Some(directory);
-        app.next_lsn = meta_lsn.0 + 1;
-        drop(app);
-
-        file_state.file.sync_data()?;
-        if let Some(dir) = &file_state.pending_dir_sync {
-            dir.sync_all()?;
-            file_state.pending_dir_sync = None;
-        }
+        self.records_appended.fetch_add(2, Ordering::Relaxed);
+        self.bytes_written
+            .fetch_add(frame_bytes.len() as u64, Ordering::Relaxed);
+        // The replacement file was synced before rename; only its directory is pending.
         file_state.written_lsn = meta_lsn.0;
         file_state.synced_lsn = meta_lsn.0;
         file_state.written_unsynced_commits = 0;
+        app.next_lsn = meta_lsn.0 + 1;
         self.flushed_lsn.fetch_max(meta_lsn.0, Ordering::Release);
-        self.durable_lsn.fetch_max(meta_lsn.0, Ordering::Release);
+        drop(app);
+        self.publish_durable_lsn(&mut file_state)?;
         Ok(lsn)
     }
 
@@ -694,134 +796,388 @@ mod tests {
         dir
     }
 
+    fn wait_for_syncers(wal: &WalManager, count: usize) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while wal.sync_coord.lock().unwrap().waiting_syncers < count {
+            assert!(Instant::now() < deadline, "WAL waiters did not queue");
+            thread::yield_now();
+        }
+    }
+
     #[test]
-    fn group_commit_batches_concurrent_syncs_and_keeps_lsns_intact() {
-        let dir = temp_wal_dir("batch");
-        let wal = Arc::new(
-            WalManager::open_or_create_with_config(
+    fn oversized_drain_leaves_a_bounded_spare_for_the_next_swap() {
+        let dir = temp_wal_dir("spare");
+        let wal = WalManager::open_or_create(dir.join("wal.log"), true).unwrap();
+        let lsn = wal
+            .append(
+                TxnId::NONE,
+                WalRecord::PageImage {
+                    page_id: PageId::META,
+                    image: vec![0; MAX_RETAINED_SPARE_CAP * 2],
+                },
+            )
+            .unwrap();
+        wal.flush_up_to(lsn).unwrap();
+        let spare = wal.append_buf.lock().unwrap().spare.capacity();
+        assert_eq!(spare, MAX_RETAINED_SPARE_CAP);
+
+        let txn_id = TxnId(1);
+        let lsn = wal.append(txn_id, WalRecord::TxnAbort { txn_id }).unwrap();
+        wal.flush_up_to(lsn).unwrap();
+        assert_eq!(wal.append_buf.lock().unwrap().pending.capacity(), spare);
+        drop(wal);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn auto_spill_writes_an_ordered_suffix_without_syncing_it() {
+        let dir = temp_wal_dir("auto_spill");
+        let wal = WalManager::open_or_create_with_config(
+            dir.join("wal.log"),
+            true,
+            GroupCommitConfig {
+                auto_flush_bytes: 4096,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let txn_id = TxnId(1);
+        let first = wal.append(txn_id, WalRecord::TxnAbort { txn_id }).unwrap();
+        let (entered, syncing) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let released = Mutex::new(released);
+        *wal.test_sync_hook.lock().unwrap() = Some(Box::new(move || {
+            entered.send(()).unwrap();
+            released
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            Ok(())
+        }));
+        let second = thread::scope(|scope| {
+            let leader = scope.spawn(|| wal.flush_up_to(first).unwrap());
+            syncing.recv_timeout(Duration::from_secs(5)).unwrap();
+            let spilling = scope.spawn(|| {
+                wal.append(
+                    TxnId::NONE,
+                    WalRecord::PageImage {
+                        page_id: PageId::META,
+                        image: vec![0; 8192],
+                    },
+                )
+                .unwrap()
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while wal.current_lsn() == first {
+                assert!(Instant::now() < deadline, "append must proceed during sync");
+                thread::yield_now();
+            }
+            assert!(!spilling.is_finished());
+            release.send(()).unwrap();
+            leader.join().unwrap();
+            spilling.join().unwrap()
+        });
+        assert_eq!(wal.durable_lsn(), first);
+        assert_eq!(wal.flushed_lsn(), second);
+        assert_eq!(wal.stats().write_flushes, 1);
+        let (frames, _, corrupt) = wal.read_all_frames().unwrap();
+        assert!(!corrupt);
+        assert_eq!(
+            frames.iter().map(|frame| frame.lsn).collect::<Vec<_>>(),
+            [first, second]
+        );
+        wal.flush_up_to(second).unwrap();
+        assert_eq!(wal.durable_lsn(), second);
+        drop(wal);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn leader_unwind_notifies_followers_and_preserves_wal_for_retry() {
+        for during_write in [true, false] {
+            let dir = temp_wal_dir(if during_write {
+                "panic_write"
+            } else {
+                "panic_sync"
+            });
+            let wal = WalManager::open_or_create(dir.join("wal.log"), true).unwrap();
+            let (entered, draining) = std::sync::mpsc::channel();
+            let (release, released) = std::sync::mpsc::channel();
+            let released = Mutex::new(released);
+            let hook = if during_write {
+                &wal.test_write_hook
+            } else {
+                &wal.test_sync_hook
+            };
+            *hook.lock().unwrap() = Some(Box::new(move || {
+                entered.send(()).unwrap();
+                released
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap();
+                panic!("injected epoch I/O panic");
+            }));
+            let txn_id = TxnId(1);
+            let lsn = wal.append(txn_id, WalRecord::TxnAbort { txn_id }).unwrap();
+            thread::scope(|scope| {
+                let leader = scope.spawn(|| wal.flush_up_to(lsn));
+                draining.recv_timeout(Duration::from_secs(5)).unwrap();
+                let follower = scope.spawn(|| wal.flush_up_to(lsn));
+                wait_for_syncers(&wal, 2);
+                release.send(()).unwrap();
+                assert!(leader.join().is_err());
+                assert!(matches!(
+                    follower.join().unwrap(),
+                    Err(Error::Io(err)) if err.to_string().contains("leader panicked")
+                ));
+            });
+            assert_eq!(wal.durable_lsn(), Lsn::ZERO);
+            assert_eq!(wal.stats().sync_epoch_errors, 1);
+            wal.flush_up_to(lsn).unwrap();
+            let (frames, _, corrupt) = wal.read_all_frames().unwrap();
+            assert!(!corrupt);
+            assert_eq!(frames.len(), 1);
+            assert_eq!(frames[0].lsn, lsn);
+            drop(wal);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn failed_epoch_reaches_post_drain_waiters_and_survives_retry() {
+        let dir = temp_wal_dir("late_epoch_err");
+        let wal = WalManager::open_or_create(dir.join("wal.log"), true).unwrap();
+        let (entered, draining) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::sync_channel(0);
+        let released = Mutex::new(released);
+        *wal.test_write_hook.lock().unwrap() = Some(Box::new(move || {
+            entered.send(()).unwrap();
+            released
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            Err(std::io::Error::from(std::io::ErrorKind::WriteZero))
+        }));
+        let append = |id| {
+            let txn_id = TxnId(id);
+            wal.append(txn_id, WalRecord::TxnAbort { txn_id }).unwrap()
+        };
+        let first = append(1);
+        thread::scope(|scope| {
+            let leader = scope.spawn(|| wal.flush_up_to(first));
+            draining.recv_timeout(Duration::from_secs(5)).unwrap();
+            let later = append(2);
+            let wal_ref = &wal;
+            let follower = scope.spawn(move || wal_ref.flush_up_to(later));
+            wait_for_syncers(&wal, 2);
+            let subscription = Arc::clone(&wal.sync_coord.lock().unwrap().next_error);
+            release.send(()).unwrap();
+            for result in [leader.join().unwrap(), follower.join().unwrap()] {
+                assert!(matches!(
+                    result,
+                    Err(Error::Io(err)) if err.kind() == std::io::ErrorKind::WriteZero
+                ));
+            }
+            assert_eq!(wal.durable_lsn(), Lsn::ZERO);
+            wal.flush_up_to(later).unwrap();
+            assert_eq!(wal.durable_lsn(), later);
+            assert_eq!(subscription.get().unwrap().epoch, 1);
+            assert_eq!(wal.stats().sync_epoch_errors, 1);
+        });
+        drop(wal);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn sync_of_old_lsn_retries_a_failed_checkpoint_directory_barrier() {
+        for enabled in [true, false] {
+            let dir = temp_wal_dir(if enabled { "dir_grouped" } else { "dir_serial" });
+            let wal = WalManager::open_or_create_with_config(
                 dir.join("wal.log"),
                 true,
                 GroupCommitConfig {
-                    enabled: true,
-                    max_delay_us: 0,
-                    max_batch_size: 64,
-                    auto_flush_bytes: 1024 * 1024,
+                    enabled,
+                    ..Default::default()
                 },
             )
-            .unwrap(),
-        );
+            .unwrap();
+            let old = wal
+                .append(TxnId(1), WalRecord::TxnAbort { txn_id: TxnId(1) })
+                .unwrap();
+            wal.flush_up_to(old).unwrap();
+            let checkpoint = WalRecord::Checkpoint {
+                checkpoint_lsn: Lsn(old.0 + 1),
+                next_txn_id: TxnId(2),
+                next_commit_ts: 1,
+                committed_txns: vec![],
+                aborted_txns: vec![TxnId(1)],
+            };
 
-        let workers = 8usize;
-        let commits_per_worker = 20usize;
-        let total_commits = workers * commits_per_worker;
-        let barrier = Arc::new(Barrier::new(workers));
+            let before = wal.stats();
+            let fail = || Err(std::io::Error::other("injected directory barrier failure"));
+            *wal.test_directory_sync_hook.lock().unwrap() = Some(Box::new(fail));
+            assert!(
+                wal.reset_with_checkpoint(checkpoint, vec![0; 8192])
+                    .is_err()
+            );
+            assert_eq!(wal.durable_lsn(), old);
+            assert_eq!(wal.flushed_lsn(), Lsn(old.0 + 2));
+            *wal.test_directory_sync_hook.lock().unwrap() = Some(Box::new(fail));
+            assert!(wal.flush_up_to(old).is_err());
+            assert_eq!(wal.durable_lsn(), old);
+            wal.flush_up_to(old).unwrap();
+            assert_eq!(wal.durable_lsn(), wal.flushed_lsn());
+            assert_eq!(wal.stats().sync_epochs, 1);
+            let (frames, file_bytes, corrupt) = wal.read_all_frames().unwrap();
+            assert_eq!(wal.stats().records_appended - before.records_appended, 2);
+            assert_eq!(wal.stats().bytes_written - before.bytes_written, file_bytes);
+            assert!(!corrupt);
+            assert_eq!(frames.len(), 2);
+            assert_eq!(frames[0].lsn, Lsn(old.0 + 1));
+            assert_eq!(frames[1].lsn, Lsn(old.0 + 2));
+            drop(wal);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
 
-        let mut handles = Vec::new();
-        for w in 0..workers {
-            let wal = Arc::clone(&wal);
-            let barrier = Arc::clone(&barrier);
-            handles.push(thread::spawn(move || {
-                barrier.wait();
-                for i in 0..commits_per_worker {
-                    let txn_id = TxnId((w * 1000 + i + 1) as u64);
-                    let lsn = wal
-                        .append(
-                            txn_id,
-                            WalRecord::TxnCommit {
-                                txn_id,
-                                commit_ts: txn_id.0,
-                            },
-                        )
-                        .unwrap();
+    #[test]
+    fn group_commit_batches_concurrent_syncs_and_keeps_lsns_intact() {
+        let dir = temp_wal_dir("batch");
+        let wal = WalManager::open_or_create(dir.join("wal.log"), true).unwrap();
+        let (entered, syncing) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let released = Mutex::new(released);
+        *wal.test_sync_hook.lock().unwrap() = Some(Box::new(move || {
+            entered.send(()).unwrap();
+            released
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            Ok(())
+        }));
+        let append = |id| {
+            let txn_id = TxnId(id);
+            wal.append(
+                txn_id,
+                WalRecord::TxnCommit {
+                    txn_id,
+                    commit_ts: id,
+                },
+            )
+            .unwrap()
+        };
+        let first = append(1);
+        let workers = 8;
+        thread::scope(|scope| {
+            scope.spawn(|| wal.flush_up_to(first).unwrap());
+            syncing.recv_timeout(Duration::from_secs(5)).unwrap();
+            for id in 2..=workers + 1 {
+                let lsn = append(id);
+                let wal = &wal;
+                scope.spawn(move || {
                     wal.flush_up_to(lsn).unwrap();
                     assert!(wal.durable_lsn() >= lsn);
-                }
-            }));
-        }
-        for h in handles {
-            h.join().unwrap();
-        }
+                });
+            }
+            wait_for_syncers(&wal, workers as usize + 1);
+            release.send(()).unwrap();
+        });
+        wal.flush_up_to(Lsn(workers + 1)).unwrap();
 
         let stats = wal.stats();
-        assert_eq!(stats.synced_commits, total_commits as u64);
-        assert_eq!(stats.synced_waiters, total_commits as u64);
-        assert!(
-            stats.sync_epochs < total_commits as u64,
-            "expected fewer sync epochs than commits, got stats={stats:?}"
-        );
-        assert!(
-            stats.max_commits_per_sync > 1,
-            "expected multi-commit sync epoch, got stats={stats:?}"
-        );
+        assert_eq!(stats.synced_commits, workers + 1);
+        assert_eq!(stats.sync_epochs, 2);
+        assert_eq!(stats.max_commits_per_sync, workers);
+        assert_eq!(stats.max_waiters_per_sync, workers);
+        assert_eq!(stats.piggybacked_waiters, workers - 1);
+        assert_eq!(stats.fast_path_syncs, 1);
+        assert_eq!(stats.synced_waiters, workers + 2);
 
         let (frames, _, corrupt) = wal.read_all_frames().unwrap();
         assert!(!corrupt);
-        assert_eq!(frames.len(), total_commits);
+        assert_eq!(frames.len(), workers as usize + 1);
         for (idx, frame) in frames.iter().enumerate() {
-            assert_eq!(frame.lsn, Lsn((idx + 1) as u64));
+            assert_eq!(frame.lsn, Lsn(idx as u64 + 1));
         }
 
         drop(wal);
-        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn lone_sync_skips_a_configured_linger_window() {
+        let dir = temp_wal_dir("lone_sync");
+        let wal = WalManager::open_or_create_with_config(
+            dir.join("wal.log"),
+            true,
+            GroupCommitConfig {
+                max_delay_us: 3_000_000,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let txn_id = TxnId(1);
+        let lsn = wal.append(txn_id, WalRecord::TxnAbort { txn_id }).unwrap();
+        let start = Instant::now();
+        wal.flush_up_to(lsn).unwrap();
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert_eq!(wal.durable_lsn(), lsn);
+        drop(wal);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn group_commit_linger_window_coalesces_staggered_arrivals_with_early_exit() {
         let dir = temp_wal_dir("linger");
-        let wal = Arc::new(
-            WalManager::open_or_create_with_config(
-                dir.join("wal.log"),
-                true,
-                GroupCommitConfig {
-                    enabled: true,
-                    max_delay_us: 250_000, // 250 ms ceiling — must early-exit once batch reaches 4!
-                    max_batch_size: 4,
-                    auto_flush_bytes: 1024 * 1024,
-                },
-            )
-            .unwrap(),
-        );
+        let wal = WalManager::open_or_create_with_config(
+            dir.join("wal.log"),
+            true,
+            GroupCommitConfig {
+                max_delay_us: 10_000_000,
+                max_batch_size: 4,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let lsns: Vec<_> = (1..=4)
+            .map(|id| {
+                let txn_id = TxnId(id);
+                wal.append(
+                    txn_id,
+                    WalRecord::TxnCommit {
+                        txn_id,
+                        commit_ts: id,
+                    },
+                )
+                .unwrap()
+            })
+            .collect();
 
         let start = Instant::now();
-        let barrier = Arc::new(Barrier::new(4));
-        let mut handles = Vec::new();
-        for w in 0..4u64 {
-            let wal = Arc::clone(&wal);
-            let barrier = Arc::clone(&barrier);
-            handles.push(thread::spawn(move || {
-                barrier.wait();
-                if w > 0 {
-                    thread::sleep(Duration::from_millis(w * 2));
-                }
-                let lsn = wal
-                    .append(
-                        TxnId(w + 1),
-                        WalRecord::TxnCommit {
-                            txn_id: TxnId(w + 1),
-                            commit_ts: w + 1,
-                        },
-                    )
-                    .unwrap();
-                wal.flush_up_to(lsn).unwrap();
-            }));
-        }
-        for h in handles {
-            h.join().unwrap();
-        }
-        let elapsed = start.elapsed();
-        assert!(
-            elapsed < Duration::from_millis(200),
-            "leader should early-exit once max_batch_size=4 is reached (elapsed={elapsed:?})"
-        );
+        thread::scope(|scope| {
+            let leader = scope.spawn(|| wal.flush_up_to(lsns[0]).unwrap());
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !wal.sync_coord.lock().unwrap().lingering {
+                assert!(Instant::now() < deadline, "leader did not start lingering");
+                thread::yield_now();
+            }
+            for &lsn in &lsns[1..] {
+                let wal = &wal;
+                scope.spawn(move || wal.flush_up_to(lsn).unwrap());
+            }
+            leader.join().unwrap();
+        });
+        assert!(start.elapsed() < Duration::from_secs(8));
         let stats = wal.stats();
         assert_eq!(stats.synced_commits, 4);
-        assert_eq!(
-            stats.sync_epochs, 1,
-            "all 4 staggered commits should coalesce into 1 epoch (stats={stats:?})"
-        );
-
+        assert_eq!(stats.sync_epochs, 1);
+        assert_eq!(stats.max_waiters_per_sync, 4);
         drop(wal);
-        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -841,7 +1197,9 @@ mod tests {
             .unwrap(),
         );
 
-        *wal.test_write_hook.lock().unwrap() = Some(Box::new(|| {
+        let wait_wal = Arc::downgrade(&wal);
+        *wal.test_write_hook.lock().unwrap() = Some(Box::new(move || {
+            wait_for_syncers(&wait_wal.upgrade().unwrap(), 2);
             Err(std::io::Error::new(
                 std::io::ErrorKind::WriteZero,
                 "injected write failure",
@@ -916,7 +1274,9 @@ mod tests {
             .unwrap(),
         );
 
-        *wal.test_sync_hook.lock().unwrap() = Some(Box::new(|| {
+        let wait_wal = Arc::downgrade(&wal);
+        *wal.test_sync_hook.lock().unwrap() = Some(Box::new(move || {
+            wait_for_syncers(&wait_wal.upgrade().unwrap(), 2);
             Err(std::io::Error::other("injected fdatasync failure"))
         }));
 

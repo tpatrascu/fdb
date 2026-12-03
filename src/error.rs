@@ -38,6 +38,12 @@ pub enum Error {
     SqlParse(String),
     SqlPlan(String),
     SqlExec(String),
+    /// WAL could not confirm either transaction outcome. Reopen to resolve from the log.
+    CommitOutcomeUnknown {
+        txn_id: TxnId,
+        commit_error: Box<Error>,
+        abort_error: Box<Error>,
+    },
 }
 
 impl fmt::Display for Error {
@@ -103,6 +109,15 @@ impl fmt::Display for Error {
             Error::SqlParse(msg) => write!(f, "SQL parse error: {msg}"),
             Error::SqlPlan(msg) => write!(f, "SQL plan error: {msg}"),
             Error::SqlExec(msg) => write!(f, "SQL execution error: {msg}"),
+            Error::CommitOutcomeUnknown {
+                txn_id,
+                commit_error,
+                abort_error,
+            } => write!(
+                f,
+                "transaction {} outcome is unknown; reopen for recovery (commit: {commit_error}, abort: {abort_error})",
+                txn_id.0
+            ),
         }
     }
 }
@@ -112,6 +127,7 @@ impl std::error::Error for Error {
         match self {
             Error::Io(e) => Some(e),
             Error::Arrow(e) => Some(e),
+            Error::CommitOutcomeUnknown { abort_error, .. } => Some(abort_error),
             _ => None,
         }
     }

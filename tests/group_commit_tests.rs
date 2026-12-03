@@ -1,5 +1,5 @@
 //! End-to-end Group Commit WAL integration tests:
-//! - Concurrent durable `Transaction::commit()` batching (`fdatasync` epochs < commits) & crash reopen
+//! - Concurrent durable `Transaction::commit()` and reopen via WAL replay
 //! - Serialized baseline (`group_commit.enabled = false`) vs enabled comparison
 //! - Prefix-consistent MVCC snapshots & `snapshot_zset(t1) + diff_zset(t1, t2) == snapshot_zset(t2)`
 //! - Live DBSP `DistinctView`, `GroupByView`, and `JoinView` under concurrent group commit +
@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
 use std::thread;
 
+use fdb::wal::{manager::WalManager, record::WalRecord};
 use fdb::{
     AbelianGroup, AggSpec, AggValue, ColumnDef, DataType, Database, DbConfig, Error,
     GroupCommitConfig, OrdValue, RowId, RowTuple, SqlResult, SqlSession, Value, ZSet,
@@ -26,7 +27,229 @@ fn test_dir(name: &str) -> PathBuf {
 }
 
 #[test]
-fn concurrent_durable_commits_batch_fdatasync_and_survive_crash_reopen() {
+fn viewless_writes_validate_rows_and_seed_a_later_view() {
+    let dir = test_dir("viewless_validation");
+    let db = Database::open(&dir, DbConfig::default()).unwrap();
+    let table = db
+        .create_table("t", vec![ColumnDef::new("n", DataType::Int64, false)])
+        .unwrap();
+    let mut txn = db.begin_txn();
+    assert!(matches!(
+        txn.insert(table, vec![Value::VarChar("invalid".into())]),
+        Err(Error::TypeMismatch { .. })
+    ));
+    txn.insert(table, vec![Value::Int64(17)]).unwrap();
+    assert_eq!(txn.commit().unwrap(), 1);
+    let view = db.register_distinct_view("d", table, None, None).unwrap();
+    let seeded = view.snapshot();
+    assert_eq!(seeded.len(), 1);
+    assert_eq!(seeded.weight(&vec![OrdValue(Value::Int64(17))]), 1);
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn weighted_distinct_tracks_membership_above_i64_max_and_retracts_exactly() {
+    let dir = test_dir("wide_distinct");
+    let config = DbConfig::default();
+    let db = Database::open(&dir, config.clone()).unwrap();
+    let table = db
+        .create_table("t", vec![ColumnDef::new("n", DataType::Int64, false)])
+        .unwrap();
+    let view = db.register_distinct_view("d", table, None, None).unwrap();
+    let key = vec![OrdValue(Value::Int64(17))];
+    let mut first = db.begin_txn();
+    let heavy = first
+        .insert_weighted(table, vec![Value::Int64(17)], i64::MAX)
+        .unwrap();
+    let light = first.insert(table, vec![Value::Int64(17)]).unwrap();
+    first.commit().unwrap();
+    assert_eq!(view.snapshot().weight(&key), 1);
+    let mut next = db.begin_txn();
+    let extra = next.insert(table, vec![Value::Int64(17)]).unwrap();
+    next.commit().unwrap();
+    assert!(view.last_delta().is_empty());
+    drop(db);
+
+    let reopened = Database::open(&dir, config).unwrap();
+    let view = reopened
+        .register_distinct_view("d", table, None, None)
+        .unwrap();
+    assert_eq!(view.snapshot().weight(&key), 1);
+    let mut remove = reopened.begin_txn();
+    assert!(remove.delete(table, heavy).unwrap());
+    remove.commit().unwrap();
+    assert_eq!(view.snapshot().weight(&key), 1);
+    assert!(view.last_delta().is_empty());
+    let mut remove = reopened.begin_txn();
+    assert!(remove.delete(table, light).unwrap());
+    assert!(remove.delete(table, extra).unwrap());
+    remove.commit().unwrap();
+    assert!(view.snapshot().is_empty());
+    assert_eq!(view.last_delta().weight(&key), -1);
+    drop(reopened);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn weighted_join_validates_final_weights_before_wal_and_allows_cancellation() {
+    let dir = test_dir("wide_join");
+    let config = DbConfig::default();
+    let db = Database::open(&dir, config.clone()).unwrap();
+    let columns = vec![ColumnDef::new("n", DataType::Int64, false)];
+    let left = db.create_table("a", columns.clone()).unwrap();
+    let right = db.create_table("b", columns).unwrap();
+    let view = db.register_join_view("j", left, 0, right, 0).unwrap();
+    let value = vec![Value::Int64(17)];
+    let ord = OrdValue(Value::Int64(17));
+    let joined = (ord.clone(), vec![ord.clone()], vec![ord]);
+    let mut seed = db.begin_txn();
+    let heavy = seed.insert_weighted(left, value.clone(), i64::MAX).unwrap();
+    let rhs = seed.insert(right, value.clone()).unwrap();
+    assert_eq!(seed.commit().unwrap(), 1);
+    assert_eq!(view.snapshot().weight(&joined), i64::MAX);
+
+    let mut overflow = db.begin_txn();
+    let rejected_id = overflow.txn_id();
+    let rejected = overflow.insert(right, value.clone()).unwrap();
+    assert!(matches!(
+        overflow.commit(),
+        Err(Error::SqlExec(err)) if err == "join output weight overflow"
+    ));
+    assert_eq!(db.latest_commit_ts(), 1);
+    assert_eq!(view.snapshot().weight(&joined), i64::MAX);
+
+    // The simultaneous left retraction and right increment have bilinear terms
+    // outside i64. Their combined delta and the final weight are representable.
+    let mut cancel = db.begin_txn();
+    assert!(cancel.delete(left, heavy).unwrap());
+    cancel.insert(left, value).unwrap();
+    assert_eq!(cancel.add_weight(right, rhs, 2).unwrap(), Some(3));
+    assert_eq!(cancel.commit().unwrap(), 2);
+    assert_eq!(view.last_delta().weight(&joined), 3 - i64::MAX);
+    assert_eq!(view.snapshot().weight(&joined), 3);
+    drop(db);
+
+    let (frames, tail) = WalManager::inspect_file(dir.join("wal.log")).unwrap();
+    assert!(tail.is_none());
+    assert!(!frames.iter().any(|frame| {
+        frame.txn_id == rejected_id && matches!(frame.record, WalRecord::TxnCommit { .. })
+    }));
+    let reopened = Database::open(&dir, config).unwrap();
+    let view = reopened.register_join_view("j", left, 0, right, 0).unwrap();
+    assert_eq!(view.snapshot().weight(&joined), 3);
+    assert!(reopened.begin_txn().get(right, rejected).unwrap().is_none());
+    drop(reopened);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn weighted_join_seed_consolidates_opposing_weights_across_pages() {
+    let dir = test_dir("join_seed_across_pages");
+    let config = DbConfig {
+        page_size: 8192,
+        ..Default::default()
+    };
+    let db = Database::open(&dir, config.clone()).unwrap();
+    let columns = vec![ColumnDef::new("n", DataType::Int64, false)];
+    let left = db.create_table("a", columns.clone()).unwrap();
+    let right = db.create_table("b", columns).unwrap();
+    let mut txn = db.begin_txn();
+    txn.insert_weighted(left, vec![Value::Int64(17)], i64::MAX)
+        .unwrap();
+    txn.insert_weighted(right, vec![Value::Int64(17)], 2)
+        .unwrap();
+    for n in 100..800 {
+        txn.insert(right, vec![Value::Int64(n)]).unwrap();
+    }
+    txn.insert_weighted(right, vec![Value::Int64(17)], -1)
+        .unwrap();
+    txn.commit().unwrap();
+    drop(db);
+
+    let reopened = Database::open(&dir, config).unwrap();
+    let key = OrdValue(Value::Int64(17));
+    let row = vec![key.clone()];
+    let right_weights = reopened
+        .snapshot_zset(right, reopened.latest_commit_ts(), None, false)
+        .unwrap()
+        .iter()
+        .map(|batch| batch.to_zset().unwrap().weight(&row))
+        .filter(|&weight| weight != 0)
+        .collect::<Vec<_>>();
+    assert_eq!(right_weights, [2, -1]);
+    let view = reopened.register_join_view("j", left, 0, right, 0).unwrap();
+    assert_eq!(view.snapshot().weight(&(key, row.clone(), row)), i64::MAX);
+    drop(reopened);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn weighted_count_and_negative_sum_overflow_are_rejected_before_commit_wal() {
+    for (spec, seed_value, seed_weight, next_value, expected, message) in [
+        (
+            AggSpec::Count,
+            1,
+            i64::MAX,
+            1,
+            AggValue::Count(i64::MAX),
+            "COUNT overflow",
+        ),
+        (
+            AggSpec::SumI64 { col: 0 },
+            i64::MIN,
+            1,
+            -1,
+            AggValue::SumI64(i64::MIN),
+            "SUM(INT64) overflow",
+        ),
+    ] {
+        let dir = test_dir(if matches!(spec, AggSpec::Count) {
+            "count_boundary"
+        } else {
+            "sum_lower_boundary"
+        });
+        let config = DbConfig::default();
+        let db = Database::open(&dir, config.clone()).unwrap();
+        let table = db
+            .create_table("t", vec![ColumnDef::new("n", DataType::Int64, false)])
+            .unwrap();
+        let view = db
+            .register_group_by_view("g", table, None, vec![], vec![spec])
+            .unwrap();
+        let mut seed = db.begin_txn();
+        let seed_row = seed
+            .insert_weighted(table, vec![Value::Int64(seed_value)], seed_weight)
+            .unwrap();
+        assert_eq!(seed.commit().unwrap(), 1);
+        let mut over = db.begin_txn();
+        let rejected_id = over.txn_id();
+        let rejected_row = over.insert(table, vec![Value::Int64(next_value)]).unwrap();
+        assert!(matches!(over.commit(), Err(Error::SqlExec(err)) if err.contains(message)));
+        assert_eq!(db.latest_commit_ts(), 1);
+        assert_eq!(view.snapshot().get(&vec![]), Some(&vec![expected]));
+        drop(db);
+
+        let (frames, tail) = WalManager::inspect_file(dir.join("wal.log")).unwrap();
+        assert!(tail.is_none());
+        assert!(!frames.iter().any(|frame| {
+            frame.txn_id == rejected_id && matches!(frame.record, WalRecord::TxnCommit { .. })
+        }));
+        let reopened = Database::open(&dir, config).unwrap();
+        let reader = reopened.begin_txn();
+        assert_eq!(
+            reader.get(table, seed_row).unwrap().unwrap().weight,
+            seed_weight
+        );
+        assert!(reader.get(table, rejected_row).unwrap().is_none());
+        drop(reader);
+        drop(reopened);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
+fn concurrent_durable_commits_survive_reopen_without_checkpoint() {
     let dir = test_dir("durable_batch_crash");
     let cfg = DbConfig {
         page_size: 16_384,
@@ -109,18 +332,9 @@ fn concurrent_durable_commits_batch_fdatasync_and_survive_crash_reopen() {
 
         let stats = db.stats();
         assert_eq!(stats.wal.synced_commits, expected_commits);
-        assert!(
-            stats.wal.sync_epochs < expected_commits,
-            "expected group commit to batch fdatasync epochs: stats={:?}",
-            stats.wal
-        );
-        assert!(
-            stats.wal.max_commits_per_sync >= 2,
-            "expected at least 2 commits in a single fdatasync epoch: stats={:?}",
-            stats.wal
-        );
+        assert_eq!(stats.wal.sync_epoch_errors, 0);
 
-        // Drop without checkpoint to simulate sudden power loss!
+        // Leave the commits in the WAL so reopen exercises replay.
         (tid, total_sum, total_rows)
     };
 
@@ -407,14 +621,8 @@ fn group_commit_with_live_dbsp_views_and_exact_overflow_rejection() {
 
         let total_committed = committed_count.load(Ordering::Relaxed) as u64;
         let wal = db.wal_stats();
-        assert!(
-            wal.sync_epochs < total_committed,
-            "expected group commit batching even with live GroupByView: wal={wal:?}, commits={total_committed}"
-        );
-        assert!(
-            wal.max_commits_per_sync >= 2,
-            "expected multi-commit epoch with live GroupByView: wal={wal:?}"
-        );
+        assert_eq!(wal.synced_commits, total_committed + 1); // Includes the customer seed commit.
+        assert_eq!(wal.sync_epoch_errors, 0);
 
         // Verify Fundamental DBSP Theorem across all 3 views!
         let ts = db.latest_commit_ts();
@@ -537,6 +745,69 @@ fn group_commit_with_live_dbsp_views_and_exact_overflow_rejection() {
     drop(txn);
     drop(db2);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn checkpoint_replaces_wal_between_concurrent_commit_waves_and_replays_both() {
+    let dir = test_dir("checkpoint_waves");
+    let config = DbConfig::default();
+    let db = Database::open(&dir, config.clone()).unwrap();
+    let table = db
+        .create_table("t", vec![ColumnDef::new("n", DataType::Int64, false)])
+        .unwrap();
+    let workers = 4;
+    let first_wave_done = Barrier::new(workers + 1);
+    let second_wave_start = Barrier::new(workers + 1);
+    let (checkpoint, replacement, expected) = thread::scope(|scope| {
+        let writers: Vec<_> = (0..workers)
+            .map(|writer| {
+                let db = &db;
+                let first_wave_done = &first_wave_done;
+                let second_wave_start = &second_wave_start;
+                scope.spawn(move || {
+                    let write = |n| {
+                        let mut txn = db.begin_txn();
+                        let rid = txn.insert(table, vec![Value::Int64(n)])?;
+                        txn.commit()?;
+                        Ok::<_, Error>((rid, n))
+                    };
+                    let first = write(writer as i64);
+                    first_wave_done.wait();
+                    second_wave_start.wait();
+                    [first.unwrap(), write((writer + workers) as i64).unwrap()]
+                })
+            })
+            .collect();
+        first_wave_done.wait();
+        let checkpoint = db.checkpoint();
+        let replacement = WalManager::inspect_file(dir.join("wal.log"));
+        second_wave_start.wait();
+        let expected = writers
+            .into_iter()
+            .flat_map(|writer| writer.join().unwrap())
+            .collect::<Vec<_>>();
+        (checkpoint.unwrap(), replacement.unwrap(), expected)
+    });
+    let (frames, tail) = replacement;
+    assert!(tail.is_none());
+    assert_eq!(frames.len(), 2);
+    assert_eq!(frames[0].lsn, checkpoint);
+    assert!(matches!(frames[0].record, WalRecord::Checkpoint { .. }));
+    assert!(matches!(frames[1].record, WalRecord::PageImage { .. }));
+    assert_eq!(db.wal_stats().synced_commits, expected.len() as u64);
+    drop(db);
+
+    let reopened = Database::open(&dir, config).unwrap();
+    let reader = reopened.begin_txn();
+    for (rid, n) in expected {
+        assert_eq!(
+            reader.get(table, rid).unwrap().unwrap().values,
+            vec![Value::Int64(n)]
+        );
+    }
+    drop(reader);
+    drop(reopened);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -729,10 +1000,8 @@ fn group_commit_sql_sessions_durable_concurrency() {
         }
 
         let wal = db.wal_stats();
-        assert!(
-            wal.sync_epochs < expected_rows as u64,
-            "expected SQL durable commits to batch fdatasync: wal={wal:?}"
-        );
+        assert_eq!(wal.synced_commits, expected_rows as u64);
+        assert_eq!(wal.sync_epoch_errors, 0);
     }
 
     // Reopen without checkpoint and verify every SQL commit survived!

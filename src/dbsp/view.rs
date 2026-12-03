@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockWriteGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 
 use arrow_buffer::i256;
 
@@ -65,19 +65,33 @@ impl DistinctView {
         Ok(())
     }
 
-    fn prepare_delta(&self, batch: &ArrowZSetBatch) -> Result<ZSet<RowTuple>> {
+    fn prepare_delta(&self, batch: &ArrowZSetBatch) -> Result<BTreeMap<RowTuple, i128>> {
+        if batch.num_rows() != batch.weights.values().len() {
+            return Err(Error::InvalidSchema(
+                "distinct batch and weights have different lengths".into(),
+            ));
+        }
         let filtered = match &self.predicate {
             Some(p) => batch.filter_by_predicate(p)?,
             None => batch.clone(),
         };
-        match self.bound_projection() {
+        let projected = match self.bound_projection() {
             Some(cols)
                 if self.projection.is_some() || cols.len() != filtered.batch.num_columns() =>
             {
-                filtered.project(cols)?.to_zset()
+                filtered.project(cols)?
             }
-            _ => filtered.to_zset(),
+            _ => filtered,
+        };
+        let mut rows = BTreeMap::new();
+        for (index, &weight) in projected.weights.values().iter().enumerate() {
+            if weight != 0 {
+                let row = extract_row_tuple(&projected.batch, index)?;
+                *rows.entry(row).or_insert(0) += i128::from(weight);
+            }
         }
+        rows.retain(|_, weight| *weight != 0);
+        Ok(rows)
     }
 
     pub(crate) fn bound_projection(&self) -> Option<&[usize]> {
@@ -86,12 +100,14 @@ impl DistinctView {
             .or(self.full_projection.as_deref())
     }
 
-    fn apply_prepared(&self, delta: ZSet<RowTuple>) {
-        if delta.is_zero() {
+    fn apply_prepared(&self, delta: BTreeMap<RowTuple, i128>) {
+        if delta.is_empty() {
             return;
         }
         let mut st = self.inner.write().unwrap();
-        st.last_delta = st.op.step(&delta);
+        st.last_delta = st
+            .op
+            .step_weights(delta.iter().map(|(key, &weight)| (key, weight)));
         st.steps += 1;
     }
 
@@ -136,20 +152,22 @@ struct GroupByViewState {
 }
 
 struct PreparedGroupByViewDelta<'a> {
-    // Field drop order: `state` drops before `_reservations`, matching `reservations -> inner`.
-    state: RwLockWriteGuard<'a, GroupByViewState>,
+    view: &'a GroupByView,
+    // Excludes competing writers until the validated step applies. Readers can
+    // still take the state lock during the WAL sync.
     _reservations: MutexGuard<'a, GroupByReservationState>,
     step: PreparedGroupByStep,
     rows: BTreeMap<RowTuple, i128>,
 }
 
 impl PreparedGroupByViewDelta<'_> {
-    fn apply(mut self) {
-        self.state.last_delta = self.state.op.apply_step(
+    fn apply(self) {
+        let mut state = self.view.inner.write().unwrap();
+        state.last_delta = state.op.apply_step(
             self.step,
             self.rows.iter().map(|(row, &weight)| (row, weight)),
         );
-        self.state.steps += 1;
+        state.steps += 1;
     }
 }
 
@@ -307,12 +325,14 @@ impl GroupByView {
         while res.in_flight > 0 {
             res = self.reservations_cv.wait(res).unwrap();
         }
-        let state = self.inner.write().unwrap();
-        let step = state
+        let step = self
+            .inner
+            .read()
+            .unwrap()
             .op
             .prepare_step(rows.iter().map(|(row, &weight)| (row, weight)))?;
         Ok(Some(PreparedGroupByViewDelta {
-            state,
+            view: self,
             _reservations: res,
             step,
             rows,
@@ -374,6 +394,11 @@ impl GroupByView {
         self.inner.read().unwrap().op.snapshot()
     }
 
+    #[cfg(test)]
+    pub(crate) fn in_flight_reservations(&self) -> usize {
+        self.reservations.lock().unwrap().in_flight
+    }
+
     pub fn last_delta(&self) -> ZSet<(RowTuple, Vec<AggValue>)> {
         self.inner.read().unwrap().last_delta.clone()
     }
@@ -394,17 +419,154 @@ pub struct JoinView {
     pub(crate) sql_column_names: Option<Vec<String>>,
     pub(crate) map_key: Option<JoinKeyTransform>,
     registration_id: u64,
+    // As with GroupByView, all state writers take the reservation lock first.
+    reservations: Mutex<JoinReservations>,
+    reservations_cv: Condvar,
     inner: RwLock<JoinViewState>,
 }
 
 type JoinInput = IndexedZSet<OrdValue, RowTuple>;
+type JoinRow = (OrdValue, RowTuple, RowTuple);
 pub(crate) type JoinKeyTransform = fn(OrdValue) -> Result<Option<OrdValue>>;
+
+#[derive(Default)]
+struct JoinReservations {
+    current: [u128; 2],
+    pending: [u128; 2],
+    in_flight: usize,
+}
 
 struct JoinViewState {
     op: IncrementalJoin<OrdValue, RowTuple, RowTuple>,
-    materialized: ZSet<(OrdValue, RowTuple, RowTuple)>,
-    last_delta: ZSet<(OrdValue, RowTuple, RowTuple)>,
+    materialized: ZSet<JoinRow>,
+    last_delta: ZSet<JoinRow>,
     steps: u64,
+}
+
+impl JoinViewState {
+    fn projected_weights(&self, deltas: &[JoinInput; 2], current: [u128; 2]) -> Result<[u128; 2]> {
+        let mut projected = current;
+        for (side, input) in [self.op.left_state(), self.op.right_state()]
+            .into_iter()
+            .enumerate()
+        {
+            for (key, rows) in deltas[side].iter_groups() {
+                let old_rows = input.get_group(key);
+                for (row, weight) in rows.iter() {
+                    let old = old_rows.map_or(0, |rows| rows.weight(row));
+                    let new = old
+                        .checked_add(weight)
+                        .ok_or_else(|| Error::SqlExec("join input weight overflow".into()))?;
+                    projected[side] -= u128::from(old.unsigned_abs());
+                    projected[side] += u128::from(new.unsigned_abs());
+                }
+            }
+        }
+        Ok(projected)
+    }
+
+    fn checked_delta(&self, [left, right]: &[JoinInput; 2]) -> Result<ZSet<JoinRow>> {
+        // Check the final products and the delta separately. The three bilinear
+        // terms can exceed i64 and cancel even when both exposed weights fit.
+        let mut wide = BTreeMap::new();
+        for (left, right) in [
+            (left, right),
+            (left, self.op.right_state()),
+            (self.op.left_state(), right),
+        ] {
+            for (key, left_rows) in left.iter_groups() {
+                if let Some(right_rows) = right.get_group(key) {
+                    for (left_row, left_weight) in left_rows.iter() {
+                        for (right_row, right_weight) in right_rows.iter() {
+                            *wide
+                                .entry((key.clone(), left_row.clone(), right_row.clone()))
+                                .or_insert(i256::ZERO) +=
+                                i256::from(left_weight) * i256::from(right_weight);
+                        }
+                    }
+                }
+            }
+        }
+        let mut delta = ZSet::new();
+        for (row, weight) in wide {
+            let weight = weight
+                .to_i128()
+                .and_then(|w| i64::try_from(w).ok())
+                .ok_or_else(|| Error::SqlExec("join output delta weight overflow".into()))?;
+            self.materialized
+                .weight(&row)
+                .checked_add(weight)
+                .ok_or_else(|| Error::SqlExec("join output weight overflow".into()))?;
+            delta.insert(row, weight);
+        }
+        Ok(delta)
+    }
+
+    fn apply(&mut self, [left, right]: &[JoinInput; 2], checked: Option<ZSet<JoinRow>>) {
+        let delta = if let Some(checked) = checked {
+            self.op.apply_inputs(left, right);
+            checked
+        } else {
+            self.op.step(left, right)
+        };
+        self.materialized.add_assign(&delta);
+        self.last_delta = delta;
+        self.steps += 1;
+    }
+}
+
+struct PreparedJoinViewDelta<'a> {
+    view: &'a JoinView,
+    reservations: MutexGuard<'a, JoinReservations>,
+    deltas: [JoinInput; 2],
+    projected_weights: [u128; 2],
+    checked: Option<ZSet<JoinRow>>,
+}
+
+impl PreparedJoinViewDelta<'_> {
+    fn apply(mut self) {
+        self.view
+            .inner
+            .write()
+            .unwrap()
+            .apply(&self.deltas, self.checked);
+        self.reservations.current = self.projected_weights;
+    }
+}
+
+struct ReservedJoinDelta {
+    view: Arc<JoinView>,
+    deltas: [JoinInput; 2],
+    weights: [u128; 2],
+}
+
+impl ReservedJoinDelta {
+    fn apply(self) {
+        let mut reservations = self.view.reservations.lock().unwrap();
+        let mut state = self.view.inner.write().unwrap();
+        let projected = state
+            .projected_weights(&self.deltas, reservations.current)
+            .expect("reserved join mass bounds input weights");
+        state.apply(&self.deltas, None);
+        reservations.current = projected;
+    }
+}
+
+impl Drop for ReservedJoinDelta {
+    fn drop(&mut self) {
+        let mut reservations = self
+            .view
+            .reservations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (pending, weight) in reservations.pending.iter_mut().zip(self.weights) {
+            *pending -= weight;
+        }
+        reservations.in_flight -= 1;
+        if reservations.in_flight == 0 {
+            self.view.reservations_cv.notify_all();
+        }
+    }
 }
 
 impl JoinView {
@@ -425,6 +587,8 @@ impl JoinView {
             sql_column_names: None,
             map_key: None,
             registration_id: NEXT_VIEW_ID.fetch_add(1, Ordering::Relaxed),
+            reservations: Mutex::default(),
+            reservations_cv: Condvar::new(),
             inner: RwLock::new(JoinViewState {
                 op: IncrementalJoin::new(),
                 materialized: ZSet::new(),
@@ -439,20 +603,40 @@ impl JoinView {
         left_batch: Option<&ArrowZSetBatch>,
         right_batch: Option<&ArrowZSetBatch>,
     ) -> Result<()> {
-        let (left, right) = self.prepare_deltas(left_batch, right_batch)?;
-        self.apply_prepared(left, right);
+        self.apply_batches(left_batch, right_batch)
+    }
+
+    pub(crate) fn apply_batches<'a>(
+        &self,
+        left: impl IntoIterator<Item = &'a ArrowZSetBatch>,
+        right: impl IntoIterator<Item = &'a ArrowZSetBatch>,
+    ) -> Result<()> {
+        let deltas = self.prepare_deltas(left, right)?;
+        if let Some(prepared) = self.prepare_exact(deltas)? {
+            prepared.apply();
+        }
         Ok(())
     }
 
-    fn prepare_deltas(
+    fn prepare_deltas<'a>(
         &self,
-        left_batch: Option<&ArrowZSetBatch>,
-        right_batch: Option<&ArrowZSetBatch>,
-    ) -> Result<(JoinInput, JoinInput)> {
-        let convert = |batch: Option<&ArrowZSetBatch>, key_col, side: usize| {
-            let Some(batch) = batch.filter(|batch| !batch.is_empty()) else {
-                return Ok(IndexedZSet::new());
-            };
+        left: impl IntoIterator<Item = &'a ArrowZSetBatch>,
+        right: impl IntoIterator<Item = &'a ArrowZSetBatch>,
+    ) -> Result<[JoinInput; 2]> {
+        Ok([
+            self.prepare_input(left, 0, self.left_key_col)?,
+            self.prepare_input(right, 1, self.right_key_col)?,
+        ])
+    }
+
+    fn prepare_input<'a>(
+        &self,
+        batches: impl IntoIterator<Item = &'a ArrowZSetBatch>,
+        side: usize,
+        key_col: usize,
+    ) -> Result<JoinInput> {
+        let mut rows = BTreeMap::new();
+        for batch in batches.into_iter().filter(|batch| !batch.is_empty()) {
             let projected;
             let batch = if let Some(projections) = &self.source_projections
                 && let columns = &projections[side]
@@ -463,25 +647,71 @@ impl JoinView {
             } else {
                 batch
             };
-            match self.map_key {
-                Some(map_key) => batch.to_indexed_zset_with_key(key_col, map_key),
-                None => batch.to_indexed_zset(key_col),
-            }
-        };
-        let d_left = convert(left_batch, self.left_key_col, 0)?;
-        let d_right = convert(right_batch, self.right_key_col, 1)?;
-        Ok((d_left, d_right))
+            let map_key = self.map_key.unwrap_or(|key| Ok(Some(key)));
+            batch.collect_indexed_weights(key_col, map_key, &mut rows)?;
+        }
+        ArrowZSetBatch::index_weights(rows)
     }
 
-    fn apply_prepared(&self, d_left: JoinInput, d_right: JoinInput) {
-        if d_left.is_zero() && d_right.is_zero() {
-            return;
+    fn delta_weights(deltas: &[JoinInput; 2]) -> [u128; 2] {
+        std::array::from_fn(|side| {
+            deltas[side]
+                .iter_groups()
+                .flat_map(|(_, group)| group.iter())
+                .map(|(_, weight)| u128::from(weight.unsigned_abs()))
+                .sum()
+        })
+    }
+
+    fn weights_fit(current: [u128; 2], pending: [u128; 2], weights: [u128; 2]) -> bool {
+        let [left, right] =
+            std::array::from_fn(|side| current[side] + pending[side] + weights[side]);
+        let max = i64::MAX as u128;
+        // The product bounds the sum of absolute contributions from all three
+        // bilinear terms, for any order in which the current reservations apply.
+        left <= max && right <= max && left * right <= max
+    }
+
+    fn try_reserve(self: &Arc<Self>, deltas: [JoinInput; 2]) -> Option<ReservedJoinDelta> {
+        let weights = Self::delta_weights(&deltas);
+        let mut reservations = self.reservations.lock().unwrap();
+        if !Self::weights_fit(reservations.current, reservations.pending, weights) {
+            return None;
         }
-        let mut st = self.inner.write().unwrap();
-        let out_delta = st.op.step(&d_left, &d_right);
-        st.materialized.add_assign(&out_delta);
-        st.last_delta = out_delta;
-        st.steps += 1;
+        reservations.in_flight += 1;
+        for (pending, weight) in reservations.pending.iter_mut().zip(weights) {
+            *pending += weight;
+        }
+        Some(ReservedJoinDelta {
+            view: Arc::clone(self),
+            deltas,
+            weights,
+        })
+    }
+
+    fn prepare_exact(&self, deltas: [JoinInput; 2]) -> Result<Option<PreparedJoinViewDelta<'_>>> {
+        if deltas.iter().all(IndexedZSet::is_empty) {
+            return Ok(None);
+        }
+        let mut reservations = self.reservations.lock().unwrap();
+        while reservations.in_flight > 0 {
+            reservations = self.reservations_cv.wait(reservations).unwrap();
+        }
+        let state = self.inner.read().unwrap();
+        let projected_weights = state.projected_weights(&deltas, reservations.current)?;
+        let checked =
+            if Self::weights_fit(reservations.current, [0; 2], Self::delta_weights(&deltas)) {
+                None
+            } else {
+                Some(state.checked_delta(&deltas)?)
+            };
+        Ok(Some(PreparedJoinViewDelta {
+            view: self,
+            reservations,
+            deltas,
+            projected_weights,
+            checked,
+        }))
     }
 
     pub fn snapshot(&self) -> ZSet<(OrdValue, RowTuple, RowTuple)> {
@@ -513,9 +743,9 @@ struct ViewRegistryInner {
 }
 
 enum DeferredViewDelta {
-    Distinct(Arc<DistinctView>, ZSet<RowTuple>),
+    Distinct(Arc<DistinctView>, BTreeMap<RowTuple, i128>),
     GroupBy(ReservedGroupByDelta),
-    Join(Arc<JoinView>, JoinInput, JoinInput),
+    Join(ReservedJoinDelta),
 }
 
 impl DeferredViewDelta {
@@ -523,7 +753,7 @@ impl DeferredViewDelta {
         match self {
             Self::Distinct(view, delta) => view.apply_prepared(delta),
             Self::GroupBy(delta) => delta.apply(),
-            Self::Join(view, left, right) => view.apply_prepared(left, right),
+            Self::Join(delta) => delta.apply(),
         }
     }
 }
@@ -544,9 +774,9 @@ impl PreparedGroupCommitViews {
 }
 
 enum PreparedViewDelta<'a> {
-    Distinct(Arc<DistinctView>, ZSet<RowTuple>),
+    Distinct(Arc<DistinctView>, BTreeMap<RowTuple, i128>),
     GroupBy(PreparedGroupByViewDelta<'a>),
-    Join(Arc<JoinView>, JoinInput, JoinInput),
+    Join(PreparedJoinViewDelta<'a>),
 }
 
 impl PreparedViewDelta<'_> {
@@ -554,7 +784,7 @@ impl PreparedViewDelta<'_> {
         match self {
             Self::Distinct(view, delta) => view.apply_prepared(delta),
             Self::GroupBy(delta) => delta.apply(),
-            Self::Join(view, left, right) => view.apply_prepared(left, right),
+            Self::Join(delta) => delta.apply(),
         }
     }
 }
@@ -716,7 +946,7 @@ impl ViewRegistry {
 
         // Snapshot subscribed Arc handles briefly under `inner.read()` so no registry lock is
         // held during delta conversion or headroom reservation.
-        let (distinct_views, mut group_by_views, join_views) = {
+        let (distinct_views, mut group_by_views, mut join_views) = {
             let guard = self.inner.read().unwrap();
             let distinct: Vec<Arc<DistinctView>> = guard
                 .distinct_views
@@ -776,12 +1006,20 @@ impl ViewRegistry {
             }
         }
 
+        join_views.sort_unstable_by_key(Arc::as_ptr);
+        join_views.dedup_by_key(|view| Arc::as_ptr(view));
         for view in join_views {
             let left = deltas.get(&view.left_table_id);
             let right = deltas.get(&view.right_table_id);
             if left.is_some() || right.is_some() {
-                let (left, right) = view.prepare_deltas(left, right)?;
-                prepared.push(DeferredViewDelta::Join(Arc::clone(&view), left, right));
+                let inputs = view.prepare_deltas(left, right)?;
+                if inputs.iter().all(IndexedZSet::is_empty) {
+                    continue;
+                }
+                let Some(reserved) = view.try_reserve(inputs) else {
+                    return Ok(None);
+                };
+                prepared.push(DeferredViewDelta::Join(reserved));
             }
         }
 
@@ -808,6 +1046,9 @@ impl ViewRegistry {
 
     /// Validate view work before committing and hand the infallible apply closure to `commit`
     /// so Stage 3 publication can apply views while holding the publish sequencer lock.
+    /// The registry read guard keeps subscriptions stable. Exact group-by preparation drains
+    /// optimistic reservations first, so an earlier publish slot cannot need a reservation
+    /// lock held by this batch. The state lock itself is only taken during prepare and apply.
     pub(crate) fn commit_deltas_with_publish<T>(
         &self,
         deltas: &HashMap<TableId, ArrowZSetBatch>,
@@ -843,12 +1084,17 @@ impl ViewRegistry {
                 prepared.push(PreparedViewDelta::GroupBy(delta));
             }
         }
-        for view in &guard.join_views {
+        let mut joins = guard.join_views.iter().collect::<Vec<_>>();
+        joins.sort_unstable_by_key(|view| Arc::as_ptr(view));
+        joins.dedup_by_key(|view| Arc::as_ptr(view));
+        for view in joins {
             let left = deltas.get(&view.left_table_id);
             let right = deltas.get(&view.right_table_id);
             if left.is_some() || right.is_some() {
-                let (left, right) = view.prepare_deltas(left, right)?;
-                prepared.push(PreparedViewDelta::Join(Arc::clone(view), left, right));
+                let inputs = view.prepare_deltas(left, right)?;
+                if let Some(delta) = view.prepare_exact(inputs)? {
+                    prepared.push(PreparedViewDelta::Join(delta));
+                }
             }
         }
         commit(Box::new(move || {

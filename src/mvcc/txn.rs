@@ -2,8 +2,9 @@
 //! Arrow `BooleanArray` visibility mask builder, and storage-native DBSP `diff_zset` extractor.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::RwLock;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, RwLock};
 
 use arrow_array::BooleanArray;
 use arrow_buffer::{BooleanBuffer, Buffer};
@@ -113,6 +114,7 @@ struct TxnManagerState {
 
 pub struct TxnManager {
     state: RwLock<TxnManagerState>,
+    standalone_commit_lock: Option<Mutex<()>>,
     visibility_fast_path_hits: AtomicU64,
     visibility_slow_path_scans: AtomicU64,
 }
@@ -123,10 +125,29 @@ impl TxnManager {
         next_commit_ts: u64,
         recovered: HashMap<TxnId, RecoveredTxnStatus>,
     ) -> Self {
+        Self::with_commit_lock(next_txn_id, next_commit_ts, recovered, Some(Mutex::new(())))
+    }
+
+    pub(crate) fn new_for_database(
+        next_txn_id: TxnId,
+        next_commit_ts: u64,
+        recovered: HashMap<TxnId, RecoveredTxnStatus>,
+    ) -> Self {
+        Self::with_commit_lock(next_txn_id, next_commit_ts, recovered, None)
+    }
+
+    fn with_commit_lock(
+        next_txn_id: TxnId,
+        next_commit_ts: u64,
+        recovered: HashMap<TxnId, RecoveredTxnStatus>,
+        standalone_commit_lock: Option<Mutex<()>>,
+    ) -> Self {
         let mut statuses = HashMap::with_capacity(recovered.len());
+        let mut published_commit_ts = 0;
         for (tid, st) in recovered {
             match st {
                 RecoveredTxnStatus::Committed(ts) => {
+                    published_commit_ts = published_commit_ts.max(ts);
                     statuses.insert(
                         tid,
                         TxnStatus::Committed {
@@ -141,17 +162,17 @@ impl TxnManager {
             }
         }
         let next_commit_ts = next_commit_ts.max(1);
-        let initial_published = next_commit_ts.saturating_sub(1);
         Self {
             state: RwLock::new(TxnManagerState {
                 next_txn_id: next_txn_id.0.max(1),
                 next_commit_ts,
-                publish_cursor: initial_published,
-                published_commit_ts: initial_published,
+                publish_cursor: next_commit_ts - 1,
+                published_commit_ts,
                 active: HashMap::new(),
                 committing: HashMap::new(),
                 statuses,
             }),
+            standalone_commit_lock,
             visibility_fast_path_hits: AtomicU64::new(0),
             visibility_slow_path_scans: AtomicU64::new(0),
         }
@@ -225,7 +246,7 @@ impl TxnManager {
     /// `commit_ts` order and advance the contiguously published visibility frontier.
     pub(crate) fn publish_commit(&self, txn_id: TxnId, commit_ts: u64, commit_lsn: Lsn) {
         let mut st = self.state.write().unwrap();
-        st.committing.remove(&txn_id);
+        Self::resolve_commit_slot(&mut st, txn_id, commit_ts);
         st.active.remove(&txn_id);
         st.statuses.insert(
             txn_id,
@@ -234,59 +255,97 @@ impl TxnManager {
                 commit_lsn,
             },
         );
-        st.publish_cursor = st.publish_cursor.max(commit_ts);
-        st.published_commit_ts = st.published_commit_ts.max(commit_ts);
+        st.published_commit_ts = commit_ts;
     }
 
     /// Stage 3 of pipelined group commit (failure): clear `committing` without publishing
     /// `Committed` or advancing `published_commit_ts`, while advancing `publish_cursor`.
     pub(crate) fn abort_committing(&self, txn_id: TxnId, commit_ts: u64) {
         let mut st = self.state.write().unwrap();
-        st.committing.remove(&txn_id);
-        st.publish_cursor = st.publish_cursor.max(commit_ts);
+        Self::resolve_commit_slot(&mut st, txn_id, commit_ts);
     }
 
-    /// Commit `txn_id`, persisting `WalRecord::TxnCommit` and flushing WAL before making visible.
+    fn resolve_commit_slot(st: &mut TxnManagerState, txn_id: TxnId, commit_ts: u64) {
+        assert_eq!(
+            commit_ts,
+            st.publish_cursor + 1,
+            "commit slots must resolve in timestamp order"
+        );
+        assert_eq!(st.committing.get(&txn_id), Some(&commit_ts));
+        st.committing.remove(&txn_id);
+        st.publish_cursor = commit_ts;
+    }
+
+    /// Commit a standalone transaction, flushing WAL before making it visible.
+    ///
+    /// Managers owned by a database publish through that database's commit sequencer.
     pub fn commit(&self, txn_id: TxnId, wal: &WalManager) -> Result<(u64, Lsn)> {
+        let lock = self.standalone_commit_lock.as_ref().ok_or_else(|| {
+            Error::InvalidConfig("database transactions must use the commit sequencer".into())
+        })?;
+        {
+            let st = self.state.read().unwrap();
+            if st.statuses.get(&txn_id) != Some(&TxnStatus::Active)
+                || st.committing.contains_key(&txn_id)
+            {
+                return Err(Error::TxnNotActive(txn_id));
+            }
+        }
+        // Standalone callers bypass the database's Stage 3 sequencer. Serialize them
+        // across assignment and resolution to preserve the same contiguous order.
+        let guard = lock.lock().unwrap();
         let commit_ts = self.reserve_commit_ts(txn_id)?;
 
-        let wal_res = (|| -> Result<Lsn> {
+        let wal_res = catch_unwind(AssertUnwindSafe(|| -> Result<Lsn> {
             let lsn = wal.append(txn_id, WalRecord::TxnCommit { txn_id, commit_ts })?;
             wal.flush_up_to(lsn)?;
             Ok(lsn)
-        })();
+        }));
 
         match wal_res {
-            Ok(lsn) => {
+            Ok(Ok(lsn)) => {
                 self.publish_commit(txn_id, commit_ts, lsn);
                 Ok((commit_ts, lsn))
             }
-            Err(err) => {
+            Ok(Err(err)) => {
                 self.abort_committing(txn_id, commit_ts);
                 Err(err)
+            }
+            Err(payload) => {
+                self.abort_committing(txn_id, commit_ts);
+                drop(guard);
+                resume_unwind(payload)
             }
         }
     }
 
     /// Abort `txn_id` and log `WalRecord::TxnAbort`.
     pub fn abort(&self, txn_id: TxnId, wal: &WalManager) -> Result<()> {
-        {
-            let mut st = self.state.write().unwrap();
-            if st.statuses.get(&txn_id) != Some(&TxnStatus::Active) {
-                return Ok(());
-            }
-            st.committing.remove(&txn_id);
-            st.active.remove(&txn_id);
-            st.statuses.insert(txn_id, TxnStatus::Aborted);
+        if self.mark_aborted(txn_id) {
+            wal.append(txn_id, WalRecord::TxnAbort { txn_id })?;
         }
-        let _ = wal.append(txn_id, WalRecord::TxnAbort { txn_id })?;
         Ok(())
+    }
+
+    /// Record the abortion of a transaction whose outcome is already in WAL.
+    pub(crate) fn mark_aborted(&self, txn_id: TxnId) -> bool {
+        let mut st = self.state.write().unwrap();
+        if st.statuses.get(&txn_id) != Some(&TxnStatus::Active)
+            || st.committing.contains_key(&txn_id)
+        {
+            return false;
+        }
+        st.active.remove(&txn_id);
+        st.statuses.insert(txn_id, TxnStatus::Aborted);
+        true
     }
 
     /// End a read-only transaction (no writes performed) without writing a WAL frame.
     pub fn finish_readonly(&self, txn_id: TxnId) {
         let mut st = self.state.write().unwrap();
-        st.committing.remove(&txn_id);
+        if st.committing.contains_key(&txn_id) {
+            return;
+        }
         st.active.remove(&txn_id);
         st.statuses.remove(&txn_id);
     }
@@ -902,5 +961,32 @@ mod tests {
         assert_eq!(manager.watermarks().1, watermarks.1);
         drop(wal);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[should_panic(expected = "commit slots must resolve in timestamp order")]
+    fn publication_rejects_an_unresolved_predecessor() {
+        let manager = TxnManager::new(TxnId(1), 1, HashMap::new());
+        let first = manager.begin().own_txn_id;
+        let second = manager.begin().own_txn_id;
+        manager.reserve_commit_ts(first).unwrap();
+        let second_ts = manager.reserve_commit_ts(second).unwrap();
+        manager.publish_commit(second, second_ts, Lsn(2));
+    }
+
+    #[test]
+    fn aborted_slot_resolves_without_advancing_visibility() {
+        let manager = TxnManager::new(TxnId(1), 1, HashMap::new());
+        let first = manager.begin().own_txn_id;
+        let second = manager.begin().own_txn_id;
+        let first_ts = manager.reserve_commit_ts(first).unwrap();
+        let second_ts = manager.reserve_commit_ts(second).unwrap();
+        manager.abort_committing(first, first_ts);
+        assert_eq!(manager.state.read().unwrap().publish_cursor, first_ts);
+        assert_eq!(manager.latest_commit_ts(), 0);
+        manager.publish_commit(second, second_ts, Lsn(2));
+        let snapshot = manager.begin();
+        assert_eq!(snapshot.read_ts, second_ts);
+        assert_eq!(snapshot.all_visible_ts, second_ts);
     }
 }

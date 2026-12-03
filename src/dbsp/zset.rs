@@ -371,29 +371,48 @@ impl ArrowZSetBatch {
 
     /// Convert and index this batch by `key_col` into an `IndexedZSet<OrdValue, RowTuple>`.
     pub fn to_indexed_zset(&self, key_col: usize) -> Result<IndexedZSet<OrdValue, RowTuple>> {
-        self.to_indexed_zset_with_key(key_col, |key| Ok(Some(key)))
+        let mut rows = BTreeMap::new();
+        self.collect_indexed_weights(key_col, |key| Ok(Some(key)), &mut rows)?;
+        Self::index_weights(rows)
     }
 
-    pub(crate) fn to_indexed_zset_with_key(
+    pub(crate) fn collect_indexed_weights(
         &self,
         key_col: usize,
         mut map_key: impl FnMut(OrdValue) -> Result<Option<OrdValue>>,
-    ) -> Result<IndexedZSet<OrdValue, RowTuple>> {
+        rows: &mut BTreeMap<(OrdValue, RowTuple), i128>,
+    ) -> Result<()> {
         if key_col >= self.batch.num_columns() {
             return Err(Error::InvalidSchema(format!(
                 "join column {key_col} is out of bounds"
             )));
         }
-        let mut idx = IndexedZSet::new();
+        if self.num_rows() != self.weights.values().len() {
+            return Err(Error::InvalidSchema(
+                "join batch and weights have different lengths".into(),
+            ));
+        }
         let w_slice = self.weights.values();
         for r in 0..self.batch.num_rows() {
             let w = w_slice[r];
             if w != 0 {
                 let tuple = extract_row_tuple(&self.batch, r)?;
                 if let Some(key) = map_key(tuple[key_col].clone())? {
-                    idx.insert(key, tuple, w);
+                    *rows.entry((key, tuple)).or_insert(0i128) += i128::from(w);
                 }
             }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn index_weights(
+        rows: BTreeMap<(OrdValue, RowTuple), i128>,
+    ) -> Result<IndexedZSet<OrdValue, RowTuple>> {
+        let mut idx = IndexedZSet::new();
+        for ((key, tuple), weight) in rows {
+            let weight = i64::try_from(weight)
+                .map_err(|_| Error::SqlExec("join input delta weight overflow".into()))?;
+            idx.insert(key, tuple, weight);
         }
         Ok(idx)
     }
