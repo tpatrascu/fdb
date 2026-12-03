@@ -8,9 +8,10 @@
 //! Safety invariants:
 //! - Holds `checkpoint_gate.try_read()` around every quiet/background page pin so `drop_table`,
 //!   `drop_index`, and `checkpoint()` never encounter `Error::PagePinned`.
-//! - Uses `BufferPool::try_fetch_write_if_quiet` + `PageWriteGuard::try_with_mut_inplace` so
+//! - Uses `BufferPool::try_fetch_leaf_write_if_quiet` + `PageWriteGuard::try_with_mut_inplace` so
 //!   pinned, write-latched, or Arrow-snapshot-shared pages are skipped with zero blocking and
-//!   zero CoW copies.
+//!   zero CoW copies. Non-leaf frames are rejected before pinning, so overflow
+//!   reclamation can run concurrently with the sweeper.
 //! - Calls `PageWriteGuard::bump_wal_lsn(plan.max_commit_lsn)` after stamping, guaranteeing
 //!   every referenced `TxnCommit` WAL record is fsynced before the dirty page can hit disk.
 
@@ -18,7 +19,7 @@ use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::mvcc::txn::TxnManager;
 use crate::page::pax_leaf::{PaxLeafMut, PaxLeafRef};
@@ -38,6 +39,7 @@ pub struct HintSweeperConfig {
     /// Maximum deduplicated candidate `PageId`s kept in the background sweeper queue.
     pub max_queue_len: usize,
     /// Maximum pages inspected per background sweeper batch.
+    /// Clamped at startup to `1..=min(buffer_pool_capacity, 4096)`.
     pub batch_pages_per_tick: usize,
 }
 
@@ -62,6 +64,7 @@ pub struct HintSweeperStats {
     pub quiet_read_pages_hinted: u64,
     pub vacuum_pages_hinted: u64,
     pub bg_pages_hinted: u64,
+    pub explicit_pages_hinted: u64,
     pub skipped_busy_pages: u64,
 }
 
@@ -142,8 +145,14 @@ struct HintSweeperShared {
     quiet_read_pages_hinted: AtomicU64,
     vacuum_pages_hinted: AtomicU64,
     bg_pages_hinted: AtomicU64,
+    explicit_pages_hinted: AtomicU64,
     skipped_busy_pages: AtomicU64,
+    #[cfg(test)]
+    test_after_candidate_batch_hook: Mutex<Option<CandidateBatchHook>>,
 }
+
+#[cfg(test)]
+type CandidateBatchHook = Box<dyn Fn(&HintSweeperShared) + Send>;
 
 impl HintSweeperShared {
     fn record_stamped(&self, source: StampSource, slots: u64) {
@@ -164,7 +173,7 @@ impl HintSweeperShared {
             self.skipped_busy_pages.fetch_add(1, Ordering::Relaxed);
             return StampOutcome::Busy;
         };
-        let Some(mut guard) = self.bp.try_fetch_write_if_quiet(page_id) else {
+        let Some(mut guard) = self.bp.try_fetch_leaf_write_if_quiet(page_id) else {
             self.skipped_busy_pages.fetch_add(1, Ordering::Relaxed);
             return StampOutcome::Busy;
         };
@@ -218,7 +227,24 @@ impl HintSweeper {
         bp: Arc<BufferPool>,
         txn_mgr: Arc<TxnManager>,
         checkpoint_gate: Arc<RwLock<()>>,
-    ) -> Self {
+    ) -> crate::error::Result<Self> {
+        Self::start_with_spawner(config, bp, txn_mgr, checkpoint_gate, |worker| {
+            thread::Builder::new()
+                .name("fdb-hint-sweeper".into())
+                .spawn(worker)
+        })
+    }
+
+    fn start_with_spawner(
+        mut config: HintSweeperConfig,
+        bp: Arc<BufferPool>,
+        txn_mgr: Arc<TxnManager>,
+        checkpoint_gate: Arc<RwLock<()>>,
+        spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<JoinHandle<()>>,
+    ) -> crate::error::Result<Self> {
+        config.batch_pages_per_tick = config
+            .batch_pages_per_tick
+            .clamp(1, bp.stats().capacity_pages.min(4096));
         let shared = Arc::new(HintSweeperShared {
             bp,
             txn_mgr,
@@ -232,28 +258,31 @@ impl HintSweeper {
             quiet_read_pages_hinted: AtomicU64::new(0),
             vacuum_pages_hinted: AtomicU64::new(0),
             bg_pages_hinted: AtomicU64::new(0),
+            explicit_pages_hinted: AtomicU64::new(0),
             skipped_busy_pages: AtomicU64::new(0),
+            #[cfg(test)]
+            test_after_candidate_batch_hook: Mutex::new(None),
         });
 
         let worker = if config.enabled {
             let shared_bg = Arc::clone(&shared);
             let interval = Duration::from_millis(config.sweep_interval_ms.max(1));
-            let batch_size = config.batch_pages_per_tick.max(1);
-            thread::Builder::new()
-                .name("fdb-hint-sweeper".into())
-                .spawn(move || background_sweep_loop(shared_bg, interval, batch_size))
-                .ok()
+            let batch_size = config.batch_pages_per_tick;
+            Some(spawn(Box::new(move || {
+                background_sweep_loop(shared_bg, interval, batch_size)
+            }))?)
         } else {
             None
         };
 
-        Self {
+        Ok(Self {
             config,
             shared,
             worker,
-        }
+        })
     }
 
+    /// Return the effective configuration, including the bounded batch size.
     pub fn config(&self) -> HintSweeperConfig {
         self.config
     }
@@ -266,6 +295,7 @@ impl HintSweeper {
             quiet_read_pages_hinted: self.shared.quiet_read_pages_hinted.load(Ordering::Relaxed),
             vacuum_pages_hinted: self.shared.vacuum_pages_hinted.load(Ordering::Relaxed),
             bg_pages_hinted: self.shared.bg_pages_hinted.load(Ordering::Relaxed),
+            explicit_pages_hinted: self.shared.explicit_pages_hinted.load(Ordering::Relaxed),
             skipped_busy_pages: self.shared.skipped_busy_pages.load(Ordering::Relaxed),
         }
     }
@@ -355,7 +385,7 @@ impl HintSweeper {
                 .pages_hinted
                 .fetch_add(pages_hinted, Ordering::Relaxed);
             self.shared
-                .bg_pages_hinted
+                .explicit_pages_hinted
                 .fetch_add(pages_hinted, Ordering::Relaxed);
             self.shared.slots_hinted.fetch_add(slots, Ordering::Relaxed);
         }
@@ -376,7 +406,8 @@ impl Drop for HintSweeper {
 }
 
 fn background_sweep_loop(shared: Arc<HintSweeperShared>, interval: Duration, batch_size: usize) {
-    let mut batch = Vec::with_capacity(batch_size);
+    let mut batch = Vec::with_capacity(batch_size.min(1024));
+    let mut last_resident_sweep = Instant::now();
     let mut resident_cursor = 0usize;
 
     loop {
@@ -384,16 +415,15 @@ fn background_sweep_loop(shared: Arc<HintSweeperShared>, interval: Duration, bat
             break;
         }
 
-        let timed_out = {
+        {
             let mut q = shared.queue.lock().unwrap();
             if q.is_empty() && !shared.stop.load(Ordering::Acquire) {
-                let (guard, wait_res) = shared.wake_cv.wait_timeout(q, interval).unwrap();
+                let remaining = interval.saturating_sub(last_resident_sweep.elapsed());
+                let (guard, _) = shared.wake_cv.wait_timeout(q, remaining).unwrap();
                 q = guard;
                 q.drain_batch(batch_size, &mut batch);
-                wait_res.timed_out()
             } else {
                 q.drain_batch(batch_size, &mut batch);
-                false
             }
         };
 
@@ -408,9 +438,20 @@ fn background_sweep_loop(shared: Arc<HintSweeperShared>, interval: Duration, bat
             shared.try_stamp_page_if_quiet(pid, StampSource::Background);
         }
 
-        // On periodic timer ticks when the candidate queue was empty, sweep a small clock slice
-        // of resident buffer pool frames so pages missed under heavy queue load are still stamped.
-        if timed_out && batch.is_empty() {
+        #[cfg(test)]
+        if let Some(hook) = shared
+            .test_after_candidate_batch_hook
+            .lock()
+            .unwrap()
+            .as_ref()
+        {
+            hook(&shared);
+        }
+
+        // Queue traffic must not postpone resident sweeps: these recover busy/dropped
+        // candidates and rows migrated to sibling leaves before their creator commits.
+        if last_resident_sweep.elapsed() >= interval {
+            last_resident_sweep = Instant::now();
             let sampled = shared
                 .bp
                 .sample_resident_pages(&mut resident_cursor, batch_size);
@@ -421,5 +462,309 @@ fn background_sweep_loop(shared: Arc<HintSweeperShared>, interval: Duration, bat
                 shared.try_stamp_page_if_quiet(pid, StampSource::Background);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::btree::init_empty_table_root;
+    use crate::page::pax_leaf::NoOverflowWriter;
+    use crate::storage::disk::DiskManager;
+    use crate::types::{ColumnDef, DataType, RowId, TableId, TableSchema, TxnId, Value};
+    use crate::wal::manager::WalManager;
+    use std::collections::HashMap;
+    use std::sync::mpsc;
+
+    #[test]
+    fn malformed_leaf_candidates_do_not_panic_or_poison_resident_frames() {
+        let dir =
+            std::env::temp_dir().join(format!("fdb_malformed_hint_leaf_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (disk, _) = DiskManager::open_or_create(dir.join("data.pax"), 8192).unwrap();
+        let disk = Arc::new(disk);
+        let wal = Arc::new(WalManager::open_or_create(dir.join("wal.log"), false).unwrap());
+        let bp = Arc::new(BufferPool::new(16, Arc::clone(&disk), Arc::clone(&wal)));
+        let txn_mgr = Arc::new(TxnManager::new(TxnId(1), 1, HashMap::new()));
+        let gate = Arc::new(RwLock::new(()));
+        let schema = TableSchema {
+            table_id: TableId(1),
+            name: "t".into(),
+            version: 1,
+            columns: vec![ColumnDef::new("v", DataType::Int64, false)],
+        };
+        let pid = init_empty_table_root(&bp, &schema, 32).unwrap();
+        let original = crate::page::PageBuf::from_bytes(&bp.fetch_read(pid).unwrap());
+        bp.fetch_write(pid).unwrap().with_mut(|bytes| {
+            bytes[56..58].copy_from_slice(&u16::MAX.to_le_bytes());
+            bytes[58..60].copy_from_slice(&1u16.to_le_bytes());
+            bytes[60..62].copy_from_slice(&1000u16.to_le_bytes());
+            crate::page::stamp_page_checksum(bytes);
+        });
+        let sweeper = HintSweeper::start(
+            HintSweeperConfig {
+                enabled: false,
+                quiet_read_stamping: true,
+                ..Default::default()
+            },
+            Arc::clone(&bp),
+            Arc::clone(&txn_mgr),
+            Arc::clone(&gate),
+        )
+        .unwrap();
+        assert_eq!(
+            sweeper
+                .shared
+                .try_stamp_page_if_quiet(pid, StampSource::QuietRead),
+            StampOutcome::NoOp
+        );
+        // Both normal readers and subsequent writers must still acquire the latch.
+        {
+            let page = bp.fetch_read(pid).unwrap();
+            crate::page::verify_page_checksum(&page, Some(pid)).unwrap();
+            assert!(matches!(
+                PaxLeafRef::new(&page),
+                Err(crate::error::Error::CorruptPage { .. })
+            ));
+        }
+        drop(sweeper);
+        let sweeper = HintSweeper::start(
+            HintSweeperConfig {
+                enabled: true,
+                quiet_read_stamping: false,
+                sweep_interval_ms: 1,
+                ..Default::default()
+            },
+            Arc::clone(&bp),
+            txn_mgr,
+            gate,
+        )
+        .unwrap();
+        sweeper.enqueue_page(pid);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while sweeper.stats().pages_inspected == 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(sweeper.stats().pages_inspected > 0);
+        assert!(!sweeper.worker.as_ref().unwrap().is_finished());
+        drop(sweeper);
+        bp.fetch_write(pid)
+            .unwrap()
+            .replace_buf(original, crate::types::Lsn::ZERO);
+        assert!(PaxLeafRef::new(&bp.fetch_read(pid).unwrap()).is_ok());
+        drop(bp);
+        drop(wal);
+        drop(disk);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn extreme_batch_sizes_are_bounded_and_background_worker_still_hints() {
+        for requested_batch in [0, usize::MAX] {
+            let dir = std::env::temp_dir().join(format!(
+                "fdb_sweeper_batch_{requested_batch}_{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let (disk, _) = DiskManager::open_or_create(dir.join("data.pax"), 8192).unwrap();
+            let disk = Arc::new(disk);
+            let wal = Arc::new(WalManager::open_or_create(dir.join("wal.log"), false).unwrap());
+            let bp = Arc::new(BufferPool::new(16, Arc::clone(&disk), Arc::clone(&wal)));
+            let txn_mgr = Arc::new(TxnManager::new(TxnId(1), 1, HashMap::new()));
+            let schema = TableSchema {
+                table_id: TableId(1),
+                name: "t".into(),
+                version: 1,
+                columns: vec![ColumnDef::new("v", DataType::Int64, false)],
+            };
+            let pid = init_empty_table_root(&bp, &schema, 32).unwrap();
+            let txn = txn_mgr.begin();
+            bp.fetch_write(pid).unwrap().with_mut(|b| {
+                PaxLeafMut::open(b)
+                    .unwrap()
+                    .insert_row(
+                        &schema,
+                        RowId(1),
+                        txn.own_txn_id,
+                        1,
+                        &[Value::Int64(7)],
+                        &mut NoOverflowWriter,
+                    )
+                    .unwrap();
+            });
+            txn_mgr.commit(txn.own_txn_id, &wal).unwrap();
+            let sweeper = HintSweeper::start(
+                HintSweeperConfig {
+                    enabled: true,
+                    quiet_read_stamping: false,
+                    sweep_interval_ms: 1,
+                    batch_pages_per_tick: requested_batch,
+                    ..Default::default()
+                },
+                Arc::clone(&bp),
+                txn_mgr,
+                Arc::new(RwLock::new(())),
+            )
+            .unwrap();
+            assert_eq!(
+                sweeper.config().batch_pages_per_tick,
+                if requested_batch == 0 { 1 } else { 16 }
+            );
+            sweeper.enqueue_page(pid);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while sweeper.stats().slots_hinted == 0 && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert!(!sweeper.worker.as_ref().unwrap().is_finished());
+            assert_eq!(sweeper.stats().slots_hinted, 1);
+            assert_eq!(sweeper.stats().bg_pages_hinted, 1);
+            drop(sweeper);
+            drop(bp);
+            drop(wal);
+            drop(disk);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn worker_spawn_failure_is_returned_instead_of_enabling_a_dead_queue() {
+        let dir = std::env::temp_dir().join(format!("fdb_sweeper_spawn_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (disk, _) = DiskManager::open_or_create(dir.join("data.pax"), 8192).unwrap();
+        let disk = Arc::new(disk);
+        let wal = Arc::new(WalManager::open_or_create(dir.join("wal.log"), false).unwrap());
+        let bp = Arc::new(BufferPool::new(16, Arc::clone(&disk), Arc::clone(&wal)));
+        let txn_mgr = Arc::new(TxnManager::new(TxnId(1), 1, HashMap::new()));
+        let error = HintSweeper::start_with_spawner(
+            HintSweeperConfig::default(),
+            Arc::clone(&bp),
+            Arc::clone(&txn_mgr),
+            Arc::new(RwLock::new(())),
+            |_worker| Err(std::io::Error::from(std::io::ErrorKind::WouldBlock)),
+        );
+        assert!(
+            matches!(error, Err(crate::error::Error::Io(err)) if err.kind() == std::io::ErrorKind::WouldBlock)
+        );
+        // Failed startup releases all shared state instead of retaining a workerless queue.
+        assert_eq!(Arc::strong_count(&bp), 1);
+        assert_eq!(Arc::strong_count(&txn_mgr), 1);
+        drop(txn_mgr);
+        drop(bp);
+        drop(wal);
+        drop(disk);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn resident_sweep_recovers_busy_and_overflowed_candidates_under_continuous_queue_traffic() {
+        let dir = std::env::temp_dir().join(format!("fdb_resident_sweep_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (disk, _) = DiskManager::open_or_create(dir.join("data.pax"), 8192).unwrap();
+        let disk = Arc::new(disk);
+        let wal = Arc::new(WalManager::open_or_create(dir.join("wal.log"), false).unwrap());
+        let bp = Arc::new(BufferPool::new(32, Arc::clone(&disk), Arc::clone(&wal)));
+        let txn_mgr = Arc::new(TxnManager::new(TxnId(1), 1, HashMap::new()));
+        let schema = TableSchema {
+            table_id: TableId(1),
+            name: "t".into(),
+            version: 1,
+            columns: vec![ColumnDef::new("v", DataType::Int64, false)],
+        };
+        let busy = init_empty_table_root(&bp, &schema, 32).unwrap();
+        let overflowed = init_empty_table_root(&bp, &schema, 32).unwrap();
+        let noisy = init_empty_table_root(&bp, &schema, 32).unwrap();
+        let txn = txn_mgr.begin();
+        for pid in [busy, overflowed] {
+            bp.fetch_write(pid).unwrap().with_mut(|b| {
+                PaxLeafMut::open(b)
+                    .unwrap()
+                    .insert_row(
+                        &schema,
+                        RowId(1),
+                        txn.own_txn_id,
+                        1,
+                        &[Value::Int64(7)],
+                        &mut NoOverflowWriter,
+                    )
+                    .unwrap();
+            });
+        }
+        txn_mgr.commit(txn.own_txn_id, &wal).unwrap();
+        let mut sweeper = HintSweeper::start(
+            HintSweeperConfig {
+                enabled: false, // Start the real loop only after arranging the queue and pin.
+                quiet_read_stamping: false,
+                max_queue_len: 16,
+                batch_pages_per_tick: 16,
+                ..Default::default()
+            },
+            Arc::clone(&bp),
+            txn_mgr,
+            Arc::new(RwLock::new(())),
+        )
+        .unwrap();
+        {
+            let mut queue = sweeper.shared.queue.lock().unwrap();
+            assert!(queue.push(busy));
+            for i in 0..15 {
+                assert!(queue.push(PageId(10_000 + i)));
+            }
+            assert!(!queue.push(overflowed), "candidate queue must overflow");
+        }
+        let pin = bp.fetch_read(busy).unwrap();
+        let (first_batch_tx, first_batch_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let first = AtomicBool::new(true);
+        *sweeper
+            .shared
+            .test_after_candidate_batch_hook
+            .lock()
+            .unwrap() = Some(Box::new(move |shared| {
+            // Every next iteration has a candidate, so the loop never waits for a
+            // queue-empty timeout. Neither missed leaf is explicitly retried.
+            assert!(shared.queue.lock().unwrap().push(noisy));
+            if first.swap(false, Ordering::Relaxed) {
+                first_batch_tx.send(()).unwrap();
+                let _ = release_rx.recv();
+            }
+        }));
+        let shared = Arc::clone(&sweeper.shared);
+        sweeper.worker = Some(thread::spawn(move || {
+            background_sweep_loop(shared, Duration::from_millis(10), 16);
+        }));
+        first_batch_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(sweeper.stats().skipped_busy_pages, 16);
+        assert_eq!(sweeper.stats().slots_hinted, 0);
+        assert_eq!(PaxLeafRef::new(&pin).unwrap().hinted_xmin_count(), 0);
+        drop(pin);
+        release_tx.send(()).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while sweeper.stats().slots_hinted < 2 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
+        }
+        // Stop the worker before taking assertions or snapshots that could change
+        // liveness. No Arrow scan, explicit sweep, or candidate enqueue retries it.
+        let stats = sweeper.stats();
+        drop(sweeper);
+        assert_eq!(
+            stats.slots_hinted, 2,
+            "missed resident candidates: {stats:?}"
+        );
+        for pid in [busy, overflowed] {
+            assert!(
+                PaxLeafRef::new(&bp.fetch_read(pid).unwrap())
+                    .unwrap()
+                    .all_occupied_xmin_hinted()
+            );
+        }
+        drop(bp);
+        drop(wal);
+        drop(disk);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

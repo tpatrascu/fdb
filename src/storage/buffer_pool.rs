@@ -19,7 +19,7 @@ use arrow_buffer::Buffer;
 use crate::error::{Error, Result};
 use crate::page::pax_leaf::{OverflowReader, OverflowWriter};
 use crate::page::varlen::{overflow_page_capacity, read_overflow_page, write_overflow_page};
-use crate::page::{PageBuf, PageHeader, stamp_page_checksum};
+use crate::page::{PageBuf, PageHeader, PageType, stamp_page_checksum};
 use crate::storage::disk::DiskManager;
 use crate::types::{Lsn, PageId, TableId};
 use crate::wal::manager::WalManager;
@@ -248,34 +248,36 @@ impl BufferPool {
     /// blocking) if the page is not resident, is pinned by any other reader/writer, or its frame
     /// latch is currently held (e.g. by `flush_all` or a writer).
     pub fn try_fetch_write_if_quiet(&self, page_id: PageId) -> Option<PageWriteGuard<'_>> {
-        let fid = {
-            let st = self.state.lock().ok()?;
-            let &fid = st.page_table.get(&page_id)?;
-            if self.frames[fid].pin_count.load(Ordering::Acquire) != 0 {
-                return None;
-            }
-            self.frames[fid].pin_count.fetch_add(1, Ordering::AcqRel);
-            fid
-        };
+        self.try_fetch_quiet(page_id, false)
+    }
 
-        match self.frames[fid].data.try_write() {
-            Ok(guard) => {
-                if self.frames[fid].page_id.load(Ordering::Acquire) != page_id.0 {
-                    drop(guard);
-                    self.frames[fid].pin_count.fetch_sub(1, Ordering::AcqRel);
-                    return None;
-                }
-                Some(PageWriteGuard {
-                    pool: self,
-                    frame_id: fid,
-                    guard,
-                })
-            }
-            Err(_) => {
-                self.frames[fid].pin_count.fetch_sub(1, Ordering::AcqRel);
-                None
-            }
+    /// Acquire a quiet resident PAX leaf without ever pinning non-leaf pages. Stale
+    /// sweeper candidates may have been recycled as overflow pages being reclaimed.
+    pub fn try_fetch_leaf_write_if_quiet(&self, page_id: PageId) -> Option<PageWriteGuard<'_>> {
+        self.try_fetch_quiet(page_id, true)
+    }
+
+    fn try_fetch_quiet(&self, page_id: PageId, leaf_only: bool) -> Option<PageWriteGuard<'_>> {
+        let st = self.state.try_lock().ok()?;
+        let &fid = st.page_table.get(&page_id)?;
+        let frame = &self.frames[fid];
+        if frame.pin_count.load(Ordering::Acquire) != 0 {
+            return None;
         }
+        // Only try-lock while holding PoolState: blocking here would invert the
+        // frame/PoolState lock order used by overflow allocation and reclamation.
+        let guard = frame.data.try_write().ok()?;
+        if leaf_only
+            && PageHeader::read_from(&guard, Some(page_id)).ok()?.page_type != PageType::PaxLeaf
+        {
+            return None;
+        }
+        frame.pin_count.fetch_add(1, Ordering::AcqRel);
+        Some(PageWriteGuard {
+            pool: self,
+            frame_id: fid,
+            guard,
+        })
     }
 
     /// Sample up to `max_count` currently-resident `PageId`s starting from `*cursor`, advancing
@@ -765,6 +767,85 @@ mod tests {
         );
         assert_eq!(read_overflow_page(&guard, reused).unwrap().1, b"new owner");
         drop(guard);
+        drop(pool);
+        drop(wal);
+        drop(disk);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn quiet_leaf_write_rejects_recycled_overflow_candidates_before_pinning() {
+        use crate::btree::init_empty_table_root;
+        use crate::types::{ColumnDef, DataType, TableSchema};
+
+        let dir = std::env::temp_dir().join(format!("fdb_quiet_leaf_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (disk, _) = DiskManager::open_or_create(dir.join("data.pax"), 8192).unwrap();
+        let disk = Arc::new(disk);
+        let wal = Arc::new(WalManager::open_or_create(dir.join("wal.log"), false).unwrap());
+        let pool = BufferPool::new(16, Arc::clone(&disk), Arc::clone(&wal));
+        let schema = TableSchema {
+            table_id: TableId(1),
+            name: "t".into(),
+            version: 1,
+            columns: vec![ColumnDef::new("v", DataType::Int64, false)],
+        };
+        let candidate = init_empty_table_root(&pool, &schema, 32).unwrap();
+
+        // The leaf-specific path still supports quiet PAX writes and excludes readers.
+        assert!(pool.try_fetch_leaf_write_if_quiet(candidate).is_some());
+        let reader = pool.fetch_read(candidate).unwrap();
+        assert!(pool.try_fetch_leaf_write_if_quiet(candidate).is_none());
+        drop(reader);
+        let snapshot = pool.fetch_arrow_snapshot(candidate).unwrap();
+        let before = pool.stats();
+        {
+            let mut writer = pool.try_fetch_leaf_write_if_quiet(candidate).unwrap();
+            assert!(writer.try_with_mut_inplace(|_| ()).is_none());
+        }
+        assert_eq!(pool.stats().cow_clones, before.cow_clones);
+        drop(snapshot);
+
+        // A flush can hold the data latch without a pin; acquiring it must remain
+        // non-blocking while PoolState is held, and failure must not leave a pin.
+        let frame_id = pool.state.lock().unwrap().page_table[&candidate];
+        let data = pool.frames[frame_id].data.read().unwrap();
+        assert!(pool.try_fetch_leaf_write_if_quiet(candidate).is_none());
+        assert_eq!(pool.frames[frame_id].pin_count.load(Ordering::Acquire), 0);
+        drop(data);
+        let state = pool.state.lock().unwrap();
+        assert!(pool.try_fetch_leaf_write_if_quiet(candidate).is_none());
+        drop(state);
+
+        // Model a queued leaf PageId surviving DROP and being reused as an overflow
+        // chain. Both queue and resident-sampling inputs must be safe to inspect.
+        pool.free_page(candidate, wal.current_lsn()).unwrap();
+        let value = vec![0xAA; 16_000];
+        let head = pool.write_overflow_chain(TableId(2), &value).unwrap();
+        assert_eq!(head, candidate);
+        let tail = read_overflow_page(&pool.fetch_read(head).unwrap(), head)
+            .unwrap()
+            .0;
+        assert!(!tail.is_none());
+        let sampled = pool.sample_resident_pages(&mut 0, 16);
+        assert!(sampled.contains(&head));
+        assert!(sampled.contains(&tail));
+        for pid in [candidate, head, tail] {
+            assert!(pool.try_fetch_leaf_write_if_quiet(pid).is_none());
+            let state = pool.state.lock().unwrap();
+            let fid = state.page_table[&pid];
+            assert_eq!(pool.frames[fid].pin_count.load(Ordering::Acquire), 0);
+        }
+        pool.free_overflow_chain(head, wal.current_lsn()).unwrap();
+        for pid in [head, tail] {
+            assert_eq!(
+                PageHeader::read_from(&disk.read_page(pid).unwrap(), Some(pid))
+                    .unwrap()
+                    .page_type,
+                PageType::Free
+            );
+        }
         drop(pool);
         drop(wal);
         drop(disk);

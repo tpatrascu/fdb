@@ -594,8 +594,15 @@ fn insert_row_under_smo_write(
             let mut freed_ovfs = Vec::new();
             let reclaimed = vplan.dead_slots.len();
             let aborted_xmax_cleared = vplan.aborted_xmax_slots.len();
-            if reclaimed > 0 || aborted_xmax_cleared > 0 {
-                guard.with_mut(|b| -> Result<()> {
+            let needs_compact = reclaimed > 0
+                || aborted_xmax_cleared > 0
+                || PaxLeafRef::new(&guard)?.heap_dead_bytes() > 0
+                || PaxLeafRef::new(&guard)?.num_columns() < schema.columns.len();
+
+            if needs_compact {
+                // Keep the live frame unchanged until the compacted image is WAL-logged.
+                let mut staged = PageBuf::from_bytes(&guard);
+                staged.with_mut(|b| -> Result<()> {
                     let mut leaf = PaxLeafMut::open(b)?;
                     for slot in vplan.dead_slots {
                         leaf.clear_slot(schema, slot, &mut freed_ovfs);
@@ -605,16 +612,9 @@ fn insert_row_under_smo_write(
                     }
                     Ok(())
                 })?;
-            }
-            let needs_compact = reclaimed > 0
-                || aborted_xmax_cleared > 0
-                || PaxLeafRef::new(&guard)?.heap_dead_bytes() > 0
-                || PaxLeafRef::new(&guard)?.num_columns() < schema.columns.len();
-
-            if needs_compact {
-                let hint_plan = txn_mgr.plan_hint_stamps_exact(&PaxLeafRef::new(&guard)?);
-                if hint_plan.slots_hinted > 0 || hint_plan.max_commit_ts > 0 {
-                    guard.with_mut(|b| -> Result<()> {
+                let hint_plan = txn_mgr.plan_hint_stamps_exact(&PaxLeafRef::new(&staged)?);
+                if hint_plan.needs_update {
+                    staged.with_mut(|b| -> Result<()> {
                         let mut leaf = PaxLeafMut::open(b)?;
                         if hint_plan.slots_hinted > 0 {
                             leaf.apply_xmin_hints(&hint_plan.hint_words, hint_plan.max_commit_ts);
@@ -624,7 +624,7 @@ fn insert_row_under_smo_write(
                         Ok(())
                     })?;
                 }
-                let mut compacted = PaxLeafRef::new(&guard)?.build_compacted(
+                let mut compacted = PaxLeafRef::new(&staged)?.build_compacted(
                     schema,
                     table.avg_varlen_budget,
                     true,
@@ -1244,21 +1244,6 @@ pub(crate) fn vacuum_table_with_sweeper(
         let reclaimed = vplan.dead_slots.len();
         let aborted_xmax_cleared = vplan.aborted_xmax_slots.len();
         let mut freed_ovfs = Vec::new();
-        if reclaimed > 0 || aborted_xmax_cleared > 0 {
-            guard.with_mut(|b| -> Result<()> {
-                let mut leaf = PaxLeafMut::open(b)?;
-                for slot in vplan.dead_slots {
-                    leaf.clear_slot(&schema, slot, &mut freed_ovfs);
-                }
-                for slot in vplan.aborted_xmax_slots {
-                    leaf.clear_xmax(slot);
-                }
-                Ok(())
-            })?;
-        }
-        stats.slots_reclaimed += reclaimed;
-        stats.overflow_chains_freed += freed_ovfs.len();
-
         let (dead_bytes, old_schema) = {
             let r = PaxLeafRef::new(&guard)?;
             (r.heap_dead_bytes(), r.num_columns() < schema.columns.len())
@@ -1269,9 +1254,21 @@ pub(crate) fn vacuum_table_with_sweeper(
             || dead_bytes >= bp.page_size() / 8
             || old_schema
         {
-            let hint_plan = txn_mgr.plan_hint_stamps_exact(&PaxLeafRef::new(&guard)?);
-            if hint_plan.slots_hinted > 0 || hint_plan.max_commit_ts > 0 {
-                guard.with_mut(|b| -> Result<()> {
+            // Stage reclamation and hints; errors must leave the live frame untouched.
+            let mut staged = PageBuf::from_bytes(&guard);
+            staged.with_mut(|b| -> Result<()> {
+                let mut leaf = PaxLeafMut::open(b)?;
+                for slot in vplan.dead_slots {
+                    leaf.clear_slot(&schema, slot, &mut freed_ovfs);
+                }
+                for slot in vplan.aborted_xmax_slots {
+                    leaf.clear_xmax(slot);
+                }
+                Ok(())
+            })?;
+            let hint_plan = txn_mgr.plan_hint_stamps_exact(&PaxLeafRef::new(&staged)?);
+            if hint_plan.needs_update {
+                staged.with_mut(|b| -> Result<()> {
                     let mut leaf = PaxLeafMut::open(b)?;
                     if hint_plan.slots_hinted > 0 {
                         leaf.apply_xmin_hints(&hint_plan.hint_words, hint_plan.max_commit_ts);
@@ -1281,7 +1278,7 @@ pub(crate) fn vacuum_table_with_sweeper(
                     Ok(())
                 })?;
             }
-            let mut compacted = PaxLeafRef::new(&guard)?.build_compacted(
+            let mut compacted = PaxLeafRef::new(&staged)?.build_compacted(
                 &schema,
                 table.avg_varlen_budget,
                 true,
@@ -1311,6 +1308,8 @@ pub(crate) fn vacuum_table_with_sweeper(
             });
             guard.replace_buf(compacted, lsn);
             drop(guard);
+            stats.slots_reclaimed += reclaimed;
+            stats.overflow_chains_freed += freed_ovfs.len();
 
             for ovf in freed_ovfs {
                 bp.free_overflow_chain(ovf, lsn)?;
@@ -1353,6 +1352,7 @@ pub fn sweep_table_hints(
     hint_sweeper: Option<&HintSweeper>,
 ) -> Result<HintSweepResult> {
     let _smo = table.smo_lock.read().unwrap();
+    table.ensure_structure_ready()?;
     let leaf_ids = collect_leaves_locked(bp, table, RowId(0)..RowId(u64::MAX))?;
     let mut res = HintSweepResult::default();
 
@@ -1476,4 +1476,78 @@ pub(crate) fn collect_table_pages(bp: &BufferPool, table: &TableHandle) -> Resul
     let mut pages: Vec<_> = pages.into_iter().collect();
     pages.sort_unstable();
     Ok(pages)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::page::pax_leaf::NoOverflowWriter;
+    use crate::storage::disk::DiskManager;
+    use crate::types::{ColumnDef, DataType};
+    use crate::wal::manager::WalManager;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    #[test]
+    fn explicit_hint_sweep_rejects_failed_structure_without_touching_pages() {
+        let dir =
+            std::env::temp_dir().join(format!("fdb_failed_structure_hints_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (disk, _) = DiskManager::open_or_create(dir.join("data.pax"), 8192).unwrap();
+        let disk = Arc::new(disk);
+        let wal = Arc::new(WalManager::open_or_create(dir.join("wal.log"), false).unwrap());
+        let bp = BufferPool::new(16, Arc::clone(&disk), Arc::clone(&wal));
+        let manager = TxnManager::new(TxnId(1), 1, HashMap::new());
+        let schema = TableSchema {
+            table_id: TableId(1),
+            name: "t".into(),
+            version: 1,
+            columns: vec![ColumnDef::new("v", DataType::Int64, false)],
+        };
+        let root = init_empty_table_root(&bp, &schema, 32).unwrap();
+        let table = TableHandle::new(schema.clone(), root, RowId(2), 32);
+        let snapshot = manager.begin();
+        bp.fetch_write(root).unwrap().with_mut(|bytes| {
+            PaxLeafMut::open(bytes)
+                .unwrap()
+                .insert_row(
+                    &schema,
+                    RowId(1),
+                    snapshot.own_txn_id,
+                    1,
+                    &[Value::Int64(7)],
+                    &mut NoOverflowWriter,
+                )
+                .unwrap();
+        });
+        manager.commit(snapshot.own_txn_id, &wal).unwrap();
+        let before = bp.fetch_read(root).unwrap().to_vec();
+        let before_lsn = wal.current_lsn();
+        let before_hits = bp.stats().hits;
+        table.structure_failed.store(true, Ordering::Release);
+        assert!(matches!(
+            sweep_table_hints(&bp, &manager, &table, None),
+            Err(Error::RecoveryRequired(id)) if id == table.table_id
+        ));
+        assert_eq!(
+            bp.stats().hits,
+            before_hits,
+            "failed structure must prevent traversal"
+        );
+        assert_eq!(wal.current_lsn(), before_lsn);
+        assert_eq!(&*bp.fetch_read(root).unwrap(), before.as_slice());
+        // The same committed page is otherwise eligible for stamping.
+        table.structure_failed.store(false, Ordering::Release);
+        assert_eq!(
+            sweep_table_hints(&bp, &manager, &table, None)
+                .unwrap()
+                .slots_hinted,
+            1
+        );
+        drop(bp);
+        drop(wal);
+        drop(disk);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

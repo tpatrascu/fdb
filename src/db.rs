@@ -267,7 +267,7 @@ impl Database {
             Arc::clone(&bp),
             Arc::clone(&txn_mgr),
             Arc::clone(&checkpoint_gate),
-        );
+        )?;
 
         let next_publish_ts = txn_mgr.watermarks().1;
 
@@ -1252,7 +1252,9 @@ impl Database {
             include_row_id,
             true, // Always project zero-copy `_weight` Int64Array from PAX leaf
             &snap,
-            Some(&self.hint_sweeper),
+            // Caller already holds checkpoint_gate and may hold commit_ddl_gate.
+            // Avoid recursive gate acquisition and inline write latches here.
+            None,
         )?;
 
         let mut out = Vec::with_capacity(batches.len());
@@ -1826,6 +1828,8 @@ struct TxnState {
     snapshot: Snapshot,
     finished: bool,
     written_rows: HashSet<(TableId, RowId)>,
+    // Advisory commit candidates: a concurrent split may migrate our rows to a
+    // sibling. Periodic resident sweeps recover those leaves after we commit.
     written_leaf_pages: HashSet<PageId>,
     inserted_rows: HashSet<(TableId, RowId)>,
     written_index_entries: Vec<(IndexId, TableId, RowId, Vec<u8>)>,
@@ -2758,6 +2762,201 @@ mod tests {
     use super::*;
 
     #[test]
+    fn failed_schema_compaction_preserves_unhinted_leaf_until_reopen() {
+        for insert_path in [false, true] {
+            let dir = std::env::temp_dir().join(format!(
+                "fdb_failed_schema_compaction_{insert_path}_{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let cfg = DbConfig {
+                page_size: 8192,
+                sync_on_commit: false,
+                hint_sweeper: HintSweeperConfig {
+                    enabled: false,
+                    quiet_read_stamping: false,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let db = Database::open(&dir, cfg.clone()).unwrap();
+            let tid = db
+                .create_table(
+                    "t",
+                    vec![ColumnDef::new("n", crate::DataType::Int64, false)],
+                )
+                .unwrap();
+            let mut txn = db.begin_txn();
+            let mut rids = Vec::new();
+            for i in 0..35 {
+                rids.push(txn.insert(tid, vec![Value::Int64(i)]).unwrap());
+            }
+            txn.commit().unwrap();
+            let root = db.get_table_handle(tid).unwrap().root_page();
+            let before = db.bp.fetch_read(root).unwrap().to_vec();
+            assert_eq!(PaxLeafRef::new(&before).unwrap().hinted_xmin_count(), 0);
+            db.alter_table_add_column(
+                tid,
+                ColumnDef::new("pad", crate::DataType::VarChar, false)
+                    .with_default(Value::VarChar("x".repeat(300))),
+            )
+            .unwrap();
+            if insert_path {
+                let mut txn = db.begin_txn();
+                assert!(matches!(
+                    txn.insert(tid, vec![Value::Int64(99), Value::VarChar("x".repeat(300))]),
+                    Err(Error::PageFull { .. })
+                ));
+                txn.abort().unwrap();
+            } else {
+                assert!(matches!(db.vacuum(tid), Err(Error::PageFull { .. })));
+            }
+            assert_eq!(&*db.bp.fetch_read(root).unwrap(), before.as_slice());
+            // Force the failed page to disk, then verify the absence of speculative hints
+            // survives reopening and both scan and point-read visibility agree.
+            db.checkpoint().unwrap();
+            drop(db);
+            let db = Database::open(&dir, cfg).unwrap();
+            let page = db.bp.fetch_read(root).unwrap();
+            let leaf = PaxLeafRef::new(&page).unwrap();
+            assert_eq!(leaf.hinted_xmin_count(), 0);
+            assert_eq!(leaf.max_commit_ts(), 0);
+            drop(page);
+            let txn = db.begin_txn();
+            assert!(txn.get(tid, rids[0]).unwrap().is_some());
+            assert_eq!(
+                txn.scan_all_arrow(tid, None)
+                    .unwrap()
+                    .iter()
+                    .map(|b| b.visible_count())
+                    .sum::<usize>(),
+                35
+            );
+            drop(txn);
+            drop(db);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn failed_compaction_wal_append_preserves_slots_deletes_and_overflow_chains() {
+        for insert_path in [false, true] {
+            let dir = std::env::temp_dir().join(format!(
+                "fdb_failed_compaction_wal_{insert_path}_{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let cfg = DbConfig {
+                page_size: 8192,
+                sync_on_commit: false,
+                group_commit: GroupCommitConfig {
+                    auto_flush_bytes: 4096,
+                    ..Default::default()
+                },
+                hint_sweeper: HintSweeperConfig {
+                    enabled: false,
+                    quiet_read_stamping: false,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let db = Database::open(&dir, cfg.clone()).unwrap();
+            let tid = db
+                .create_table(
+                    "t",
+                    vec![ColumnDef::new("blob", crate::DataType::VarBytes, false)],
+                )
+                .unwrap();
+            let blob = vec![0xAA; 2500];
+            let mut txn = db.begin_txn();
+            let rids: Vec<_> = (0..3)
+                .map(|_| {
+                    txn.insert(tid, vec![Value::VarBytes(blob.clone())])
+                        .unwrap()
+                })
+                .collect();
+            txn.commit().unwrap();
+            let mut txn = db.begin_txn();
+            txn.delete(tid, rids[0]).unwrap();
+            txn.commit().unwrap();
+            // Model a crash-aborted delete that has not yet been physically undone.
+            let mut txn = db.begin_txn();
+            txn.delete(tid, rids[1]).unwrap();
+            db.txn_mgr.abort(txn.txn_id(), &db.wal).unwrap();
+            txn.inner.finished = true;
+            drop(txn);
+            db.begin_txn().commit().unwrap(); // Put the deletion below the GC horizon.
+            db.alter_table_add_column(
+                tid,
+                ColumnDef::new("n", crate::DataType::Int64, false).with_default(Value::Int64(7)),
+            )
+            .unwrap();
+            let root = db.get_table_handle(tid).unwrap().root_page();
+            let before = db.bp.fetch_read(root).unwrap().to_vec();
+            let original = PageBuf::from_bytes(&before);
+            let leaf = PaxLeafRef::new(&original).unwrap();
+            assert_eq!(leaf.active_delete_count(), 2);
+            let overflow = leaf.var_slots(0)[0].overflow_page();
+            *db.wal.test_write_hook.lock().unwrap() = Some(Box::new(|| {
+                Err(std::io::Error::from(std::io::ErrorKind::StorageFull))
+            }));
+            if insert_path {
+                let mut txn = db.begin_txn();
+                assert!(matches!(
+                    txn.insert(tid, vec![Value::VarBytes(blob.clone()), Value::Int64(9)]),
+                    Err(Error::Io(_))
+                ));
+                txn.abort().unwrap();
+            } else {
+                assert!(matches!(db.vacuum(tid), Err(Error::Io(_))));
+            }
+            assert_eq!(&*db.bp.fetch_read(root).unwrap(), before.as_slice());
+            assert_eq!(
+                db.bp.read_overflow_chain(overflow, blob.len()).unwrap(),
+                blob
+            );
+            // A retry can still discover and reclaim the dead row's overflow chain.
+            // Compaction must install its staged image without cloning a scan's old buffer.
+            let snapshot = db.bp.fetch_arrow_snapshot(root).unwrap();
+            let cow_before = db.bp.stats().cow_clones;
+            let result = db.vacuum(tid).unwrap();
+            assert_eq!(db.bp.stats().cow_clones, cow_before);
+            assert_eq!(snapshot.as_slice(), before.as_slice());
+            drop(snapshot);
+            assert_eq!(result.slots_reclaimed, 1);
+            assert_eq!(result.overflow_chains_freed, 1);
+            assert_eq!(
+                PageHeader::read_from(&db.disk.read_page(overflow).unwrap(), Some(overflow))
+                    .unwrap()
+                    .page_type,
+                PageType::Free
+            );
+            db.checkpoint().unwrap();
+            drop(db);
+            let db = Database::open(&dir, cfg).unwrap();
+            let txn = db.begin_txn();
+            assert!(txn.get(tid, rids[0]).unwrap().is_none());
+            for &rid in &rids[1..] {
+                assert_eq!(
+                    txn.get(tid, rid).unwrap().unwrap().values,
+                    vec![Value::VarBytes(blob.clone()), Value::Int64(7)]
+                );
+            }
+            assert_eq!(
+                txn.scan_all_arrow(tid, None)
+                    .unwrap()
+                    .iter()
+                    .map(|b| b.visible_count())
+                    .sum::<usize>(),
+                2
+            );
+            drop(txn);
+            drop(db);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
     fn pinned_root_rejects_drop_before_logging_or_changing_catalog() {
         let dir = std::env::temp_dir().join(format!("fdb_drop_preflight_{}", std::process::id()));
         let db = Database::open(&dir, DbConfig::default()).unwrap();
@@ -2929,6 +3128,142 @@ mod tests {
             drop(reopened);
             std::fs::remove_dir_all(dir).unwrap();
         }
+    }
+
+    #[test]
+    fn resident_sweep_hints_rows_migrated_by_another_transactions_split() {
+        use std::time::{Duration, Instant};
+
+        let dir = std::env::temp_dir().join(format!("fdb_migrated_hints_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg = DbConfig {
+            page_size: 8192,
+            buffer_pool_pages: 64,
+            avg_varlen_budget: 200,
+            sync_on_commit: false,
+            hint_sweeper: HintSweeperConfig {
+                enabled: false,
+                quiet_read_stamping: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut db = Database::open(&dir, cfg).unwrap();
+        let tid = db
+            .create_table(
+                "t",
+                vec![ColumnDef::new("s", crate::DataType::VarChar, false)],
+            )
+            .unwrap();
+        let handle = db.get_table_handle(tid).unwrap();
+        let original_leaf = handle.root_page();
+        let mut seed = db.begin_txn();
+        let first = seed
+            .insert(tid, vec![Value::VarChar("s".repeat(400))])
+            .unwrap();
+        for _ in 0..3 {
+            seed.insert(tid, vec![Value::VarChar("s".repeat(400))])
+                .unwrap();
+        }
+        seed.commit().unwrap();
+
+        // Use the internal transaction state so the worker can be started only
+        // after arranging the exact migration and the first, pre-commit sweep.
+        let mut writer = TxnState::new(db.txn_mgr.begin());
+        for _ in 0..10 {
+            writer
+                .insert_weighted(&db, tid, vec![Value::VarChar("w".repeat(400))], 1)
+                .unwrap();
+        }
+        assert_eq!(writer.written_leaf_pages, HashSet::from([original_leaf]));
+        let mut splitter = db.begin_txn();
+        assert!(
+            splitter
+                .update(tid, first, &[(0, Value::VarChar("u".repeat(1024)))])
+                .unwrap()
+        );
+        splitter.commit().unwrap();
+        let sibling = PaxLeafRef::new(&db.bp.fetch_read(original_leaf).unwrap())
+            .unwrap()
+            .next_leaf();
+        assert!(
+            !sibling.is_none(),
+            "the concurrent update must split the leaf"
+        );
+        assert_eq!(writer.written_leaf_pages, HashSet::from([original_leaf]));
+
+        // The sibling has already been inspected while its migrated creator is
+        // active. Such an inspection cannot stamp those slots or expose them.
+        let inspected = db.hint_sweeper_stats().pages_inspected;
+        db.hint_sweeper.on_quiet_scan_leaf(sibling);
+        assert_eq!(db.hint_sweeper_stats().pages_inspected, inspected + 1);
+        {
+            let page = db.bp.fetch_read(sibling).unwrap();
+            let leaf = PaxLeafRef::new(&page).unwrap();
+            assert_eq!(leaf.active_delete_count(), 0);
+            let migrated: Vec<_> = (0..leaf.slot_capacity())
+                .filter(|&slot| {
+                    leaf.is_occupied(slot) && leaf.xmins()[slot] == writer.snapshot.own_txn_id.0
+                })
+                .collect();
+            assert!(
+                !migrated.is_empty(),
+                "the sibling must contain migrated rows"
+            );
+            let reader = db.begin_txn();
+            let visibility = db.txn_mgr.build_visibility(&leaf, &reader.inner.snapshot);
+            assert!(!visibility.used_fast_path);
+            for slot in migrated {
+                assert!(!crate::page::pax_leaf::bitmap_get(
+                    leaf.xmin_hint_bitmap(),
+                    slot
+                ));
+                assert!(!visibility.selection.contains(&(slot as u16)));
+            }
+        }
+
+        db.hint_sweeper = HintSweeper::start(
+            HintSweeperConfig {
+                enabled: true,
+                quiet_read_stamping: false,
+                sweep_interval_ms: 10,
+                batch_pages_per_tick: 64,
+                ..Default::default()
+            },
+            Arc::clone(&db.bp),
+            Arc::clone(&db.txn_mgr),
+            Arc::clone(&db.checkpoint_gate),
+        )
+        .unwrap();
+        // Commit enqueues only the original leaf, never the migrated sibling.
+        writer.commit(&db).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let hinted = PaxLeafRef::new(&db.bp.fetch_read(sibling).unwrap())
+                .unwrap()
+                .all_occupied_xmin_hinted();
+            if hinted || Instant::now() >= deadline {
+                assert!(hinted, "resident sweep missed the migrated sibling");
+                break;
+            }
+            // Reading page bytes directly does not enqueue a scan/point-read retry.
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let before = db.stats();
+        let reader = db.begin_txn();
+        let batches = reader.scan_all_arrow(tid, None).unwrap();
+        assert_eq!(batches.len(), 2);
+        assert_eq!(batches.iter().map(|b| b.visible_count()).sum::<usize>(), 14);
+        let after = db.stats();
+        assert_eq!(
+            after.visibility_fast_path_hits - before.visibility_fast_path_hits,
+            1
+        );
+        drop(batches);
+        drop(reader);
+        drop(handle);
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

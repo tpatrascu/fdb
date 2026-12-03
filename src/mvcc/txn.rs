@@ -814,3 +814,93 @@ impl TxnManager {
         DiffSelection { slots, weights }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::page::PageBuf;
+    use crate::page::pax_leaf::{NoOverflowWriter, PaxLayout, PaxLeafMut};
+    use crate::types::{ColumnDef, DataType, PageId, RowId, TableId, TableSchema, Value};
+
+    #[test]
+    fn duplicate_commit_preserves_reservation_and_hinted_snapshot_visibility() {
+        let dir = std::env::temp_dir().join(format!("fdb_duplicate_commit_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let wal = WalManager::open_or_create(dir.join("wal.log"), false).unwrap();
+        let manager = TxnManager::new(TxnId(1), 1, HashMap::new());
+        let writer = manager.begin().own_txn_id;
+        let schema = TableSchema {
+            table_id: TableId(1),
+            name: "t".into(),
+            version: 1,
+            columns: vec![ColumnDef::new("v", DataType::Int64, false)],
+        };
+        let layout = PaxLayout::compute(8192, &schema, 32).unwrap();
+        let mut page = PageBuf::new(8192);
+        let slot = page.with_mut(|bytes| {
+            PaxLeafMut::init(
+                bytes,
+                PageId(2),
+                &schema,
+                &layout,
+                PageId::NONE,
+                PageId::NONE,
+                RowId(0),
+                RowId(u64::MAX),
+                Lsn::ZERO,
+            )
+            .insert_row(
+                &schema,
+                RowId(1),
+                writer,
+                1,
+                &[Value::Int64(7)],
+                &mut NoOverflowWriter,
+            )
+            .unwrap()
+        });
+
+        // Pause the first commit immediately after reservation, before WAL I/O.
+        // A second caller must not overwrite that reservation or allocate another timestamp.
+        let commit_ts = manager.reserve_commit_ts(writer).unwrap();
+        let watermarks = manager.watermarks();
+        let wal_lsn = wal.current_lsn();
+        assert!(
+            matches!(manager.commit(writer, &wal), Err(Error::TxnNotActive(id)) if id == writer)
+        );
+        assert_eq!(manager.watermarks(), watermarks);
+        assert_eq!(manager.state.read().unwrap().committing[&writer], commit_ts);
+        assert_eq!(wal.current_lsn(), wal_lsn);
+        assert_eq!(manager.latest_commit_ts(), 0);
+        let old_snapshot = manager.begin();
+        assert!(old_snapshot.active_txns.contains(&writer));
+        assert_eq!(old_snapshot.all_visible_ts, 0);
+
+        manager.publish_commit(writer, commit_ts, Lsn(7));
+        let plan = manager.plan_hint_stamps(&PaxLeafRef::new(&page).unwrap());
+        assert_eq!(plan.slots_hinted, 1);
+        page.with_mut(|bytes| {
+            PaxLeafMut::open(bytes)
+                .unwrap()
+                .apply_xmin_hints(&plan.hint_words, plan.max_commit_ts);
+        });
+        let leaf = PaxLeafRef::new(&page).unwrap();
+        assert!(leaf.all_occupied_xmin_hinted());
+        assert!(!manager.is_visible(writer, TxnId::NONE, &old_snapshot));
+        let old_visibility = manager.build_visibility(&leaf, &old_snapshot);
+        assert!(!old_visibility.used_fast_path);
+        assert!(old_visibility.selection.is_empty());
+
+        let new_visibility = manager.build_visibility(&leaf, &manager.begin());
+        assert!(new_visibility.used_fast_path);
+        assert_eq!(new_visibility.selection, vec![slot]);
+        assert!(
+            matches!(manager.commit(writer, &wal), Err(Error::TxnNotActive(id)) if id == writer)
+        );
+        assert_eq!(wal.current_lsn(), wal_lsn);
+        assert_eq!(manager.watermarks().1, watermarks.1);
+        drop(wal);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

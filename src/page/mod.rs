@@ -76,6 +76,19 @@ pub struct PageBuf {
     inner: Buffer,
 }
 
+// Restore ownership even when a mutation closure unwinds. The bytes may be partially
+// edited, but the page allocation and length must always remain valid.
+struct RestorePageBuffer<'a> {
+    target: &'a mut Buffer,
+    mutable: Option<MutableBuffer>,
+}
+
+impl Drop for RestorePageBuffer<'_> {
+    fn drop(&mut self) {
+        *self.target = Buffer::from(self.mutable.take().unwrap());
+    }
+}
+
 impl PageBuf {
     /// Allocate a zeroed, 64-byte aligned Arrow-backed page buffer of length `page_size`.
     pub fn new(page_size: usize) -> Self {
@@ -132,7 +145,7 @@ impl PageBuf {
     pub fn with_mut_tracked<R>(&mut self, f: impl FnOnce(&mut [u8]) -> R) -> (R, bool) {
         let placeholder = Buffer::from_vec(Vec::<u8>::new());
         let current = std::mem::replace(&mut self.inner, placeholder);
-        let (mut mutable, did_cow) = match current.into_mutable() {
+        let (mutable, did_cow) = match current.into_mutable() {
             Ok(m) => (m, false),
             Err(shared) => {
                 let mut copy = MutableBuffer::with_capacity(shared.len());
@@ -140,8 +153,11 @@ impl PageBuf {
                 (copy, true)
             }
         };
-        let result = f(mutable.as_slice_mut());
-        self.inner = Buffer::from(mutable);
+        let mut restore = RestorePageBuffer {
+            target: &mut self.inner,
+            mutable: Some(mutable),
+        };
+        let result = f(restore.mutable.as_mut().unwrap().as_slice_mut());
         (result, did_cow)
     }
 
@@ -151,10 +167,12 @@ impl PageBuf {
         let placeholder = Buffer::from_vec(Vec::<u8>::new());
         let current = std::mem::replace(&mut self.inner, placeholder);
         match current.into_mutable() {
-            Ok(mut mutable) => {
-                let result = f(mutable.as_slice_mut());
-                self.inner = Buffer::from(mutable);
-                Some(result)
+            Ok(mutable) => {
+                let mut restore = RestorePageBuffer {
+                    target: &mut self.inner,
+                    mutable: Some(mutable),
+                };
+                Some(f(restore.mutable.as_mut().unwrap().as_slice_mut()))
             }
             Err(shared) => {
                 self.inner = shared;
@@ -395,6 +413,49 @@ pub fn read_free_page_next(buf: &[u8]) -> PageId {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn page_mutation_unwind_restores_allocation_and_allows_later_writes() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        for tracked in [false, true] {
+            let mut page = PageBuf::new(8192);
+            let original = page.as_slice().as_ptr();
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                let mutate = |bytes: &mut [u8]| {
+                    bytes[0] = 0xAA;
+                    panic!("mutation failed");
+                };
+                if tracked {
+                    page.with_mut_tracked(mutate);
+                } else {
+                    page.try_with_mut_inplace(mutate);
+                }
+            }));
+            assert!(result.is_err());
+            assert_eq!(page.len(), 8192);
+            assert_eq!(page.as_slice().as_ptr(), original);
+            assert_eq!(page[0], 0xAA);
+            assert_eq!(page.try_with_mut_inplace(|bytes| bytes[1] = 0xBB), Some(()));
+            assert_eq!(page[1], 0xBB);
+        }
+
+        let mut page = PageBuf::new(8192);
+        let snapshot = page.arrow_buffer();
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            page.with_mut_tracked(|bytes| {
+                bytes[0] = 0xCC;
+                panic!("CoW mutation failed");
+            });
+        }));
+        assert!(result.is_err());
+        assert_eq!(page.len(), 8192);
+        assert_eq!(page[0], 0xCC);
+        assert_eq!(snapshot[0], 0);
+        assert_ne!(page.as_slice().as_ptr(), snapshot.as_ptr());
+        assert_eq!(page.try_with_mut_inplace(|bytes| bytes[1] = 0xDD), Some(()));
+        assert_eq!(page[1], 0xDD);
+    }
 
     #[test]
     fn try_with_mut_inplace_skips_when_shared_without_copying() {

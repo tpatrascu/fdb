@@ -38,7 +38,7 @@ fn sample_schema() -> TableSchema {
 
 #[test]
 fn pax_layout_alignment_and_zero_copy_arrow_projection() {
-    for &page_size in &[16_384usize, 32_768usize, 65_536usize] {
+    for &page_size in &[8192usize, 16_384usize, 32_768usize, 65_536usize] {
         let schema = sample_schema();
         let layout = PaxLayout::compute(page_size, &schema, 32).unwrap();
         assert_eq!(layout.occupancy_off % 16, 0);
@@ -281,4 +281,135 @@ fn overflow_values_compaction_and_splits_end_to_end() {
     }
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn blank_leaf_page(page_size: usize) -> PageBuf {
+    let schema = sample_schema();
+    let layout = PaxLayout::compute(page_size, &schema, 32).unwrap();
+    let mut page = PageBuf::new(page_size);
+    page.with_mut(|bytes| {
+        PaxLeafMut::init(
+            bytes,
+            PageId(2),
+            &schema,
+            &layout,
+            PageId::NONE,
+            PageId::NONE,
+            RowId(0),
+            RowId(u64::MAX),
+            Lsn::ZERO,
+        );
+        stamp_page_checksum(bytes);
+    });
+    page
+}
+
+#[test]
+fn malformed_pax_structure_is_rejected_before_typed_access() {
+    use fdb::Error;
+    use fdb::page::pax_leaf::PAX_COL_DIR_OFFSET;
+
+    let valid = blank_leaf_page(8192);
+    let corruptions = [
+        ("zero capacity", 56, 0u16.to_le_bytes().to_vec()),
+        ("oversized capacity", 56, u16::MAX.to_le_bytes().to_vec()),
+        ("occupied count", 58, u16::MAX.to_le_bytes().to_vec()),
+        ("column directory", 60, u16::MAX.to_le_bytes().to_vec()),
+        ("system arrays", 64, 0u32.to_le_bytes().to_vec()),
+        ("heap lower", 64, 8193u32.to_le_bytes().to_vec()),
+        ("heap upper", 68, 0u32.to_le_bytes().to_vec()),
+        ("heap upper past page", 68, 8193u32.to_le_bytes().to_vec()),
+        ("active deletes", 76, 1u32.to_le_bytes().to_vec()),
+        (
+            "unaligned column",
+            PAX_COL_DIR_OFFSET,
+            129u32.to_le_bytes().to_vec(),
+        ),
+        (
+            "column past page",
+            PAX_COL_DIR_OFFSET,
+            u32::MAX.to_le_bytes().to_vec(),
+        ),
+        (
+            "column overlaps system arrays",
+            PAX_COL_DIR_OFFSET,
+            16u32.to_le_bytes().to_vec(),
+        ),
+        (
+            "validity bitmap",
+            PAX_COL_DIR_OFFSET + 4,
+            u32::MAX.to_le_bytes().to_vec(),
+        ),
+    ];
+    for (name, offset, bytes) in corruptions {
+        let mut page = PageBuf::from_bytes(&valid);
+        page.with_mut(|page| {
+            page[offset..offset + bytes.len()].copy_from_slice(&bytes);
+            stamp_page_checksum(page);
+        });
+        // These are checksum-valid inputs, so structural validation must reject them.
+        verify_page_checksum(&page, Some(PageId(2))).unwrap();
+        assert!(
+            matches!(
+                PaxLeafRef::new(&page),
+                Err(Error::CorruptPage {
+                    page_id: PageId(2),
+                    ..
+                })
+            ),
+            "read view accepted {name}"
+        );
+        page.with_mut(|page| {
+            assert!(
+                matches!(
+                    PaxLeafMut::open(page),
+                    Err(Error::CorruptPage {
+                        page_id: PageId(2),
+                        ..
+                    })
+                ),
+                "mutable view accepted {name}"
+            );
+        });
+    }
+    let truncated = PageBuf::from_bytes(&valid[..64]);
+    assert!(matches!(
+        PaxLeafRef::new(&truncated),
+        Err(Error::CorruptPage { .. })
+    ));
+    // PAX typed arrays require an aligned base even if all relative offsets fit.
+    let mut unaligned = vec![0u8; valid.len() + 16];
+    let shift = (0..16)
+        .find(|&n| !(unaligned[n..].as_ptr() as usize).is_multiple_of(16))
+        .unwrap();
+    unaligned[shift..shift + valid.len()].copy_from_slice(&valid);
+    assert!(matches!(
+        PaxLeafRef::new(&unaligned[shift..shift + valid.len()]),
+        Err(Error::CorruptPage { .. })
+    ));
+}
+
+#[test]
+fn hint_bitmap_length_mismatch_panics_before_changing_page_in_all_builds() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    let mut page = blank_leaf_page(32768);
+    let words = PaxLeafRef::new(&page).unwrap().bitmap_words();
+    assert!(words > 1);
+    for len in [words - 1, words + 1] {
+        let before = page.to_vec();
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            page.with_mut(|bytes| {
+                PaxLeafMut::open(bytes)
+                    .unwrap()
+                    .apply_xmin_hints(&vec![u64::MAX; len], 999);
+            });
+        }));
+        assert!(
+            result.is_err(),
+            "accepted a {len}-word hint slice for {words} words"
+        );
+        assert_eq!(&*page, before.as_slice());
+        assert_eq!(PaxLeafRef::new(&page).unwrap().max_commit_ts(), 0);
+    }
 }

@@ -608,3 +608,212 @@ fn crash_aborted_delete_xmax_cleared_by_vacuum_restores_fast_path() {
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn background_sweeper_does_not_pin_overflow_pages_during_concurrent_abort() {
+    use fdb::page::{PageHeader, PageType};
+    use std::sync::Barrier;
+
+    let dir = test_dir("overflow_abort");
+    let cfg = DbConfig {
+        page_size: 8192,
+        buffer_pool_pages: 32,
+        sync_on_commit: false,
+        hint_sweeper: HintSweeperConfig {
+            enabled: true,
+            quiet_read_stamping: false,
+            sweep_interval_ms: 1,
+            max_queue_len: 64,
+            batch_pages_per_tick: 32,
+        },
+        ..Default::default()
+    };
+    let db = Arc::new(Database::open(&dir, cfg.clone()).unwrap());
+    let workers = 4;
+    let payload = vec![0xAB; 2500];
+    let mut tables = Vec::new();
+    for worker in 0..workers {
+        let tid = db
+            .create_table(
+                format!("blobs_{worker}"),
+                vec![
+                    ColumnDef::new("k", DataType::Int64, false),
+                    ColumnDef::new("v", DataType::VarBytes, false),
+                ],
+            )
+            .unwrap();
+        db.create_index(format!("by_key_{worker}"), tid, vec![0], true)
+            .unwrap();
+        let mut txn = db.begin_txn();
+        let rid = txn
+            .insert(tid, vec![Value::Int64(0), Value::VarBytes(payload.clone())])
+            .unwrap();
+        txn.commit().unwrap();
+        tables.push((tid, rid));
+    }
+
+    let barrier = Arc::new(Barrier::new(workers));
+    let inspected_before = db.hint_sweeper_stats().pages_inspected;
+    thread::scope(|scope| {
+        for &(tid, _) in &tables {
+            let db = Arc::clone(&db);
+            let barrier = Arc::clone(&barrier);
+            let payload = &payload;
+            scope.spawn(move || {
+                barrier.wait();
+                for _ in 0..100 {
+                    let mut txn = db.begin_txn();
+                    for key in [1, 2] {
+                        txn.insert(
+                            tid,
+                            vec![Value::Int64(key), Value::VarBytes(payload.clone())],
+                        )
+                        .unwrap();
+                    }
+                    // Reusing the same unique keys in the next round also checks
+                    // that abort reached secondary-index cleanup after reclaiming blobs.
+                    txn.abort().unwrap();
+                }
+            });
+        }
+    });
+    assert!(db.hint_sweeper_stats().pages_inspected > inspected_before);
+    db.checkpoint().unwrap();
+
+    // Only the committed sentinel blobs may retain overflow pages. An aborted
+    // chain detached before a PagePinned error would show up as an extra page.
+    let disk = fdb::storage::disk::DiskManager::open_readonly(dir.join("data.pax"), 8192).unwrap();
+    let mut overflow_pages = 0;
+    for raw in 2..disk.num_pages_on_disk().unwrap() {
+        let pid = fdb::PageId(raw);
+        let page = disk.read_page(pid).unwrap();
+        if PageHeader::read_from(&page, Some(pid)).unwrap().page_type == PageType::Overflow {
+            overflow_pages += 1;
+        }
+    }
+    assert_eq!(overflow_pages, workers);
+    drop(disk);
+    drop(db);
+
+    let reopened = Database::open(&dir, cfg).unwrap();
+    let reader = reopened.begin_txn();
+    for (tid, rid) in tables {
+        let row = reader.get(tid, rid).unwrap().unwrap();
+        assert_eq!(
+            row.values,
+            vec![Value::Int64(0), Value::VarBytes(payload.clone())]
+        );
+        let rows: usize = reader
+            .scan_all_arrow(tid, None)
+            .unwrap()
+            .iter()
+            .map(|batch| batch.visible_count())
+            .sum();
+        assert_eq!(rows, 1);
+    }
+    drop(reader);
+    drop(reopened);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn explicit_sweeps_are_counted_separately_from_background_work() {
+    let dir = test_dir("explicit_metrics");
+    let db = Database::open(&dir, no_bg_config(false)).unwrap();
+    let first = db
+        .create_table("first", vec![ColumnDef::new("v", DataType::Int64, false)])
+        .unwrap();
+    let second = db
+        .create_table("second", vec![ColumnDef::new("v", DataType::Int64, false)])
+        .unwrap();
+    let mut txn = db.begin_txn();
+    txn.insert(first, vec![Value::Int64(1)]).unwrap();
+    txn.insert(second, vec![Value::Int64(2)]).unwrap();
+    txn.commit().unwrap();
+
+    let one = db.sweep_hints(first).unwrap();
+    assert_eq!(one.pages_hinted, 1);
+    assert_eq!(one.slots_hinted, 1);
+    let stats = db.hint_sweeper_stats();
+    assert_eq!(stats.explicit_pages_hinted, 1);
+    assert_eq!(stats.bg_pages_hinted, 0);
+    assert_eq!(stats.pages_hinted, 1);
+    let all = db.sweep_all_hints().unwrap();
+    assert_eq!(all.pages_scanned, 2);
+    assert_eq!(all.pages_hinted, 1);
+    assert_eq!(all.slots_hinted, 1);
+    let stats = db.hint_sweeper_stats();
+    assert_eq!(stats.explicit_pages_hinted, 2);
+    assert_eq!(stats.bg_pages_hinted, 0);
+    assert_eq!(stats.quiet_read_pages_hinted, 0);
+    assert_eq!(stats.vacuum_pages_hinted, 0);
+    assert_eq!(stats.pages_hinted, 2);
+    assert_eq!(stats.slots_hinted, 2);
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn historical_snapshots_and_view_seeding_do_not_attempt_inline_hint_stamps() {
+    use fdb::{AggSpec, AggValue};
+
+    let dir = test_dir("snapshot_view_hints");
+    let db = Database::open(&dir, no_bg_config(true)).unwrap();
+    let left = db
+        .create_table("left", vec![ColumnDef::new("k", DataType::Int64, false)])
+        .unwrap();
+    let right = db
+        .create_table("right", vec![ColumnDef::new("k", DataType::Int64, false)])
+        .unwrap();
+    let mut txn = db.begin_txn();
+    txn.insert(left, vec![Value::Int64(1)]).unwrap();
+    txn.insert(left, vec![Value::Int64(2)]).unwrap();
+    txn.insert(right, vec![Value::Int64(1)]).unwrap();
+    let timestamp = txn.commit().unwrap();
+    let before = db.hint_sweeper_stats();
+    assert_eq!(before.pages_inspected, 0);
+
+    let snapshot = db.snapshot_zset(left, timestamp, None, false).unwrap();
+    assert_eq!(
+        snapshot
+            .iter()
+            .map(|batch| batch.to_zset().unwrap().total_weight())
+            .sum::<i64>(),
+        2
+    );
+    assert_eq!(db.hint_sweeper_stats(), before);
+    drop(snapshot);
+    let distinct = db
+        .register_distinct_view("distinct", left, None, None)
+        .unwrap();
+    assert_eq!(distinct.snapshot().len(), 2);
+    assert_eq!(distinct.snapshot().total_weight(), 2);
+    assert_eq!(db.hint_sweeper_stats(), before);
+    let grouped = db
+        .register_group_by_view("grouped", left, None, vec![], vec![AggSpec::Count])
+        .unwrap();
+    assert_eq!(
+        grouped.snapshot().get(&vec![]),
+        Some(&vec![AggValue::Count(2)])
+    );
+    assert_eq!(db.hint_sweeper_stats(), before);
+    let joined = db.register_join_view("joined", left, 0, right, 0).unwrap();
+    assert_eq!(joined.snapshot().len(), 1);
+    assert_eq!(joined.snapshot().total_weight(), 1);
+    assert_eq!(db.hint_sweeper_stats(), before);
+
+    // Seeding still establishes the state needed for subsequent incremental commits.
+    let mut txn = db.begin_txn();
+    txn.insert(left, vec![Value::Int64(3)]).unwrap();
+    txn.insert(right, vec![Value::Int64(3)]).unwrap();
+    txn.commit().unwrap();
+    assert_eq!(distinct.snapshot().len(), 3);
+    assert_eq!(
+        grouped.snapshot().get(&vec![]),
+        Some(&vec![AggValue::Count(3)])
+    );
+    assert_eq!(joined.snapshot().len(), 2);
+    assert_eq!(joined.snapshot().total_weight(), 2);
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}

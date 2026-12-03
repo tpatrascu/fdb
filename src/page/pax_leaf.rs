@@ -227,7 +227,61 @@ impl<'a> PaxLeafRef<'a> {
                 reason: format!("expected PaxLeaf, got {:?}", hdr.page_type),
             });
         }
-        Ok(Self { buf })
+        let corrupt = |reason: &str| Error::CorruptPage {
+            page_id: hdr.page_id,
+            reason: reason.into(),
+        };
+        if buf.len() < PAX_COL_DIR_OFFSET || !(buf.as_ptr() as usize).is_multiple_of(COL_ALIGN) {
+            return Err(corrupt("truncated or unaligned PAX leaf header"));
+        }
+        let leaf = Self { buf };
+        let n = leaf.slot_capacity();
+        let dir_end =
+            PAX_COL_DIR_OFFSET + leaf.num_columns() * std::mem::size_of::<ColumnDirEntry>();
+        if n == 0
+            || leaf.occupied_count() > n
+            || leaf.active_delete_count() as usize > leaf.occupied_count()
+            || dir_end > buf.len()
+        {
+            return Err(corrupt(
+                "invalid PAX slot counts or column directory bounds",
+            ));
+        }
+        let bitmap_stride = leaf.bitmap_stride();
+        let bitmap_end = leaf.bitmaps_start() + 3 * bitmap_stride;
+        if bitmap_end > buf.len() {
+            return Err(corrupt("PAX bitmaps exceed page bounds"));
+        }
+        // Nullable bitmaps are stored in column order immediately after the hint bitmaps.
+        let mut nullable_end = bitmap_end;
+        for entry in leaf.col_dir() {
+            if entry.validity_bitmap_offset != 0 {
+                if entry.validity_bitmap_offset as usize != nullable_end {
+                    return Err(corrupt("invalid PAX validity bitmap offset"));
+                }
+                nullable_end += bitmap_stride;
+            }
+        }
+        let system_end = nullable_end + 4 * leaf.sys_array_stride();
+        if system_end > leaf.heap_lower()
+            || leaf.heap_lower() > leaf.heap_upper()
+            || leaf.heap_upper() > buf.len()
+        {
+            return Err(corrupt("invalid PAX system array or heap bounds"));
+        }
+        let mut values_end = system_end;
+        for entry in leaf.col_dir() {
+            let off = entry.value_offset as usize;
+            // Without a schema, a packed Bool array is the minimum possible value array.
+            let end = off
+                .checked_add(bitmap_stride)
+                .ok_or_else(|| corrupt("PAX column value offset overflow"))?;
+            if !off.is_multiple_of(COL_ALIGN) || off < values_end || end > leaf.heap_lower() {
+                return Err(corrupt("invalid PAX column value offset"));
+            }
+            values_end = end;
+        }
+        Ok(leaf)
     }
 
     #[inline]
@@ -1032,13 +1086,7 @@ impl<'a> PaxLeafMut<'a> {
     }
 
     pub fn open(buf: &'a mut [u8]) -> Result<Self> {
-        let hdr = PageHeader::read_from(buf, None)?;
-        if hdr.page_type != PageType::PaxLeaf {
-            return Err(Error::CorruptPage {
-                page_id: hdr.page_id,
-                reason: format!("expected PaxLeaf, got {:?}", hdr.page_type),
-            });
-        }
+        PaxLeafRef::new(buf)?;
         Ok(Self { buf })
     }
 
@@ -1523,7 +1571,7 @@ impl<'a> PaxLeafMut<'a> {
     /// OR a batch of committed `xmin` hint words into `xmin_committed_hint` and bump `max_commit_ts`.
     pub fn apply_xmin_hints(&mut self, hint_words: &[u64], max_commit_ts: u64) {
         let hints = self.xmin_hint_bitmap_mut();
-        debug_assert_eq!(hints.len(), hint_words.len());
+        assert_eq!(hints.len(), hint_words.len(), "hint bitmap length mismatch");
         for (dst, &src) in hints.iter_mut().zip(hint_words.iter()) {
             *dst |= src;
         }
