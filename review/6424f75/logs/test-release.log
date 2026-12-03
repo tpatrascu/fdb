@@ -1,0 +1,26 @@
+$ cargo test --locked --release --test concurrency_tests --test group_commit_tests --test recovery_tests
+     Running tests/concurrency_tests.rs (target/release/deps/concurrency_tests-06e0a876d601e3fd)
+test a_reader_keeps_all_snapshot_rows_during_leaf_splits ... ok
+test concurrent_unique_index_contention_and_indexed_htap ... ok
+test active_reader_blocks_drop_and_retained_batch_survives_page_reuse ... ok
+test concurrent_htap_oltp_writers_arrow_scans_and_dbsp_view ... ok
+test checkpoint_and_concurrent_commits_survive_reopen ... ok
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.17s
+     Running tests/group_commit_tests.rs (target/release/deps/group_commit_tests-0c4d9e9e387d4495)
+test group_commit_preserves_mvcc_prefix_visibility_and_diff_zset ... ok
+test group_commit_with_live_dbsp_views_and_exact_overflow_rejection ... ok
+test group_commit_disabled_runs_serial_sync_per_commit ... ok
+test group_commit_concurrent_with_ddl_view_registration_and_checkpoint ... ok
+test concurrent_durable_commits_batch_fdatasync_and_survive_crash_reopen ... ok
+test group_commit_sql_sessions_durable_concurrency ... ok
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.13s
+     Running tests/recovery_tests.rs (target/release/deps/recovery_tests-218182e57b1c1bbf)
+test redo_of_a_fixed_column_update_needs_no_additional_varlen_space ... ok
+test writable_database_is_exclusive_until_the_handle_closes ... ok
+test checkpoint_wal_can_restore_the_meta_page ... ok
+test recovering_at_the_split_frame_restores_the_new_root_and_existing_rows ... ok
+test crash_after_durable_drop_recovers_catalog_before_pages_are_reclaimed ... ok
+test recovery_preserves_checkpointed_free_pages_after_head_reuse ... ok
+test interrupted_free_list_relink_replays_from_wal ... ok
+test crash_recovery_redo_committed_and_undo_uncommitted_with_splits ... ok
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s

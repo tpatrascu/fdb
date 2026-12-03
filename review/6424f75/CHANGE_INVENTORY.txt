@@ -1,0 +1,25 @@
+ .claude/settings.local.json |   8 +
+ docs/ARCHITECTURE.md        |   8 +
+ docs/IMPLEMENTATION_PLAN.md |   2 +-
+ src/bin/pax-bench.rs        | 107 +++++-
+ src/db.rs                   | 209 ++++++++++--
+ src/dbsp/operator.rs        | 164 +++++++++
+ src/dbsp/view.rs            | 343 ++++++++++++++++++-
+ src/lib.rs                  |   1 +
+ src/mvcc/txn.rs             |  84 +++--
+ src/wal/manager.rs          | 814 ++++++++++++++++++++++++++++++++++++++++----
+ tests/group_commit_tests.rs | 757 ++++++++++++++++++++++++++++++++++++++++
+ tests/hint_sweeper_tests.rs |   1 +
+ 12 files changed, 2361 insertions(+), 137 deletions(-)
+A	.claude/settings.local.json
+M	docs/ARCHITECTURE.md
+M	docs/IMPLEMENTATION_PLAN.md
+M	src/bin/pax-bench.rs
+M	src/db.rs
+M	src/dbsp/operator.rs
+M	src/dbsp/view.rs
+M	src/lib.rs
+M	src/mvcc/txn.rs
+M	src/wal/manager.rs
+A	tests/group_commit_tests.rs
+M	tests/hint_sweeper_tests.rs

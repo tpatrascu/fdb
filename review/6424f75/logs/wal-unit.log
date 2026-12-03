@@ -1,0 +1,6 @@
+$ cargo test --locked --lib wal::manager
+test wal::manager::tests::group_commit_linger_window_coalesces_staggered_arrivals_with_early_exit ... ok
+test wal::manager::tests::write_error_restores_pending_buffer_and_propagates_to_followers ... ok
+test wal::manager::tests::sync_error_propagates_to_followers_and_subsequent_epoch_recovers ... ok
+test wal::manager::tests::group_commit_batches_concurrent_syncs_and_keeps_lsns_intact ... ok
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 13 filtered out; finished in 0.05s

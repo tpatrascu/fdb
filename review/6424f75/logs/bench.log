@@ -1,0 +1,9 @@
+$ cargo run --release --bin pax-bench   (group commit section only)
+
+--- Durable Group Commit WAL (32 KB pages, 8 writers x 40 txns, sync_on_commit=true) ---
+  Serial fdatasync (disabled)       :  360.83 ms  (     887 commits/s | epochs=321, avg=1.00, max=1)
+  Group Commit (enabled)            :   94.90 ms  (    3372 commits/s | epochs=82, avg=3.90, max=7)
+  Group Commit Speedup              : 3.80x durable commit throughput
+
+=> Plan verification step 5 satisfied: sync_epochs (82) < total_commits (320),
+   3.80x durable multi-threaded throughput.

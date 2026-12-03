@@ -1,0 +1,24 @@
+$ cargo test --release --test audit_probe_tests -- --nocapture --test-threads=1
+   (probes/audit_probe_tests.rs copied into the throwaway worktree as tests/)
+
+running 2 tests
+test probe_group_commit_lock_graph_stress ... PROBE B: commits=5904 overflow_rejections=1500,
+  wal=WalStats { records_appended: 17678, bytes_written: 66796161, write_flushes: 0,
+                 sync_epochs: 2220, synced_commits: 5906, max_commits_per_sync: 6,
+                 synced_waiters: 9572, piggybacked_waiters: 4793, fast_path_syncs: 2559,
+                 max_waiters_per_sync: 6 }
+ok
+test probe_linger_window_latency_for_a_lone_committer ... PROBE A: 5 lone durable commits
+  with max_delay_us=20000 took 107.61419ms
+ok
+
+test result: ok. 2 passed; 0 failed; finished in 5.16s
+
+PROBE A verdict  : CONFIRMS GC-07 -- ~21.5 ms per lone commit for a 20 ms linger window,
+                   i.e. max_delay_us is paid in full even with a single waiter and no
+                   in-flight fdatasync.
+PROBE B verdict  : NO deadlock over 5 s / 5904 commits while 2 threads continuously forced
+                   the serialized GroupByView exact-overflow fallback and a maintenance
+                   thread ran checkpoint() + vacuum() + register/drop view + view snapshots.
+                   All 1500 near-i64::MAX commits were rejected pre-WAL, and the live
+                   GroupByView matched a fresh snapshot_zset aggregation exactly.

@@ -1,0 +1,40 @@
+$ cargo build --locked --all-targets
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.12s
+
+$ cargo test --locked --all-targets
+     Running unittests src/lib.rs (target/debug/deps/fdb-8251dd82ca3b3b8d)
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+     Running unittests src/bin/fdb-sql.rs (target/debug/deps/fdb_sql-6d543ecafbdd08db)
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running unittests src/bin/pax-bench.rs (target/debug/deps/pax_bench-b1365359a10c1ce0)
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running unittests src/bin/pax-inspect.rs (target/debug/deps/pax_inspect-509815e4512ae826)
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running tests/concurrency_tests.rs (target/debug/deps/concurrency_tests-c64fabde7d5e0205)
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.23s
+     Running tests/dbsp_tests.rs (target/debug/deps/dbsp_tests-4d9e8201ffbfbe81)
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+     Running tests/group_commit_tests.rs (target/debug/deps/group_commit_tests-48e7f903a1daa07e)
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.21s
+     Running tests/hint_sweeper_tests.rs (target/debug/deps/hint_sweeper_tests-5468ea8498292125)
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+     Running tests/index_tests.rs (target/debug/deps/index_tests-972cf562aef1a4ed)
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.18s
+     Running tests/mvcc_tests.rs (target/debug/deps/mvcc_tests-8c4ba144ef616054)
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+     Running tests/pax_page_tests.rs (target/debug/deps/pax_page_tests-e8379730d382c021)
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+     Running tests/recovery_tests.rs (target/debug/deps/recovery_tests-68323977507bd910)
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.12s
+     Running tests/sql_index_tests.rs (target/debug/deps/sql_index_tests-0448462e5cf46986)
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
+     Running tests/sql_numeric_tests.rs (target/debug/deps/sql_numeric_tests-ffc25ab1ca63ca6d)
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+     Running tests/sql_query_tests.rs (target/debug/deps/sql_query_tests-1f941d4591e638e5)
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+     Running tests/sql_tests.rs (target/debug/deps/sql_tests-14e7c7595e29f588)
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+     Running tests/sql_transaction_tests.rs (target/debug/deps/sql_transaction_tests-b3d2c18bdf7d72c0)
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+     Running tests/vectorized_scan_tests.rs (target/debug/deps/vectorized_scan_tests-a1e633f75d9007f4)
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
