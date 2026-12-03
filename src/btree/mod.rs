@@ -34,7 +34,7 @@ use crate::page::btree_internal::{BTreeInternalMut, BTreeInternalRef};
 use crate::page::pax_leaf::{PaxLayout, PaxLeafMut, PaxLeafRef, bitmap_get};
 use crate::page::varlen::{VarKind, overflow_threshold, read_overflow_page};
 use crate::page::{PageBuf, PageHeader, PageType, stamp_page_checksum};
-use crate::storage::buffer_pool::BufferPool;
+use crate::storage::buffer_pool::{BufferPool, PageWriteGuard};
 use crate::types::{Lsn, PageId, Row, RowId, TableId, TableSchema, TxnId, Value, Weight};
 use crate::wal::record::WalRecord;
 
@@ -446,6 +446,65 @@ pub(crate) fn row_has_live_key(
     Ok(false)
 }
 
+/// Publish a compacted PAX leaf image and retire the overflow chains it abandons.
+///
+/// The image and the retirement of `freed_chain_heads` ride in one record, because neither
+/// half is safe alone: an image that installs without naming the chains it drops leaves them
+/// allocated with nothing referencing them and nothing able to reclaim them, and a retirement
+/// that installs without the image leaves the live leaf pointing at free pages.
+///
+/// The record is buffered rather than appended, since an ordinary `append` can spill the WAL
+/// buffer and fail *after* queuing — reporting that error while abandoning the publication
+/// would leave a queued image a later flush can still make durable. Instead the record is made
+/// durable first, so a failure leaves the live leaf and its chains untouched while the queued
+/// record stays consistent whenever it does reach the log, and only then is the compacted
+/// image published and the eager reclamation run.
+///
+/// A failure in that reclamation is an uncertain outcome the caller must surface without
+/// undoing the publication: the pages are retired in the log, so recovery returns them to the
+/// free list (a checkpoint before that happens is the one case that leaks them).
+fn publish_compacted_leaf(
+    bp: &BufferPool,
+    guard: &mut PageWriteGuard<'_>,
+    table_id: TableId,
+    page_id: PageId,
+    mut compacted: PageBuf,
+    freed_chain_heads: &[PageId],
+) -> Result<Lsn> {
+    let mut retired_overflow = Vec::new();
+    for &head in freed_chain_heads {
+        bp.collect_overflow_chain(head, &mut retired_overflow)?;
+    }
+    // Ascending and unique is the record encoding's contract.
+    retired_overflow.sort_unstable();
+    retired_overflow.dedup();
+    let lsn = bp.wal().append_buffered(
+        TxnId::NONE,
+        WalRecord::LeafCompaction {
+            table_id,
+            page_id,
+            image: compacted.as_slice().to_vec(),
+            retired_overflow: retired_overflow.clone(),
+        },
+    );
+    if !retired_overflow.is_empty() {
+        // Reclamation needs this record durable anyway (it frees pages the log must already
+        // describe as retired), so paying for it here costs no extra sync and keeps a WAL
+        // failure determinate. A compaction that retires nothing stays out of the sync path
+        // entirely rather than turning every vacuumed leaf into an `fdatasync`.
+        bp.wal().sync_up_to(lsn)?;
+    }
+    compacted.with_mut(|b| {
+        PageHeader::write_lsn(b, lsn);
+        stamp_page_checksum(b);
+    });
+    guard.replace_buf(compacted, lsn);
+    if !retired_overflow.is_empty() {
+        bp.free_pages(&retired_overflow, lsn)?;
+    }
+    Ok(lsn)
+}
+
 fn row_has_overflow(page_size: usize, schema: &TableSchema, values: &[Value]) -> bool {
     let ovf = overflow_threshold(page_size);
     schema.columns.iter().zip(values.iter()).any(|(col, val)| {
@@ -646,22 +705,14 @@ fn insert_row_under_smo_write(
                         Ok(())
                     })?;
                 }
-                let compact_lsn = bp.wal().append(
-                    TxnId::NONE,
-                    WalRecord::PageImage {
-                        page_id: leaf_id,
-                        image: compacted.as_slice().to_vec(),
-                    },
+                publish_compacted_leaf(
+                    bp,
+                    &mut guard,
+                    table.table_id,
+                    leaf_id,
+                    compacted,
+                    &freed_ovfs,
                 )?;
-                compacted.with_mut(|b| {
-                    PageHeader::write_lsn(b, compact_lsn);
-                    stamp_page_checksum(b);
-                });
-                guard.replace_buf(compacted, compact_lsn);
-
-                for ovf_pid in freed_ovfs {
-                    bp.free_overflow_chain(ovf_pid, compact_lsn)?;
-                }
 
                 // Retry insert after compaction!
                 let mut ovf = bp.overflow_store();
@@ -1202,22 +1253,14 @@ pub(crate) fn undo_row(
         }
         Ok(())
     })?;
-    let lsn = bp.wal().append(
-        TxnId::NONE,
-        WalRecord::PageImage {
-            page_id,
-            image: image.to_vec(),
-        },
+    publish_compacted_leaf(
+        bp,
+        &mut guard,
+        table.table_id,
+        page_id,
+        image,
+        &freed_overflows,
     )?;
-    image.with_mut(|buf| {
-        PageHeader::write_lsn(buf, lsn);
-        stamp_page_checksum(buf);
-    });
-    guard.replace_buf(image, lsn);
-    drop(guard);
-    for page_id in freed_overflows {
-        bp.free_overflow_chain(page_id, lsn)?;
-    }
     Ok(())
 }
 
@@ -1304,25 +1347,10 @@ pub(crate) fn vacuum_table_with_sweeper(
                 stats.pages_hinted += 1;
                 stats.hints_stamped += hint_plan.slots_hinted;
             }
-            let lsn = bp.wal().append(
-                TxnId::NONE,
-                WalRecord::PageImage {
-                    page_id: cur,
-                    image: compacted.as_slice().to_vec(),
-                },
-            )?;
-            compacted.with_mut(|b| {
-                PageHeader::write_lsn(b, lsn);
-                stamp_page_checksum(b);
-            });
-            guard.replace_buf(compacted, lsn);
+            publish_compacted_leaf(bp, &mut guard, table.table_id, cur, compacted, &freed_ovfs)?;
             drop(guard);
             stats.slots_reclaimed += reclaimed;
             stats.overflow_chains_freed += freed_ovfs.len();
-
-            for ovf in freed_ovfs {
-                bp.free_overflow_chain(ovf, lsn)?;
-            }
             stats.pages_compacted += 1;
         } else {
             let hint_plan = txn_mgr.plan_hint_stamps(&PaxLeafRef::new(&guard)?);

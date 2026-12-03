@@ -31,7 +31,7 @@ warning sites. Rustfmt exited 1 with 133 existing diff hunks.
 | S7 | Unassigned | ADR-3, roadmap 1. Approximate plans advertise exact maxima, and a public helper lacks coverage. Represent exactness explicitly, update compaction consumers and cover helper semantics. Test stale upper bounds after slot removal. | D, depends on F8 |
 | S8 | Unassigned | ADR-6, group-commit roadmap. Latest timestamp is already the published frontier. Re-run prefix and snapshot/diff tests. | Final verification, shares F3 |
 | S9 | Unassigned | ADR-2, roadmap 1. Full-table sweep uses a synthetic half-open upper bound and configuration behavior is undocumented. Use a full sibling walk and document/test effective config and scan-only inline stamping. | C; integrate after A/D if touching the tree |
-| N1 | New, High | ADR-4 and roadmap 1. Auto-spill can return an error after buffering an image that removes overflow references. Check immediate crash after the failed operation and a later WAL sync. If confirmed, make compaction publication and retirement recover together. | A |
+| N1 | New, High | ADR-4 and roadmap 1. Confirmed: an auto-spill error after buffering left the compacted image queued, so a later WAL sync published a leaf whose dropped overflow chains stayed allocated with nothing able to reclaim them. Leaf compaction now logs one `LeafCompaction` record carrying the image and the pages it retires, makes that record durable before replacing the live frame, and reclaims afterwards. | A |
 
 Batch A owns compaction and recovery (`src/btree/mod.rs`, `src/db.rs`,
 `src/wal/`, recovery tests, and buffer-pool reclamation if necessary). Its

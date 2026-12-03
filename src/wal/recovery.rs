@@ -166,6 +166,29 @@ pub fn recover(disk: &DiskManager, wal: &WalManager) -> Result<RecoveryResult> {
                 max_page_id_seen = max_page_id_seen.max(page_id.0.saturating_add(1));
                 continue;
             }
+            WalRecord::LeafCompaction {
+                table_id,
+                page_id,
+                image,
+                retired_overflow,
+            } => {
+                if apply_page_image(disk, &mut page_cache, *page_id, image, frame.lsn)? {
+                    dirty_pages.insert(*page_id);
+                    replayed += 1;
+                }
+                max_page_id_seen = max_page_id_seen.max(page_id.0.saturating_add(1));
+                // The record carries the chains the image stops referencing, so redo and
+                // reclamation can never disagree: pages the eager in-memory free already
+                // retired are recognized by their free-page header, and the rest are returned
+                // to the free list here instead of being stranded.
+                if frame.lsn > meta.lsn {
+                    for &ovf in retired_overflow {
+                        retired_pages.insert(ovf, (*table_id, frame.lsn));
+                        max_page_id_seen = max_page_id_seen.max(ovf.0.saturating_add(1));
+                    }
+                }
+                continue;
+            }
             WalRecord::DropTable {
                 table_id,
                 pages,

@@ -31,6 +31,7 @@ pub enum WalRecordType {
     IndexTreeSplit = 16,
     DropIndex = 17,
     IndexBuildBegin = 18,
+    LeafCompaction = 19,
 }
 
 impl WalRecordType {
@@ -54,6 +55,7 @@ impl WalRecordType {
             16 => Ok(WalRecordType::IndexTreeSplit),
             17 => Ok(WalRecordType::DropIndex),
             18 => Ok(WalRecordType::IndexBuildBegin),
+            19 => Ok(WalRecordType::LeafCompaction),
             _ => Err(Error::CorruptWal {
                 offset,
                 reason: format!("unknown WAL record type {v}"),
@@ -100,6 +102,21 @@ pub enum WalRecord {
     PageImage {
         page_id: PageId,
         image: Vec<u8>,
+    },
+    /// A compacted PAX leaf image together with every overflow page it stops referencing.
+    ///
+    /// Compaction drops the overflow references of the slots it reclaims, so the image and the
+    /// retirement of those chains have to reach the log as one record: an image that installs
+    /// without naming them leaves the pages allocated with nothing referencing them and nothing
+    /// able to reclaim them. `retired_overflow` enumerates whole chains (not just their heads),
+    /// because an eager in-memory reclamation overwrites the `next` links recovery would
+    /// otherwise have to walk.
+    LeafCompaction {
+        table_id: TableId,
+        page_id: PageId,
+        image: Vec<u8>,
+        /// Ascending and unique; the pages of the chains the image abandons.
+        retired_overflow: Vec<PageId>,
     },
     LeafSplit {
         left_page_id: PageId,
@@ -194,6 +211,7 @@ impl WalRecord {
             WalRecord::MarkDeleted { .. } => WalRecordType::MarkDeleted,
             WalRecord::ClearSlot { .. } => WalRecordType::ClearSlot,
             WalRecord::PageImage { .. } => WalRecordType::PageImage,
+            WalRecord::LeafCompaction { .. } => WalRecordType::LeafCompaction,
             WalRecord::LeafSplit { .. } => WalRecordType::LeafSplit,
             WalRecord::TreeSplit { .. } => WalRecordType::TreeSplit,
             WalRecord::UpdateColumns { .. } => WalRecordType::UpdateColumns,
@@ -217,6 +235,7 @@ impl WalRecord {
             WalRecord::MarkDeleted { .. } => "MarkDeleted",
             WalRecord::ClearSlot { .. } => "ClearSlot",
             WalRecord::PageImage { .. } => "PageImage",
+            WalRecord::LeafCompaction { .. } => "LeafCompaction",
             WalRecord::LeafSplit { .. } => "LeafSplit",
             WalRecord::TreeSplit { .. } => "TreeSplit",
             WalRecord::UpdateColumns { .. } => "UpdateColumns",
@@ -298,6 +317,17 @@ impl WalRecord {
             WalRecord::PageImage { page_id, image } => {
                 out.extend_from_slice(&page_id.0.to_le_bytes());
                 encode_bytes(image, out);
+            }
+            WalRecord::LeafCompaction {
+                table_id,
+                page_id,
+                image,
+                retired_overflow,
+            } => {
+                out.extend_from_slice(&table_id.0.to_le_bytes());
+                out.extend_from_slice(&page_id.0.to_le_bytes());
+                encode_bytes(image, out);
+                encode_drop_page_list(retired_overflow, out);
             }
             WalRecord::LeafSplit {
                 left_page_id,
@@ -505,6 +535,24 @@ impl WalRecord {
                 let page_id = PageId(read_u32(&mut input).map_err(map_err)?);
                 let image = decode_bytes(&mut input).map_err(map_err)?;
                 Ok(WalRecord::PageImage { page_id, image })
+            }
+            WalRecordType::LeafCompaction => {
+                let table_id = TableId(read_u32(&mut input).map_err(map_err)?);
+                let page_id = PageId(read_u32(&mut input).map_err(map_err)?);
+                let image = decode_bytes(&mut input).map_err(map_err)?;
+                let retired_overflow = decode_drop_page_list(input, offset)?;
+                if table_id.0 == 0 || page_id.is_none() {
+                    return Err(Error::CorruptWal {
+                        offset,
+                        reason: "missing compacted leaf owner or page id".into(),
+                    });
+                }
+                Ok(WalRecord::LeafCompaction {
+                    table_id,
+                    page_id,
+                    image,
+                    retired_overflow,
+                })
             }
             WalRecordType::LeafSplit => {
                 let left_page_id = PageId(read_u32(&mut input).map_err(map_err)?);
@@ -866,6 +914,28 @@ mod tests {
             let mut bytes = Vec::new();
             encode_wal_frame(Lsn(7), TxnId::NONE, &record, &mut bytes);
             assert_eq!(bytes[WAL_FRAME_HEADER_SIZE + 8 + catalog.len()], encoding);
+            let (decoded, end) = decode_wal_frame(&bytes, 0).unwrap().unwrap();
+            assert_eq!(decoded.record, record);
+            assert_eq!(end, bytes.len());
+        }
+    }
+
+    #[test]
+    fn leaf_compaction_round_trips_with_and_without_retired_chains() {
+        let image = vec![0xCD; 8192];
+        for retired_overflow in [
+            vec![],
+            vec![PageId(4), PageId(5), PageId(6)],
+            vec![PageId(3), PageId(u32::MAX - 1)],
+        ] {
+            let record = WalRecord::LeafCompaction {
+                table_id: TableId(3),
+                page_id: PageId(2),
+                image: image.clone(),
+                retired_overflow,
+            };
+            let mut bytes = Vec::new();
+            encode_wal_frame(Lsn(9), TxnId::NONE, &record, &mut bytes);
             let (decoded, end) = decode_wal_frame(&bytes, 0).unwrap().unwrap();
             assert_eq!(decoded.record, record);
             assert_eq!(end, bytes.len());

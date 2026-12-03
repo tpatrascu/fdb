@@ -595,8 +595,22 @@ impl BufferPool {
 
     /// Return an overflow chain to the free list after checking every page for pins.
     pub fn free_overflow_chain(&self, first_page: PageId, lsn: Lsn) -> Result<()> {
-        let mut state = self.state.lock().unwrap();
         let mut pages = Vec::new();
+        self.collect_overflow_chain(first_page, &mut pages)?;
+        self.free_pages(&pages, lsn)
+    }
+
+    /// Append every page of the chain starting at `first_page` to `out`.
+    ///
+    /// A caller that logs the chain's retirement needs the whole list up front: reclamation
+    /// reformats each page as a free-list entry, so the `next` links are gone by the time
+    /// recovery would want to walk them.
+    pub(crate) fn collect_overflow_chain(
+        &self,
+        first_page: PageId,
+        out: &mut Vec<PageId>,
+    ) -> Result<()> {
+        let state = self.state.lock().unwrap();
         let mut seen = HashSet::new();
         let mut cur = first_page;
         while !cur.is_none() {
@@ -606,8 +620,8 @@ impl BufferPool {
                     reason: "cycle detected in overflow page chain".into(),
                 });
             }
-            // Avoid taking a data latch on a page already pinned by the caller
-            // and keep new pins out of the entire chain until it is reclaimed.
+            // A pinned page cannot be retired, so reject the chain before latching it: the
+            // pin holder may be the one blocking on this page's data latch.
             self.ensure_unpinned(&state, cur)?;
             let next = if let Some(&fid) = state.page_table.get(&cur) {
                 let data = self.frames[fid].data.read().unwrap();
@@ -616,10 +630,10 @@ impl BufferPool {
                 let data = self.disk.read_page(cur)?;
                 read_overflow_page(&data, cur)?.0
             };
-            pages.push(cur);
+            out.push(cur);
             cur = next;
         }
-        self.reclaim_pages_locked(&mut state, &pages, lsn)
+        Ok(())
     }
 
     /// Create an `OverflowReader` / `OverflowWriter` adapter backed by this buffer pool.

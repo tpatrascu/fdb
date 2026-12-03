@@ -52,6 +52,51 @@ Baseline `627418e`. See [the plan](REMEDIATION_PLAN.md) and the shared
 | S7 | Unassigned | VERIFIED | MVCC | F8 | Exact maximum and public helper contract. |
 | S8 | Unassigned | ALREADY_RESOLVED | Integration | F3 | Published frontier implemented at HEAD. |
 | S9 | Unassigned | VERIFIED | Explicit sweep and config | F9 | Complete traversal and effective config docs. |
-| N1 | New, High | PENDING | Compaction recovery | F1 | Confirm queued image survives a failed spill and can strand overflow pages. |
+| N1 | New, High | VERIFIED | Compaction recovery | F1 | Confirmed and fixed: queued image survived a failed spill and stranded the chain it dropped. |
 
-Integrated the buffer and MVCC worktree patches into the main working tree. Integrated validation passed 168 all-target debug tests, the locked build, Clippy, and all 6 release concurrency tests. Clippy retains the 10 baseline warning sites. Repository-wide rustfmt reports 132 existing hunks versus 133 at baseline. The changes pass git diff --check. The compaction worktree contains no patch after its agent encountered an automatic security review error. N1 still needs implementation and verification. The S7 public Rust field now uses `Option<u64>`.
+Integrated the buffer and MVCC worktree patches into the main working tree. Integrated validation passed 168 all-target debug tests, the locked build, Clippy, and all 6 release concurrency tests. Clippy retains the 10 baseline warning sites. Repository-wide rustfmt reports 132 existing hunks versus 133 at baseline. The changes pass git diff --check. The compaction worktree contains no patch after its agent encountered an automatic security review error. The S7 public Rust field now uses `Option<u64>`.
+
+## N1: compaction publication and overflow retirement
+
+Reproduced first. A compaction image is logged with `WalManager::append`, which buffers the
+record before spilling, so a spill error returned *after* queuing abandoned the publication
+while leaving an image a later flush could still make durable. Recovery then installed a leaf
+that no longer referenced the chains the dead slots owned, while the eager reclamation never
+ran: `recover_free_list` only retires pages a drop record or an abandoned index build names, so
+those pages stayed allocated with nothing referencing them and nothing able to reclaim them.
+The new regression fails on the original code with three stranded overflow pages (9 allocated
+versus 6).
+
+Remediation covers all three PAX leaf compaction sites (`insert_row_under_smo_write`,
+`undo_row`, `vacuum_table_with_sweeper`), which now share `btree::publish_compacted_leaf`:
+
+- One new WAL record, `LeafCompaction` (type 19), carries the compacted image *and* every
+  overflow page the image stops referencing. Whole chains are enumerated (not just their
+  heads) because reclamation reformats each page as a free-list entry, destroying the `next`
+  links recovery would otherwise walk. Recovery installs the image and feeds the named pages
+  into the existing `recover_free_list` retirement path.
+- The record is buffered (`append_buffered`, no I/O) and made durable *before* the live frame
+  is replaced, so a WAL failure is determinate: the live leaf and its chains are untouched, and
+  whenever the queued record does reach the log it still carries both halves. The sync is not
+  an extra one — reclamation already required it — and a compaction that retires nothing skips
+  it entirely rather than turning every vacuumed leaf into an `fdatasync`.
+- Chains are walked (and pin-checked) before anything is logged, so `PagePinned` and read
+  errors also stay determinate.
+
+Residual, documented at the call site: if the data-file free-page write fails after a durable
+publication, the pages are retired in the log and recovery reclaims them, but a checkpoint
+before that leaks them. No page format change; the WAL gains one record type.
+
+| Check | Result |
+| --- | --- |
+| `cargo build --locked` | Passed |
+| `cargo test --locked --all-targets` | Passed: 170 tests (168 baseline + 2 new) |
+| `cargo test --locked --release --test concurrency_tests` | Passed: 6 tests |
+| `cargo clippy --locked --all-targets` | Passed; 10 baseline warning sites, none in new code |
+| `cargo fmt --all -- --check` | 132 hunks, identical to baseline |
+| `git diff --check` | Passed |
+
+New tests: `failed_compaction_spill_cannot_strand_the_overflow_pages_its_image_drops` (fails on
+the original code) and `leaf_compaction_round_trips_with_and_without_retired_chains`. The F1
+regression `failed_compaction_wal_append_preserves_slots_deletes_and_overflow_chains` passes
+unchanged, so a failed compaction still leaves live pages, deletes and chains intact.

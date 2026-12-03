@@ -3493,6 +3493,77 @@ mod tests {
     }
 
     #[test]
+    fn failed_compaction_spill_cannot_strand_the_overflow_pages_its_image_drops() {
+        let dir = std::env::temp_dir().join(format!("fdb_strand_ovf_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg = DbConfig {
+            page_size: 8192,
+            hint_sweeper: HintSweeperConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            group_commit: GroupCommitConfig {
+                // Every page image crosses the spill threshold, so the compaction itself
+                // is the operation whose write fails.
+                auto_flush_bytes: 4096,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let db = Database::open(&dir, cfg.clone()).unwrap();
+        let tid = db
+            .create_table(
+                "t",
+                vec![ColumnDef::new("memo", crate::DataType::VarChar, false)],
+            )
+            .unwrap();
+        let mut txn = db.begin_txn();
+        let rid = txn
+            .insert(tid, vec![Value::VarChar("x".repeat(cfg.page_size * 2))])
+            .unwrap();
+        txn.commit().unwrap();
+        db.checkpoint().unwrap();
+        let allocated = db.stats().total_pages_allocated;
+
+        let mut txn = db.begin_txn();
+        txn.delete(tid, rid).unwrap();
+        txn.commit().unwrap();
+
+        // The vacuum's compacted image drops the dead row's overflow references.
+        *db.wal.test_write_hook.lock().unwrap() = Some(Box::new(|| {
+            Err(std::io::Error::from(std::io::ErrorKind::StorageFull))
+        }));
+        assert!(matches!(db.vacuum(tid), Err(Error::Io(_))));
+
+        // Flush whatever the failed vacuum left queued, then crash without a checkpoint.
+        let mut txn = db.begin_txn();
+        txn.insert(tid, vec![Value::VarChar("small".into())])
+            .unwrap();
+        txn.commit().unwrap();
+        drop(db);
+
+        // Recovery installs the compacted leaf, so it must retire the chain that image
+        // abandons: three overflow pages that nothing references have to come back as
+        // free pages rather than staying allocated forever.
+        let reopened = Database::open(&dir, cfg).unwrap();
+        let txn = reopened.begin_txn();
+        assert!(txn.get(tid, rid).unwrap().is_none());
+        drop(txn);
+        for name in ["first", "second", "third"] {
+            reopened
+                .create_table(
+                    name,
+                    vec![ColumnDef::new("n", crate::DataType::Int64, false)],
+                )
+                .unwrap();
+        }
+        assert_eq!(reopened.stats().total_pages_allocated, allocated);
+        reopened.checkpoint().unwrap();
+        drop(reopened);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn failed_catalog_wal_write_keeps_its_published_index_pages() {
         for sync_failure in [false, true] {
             let dir = std::env::temp_dir().join(format!(
