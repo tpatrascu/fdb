@@ -288,3 +288,83 @@ fn failed_version_append_cannot_commit_a_deletion() {
     drop(db);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn vacuum_reclaims_versions_with_missing_transaction_statuses() {
+    use fdb::page::meta::CatalogData;
+    use fdb::page::pax_leaf::{NoOverflowWriter, PaxLeafMut};
+    use fdb::storage::disk::DiskManager;
+    use fdb::{HintSweeperConfig, PageId, RowId};
+    use std::sync::Arc;
+
+    let dir = test_dir("vacuum_missing_txn_status");
+    let config = DbConfig {
+        hint_sweeper: HintSweeperConfig {
+            enabled: false,
+            quiet_read_stamping: false,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let db = Arc::new(Database::open(&dir, config.clone()).unwrap());
+    let tid = db
+        .create_table("t", vec![ColumnDef::new("v", DataType::Int64, false)])
+        .unwrap();
+    let mut writer = db.begin_txn();
+    let live_rid = writer.insert(tid, vec![Value::Int64(7)]).unwrap();
+    writer.commit().unwrap();
+    let readonly = db.begin_owned_txn();
+    let missing = readonly.txn_id();
+    readonly.finish_readonly().unwrap();
+    db.checkpoint().unwrap();
+    drop(db);
+
+    // Model a retained version and delete marker for a transaction without an outcome.
+    // The ID has already been issued, so later snapshots cannot alias those references.
+    let (disk, _) = DiskManager::open_or_create(dir.join("data.pax"), config.page_size).unwrap();
+    let catalog = CatalogData::read_from(&disk.read_page(PageId::CATALOG).unwrap()).unwrap();
+    let table = &catalog.tables[0];
+    let orphan_rid = RowId(live_rid.0 + 1);
+    let mut leaf_page = disk.read_page(table.root_page_id).unwrap();
+    leaf_page.with_mut(|bytes| {
+        let mut leaf = PaxLeafMut::open(bytes).unwrap();
+        leaf.mark_deleted(0, missing);
+        leaf.insert_row(
+            &table.schema,
+            orphan_rid,
+            missing,
+            1,
+            &[Value::Int64(9)],
+            &mut NoOverflowWriter,
+        )
+        .unwrap();
+    });
+    disk.write_page(table.root_page_id, &mut leaf_page).unwrap();
+    disk.sync().unwrap();
+    drop(disk);
+
+    let db = Database::open(&dir, config.clone()).unwrap();
+    {
+        let reader = db.begin_txn();
+        assert!(reader.txn_id() > missing);
+        assert!(reader.get(tid, live_rid).unwrap().is_some());
+        assert!(reader.get(tid, orphan_rid).unwrap().is_none());
+    }
+    let vacuum = db.vacuum(tid).unwrap();
+    assert_eq!(vacuum.slots_reclaimed, 1);
+    assert_eq!(vacuum.pages_compacted, 1);
+    db.checkpoint().unwrap();
+    drop(db);
+
+    let db = Database::open(&dir, config).unwrap();
+    let reader = db.begin_txn();
+    let fast_path_hits = db.stats().visibility_fast_path_hits;
+    let batches = reader.scan_all_arrow(tid, None).unwrap();
+    assert_eq!(batches.iter().map(|b| b.visible_count()).sum::<usize>(), 1);
+    assert_eq!(db.stats().visibility_fast_path_hits, fast_path_hits + 1);
+    assert!(reader.get(tid, live_rid).unwrap().is_some());
+    assert!(reader.get(tid, orphan_rid).unwrap().is_none());
+    drop(reader);
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}

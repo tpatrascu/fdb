@@ -252,7 +252,16 @@ pub(crate) fn collect_leaves_locked(
     if range.start >= range.end {
         return Ok(Vec::new());
     }
-    let (start_leaf, _) = descend_to_leaf(bp, table, range.start)?;
+    collect_leaf_chain_locked(bp, table, range.start, Some(range.end))
+}
+
+fn collect_leaf_chain_locked(
+    bp: &BufferPool,
+    table: &TableHandle,
+    start: RowId,
+    end: Option<RowId>,
+) -> Result<Vec<PageId>> {
+    let (start_leaf, _) = descend_to_leaf(bp, table, start)?;
     let mut leaves = Vec::new();
     let mut cur = start_leaf;
     let mut hops = 0usize;
@@ -266,7 +275,7 @@ pub(crate) fn collect_leaves_locked(
         }
         let guard = bp.fetch_read(cur)?;
         let leaf = PaxLeafRef::new(&guard)?;
-        if leaf.min_key() >= range.end {
+        if end.is_some_and(|end| leaf.min_key() >= end) {
             break;
         }
         leaves.push(cur);
@@ -630,9 +639,9 @@ fn insert_row_under_smo_write(
                     true,
                     Lsn::ZERO,
                 )?;
-                if hint_plan.all_slots_committed {
+                if let Some(exact_max_commit_ts) = hint_plan.exact_max_commit_ts {
                     compacted.with_mut(|b| -> Result<()> {
-                        PaxLeafMut::open(b)?.set_max_commit_ts(hint_plan.exact_max_commit_ts);
+                        PaxLeafMut::open(b)?.set_max_commit_ts(exact_max_commit_ts);
                         stamp_page_checksum(b);
                         Ok(())
                     })?;
@@ -1284,9 +1293,9 @@ pub(crate) fn vacuum_table_with_sweeper(
                 true,
                 Lsn::ZERO,
             )?;
-            if hint_plan.all_slots_committed {
+            if let Some(exact_max_commit_ts) = hint_plan.exact_max_commit_ts {
                 compacted.with_mut(|b| -> Result<()> {
-                    PaxLeafMut::open(b)?.set_max_commit_ts(hint_plan.exact_max_commit_ts);
+                    PaxLeafMut::open(b)?.set_max_commit_ts(exact_max_commit_ts);
                     stamp_page_checksum(b);
                     Ok(())
                 })?;
@@ -1353,7 +1362,7 @@ pub fn sweep_table_hints(
 ) -> Result<HintSweepResult> {
     let _smo = table.smo_lock.read().unwrap();
     table.ensure_structure_ready()?;
-    let leaf_ids = collect_leaves_locked(bp, table, RowId(0)..RowId(u64::MAX))?;
+    let leaf_ids = collect_leaf_chain_locked(bp, table, RowId(0), None)?;
     let mut res = HintSweepResult::default();
 
     for leaf_id in leaf_ids {
@@ -1487,6 +1496,55 @@ mod tests {
     use crate::wal::manager::WalManager;
     use std::collections::HashMap;
     use std::sync::Arc;
+
+    #[test]
+    fn explicit_hint_sweep_walks_the_terminal_fence() {
+        let dir =
+            std::env::temp_dir().join(format!("fdb_terminal_hint_leaf_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (disk, _) = DiskManager::open_or_create(dir.join("data.pax"), 8192).unwrap();
+        let wal = Arc::new(WalManager::open_or_create(dir.join("wal.log"), false).unwrap());
+        let bp = BufferPool::new(16, Arc::new(disk), Arc::clone(&wal));
+        let manager = TxnManager::new(TxnId(1), 1, HashMap::new());
+        let schema = TableSchema {
+            table_id: TableId(1),
+            name: "t".into(),
+            version: 1,
+            columns: vec![ColumnDef::new("v", DataType::Int64, false)],
+        };
+        let root = init_empty_table_root(&bp, &schema, 32).unwrap();
+        let table = TableHandle::new(schema.clone(), root, RowId(1), 32);
+        let bound = RowId(u64::MAX);
+        // Build an on-page leaf at the sentinel to distinguish a complete
+        // structural traversal from one limited by a row scan's upper bound.
+        let snapshot = manager.begin();
+        bp.fetch_write(root).unwrap().with_mut(|bytes| {
+            let mut leaf = PaxLeafMut::open(bytes).unwrap();
+            leaf.set_min_key(bound);
+            leaf.insert_row(
+                &schema,
+                bound,
+                snapshot.own_txn_id,
+                1,
+                &[Value::Int64(7)],
+                &mut NoOverflowWriter,
+            )
+            .unwrap();
+        });
+        manager.commit(snapshot.own_txn_id, &wal).unwrap();
+
+        assert!(
+            collect_leaves_in_range(&bp, &table, RowId(0)..bound)
+                .unwrap()
+                .is_empty()
+        );
+        let result = sweep_table_hints(&bp, &manager, &table, None).unwrap();
+        assert_eq!((result.pages_scanned, result.slots_hinted), (1, 1));
+        drop(bp);
+        drop(wal);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn explicit_hint_sweep_rejects_failed_structure_without_touching_pages() {

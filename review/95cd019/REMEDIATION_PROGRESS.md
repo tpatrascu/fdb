@@ -35,3 +35,23 @@ Combined validation:
 | `git diff --check` | Passed |
 
 F8's PAX suite also passed in release mode in its isolated validation. No persisted page or WAL format changes. `HintSweeper::start` now returns `Result`, and `HintSweeperStats` exposes `explicit_pages_hinted`.
+
+## Supplemental remediation
+
+Baseline `627418e`. See [the plan](REMEDIATION_PLAN.md) and the shared
+[verification matrix](../VERIFICATION_MATRIX.md) for the active supplemental pass.
+
+| ID | Severity | Status | Owner | Dependency | Evidence / remaining work |
+| --- | --- | --- | --- | --- | --- |
+| S1 | Unassigned | VERIFIED | Buffer pool | F1 | Guard watermark can regress. |
+| S2 | Unassigned | VERIFIED | Buffer pool | F8 | Validate quiet stamp before dirtying. |
+| S3 | Unassigned | VERIFIED | MVCC | F1 | Missing status differs from visibility classification. |
+| S4 | Unassigned | VERIFIED | Sweeper lifecycle | — | Poisoned queue shutdown. |
+| S5 | Unassigned | VERIFIED | Buffer pool | F2 | Preserve demand eviction headroom. |
+| S6 | Unassigned | VERIFIED | Buffer pool | F2 | Filter non-leaves before write latching. |
+| S7 | Unassigned | VERIFIED | MVCC | F8 | Exact maximum and public helper contract. |
+| S8 | Unassigned | ALREADY_RESOLVED | Integration | F3 | Published frontier implemented at HEAD. |
+| S9 | Unassigned | VERIFIED | Explicit sweep and config | F9 | Complete traversal and effective config docs. |
+| N1 | New, High | PENDING | Compaction recovery | F1 | Confirm queued image survives a failed spill and can strand overflow pages. |
+
+Integrated the buffer and MVCC worktree patches into the main working tree. Integrated validation passed 168 all-target debug tests, the locked build, Clippy, and all 6 release concurrency tests. Clippy retains the 10 baseline warning sites. Repository-wide rustfmt reports 132 existing hunks versus 133 at baseline. The changes pass git diff --check. The compaction worktree contains no patch after its agent encountered an automatic security review error. N1 still needs implementation and verification. The S7 public Rust field now uses `Option<u64>`.

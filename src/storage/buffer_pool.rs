@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use arrow_buffer::Buffer;
 
 use crate::error::{Error, Result};
-use crate::page::pax_leaf::{OverflowReader, OverflowWriter};
+use crate::page::pax_leaf::{OverflowReader, OverflowWriter, PaxLeafMut};
 use crate::page::varlen::{overflow_page_capacity, read_overflow_page, write_overflow_page};
 use crate::page::{PageBuf, PageHeader, PageType, stamp_page_checksum};
 use crate::storage::disk::DiskManager;
@@ -166,15 +166,16 @@ impl BufferPool {
             Lsn::ZERO
         };
 
-        {
-            let mut guard = self.frames[fid].data.write().unwrap();
-            *guard = loaded;
-        }
-        self.frames[fid].page_id.store(page_id.0, Ordering::Release);
-        self.frames[fid].pin_count.store(1, Ordering::Release);
-        self.frames[fid].dirty.store(!load_from_disk, Ordering::Release);
-        self.frames[fid].ref_bit.store(true, Ordering::Release);
-        self.frames[fid].lsn.store(lsn.0, Ordering::Release);
+        let frame = &self.frames[fid];
+        let mut data = frame.data.write().unwrap();
+        *data = loaded;
+        // Flush-all snapshots can outlive an eviction. Publish the contents
+        // and frame identity under the same latch used to recheck those snapshots.
+        frame.page_id.store(page_id.0, Ordering::Release);
+        frame.pin_count.store(1, Ordering::Release);
+        frame.dirty.store(!load_from_disk, Ordering::Release);
+        frame.ref_bit.store(true, Ordering::Release);
+        frame.lsn.store(lsn.0, Ordering::Release);
         st.page_table.insert(page_id, fid);
 
         Ok(fid)
@@ -182,6 +183,10 @@ impl BufferPool {
 
     fn flush_victim(&self, fid: usize, page_id: PageId) -> Result<()> {
         let frame = &self.frames[fid];
+        // The pool state lock prevents new hint latches while choosing and
+        // replacing a victim. An in-flight stamp on an initially clean frame
+        // can be discarded with the old buffer. A dirty victim is written
+        // only after acquiring its latch and observing its WAL watermark.
         if frame.dirty.load(Ordering::Acquire) {
             let mut page = frame.data.write().unwrap();
             self.wal
@@ -239,6 +244,7 @@ impl BufferPool {
             pool: self,
             frame_id: fid,
             guard,
+            pinned: true,
         })
     }
 
@@ -248,16 +254,37 @@ impl BufferPool {
     /// blocking) if the page is not resident, is pinned by any other reader/writer, or its frame
     /// latch is currently held (e.g. by `flush_all` or a writer).
     pub fn try_fetch_write_if_quiet(&self, page_id: PageId) -> Option<PageWriteGuard<'_>> {
-        self.try_fetch_quiet(page_id, false)
+        self.try_fetch_quiet(page_id, false, true)
     }
 
     /// Acquire a quiet resident PAX leaf without ever pinning non-leaf pages. Stale
     /// sweeper candidates may have been recycled as overflow pages being reclaimed.
     pub fn try_fetch_leaf_write_if_quiet(&self, page_id: PageId) -> Option<PageWriteGuard<'_>> {
-        self.try_fetch_quiet(page_id, true)
+        self.try_fetch_quiet(page_id, true, true)
     }
 
-    fn try_fetch_quiet(&self, page_id: PageId, leaf_only: bool) -> Option<PageWriteGuard<'_>> {
+    /// Inspect or stamp optional WAL-free hints under a frame latch without
+    /// competing with ordinary pins for eviction capacity.
+    ///
+    /// The callback may inspect the leaf and its transaction statuses and stamp
+    /// hints. It must not perform I/O or call into the pool. Eviction takes the
+    /// frame latch while holding pool state and can discard optional hints if it
+    /// selected a frame while it was still marked clean.
+    pub(crate) fn with_quiet_leaf_for_hint<R>(
+        &self,
+        page_id: PageId,
+        f: impl FnOnce(&mut PageWriteGuard<'_>) -> R,
+    ) -> Option<R> {
+        let mut guard = self.try_fetch_quiet(page_id, true, false)?;
+        Some(f(&mut guard))
+    }
+
+    fn try_fetch_quiet(
+        &self,
+        page_id: PageId,
+        leaf_only: bool,
+        pinned: bool,
+    ) -> Option<PageWriteGuard<'_>> {
         let st = self.state.try_lock().ok()?;
         let &fid = st.page_table.get(&page_id)?;
         let frame = &self.frames[fid];
@@ -266,36 +293,63 @@ impl BufferPool {
         }
         // Only try-lock while holding PoolState: blocking here would invert the
         // frame/PoolState lock order used by overflow allocation and reclamation.
-        let guard = frame.data.try_write().ok()?;
-        if leaf_only
-            && PageHeader::read_from(&guard, Some(page_id)).ok()?.page_type != PageType::PaxLeaf
-        {
+        // Probe with a shared latch first so stale candidates never take an
+        // exclusive latch on another page type. PoolState prevents frame reuse
+        // or a new pin between this check and the write latch acquisition.
+        if leaf_only && !Self::is_resident_leaf(frame, page_id) {
             return None;
         }
-        frame.pin_count.fetch_add(1, Ordering::AcqRel);
+        let guard = frame.data.try_write().ok()?;
+        if pinned {
+            frame.pin_count.fetch_add(1, Ordering::AcqRel);
+        }
         Some(PageWriteGuard {
             pool: self,
             frame_id: fid,
             guard,
+            pinned,
+        })
+    }
+
+    fn is_resident_leaf(frame: &Frame, page_id: PageId) -> bool {
+        frame.data.try_read().is_ok_and(|data| {
+            PageHeader::read_from(&data, Some(page_id))
+                .is_ok_and(|hdr| hdr.page_type == PageType::PaxLeaf)
         })
     }
 
     /// Sample up to `max_count` currently-resident `PageId`s starting from `*cursor`, advancing
     /// `*cursor` clock-style across buffer pool frames without holding `PoolState` across I/O.
     pub fn sample_resident_pages(&self, cursor: &mut usize, max_count: usize) -> Vec<PageId> {
+        self.sample_resident(cursor, max_count, false)
+    }
+
+    pub(crate) fn sample_resident_leaf_pages(
+        &self,
+        cursor: &mut usize,
+        max_count: usize,
+    ) -> Vec<PageId> {
+        self.sample_resident(cursor, max_count, true)
+    }
+
+    fn sample_resident(
+        &self,
+        cursor: &mut usize,
+        max_count: usize,
+        leaf_only: bool,
+    ) -> Vec<PageId> {
         let n = self.frames.len();
-        if n == 0 || max_count == 0 {
-            return Vec::new();
-        }
         let scan_len = max_count.min(n);
         let mut out = Vec::with_capacity(scan_len);
         for _ in 0..scan_len {
             let idx = *cursor % n;
             *cursor = (idx + 1) % n;
-            let raw = self.frames[idx].page_id.load(Ordering::Acquire);
+            let frame = &self.frames[idx];
+            let raw = frame.page_id.load(Ordering::Acquire);
             if raw != INVALID_PAGE_RAW
                 && raw >= 2
-                && self.frames[idx].pin_count.load(Ordering::Acquire) == 0
+                && frame.pin_count.load(Ordering::Acquire) == 0
+                && (!leaf_only || Self::is_resident_leaf(frame, PageId(raw)))
             {
                 out.push(PageId(raw));
             }
@@ -312,6 +366,7 @@ impl BufferPool {
             pool: self,
             frame_id: fid,
             guard,
+            pinned: true,
         })
     }
 
@@ -342,7 +397,8 @@ impl BufferPool {
                     st.page_table.remove(&old_pid);
                     self.evictions.fetch_add(1, Ordering::Relaxed);
                 }
-                *frame.data.write().unwrap() = new_buf;
+                let mut data = frame.data.write().unwrap();
+                *data = new_buf;
                 frame.lsn.store(lsn.0, Ordering::Release);
                 frame.dirty.store(true, Ordering::Release);
                 frame.page_id.store(page_id.0, Ordering::Release);
@@ -353,10 +409,11 @@ impl BufferPool {
         };
 
         {
-            let mut guard = self.frames[fid].data.write().unwrap();
+            let frame = &self.frames[fid];
+            let mut guard = frame.data.write().unwrap();
             *guard = new_buf;
-            self.frames[fid].lsn.store(lsn.0, Ordering::Release);
-            self.frames[fid].dirty.store(true, Ordering::Release);
+            frame.lsn.fetch_max(lsn.0, Ordering::AcqRel);
+            frame.dirty.store(true, Ordering::Release);
         }
         self.frames[fid].pin_count.fetch_sub(1, Ordering::AcqRel);
         Ok(())
@@ -604,6 +661,7 @@ pub struct PageWriteGuard<'a> {
     pool: &'a BufferPool,
     frame_id: usize,
     guard: RwLockWriteGuard<'a, PageBuf>,
+    pinned: bool,
 }
 
 impl<'a> PageWriteGuard<'a> {
@@ -621,31 +679,51 @@ impl<'a> PageWriteGuard<'a> {
         } else {
             self.pool.inplace_mutations.fetch_add(1, Ordering::Relaxed);
         }
-        self.pool.frames[self.frame_id]
-            .dirty
-            .store(true, Ordering::Release);
+        self.mark_dirty();
         res
     }
 
     /// Mutate the pinned page bytes in-place ONLY if uniquely owned (no active Arrow snapshot
     /// shares this buffer). Returns `None` without copying or dirtying the frame when shared.
     ///
-    /// Used by WAL-free hint-bit stamping so quiet/background updates never trigger CoW clones
-    /// and never skew OLTP `inplace_mutations` / `cow_clones` counters.
+    /// An executed callback marks the frame dirty because it may have changed
+    /// bytes regardless of its return value. Does not increment the OLTP
+    /// `inplace_mutations` or `cow_clones` counters.
     pub fn try_with_mut_inplace<R>(&mut self, f: impl FnOnce(&mut [u8]) -> R) -> Option<R> {
         let res = self.guard.try_with_mut_inplace(f)?;
-        self.pool.frames[self.frame_id]
-            .dirty
-            .store(true, Ordering::Release);
+        self.mark_dirty();
         Some(res)
     }
 
-    /// Update the frame's tracked LSN (also writing it into the page header).
+    /// Validate before changing any bytes. Only a successful stamp dirties the
+    /// frame and installs its WAL dependency, while the latch is still held.
+    pub(crate) fn try_apply_xmin_hints(
+        &mut self,
+        hint_words: &[u64],
+        max_commit_ts: u64,
+        max_commit_lsn: Lsn,
+    ) -> Option<Result<()>> {
+        let result = self.guard.try_with_mut_inplace(|bytes| {
+            PaxLeafMut::open(bytes)?.apply_xmin_hints(hint_words, max_commit_ts);
+            Ok(())
+        })?;
+        if result.is_ok() {
+            self.bump_wal_lsn(max_commit_lsn);
+            self.mark_dirty();
+        }
+        Some(result)
+    }
+
+    fn mark_dirty(&self) {
+        self.pool.frames[self.frame_id]
+            .dirty
+            .store(true, Ordering::Release);
+    }
+
+    /// Set the page header's redo LSN and retain any newer frame WAL dependency.
     pub fn set_lsn(&mut self, lsn: Lsn) {
         self.with_mut(|b| PageHeader::write_lsn(b, lsn));
-        self.pool.frames[self.frame_id]
-            .lsn
-            .store(lsn.0, Ordering::Release);
+        self.bump_wal_lsn(lsn);
     }
 
     /// Advance only the in-memory frame WAL LSN watermark (`max(frame.lsn, lsn)`) without
@@ -665,12 +743,8 @@ impl<'a> PageWriteGuard<'a> {
     /// Replace the entire `PageBuf` while holding the exclusive latch.
     pub fn replace_buf(&mut self, buf: PageBuf, lsn: Lsn) {
         *self.guard = buf;
-        self.pool.frames[self.frame_id]
-            .lsn
-            .store(lsn.0, Ordering::Release);
-        self.pool.frames[self.frame_id]
-            .dirty
-            .store(true, Ordering::Release);
+        self.bump_wal_lsn(lsn);
+        self.mark_dirty();
     }
 }
 
@@ -684,9 +758,11 @@ impl Deref for PageWriteGuard<'_> {
 
 impl Drop for PageWriteGuard<'_> {
     fn drop(&mut self) {
-        self.pool.frames[self.frame_id]
-            .pin_count
-            .fetch_sub(1, Ordering::AcqRel);
+        if self.pinned {
+            self.pool.frames[self.frame_id]
+                .pin_count
+                .fetch_sub(1, Ordering::AcqRel);
+        }
     }
 }
 
@@ -710,7 +786,26 @@ impl OverflowWriter for BufferPoolOverflow<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::page::PageType;
+    use crate::btree::init_empty_table_root;
+    use crate::types::{ColumnDef, DataType, TableSchema, TxnId};
+
+    fn test_leaf_schema() -> TableSchema {
+        TableSchema {
+            table_id: TableId(1),
+            name: "t".into(),
+            version: 1,
+            columns: vec![ColumnDef::new("v", DataType::Int64, false)],
+        }
+    }
+
+    fn test_pool(name: &str) -> (std::path::PathBuf, BufferPool) {
+        let dir = std::env::temp_dir().join(format!("fdb_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (disk, _) = DiskManager::open_or_create(dir.join("data.pax"), 8192).unwrap();
+        let wal = WalManager::open_or_create(dir.join("wal.log"), true).unwrap();
+        (dir, BufferPool::new(16, Arc::new(disk), Arc::new(wal)))
+    }
 
     #[test]
     fn reclamation_preserves_pinned_pages_and_reuses_them_after_release() {
@@ -775,9 +870,6 @@ mod tests {
 
     #[test]
     fn quiet_leaf_write_rejects_recycled_overflow_candidates_before_pinning() {
-        use crate::btree::init_empty_table_root;
-        use crate::types::{ColumnDef, DataType, TableSchema};
-
         let dir = std::env::temp_dir().join(format!("fdb_quiet_leaf_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -785,13 +877,8 @@ mod tests {
         let disk = Arc::new(disk);
         let wal = Arc::new(WalManager::open_or_create(dir.join("wal.log"), false).unwrap());
         let pool = BufferPool::new(16, Arc::clone(&disk), Arc::clone(&wal));
-        let schema = TableSchema {
-            table_id: TableId(1),
-            name: "t".into(),
-            version: 1,
-            columns: vec![ColumnDef::new("v", DataType::Int64, false)],
-        };
-        let candidate = init_empty_table_root(&pool, &schema, 32).unwrap();
+        let candidate = init_empty_table_root(&pool, &test_leaf_schema(), 32).unwrap();
+        assert_eq!(pool.sample_resident_leaf_pages(&mut 0, 16), vec![candidate]);
 
         // The leaf-specific path still supports quiet PAX writes and excludes readers.
         assert!(pool.try_fetch_leaf_write_if_quiet(candidate).is_some());
@@ -831,8 +918,11 @@ mod tests {
         let sampled = pool.sample_resident_pages(&mut 0, 16);
         assert!(sampled.contains(&head));
         assert!(sampled.contains(&tail));
-        for pid in [candidate, head, tail] {
+        let leaf = init_empty_table_root(&pool, &test_leaf_schema(), 32).unwrap();
+        assert_eq!(pool.sample_resident_leaf_pages(&mut 0, 16), vec![leaf]);
+        for pid in [head, tail] {
             assert!(pool.try_fetch_leaf_write_if_quiet(pid).is_none());
+            assert!(pool.with_quiet_leaf_for_hint(pid, |_| ()).is_none());
             let state = pool.state.lock().unwrap();
             let fid = state.page_table[&pid];
             assert_eq!(pool.frames[fid].pin_count.load(Ordering::Acquire), 0);
@@ -849,6 +939,129 @@ mod tests {
         drop(pool);
         drop(wal);
         drop(disk);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rejected_hint_stamp_leaves_a_clean_frame_unchanged() {
+        let (dir, pool) = test_pool("rejected_hint_stamp");
+        let leaf = init_empty_table_root(&pool, &test_leaf_schema(), 32).unwrap();
+        pool.fetch_write(leaf).unwrap().with_mut(|b| {
+            // An invalid zero slot capacity with a valid leaf header and checksum.
+            b[56..58].copy_from_slice(&0u16.to_le_bytes());
+        });
+        pool.flush_all().unwrap();
+        let before = pool.fetch_read(leaf).unwrap().to_vec();
+        let fid = pool.state.lock().unwrap().page_table[&leaf];
+        let frame = &pool.frames[fid];
+        let old_lsn = frame.lsn.load(Ordering::Acquire);
+
+        let result = pool.with_quiet_leaf_for_hint(leaf, |guard| {
+            guard.try_apply_xmin_hints(&[], 1, Lsn(old_lsn + 1))
+        });
+        assert!(matches!(result, Some(Some(Err(Error::CorruptPage { .. })))));
+        assert!(!frame.dirty.load(Ordering::Acquire));
+        assert_eq!(frame.lsn.load(Ordering::Acquire), old_lsn);
+        assert_eq!(&*pool.fetch_read(leaf).unwrap(), before.as_slice());
+
+        drop(pool);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn quiet_stamp_preserves_the_last_victim_for_demand_reads() {
+        use std::sync::mpsc;
+        use std::thread;
+        use std::time::Duration;
+
+        let (dir, pool) = test_pool("hint_eviction");
+        let schema = test_leaf_schema();
+        let pages: Vec<_> = (0..=pool.frames.len())
+            .map(|_| init_empty_table_root(&pool, &schema, 32).unwrap())
+            .collect();
+        // Initializing one more root than fits evicts the first root onto disk.
+        let missing = pages[0];
+        let candidate = pages[1];
+        assert!(!pool.state.lock().unwrap().page_table.contains_key(&missing));
+        let pinned: Vec<_> = pages[2..]
+            .iter()
+            .map(|&pid| pool.fetch_read(pid).unwrap())
+            .collect();
+        {
+            let normal_pin = pool.fetch_read(candidate).unwrap();
+            assert!(matches!(
+                pool.fetch_read(missing),
+                Err(Error::BufferPoolFull)
+            ));
+            drop(normal_pin);
+        }
+
+        let (latched_tx, latched_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        thread::scope(|scope| {
+            let pool_ref = &pool;
+            let sweep = scope.spawn(move || {
+                pool_ref
+                    .with_quiet_leaf_for_hint(candidate, |_| {
+                        latched_tx.send(()).unwrap();
+                        release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    })
+                    .unwrap();
+            });
+            latched_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let victim_still_available = {
+                let mut state = pool.state.lock().unwrap();
+                let candidate_frame = state.page_table[&candidate];
+                pool.acquire_victim_frame(&mut state).ok() == Some(candidate_frame)
+            };
+            let fetch = scope.spawn(|| {
+                pool.fetch_read(missing)
+                    .map(|p| PageHeader::read_page_id(&p))
+            });
+            release_tx.send(()).unwrap();
+            sweep.join().unwrap();
+            assert!(victim_still_available);
+            assert_eq!(fetch.join().unwrap().unwrap(), missing);
+        });
+
+        drop(pinned);
+        drop(pool);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn setting_redo_lsn_preserves_a_newer_wal_flush_watermark() {
+        let (dir, pool) = test_pool("hint_wal_watermark");
+        let leaf = init_empty_table_root(&pool, &test_leaf_schema(), 32).unwrap();
+        let redo_lsn = pool.wal().current_lsn();
+        pool.flush_all().unwrap();
+        let txn = TxnId(7);
+        let commit_lsn = pool
+            .wal()
+            .append(
+                txn,
+                WalRecord::TxnCommit {
+                    txn_id: txn,
+                    commit_ts: 1,
+                },
+            )
+            .unwrap();
+        assert!(pool.wal().durable_lsn() < commit_lsn);
+        {
+            let mut guard = pool.fetch_write(leaf).unwrap();
+            guard.bump_wal_lsn(commit_lsn);
+            guard.set_lsn(redo_lsn);
+            assert_eq!(PageHeader::read_lsn(&guard), redo_lsn);
+        }
+
+        pool.flush_all().unwrap();
+        assert_eq!(pool.wal().durable_lsn(), commit_lsn);
+        assert_eq!(
+            PageHeader::read_lsn(&pool.disk().read_page(leaf).unwrap()),
+            redo_lsn
+        );
+
+        drop(pool);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

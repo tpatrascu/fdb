@@ -118,10 +118,16 @@ fn quiet_read_lazily_stamps_hints_with_zero_cow_clones() {
         .unwrap();
 
     let mut txn = db.begin_txn();
-    for i in 0..300 {
+    let first = txn.insert(tid, vec![Value::Int64(0)]).unwrap();
+    for i in 1..300 {
         txn.insert(tid, vec![Value::Int64(i)]).unwrap();
     }
     txn.commit().unwrap();
+
+    let reader = db.begin_txn();
+    assert!(reader.get(tid, first).unwrap().is_some());
+    assert_eq!(db.stats().hint_sweeper.slots_hinted, 0);
+    drop(reader);
 
     let cow_before = db.stats().buffer_pool.cow_clones;
 

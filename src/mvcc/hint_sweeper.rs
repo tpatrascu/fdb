@@ -6,14 +6,12 @@
 //! fast path.
 //!
 //! Safety invariants:
-//! - Holds `checkpoint_gate.try_read()` around every quiet/background page pin so `drop_table`,
-//!   `drop_index`, and `checkpoint()` never encounter `Error::PagePinned`.
-//! - Uses `BufferPool::try_fetch_leaf_write_if_quiet` + `PageWriteGuard::try_with_mut_inplace` so
-//!   pinned, write-latched, or Arrow-snapshot-shared pages are skipped with zero blocking and
-//!   zero CoW copies. Non-leaf frames are rejected before pinning, so overflow
-//!   reclamation can run concurrently with the sweeper.
-//! - Calls `PageWriteGuard::bump_wal_lsn(plan.max_commit_lsn)` after stamping, guaranteeing
-//!   every referenced `TxnCommit` WAL record is fsynced before the dirty page can hit disk.
+//! - Holds `checkpoint_gate.try_read()` around every quiet/background stamp to exclude DDL
+//!   reclamation and checkpointing.
+//! - Uses a non-blocking, latch-only leaf acquisition so non-leaf pages, other pins, busy
+//!   latches, and Arrow-snapshot-shared buffers are skipped with zero CoW copies.
+//! - Advances the frame WAL watermark under the same latch as the stamp so every referenced
+//!   `TxnCommit` WAL record is durable before the dirty page can hit disk.
 
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -22,8 +20,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::mvcc::txn::TxnManager;
-use crate::page::pax_leaf::{PaxLeafMut, PaxLeafRef};
-use crate::page::{PageHeader, PageType};
+use crate::page::pax_leaf::PaxLeafRef;
 use crate::storage::buffer_pool::BufferPool;
 use crate::types::PageId;
 
@@ -33,10 +30,13 @@ pub struct HintSweeperConfig {
     /// Spawn a background worker thread that sweeps committed candidate and resident leaf pages.
     pub enabled: bool,
     /// Allow scans to perform non-blocking, zero-CoW inline hint stamping on quiet leaves.
+    /// Point reads only enqueue candidates, and only when the background worker is enabled.
     pub quiet_read_stamping: bool,
     /// Periodic wakeup interval in milliseconds for resident buffer-pool sweeps.
+    /// A zero interval uses 1 ms.
     pub sweep_interval_ms: u64,
     /// Maximum deduplicated candidate `PageId`s kept in the background sweeper queue.
+    /// Values below 16 use a capacity of 16.
     pub max_queue_len: usize,
     /// Maximum pages inspected per background sweeper batch.
     /// Clamped at startup to `1..=min(buffer_pool_capacity, 4096)`.
@@ -101,7 +101,7 @@ impl CandidateQueue {
         Self {
             deque: VecDeque::with_capacity(cap),
             set: HashSet::with_capacity(cap),
-            max_len: max_len.max(16),
+            max_len,
         }
     }
 
@@ -173,44 +173,37 @@ impl HintSweeperShared {
             self.skipped_busy_pages.fetch_add(1, Ordering::Relaxed);
             return StampOutcome::Busy;
         };
-        let Some(mut guard) = self.bp.try_fetch_leaf_write_if_quiet(page_id) else {
-            self.skipped_busy_pages.fetch_add(1, Ordering::Relaxed);
-            return StampOutcome::Busy;
-        };
-        self.pages_inspected.fetch_add(1, Ordering::Relaxed);
-        let Ok(hdr) = PageHeader::read_from(&guard, Some(page_id)) else {
-            return StampOutcome::NoOp;
-        };
-        if hdr.page_type != PageType::PaxLeaf {
-            return StampOutcome::NoOp;
-        }
-        let Ok(leaf) = PaxLeafRef::new(&guard) else {
-            return StampOutcome::NoOp;
-        };
-        if leaf.active_delete_count() != 0 {
-            return StampOutcome::NoOp;
-        }
-        let plan = self.txn_mgr.plan_hint_stamps(&leaf);
-        if !plan.needs_update {
-            return StampOutcome::NoOp;
-        }
-        let mutated = guard.try_with_mut_inplace(|b| -> crate::error::Result<()> {
-            let mut leaf_mut = PaxLeafMut::open(b)?;
-            leaf_mut.apply_xmin_hints(&plan.hint_words, plan.max_commit_ts);
-            Ok(())
+        let outcome = self.bp.with_quiet_leaf_for_hint(page_id, |guard| {
+            self.pages_inspected.fetch_add(1, Ordering::Relaxed);
+            let Ok(leaf) = PaxLeafRef::new(guard) else {
+                return StampOutcome::NoOp;
+            };
+            if leaf.active_delete_count() != 0 {
+                return StampOutcome::NoOp;
+            }
+            let plan = self.txn_mgr.plan_hint_stamps(&leaf);
+            if !plan.needs_update {
+                return StampOutcome::NoOp;
+            }
+            match guard.try_apply_xmin_hints(
+                &plan.hint_words,
+                plan.max_commit_ts,
+                plan.max_commit_lsn,
+            ) {
+                Some(Ok(())) => StampOutcome::Stamped(plan.slots_hinted),
+                Some(Err(_)) => StampOutcome::NoOp,
+                None => StampOutcome::Busy,
+            }
         });
-        match mutated {
-            Some(Ok(())) => {
-                guard.bump_wal_lsn(plan.max_commit_lsn);
-                self.record_stamped(source, plan.slots_hinted as u64);
-                StampOutcome::Stamped(plan.slots_hinted)
-            }
-            Some(Err(_)) => StampOutcome::NoOp,
-            None => {
+        let outcome = outcome.unwrap_or(StampOutcome::Busy);
+        match outcome {
+            StampOutcome::Stamped(slots) => self.record_stamped(source, slots as u64),
+            StampOutcome::Busy => {
                 self.skipped_busy_pages.fetch_add(1, Ordering::Relaxed);
-                StampOutcome::Busy
             }
+            StampOutcome::NoOp => {}
         }
+        outcome
     }
 }
 
@@ -245,6 +238,8 @@ impl HintSweeper {
         config.batch_pages_per_tick = config
             .batch_pages_per_tick
             .clamp(1, bp.stats().capacity_pages.min(4096));
+        config.max_queue_len = config.max_queue_len.max(16);
+        config.sweep_interval_ms = config.sweep_interval_ms.max(1);
         let shared = Arc::new(HintSweeperShared {
             bp,
             txn_mgr,
@@ -266,7 +261,7 @@ impl HintSweeper {
 
         let worker = if config.enabled {
             let shared_bg = Arc::clone(&shared);
-            let interval = Duration::from_millis(config.sweep_interval_ms.max(1));
+            let interval = Duration::from_millis(config.sweep_interval_ms);
             let batch_size = config.batch_pages_per_tick;
             Some(spawn(Box::new(move || {
                 background_sweep_loop(shared_bg, interval, batch_size)
@@ -282,7 +277,7 @@ impl HintSweeper {
         })
     }
 
-    /// Return the effective configuration, including the bounded batch size.
+    /// Return the effective configuration after applying the documented bounds.
     pub fn config(&self) -> HintSweeperConfig {
         self.config
     }
@@ -302,13 +297,8 @@ impl HintSweeper {
 
     /// Enqueue a single candidate `PaxLeaf` page for background hint sweeping.
     pub fn enqueue_page(&self, page_id: PageId) {
-        if !self.config.enabled {
-            return;
-        }
-        let mut q = self.shared.queue.lock().unwrap();
-        let was_empty = q.is_empty();
-        if q.push(page_id) && was_empty {
-            self.shared.wake_cv.notify_one();
+        if self.config.enabled {
+            self.enqueue_batch(&[page_id]);
         }
     }
 
@@ -317,14 +307,30 @@ impl HintSweeper {
         if !self.config.enabled {
             return;
         }
-        let mut iter = pages.into_iter().peekable();
-        if iter.peek().is_none() {
-            return;
+        // Advance the caller's iterator outside the lock. A panic or reentrant
+        // enqueue in the iterator must not poison or deadlock the worker queue.
+        let mut iter = pages.into_iter();
+        let mut batch = [PageId::NONE; 32];
+        loop {
+            let mut count = 0;
+            for (dst, page_id) in batch.iter_mut().zip(iter.by_ref()) {
+                *dst = page_id;
+                count += 1;
+            }
+            if count > 0 {
+                self.enqueue_batch(&batch[..count]);
+            }
+            if count < batch.len() {
+                break;
+            }
         }
+    }
+
+    fn enqueue_batch(&self, pages: &[PageId]) {
         let mut q = self.shared.queue.lock().unwrap();
         let was_empty = q.is_empty();
         let mut pushed = false;
-        for pid in iter {
+        for &pid in pages {
             pushed |= q.push(pid);
         }
         if pushed && was_empty {
@@ -396,7 +402,9 @@ impl Drop for HintSweeper {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::Release);
         {
-            let _q = self.shared.queue.lock().unwrap();
+            // Hold the queue lock through the notification so a worker cannot miss
+            // the stop signal between checking it and entering the condition wait.
+            let _q = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
             self.shared.wake_cv.notify_all();
         }
         if let Some(handle) = self.worker.take() {
@@ -454,7 +462,7 @@ fn background_sweep_loop(shared: Arc<HintSweeperShared>, interval: Duration, bat
             last_resident_sweep = Instant::now();
             let sampled = shared
                 .bp
-                .sample_resident_pages(&mut resident_cursor, batch_size);
+                .sample_resident_leaf_pages(&mut resident_cursor, batch_size);
             for pid in sampled {
                 if shared.stop.load(Ordering::Acquire) {
                     return;
@@ -469,12 +477,56 @@ fn background_sweep_loop(shared: Arc<HintSweeperShared>, interval: Duration, bat
 mod tests {
     use super::*;
     use crate::btree::init_empty_table_root;
-    use crate::page::pax_leaf::NoOverflowWriter;
+    use crate::page::pax_leaf::{NoOverflowWriter, PaxLeafMut};
     use crate::storage::disk::DiskManager;
     use crate::types::{ColumnDef, DataType, RowId, TableId, TableSchema, TxnId, Value};
     use crate::wal::manager::WalManager;
     use std::collections::HashMap;
     use std::sync::mpsc;
+
+    #[test]
+    fn iterator_panic_leaves_queue_usable_and_poison_does_not_break_shutdown() {
+        let dir = std::env::temp_dir().join(format!("fdb_sweeper_shutdown_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (disk, _) = DiskManager::open_or_create(dir.join("data.pax"), 8192).unwrap();
+        let wal = Arc::new(WalManager::open_or_create(dir.join("wal.log"), false).unwrap());
+        let bp = Arc::new(BufferPool::new(16, Arc::new(disk), wal));
+        let mut sweeper = HintSweeper::start(
+            HintSweeperConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            bp,
+            Arc::new(TxnManager::new(TxnId(1), 1, HashMap::new())),
+            Arc::new(RwLock::new(())),
+        )
+        .unwrap();
+        // Test the producer without having the worker drain candidates.
+        sweeper.config.enabled = true;
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            sweeper.enqueue_pages(
+                std::iter::once(PageId(2))
+                    .chain(std::iter::from_fn(|| panic!("candidate iterator panicked"))),
+            );
+        }));
+        assert!(panic.is_err());
+        assert!(!sweeper.shared.queue.is_poisoned());
+        sweeper.enqueue_page(PageId(3));
+        {
+            let queue = sweeper.shared.queue.lock().unwrap();
+            assert!(queue.set.contains(&PageId(3)));
+        }
+
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = sweeper.shared.queue.lock().unwrap();
+            panic!("queue poisoned");
+        }));
+        assert!(panic.is_err());
+        assert!(sweeper.shared.queue.is_poisoned());
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(sweeper))).is_ok());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn malformed_leaf_candidates_do_not_panic_or_poison_resident_frames() {
@@ -599,15 +651,17 @@ mod tests {
                 HintSweeperConfig {
                     enabled: true,
                     quiet_read_stamping: false,
-                    sweep_interval_ms: 1,
+                    sweep_interval_ms: 0,
+                    max_queue_len: 0,
                     batch_pages_per_tick: requested_batch,
-                    ..Default::default()
                 },
                 Arc::clone(&bp),
                 txn_mgr,
                 Arc::new(RwLock::new(())),
             )
             .unwrap();
+            assert_eq!(sweeper.config().sweep_interval_ms, 1);
+            assert_eq!(sweeper.config().max_queue_len, 16);
             assert_eq!(
                 sweeper.config().batch_pages_per_tick,
                 if requested_batch == 0 { 1 } else { 16 }

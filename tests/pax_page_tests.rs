@@ -413,3 +413,54 @@ fn hint_bitmap_length_mismatch_panics_before_changing_page_in_all_builds() {
         assert_eq!(PaxLeafRef::new(&page).unwrap().max_commit_ts(), 0);
     }
 }
+
+#[test]
+fn clear_aborted_xmax_slots_only_clears_matching_markers() {
+    let schema = sample_schema();
+    let layout = PaxLayout::compute(8192, &schema, 32).unwrap();
+    let mut page = PageBuf::new(8192);
+    page.with_mut(|bytes| {
+        let mut leaf = PaxLeafMut::init(
+            bytes,
+            PageId(2),
+            &schema,
+            &layout,
+            PageId::NONE,
+            PageId::NONE,
+            RowId(0),
+            RowId(u64::MAX),
+            Lsn::ZERO,
+        );
+        let [aborted, active, unmarked] = [1, 2, 3].map(|id| {
+            leaf.insert_row(
+                &schema,
+                RowId(id),
+                TxnId(1),
+                1,
+                &[
+                    Value::Null,
+                    Value::Int32(1),
+                    Value::Null,
+                    Value::VarChar("x".into()),
+                    Value::Null,
+                ],
+                &mut NoOverflowWriter,
+            )
+            .unwrap()
+        });
+        leaf.mark_deleted(aborted, TxnId(2));
+        leaf.mark_deleted(active, TxnId(3));
+        assert_eq!(leaf.as_ref().active_delete_count(), 2);
+
+        assert_eq!(leaf.clear_aborted_xmax_slots(|id| id == TxnId(2)), 1);
+        assert_eq!(leaf.as_ref().occupied_count(), 3);
+        assert_eq!(leaf.as_ref().active_delete_count(), 1);
+        assert_eq!(leaf.as_ref().xmaxs()[usize::from(aborted)], 0);
+        assert_eq!(leaf.as_ref().xmaxs()[usize::from(active)], 3);
+        assert_eq!(leaf.as_ref().xmaxs()[usize::from(unmarked)], 0);
+        assert_eq!(leaf.clear_aborted_xmax_slots(|id| id == TxnId(2)), 0);
+        assert_eq!(leaf.clear_aborted_xmax_slots(|id| id == TxnId(3)), 1);
+        assert_eq!(leaf.as_ref().active_delete_count(), 0);
+        assert_eq!(leaf.clear_aborted_xmax_slots(|_| unreachable!()), 0);
+    });
+}

@@ -50,3 +50,7 @@ Four fresh reviewers assessed storage/recovery, numeric expressions and optimiza
 ## Group commit audit
 
 See the [current progress for 6424f75](6424f75/REMEDIATION_PROGRESS.md).
+
+## Hint sweeper supplemental audit
+
+The active backlog and per-finding status are in [the hint sweeper progress ledger](95cd019/REMEDIATION_PROGRESS.md).

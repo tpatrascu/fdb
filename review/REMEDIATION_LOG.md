@@ -165,3 +165,20 @@ The original findings retain their GC IDs. Prior SQL, secondary-index and hint-s
 ## Group commit integration results
 
 The final build, type check, debug suite (160/160), release gate (79/79), audit probes (2/2), single-CPU suites, Clippy and diff checks passed. Rustfmt retained the same 133 baseline hunks. The initial benchmark link failed during overlapping release linking on the NFS checkout. The serial retry ran successfully and measured 797 serial versus 3,021 grouped commits/s. No source changes were made to recover the build. The local settings file remains on disk and untracked; the two clean inspection worktrees were removed.
+
+## Hint sweeper supplemental audit
+
+Started from clean `main` at `627418e`. Baseline all-target tests passed
+160/160. Clippy completed with 10 pre-existing warning sites and rustfmt reported
+133 pre-existing hunks. The input identified the supplemental notes file as
+the audit destination, so the new plan is beside the file and links into the
+existing shared tracking documents. Original findings remain in the audit files.
+
+Integrated buffer and MVCC patches for S1–S7, plus shutdown and sweep/config
+fixes S4/S9. The buffer patch also holds the frame latch across identity
+publication, preventing a concurrent flush from using an old page ID with new
+bytes. The public `HintStampPlan::exact_max_commit_ts` field is now `Option<u64>`.
+Integrated checks passed 168 debug tests, locked build, Clippy and 6 release
+concurrency tests. Rustfmt reports 132 inherited hunks, down from 133 at
+baseline. N1 remains pending. The compaction agent returned an automatic security
+review error and produced no patch.

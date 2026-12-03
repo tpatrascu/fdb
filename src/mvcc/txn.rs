@@ -70,12 +70,13 @@ pub struct HintStampPlan {
     pub slots_hinted: usize,
     /// Highest `commit_ts` among newly hinted (or inspected) committed slots.
     pub max_commit_ts: u64,
-    /// Highest `commit_lsn` among newly hinted slots (for WAL-before-data frame LSN bump).
+    /// Highest `commit_lsn` among inspected committed slots (for the frame WAL watermark).
     pub max_commit_lsn: Lsn,
-    /// Whether every occupied slot on the inspected page is committed (valid when `exact` is computed).
+    /// Whether all occupied slots are known committed from their statuses or existing hints.
     pub all_slots_committed: bool,
-    /// Exact max `commit_ts` across all occupied slots (valid when `all_slots_committed` is true).
-    pub exact_max_commit_ts: u64,
+    /// Exact maximum across occupied slots when the exact planner verifies all creators committed.
+    /// An empty leaf has an exact maximum of zero.
+    pub exact_max_commit_ts: Option<u64>,
     /// Whether applying this plan changes the page's hint bits or `max_commit_ts`.
     pub needs_update: bool,
 }
@@ -83,9 +84,9 @@ pub struct HintStampPlan {
 /// Batch vacuum classification for a single PAX leaf page.
 #[derive(Debug, Clone, Default)]
 pub struct VacuumLeafPlan {
-    /// Slots whose `xmin` aborted or whose `xmax` committed strictly before `gc_horizon`.
+    /// Slots whose creator is aborted or absent, or whose delete committed before `gc_horizon`.
     pub dead_slots: Vec<u16>,
-    /// Live slots whose `xmax` belongs to an aborted transaction (e.g. after crash logical undo).
+    /// Retained slots whose nonzero `xmax` is aborted or absent from the status table.
     pub aborted_xmax_slots: Vec<u16>,
 }
 
@@ -515,8 +516,9 @@ impl TxnManager {
 
     #[inline]
     fn is_dead_locked(st: &TxnManagerState, xmin: TxnId, xmax: TxnId, gc_horizon: u64) -> bool {
-        // Creator aborted -> slot is immediately dead.
-        if matches!(st.statuses.get(&xmin), Some(TxnStatus::Aborted)) {
+        // Recovery restores statuses for logged writers. An absent creator is
+        // invisible under every live snapshot, just as an aborted creator is.
+        if matches!(st.statuses.get(&xmin), Some(TxnStatus::Aborted) | None) {
             return true;
         }
         // Deleter committed strictly before the oldest active snapshot's read_ts -> dead.
@@ -558,7 +560,7 @@ impl TxnManager {
                     if Self::is_dead_locked(&st, xmin, xmax, gc_horizon) {
                         plan.dead_slots.push(slot as u16);
                     } else if !xmax.is_none()
-                        && matches!(st.statuses.get(&xmax), Some(TxnStatus::Aborted))
+                        && matches!(st.statuses.get(&xmax), Some(TxnStatus::Aborted) | None)
                     {
                         plan.aborted_xmax_slots.push(slot as u16);
                     }
@@ -572,7 +574,8 @@ impl TxnManager {
     /// Compute a read-only plan of `xmin_committed_hint` bits to stamp on `leaf`.
     ///
     /// Fast-exits in $O(N/64)$ without locking `TxnManager` when every occupied slot is already
-    /// hinted and `max_commit_ts > 0`.
+    /// hinted and `max_commit_ts > 0`. Use the plan to add hints and raise the page's
+    /// timestamp bound. Only the exact planner can supply a bound for tightening it.
     pub fn plan_hint_stamps(&self, leaf: &PaxLeafRef<'_>) -> HintStampPlan {
         let occ_cnt = leaf.occupied_count();
         if occ_cnt == 0 {
@@ -586,7 +589,6 @@ impl TxnManager {
             return HintStampPlan {
                 max_commit_ts: cur_max_ts,
                 all_slots_committed: true,
-                exact_max_commit_ts: cur_max_ts,
                 ..Default::default()
             };
         }
@@ -637,18 +639,13 @@ impl TxnManager {
         }
 
         let needs_update = slots_hinted > 0 || max_commit_ts > cur_max_ts;
-        let exact_max_commit_ts = if cur_max_ts == 0 {
-            max_commit_ts
-        } else {
-            cur_max_ts.max(max_commit_ts)
-        };
         HintStampPlan {
             hint_words,
             slots_hinted,
             max_commit_ts,
             max_commit_lsn,
             all_slots_committed: all_unhinted_committed,
-            exact_max_commit_ts,
+            exact_max_commit_ts: None,
             needs_update,
         }
     }
@@ -660,7 +657,7 @@ impl TxnManager {
         if occ_cnt == 0 {
             return HintStampPlan {
                 all_slots_committed: true,
-                exact_max_commit_ts: 0,
+                exact_max_commit_ts: Some(0),
                 ..Default::default()
             };
         }
@@ -719,7 +716,7 @@ impl TxnManager {
             max_commit_ts,
             max_commit_lsn,
             all_slots_committed,
-            exact_max_commit_ts: max_commit_ts,
+            exact_max_commit_ts: all_slots_committed.then_some(max_commit_ts),
             needs_update,
         }
     }
@@ -961,6 +958,84 @@ mod tests {
         assert_eq!(manager.watermarks().1, watermarks.1);
         drop(wal);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn exact_hint_max_requires_inspecting_every_occupied_creator() {
+        let older = TxnId(1);
+        let newer = TxnId(2);
+        let manager = TxnManager::new(
+            TxnId(3),
+            15,
+            HashMap::from([
+                (older, RecoveredTxnStatus::Committed(3)),
+                (newer, RecoveredTxnStatus::Committed(14)),
+            ]),
+        );
+        let schema = TableSchema {
+            table_id: TableId(1),
+            name: "t".into(),
+            version: 1,
+            columns: vec![ColumnDef::new("v", DataType::Int64, false)],
+        };
+        let layout = PaxLayout::compute(8192, &schema, 32).unwrap();
+        let mut page = PageBuf::new(8192);
+        page.with_mut(|bytes| {
+            let mut leaf = PaxLeafMut::init(
+                bytes,
+                PageId(2),
+                &schema,
+                &layout,
+                PageId::NONE,
+                PageId::NONE,
+                RowId(0),
+                RowId(u64::MAX),
+                Lsn::ZERO,
+            );
+            assert_eq!(
+                manager
+                    .plan_hint_stamps_exact(&leaf.as_ref())
+                    .exact_max_commit_ts,
+                Some(0)
+            );
+            let [old_slot, new_slot] =
+                [(RowId(1), older), (RowId(2), newer)].map(|(rid, creator)| {
+                    leaf.insert_row(
+                        &schema,
+                        rid,
+                        creator,
+                        1,
+                        &[Value::Int64(7)],
+                        &mut NoOverflowWriter,
+                    )
+                    .unwrap()
+                });
+            leaf.set_xmin_committed_hint(old_slot, 3);
+            leaf.set_xmin_committed_hint(new_slot, 14);
+            leaf.clear_slot(&schema, new_slot, &mut Vec::new());
+            // The hint stays useful for visibility, but still carries the removed creator's bound.
+            let approximate = manager.plan_hint_stamps(&leaf.as_ref());
+            assert!(approximate.all_slots_committed);
+            assert_eq!(approximate.max_commit_ts, 14);
+            assert_eq!(approximate.exact_max_commit_ts, None);
+            let exact = manager.plan_hint_stamps_exact(&leaf.as_ref());
+            assert!(exact.all_slots_committed && exact.needs_update);
+            assert_eq!(exact.exact_max_commit_ts, Some(3));
+
+            let writer = manager.begin();
+            leaf.insert_row(
+                &schema,
+                RowId(3),
+                writer.own_txn_id,
+                1,
+                &[Value::Int64(8)],
+                &mut NoOverflowWriter,
+            )
+            .unwrap();
+            let pending = manager.plan_hint_stamps_exact(&leaf.as_ref());
+            assert!(!pending.all_slots_committed);
+            assert_eq!(pending.exact_max_commit_ts, None);
+        });
     }
 
     #[test]

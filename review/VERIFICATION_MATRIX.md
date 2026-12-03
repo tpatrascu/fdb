@@ -66,3 +66,9 @@ The original [coverage matrix](6424f75/COVERAGE_MATRIX.md) maps W1–W21, C1–C
 | V1–V12, view compatibility, reservation and exact fallback | No-view and live-view tests, both aggregate boundaries, signed DISTINCT and JOIN weights, exact-path reader progress, and lock graph probe. |
 | D1–D6, public API, integration tests, benchmark and architecture docs | Library and binaries compile. Configuration, telemetry and API contracts are covered by the tests above. Performance and final build evidence are in the remediation report. |
 | V-1–V-7, original verification commands | Results are recorded in the remediation report. Repository-wide formatting matches the pre-existing baseline. |
+
+## Hint sweeper supplemental audit
+
+The [plan and canonical backlog](95cd019/REMEDIATION_PLAN.md) map the original
+plan clauses to F1–F9, S1–S9 and the new compaction follow-up. The
+[progress ledger](95cd019/REMEDIATION_PROGRESS.md) records execution status.
