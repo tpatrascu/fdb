@@ -22,6 +22,24 @@ fn query(session: &mut SqlSession, sql: &str) -> Vec<Vec<Value>> {
 }
 
 #[test]
+fn float_text_preserves_width_and_nan_sign() {
+    let (path, mut s) = session("float_text");
+    assert_eq!(
+        query(
+            &mut s,
+            "SELECT CAST(CAST('0.1' AS REAL) AS VARCHAR), CAST(CAST('-NaN' AS REAL) AS VARCHAR), CAST(CAST('-NaN' AS DOUBLE) AS VARCHAR)"
+        ),
+        vec![vec![
+            Value::VarChar("0.1".into()),
+            Value::VarChar("-NaN".into()),
+            Value::VarChar("-NaN".into()),
+        ]]
+    );
+    drop(s);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
 fn mixed_numeric_predicates_match_scalar_comparisons() {
     let (path, mut s) = session("predicates");
     s.execute("CREATE TABLE t (i BIGINT, u UINT64, f REAL)")

@@ -615,3 +615,577 @@ fn sql_insert_on_conflict_do_nothing_do_update_and_dbsp_views() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// F3 / T3: an index may not change which rows a comparison returns.
+///
+/// For both float widths, every comparison operator is evaluated twice — against an unindexed
+/// table and against the same table with an index, so the planner switches from an Arrow PAX
+/// scan to an `IndexScan` — and the two must agree. The bounds deliberately include both signed
+/// zeros, both infinities and NaN, which is where the key codec used to disagree with the
+/// engine's `total_cmp` ordering.
+#[test]
+fn sql_float_index_bounds_agree_with_unindexed_comparisons() {
+    let dir = temp_dir("float_bounds");
+    let db = Arc::new(Database::open(&dir, DbConfig::default()).unwrap());
+    let mut s = SqlSession::new(Arc::clone(&db));
+
+    s.execute("CREATE TABLE f (d DOUBLE, r REAL, tag BIGINT NOT NULL)")
+        .unwrap();
+    // Signed zeros and NaN payloads are written through parameters so the test controls the
+    // exact bit pattern stored, independently of literal parsing.
+    let values: &[(&str, f64)] = &[
+        ("neg_nan", f64::NAN.copysign(-1.0)),
+        ("neg_inf", f64::NEG_INFINITY),
+        ("neg_one", -1.0),
+        ("neg_zero", -0.0),
+        ("pos_zero", 0.0),
+        ("pos_one", 1.0),
+        ("pos_inf", f64::INFINITY),
+        ("pos_nan", f64::NAN),
+    ];
+    for (tag, (_, v)) in values.iter().enumerate() {
+        s.execute_params(
+            "INSERT INTO f VALUES ($1, $2, $3)",
+            &[
+                Value::Float64(*v),
+                Value::Float32(*v as f32),
+                Value::Int64(tag as i64),
+            ],
+        )
+        .unwrap();
+    }
+
+    let bounds: &[f64] = &[
+        -0.0,
+        0.0,
+        -1.0,
+        1.0,
+        f64::NEG_INFINITY,
+        f64::INFINITY,
+        f64::NAN,
+        f64::NAN.copysign(-1.0),
+    ];
+    let ops = ["=", "<>", "<", "<=", ">", ">="];
+
+    // Baseline: no index exists yet, so every predicate runs over an Arrow PAX scan.
+    let mut expected = Vec::new();
+    for column in ["d", "r"] {
+        for op in ops {
+            for &bound in bounds {
+                // Each bound is supplied both at the column's own width and as the other
+                // numeric type, so cross-type parameter coercion is covered too.
+                let params = if column == "d" {
+                    vec![Value::Float64(bound), Value::Float32(bound as f32)]
+                } else {
+                    vec![Value::Float32(bound as f32), Value::Float64(bound)]
+                };
+                for param in params {
+                    let rows = query_rows(
+                        s.execute_params(
+                            &format!("SELECT tag FROM f WHERE {column} {op} $1 ORDER BY tag"),
+                            std::slice::from_ref(&param),
+                        )
+                        .unwrap(),
+                    );
+                    expected.push((column, op, bound, param, rows));
+                }
+            }
+        }
+    }
+
+    s.execute("CREATE INDEX f_d ON f (d)").unwrap();
+    s.execute("CREATE INDEX f_r ON f (r)").unwrap();
+    assert!(
+        explain_text(&mut s, "SELECT tag FROM f WHERE d < 0.0").contains("IndexScan"),
+        "the float index must actually be chosen for a range bound"
+    );
+
+    for (column, op, bound, param, want) in &expected {
+        let got = query_rows(
+            s.execute_params(
+                &format!("SELECT tag FROM f WHERE {column} {op} $1 ORDER BY tag"),
+                std::slice::from_ref(param),
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            &got, want,
+            "indexed `{column} {op} {bound:?}` disagrees with the unindexed answer"
+        );
+    }
+
+    // DML driven by the same bounds must touch the same rows.
+    let affected = match s
+        .execute_params(
+            "UPDATE f SET tag = tag + 100 WHERE d < $1",
+            &[Value::Float64(0.0)],
+        )
+        .unwrap()
+    {
+        SqlResult::Mutation { rows_affected } => rows_affected,
+        other => panic!("expected Mutation, got {other:?}"),
+    };
+    assert_eq!(
+        affected, 4,
+        "`d < +0.0` must update exactly -NaN, -inf, -1.0 and -0.0 under total ordering"
+    );
+    // DELETE through the index must touch the same rows the predicate selects.
+    let deleted = match s
+        .execute_params(
+            "DELETE FROM f WHERE d >= $1",
+            &[Value::Float64(f64::INFINITY)],
+        )
+        .unwrap()
+    {
+        SqlResult::Mutation { rows_affected } => rows_affected,
+        other => panic!("expected Mutation, got {other:?}"),
+    };
+    assert_eq!(
+        deleted, 2,
+        "under total order `d >= +inf` is exactly +inf and +NaN: -NaN sorts below -inf"
+    );
+
+    // A composite index with the float as a trailing key column must agree too.
+    s.execute("CREATE TABLE c (g BIGINT NOT NULL, d DOUBLE, tag BIGINT NOT NULL)")
+        .unwrap();
+    for (tag, v) in [(0i64, -0.0f64), (1, 0.0), (2, -1.0), (3, 1.0)] {
+        s.execute_params(
+            "INSERT INTO c VALUES (7, $1, $2)",
+            &[Value::Float64(v), Value::Int64(tag)],
+        )
+        .unwrap();
+    }
+    let composite_before = query_rows(
+        s.execute_params(
+            "SELECT tag FROM c WHERE g = 7 AND d < $1 ORDER BY tag",
+            &[Value::Float64(0.0)],
+        )
+        .unwrap(),
+    );
+    s.execute("CREATE INDEX c_gd ON c (g, d)").unwrap();
+    let composite_after = query_rows(
+        s.execute_params(
+            "SELECT tag FROM c WHERE g = 7 AND d < $1 ORDER BY tag",
+            &[Value::Float64(0.0)],
+        )
+        .unwrap(),
+    );
+    assert_eq!(
+        composite_after, composite_before,
+        "a composite index changed which rows a trailing float bound selects"
+    );
+    assert_eq!(
+        composite_after,
+        vec![vec![Value::Int64(0)], vec![Value::Int64(2)]],
+        "`d < +0.0` must select -0.0 and -1.0"
+    );
+
+    // A UNIQUE float index must treat the two zeros as distinct, matching scalar `=`.
+    s.execute("CREATE TABLE u (d DOUBLE)").unwrap();
+    s.execute("CREATE UNIQUE INDEX u_d ON u (d)").unwrap();
+    s.execute_params("INSERT INTO u VALUES ($1)", &[Value::Float64(0.0)])
+        .unwrap();
+    s.execute_params("INSERT INTO u VALUES ($1)", &[Value::Float64(-0.0)])
+        .unwrap();
+    let dup = s.execute_params("INSERT INTO u VALUES ($1)", &[Value::Float64(0.0)]);
+    assert!(
+        matches!(dup, Err(Error::UniqueViolation { .. })),
+        "a genuine duplicate must still be rejected: {dup:?}"
+    );
+    assert_eq!(
+        query_rows(s.execute("SELECT COUNT(*) FROM u").unwrap()),
+        vec![vec![Value::Int64(2)]],
+        "a UNIQUE float index must accept both signed zeros"
+    );
+
+    drop(s);
+    drop(db);
+
+    // The same answers must survive reopen.
+    let db = Arc::new(Database::open(&dir, DbConfig::default()).unwrap());
+    let mut s = SqlSession::new(Arc::clone(&db));
+    let rows = query_rows(
+        s.execute_params(
+            "SELECT tag FROM f WHERE d < $1 ORDER BY tag",
+            &[Value::Float64(0.0)],
+        )
+        .unwrap(),
+    );
+    assert_eq!(
+        rows,
+        vec![
+            vec![Value::Int64(100)],
+            vec![Value::Int64(101)],
+            vec![Value::Int64(102)],
+            vec![Value::Int64(103)],
+        ],
+        "reopened index returned the wrong rows below +0.0"
+    );
+    assert_eq!(
+        query_rows(
+            s.execute_params(
+                "SELECT tag FROM c WHERE g = 7 AND d < $1 ORDER BY tag",
+                &[Value::Float64(0.0)],
+            )
+            .unwrap(),
+        ),
+        vec![vec![Value::Int64(0)], vec![Value::Int64(2)]]
+    );
+    drop(s);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// SQL-01: clauses the parser accepts but the engine does not implement must be rejected at
+/// bind time rather than silently producing an ordinary immediate B+ tree index.
+#[test]
+fn sql_rejects_deferred_constraints_and_non_btree_index_methods() {
+    let dir = temp_dir("unsupported_options");
+    let db = Arc::new(Database::open(&dir, DbConfig::default()).unwrap());
+    let mut s = SqlSession::new(Arc::clone(&db));
+
+    let rejected = [
+        "CREATE TABLE t1 (id BIGINT UNIQUE DEFERRABLE INITIALLY DEFERRED)",
+        "CREATE TABLE t2 (id BIGINT PRIMARY KEY DEFERRABLE INITIALLY DEFERRED)",
+        "CREATE TABLE t3 (id BIGINT NOT NULL, PRIMARY KEY (id) DEFERRABLE INITIALLY DEFERRED)",
+        "CREATE TABLE t4 (id BIGINT, UNIQUE (id) DEFERRABLE INITIALLY DEFERRED)",
+        "CREATE TABLE t5 (id BIGINT, UNIQUE (id) INITIALLY DEFERRED)",
+        "CREATE TABLE t6 (id BIGINT NOT NULL, PRIMARY KEY (id) NOT ENFORCED)",
+    ];
+    for sql in rejected {
+        let err = s.execute(sql).unwrap_err();
+        let text = err.to_string();
+        assert!(
+            matches!(err, Error::SqlPlan(_))
+                && (text.contains("deferred") || text.contains("NOT ENFORCED")),
+            "`{sql}` should have been rejected as unsupported, got {err:?}"
+        );
+    }
+    // Nothing from a rejected statement may reach the catalog.
+    assert!(
+        db.list_tables().is_empty(),
+        "a rejected DDL created a table"
+    );
+    assert!(
+        db.all_indexes().is_empty(),
+        "a rejected DDL created an index"
+    );
+
+    // Characteristics that describe what the engine actually does stay accepted.
+    s.execute(
+        "CREATE TABLE ok (id BIGINT NOT NULL, email VARCHAR, PRIMARY KEY (id) NOT DEFERRABLE)",
+    )
+    .unwrap();
+    s.execute("CREATE TABLE ok2 (id BIGINT, UNIQUE (id) INITIALLY IMMEDIATE)")
+        .unwrap();
+
+    // Index access methods: only the B+ tree, explicitly or by default. `sqlparser` stores
+    // `USING` in a different AST field depending on whether it precedes or follows the column
+    // list, so both spellings have to be covered at every site.
+    let rejected_methods = [
+        "CREATE INDEX ok_email_hash ON ok USING HASH (email)",
+        "CREATE INDEX ok_email_hash ON ok (email) USING HASH",
+        "CREATE INDEX ok_email_hash ON ok (email) USING HASH COMMENT 'c'",
+        "CREATE UNIQUE INDEX ok_email_hash ON ok (email) USING HASH",
+        "CREATE INDEX ok_email_hash ON ok (email) using hash",
+        "CREATE INDEX ok_email_hash ON ok (email) USING BTREE USING HASH",
+        "CREATE TABLE m1 (a BIGINT, UNIQUE (a) USING HASH)",
+        "CREATE TABLE m2 (a BIGINT NOT NULL, PRIMARY KEY (a) USING HASH)",
+        "CREATE TABLE m3 (a BIGINT NOT NULL, PRIMARY KEY (a) USING GIN)",
+        "CREATE TABLE m4 (a BIGINT, UNIQUE (a) USING BTREE USING HASH)",
+    ];
+    for sql in rejected_methods {
+        let err = s.execute(sql).unwrap_err();
+        assert!(
+            matches!(err, Error::SqlPlan(_)) && err.to_string().contains("B+ tree"),
+            "`{sql}` should have been rejected as a non-B+tree method, got {err:?}"
+        );
+    }
+    assert!(!db.index_exists("ok_email_hash"));
+
+    // `INCLUDE` is rejected for `CREATE INDEX`, so it must be rejected on constraints too
+    // rather than silently dropping the covered columns.
+    for sql in [
+        "CREATE TABLE m4 (a BIGINT, b BIGINT, UNIQUE (a) INCLUDE (b))",
+        "CREATE TABLE m5 (a BIGINT NOT NULL, b BIGINT, PRIMARY KEY (a) INCLUDE (b))",
+    ] {
+        let err = s.execute(sql).unwrap_err();
+        assert!(
+            matches!(err, Error::SqlPlan(_)) && err.to_string().contains("INCLUDE"),
+            "`{sql}` should have been rejected, got {err:?}"
+        );
+    }
+
+    // `CONCURRENTLY` is a blocking-behaviour promise the engine does not honour.
+    let err = s
+        .execute("CREATE INDEX CONCURRENTLY ok_email_conc ON ok (email)")
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::SqlPlan(_)) && err.to_string().contains("CONCURRENTLY"),
+        "CREATE INDEX CONCURRENTLY should have been rejected, got {err:?}"
+    );
+    assert!(!db.index_exists("ok_email_conc"));
+    assert_eq!(
+        db.all_indexes().len(),
+        2,
+        "a rejected index spelling reached the catalog: {:?}",
+        db.all_indexes().iter().map(|i| &i.name).collect::<Vec<_>>()
+    );
+    s.execute("CREATE INDEX ok_email ON ok USING BTREE (email)")
+        .unwrap();
+    assert!(db.index_exists("ok_email"));
+    s.execute("CREATE INDEX ok_email2 ON ok (email) USING BTREE")
+        .unwrap();
+    assert!(db.index_exists("ok_email2"));
+    s.execute("CREATE INDEX ok_email3 ON ok (email) using btree")
+        .unwrap();
+    assert!(db.index_exists("ok_email3"));
+
+    // Immediate enforcement is unchanged for the constraints that were accepted.
+    s.execute("INSERT INTO ok VALUES (1, 'a@example.com')")
+        .unwrap();
+    let err = s
+        .execute("INSERT INTO ok VALUES (1, 'b@example.com')")
+        .unwrap_err();
+    assert!(matches!(err, Error::UniqueViolation { .. }), "got {err:?}");
+
+    drop(s);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// T6: prepared-plan index invalidation was only tested for `IndexScan`, even though the same
+/// stamps are recorded by indexed joins and by targeted `ON CONFLICT`. Each consumer is checked
+/// here, together with the documented difference for a *targetless* `ON CONFLICT`, which
+/// resolves the current unique index set at execution time and therefore carries no stamp.
+#[test]
+fn prepared_plans_are_invalidated_for_every_index_consumer() {
+    let dir = temp_dir("prepared_consumers");
+    let db = Arc::new(Database::open(&dir, DbConfig::default()).unwrap());
+    let mut s = SqlSession::new(Arc::clone(&db));
+
+    s.execute("CREATE TABLE users (id BIGINT PRIMARY KEY, name VARCHAR NOT NULL)")
+        .unwrap();
+    s.execute(
+        "CREATE TABLE orders (oid BIGINT PRIMARY KEY, uid BIGINT NOT NULL, total BIGINT NOT NULL)",
+    )
+    .unwrap();
+    s.execute("CREATE INDEX idx_orders_uid ON orders (uid)")
+        .unwrap();
+    s.execute("INSERT INTO users VALUES (1, 'ada'), (2, 'grace')")
+        .unwrap();
+    s.execute("INSERT INTO orders VALUES (10, 1, 100), (11, 2, 200)")
+        .unwrap();
+
+    let invalidated = |res: Result<SqlResult, Error>, what: &str| match res {
+        Err(Error::SqlExec(msg)) if msg.contains("invalidated") => {}
+        other => panic!("{what} should have been invalidated, got {other:?}"),
+    };
+
+    // 1. An indexed nested-loop join stamps the right-side index it probes.
+    let join = s
+        .prepare(
+            "SELECT u.name, o.total FROM users u JOIN orders o ON o.uid = u.id WHERE u.id = $1",
+        )
+        .unwrap();
+    assert!(
+        join.plan.explain().contains("IndexNestedLoopJoin"),
+        "{}",
+        join.plan.explain()
+    );
+    assert_eq!(
+        query_rows(s.execute_prepared(&join, &[Value::Int64(1)]).unwrap()),
+        vec![vec![Value::VarChar("ada".into()), Value::Int64(100)]]
+    );
+    s.execute("DROP INDEX idx_orders_uid").unwrap();
+    invalidated(
+        s.execute_prepared(&join, &[Value::Int64(1)]),
+        "an IndexNestedLoopJoin over a dropped index",
+    );
+
+    // 2. A targeted `ON CONFLICT (col)` stamps the unique index that backs its target.
+    s.execute("CREATE TABLE inv (sku VARCHAR, qty BIGINT NOT NULL)")
+        .unwrap();
+    s.execute("CREATE UNIQUE INDEX inv_sku ON inv (sku)")
+        .unwrap();
+    let upsert = s
+        .prepare(
+            "INSERT INTO inv VALUES ($1, $2) ON CONFLICT (sku) DO UPDATE SET qty = EXCLUDED.qty",
+        )
+        .unwrap();
+    s.execute_prepared(&upsert, &[Value::VarChar("a".into()), Value::Int64(1)])
+        .unwrap();
+    s.execute_prepared(&upsert, &[Value::VarChar("a".into()), Value::Int64(5)])
+        .unwrap();
+    assert_eq!(
+        query_rows(s.execute("SELECT qty FROM inv WHERE sku = 'a'").unwrap()),
+        vec![vec![Value::Int64(5)]]
+    );
+    s.execute("DROP INDEX inv_sku").unwrap();
+    invalidated(
+        s.execute_prepared(&upsert, &[Value::VarChar("b".into()), Value::Int64(1)]),
+        "a targeted ON CONFLICT over a dropped index",
+    );
+
+    // 3. A targetless `ON CONFLICT DO NOTHING` resolves unique indexes at execution time, so it
+    //    stays valid across index changes and simply sees the new constraint set.
+    s.execute("CREATE TABLE tl (k BIGINT, v BIGINT NOT NULL)")
+        .unwrap();
+    s.execute("CREATE UNIQUE INDEX tl_k ON tl (k)").unwrap();
+    let targetless = s
+        .prepare("INSERT INTO tl VALUES ($1, $2) ON CONFLICT DO NOTHING")
+        .unwrap();
+    s.execute_prepared(&targetless, &[Value::Int64(1), Value::Int64(1)])
+        .unwrap();
+    s.execute_prepared(&targetless, &[Value::Int64(1), Value::Int64(2)])
+        .unwrap();
+    assert_eq!(
+        query_rows(s.execute("SELECT v FROM tl WHERE k = 1").unwrap()),
+        vec![vec![Value::Int64(1)]],
+        "the conflicting row must not have been replaced"
+    );
+    s.execute("DROP INDEX tl_k").unwrap();
+    s.execute_prepared(&targetless, &[Value::Int64(1), Value::Int64(3)])
+        .unwrap();
+    let rows = query_rows(
+        s.execute("SELECT v FROM tl WHERE k = 1 ORDER BY v")
+            .unwrap(),
+    );
+    assert_eq!(
+        rows,
+        vec![vec![Value::Int64(1)], vec![Value::Int64(3)]],
+        "without the unique index the same key is no longer a conflict"
+    );
+
+    drop(s);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// T7: upsert permutations the audit found missing — a table with two distinct UNIQUE
+/// constraints, a nullable composite conflict target, and a `DO UPDATE` that moves the row's
+/// own primary key.
+#[test]
+fn sql_upsert_multiple_constraints_nullable_composites_and_key_changes() {
+    let dir = temp_dir("upsert_permutations");
+    let db = Arc::new(Database::open(&dir, DbConfig::default()).unwrap());
+    let mut s = SqlSession::new(Arc::clone(&db));
+
+    // 1. Two distinct UNIQUE constraints on one table.
+    s.execute(
+        "CREATE TABLE accounts (
+            id BIGINT PRIMARY KEY,
+            email VARCHAR UNIQUE,
+            handle VARCHAR UNIQUE,
+            hits BIGINT NOT NULL
+        )",
+    )
+    .unwrap();
+    s.execute("INSERT INTO accounts VALUES (1, 'a@x', 'ada', 1), (2, 'g@x', 'grace', 1)")
+        .unwrap();
+
+    // Conflicting on the *other* unique index than the one named must still be an error:
+    // `ON CONFLICT (email)` does not authorize replacing a row that collides on `handle`.
+    let err = s
+        .execute("INSERT INTO accounts VALUES (3, 'new@x', 'ada', 9) ON CONFLICT (email) DO UPDATE SET hits = EXCLUDED.hits")
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::UniqueViolation { .. }),
+        "a collision on a non-target unique index must not be swallowed: {err:?}"
+    );
+    // The named target still works on its own index.
+    s.execute("INSERT INTO accounts VALUES (3, 'a@x', 'newhandle', 9) ON CONFLICT (email) DO UPDATE SET hits = accounts.hits + EXCLUDED.hits")
+        .unwrap();
+    assert_eq!(
+        query_rows(
+            s.execute("SELECT id, handle, hits FROM accounts WHERE email = 'a@x'")
+                .unwrap()
+        ),
+        vec![vec![
+            Value::Int64(1),
+            Value::VarChar("ada".into()),
+            Value::Int64(10)
+        ]],
+        "DO UPDATE must have updated the existing row, not inserted a new one"
+    );
+
+    // 2. Nullable composite conflict target: NULLs are distinct, so they never conflict.
+    s.execute("CREATE TABLE pairs (a BIGINT, b BIGINT, note VARCHAR NOT NULL)")
+        .unwrap();
+    s.execute("CREATE UNIQUE INDEX pairs_ab ON pairs (a, b)")
+        .unwrap();
+    s.execute("INSERT INTO pairs VALUES (1, 1, 'first')")
+        .unwrap();
+    s.execute("INSERT INTO pairs VALUES (1, 1, 'second') ON CONFLICT (a, b) DO UPDATE SET note = EXCLUDED.note")
+        .unwrap();
+    assert_eq!(
+        query_rows(
+            s.execute("SELECT note FROM pairs WHERE a = 1 AND b = 1")
+                .unwrap()
+        ),
+        vec![vec![Value::VarChar("second".into())]]
+    );
+    for _ in 0..2 {
+        s.execute("INSERT INTO pairs VALUES (2, NULL, 'null-b') ON CONFLICT (a, b) DO UPDATE SET note = EXCLUDED.note")
+            .unwrap();
+    }
+    assert_eq!(
+        query_rows(s.execute("SELECT COUNT(*) FROM pairs WHERE a = 2").unwrap()),
+        vec![vec![Value::Int64(2)]],
+        "a NULL composite member is distinct, so both inserts must land as new rows"
+    );
+
+    // 3. A DO UPDATE that moves the conflicting row's own primary key.
+    s.execute("INSERT INTO accounts VALUES (4, 'd@x', 'dora', 1)")
+        .unwrap();
+    s.execute("INSERT INTO accounts VALUES (4, 'd@x', 'dora', 7) ON CONFLICT (id) DO UPDATE SET id = 40, hits = EXCLUDED.hits")
+        .unwrap();
+    assert!(
+        query_rows(s.execute("SELECT id FROM accounts WHERE id = 4").unwrap()).is_empty(),
+        "the old primary key must be gone"
+    );
+    assert_eq!(
+        query_rows(
+            s.execute("SELECT hits FROM accounts WHERE id = 40")
+                .unwrap()
+        ),
+        vec![vec![Value::Int64(7)]]
+    );
+    // The moved row is reachable through both of its unique indexes.
+    assert_eq!(
+        query_rows(
+            s.execute("SELECT id FROM accounts WHERE email = 'd@x'")
+                .unwrap()
+        ),
+        vec![vec![Value::Int64(40)]]
+    );
+    assert_eq!(
+        query_rows(
+            s.execute("SELECT id FROM accounts WHERE handle = 'dora'")
+                .unwrap()
+        ),
+        vec![vec![Value::Int64(40)]]
+    );
+    // Moving a key onto an occupied one must still be rejected.
+    let err = s
+        .execute("INSERT INTO accounts VALUES (40, 'd@x', 'dora', 1) ON CONFLICT (id) DO UPDATE SET id = 1")
+        .unwrap_err();
+    assert!(matches!(err, Error::UniqueViolation { .. }), "got {err:?}");
+
+    drop(s);
+    drop(db);
+
+    // Everything above must survive a reopen.
+    let db = Arc::new(Database::open(&dir, DbConfig::default()).unwrap());
+    let mut s = SqlSession::new(Arc::clone(&db));
+    assert_eq!(
+        query_rows(
+            s.execute("SELECT id FROM accounts WHERE handle = 'dora'")
+                .unwrap()
+        ),
+        vec![vec![Value::Int64(40)]]
+    );
+    drop(s);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -558,6 +558,14 @@ pub fn format_timestamp_micros(us: i64) -> String {
     }
 }
 
+fn format_float(x: impl std::fmt::Display, negative_nan: bool) -> String {
+    if negative_nan {
+        "-NaN".to_string()
+    } else {
+        x.to_string()
+    }
+}
+
 /// Format a `Value` for display in CLI tables or `CAST(... AS VARCHAR)`.
 pub fn format_value(v: &Value) -> String {
     match v {
@@ -566,8 +574,10 @@ pub fn format_value(v: &Value) -> String {
         Value::Int32(x) => x.to_string(),
         Value::Int64(x) => x.to_string(),
         Value::UInt64(x) => x.to_string(),
-        Value::Float32(x) => x.to_string(),
-        Value::Float64(x) => x.to_string(),
+        // `f32`/`f64` `Display` drops the sign of NaN, but the engine orders `-NaN` strictly
+        // before `-inf` and treats it as a distinct value, so the sign has to be visible.
+        Value::Float32(x) => format_float(*x, x.is_nan() && x.is_sign_negative()),
+        Value::Float64(x) => format_float(*x, x.is_nan() && x.is_sign_negative()),
         Value::Timestamp(us) => format_timestamp_micros(*us),
         Value::VarChar(s) => s.clone(),
         Value::VarBytes(b) => {

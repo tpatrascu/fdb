@@ -20,9 +20,9 @@ impl TestDir {
     }
 
     fn session(&self) -> SqlSession {
-        SqlSession::new(Arc::new(
-            Database::open(&self.0, DbConfig::default()).unwrap(),
-        ))
+        let db = Database::open(&self.0, DbConfig::default())
+            .unwrap_or_else(|err| panic!("open {} failed: {err:?}", self.0.display()));
+        SqlSession::new(Arc::new(db))
     }
 }
 

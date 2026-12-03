@@ -7,7 +7,7 @@
 use std::fs::OpenOptions;
 use std::io::Write;
 
-use fdb::{ColumnDef, DataType, Database, DbConfig, RowId, Value};
+use fdb::{ColumnDef, DataType, Database, DbConfig, PageId, RowId, Value};
 
 fn test_dir(name: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("fdb_test_{name}_{}", std::process::id()));
@@ -205,6 +205,55 @@ fn writable_database_is_exclusive_until_the_handle_closes() {
     drop(reader);
     drop(reopened);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// N1: reopening a database must not fail just because the host process happens to be spawning
+/// subprocesses.
+///
+/// `flock` belongs to the open file description, and `fork` duplicates that description into the
+/// child, which holds a copy of `fdb.lock` until `exec` closes it. A `Database::open` landing in
+/// that window used to see the *previous* handle's lock still held and fail with `WouldBlock`
+/// even though no other handle existed. This is reproducible in well under a second: without the
+/// bounded retry in `acquire_directory_lock`, 351 of 400 cycles failed.
+#[test]
+fn reopen_survives_concurrent_subprocess_spawning_in_the_host() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = test_dir("open_vs_fork");
+    let cfg = DbConfig::default();
+    {
+        let db = Database::open(&dir, cfg.clone()).unwrap();
+        db.create_table("items", vec![ColumnDef::new("v", DataType::Int64, false)])
+            .unwrap();
+    }
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let spawner = {
+        let stop = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                // Any subprocess will do; the test suite itself spawns `pax-inspect` like this.
+                let _ = std::process::Command::new("/bin/true").output();
+            }
+        })
+    };
+
+    let mut failures = Vec::new();
+    for i in 0..60 {
+        match Database::open(&dir, cfg.clone()) {
+            Ok(db) => drop(db),
+            Err(err) => failures.push(format!("cycle {i}: {err:?}")),
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    spawner.join().unwrap();
+
+    assert!(
+        failures.is_empty(),
+        "reopen raced with concurrent subprocess spawning: {failures:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -563,4 +612,499 @@ fn interrupted_free_list_relink_replays_from_wal() {
     recovered.checkpoint().unwrap();
     drop(recovered);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// F6: an index build interrupted before its catalog image must publish no index and must
+/// leave none of its pages allocated. Cut the WAL at three valid build boundaries (root
+/// initialization, the first split, and the last frame before publication) and require each
+/// reopen to reclaim everything the build allocated.
+#[test]
+fn interrupted_index_build_publishes_nothing_and_reclaims_every_page() {
+    use fdb::wal::record::{WalRecord, WalRecordType, decode_wal_frame};
+
+    let cfg = DbConfig {
+        page_size: 8192,
+        buffer_pool_pages: 32,
+        sync_on_commit: true,
+        ..Default::default()
+    };
+
+    // Build once to learn where the build's frames sit in the log, then replay the same
+    // history against copies of the pre-build database truncated at each boundary.
+    let source = test_dir("interrupted_build_src");
+    {
+        let db = Database::open(&source, cfg.clone()).unwrap();
+        let tid = db
+            .create_table("wide", vec![ColumnDef::new("k", DataType::VarChar, false)])
+            .unwrap();
+        let mut txn = db.begin_txn();
+        for i in 0..500i64 {
+            txn.insert(
+                tid,
+                vec![Value::VarChar(format!("{i:04}-{}", "w".repeat(800)))],
+            )
+            .unwrap();
+        }
+        txn.commit().unwrap();
+        // Leave a non-empty free list behind: the allocator discards a free-list head at or
+        // above `next_page_id`, so reclaiming a build page that sits exactly at the high-water
+        // mark must not cost the database its existing free pages.
+        let scratch = db
+            .create_table("scratch", vec![ColumnDef::new("v", DataType::Int64, false)])
+            .unwrap();
+        let mut txn = db.begin_txn();
+        for i in 0..200i64 {
+            txn.insert(scratch, vec![Value::Int64(i)]).unwrap();
+        }
+        txn.commit().unwrap();
+        db.drop_table("scratch").unwrap();
+        db.checkpoint().unwrap();
+    }
+
+    let pre_build = test_dir("interrupted_build_pre");
+    copy_db_dir(&source, &pre_build);
+
+    let baseline_free_pages = free_page_count(&pre_build);
+    assert!(
+        baseline_free_pages > 0,
+        "the fixture must start with a non-empty free list"
+    );
+
+    // Reference high-water mark: the same index built once on an uninterrupted copy. No
+    // interrupted history may leave the database needing more pages than this.
+    let clean_pages = {
+        let dir = test_dir("interrupted_build_clean");
+        copy_db_dir(&pre_build, &dir);
+        let db = Database::open(&dir, cfg.clone()).unwrap();
+        let tid = db.table_id("wide").unwrap();
+        db.create_index("wide_k", tid, vec![0], false).unwrap();
+        db.vacuum(tid).unwrap();
+        db.checkpoint().unwrap();
+        let pages = db.stats().total_pages_allocated;
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+        pages
+    };
+
+    let wal_bytes = {
+        let db = Database::open(&source, cfg.clone()).unwrap();
+        let tid = db.table_id("wide").unwrap();
+        db.create_index("wide_k", tid, vec![0], false).unwrap();
+        drop(db);
+        std::fs::read(source.join("wal.log")).unwrap()
+    };
+
+    // Classify every frame appended after the checkpoint.
+    let mut frames = Vec::new();
+    let mut offset = 0usize;
+    while let Some((frame, next)) = decode_wal_frame(&wal_bytes, offset).unwrap() {
+        frames.push((frame.record.record_type(), frame.record, next));
+        offset = next;
+    }
+    let begin = frames
+        .iter()
+        .position(|(ty, ..)| *ty == WalRecordType::IndexBuildBegin)
+        .expect("CREATE INDEX must reserve its identity in the log before building");
+    let publish = frames[begin..]
+        .iter()
+        .position(|(ty, record, _)| {
+            *ty == WalRecordType::PageImage
+                && matches!(
+                    record,
+                    WalRecord::PageImage { page_id, .. } if *page_id == PageId::CATALOG
+                )
+        })
+        .map(|i| begin + i)
+        .expect("CREATE INDEX must publish a catalog image");
+    let first_split = frames[begin..publish]
+        .iter()
+        .position(|(ty, ..)| *ty == WalRecordType::IndexTreeSplit)
+        .map(|i| begin + i)
+        .expect("a 500-row wide-key backfill must split the index tree");
+    assert!(
+        first_split < publish - 1,
+        "expected several build frames between the first split and publication"
+    );
+
+    // `begin` cuts before the root page image; `begin + 1` cuts immediately after it, which is
+    // the boundary where the root's own LSN is newer than the `IndexBuildBegin` that names it.
+    for (label, cut_frame) in [
+        ("root_before_image", begin),
+        ("root_after_image", begin + 1),
+        ("first_split", first_split),
+        ("pre_publication", publish - 1),
+    ] {
+        let dir = test_dir(&format!("interrupted_build_{label}"));
+        copy_db_dir(&pre_build, &dir);
+        let cut = frames[cut_frame].2;
+        let mut log = std::fs::File::options()
+            .write(true)
+            .open(dir.join("wal.log"))
+            .unwrap();
+        use std::io::{Seek, SeekFrom};
+        log.seek(SeekFrom::Start(0)).unwrap();
+        log.write_all(&wal_bytes[..cut]).unwrap();
+        log.set_len(cut as u64).unwrap();
+        drop(log);
+
+        let db = Database::open(&dir, cfg.clone()).unwrap();
+        assert!(
+            db.all_indexes().is_empty(),
+            "{label}: an unpublished build became visible"
+        );
+        let tid = db.table_id("wide").unwrap();
+        drop(db);
+        let free_after_recovery = free_page_count(&dir);
+        assert!(
+            free_after_recovery >= baseline_free_pages,
+            "{label}: recovery lost pre-existing free pages ({free_after_recovery} < \
+             {baseline_free_pages})"
+        );
+        let db = Database::open(&dir, cfg.clone()).unwrap();
+
+        // Every page the interrupted build allocated must be reusable, so building the index
+        // for real must not need more storage than an uninterrupted build would have.
+        let idx = db.create_index("wide_k", tid, vec![0], false).unwrap();
+
+        let txn = db.begin_txn();
+        for i in [0i64, 250, 499] {
+            let key = Value::VarChar(format!("{i:04}-{}", "w".repeat(800)));
+            let rids = txn.index_get(idx, std::slice::from_ref(&key)).unwrap();
+            assert_eq!(rids.len(), 1, "{label}: key {i} missing from the new index");
+        }
+        drop(txn);
+        db.vacuum(tid).unwrap();
+        db.checkpoint().unwrap();
+        let final_pages = db.stats().total_pages_allocated;
+        assert!(
+            final_pages <= clean_pages,
+            "{label}: allocation reached {final_pages} pages where an uninterrupted build \
+             needs {clean_pages}, so the interrupted build stranded storage"
+        );
+        drop(db);
+        run_pax_inspect_verify(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    let _ = std::fs::remove_dir_all(&source);
+    let _ = std::fs::remove_dir_all(&pre_build);
+}
+
+/// F6: repeating an interrupted build must not accumulate unreachable pages.
+#[test]
+fn repeated_interrupted_index_builds_do_not_strand_storage() {
+    use fdb::wal::record::{WalRecord, decode_wal_frame};
+
+    let cfg = DbConfig {
+        page_size: 8192,
+        buffer_pool_pages: 32,
+        sync_on_commit: true,
+        ..Default::default()
+    };
+    let dir = test_dir("interrupted_build_repeat");
+    {
+        let db = Database::open(&dir, cfg.clone()).unwrap();
+        let tid = db
+            .create_table("wide", vec![ColumnDef::new("k", DataType::VarChar, false)])
+            .unwrap();
+        let mut txn = db.begin_txn();
+        for i in 0..200i64 {
+            txn.insert(
+                tid,
+                vec![Value::VarChar(format!("{i:04}-{}", "w".repeat(800)))],
+            )
+            .unwrap();
+        }
+        txn.commit().unwrap();
+        db.checkpoint().unwrap();
+    }
+
+    let mut allocations = Vec::new();
+    for round in 0..3 {
+        {
+            let db = Database::open(&dir, cfg.clone()).unwrap();
+            let tid = db.table_id("wide").unwrap();
+            db.create_index(format!("wide_k_{round}"), tid, vec![0], false)
+                .unwrap();
+        }
+        // Cut the log immediately before the catalog image that publishes the index.
+        let log = std::fs::read(dir.join("wal.log")).unwrap();
+        let mut offset = 0usize;
+        let mut last_catalog_start = None;
+        while let Some((frame, next)) = decode_wal_frame(&log, offset).unwrap() {
+            if let WalRecord::PageImage { page_id, .. } = &frame.record
+                && *page_id == PageId::CATALOG
+            {
+                last_catalog_start = Some(offset);
+            }
+            offset = next;
+        }
+        let cut = last_catalog_start.expect("a published index logs a catalog image");
+        OpenOptions::new()
+            .write(true)
+            .open(dir.join("wal.log"))
+            .unwrap()
+            .set_len(cut as u64)
+            .unwrap();
+
+        let db = Database::open(&dir, cfg.clone()).unwrap();
+        assert!(
+            db.all_indexes().is_empty(),
+            "round {round}: an unpublished build became visible"
+        );
+        db.checkpoint().unwrap();
+        allocations.push(db.stats().total_pages_allocated);
+        drop(db);
+        run_pax_inspect_verify(&dir);
+    }
+
+    assert_eq!(
+        allocations[1], allocations[2],
+        "repeated interrupted builds keep growing allocation: {allocations:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Read the free-page count that `pax-inspect verify` reports for a database directory.
+fn free_page_count(dir: &std::path::Path) -> usize {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_pax-inspect"))
+        .arg(dir)
+        .arg("verify")
+        .output()
+        .expect("failed to execute pax-inspect");
+    assert!(
+        out.status.success(),
+        "pax-inspect verify failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let line = stdout
+        .lines()
+        .find(|l| l.contains("Free list verified"))
+        .unwrap_or_else(|| panic!("no free list line in:\n{stdout}"));
+    line.split('(')
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("could not parse free pages from {line}"))
+}
+
+/// Run `pax-inspect verify`, which also accounts for every secondary index page's owner.
+fn run_pax_inspect_verify(dir: &std::path::Path) {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_pax-inspect"))
+        .arg(dir)
+        .arg("verify")
+        .output()
+        .expect("failed to execute pax-inspect");
+    assert!(
+        out.status.success(),
+        "pax-inspect verify failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn copy_db_dir(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name();
+        if name == "fdb.lock" {
+            continue;
+        }
+        std::fs::copy(entry.path(), to.join(name)).unwrap();
+    }
+}
+
+/// F5 / T9: a database written by a different on-disk format version must be rejected with an
+/// actionable error, in both directions, and the rejection must leave the files untouched.
+///
+/// `fdb` has no in-place migration, so this is the whole compatibility contract: documenting a
+/// checkpoint-based downgrade (as `docs/STORAGE_FORMAT.md` once did) would be describing
+/// something the readers cannot do.
+#[test]
+fn a_foreign_on_disk_format_version_is_rejected_with_an_actionable_error() {
+    use fdb::Error;
+    use fdb::page::meta::FORMAT_VERSION;
+
+    let dir = test_dir("format_version");
+    let cfg = DbConfig {
+        page_size: 8192,
+        sync_on_commit: true,
+        ..Default::default()
+    };
+    {
+        let db = Database::open(&dir, cfg.clone()).unwrap();
+        let tid = db
+            .create_table("t", vec![ColumnDef::new("v", DataType::Int64, false)])
+            .unwrap();
+        let mut txn = db.begin_txn();
+        txn.insert(tid, vec![Value::Int64(7)]).unwrap();
+        txn.commit().unwrap();
+        // Checkpoint first: the point of the test is that a checkpoint does NOT make the file
+        // readable by a build expecting a different version.
+        db.checkpoint().unwrap();
+    }
+
+    let data = dir.join("data.pax");
+    let original = std::fs::read(&data).unwrap();
+    let original_wal = std::fs::read(dir.join("wal.log")).unwrap();
+    // A checkpointed WAL still carries a page-0 image, and recovery deliberately prefers it
+    // over an unreadable disk meta page (see `checkpoint_wal_can_restore_the_meta_page`). The
+    // fixture therefore models a checkpointed database whose WAL has been truncated away,
+    // which is what the version check alone has to decide on.
+    for foreign in [FORMAT_VERSION - 1, FORMAT_VERSION + 1] {
+        std::fs::write(dir.join("wal.log"), []).unwrap();
+        let mut page = original.clone();
+        page[40..44].copy_from_slice(&foreign.to_le_bytes());
+        // Re-stamp the CRC so the version check is what fails, not the checksum.
+        fdb::page::stamp_page_checksum(&mut page[..cfg.page_size]);
+        std::fs::write(&data, &page).unwrap();
+
+        let err = match Database::open(&dir, cfg.clone()) {
+            Ok(_) => panic!("a foreign format version {foreign} was accepted"),
+            Err(err) => err,
+        };
+        match err {
+            Error::UnsupportedFormatVersion { found, expected } => {
+                assert_eq!(found, foreign);
+                assert_eq!(expected, FORMAT_VERSION);
+                let text = err.to_string();
+                for expect in [
+                    "no in-place migration",
+                    "checkpoint cannot convert",
+                    "export",
+                ] {
+                    assert!(
+                        text.contains(expect),
+                        "the compatibility error should mention {expect:?}: {text}"
+                    );
+                }
+            }
+            other => panic!("expected a format version rejection, got {other:?}"),
+        }
+        assert_eq!(
+            std::fs::read(&data).unwrap(),
+            page,
+            "a rejected open modified the database file"
+        );
+    }
+
+    // The untouched original still opens and still holds its row.
+    std::fs::write(&data, &original).unwrap();
+    std::fs::write(dir.join("wal.log"), &original_wal).unwrap();
+    let db = Database::open(&dir, cfg).unwrap();
+    let tid = db.table_id("t").unwrap();
+    let txn = db.begin_txn();
+    assert_eq!(
+        txn.get(tid, RowId(1)).unwrap().unwrap().values,
+        vec![Value::Int64(7)]
+    );
+    drop(txn);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// N4: a failed `ALTER TABLE ADD COLUMN` must not leave the live table handle on a schema
+/// version that no durable catalog knows about.
+///
+/// Before the fix, adopting the candidate schema before persisting the catalog meant a
+/// `PageFull` left the process reporting the new column: every later checkpoint failed, and a
+/// committed write that lazily upgraded a PAX leaf to that version made the database
+/// permanently unopenable, because recovery rejects a leaf with more columns than the
+/// recovered catalog has.
+#[test]
+fn catalog_full_alter_table_add_column_leaves_the_database_openable() {
+    use fdb::Error;
+
+    let dir = test_dir("alter_catalog_full");
+    let cfg = DbConfig {
+        page_size: 8192,
+        sync_on_commit: true,
+        ..Default::default()
+    };
+
+    let tid = {
+        let db = Database::open(&dir, cfg.clone()).unwrap();
+        let tid = db
+            .create_table("t", vec![ColumnDef::new("n", DataType::Int64, false)])
+            .unwrap();
+        let mut txn = db.begin_txn();
+        txn.insert(tid, vec![Value::Int64(1)]).unwrap();
+        txn.commit().unwrap();
+        db.checkpoint().unwrap();
+
+        // An otherwise valid column name that cannot fit in the single 8 KiB catalog page.
+        let huge = "z".repeat(9_000);
+        let err = db
+            .alter_table_add_column(tid, ColumnDef::new(huge, DataType::Int64, true))
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::PageFull { .. }),
+            "expected a catalog capacity failure, got {err:?}"
+        );
+
+        // The live schema must be untouched, in both shape and version: the version is what
+        // drives lazy PAX page upgrades.
+        let schema = db.table_schema(tid).unwrap();
+        assert_eq!(
+            schema.columns.len(),
+            1,
+            "the failed ALTER published a column"
+        );
+        assert_eq!(
+            schema.version, 1,
+            "the failed ALTER published a schema version"
+        );
+
+        // The catalog must still be serializable, and writes must still match the old schema.
+        db.checkpoint().unwrap();
+        let mut txn = db.begin_txn();
+        let wrong_arity = txn.insert(tid, vec![Value::Int64(2), Value::Int64(3)]);
+        assert!(
+            matches!(wrong_arity, Err(Error::InvalidSchema(_))),
+            "a row matching the unpublished schema was accepted: {wrong_arity:?}"
+        );
+        txn.abort().unwrap();
+
+        let mut txn = db.begin_txn();
+        txn.insert(tid, vec![Value::Int64(2)]).unwrap();
+        txn.commit().unwrap();
+
+        // A column that does fit must still work afterwards.
+        assert_eq!(
+            db.alter_table_add_column(tid, ColumnDef::new("extra", DataType::Int64, true))
+                .unwrap(),
+            2
+        );
+        let mut txn = db.begin_txn();
+        txn.insert(tid, vec![Value::Int64(3), Value::Int64(30)])
+            .unwrap();
+        txn.commit().unwrap();
+        // Crash without a checkpoint so recovery has to replay the post-ALTER writes.
+        tid
+    };
+
+    let db = Database::open(&dir, cfg).unwrap();
+    let schema = db.table_schema(tid).unwrap();
+    assert_eq!(schema.columns.len(), 2, "the successful ALTER was lost");
+    let txn = db.begin_txn();
+    assert_eq!(
+        txn.get(tid, RowId(1)).unwrap().unwrap().values,
+        vec![Value::Int64(1), Value::Null]
+    );
+    assert_eq!(
+        txn.get(tid, RowId(2)).unwrap().unwrap().values,
+        vec![Value::Int64(2), Value::Null]
+    );
+    assert_eq!(
+        txn.get(tid, RowId(3)).unwrap().unwrap().values,
+        vec![Value::Int64(3), Value::Int64(30)]
+    );
+    drop(txn);
+    db.checkpoint().unwrap();
+    drop(db);
+    run_pax_inspect_verify(&dir);
+    let _ = std::fs::remove_dir_all(&dir);
 }

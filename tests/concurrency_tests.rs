@@ -465,3 +465,164 @@ fn active_reader_blocks_drop_and_retained_batch_survives_page_reuse() {
     drop(reopened);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// F1 / T1: indexed key updates running *concurrently* with secondary index vacuum.
+///
+/// Each writer walks its own row's key through a short cycle, so every value it uses is
+/// repeatedly abandoned and revived while the maintenance thread is deciding which entries are
+/// dead and pruning them. At the end — and again after checkpoint and reopen — every live row
+/// must still have an index candidate, and a UNIQUE index must still reject duplicates.
+///
+/// This is the scheduler-dependent half of the F1 coverage: it fails reliably on an unfixed
+/// debug build but not on an unfixed release build, where a vacuum pass over a handful of
+/// entries is far too short to be interrupted. The authoritative deterministic regression is
+/// `db::tests::vacuum_cannot_prune_an_index_entry_a_writer_revived`, which drives the exact
+/// decision-and-prune window through an internal hook.
+#[test]
+fn concurrent_indexed_key_updates_and_vacuum_preserve_every_candidate() {
+    use fdb::Error;
+
+    let dir = test_dir("indexed_vacuum_race");
+    let cfg = DbConfig {
+        page_size: 8192,
+        buffer_pool_pages: 64,
+        sync_on_commit: false,
+        ..Default::default()
+    };
+    let db = Arc::new(Database::open(&dir, cfg.clone()).unwrap());
+    let tid = db
+        .create_table(
+            "items",
+            vec![
+                ColumnDef::new("uk", DataType::Int64, false),
+                ColumnDef::new("tag", DataType::Int64, false),
+            ],
+        )
+        .unwrap();
+    // One UNIQUE and one non-unique index: non-unique writers never take `unique_lock`, so
+    // they are the case a unique-only exclusion would miss.
+    let unique_idx = db.create_index("items_uk", tid, vec![0], true).unwrap();
+    let tag_idx = db.create_index("items_tag", tid, vec![1], false).unwrap();
+
+    const WRITERS: i64 = 4;
+    const CYCLE: i64 = 3;
+    const ROUNDS: usize = 2_000;
+
+    let rows: Vec<RowId> = {
+        let mut txn = db.begin_txn();
+        let rows = (0..WRITERS)
+            .map(|w| {
+                txn.insert(tid, vec![Value::Int64(w * CYCLE), Value::Int64(w)])
+                    .unwrap()
+            })
+            .collect();
+        txn.commit().unwrap();
+        rows
+    };
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let vacuum_passes = Arc::new(AtomicUsize::new(0));
+    let mut handles = Vec::new();
+
+    for (w, &row_id) in rows.iter().enumerate() {
+        let db = Arc::clone(&db);
+        handles.push(thread::spawn(move || {
+            let base = w as i64 * CYCLE;
+            for round in 0..ROUNDS {
+                // Walk the key around a per-writer cycle: every value is left stale by one
+                // update and revived a couple of updates later.
+                let uk = base + (round as i64 % CYCLE);
+                let tag = w as i64 + (round as i64 % CYCLE) * WRITERS;
+                let mut txn = db.begin_txn();
+                match txn.update(
+                    tid,
+                    row_id,
+                    &[(0, Value::Int64(uk)), (1, Value::Int64(tag))],
+                ) {
+                    Ok(_) => {
+                        txn.commit().unwrap();
+                    }
+                    Err(Error::WriteConflict { .. }) | Err(Error::UniqueViolation { .. }) => {
+                        txn.abort().unwrap();
+                    }
+                    Err(other) => panic!("unexpected writer error: {other:?}"),
+                }
+            }
+        }));
+    }
+
+    {
+        let db = Arc::clone(&db);
+        let stop = Arc::clone(&stop);
+        let vacuum_passes = Arc::clone(&vacuum_passes);
+        handles.push(thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                db.vacuum(tid).unwrap();
+                vacuum_passes.fetch_add(1, Ordering::Relaxed);
+            }
+        }));
+    }
+
+    for handle in handles.drain(..WRITERS as usize) {
+        handle.join().unwrap();
+    }
+    stop.store(true, Ordering::Relaxed);
+    for handle in handles {
+        handle.join().unwrap();
+    }
+    assert!(
+        vacuum_passes.load(Ordering::Relaxed) > 0,
+        "the maintenance thread never completed a vacuum pass"
+    );
+
+    let check = |db: &Database| {
+        let txn = db.begin_txn();
+        for &row_id in &rows {
+            let row = txn.get(tid, row_id).unwrap().unwrap();
+            let uk = row.values[0].clone();
+            let tag = row.values[1].clone();
+            assert!(
+                txn.index_get(unique_idx, std::slice::from_ref(&uk))
+                    .unwrap()
+                    .contains(&row_id),
+                "unique index lost the candidate for live row {row_id:?} key {uk:?}"
+            );
+            assert!(
+                txn.index_get(tag_idx, std::slice::from_ref(&tag))
+                    .unwrap()
+                    .contains(&row_id),
+                "non-unique index lost the candidate for live row {row_id:?} tag {tag:?}"
+            );
+        }
+        drop(txn);
+
+        // Every live unique key must still be rejected as a duplicate.
+        let keys: Vec<Value> = {
+            let txn = db.begin_txn();
+            let keys = rows
+                .iter()
+                .map(|&row_id| txn.get(tid, row_id).unwrap().unwrap().values[0].clone())
+                .collect();
+            drop(txn);
+            keys
+        };
+        for key in keys {
+            let mut txn = db.begin_txn();
+            let duplicate = txn.insert(tid, vec![key.clone(), Value::Int64(-1)]);
+            assert!(
+                matches!(duplicate, Err(Error::UniqueViolation { .. })),
+                "UNIQUE validation accepted a duplicate of live key {key:?}: {duplicate:?}"
+            );
+            txn.abort().unwrap();
+        }
+    };
+
+    check(&db);
+    db.checkpoint().unwrap();
+    drop(db);
+
+    let reopened = Database::open(&dir, cfg).unwrap();
+    check(&reopened);
+    drop(reopened);
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -1,0 +1,128 @@
+warning: manual implementation of `.is_multiple_of()`
+  --> src/page/mod.rs:82:42
+   |
+82 |         debug_assert!(page_size >= 64 && page_size % 64 == 0);
+   |                                          ^^^^^^^^^^^^^^^^^^^ help: replace with: `page_size.is_multiple_of(64)`
+   |
+   = help: for further information visit https://rust-lang.github.io/rust-clippy/master/index.html#manual_is_multiple_of
+   = note: `#[warn(clippy::manual_is_multiple_of)]` on by default
+
+warning: manual implementation of `.is_multiple_of()`
+   --> src/page/mod.rs:202:9
+    |
+202 |         (ptr as usize) % std::mem::align_of::<T>() == 0,
+    |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ help: replace with: `(ptr as usize).is_multiple_of(std::mem::align_of::<T>())`
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/master/index.html#manual_is_multiple_of
+
+warning: manual implementation of `.is_multiple_of()`
+   --> src/page/mod.rs:229:9
+    |
+229 |         (ptr as usize) % std::mem::align_of::<T>() == 0,
+    |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ help: replace with: `(ptr as usize).is_multiple_of(std::mem::align_of::<T>())`
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/master/index.html#manual_is_multiple_of
+
+warning: very complex type used. Consider factoring parts into `type` definitions
+   --> src/wal/manager.rs:243:52
+    |
+243 |     pub fn inspect_file(path: impl AsRef<Path>) -> Result<(Vec<WalFrame>, Option<(u64, String)>)> {
+    |                                                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/master/index.html#type_complexity
+    = note: `#[warn(clippy::type_complexity)]` on by default
+
+warning: usage of `contains_key` followed by `insert` on a `HashMap`
+   --> src/wal/recovery.rs:120:9
+    |
+120 | /         if !txn_statuses.contains_key(&tid) {
+121 | |             uncommitted_txns.insert(tid);
+122 | |             txn_statuses.insert(tid, RecoveredTxnStatus::Aborted);
+123 | |         }
+    | |_________^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/master/index.html#map_entry
+    = note: `#[warn(clippy::map_entry)]` on by default
+help: try
+    |
+120 ~         txn_statuses.entry(tid).or_insert_with(|| {
+121 +             uncommitted_txns.insert(tid);
+122 +             RecoveredTxnStatus::Aborted
+123 +         });
+    |
+
+warning: `fdb` (lib) generated 5 warnings (run `cargo clippy --fix --lib -p fdb -- ` to apply 4 suggestions)
+warning: `fdb` (lib test) generated 5 warnings (5 duplicates)
+warning: the loop variable `s` is used to index `vs`
+   --> src/bin/pax-inspect.rs:466:30
+    |
+466 |                     for s in 0..leaf.slot_capacity() {
+    |                              ^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/master/index.html#needless_range_loop
+    = note: `#[warn(clippy::needless_range_loop)]` on by default
+help: consider using an iterator and enumerate()
+    |
+466 -                     for s in 0..leaf.slot_capacity() {
+466 +                     for (s, <item>) in vs.iter().enumerate().take(leaf.slot_capacity()) {
+    |
+
+warning: the loop variable `s` is used to index `rids`
+   --> src/bin/pax-inspect.rs:726:22
+    |
+726 |             for s in 0..leaf.slot_capacity() {
+    |                      ^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/master/index.html#needless_range_loop
+help: consider using an iterator and enumerate()
+    |
+726 -             for s in 0..leaf.slot_capacity() {
+726 +             for (s, <item>) in rids.iter().enumerate().take(leaf.slot_capacity()) {
+    |
+
+warning: returning the result of a `let` binding from a block
+   --> tests/mvcc_tests.rs:119:9
+    |
+118 |         let r2 = t2.insert(tid, vec![Value::Int64(20)]).unwrap();
+    |         --------------------------------------------------------- unnecessary `let` binding
+119 |         r2
+    |         ^^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/master/index.html#let_and_return
+    = note: `#[warn(clippy::let_and_return)]` on by default
+help: return the expression directly
+    |
+118 ~         
+119 ~         t2.insert(tid, vec![Value::Int64(20)]).unwrap()
+    |
+
+warning: the loop variable `i` is only used to index `row_ids`
+   --> src/bin/pax-bench.rs:184:18
+    |
+184 |         for i in 0..10 {
+    |                  ^^^^^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/master/index.html#needless_range_loop
+    = note: `#[warn(clippy::needless_range_loop)]` on by default
+help: consider using an iterator
+    |
+184 -         for i in 0..10 {
+184 +         for <item> in row_ids.iter().take(10) {
+    |
+
+warning: `fdb` (bin "pax-inspect" test) generated 2 warnings
+warning: `fdb` (test "mvcc_tests") generated 1 warning (run `cargo clippy --fix --test "mvcc_tests" -p fdb -- ` to apply 1 suggestion)
+warning: `fdb` (bin "pax-bench") generated 1 warning
+warning: `fdb` (bin "pax-inspect") generated 2 warnings (2 duplicates)
+warning: manual `Range::contains` implementation
+  --> tests/vectorized_scan_tests.rs:67:22
+   |
+67 |             if ok && i >= 100 && i < 450 {
+   |                      ^^^^^^^^^^^^^^^^^^^ help: use: `(100..450).contains(&i)`
+   |
+   = help: for further information visit https://rust-lang.github.io/rust-clippy/master/index.html#manual_range_contains
+   = note: `#[warn(clippy::manual_range_contains)]` on by default
+
+warning: `fdb` (bin "pax-bench" test) generated 1 warning (1 duplicate)
+warning: `fdb` (test "vectorized_scan_tests") generated 1 warning (run `cargo clippy --fix --test "vectorized_scan_tests" -p fdb -- ` to apply 1 suggestion)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.28s

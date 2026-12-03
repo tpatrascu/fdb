@@ -1,0 +1,23 @@
+Baseline and final formatting counts are identical: 133 diff sections.
+
+src/bin/pax-bench.rs: baseline=2, final=2
+src/bin/pax-inspect.rs: baseline=13, final=13
+src/btree/mod.rs: baseline=11, final=11
+src/db.rs: baseline=10, final=10
+src/dbsp/zset.rs: baseline=2, final=2
+src/error.rs: baseline=5, final=5
+src/exec/mod.rs: baseline=5, final=5
+src/mvcc/txn.rs: baseline=3, final=3
+src/page/mod.rs: baseline=1, final=1
+src/page/pax_leaf.rs: baseline=12, final=12
+src/sql/executor.rs: baseline=2, final=2
+src/sql/join.rs: baseline=5, final=5
+src/sql/planner.rs: baseline=7, final=7
+src/storage/buffer_pool.rs: baseline=4, final=4
+src/types.rs: baseline=1, final=1
+src/wal/record.rs: baseline=2, final=2
+tests/dbsp_tests.rs: baseline=15, final=15
+tests/mvcc_tests.rs: baseline=9, final=9
+tests/pax_page_tests.rs: baseline=14, final=14
+tests/recovery_tests.rs: baseline=6, final=6
+tests/vectorized_scan_tests.rs: baseline=4, final=4

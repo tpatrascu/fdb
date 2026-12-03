@@ -491,6 +491,9 @@ fn bind_column_def(c: ast::ColumnDef) -> Result<(ColumnDef, Vec<InlineColumnCons
                 default = Some(coerce_value(raw, data_type)?);
             }
             ast::ColumnOption::PrimaryKey(pk) => {
+                check_constraint_characteristics("PRIMARY KEY", pk.characteristics.as_ref())?;
+                check_index_type(pk.index_type.as_ref(), &pk.index_options)?;
+                check_constraint_include("PRIMARY KEY", &pk.include)?;
                 nullable = false;
                 let cname = opt_name.or_else(|| pk.name.as_ref().map(normalize_ident));
                 col_constraints.push(InlineColumnConstraint {
@@ -505,6 +508,9 @@ fn bind_column_def(c: ast::ColumnDef) -> Result<(ColumnDef, Vec<InlineColumnCons
                         "UNIQUE NULLS NOT DISTINCT is not supported".into(),
                     ));
                 }
+                check_constraint_characteristics("UNIQUE", u.characteristics.as_ref())?;
+                check_index_type(u.index_type.as_ref(), &u.index_options)?;
+                check_constraint_include("UNIQUE", &u.include)?;
                 let cname = opt_name.or_else(|| u.name.as_ref().map(normalize_ident));
                 col_constraints.push(InlineColumnConstraint {
                     name: cname,
@@ -520,6 +526,75 @@ fn bind_column_def(c: ast::ColumnDef) -> Result<(ColumnDef, Vec<InlineColumnCons
         def = def.with_default(v);
     }
     Ok((def, col_constraints))
+}
+
+/// Reject `PRIMARY KEY` / `UNIQUE` clauses that `sqlparser` accepts but this engine does not
+/// implement, instead of parsing them and silently building something else.
+///
+/// Constraint validation here is immediate on every write, so reporting success for
+/// `DEFERRABLE INITIALLY DEFERRED` (or `NOT ENFORCED`) would promise a guarantee the engine
+/// never provides. `NOT DEFERRABLE` and `INITIALLY IMMEDIATE` describe what the engine already
+/// does and are accepted.
+fn check_constraint_characteristics(
+    kind: &str,
+    characteristics: Option<&ast::ConstraintCharacteristics>,
+) -> Result<()> {
+    let Some(characteristics) = characteristics else {
+        return Ok(());
+    };
+    if characteristics.deferrable == Some(true)
+        || matches!(
+            characteristics.initially,
+            Some(ast::DeferrableInitial::Deferred)
+        )
+    {
+        return Err(Error::SqlPlan(format!(
+            "deferred {kind} constraints are not supported: {kind} is validated immediately on \
+             every write"
+        )));
+    }
+    if characteristics.enforced == Some(false) {
+        return Err(Error::SqlPlan(format!(
+            "NOT ENFORCED {kind} constraints are not supported"
+        )));
+    }
+    Ok(())
+}
+
+/// Reject index access methods other than the B+ tree, which is the only structure `fdb`
+/// builds. Accepting `USING HASH` would create a B+ tree under a name that promises otherwise.
+///
+/// `sqlparser` records `USING` in *two* places depending on where it appears in the statement:
+/// the dedicated `index_type` / `using` field when it precedes the column list, and
+/// `index_options` when it follows. Both have to be checked, or the trailing spelling
+/// (`CREATE INDEX i ON t (a) USING HASH`) slips through.
+fn check_index_type(
+    index_type: Option<&ast::IndexType>,
+    index_options: &[ast::IndexOption],
+) -> Result<()> {
+    let trailing = index_options.iter().filter_map(|opt| match opt {
+        ast::IndexOption::Using(index_type) => Some(index_type),
+        _ => None,
+    });
+    for index_type in index_type.into_iter().chain(trailing) {
+        if !matches!(index_type, ast::IndexType::BTree) {
+            return Err(Error::SqlPlan(format!(
+                "index method {index_type} is not supported: every fdb index is a B+ tree"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Reject an `INCLUDE` list on a `PRIMARY KEY` / `UNIQUE` constraint. `CREATE INDEX ... INCLUDE`
+/// is already rejected, and silently dropping the covered columns here would be the same defect.
+fn check_constraint_include(kind: &str, include: &[ast::Ident]) -> Result<()> {
+    if include.is_empty() {
+        return Ok(());
+    }
+    Err(Error::SqlPlan(format!(
+        "{kind} ... INCLUDE is not supported"
+    )))
 }
 
 fn extract_index_column_name(ic: &ast::IndexColumn) -> Result<String> {
@@ -590,6 +665,9 @@ fn bind_create_table(ct: ast::CreateTable) -> Result<BoundStatement> {
     for constraint in ct.constraints {
         match constraint {
             ast::TableConstraint::PrimaryKey(pk) => {
+                check_constraint_characteristics("PRIMARY KEY", pk.characteristics.as_ref())?;
+                check_index_type(pk.index_type.as_ref(), &pk.index_options)?;
+                check_constraint_include("PRIMARY KEY", &pk.include)?;
                 if has_primary {
                     return Err(Error::SqlPlan(format!(
                         "multiple primary keys are not allowed on table '{name}'"
@@ -639,6 +717,9 @@ fn bind_create_table(ct: ast::CreateTable) -> Result<BoundStatement> {
                         "UNIQUE NULLS NOT DISTINCT is not supported".into(),
                     ));
                 }
+                check_constraint_characteristics("UNIQUE", u.characteristics.as_ref())?;
+                check_index_type(u.index_type.as_ref(), &u.index_options)?;
+                check_constraint_include("UNIQUE", &u.include)?;
                 if u.columns.is_empty() {
                     return Err(Error::SqlPlan(
                         "UNIQUE constraint must specify at least one column".into(),
@@ -707,6 +788,13 @@ fn bind_create_index(db: &Database, ci: ast::CreateIndex) -> Result<BoundStateme
     if ci.nulls_distinct == Some(false) {
         return Err(Error::SqlPlan(
             "NULLS NOT DISTINCT indexes are not supported".into(),
+        ));
+    }
+    check_index_type(ci.using.as_ref(), &ci.index_options)?;
+    if ci.concurrently {
+        return Err(Error::SqlPlan(
+            "CREATE INDEX CONCURRENTLY is not supported: index builds take the table's DDL lock"
+                .into(),
         ));
     }
     let table_name = normalize_object_name(&ci.table_name)?;

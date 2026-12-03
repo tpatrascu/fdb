@@ -75,7 +75,7 @@ flowchart TB
 | `Int32` | `INT`, `INTEGER`, `INT4`, `INT32`, `SMALLINT`, `INT2`, `TINYINT` | Checked overflow in arithmetic |
 | `Int64` | `BIGINT`, `INT8`, `INT64` | Default type for integer literals |
 | `UInt64` | `UINT64`, `UBIGINT`, `U64`, `BIGINT UNSIGNED`, `INT8 UNSIGNED` | Matches `_row_id` type |
-| `Float32` | `FLOAT`, `REAL`, `FLOAT4`, `FLOAT32` | IEEE-754 `total_cmp` in sort/group |
+| `Float32` | `FLOAT`, `REAL`, `FLOAT4`, `FLOAT32` | IEEE-754 `total_cmp` everywhere: comparisons, sort/group, DBSP keys, scan pushdown and index keys. `-0.0 < +0.0`, and NaN orders after `+inf` by bit pattern, so `-0.0 = +0.0` is **false** and a `UNIQUE` index accepts both zeros |
 | `Float64` | `DOUBLE`, `DOUBLE PRECISION`, `FLOAT8`, `FLOAT64` | Default type for float literals |
 | `Timestamp` | `TIMESTAMP`, `DATETIME` | Microseconds since Unix epoch; parses ISO-8601 strings (`'2026-05-01 12:30:00[.ffffff][Z]'`) or raw `i64` µs |
 | `VarChar` | `VARCHAR`, `TEXT`, `STRING`, `CHAR`, `CHARACTER VARYING`, `NVARCHAR` | 16-byte Arrow `Utf8View` storage |
@@ -92,7 +92,11 @@ flowchart TB
 - `CREATE TABLE [IF NOT EXISTS] name (col type [NOT NULL | NULL] [DEFAULT literal] [PRIMARY KEY | UNIQUE], ... [, PRIMARY KEY (...)] [, [CONSTRAINT name] UNIQUE (...)])`
   - `PRIMARY KEY` forces `NOT NULL` on all key columns and creates a unique primary-key B+ tree index (`<table>_pkey`).
   - `UNIQUE` creates a unique secondary B+ tree index with standard SQL `NULL` distinctness (multiple `NULL`s allowed).
-- `CREATE [UNIQUE] INDEX [IF NOT EXISTS] [name] ON table (col1, col2, ...)` — builds a secondary B+ tree index mapping `(indexed_cols -> RowId)` and backfills existing visible rows.
+  - `PRIMARY KEY` and `UNIQUE` are validated **immediately on every write**. Deferred
+    characteristics (`DEFERRABLE`, `INITIALLY DEFERRED`) and `NOT ENFORCED` are rejected at bind
+    time rather than accepted and ignored; `NOT DEFERRABLE` and `INITIALLY IMMEDIATE` describe the
+    actual behaviour and are accepted.
+- `CREATE [UNIQUE] INDEX [IF NOT EXISTS] [name] ON table [USING BTREE] (col1, col2, ...)` — builds a secondary B+ tree index mapping `(indexed_cols -> RowId)` and backfills existing visible rows. Every `fdb` index is a B+ tree, so any other access method (`USING HASH`, `GIN`, ...) is rejected rather than silently built as a B+ tree.
 - `DROP INDEX [IF EXISTS] name` — removes a secondary index and reclaims its pages (primary-key indexes are dropped with their table).
 - `ALTER TABLE name ADD COLUMN col type [NOT NULL DEFAULT literal | NULL [DEFAULT literal]]` — leverages `fdb`'s lazy schema evolution without rewriting existing PAX leaf pages.
 - `DROP TABLE [IF EXISTS] name` — persists the updated catalog and reclaims all internal, leaf, overflow, and secondary index pages to `DiskManager`'s free list. Blocked while transactions are active or materialized views depend on the table.

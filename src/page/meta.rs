@@ -7,7 +7,17 @@ use crate::page::{
 use crate::types::{IndexDef, Lsn, PageId, RowId, TableId, TableSchema, TxnId, read_u32, read_u64};
 
 pub const FILE_MAGIC: &[u8; 8] = b"PAXDB001";
-pub const FORMAT_VERSION: u32 = 2;
+/// On-disk format version. Read paths require exact equality in both directions; there is no
+/// in-place migration or downgrade (see `docs/STORAGE_FORMAT.md`).
+///
+/// History:
+/// - `1`: PAX leaves, clustered B+ tree, catalog v1 (tables only).
+/// - `2`: catalog v2 adds secondary index entries; `IndexInternal`/`IndexLeaf` pages.
+/// - `3`: secondary index float keys use IEEE-754 total order with no signed-zero
+///   canonicalization, so a version 2 float index would answer range and `UNIQUE` queries
+///   inconsistently with every other comparison in the engine. The version bump forces such a
+///   database to fail closed instead of returning wrong rows.
+pub const FORMAT_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MetaPageData {
@@ -81,9 +91,9 @@ impl MetaPageData {
         }
         let format_version = u32::from_le_bytes(buf[40..44].try_into().unwrap());
         if format_version != FORMAT_VERSION {
-            return Err(Error::CorruptPage {
-                page_id: PageId::META,
-                reason: format!("unsupported format version {format_version}"),
+            return Err(Error::UnsupportedFormatVersion {
+                found: format_version,
+                expected: FORMAT_VERSION,
             });
         }
         Ok(Self {

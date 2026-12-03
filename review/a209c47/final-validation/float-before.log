@@ -1,0 +1,24 @@
+   Compiling fdb v0.1.0 (/home/gigid/dev/fdb)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 8.35s
+     Running tests/sql_numeric_tests.rs (target/debug/deps/sql_numeric_tests-ffc25ab1ca63ca6d)
+
+running 1 test
+test float_text_preserves_width_and_nan_sign ... FAILED
+
+failures:
+
+---- float_text_preserves_width_and_nan_sign stdout ----
+
+thread 'float_text_preserves_width_and_nan_sign' (384353) panicked at tests/sql_numeric_tests.rs:27:5:
+assertion `left == right` failed
+  left: [[VarChar("0.10000000149011612"), VarChar("-NaN"), VarChar("-NaN")]]
+ right: [[VarChar("0.1"), VarChar("-NaN"), VarChar("-NaN")]]
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    float_text_preserves_width_and_nan_sign
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 7 filtered out; finished in 0.01s
+
+error: test failed, to rerun pass `--test sql_numeric_tests`

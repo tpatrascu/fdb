@@ -24,7 +24,14 @@ pub struct DiskManager {
     file: File,
     page_size: usize,
     alloc: Mutex<AllocState>,
+    #[cfg(test)]
+    pub(crate) test_write_hook: Mutex<Option<IoHook>>,
+    #[cfg(test)]
+    pub(crate) test_sync_hook: Mutex<Option<IoHook>>,
 }
+
+#[cfg(test)]
+type IoHook = Box<dyn FnOnce() -> std::io::Result<()> + Send>;
 
 impl DiskManager {
     /// Open an existing `data.pax` file or create a new empty one.
@@ -55,6 +62,10 @@ impl DiskManager {
                     next_page_id,
                     free_list_head: PageId::NONE,
                 }),
+                #[cfg(test)]
+                test_write_hook: Mutex::new(None),
+                #[cfg(test)]
+                test_sync_hook: Mutex::new(None),
             },
             !exists,
         ))
@@ -73,6 +84,10 @@ impl DiskManager {
                 next_page_id,
                 free_list_head: PageId::NONE,
             }),
+            #[cfg(test)]
+            test_write_hook: Mutex::new(None),
+            #[cfg(test)]
+            test_sync_hook: Mutex::new(None),
         })
     }
 
@@ -164,6 +179,10 @@ impl DiskManager {
     /// Write an already-checksummed page buffer directly to disk.
     pub fn write_page_prechecksummed(&self, page_id: PageId, buf: &[u8]) -> Result<()> {
         debug_assert_eq!(buf.len(), self.page_size);
+        #[cfg(test)]
+        if let Some(hook) = self.test_write_hook.lock().unwrap().take() {
+            hook()?;
+        }
         let offset = (page_id.0 as u64) * (self.page_size as u64);
         self.file.write_all_at(buf, offset)?;
         Ok(())
@@ -207,6 +226,10 @@ impl DiskManager {
     }
 
     pub fn sync(&self) -> Result<()> {
+        #[cfg(test)]
+        if let Some(hook) = self.test_sync_hook.lock().unwrap().take() {
+            hook()?;
+        }
         self.file.sync_data()?;
         Ok(())
     }

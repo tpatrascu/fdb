@@ -1,0 +1,24 @@
+   Compiling fdb v0.1.0 (/home/gigid/dev/fdb)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 5.08s
+     Running unittests src/lib.rs (target/debug/deps/fdb-8251dd82ca3b3b8d)
+
+running 1 test
+test db::tests::leaf_split_preserves_hints_stamped_during_its_snapshot_window ... FAILED
+
+failures:
+
+---- db::tests::leaf_split_preserves_hints_stamped_during_its_snapshot_window stdout ----
+
+thread 'db::tests::leaf_split_preserves_hints_stamped_during_its_snapshot_window' (382997) panicked at src/db.rs:2983:9:
+assertion `left == right` failed
+  left: 401
+ right: 201
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    db::tests::leaf_split_preserves_hints_stamped_during_its_snapshot_window
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 21 filtered out; finished in 0.02s
+
+error: test failed, to rerun pass `--lib`

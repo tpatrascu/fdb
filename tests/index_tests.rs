@@ -533,3 +533,489 @@ fn secondary_index_unique_nulls_and_cross_txn_write_conflict() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// F2: a failed index build must not release its identity, and recovery must never let the
+/// abandoned build's split records redirect the replacement index's root.
+#[test]
+fn failed_index_build_keeps_its_identity_and_never_redirects_a_later_index() {
+    for retry_name in ["small", "bad"] {
+        let dir = temp_dir(&format!("id_reuse_{retry_name}"));
+        let cfg = DbConfig {
+            page_size: 8192,
+            buffer_pool_pages: 32,
+            sync_on_commit: true,
+            ..Default::default()
+        };
+
+        let (tid, base_id, retry_id) = {
+            let db = Database::open(&dir, cfg.clone()).unwrap();
+            let tid = db
+                .create_table(
+                    "wide",
+                    vec![
+                        ColumnDef::new("k", DataType::VarChar, false),
+                        ColumnDef::new("n", DataType::Int64, false),
+                    ],
+                )
+                .unwrap();
+
+            // 50 wide keys force multiple backfill splits; the last duplicates the first so
+            // the UNIQUE backfill fails only after the tree has grown and been logged.
+            let mut txn = db.begin_txn();
+            for i in 0..50i64 {
+                let key = if i == 49 { 0 } else { i };
+                txn.insert(
+                    tid,
+                    vec![
+                        Value::VarChar(format!("{key:04}-{}", "w".repeat(800))),
+                        Value::Int64(i),
+                    ],
+                )
+                .unwrap();
+            }
+            txn.commit().unwrap();
+
+            // A successful index first, so the identity the failed build consumes is known.
+            let base_id = db.create_index("base_n", tid, vec![1], false).unwrap();
+
+            let err = db.create_index("bad", tid, vec![0], true).unwrap_err();
+            assert!(
+                matches!(err, Error::UniqueViolation { .. }),
+                "expected the duplicate wide key to fail the backfill, got {err:?}"
+            );
+            assert!(!db.index_exists("bad"));
+
+            let retry_id = db.create_index(retry_name, tid, vec![1], false).unwrap();
+
+            let txn = db.begin_txn();
+            let rids = txn.index_get(retry_id, &[Value::Int64(42)]).unwrap();
+            assert_eq!(rids.len(), 1);
+            assert_eq!(
+                txn.get(tid, rids[0]).unwrap().unwrap().values[1],
+                Value::Int64(42)
+            );
+            drop(txn);
+            // Simulate a crash: no checkpoint, so the abandoned build's WAL is still replayed.
+            (tid, base_id, retry_id)
+        };
+
+        {
+            let db = Database::open(&dir, cfg.clone())
+                .unwrap_or_else(|err| panic!("reopen after the abandoned build failed: {err:?}"));
+            assert!(!db.index_exists("bad") || retry_name == "bad");
+            let recovered = db.index_by_name(retry_name).unwrap();
+            assert_eq!(recovered.index_id, retry_id);
+            let txn = db.begin_txn();
+            for n in [0i64, 42, 49] {
+                let rids = txn
+                    .index_get(retry_id, &[Value::Int64(n)])
+                    .unwrap_or_else(|err| {
+                        panic!("recovered index lookup for key {n} failed: {err:?}")
+                    });
+                assert_eq!(rids.len(), 1, "key {n} lost after recovery");
+                assert_eq!(
+                    txn.get(tid, rids[0]).unwrap().unwrap().values[1],
+                    Value::Int64(n)
+                );
+            }
+            drop(txn);
+            db.checkpoint().unwrap();
+
+            // The abandoned build consumed an identity that must never be handed out again.
+            assert!(
+                retry_id.0 >= base_id.0 + 2,
+                "the replacement index ({retry_id:?}) reused the abandoned build's identity \
+                 (base {base_id:?})"
+            );
+        }
+        run_pax_inspect_verify(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// F2: an index removed together with its table must not release its identity either, so a
+/// replacement index created after reopening cannot inherit the dropped index's split records.
+#[test]
+fn index_dropped_with_its_table_keeps_its_identity_across_reopen() {
+    let dir = temp_dir("drop_table_id_reuse");
+    let cfg = DbConfig {
+        page_size: 8192,
+        buffer_pool_pages: 32,
+        sync_on_commit: true,
+        ..Default::default()
+    };
+
+    let dropped_id = {
+        let db = Database::open(&dir, cfg.clone()).unwrap();
+        let tid = db
+            .create_table("wide", vec![ColumnDef::new("k", DataType::VarChar, false)])
+            .unwrap();
+        let idx = db.create_index("wide_k", tid, vec![0], false).unwrap();
+        let mut txn = db.begin_txn();
+        for i in 0..50i64 {
+            txn.insert(
+                tid,
+                vec![Value::VarChar(format!("{i:04}-{}", "w".repeat(800)))],
+            )
+            .unwrap();
+        }
+        txn.commit().unwrap();
+        db.drop_table("wide").unwrap();
+        // Crash before any checkpoint: the dropped index's split records survive in the WAL.
+        idx
+    };
+
+    let replacement_id = {
+        let db = Database::open(&dir, cfg.clone()).unwrap();
+        assert!(!db.table_exists("wide"));
+        let tid = db
+            .create_table("small", vec![ColumnDef::new("n", DataType::Int64, false)])
+            .unwrap();
+        let idx = db.create_index("small_n", tid, vec![0], false).unwrap();
+        let mut txn = db.begin_txn();
+        txn.insert(tid, vec![Value::Int64(42)]).unwrap();
+        txn.commit().unwrap();
+        idx
+    };
+
+    {
+        let db = Database::open(&dir, cfg.clone()).unwrap();
+        let tid = db.table_id("small").unwrap();
+        let txn = db.begin_txn();
+        let rids = txn
+            .index_get(replacement_id, &[Value::Int64(42)])
+            .unwrap_or_else(|err| panic!("replacement index lookup failed after reopen: {err:?}"));
+        assert_eq!(rids.len(), 1, "replacement index lost its only key");
+        assert_eq!(
+            txn.get(tid, rids[0]).unwrap().unwrap().values[0],
+            Value::Int64(42)
+        );
+        drop(txn);
+        db.checkpoint().unwrap();
+
+        assert_ne!(
+            replacement_id, dropped_id,
+            "a replacement index reused the identity of an index dropped with its table"
+        );
+    }
+    run_pax_inspect_verify(&dir);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// F4: a `CREATE INDEX` that cannot fit in the catalog page must publish nothing — no
+/// metadata, no constraint enforcement, no page leak — and must leave checkpointing possible.
+#[test]
+fn catalog_full_create_index_publishes_nothing_and_leaves_the_database_usable() {
+    let dir = temp_dir("catalog_full");
+    let cfg = DbConfig {
+        page_size: 8192,
+        buffer_pool_pages: 32,
+        sync_on_commit: true,
+        ..Default::default()
+    };
+
+    let db = Database::open(&dir, cfg.clone()).unwrap();
+    let tid = db
+        .create_table("t", vec![ColumnDef::new("n", DataType::Int64, false)])
+        .unwrap();
+    let mut txn = db.begin_txn();
+    let first = txn.insert(tid, vec![Value::Int64(7)]).unwrap();
+    txn.commit().unwrap();
+
+    let before = db.stats().total_pages_allocated;
+    let indexes_before = db.all_indexes();
+    // An otherwise valid name that cannot fit in the single 8 KiB catalog page.
+    let huge = "x".repeat(9_000);
+    let err = db
+        .create_index(huge.clone(), tid, vec![0], true)
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::PageFull { .. }),
+        "expected a catalog capacity failure, got {err:?}"
+    );
+
+    assert!(!db.index_exists(&huge));
+    assert_eq!(db.all_indexes(), indexes_before);
+    assert_eq!(
+        db.stats().total_pages_allocated,
+        before,
+        "a failed index creation staged pages that were never reclaimed"
+    );
+
+    // The phantom index must not enforce uniqueness, and the catalog must stay serializable.
+    let mut txn = db.begin_txn();
+    let second = txn.insert(tid, vec![Value::Int64(7)]).unwrap();
+    txn.commit().unwrap();
+    db.checkpoint().unwrap();
+
+    // A later ordinary index still works and reuses the identity space cleanly.
+    let ok_idx = db.create_index("t_n", tid, vec![0], false).unwrap();
+    let txn = db.begin_txn();
+    let mut rids = txn.index_get(ok_idx, &[Value::Int64(7)]).unwrap();
+    rids.sort();
+    assert_eq!(rids, vec![first, second]);
+    drop(txn);
+    db.checkpoint().unwrap();
+    drop(db);
+
+    let reopened = Database::open(&dir, cfg).unwrap();
+    assert!(!reopened.index_exists(&huge));
+    assert!(reopened.index_exists("t_n"));
+    drop(reopened);
+    run_pax_inspect_verify(&dir);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn pax_inspect_summary(dir: &Path) -> String {
+    let out = Command::new(env!("CARGO_BIN_EXE_pax-inspect"))
+        .arg(dir)
+        .arg("summary")
+        .output()
+        .expect("failed to execute pax-inspect");
+    assert!(
+        out.status.success(),
+        "pax-inspect summary failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// Parse `height=N` for one named index out of `pax-inspect summary`.
+fn index_height(summary: &str, index_name: &str) -> usize {
+    let line = summary
+        .lines()
+        .find(|l| l.contains(&format!("index '{index_name}'")))
+        .unwrap_or_else(|| panic!("index '{index_name}' missing from summary:\n{summary}"));
+    let height = line
+        .split("height=")
+        .nth(1)
+        .and_then(|rest| rest.split(',').next())
+        .unwrap_or_else(|| panic!("no height in {line}"));
+    height.trim().parse().expect("height must be a number")
+}
+
+/// T5: the test named "multi_level" uses ~60-byte keys and never asserts the tree's height, so
+/// it does not prove that parent insertion and root growth work beyond a root-plus-leaves tree.
+///
+/// This drives the workload the audit's independent probe used — wide randomized keys on 8 KiB
+/// pages with a small buffer pool — asserts at least two internal levels, and then checks every
+/// key, an indexed range, indexed deletes, vacuum and two reopens.
+#[test]
+fn deep_secondary_index_asserts_root_height_and_survives_maintenance() {
+    let dir = temp_dir("deep_height");
+    let cfg = DbConfig {
+        page_size: 8192,
+        // Small enough that the build must evict and re-fetch index pages.
+        buffer_pool_pages: 16,
+        sync_on_commit: false,
+        ..Default::default()
+    };
+    const ROWS: i64 = 1_000;
+
+    // A cheap deterministic shuffle so insertion order is not already sorted.
+    let key_for = |i: i64| {
+        let scrambled = (i * 7919) % ROWS;
+        format!("{scrambled:06}-{}", "w".repeat(800))
+    };
+
+    let (tid, idx) = {
+        let db = Database::open(&dir, cfg.clone()).unwrap();
+        let tid = db
+            .create_table(
+                "wide",
+                vec![
+                    ColumnDef::new("k", DataType::VarChar, false),
+                    ColumnDef::new("n", DataType::Int64, false),
+                ],
+            )
+            .unwrap();
+        let idx = db.create_index("wide_k", tid, vec![0], true).unwrap();
+        for batch in 0..10 {
+            let mut txn = db.begin_txn();
+            for i in 0..ROWS / 10 {
+                let row = batch * (ROWS / 10) + i;
+                txn.insert(tid, vec![Value::VarChar(key_for(row)), Value::Int64(row)])
+                    .unwrap();
+            }
+            txn.commit().unwrap();
+        }
+        db.checkpoint().unwrap();
+        (tid, idx)
+    };
+
+    let summary = pax_inspect_summary(&dir);
+    let height = index_height(&summary, "wide_k");
+    assert!(
+        height >= 3,
+        "a {ROWS}-row wide-key index should have at least two internal levels, got height={height}\n{summary}"
+    );
+
+    {
+        let db = Database::open(&dir, cfg.clone()).unwrap();
+        let txn = db.begin_txn();
+        for row in 0..ROWS {
+            let key = Value::VarChar(key_for(row));
+            let rids = txn.index_get(idx, std::slice::from_ref(&key)).unwrap();
+            assert_eq!(rids.len(), 1, "key for row {row} missing after reopen");
+            assert_eq!(
+                txn.get(tid, rids[0]).unwrap().unwrap().values[1],
+                Value::Int64(row)
+            );
+        }
+        drop(txn);
+
+        // Delete half the rows through the index, then vacuum and checkpoint.
+        let mut txn = db.begin_txn();
+        for row in 0..ROWS {
+            if row % 2 == 0 {
+                let key = Value::VarChar(key_for(row));
+                let rids = txn.index_get(idx, std::slice::from_ref(&key)).unwrap();
+                assert!(txn.delete(tid, rids[0]).unwrap());
+            }
+        }
+        txn.commit().unwrap();
+        db.vacuum(tid).unwrap();
+        db.checkpoint().unwrap();
+    }
+    run_pax_inspect_verify(&dir);
+
+    {
+        let db = Database::open(&dir, cfg).unwrap();
+        let txn = db.begin_txn();
+        let mut live = 0usize;
+        for row in 0..ROWS {
+            let key = Value::VarChar(key_for(row));
+            let rids = txn.index_get(idx, std::slice::from_ref(&key)).unwrap();
+            // Index candidates may be stale; the visible base row is the authority.
+            let visible: Vec<_> = rids
+                .into_iter()
+                .filter(|&rid| txn.get(tid, rid).unwrap().is_some())
+                .collect();
+            if row % 2 == 0 {
+                assert!(visible.is_empty(), "deleted row {row} is still visible");
+            } else {
+                assert_eq!(visible.len(), 1, "surviving row {row} lost its candidate");
+                live += 1;
+            }
+        }
+        assert_eq!(live, (ROWS / 2) as usize);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// F4 / T4: plain `create_table` shares the validated publication helper, so a catalog that
+/// cannot hold the new table must leave no table and no allocated pages behind either.
+#[test]
+fn catalog_full_create_table_publishes_nothing() {
+    let dir = temp_dir("catalog_full_plain_table");
+    let cfg = DbConfig {
+        page_size: 8192,
+        buffer_pool_pages: 32,
+        sync_on_commit: true,
+        ..Default::default()
+    };
+    let db = Database::open(&dir, cfg.clone()).unwrap();
+
+    let before_pages = db.stats().total_pages_allocated;
+    let huge = "w".repeat(9_000);
+    let err = db
+        .create_table(
+            huge.clone(),
+            vec![ColumnDef::new("n", DataType::Int64, false)],
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::PageFull { .. }),
+        "expected a catalog capacity failure, got {err:?}"
+    );
+    assert!(!db.table_exists(&huge));
+    assert!(db.list_tables().is_empty());
+    assert_eq!(
+        db.stats().total_pages_allocated,
+        before_pages,
+        "a failed table creation staged pages that were never reclaimed"
+    );
+
+    db.checkpoint().unwrap();
+    let tid = db
+        .create_table("ok", vec![ColumnDef::new("n", DataType::Int64, false)])
+        .unwrap();
+    let mut txn = db.begin_txn();
+    txn.insert(tid, vec![Value::Int64(1)]).unwrap();
+    txn.commit().unwrap();
+    db.checkpoint().unwrap();
+    drop(db);
+
+    let reopened = Database::open(&dir, cfg).unwrap();
+    assert!(!reopened.table_exists(&huge));
+    assert!(reopened.table_exists("ok"));
+    drop(reopened);
+    run_pax_inspect_verify(&dir);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// F4 / T4: `create_table_with_indexes` promises atomic creation, so a catalog that cannot hold
+/// the new table and its indexes must leave no table, no index and no allocated pages behind.
+#[test]
+fn catalog_full_create_table_with_indexes_publishes_nothing() {
+    let dir = temp_dir("catalog_full_table");
+    let cfg = DbConfig {
+        page_size: 8192,
+        buffer_pool_pages: 32,
+        sync_on_commit: true,
+        ..Default::default()
+    };
+    let db = Database::open(&dir, cfg.clone()).unwrap();
+
+    let before_pages = db.stats().total_pages_allocated;
+    let huge = "y".repeat(9_000);
+    let err = db
+        .create_table_with_indexes(
+            "wide_catalog",
+            vec![ColumnDef::new("n", DataType::Int64, false)],
+            vec![(huge.clone(), vec![0], true, false)],
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::PageFull { .. }),
+        "expected a catalog capacity failure, got {err:?}"
+    );
+
+    assert!(!db.table_exists("wide_catalog"));
+    assert!(!db.index_exists(&huge));
+    assert!(db.all_indexes().is_empty());
+    assert_eq!(
+        db.stats().total_pages_allocated,
+        before_pages,
+        "a failed atomic creation staged pages that were never reclaimed"
+    );
+
+    // The database must remain fully usable, including checkpointing its catalog.
+    db.checkpoint().unwrap();
+    let (tid, index_ids) = db
+        .create_table_with_indexes(
+            "ok",
+            vec![ColumnDef::new("n", DataType::Int64, false)],
+            vec![("ok_n".into(), vec![0], true, false)],
+        )
+        .unwrap();
+    let mut txn = db.begin_txn();
+    let rid = txn.insert(tid, vec![Value::Int64(3)]).unwrap();
+    txn.commit().unwrap();
+    let txn = db.begin_txn();
+    assert_eq!(
+        txn.index_get(index_ids[0], &[Value::Int64(3)]).unwrap(),
+        vec![rid]
+    );
+    drop(txn);
+    db.checkpoint().unwrap();
+    drop(db);
+
+    let reopened = Database::open(&dir, cfg).unwrap();
+    assert!(!reopened.table_exists("wide_catalog"));
+    assert!(reopened.table_exists("ok"));
+    assert!(reopened.index_exists("ok_n"));
+    drop(reopened);
+    run_pax_inspect_verify(&dir);
+    let _ = std::fs::remove_dir_all(&dir);
+}

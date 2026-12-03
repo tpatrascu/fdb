@@ -1,0 +1,3 @@
+first index IndexId(1)
+second index IndexId(1)
+lookup: Err(CorruptPage { page_id: PageId(7), reason: "unexpected page type Free in secondary index descent" })

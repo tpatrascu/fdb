@@ -1,0 +1,1911 @@
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/src/bin/pax-bench.rs:34:
+         if !(keep_sample && page_size == 32_768) {
+             let _ = std::fs::remove_dir_all(&dir);
+         } else {
+-            println!("  [Sample DB preserved at {} for pax-inspect]\n", dir.display());
++            println!(
++                "  [Sample DB preserved at {} for pax-inspect]\n",
++                dir.display()
++            );
+         }
+     }
+ 
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/src/bin/pax-bench.rs:143:
+ }
+ 
+ fn run_suite_for_page_size(dir: &PathBuf, page_size: usize, num_rows: usize) -> fdb::Result<()> {
+-    println!("--- Page Size: {} KB ({num_rows} rows) ---", page_size / 1024);
++    println!(
++        "--- Page Size: {} KB ({num_rows} rows) ---",
++        page_size / 1024
++    );
+ 
+     let cfg = DbConfig {
+         page_size,
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/src/bin/pax-inspect.rs:69:
+             cmd_tree(db_dir, table_name)
+         }
+         "page" => {
+-            let pid: u32 = rest
+-                .first()
+-                .and_then(|s| s.parse().ok())
+-                .unwrap_or(0);
++            let pid: u32 = rest.first().and_then(|s| s.parse().ok()).unwrap_or(0);
+             cmd_page(db_dir, PageId(pid))
+         }
+         "wal" => cmd_wal(db_dir),
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/src/bin/pax-inspect.rs:88:
+     let total_pages = disk.num_pages_on_disk()?;
+     println!("=== fdb Database Summary: {} ===", db_dir.display());
+     println!("Page Size        : {} bytes", meta.page_size);
+-    println!("Pages on Disk    : {} (next_page_id={})", total_pages, meta.next_page_id);
++    println!(
++        "Pages on Disk    : {} (next_page_id={})",
++        total_pages, meta.next_page_id
++    );
+     println!("Free List Head   : {}", meta.free_list_head.0);
+     println!("Checkpoint LSN   : {}", meta.checkpoint_lsn.0);
+     println!("Next TxnId       : {}", meta.next_txn_id.0);
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/src/bin/pax-inspect.rs:319:
+             );
+             print_index_tree_node(disk, internal.leftmost_child(), indent + 1)?;
+             for i in 0..internal.entry_count() {
+-                println!(
+-                    "{pad}  -- sep[{i}] ({}B) -->",
+-                    internal.key_at(i).len()
+-                );
++                println!("{pad}  -- sep[{i}] ({}B) -->", internal.key_at(i).len());
+                 print_index_tree_node(disk, internal.child_at(i), indent + 1)?;
+             }
+         }
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/src/bin/pax-inspect.rs:337:
+                 leaf.dead_bytes(),
+                 leaf.prev_leaf().0,
+                 leaf.next_leaf().0,
+-                leaf.high_key().map_or_else(|| "+inf".to_string(), |hk| format!("{}B", hk.len()))
++                leaf.high_key()
++                    .map_or_else(|| "+inf".to_string(), |hk| format!("{}B", hk.len()))
+             );
+         }
+         other => println!("{pad}[Unexpected {:?} Page {}]", other, page_id.0),
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/src/bin/pax-inspect.rs:395:
+         Err(_) => "INVALID CRC32C",
+     };
+     let hdr = PageHeader::read_from(&buf, None)?;
+-    println!("=== Page {} ({:?}) | CRC32C: {} ===", page_id.0, hdr.page_type, crc_status);
+     println!(
++        "=== Page {} ({:?}) | CRC32C: {} ===",
++        page_id.0, hdr.page_type, crc_status
++    );
++    println!(
+         "LSN={} | table_id={} | schema_version={} | flags=0x{:04x}",
+         hdr.lsn.0, hdr.table_id.0, hdr.schema_version, hdr.flags
+     );
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/src/bin/pax-inspect.rs:560:
+         }
+         PageType::Overflow => {
+             let (next, data) = read_overflow_page(&buf, page_id)?;
+-            println!("Overflow: next_page={} data_len={} bytes", next.0, data.len());
++            println!(
++                "Overflow: next_page={} data_len={} bytes",
++                next.0,
++                data.len()
++            );
+         }
+         PageType::Free => {
+-            println!("Free page -> next_free=Page {}", read_free_page_next(&buf).0);
++            println!(
++                "Free page -> next_free=Page {}",
++                read_free_page_next(&buf).0
++            );
+         }
+         _ => {}
+     }
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/src/bin/pax-inspect.rs:573:
+ fn cmd_wal(db_dir: &Path) -> fdb::Result<()> {
+     let wal_path = db_dir.join("wal.log");
+     let (frames, tail_err) = WalManager::inspect_file(&wal_path)?;
+-    println!("=== WAL Dump: {} ({} valid frames) ===", wal_path.display(), frames.len());
++    println!(
++        "=== WAL Dump: {} ({} valid frames) ===",
++        wal_path.display(),
++        frames.len()
++    );
+     for f in &frames {
+-        println!("  LSN={:<6} txn={:<5} type={}", f.lsn.0, f.txn_id.0, f.record.type_name());
++        println!(
++            "  LSN={:<6} txn={:<5} type={}",
++            f.lsn.0,
++            f.txn_id.0,
++            f.record.type_name()
++        );
+     }
+     if let Some((off, msg)) = tail_err {
+         println!("  [TAIL WARNING] offset {off}: {msg}");
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/src/bin/pax-inspect.rs:607:
+         for i in 0..leaves.len() {
+             let (pid, prev, next, min_k, max_k) = leaves[i];
+             if i == 0 {
+-                assert!(prev.is_none(), "first leaf {} has non-zero prev {}", pid.0, prev.0);
++                assert!(
++                    prev.is_none(),
++                    "first leaf {} has non-zero prev {}",
++                    pid.0,
++                    prev.0
++                );
+             } else {
+                 let (prev_pid, _, _, _, prev_max) = leaves[i - 1];
+                 assert_eq!(prev, prev_pid, "broken prev_leaf pointer at leaf {}", pid.0);
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/src/bin/pax-inspect.rs:614:
+-                assert_eq!(min_k, prev_max, "gap/overlap between leaves {} and {}", prev_pid.0, pid.0);
++                assert_eq!(
++                    min_k, prev_max,
++                    "gap/overlap between leaves {} and {}",
++                    prev_pid.0, pid.0
++                );
+             }
+             if i + 1 < leaves.len() {
+-                assert_eq!(next, leaves[i + 1].0, "broken next_leaf pointer at leaf {}", pid.0);
++                assert_eq!(
++                    next,
++                    leaves[i + 1].0,
++                    "broken next_leaf pointer at leaf {}",
++                    pid.0
++                );
+             } else {
+-                assert!(next.is_none(), "last leaf {} has non-zero next {}", pid.0, next.0);
++                assert!(
++                    next.is_none(),
++                    "last leaf {} has non-zero next {}",
++                    pid.0,
++                    next.0
++                );
+                 assert_eq!(max_k, RowId(u64::MAX));
+             }
+         }
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/src/bin/pax-inspect.rs:642:
+         for i in 0..leaves.len() {
+             let (pid, prev, next, high_key) = &leaves[i];
+             if i == 0 {
+-                assert!(prev.is_none(), "first index leaf {} has non-zero prev {}", pid.0, prev.0);
++                assert!(
++                    prev.is_none(),
++                    "first index leaf {} has non-zero prev {}",
++                    pid.0,
++                    prev.0
++                );
+             } else {
+                 let (prev_pid, _, _, _) = &leaves[i - 1];
+-                assert_eq!(prev, prev_pid, "broken prev_leaf pointer at index leaf {}", pid.0);
++                assert_eq!(
++                    prev, prev_pid,
++                    "broken prev_leaf pointer at index leaf {}",
++                    pid.0
++                );
+             }
+             if i + 1 < leaves.len() {
+-                assert_eq!(*next, leaves[i + 1].0, "broken next_leaf pointer at index leaf {}", pid.0);
+-                assert!(high_key.is_some(), "non-rightmost index leaf {} missing high_key", pid.0);
++                assert_eq!(
++                    *next,
++                    leaves[i + 1].0,
++                    "broken next_leaf pointer at index leaf {}",
++                    pid.0
++                );
++                assert!(
++                    high_key.is_some(),
++                    "non-rightmost index leaf {} missing high_key",
++                    pid.0
++                );
+             } else {
+-                assert!(next.is_none(), "last index leaf {} has non-zero next {}", pid.0, next.0);
+-                assert!(high_key.is_none(), "last index leaf {} has unexpected high_key", pid.0);
++                assert!(
++                    next.is_none(),
++                    "last index leaf {} has non-zero next {}",
++                    pid.0,
++                    next.0
++                );
++                assert!(
++                    high_key.is_none(),
++                    "last index leaf {} has unexpected high_key",
++                    pid.0
++                );
+             }
+         }
+         println!(
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/src/bin/pax-inspect.rs:690:
+     if wal_path.exists() {
+         let (frames, tail_err) = WalManager::inspect_file(&wal_path)?;
+         if let Some((off, err)) = tail_err {
+-            println!("  [WARN] WAL has {} valid frames + corrupt tail at {}: {}", frames.len(), off, err);
++            println!(
++                "  [WARN] WAL has {} valid frames + corrupt tail at {}: {}",
++                frames.len(),
++                off,
++                err
++            );
+         } else {
+-            println!("  [OK] WAL verified ({} frames, all CRC32C valid).", frames.len());
++            println!(
++                "  [OK] WAL verified ({} frames, all CRC32C valid).",
++                frames.len()
++            );
+         }
+     }
+ 
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/src/bin/pax-inspect.rs:758:
+                     });
+                 }
+             }
+-            let first_upper = entries.first().map(|e| RowId(e.key)).unwrap_or(expected_max);
+-            verify_tree_node(disk, internal.leftmost_child(), expected_min, first_upper, leaves)?;
++            let first_upper = entries
++                .first()
++                .map(|e| RowId(e.key))
++                .unwrap_or(expected_max);
++            verify_tree_node(
++                disk,
++                internal.leftmost_child(),
++                expected_min,
++                first_upper,
++                leaves,
++            )?;
+             for (i, e) in entries.iter().enumerate() {
+                 let upper = entries
+                     .get(i + 1)
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/src/bin/pax-inspect.rs:913:
+         other => {
+             return Err(fdb::Error::CorruptPage {
+                 page_id,
+-                reason: format!("unexpected page type {:?} in secondary index B+ tree", other),
++                reason: format!(
++                    "unexpected page type {:?} in secondary index B+ tree",
++                    other
++                ),
+             });
+         }
+     }
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/src/btree/mod.rs:8:
+ 
+ use std::collections::HashSet;
+ use std::ops::Range;
+-use std::sync::{Mutex, RwLock};
+ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
++use std::sync::{Mutex, RwLock};
+ 
+ use crate::error::{Error, Result};
+ use crate::index::key::encode_key_prefix;
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/src/btree/mod.rs:296:
+         }
+         (out, unhinted_committed)
+     };
+-    if enqueue_for_hints
+-        && let Some(sweeper) = hint_sweeper
+-    {
++    if enqueue_for_hints && let Some(sweeper) = hint_sweeper {
+         sweeper.on_point_read_unhinted_leaf(leaf_id);
+     }
+     Ok(found_row)
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/src/btree/mod.rs:342:
+             continue;
+         }
+         match state {
+-            UniqueSlotState::Visible => return Ok(UniqueCheckOutcome::VisibleConflict(candidate_row_id)),
++            UniqueSlotState::Visible => {
++                return Ok(UniqueCheckOutcome::VisibleConflict(candidate_row_id));
++            }
+             UniqueSlotState::Concurrent(holder) => {
+                 concurrent = Some(holder);
+             }
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/src/btree/mod.rs:436:
+             });
+             match res {
+                 Ok(slot) => {
+-                    log_inserted_slot(bp, &mut guard, table.table_id, leaf_id, slot, row_id, weight, &schema, values, txn_id)?;
++                    log_inserted_slot(
++                        bp,
++                        &mut guard,
++                        table.table_id,
++                        leaf_id,
++                        slot,
++                        row_id,
++                        weight,
++                        &schema,
++                        values,
++                        txn_id,
++                    )?;
+                     return Ok(InsertOutcome {
+                         page_id: leaf_id,
+                         slot,
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/src/btree/mod.rs:532:
+                 leaf.insert_row(schema, row_id, txn_id, weight, values, &mut ovf)
+             });
+             if let Ok(slot) = direct {
+-                log_inserted_slot(bp, &mut guard, table.table_id, leaf_id, slot, row_id, weight, schema, values, txn_id)?;
++                log_inserted_slot(
++                    bp,
++                    &mut guard,
++                    table.table_id,
++                    leaf_id,
++                    slot,
++                    row_id,
++                    weight,
++                    schema,
++                    values,
++                    txn_id,
++                )?;
+                 return Ok(InsertOutcome {
+                     page_id: leaf_id,
+                     slot,
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/src/btree/mod.rs:613:
+                     leaf.insert_row(schema, row_id, txn_id, weight, values, &mut ovf)
+                 });
+                 if let Ok(slot) = after_compact {
+-                    log_inserted_slot(bp, &mut guard, table.table_id, leaf_id, slot, row_id, weight, schema, values, txn_id)?;
++                    log_inserted_slot(
++                        bp,
++                        &mut guard,
++                        table.table_id,
++                        leaf_id,
++                        slot,
++                        row_id,
++                        weight,
++                        schema,
++                        values,
++                        txn_id,
++                    )?;
+                     return Ok(InsertOutcome {
+                         page_id: leaf_id,
+                         slot,
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/src/btree/mod.rs:629:
+             let guard = bp.fetch_read(leaf_id)?;
+             let leaf = PaxLeafRef::new(&guard)?;
+             let old_next = leaf.next_leaf();
+-            let (sk, lb, rb) =
+-                leaf.split(schema, right_page_id, table.avg_varlen_budget, row_id, Lsn::ZERO)?;
++            let (sk, lb, rb) = leaf.split(
++                schema,
++                right_page_id,
++                table.avg_varlen_budget,
++                row_id,
++                Lsn::ZERO,
++            )?;
+             (sk, lb, rb, old_next)
+         };
+ 
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/src/btree/mod.rs:843:
+         let mut ovf_writer = bp.overflow_store();
+         let same_page_ins = guard.with_mut(|b| -> Result<u16> {
+             let mut leaf = PaxLeafMut::open(b)?;
+-            leaf.insert_row(&schema, row_id, snap.own_txn_id, old_w, &new_vals, &mut ovf_writer)
++            leaf.insert_row(
++                &schema,
++                row_id,
++                snap.own_txn_id,
++                old_w,
++                &new_vals,
++                &mut ovf_writer,
++            )
+         });
+         if let Ok(new_slot) = same_page_ins {
+             log_inserted_slot(
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/src/btree/mod.rs:872:
+     };
+ 
+     // Slow path: leaf was full -> insert new MVCC version via compaction/split.
+-    let ins = insert_row(bp, txn_mgr, table, row_id, weight, &new_values, snap.own_txn_id)?;
++    let ins = insert_row(
++        bp,
++        txn_mgr,
++        table,
++        row_id,
++        weight,
++        &new_values,
++        snap.own_txn_id,
++    )?;
+     Ok(Some(UpdateOutcome {
+         page_id: ins.page_id,
+         old_values,
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/src/btree/mod.rs:1001:
+         let mut ovf_writer = bp.overflow_store();
+         let same_page = guard.with_mut(|b| -> Result<u16> {
+             let mut leaf = PaxLeafMut::open(b)?;
+-            leaf.insert_row(&schema, row_id, snap.own_txn_id, new_w, &vals, &mut ovf_writer)
++            leaf.insert_row(
++                &schema,
++                row_id,
++                snap.own_txn_id,
++                new_w,
++                &vals,
++                &mut ovf_writer,
++            )
+         });
+         if let Ok(new_slot) = same_page {
+             log_inserted_slot(
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/src/btree/mod.rs:1028:
+         (vals, old_w, new_w)
+     };
+ 
+-    let ins = insert_row(bp, txn_mgr, table, row_id, new_weight, &values, snap.own_txn_id)?;
++    let ins = insert_row(
++        bp,
++        txn_mgr,
++        table,
++        row_id,
++        new_weight,
++        &values,
++        snap.own_txn_id,
++    )?;
+     Ok(Some(WeightUpdateOutcome {
+         page_id: ins.page_id,
+         values,
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/src/db.rs:581:
+         // Backfill all visible rows at latest committed timestamp.
+         let backfill_res: Result<()> = (|| {
+             let snap = self.txn_mgr.snapshot_at(self.txn_mgr.latest_commit_ts());
+-            let leaves = collect_leaves_in_range(&self.bp, &table_handle, RowId(0)..RowId(u64::MAX))?;
++            let leaves =
++                collect_leaves_in_range(&self.bp, &table_handle, RowId(0)..RowId(u64::MAX))?;
+             let ovf_reader = self.bp.overflow_store();
+             let page_size = self.config.page_size;
+ 
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/src/db.rs:931:
+                     schema: handle.schema_snapshot(),
+                     root_page_id: handle.root_page(),
+                     next_row_id: RowId(
+-                        handle.next_row_id.load(std::sync::atomic::Ordering::Acquire),
++                        handle
++                            .next_row_id
++                            .load(std::sync::atomic::Ordering::Acquire),
+                     ),
+                     avg_varlen_budget: handle.avg_varlen_budget,
+                 });
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/src/db.rs:1273:
+                 for entry in entries {
+                     let rid = decode_entry_row_id(&entry)?;
+                     let prefix = strip_row_id(&entry);
+-                    if !row_has_live_key(
+-                        &self.bp,
+-                        &handle,
+-                        rid,
+-                        &index.def.column_indices,
+-                        prefix,
+-                    )? {
++                    if !row_has_live_key(&self.bp, &handle, rid, &index.def.column_indices, prefix)?
++                    {
+                         dead_keys.push(entry);
+                     }
+                 }
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/src/db.rs:1687:
+             if idx.def.unique {
+                 has_unique = true;
+             }
+-            let entry = encode_row_index_entry(&values, &idx.def.column_indices, row_id, page_size)?;
++            let entry =
++                encode_row_index_entry(&values, &idx.def.column_indices, row_id, page_size)?;
+             let has_null = row_key_has_null(&values, &idx.def.column_indices);
+             prepared_entries.push((Arc::clone(idx), entry, has_null));
+         }
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/src/db.rs:1806:
+         let has_unique = indexes.iter().any(|idx| idx.def.unique);
+         let _unique_guard = has_unique.then(|| handle.unique_lock.lock().unwrap());
+ 
+-        let Some(existing) = point_get(
+-            &db.bp,
+-            &db.txn_mgr,
+-            &handle,
+-            row_id,
+-            None,
+-            &self.snapshot,
+-        )?
++        let Some(existing) = point_get(&db.bp, &db.txn_mgr, &handle, row_id, None, &self.snapshot)?
+         else {
+             return Ok(false);
+         };
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/src/db.rs:1988:
+         index_scan_range(&db.bp, &index, lower, upper, on_row_id)
+     }
+ 
+-    fn index_get(&self, db: &Database, index_id: IndexId, key_values: &[Value]) -> Result<Vec<RowId>> {
++    fn index_get(
++        &self,
++        db: &Database,
++        index_id: IndexId,
++        key_values: &[Value],
++    ) -> Result<Vec<RowId>> {
+         self.ensure_active()?;
+         let index = db.get_index_handle(index_id)?;
+         let prefix = encode_key_prefix(key_values);
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/src/db.rs:2133:
+         values: Vec<Value>,
+         weight: Weight,
+     ) -> Result<RowId> {
+-        self.inner.insert_weighted(self.db, table_id, values, weight)
++        self.inner
++            .insert_weighted(self.db, table_id, values, weight)
+     }
+ 
+     /// Point lookup by stable `RowId`.
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/src/db.rs:2226:
+         table_id: TableId,
+         projection: Option<&[usize]>,
+     ) -> Result<Vec<ArrowPaxBatch>> {
+-        self.scan_arrow(table_id, RowId(0)..RowId(u64::MAX), projection, false, false)
++        self.scan_arrow(
++            table_id,
++            RowId(0)..RowId(u64::MAX),
++            projection,
++            false,
++            false,
++        )
+     }
+ 
+     /// Stream candidate `RowId`s from a secondary index within encoded byte bounds `[lower, upper)`.
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/src/db.rs:2412:
+         table_id: TableId,
+         projection: Option<&[usize]>,
+     ) -> Result<Vec<ArrowPaxBatch>> {
+-        self.scan_arrow(table_id, RowId(0)..RowId(u64::MAX), projection, false, false)
++        self.scan_arrow(
++            table_id,
++            RowId(0)..RowId(u64::MAX),
++            projection,
++            false,
++            false,
++        )
+     }
+ 
+     pub fn index_scan_range(
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/src/db.rs:2457:
+             return self.inner.abort_internal(&self.db);
+         }
+         self.inner.finished = true;
+-        self.db.txn_mgr.finish_readonly(self.inner.snapshot.own_txn_id);
++        self.db
++            .txn_mgr
++            .finish_readonly(self.inner.snapshot.own_txn_id);
+         Ok(())
+     }
+ }
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/src/dbsp/zset.rs:222:
+     }
+ 
+     /// Bilinear equi-join on matching keys `K`: emits `(k, v1, v2)` with weight `w1 * w2`.
+-    pub fn equi_join<V2: Ord + Clone>(
+-        &self,
+-        other: &IndexedZSet<K, V2>,
+-    ) -> ZSet<(K, V, V2)> {
++    pub fn equi_join<V2: Ord + Clone>(&self, other: &IndexedZSet<K, V2>) -> ZSet<(K, V, V2)> {
+         let mut out = ZSet::new();
+         // Iterate over the smaller side for O(min(|A|, |B|) log max(|A|, |B|)).
+         if self.groups.len() <= other.groups.len() {
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/src/dbsp/zset.rs:399:
+     }
+ 
+     /// Build an `ArrowZSetBatch` from materialized `(values, weight)` rows (e.g. transaction commit deltas).
+-    pub fn from_weighted_rows(
+-        schema: &TableSchema,
+-        rows: &[(Vec<Value>, Weight)],
+-    ) -> Result<Self> {
++    pub fn from_weighted_rows(schema: &TableSchema, rows: &[(Vec<Value>, Weight)]) -> Result<Self> {
+         let arrow_schema = schema.to_arrow_schema(None, false, false);
+         if rows.is_empty() {
+             return Ok(Self {
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/src/error.rs:10:
+     Io(io::Error),
+     Arrow(arrow_schema::ArrowError),
+     InvalidConfig(String),
+-    CorruptPage { page_id: PageId, reason: String },
+-    CorruptWal { offset: u64, reason: String },
++    CorruptPage {
++        page_id: PageId,
++        reason: String,
++    },
++    CorruptWal {
++        offset: u64,
++        reason: String,
++    },
+     InvalidSchema(String),
+-    TypeMismatch { column: String, expected: &'static str, actual: &'static str },
+-    NotNullViolation { column: String },
++    TypeMismatch {
++        column: String,
++        expected: &'static str,
++        actual: &'static str,
++    },
++    NotNullViolation {
++        column: String,
++    },
+     TableNotFound(String),
+     TableIdNotFound(TableId),
+     TableAlreadyExists(String),
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/src/error.rs:21:
+     IndexNotFound(String),
+     IndexIdNotFound(IndexId),
+     IndexAlreadyExists(String),
+-    UniqueViolation { index: String, table: String },
+-    IndexKeyTooLarge { len: usize, max: usize },
+-    WriteConflict { row_id: u64, holder: TxnId },
++    UniqueViolation {
++        index: String,
++        table: String,
++    },
++    IndexKeyTooLarge {
++        len: usize,
++        max: usize,
++    },
++    WriteConflict {
++        row_id: u64,
++        holder: TxnId,
++    },
+     TxnNotActive(TxnId),
+     TxnNeedsAbort(TxnId),
+-    PageFull { page_id: PageId },
+-    PageVersionChainFull { page_id: PageId, row_id: u64 },
++    PageFull {
++        page_id: PageId,
++    },
++    PageVersionChainFull {
++        page_id: PageId,
++        row_id: u64,
++    },
+     BufferPoolFull,
+     PagePinned(PageId),
+     RecoveryRequired(TableId),
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/src/error.rs:50:
+                 write!(f, "corrupt WAL at offset {offset}: {reason}")
+             }
+             Error::InvalidSchema(msg) => write!(f, "invalid schema: {msg}"),
+-            Error::TypeMismatch { column, expected, actual } => {
+-                write!(f, "type mismatch for column '{column}': expected {expected}, got {actual}")
++            Error::TypeMismatch {
++                column,
++                expected,
++                actual,
++            } => {
++                write!(
++                    f,
++                    "type mismatch for column '{column}': expected {expected}, got {actual}"
++                )
+             }
+             Error::NotNullViolation { column } => {
+                 write!(f, "NOT NULL constraint violated for column '{column}'")
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/src/error.rs:69:
+                 )
+             }
+             Error::IndexKeyTooLarge { len, max } => {
+-                write!(f, "index key length {len} bytes exceeds maximum {max} bytes")
++                write!(
++                    f,
++                    "index key length {len} bytes exceeds maximum {max} bytes"
++                )
+             }
+             Error::WriteConflict { row_id, holder } => {
+-                write!(f, "MVCC write-write conflict on row {row_id} (conflicting txn {})", holder.0)
++                write!(
++                    f,
++                    "MVCC write-write conflict on row {row_id} (conflicting txn {})",
++                    holder.0
++                )
+             }
+             Error::TxnNotActive(txn) => write!(f, "transaction {} is not active", txn.0),
+             Error::TxnNeedsAbort(txn) => {
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/src/error.rs:80:
+             }
+             Error::PageFull { page_id } => write!(f, "page {} is full", page_id.0),
+             Error::PageVersionChainFull { page_id, row_id } => {
+-                write!(f, "page {} cannot split single row {} MVCC version chain", page_id.0, row_id)
++                write!(
++                    f,
++                    "page {} cannot split single row {} MVCC version chain",
++                    page_id.0, row_id
++                )
+             }
+             Error::BufferPoolFull => write!(f, "buffer pool has no unpinned frames to evict"),
+             Error::PagePinned(page_id) => write!(f, "cannot free pinned page {}", page_id.0),
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/src/exec/mod.rs:4:
+ use std::ops::Range;
+ use std::sync::Arc;
+ 
++use arrow_arith::aggregate;
+ use arrow_array::{
+     Array, ArrayRef, BinaryViewArray, BooleanArray, Float32Array, Float64Array, Int32Array,
+     Int64Array, RecordBatch, RecordBatchOptions, StringViewArray, TimestampMicrosecondArray,
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/src/exec/mod.rs:10:
+     UInt64Array,
+ };
+-use arrow_arith::aggregate;
+ use arrow_ord::cmp;
+ use arrow_schema::{DataType, TimeUnit};
+ use arrow_select::filter;
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/src/exec/mod.rs:168:
+             (batch_opt, vis.has_unhinted_committed)
+         };
+         // `page_buf` is dropped above so quiet scans see `strong_count == 1` (zero CoW!).
+-        if has_unhinted_committed
+-            && let Some(sweeper) = hint_sweeper
+-        {
++        if has_unhinted_committed && let Some(sweeper) = hint_sweeper {
+             sweeper.on_quiet_scan_leaf(leaf_id);
+         }
+         if let Some(batch) = batch_opt {
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/src/exec/mod.rs:258:
+             };
+             (batch_opt, vis.has_unhinted_committed)
+         };
+-        if has_unhinted_committed
+-            && let Some(sweeper) = hint_sweeper
+-        {
++        if has_unhinted_committed && let Some(sweeper) = hint_sweeper {
+             sweeper.on_quiet_scan_leaf(leaf_id);
+         }
+         if let Some(batch) = batch_opt {
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/src/exec/mod.rs:383:
+ }
+ 
+ fn eval_cmp(col: &Arc<dyn Array>, val: &Value, op: CmpOp) -> Result<BooleanArray> {
+-    let apply = |lhs: &dyn arrow_array::Datum, rhs: &dyn arrow_array::Datum| -> Result<BooleanArray> {
+-        let res = match op {
+-            CmpOp::Eq => cmp::eq(lhs, rhs)?,
+-            CmpOp::Ne => cmp::neq(lhs, rhs)?,
+-            CmpOp::Lt => cmp::lt(lhs, rhs)?,
+-            CmpOp::Le => cmp::lt_eq(lhs, rhs)?,
+-            CmpOp::Gt => cmp::gt(lhs, rhs)?,
+-            CmpOp::Ge => cmp::gt_eq(lhs, rhs)?,
++    let apply =
++        |lhs: &dyn arrow_array::Datum, rhs: &dyn arrow_array::Datum| -> Result<BooleanArray> {
++            let res = match op {
++                CmpOp::Eq => cmp::eq(lhs, rhs)?,
++                CmpOp::Ne => cmp::neq(lhs, rhs)?,
++                CmpOp::Lt => cmp::lt(lhs, rhs)?,
++                CmpOp::Le => cmp::lt_eq(lhs, rhs)?,
++                CmpOp::Gt => cmp::gt(lhs, rhs)?,
++                CmpOp::Ge => cmp::gt_eq(lhs, rhs)?,
++            };
++            Ok(res)
+         };
+-        Ok(res)
+-    };
+     match val {
+         Value::Bool(v) => apply(col, &BooleanArray::new_scalar(*v)),
+         Value::Int32(v) => apply(col, &Int32Array::new_scalar(*v)),
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/src/mvcc/txn.rs:324:
+                 TxnStatus::Active => {}
+             }
+         }
+-        (
+-            TxnId(st.next_txn_id),
+-            st.next_commit_ts,
+-            committed,
+-            aborted,
+-        )
++        (TxnId(st.next_txn_id), st.next_commit_ts, committed, aborted)
+     }
+ 
+     /// Check if a version `(xmin, xmax)` is visible under `snap`.
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/src/mvcc/txn.rs:339:
+     }
+ 
+     /// Classify a slot `(xmin, xmax)` for MVCC-safe unique constraint enforcement.
+-    pub fn classify_unique_slot(&self, xmin: TxnId, xmax: TxnId, snap: &Snapshot) -> UniqueSlotState {
++    pub fn classify_unique_slot(
++        &self,
++        xmin: TxnId,
++        xmax: TxnId,
++        snap: &Snapshot,
++    ) -> UniqueSlotState {
+         let st = self.state.read().unwrap();
+         if Self::is_visible_locked(&st, xmin, xmax, snap) {
+             return UniqueSlotState::Visible;
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/src/mvcc/txn.rs:373:
+     }
+ 
+     #[inline]
+-    fn is_visible_locked(
+-        st: &TxnManagerState,
+-        xmin: TxnId,
+-        xmax: TxnId,
+-        snap: &Snapshot,
+-    ) -> bool {
++    fn is_visible_locked(st: &TxnManagerState, xmin: TxnId, xmax: TxnId, snap: &Snapshot) -> bool {
+         // 1. Must be visibly created.
+         let created = if !snap.own_txn_id.is_none() && xmin == snap.own_txn_id {
+             true
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/src/page/mod.rs:178:
+ 
+ impl std::fmt::Debug for PageBuf {
+     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+-        f.debug_struct("PageBuf")
+-            .field("len", &self.len())
+-            .finish()
++        f.debug_struct("PageBuf").field("len", &self.len()).finish()
+     }
+ }
+ 
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/src/page/pax_leaf.rs:544:
+             return Ok(Value::Null);
+         }
+         match col.data_type {
+-            DataType::Bool => Ok(Value::Bool(bitmap_get(
+-                self.bool_col_bitmap(col_idx),
+-                slot,
+-            ))),
++            DataType::Bool => Ok(Value::Bool(bitmap_get(self.bool_col_bitmap(col_idx), slot))),
+             DataType::Int32 => Ok(Value::Int32(self.col_slice::<i32>(col_idx)[slot])),
+             DataType::Int64 => Ok(Value::Int64(self.col_slice::<i64>(col_idx)[slot])),
+             DataType::UInt64 => Ok(Value::UInt64(self.col_slice::<u64>(col_idx)[slot])),
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/src/page/pax_leaf.rs:618:
+             ));
+         }
+         if projection.is_some_and(|cols| cols.iter().any(|&col| col >= schema.columns.len())) {
+-            return Err(Error::InvalidSchema("projection column is out of bounds".into()));
++            return Err(Error::InvalidSchema(
++                "projection column is out of bounds".into(),
++            ));
+         }
+         let cap = self.slot_capacity();
+         let arrow_schema = schema.to_arrow_schema(projection, include_row_id, include_weight);
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/src/page/pax_leaf.rs:672:
+                 }
+                 DataType::Int32 => {
+                     let sliced = page_buf.slice_with_length(val_off, cap * 4);
+-                    Arc::new(Int32Array::new(ScalarBuffer::<i32>::new(sliced, 0, cap), nulls))
++                    Arc::new(Int32Array::new(
++                        ScalarBuffer::<i32>::new(sliced, 0, cap),
++                        nulls,
++                    ))
+                 }
+                 DataType::Int64 => {
+                     let sliced = page_buf.slice_with_length(val_off, cap * 8);
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/src/page/pax_leaf.rs:679:
+-                    Arc::new(Int64Array::new(ScalarBuffer::<i64>::new(sliced, 0, cap), nulls))
++                    Arc::new(Int64Array::new(
++                        ScalarBuffer::<i64>::new(sliced, 0, cap),
++                        nulls,
++                    ))
+                 }
+                 DataType::UInt64 => {
+                     let sliced = page_buf.slice_with_length(val_off, cap * 8);
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/src/page/pax_leaf.rs:683:
+-                    Arc::new(UInt64Array::new(ScalarBuffer::<u64>::new(sliced, 0, cap), nulls))
++                    Arc::new(UInt64Array::new(
++                        ScalarBuffer::<u64>::new(sliced, 0, cap),
++                        nulls,
++                    ))
+                 }
+                 DataType::Float32 => {
+                     let sliced = page_buf.slice_with_length(val_off, cap * 4);
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/src/page/pax_leaf.rs:717:
+                         let mut bufs: Vec<Buffer> = vec![page_buf.clone()];
+                         for (slot, &vs) in raw_slots.iter().enumerate() {
+                             if !self.is_null(c, slot) && vs.kind() == VarKind::Overflow {
+-                                let data =
+-                                    overflow.read_overflow(vs.overflow_page(), vs.len())?;
++                                let data = overflow.read_overflow(vs.overflow_page(), vs.len())?;
+                                 let buf_idx = bufs.len() as u32;
+                                 bufs.push(Buffer::from_vec(data));
+                                 views_vec.push(vs.with_buffer_index(buf_idx, 0).as_u128());
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/src/page/pax_leaf.rs:741:
+         }
+ 
+         let options = arrow_array::RecordBatchOptions::new().with_row_count(Some(cap));
+-        Ok(RecordBatch::try_new_with_options(arrow_schema, arrays, &options)?)
++        Ok(RecordBatch::try_new_with_options(
++            arrow_schema,
++            arrays,
++            &options,
++        )?)
+     }
+ 
+     /// Rebuild this page into a compacted Arrow-backed `PageBuf`, upgrading to the latest `schema`
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/src/page/pax_leaf.rs:948:
+ fn build_constant_arrow_array(col: &ColumnDef, len: usize) -> Result<ArrayRef> {
+     let val = col.default.as_ref().unwrap_or(&Value::Null);
+     if matches!(val, Value::Null) {
+-        return Ok(arrow_array::new_null_array(&col.data_type.to_arrow_type(), len));
++        return Ok(arrow_array::new_null_array(
++            &col.data_type.to_arrow_type(),
++            len,
++        ));
+     }
+     let arr: ArrayRef = match (col.data_type, val) {
+-        (DataType::Bool, Value::Bool(v)) => {
+-            Arc::new(BooleanArray::from(vec![*v; len]))
+-        }
++        (DataType::Bool, Value::Bool(v)) => Arc::new(BooleanArray::from(vec![*v; len])),
+         (DataType::Int32, Value::Int32(v)) => Arc::new(Int32Array::from_value(*v, len)),
+         (DataType::Int64, Value::Int64(v)) => Arc::new(Int64Array::from_value(*v, len)),
+         (DataType::UInt64, Value::UInt64(v)) => Arc::new(UInt64Array::from_value(*v, len)),
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/src/page/pax_leaf.rs:962:
+         (DataType::Timestamp, Value::Timestamp(v)) => {
+             Arc::new(TimestampMicrosecondArray::from_value(*v, len))
+         }
+-        (DataType::VarChar, Value::VarChar(s)) => {
+-            Arc::new(StringViewArray::from_iter_values(std::iter::repeat_n(
+-                s.as_str(),
+-                len,
+-            )))
+-        }
+-        (DataType::VarBytes, Value::VarBytes(b)) => {
+-            Arc::new(BinaryViewArray::from_iter_values(std::iter::repeat_n(
+-                b.as_slice(),
+-                len,
+-            )))
+-        }
++        (DataType::VarChar, Value::VarChar(s)) => Arc::new(StringViewArray::from_iter_values(
++            std::iter::repeat_n(s.as_str(), len),
++        )),
++        (DataType::VarBytes, Value::VarBytes(b)) => Arc::new(BinaryViewArray::from_iter_values(
++            std::iter::repeat_n(b.as_slice(), len),
++        )),
+         _ => arrow_array::new_null_array(&col.data_type.to_arrow_type(), len),
+     };
+     Ok(arr)
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/src/page/pax_leaf.rs:1704:
+ ) -> Result<PageBuf> {
+     let mut layout = PaxLayout::compute(page_size, schema, budget)?;
+     if layout.slot_capacity < slots.len() {
+-        layout =
+-            PaxLayout::try_for_capacity(page_size, schema, slots.len().max(MIN_SLOT_CAPACITY));
++        layout = PaxLayout::try_for_capacity(page_size, schema, slots.len().max(MIN_SLOT_CAPACITY));
+     }
+     let needed_heap: usize = slots
+         .iter()
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/src/page/pax_leaf.rs:1712:
+         .map(|&s| slot_heap_bytes(src, s as usize, schema))
+         .sum();
+     if page_size.saturating_sub(layout.heap_lower) < needed_heap {
+-        layout =
+-            PaxLayout::try_for_capacity(page_size, schema, slots.len().max(MIN_SLOT_CAPACITY));
++        layout = PaxLayout::try_for_capacity(page_size, schema, slots.len().max(MIN_SLOT_CAPACITY));
+     }
+ 
+     let mut buf = PageBuf::new(page_size);
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/src/page/pax_leaf.rs:1720:
+     buf.with_mut(|b| -> Result<()> {
+         let mut dst = PaxLeafMut::init(
+-            b,
+-            page_id,
+-            schema,
+-            &layout,
+-            prev_leaf,
+-            next_leaf,
+-            min_key,
+-            max_key,
+-            lsn,
++            b, page_id, schema, &layout, prev_leaf, next_leaf, min_key, max_key, lsn,
+         );
+         dst.bump_max_commit_ts(src.max_commit_ts());
+         for (dst_slot, &src_slot) in slots.iter().enumerate() {
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/src/sql/executor.rs:814:
+                 for (cidx, val) in updates {
+                     new_vals[cidx] = val;
+                 }
+-                ret_rows.push(eval_returning_row(ret, new_vals, conflict_rid, weight, params)?);
++                ret_rows.push(eval_returning_row(
++                    ret,
++                    new_vals,
++                    conflict_rid,
++                    weight,
++                    params,
++                )?);
+             }
+             Ok(())
+         }
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/src/sql/executor.rs:1136:
+                     return Ok(true);
+                 };
+                 let mut compact = Vec::with_capacity(
+-                    usize::from(*include_row_id)
+-                        + usize::from(*include_weight)
+-                        + row.values.len(),
++                    usize::from(*include_row_id) + usize::from(*include_weight) + row.values.len(),
+                 );
+                 if *include_row_id {
+                     compact.push(Value::UInt64(row.row_id.0));
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/src/sql/join.rs:136:
+     }
+     if matches!(
+         col_type,
+-        DataType::Int32 | DataType::Int64 | DataType::UInt64 | DataType::Float32 | DataType::Float64
++        DataType::Int32
++            | DataType::Int64
++            | DataType::UInt64
++            | DataType::Float32
++            | DataType::Float64
+     ) {
+         let Some((pivot, order)) = numeric_comparison_pivot(&val, col_type) else {
+             return Err(Error::SqlExec(format!(
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/src/sql/join.rs:181:
+     }
+     if matches!(
+         col_type,
+-        DataType::Int32 | DataType::Int64 | DataType::UInt64 | DataType::Float32 | DataType::Float64
++        DataType::Int32
++            | DataType::Int64
++            | DataType::UInt64
++            | DataType::Float32
++            | DataType::Float64
+     ) {
+         let Some((pivot, order)) = numeric_comparison_pivot(&val, col_type) else {
+             return Err(Error::SqlExec(format!(
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/src/sql/join.rs:192:
+         };
+         let eff_inclusive = if is_lower {
+             match order {
+-                Ordering::Less => false,    // pivot < val => strictly > pivot
+-                Ordering::Greater => true,  // pivot > val => >= pivot
++                Ordering::Less => false,   // pivot < val => strictly > pivot
++                Ordering::Greater => true, // pivot > val => >= pivot
+                 Ordering::Equal => inclusive,
+             }
+         } else {
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/src/sql/join.rs:266:
+         }
+ 
+         let mut matched_any = false;
+-        if satisfiable
+-            && let Some((lower, upper)) = encode_scan_bounds(&probe_vals, None, None)
+-        {
++        if satisfiable && let Some((lower, upper)) = encode_scan_bounds(&probe_vals, None, None) {
+             seen_rids.clear();
+             let mut candidate_rids = Vec::new();
+             txn.index_scan_range(right_index_id, &lower, upper.as_deref(), |rid| {
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/src/sql/join.rs:279:
+             })?;
+ 
+             for rid in candidate_rids {
+-                let Some(row) =
+-                    txn.get_projected(right_table_id, rid, Some(right_projection))?
++                let Some(row) = txn.get_projected(right_table_id, rid, Some(right_projection))?
+                 else {
+                     continue;
+                 };
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/src/sql/planner.rs:395:
+         BoundStatement::DropIndex { name, if_exists } => {
+             Ok(PhysicalPlan::DropIndex { name, if_exists })
+         }
+-        BoundStatement::ShowIndexes { table_name } => {
+-            Ok(PhysicalPlan::ShowIndexes { table_name })
+-        }
++        BoundStatement::ShowIndexes { table_name } => Ok(PhysicalPlan::ShowIndexes { table_name }),
+         BoundStatement::CreateMaterializedView {
+             name,
+             query,
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/src/sql/planner.rs:1245:
+ fn is_numeric_type(dt: DataType) -> bool {
+     matches!(
+         dt,
+-        DataType::Int32 | DataType::Int64 | DataType::UInt64 | DataType::Float32 | DataType::Float64
++        DataType::Int32
++            | DataType::Int64
++            | DataType::UInt64
++            | DataType::Float32
++            | DataType::Float64
+     )
+ }
+ 
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/src/sql/planner.rs:1309:
+                         lower_map.entry(col_idx).or_insert((val_expr.clone(), true));
+                     }
+                     BinaryOp::Gt => {
+-                        lower_map.entry(col_idx).or_insert((val_expr.clone(), false));
++                        lower_map
++                            .entry(col_idx)
++                            .or_insert((val_expr.clone(), false));
+                     }
+                     BinaryOp::Le => {
+                         upper_map.entry(col_idx).or_insert((val_expr.clone(), true));
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/src/sql/planner.rs:1316:
+                     }
+                     BinaryOp::Lt => {
+-                        upper_map.entry(col_idx).or_insert((val_expr.clone(), false));
++                        upper_map
++                            .entry(col_idx)
++                            .or_insert((val_expr.clone(), false));
+                     }
+                     _ => {}
+                 }
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/src/sql/planner.rs:1442:
+             && *index < n_user
+             && expr_compatible_with_index_col(lk, right_rel.columns[*index].data_type)
+         {
+-            probe_map.entry(*index).or_insert_with(|| (lk.clone(), true));
++            probe_map
++                .entry(*index)
++                .or_insert_with(|| (lk.clone(), true));
+         }
+     }
+     for conj in right_local_filters {
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/src/sql/planner.rs:1607:
+ fn query_node_is_selective(node: &QueryNode) -> bool {
+     match node {
+         QueryNode::SingleEmptyRow => true,
+-        QueryNode::IndexScan { .. } | QueryNode::IndexNestedLoopJoin { .. } | QueryNode::Filter { .. } => {
+-            true
+-        }
++        QueryNode::IndexScan { .. }
++        | QueryNode::IndexNestedLoopJoin { .. }
++        | QueryNode::Filter { .. } => true,
+         QueryNode::PaxScan {
+             row_id_bounds,
+             filters,
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/src/sql/planner.rs:1808:
+                 ..
+             } => {
+                 if on_conflict.is_some() {
+-                    let _ = writeln!(out, "{pad}InsertSelect [table={table_name}, on_conflict=true]");
++                    let _ = writeln!(
++                        out,
++                        "{pad}InsertSelect [table={table_name}, on_conflict=true]"
++                    );
+                 } else {
+                     let _ = writeln!(out, "{pad}InsertSelect [table={table_name}]");
+                 }
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/src/storage/buffer_pool.rs:172:
+         }
+         self.frames[fid].page_id.store(page_id.0, Ordering::Release);
+         self.frames[fid].pin_count.store(1, Ordering::Release);
+-        self.frames[fid].dirty.store(!load_from_disk, Ordering::Release);
++        self.frames[fid]
++            .dirty
++            .store(!load_from_disk, Ordering::Release);
+         self.frames[fid].ref_bit.store(true, Ordering::Release);
+         self.frames[fid].lsn.store(lsn.0, Ordering::Release);
+         st.page_table.insert(page_id, fid);
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/src/storage/buffer_pool.rs:318:
+         let fid = {
+             let mut st = self.state.lock().unwrap();
+             if let Some(&existing) = st.page_table.get(&page_id) {
+-                self.frames[existing].pin_count.fetch_add(1, Ordering::AcqRel);
++                self.frames[existing]
++                    .pin_count
++                    .fetch_add(1, Ordering::AcqRel);
+                 self.frames[existing].ref_bit.store(true, Ordering::Release);
+                 existing
+             } else {
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/src/storage/buffer_pool.rs:404:
+     }
+ 
+     /// Write a multi-page overflow chain for `data`, logging each overflow page to WAL.
+-    pub fn write_overflow_chain(
+-        &self,
+-        table_id: TableId,
+-        data: &[u8],
+-    ) -> Result<PageId> {
++    pub fn write_overflow_chain(&self, table_id: TableId, data: &[u8]) -> Result<PageId> {
+         let cap = overflow_page_capacity(self.page_size());
+         let chunks: Vec<&[u8]> = data.chunks(cap).collect();
+         let mut page_ids = Vec::with_capacity(chunks.len());
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/src/storage/buffer_pool.rs:798:
+         }
+         let stats_after = pool.stats();
+         assert_eq!(stats_after.cow_clones, stats_before.cow_clones);
+-        assert_eq!(stats_after.inplace_mutations, stats_before.inplace_mutations);
++        assert_eq!(
++            stats_after.inplace_mutations,
++            stats_before.inplace_mutations
++        );
+         drop(snap);
+ 
+         // Once quiet and unshared, try_with_mut_inplace mutates in place and bump_wal_lsn
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/src/types.rs:513:
+             4 => Ok(Value::UInt64(u64::from_le_bytes(read_exact::<8>(input)?))),
+             5 => Ok(Value::Float32(f32::from_le_bytes(read_exact::<4>(input)?))),
+             6 => Ok(Value::Float64(f64::from_le_bytes(read_exact::<8>(input)?))),
+-            7 => Ok(Value::Timestamp(i64::from_le_bytes(read_exact::<8>(input)?))),
++            7 => Ok(Value::Timestamp(i64::from_le_bytes(read_exact::<8>(
++                input,
++            )?))),
+             8 => {
+                 let b = decode_bytes(input)?;
+                 let s = String::from_utf8(b)
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/src/wal/record.rs:773:
+         bytes[offset + 16..offset + 24].try_into().unwrap(),
+     ));
+     let rtype = WalRecordType::from_u8(bytes[offset + 24], offset as u64)?;
+-    let payload_len = u32::from_le_bytes(bytes[offset + 28..offset + 32].try_into().unwrap()) as usize;
++    let payload_len =
++        u32::from_le_bytes(bytes[offset + 28..offset + 32].try_into().unwrap()) as usize;
+ 
+     let frame_end = offset + WAL_FRAME_HEADER_SIZE + payload_len;
+     if frame_end > bytes.len() {
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/src/wal/record.rs:802:
+         offset as u64,
+     )?;
+ 
+-    Ok(Some((WalFrame { lsn, txn_id, record }, frame_end)))
++    Ok(Some((
++        WalFrame {
++            lsn,
++            txn_id,
++            record,
++        },
++        frame_end,
++    )))
+ }
+ 
+ #[cfg(test)]
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/tests/dbsp_tests.rs:63:
+         ZSet::from_pairs([("a", 1), ("b", 2)]), // a: 0->1 (+1), b: 0->2 (+1)
+         ZSet::from_pairs([("a", 1), ("b", -1)]), // a: 1->2 (0), b: 2->1 (0)
+         ZSet::from_pairs([("b", -1), ("c", 1)]), // b: 1->0 (-1), c: 0->1 (+1)
+-        ZSet::from_pairs([("a", -2)]),           // a: 2->0 (-1)
++        ZSet::from_pairs([("a", -2)]),          // a: 2->0 (-1)
+     ];
+ 
+     let mut full_input = ZSet::new();
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/tests/dbsp_tests.rs:79:
+ #[test]
+ fn live_group_by_view_matches_full_recompute_across_retractions() {
+     let dir = test_dir("dbsp_groupby");
+-    let db = Database::open(&dir, DbConfig { sync_on_commit: false, ..Default::default() }).unwrap();
++    let db = Database::open(
++        &dir,
++        DbConfig {
++            sync_on_commit: false,
++            ..Default::default()
++        },
++    )
++    .unwrap();
+     let tid = db
+         .create_table(
+             "sales",
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/tests/dbsp_tests.rs:153:
+     // Txn 1: insert initial sales
+     let (r1, r2, r3, r4) = {
+         let mut t = db.begin_txn();
+-        let r1 = t.insert(tid, vec![Value::VarChar("eng".into()), Value::Int64(100), Value::Bool(true)]).unwrap();
+-        let r2 = t.insert(tid, vec![Value::VarChar("eng".into()), Value::Int64(500), Value::Bool(true)]).unwrap();
+-        let r3 = t.insert(tid, vec![Value::VarChar("eng".into()), Value::Int64(999), Value::Bool(false)]).unwrap(); // filtered out
+-        let r4 = t.insert(tid, vec![Value::VarChar("ops".into()), Value::Int64(200), Value::Bool(true)]).unwrap();
++        let r1 = t
++            .insert(
++                tid,
++                vec![
++                    Value::VarChar("eng".into()),
++                    Value::Int64(100),
++                    Value::Bool(true),
++                ],
++            )
++            .unwrap();
++        let r2 = t
++            .insert(
++                tid,
++                vec![
++                    Value::VarChar("eng".into()),
++                    Value::Int64(500),
++                    Value::Bool(true),
++                ],
++            )
++            .unwrap();
++        let r3 = t
++            .insert(
++                tid,
++                vec![
++                    Value::VarChar("eng".into()),
++                    Value::Int64(999),
++                    Value::Bool(false),
++                ],
++            )
++            .unwrap(); // filtered out
++        let r4 = t
++            .insert(
++                tid,
++                vec![
++                    Value::VarChar("ops".into()),
++                    Value::Int64(200),
++                    Value::Bool(true),
++                ],
++            )
++            .unwrap();
+         t.commit().unwrap();
+         (r1, r2, r3, r4)
+     };
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/tests/dbsp_tests.rs:185:
+     // Txn 4: aborted transaction must NOT affect the live DBSP view!
+     {
+         let mut t = db.begin_txn();
+-        t.insert(tid, vec![Value::VarChar("ghost".into()), Value::Int64(777), Value::Bool(true)]).unwrap();
++        t.insert(
++            tid,
++            vec![
++                Value::VarChar("ghost".into()),
++                Value::Int64(777),
++                Value::Bool(true),
++            ],
++        )
++        .unwrap();
+         t.abort().unwrap();
+     }
+     assert_eq!(view.snapshot(), full_recompute());
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/tests/dbsp_tests.rs:196:
+ #[test]
+ fn live_bilinear_join_view_matches_full_recompute() {
+     let dir = test_dir("dbsp_join");
+-    let db = Database::open(&dir, DbConfig { sync_on_commit: false, ..Default::default() }).unwrap();
++    let db = Database::open(
++        &dir,
++        DbConfig {
++            sync_on_commit: false,
++            ..Default::default()
++        },
++    )
++    .unwrap();
+ 
+     let users = db
+         .create_table(
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/tests/dbsp_tests.rs:220:
+     // Seed one user before registering the view (tests initial seeding!)
+     let u1 = {
+         let mut t = db.begin_txn();
+-        let r = t.insert(users, vec![Value::Int64(1), Value::VarChar("Alice".into())]).unwrap();
++        let r = t
++            .insert(users, vec![Value::Int64(1), Value::VarChar("Alice".into())])
++            .unwrap();
+         t.commit().unwrap();
+         r
+     };
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/tests/dbsp_tests.rs:245:
+     // Simultaneous insert into BOTH tables in one transaction (tests ΔA ⋈ ΔB + I(A) ⋈ ΔB + ΔA ⋈ I(B)!)
+     let (u2, o1, o2) = {
+         let mut t = db.begin_txn();
+-        let u2 = t.insert(users, vec![Value::Int64(2), Value::VarChar("Bob".into())]).unwrap();
+-        let o1 = t.insert(orders, vec![Value::Int64(1), Value::Int64(50)]).unwrap();
+-        let o2 = t.insert(orders, vec![Value::Int64(2), Value::Int64(75)]).unwrap();
++        let u2 = t
++            .insert(users, vec![Value::Int64(2), Value::VarChar("Bob".into())])
++            .unwrap();
++        let o1 = t
++            .insert(orders, vec![Value::Int64(1), Value::Int64(50)])
++            .unwrap();
++        let o2 = t
++            .insert(orders, vec![Value::Int64(2), Value::Int64(75)])
++            .unwrap();
+         t.commit().unwrap();
+         (u2, o1, o2)
+     };
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/tests/dbsp_tests.rs:257:
+     // Update Alice's name + move o2 from user 2 to user 1
+     {
+         let mut t = db.begin_txn();
+-        t.update(users, u1, &[(1, Value::VarChar("Alice-Renamed".into()))]).unwrap();
++        t.update(users, u1, &[(1, Value::VarChar("Alice-Renamed".into()))])
++            .unwrap();
+         t.update(orders, o2, &[(0, Value::Int64(1))]).unwrap();
+         t.commit().unwrap();
+     }
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/tests/dbsp_tests.rs:279:
+ #[test]
+ fn durable_on_disk_zset_table_weights_and_zero_elimination() {
+     let dir = test_dir("dbsp_zset_table");
+-    let cfg = DbConfig { sync_on_commit: false, ..Default::default() };
++    let cfg = DbConfig {
++        sync_on_commit: false,
++        ..Default::default()
++    };
+ 
+     let (tid, r1, r2, r3) = {
+         let db = Database::open(&dir, cfg.clone()).unwrap();
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/tests/dbsp_tests.rs:300:
+ 
+         let mut t1 = db.begin_txn();
+         let r1 = t1
+-            .insert_weighted(tid, vec![Value::VarChar("WIDGET".into()), Value::Int32(1)], 5)
++            .insert_weighted(
++                tid,
++                vec![Value::VarChar("WIDGET".into()), Value::Int32(1)],
++                5,
++            )
+             .unwrap();
+         let r2 = t1
+-            .insert_weighted(tid, vec![Value::VarChar("GADGET".into()), Value::Int32(2)], 3)
++            .insert_weighted(
++                tid,
++                vec![Value::VarChar("GADGET".into()), Value::Int32(2)],
++                3,
++            )
+             .unwrap();
+         // Standard `insert()` (weight +1) on the exact same unified table!
+         let r3 = t1
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/tests/dbsp_tests.rs:333:
+ 
+         // Verify via snapshot_zset
+         let mut z = ZSet::new();
+-        for b in db.snapshot_zset(tid, db.latest_commit_ts(), None, false).unwrap() {
++        for b in db
++            .snapshot_zset(tid, db.latest_commit_ts(), None, false)
++            .unwrap()
++        {
+             z.add_assign(&b.to_zset().unwrap());
+         }
+         assert_eq!(
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/tests/dbsp_tests.rs:340:
+-            z.weight(&values_to_tuple(&[Value::VarChar("WIDGET".into()), Value::Int32(1)])),
++            z.weight(&values_to_tuple(&[
++                Value::VarChar("WIDGET".into()),
++                Value::Int32(1)
++            ])),
+             3
+         );
+         assert_eq!(
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/tests/dbsp_tests.rs:344:
+-            z.weight(&values_to_tuple(&[Value::VarChar("BOLT".into()), Value::Int32(1)])),
++            z.weight(&values_to_tuple(&[
++                Value::VarChar("BOLT".into()),
++                Value::Int32(1)
++            ])),
+             5
+         );
+         assert_eq!(
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/tests/dbsp_tests.rs:348:
+-            z.weight(&values_to_tuple(&[Value::VarChar("GADGET".into()), Value::Int32(2)])),
++            z.weight(&values_to_tuple(&[
++                Value::VarChar("GADGET".into()),
++                Value::Int32(2)
++            ])),
+             0
+         );
+         (tid, r1, r2, r3)
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/tests/dbsp_tests.rs:354:
+     // Crash-reopen WITHOUT checkpoint and verify Z-set weights survived WAL recovery!
+     let db2 = Database::open(&dir, cfg).unwrap();
+     let txn = db2.begin_txn();
+-    let row1 = txn.get(tid, r1).unwrap().expect("WIDGET must survive recovery");
++    let row1 = txn
++        .get(tid, r1)
++        .unwrap()
++        .expect("WIDGET must survive recovery");
+     assert_eq!(row1.weight, 3);
+-    let row3 = txn.get(tid, r3).unwrap().expect("BOLT must survive recovery");
++    let row3 = txn
++        .get(tid, r3)
++        .unwrap()
++        .expect("BOLT must survive recovery");
+     assert_eq!(row3.weight, 5);
+-    assert!(txn.get(tid, r2).unwrap().is_none(), "GADGET (weight 0) must stay deleted");
++    assert!(
++        txn.get(tid, r2).unwrap().is_none(),
++        "GADGET (weight 0) must stay deleted"
++    );
+ 
+     let _ = std::fs::remove_dir_all(&dir);
+ }
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/tests/mvcc_tests.rs:3:
+ //! GC horizon vacuuming, and storage-native `diff_zset(from_ts, to_ts)`.
+ 
+ use fdb::dbsp::AbelianGroup;
+-use fdb::{
+-    ColumnDef, DataType, Database, DbConfig, Error, OrdValue, Value, ZSet, values_to_tuple,
+-};
++use fdb::{ColumnDef, DataType, Database, DbConfig, Error, OrdValue, Value, ZSet, values_to_tuple};
+ 
+ fn test_dir(name: &str) -> std::path::PathBuf {
+     let dir = std::env::temp_dir().join(format!("fdb_test_{name}_{}", std::process::id()));
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/tests/mvcc_tests.rs:16:
+ #[test]
+ fn snapshot_isolation_and_write_conflicts() {
+     let dir = test_dir("mvcc_si");
+-    let db = Database::open(&dir, DbConfig { sync_on_commit: false, ..Default::default() }).unwrap();
++    let db = Database::open(
++        &dir,
++        DbConfig {
++            sync_on_commit: false,
++            ..Default::default()
++        },
++    )
++    .unwrap();
+     let tid = db
+         .create_table(
+             "accounts",
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/tests/mvcc_tests.rs:102:
+ #[test]
+ fn aborted_txn_cleans_up_immediately_and_unblocks_writers() {
+     let dir = test_dir("mvcc_abort");
+-    let db = Database::open(&dir, DbConfig { sync_on_commit: false, ..Default::default() }).unwrap();
++    let db = Database::open(
++        &dir,
++        DbConfig {
++            sync_on_commit: false,
++            ..Default::default()
++        },
++    )
++    .unwrap();
+     let tid = db
+         .create_table("kv", vec![ColumnDef::new("v", DataType::Int64, false)])
+         .unwrap();
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/tests/mvcc_tests.rs:121:
+ 
+     // T3 should see r1 intact, NOT see r2, and be able to update r1 with no conflict!
+     let mut t3 = db.begin_txn();
+-    assert_eq!(t3.get(tid, r1).unwrap().unwrap().values[0], Value::Int64(10));
++    assert_eq!(
++        t3.get(tid, r1).unwrap().unwrap().values[0],
++        Value::Int64(10)
++    );
+     assert!(t3.get(tid, r2).unwrap().is_none());
+     assert!(t3.update(tid, r1, &[(0, Value::Int64(99))]).unwrap());
+     t3.commit().unwrap();
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/tests/mvcc_tests.rs:128:
+ 
+     let t4 = db.begin_txn();
+-    assert_eq!(t4.get(tid, r1).unwrap().unwrap().values[0], Value::Int64(99));
++    assert_eq!(
++        t4.get(tid, r1).unwrap().unwrap().values[0],
++        Value::Int64(99)
++    );
+ 
+     let _ = std::fs::remove_dir_all(&dir);
+ }
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/tests/mvcc_tests.rs:135:
+ #[test]
+ fn storage_native_mvcc_diff_zset_and_self_cancellation() {
+     let dir = test_dir("mvcc_diff_zset");
+-    let db = Database::open(&dir, DbConfig { sync_on_commit: false, ..Default::default() }).unwrap();
++    let db = Database::open(
++        &dir,
++        DbConfig {
++            sync_on_commit: false,
++            ..Default::default()
++        },
++    )
++    .unwrap();
+     let tid = db
+         .create_table(
+             "events",
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/tests/mvcc_tests.rs:148:
+ 
+     // ts1: insert A=1, B=2
+     let mut t1 = db.begin_txn();
+-    let ra = t1.insert(tid, vec![Value::VarChar("A".into()), Value::Int64(1)]).unwrap();
+-    let rb = t1.insert(tid, vec![Value::VarChar("B".into()), Value::Int64(2)]).unwrap();
++    let ra = t1
++        .insert(tid, vec![Value::VarChar("A".into()), Value::Int64(1)])
++        .unwrap();
++    let rb = t1
++        .insert(tid, vec![Value::VarChar("B".into()), Value::Int64(2)])
++        .unwrap();
+     let ts1 = t1.commit().unwrap();
+ 
+     // ts2: update A: 1 -> 10, insert C=3
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/tests/mvcc_tests.rs:156:
+     let mut t2 = db.begin_txn();
+     t2.update(tid, ra, &[(1, Value::Int64(10))]).unwrap();
+-    let rc = t2.insert(tid, vec![Value::VarChar("C".into()), Value::Int64(3)]).unwrap();
++    let rc = t2
++        .insert(tid, vec![Value::VarChar("C".into()), Value::Int64(3)])
++        .unwrap();
+     let _ts2 = t2.commit().unwrap();
+ 
+     // ts3: delete B=2 AND delete C=3 (note C was created at ts2 and deleted at ts3!)
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/tests/mvcc_tests.rs:174:
+         net.add_assign(&b.to_zset().unwrap());
+     }
+ 
+-    assert_eq!(net.weight(&values_to_tuple(&[Value::VarChar("A".into()), Value::Int64(1)])), -1);
+-    assert_eq!(net.weight(&values_to_tuple(&[Value::VarChar("A".into()), Value::Int64(10)])), 1);
+-    assert_eq!(net.weight(&values_to_tuple(&[Value::VarChar("B".into()), Value::Int64(2)])), -1);
+-    assert_eq!(net.weight(&values_to_tuple(&[Value::VarChar("C".into()), Value::Int64(3)])), 0);
++    assert_eq!(
++        net.weight(&values_to_tuple(&[
++            Value::VarChar("A".into()),
++            Value::Int64(1)
++        ])),
++        -1
++    );
++    assert_eq!(
++        net.weight(&values_to_tuple(&[
++            Value::VarChar("A".into()),
++            Value::Int64(10)
++        ])),
++        1
++    );
++    assert_eq!(
++        net.weight(&values_to_tuple(&[
++            Value::VarChar("B".into()),
++            Value::Int64(2)
++        ])),
++        -1
++    );
++    assert_eq!(
++        net.weight(&values_to_tuple(&[
++            Value::VarChar("C".into()),
++            Value::Int64(3)
++        ])),
++        0
++    );
+     assert_eq!(net.len(), 3);
+ 
+     // Verify Fundamental Theorem: snapshot(ts1) + diff(ts1, ts3) == snapshot(ts3)!
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/tests/pax_page_tests.rs:6:
+     Array, BooleanArray, Float64Array, Int32Array, Int64Array, StringViewArray, UInt64Array,
+ };
+ 
+-use fdb::page::pax_leaf::{
+-    NoOverflowReader, NoOverflowWriter, PaxLayout, PaxLeafMut, PaxLeafRef,
+-};
++use fdb::page::pax_leaf::{NoOverflowReader, NoOverflowWriter, PaxLayout, PaxLeafMut, PaxLeafRef};
+ use fdb::page::varlen::{VarKind, overflow_threshold};
+ use fdb::page::{PageBuf, stamp_page_checksum, verify_page_checksum};
+ use fdb::{
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/tests/pax_page_tests.rs:78:
+                     Value::Int32(42),
+                     Value::Float64(19.99),
+                     Value::VarChar("SHORT-12BYTE".into()),
+-                    Value::VarChar("this string is definitely stored in the in-page Arrow heap".into()),
++                    Value::VarChar(
++                        "this string is definitely stored in the in-page Arrow heap".into(),
++                    ),
+                 ],
+                 &mut no_ovf,
+             )
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/tests/pax_page_tests.rs:111:
+         assert_eq!(leaf_ref.var_slots(4)[0].kind(), VarKind::Heap);
+ 
+         let batch = leaf_ref
+-            .to_arrow_record_batch(
+-                &arrow_buf,
+-                &schema,
+-                None,
+-                true,
+-                true,
+-                &NoOverflowReader,
+-            )
++            .to_arrow_record_batch(&arrow_buf, &schema, None, true, true, &NoOverflowReader)
+             .unwrap();
+ 
+         for col in batch.columns() {
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/tests/pax_page_tests.rs:125:
+             col.to_data().validate_full().unwrap();
+         }
+ 
+-        let rids = batch.column(0).as_any().downcast_ref::<UInt64Array>().unwrap();
++        let rids = batch
++            .column(0)
++            .as_any()
++            .downcast_ref::<UInt64Array>()
++            .unwrap();
+         assert_eq!(rids.value(0), 10);
+         assert_eq!(rids.value(1), 20);
+ 
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/tests/pax_page_tests.rs:132:
+-        let ws = batch.column(1).as_any().downcast_ref::<Int64Array>().unwrap();
++        let ws = batch
++            .column(1)
++            .as_any()
++            .downcast_ref::<Int64Array>()
++            .unwrap();
+         assert_eq!(ws.value(0), 3);
+         assert_eq!(ws.value(1), -2);
+ 
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/tests/pax_page_tests.rs:136:
+-        let flags = batch.column(2).as_any().downcast_ref::<BooleanArray>().unwrap();
++        let flags = batch
++            .column(2)
++            .as_any()
++            .downcast_ref::<BooleanArray>()
++            .unwrap();
+         assert!(flags.is_valid(0) && flags.value(0));
+         assert!(flags.is_null(1));
+ 
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/tests/pax_page_tests.rs:140:
+-        let qtys = batch.column(3).as_any().downcast_ref::<Int32Array>().unwrap();
++        let qtys = batch
++            .column(3)
++            .as_any()
++            .downcast_ref::<Int32Array>()
++            .unwrap();
+         assert_eq!(qtys.value(0), 42);
+         assert_eq!(qtys.value(1), -7);
+ 
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/tests/pax_page_tests.rs:144:
+-        let prices = batch.column(4).as_any().downcast_ref::<Float64Array>().unwrap();
++        let prices = batch
++            .column(4)
++            .as_any()
++            .downcast_ref::<Float64Array>()
++            .unwrap();
+         assert!((prices.value(0) - 19.99).abs() < 1e-12);
+         assert!(prices.is_null(1));
+ 
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/tests/pax_page_tests.rs:148:
+-        let codes = batch.column(5).as_any().downcast_ref::<StringViewArray>().unwrap();
++        let codes = batch
++            .column(5)
++            .as_any()
++            .downcast_ref::<StringViewArray>()
++            .unwrap();
+         assert_eq!(codes.value(0), "SHORT-12BYTE");
+         assert_eq!(codes.value(1), "OK");
+ 
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/tests/pax_page_tests.rs:152:
+-        let descs = batch.column(6).as_any().downcast_ref::<StringViewArray>().unwrap();
++        let descs = batch
++            .column(6)
++            .as_any()
++            .downcast_ref::<StringViewArray>()
++            .unwrap();
+         assert_eq!(
+             descs.value(0),
+             "this string is definitely stored in the in-page Arrow heap"
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/tests/pax_page_tests.rs:173:
+     let snap = buf.arrow_buffer();
+     let (_, did_cow2) = buf.with_mut_tracked(|b| b[0] = 0xBB);
+     assert!(did_cow2, "expected CoW clone while snapshot is alive");
+-    assert_eq!(snap.as_slice()[0], 0xAA, "reader snapshot must remain immutable");
++    assert_eq!(
++        snap.as_slice()[0],
++        0xAA,
++        "reader snapshot must remain immutable"
++    );
+     assert_eq!(buf[0], 0xBB, "writer sees mutated copy");
+ 
+     // Once snapshot is dropped, next mutation is in-place again!
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/tests/pax_page_tests.rs:180:
+     drop(snap);
+     let (_, did_cow3) = buf.with_mut_tracked(|b| b[0] = 0xCC);
+-    assert!(!did_cow3, "expected in-place mutation after snapshot dropped");
++    assert!(
++        !did_cow3,
++        "expected in-place mutation after snapshot dropped"
++    );
+     assert_eq!(buf[0], 0xCC);
+ }
+ 
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/tests/pax_page_tests.rs:228:
+                 )
+             };
+             let rid = txn
+-                .insert(tid, vec![Value::Int64(i as i64), Value::VarChar(label), payload])
++                .insert(
++                    tid,
++                    vec![Value::Int64(i as i64), Value::VarChar(label), payload],
++                )
+                 .unwrap();
+             row_ids.push(rid);
+         }
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/tests/pax_page_tests.rs:249:
+         let batches = txn.scan_all_arrow(tid, None).unwrap();
+         let total_visible: usize = batches.iter().map(|b| b.visible_count()).sum();
+         assert_eq!(total_visible, 400);
+-        assert!(batches.len() > 1, "expected multiple PAX leaves after splits");
++        assert!(
++            batches.len() > 1,
++            "expected multiple PAX leaves after splits"
++        );
+         for b in &batches {
+             let dense = b.filter_visible().unwrap();
+             for col in dense.columns() {
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/tests/recovery_tests.rs:61:
+         // Update row 0 and delete row 1 in a committed txn
+         {
+             let mut txn = db.begin_txn();
+-            txn.update(tid, rids[0], &[(0, Value::Int64(999_999))]).unwrap();
++            txn.update(tid, rids[0], &[(0, Value::Int64(999_999))])
++                .unwrap();
+             txn.delete(tid, rids[1]).unwrap();
+             txn.commit().unwrap();
+         }
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/tests/recovery_tests.rs:85:
+             flusher
+                 .insert(
+                     tid,
+-                    vec![Value::Int64(500), Value::VarChar("flusher-committed".into())],
++                    vec![
++                        Value::Int64(500),
++                        Value::VarChar("flusher-committed".into()),
++                    ],
+                 )
+                 .unwrap();
+             flusher.commit().unwrap();
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/tests/recovery_tests.rs:102:
+             .append(true)
+             .open(dir.join("wal.log"))
+             .unwrap();
+-        wal_file.write_all(&[0x31, 0x4C, 0x41, 0x57, 0xDE, 0xAD, 0xBE, 0xEF, 0x01]).unwrap();
++        wal_file
++            .write_all(&[0x31, 0x4C, 0x41, 0x57, 0xDE, 0xAD, 0xBE, 0xEF, 0x01])
++            .unwrap();
+         wal_file.sync_data().unwrap();
+     }
+ 
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/tests/recovery_tests.rs:109:
+     // Reopen and verify full crash recovery!
+     let db2 = Database::open(&dir, cfg.clone()).unwrap();
+     let rec = db2.last_recovery().expect("recovery must have run");
+-    assert!(rec.truncated_corrupt_tail, "torn WAL tail should be detected & truncated");
+-    assert_eq!(rec.undone_txns, 1, "leaked uncommitted txn should be undone");
++    assert!(
++        rec.truncated_corrupt_tail,
++        "torn WAL tail should be detected & truncated"
++    );
++    assert_eq!(
++        rec.undone_txns, 1,
++        "leaked uncommitted txn should be undone"
++    );
+ 
+     let txn = db2.begin_txn();
+     assert_eq!(
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/tests/recovery_tests.rs:150:
+     // Now test checkpoint + WAL truncation + subsequent writes + reopen!
+     db2.checkpoint().unwrap();
+     let wal_len_after_ck = std::fs::metadata(dir.join("wal.log")).unwrap().len();
+-    assert!(wal_len_after_ck < 64 * 1024, "WAL should be truncated on checkpoint");
++    assert!(
++        wal_len_after_ck < 64 * 1024,
++        "WAL should be truncated on checkpoint"
++    );
+ 
+     let post_ck_rid = {
+         let mut txn = db2.begin_txn();
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/tests/recovery_tests.rs:157:
+         let rid = txn
+             .insert(
+                 tid,
+-                vec![Value::Int64(2000), Value::VarChar("after-checkpoint".into())],
++                vec![
++                    Value::Int64(2000),
++                    Value::VarChar("after-checkpoint".into()),
++                ],
+             )
+             .unwrap();
+         txn.commit().unwrap();
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/tests/vectorized_scan_tests.rs:84:
+     // Range scan [rids[100]..rids[450]) projected to [bytes (2), ok (3)]
+     let txn = db.begin_txn();
+     let batches = txn
+-        .scan_arrow(
+-            tid,
+-            rids[100]..rids[450],
+-            Some(&[2, 3]),
+-            false,
+-            false,
+-        )
++        .scan_arrow(tid, rids[100]..rids[450], Some(&[2, 3]), false, false)
+         .unwrap();
+     let pred_ok = ColumnPredicate::Eq {
+         col: 1,
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/tests/vectorized_scan_tests.rs:117:
+     for b in &all_hosts {
+         let dense = b.filter_with_predicate(&host_pred).unwrap();
+         if dense.num_rows() > 0 {
+-            let sv = dense.column(0).as_any().downcast_ref::<StringViewArray>().unwrap();
++            let sv = dense
++                .column(0)
++                .as_any()
++                .downcast_ref::<StringViewArray>()
++                .unwrap();
+             assert_eq!(sv.value(0), "prod-us-east-node-0123");
+             matched += dense.num_rows();
+         }
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/tests/vectorized_scan_tests.rs:130:
+ #[test]
+ fn schema_evolution_add_column_reads_old_and_new_pax_pages() {
+     let dir = test_dir("schema_evo");
+-    let cfg = DbConfig { sync_on_commit: false, ..Default::default() };
++    let cfg = DbConfig {
++        sync_on_commit: false,
++        ..Default::default()
++    };
+     let db = Database::open(&dir, cfg.clone()).unwrap();
+ 
+     let tid = db
+Diff in /tmp/fdb-fmt-baseline-heqhm8kv/tests/vectorized_scan_tests.rs:180:
+             ]
+         );
+         // Also via zero-copy Arrow scan!
+-        let batches = txn.scan_arrow(tid, RowId(0)..RowId(u64::MAX), None, false, false).unwrap();
++        let batches = txn
++            .scan_arrow(tid, RowId(0)..RowId(u64::MAX), None, false, false)
++            .unwrap();
+         let dense = batches[0].filter_visible().unwrap();
+-        let tiers = dense.column(2).as_any().downcast_ref::<Int64Array>().unwrap();
++        let tiers = dense
++            .column(2)
++            .as_any()
++            .downcast_ref::<Int64Array>()
++            .unwrap();
+         assert_eq!(tiers.value(0), 7);
+         assert!(dense.column(3).is_null(0));
+     }

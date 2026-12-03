@@ -7,6 +7,7 @@
 //!   pax-inspect <db_dir> page <page_id>
 //!   pax-inspect <db_dir> wal
 
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs::OpenOptions;
 use std::io::Read;
@@ -15,7 +16,7 @@ use std::process;
 
 use fdb::index::key::decode_entry_row_id;
 use fdb::page::btree_internal::BTreeInternalRef;
-use fdb::page::index_page::{IndexInternalRef, IndexLeafRef};
+use fdb::page::index_page::{IndexInternalRef, IndexLeafRef, index_page_owner};
 use fdb::page::meta::{CatalogData, MetaPageData};
 use fdb::page::pax_leaf::{NoOverflowReader, PaxLeafRef};
 use fdb::page::varlen::{VarKind, read_overflow_page};
@@ -87,6 +88,12 @@ fn cmd_summary(db_dir: &Path) -> fdb::Result<()> {
     let (disk, meta, catalog) = open_disk_and_meta(db_dir)?;
     let total_pages = disk.num_pages_on_disk()?;
     println!("=== fdb Database Summary: {} ===", db_dir.display());
+    // Printed so an operator can tell which build can open a file before swapping binaries;
+    // `MetaPageData::read_from` only accepts an exact match, so reaching here proves equality.
+    println!(
+        "Format Version   : {}",
+        fdb::page::meta::FORMAT_VERSION
+    );
     println!("Page Size        : {} bytes", meta.page_size);
     println!("Pages on Disk    : {} (next_page_id={})", total_pages, meta.next_page_id);
     println!("Free List Head   : {}", meta.free_list_head.0);
@@ -628,8 +635,9 @@ fn cmd_verify(db_dir: &Path) -> fdb::Result<()> {
     }
 
     // 2b. Verify every secondary index B+ tree's key bounds, sorted order, and leaf sibling chain.
+    let mut index_page_owners: HashMap<PageId, (TableId, IndexId)> = HashMap::new();
     for idx in &catalog.indexes {
-        let mut leaves = Vec::new();
+        let mut walk = IndexWalk::default();
         verify_index_tree_node(
             &disk,
             idx.root_page_id,
@@ -637,8 +645,22 @@ fn cmd_verify(db_dir: &Path) -> fdb::Result<()> {
             idx.def.index_id,
             None,
             None,
-            &mut leaves,
+            &mut walk,
         )?;
+        let IndexWalk { leaves, visited } = walk;
+        for page_id in visited {
+            if let Some(previous) =
+                index_page_owners.insert(page_id, (idx.def.table_id, idx.def.index_id))
+            {
+                return Err(fdb::Error::CorruptPage {
+                    page_id,
+                    reason: format!(
+                        "page is reachable from two indexes: {:?} and index {}",
+                        previous, idx.def.index_id.0
+                    ),
+                });
+            }
+        }
         for i in 0..leaves.len() {
             let (pid, prev, next, high_key) = &leaves[i];
             if i == 0 {
@@ -685,15 +707,72 @@ fn cmd_verify(db_dir: &Path) -> fdb::Result<()> {
     }
     println!("  [OK] Free list verified ({} free pages).", free_count);
 
-    // 4. Verify WAL frames.
+    // 4. Verify WAL frames. Read before the ownership accounting below, which needs to know
+    // whether the on-disk catalog is authoritative.
     let wal_path = db_dir.join("wal.log");
+    let mut unreplayed_frames = 0usize;
     if wal_path.exists() {
         let (frames, tail_err) = WalManager::inspect_file(&wal_path)?;
+        unreplayed_frames = frames.iter().filter(|f| f.lsn > meta.lsn).count();
         if let Some((off, err)) = tail_err {
             println!("  [WARN] WAL has {} valid frames + corrupt tail at {}: {}", frames.len(), off, err);
         } else {
             println!("  [OK] WAL verified ({} frames, all CRC32C valid).", frames.len());
         }
+    }
+
+    // 5. Account for every secondary index page on disk. A page that is structurally valid
+    // but belongs to no cataloged index is storage nothing can read, vacuum or drop -- the
+    // signature of an index build that was interrupted before it published its catalog entry.
+    //
+    // This is only decidable when the disk catalog is authoritative. With frames newer than
+    // the checkpointed meta page, the catalog page may simply not have been flushed yet while
+    // one of its index pages was evicted, which is a healthy unclean-shutdown state; recovery
+    // resolves it. Report that case rather than calling it corruption.
+    let mut orphans = Vec::new();
+    for pid in 0..num_pages {
+        let page_id = PageId(pid);
+        let buf = disk.read_page(page_id)?;
+        let Some(owner) = index_page_owner(&buf) else {
+            continue;
+        };
+        match index_page_owners.get(&page_id) {
+            Some(expected) if *expected == owner => {}
+            _ => orphans.push((page_id, owner)),
+        }
+    }
+    if !orphans.is_empty() {
+        let (page_id, (table_id, index_id)) = orphans[0];
+        if unreplayed_frames > 0 {
+            println!(
+                "  [WARN] {} index page(s) are not owned by any cataloged index (first: page {} \
+                 claiming table {} index {}), but {} WAL frame(s) are newer than the \
+                 checkpointed catalog. Open the database to run recovery, then re-verify.",
+                orphans.len(),
+                page_id.0,
+                table_id.0,
+                index_id.0,
+                unreplayed_frames
+            );
+        } else {
+            return Err(fdb::Error::CorruptPage {
+                page_id,
+                reason: format!(
+                    "{} index page(s) are owned by no cataloged index \
+                     (first: page {} claiming table {} index {})",
+                    orphans.len(),
+                    page_id.0,
+                    table_id.0,
+                    index_id.0
+                ),
+            });
+        }
+    } else {
+        println!(
+            "  [OK] Index page ownership verified ({} pages across {} indexes, no orphans).",
+            index_page_owners.len(),
+            catalog.indexes.len()
+        );
     }
 
     println!("Verification PASSED.");
@@ -780,6 +859,14 @@ fn verify_tree_node(
 
 type IndexLeafMeta = (PageId, PageId, PageId, Option<Vec<u8>>);
 
+/// Accumulated state of one secondary index tree walk: the leaves in traversal order and
+/// every page reached, which both detects cycles and records the index's page ownership.
+#[derive(Default)]
+struct IndexWalk {
+    leaves: Vec<IndexLeafMeta>,
+    visited: HashSet<PageId>,
+}
+
 fn verify_index_tree_node(
     disk: &DiskManager,
     page_id: PageId,
@@ -787,8 +874,16 @@ fn verify_index_tree_node(
     expected_index: IndexId,
     expected_min: Option<&[u8]>,
     expected_max: Option<&[u8]>,
-    leaves: &mut Vec<IndexLeafMeta>,
+    walk: &mut IndexWalk,
 ) -> fdb::Result<()> {
+    // A checksummed-but-cyclic child pointer would otherwise recurse until the stack
+    // overflows instead of reporting a corrupt tree.
+    if !walk.visited.insert(page_id) {
+        return Err(fdb::Error::CorruptPage {
+            page_id,
+            reason: "page reached twice in secondary index B+ tree (cycle)".into(),
+        });
+    }
     let buf = disk.read_page(page_id)?;
     let hdr = PageHeader::read_from(&buf, Some(page_id))?;
     if hdr.table_id != expected_table {
@@ -844,7 +939,7 @@ fn verify_index_tree_node(
                     });
                 }
             }
-            leaves.push((
+            walk.leaves.push((
                 page_id,
                 leaf.prev_leaf(),
                 leaf.next_leaf(),
@@ -890,7 +985,7 @@ fn verify_index_tree_node(
                 expected_index,
                 expected_min,
                 first_upper,
-                leaves,
+                walk,
             )?;
             for i in 0..count {
                 let lower = Some(internal.key_at(i));
@@ -906,7 +1001,7 @@ fn verify_index_tree_node(
                     expected_index,
                     lower,
                     upper,
-                    leaves,
+                    walk,
                 )?;
             }
         }

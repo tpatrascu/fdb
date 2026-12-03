@@ -11,6 +11,9 @@ pub enum Error {
     Arrow(arrow_schema::ArrowError),
     InvalidConfig(String),
     CorruptPage { page_id: PageId, reason: String },
+    /// The database file was written by a build using a different on-disk format version.
+    /// `fdb` has no in-place migration: both directions are rejected deliberately.
+    UnsupportedFormatVersion { found: u32, expected: u32 },
     CorruptWal { offset: u64, reason: String },
     InvalidSchema(String),
     TypeMismatch { column: String, expected: &'static str, actual: &'static str },
@@ -49,6 +52,13 @@ impl fmt::Display for Error {
             Error::CorruptWal { offset, reason } => {
                 write!(f, "corrupt WAL at offset {offset}: {reason}")
             }
+            Error::UnsupportedFormatVersion { found, expected } => write!(
+                f,
+                "on-disk format version {found} is not supported by this build (expected \
+                 {expected}); fdb has no in-place migration or downgrade, and a checkpoint \
+                 cannot convert between versions -- export the data with a build that reads \
+                 version {found} and reload it here"
+            ),
             Error::InvalidSchema(msg) => write!(f, "invalid schema: {msg}"),
             Error::TypeMismatch { column, expected, actual } => {
                 write!(f, "type mismatch for column '{column}': expected {expected}, got {actual}")

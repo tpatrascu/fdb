@@ -66,13 +66,25 @@ pub struct IndexInsertOutcome {
     pub root_changed: bool,
 }
 
-/// Create and persist an initial empty `IndexLeaf` root page for a new secondary index.
-pub fn init_empty_index_root(
-    bp: &BufferPool,
-    table_id: TableId,
-    index_id: IndexId,
-) -> Result<PageId> {
+/// Begin a secondary index build: durably reserve `(table_id, index_id)` together with its
+/// root page, then create and persist the initial empty `IndexLeaf` root page.
+///
+/// The `IndexBuildBegin` record is appended *before* the root page image, so every page this
+/// build goes on to allocate is preceded in the log by a record naming the build that owns it.
+/// Recovery relies on that ordering twice: to keep the `next_index_id` watermark past an
+/// identity whose build failed or whose index was dropped with its table (so a later index can
+/// never inherit this incarnation's split records), and to reclaim the pages of a build that
+/// never reached the durable catalog.
+pub fn begin_index_build(bp: &BufferPool, table_id: TableId, index_id: IndexId) -> Result<PageId> {
     let root_id = bp.disk().allocate_page()?;
+    bp.wal().append(
+        TxnId::NONE,
+        WalRecord::IndexBuildBegin {
+            table_id,
+            index_id,
+            root_page_id: root_id,
+        },
+    )?;
     let mut buf = PageBuf::new(bp.page_size());
     buf.with_mut(|b| -> Result<()> {
         IndexLeafMut::init(

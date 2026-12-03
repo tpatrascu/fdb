@@ -1,4 +1,4 @@
-# `fdb` On-Disk Storage Format Specification (v2 — Arrow-Native PAX + Secondary B+ Trees + DBSP Z-Sets)
+# `fdb` On-Disk Storage Format Specification (v3 — Arrow-Native PAX + Secondary B+ Trees + DBSP Z-Sets)
 
 All multi-byte integers and IEEE-754 floats are encoded in **little-endian** byte order.
 All pages in `data.pax` have a fixed runtime-configured `page_size` (power of 2 in `8192..=65536`; default `32768`), stored in 64-byte aligned `arrow_buffer::Buffer` frames in the Copy-on-Write buffer pool.
@@ -38,7 +38,7 @@ Starts immediately after the 32-byte common header (offset `32`):
 | Offset | Size | Field              | Description |
 |-------:|-----:|--------------------|-------------|
 | 32     | 8    | `file_magic`       | ASCII `"PAXDB001"` |
-| 40     | 4    | `format_version`   | `2` |
+| 40     | 4    | `format_version`   | `3` (see [§8 Format versions](#8-format-versions-and-compatibility)) |
 | 44     | 4    | `page_size`        | Page size in bytes (e.g. `16384`, `32768`, `65536`) |
 | 48     | 4    | `next_page_id`     | Total allocated page count (high-water mark) |
 | 52     | 4    | `free_list_head`   | Head `PageId` of free list (`0` = empty) |
@@ -179,7 +179,8 @@ Both secondary index page types share a 32-byte index header at offset `32..64` 
 | 60     | 2    | `high_key_flags`   | `0` = +∞ (rightmost node), `1` = `high_key` present |
 | 62     | 2    | `reserved`         | Zero |
 
-- **`IndexLeaf` slots (4 bytes each)**: `{ offset: u16, len: u16 }` referencing order-preserving encoded `(col_0 || ... || col_{k-1} || row_id_u64_be)` entries (`0x01` non-null tag, `0x02` NULL tag for `NULLS LAST`, sign-flipped big-endian ints, canonicalized `-0.0 -> +0.0` IEEE-754 floats, `0x00 -> 0x00 0xFF` escaped bytes terminated by `0x00 0x00`).
+- **`IndexLeaf` slots (4 bytes each)**: `{ offset: u16, len: u16 }` referencing order-preserving encoded `(col_0 || ... || col_{k-1} || row_id_u64_be)` entries (`0x01` non-null tag, `0x02` NULL tag for `NULLS LAST`, sign-flipped big-endian ints, IEEE-754 **total-order** floats with no canonicalization, `0x00 -> 0x00 0xFF` escaped bytes terminated by `0x00 0x00`).
+- **Float key contract**: byte order equals `f32::total_cmp` / `f64::total_cmp`, which is the single comparator the whole engine uses — SQL `=`/`<`/`>`, `ORDER BY`, DBSP keys and Arrow scan pushdown. So `-0.0` sorts strictly before `+0.0`, negative NaNs sort before `-inf` and positive NaNs after `+inf`, ordered by their bit patterns, and `UNIQUE` treats values as duplicates exactly when the SQL `=` operator reports them equal. Format version 2 canonicalized `-0.0` to `+0.0` here, which made an exclusive index bound exclude *both* zeros and made `UNIQUE` reject values SQL calls different; see §8.
 - **`IndexInternal` slots (8 bytes each)**: `{ offset: u16, len: u16, child: u32 }` referencing separator keys and right-child `PageId`s.
 - **Max encoded key length**: `(page_size - 128) / 4` (8,160 B on 32 KiB pages), guaranteeing every internal and leaf node fits at least 3 max-sized entries + `high_key` for non-degenerate splits.
 
@@ -212,5 +213,43 @@ New WAL record types use the existing framing and little-endian fields:
 | 15 | `IndexDelete` | `table_id: u32`, `index_id: u32`, `page_id: u32`, `key_len: u32`, `key` bytes |
 | 16 | `IndexTreeSplit` | `table_id: u32`, `index_id: u32`, `new_root: u32` (`PageId::NONE` if unchanged), `page_count: u32`, then `(page_id: u32, image_len: u32, image)` |
 | 17 | `DropIndex` | `table_id: u32`, `index_id: u32`, `catalog_image_len: u32`, catalog image, and `page_encoding: u8` + retired index page list/bitmap |
+| 18 | `IndexBuildBegin` | `table_id: u32`, `index_id: u32`, `root_page_id: u32`. Logged before the root page of a new secondary index is written, before any root or child page image is logged. |
 
-The current reader accepts legacy `LeafSplit` and `UpdateInPlace` frames. A `DropTable` frame atomically records catalog removal and the set of retired tree and overflow pages. Recovery keeps later page owners and reconstructs the free list when redo invalidates it. The disk page format is compatible with older readers. Older binaries cannot read the new WAL records. Run a checkpoint with the current binary while idle before opening an updated database with an older binary. Checkpoint WALs also retain a checksummed `PageImage` for page 0 so recovery can restore the meta page.
+The current reader accepts legacy `LeafSplit` and `UpdateInPlace` frames. A `DropTable` frame atomically records catalog removal and the set of retired tree and overflow pages. A `DropIndex` frame does the same for one secondary index. An `IndexBuildBegin` frame reserves an `IndexId` together with its allocated root page *before* the root image is logged, so recovery can both keep the `next_index_id` watermark past every identity the log ever mentions and reclaim the pages of a build that never reached the durable catalog. Recovery keeps later page owners and reconstructs the free list when redo invalidates it. Checkpoint WALs also retain a checksummed `PageImage` for page 0 so recovery can restore the meta page.
+
+Older binaries cannot read the new WAL records, and they cannot read the new disk format either — see §8.
+
+---
+
+## 8. Format versions and compatibility
+
+`format_version` in the MetaPage is checked for **exact equality** on every open, in both
+directions. There is **no in-place migration and no downgrade**, and a checkpoint does **not**
+convert a database between versions: a checkpoint rewrites page 0 with the *current* version, so
+checkpointing before swapping binaries does not make a newer database readable by an older one.
+
+| Version | Introduced by | Change |
+|--------:|---------------|--------|
+| 1 | — | PAX leaves, clustered B+ tree keyed by `RowId`, catalog v1 (tables only). |
+| 2 | secondary indexes | Catalog v2 adds secondary index entries; `IndexInternal` (6) and `IndexLeaf` (7) page types; index WAL records. |
+| 3 | float key contract fix | Secondary index float keys use IEEE-754 **total order** with no signed-zero canonicalization, matching the comparator used by SQL comparisons, sort order, DBSP keys and Arrow scan pushdown. A version 2 float index encodes `-0.0` as `+0.0`, so it would answer range and `UNIQUE` queries inconsistently with every other comparison in the engine. |
+
+Opening a database whose version differs from the running build fails with
+`Error::UnsupportedFormatVersion { found, expected }`, which names both versions and states that
+no in-place migration exists.
+
+### Moving data between versions
+
+The supported path is export and reload: read the data with a build that matches the file's
+version (for example `fdb-sql -c "SELECT ... "` or the library API) and insert it into a database
+created by the target build. `pax-inspect <dir> summary` reports the version of a file it can
+open. There is no tool that rewrites a database in place.
+
+### Upgrade and rollback checklist
+
+1. Take a copy of the database directory before swapping binaries. This is the only rollback
+   mechanism: the previous binary cannot open a database the new one has opened.
+2. Open with the new binary. A version mismatch fails immediately and leaves the files untouched,
+   so an accidental swap is detected on startup rather than part-way through a workload.
+3. To go back, restore the copy. Do **not** expect a checkpoint, `VACUUM` or `DROP`/recreate cycle
+   to produce a file the older binary accepts.

@@ -1,0 +1,2 @@
+scalar equality Ok(Query { columns: [ColumnMeta { name: "CAST('-0.0' AS DOUBLE) = CAST('0.0' AS DOUBLE)", data_type: Bool, nullable: true }], rows: [[Bool(false)]] })
+positive zero unique insert Err(UniqueViolation { index: "t_f_key", table: "t" })

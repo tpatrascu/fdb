@@ -120,9 +120,9 @@ pub struct WalManager {
     fast_path_syncs: AtomicU64,
     max_waiters_per_sync: AtomicU64,
     #[cfg(test)]
-    test_write_hook: Mutex<Option<SyncHook>>,
+    pub(crate) test_write_hook: Mutex<Option<SyncHook>>,
     #[cfg(test)]
-    test_sync_hook: Mutex<Option<SyncHook>>,
+    pub(crate) test_sync_hook: Mutex<Option<SyncHook>>,
 }
 
 struct LeaderGuard<'a> {
@@ -284,25 +284,35 @@ impl WalManager {
     /// Append a record to the WAL buffer and return its assigned monotonic `Lsn`.
     /// Never blocks on an in-flight `fdatasync`.
     pub fn append(&self, txn_id: TxnId, record: WalRecord) -> Result<Lsn> {
-        let (lsn, auto_flush_target) = {
-            let mut app = self.append_buf.lock().unwrap();
-            let lsn = Lsn(app.next_lsn);
-            app.next_lsn += 1;
-            encode_wal_frame(lsn, txn_id, &record, &mut app.pending);
-            if matches!(record, WalRecord::TxnCommit { .. }) {
-                app.pending_commits += 1;
-            }
-            self.records_appended.fetch_add(1, Ordering::Relaxed);
-            let threshold = self.group_commit.auto_flush_bytes.max(4096);
-            let target = (app.pending.len() >= threshold).then_some(lsn);
-            (lsn, target)
-        };
+        let (lsn, auto_flush_target) = self.buffer_record(txn_id, record);
         // Auto-spill pending bytes to the OS page cache when the buffer grows large,
         // without forcing premature mid-transaction `fdatasync` calls.
         if let Some(target) = auto_flush_target {
             self.flush_write_only(target)?;
         }
         Ok(lsn)
+    }
+
+    /// Append without I/O so catalog publication has an unambiguous in-memory commit point.
+    /// Unlike `append`, this cannot report a spill failure while leaving its record queued for
+    /// a later flush. The caller must install/publish the change before explicitly flushing it,
+    /// and retain that publication if the flush fails.
+    pub(crate) fn append_buffered(&self, txn_id: TxnId, record: WalRecord) -> Lsn {
+        self.buffer_record(txn_id, record).0
+    }
+
+    fn buffer_record(&self, txn_id: TxnId, record: WalRecord) -> (Lsn, Option<Lsn>) {
+        let mut app = self.append_buf.lock().unwrap();
+        let lsn = Lsn(app.next_lsn);
+        app.next_lsn += 1;
+        encode_wal_frame(lsn, txn_id, &record, &mut app.pending);
+        if matches!(record, WalRecord::TxnCommit { .. }) {
+            app.pending_commits += 1;
+        }
+        self.records_appended.fetch_add(1, Ordering::Relaxed);
+        let threshold = self.group_commit.auto_flush_bytes.max(4096);
+        let target = (app.pending.len() >= threshold).then_some(lsn);
+        (lsn, target)
     }
 
     /// Ensure all records up to and including `target` are written (and fsynced if enabled).

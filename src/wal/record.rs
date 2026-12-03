@@ -30,6 +30,7 @@ pub enum WalRecordType {
     IndexDelete = 15,
     IndexTreeSplit = 16,
     DropIndex = 17,
+    IndexBuildBegin = 18,
 }
 
 impl WalRecordType {
@@ -52,6 +53,7 @@ impl WalRecordType {
             15 => Ok(WalRecordType::IndexDelete),
             16 => Ok(WalRecordType::IndexTreeSplit),
             17 => Ok(WalRecordType::DropIndex),
+            18 => Ok(WalRecordType::IndexBuildBegin),
             _ => Err(Error::CorruptWal {
                 offset,
                 reason: format!("unknown WAL record type {v}"),
@@ -147,6 +149,19 @@ pub enum WalRecord {
         pages: Vec<PageId>,
         catalog_image: Vec<u8>,
     },
+    /// Durable reservation of an `IndexId` and its root page, logged *before* the root page's
+    /// image and therefore before any page of a new secondary index becomes durable. (The root
+    /// page id is allocated from the in-memory allocator just before this record is appended,
+    /// so an append failure can still leave that one page unreferenced until recovery or the
+    /// next checkpoint rebuilds the free list.) Recovery uses it to keep the `next_index_id`
+    /// watermark past every identity that was ever emitted (so a later index can never
+    /// inherit an earlier incarnation's split records) and to reclaim the pages of a build
+    /// that never reached the durable catalog.
+    IndexBuildBegin {
+        table_id: TableId,
+        index_id: IndexId,
+        root_page_id: PageId,
+    },
     TxnCommit {
         txn_id: TxnId,
         commit_ts: u64,
@@ -187,6 +202,7 @@ impl WalRecord {
             WalRecord::IndexDelete { .. } => WalRecordType::IndexDelete,
             WalRecord::IndexTreeSplit { .. } => WalRecordType::IndexTreeSplit,
             WalRecord::DropIndex { .. } => WalRecordType::DropIndex,
+            WalRecord::IndexBuildBegin { .. } => WalRecordType::IndexBuildBegin,
             WalRecord::TxnCommit { .. } => WalRecordType::TxnCommit,
             WalRecord::TxnAbort { .. } => WalRecordType::TxnAbort,
             WalRecord::Checkpoint { .. } => WalRecordType::Checkpoint,
@@ -209,6 +225,7 @@ impl WalRecord {
             WalRecord::IndexDelete { .. } => "IndexDelete",
             WalRecord::IndexTreeSplit { .. } => "IndexTreeSplit",
             WalRecord::DropIndex { .. } => "DropIndex",
+            WalRecord::IndexBuildBegin { .. } => "IndexBuildBegin",
             WalRecord::TxnCommit { .. } => "TxnCommit",
             WalRecord::TxnAbort { .. } => "TxnAbort",
             WalRecord::Checkpoint { .. } => "Checkpoint",
@@ -372,6 +389,15 @@ impl WalRecord {
                 out.extend_from_slice(&index_id.0.to_le_bytes());
                 encode_bytes(catalog_image, out);
                 encode_drop_page_list(pages, out);
+            }
+            WalRecord::IndexBuildBegin {
+                table_id,
+                index_id,
+                root_page_id,
+            } => {
+                out.extend_from_slice(&table_id.0.to_le_bytes());
+                out.extend_from_slice(&index_id.0.to_le_bytes());
+                out.extend_from_slice(&root_page_id.0.to_le_bytes());
             }
             WalRecord::TxnCommit { txn_id, commit_ts } => {
                 out.extend_from_slice(&txn_id.0.to_le_bytes());
@@ -620,6 +646,22 @@ impl WalRecord {
                     catalog_image,
                 })
             }
+            WalRecordType::IndexBuildBegin => {
+                let table_id = TableId(read_u32(&mut input).map_err(map_err)?);
+                let index_id = IndexId(read_u32(&mut input).map_err(map_err)?);
+                let root_page_id = PageId(read_u32(&mut input).map_err(map_err)?);
+                if table_id.0 == 0 || index_id.0 == 0 || root_page_id.is_none() {
+                    return Err(Error::CorruptWal {
+                        offset,
+                        reason: "missing index build owner or root page".into(),
+                    });
+                }
+                Ok(WalRecord::IndexBuildBegin {
+                    table_id,
+                    index_id,
+                    root_page_id,
+                })
+            }
             WalRecordType::TxnCommit => {
                 let txn_id = TxnId(read_u64(&mut input).map_err(map_err)?);
                 let commit_ts = read_u64(&mut input).map_err(map_err)?;
@@ -856,6 +898,11 @@ mod tests {
                 index_id: IndexId(5),
                 pages: vec![PageId(11), PageId(12), PageId(14)],
                 catalog_image: vec![0; 128],
+            },
+            WalRecord::IndexBuildBegin {
+                table_id: TableId(2),
+                index_id: IndexId(5),
+                root_page_id: PageId(11),
             },
         ];
         for (i, record) in records.into_iter().enumerate() {

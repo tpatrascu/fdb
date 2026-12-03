@@ -1,0 +1,4 @@
+REAL f < Float32(0.0): before=[[UInt64(1)], [UInt64(3)]] indexed=[[UInt64(3)]]
+REAL f > Float32(-0.0): before=[[UInt64(2)], [UInt64(4)], [UInt64(5)], [UInt64(6)]] indexed=[[UInt64(4)], [UInt64(5)], [UInt64(6)]]
+DOUBLE f < Float64(0.0): before=[[UInt64(1)], [UInt64(3)]] indexed=[[UInt64(3)]]
+DOUBLE f > Float64(-0.0): before=[[UInt64(2)], [UInt64(4)], [UInt64(5)], [UInt64(6)]] indexed=[[UInt64(4)], [UInt64(5)], [UInt64(6)]]

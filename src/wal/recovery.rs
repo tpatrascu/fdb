@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet, hash_map::Entry};
 
 use crate::error::{Error, Result};
-use crate::page::index_page::IndexLeafMut;
+use crate::page::index_page::{IndexLeafMut, index_page_owner};
 use crate::page::meta::{CatalogData, MetaPageData};
 use crate::page::pax_leaf::{NoOverflowWriter, PaxLeafMut};
 use crate::page::{
@@ -127,10 +127,16 @@ pub fn recover(disk: &DiskManager, wal: &WalManager) -> Result<RecoveryResult> {
     let mut dirty_pages = HashSet::new();
     let mut max_page_id_seen = meta.next_page_id;
     let mut root_changes = HashMap::new();
-    let mut index_root_changes = HashMap::<IndexId, (PageId, Lsn)>::new();
+    // Root changes are keyed by the full owner, and only installed on a catalog entry whose
+    // page image agrees: a split record belonging to an earlier incarnation of an index must
+    // never redirect a later catalog object (see `IndexBuildBegin`).
+    let mut index_root_changes = HashMap::<(TableId, IndexId), (PageId, Lsn)>::new();
     let mut dropped_tables = HashMap::<TableId, Lsn>::new();
     let mut dropped_indexes = HashMap::<IndexId, Lsn>::new();
     let mut retired_pages = HashMap::<PageId, (TableId, Lsn)>::new();
+    // Every index identity this log mentions, with the pages attributed to it. Builds that
+    // never reached the durable catalog are reclaimed once the final catalog is known.
+    let mut index_builds = HashMap::<IndexId, IndexBuildTrace>::new();
     let mut replayed = 0usize;
 
     // A later full image includes all earlier changes to its page. Install images first
@@ -145,6 +151,17 @@ pub fn recover(disk: &DiskManager, wal: &WalManager) -> Result<RecoveryResult> {
                 if apply_page_image(disk, &mut page_cache, *page_id, image, frame.lsn)? {
                     dirty_pages.insert(*page_id);
                     replayed += 1;
+                }
+                // A `PageImage` carries no index id, but the image identifies its own owner.
+                // Attributing it keeps each traced page's LSN at the *latest* write to that
+                // page: a build's root image and its compaction images are logged after the
+                // records that name the index, and `recover_free_list` refuses to retire a
+                // page whose on-disk LSN is newer than its attribution.
+                if let Some((table_id, index_id)) = index_page_owner(image) {
+                    index_builds
+                        .entry(index_id)
+                        .or_insert_with(|| IndexBuildTrace::new(table_id))
+                        .touch(*page_id, frame.lsn);
                 }
                 max_page_id_seen = max_page_id_seen.max(page_id.0.saturating_add(1));
                 continue;
@@ -257,12 +274,36 @@ pub fn recover(disk: &DiskManager, wal: &WalManager) -> Result<RecoveryResult> {
                 }
                 pages
             }
+            WalRecord::IndexBuildBegin {
+                table_id,
+                index_id,
+                root_page_id,
+            } => {
+                // A reserved identity is never reusable, even if this build fails.
+                next_index_id = next_index_id.max(index_id.0.saturating_add(1));
+                index_builds
+                    .entry(*index_id)
+                    .or_insert_with(|| IndexBuildTrace::new(*table_id))
+                    .touch(*root_page_id, frame.lsn);
+                // The build allocated this page even if its image never reached the log, and
+                // the allocator drops a free-list head at or above `next_page_id`, so the
+                // high-water mark has to cover every page a reclaimed build can contribute.
+                max_page_id_seen = max_page_id_seen.max(root_page_id.0.saturating_add(1));
+                continue;
+            }
             WalRecord::IndexTreeSplit {
+                table_id,
                 index_id,
                 new_root,
                 pages,
-                ..
             } => {
+                next_index_id = next_index_id.max(index_id.0.saturating_add(1));
+                let trace = index_builds
+                    .entry(*index_id)
+                    .or_insert_with(|| IndexBuildTrace::new(*table_id));
+                for (page_id, _) in pages {
+                    trace.touch(*page_id, frame.lsn);
+                }
                 if !new_root.is_none() {
                     if !pages.iter().any(|(id, _)| id == new_root) {
                         return Err(Error::CorruptPage {
@@ -270,7 +311,7 @@ pub fn recover(disk: &DiskManager, wal: &WalManager) -> Result<RecoveryResult> {
                             reason: "index split is missing its new root image".into(),
                         });
                     }
-                    index_root_changes.insert(*index_id, (*new_root, frame.lsn));
+                    index_root_changes.insert((*table_id, *index_id), (*new_root, frame.lsn));
                 }
                 pages
             }
@@ -285,8 +326,7 @@ pub fn recover(disk: &DiskManager, wal: &WalManager) -> Result<RecoveryResult> {
         }
     }
 
-    let catalog_buf = load_page(disk, &mut page_cache, PageId::CATALOG)?;
-    let mut catalog = CatalogData::read_from(catalog_buf)?;
+    let mut catalog = CatalogData::read_from(load_page(disk, &mut page_cache, PageId::CATALOG)?)?;
     let mut catalog_updated = false;
     if !root_changes.is_empty() {
         for entry in &mut catalog.tables {
@@ -299,18 +339,35 @@ pub fn recover(disk: &DiskManager, wal: &WalManager) -> Result<RecoveryResult> {
     }
     if !index_root_changes.is_empty() {
         for entry in &mut catalog.indexes {
-            if let Some((root, lsn)) = index_root_changes.remove(&entry.def.index_id) {
-                entry.root_page_id = root;
-                catalog.lsn = catalog.lsn.max(lsn);
-                catalog_updated = true;
+            let owner = (entry.def.table_id, entry.def.index_id);
+            let Some((root, lsn)) = index_root_changes.remove(&owner) else {
+                continue;
+            };
+            // Install the recorded root only when the page itself names this index. Together
+            // with the never-reused identities this keeps a split record from an earlier
+            // incarnation (a failed build, or an index dropped with its table) from
+            // redirecting a later catalog object at a freed or repurposed page.
+            let page_owner = load_page(disk, &mut page_cache, root)
+                .ok()
+                .and_then(|buf| index_page_owner(buf));
+            if page_owner != Some(owner) {
+                continue;
             }
+            entry.root_page_id = root;
+            catalog.lsn = catalog.lsn.max(lsn);
+            catalog_updated = true;
         }
     }
-    for entry in &catalog.indexes {
-        next_index_id = next_index_id.max(entry.def.index_id.0.saturating_add(1));
+    let surviving_indexes: HashSet<IndexId> = catalog
+        .indexes
+        .iter()
+        .map(|entry| entry.def.index_id)
+        .collect();
+    for &index_id in &surviving_indexes {
+        next_index_id = next_index_id.max(index_id.0.saturating_add(1));
     }
     if catalog_updated {
-        catalog_buf.with_mut(|buf| catalog.write_to(buf))?;
+        load_page(disk, &mut page_cache, PageId::CATALOG)?.with_mut(|buf| catalog.write_to(buf))?;
         dirty_pages.insert(PageId::CATALOG);
     }
     let schemas: HashMap<_, _> = catalog
@@ -342,6 +399,11 @@ pub fn recover(disk: &DiskManager, wal: &WalManager) -> Result<RecoveryResult> {
                 {
                     continue;
                 }
+                next_index_id = next_index_id.max(index_id.0.saturating_add(1));
+                index_builds
+                    .entry(*index_id)
+                    .or_insert_with(|| IndexBuildTrace::new(*table_id))
+                    .touch(*page_id, frame.lsn);
                 let buf = load_page(disk, &mut page_cache, *page_id)?;
                 if PageHeader::read_lsn(buf) >= frame.lsn {
                     continue;
@@ -522,6 +584,33 @@ pub fn recover(disk: &DiskManager, wal: &WalManager) -> Result<RecoveryResult> {
         replayed += 1;
     }
 
+    // An index build that never reached the durable catalog owns a complete tree that no
+    // catalog object can vacuum or drop, so redo would otherwise leave it allocated forever
+    // (one tree per interrupted CREATE INDEX). Retire its pages through the same free-list
+    // reconstruction that drop records use; per-page attribution carries the last LSN that
+    // wrote the page, so a page a later owner rewrote is skipped there.
+    //
+    // That attribution has to be *complete*, or `recover_free_list` skips a page the build
+    // really does own and strands it permanently. It is complete because an index page is only
+    // ever written by one of three record types, and all three are attributed above:
+    // `IndexTreeSplit` and `IndexInsert`/`IndexDelete` name their index directly, and a bare
+    // `PageImage` (a build root or a leaf compaction) is attributed from the owner stored in
+    // the image itself.
+    for (index_id, trace) in index_builds {
+        // A live index owns its pages; nothing else may retire them. A *dropped* index is not
+        // skipped: its drop record retires only the pages the catalog knew about, so a build
+        // that was abandoned before publication and whose table or index was later dropped
+        // still needs its own pages accounted for. Per-page `or_insert` keeps a drop record's
+        // retirement when both describe the same page.
+        if surviving_indexes.contains(&index_id) {
+            continue;
+        }
+        let table_id = trace.table_id;
+        for (page_id, lsn) in trace.pages {
+            retired_pages.entry(page_id).or_insert((table_id, lsn));
+        }
+    }
+
     // Undo is logical: versions created by aborted transactions are invisible, and
     // their deletes are ignored. Vacuum reclaims their storage by transaction ID.
     // Replaying old slot addresses backwards could overwrite a later row version.
@@ -566,6 +655,29 @@ pub fn recover(disk: &DiskManager, wal: &WalManager) -> Result<RecoveryResult> {
         undone_txns: uncommitted_txns.len(),
         truncated_corrupt_tail: had_corrupt_tail,
     })
+}
+
+/// Pages attributed to one secondary index identity by the records in this log, with the last
+/// LSN that wrote each page. Built for every index the log mentions so that recovery can both
+/// keep `next_index_id` past identities whose catalog entry is gone and reclaim the pages of a
+/// build that never became durable.
+struct IndexBuildTrace {
+    table_id: TableId,
+    pages: HashMap<PageId, Lsn>,
+}
+
+impl IndexBuildTrace {
+    fn new(table_id: TableId) -> Self {
+        Self {
+            table_id,
+            pages: HashMap::new(),
+        }
+    }
+
+    fn touch(&mut self, page_id: PageId, lsn: Lsn) {
+        let entry = self.pages.entry(page_id).or_insert(lsn);
+        *entry = (*entry).max(lsn);
+    }
 }
 
 fn recover_free_list(
@@ -620,8 +732,10 @@ fn recover_free_list(
             })
         });
         if !link_matches {
-            // A DropTable record already protects its retired pages. A checkpointed
-            // free page has no such redo source if recovery tears while relinking it.
+            // A DropTable record already protects its retired pages, and an abandoned index
+            // build's retirement is recomputed from its (still intact) build records on every
+            // recovery, so both are idempotent without an extra redo source. A checkpointed
+            // free page has no such source if recovery tears while relinking it.
             if !retired_pages.contains_key(&page_id) {
                 image.with_mut(|buf| init_free_page(buf, page_id, free_list_head, lsn));
                 lsn = wal.append(

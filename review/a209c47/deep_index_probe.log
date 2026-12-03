@@ -1,0 +1,2 @@
+1000 randomized wide keys, root level 3
+all 1000 lookup checks and range/delete/vacuum/reopen passed

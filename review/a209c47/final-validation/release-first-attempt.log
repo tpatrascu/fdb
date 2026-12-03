@@ -1,0 +1,11 @@
+   Compiling fdb v0.1.0 (/home/gigid/dev/fdb)
+error: linking with `cc` failed: exit status: 1
+  |
+  = note:  "cc" "-m64" "<128 object files omitted>" "-Wl,--as-needed" "-Wl,-Bstatic" "/home/gigid/dev/fdb/target/release/deps/rustcoXqgMd/libpsm-78bad4e7db3442ab.rlib" "<sysroot>/lib/rustlib/x86_64-unknown-linux-gnu/lib/libcompiler_builtins-*.rlib" "-Wl,-Bdynamic" "-lgcc_s" "-lutil" "-lrt" "-lpthread" "-lm" "-ldl" "-lc" "-L" "/home/gigid/dev/fdb/target/release/deps/rustcoXqgMd/raw-dylibs" "-Wl,--eh-frame-hdr" "-Wl,-z,noexecstack" "-L" "/home/gigid/dev/fdb/target/release/build/psm-4cbbe679198cc2d5/out" "-L" "<sysroot>/lib/rustlib/x86_64-unknown-linux-gnu/lib" "-o" "/home/gigid/dev/fdb/target/release/deps/fdb_sql-8e8d4e27a1d702fe" "-Wl,--gc-sections" "-pie" "-Wl,-z,relro,-z,now" "-Wl,-O1" "-Wl,--strip-debug" "-nodefaultlibs"
+  = note: some arguments are omitted. use `--verbose` to show all linker arguments
+  = note: clang: error: no such file or directory: '/home/gigid/dev/fdb/target/release/deps/fdb_sql-8e8d4e27a1d702fe.arrow_select-ca0f2f994b5e0c73.arrow_select.6c6c82f6295858de-cgu.0.rcgu.o.rcgu.o'
+          clang: error: no such file or directory: '/home/gigid/dev/fdb/target/release/deps/fdb_sql-8e8d4e27a1d702fe.sqlparser-13858ce25710f6f2.sqlparser.d2eb66f4b2020eb1-cgu.0.rcgu.o.rcgu.o'
+          
+
+error: could not compile `fdb` (bin "fdb-sql") due to 1 previous error
+warning: build failed, waiting for other jobs to finish...

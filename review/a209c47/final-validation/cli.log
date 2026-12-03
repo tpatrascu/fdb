@@ -1,0 +1,48 @@
+CREATE TABLE
+3 row(s) affected
+CREATE INDEX
++----+
+| id |
++----+
+| 1  |
++----+
+(1 row(s))
+VACUUM (pages=1, reclaimed=0, compacted=0)
+CHECKPOINT (lsn=19)
+
++----+
+| id |
++----+
+| 2  |
+| 3  |
++----+
+(2 row(s))
+CHECKPOINT (lsn=22)
+
+Verifying 5 pages in /tmp/fdb-final-review-6d4ze_89...
+  [OK] All 5 pages passed CRC32C verification.
+  [OK] Table 't' B+ tree verified (1 leaves, fence keys & sibling links intact).
+  [OK] Index 't_pkey' B+ tree verified (1 leaves, key bounds & sibling links intact).
+  [OK] Index 't_score' B+ tree verified (1 leaves, key bounds & sibling links intact).
+  [OK] Free list verified (0 free pages).
+  [OK] WAL verified (2 frames, all CRC32C valid).
+  [OK] Index page ownership verified (2 pages across 2 indexes, no orphans).
+Verification PASSED.
+
+=== fdb Database Summary: /tmp/fdb-final-review-6d4ze_89 ===
+Format Version   : 3
+Page Size        : 32768 bytes
+Pages on Disk    : 5 (next_page_id=5)
+Free List Head   : 0
+Checkpoint LSN   : 22
+Next TxnId       : 4
+Next Commit TS   : 2
+Tables           : 1
+Indexes          : 2
+
+  Table 't' (id=1, schema_v=1, root=Page 2, height=1)
+    Nodes: 0 internal, 1 PAX leaves | Occupied slots: 3/672 (0.4% fill)
+    col[0]: id INT64 NOT NULL
+    col[1]: score FLOAT64 NULL
+    index 't_pkey' (PRIMARY KEY, id=1, cols=(id), root=Page 3, height=1, internal=0, leaves=1, entries=3)
+    index 't_score' (INDEX, id=2, cols=(score), root=Page 4, height=1, internal=0, leaves=1, entries=3)

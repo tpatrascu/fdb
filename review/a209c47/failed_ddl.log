@@ -1,0 +1,5 @@
+create result Err(PageFull { page_id: PageId(1) })
+index exists after failed create: true
+second insert after failed DDL: Err("UniqueViolation")
+index exists after reopen: false
+same key insert after reopen: Ok(RowId(2))

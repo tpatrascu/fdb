@@ -6,7 +6,14 @@
 //! - Non-null values begin with tag `0x01`.
 //! - `NULL` is encoded as a single byte `0x02` (sorting strictly after all non-null values).
 //! - Fixed-width integers/timestamps use big-endian with sign-bit flipping for signed types.
-//! - Floats canonicalize `-0.0 -> +0.0` (matching SQL equality) and use IEEE-754 total-order bits.
+//! - Floats use IEEE-754 **total-order** bits with no canonicalization, so key order and key
+//!   equality are byte-for-byte the engine's one float contract: `f32::total_cmp` /
+//!   `f64::total_cmp`, as used by `sql::expr::sql_compare`, `types::OrdValue` (DBSP keys and
+//!   sort order) and the arrow-rs comparison kernels behind scan pushdown. In particular
+//!   `-0.0 < +0.0` and NaN sorts by its bit pattern, in both the index and every other
+//!   comparison. Canonicalizing `-0.0` to `+0.0` here would make an exclusive index bound
+//!   exclude *both* representations and make `UNIQUE` reject values the engine's own `=`
+//!   operator reports as different.
 //! - `VarChar` / `VarBytes` use prefix-free escaped bytes (`0x00 -> 0x00 0xFF`, terminated by `0x00 0x00`).
 //! - The 8-byte big-endian `RowId` suffix makes every physical leaf entry globally unique.
 
@@ -54,8 +61,7 @@ pub fn encode_value(value: &Value, out: &mut Vec<u8>) {
         }
         Value::Float32(v) => {
             out.push(TAG_NON_NULL);
-            let canon = if *v == 0.0 { 0.0f32 } else { *v };
-            let bits = canon.to_bits();
+            let bits = v.to_bits();
             let ordered = if bits & 0x8000_0000 != 0 {
                 !bits
             } else {
@@ -65,8 +71,7 @@ pub fn encode_value(value: &Value, out: &mut Vec<u8>) {
         }
         Value::Float64(v) => {
             out.push(TAG_NON_NULL);
-            let canon = if *v == 0.0 { 0.0f64 } else { *v };
-            let bits = canon.to_bits();
+            let bits = v.to_bits();
             let ordered = if bits & 0x8000_0000_0000_0000 != 0 {
                 !bits
             } else {
@@ -268,6 +273,104 @@ mod tests {
         out
     }
 
+    /// The key codec is not allowed to have its own ordering policy: for every pair of values
+    /// of the same type, byte order must agree with the comparator the rest of the engine
+    /// uses (`OrdValue`, which is what `sql_compare` and the DBSP key order are built on).
+    ///
+    /// This is the property that the previous signed-zero canonicalization broke: the codec
+    /// called `-0.0` and `+0.0` equal while every other comparison ordered `-0.0` first, so
+    /// an exclusive index bound dropped both of them.
+    #[test]
+    fn byte_order_matches_the_engine_comparator_for_every_type() {
+        use crate::types::OrdValue;
+        use std::cmp::Ordering;
+
+        let corpus: Vec<Value> = vec![
+            Value::Bool(false),
+            Value::Bool(true),
+            Value::Int32(i32::MIN),
+            Value::Int32(-1),
+            Value::Int32(0),
+            Value::Int32(1),
+            Value::Int32(i32::MAX),
+            Value::Int64(i64::MIN),
+            Value::Int64(-1),
+            Value::Int64(0),
+            Value::Int64(1),
+            Value::Int64(i64::MAX),
+            Value::UInt64(0),
+            Value::UInt64(1),
+            Value::UInt64(u64::MAX),
+            Value::Float32(-f32::NAN),
+            Value::Float32(f32::NEG_INFINITY),
+            Value::Float32(-1.5),
+            Value::Float32(-f32::MIN_POSITIVE),
+            Value::Float32(-0.0),
+            Value::Float32(0.0),
+            Value::Float32(f32::MIN_POSITIVE),
+            Value::Float32(1.5),
+            Value::Float32(f32::INFINITY),
+            Value::Float32(f32::NAN),
+            Value::Float64(-f64::NAN),
+            Value::Float64(f64::NEG_INFINITY),
+            Value::Float64(-1.5),
+            Value::Float64(-f64::MIN_POSITIVE),
+            Value::Float64(-0.0),
+            Value::Float64(0.0),
+            Value::Float64(f64::MIN_POSITIVE),
+            Value::Float64(1.5),
+            Value::Float64(f64::INFINITY),
+            Value::Float64(f64::NAN),
+            Value::Timestamp(i64::MIN),
+            Value::Timestamp(-1),
+            Value::Timestamp(0),
+            Value::Timestamp(1_700_000_000_000_000),
+            Value::Timestamp(i64::MAX),
+            Value::VarChar(String::new()),
+            Value::VarChar("\u{0}".into()),
+            Value::VarChar("A".into()),
+            Value::VarChar("a".into()),
+            Value::VarChar("a\u{0}b".into()),
+            Value::VarChar("aa".into()),
+            Value::VarChar("ab".into()),
+            Value::VarChar("b".into()),
+            Value::VarChar("\u{7f}".into()),
+            Value::VarBytes(Vec::new()),
+            Value::VarBytes(vec![0x00]),
+            Value::VarBytes(vec![0x00, 0xFF]),
+            Value::VarBytes(vec![0x01]),
+            Value::VarBytes(vec![0xFF]),
+            Value::VarBytes(vec![0xFF, 0x00]),
+        ];
+
+        let mut compared = 0usize;
+        for a in &corpus {
+            for b in &corpus {
+                if std::mem::discriminant(a) != std::mem::discriminant(b) {
+                    continue;
+                }
+                let expected = OrdValue(a.clone()).cmp(&OrdValue(b.clone()));
+                let actual = enc(a.clone()).cmp(&enc(b.clone()));
+                assert_eq!(
+                    actual, expected,
+                    "key bytes order {a:?} vs {b:?} as {actual:?} but the engine \
+                     comparator says {expected:?}"
+                );
+                compared += 1;
+            }
+        }
+        assert!(
+            compared >= 400,
+            "corpus degenerated to {compared} comparisons"
+        );
+
+        // NULL sorts last against every non-null value, and equals itself.
+        for v in &corpus {
+            assert_eq!(enc(v.clone()).cmp(&enc(Value::Null)), Ordering::Less);
+        }
+        assert_eq!(enc(Value::Null).cmp(&enc(Value::Null)), Ordering::Equal);
+    }
+
     #[test]
     fn preserves_order_for_all_scalar_types_and_nulls_last() {
         // Bool
@@ -296,14 +399,16 @@ mod tests {
         }
         assert!(enc(Value::UInt64(u64::MAX)) < enc(Value::Null));
 
-        // Float32 & Float64 (including -0.0 == +0.0)
-        assert_eq!(enc(Value::Float32(-0.0)), enc(Value::Float32(0.0)));
-        assert_eq!(enc(Value::Float64(-0.0)), enc(Value::Float64(0.0)));
+        // Float32 & Float64: total order, so the two zeros are distinct and ordered.
+        assert!(enc(Value::Float32(-0.0)) < enc(Value::Float32(0.0)));
+        assert!(enc(Value::Float64(-0.0)) < enc(Value::Float64(0.0)));
         let f64s = [
+            -f64::NAN,
             f64::NEG_INFINITY,
             -1e100,
             -1.0,
             -f64::MIN_POSITIVE,
+            -0.0,
             0.0,
             f64::MIN_POSITIVE,
             1.0,
@@ -319,7 +424,30 @@ mod tests {
                 w[1]
             );
         }
+        let f32s = [
+            -f32::NAN,
+            f32::NEG_INFINITY,
+            -1e30,
+            -1.0,
+            -f32::MIN_POSITIVE,
+            -0.0,
+            0.0,
+            f32::MIN_POSITIVE,
+            1.0,
+            1e30,
+            f32::INFINITY,
+            f32::NAN,
+        ];
+        for w in f32s.windows(2) {
+            assert!(
+                enc(Value::Float32(w[0])) < enc(Value::Float32(w[1])),
+                "failed for {} < {}",
+                w[0],
+                w[1]
+            );
+        }
         assert!(enc(Value::Float64(f64::NAN)) < enc(Value::Null));
+        assert!(enc(Value::Float32(f32::NAN)) < enc(Value::Null));
 
         // VarChar / VarBytes with embedded NULs
         let bytes_list: &[&[u8]] = &[
@@ -358,6 +486,34 @@ mod tests {
         let e4 = encode_index_entry(&[Value::Int64(6), Value::Int64(1)], RowId(4), 32768).unwrap();
         assert!(e1 < e2 && e2 < e3 && e3 < e4);
         assert_eq!(decode_entry_row_id(&e2).unwrap(), RowId(2));
+
+        // Float bounds are where the exclusive-bound encoding has to be exact: a `prefix`
+        // whose bytes are all `0xFF` (the maximum total-order NaN) must not roll over into
+        // the `NULL` tag's range, and the two zeros must bound each other.
+        let neg_zero = encode_key_prefix(&[Value::Float64(-0.0)]);
+        let pos_zero = encode_key_prefix(&[Value::Float64(0.0)]);
+        assert!(neg_zero < pos_zero);
+        // The exclusive upper bound for `< +0.0` must sit strictly above every `-0.0` entry
+        // and at or below every `+0.0` entry, so it keeps -0.0 and drops +0.0.
+        let bound = prefix_successor(&neg_zero).expect("a non-null prefix always has a successor");
+        assert!(bound.as_slice() > neg_zero.as_slice());
+        assert!(bound.as_slice() <= pos_zero.as_slice());
+        // The largest value in total order is the positive NaN with every payload bit set; the
+        // smallest is its negative counterpart (`u64::MAX` bits).
+        let min_nan = encode_key_prefix(&[Value::Float64(f64::from_bits(u64::MAX))]);
+        assert_eq!(min_nan, [TAG_NON_NULL, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let max_nan = encode_key_prefix(&[Value::Float64(f64::from_bits(0x7FFF_FFFF_FFFF_FFFF))]);
+        assert_eq!(
+            max_nan,
+            [TAG_NON_NULL, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]
+        );
+        assert!(min_nan < neg_zero && pos_zero < max_nan);
+        assert_eq!(
+            prefix_successor(&max_nan).as_deref(),
+            Some(&[TAG_NULL][..]),
+            "the maximum total-order NaN's successor must be the NULLS LAST boundary"
+        );
+        assert!(max_nan < encode_key_prefix(&[Value::Null]));
 
         // a = 5 includes (5, 10), (5, 20), (5, NULL) but excludes (6, 1)
         let (lo, hi) = encode_scan_bounds(&[Value::Int64(5)], None, None).unwrap();

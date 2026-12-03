@@ -1,0 +1,14 @@
+   Compiling fdb v0.1.0 (/home/gigid/dev/fdb)
+    Finished `release` profile [optimized] target(s) in 4m 34s
+     Running tests/concurrency_tests.rs (target/release/deps/concurrency_tests-06e0a876d601e3fd)
+
+running 6 tests
+test a_reader_keeps_all_snapshot_rows_during_leaf_splits ... ok
+test concurrent_unique_index_contention_and_indexed_htap ... ok
+test active_reader_blocks_drop_and_retained_batch_survives_page_reuse ... ok
+test concurrent_htap_oltp_writers_arrow_scans_and_dbsp_view ... ok
+test concurrent_indexed_key_updates_and_vacuum_preserve_every_candidate ... ok
+test checkpoint_and_concurrent_commits_survive_reopen ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.03s
+

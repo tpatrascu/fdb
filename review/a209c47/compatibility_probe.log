@@ -1,0 +1,13 @@
+parent create /tmp/fdb-audit-v1-m4awxnmv:
+open succeeded
+created and checkpointed
+
+target open /tmp/fdb-audit-v1-m4awxnmv:
+open failed: corrupt page 0: unsupported format version 1
+
+target create /tmp/fdb-audit-v2-c9fjcdbf:
+open succeeded
+created and checkpointed
+
+parent open /tmp/fdb-audit-v2-c9fjcdbf:
+open failed: corrupt page 0: unsupported format version 2

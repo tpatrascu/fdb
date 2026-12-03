@@ -116,6 +116,22 @@ fn write_index_header(
     Ok(())
 }
 
+/// Read the owning `(TableId, IndexId)` of a secondary index page image without validating
+/// the rest of its layout, returning `None` for any other page type.
+///
+/// `IndexLeaf` and `IndexInternal` keep `index_id` at the same offset, so recovery can
+/// attribute a page image to the index that owns it before interpreting the page body.
+pub fn index_page_owner(buf: &[u8]) -> Option<(TableId, IndexId)> {
+    let hdr = PageHeader::read_from(buf, None).ok()?;
+    match hdr.page_type {
+        PageType::IndexLeaf | PageType::IndexInternal => Some((
+            hdr.table_id,
+            IndexId(u32::from_le_bytes(buf[32..36].try_into().unwrap())),
+        )),
+        _ => None,
+    }
+}
+
 // ============================================================================
 // IndexLeafRef / IndexLeafMut
 // ============================================================================

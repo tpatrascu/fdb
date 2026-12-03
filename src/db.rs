@@ -7,6 +7,7 @@ use std::io::Read;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::time::Duration;
 
 use arrow_array::{Int64Array, RecordBatch};
 
@@ -31,8 +32,8 @@ use crate::index::key::{
     encode_row_key_prefix, row_key_has_null, strip_row_id,
 };
 use crate::index::{
-    IndexHandle, collect_index_leaf_pages, collect_index_pages, index_delete, index_insert,
-    index_lookup_prefix, index_scan_range, init_empty_index_root, prune_index_entries,
+    IndexHandle, begin_index_build, collect_index_leaf_pages, collect_index_pages, index_delete,
+    index_insert, index_lookup_prefix, index_scan_range, prune_index_entries,
     snapshot_index_leaf_entries,
 };
 use crate::mvcc::hint_sweeper::{
@@ -137,8 +138,17 @@ pub struct Database {
     group_by_fallback_lock: Mutex<()>,
     views: ViewRegistry,
     last_recovery: Option<RecoveryResult>,
+    /// One-shot test hook fired inside `vacuum`'s index maintenance exclusion, between the
+    /// liveness decision for an index and the prune that acts on it. Mirrors
+    /// `WalManager::test_write_hook`: private, so the deterministic regression test for that
+    /// window lives in this module's `tests` submodule, and compiled out of release builds.
+    #[cfg(test)]
+    test_vacuum_prune_hook: Mutex<Option<VacuumPruneHook>>,
     _directory_lock: File,
 }
+
+#[cfg(test)]
+type VacuumPruneHook = Box<dyn Fn() + Send + Sync>;
 
 impl Database {
     /// Open an existing database directory (running crash recovery) or create a new one.
@@ -152,7 +162,7 @@ impl Database {
             .create(true)
             .truncate(false)
             .open(dir.join("fdb.lock"))?;
-        directory_lock.try_lock().map_err(std::io::Error::from)?;
+        acquire_directory_lock(&directory_lock)?;
 
         let data_path = dir.join("data.pax");
         let wal_path = dir.join("wal.log");
@@ -288,6 +298,8 @@ impl Database {
             group_by_fallback_lock: Mutex::new(()),
             views: ViewRegistry::new(),
             last_recovery: recovery_opt,
+            #[cfg(test)]
+            test_vacuum_prune_hook: Mutex::new(None),
             _directory_lock: directory_lock,
         })
     }
@@ -370,6 +382,19 @@ impl Database {
         };
         schema.validate()?;
 
+        // Reject a catalog that cannot hold the new entry before allocating anything. An
+        // entry's encoded size does not depend on its root page, so a provisional handle
+        // validates exactly the image the successful publication will write.
+        self.prospective_catalog_page(
+            &[Arc::new(TableHandle::new(
+                schema.clone(),
+                PageId::NONE,
+                RowId(1),
+                self.config.avg_varlen_budget,
+            ))],
+            &[],
+        )?;
+
         let root_page_id = init_empty_table_root(&self.bp, &schema, self.config.avg_varlen_budget)?;
         let handle = Arc::new(TableHandle::new(
             schema,
@@ -378,13 +403,19 @@ impl Database {
             self.config.avg_varlen_budget,
         ));
 
+        // Determinate stage: log the prospective catalog before any live map can observe the
+        // table. Serialization failures reclaim the staged root before anything is queued.
+        let staged = [root_page_id];
+        let image = self.staged_catalog_image(&[Arc::clone(&handle)], &[], &staged)?;
+        let lsn = self.log_catalog_image(&image);
+
         {
             let mut cat = self.catalog.write().unwrap();
             cat.tables_by_id.insert(table_id, handle);
             cat.table_ids_by_name.insert(name, table_id);
         }
 
-        self.persist_catalog_locked()?;
+        self.install_logged_catalog_image(image, lsn)?;
         Ok(table_id)
     }
 
@@ -413,8 +444,10 @@ impl Database {
             }
         }
 
+        // Reserve the table and index identities before any page of the build is allocated or
+        // logged, and keep the reservations even if creation fails (see `create_index_with_kind`).
         let (table_id, index_ids) = {
-            let cat = self.catalog.read().unwrap();
+            let mut cat = self.catalog.write().unwrap();
             let tid = TableId(cat.next_table_id);
             let mut next_iid = cat.next_index_id;
             let mut iids = Vec::with_capacity(index_specs.len());
@@ -424,10 +457,11 @@ impl Database {
                     .checked_add(1)
                     .ok_or_else(|| Error::InvalidSchema("index IDs have been exhausted".into()))?;
             }
-            let _ = cat
+            cat.next_table_id = cat
                 .next_table_id
                 .checked_add(1)
                 .ok_or_else(|| Error::InvalidSchema("table IDs have been exhausted".into()))?;
+            cat.next_index_id = next_iid;
             (tid, iids)
         };
 
@@ -464,6 +498,21 @@ impl Database {
             index_defs.push(def);
         }
 
+        // Reject a catalog that cannot hold the table and all of its indexes before allocating
+        // anything, so a failed atomic creation stages no pages at all.
+        self.prospective_catalog_page(
+            &[Arc::new(TableHandle::new(
+                schema.clone(),
+                PageId::NONE,
+                RowId(1),
+                self.config.avg_varlen_budget,
+            ))],
+            &index_defs
+                .iter()
+                .map(|def| Arc::new(IndexHandle::new(def.clone(), PageId::NONE)))
+                .collect::<Vec<_>>(),
+        )?;
+
         let root_page_id = init_empty_table_root(&self.bp, &schema, self.config.avg_varlen_budget)?;
         let handle = Arc::new(TableHandle::new(
             schema,
@@ -472,18 +521,26 @@ impl Database {
             self.config.avg_varlen_budget,
         ));
 
+        let mut staged = vec![root_page_id];
         let mut index_handles = Vec::with_capacity(index_defs.len());
         for def in index_defs {
-            let idx_root = init_empty_index_root(&self.bp, table_id, def.index_id)?;
-            index_handles.push(Arc::new(IndexHandle::new(def, idx_root)));
+            match begin_index_build(&self.bp, table_id, def.index_id) {
+                Ok(idx_root) => {
+                    staged.push(idx_root);
+                    index_handles.push(Arc::new(IndexHandle::new(def, idx_root)));
+                }
+                Err(err) => return Err(self.abandon_staged_pages(&staged, err)),
+            }
         }
+
+        // Determinate stage: validate and log the prospective catalog before the table or any
+        // of its indexes becomes visible, so a failed creation publishes nothing at all.
+        let image =
+            self.staged_catalog_image(std::slice::from_ref(&handle), &index_handles, &staged)?;
+        let lsn = self.log_catalog_image(&image);
 
         {
             let mut cat = self.catalog.write().unwrap();
-            cat.next_table_id = cat.next_table_id.max(table_id.0 + 1);
-            if let Some(last) = index_ids.last() {
-                cat.next_index_id = cat.next_index_id.max(last.0 + 1);
-            }
             cat.tables_by_id.insert(table_id, handle);
             cat.table_ids_by_name.insert(name, table_id);
             for ih in index_handles {
@@ -497,7 +554,7 @@ impl Database {
             }
         }
 
-        self.persist_catalog_locked()?;
+        self.install_logged_catalog_image(image, lsn)?;
         Ok((table_id, index_ids))
     }
 
@@ -555,10 +612,14 @@ impl Database {
             }
         }
 
+        // Reserve the identity before any page of the build is allocated or logged, and keep
+        // the reservation even if this build fails: a later index must never inherit this
+        // incarnation's `IndexTreeSplit` records. `begin_index_build` makes the same
+        // reservation durable so recovery raises its watermark identically.
         let index_id = {
-            let cat = self.catalog.read().unwrap();
+            let mut cat = self.catalog.write().unwrap();
             let iid = IndexId(cat.next_index_id);
-            let _ = cat
+            cat.next_index_id = cat
                 .next_index_id
                 .checked_add(1)
                 .ok_or_else(|| Error::InvalidSchema("index IDs have been exhausted".into()))?;
@@ -575,7 +636,14 @@ impl Database {
         };
         def.validate(&schema)?;
 
-        let root_page_id = init_empty_index_root(&self.bp, table_id, index_id)?;
+        // Reject a catalog that cannot hold the new entry before allocating or backfilling
+        // anything. An entry's encoded size does not depend on its root page, so a provisional
+        // handle validates exactly the image the successful publication will write.
+        let provisional = Arc::new(IndexHandle::new(def.clone(), PageId::NONE));
+        self.prospective_catalog_page(&[], std::slice::from_ref(&provisional))?;
+        drop(provisional);
+
+        let root_page_id = begin_index_build(&self.bp, table_id, index_id)?;
         let index_handle = Arc::new(IndexHandle::new(def, root_page_id));
 
         // Backfill all visible rows at latest committed timestamp.
@@ -620,15 +688,30 @@ impl Database {
 
         if let Err(err) = backfill_res {
             // Reclaim any pages allocated during the failed index build so nothing leaks.
-            if let Ok(pages) = collect_index_pages(&self.bp, &index_handle) {
-                let _ = self.bp.free_pages(&pages, self.wal.current_lsn());
-            }
+            self.abandon_index_build(&index_handle);
             return Err(err);
         }
 
+        // Determinate stage: validate and log the prospective catalog before the index becomes
+        // visible to planning or constraint enforcement. A catalog that cannot hold the new
+        // entry leaves the index published nowhere and
+        // returns its whole backfilled tree to the free list.
+        let logged = self
+            .prospective_catalog_page(&[], std::slice::from_ref(&index_handle))
+            .map(|image| {
+                let lsn = self.log_catalog_image(&image);
+                (image, lsn)
+            });
+        let (image, lsn) = match logged {
+            Ok(pair) => pair,
+            Err(err) => {
+                self.abandon_index_build(&index_handle);
+                return Err(err);
+            }
+        };
+
         {
             let mut cat = self.catalog.write().unwrap();
-            cat.next_index_id = cat.next_index_id.max(index_id.0 + 1);
             cat.index_ids_by_name.insert(name, index_id);
             cat.indexes_by_id.insert(index_id, index_handle);
             let list = cat.table_indexes.entry(table_id).or_default();
@@ -636,7 +719,7 @@ impl Database {
             list.sort_unstable();
         }
 
-        self.persist_catalog_locked()?;
+        self.install_logged_catalog_image(image, lsn)?;
         Ok(index_id)
     }
 
@@ -761,6 +844,25 @@ impl Database {
             candidate.columns.push(col);
             candidate.version += 1;
             candidate.validate()?;
+            // Reject a catalog that cannot hold the longer schema *before* the live handle
+            // adopts it. An undurable schema version fails every later checkpoint, and once a
+            // write has lazily upgraded a PAX leaf to it, recovery rejects that leaf for having
+            // more columns than the recovered catalog knows about -- the database stops opening.
+            // The candidate replaces this table's live entry, so the prospective image is built
+            // without reading the schema lock held here.
+            self.prospective_catalog_page(
+                &[Arc::new(TableHandle::new(
+                    candidate.clone(),
+                    handle.root_page(),
+                    RowId(
+                        handle
+                            .next_row_id
+                            .load(std::sync::atomic::Ordering::Acquire),
+                    ),
+                    handle.avg_varlen_budget,
+                ))],
+                &[],
+            )?;
             *schema = candidate;
             schema.version
         };
@@ -919,13 +1021,48 @@ impl Database {
         excluding_table: Option<TableId>,
         excluding_index: Option<IndexId>,
     ) -> Result<PageBuf> {
+        self.catalog_page_with(excluding_table, excluding_index, &[], &[])
+    }
+
+    /// Serialize the catalog page that *would* result from adding `extra_tables` and
+    /// `extra_indexes` to the live catalog, without publishing any of them.
+    ///
+    /// A determinate capacity failure (`PageFull`) is reported here, before any live map,
+    /// query plan or constraint can observe the new object. See `persist_catalog_image_locked`
+    /// for the publication half of the protocol.
+    fn prospective_catalog_page(
+        &self,
+        extra_tables: &[Arc<TableHandle>],
+        extra_indexes: &[Arc<IndexHandle>],
+    ) -> Result<PageBuf> {
+        self.catalog_page_with(None, None, extra_tables, extra_indexes)
+    }
+
+    /// Serialize a catalog page.
+    ///
+    /// `excluding_table` / `excluding_index` drop a live object (and, for a table, its
+    /// indexes). An entry in `extra_tables` / `extra_indexes` **replaces** the live entry with
+    /// the same id and is always included, which is how a schema change validates its own
+    /// prospective image. Replacing rather than filtering also keeps this function from
+    /// touching the live handle's schema lock, which its caller may already hold.
+    fn catalog_page_with(
+        &self,
+        excluding_table: Option<TableId>,
+        excluding_index: Option<IndexId>,
+        extra_tables: &[Arc<TableHandle>],
+        extra_indexes: &[Arc<IndexHandle>],
+    ) -> Result<PageBuf> {
         let (entries, index_entries) = {
             let cat = self.catalog.read().unwrap();
-            let mut v = Vec::with_capacity(cat.tables_by_id.len());
+            let mut v = Vec::with_capacity(cat.tables_by_id.len() + extra_tables.len());
             for handle in cat
                 .tables_by_id
                 .values()
-                .filter(|h| Some(h.table_id) != excluding_table)
+                .filter(|h| {
+                    Some(h.table_id) != excluding_table
+                        && !extra_tables.iter().any(|e| e.table_id == h.table_id)
+                })
+                .chain(extra_tables)
             {
                 v.push(TableCatalogEntry {
                     schema: handle.schema_snapshot(),
@@ -938,10 +1075,17 @@ impl Database {
             }
             v.sort_by_key(|e| e.schema.table_id.0);
 
-            let mut idx = Vec::with_capacity(cat.indexes_by_id.len());
-            for handle in cat.indexes_by_id.values().filter(|h| {
-                Some(h.table_id()) != excluding_table && Some(h.index_id()) != excluding_index
-            }) {
+            let mut idx = Vec::with_capacity(cat.indexes_by_id.len() + extra_indexes.len());
+            for handle in cat
+                .indexes_by_id
+                .values()
+                .filter(|h| {
+                    Some(h.table_id()) != excluding_table
+                        && Some(h.index_id()) != excluding_index
+                        && !extra_indexes.iter().any(|e| e.index_id() == h.index_id())
+                })
+                .chain(extra_indexes)
+            {
                 idx.push(IndexCatalogEntry {
                     def: handle.def.clone(),
                     root_page_id: handle.root_page(),
@@ -962,17 +1106,70 @@ impl Database {
     }
 
     fn persist_catalog_locked(&self) -> Result<Lsn> {
-        let buf = self.catalog_page(None, None)?;
-        let lsn = self.wal.append(
+        self.persist_catalog_image_locked(self.catalog_page(None, None)?)
+    }
+
+    /// Durably publish an already-serialized catalog image.
+    ///
+    /// Callers that create a table or an index serialize their prospective catalog with
+    /// `prospective_catalog_page` first, so the determinate capacity failure happens before
+    /// publication. The catalog append is buffered without I/O, so it cannot return an error
+    /// while leaving a record queued for a later flush. Once appended the change is in the log and
+    /// recovery will install it, so a later `install_catalog_page` / `flush_up_to` error leaves
+    /// the outcome uncertain: the publication must be kept and the error surfaced.
+    fn persist_catalog_image_locked(&self, buf: PageBuf) -> Result<Lsn> {
+        let lsn = self.log_catalog_image(&buf);
+        self.install_logged_catalog_image(buf, lsn)?;
+        Ok(lsn)
+    }
+
+    /// Serialize the prospective catalog for a creation path, returning the staged pages to
+    /// the free list if the image cannot even be built (a determinate failure that must leave
+    /// the live catalog, query plans and constraints untouched).
+    fn staged_catalog_image(
+        &self,
+        extra_tables: &[Arc<TableHandle>],
+        extra_indexes: &[Arc<IndexHandle>],
+        staged_pages: &[PageId],
+    ) -> Result<PageBuf> {
+        self.prospective_catalog_page(extra_tables, extra_indexes)
+            .map_err(|err| self.abandon_staged_pages(staged_pages, err))
+    }
+
+    /// Return the pages of an abandoned creation to the free list, preserving the original
+    /// error: that is the failure worth reporting, and recovery reclaims anything left behind.
+    fn abandon_staged_pages(&self, staged_pages: &[PageId], err: Error) -> Error {
+        let _ = self.bp.free_pages(staged_pages, self.wal.current_lsn());
+        err
+    }
+
+    /// Return every page of an abandoned index build to the free list.
+    fn abandon_index_build(&self, index: &IndexHandle) {
+        if let Ok(pages) = collect_index_pages(&self.bp, index) {
+            let _ = self.bp.free_pages(&pages, self.wal.current_lsn());
+        }
+    }
+
+    /// Queue a serialized catalog image without auto-spilling the WAL. An ordinary append may
+    /// fail after queuing its record, so reclaiming staged pages on that error would leave a
+    /// future flush able to publish a catalog referencing those freed pages. Publish first and
+    /// report any I/O failure from `install_logged_catalog_image` as an uncertain outcome.
+    fn log_catalog_image(&self, buf: &PageBuf) -> Lsn {
+        self.wal.append_buffered(
             TxnId::NONE,
             WalRecord::PageImage {
                 page_id: PageId::CATALOG,
                 image: buf.as_slice().to_vec(),
             },
-        )?;
+        )
+    }
+
+    /// Install a logged catalog image into the buffer pool and make its frame durable. Any
+    /// error here is an *uncertain* outcome: the image is already in the log, so recovery may
+    /// still install it and the caller must keep its publication.
+    fn install_logged_catalog_image(&self, buf: PageBuf, lsn: Lsn) -> Result<()> {
         self.install_catalog_page(buf, lsn)?;
-        self.wal.flush_up_to(lsn)?;
-        Ok(lsn)
+        self.wal.flush_up_to(lsn)
     }
 
     fn install_catalog_page(&self, mut buf: PageBuf, lsn: Lsn) -> Result<()> {
@@ -1264,27 +1461,56 @@ impl Database {
         let mut stats =
             vacuum_table_with_sweeper(&self.bp, &self.txn_mgr, &handle, Some(&self.hint_sweeper))?;
 
-        let indexes = self.table_index_handles(table_id);
-        for index in indexes {
+        for index in self.table_index_handles(table_id) {
+            // Survey the whole index without excluding writers: one clustered point lookup per
+            // physical entry is far too much work to hold an exclusive lock for (measured at
+            // ~880 ms over 300k entries, which stalled an indexed INSERT for 601 ms when the
+            // exclusion covered the survey).
             let leaves = collect_index_leaf_pages(&self.bp, &index)?;
-            let mut dead_keys = Vec::new();
+            let mut candidates = Vec::new();
             for leaf_id in leaves {
                 let entries = snapshot_index_leaf_entries(&self.bp, &index, leaf_id)?;
                 for entry in entries {
                     let rid = decode_entry_row_id(&entry)?;
                     let prefix = strip_row_id(&entry);
-                    if !row_has_live_key(
-                        &self.bp,
-                        &handle,
-                        rid,
-                        &index.def.column_indices,
-                        prefix,
-                    )? {
-                        dead_keys.push(entry);
+                    if !row_has_live_key(&self.bp, &handle, rid, &index.def.column_indices, prefix)?
+                    {
+                        candidates.push(entry);
                     }
                 }
             }
-            stats.index_entries_reclaimed += prune_index_entries(&self.bp, &index, &dead_keys)?;
+
+            // The survey's answers are only hints: a writer may have revived any of these keys
+            // while it ran. Re-decide and prune inside the exclusion, in bounded batches so a
+            // large vacuum cannot stall indexed writers for the whole prune either. Each batch
+            // re-checks and prunes under one acquisition, which is what makes the decision and
+            // the deletion atomic with respect to indexed base mutation.
+            const PRUNE_BATCH: usize = 256;
+            for batch in candidates.chunks(PRUNE_BATCH) {
+                let mut dead_keys = Vec::with_capacity(batch.len());
+                let maintenance = handle.index_maintenance_lock.write().unwrap();
+                for entry in batch {
+                    let rid = decode_entry_row_id(entry)?;
+                    let prefix = strip_row_id(entry);
+                    if !row_has_live_key(&self.bp, &handle, rid, &index.def.column_indices, prefix)?
+                    {
+                        dead_keys.push(entry.clone());
+                    }
+                }
+                #[cfg(test)]
+                {
+                    let hook = self.test_vacuum_prune_hook.lock().unwrap().take();
+                    if let Some(hook) = hook {
+                        hook();
+                    }
+                }
+                stats.index_entries_reclaimed +=
+                    prune_index_entries(&self.bp, &index, &dead_keys)?;
+                drop(maintenance);
+                // `RwLock` favours queued writers, so without an explicit hand-off a long run
+                // of batches can keep an indexed writer waiting across many of them.
+                std::thread::yield_now();
+            }
         }
 
         Ok(stats)
@@ -1492,6 +1718,43 @@ impl Drop for CommitSlotGuard<'_> {
     }
 }
 
+/// Take the exclusive advisory lock that makes one database directory single-writer.
+///
+/// A bare `try_lock` is not enough: the lock belongs to the open file *description*, and `fork`
+/// duplicates that description into the child. If the host process spawns a subprocess while a
+/// `Database` is open, the child holds a copy of the lock until it reaches `exec` and
+/// `O_CLOEXEC` closes it. A `Database::open` landing in that window sees the previous handle's
+/// lock still held and fails with `WouldBlock` even though no other database handle exists.
+///
+/// Retry briefly so an unrelated `fork`/`exec` elsewhere in the process cannot turn a valid open
+/// into a spurious error, while a genuinely concurrent handle still fails fast and with the same
+/// error it always did.
+fn acquire_directory_lock(lock_file: &File) -> Result<()> {
+    const ATTEMPTS: u32 = 50;
+    const BACKOFF: Duration = Duration::from_millis(10);
+
+    let mut last = None;
+    for attempt in 0..ATTEMPTS {
+        match lock_file.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                let err = std::io::Error::from(err);
+                let contended = err.kind() == std::io::ErrorKind::WouldBlock;
+                last = Some(err);
+                if !contended {
+                    break;
+                }
+                if attempt + 1 < ATTEMPTS {
+                    std::thread::sleep(BACKOFF);
+                }
+            }
+        }
+    }
+    Err(Error::Io(last.unwrap_or_else(|| {
+        std::io::Error::from(std::io::ErrorKind::WouldBlock)
+    })))
+}
+
 fn stored_page_size(data: &Path, wal: &Path) -> Result<usize> {
     let read_disk_meta = || -> Result<usize> {
         let mut file = File::open(data)?;
@@ -1508,13 +1771,16 @@ fn stored_page_size(data: &Path, wal: &Path) -> Result<usize> {
     match read_disk_meta() {
         Ok(size) => Ok(size),
         Err(disk_error) => {
-            let (frames, _) = WalManager::inspect_file(wal).map_err(|_| disk_error)?;
+            // A checkpointed WAL carries a page-0 image that can stand in for an unreadable
+            // meta page. When it cannot, report why the meta page itself was rejected: an
+            // invented "no checkpoint backup" reason would hide a real diagnosis such as
+            // `UnsupportedFormatVersion`.
+            let Ok((frames, _)) = WalManager::inspect_file(wal) else {
+                return Err(disk_error);
+            };
             checkpoint_meta(&frames)?
                 .map(|(_, meta)| meta.page_size as usize)
-                .ok_or_else(|| Error::CorruptPage {
-                    page_id: PageId::META,
-                    reason: "no valid checkpoint backup for the meta page".into(),
-                })
+                .ok_or(disk_error)
         }
     }
 }
@@ -1692,6 +1958,11 @@ impl TxnState {
             prepared_entries.push((Arc::clone(idx), entry, has_null));
         }
 
+        // Hold the table's index maintenance exclusion across uniqueness validation, the base
+        // write and the secondary insertions, so `VACUUM` cannot decide an entry is dead and
+        // then prune it after this row has made it live again.
+        let _maintenance =
+            (!indexes.is_empty()).then(|| handle.index_maintenance_lock.read().unwrap());
         let _unique_guard = has_unique.then(|| handle.unique_lock.lock().unwrap());
         if has_unique {
             for (idx, entry, has_null) in &prepared_entries {
@@ -1803,6 +2074,9 @@ impl TxnState {
             val.validate_for_column(&schema.columns[col_idx])?;
         }
 
+        // See `insert_weighted`: the exclusion spans the old-key read, uniqueness validation,
+        // the base update and the secondary insertions for the new key.
+        let _maintenance = handle.index_maintenance_lock.read().unwrap();
         let has_unique = indexes.iter().any(|idx| idx.def.unique);
         let _unique_guard = has_unique.then(|| handle.unique_lock.lock().unwrap());
 
@@ -1879,6 +2153,8 @@ impl TxnState {
         Ok(true)
     }
 
+    /// Changes only a row's Z-set weight, so it adds no indexed prefix to the row and needs no
+    /// `index_maintenance_lock` (see the invariant on `btree::row_has_live_key`).
     fn add_weight(
         &mut self,
         db: &Database,
@@ -1907,6 +2183,9 @@ impl TxnState {
         Ok(Some(outcome.new_weight))
     }
 
+    /// Marks the row's version deleted without clearing its slot, so the row's indexed
+    /// prefixes are unchanged and no `index_maintenance_lock` is needed (see the invariant on
+    /// `btree::row_has_live_key`).
     fn delete(&mut self, db: &Database, table_id: TableId, row_id: RowId) -> Result<bool> {
         self.ensure_active()?;
         let _checkpoint = db.checkpoint_gate.read().unwrap();
@@ -2091,6 +2370,10 @@ impl TxnState {
             let handle = db.get_table_handle(table_id)?;
             undo_row(&db.bp, &handle, row_id, txn_id)?;
         }
+        // Undo only removes slots and index entries, never introduces a prefix, so it needs no
+        // `index_maintenance_lock` (see the invariant on `btree::row_has_live_key`). A vacuum
+        // racing here either still sees the slot and keeps the entry, or sees it gone and
+        // prunes the same entry this loop would have deleted.
         for (index_id, table_id, row_id, key) in self.written_index_entries.drain(..) {
             if self.inserted_rows.contains(&(table_id, row_id))
                 && let Ok(index) = db.get_index_handle(index_id)
@@ -2532,5 +2815,307 @@ mod tests {
         drop(db);
         std::fs::remove_dir_all(dir).unwrap();
         assert!(excludes_admission);
+    }
+    #[test]
+    fn failed_checkpoint_io_preserves_committed_indexed_rows_on_reopen() {
+        for sync_failure in [false, true] {
+            let dir = std::env::temp_dir().join(format!(
+                "fdb_checkpoint_io_{sync_failure}_{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let cfg = DbConfig {
+                page_size: 8192,
+                ..Default::default()
+            };
+            let db = Database::open(&dir, cfg.clone()).unwrap();
+            let (tid, indexes) = db
+                .create_table_with_indexes(
+                    "t",
+                    vec![ColumnDef::new("n", crate::DataType::Int64, false)],
+                    vec![("i".into(), vec![0], true, false)],
+                )
+                .unwrap();
+            db.checkpoint().unwrap();
+            let mut txn = db.begin_txn();
+            let rid = txn.insert(tid, vec![Value::Int64(42)]).unwrap();
+            txn.commit().unwrap();
+            let hook = if sync_failure {
+                &db.disk.test_sync_hook
+            } else {
+                &db.disk.test_write_hook
+            };
+            *hook.lock().unwrap() = Some(Box::new(|| {
+                Err(std::io::Error::from(std::io::ErrorKind::StorageFull))
+            }));
+            assert!(matches!(db.checkpoint(), Err(Error::Io(_))));
+            drop(db);
+
+            let reopened = Database::open(&dir, cfg).unwrap();
+            let txn = reopened.begin_txn();
+            assert_eq!(
+                txn.get(tid, rid).unwrap().unwrap().values,
+                vec![Value::Int64(42)]
+            );
+            assert_eq!(
+                txn.index_get(indexes[0], &[Value::Int64(42)]).unwrap(),
+                vec![rid]
+            );
+            drop(txn);
+            reopened.checkpoint().unwrap();
+            drop(reopened);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn failed_catalog_wal_write_keeps_its_published_index_pages() {
+        for sync_failure in [false, true] {
+            let dir = std::env::temp_dir().join(format!(
+                "fdb_catalog_io_{sync_failure}_{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let cfg = DbConfig {
+                page_size: 8192,
+                group_commit: GroupCommitConfig {
+                    // Root image fits; appending the catalog crosses the spill threshold.
+                    auto_flush_bytes: 12_000,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let db = Database::open(&dir, cfg.clone()).unwrap();
+            let tid = db
+                .create_table(
+                    "t",
+                    vec![ColumnDef::new("n", crate::DataType::Int64, false)],
+                )
+                .unwrap();
+            db.checkpoint().unwrap();
+            let hook = if sync_failure {
+                &db.wal.test_sync_hook
+            } else {
+                &db.wal.test_write_hook
+            };
+            *hook.lock().unwrap() = Some(Box::new(|| {
+                Err(std::io::Error::from(std::io::ErrorKind::StorageFull))
+            }));
+            assert!(matches!(
+                db.create_index("i", tid, vec![0], true),
+                Err(Error::Io(_))
+            ));
+            // Once the catalog record is queued, an I/O failure has an uncertain outcome.
+            // Keep the publication and its pages so a later flush cannot resurrect freed roots.
+            assert!(db.index_exists("i"));
+            let iid = db.all_indexes()[0].index_id;
+            let mut txn = db.begin_txn();
+            let rid = txn.insert(tid, vec![Value::Int64(7)]).unwrap();
+            txn.commit().unwrap();
+            drop(db);
+
+            let reopened = Database::open(&dir, cfg).unwrap();
+            assert!(reopened.index_exists("i"));
+            let txn = reopened.begin_txn();
+            assert_eq!(txn.index_get(iid, &[Value::Int64(7)]).unwrap(), vec![rid]);
+            drop(txn);
+            let mut txn = reopened.begin_txn();
+            assert!(matches!(
+                txn.insert(tid, vec![Value::Int64(7)]),
+                Err(Error::UniqueViolation { .. })
+            ));
+            txn.abort().unwrap();
+            reopened.checkpoint().unwrap();
+            drop(reopened);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn leaf_split_preserves_hints_stamped_during_its_snapshot_window() {
+        use crate::page::pax_leaf::PaxLayout;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = std::env::temp_dir().join(format!("fdb_split_hints_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg = DbConfig {
+            page_size: 8192,
+            hint_sweeper: HintSweeperConfig {
+                enabled: false,
+                quiet_read_stamping: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let db = Arc::new(Database::open(&dir, cfg.clone()).unwrap());
+        let tid = db
+            .create_table(
+                "t",
+                vec![ColumnDef::new("n", crate::DataType::Int64, false)],
+            )
+            .unwrap();
+        let schema = db.table_schema(tid).unwrap();
+        let capacity = PaxLayout::compute(8192, &schema, cfg.avg_varlen_budget)
+            .unwrap()
+            .slot_capacity;
+        let mut txn = db.begin_txn();
+        for i in 0..capacity {
+            txn.insert(tid, vec![Value::Int64(i as i64)]).unwrap();
+        }
+        txn.commit().unwrap();
+
+        // Force a sweep after the split takes its snapshot. A stamp must either be excluded
+        // here or survive installation; otherwise these same slots are counted a second time.
+        let attempted = Arc::new(AtomicBool::new(false));
+        let handle = db.get_table_handle(tid).unwrap();
+        let sweep_db = Arc::clone(&db);
+        let attempted_hook = Arc::clone(&attempted);
+        *handle.test_split_snapshot_hook.lock().unwrap() = Some(Box::new(move |pid| {
+            attempted_hook.store(true, Ordering::SeqCst);
+            sweep_db.hint_sweeper.on_quiet_scan_leaf(pid);
+        }));
+        let mut txn = db.begin_txn();
+        txn.insert(tid, vec![Value::Int64(capacity as i64)])
+            .unwrap();
+        txn.commit().unwrap();
+        assert!(attempted.load(Ordering::SeqCst));
+        db.sweep_hints(tid).unwrap();
+        assert_eq!(db.hint_sweeper_stats().slots_hinted, (capacity + 1) as u64);
+        assert_eq!(db.sweep_hints(tid).unwrap().slots_hinted, 0);
+
+        db.checkpoint().unwrap();
+        drop(handle);
+        drop(db);
+        let reopened = Database::open(&dir, cfg).unwrap();
+        assert_eq!(reopened.sweep_hints(tid).unwrap().slots_hinted, 0);
+        let txn = reopened.begin_txn();
+        let rows: usize = txn
+            .scan_all_arrow(tid, None)
+            .unwrap()
+            .iter()
+            .map(|batch| batch.visible_count())
+            .sum();
+        assert_eq!(rows, capacity + 1);
+        drop(txn);
+        drop(reopened);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// F1: `VACUUM` must not be able to delete a secondary index entry that an indexed writer
+    /// revived while vacuum was between its liveness decision and its prune.
+    ///
+    /// The window is only reachable deterministically from inside the crate, through the
+    /// private `test_vacuum_prune_hook` (the same approach as `WalManager`'s failure-injection
+    /// unit tests), so this regression test lives here rather than in `tests/`.
+    #[test]
+    fn vacuum_cannot_prune_an_index_entry_a_writer_revived() {
+        use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+        use std::time::{Duration, Instant};
+
+        let dir = std::env::temp_dir().join(format!("fdb_vacuum_revive_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg = DbConfig {
+            sync_on_commit: true,
+            ..Default::default()
+        };
+        let db = Database::open(&dir, cfg.clone()).unwrap();
+        let table_id = db
+            .create_table(
+                "accounts",
+                vec![ColumnDef::new("k", crate::DataType::Int64, false)],
+            )
+            .unwrap();
+        let index_id = db
+            .create_index("accounts_k", table_id, vec![0], true)
+            .unwrap();
+
+        let row_id = {
+            let mut txn = db.begin_txn();
+            let row_id = txn.insert(table_id, vec![Value::Int64(0)]).unwrap();
+            txn.commit().unwrap();
+            row_id
+        };
+        // Move the row off key 0, leaving `(0, row_id)` stale but still physically present.
+        {
+            let mut txn = db.begin_txn();
+            assert!(
+                txn.update(table_id, row_id, &[(0, Value::Int64(1))])
+                    .unwrap()
+            );
+            txn.commit().unwrap();
+        }
+
+        let paused = Arc::new(AtomicBool::new(false));
+        let revived = Arc::new(AtomicBool::new(false));
+        let revived_inside_window = Arc::new(AtomicBool::new(false));
+        {
+            let paused = Arc::clone(&paused);
+            let revived = Arc::clone(&revived);
+            let revived_inside_window = Arc::clone(&revived_inside_window);
+            *db.test_vacuum_prune_hook.lock().unwrap() = Some(Box::new(move || {
+                paused.store(true, AtomicOrdering::SeqCst);
+                // Give the writer every chance to revive the key. With the exclusion in place
+                // it cannot even start, so this wait is expected to run to its deadline.
+                let deadline = Instant::now() + Duration::from_millis(500);
+                while Instant::now() < deadline && !revived.load(AtomicOrdering::SeqCst) {
+                    std::thread::yield_now();
+                }
+                revived_inside_window
+                    .store(revived.load(AtomicOrdering::SeqCst), AtomicOrdering::SeqCst);
+            }));
+        }
+
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !paused.load(AtomicOrdering::SeqCst) {
+                    std::thread::yield_now();
+                }
+                let mut txn = db.begin_txn();
+                assert!(
+                    txn.update(table_id, row_id, &[(0, Value::Int64(0))])
+                        .unwrap()
+                );
+                txn.commit().unwrap();
+                revived.store(true, AtomicOrdering::SeqCst);
+            });
+            db.vacuum(table_id).unwrap();
+        });
+
+        assert!(
+            !revived_inside_window.load(AtomicOrdering::SeqCst),
+            "an indexed writer revived a key inside vacuum's decision-and-prune window"
+        );
+
+        let assert_consistent = |db: &Database| {
+            let txn = db.begin_txn();
+            let row = txn.get(table_id, row_id).unwrap().unwrap();
+            assert_eq!(
+                row.values,
+                vec![Value::Int64(0)],
+                "base row lost its revived key"
+            );
+            assert_eq!(
+                txn.index_get(index_id, &[Value::Int64(0)]).unwrap(),
+                vec![row_id],
+                "the index lost the candidate for a live key"
+            );
+            drop(txn);
+            let mut txn = db.begin_txn();
+            let duplicate = txn.insert(table_id, vec![Value::Int64(0)]);
+            assert!(
+                matches!(duplicate, Err(Error::UniqueViolation { .. })),
+                "UNIQUE validation accepted a duplicate of a live key: {duplicate:?}"
+            );
+            txn.abort().unwrap();
+        };
+
+        assert_consistent(&db);
+        db.checkpoint().unwrap();
+        drop(db);
+
+        let reopened = Database::open(&dir, cfg).unwrap();
+        assert_consistent(&reopened);
+        drop(reopened);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -5,6 +5,21 @@
 //!   page-level `RwLock` latches, allowing concurrent readers/writers across distinct leaves.
 //! - Structural modifications (compaction, leaf split, internal node split) acquire
 //!   `smo_lock.write()`, completely eliminating B+ tree latch deadlocks.
+//!
+//! Lock order, outermost first (never acquire these in any other order):
+//! `Database::checkpoint_gate` -> [`TableHandle::index_maintenance_lock`] ->
+//! [`TableHandle::unique_lock`] -> `TableHandle::smo_lock` -> `IndexHandle::smo_lock` ->
+//! page latches.
+//!
+//! DDL uses a second chain, `Database::checkpoint_gate` -> `commit_ddl_gate` ->
+//! `catalog_persist_lock` -> `Database::catalog` -> [`TableHandle::schema`], and the two chains
+//! overlap: a writer holding `index_maintenance_lock` descends into `catalog_persist_lock` when
+//! a root change makes it persist the catalog, while DDL holds `catalog_persist_lock` and
+//! descends into the SMO locks. That is not a cycle because every `catalog_persist_lock` holder
+//! that touches an SMO lock also holds `checkpoint_gate.write()`, which excludes all writers
+//! and vacuum outright. The one holder that does not — `alter_table_add_column` — never takes
+//! `index_maintenance_lock`, `unique_lock` or any SMO lock. Preserve both properties when
+//! adding a DDL path.
 
 use std::collections::HashSet;
 use std::ops::Range;
@@ -30,10 +45,29 @@ pub struct TableHandle {
     pub root_page_id: AtomicU32,
     pub next_row_id: AtomicU64,
     pub avg_varlen_budget: u32,
+    /// Spans a base-row mutation and the secondary index maintenance that belongs to it.
+    ///
+    /// Indexed writers hold it **shared** for that whole span; `VACUUM` holds it
+    /// **exclusively** across its liveness decision and the prune that acts on it. Without
+    /// that exclusion a writer can revive a `(key, RowId)` pair between the two: its
+    /// `index_insert` finds the still-present stale entry and reports an idempotent no-op,
+    /// and the prune then deletes an entry that has become live again. The resulting missing
+    /// candidate is unrecoverable — MVCC recheck can discard a surplus candidate but cannot
+    /// reconstruct an absent one — and it also lets a second row pass `UNIQUE` validation.
+    ///
+    /// Acquired before any `smo_lock` or page latch (see the module's lock order). Writers
+    /// take it shared so they still run concurrently with each other; `unique_lock` remains
+    /// responsible for serializing uniqueness validation.
+    pub index_maintenance_lock: RwLock<()>,
     pub unique_lock: Mutex<()>,
     pub smo_lock: RwLock<()>,
     structure_failed: AtomicBool,
+    #[cfg(test)]
+    pub(crate) test_split_snapshot_hook: Mutex<Option<SplitSnapshotHook>>,
 }
+
+#[cfg(test)]
+type SplitSnapshotHook = Box<dyn FnOnce(PageId) + Send>;
 
 impl TableHandle {
     pub fn new(
@@ -49,9 +83,12 @@ impl TableHandle {
             root_page_id: AtomicU32::new(root_page_id.0),
             next_row_id: AtomicU64::new(next_row_id.0.max(1)),
             avg_varlen_budget,
+            index_maintenance_lock: RwLock::new(()),
             unique_lock: Mutex::new(()),
             smo_lock: RwLock::new(()),
             structure_failed: AtomicBool::new(false),
+            #[cfg(test)]
+            test_split_snapshot_hook: Mutex::new(None),
         }
     }
 
@@ -361,6 +398,17 @@ pub(crate) fn check_row_unique_conflict(
 
 /// Return `true` iff `row_id` currently has at least one occupied slot on its PAX leaf
 /// whose projected `column_indices` encode to `target_prefix`. Used by secondary index `VACUUM`.
+///
+/// Deliberately ignores `xmin`/`xmax` visibility: any occupied slot carrying the prefix keeps
+/// the entry alive, which is what lets a concurrent or uncommitted writer be safe.
+///
+/// **Invariant this rests on:** a base-row mutation that runs *outside*
+/// [`TableHandle::index_maintenance_lock`] may only ever remove prefixes from a `RowId`, never
+/// add one. `add_weight`, `delete` and transaction undo all satisfy it — they mark, clear or
+/// re-write a slot with the values it already had — which is why they need no exclusion. Only
+/// `insert` and `update` can introduce a prefix, and both hold the lock shared. A new or
+/// changed mutation path that can make this function's answer flip `false -> true` must take
+/// the lock too, or `VACUUM` can prune an entry that became live again.
 pub(crate) fn row_has_live_key(
     bp: &BufferPool,
     table: &TableHandle,
@@ -625,9 +673,11 @@ fn insert_row_under_smo_write(
 
         // Step 2: Leaf is still full after vacuum/compaction -> split the PAX leaf page!
         let right_page_id = bp.disk().allocate_page()?;
+        // The hint sweeper does not take the SMO lock. Keep these leaf latches from snapshot
+        // through installation so a late hint stamp cannot be overwritten by a stale image.
+        let mut left_guard = bp.fetch_write(leaf_id)?;
         let (split_key, left_buf, right_buf, old_next_leaf) = {
-            let guard = bp.fetch_read(leaf_id)?;
-            let leaf = PaxLeafRef::new(&guard)?;
+            let leaf = PaxLeafRef::new(&left_guard)?;
             let old_next = leaf.next_leaf();
             let (sk, lb, rb) =
                 leaf.split(schema, right_page_id, table.avg_varlen_budget, row_id, Lsn::ZERO)?;
@@ -635,14 +685,22 @@ fn insert_row_under_smo_write(
         };
 
         let mut pages = vec![(leaf_id, left_buf), (right_page_id, right_buf)];
-        if !old_next_leaf.is_none() {
-            let guard = bp.fetch_read(old_next_leaf)?;
-            let mut next = PageBuf::from_bytes(&guard);
+        let mut next_guard = if old_next_leaf.is_none() {
+            None
+        } else {
+            Some(bp.fetch_write(old_next_leaf)?)
+        };
+        if let Some(guard) = &next_guard {
+            let mut next = PageBuf::from_bytes(guard);
             next.with_mut(|buf| -> Result<()> {
                 PaxLeafMut::open(buf)?.set_prev_leaf(right_page_id);
                 Ok(())
             })?;
             pages.push((old_next_leaf, next));
+        }
+        #[cfg(test)]
+        if let Some(hook) = table.test_split_snapshot_hook.lock().unwrap().take() {
+            hook(leaf_id);
         }
 
         let new_root = plan_parent_insert(
@@ -667,7 +725,11 @@ fn insert_row_under_smo_write(
                 PageHeader::write_lsn(bytes, split_lsn);
                 stamp_page_checksum(bytes);
             });
-            if let Err(err) = bp.replace_page(page_id, buf, split_lsn) {
+            if page_id == leaf_id {
+                left_guard.replace_buf(buf, split_lsn);
+            } else if page_id == old_next_leaf {
+                next_guard.as_mut().unwrap().replace_buf(buf, split_lsn);
+            } else if let Err(err) = bp.replace_page(page_id, buf, split_lsn) {
                 table.structure_failed.store(true, Ordering::Release);
                 return Err(err);
             }

@@ -1,0 +1,4 @@
+failed build Err(UniqueViolation { index: "bad", table: "t" })
+new index IndexId(1)
+before reopen lookup Ok([RowId(43)])
+after reopen lookup: Err(CorruptPage { page_id: PageId(13), reason: "unexpected page type Free in secondary index descent" })
