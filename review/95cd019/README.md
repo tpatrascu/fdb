@@ -1,10 +1,12 @@
 # Code Review: Commit `95cd019` (Background & Quiet-Read Hint-Bit Sweeper)
 
+Remediation is tracked in [REMEDIATION_PROGRESS.md](REMEDIATION_PROGRESS.md), including integrated fixes and validation results. The findings and statuses below describe the original audit baseline.
+
 - **Reviewed commit**: `95cd0195853e3c3f59cb31d629d2f93cc776f63e` (`implement Background & Quiet-Read Hint-Bit Sweeper`)
 - **Verdict**: Changes required — **9 findings** (**1 Critical, 2 High, 5 Medium, 1 Low**); 7 remain unaddressed on `HEAD` (`1b27466`).
 - **Application code modified**: None (audit only).
 
-Start with [REPORT.md](REPORT.md) for full technical descriptions, root-cause traces, reproduction steps, observed verification results from a detached checkout of `95cd0195853e3c3f59cb31d629d2f93cc776f63e`, and recommended fixes.
+Start with [REPORT.md](REPORT.md) for full technical descriptions, root-cause traces, reproduction steps, observed verification results from a detached checkout of `95cd0195853e3c3f59cb31d629d2f93cc776f63e`, and recommended fixes. Additional lower-severity edge cases and latent API hazards are recorded in [SUPPLEMENTAL_NOTES.md](SUPPLEMENTAL_NOTES.md).
 
 ## Finding Index
 
