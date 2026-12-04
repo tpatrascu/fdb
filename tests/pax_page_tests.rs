@@ -249,7 +249,13 @@ fn overflow_values_compaction_and_splits_end_to_end() {
         let batches = txn.scan_all_arrow(tid, None).unwrap();
         let total_visible: usize = batches.iter().map(|b| b.visible_count()).sum();
         assert_eq!(total_visible, 400);
-        assert!(batches.len() > 1, "expected multiple PAX leaves after splits");
+        assert!(
+            db.split_table_morsels(tid, RowId(0)..RowId(u64::MAX), 1)
+                .unwrap()
+                .est_leaf_count
+                > 1,
+            "expected multiple PAX leaves after splits"
+        );
         for b in &batches {
             let dense = b.filter_visible().unwrap();
             for col in dense.columns() {

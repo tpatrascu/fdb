@@ -13,10 +13,10 @@ use std::time::Duration;
 use arrow_array::{Int64Array, RecordBatch};
 
 use crate::btree::{
-    TableHandle, UniqueCheckOutcome, VacuumStats, add_weight, check_row_unique_conflict,
-    collect_leaves_in_range, collect_table_pages, delete_row, init_empty_table_root, insert_row,
-    point_get, point_get_with_sweeper, row_has_live_key, sweep_table_hints, undo_row, update_row,
-    vacuum_table_with_sweeper,
+    TableHandle, TableMorselPlan, UniqueCheckOutcome, VacuumStats, add_weight,
+    check_row_unique_conflict, collect_leaves_in_range, collect_table_pages, delete_row,
+    init_empty_table_root, insert_row, point_get, point_get_with_sweeper, row_has_live_key,
+    split_table_morsels, sweep_table_hints, undo_row, update_row, vacuum_table_with_sweeper,
 };
 use crate::dbsp::operator::AggSpec;
 use crate::dbsp::view::{
@@ -25,8 +25,8 @@ use crate::dbsp::view::{
 use crate::dbsp::zset::ArrowZSetBatch;
 use crate::error::{Error, Result};
 use crate::exec::{
-    ArrowPaxBatch, ColumnPredicate, diff_zset_batches, scan_arrow_batches_streaming_with_sweeper,
-    scan_arrow_batches_with_sweeper,
+    ArrowPaxBatch, ColumnPredicate, PaxScanConfig, diff_zset_batches,
+    scan_arrow_batches_streaming_with_sweeper, scan_arrow_batches_with_sweeper,
 };
 use crate::index::key::{
     decode_entry_row_id, encode_index_entry, encode_key_prefix, encode_row_index_entry,
@@ -71,6 +71,8 @@ pub struct DbConfig {
     pub hint_sweeper: HintSweeperConfig,
     /// Configuration for epoch-based WAL group commit batching when `sync_on_commit` is enabled.
     pub group_commit: GroupCommitConfig,
+    /// Configuration for chunked, coalesced PAX scans.
+    pub scan: PaxScanConfig,
 }
 
 impl Default for DbConfig {
@@ -82,6 +84,7 @@ impl Default for DbConfig {
             sync_on_commit: true,
             hint_sweeper: HintSweeperConfig::default(),
             group_commit: GroupCommitConfig::default(),
+            scan: PaxScanConfig::default(),
         }
     }
 }
@@ -331,6 +334,18 @@ impl Database {
 
     pub fn wal_stats(&self) -> WalStats {
         self.wal.stats()
+    }
+
+    /// Partition `range` on `table_id` into disjoint `RowId` morsels by walking strictly internal
+    /// B+ tree nodes (zero leaf I/O for trees of height >= 2), along with size estimates.
+    pub fn split_table_morsels(
+        &self,
+        table_id: TableId,
+        range: Range<RowId>,
+        target_morsels: usize,
+    ) -> Result<TableMorselPlan> {
+        let handle = self.get_table_handle(table_id)?;
+        split_table_morsels(&self.bp, &handle, range, target_morsels)
     }
 
     pub fn stats(&self) -> DatabaseStats {
@@ -1260,6 +1275,7 @@ impl Database {
             // Caller already holds checkpoint_gate and may hold commit_ddl_gate.
             // Avoid recursive gate acquisition and inline write latches here.
             None,
+            self.config.scan,
         )?;
 
         let mut out = Vec::with_capacity(batches.len());
@@ -2296,6 +2312,7 @@ impl TxnState {
             include_weight,
             &self.snapshot,
             Some(&db.hint_sweeper),
+            db.config.scan,
         )
     }
 
@@ -2322,6 +2339,7 @@ impl TxnState {
             include_weight,
             &self.snapshot,
             Some(&db.hint_sweeper),
+            db.config.scan,
             on_batch,
         )
     }
@@ -3748,7 +3766,12 @@ mod tests {
         let before = db.stats();
         let reader = db.begin_txn();
         let batches = reader.scan_all_arrow(tid, None).unwrap();
-        assert_eq!(batches.len(), 2);
+        assert_eq!(
+            db.split_table_morsels(tid, RowId(0)..RowId(u64::MAX), 1)
+                .unwrap()
+                .est_leaf_count,
+            2
+        );
         assert_eq!(batches.iter().map(|b| b.visible_count()).sum::<usize>(), 14);
         let after = db.stats();
         assert_eq!(

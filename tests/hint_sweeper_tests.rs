@@ -132,13 +132,17 @@ fn quiet_read_lazily_stamps_hints_with_zero_cow_clones() {
     let cow_before = db.stats().buffer_pool.cow_clones;
 
     // 1st scan: takes slow path and lazily stamps quiet leaves in-place after dropping page_buf.
-    let leaves_count = {
+    let leaves_count = db
+        .split_table_morsels(tid, RowId(0)..RowId(u64::MAX), 1)
+        .unwrap()
+        .est_leaf_count as u64;
+    assert!(leaves_count > 1);
+    {
         let txn = db.begin_txn();
         let batches = txn.scan_all_arrow(tid, None).unwrap();
         let total: usize = batches.iter().map(|b| b.visible_count()).sum();
         assert_eq!(total, 300);
-        batches.len() as u64
-    };
+    }
     let after_first = db.stats();
     assert_eq!(after_first.buffer_pool.cow_clones, cow_before);
     assert_eq!(

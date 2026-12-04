@@ -148,6 +148,10 @@ fn weighted_join_seed_consolidates_opposing_weights_across_pages() {
     let dir = test_dir("join_seed_across_pages");
     let config = DbConfig {
         page_size: 8192,
+        scan: fdb::PaxScanConfig {
+            target_batch_size: 256,
+            ..Default::default()
+        },
         ..Default::default()
     };
     let db = Database::open(&dir, config.clone()).unwrap();

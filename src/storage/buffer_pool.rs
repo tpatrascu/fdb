@@ -12,7 +12,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, Condvar, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use arrow_buffer::Buffer;
 
@@ -26,6 +26,23 @@ use crate::wal::manager::WalManager;
 use crate::wal::record::WalRecord;
 
 const INVALID_PAGE_RAW: u32 = u32::MAX;
+
+/// Eviction-policy hint for buffer pool page fetches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FetchHint {
+    /// Normal OLTP / point / internal-node / write access: marks frame hot (`ref_bit = true`).
+    Oltp,
+    /// Bulk OLAP / sequential leaf scan: uses a bounded reuse ring to preserve hot OLTP pages.
+    BulkScan,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FrameState {
+    Free,
+    Ready,
+    Evicting { seq: u64 },
+    Loading,
+}
 
 struct Frame {
     data: RwLock<PageBuf>,
@@ -52,7 +69,11 @@ impl Frame {
 struct PoolState {
     page_table: HashMap<PageId, usize>,
     free_frames: Vec<usize>,
+    frame_states: Vec<FrameState>,
     clock_hand: usize,
+    bulk_ring: Vec<usize>,
+    bulk_hand: usize,
+    next_evict_seq: u64,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -72,6 +93,8 @@ pub struct BufferPool {
     wal: Arc<WalManager>,
     frames: Vec<Frame>,
     state: Mutex<PoolState>,
+    io_cv: Condvar,
+    bulk_ring_cap: usize,
     hits: AtomicU64,
     misses: AtomicU64,
     evictions: AtomicU64,
@@ -86,6 +109,7 @@ impl BufferPool {
         let page_size = disk.page_size();
         let frames = (0..cap).map(|_| Frame::new(page_size)).collect();
         let free_frames = (0..cap).rev().collect();
+        let bulk_ring_cap = (cap / 8).max(2);
         Self {
             disk,
             wal,
@@ -93,8 +117,14 @@ impl BufferPool {
             state: Mutex::new(PoolState {
                 page_table: HashMap::with_capacity(cap),
                 free_frames,
+                frame_states: vec![FrameState::Free; cap],
                 clock_hand: 0,
+                bulk_ring: Vec::with_capacity(bulk_ring_cap),
+                bulk_hand: 0,
+                next_evict_seq: 1,
             }),
+            io_cv: Condvar::new(),
+            bulk_ring_cap,
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             evictions: AtomicU64::new(0),
@@ -133,30 +163,147 @@ impl BufferPool {
         }
     }
 
-    /// Pin a frame containing `page_id` (loading from disk on miss).
-    fn pin_frame(&self, page_id: PageId, load_from_disk: bool) -> Result<usize> {
-        let mut st = self.state.lock().unwrap();
-        if let Some(&fid) = st.page_table.get(&page_id) {
-            self.frames[fid].pin_count.fetch_add(1, Ordering::AcqRel);
-            self.frames[fid].ref_bit.store(true, Ordering::Release);
-            self.hits.fetch_add(1, Ordering::Relaxed);
-            return Ok(fid);
+    /// Pin a frame containing `page_id` (loading from disk on miss without holding `PoolState`
+    /// across victim write-back or `disk.read_page`).
+    fn pin_frame(&self, page_id: PageId, load_from_disk: bool, hint: FetchHint) -> Result<usize> {
+        enum PinAction {
+            Hit(usize),
+            Evict { fid: usize, old_pid: PageId },
+            Load { fid: usize },
         }
 
-        self.misses.fetch_add(1, Ordering::Relaxed);
-        let fid = self.acquire_victim_frame(&mut st)?;
+        loop {
+            let action = {
+                let mut st = self.state.lock().unwrap();
+                if let Some(&fid) = st.page_table.get(&page_id) {
+                    match st.frame_states[fid] {
+                        FrameState::Ready => {
+                            self.frames[fid].pin_count.fetch_add(1, Ordering::AcqRel);
+                            if hint == FetchHint::Oltp {
+                                self.frames[fid].ref_bit.store(true, Ordering::Release);
+                            }
+                            self.hits.fetch_add(1, Ordering::Relaxed);
+                            PinAction::Hit(fid)
+                        }
+                        FrameState::Loading | FrameState::Evicting { .. } => {
+                            let _st = self.io_cv.wait(st).unwrap();
+                            continue;
+                        }
+                        FrameState::Free => {
+                            unreachable!("resident page_table entry cannot have FrameState::Free")
+                        }
+                    }
+                } else {
+                    let fid = self.acquire_victim_frame_with_hint(&mut st, hint)?;
+                    let old_pid_raw = self.frames[fid].page_id.load(Ordering::Acquire);
+                    if old_pid_raw != INVALID_PAGE_RAW {
+                        let old_pid = PageId(old_pid_raw);
+                        if self.frames[fid].dirty.load(Ordering::Acquire) {
+                            // Keep `old_pid` mapped under `Evicting` while flushing so concurrent
+                            // readers never read stale disk bytes before write-back finishes.
+                            let seq = st.next_evict_seq;
+                            st.next_evict_seq = st.next_evict_seq.wrapping_add(1);
+                            self.frames[fid].pin_count.store(1, Ordering::Release);
+                            st.frame_states[fid] = FrameState::Evicting { seq };
+                            PinAction::Evict { fid, old_pid }
+                        } else {
+                            // Clean victim: retire `old_pid` and reserve `fid` as `Loading(page_id)`.
+                            st.page_table.remove(&old_pid);
+                            self.evictions.fetch_add(1, Ordering::Relaxed);
+                            self.misses.fetch_add(1, Ordering::Relaxed);
+                            self.frames[fid]
+                                .page_id
+                                .store(INVALID_PAGE_RAW, Ordering::Release);
+                            self.frames[fid].pin_count.store(1, Ordering::Release);
+                            st.frame_states[fid] = FrameState::Loading;
+                            st.page_table.insert(page_id, fid);
+                            PinAction::Load { fid }
+                        }
+                    } else {
+                        self.misses.fetch_add(1, Ordering::Relaxed);
+                        self.frames[fid]
+                            .page_id
+                            .store(INVALID_PAGE_RAW, Ordering::Release);
+                        self.frames[fid].pin_count.store(1, Ordering::Release);
+                        st.frame_states[fid] = FrameState::Loading;
+                        st.page_table.insert(page_id, fid);
+                        PinAction::Load { fid }
+                    }
+                }
+            };
 
-        // Evict old resident if any (flush dirty page under WAL-before-data rule).
-        let old_pid_raw = self.frames[fid].page_id.load(Ordering::Acquire);
-        if old_pid_raw != INVALID_PAGE_RAW {
-            let old_pid = PageId(old_pid_raw);
-            self.flush_victim(fid, old_pid)?;
-            st.page_table.remove(&old_pid);
-            self.evictions.fetch_add(1, Ordering::Relaxed);
+            match action {
+                PinAction::Hit(fid) => return Ok(fid),
+                PinAction::Evict { fid, old_pid } => {
+                    if let Err(err) = self.flush_victim(fid, old_pid) {
+                        let mut st = self.state.lock().unwrap();
+                        st.frame_states[fid] = FrameState::Ready;
+                        self.frames[fid].pin_count.store(0, Ordering::Release);
+                        self.io_cv.notify_all();
+                        return Err(err);
+                    }
+                    let should_load = {
+                        let mut st = self.state.lock().unwrap();
+                        st.page_table.remove(&old_pid);
+                        self.evictions.fetch_add(1, Ordering::Relaxed);
+                        if st.page_table.contains_key(&page_id) {
+                            // Another thread loaded `page_id` while we flushed `old_pid`.
+                            let frame = &self.frames[fid];
+                            frame.page_id.store(INVALID_PAGE_RAW, Ordering::Release);
+                            frame.dirty.store(false, Ordering::Release);
+                            frame.pin_count.store(0, Ordering::Release);
+                            st.frame_states[fid] = FrameState::Free;
+                            st.bulk_ring.retain(|&x| x != fid);
+                            st.free_frames.push(fid);
+                            self.io_cv.notify_all();
+                            false
+                        } else {
+                            self.misses.fetch_add(1, Ordering::Relaxed);
+                            self.frames[fid]
+                                .page_id
+                                .store(INVALID_PAGE_RAW, Ordering::Release);
+                            st.frame_states[fid] = FrameState::Loading;
+                            st.page_table.insert(page_id, fid);
+                            self.io_cv.notify_all();
+                            true
+                        }
+                    };
+                    if !should_load {
+                        continue;
+                    }
+                    return self.finish_loading_frame(fid, page_id, load_from_disk, hint);
+                }
+                PinAction::Load { fid } => {
+                    return self.finish_loading_frame(fid, page_id, load_from_disk, hint);
+                }
+            }
         }
+    }
 
+    fn finish_loading_frame(
+        &self,
+        fid: usize,
+        page_id: PageId,
+        load_from_disk: bool,
+        hint: FetchHint,
+    ) -> Result<usize> {
         let loaded = if load_from_disk {
-            self.disk.read_page(page_id)?
+            match self.disk.read_page(page_id) {
+                Ok(buf) => buf,
+                Err(err) => {
+                    let mut st = self.state.lock().unwrap();
+                    st.page_table.remove(&page_id);
+                    let frame = &self.frames[fid];
+                    frame.page_id.store(INVALID_PAGE_RAW, Ordering::Release);
+                    frame.dirty.store(false, Ordering::Release);
+                    frame.pin_count.store(0, Ordering::Release);
+                    st.frame_states[fid] = FrameState::Free;
+                    st.bulk_ring.retain(|&x| x != fid);
+                    st.free_frames.push(fid);
+                    self.io_cv.notify_all();
+                    return Err(err);
+                }
+            }
         } else {
             PageBuf::new(self.disk.page_size())
         };
@@ -167,34 +314,95 @@ impl BufferPool {
         };
 
         let frame = &self.frames[fid];
-        let mut data = frame.data.write().unwrap();
-        *data = loaded;
-        // Flush-all snapshots can outlive an eviction. Publish the contents
-        // and frame identity under the same latch used to recheck those snapshots.
-        frame.page_id.store(page_id.0, Ordering::Release);
-        frame.pin_count.store(1, Ordering::Release);
-        frame.dirty.store(!load_from_disk, Ordering::Release);
-        frame.ref_bit.store(true, Ordering::Release);
-        frame.lsn.store(lsn.0, Ordering::Release);
-        st.page_table.insert(page_id, fid);
+        {
+            let mut data = frame.data.write().unwrap();
+            *data = loaded;
+            // Flush-all snapshots and unpinned hint stamps can outlive a clean eviction choice.
+            // Publish the contents and frame identity under the same latch so any in-flight
+            // quiet stamp finishes before metadata is overwritten.
+            frame.dirty.store(!load_from_disk, Ordering::Release);
+            frame.lsn.store(lsn.0, Ordering::Release);
+            frame.page_id.store(page_id.0, Ordering::Release);
+        }
 
+        let mut st = self.state.lock().unwrap();
+        frame
+            .ref_bit
+            .store(hint == FetchHint::Oltp, Ordering::Release);
+        st.frame_states[fid] = FrameState::Ready;
+        self.io_cv.notify_all();
         Ok(fid)
     }
 
     fn flush_victim(&self, fid: usize, page_id: PageId) -> Result<()> {
         let frame = &self.frames[fid];
-        // The pool state lock prevents new hint latches while choosing and
-        // replacing a victim. An in-flight stamp on an initially clean frame
-        // can be discarded with the old buffer. A dirty victim is written
-        // only after acquiring its latch and observing its WAL watermark.
+        // The pool state transition to `Evicting` prevents new pins or hint latches
+        // while flushing. Re-check `dirty` under the exclusive frame latch in case
+        // `flush_all` flushed this page first.
         if frame.dirty.load(Ordering::Acquire) {
             let mut page = frame.data.write().unwrap();
-            self.wal
-                .sync_up_to(Lsn(frame.lsn.load(Ordering::Acquire)))?;
-            self.disk.write_page(page_id, &mut page)?;
-            frame.dirty.store(false, Ordering::Release);
+            if frame.dirty.load(Ordering::Acquire) {
+                self.wal
+                    .sync_up_to(Lsn(frame.lsn.load(Ordering::Acquire)))?;
+                self.disk.write_page(page_id, &mut page)?;
+                frame.dirty.store(false, Ordering::Release);
+            }
         }
         Ok(())
+    }
+
+    fn acquire_victim_frame_with_hint(
+        &self,
+        st: &mut PoolState,
+        hint: FetchHint,
+    ) -> Result<usize> {
+        if hint == FetchHint::Oltp {
+            return self.acquire_victim_frame(st);
+        }
+
+        // BulkScan: consume genuinely free frames first (zero OLTP eviction).
+        if let Some(fid) = st.free_frames.pop() {
+            if st.bulk_ring.len() < self.bulk_ring_cap && !st.bulk_ring.contains(&fid) {
+                st.bulk_ring.push(fid);
+            }
+            return Ok(fid);
+        }
+
+        // Reuse an unpinned cold frame from the bounded bulk ring without advancing
+        // `clock_hand` across hot OLTP pages.
+        let mut checked = 0usize;
+        while !st.bulk_ring.is_empty() && checked < st.bulk_ring.len() {
+            let idx = st.bulk_hand % st.bulk_ring.len();
+            let fid = st.bulk_ring[idx];
+            if st.frame_states[fid] == FrameState::Free {
+                st.bulk_ring.swap_remove(idx);
+                continue;
+            }
+            // If OLTP promoted this ring frame, graduate it out of the bulk ring.
+            if self.frames[fid].ref_bit.load(Ordering::Acquire) {
+                st.bulk_ring.swap_remove(idx);
+                continue;
+            }
+            st.bulk_hand = (idx + 1) % st.bulk_ring.len();
+            checked += 1;
+            if st.frame_states[fid] == FrameState::Ready
+                && self.frames[fid].pin_count.load(Ordering::Acquire) == 0
+            {
+                return Ok(fid);
+            }
+        }
+
+        // Ring has room to grow up to `bulk_ring_cap`: claim one victim via Clock-Sweep.
+        if st.bulk_ring.len() < self.bulk_ring_cap {
+            let fid = self.acquire_victim_frame(st)?;
+            if !st.bulk_ring.contains(&fid) {
+                st.bulk_ring.push(fid);
+            }
+            return Ok(fid);
+        }
+
+        // Fallback when all ring frames are concurrently pinned by active scanners.
+        self.acquire_victim_frame(st)
     }
 
     fn acquire_victim_frame(&self, st: &mut PoolState) -> Result<usize> {
@@ -206,7 +414,9 @@ impl BufferPool {
         for _ in 0..(2 * n) {
             let fid = st.clock_hand;
             st.clock_hand = (st.clock_hand + 1) % n;
-            if self.frames[fid].pin_count.load(Ordering::Acquire) == 0 {
+            if st.frame_states[fid] == FrameState::Ready
+                && self.frames[fid].pin_count.load(Ordering::Acquire) == 0
+            {
                 if self.frames[fid].ref_bit.swap(false, Ordering::AcqRel) {
                     continue;
                 }
@@ -216,9 +426,18 @@ impl BufferPool {
         Err(Error::BufferPoolFull)
     }
 
-    /// Pin and acquire a shared read latch on `page_id`.
+    /// Pin and acquire a shared read latch on `page_id` using the default `FetchHint::Oltp`.
     pub fn fetch_read(&self, page_id: PageId) -> Result<PageReadGuard<'_>> {
-        let fid = self.pin_frame(page_id, true)?;
+        self.fetch_read_with_hint(page_id, FetchHint::Oltp)
+    }
+
+    /// Pin and acquire a shared read latch on `page_id` with an explicit eviction hint.
+    pub fn fetch_read_with_hint(
+        &self,
+        page_id: PageId,
+        hint: FetchHint,
+    ) -> Result<PageReadGuard<'_>> {
+        let fid = self.pin_frame(page_id, true, hint)?;
         let guard = self.frames[fid].data.read().unwrap();
         Ok(PageReadGuard {
             pool: self,
@@ -230,7 +449,16 @@ impl BufferPool {
     /// Wait-free Arrow snapshot: briefly acquires the shared latch, clones the 64-byte aligned
     /// `arrow_buffer::Buffer` in O(1), and immediately releases the latch and pin.
     pub fn fetch_arrow_snapshot(&self, page_id: PageId) -> Result<Buffer> {
-        let guard = self.fetch_read(page_id)?;
+        self.fetch_arrow_snapshot_with_hint(page_id, FetchHint::Oltp)
+    }
+
+    /// Wait-free Arrow snapshot with an explicit eviction hint (e.g., `FetchHint::BulkScan`).
+    pub fn fetch_arrow_snapshot_with_hint(
+        &self,
+        page_id: PageId,
+        hint: FetchHint,
+    ) -> Result<Buffer> {
+        let guard = self.fetch_read_with_hint(page_id, hint)?;
         let buf = guard.arrow_buffer();
         self.arrow_snapshots.fetch_add(1, Ordering::Relaxed);
         Ok(buf)
@@ -238,7 +466,7 @@ impl BufferPool {
 
     /// Pin and acquire an exclusive write latch on `page_id`.
     pub fn fetch_write(&self, page_id: PageId) -> Result<PageWriteGuard<'_>> {
-        let fid = self.pin_frame(page_id, true)?;
+        let fid = self.pin_frame(page_id, true, FetchHint::Oltp)?;
         let guard = self.frames[fid].data.write().unwrap();
         Ok(PageWriteGuard {
             pool: self,
@@ -287,6 +515,9 @@ impl BufferPool {
     ) -> Option<PageWriteGuard<'_>> {
         let st = self.state.try_lock().ok()?;
         let &fid = st.page_table.get(&page_id)?;
+        if st.frame_states[fid] != FrameState::Ready {
+            return None;
+        }
         let frame = &self.frames[fid];
         if frame.pin_count.load(Ordering::Acquire) != 0 {
             return None;
@@ -359,7 +590,7 @@ impl BufferPool {
 
     /// Allocate a brand-new page in the buffer pool (without reading from disk).
     pub fn new_page(&self, page_id: PageId) -> Result<PageWriteGuard<'_>> {
-        let fid = self.pin_frame(page_id, false)?;
+        let fid = self.pin_frame(page_id, false, FetchHint::Oltp)?;
         let guard = self.frames[fid].data.write().unwrap();
         self.frames[fid].dirty.store(true, Ordering::Release);
         Ok(PageWriteGuard {
@@ -372,58 +603,168 @@ impl BufferPool {
 
     /// Replace a page's entire Arrow-backed `PageBuf` (e.g. after compaction or leaf split).
     pub fn replace_page(&self, page_id: PageId, new_buf: PageBuf, lsn: Lsn) -> Result<()> {
-        let fid = {
-            let mut st = self.state.lock().unwrap();
-            if let Some(&existing) = st.page_table.get(&page_id) {
-                self.frames[existing].pin_count.fetch_add(1, Ordering::AcqRel);
-                self.frames[existing].ref_bit.store(true, Ordering::Release);
-                existing
-            } else {
-                let fid = match self.acquire_victim_frame(&mut st) {
-                    Ok(fid) => fid,
-                    Err(Error::BufferPoolFull) => {
-                        // This page is not resident. Write through without waiting for a frame.
-                        self.wal.sync_up_to(lsn)?;
-                        self.disk.write_page_prechecksummed(page_id, &new_buf)?;
-                        return Ok(());
-                    }
-                    Err(err) => return Err(err),
-                };
-                let frame = &self.frames[fid];
-                let old_pid_raw = frame.page_id.load(Ordering::Acquire);
-                if old_pid_raw != INVALID_PAGE_RAW {
-                    let old_pid = PageId(old_pid_raw);
-                    self.flush_victim(fid, old_pid)?;
-                    st.page_table.remove(&old_pid);
-                    self.evictions.fetch_add(1, Ordering::Relaxed);
-                }
-                let mut data = frame.data.write().unwrap();
-                *data = new_buf;
-                frame.lsn.store(lsn.0, Ordering::Release);
-                frame.dirty.store(true, Ordering::Release);
-                frame.page_id.store(page_id.0, Ordering::Release);
-                frame.ref_bit.store(true, Ordering::Release);
-                st.page_table.insert(page_id, fid);
-                return Ok(());
-            }
-        };
-
-        {
-            let frame = &self.frames[fid];
-            let mut guard = frame.data.write().unwrap();
-            *guard = new_buf;
-            frame.lsn.fetch_max(lsn.0, Ordering::AcqRel);
-            frame.dirty.store(true, Ordering::Release);
+        enum ReplaceAction {
+            Existing(usize),
+            WriteThrough,
+            Evict { fid: usize, old_pid: PageId },
+            Install(usize),
         }
-        self.frames[fid].pin_count.fetch_sub(1, Ordering::AcqRel);
-        Ok(())
+
+        loop {
+            let action = {
+                let mut st = self.state.lock().unwrap();
+                if let Some(&existing) = st.page_table.get(&page_id) {
+                    match st.frame_states[existing] {
+                        FrameState::Ready => {
+                            self.frames[existing]
+                                .pin_count
+                                .fetch_add(1, Ordering::AcqRel);
+                            self.frames[existing].ref_bit.store(true, Ordering::Release);
+                            ReplaceAction::Existing(existing)
+                        }
+                        FrameState::Loading | FrameState::Evicting { .. } => {
+                            let _st = self.io_cv.wait(st).unwrap();
+                            continue;
+                        }
+                        FrameState::Free => {
+                            unreachable!("resident page_table entry cannot have FrameState::Free")
+                        }
+                    }
+                } else {
+                    match self.acquire_victim_frame(&mut st) {
+                        Ok(fid) => {
+                            let frame = &self.frames[fid];
+                            let old_pid_raw = frame.page_id.load(Ordering::Acquire);
+                            if old_pid_raw != INVALID_PAGE_RAW {
+                                let old_pid = PageId(old_pid_raw);
+                                if frame.dirty.load(Ordering::Acquire) {
+                                    let seq = st.next_evict_seq;
+                                    st.next_evict_seq = st.next_evict_seq.wrapping_add(1);
+                                    frame.pin_count.store(1, Ordering::Release);
+                                    st.frame_states[fid] = FrameState::Evicting { seq };
+                                    ReplaceAction::Evict { fid, old_pid }
+                                } else {
+                                    st.page_table.remove(&old_pid);
+                                    self.evictions.fetch_add(1, Ordering::Relaxed);
+                                    frame.page_id.store(INVALID_PAGE_RAW, Ordering::Release);
+                                    frame.pin_count.store(1, Ordering::Release);
+                                    st.frame_states[fid] = FrameState::Loading;
+                                    st.page_table.insert(page_id, fid);
+                                    ReplaceAction::Install(fid)
+                                }
+                            } else {
+                                frame.page_id.store(INVALID_PAGE_RAW, Ordering::Release);
+                                frame.pin_count.store(1, Ordering::Release);
+                                st.frame_states[fid] = FrameState::Loading;
+                                st.page_table.insert(page_id, fid);
+                                ReplaceAction::Install(fid)
+                            }
+                        }
+                        Err(Error::BufferPoolFull) => ReplaceAction::WriteThrough,
+                        Err(err) => return Err(err),
+                    }
+                }
+            };
+
+            match action {
+                ReplaceAction::Existing(fid) => {
+                    {
+                        let frame = &self.frames[fid];
+                        let mut guard = frame.data.write().unwrap();
+                        *guard = new_buf;
+                        frame.lsn.fetch_max(lsn.0, Ordering::AcqRel);
+                        frame.dirty.store(true, Ordering::Release);
+                    }
+                    self.frames[fid].pin_count.fetch_sub(1, Ordering::AcqRel);
+                    return Ok(());
+                }
+                ReplaceAction::WriteThrough => {
+                    // This page is not resident. Write through without holding PoolState.
+                    self.wal.sync_up_to(lsn)?;
+                    self.disk.write_page_prechecksummed(page_id, &new_buf)?;
+                    return Ok(());
+                }
+                ReplaceAction::Evict { fid, old_pid } => {
+                    if let Err(err) = self.flush_victim(fid, old_pid) {
+                        let mut st = self.state.lock().unwrap();
+                        st.frame_states[fid] = FrameState::Ready;
+                        self.frames[fid].pin_count.store(0, Ordering::Release);
+                        self.io_cv.notify_all();
+                        return Err(err);
+                    }
+                    let can_install = {
+                        let mut st = self.state.lock().unwrap();
+                        st.page_table.remove(&old_pid);
+                        self.evictions.fetch_add(1, Ordering::Relaxed);
+                        if st.page_table.contains_key(&page_id) {
+                            let frame = &self.frames[fid];
+                            frame.page_id.store(INVALID_PAGE_RAW, Ordering::Release);
+                            frame.dirty.store(false, Ordering::Release);
+                            frame.pin_count.store(0, Ordering::Release);
+                            st.frame_states[fid] = FrameState::Free;
+                            st.bulk_ring.retain(|&x| x != fid);
+                            st.free_frames.push(fid);
+                            self.io_cv.notify_all();
+                            false
+                        } else {
+                            self.frames[fid]
+                                .page_id
+                                .store(INVALID_PAGE_RAW, Ordering::Release);
+                            st.frame_states[fid] = FrameState::Loading;
+                            st.page_table.insert(page_id, fid);
+                            self.io_cv.notify_all();
+                            true
+                        }
+                    };
+                    if !can_install {
+                        continue;
+                    }
+                    let frame = &self.frames[fid];
+                    {
+                        let mut data = frame.data.write().unwrap();
+                        *data = new_buf;
+                        frame.lsn.store(lsn.0, Ordering::Release);
+                        frame.dirty.store(true, Ordering::Release);
+                        frame.page_id.store(page_id.0, Ordering::Release);
+                    }
+                    let mut st = self.state.lock().unwrap();
+                    frame.ref_bit.store(true, Ordering::Release);
+                    st.frame_states[fid] = FrameState::Ready;
+                    frame.pin_count.fetch_sub(1, Ordering::AcqRel);
+                    self.io_cv.notify_all();
+                    return Ok(());
+                }
+                ReplaceAction::Install(fid) => {
+                    let frame = &self.frames[fid];
+                    {
+                        let mut data = frame.data.write().unwrap();
+                        *data = new_buf;
+                        frame.lsn.store(lsn.0, Ordering::Release);
+                        frame.dirty.store(true, Ordering::Release);
+                        frame.page_id.store(page_id.0, Ordering::Release);
+                    }
+                    let mut st = self.state.lock().unwrap();
+                    frame.ref_bit.store(true, Ordering::Release);
+                    st.frame_states[fid] = FrameState::Ready;
+                    frame.pin_count.fetch_sub(1, Ordering::AcqRel);
+                    self.io_cv.notify_all();
+                    return Ok(());
+                }
+            }
+        }
     }
 
     /// Flush all dirty pages in the buffer pool to `data.pax` (enforcing WAL-before-data) and fsync.
     pub fn flush_all(&self) -> Result<()> {
-        let entries: Vec<(PageId, usize)> = {
+        let (entries, target_evict_seq): (Vec<(PageId, usize)>, u64) = {
             let st = self.state.lock().unwrap();
-            st.page_table.iter().map(|(&p, &f)| (p, f)).collect()
+            let ready = st
+                .page_table
+                .iter()
+                .filter(|&(_, &f)| st.frame_states[f] == FrameState::Ready)
+                .map(|(&p, &f)| (p, f))
+                .collect();
+            (ready, st.next_evict_seq)
         };
 
         // First flush WAL up to the max LSN across all dirty frames.
@@ -455,6 +796,17 @@ impl BufferPool {
                     .sync_up_to(Lsn(self.frames[fid].lsn.load(Ordering::Acquire)))?;
                 self.disk.write_page(pid, &mut guard)?;
                 self.frames[fid].dirty.store(false, Ordering::Release);
+            }
+        }
+
+        // Wait for any dirty victim evictions that were already in flight when `flush_all`
+        // started so their `write_page` completes before `disk.sync()`.
+        {
+            let mut st = self.state.lock().unwrap();
+            while st.frame_states.iter().any(|s| {
+                matches!(s, FrameState::Evicting { seq } if seq.wrapping_sub(target_evict_seq) > (u64::MAX / 2))
+            }) {
+                st = self.io_cv.wait(st).unwrap();
             }
         }
 
@@ -585,6 +937,8 @@ impl BufferPool {
                 frame.page_id.store(INVALID_PAGE_RAW, Ordering::Release);
                 frame.dirty.store(false, Ordering::Release);
                 state.page_table.remove(&page_id);
+                state.frame_states[fid] = FrameState::Free;
+                state.bulk_ring.retain(|&x| x != fid);
                 state.free_frames.push(fid);
             } else {
                 self.disk.free_page(page_id, lsn)?;
@@ -1133,6 +1487,224 @@ mod tests {
         drop(pool);
         drop(wal);
         drop(disk);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn bulk_scan_hint_preserves_hot_oltp_working_set() {
+        let dir = std::env::temp_dir().join(format!("fdb_bulk_hint_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (disk, _) = DiskManager::open_or_create(dir.join("data.pax"), 8192).unwrap();
+        let disk = Arc::new(disk);
+        let wal = Arc::new(WalManager::open_or_create(dir.join("wal.log"), false).unwrap());
+        let pool = BufferPool::new(32, Arc::clone(&disk), Arc::clone(&wal));
+        let schema = test_leaf_schema();
+
+        let hot_pages: Vec<PageId> = (0..24)
+            .map(|_| init_empty_table_root(&pool, &schema, 32).unwrap())
+            .collect();
+        let cold_pages: Vec<PageId> = (0..80)
+            .map(|_| init_empty_table_root(&pool, &schema, 32).unwrap())
+            .collect();
+        pool.flush_all().unwrap();
+
+        // Warm the 24 hot OLTP pages (75% of the 32-frame pool).
+        for &pid in &hot_pages {
+            let _ = pool.fetch_read(pid).unwrap();
+        }
+        // Stream all 80 cold pages repeatedly with `FetchHint::BulkScan`.
+        for _ in 0..3 {
+            for &pid in &cold_pages {
+                let _ = pool
+                    .fetch_arrow_snapshot_with_hint(pid, FetchHint::BulkScan)
+                    .unwrap();
+            }
+        }
+
+        // Re-reading the entire hot OLTP working set must incur zero cache misses.
+        let before = pool.stats();
+        for &pid in &hot_pages {
+            let guard = pool.fetch_read(pid).unwrap();
+            assert_eq!(PageHeader::read_page_id(&guard), pid);
+        }
+        let after = pool.stats();
+        assert_eq!(
+            after.misses, before.misses,
+            "BulkScan evicted hot OLTP pages (misses increased from {} to {})",
+            before.misses, after.misses
+        );
+        assert_eq!(after.hits - before.hits, hot_pages.len() as u64);
+
+        drop(pool);
+        drop(wal);
+        drop(disk);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn concurrent_cold_misses_deduplicate_and_load_in_parallel() {
+        use std::sync::Barrier;
+        use std::thread;
+
+        let dir = std::env::temp_dir().join(format!("fdb_parallel_io_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (disk, _) = DiskManager::open_or_create(dir.join("data.pax"), 8192).unwrap();
+        let disk = Arc::new(disk);
+        let wal = Arc::new(WalManager::open_or_create(dir.join("wal.log"), false).unwrap());
+        let schema = test_leaf_schema();
+
+        let pages: Vec<PageId> = {
+            let seed_pool = BufferPool::new(32, Arc::clone(&disk), Arc::clone(&wal));
+            let pages: Vec<PageId> = (0..48)
+                .map(|_| init_empty_table_root(&seed_pool, &schema, 32).unwrap())
+                .collect();
+            seed_pool.flush_all().unwrap();
+            pages
+        };
+
+        // Fresh empty buffer pool so every page starts cold on disk.
+        let pool = Arc::new(BufferPool::new(24, Arc::clone(&disk), Arc::clone(&wal)));
+        let barrier = Arc::new(Barrier::new(8));
+        thread::scope(|scope| {
+            for worker in 0..8usize {
+                let pool = Arc::clone(&pool);
+                let barrier = Arc::clone(&barrier);
+                let pages = &pages;
+                scope.spawn(move || {
+                    barrier.wait();
+                    // All 8 workers race on the exact same cold page first (deduplication),
+                    // then read strided pages concurrently across evictions.
+                    let first = pool.fetch_read(pages[0]).unwrap();
+                    assert_eq!(PageHeader::read_page_id(&first), pages[0]);
+                    drop(first);
+
+                    for step in 0..96 {
+                        let pid = pages[(step * 5 + worker * 7) % pages.len()];
+                        let hint = if worker % 2 == 0 {
+                            FetchHint::Oltp
+                        } else {
+                            FetchHint::BulkScan
+                        };
+                        let buf = pool.fetch_arrow_snapshot_with_hint(pid, hint).unwrap();
+                        assert_eq!(PageHeader::read_page_id(&buf), pid);
+                    }
+                });
+            }
+        });
+
+        drop(pool);
+        drop(wal);
+        drop(disk);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn concurrent_dirty_eviction_never_exposes_stale_disk_bytes() {
+        use std::thread;
+
+        let dir = std::env::temp_dir().join(format!("fdb_dirty_evict_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (disk, _) = DiskManager::open_or_create(dir.join("data.pax"), 8192).unwrap();
+        let disk = Arc::new(disk);
+        let wal = Arc::new(WalManager::open_or_create(dir.join("wal.log"), false).unwrap());
+        let pool = Arc::new(BufferPool::new(16, Arc::clone(&disk), Arc::clone(&wal)));
+
+        // Allocate 36 overflow pages (more than 2x pool capacity) so evictions are constant.
+        let pages: Vec<PageId> = (0..36u64)
+            .map(|i| {
+                pool.write_overflow_chain(TableId(1), &i.to_le_bytes())
+                    .unwrap()
+            })
+            .collect();
+        pool.flush_all().unwrap();
+
+        thread::scope(|scope| {
+            // 4 writer threads each own a disjoint slice of pages and advance an 8-byte counter
+            // while forcing constant dirty evictions across the 16-frame pool.
+            for worker in 0..4usize {
+                let pool = Arc::clone(&pool);
+                let my_pages: Vec<PageId> = pages
+                    .iter()
+                    .enumerate()
+                    .filter(|(idx, _)| idx % 4 == worker)
+                    .map(|(_, &pid)| pid)
+                    .collect();
+                scope.spawn(move || {
+                    let mut expected = vec![0u64; my_pages.len()];
+                    for round in 1..=25u64 {
+                        for (slot, &pid) in my_pages.iter().enumerate() {
+                            let val = (worker as u64) * 10_000 + round * 100 + slot as u64;
+                            {
+                                let mut guard = pool.fetch_write(pid).unwrap();
+                                guard.with_mut(|b| {
+                                    write_overflow_page(
+                                        b,
+                                        pid,
+                                        TableId(1),
+                                        PageId::NONE,
+                                        Lsn::ZERO,
+                                        &val.to_le_bytes(),
+                                    )
+                                    .unwrap();
+                                    stamp_page_checksum(b);
+                                });
+                            }
+                            expected[slot] = val;
+                        }
+                        // Verify none of our written values reverted to stale disk bytes.
+                        for (slot, &pid) in my_pages.iter().enumerate() {
+                            let guard = pool.fetch_read(pid).unwrap();
+                            let (_, bytes) = read_overflow_page(&guard, pid).unwrap();
+                            let got = u64::from_le_bytes(bytes.try_into().unwrap());
+                            assert_eq!(got, expected[slot]);
+                        }
+                    }
+                });
+            }
+
+            // Concurrent flush_all thread while evictions are in flight.
+            let pool_flusher = Arc::clone(&pool);
+            scope.spawn(move || {
+                for _ in 0..10 {
+                    pool_flusher.flush_all().unwrap();
+                }
+            });
+        });
+
+        pool.flush_all().unwrap();
+        drop(pool);
+        drop(wal);
+        drop(disk);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_disk_read_cleans_up_loading_frame_and_wakes_waiters() {
+        let (dir, pool) = test_pool("failed_load_cleanup");
+        let valid = init_empty_table_root(&pool, &test_leaf_schema(), 32).unwrap();
+        let bogus = PageId(999_999);
+
+        let before_free = pool.state.lock().unwrap().free_frames.len();
+        assert!(pool.fetch_read(bogus).is_err());
+        {
+            let st = pool.state.lock().unwrap();
+            assert!(!st.page_table.contains_key(&bogus));
+            assert_eq!(st.free_frames.len(), before_free);
+            assert!(
+                st.frame_states
+                    .iter()
+                    .all(|&s| matches!(s, FrameState::Free | FrameState::Ready))
+            );
+        }
+        assert_eq!(
+            PageHeader::read_page_id(&pool.fetch_read(valid).unwrap()),
+            valid
+        );
+
+        drop(pool);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

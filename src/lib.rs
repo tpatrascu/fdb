@@ -16,7 +16,7 @@ pub mod storage;
 pub mod types;
 pub mod wal;
 
-pub use btree::VacuumStats;
+pub use btree::{TableMorselPlan, VacuumStats};
 pub use db::{Database, DatabaseStats, DbConfig, OwnedTransaction, Transaction};
 pub use dbsp::AbelianGroup;
 pub use dbsp::operator::{
@@ -27,14 +27,15 @@ pub use dbsp::view::{DistinctView, GroupByView, JoinView, RegisteredView};
 pub use dbsp::zset::{ArrowZSetBatch, IndexedZSet, ZSet};
 pub use error::{Error, Result};
 pub use exec::{
-    ArrowPaxBatch, ColumnPredicate, NumericAggSummary, aggregate_f64_batches, aggregate_i64_batches,
+    ArrowPaxBatch, ColumnPredicate, DEFAULT_CURSOR_CHUNK_LEAVES, DEFAULT_TARGET_BATCH_SIZE,
+    NumericAggSummary, PaxRangeCursor, PaxScanConfig, aggregate_f64_batches, aggregate_i64_batches,
 };
 pub use mvcc::hint_sweeper::{HintSweepResult, HintSweeperConfig, HintSweeperStats};
 pub use page::DEFAULT_PAGE_SIZE;
 pub use sql::planner::PreparedStatement;
 pub use sql::types::ColumnMeta;
 pub use sql::{SqlResult, SqlSession};
-pub use storage::buffer_pool::BufferPoolStats;
+pub use storage::buffer_pool::{BufferPoolStats, FetchHint};
 pub use types::{
     ColumnDef, DataType, IndexDef, IndexId, Lsn, OrdValue, PageId, Row, RowId, RowTuple, TableId,
     TableSchema, TxnId, Value, Weight, values_to_tuple,

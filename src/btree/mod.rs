@@ -61,6 +61,12 @@ pub struct TableHandle {
     pub index_maintenance_lock: RwLock<()>,
     pub unique_lock: Mutex<()>,
     pub smo_lock: RwLock<()>,
+    /// Monotonically incremented whenever structural modifications (splits/compactions)
+    /// change the tree under `smo_lock.write()`, allowing chunked cursors to validate
+    /// cached sibling pointers in O(1).
+    pub smo_epoch: AtomicU64,
+    /// Loosely cached average live rows per leaf (0 = unobserved; falls back to layout estimate).
+    est_rows_per_leaf: AtomicU64,
     structure_failed: AtomicBool,
     #[cfg(test)]
     pub(crate) test_split_snapshot_hook: Mutex<Option<SplitSnapshotHook>>,
@@ -86,6 +92,8 @@ impl TableHandle {
             index_maintenance_lock: RwLock::new(()),
             unique_lock: Mutex::new(()),
             smo_lock: RwLock::new(()),
+            smo_epoch: AtomicU64::new(0),
+            est_rows_per_leaf: AtomicU64::new(0),
             structure_failed: AtomicBool::new(false),
             #[cfg(test)]
             test_split_snapshot_hook: Mutex::new(None),
@@ -95,6 +103,42 @@ impl TableHandle {
     #[inline]
     pub fn root_page(&self) -> PageId {
         PageId(self.root_page_id.load(Ordering::Acquire))
+    }
+
+    #[inline]
+    pub fn smo_epoch(&self) -> u64 {
+        self.smo_epoch.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn bump_smo_epoch(&self) {
+        self.smo_epoch.fetch_add(1, Ordering::Release);
+    }
+
+    #[inline]
+    pub(crate) fn observe_leaf_rows(&self, live_rows: usize) {
+        let sample = live_rows as u64;
+        if sample == 0 {
+            return;
+        }
+        let prev = self.est_rows_per_leaf.load(Ordering::Relaxed);
+        let next = if prev == 0 {
+            sample
+        } else {
+            (prev.saturating_mul(7).saturating_add(sample) + 4) / 8
+        };
+        self.est_rows_per_leaf.store(next.max(1), Ordering::Relaxed);
+    }
+
+    pub(crate) fn estimated_rows_per_leaf(&self, page_size: usize) -> usize {
+        let observed = self.est_rows_per_leaf.load(Ordering::Relaxed);
+        if observed > 0 {
+            return observed as usize;
+        }
+        let schema = self.schema_snapshot();
+        PaxLayout::compute(page_size, &schema, self.avg_varlen_budget)
+            .map(|layout| (layout.slot_capacity * 3 / 4).max(1))
+            .unwrap_or(1)
     }
 
     #[inline]
@@ -202,8 +246,21 @@ pub fn init_empty_table_root(
     Ok(root_id)
 }
 
+/// Disjoint `RowId` range partitions and lightweight size estimates for parallel scans.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableMorselPlan {
+    /// Disjoint, contiguous half-open `Range<RowId>` partitions covering the requested `range`.
+    pub morsels: Vec<Range<RowId>>,
+    /// Estimated number of PAX leaves overlapping `range` (exact for trees of height <= 2).
+    pub est_leaf_count: usize,
+    /// Estimated number of live rows overlapping `range` (zero leaf I/O for height >= 2).
+    pub est_row_count: usize,
+    /// B+ tree height (`1` = root leaf, `2` = root internal + leaves, ...).
+    pub tree_height: usize,
+}
+
 /// Descend from `root` to the leaf `PageId` responsible for `row_id`, recording the internal path.
-fn descend_to_leaf(
+pub(crate) fn descend_to_leaf(
     bp: &BufferPool,
     table: &TableHandle,
     row_id: RowId,
@@ -282,6 +339,160 @@ fn collect_leaf_chain_locked(
         cur = leaf.next_leaf();
     }
     Ok(leaves)
+}
+
+fn collect_internal_overlapping_children(
+    internal: &BTreeInternalRef<'_>,
+    range: &Range<RowId>,
+    out: &mut Vec<(PageId, Range<RowId>)>,
+) {
+    let entries = internal.entries();
+    let node_min = internal.min_key();
+    let node_max = internal.max_key();
+    let mut push_if_overlapping = |child: PageId, c_min: RowId, c_max: RowId| {
+        let start = c_min.max(range.start);
+        let end = c_max.min(range.end);
+        if start < end {
+            out.push((child, start..end));
+        }
+    };
+    if entries.is_empty() {
+        push_if_overlapping(internal.leftmost_child(), node_min, node_max);
+        return;
+    }
+    push_if_overlapping(internal.leftmost_child(), node_min, RowId(entries[0].key));
+    for i in 0..entries.len() {
+        let c_min = RowId(entries[i].key);
+        let c_max = if i + 1 < entries.len() {
+            RowId(entries[i + 1].key)
+        } else {
+            node_max
+        };
+        push_if_overlapping(PageId(entries[i].child), c_min, c_max);
+    }
+}
+
+/// Partition `range` into up to `target_morsels` disjoint half-open `Range<RowId>` morsels
+/// by walking strictly internal B+ tree nodes (zero leaf page I/O for trees of height >= 2).
+pub fn split_table_morsels(
+    bp: &BufferPool,
+    table: &TableHandle,
+    range: Range<RowId>,
+    target_morsels: usize,
+) -> Result<TableMorselPlan> {
+    if range.start >= range.end {
+        return Ok(TableMorselPlan {
+            morsels: Vec::new(),
+            est_leaf_count: 0,
+            est_row_count: 0,
+            tree_height: 0,
+        });
+    }
+    let target = target_morsels.max(1);
+    let _smo = table.smo_lock.read().unwrap();
+    table.ensure_structure_ready()?;
+
+    let root_id = table.root_page();
+    let root_guard = bp.fetch_read(root_id)?;
+    let hdr = PageHeader::read_from(&root_guard, Some(root_id))?;
+    match hdr.page_type {
+        PageType::PaxLeaf => {
+            let leaf = PaxLeafRef::new(&root_guard)?;
+            let live = leaf
+                .occupied_count()
+                .saturating_sub(leaf.active_delete_count() as usize);
+            Ok(TableMorselPlan {
+                morsels: vec![range],
+                est_leaf_count: 1,
+                est_row_count: live,
+                tree_height: 1,
+            })
+        }
+        PageType::BTreeInternal => {
+            let internal = BTreeInternalRef::new(&root_guard)?;
+            let mut cur_level = internal.level();
+            let tree_height = cur_level as usize + 1;
+            let mut frontier: Vec<(PageId, Range<RowId>)> = Vec::new();
+            collect_internal_overlapping_children(&internal, &range, &mut frontier);
+            drop(root_guard);
+
+            // Walk only internal nodes while `frontier` has fewer pointers than `target`.
+            // When `cur_level == 1`, `frontier` holds leaf child pointers (zero leaf I/O).
+            while cur_level > 1 && frontier.len() < target && !frontier.is_empty() {
+                let mut next_frontier = Vec::with_capacity(frontier.len() * 4);
+                for (pid, sub_range) in &frontier {
+                    let guard = bp.fetch_read(*pid)?;
+                    let node = BTreeInternalRef::new(&guard)?;
+                    collect_internal_overlapping_children(&node, sub_range, &mut next_frontier);
+                }
+                frontier = next_frontier;
+                cur_level -= 1;
+            }
+
+            if frontier.is_empty() {
+                return Ok(TableMorselPlan {
+                    morsels: Vec::new(),
+                    est_leaf_count: 0,
+                    est_row_count: 0,
+                    tree_height,
+                });
+            }
+
+            // Estimate overlapping leaf count using only internal nodes (zero leaf I/O).
+            let est_leaf_count = if cur_level <= 1 {
+                frontier.len()
+            } else {
+                let mut est = frontier.len();
+                let mut sample_pid = frontier[frontier.len() / 2].0;
+                let mut rem_level = cur_level;
+                while rem_level > 1 {
+                    let guard = bp.fetch_read(sample_pid)?;
+                    let node = BTreeInternalRef::new(&guard)?;
+                    let child_count = node.key_count() + 1;
+                    est = est.saturating_mul(child_count.max(1));
+                    let entries = node.entries();
+                    sample_pid = if entries.is_empty() {
+                        node.leftmost_child()
+                    } else {
+                        PageId(entries[entries.len() / 2].child)
+                    };
+                    rem_level -= 1;
+                }
+                est
+            };
+
+            let est_row_count =
+                est_leaf_count.saturating_mul(table.estimated_rows_per_leaf(bp.page_size()));
+
+            let m = target.min(frontier.len());
+            let mut morsels = Vec::with_capacity(m);
+            for bucket in 0..m {
+                let start_idx = bucket * frontier.len() / m;
+                let end_idx = (bucket + 1) * frontier.len() / m;
+                if start_idx < end_idx {
+                    let lo = frontier[start_idx].1.start;
+                    let hi = frontier[end_idx - 1].1.end;
+                    if lo < hi {
+                        morsels.push(lo..hi);
+                    }
+                }
+            }
+
+            Ok(TableMorselPlan {
+                morsels,
+                est_leaf_count,
+                est_row_count,
+                tree_height,
+            })
+        }
+        other => Err(Error::CorruptPage {
+            page_id: root_id,
+            reason: format!(
+                "unexpected root page type {:?} in split_table_morsels",
+                other
+            ),
+        }),
+    }
 }
 
 /// Point read by `RowId` with optional column projection.
@@ -713,6 +924,13 @@ fn insert_row_under_smo_write(
                     compacted,
                     &freed_ovfs,
                 )?;
+                table.bump_smo_epoch();
+                if let Ok(leaf) = PaxLeafRef::new(&guard) {
+                    table.observe_leaf_rows(
+                        leaf.occupied_count()
+                            .saturating_sub(leaf.active_delete_count() as usize),
+                    );
+                }
 
                 // Retry insert after compaction!
                 let mut ovf = bp.overflow_store();
@@ -797,6 +1015,13 @@ fn insert_row_under_smo_write(
         if !new_root.is_none() {
             table.root_page_id.store(new_root.0, Ordering::Release);
             root_changed = true;
+        }
+        table.bump_smo_epoch();
+        if let Ok(leaf) = PaxLeafRef::new(&left_guard) {
+            table.observe_leaf_rows(
+                leaf.occupied_count()
+                    .saturating_sub(leaf.active_delete_count() as usize),
+            );
         }
     }
 
@@ -1261,6 +1486,7 @@ pub(crate) fn undo_row(
         image,
         &freed_overflows,
     )?;
+    table.bump_smo_epoch();
     Ok(())
 }
 
@@ -1348,7 +1574,14 @@ pub(crate) fn vacuum_table_with_sweeper(
                 stats.hints_stamped += hint_plan.slots_hinted;
             }
             publish_compacted_leaf(bp, &mut guard, table.table_id, cur, compacted, &freed_ovfs)?;
+            if let Ok(leaf) = PaxLeafRef::new(&guard) {
+                table.observe_leaf_rows(
+                    leaf.occupied_count()
+                        .saturating_sub(leaf.active_delete_count() as usize),
+                );
+            }
             drop(guard);
+            table.bump_smo_epoch();
             stats.slots_reclaimed += reclaimed;
             stats.overflow_chains_freed += freed_ovfs.len();
             stats.pages_compacted += 1;
@@ -1631,6 +1864,168 @@ mod tests {
                 .slots_hinted,
             1
         );
+        drop(bp);
+        drop(wal);
+        drop(disk);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn split_table_morsels_partitions_height_1_2_and_3_trees_with_zero_leaf_io() {
+        let dir = std::env::temp_dir().join(format!("fdb_morsel_split_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (disk, _) = DiskManager::open_or_create(dir.join("data.pax"), 8192).unwrap();
+        let disk = Arc::new(disk);
+        let wal = Arc::new(WalManager::open_or_create(dir.join("wal.log"), false).unwrap());
+        let bp = BufferPool::new(128, Arc::clone(&disk), Arc::clone(&wal));
+        let manager = TxnManager::new(TxnId(1), 1, HashMap::new());
+        let schema = TableSchema {
+            table_id: TableId(1),
+            name: "morsels".into(),
+            version: 1,
+            columns: vec![
+                ColumnDef::new("id", DataType::Int64, false),
+                ColumnDef::new("payload", DataType::VarChar, false),
+            ],
+        };
+        let root = init_empty_table_root(&bp, &schema, 64).unwrap();
+        let table = TableHandle::new(schema.clone(), root, RowId(1), 64);
+
+        // Height 1 (single root leaf): single morsel, exact row count.
+        let snap1 = manager.begin();
+        for i in 0..5i64 {
+            let rid = table.allocate_row_id();
+            insert_row(
+                &bp,
+                &manager,
+                &table,
+                rid,
+                1,
+                &[Value::Int64(i), Value::VarChar(format!("small-{i}"))],
+                snap1.own_txn_id,
+            )
+            .unwrap();
+        }
+        manager.commit(snap1.own_txn_id, &wal).unwrap();
+
+        let h1 = split_table_morsels(&bp, &table, RowId(0)..RowId(u64::MAX), 4).unwrap();
+        assert_eq!(h1.tree_height, 1);
+        assert_eq!(h1.est_leaf_count, 1);
+        assert_eq!(h1.est_row_count, 5);
+        assert_eq!(h1.morsels, vec![RowId(0)..RowId(u64::MAX)]);
+
+        // Height 2 (root internal + ~25 leaves): verify disjoint contiguous morsels and ZERO leaf I/O.
+        let snap2 = manager.begin();
+        let big_val = "x".repeat(900);
+        let mut rids = Vec::new();
+        for i in 0..160i64 {
+            let rid = table.allocate_row_id();
+            insert_row(
+                &bp,
+                &manager,
+                &table,
+                rid,
+                1,
+                &[Value::Int64(10 + i), Value::VarChar(big_val.clone())],
+                snap2.own_txn_id,
+            )
+            .unwrap();
+            rids.push(rid);
+        }
+        manager.commit(snap2.own_txn_id, &wal).unwrap();
+        bp.flush_all().unwrap();
+
+        let actual_leaves = collect_leaves_in_range(&bp, &table, RowId(0)..RowId(u64::MAX))
+            .unwrap()
+            .len();
+        assert!(actual_leaves >= 16);
+
+        // Use a fresh cold buffer pool to verify zero leaf pages are touched.
+        let cold_bp = BufferPool::new(64, Arc::clone(&disk), Arc::clone(&wal));
+        let h2 = split_table_morsels(&cold_bp, &table, RowId(0)..RowId(u64::MAX), 4).unwrap();
+        assert_eq!(h2.tree_height, 2);
+        assert_eq!(h2.est_leaf_count, actual_leaves);
+        assert!(h2.est_row_count > 0);
+        assert_eq!(h2.morsels.len(), 4);
+        assert_eq!(h2.morsels.first().unwrap().start, RowId(0));
+        assert_eq!(h2.morsels.last().unwrap().end, RowId(u64::MAX));
+        for pair in h2.morsels.windows(2) {
+            assert!(pair[0].start < pair[0].end);
+            assert_eq!(pair[0].end, pair[1].start);
+        }
+        assert_eq!(
+            cold_bp.stats().misses,
+            1,
+            "height-2 split_table_morsels must read only the 1 internal root page, zero leaves"
+        );
+
+        // Bounded sub-range clipping: morsels stay strictly within [lo, hi).
+        let sub_range = rids[30]..rids[120];
+        let sub = split_table_morsels(&cold_bp, &table, sub_range.clone(), 3).unwrap();
+        assert_eq!(sub.morsels.first().unwrap().start, sub_range.start);
+        assert_eq!(sub.morsels.last().unwrap().end, sub_range.end);
+        assert!(sub.est_leaf_count < actual_leaves);
+        for pair in sub.morsels.windows(2) {
+            assert_eq!(pair[0].end, pair[1].start);
+        }
+
+        // Height 3: push beyond 508 leaves in an 8 KiB internal node (each row fills ~1/4 of
+        // the leaf heap without spilling to overflow pages, reaching height 3 in ~1,600 rows).
+        let snap3 = manager.begin();
+        let wide_val = "z".repeat(overflow_threshold(8192));
+        let mut inserted = 0usize;
+        while PageHeader::read_from(&bp.fetch_read(table.root_page()).unwrap(), None)
+            .unwrap()
+            .page_type
+            != PageType::BTreeInternal
+            || BTreeInternalRef::new(&bp.fetch_read(table.root_page()).unwrap())
+                .unwrap()
+                .level()
+                < 2
+        {
+            let rid = table.allocate_row_id();
+            insert_row(
+                &bp,
+                &manager,
+                &table,
+                rid,
+                1,
+                &[
+                    Value::Int64(1000 + inserted as i64),
+                    Value::VarChar(wide_val.clone()),
+                ],
+                snap3.own_txn_id,
+            )
+            .unwrap();
+            inserted += 1;
+            assert!(
+                inserted < 4000,
+                "expected height-3 tree before 4000 wide rows"
+            );
+        }
+        manager.commit(snap3.own_txn_id, &wal).unwrap();
+        bp.flush_all().unwrap();
+
+        let cold_bp3 = BufferPool::new(64, Arc::clone(&disk), Arc::clone(&wal));
+        let h3 = split_table_morsels(&cold_bp3, &table, RowId(0)..RowId(u64::MAX), 4).unwrap();
+        assert_eq!(h3.tree_height, 3);
+        assert_eq!(h3.morsels.len(), 4);
+        assert_eq!(h3.morsels.first().unwrap().start, RowId(0));
+        assert_eq!(h3.morsels.last().unwrap().end, RowId(u64::MAX));
+        for pair in h3.morsels.windows(2) {
+            assert!(pair[0].start < pair[0].end);
+            assert_eq!(pair[0].end, pair[1].start);
+        }
+        assert!(h3.est_leaf_count >= 500);
+        assert!(
+            cold_bp3.stats().misses <= 8,
+            "height-3 morsel split must read only internal pages (got {} misses)",
+            cold_bp3.stats().misses
+        );
+
+        drop(cold_bp3);
+        drop(cold_bp);
         drop(bp);
         drop(wal);
         drop(disk);

@@ -626,3 +626,360 @@ fn concurrent_indexed_key_updates_and_vacuum_preserve_every_candidate() {
     drop(reopened);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn continuous_chunked_scans_and_parallel_morsels_do_not_starve_splits_or_miss_rows() {
+    use std::collections::HashSet;
+    use std::time::Duration;
+
+    use arrow_array::{Int64Array, UInt64Array};
+    use fdb::PaxScanConfig;
+
+    let dir = test_dir("phase1_chunked_scans_splits");
+    let cfg = DbConfig {
+        page_size: 8192,
+        buffer_pool_pages: 128,
+        avg_varlen_budget: 64,
+        sync_on_commit: false,
+        scan: PaxScanConfig {
+            cursor_chunk_leaves: 2,
+            target_batch_size: 256,
+        },
+        ..Default::default()
+    };
+    let db = Arc::new(Database::open(&dir, cfg).unwrap());
+    let tid = db
+        .create_table(
+            "events",
+            vec![
+                ColumnDef::new("val", DataType::Int64, false),
+                ColumnDef::new("payload", DataType::VarChar, false),
+            ],
+        )
+        .unwrap();
+
+    // Seed 1,000 initial rows spanning multiple 8 KiB leaves.
+    const SEED_ROWS: i64 = 1_000;
+    {
+        let mut txn = db.begin_txn();
+        for i in 0..SEED_ROWS {
+            txn.insert(
+                tid,
+                vec![
+                    Value::Int64(i),
+                    Value::VarChar(format!("seed-payload-{i:04}-{}", "a".repeat(80))),
+                ],
+            )
+            .unwrap();
+        }
+        txn.commit().unwrap();
+    }
+    let expected_sum: i64 = (0..SEED_ROWS).sum();
+    let initial_leaves = db
+        .split_table_morsels(tid, RowId(0)..RowId(u64::MAX), 1)
+        .unwrap()
+        .est_leaf_count;
+    assert!(initial_leaves >= 8);
+
+    // Hold a single Snapshot across heavy concurrent splits and continuously verify both
+    // chunked streaming scans and parallel internal-node morsel scans!
+    let pinned_reader = Arc::new(db.begin_owned_txn());
+    let writers_done = Arc::new(AtomicBool::new(false));
+    let stream_scans = Arc::new(AtomicUsize::new(0));
+    let morsel_scans = Arc::new(AtomicUsize::new(0));
+    let start = Arc::new(std::sync::Barrier::new(5));
+
+    thread::scope(|scope| {
+        // 2 heavy OLTP writer threads continuously inserting wide rows to force dozens of splits.
+        let mut writer_handles = Vec::new();
+        for w in 0..2usize {
+            let db = Arc::clone(&db);
+            let start = Arc::clone(&start);
+            writer_handles.push(scope.spawn(move || {
+                start.wait();
+                let pad = "w".repeat(180);
+                for batch in 0..30i64 {
+                    let mut txn = db.begin_txn();
+                    for j in 0..40i64 {
+                        let v = 10_000 + (w as i64) * 10_000 + batch * 40 + j;
+                        txn.insert(tid, vec![Value::Int64(v), Value::VarChar(pad.clone())])
+                            .unwrap();
+                    }
+                    txn.commit().unwrap();
+                }
+            }));
+        }
+
+        // 2 continuous streaming scan threads with deliberate per-batch callback delay:
+        // if `smo_lock.read()` were held across the scan or callback, writers would starve!
+        for _ in 0..2 {
+            let reader = Arc::clone(&pinned_reader);
+            let done = Arc::clone(&writers_done);
+            let scans = Arc::clone(&stream_scans);
+            let start = Arc::clone(&start);
+            scope.spawn(move || {
+                start.wait();
+                while !done.load(Ordering::Acquire) || scans.load(Ordering::Relaxed) < 4 {
+                    let mut count = 0i64;
+                    let mut sum = 0i64;
+                    let mut seen_rids = HashSet::with_capacity(SEED_ROWS as usize);
+                    reader
+                        .scan_arrow_streaming(
+                            tid,
+                            RowId(0)..RowId(u64::MAX),
+                            Some(&[0]),
+                            true,
+                            false,
+                            |batch| {
+                                // Simulate downstream work while `smo_lock` is released.
+                                thread::sleep(Duration::from_micros(200));
+                                let rb = batch.batch();
+                                let rids =
+                                    rb.column(0).as_any().downcast_ref::<UInt64Array>().unwrap();
+                                let vals =
+                                    rb.column(1).as_any().downcast_ref::<Int64Array>().unwrap();
+                                for i in 0..rb.num_rows() {
+                                    assert!(
+                                        seen_rids.insert(rids.value(i)),
+                                        "duplicate RowId {} across chunked cursor splits",
+                                        rids.value(i)
+                                    );
+                                    count += 1;
+                                    sum += vals.value(i);
+                                }
+                                Ok(true)
+                            },
+                        )
+                        .unwrap();
+                    assert_eq!(
+                        count, SEED_ROWS,
+                        "missing/extra rows across concurrent splits"
+                    );
+                    assert_eq!(sum, expected_sum, "sum mismatch across concurrent splits");
+                    scans.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+        }
+
+        // 1 parallel morsel coordinator thread splitting the table into 4 disjoint morsels
+        // and scanning all 4 morsels in parallel under the same snapshot while splits happen.
+        {
+            let db = Arc::clone(&db);
+            let reader = Arc::clone(&pinned_reader);
+            let done = Arc::clone(&writers_done);
+            let scans = Arc::clone(&morsel_scans);
+            let start = Arc::clone(&start);
+            scope.spawn(move || {
+                start.wait();
+                while !done.load(Ordering::Acquire) || scans.load(Ordering::Relaxed) < 4 {
+                    let plan = db
+                        .split_table_morsels(tid, RowId(0)..RowId(u64::MAX), 4)
+                        .unwrap();
+                    assert!(!plan.morsels.is_empty());
+                    let per_morsel: Vec<(Vec<u64>, i64)> = thread::scope(|inner| {
+                        let workers: Vec<_> = plan
+                            .morsels
+                            .into_iter()
+                            .map(|morsel| {
+                                let reader = Arc::clone(&reader);
+                                inner.spawn(move || {
+                                    let batches = reader
+                                        .scan_arrow(tid, morsel, Some(&[0]), true, false)
+                                        .unwrap();
+                                    let mut rids = Vec::new();
+                                    let mut sum = 0i64;
+                                    for b in batches {
+                                        let rb = b.batch();
+                                        let rid_arr = rb
+                                            .column(0)
+                                            .as_any()
+                                            .downcast_ref::<UInt64Array>()
+                                            .unwrap();
+                                        let val_arr = rb
+                                            .column(1)
+                                            .as_any()
+                                            .downcast_ref::<Int64Array>()
+                                            .unwrap();
+                                        for i in 0..rb.num_rows() {
+                                            rids.push(rid_arr.value(i));
+                                            sum += val_arr.value(i);
+                                        }
+                                    }
+                                    (rids, sum)
+                                })
+                            })
+                            .collect();
+                        workers.into_iter().map(|h| h.join().unwrap()).collect()
+                    });
+
+                    let mut seen = HashSet::with_capacity(SEED_ROWS as usize);
+                    let mut total_sum = 0i64;
+                    for (rids, sum) in per_morsel {
+                        for rid in rids {
+                            assert!(
+                                seen.insert(rid),
+                                "duplicate RowId {rid} across parallel morsels"
+                            );
+                        }
+                        total_sum += sum;
+                    }
+                    assert_eq!(seen.len() as i64, SEED_ROWS);
+                    assert_eq!(total_sum, expected_sum);
+                    scans.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+        }
+
+        for h in writer_handles {
+            h.join().unwrap();
+        }
+        writers_done.store(true, Ordering::Release);
+    });
+
+    let final_leaves = db
+        .split_table_morsels(tid, RowId(0)..RowId(u64::MAX), 1)
+        .unwrap()
+        .est_leaf_count;
+    assert!(
+        final_leaves > initial_leaves + 20,
+        "writers must complete many leaf splits without starvation (initial={initial_leaves}, final={final_leaves})"
+    );
+    assert!(stream_scans.load(Ordering::Relaxed) >= 4);
+    assert!(morsel_scans.load(Ordering::Relaxed) >= 4);
+
+    Arc::try_unwrap(pinned_reader)
+        .ok()
+        .unwrap()
+        .finish_readonly()
+        .unwrap();
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn concurrent_bulk_scans_preserve_oltp_buffer_pool_hit_rate() {
+    let dir = test_dir("phase1_bulk_scan_hit_rate");
+    let cfg = DbConfig {
+        page_size: 8192,
+        buffer_pool_pages: 64,
+        avg_varlen_budget: 64,
+        sync_on_commit: false,
+        ..Default::default()
+    };
+    let db = Arc::new(Database::open(&dir, cfg).unwrap());
+    let hot_tid = db
+        .create_table(
+            "hot_oltp",
+            vec![
+                ColumnDef::new("id", DataType::Int64, false),
+                ColumnDef::new("pad", DataType::VarChar, false),
+            ],
+        )
+        .unwrap();
+    let cold_tid = db
+        .create_table(
+            "cold_olap",
+            vec![
+                ColumnDef::new("id", DataType::Int64, false),
+                ColumnDef::new("pad", DataType::VarChar, false),
+            ],
+        )
+        .unwrap();
+
+    // Populate hot OLTP table (~12 leaves, well within 87.5% of the 64-page pool).
+    let hot_rids: Vec<RowId> = {
+        let mut txn = db.begin_txn();
+        let pad = "h".repeat(800);
+        let rids = (0..70i64)
+            .map(|i| {
+                txn.insert(hot_tid, vec![Value::Int64(i), Value::VarChar(pad.clone())])
+                    .unwrap()
+            })
+            .collect();
+        txn.commit().unwrap();
+        rids
+    };
+
+    // Populate cold OLAP table (~180+ leaves, ~3x the entire 64-page buffer pool).
+    // Keep string length <= overflow_threshold(8192) so rows fill leaf pages directly.
+    {
+        let mut txn = db.begin_txn();
+        let pad = "c".repeat(900);
+        for i in 0..1200i64 {
+            txn.insert(cold_tid, vec![Value::Int64(i), Value::VarChar(pad.clone())])
+                .unwrap();
+        }
+        txn.commit().unwrap();
+    }
+    db.checkpoint().unwrap();
+    let cold_leaves = db
+        .split_table_morsels(cold_tid, RowId(0)..RowId(u64::MAX), 1)
+        .unwrap()
+        .est_leaf_count;
+    assert!(
+        cold_leaves >= 150,
+        "expected >= 150 cold leaves, got {cold_leaves}"
+    );
+
+    // Warm the entire hot OLTP working set.
+    {
+        let txn = db.begin_txn();
+        for &rid in &hot_rids {
+            assert!(txn.get(hot_tid, rid).unwrap().is_some());
+        }
+    }
+
+    // Run 3 full-table cold OLAP scans concurrently with continuous OLTP point reads.
+    let stop = Arc::new(AtomicBool::new(false));
+    let oltp_reads = Arc::new(AtomicUsize::new(0));
+    thread::scope(|scope| {
+        let db_oltp = Arc::clone(&db);
+        let stop_c = Arc::clone(&stop);
+        let reads_c = Arc::clone(&oltp_reads);
+        let hot_rids_ref = &hot_rids;
+        let oltp = scope.spawn(move || {
+            let mut idx = 0usize;
+            while !stop_c.load(Ordering::Acquire) {
+                let txn = db_oltp.begin_txn();
+                for _ in 0..16 {
+                    let rid = hot_rids_ref[idx % hot_rids_ref.len()];
+                    assert!(txn.get(hot_tid, rid).unwrap().is_some());
+                    idx += 1;
+                    reads_c.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        });
+
+        for _ in 0..3 {
+            let txn = db.begin_txn();
+            let batches = txn.scan_all_arrow(cold_tid, Some(&[0])).unwrap();
+            let rows: usize = batches.iter().map(|b| b.visible_count()).sum();
+            assert_eq!(rows, 1200);
+        }
+        stop.store(true, Ordering::Release);
+        oltp.join().unwrap();
+    });
+    assert!(oltp_reads.load(Ordering::Relaxed) > 0);
+
+    // Immediately sweep the hot OLTP table after the cold bulk scans and assert >= 95% hit rate.
+    let before = db.stats().buffer_pool;
+    {
+        let txn = db.begin_txn();
+        for &rid in &hot_rids {
+            assert!(txn.get(hot_tid, rid).unwrap().is_some());
+        }
+    }
+    let after = db.stats().buffer_pool;
+    let delta_hits = after.hits - before.hits;
+    let delta_misses = after.misses - before.misses;
+    let total = delta_hits + delta_misses;
+    assert!(total > 0);
+    let hit_rate = (delta_hits as f64) / (total as f64);
+    assert!(
+        hit_rate >= 0.95,
+        "BulkScan thrashed hot OLTP cache: hits={delta_hits}, misses={delta_misses}, hit_rate={hit_rate:.3}"
+    );
+
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
