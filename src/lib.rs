@@ -27,10 +27,11 @@ pub use dbsp::view::{DistinctView, GroupByView, JoinView, RegisteredView};
 pub use dbsp::zset::{ArrowZSetBatch, IndexedZSet, ZSet};
 pub use error::{Error, Result};
 pub use exec::{
-    ArrowPaxBatch, AtomicExecutionStats, ColumnPredicate, DEFAULT_CURSOR_CHUNK_LEAVES,
-    DEFAULT_MEMORY_LIMIT_BYTES, DEFAULT_SPINE_MEM_BUDGET_BYTES, DEFAULT_SPILL_TRIGGER_RATIO,
-    DEFAULT_TARGET_BATCH_SIZE, ExecBatch, ExecBatchCoalescer, ExecutionConfig, ExecutionStats,
-    NumericAggSummary, PaxRangeCursor, PaxScanConfig, aggregate_f64_batches, aggregate_i64_batches,
+    ArrowPaxBatch, AtomicExecutionStats, ColumnPredicate, ColumnarValue,
+    DEFAULT_CURSOR_CHUNK_LEAVES, DEFAULT_MEMORY_LIMIT_BYTES, DEFAULT_SPINE_MEM_BUDGET_BYTES,
+    DEFAULT_SPILL_TRIGGER_RATIO, DEFAULT_TARGET_BATCH_SIZE, ExecBatch, ExecBatchCoalescer,
+    ExecutionConfig, ExecutionStats, NumericAggSummary, PaxRangeCursor, PaxScanConfig, VecExpr,
+    aggregate_f64_batches, aggregate_i64_batches,
 };
 pub use mvcc::hint_sweeper::{HintSweepResult, HintSweeperConfig, HintSweeperStats};
 pub use page::DEFAULT_PAGE_SIZE;

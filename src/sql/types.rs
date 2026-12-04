@@ -158,13 +158,38 @@ pub(crate) enum SqlNumber {
 }
 
 impl SqlNumber {
+    #[inline]
+    pub(crate) fn from_i32(n: i32) -> Self {
+        Self::Integer(i128::from(n))
+    }
+
+    #[inline]
+    pub(crate) fn from_i64(n: i64) -> Self {
+        Self::Integer(i128::from(n))
+    }
+
+    #[inline]
+    pub(crate) fn from_u64(n: u64) -> Self {
+        Self::Integer(i128::from(n))
+    }
+
+    #[inline]
+    pub(crate) fn from_f32(n: f32) -> Self {
+        Self::from_float(widen_float(n))
+    }
+
+    #[inline]
+    pub(crate) fn from_f64(n: f64) -> Self {
+        Self::from_float(n)
+    }
+
     pub(crate) fn from_value(value: &Value) -> Option<Self> {
         Some(match value {
-            Value::Int32(n) => Self::Integer(i128::from(*n)),
-            Value::Int64(n) => Self::Integer(i128::from(*n)),
-            Value::UInt64(n) => Self::Integer(i128::from(*n)),
-            Value::Float32(n) => Self::from_float(widen_float(*n)),
-            Value::Float64(n) => Self::from_float(*n),
+            Value::Int32(n) => Self::from_i32(*n),
+            Value::Int64(n) => Self::from_i64(*n),
+            Value::UInt64(n) => Self::from_u64(*n),
+            Value::Float32(n) => Self::from_f32(*n),
+            Value::Float64(n) => Self::from_f64(*n),
             _ => return None,
         })
     }
@@ -396,7 +421,7 @@ pub fn coerce_value(val: Value, target: DataType) -> Result<Value> {
     }
 }
 
-fn float_to_integer(value: f64, target: DataType) -> Result<Value> {
+pub(crate) fn float_to_integer(value: f64, target: DataType) -> Result<Value> {
     let truncated = value.trunc();
     match target {
         DataType::Int32 if (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&truncated) => {

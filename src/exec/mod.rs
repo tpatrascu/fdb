@@ -2,6 +2,7 @@
 //! universal columnar `ExecBatch` primitives, and storage-native MVCC `diff_zset` extraction.
 
 pub mod batch;
+pub mod vec_expr;
 
 use std::collections::VecDeque;
 use std::ops::Range;
@@ -27,6 +28,7 @@ pub use batch::{
     arrow_type_to_fdb, compact_byte_view_record_batch, extract_value_at, rows_to_record_batch,
     value_to_array, zero_col_record_batch,
 };
+pub use vec_expr::{ColumnarValue, VecExpr};
 
 use crate::btree::{TableHandle, descend_to_leaf};
 use crate::dbsp::zset::ArrowZSetBatch;
