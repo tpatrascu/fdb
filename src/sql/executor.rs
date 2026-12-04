@@ -1014,12 +1014,13 @@ fn eval_query_node(
             let mut out = Vec::new();
             let mut batch_rows = Vec::new();
 
-            txn.scan_arrow_streaming(
+            txn.scan_arrow_streaming_with_limit(
                 *table_id,
                 range,
                 Some(projection.as_slice()),
                 *include_row_id,
                 *include_weight,
+                max_rows,
                 |pax_batch| {
                     let rb = match &pushed {
                         Some(pred) => pax_batch.filter_with_predicate(pred)?,

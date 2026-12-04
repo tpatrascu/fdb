@@ -22,7 +22,7 @@ use crate::btree::{TableHandle, descend_to_leaf};
 use crate::dbsp::zset::ArrowZSetBatch;
 use crate::error::{Error, Result};
 use crate::mvcc::hint_sweeper::HintSweeper;
-use crate::mvcc::txn::{Snapshot, TxnManager};
+use crate::mvcc::txn::{HistoryRead, Snapshot, TxnManager};
 use crate::page::pax_leaf::PaxLeafRef;
 use crate::storage::buffer_pool::{BufferPool, FetchHint};
 use crate::types::{PageId, RowId, TableSchema, Value};
@@ -38,7 +38,7 @@ pub const DEFAULT_TARGET_BATCH_SIZE: usize = 4096;
 pub struct PaxScanConfig {
     /// Maximum PAX leaves snapshotted under a single `smo_lock.read()` acquisition.
     pub cursor_chunk_leaves: usize,
-    /// Target rows per coalesced output `RecordBatch`.
+    /// Target rows per coalesced Arrow scan batch. DBSP deltas retain per-leaf batches.
     pub target_batch_size: usize,
 }
 
@@ -209,6 +209,29 @@ fn compact_byte_view_columns(batch: RecordBatch) -> Result<RecordBatch> {
     )?)
 }
 
+fn validate_pax_projection_types(batch: &RecordBatch) -> Result<()> {
+    for column in batch.columns() {
+        let data_type = column.data_type();
+        if !matches!(
+            data_type,
+            DataType::Boolean
+                | DataType::Int32
+                | DataType::Int64
+                | DataType::UInt64
+                | DataType::Float32
+                | DataType::Float64
+                | DataType::Timestamp(TimeUnit::Microsecond, None)
+                | DataType::Utf8View
+                | DataType::BinaryView
+        ) {
+            return Err(Error::Unsupported(format!(
+                "cannot project Arrow type {data_type}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Vectorized extraction of visible rows out of a zero-copy PAX leaf `RecordBatch`.
 ///
 /// Uses `detach_full_batch` when 100% of slots are selected, `arrow_select::filter` when the
@@ -220,6 +243,7 @@ fn extract_selected_rows(
     selection: Vec<u16>,
     mask: Option<&BooleanArray>,
 ) -> Result<RecordBatch> {
+    validate_pax_projection_types(raw_batch)?;
     let selected = selection.len();
     if selected == 0 {
         return Ok(RecordBatch::new_empty(raw_batch.schema()));
@@ -247,6 +271,7 @@ fn extract_selected_rows(
 }
 
 fn extract_selected_rows_u32(raw_batch: &RecordBatch, slots: Vec<u32>) -> Result<RecordBatch> {
+    validate_pax_projection_types(raw_batch)?;
     let selected = slots.len();
     if selected == 0 {
         return Ok(RecordBatch::new_empty(raw_batch.schema()));
@@ -264,29 +289,147 @@ fn extract_selected_rows_u32(raw_batch: &RecordBatch, slots: Vec<u32>) -> Result
     compact_byte_view_columns(taken)
 }
 
-/// Fence-key cursor scanning `[range.start, range.end)` in bounded leaf chunks so
-/// `TableHandle::smo_lock.read()` is never held across extraction, callbacks, or full-table scans.
-pub struct PaxRangeCursor<'a> {
+pub(crate) enum PaxCursorTable<'a> {
+    Borrowed(&'a TableHandle),
+    Shared(Arc<TableHandle>),
+}
+
+impl AsRef<TableHandle> for PaxCursorTable<'_> {
+    fn as_ref(&self) -> &TableHandle {
+        match self {
+            Self::Borrowed(table) => table,
+            Self::Shared(table) => table,
+        }
+    }
+}
+
+/// Shared physical traversal for visible-row scans and historical Z-set deltas.
+struct PaxLeafChunks<'a> {
     bp: &'a BufferPool,
-    txn_mgr: &'a TxnManager,
-    table: &'a TableHandle,
-    snap: &'a Snapshot,
-    hint_sweeper: Option<&'a HintSweeper>,
-    schema: TableSchema,
-    projection: Option<Vec<usize>>,
-    include_row_id: bool,
-    include_weight: bool,
+    table: PaxCursorTable<'a>,
     range: Range<RowId>,
     next_cursor: RowId,
     chunk_floor: RowId,
     cached_next_leaf: PageId,
     last_smo_epoch: u64,
     exhausted: bool,
-    finished: bool,
-    leaves_visited: usize,
     max_chunk_leaves: usize,
     cur_chunk_leaves: usize,
     buffered_leaves: VecDeque<(PageId, Buffer)>,
+    history: Option<HistoryRead<'a>>,
+}
+
+impl<'a> PaxLeafChunks<'a> {
+    fn new(
+        bp: &'a BufferPool,
+        table: PaxCursorTable<'a>,
+        range: Range<RowId>,
+        chunk_leaves: usize,
+        history: Option<(&'a TxnManager, u64)>,
+    ) -> Self {
+        let exhausted = range.start >= range.end;
+        let max_chunk_leaves = chunk_leaves.max(1);
+        let history = history.filter(|_| !exhausted).map(|(txn_mgr, read_ts)| {
+            let _smo = table.as_ref().smo_lock.read().unwrap();
+            txn_mgr.retain_history(read_ts)
+        });
+        Self {
+            bp,
+            table,
+            next_cursor: range.start,
+            chunk_floor: range.start,
+            range,
+            cached_next_leaf: PageId::NONE,
+            last_smo_epoch: u64::MAX,
+            exhausted,
+            max_chunk_leaves,
+            cur_chunk_leaves: max_chunk_leaves.min(4),
+            buffered_leaves: VecDeque::new(),
+            history,
+        }
+    }
+
+    fn next_leaf(&mut self) -> Result<Option<(PageId, Buffer)>> {
+        if self.buffered_leaves.is_empty() {
+            self.refill_chunk()?;
+        }
+        let leaf = self.buffered_leaves.pop_front();
+        if leaf.is_none() {
+            self.history = None;
+        }
+        Ok(leaf)
+    }
+
+    /// Snapshot the next bounded chunk of PAX leaf `Buffer`s under a brief `smo_lock.read()`,
+    /// recording the fence key (`max_key`) for exact continuation across concurrent splits.
+    fn refill_chunk(&mut self) -> Result<()> {
+        if self.exhausted {
+            return Ok(());
+        }
+        let chunk_limit = self.cur_chunk_leaves;
+        {
+            let table = self.table.as_ref();
+            let _smo = table.smo_lock.read().unwrap();
+            table.ensure_structure_ready()?;
+            let epoch = table.smo_epoch();
+            let reuse_sibling = epoch == self.last_smo_epoch && !self.cached_next_leaf.is_none();
+            let mut cur = if reuse_sibling {
+                self.cached_next_leaf
+            } else {
+                descend_to_leaf(self.bp, table, self.next_cursor)?.0
+            };
+            self.chunk_floor = self.next_cursor;
+
+            let mut taken = 0usize;
+            let mut last_max = self.next_cursor;
+            let mut last_next = PageId::NONE;
+            while !cur.is_none() && taken < chunk_limit && last_max < self.range.end {
+                let page_buf = self
+                    .bp
+                    .fetch_arrow_snapshot_with_hint(cur, FetchHint::BulkScan)?;
+                let leaf = PaxLeafRef::new(page_buf.as_slice())?;
+                if leaf.min_key() >= self.range.end {
+                    self.exhausted = true;
+                    break;
+                }
+                leaf.validate_scan_fence(last_max, taken == 0 && !reuse_sibling)?;
+                last_max = leaf.max_key();
+                last_next = leaf.next_leaf();
+                self.buffered_leaves.push_back((cur, page_buf));
+                taken += 1;
+                cur = last_next;
+            }
+
+            if self.exhausted || last_next.is_none() || last_max >= self.range.end {
+                self.exhausted = true;
+            } else {
+                self.next_cursor = last_max;
+                self.cached_next_leaf = last_next;
+                self.last_smo_epoch = epoch;
+            }
+        }
+        // `smo_lock.read()` is dropped before extraction and downstream processing.
+        self.cur_chunk_leaves =
+            (self.cur_chunk_leaves.saturating_mul(2)).min(self.max_chunk_leaves);
+        Ok(())
+    }
+}
+
+/// Fence-key cursor scanning `[range.start, range.end)` in bounded leaf chunks.
+/// The table structure lock is released before extraction and callbacks.
+/// Use either [`Self::next_batch`] or [`Self::next_leaf_batch`] throughout a scan.
+pub struct PaxRangeCursor<'a> {
+    chunks: PaxLeafChunks<'a>,
+    txn_mgr: &'a TxnManager,
+    snap: &'a Snapshot,
+    hint_sweeper: Option<&'a HintSweeper>,
+    schema: TableSchema,
+    projection: Option<Vec<usize>>,
+    include_row_id: bool,
+    include_weight: bool,
+    finished: bool,
+    failed: bool,
+    occupancy: Option<(u64, u64, u64)>,
     coalescer: BatchCoalescer,
 }
 
@@ -306,7 +449,8 @@ impl<'a> PaxRangeCursor<'a> {
         Self::with_sweeper(
             bp,
             txn_mgr,
-            table,
+            PaxCursorTable::Borrowed(table),
+            table.schema_snapshot(),
             range,
             projection,
             include_row_id,
@@ -321,7 +465,8 @@ impl<'a> PaxRangeCursor<'a> {
     pub(crate) fn with_sweeper(
         bp: &'a BufferPool,
         txn_mgr: &'a TxnManager,
-        table: &'a TableHandle,
+        table: PaxCursorTable<'a>,
+        schema: TableSchema,
         range: Range<RowId>,
         projection: Option<&[usize]>,
         include_row_id: bool,
@@ -330,141 +475,75 @@ impl<'a> PaxRangeCursor<'a> {
         hint_sweeper: Option<&'a HintSweeper>,
         config: PaxScanConfig,
     ) -> Self {
-        let schema = table.schema_snapshot();
         let arrow_schema: SchemaRef =
             schema.to_arrow_schema(projection, include_row_id, include_weight);
-        let max_chunk_leaves = config.cursor_chunk_leaves.max(1);
         let target_batch_size = config.target_batch_size.max(1);
-        let exhausted = range.start >= range.end;
+        let history = snap.own_txn_id.is_none().then_some((txn_mgr, snap.read_ts));
+        let occupancy = (range.start <= RowId(1) && range.end == RowId(u64::MAX))
+            .then(|| (table.as_ref().smo_epoch(), 0, 0));
         Self {
-            bp,
+            chunks: PaxLeafChunks::new(bp, table, range, config.cursor_chunk_leaves, history),
             txn_mgr,
-            table,
             snap,
             hint_sweeper,
             schema,
             projection: projection.map(|p| p.to_vec()),
             include_row_id,
             include_weight,
-            next_cursor: range.start,
-            chunk_floor: range.start,
-            range,
-            cached_next_leaf: PageId::NONE,
-            last_smo_epoch: u64::MAX,
-            exhausted,
-            finished: exhausted,
-            leaves_visited: 0,
-            max_chunk_leaves,
-            cur_chunk_leaves: max_chunk_leaves.min(4),
-            buffered_leaves: VecDeque::with_capacity(max_chunk_leaves),
+            finished: false,
+            failed: false,
+            occupancy,
             coalescer: BatchCoalescer::new(arrow_schema, target_batch_size),
         }
     }
 
-    /// Snapshot the next bounded chunk of PAX leaf `Buffer`s under a brief `smo_lock.read()`,
-    /// recording the fence key (`max_key`) for exact continuation across concurrent splits.
-    fn refill_chunk(&mut self) -> Result<()> {
-        if self.exhausted {
-            return Ok(());
+    /// Return the next non-empty detached per-leaf `RecordBatch` (without coalescing).
+    /// A read error ends the cursor. Subsequent reads return `Error::ScanCursorFailed`.
+    pub fn next_leaf_batch(&mut self) -> Result<Option<RecordBatch>> {
+        if self.failed {
+            return Err(Error::ScanCursorFailed);
         }
-        let chunk_limit = self.cur_chunk_leaves;
-        {
-            let _smo = self.table.smo_lock.read().unwrap();
-            self.table.ensure_structure_ready()?;
-            let epoch = self.table.smo_epoch();
-            let mut cur = if epoch == self.last_smo_epoch && !self.cached_next_leaf.is_none() {
-                self.cached_next_leaf
-            } else {
-                descend_to_leaf(self.bp, self.table, self.next_cursor)?.0
-            };
-            self.chunk_floor = self.next_cursor;
-
-            let mut taken = 0usize;
-            let mut last_max = self.next_cursor;
-            let mut last_next = PageId::NONE;
-            while !cur.is_none() && taken < chunk_limit {
-                self.leaves_visited += 1;
-                if self.leaves_visited > 10_000_000 {
-                    return Err(Error::CorruptPage {
-                        page_id: cur,
-                        reason: "cycle detected in PAX leaf sibling chain".into(),
-                    });
-                }
-                let page_buf = self
-                    .bp
-                    .fetch_arrow_snapshot_with_hint(cur, FetchHint::BulkScan)?;
-                let leaf = PaxLeafRef::new(page_buf.as_slice())?;
-                if leaf.min_key() >= self.range.end {
-                    self.exhausted = true;
-                    break;
-                }
-                last_max = leaf.max_key();
-                last_next = leaf.next_leaf();
-                self.buffered_leaves.push_back((cur, page_buf));
-                taken += 1;
-                cur = last_next;
-            }
-
-            if taken == 0
-                || last_next.is_none()
-                || last_max >= self.range.end
-                || last_max == RowId(u64::MAX)
-            {
-                self.exhausted = true;
-            } else {
-                self.next_cursor = last_max;
-                self.cached_next_leaf = last_next;
-                self.last_smo_epoch = epoch;
-            }
-        }
-        // `smo_lock.read()` is dropped before extraction and downstream processing.
-        self.cur_chunk_leaves =
-            (self.cur_chunk_leaves.saturating_mul(2)).min(self.max_chunk_leaves);
-        Ok(())
+        let result = self.extract_next_leaf_batch();
+        self.finish_read(result)
     }
 
-    /// Return the next non-empty detached per-leaf `RecordBatch` (without coalescing).
-    pub fn next_leaf_batch(&mut self) -> Result<Option<RecordBatch>> {
-        let ovf_reader = self.bp.overflow_store();
-        loop {
-            if self.buffered_leaves.is_empty() {
-                if self.exhausted {
-                    return Ok(None);
-                }
-                self.refill_chunk()?;
-                if self.buffered_leaves.is_empty() {
-                    return Ok(None);
-                }
-            }
-
-            let (leaf_id, page_buf) = self.buffered_leaves.pop_front().unwrap();
+    fn extract_next_leaf_batch(&mut self) -> Result<Option<RecordBatch>> {
+        let ovf_reader = self.chunks.bp.overflow_store();
+        while let Some((leaf_id, page_buf)) = self.chunks.next_leaf()? {
             let (batch_opt, has_unhinted_committed) = {
                 let page_buf = page_buf;
                 let leaf = PaxLeafRef::new(page_buf.as_slice())?;
                 let mut vis = self.txn_mgr.build_visibility(&leaf, self.snap);
-                let effective_start = self.range.start.max(self.chunk_floor);
+                let effective_start = self.chunks.chunk_floor;
                 let needs_range_trim =
-                    leaf.min_key() < effective_start || leaf.max_key() > self.range.end;
+                    leaf.min_key() < effective_start || leaf.max_key() > self.chunks.range.end;
                 if needs_range_trim {
                     let row_ids = leaf.row_ids();
-                    let active_range = effective_start..self.range.end;
+                    let active_range = effective_start..self.chunks.range.end;
                     vis.selection
                         .retain(|&slot| active_range.contains(&RowId(row_ids[usize::from(slot)])));
                 }
-                self.table.observe_leaf_rows(
-                    leaf.occupied_count()
-                        .saturating_sub(leaf.active_delete_count() as usize),
-                );
+                if let Some((_, rows, leaves)) = &mut self.occupancy {
+                    *rows += leaf.estimated_live_rows() as u64;
+                    *leaves += 1;
+                }
                 let batch_opt = if vis.selection.is_empty() {
                     None
                 } else {
-                    let raw_batch = leaf.to_arrow_record_batch(
+                    let raw_batch = leaf.to_arrow_record_batch_selected(
                         &page_buf,
                         &self.schema,
                         self.projection.as_deref(),
                         self.include_row_id,
                         self.include_weight,
                         &ovf_reader,
+                        |slot| {
+                            if needs_range_trim {
+                                vis.selection.binary_search(&(slot as u16)).is_ok()
+                            } else {
+                                vis.arrow_mask.value(slot)
+                            }
+                        },
                     )?;
                     let mask = (!needs_range_trim).then_some(&vis.arrow_mask);
                     Some(extract_selected_rows(&raw_batch, vis.selection, mask)?)
@@ -479,10 +558,27 @@ impl<'a> PaxRangeCursor<'a> {
                 return Ok(Some(batch));
             }
         }
+        let table = self.chunks.table.as_ref();
+        if let Some((epoch, rows, leaves)) = self.occupancy.take()
+            && leaves > 0
+            && epoch == table.smo_epoch()
+        {
+            table.record_leaf_occupancy(rows, leaves);
+        }
+        Ok(None)
     }
 
     /// Return the next coalesced `RecordBatch` (targeting `config.target_batch_size` rows).
+    /// A read error ends the cursor. Subsequent reads return `Error::ScanCursorFailed`.
     pub fn next_batch(&mut self) -> Result<Option<RecordBatch>> {
+        if self.failed {
+            return Err(Error::ScanCursorFailed);
+        }
+        let result = self.coalesce_next_batch();
+        self.finish_read(result)
+    }
+
+    fn coalesce_next_batch(&mut self) -> Result<Option<RecordBatch>> {
         loop {
             if let Some(batch) = self.coalescer.next_completed_batch() {
                 return Ok(Some(batch));
@@ -490,7 +586,7 @@ impl<'a> PaxRangeCursor<'a> {
             if self.finished {
                 return Ok(None);
             }
-            match self.next_leaf_batch()? {
+            match self.extract_next_leaf_batch()? {
                 Some(leaf_batch) => {
                     self.coalescer.push_batch(leaf_batch)?;
                 }
@@ -501,9 +597,19 @@ impl<'a> PaxRangeCursor<'a> {
             }
         }
     }
+
+    fn finish_read(&mut self, result: Result<Option<RecordBatch>>) -> Result<Option<RecordBatch>> {
+        if result.is_err() {
+            self.failed = true;
+            self.chunks.buffered_leaves.clear();
+            self.chunks.history = None;
+            self.occupancy = None;
+        }
+        result
+    }
 }
 
-/// Scan the visible rows in the half-open row ID range as coalesced Arrow batches.
+/// Scan the visible rows in the half-open row ID range using the default chunk and batch sizes.
 #[allow(clippy::too_many_arguments)]
 pub fn scan_arrow_batches(
     bp: &BufferPool,
@@ -545,7 +651,8 @@ pub(crate) fn scan_arrow_batches_with_sweeper(
     let mut cursor = PaxRangeCursor::with_sweeper(
         bp,
         txn_mgr,
-        table,
+        PaxCursorTable::Borrowed(table),
+        table.schema_snapshot(),
         range,
         projection,
         include_row_id,
@@ -561,7 +668,7 @@ pub(crate) fn scan_arrow_batches_with_sweeper(
     Ok(out)
 }
 
-/// Stream coalesced batches of visible rows over `range`, calling `on_batch` for each batch.
+/// Stream coalesced batches over `range` using the default chunk and batch sizes.
 /// Returning `Ok(false)` from `on_batch` stops the scan early (e.g. for `LIMIT` queries).
 #[allow(clippy::too_many_arguments)]
 pub fn scan_arrow_batches_streaming(
@@ -586,6 +693,7 @@ pub fn scan_arrow_batches_streaming(
         snap,
         None,
         PaxScanConfig::default(),
+        None,
         on_batch,
     )
 }
@@ -602,12 +710,17 @@ pub(crate) fn scan_arrow_batches_streaming_with_sweeper(
     snap: &Snapshot,
     hint_sweeper: Option<&HintSweeper>,
     config: PaxScanConfig,
+    max_rows: Option<usize>,
     mut on_batch: impl FnMut(ArrowPaxBatch) -> Result<bool>,
 ) -> Result<()> {
+    if max_rows == Some(0) {
+        return Ok(());
+    }
     let mut cursor = PaxRangeCursor::with_sweeper(
         bp,
         txn_mgr,
-        table,
+        PaxCursorTable::Borrowed(table),
+        table.schema_snapshot(),
         range,
         projection,
         include_row_id,
@@ -616,7 +729,14 @@ pub(crate) fn scan_arrow_batches_streaming_with_sweeper(
         hint_sweeper,
         config,
     );
-    while let Some(batch) = cursor.next_batch()? {
+    // Give small limits a chance to stop after each leaf. Filtering in the consumer
+    // can require reading several leaves, so keep each leaf in a single batch.
+    let next_batch = if max_rows.is_some_and(|limit| limit < config.target_batch_size.max(1)) {
+        PaxRangeCursor::next_leaf_batch
+    } else {
+        PaxRangeCursor::next_batch
+    };
+    while let Some(batch) = next_batch(&mut cursor)? {
         if !on_batch(ArrowPaxBatch::new(batch))? {
             break;
         }
@@ -624,8 +744,8 @@ pub(crate) fn scan_arrow_batches_streaming_with_sweeper(
     Ok(())
 }
 
-/// Storage-native DBSP MVCC delta extractor: scans PAX leaves over `(from_ts, to_ts]` in bounded
-/// `smo_lock` chunks and yields columnar `ArrowZSetBatch`es (`RecordBatch` + `Int64Array` weights).
+/// Extract columnar storage-native DBSP deltas over `(from_ts, to_ts]`
+/// using the default leaf chunk size.
 pub fn diff_zset_batches(
     bp: &BufferPool,
     txn_mgr: &TxnManager,
@@ -635,80 +755,61 @@ pub fn diff_zset_batches(
     projection: Option<&[usize]>,
     include_row_id: bool,
 ) -> Result<Vec<ArrowZSetBatch>> {
+    diff_zset_batches_with_chunk_size(
+        bp,
+        txn_mgr,
+        table,
+        from_ts,
+        to_ts,
+        projection,
+        include_row_id,
+        DEFAULT_CURSOR_CHUNK_LEAVES,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn diff_zset_batches_with_chunk_size(
+    bp: &BufferPool,
+    txn_mgr: &TxnManager,
+    table: &TableHandle,
+    from_ts: u64,
+    to_ts: u64,
+    projection: Option<&[usize]>,
+    include_row_id: bool,
+    chunk_leaves: usize,
+) -> Result<Vec<ArrowZSetBatch>> {
     if to_ts <= from_ts {
         return Ok(Vec::new());
     }
     let schema = table.schema_snapshot();
     let ovf_reader = bp.overflow_store();
     let mut out = Vec::new();
-    let mut next_cursor = RowId(0);
-    let mut cached_next_leaf = PageId::NONE;
-    let mut last_smo_epoch = u64::MAX;
-    let mut leaves_visited = 0usize;
-    let mut chunk_bufs: Vec<Buffer> = Vec::with_capacity(DEFAULT_CURSOR_CHUNK_LEAVES);
+    let mut chunks = PaxLeafChunks::new(
+        bp,
+        PaxCursorTable::Borrowed(table),
+        RowId(0)..RowId(u64::MAX),
+        chunk_leaves,
+        Some((txn_mgr, from_ts)),
+    );
 
-    loop {
-        chunk_bufs.clear();
-        let exhausted = {
-            let _smo = table.smo_lock.read().unwrap();
-            table.ensure_structure_ready()?;
-            let epoch = table.smo_epoch();
-            let mut cur = if epoch == last_smo_epoch && !cached_next_leaf.is_none() {
-                cached_next_leaf
-            } else {
-                descend_to_leaf(bp, table, next_cursor)?.0
-            };
-
-            let mut last_max = next_cursor;
-            let mut last_next = PageId::NONE;
-            while !cur.is_none() && chunk_bufs.len() < DEFAULT_CURSOR_CHUNK_LEAVES {
-                leaves_visited += 1;
-                if leaves_visited > 10_000_000 {
-                    return Err(Error::CorruptPage {
-                        page_id: cur,
-                        reason: "cycle detected in PAX leaf sibling chain".into(),
-                    });
-                }
-                let page_buf = bp.fetch_arrow_snapshot_with_hint(cur, FetchHint::BulkScan)?;
-                let leaf = PaxLeafRef::new(page_buf.as_slice())?;
-                last_max = leaf.max_key();
-                last_next = leaf.next_leaf();
-                chunk_bufs.push(page_buf);
-                cur = last_next;
-            }
-
-            if chunk_bufs.is_empty() || last_next.is_none() || last_max == RowId(u64::MAX) {
-                true
-            } else {
-                next_cursor = last_max;
-                cached_next_leaf = last_next;
-                last_smo_epoch = epoch;
-                false
-            }
-        };
-
-        for page_buf in chunk_bufs.drain(..) {
-            let leaf = PaxLeafRef::new(page_buf.as_slice())?;
-            let diff = txn_mgr.build_diff_weights(&leaf, from_ts, to_ts);
-            if diff.slots.is_empty() {
-                continue;
-            }
-            let raw_batch = leaf.to_arrow_record_batch(
-                &page_buf,
-                &schema,
-                projection,
-                include_row_id,
-                false,
-                &ovf_reader,
-            )?;
-            let taken = extract_selected_rows_u32(&raw_batch, diff.slots)?;
-            let weights = Int64Array::from(diff.weights);
-            out.push(ArrowZSetBatch::new(taken, weights)?);
+    while let Some((_, page_buf)) = chunks.next_leaf()? {
+        let leaf = PaxLeafRef::new(page_buf.as_slice())?;
+        let diff = txn_mgr.build_diff_weights(&leaf, from_ts, to_ts);
+        if diff.slots.is_empty() {
+            continue;
         }
-
-        if exhausted {
-            break;
-        }
+        let raw_batch = leaf.to_arrow_record_batch_selected(
+            &page_buf,
+            &schema,
+            projection,
+            include_row_id,
+            false,
+            &ovf_reader,
+            |slot| diff.slots.binary_search(&(slot as u32)).is_ok(),
+        )?;
+        let taken = extract_selected_rows_u32(&raw_batch, diff.slots)?;
+        let weights = Int64Array::from(diff.weights);
+        out.push(ArrowZSetBatch::new(taken, weights)?);
     }
 
     Ok(out)
@@ -916,6 +1017,28 @@ mod tests {
     use crate::wal::manager::WalManager;
 
     #[test]
+    fn unsupported_projection_type_is_rejected_for_all_selection_paths() {
+        let raw = RecordBatch::try_from_iter([(
+            "unsupported",
+            Arc::new(arrow_array::StringArray::from(vec!["value"; 8])) as ArrayRef,
+        )])
+        .unwrap();
+        let mask = BooleanArray::from(vec![true, true, true, false, false, false, false, false]);
+        let results = [
+            extract_selected_rows(&raw, (0..8).collect(), None),
+            extract_selected_rows(&raw, vec![0, 1, 2], Some(&mask)),
+            extract_selected_rows(&raw, vec![0], None),
+            extract_selected_rows_u32(&raw, vec![0]),
+        ];
+        for result in results {
+            assert!(matches!(
+                result,
+                Err(Error::Unsupported(message)) if message == "cannot project Arrow type Utf8"
+            ));
+        }
+    }
+
+    #[test]
     fn vectorized_extraction_detaches_page_buf_across_all_selectivity_paths() {
         let dir = std::env::temp_dir().join(format!("fdb_exec_detach_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1003,6 +1126,30 @@ mod tests {
         assert!(filled >= 8);
 
         let ovf_reader = bp.overflow_store();
+        // A projection that excludes the overflow slot must never consult the overflow reader.
+        let buf = page.arrow_buffer();
+        let leaf = PaxLeafRef::new(buf.as_slice()).unwrap();
+        let raw = leaf
+            .to_arrow_record_batch_selected(
+                &buf,
+                &schema,
+                Some(&[7]),
+                false,
+                false,
+                &crate::page::pax_leaf::NoOverflowReader,
+                |slot| slot == 1,
+            )
+            .unwrap();
+        let selected = extract_selected_rows(&raw, vec![1], None).unwrap();
+        let text = selected
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringViewArray>()
+            .unwrap();
+        assert_eq!(text.value(0), "heap-string-payload-0001");
+        drop(raw);
+        drop(buf);
+
         let verify_detached = |page: &PageBuf, selection: Vec<u16>, use_mask: bool| {
             let buf = page.arrow_buffer();
             let leaf = PaxLeafRef::new(buf.as_slice()).unwrap();
@@ -1094,7 +1241,7 @@ mod tests {
     }
 
     #[test]
-    fn pax_range_cursor_coalesces_batches_and_respects_small_chunks() {
+    fn pax_range_cursor_coalesces_and_stops_after_a_partial_chunk_error() {
         let dir = std::env::temp_dir().join(format!("fdb_exec_cursor_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -1124,7 +1271,7 @@ mod tests {
                 &table,
                 rid,
                 1,
-                &[Value::Int64(i), Value::VarChar(format!("row-label-{i:04}"))],
+                &[Value::Int64(i), Value::VarChar("x".repeat(900))],
                 snap_w.own_txn_id,
             )
             .unwrap();
@@ -1161,6 +1308,54 @@ mod tests {
         assert_eq!(sizes, vec![500, 500, 200]);
         assert_eq!(sum, (0..1200i64).sum::<i64>());
 
+        let last = descend_to_leaf(&bp, &table, RowId(u64::MAX - 1)).unwrap().0;
+        let last = bp.fetch_read(last).unwrap();
+        let leaf = PaxLeafRef::new(&last).unwrap();
+        assert_eq!(leaf.max_key(), RowId(u64::MAX));
+        leaf.validate_scan_fence(RowId(u64::MAX - 1), true).unwrap();
+        leaf.validate_scan_fence(leaf.min_key(), false).unwrap();
+        assert!(leaf.validate_scan_fence(leaf.max_key(), false).is_err());
+        assert!(leaf.validate_scan_fence(leaf.min_key(), true).is_ok());
+        drop(last);
+
+        drop(cursor);
+        bp.flush_all().unwrap();
+        let range = RowId(0)..RowId(u64::MAX);
+        let leaves = crate::btree::collect_leaves_in_range(&bp, &table, range.clone()).unwrap();
+        let pinned_pool = BufferPool::new(16, Arc::clone(&disk), Arc::clone(&wal));
+        let root_pin = pinned_pool.fetch_read(table.root_page()).unwrap();
+        let pins: Vec<_> = (0..leaves.len())
+            .filter(|&i| i != 1)
+            .take(15)
+            .map(|i| pinned_pool.fetch_read(leaves[i]).unwrap())
+            .collect();
+        assert_eq!(pins.len(), 15);
+        let mut cursor = PaxRangeCursor::new(
+            &pinned_pool,
+            &mgr,
+            &table,
+            range,
+            Some(&[0]),
+            false,
+            false,
+            &snap_r,
+            PaxScanConfig {
+                cursor_chunk_leaves: 4,
+                ..cfg
+            },
+        );
+        let before = pinned_pool.stats().arrow_snapshots;
+        assert!(matches!(cursor.next_batch(), Err(Error::BufferPoolFull)));
+        assert_eq!(pinned_pool.stats().arrow_snapshots - before, 1);
+        drop(pins);
+        drop(root_pin);
+        assert!(matches!(
+            cursor.next_leaf_batch(),
+            Err(Error::ScanCursorFailed)
+        ));
+        assert!(matches!(cursor.next_batch(), Err(Error::ScanCursorFailed)));
+        drop(cursor);
+        drop(pinned_pool);
         drop(bp);
         drop(wal);
         drop(disk);

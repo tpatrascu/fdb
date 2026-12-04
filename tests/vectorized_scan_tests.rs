@@ -1,11 +1,13 @@
 //! Tests for Arrow vectorized scans, projection, NULL handling,
 //! Arrow compute predicates/aggregations, range scans, and `ALTER TABLE ADD COLUMN` schema evolution.
 
-use arrow_array::{Array, Int64Array, StringViewArray};
+use std::sync::Arc;
+
+use arrow_array::{Array, Int64Array, RecordBatch, StringViewArray, UInt64Array};
 
 use fdb::{
-    ColumnDef, ColumnPredicate, DataType, Database, DbConfig, RowId, Value, aggregate_f64_batches,
-    aggregate_i64_batches,
+    ColumnDef, ColumnPredicate, DataType, Database, DbConfig, Error, PaxScanConfig, RowId, Value,
+    aggregate_f64_batches, aggregate_i64_batches,
 };
 
 fn test_dir(name: &str) -> std::path::PathBuf {
@@ -278,6 +280,181 @@ fn scans_materialize_only_the_requested_visible_rows() {
         .unwrap();
     let batch = empty_projection[0].filter_visible().unwrap();
     assert_eq!((batch.num_rows(), batch.num_columns()), (1, 0));
+    drop(reader);
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn transaction_pax_cursors_keep_the_range_projection_and_snapshot() {
+    let dir = test_dir("transaction_pax_cursor");
+    let db = Arc::new(
+        Database::open(
+            &dir,
+            DbConfig {
+                page_size: 8192,
+                sync_on_commit: false,
+                scan: PaxScanConfig {
+                    cursor_chunk_leaves: 1,
+                    target_batch_size: 17,
+                },
+                ..DbConfig::default()
+            },
+        )
+        .unwrap(),
+    );
+    let tid = db
+        .create_table(
+            "labels",
+            vec![
+                ColumnDef::new("number", DataType::Int64, false),
+                ColumnDef::new("text", DataType::VarChar, false),
+            ],
+        )
+        .unwrap();
+    let pad = "x".repeat(200);
+    let text = |i| format!("row-{i}-{pad}");
+    let mut writer = db.begin_txn();
+    let ids: Vec<_> = (0..240)
+        .map(|i| {
+            writer
+                .insert(tid, vec![Value::Int64(i), Value::VarChar(text(i))])
+                .unwrap()
+        })
+        .collect();
+    writer.commit().unwrap();
+
+    let borrowed = db.begin_txn();
+    let owned = db.begin_owned_txn();
+    let range = ids[4]..ids[155];
+    assert!(matches!(
+        borrowed.pax_cursor(tid, range.clone(), Some(&[2]), false, false),
+        Err(Error::InvalidSchema(_))
+    ));
+    assert!(matches!(
+        owned.pax_cursor(tid, range.clone(), Some(&[2]), false, false),
+        Err(Error::InvalidSchema(_))
+    ));
+    let mut leaf_cursor = borrowed
+        .pax_cursor(tid, range.clone(), Some(&[1]), true, false)
+        .unwrap();
+    let mut coalesced_cursor = owned
+        .pax_cursor(tid, range, Some(&[1]), true, false)
+        .unwrap();
+
+    let read = |batch: RecordBatch| -> Vec<_> {
+        let schema = batch.schema();
+        assert_eq!(schema.fields().len(), 2);
+        assert_eq!(schema.field(0).name(), "_row_id");
+        assert_eq!(schema.field(1).name(), "text");
+        let row_ids = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .unwrap();
+        let strings = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringViewArray>()
+            .unwrap();
+        row_ids
+            .values()
+            .iter()
+            .copied()
+            .zip(strings.iter().map(|s| s.unwrap().to_owned()))
+            .collect()
+    };
+
+    let before = db.stats().buffer_pool.arrow_snapshots;
+    let mut leaf_rows = read(leaf_cursor.next_leaf_batch().unwrap().unwrap());
+    assert_eq!(db.stats().buffer_pool.arrow_snapshots - before, 1);
+    assert!(leaf_rows.last().unwrap().0 < ids[100].0);
+    let first_batch = coalesced_cursor.next_batch().unwrap().unwrap();
+    assert_eq!(first_batch.num_rows(), db.config().scan.target_batch_size);
+    let mut coalesced_rows = read(first_batch);
+
+    let mut writer = db.begin_txn();
+    assert!(
+        writer
+            .update(tid, ids[100], &[(1, Value::VarChar("updated".into()))])
+            .unwrap()
+    );
+    writer.commit().unwrap();
+    while let Some(batch) = leaf_cursor.next_leaf_batch().unwrap() {
+        leaf_rows.extend(read(batch));
+    }
+    while let Some(batch) = coalesced_cursor.next_batch().unwrap() {
+        coalesced_rows.extend(read(batch));
+    }
+    let expected: Vec<_> = (4..155).map(|i| (ids[i].0, text(i as i64))).collect();
+    assert_eq!(leaf_rows, expected);
+    assert_eq!(coalesced_rows, expected);
+    drop((leaf_cursor, coalesced_cursor));
+    drop((borrowed, owned));
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn morsel_partitions_cover_ranges_and_preserve_every_scan_row() {
+    let dir = test_dir("morsel_ranges");
+    let db = Database::open(
+        &dir,
+        DbConfig {
+            page_size: 8192,
+            sync_on_commit: false,
+            ..DbConfig::default()
+        },
+    )
+    .unwrap();
+    let tid = db
+        .create_table(
+            "items",
+            vec![ColumnDef::new("text", DataType::VarChar, false)],
+        )
+        .unwrap();
+    let mut writer = db.begin_txn();
+    let payload = Value::VarChar("x".repeat(900));
+    let ids: Vec<_> = (0..400)
+        .map(|_| writer.insert(tid, vec![payload.clone()]).unwrap())
+        .collect();
+    writer.commit().unwrap();
+    let reader = db.begin_txn();
+
+    for range in [RowId(0)..RowId(u64::MAX), ids[18]..ids[356], ids[7]..ids[8]] {
+        let expected: Vec<_> = ids
+            .iter()
+            .filter(|row| range.contains(row))
+            .map(|row| row.0)
+            .collect();
+        for target in [0, 1, 2, 3, 7, 16, 1000] {
+            let plan = db.split_table_morsels(tid, range.clone(), target).unwrap();
+            assert_eq!(plan.tree_height, 2);
+            assert!(plan.morsels.len() <= target.max(1));
+            let mut end = range.start;
+            let mut actual = Vec::new();
+            for morsel in plan.morsels {
+                assert_eq!(morsel.start, end);
+                assert!(morsel.start < morsel.end);
+                end = morsel.end;
+                let mut cursor = reader
+                    .pax_cursor(tid, morsel, Some(&[]), true, false)
+                    .unwrap();
+                while let Some(batch) = cursor.next_batch().unwrap() {
+                    let ids = batch
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<UInt64Array>()
+                        .unwrap();
+                    actual.extend(ids.values().iter().copied());
+                }
+            }
+            assert_eq!(end, range.end);
+            actual.sort_unstable();
+            assert_eq!(actual, expected, "target {target}, range {range:?}");
+        }
+    }
+
     drop(reader);
     drop(db);
     std::fs::remove_dir_all(dir).unwrap();

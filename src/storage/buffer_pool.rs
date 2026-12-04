@@ -76,6 +76,9 @@ struct PoolState {
     next_evict_seq: u64,
 }
 
+#[cfg(test)]
+type TestIoHook = Box<dyn FnOnce() + Send>;
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct BufferPoolStats {
     pub capacity_pages: usize,
@@ -94,6 +97,10 @@ pub struct BufferPool {
     frames: Vec<Frame>,
     state: Mutex<PoolState>,
     io_cv: Condvar,
+    #[cfg(test)]
+    test_before_disk_read: Mutex<Option<TestIoHook>>,
+    #[cfg(test)]
+    test_before_io_wait: Mutex<Option<TestIoHook>>,
     bulk_ring_cap: usize,
     hits: AtomicU64,
     misses: AtomicU64,
@@ -124,6 +131,10 @@ impl BufferPool {
                 next_evict_seq: 1,
             }),
             io_cv: Condvar::new(),
+            #[cfg(test)]
+            test_before_disk_read: Mutex::new(None),
+            #[cfg(test)]
+            test_before_io_wait: Mutex::new(None),
             bulk_ring_cap,
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
@@ -186,6 +197,13 @@ impl BufferPool {
                             PinAction::Hit(fid)
                         }
                         FrameState::Loading | FrameState::Evicting { .. } => {
+                            #[cfg(test)]
+                            {
+                                let hook = self.test_before_io_wait.lock().unwrap().take();
+                                if let Some(hook) = hook {
+                                    hook();
+                                }
+                            }
                             let _st = self.io_cv.wait(st).unwrap();
                             continue;
                         }
@@ -288,6 +306,13 @@ impl BufferPool {
         hint: FetchHint,
     ) -> Result<usize> {
         let loaded = if load_from_disk {
+            #[cfg(test)]
+            {
+                let hook = self.test_before_disk_read.lock().unwrap().take();
+                if let Some(hook) = hook {
+                    hook();
+                }
+            }
             match self.disk.read_page(page_id) {
                 Ok(buf) => buf,
                 Err(err) => {
@@ -351,11 +376,7 @@ impl BufferPool {
         Ok(())
     }
 
-    fn acquire_victim_frame_with_hint(
-        &self,
-        st: &mut PoolState,
-        hint: FetchHint,
-    ) -> Result<usize> {
+    fn acquire_victim_frame_with_hint(&self, st: &mut PoolState, hint: FetchHint) -> Result<usize> {
         if hint == FetchHint::Oltp {
             return self.acquire_victim_frame(st);
         }
@@ -1513,28 +1534,43 @@ mod tests {
         for &pid in &hot_pages {
             let _ = pool.fetch_read(pid).unwrap();
         }
-        // Stream all 80 cold pages repeatedly with `FetchHint::BulkScan`.
-        for _ in 0..3 {
-            for &pid in &cold_pages {
-                let _ = pool
-                    .fetch_arrow_snapshot_with_hint(pid, FetchHint::BulkScan)
-                    .unwrap();
-            }
+        // A full pool can use the clock to establish the bulk ring on the first scan.
+        for &pid in &cold_pages {
+            pool.fetch_arrow_snapshot_with_hint(pid, FetchHint::BulkScan)
+                .unwrap();
         }
+        let (clock_hand, ring_frames) = {
+            let st = pool.state.lock().unwrap();
+            (st.clock_hand, st.bulk_ring.clone())
+        };
+        let ring_limit = (pool.frames.len() / 8).max(2);
+        assert!((1..=ring_limit).contains(&ring_frames.len()));
 
-        // Re-reading the entire hot OLTP working set must incur zero cache misses.
+        // With no pinned ring frames, later misses must reuse the ring without moving the clock.
+        let evictions_before = pool.stats().evictions;
+        for &pid in cold_pages.iter().cycle().take(2 * cold_pages.len()) {
+            pool.fetch_arrow_snapshot_with_hint(pid, FetchHint::BulkScan)
+                .unwrap();
+            let st = pool.state.lock().unwrap();
+            assert_eq!(st.clock_hand, clock_hand);
+            assert_eq!(st.bulk_ring, ring_frames);
+        }
+        assert!(pool.stats().evictions > evictions_before);
+
+        // The hot working set should retain a high hit rate across all three scans.
         let before = pool.stats();
         for &pid in &hot_pages {
             let guard = pool.fetch_read(pid).unwrap();
             assert_eq!(PageHeader::read_page_id(&guard), pid);
         }
         let after = pool.stats();
-        assert_eq!(
-            after.misses, before.misses,
-            "BulkScan evicted hot OLTP pages (misses increased from {} to {})",
-            before.misses, after.misses
+        let hot_reads = hot_pages.len() as u64;
+        let hits = after.hits - before.hits;
+        assert_eq!(hits + (after.misses - before.misses), hot_reads);
+        assert!(
+            hits * 10 >= hot_reads * 9,
+            "expected at least 90% OLTP hits after bulk scans, got {hits}/{hot_reads}"
         );
-        assert_eq!(after.hits - before.hits, hot_pages.len() as u64);
 
         drop(pool);
         drop(wal);
@@ -1683,22 +1719,90 @@ mod tests {
 
     #[test]
     fn failed_disk_read_cleans_up_loading_frame_and_wakes_waiters() {
-        let (dir, pool) = test_pool("failed_load_cleanup");
-        let valid = init_empty_table_root(&pool, &test_leaf_schema(), 32).unwrap();
-        let bogus = PageId(999_999);
+        use std::{sync::mpsc, thread, time::Duration};
 
+        let (dir, pool) = test_pool("failed_load_cleanup");
+        let pool = Arc::new(pool);
+        let valid = init_empty_table_root(&pool, &test_leaf_schema(), 32).unwrap();
+        // Reserve an ID without writing the page so both reads hit a real EOF.
+        let missing = pool.disk.allocate_page().unwrap();
+        let before = pool.stats();
         let before_free = pool.state.lock().unwrap().free_frames.len();
-        assert!(pool.fetch_read(bogus).is_err());
+        let timeout = Duration::from_secs(5);
+        let (loading, loading_started) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        let (waiting, waiter_entered) = mpsc::channel();
+        let (finished, results) = mpsc::channel();
+
+        *pool.test_before_disk_read.lock().unwrap() = Some(Box::new(move || {
+            loading.send(()).unwrap();
+            released
+                .recv_timeout(timeout)
+                .expect("release the disk read");
+        }));
+        *pool.test_before_io_wait.lock().unwrap() = Some(Box::new(move || {
+            waiting.send(()).unwrap();
+        }));
+
+        let start_fetch = || {
+            let pool = Arc::clone(&pool);
+            let finished = finished.clone();
+            thread::spawn(move || {
+                let result = pool.fetch_arrow_snapshot_with_hint(missing, FetchHint::BulkScan);
+                finished.send(result).unwrap();
+            })
+        };
+        let loader = start_fetch();
+        loading_started
+            .recv_timeout(timeout)
+            .expect("start disk read");
+        let waiter = start_fetch();
+        drop(finished);
+        waiter_entered
+            .recv_timeout(timeout)
+            .expect("wait on the loading frame");
+        // The waiter holds PoolState until Condvar::wait enqueues it and releases the lock.
+        // The loader must take the same lock before it can clean up and notify the waiter.
+        release.send(()).unwrap();
+        for _ in 0..2 {
+            let result = results
+                .recv_timeout(timeout)
+                .expect("both fetches complete after EOF");
+            assert!(
+                matches!(result, Err(Error::CorruptPage { page_id, .. }) if page_id == missing)
+            );
+        }
+        loader.join().unwrap();
+        waiter.join().unwrap();
+
+        assert_eq!(pool.stats().misses - before.misses, 2);
         {
             let st = pool.state.lock().unwrap();
-            assert!(!st.page_table.contains_key(&bogus));
+            assert!(!st.page_table.contains_key(&missing));
             assert_eq!(st.free_frames.len(), before_free);
+            assert!(st.bulk_ring.is_empty());
+            assert!(
+                pool.frames
+                    .iter()
+                    .all(|frame| frame.pin_count.load(Ordering::Acquire) == 0)
+            );
             assert!(
                 st.frame_states
                     .iter()
                     .all(|&s| matches!(s, FrameState::Free | FrameState::Ready))
             );
         }
+        let payload = b"repaired";
+        let mut repaired = PageBuf::new(pool.page_size());
+        repaired.with_mut(|buf| {
+            write_overflow_page(buf, missing, TableId(1), PageId::NONE, Lsn::ZERO, payload)
+                .unwrap();
+        });
+        pool.disk.write_page(missing, &mut repaired).unwrap();
+        assert_eq!(
+            pool.read_overflow_chain(missing, payload.len()).unwrap(),
+            payload
+        );
         assert_eq!(
             PageHeader::read_page_id(&pool.fetch_read(valid).unwrap()),
             valid

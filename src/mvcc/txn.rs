@@ -1,7 +1,7 @@
 //! Append-only in-page MVCC Transaction Manager, Snapshot Isolation visibility checks,
 //! Arrow `BooleanArray` visibility mask builder, and storage-native DBSP `diff_zset` extractor.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock};
@@ -108,6 +108,7 @@ struct TxnManagerState {
     published_commit_ts: u64,
     /// Active transactions mapped to their snapshot `read_ts`.
     active: HashMap<TxnId, u64>,
+    retained_history: BTreeMap<u64, usize>,
     /// Transactions currently flushing `TxnCommit` to WAL, mapped to their assigned `commit_ts`.
     committing: HashMap<TxnId, u64>,
     statuses: HashMap<TxnId, TxnStatus>,
@@ -118,6 +119,23 @@ pub struct TxnManager {
     standalone_commit_lock: Option<Mutex<()>>,
     visibility_fast_path_hits: AtomicU64,
     visibility_slow_path_scans: AtomicU64,
+}
+
+/// Prevents GC from reclaiming history still in use by a non-transactional scan.
+pub(crate) struct HistoryRead<'a> {
+    manager: &'a TxnManager,
+    read_ts: u64,
+}
+
+impl Drop for HistoryRead<'_> {
+    fn drop(&mut self) {
+        let mut st = self.manager.state.write().unwrap();
+        let count = st.retained_history.get_mut(&self.read_ts).unwrap();
+        *count -= 1;
+        if *count == 0 {
+            st.retained_history.remove(&self.read_ts);
+        }
+    }
 }
 
 impl TxnManager {
@@ -170,6 +188,7 @@ impl TxnManager {
                 publish_cursor: next_commit_ts - 1,
                 published_commit_ts,
                 active: HashMap::new(),
+                retained_history: BTreeMap::new(),
                 committing: HashMap::new(),
                 statuses,
             }),
@@ -351,14 +370,26 @@ impl TxnManager {
         st.statuses.remove(&txn_id);
     }
 
-    /// Garbage collection horizon: the smallest `read_ts` among all active transactions
-    /// (or `next_commit_ts` if no transactions are active).
+    /// Protect history that is still physically present. Call under the table structure
+    /// lock so reclamation cannot already be acting on an older horizon for this table.
+    pub(crate) fn retain_history(&self, read_ts: u64) -> HistoryRead<'_> {
+        let mut st = self.state.write().unwrap();
+        *st.retained_history.entry(read_ts).or_default() += 1;
+        HistoryRead {
+            manager: self,
+            read_ts,
+        }
+    }
+
+    /// Garbage collection horizon: the smallest timestamp among active transactions and
+    /// historical reads (or `next_commit_ts` when neither is active).
     /// Any version whose `xmax` committed with `commit_ts < oldest_active_read_ts()` is dead.
     pub fn oldest_active_read_ts(&self) -> u64 {
         let st = self.state.read().unwrap();
         st.active
             .values()
             .copied()
+            .chain(st.retained_history.first_key_value().map(|(&ts, _)| ts))
             .min()
             .unwrap_or(st.next_commit_ts)
     }

@@ -65,13 +65,18 @@ fn concurrent_htap_oltp_writers_arrow_scans_and_dbsp_view() {
             let mut my_rids = Vec::new();
             for i in 0..120i64 {
                 let mut txn = db_c.begin_txn();
+                let tag = if i % 4 == 0 {
+                    format!("worker-{w}-order-payload-{i:04}-{}", "x".repeat(2200))
+                } else {
+                    format!("worker-{w}-order-payload-{i:04}")
+                };
                 let rid = txn
                     .insert(
                         tid,
                         vec![
                             Value::Int32((i % 8) as i32),
                             Value::Int64(10 + (w as i64) + i),
-                            Value::VarChar(format!("worker-{w}-order-payload-{i:04}")),
+                            Value::VarChar(tag),
                         ],
                     )
                     .unwrap();
@@ -105,7 +110,7 @@ fn concurrent_htap_oltp_writers_arrow_scans_and_dbsp_view() {
         handles.push(thread::spawn(move || {
             while !stop_c.load(Ordering::Relaxed) {
                 let txn = db_c.begin_txn();
-                let batches = txn.scan_all_arrow(tid, Some(&[0, 1])).unwrap();
+                let batches = txn.scan_all_arrow(tid, None).unwrap();
                 let _agg = aggregate_i64_batches(&batches, 1, None).unwrap();
                 scans_c.fetch_add(1, Ordering::Relaxed);
             }

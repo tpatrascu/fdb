@@ -25,7 +25,7 @@ flowchart TB
     end
 
     subgraph Execution["Layer 4–5 — Vectorized Arrow & DBSP Engines"]
-        EXEC["Arrow Vectorized Engine (src/exec/mod.rs)\nArrowPaxBatch, Streaming Leaf Scanner, ColumnPredicate, arrow-select/arith/ord"]
+        EXEC["Arrow Vectorized Engine (src/exec/mod.rs)\nArrowPaxBatch, PaxRangeCursor, ColumnPredicate, arrow-select/arith/ord"]
         DBSP["DBSP Z-Sets & IVM (src/dbsp/)\nZSet, IndexedZSet, ArrowZSetBatch, Distinct, Join, GroupBy, Views"]
     end
 
@@ -140,10 +140,21 @@ sequenceDiagram
     end
 ```
 
+### Chunked Arrow Scans
+
+`Transaction::pax_cursor` and `OwnedTransaction::pax_cursor` borrow the transaction snapshot. `PaxRangeCursor` snapshots a bounded chunk of leaf buffers while holding the table structure read lock. The lock is released before filtering, detaching, quiet hint stamping and delivery to the consumer. Each chunk advances to the last half-open upper fence. An unchanged structure epoch permits cached sibling continuation. After a split or compaction, the cursor resolves the same fence from the root and trims any overlap.
+
+Only selected slots are used to read overflow chains. Active transaction snapshots prevent reclamation of versions visible to the reader. Historical snapshots and DBSP differences temporarily register their read timestamp with that same horizon. History that was reclaimed before a scan started remains unavailable. Arrow output owns its fixed-width data and any string or binary payloads it retains.
+
+`DbConfig::scan` defaults to 64 leaves per chunk and 4,096 rows per coalesced batch. The leaf chunk starts at up to four pages, then grows to the configured cap. Use `next_batch` for coalesced output or `next_leaf_batch` for per-leaf delivery. Eligible small SQL limits use per-leaf delivery to stop after filtering. DBSP differences share the configured chunk bound and emit per-leaf signed batches.
+
+`Database::split_table_morsels` holds the checkpoint read gate through table lookup and planning. It partitions a half-open range into disjoint morsels and estimates row and leaf counts. For trees of height two or more, planning visits internal nodes without reading leaf pages. The storage lock order places the checkpoint gate before table index maintenance and uniqueness locks, then table and index structure locks, then page latches.
+
 ### Buffer Pool Mechanics
-- **Scan consistency**: Scans hold the table structure lock for reading while collecting and projecting leaf snapshots. Concurrent leaf splits are excluded until the scan has copied its results. Public Arrow batches own their projected values, including string and binary payloads.
-- **Frame Metadata**: Each frame holds `RwLock<PageBuf>`, `AtomicU32` (`page_id`, `pin_count`), `AtomicBool` (`dirty`, `ref_bit`), and `AtomicU64` (`lsn`).
-- **Eviction Policy**: Clock-Sweep (second-chance) skipping pinned frames (`pin_count > 0`).
+
+- **Frame metadata.** Each frame holds its page buffer, pin count, reference bit, dirty bit and WAL watermark.
+- **Concurrent I/O.** Frame states distinguish free, ready, evicting and loading frames. Page reads and dirty writeback happen outside the pool-state mutex. Requests for the same in-flight page wait on a condition variable. Dirty victims remain mapped through writeback so readers cannot fetch an older disk image.
+- **Eviction policy.** Point and internal-node reads use `FetchHint::Oltp` and the Clock-Sweep policy. `FetchHint::BulkScan` reads leaf snapshots without setting the hot reference bit and reuses a bounded ring of `max(capacity / 8, 2)` frames when free frames run out. Pinned frames are excluded from eviction.
 - **WAL-Before-Data Rule**: Before evicting or flushing any dirty frame, `BufferPool` syncs the WAL through the page’s LSN before writing it to `data.pax`. This applies even when commits themselves use asynchronous WAL flushing.
 - **Empirical CoW Efficiency**: Under concurrent HTAP load (2 OLTP writers + 2 continuous full Arrow scanners in `pax-bench`), **99.63%** of mutations on 32 KB pages execute **in-place with zero copies** (`0.37%` CoW clone rate).
 

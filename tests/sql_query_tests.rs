@@ -4,7 +4,7 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use fdb::{Database, DbConfig, Error, SqlResult, SqlSession, Value};
+use fdb::{Database, DbConfig, Error, PaxScanConfig, RowId, SqlResult, SqlSession, Value};
 
 static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -37,6 +37,148 @@ fn query_rows(result: SqlResult) -> Vec<Vec<Value>> {
         panic!("expected query result, got {result:?}");
     };
     rows
+}
+
+#[test]
+fn count_star_preserves_rows_across_zero_column_batches() {
+    let dir = TestDir::new();
+    let db = Arc::new(
+        Database::open(
+            &dir.0,
+            DbConfig {
+                page_size: 8192,
+                sync_on_commit: false,
+                scan: PaxScanConfig {
+                    cursor_chunk_leaves: 2,
+                    target_batch_size: 32,
+                },
+                ..DbConfig::default()
+            },
+        )
+        .unwrap(),
+    );
+    let mut session = SqlSession::new(Arc::clone(&db));
+    session
+        .execute("CREATE TABLE t (tag VARCHAR NOT NULL)")
+        .unwrap();
+    let table = db.table_id("t").unwrap();
+    let mut writer = db.begin_txn();
+    let value = Value::VarChar("x".repeat(900));
+    let rows: Vec<_> = (0..256)
+        .map(|_| writer.insert(table, vec![value.clone()]).unwrap())
+        .collect();
+    writer.commit().unwrap();
+
+    let mut writer = db.begin_txn();
+    for &row in rows.iter().step_by(8) {
+        assert!(writer.delete(table, row).unwrap());
+    }
+    writer.commit().unwrap();
+    let reader = db.begin_txn();
+    let batches = reader.scan_all_arrow(table, Some(&[])).unwrap();
+    assert_eq!(batches.len(), 7);
+    for batch in batches {
+        assert_eq!(batch.batch().num_columns(), 0);
+        assert_eq!(batch.batch().num_rows(), 32);
+    }
+    drop(reader);
+
+    assert_eq!(
+        query_rows(session.execute("SELECT COUNT(*) FROM t").unwrap()),
+        vec![vec![Value::Int64(224)]]
+    );
+}
+
+#[test]
+fn small_pax_scan_limits_stop_after_enough_qualifying_rows() {
+    let dir = TestDir::new();
+    let db = Arc::new(
+        Database::open(
+            &dir.0,
+            DbConfig {
+                page_size: 8192,
+                avg_varlen_budget: 64,
+                sync_on_commit: false,
+                ..DbConfig::default()
+            },
+        )
+        .unwrap(),
+    );
+    let mut session = SqlSession::new(Arc::clone(&db));
+    session
+        .execute("CREATE TABLE t (a BIGINT NOT NULL, b VARCHAR NOT NULL)")
+        .unwrap();
+    let table = db.table_id("t").unwrap();
+    let pad = Value::VarChar("x".repeat(200));
+    let mut writer = db.begin_txn();
+    for a in 0..2400 {
+        writer
+            .insert(table, vec![Value::Int64(a), pad.clone()])
+            .unwrap();
+    }
+    writer.commit().unwrap();
+    db.checkpoint().unwrap();
+    let leaf_count = db
+        .split_table_morsels(table, RowId(0)..RowId(u64::MAX), 1)
+        .unwrap()
+        .est_leaf_count;
+    assert!(leaf_count > db.config().scan.cursor_chunk_leaves);
+
+    let snapshots = || db.stats().buffer_pool.arrow_snapshots;
+    let prepared = session.prepare("SELECT a FROM t LIMIT $1").unwrap();
+    let before = snapshots();
+    assert_eq!(
+        query_rows(
+            session
+                .execute_prepared(&prepared, &[Value::Int64(1)])
+                .unwrap()
+        ),
+        vec![vec![Value::Int64(0)]]
+    );
+    let fetched = snapshots() - before;
+    assert!(
+        (1..=4).contains(&fetched),
+        "LIMIT 1 fetched {fetched} of {leaf_count} leaves"
+    );
+
+    let before = snapshots();
+    assert!(
+        query_rows(
+            session
+                .execute_prepared(&prepared, &[Value::Int64(0)])
+                .unwrap()
+        )
+        .is_empty()
+    );
+    assert_eq!(snapshots(), before);
+
+    let before = snapshots();
+    assert_eq!(
+        query_rows(
+            session
+                .execute("SELECT a FROM t WHERE a >= 300 AND a % 3 = 1 LIMIT 2")
+                .unwrap()
+        ),
+        vec![vec![Value::Int64(301)], vec![Value::Int64(304)]]
+    );
+    let fetched = snapshots() - before;
+    assert!(
+        fetched < leaf_count as u64,
+        "filtered LIMIT fetched {fetched} of {leaf_count} leaves"
+    );
+
+    assert_eq!(
+        query_rows(session.execute("SELECT a FROM t LIMIT 2 OFFSET 5").unwrap()),
+        vec![vec![Value::Int64(5)], vec![Value::Int64(6)]]
+    );
+    assert_eq!(
+        query_rows(
+            session
+                .execute("SELECT a FROM t ORDER BY a DESC LIMIT 2 OFFSET 3")
+                .unwrap()
+        ),
+        vec![vec![Value::Int64(2396)], vec![Value::Int64(2395)]]
+    );
 }
 
 #[test]

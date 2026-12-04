@@ -25,8 +25,9 @@ use crate::dbsp::view::{
 use crate::dbsp::zset::ArrowZSetBatch;
 use crate::error::{Error, Result};
 use crate::exec::{
-    ArrowPaxBatch, ColumnPredicate, PaxScanConfig, diff_zset_batches,
-    scan_arrow_batches_streaming_with_sweeper, scan_arrow_batches_with_sweeper,
+    ArrowPaxBatch, ColumnPredicate, PaxCursorTable, PaxRangeCursor, PaxScanConfig,
+    diff_zset_batches_with_chunk_size, scan_arrow_batches_streaming_with_sweeper,
+    scan_arrow_batches_with_sweeper,
 };
 use crate::index::key::{
     decode_entry_row_id, encode_index_entry, encode_key_prefix, encode_row_index_entry,
@@ -57,6 +58,21 @@ use crate::wal::manager::{GroupCommitConfig, WalManager, WalStats};
 use crate::wal::record::WalRecord;
 use crate::wal::recovery::{RecoveryResult, checkpoint_meta, recover};
 
+/// Database open settings.
+///
+/// Phase 1 adds the `scan` field. Update an exhaustive literal by specifying
+/// `scan: PaxScanConfig::default()` or by supplying defaults for omitted fields.
+///
+/// ```
+/// use fdb::DbConfig;
+///
+/// let config = DbConfig {
+///     buffer_pool_pages: 256,
+///     ..DbConfig::default()
+/// };
+/// assert_eq!(config.scan.cursor_chunk_leaves, 64);
+/// assert_eq!(config.scan.target_batch_size, 4096);
+/// ```
 #[derive(Debug, Clone)]
 pub struct DbConfig {
     /// Page size in bytes (power of 2 in `8192..=65536`; default 32 KB).
@@ -344,6 +360,7 @@ impl Database {
         range: Range<RowId>,
         target_morsels: usize,
     ) -> Result<TableMorselPlan> {
+        let _checkpoint = self.checkpoint_gate.read().unwrap();
         let handle = self.get_table_handle(table_id)?;
         split_table_morsels(&self.bp, &handle, range, target_morsels)
     }
@@ -1231,7 +1248,7 @@ impl Database {
     ) -> Result<Vec<ArrowZSetBatch>> {
         let _checkpoint = self.checkpoint_gate.read().unwrap();
         let handle = self.get_table_handle(table_id)?;
-        diff_zset_batches(
+        diff_zset_batches_with_chunk_size(
             &self.bp,
             &self.txn_mgr,
             &handle,
@@ -1239,6 +1256,7 @@ impl Database {
             to_ts,
             projection,
             include_row_id,
+            self.config.scan.cursor_chunk_leaves,
         )
     }
 
@@ -2291,6 +2309,43 @@ impl TxnState {
         Ok(true)
     }
 
+    fn pax_cursor<'a>(
+        &'a self,
+        db: &'a Database,
+        table_id: TableId,
+        range: Range<RowId>,
+        projection: Option<&[usize]>,
+        include_row_id: bool,
+        include_weight: bool,
+    ) -> Result<PaxRangeCursor<'a>> {
+        self.ensure_active()?;
+        let handle = db.get_table_handle(table_id)?;
+        let schema = handle.schema_snapshot();
+        if let Some(columns) = projection
+            && let Some(column) = columns
+                .iter()
+                .find(|&&column| column >= schema.columns.len())
+        {
+            return Err(Error::InvalidSchema(format!(
+                "projection column {column} is out of bounds for table '{}'",
+                schema.name
+            )));
+        }
+        Ok(PaxRangeCursor::with_sweeper(
+            &db.bp,
+            &db.txn_mgr,
+            PaxCursorTable::Shared(handle),
+            schema,
+            range,
+            projection,
+            include_row_id,
+            include_weight,
+            &self.snapshot,
+            Some(&db.hint_sweeper),
+            db.config.scan,
+        ))
+    }
+
     fn scan_arrow(
         &self,
         db: &Database,
@@ -2325,6 +2380,7 @@ impl TxnState {
         projection: Option<&[usize]>,
         include_row_id: bool,
         include_weight: bool,
+        max_rows: Option<usize>,
         on_batch: impl FnMut(ArrowPaxBatch) -> Result<bool>,
     ) -> Result<()> {
         self.ensure_active()?;
@@ -2340,6 +2396,7 @@ impl TxnState {
             &self.snapshot,
             Some(&db.hint_sweeper),
             db.config.scan,
+            max_rows,
             on_batch,
         )
     }
@@ -2560,6 +2617,39 @@ impl<'db> Transaction<'db> {
         self.inner.delete(self.db, table_id, row_id)
     }
 
+    /// Open an Arrow cursor over the half-open row ID range using this transaction's snapshot.
+    /// `projection` takes zero-based user column indexes, or `None` for all user columns.
+    /// Use one batching method for the cursor's lifetime. See [`PaxRangeCursor`].
+    ///
+    /// The transaction must remain active while the cursor is in use.
+    ///
+    /// ```compile_fail,E0505
+    /// use fdb::{RowId, TableId, Transaction};
+    /// fn commit_with_live_cursor(txn: Transaction<'_>, table: TableId) -> fdb::Result<()> {
+    ///     let mut cursor = txn.pax_cursor(table, RowId(1)..RowId(10), None, false, false)?;
+    ///     txn.commit()?;
+    ///     cursor.next_batch()?;
+    ///     Ok(())
+    /// }
+    /// ```
+    pub fn pax_cursor(
+        &self,
+        table_id: TableId,
+        range: Range<RowId>,
+        projection: Option<&[usize]>,
+        include_row_id: bool,
+        include_weight: bool,
+    ) -> Result<PaxRangeCursor<'_>> {
+        self.inner.pax_cursor(
+            self.db,
+            table_id,
+            range,
+            projection,
+            include_row_id,
+            include_weight,
+        )
+    }
+
     /// Apache Arrow vectorized scan of visible rows over `range`.
     pub fn scan_arrow(
         &self,
@@ -2579,7 +2669,7 @@ impl<'db> Transaction<'db> {
         )
     }
 
-    /// Streaming leaf-by-leaf Arrow scan over `range`; return `Ok(false)` to stop early.
+    /// Stream coalesced Arrow batches over `range`; return `Ok(false)` to stop early.
     pub fn scan_arrow_streaming(
         &self,
         table_id: TableId,
@@ -2596,6 +2686,7 @@ impl<'db> Transaction<'db> {
             projection,
             include_row_id,
             include_weight,
+            None,
             on_batch,
         )
     }
@@ -2749,6 +2840,26 @@ impl OwnedTransaction {
         self.inner.delete(&self.db, table_id, row_id)
     }
 
+    /// Open an Arrow cursor over the half-open row ID range using this transaction's snapshot.
+    /// See [`Transaction::pax_cursor`] for projection and batching behavior.
+    pub fn pax_cursor(
+        &self,
+        table_id: TableId,
+        range: Range<RowId>,
+        projection: Option<&[usize]>,
+        include_row_id: bool,
+        include_weight: bool,
+    ) -> Result<PaxRangeCursor<'_>> {
+        self.inner.pax_cursor(
+            &self.db,
+            table_id,
+            range,
+            projection,
+            include_row_id,
+            include_weight,
+        )
+    }
+
     pub fn scan_arrow(
         &self,
         table_id: TableId,
@@ -2776,6 +2887,28 @@ impl OwnedTransaction {
         include_weight: bool,
         on_batch: impl FnMut(ArrowPaxBatch) -> Result<bool>,
     ) -> Result<()> {
+        self.scan_arrow_streaming_with_limit(
+            table_id,
+            range,
+            projection,
+            include_row_id,
+            include_weight,
+            None,
+            on_batch,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn scan_arrow_streaming_with_limit(
+        &self,
+        table_id: TableId,
+        range: Range<RowId>,
+        projection: Option<&[usize]>,
+        include_row_id: bool,
+        include_weight: bool,
+        max_rows: Option<usize>,
+        on_batch: impl FnMut(ArrowPaxBatch) -> Result<bool>,
+    ) -> Result<()> {
         self.inner.scan_arrow_streaming(
             &self.db,
             table_id,
@@ -2783,6 +2916,7 @@ impl OwnedTransaction {
             projection,
             include_row_id,
             include_weight,
+            max_rows,
             on_batch,
         )
     }
@@ -2853,6 +2987,121 @@ impl Drop for OwnedTransaction {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn historical_cursor_retains_overflow_versions_between_chunks() {
+        let dir = std::env::temp_dir().join(format!("fdb_retained_history_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = Database::open(
+            &dir,
+            DbConfig {
+                page_size: 8192,
+                sync_on_commit: false,
+                scan: PaxScanConfig {
+                    cursor_chunk_leaves: 1,
+                    ..PaxScanConfig::default()
+                },
+                ..DbConfig::default()
+            },
+        )
+        .unwrap();
+        let table_id = db
+            .create_table(
+                "history",
+                vec![ColumnDef::new("bytes", crate::DataType::VarBytes, false)],
+            )
+            .unwrap();
+        let mut writer = db.begin_txn();
+        let rows: Vec<_> = (0..128)
+            .map(|n| {
+                writer
+                    .insert(table_id, vec![Value::VarBytes(vec![n; 1500])])
+                    .unwrap()
+            })
+            .collect();
+        let before = writer.commit().unwrap();
+        let mut writer = db.begin_txn();
+        for &row in rows.iter().skip(64) {
+            writer.delete(table_id, row).unwrap();
+        }
+        let after = writer.commit().unwrap();
+
+        let table = db.get_table_handle(table_id).unwrap();
+        assert!(
+            db.split_table_morsels(table_id, RowId(0)..RowId(u64::MAX), 1)
+                .unwrap()
+                .est_leaf_count
+                > 1
+        );
+        let snap = db.txn_mgr.snapshot_at(before);
+        let mut cursor = crate::PaxRangeCursor::new(
+            &db.bp,
+            &db.txn_mgr,
+            &table,
+            RowId(0)..RowId(u64::MAX),
+            None,
+            true,
+            false,
+            &snap,
+            db.config.scan,
+        );
+        let snapshots_before = db.stats().buffer_pool.arrow_snapshots;
+        let first = cursor.next_leaf_batch().unwrap().unwrap();
+        assert_eq!(db.stats().buffer_pool.arrow_snapshots - snapshots_before, 1);
+        assert!(first.num_rows() < rows.len());
+        let stats = std::thread::scope(|scope| {
+            scope.spawn(|| db.vacuum(table_id).unwrap()).join().unwrap()
+        });
+        assert_eq!(stats.overflow_chains_freed, 0);
+
+        let mut seen = std::collections::BTreeMap::new();
+        let mut batch = Some(first);
+        while let Some(current) = batch {
+            let ids = current
+                .column(0)
+                .as_any()
+                .downcast_ref::<arrow_array::UInt64Array>()
+                .unwrap();
+            let bytes = current
+                .column(1)
+                .as_any()
+                .downcast_ref::<arrow_array::BinaryViewArray>()
+                .unwrap();
+            for (&id, bytes) in ids.values().iter().zip(bytes.iter()) {
+                assert!(seen.insert(RowId(id), bytes.unwrap().to_vec()).is_none());
+            }
+            batch = cursor.next_leaf_batch().unwrap();
+        }
+        drop(cursor);
+        assert_eq!(seen.len(), rows.len());
+        for (n, row) in rows.iter().enumerate() {
+            assert_eq!(seen[row], vec![n as u8; 1500]);
+        }
+
+        let delta = db.diff_zset(table_id, before, after, None, true).unwrap();
+        assert_eq!(
+            delta.iter().map(|batch| batch.weights.len()).sum::<usize>(),
+            64
+        );
+        let default_delta =
+            crate::exec::diff_zset_batches(&db.bp, &db.txn_mgr, &table, before, after, None, true)
+                .unwrap();
+        assert_eq!(delta.len(), default_delta.len());
+        for (configured, default) in delta.iter().zip(default_delta) {
+            assert_eq!(configured.batch, default.batch);
+            assert_eq!(configured.weights, default.weights);
+            assert!(
+                configured
+                    .weights
+                    .values()
+                    .iter()
+                    .all(|&weight| weight == -1)
+            );
+        }
+        assert_eq!(db.vacuum(table_id).unwrap().overflow_chains_freed, 64);
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn wal_sync_unwind_cancels_the_commit_and_preserves_later_view_updates() {
@@ -3418,6 +3667,133 @@ mod tests {
         drop(pin);
         db.drop_table("items").unwrap();
         db.checkpoint().unwrap();
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn morsel_estimate_uses_full_occupancy_and_refreshes_after_vacuum() {
+        let dir = std::env::temp_dir().join(format!("fdb_morsel_rows_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = DbConfig {
+            page_size: 8192,
+            sync_on_commit: false,
+            ..DbConfig::default()
+        };
+        let db = Database::open(&dir, config.clone()).unwrap();
+        let table_id = db
+            .create_table(
+                "items",
+                vec![ColumnDef::new("x", crate::DataType::VarChar, false)],
+            )
+            .unwrap();
+        let range = RowId(0)..RowId(u64::MAX);
+        let mut writer = db.begin_txn();
+        let payload = Value::VarChar("x".repeat(900));
+        let rows: Vec<_> = (0..600)
+            .map(|_| writer.insert(table_id, vec![payload.clone()]).unwrap())
+            .collect();
+        writer.commit().unwrap();
+        let plan = db.split_table_morsels(table_id, range.clone(), 4).unwrap();
+        assert_eq!(plan.tree_height, 2);
+        assert!((450..=810).contains(&plan.est_row_count), "{plan:?}");
+
+        let reader = db.begin_txn();
+        let small_range = rows[0]..rows[2];
+        reader
+            .scan_arrow(table_id, small_range, Some(&[]), false, false)
+            .unwrap();
+        assert_eq!(
+            db.split_table_morsels(table_id, range.clone(), 4).unwrap(),
+            plan
+        );
+        let total: usize = reader
+            .scan_all_arrow(table_id, Some(&[]))
+            .unwrap()
+            .iter()
+            .map(|batch| batch.batch().num_rows())
+            .sum();
+        assert_eq!(total, 600);
+        drop(reader);
+        assert_eq!(
+            db.split_table_morsels(table_id, range.clone(), 4)
+                .unwrap()
+                .est_row_count,
+            total
+        );
+        db.checkpoint().unwrap();
+        drop(db);
+
+        let db = Database::open(&dir, config).unwrap();
+        let reopened = db.split_table_morsels(table_id, range.clone(), 4).unwrap();
+        assert!(
+            (450..=810).contains(&reopened.est_row_count),
+            "{reopened:?}"
+        );
+        let mut writer = db.begin_txn();
+        for row in rows.iter().step_by(2) {
+            assert!(writer.delete(table_id, *row).unwrap());
+        }
+        writer.commit().unwrap();
+        db.vacuum(table_id).unwrap();
+        assert_eq!(
+            db.split_table_morsels(table_id, range, 4)
+                .unwrap()
+                .est_row_count,
+            300
+        );
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn morsel_planning_takes_the_catalog_gate_before_resolving_the_table() {
+        let dir = std::env::temp_dir().join(format!("fdb_morsel_admission_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = Database::open(
+            &dir,
+            DbConfig {
+                hint_sweeper: HintSweeperConfig {
+                    enabled: false,
+                    ..HintSweeperConfig::default()
+                },
+                ..DbConfig::default()
+            },
+        )
+        .unwrap();
+        let table_id = db
+            .create_table(
+                "items",
+                vec![ColumnDef::new("x", crate::DataType::Int32, false)],
+            )
+            .unwrap();
+        let plan = std::thread::scope(|scope| {
+            let catalog = db.catalog.write().unwrap();
+            let reader = scope.spawn(|| db.split_table_morsels(table_id, RowId(0)..RowId(2), 1));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            let gate_taken = loop {
+                if db.checkpoint_gate.try_write().is_err() {
+                    break true;
+                }
+                if std::time::Instant::now() >= deadline {
+                    break false;
+                }
+                std::thread::yield_now();
+            };
+            drop(catalog);
+            let plan = reader.join().unwrap().unwrap();
+            assert!(
+                gate_taken,
+                "morsel planning must exclude exclusive catalog work"
+            );
+            plan
+        });
+        assert_eq!(plan.morsels, vec![RowId(0)..RowId(2)]);
+        db.drop_table("items").unwrap();
+        assert!(matches!(
+            db.split_table_morsels(table_id, RowId(0)..RowId(2), 1),
+            Err(Error::TableIdNotFound(id)) if id == table_id
+        ));
         drop(db);
         std::fs::remove_dir_all(dir).unwrap();
     }

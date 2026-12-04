@@ -64,8 +64,8 @@ pub struct TableHandle {
     /// Monotonically incremented whenever structural modifications (splits/compactions)
     /// change the tree under `smo_lock.write()`, allowing chunked cursors to validate
     /// cached sibling pointers in O(1).
-    pub smo_epoch: AtomicU64,
-    /// Loosely cached average live rows per leaf (0 = unobserved; falls back to layout estimate).
+    smo_epoch: AtomicU64,
+    /// Fixed-point average live rows per leaf plus one. Zero indicates no observation.
     est_rows_per_leaf: AtomicU64,
     structure_failed: AtomicBool,
     #[cfg(test)]
@@ -74,6 +74,9 @@ pub struct TableHandle {
 
 #[cfg(test)]
 type SplitSnapshotHook = Box<dyn FnOnce(PageId) + Send>;
+
+// Keep fractional rows so repeated small observations converge without rounding bias.
+const OCCUPANCY_SCALE: u64 = 256;
 
 impl TableHandle {
     pub fn new(
@@ -111,34 +114,52 @@ impl TableHandle {
     }
 
     #[inline]
-    pub(crate) fn bump_smo_epoch(&self) {
+    fn bump_smo_epoch(&self) {
         self.smo_epoch.fetch_add(1, Ordering::Release);
     }
 
-    #[inline]
-    pub(crate) fn observe_leaf_rows(&self, live_rows: usize) {
-        let sample = live_rows as u64;
-        if sample == 0 {
-            return;
-        }
-        let prev = self.est_rows_per_leaf.load(Ordering::Relaxed);
-        let next = if prev == 0 {
-            sample
-        } else {
-            (prev.saturating_mul(7).saturating_add(sample) + 4) / 8
-        };
-        self.est_rows_per_leaf.store(next.max(1), Ordering::Relaxed);
+    pub(crate) fn record_leaf_occupancy(&self, rows: u64, leaves: u64) {
+        let average = rows.saturating_mul(OCCUPANCY_SCALE) / leaves;
+        self.est_rows_per_leaf.store(average + 1, Ordering::Relaxed);
     }
 
-    pub(crate) fn estimated_rows_per_leaf(&self, page_size: usize) -> usize {
+    fn observe_full_leaf(&self, live_rows: usize) {
+        // A split measures a full page. Use typical post-insert B+ tree occupancy
+        // rather than the occupancy of either newly split half.
+        let sample = live_rows as u64 * (OCCUPANCY_SCALE * 3 / 4) + 1;
+        let _ = self
+            .est_rows_per_leaf
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |prev| {
+                Some(if prev == 0 {
+                    sample
+                } else {
+                    (prev * 31 + sample + 16) / 32
+                })
+            });
+    }
+
+    fn estimate_rows(&self, leaves: usize, page_size: usize, range: &Range<RowId>) -> usize {
         let observed = self.est_rows_per_leaf.load(Ordering::Relaxed);
-        if observed > 0 {
-            return observed as usize;
-        }
-        let schema = self.schema_snapshot();
-        PaxLayout::compute(page_size, &schema, self.avg_varlen_budget)
-            .map(|layout| (layout.slot_capacity * 3 / 4).max(1))
-            .unwrap_or(1)
+        let width = range.end.0.saturating_sub(range.start.0.max(1));
+        let estimate = if observed > 0 {
+            (leaves as u64)
+                .saturating_mul(observed - 1)
+                .saturating_add(OCCUPANCY_SCALE / 2)
+                / OCCUPANCY_SCALE
+        } else {
+            // After reopen the allocator bounds a dense estimate, even when the
+            // configured layout differs from the pages' adaptive varlen budgets.
+            let schema = self.schema_snapshot();
+            let layout_average = PaxLayout::compute(page_size, &schema, self.avg_varlen_budget)
+                .map(|layout| (layout.slot_capacity * 3 / 4).max(1))
+                .unwrap_or(1);
+            let dense_estimate = self
+                .next_row_id
+                .load(Ordering::Relaxed)
+                .saturating_sub(range.start.0.max(1));
+            (leaves.saturating_mul(layout_average) as u64).min(dense_estimate)
+        };
+        usize::try_from(estimate.min(width)).unwrap_or(usize::MAX)
     }
 
     #[inline]
@@ -255,7 +276,8 @@ pub struct TableMorselPlan {
     pub est_leaf_count: usize,
     /// Estimated number of live rows overlapping `range` (zero leaf I/O for height >= 2).
     pub est_row_count: usize,
-    /// B+ tree height (`1` = root leaf, `2` = root internal + leaves, ...).
+    /// B+ tree height. A root leaf has height 1. An empty input range reports
+    /// height 0 because planning returns before reading the tree.
     pub tree_height: usize,
 }
 
@@ -321,21 +343,22 @@ fn collect_leaf_chain_locked(
     let (start_leaf, _) = descend_to_leaf(bp, table, start)?;
     let mut leaves = Vec::new();
     let mut cur = start_leaf;
-    let mut hops = 0usize;
-    while !cur.is_none() {
-        hops += 1;
-        if hops > 10_000_000 {
-            return Err(Error::CorruptPage {
-                page_id: cur,
-                reason: "cycle detected in PAX leaf sibling chain".into(),
-            });
-        }
+    let mut boundary = start;
+    while !cur.is_none() && end.is_none_or(|end| boundary < end) {
         let guard = bp.fetch_read(cur)?;
         let leaf = PaxLeafRef::new(&guard)?;
         if end.is_some_and(|end| leaf.min_key() >= end) {
             break;
         }
+        // An unbounded structural walk includes the terminal sentinel leaf.
+        if !(leaf.min_key() == RowId(u64::MAX)
+            && leaf.max_key() == RowId(u64::MAX)
+            && leaf.next_leaf().is_none())
+        {
+            leaf.validate_scan_fence(boundary, leaves.is_empty())?;
+        }
         leaves.push(cur);
+        boundary = leaf.max_key();
         cur = leaf.next_leaf();
     }
     Ok(leaves)
@@ -398,9 +421,7 @@ pub fn split_table_morsels(
     match hdr.page_type {
         PageType::PaxLeaf => {
             let leaf = PaxLeafRef::new(&root_guard)?;
-            let live = leaf
-                .occupied_count()
-                .saturating_sub(leaf.active_delete_count() as usize);
+            let live = leaf.estimated_live_rows();
             Ok(TableMorselPlan {
                 morsels: vec![range],
                 est_leaf_count: 1,
@@ -461,8 +482,7 @@ pub fn split_table_morsels(
                 est
             };
 
-            let est_row_count =
-                est_leaf_count.saturating_mul(table.estimated_rows_per_leaf(bp.page_size()));
+            let est_row_count = table.estimate_rows(est_leaf_count, bp.page_size(), &range);
 
             let m = target.min(frontier.len());
             let mut morsels = Vec::with_capacity(m);
@@ -925,12 +945,6 @@ fn insert_row_under_smo_write(
                     &freed_ovfs,
                 )?;
                 table.bump_smo_epoch();
-                if let Ok(leaf) = PaxLeafRef::new(&guard) {
-                    table.observe_leaf_rows(
-                        leaf.occupied_count()
-                            .saturating_sub(leaf.active_delete_count() as usize),
-                    );
-                }
 
                 // Retry insert after compaction!
                 let mut ovf = bp.overflow_store();
@@ -954,12 +968,17 @@ fn insert_row_under_smo_write(
         // The hint sweeper does not take the SMO lock. Keep these leaf latches from snapshot
         // through installation so a late hint stamp cannot be overwritten by a stale image.
         let mut left_guard = bp.fetch_write(leaf_id)?;
-        let (split_key, left_buf, right_buf, old_next_leaf) = {
+        let (split_key, left_buf, right_buf, old_next_leaf, full_leaf_rows) = {
             let leaf = PaxLeafRef::new(&left_guard)?;
             let old_next = leaf.next_leaf();
-            let (sk, lb, rb) =
-                leaf.split(schema, right_page_id, table.avg_varlen_budget, row_id, Lsn::ZERO)?;
-            (sk, lb, rb, old_next)
+            let (sk, lb, rb) = leaf.split(
+                schema,
+                right_page_id,
+                table.avg_varlen_budget,
+                row_id,
+                Lsn::ZERO,
+            )?;
+            (sk, lb, rb, old_next, leaf.estimated_live_rows())
         };
 
         let mut pages = vec![(leaf_id, left_buf), (right_page_id, right_buf)];
@@ -1017,12 +1036,7 @@ fn insert_row_under_smo_write(
             root_changed = true;
         }
         table.bump_smo_epoch();
-        if let Ok(leaf) = PaxLeafRef::new(&left_guard) {
-            table.observe_leaf_rows(
-                leaf.occupied_count()
-                    .saturating_sub(leaf.active_delete_count() as usize),
-            );
-        }
+        table.observe_full_leaf(full_leaf_rows);
     }
 
     Err(Error::PageFull {
@@ -1512,6 +1526,7 @@ pub(crate) fn vacuum_table_with_sweeper(
 
     let (mut cur, _) = descend_to_leaf(bp, table, RowId(0))?;
     let mut stats = VacuumStats::default();
+    let mut estimated_live_rows = 0u64;
 
     while !cur.is_none() {
         stats.pages_scanned += 1;
@@ -1574,13 +1589,6 @@ pub(crate) fn vacuum_table_with_sweeper(
                 stats.hints_stamped += hint_plan.slots_hinted;
             }
             publish_compacted_leaf(bp, &mut guard, table.table_id, cur, compacted, &freed_ovfs)?;
-            if let Ok(leaf) = PaxLeafRef::new(&guard) {
-                table.observe_leaf_rows(
-                    leaf.occupied_count()
-                        .saturating_sub(leaf.active_delete_count() as usize),
-                );
-            }
-            drop(guard);
             table.bump_smo_epoch();
             stats.slots_reclaimed += reclaimed;
             stats.overflow_chains_freed += freed_ovfs.len();
@@ -1599,9 +1607,13 @@ pub(crate) fn vacuum_table_with_sweeper(
             }
         }
 
+        estimated_live_rows += PaxLeafRef::new(&guard)?.estimated_live_rows() as u64;
         cur = next_leaf;
     }
 
+    if stats.pages_scanned > 0 {
+        table.record_leaf_occupancy(estimated_live_rows, stats.pages_scanned as u64);
+    }
     if let Some(sweeper) = hint_sweeper {
         sweeper.record_vacuum_stamps(
             stats.pages_scanned as u64,
@@ -1892,6 +1904,20 @@ mod tests {
         let root = init_empty_table_root(&bp, &schema, 64).unwrap();
         let table = TableHandle::new(schema.clone(), root, RowId(1), 64);
 
+        let before = bp.stats();
+        let empty = split_table_morsels(&bp, &table, RowId(1)..RowId(1), 4).unwrap();
+        assert_eq!(
+            empty,
+            TableMorselPlan {
+                morsels: Vec::new(),
+                est_leaf_count: 0,
+                est_row_count: 0,
+                tree_height: 0,
+            }
+        );
+        assert_eq!(bp.stats().hits, before.hits);
+        assert_eq!(bp.stats().misses, before.misses);
+
         // Height 1 (single root leaf): single morsel, exact row count.
         let snap1 = manager.begin();
         for i in 0..5i64 {
@@ -1918,20 +1944,20 @@ mod tests {
         // Height 2 (root internal + ~25 leaves): verify disjoint contiguous morsels and ZERO leaf I/O.
         let snap2 = manager.begin();
         let big_val = "x".repeat(900);
-        let mut rids = Vec::new();
-        for i in 0..160i64 {
-            let rid = table.allocate_row_id();
+        let rids: Vec<_> = (0..160).map(|_| table.allocate_row_id()).collect();
+        // Insert each key once in non-sequential order to exercise mid-leaf splits.
+        for i in 0..160 {
+            let rid = rids[(i * 73) % rids.len()];
             insert_row(
                 &bp,
                 &manager,
                 &table,
                 rid,
                 1,
-                &[Value::Int64(10 + i), Value::VarChar(big_val.clone())],
+                &[Value::Int64(10 + i as i64), Value::VarChar(big_val.clone())],
                 snap2.own_txn_id,
             )
             .unwrap();
-            rids.push(rid);
         }
         manager.commit(snap2.own_txn_id, &wal).unwrap();
         bp.flush_all().unwrap();
@@ -1946,7 +1972,7 @@ mod tests {
         let h2 = split_table_morsels(&cold_bp, &table, RowId(0)..RowId(u64::MAX), 4).unwrap();
         assert_eq!(h2.tree_height, 2);
         assert_eq!(h2.est_leaf_count, actual_leaves);
-        assert!(h2.est_row_count > 0);
+        assert!((124..=222).contains(&h2.est_row_count), "{h2:?}");
         assert_eq!(h2.morsels.len(), 4);
         assert_eq!(h2.morsels.first().unwrap().start, RowId(0));
         assert_eq!(h2.morsels.last().unwrap().end, RowId(u64::MAX));

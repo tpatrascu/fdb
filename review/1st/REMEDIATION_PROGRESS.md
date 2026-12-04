@@ -54,3 +54,7 @@ See the [current progress for 6424f75](6424f75/REMEDIATION_PROGRESS.md).
 ## Hint sweeper supplemental audit
 
 The active backlog and per-finding status are in [the hint sweeper progress ledger](95cd019/REMEDIATION_PROGRESS.md).
+
+## Phase 1 scan audit at 0c0aaa4
+
+See the [current Phase 1 finding ledger](0c0aaa4/REMEDIATION_PROGRESS.md) and [serial plan](0c0aaa4/REMEDIATION_PLAN.md) for active ownership, verification status, and remaining work.

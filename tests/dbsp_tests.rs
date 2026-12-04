@@ -8,11 +8,13 @@
 //!    - Unified native on-disk Z-set tables (`create_table` + `insert`/`insert_weighted`/`add_weight` -> 0 deletion)
 
 use std::collections::BTreeMap;
+use std::sync::Barrier;
 
 use fdb::dbsp::AbelianGroup;
 use fdb::{
-    AggSpec, AggValue, ColumnDef, ColumnPredicate, DataType, Database, DbConfig, Differentiate,
-    IncrementalDistinct, Integrate, OrdValue, RowTuple, Value, ZSet, values_to_tuple,
+    AggSpec, AggValue, ArrowZSetBatch, ColumnDef, ColumnPredicate, DataType, Database, DbConfig,
+    Differentiate, IncrementalDistinct, Integrate, OrdValue, PaxScanConfig, RowId, RowTuple, Value,
+    ZSet, values_to_tuple,
 };
 
 fn test_dir(name: &str) -> std::path::PathBuf {
@@ -409,6 +411,106 @@ fn validate_view_before_registration_and_commit_across_added_columns() {
     let reader = db.begin_txn();
     assert_eq!(reader.get(tid, rid).unwrap().unwrap().values, expected);
     drop(reader);
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn historical_diff_stays_exact_during_later_inserts_and_vacuum() {
+    let dir = test_dir("dbsp_concurrent_diff");
+    let db = Database::open(
+        &dir,
+        DbConfig {
+            page_size: 8192,
+            sync_on_commit: false,
+            scan: PaxScanConfig {
+                cursor_chunk_leaves: 1,
+                ..PaxScanConfig::default()
+            },
+            ..DbConfig::default()
+        },
+    )
+    .unwrap();
+    let tid = db
+        .create_table(
+            "history",
+            vec![
+                ColumnDef::new("id", DataType::Int64, false),
+                ColumnDef::new("data", DataType::VarChar, false),
+            ],
+        )
+        .unwrap();
+    let values = |id| {
+        let bytes = if id % 4 == 0 { 1500 } else { 900 };
+        vec![Value::Int64(id), Value::VarChar("x".repeat(bytes))]
+    };
+    let mut writer = db.begin_txn();
+    let rows: Vec<_> = (0..180)
+        .map(|id| writer.insert_weighted(tid, values(id), 2).unwrap())
+        .collect();
+    let from = writer.commit().unwrap();
+    // Keep the entire interval available while both endpoints are read repeatedly.
+    let anchor = db.begin_txn();
+
+    let mut writer = db.begin_txn();
+    let mut expected = ZSet::new();
+    for index in (0..rows.len()).step_by(9) {
+        assert!(writer.delete(tid, rows[index]).unwrap());
+        expected.insert(values_to_tuple(&values(index as i64)), -2);
+    }
+    for id in 180..212 {
+        writer.insert_weighted(tid, values(id), 3).unwrap();
+        expected.insert(values_to_tuple(&values(id)), 3);
+    }
+    let to = writer.commit().unwrap();
+
+    let merge = |batches: Vec<ArrowZSetBatch>| {
+        let mut out = ZSet::new();
+        for batch in batches {
+            out.add_assign(&batch.to_zset().unwrap());
+        }
+        out
+    };
+    let before = merge(db.snapshot_zset(tid, from, None, false).unwrap());
+    let after = merge(db.snapshot_zset(tid, to, None, false).unwrap());
+    let range = RowId(0)..RowId(u64::MAX);
+    let initial_leaves = db
+        .split_table_morsels(tid, range.clone(), 1)
+        .unwrap()
+        .est_leaf_count;
+
+    let start = Barrier::new(2);
+    std::thread::scope(|scope| {
+        let maintenance = scope.spawn(|| {
+            start.wait();
+            for batch in 0..12 {
+                let mut later = db.begin_txn();
+                for id in (1000 + batch * 30)..(1030 + batch * 30) {
+                    later.insert(tid, values(id)).unwrap();
+                }
+                later.commit().unwrap();
+                db.vacuum(tid).unwrap();
+            }
+        });
+        start.wait();
+        for _ in 0..6 {
+            let delta = merge(db.diff_zset(tid, from, to, None, false).unwrap());
+            assert_eq!(delta, expected);
+            assert_eq!(before.add(&delta), after);
+        }
+        maintenance.join().unwrap();
+    });
+    let final_leaves = db
+        .split_table_morsels(tid, range, 1)
+        .unwrap()
+        .est_leaf_count;
+    assert!(final_leaves > initial_leaves);
+    assert_eq!(
+        merge(db.snapshot_zset(tid, to, None, false).unwrap()),
+        after
+    );
+
+    drop(anchor);
     drop(db);
     std::fs::remove_dir_all(dir).unwrap();
 }

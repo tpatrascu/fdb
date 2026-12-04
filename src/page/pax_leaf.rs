@@ -329,6 +329,27 @@ impl<'a> PaxLeafRef<'a> {
         RowId(u64::from_le_bytes(self.buf[48..56].try_into().unwrap()))
     }
 
+    /// Check the half-open fence at a scan continuation. Descent may land
+    /// inside the first leaf. A sibling must start exactly at the prior fence.
+    pub(crate) fn validate_scan_fence(&self, cursor: RowId, descended: bool) -> Result<()> {
+        let start = self.min_key();
+        let end = self.max_key();
+        if start > cursor
+            || end <= cursor
+            || (!descended && start != cursor)
+            || (self.next_leaf().is_none() && end != RowId(u64::MAX))
+        {
+            return Err(Error::CorruptPage {
+                page_id: self.page_id(),
+                reason: format!(
+                    "PAX leaf fence [{}, {}) does not continue scan at {}",
+                    start.0, end.0, cursor.0
+                ),
+            });
+        }
+        Ok(())
+    }
+
     #[inline]
     pub fn slot_capacity(&self) -> usize {
         u16::from_le_bytes(self.buf[56..58].try_into().unwrap()) as usize
@@ -337,6 +358,12 @@ impl<'a> PaxLeafRef<'a> {
     #[inline]
     pub fn occupied_count(&self) -> usize {
         u16::from_le_bytes(self.buf[58..60].try_into().unwrap()) as usize
+    }
+
+    /// Physical live-row approximation used by the morsel planner.
+    pub(crate) fn estimated_live_rows(&self) -> usize {
+        self.occupied_count()
+            .saturating_sub(self.active_delete_count() as usize)
     }
 
     #[inline]
@@ -666,6 +693,30 @@ impl<'a> PaxLeafRef<'a> {
         include_weight: bool,
         overflow: &dyn OverflowReader,
     ) -> Result<RecordBatch> {
+        self.to_arrow_record_batch_selected(
+            page_buf,
+            schema,
+            projection,
+            include_row_id,
+            include_weight,
+            overflow,
+            |_| true,
+        )
+    }
+
+    /// Project slots at their original offsets for Arrow filter/take. Unselected overflow
+    /// slots have empty views and must be discarded by the caller's selection.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn to_arrow_record_batch_selected(
+        &self,
+        page_buf: &Buffer,
+        schema: &TableSchema,
+        projection: Option<&[usize]>,
+        include_row_id: bool,
+        include_weight: bool,
+        overflow: &dyn OverflowReader,
+        selected: impl Fn(usize) -> bool,
+    ) -> Result<RecordBatch> {
         if page_buf.as_slice().as_ptr() != self.buf.as_ptr() || page_buf.len() != self.buf.len() {
             return Err(Error::InvalidConfig(
                 "Arrow projection requires the buffer used to open the leaf".into(),
@@ -771,11 +822,15 @@ impl<'a> PaxLeafRef<'a> {
                         let mut bufs: Vec<Buffer> = vec![page_buf.clone()];
                         for (slot, &vs) in raw_slots.iter().enumerate() {
                             if !self.is_null(c, slot) && vs.kind() == VarKind::Overflow {
-                                let data =
-                                    overflow.read_overflow(vs.overflow_page(), vs.len())?;
-                                let buf_idx = bufs.len() as u32;
-                                bufs.push(Buffer::from_vec(data));
-                                views_vec.push(vs.with_buffer_index(buf_idx, 0).as_u128());
+                                if selected(slot) {
+                                    let data =
+                                        overflow.read_overflow(vs.overflow_page(), vs.len())?;
+                                    let buf_idx = bufs.len() as u32;
+                                    bufs.push(Buffer::from_vec(data));
+                                    views_vec.push(vs.with_buffer_index(buf_idx, 0).as_u128());
+                                } else {
+                                    views_vec.push(0);
+                                }
                             } else {
                                 views_vec.push(vs.as_u128());
                             }

@@ -182,3 +182,118 @@ Integrated checks passed 168 debug tests, locked build, Clippy and 6 release
 concurrency tests. Rustfmt reports 132 inherited hunks, down from 133 at
 baseline. N1 remains pending. The compaction agent returned an automatic security
 review error and produced no patch.
+
+## Phase 1 scan audit at 0c0aaa4
+
+The remediation starts at `0c0aaa433bd40ca9166f7b0d840ca5cbcae34876` with pre-existing edits to `AGENTS.md` and untracked source audit files. Prior audit sections remain historical records. The request names both progress paths, so the detailed ledger lives in the audited directory and the root ledger points to it.
+
+### Baseline checks
+
+| Command | Result |
+| --- | --- |
+| `cargo build --locked` | Passed |
+| `cargo check --locked --all-targets` | Passed |
+| `cargo test --locked --all-targets` | Passed, 179 tests in current checkout |
+| `cargo clippy --locked --all-targets` | Completed with 10 existing unique warnings |
+| `cargo test --locked --release --test concurrency_tests` | Passed, 8 tests |
+| `cargo fmt --all -- --check` | Exit 1, repository-wide existing diffs including the audited F-14 signature |
+
+Full baseline logs and source audit checksums are in `/tmp/fdb-remediation-baseline/`. The audit reported 181 tests, while the current baseline output lists 179 passing.
+
+During baseline and plan handoff the branch advanced to `e5f2e9d` with the original audit, plan and initial progress files. Its application sources and tests match `0c0aaa4`. Source audit checksums still match the baseline manifest.
+
+### Stage 1. Selected overflow and historical scans
+
+- The scan's overflow projection now receives the same slot selection that drives Arrow filter/take, including range trimming. Unselected overflow slots need no overflow read. The existing public raw projection still materializes all slots.
+- MVCC scans and DBSP differences share fence-key traversal. Transactional readers already contribute to the GC horizon. P1-NEW-01 extends that protection to historical readers with a scoped timestamp registered under the same table structure lock used to choose the reclamation horizon. This preserves existing, unvacuumed history during a read. No public batch retains a leaf or an overflow page pin.
+- `cargo test --locked --lib` passed 64 tests. Five targeted debug suites (concurrency, DBSP, MVCC, Arrow scans, recovery) passed 36 tests. All-target type checking and Clippy passed with the baseline warning set. `git diff --check` passed. The new unit regression verifies each historical binary payload before checking that vacuum can reclaim the obsolete chains.
+- Formatting comparison found 126 baseline hunks remaining and no new formatting hunk. The full formatting command still exits 1 on the baseline debt.
+- Release concurrency passed 8/8. Source-audit checksums matched the baseline.
+
+### Stage 2. Bounded SQL LIMIT delivery
+
+The SQL regression read 101 of 101 leaf snapshots before wiring the execution path. Eligible small limits now consume detached per-leaf Arrow batches within the existing bounded fetch chunks. The consumer stops after both vectorized and residual filters accept enough rows. Large limits and ordinary scans retain the normal coalescer. Reducing the coalescer target to one would eagerly allocate one output batch per input row on selective queries.
+
+The integrated regression bounds prepared LIMIT 1 at four leaf snapshots, expects no leaf snapshots for LIMIT 0, and checks a mixed pushed/residual predicate and result correctness with OFFSET and sorting. The SQL executor and storage streaming implementation have separate owners within this batch. The orchestrator inspected both interfaces and the scoped formatting comparison found no new diff blocks.
+- Two executor unit tests and 28 integration tests passed. All-target type checking and Clippy passed with the baseline warnings. The diff check passed.
+
+### Stage 3. Morsel planning admission
+
+The database API now holds the shared checkpoint gate while looking up the table and planning morsels. The gate orders this work against catalog retirement and page reclamation. The test pauses at catalog admission with the hint sweeper disabled, checks exclusive gate exclusion and verifies the clean missing-table result after DROP. Both morsel unit tests, the isolated gate regression, and eight debug concurrency tests passed. Type checking, Clippy and the diff check passed. The integrated workspace will run the release concurrency suite again at the final gate.
+
+### Stage 4. Morsel row estimates
+
+The prior integer EWMA favored split halves and the most recently read leaves. Fixed-point samples use pre-split occupancy and a typical fill adjustment. Completed full scans accumulate local totals and publish one observation when the structure epoch stays stable. Vacuum samples the full post-reclamation tree once, including empty leaves. A cold table uses a layout estimate bounded by its allocated RowId span. Estimates remain approximate between samples, especially on partially overlapping leaves and reopened tables with substantial deletions. The planner still issues zero leaf reads for height two and above.
+
+The three targeted unit tests include sequential and non-sequential insert order, partial scans, the completed full scan, reopen and vacuum. All passed. Eleven concurrency and scan integration tests, all-target check, Clippy, and the diff check passed.
+
+### Stage 5. Cursor error contract
+
+The first cursor error retains its original type. Both read methods return `ScanCursorFailed` on subsequent calls so partial refill or coalescer state cannot become output. The cursor clears pending leaf buffers and releases historical retention on failure. The regression fills a real pool with ordinary pinned reads, verifies the first leaf snapshot succeeded before the second fetch failed, then drops the pins and verifies both cursor read methods reject reuse. Two executor unit tests, three Arrow scan integration tests, all-target check, Clippy and the diff check passed.
+
+### Stage 6. Configured DBSP traversal
+
+`Database::diff_zset` passes the configured leaf chunk size into the shared walker. Direct low-level entry points keep their previous signatures and defaults. Per-leaf DBSP delta batches retain their existing shape. The historical regression measures a one-leaf refill and compares configured diffs to the default wrapper. One targeted unit test, six DBSP tests, six MVCC tests, type checking, Clippy and the diff check passed.
+
+### Stage 7. Fence progression
+
+The fixed cumulative leaf limit is replaced by monotonic, contiguous half-open fence checks. The scan can resume inside a leaf after re-descent and validates exact fence adjacency when following siblings. The older B+ tree leaf collector had the same cap and now uses the same predicate. The first verification run exposed the existing structural-walk contract for a terminal sentinel leaf. Bounded scans exclude it and unbounded hint sweeps still visit it. No test was altered to accommodate that difference.
+- Final stage rerun passed all 66 unit tests and 24 concurrency, recovery and Arrow scan integration tests. Type checking, Clippy and the diff check passed.
+
+### Stage 8. Structure epoch ownership
+
+The epoch field and its mutator are private to the B+ tree module. Four bump sites remain in the write-locked structural paths. The public read accessor remains available. Executor unit tests, the concurrent split and morsel regression, type checking, Clippy and the diff check passed.
+
+### Stage 9. Public transaction cursors
+
+Both transaction types provide `pax_cursor`. The cursor borrows the active snapshot and owns a shared table handle. The factory checks projection bounds against the same schema the cursor uses. Modes share the existing traversal, and the documentation specifies one batching method per cursor. The low-level constructor retains its existing interface.
+
+The API regression failed to compile before adding the factory methods, then passed for both transaction types. A normal write commits between cursor reads and both cursors still yield the expected projected snapshot. The compile-fail doctest verifies the transaction cannot commit while the cursor is still in use. Two unit tests, 21 integration tests, the doctest, all-target check, Clippy and the diff check passed. The orchestrator inspected the code and independently compared formatting against baseline.
+
+### Stage 10. Arrow projection type contract
+
+A common type check runs before full-page detach, dense filter, sparse take or DBSP take. Unsupported input fails consistently instead of depending on row visibility. The unit test covers all four selection paths. Three executor unit tests, ten scan and DBSP integration tests, type checking, Clippy and the diff check passed.
+
+### Stage 11. Coalesced cursor naming
+
+The Phase 1 plan explicitly describes coalescing through `PaxRangeCursor` with `BatchCoalescer`. Its detailed notes list `CoalescedPaxCursor` as an alternative. The implemented method meets the behavioral requirement and the public cursor regression confirms the configured target. GAP-02 records the naming observation as already resolved.
+
+### Stage 12. Architecture and operational documentation
+
+The architecture, SQL and DBSP references now describe the actual scan lock scope, MVCC retention, bounded delivery and buffer-pool I/O states. The public cursor lifetime doctest and the SQL page-read regression passed again. The diff check passed.
+
+### Stage 13. DbConfig source compatibility
+
+The config docs explain the `scan` field for callers using exhaustive literals. A compiled example shows struct update syntax with default scan settings. Both doctests, all-target check and the diff check passed.
+
+### Stage 14. Empty morsel range
+
+The public plan documents tree height zero when no tree traversal was needed. The unit test verifies all zero estimates and no page fetches for an empty range. The three morsel unit tests, type checking, Clippy and the diff check passed.
+
+### Stage 15. Scoped formatting
+
+The buffer-pool workstream corrected the audited signature. The orchestrator confirmed the patch only changes wrapping. The full formatting comparison removes the audited hunk and preserves the two existing buffer-pool hunks. Ten buffer-pool unit tests, all-target check, Clippy and the diff check passed.
+
+### Stage 16. Bulk ring assertions
+
+The cache test now permits incidental bootstrap eviction within a 90% hot-hit bound. After bootstrap, it also proves that real evictions reuse the same bounded ring without moving the clock hand. Counter accounting and page identities remain exact. The height-two B+ tree check still asserts its required single root read.
+
+The orchestrator inspected the test-only diff. Ten buffer-pool unit tests, the targeted release concurrency test, all-target check, Clippy, scoped formatting comparison and the diff check passed.
+
+### Stage 17a. Morsel range coverage
+
+The property-style integration test scans every planned morsel through the public cursor and compares the resulting RowIds to the expected rows. It covers seven target counts and three range shapes. All five vectorized scan tests, all-target check, Clippy and the diff check passed.
+
+### Stage 17b. Buffer-pool waiters
+
+The buffer-pool regression starts a loader for a missing page in a local test fixture and places a second read into the actual condition variable wait. Both reads complete with the expected error. The test verifies removal of the loading reservation, zero pins, ring cleanup, and a successful read after writing the page. Synchronization hooks compile only in test builds.
+
+The orchestrator inspected the wait and cleanup ordering. Ten buffer-pool unit tests, eight debug concurrency tests, all-target check, Clippy, scoped formatting and the diff check passed.
+
+### Stage 17c. Zero-column coalescing
+
+The new regression verifies seven zero-column batches of 32 visible rows each after deletes, then verifies SQL COUNT returns the same 224 rows. Twelve SQL query and five vectorized scan tests, all-target check, Clippy and the diff check passed.
+
+### Stage 17d. Concurrent DBSP diffs
+
+The diff integration reads a fixed unvacuumed interval while a worker commits later inserts, grows the tree and vacuums it. Every diff matches separately constructed signed weights. Applying the diff to the first snapshot produces the second snapshot. An initial test compilation used the wrong Z-set method name and was corrected to the existing insertion API. Seven DBSP tests, six MVCC tests, type checking, Clippy and the diff check passed.
