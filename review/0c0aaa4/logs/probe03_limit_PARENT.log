@@ -1,0 +1,10 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.03s
+     Running tests/zz_parent_limit.rs (target/debug/deps/zz_parent_limit-fe6df4fb36dca8b2)
+
+running 1 test
+PARENT limit1 -> Query { columns: [ColumnMeta { name: "a", data_type: Int64, nullable: false }], rows: [[Int64(0)]] }
+PARENT arrow_snapshots delta for LIMIT 1 = 1
+test parent_limit_one_leaf_fetches ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.65s
+

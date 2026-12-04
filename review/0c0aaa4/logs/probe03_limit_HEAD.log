@@ -1,0 +1,11 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.04s
+     Running tests/zz_review_probe_tests.rs (target/debug/deps/zz_review_probe_tests-0d7641cbc7ced9f0)
+
+running 1 test
+PROBE3 leaves=167 rows_est=3507
+PROBE3 limit1 -> Query { columns: [ColumnMeta { name: "a", data_type: Int64, nullable: false }], rows: [[Int64(0)]] }
+PROBE3 arrow_snapshots delta = 167 (leaf page fetches for LIMIT 1)
+test probe_limit_one_reads_many_leaves ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 11 filtered out; finished in 0.76s
+

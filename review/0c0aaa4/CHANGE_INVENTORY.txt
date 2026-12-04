@@ -1,0 +1,17 @@
+commit 0c0aaa433bd40ca9166f7b0d840ca5cbcae34876
+Author: gigi <gigi@gigi.lan>
+Date:   Fri Dec 4 12:59:17 2026 +0200
+
+    new architecture phase 1
+
+ progress/phase1_storage_scan_upgrades.md |  42 ++
+ src/btree/mod.rs                         | 397 ++++++++++++-
+ src/db.rs                                |  37 +-
+ src/exec/mod.rs                          | 974 ++++++++++++++++++++++++++-----
+ src/lib.rs                               |   7 +-
+ src/storage/buffer_pool.rs               | 744 ++++++++++++++++++++---
+ tests/concurrency_tests.rs               | 357 +++++++++++
+ tests/group_commit_tests.rs              |   4 +
+ tests/hint_sweeper_tests.rs              |  10 +-
+ tests/pax_page_tests.rs                  |   8 +-
+ 10 files changed, 2322 insertions(+), 258 deletions(-)

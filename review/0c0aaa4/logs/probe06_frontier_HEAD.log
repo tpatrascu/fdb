@@ -1,0 +1,12 @@
+     Running tests/zz_review_probe_tests.rs (target/release/deps/zz_review_probe_tests-343a2e972c15b9df)
+
+running 1 test
+PROBE6 height=3 leaves=690
+PROBE6 target=    8 -> morsels=    8 internal_page_fetches=    3
+PROBE6 target=   64 -> morsels=   64 internal_page_fetches=    3
+PROBE6 target=  512 -> morsels=  512 internal_page_fetches=    3
+PROBE6 target= 4096 -> morsels=  600 internal_page_fetches=    3
+test probe_morsel_frontier_overshoot ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 11 filtered out; finished in 0.17s
+

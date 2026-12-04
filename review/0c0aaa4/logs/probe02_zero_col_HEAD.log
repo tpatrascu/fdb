@@ -1,0 +1,10 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.04s
+     Running tests/zz_review_probe_tests.rs (target/debug/deps/zz_review_probe_tests-0d7641cbc7ced9f0)
+
+running 1 test
+PROBE2 count(*) = Query { columns: [ColumnMeta { name: "count", data_type: Int64, nullable: false }], rows: [[Int64(900)]] }
+PROBE2b count(*) where = Query { columns: [ColumnMeta { name: "count", data_type: Int64, nullable: false }], rows: [[Int64(900)]] }
+test probe_zero_column_projection_count_star ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 11 filtered out; finished in 0.11s
+

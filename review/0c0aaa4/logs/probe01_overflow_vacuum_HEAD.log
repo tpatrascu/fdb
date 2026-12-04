@@ -1,0 +1,20 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 4.66s
+     Running tests/zz_review_probe_tests.rs (target/debug/deps/zz_review_probe_tests-0d7641cbc7ced9f0)
+
+running 1 test
+PROBE1 vacuum stats = VacuumStats { pages_scanned: 5, slots_reclaimed: 200, pages_compacted: 5, overflow_chains_freed: 200, index_entries_reclaimed: 0, pages_hinted: 1, hints_stamped: 3 }
+PROBE1 batches=26 result=Err(CorruptPage { page_id: PageId(55), reason: "expected Overflow page, got Free" })
+
+thread 'probe_overflow_chain_freed_under_chunked_scan' (75827) panicked at tests/zz_review_probe_tests.rs:104:5:
+chunked scan observed a reclaimed overflow page: Err(CorruptPage { page_id: PageId(55), reason: "expected Overflow page, got Free" })
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test probe_overflow_chain_freed_under_chunked_scan ... FAILED
+
+failures:
+
+failures:
+    probe_overflow_chain_freed_under_chunked_scan
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 11 filtered out; finished in 0.28s
+
+error: test failed, to rerun pass `--test zz_review_probe_tests`

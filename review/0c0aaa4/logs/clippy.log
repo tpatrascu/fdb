@@ -1,0 +1,10 @@
+src/bin/pax-bench.rs:286:18: warning: the loop variable `i` is only used to index `row_ids`
+src/bin/pax-inspect.rs:475:30: warning: the loop variable `s` is used to index `vs`
+src/bin/pax-inspect.rs:807:22: warning: the loop variable `s` is used to index `rids`
+src/page/mod.rs:238:9: warning: manual implementation of `.is_multiple_of()`: help: replace with: `(ptr as usize).is_multiple_of(std::mem::align_of::<T>())`
+src/page/mod.rs:265:9: warning: manual implementation of `.is_multiple_of()`: help: replace with: `(ptr as usize).is_multiple_of(std::mem::align_of::<T>())`
+src/page/mod.rs:95:42: warning: manual implementation of `.is_multiple_of()`: help: replace with: `page_size.is_multiple_of(64)`
+src/wal/manager.rs:762:52: warning: very complex type used. Consider factoring parts into `type` definitions
+src/wal/recovery.rs:120:9: warning: usage of `contains_key` followed by `insert` on a `HashMap`
+tests/mvcc_tests.rs:119:9: warning: returning the result of a `let` binding from a block
+tests/vectorized_scan_tests.rs:67:22: warning: manual `Range::contains` implementation: help: use: `(100..450).contains(&i)`

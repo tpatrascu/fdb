@@ -1,0 +1,10 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.05s
+     Running tests/zz_review_probe_tests.rs (target/debug/deps/zz_review_probe_tests-0d7641cbc7ced9f0)
+
+running 1 test
+PROBE4 height=2 leaves=101 rows=303
+PROBE4 morsel row total (0-col projection) = 600 (expect 600)
+test probe_morsel_subrange_coverage ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 11 filtered out; finished in 0.12s
+

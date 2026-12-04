@@ -1,0 +1,19 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.05s
+     Running tests/zz_review_probe_tests.rs (target/debug/deps/zz_review_probe_tests-0d7641cbc7ced9f0)
+
+running 1 test
+PROBE7 result = Err(CorruptPage { page_id: PageId(206), reason: "expected Overflow page, got Free" })
+
+thread 'probe_rollback_frees_overflow_under_chunked_scan' (75835) panicked at tests/zz_review_probe_tests.rs:481:5:
+chunked scan read a rolled-back row's reclaimed overflow page: Err(CorruptPage { page_id: PageId(206), reason: "expected Overflow page, got Free" })
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test probe_rollback_frees_overflow_under_chunked_scan ... FAILED
+
+failures:
+
+failures:
+    probe_rollback_frees_overflow_under_chunked_scan
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 11 filtered out; finished in 0.13s
+
+error: test failed, to rerun pass `--test zz_review_probe_tests`
