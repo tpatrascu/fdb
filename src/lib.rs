@@ -27,7 +27,9 @@ pub use dbsp::view::{DistinctView, GroupByView, JoinView, RegisteredView};
 pub use dbsp::zset::{ArrowZSetBatch, IndexedZSet, ZSet};
 pub use error::{Error, Result};
 pub use exec::{
-    ArrowPaxBatch, ColumnPredicate, DEFAULT_CURSOR_CHUNK_LEAVES, DEFAULT_TARGET_BATCH_SIZE,
+    ArrowPaxBatch, AtomicExecutionStats, ColumnPredicate, DEFAULT_CURSOR_CHUNK_LEAVES,
+    DEFAULT_MEMORY_LIMIT_BYTES, DEFAULT_SPINE_MEM_BUDGET_BYTES, DEFAULT_SPILL_TRIGGER_RATIO,
+    DEFAULT_TARGET_BATCH_SIZE, ExecBatch, ExecBatchCoalescer, ExecutionConfig, ExecutionStats,
     NumericAggSummary, PaxRangeCursor, PaxScanConfig, aggregate_f64_batches, aggregate_i64_batches,
 };
 pub use mvcc::hint_sweeper::{HintSweepResult, HintSweeperConfig, HintSweeperStats};

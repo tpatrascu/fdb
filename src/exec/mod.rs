@@ -1,9 +1,13 @@
 //! Apache Arrow vectorized scans and compute over PAX leaf pages,
-//! plus storage-native MVCC `diff_zset` batch extraction.
+//! universal columnar `ExecBatch` primitives, and storage-native MVCC `diff_zset` extraction.
+
+pub mod batch;
 
 use std::collections::VecDeque;
 use std::ops::Range;
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use arrow_arith::aggregate;
 use arrow_array::types::ByteViewType;
@@ -17,6 +21,12 @@ use arrow_ord::cmp;
 use arrow_schema::{DataType, SchemaRef, TimeUnit};
 use arrow_select::coalesce::BatchCoalescer;
 use arrow_select::{filter, take};
+
+pub use batch::{
+    ExecBatch, ExecBatchCoalescer, arrow_schema_from_metas, arrow_schema_from_types,
+    arrow_type_to_fdb, compact_byte_view_record_batch, extract_value_at, rows_to_record_batch,
+    value_to_array, zero_col_record_batch,
+};
 
 use crate::btree::{TableHandle, descend_to_leaf};
 use crate::dbsp::zset::ArrowZSetBatch;
@@ -32,6 +42,161 @@ pub const DEFAULT_CURSOR_CHUNK_LEAVES: usize = 64;
 
 /// Default target row count per coalesced output `RecordBatch`.
 pub const DEFAULT_TARGET_BATCH_SIZE: usize = 4096;
+
+/// Default total RAM budget across active OLAP spills and in-memory DBSP Spine levels (512 MiB).
+pub const DEFAULT_MEMORY_LIMIT_BYTES: usize = 512 * 1024 * 1024;
+
+/// Default spill trigger ratio of `memory_limit_bytes`.
+pub const DEFAULT_SPILL_TRIGGER_RATIO: f64 = 0.75;
+
+/// Default per-DBSP-Spine in-memory run budget before flushing L2+ to disk (32 MiB).
+pub const DEFAULT_SPINE_MEM_BUDGET_BYTES: usize = 32 * 1024 * 1024;
+
+/// Unified execution configuration embedded in [`crate::DbConfig`].
+#[derive(Debug, Clone)]
+pub struct ExecutionConfig {
+    /// Total RAM budget across active OLAP spills and in-memory DBSP Spine levels (default: 512 MiB).
+    pub memory_limit_bytes: usize,
+    /// Spill trigger ratio of `memory_limit_bytes` (default: 0.75).
+    pub spill_trigger_ratio: f64,
+    /// Directory for temporary OLAP spill files (default: `<db_dir>/tmp_spill`).
+    pub spill_dir: Option<PathBuf>,
+    /// Worker threads for morsel-driven parallel pipelines (default: available parallelism, min 1).
+    pub worker_threads: usize,
+    /// Target rows per coalesced `ExecBatch` (default: 4096).
+    pub target_batch_size: usize,
+    /// PAX leaves scanned per `smo_lock.read()` chunk (default: 64).
+    pub cursor_chunk_leaves: usize,
+    /// Per-DBSP-Spine in-memory run budget before flushing L2+ to disk (default: 32 MiB).
+    pub spine_mem_budget_bytes: usize,
+}
+
+impl Default for ExecutionConfig {
+    fn default() -> Self {
+        let worker_threads = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1)
+            .max(1);
+        Self {
+            memory_limit_bytes: DEFAULT_MEMORY_LIMIT_BYTES,
+            spill_trigger_ratio: DEFAULT_SPILL_TRIGGER_RATIO,
+            spill_dir: None,
+            worker_threads,
+            target_batch_size: DEFAULT_TARGET_BATCH_SIZE,
+            cursor_chunk_leaves: DEFAULT_CURSOR_CHUNK_LEAVES,
+            spine_mem_budget_bytes: DEFAULT_SPINE_MEM_BUDGET_BYTES,
+        }
+    }
+}
+
+impl ExecutionConfig {
+    /// Derive the low-level [`PaxScanConfig`] for [`PaxRangeCursor`].
+    #[inline]
+    pub fn pax_scan_config(&self) -> PaxScanConfig {
+        PaxScanConfig {
+            cursor_chunk_leaves: self.cursor_chunk_leaves.max(1),
+            target_batch_size: self.target_batch_size.max(1),
+        }
+    }
+
+    /// Validate execution configuration invariants when opening a database.
+    pub fn validate(&self) -> Result<()> {
+        if self.memory_limit_bytes == 0 {
+            return Err(Error::InvalidConfig(
+                "exec.memory_limit_bytes must be > 0".into(),
+            ));
+        }
+        if !self.spill_trigger_ratio.is_finite()
+            || self.spill_trigger_ratio <= 0.0
+            || self.spill_trigger_ratio > 1.0
+        {
+            return Err(Error::InvalidConfig(format!(
+                "exec.spill_trigger_ratio must be finite in (0.0, 1.0], got {}",
+                self.spill_trigger_ratio
+            )));
+        }
+        if self.spine_mem_budget_bytes == 0 {
+            return Err(Error::InvalidConfig(
+                "exec.spine_mem_budget_bytes must be > 0".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Snapshot of runtime execution telemetry counters for a query or session.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ExecutionStats {
+    pub rows_scanned: u64,
+    pub batches_processed: u64,
+    pub pipelines_executed: u64,
+    pub peak_memory_bytes: u64,
+    pub bytes_spilled: u64,
+    pub spill_files_created: u64,
+    pub spine_compactions: u64,
+}
+
+/// Thread-safe execution telemetry accumulator updated by parallel pipeline workers.
+#[derive(Debug, Default)]
+pub struct AtomicExecutionStats {
+    rows_scanned: AtomicU64,
+    batches_processed: AtomicU64,
+    pipelines_executed: AtomicU64,
+    peak_memory_bytes: AtomicU64,
+    bytes_spilled: AtomicU64,
+    spill_files_created: AtomicU64,
+    spine_compactions: AtomicU64,
+}
+
+impl AtomicExecutionStats {
+    #[inline]
+    pub fn add_rows_scanned(&self, rows: u64) {
+        self.rows_scanned.fetch_add(rows, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn add_batches_processed(&self, batches: u64) {
+        self.batches_processed.fetch_add(batches, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn inc_pipelines_executed(&self) {
+        self.pipelines_executed.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn record_peak_memory(&self, bytes: u64) {
+        self.peak_memory_bytes.fetch_max(bytes, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn add_bytes_spilled(&self, bytes: u64) {
+        self.bytes_spilled.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn inc_spill_files_created(&self) {
+        self.spill_files_created.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn inc_spine_compactions(&self) {
+        self.spine_compactions.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Capture a point-in-time snapshot of all telemetry counters.
+    pub fn snapshot(&self) -> ExecutionStats {
+        ExecutionStats {
+            rows_scanned: self.rows_scanned.load(Ordering::Relaxed),
+            batches_processed: self.batches_processed.load(Ordering::Relaxed),
+            pipelines_executed: self.pipelines_executed.load(Ordering::Relaxed),
+            peak_memory_bytes: self.peak_memory_bytes.load(Ordering::Relaxed),
+            bytes_spilled: self.bytes_spilled.load(Ordering::Relaxed),
+            spill_files_created: self.spill_files_created.load(Ordering::Relaxed),
+            spine_compactions: self.spine_compactions.load(Ordering::Relaxed),
+        }
+    }
+}
 
 /// Tuning parameters for chunked, coalesced PAX scans.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -179,34 +344,9 @@ fn detach_full_batch(raw_batch: &RecordBatch) -> Result<RecordBatch> {
 
 /// Compact `StringViewArray`/`BinaryViewArray` columns via `.gc()` so filtered/taken batches
 /// never retain `page_buf` in `data_buffers()`.
+#[inline]
 fn compact_byte_view_columns(batch: RecordBatch) -> Result<RecordBatch> {
-    let has_views = batch
-        .schema()
-        .fields()
-        .iter()
-        .any(|f| matches!(f.data_type(), DataType::Utf8View | DataType::BinaryView));
-    if !has_views {
-        return Ok(batch);
-    }
-    let row_count = batch.num_rows();
-    let schema = batch.schema();
-    let mut columns = Vec::with_capacity(batch.num_columns());
-    for col in batch.columns() {
-        let compacted: ArrayRef = match col.data_type() {
-            DataType::Utf8View => {
-                Arc::new(col.as_any().downcast_ref::<StringViewArray>().unwrap().gc())
-            }
-            DataType::BinaryView => {
-                Arc::new(col.as_any().downcast_ref::<BinaryViewArray>().unwrap().gc())
-            }
-            _ => Arc::clone(col),
-        };
-        columns.push(compacted);
-    }
-    let options = RecordBatchOptions::new().with_row_count(Some(row_count));
-    Ok(RecordBatch::try_new_with_options(
-        schema, columns, &options,
-    )?)
+    compact_byte_view_record_batch(&batch)
 }
 
 fn validate_pax_projection_types(batch: &RecordBatch) -> Result<()> {
@@ -1360,5 +1500,58 @@ mod tests {
         drop(wal);
         drop(disk);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn execution_config_validation_and_stats() {
+        let cfg = ExecutionConfig::default();
+        assert!(cfg.validate().is_ok());
+        assert_eq!(cfg.pax_scan_config().cursor_chunk_leaves, 64);
+        assert_eq!(cfg.pax_scan_config().target_batch_size, 4096);
+        assert!(cfg.worker_threads >= 1);
+
+        let bad_mem = ExecutionConfig {
+            memory_limit_bytes: 0,
+            ..ExecutionConfig::default()
+        };
+        assert!(matches!(bad_mem.validate(), Err(Error::InvalidConfig(_))));
+
+        for ratio in [0.0, -0.5, 1.01, f64::NAN, f64::INFINITY] {
+            let bad_ratio = ExecutionConfig {
+                spill_trigger_ratio: ratio,
+                ..ExecutionConfig::default()
+            };
+            assert!(matches!(bad_ratio.validate(), Err(Error::InvalidConfig(_))));
+        }
+
+        let bad_spine = ExecutionConfig {
+            spine_mem_budget_bytes: 0,
+            ..ExecutionConfig::default()
+        };
+        assert!(matches!(bad_spine.validate(), Err(Error::InvalidConfig(_))));
+
+        let stats = AtomicExecutionStats::default();
+        stats.add_rows_scanned(100);
+        stats.add_rows_scanned(50);
+        stats.add_batches_processed(3);
+        stats.inc_pipelines_executed();
+        stats.record_peak_memory(4096);
+        stats.record_peak_memory(2048);
+        stats.record_peak_memory(8192);
+        stats.add_bytes_spilled(1024);
+        stats.inc_spill_files_created();
+        stats.inc_spine_compactions();
+        assert_eq!(
+            stats.snapshot(),
+            ExecutionStats {
+                rows_scanned: 150,
+                batches_processed: 3,
+                pipelines_executed: 1,
+                peak_memory_bytes: 8192,
+                bytes_spilled: 1024,
+                spill_files_created: 1,
+                spine_compactions: 1,
+            }
+        );
     }
 }

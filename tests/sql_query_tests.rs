@@ -4,7 +4,7 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use fdb::{Database, DbConfig, Error, PaxScanConfig, RowId, SqlResult, SqlSession, Value};
+use fdb::{Database, DbConfig, Error, ExecutionConfig, RowId, SqlResult, SqlSession, Value};
 
 static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -48,9 +48,10 @@ fn count_star_preserves_rows_across_zero_column_batches() {
             DbConfig {
                 page_size: 8192,
                 sync_on_commit: false,
-                scan: PaxScanConfig {
+                exec: ExecutionConfig {
                     cursor_chunk_leaves: 2,
                     target_batch_size: 32,
+                    ..ExecutionConfig::default()
                 },
                 ..DbConfig::default()
             },
@@ -122,7 +123,7 @@ fn small_pax_scan_limits_stop_after_enough_qualifying_rows() {
         .split_table_morsels(table, RowId(0)..RowId(u64::MAX), 1)
         .unwrap()
         .est_leaf_count;
-    assert!(leaf_count > db.config().scan.cursor_chunk_leaves);
+    assert!(leaf_count > db.config().exec.cursor_chunk_leaves);
 
     let snapshots = || db.stats().buffer_pool.arrow_snapshots;
     let prepared = session.prepare("SELECT a FROM t LIMIT $1").unwrap();

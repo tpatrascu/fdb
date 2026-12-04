@@ -6,7 +6,7 @@ use std::sync::Arc;
 use arrow_array::{Array, Int64Array, RecordBatch, StringViewArray, UInt64Array};
 
 use fdb::{
-    ColumnDef, ColumnPredicate, DataType, Database, DbConfig, Error, PaxScanConfig, RowId, Value,
+    ColumnDef, ColumnPredicate, DataType, Database, DbConfig, Error, ExecutionConfig, RowId, Value,
     aggregate_f64_batches, aggregate_i64_batches,
 };
 
@@ -294,9 +294,10 @@ fn transaction_pax_cursors_keep_the_range_projection_and_snapshot() {
             DbConfig {
                 page_size: 8192,
                 sync_on_commit: false,
-                scan: PaxScanConfig {
+                exec: ExecutionConfig {
                     cursor_chunk_leaves: 1,
                     target_batch_size: 17,
+                    ..ExecutionConfig::default()
                 },
                 ..DbConfig::default()
             },
@@ -370,7 +371,7 @@ fn transaction_pax_cursors_keep_the_range_projection_and_snapshot() {
     assert_eq!(db.stats().buffer_pool.arrow_snapshots - before, 1);
     assert!(leaf_rows.last().unwrap().0 < ids[100].0);
     let first_batch = coalesced_cursor.next_batch().unwrap().unwrap();
-    assert_eq!(first_batch.num_rows(), db.config().scan.target_batch_size);
+    assert_eq!(first_batch.num_rows(), db.config().exec.target_batch_size);
     let mut coalesced_rows = read(first_batch);
 
     let mut writer = db.begin_txn();

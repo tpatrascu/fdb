@@ -25,7 +25,7 @@ use crate::dbsp::view::{
 use crate::dbsp::zset::ArrowZSetBatch;
 use crate::error::{Error, Result};
 use crate::exec::{
-    ArrowPaxBatch, ColumnPredicate, PaxCursorTable, PaxRangeCursor, PaxScanConfig,
+    ArrowPaxBatch, ColumnPredicate, ExecutionConfig, PaxCursorTable, PaxRangeCursor,
     diff_zset_batches_with_chunk_size, scan_arrow_batches_streaming_with_sweeper,
     scan_arrow_batches_with_sweeper,
 };
@@ -60,9 +60,6 @@ use crate::wal::recovery::{RecoveryResult, checkpoint_meta, recover};
 
 /// Database open settings.
 ///
-/// Phase 1 adds the `scan` field. Update an exhaustive literal by specifying
-/// `scan: PaxScanConfig::default()` or by supplying defaults for omitted fields.
-///
 /// ```
 /// use fdb::DbConfig;
 ///
@@ -70,8 +67,8 @@ use crate::wal::recovery::{RecoveryResult, checkpoint_meta, recover};
 ///     buffer_pool_pages: 256,
 ///     ..DbConfig::default()
 /// };
-/// assert_eq!(config.scan.cursor_chunk_leaves, 64);
-/// assert_eq!(config.scan.target_batch_size, 4096);
+/// assert_eq!(config.exec.cursor_chunk_leaves, 64);
+/// assert_eq!(config.exec.target_batch_size, 4096);
 /// ```
 #[derive(Debug, Clone)]
 pub struct DbConfig {
@@ -87,8 +84,8 @@ pub struct DbConfig {
     pub hint_sweeper: HintSweeperConfig,
     /// Configuration for epoch-based WAL group commit batching when `sync_on_commit` is enabled.
     pub group_commit: GroupCommitConfig,
-    /// Configuration for chunked, coalesced PAX scans.
-    pub scan: PaxScanConfig,
+    /// Unified execution configuration (vectorized batch sizing, scan chunking, parallel workers, memory & spill budgets).
+    pub exec: ExecutionConfig,
 }
 
 impl Default for DbConfig {
@@ -100,7 +97,7 @@ impl Default for DbConfig {
             sync_on_commit: true,
             hint_sweeper: HintSweeperConfig::default(),
             group_commit: GroupCommitConfig::default(),
-            scan: PaxScanConfig::default(),
+            exec: ExecutionConfig::default(),
         }
     }
 }
@@ -176,6 +173,7 @@ impl Database {
     /// Open an existing database directory (running crash recovery) or create a new one.
     pub fn open(dir: impl AsRef<Path>, mut config: DbConfig) -> Result<Self> {
         validate_page_size(config.page_size)?;
+        config.exec.validate()?;
         let dir = dir.as_ref().to_path_buf();
         std::fs::create_dir_all(&dir)?;
         let directory_lock = OpenOptions::new()
@@ -1256,7 +1254,7 @@ impl Database {
             to_ts,
             projection,
             include_row_id,
-            self.config.scan.cursor_chunk_leaves,
+            self.config.exec.cursor_chunk_leaves.max(1),
         )
     }
 
@@ -1293,7 +1291,7 @@ impl Database {
             // Caller already holds checkpoint_gate and may hold commit_ddl_gate.
             // Avoid recursive gate acquisition and inline write latches here.
             None,
-            self.config.scan,
+            self.config.exec.pax_scan_config(),
         )?;
 
         let mut out = Vec::with_capacity(batches.len());
@@ -2342,7 +2340,7 @@ impl TxnState {
             include_weight,
             &self.snapshot,
             Some(&db.hint_sweeper),
-            db.config.scan,
+            db.config.exec.pax_scan_config(),
         ))
     }
 
@@ -2367,7 +2365,7 @@ impl TxnState {
             include_weight,
             &self.snapshot,
             Some(&db.hint_sweeper),
-            db.config.scan,
+            db.config.exec.pax_scan_config(),
         )
     }
 
@@ -2395,7 +2393,7 @@ impl TxnState {
             include_weight,
             &self.snapshot,
             Some(&db.hint_sweeper),
-            db.config.scan,
+            db.config.exec.pax_scan_config(),
             max_rows,
             on_batch,
         )
@@ -2997,9 +2995,9 @@ mod tests {
             DbConfig {
                 page_size: 8192,
                 sync_on_commit: false,
-                scan: PaxScanConfig {
+                exec: ExecutionConfig {
                     cursor_chunk_leaves: 1,
-                    ..PaxScanConfig::default()
+                    ..ExecutionConfig::default()
                 },
                 ..DbConfig::default()
             },
@@ -3043,7 +3041,7 @@ mod tests {
             true,
             false,
             &snap,
-            db.config.scan,
+            db.config.exec.pax_scan_config(),
         );
         let snapshots_before = db.stats().buffer_pool.arrow_snapshots;
         let first = cursor.next_leaf_batch().unwrap().unwrap();

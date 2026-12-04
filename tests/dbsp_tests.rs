@@ -13,7 +13,7 @@ use std::sync::Barrier;
 use fdb::dbsp::AbelianGroup;
 use fdb::{
     AggSpec, AggValue, ArrowZSetBatch, ColumnDef, ColumnPredicate, DataType, Database, DbConfig,
-    Differentiate, IncrementalDistinct, Integrate, OrdValue, PaxScanConfig, RowId, RowTuple, Value,
+    Differentiate, ExecutionConfig, IncrementalDistinct, Integrate, OrdValue, RowId, RowTuple, Value,
     ZSet, values_to_tuple,
 };
 
@@ -423,9 +423,9 @@ fn historical_diff_stays_exact_during_later_inserts_and_vacuum() {
         DbConfig {
             page_size: 8192,
             sync_on_commit: false,
-            scan: PaxScanConfig {
+            exec: ExecutionConfig {
                 cursor_chunk_leaves: 1,
-                ..PaxScanConfig::default()
+                ..ExecutionConfig::default()
             },
             ..DbConfig::default()
         },

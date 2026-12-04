@@ -638,7 +638,7 @@ fn continuous_chunked_scans_and_parallel_morsels_do_not_starve_splits_or_miss_ro
     use std::time::Duration;
 
     use arrow_array::{Int64Array, UInt64Array};
-    use fdb::PaxScanConfig;
+    use fdb::ExecutionConfig;
 
     let dir = test_dir("phase1_chunked_scans_splits");
     let cfg = DbConfig {
@@ -646,9 +646,10 @@ fn continuous_chunked_scans_and_parallel_morsels_do_not_starve_splits_or_miss_ro
         buffer_pool_pages: 128,
         avg_varlen_budget: 64,
         sync_on_commit: false,
-        scan: PaxScanConfig {
+        exec: ExecutionConfig {
             cursor_chunk_leaves: 2,
             target_batch_size: 256,
+            ..ExecutionConfig::default()
         },
         ..Default::default()
     };
