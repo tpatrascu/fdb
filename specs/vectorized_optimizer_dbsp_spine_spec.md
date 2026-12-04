@@ -562,11 +562,65 @@ Each phase is self-contained and must keep `cargo test --locked --all-targets` a
 | **4. `MemoryManager` & Spill-to-Disk** | `MemoryManager`, `SpillManager`, `.run` sorted columnar file format (CRC32C + `src/index/key.rs` keys), `MergeCursor`, Grace `HashJoin` spill, partitioned `HashAggregate` spill, external `Sort` & `Window` spill, `CteSpool` spill | Low-memory stress tests (e.g., `memory_limit_bytes = 2 MiB` running 50+ MiB multi-way joins, skewed-key joins, high-cardinality `GROUP BY`, `ORDER BY`, `Window`); verify byte-exact equality against in-memory results and zero leaked files in `tmp_spill/` |
 | **5. `ColumnarSpine` & Composable DBSP Circuits** | `ColumnarSpine` (size-tiered RAM + disk runs, weight-summing compaction, bloom/index seek), `PlanGraph` → `DbspCircuit` lowering (multi-way joins, filters, projects, CTE fan-out, `UNION`/`EXCEPT`, `GroupBy`, `Distinct`, `TopK`/windows) | Algebraic DBSP property tests (`I(D(s)) == s`, `snapshot(t) == circuit(t)` across random inserts/updates/deletes/rollbacks); out-of-core DBSP test with tiny `spine_mem_budget_bytes`; concurrent OLTP commits + view queries |
 | **6. Durable View Checkpoints & Recovery** | View catalog persistence, atomic `manifest.current` checkpoints, `Database::open` recovery using `diff_zset_batches(checkpoint_ts, latest_ts)`, vacuum GC-horizon coordination | Crash/reopen tests in `tests/recovery_tests.rs`: checkpoint view → commit more txns → reopen without checkpoint → verify view matches full fresh SQL query exactly; verify torn `.tmp` manifest cleanup |
+| **7. Recursive SQL, Rolling Time-Window & ASOF Joins** | Purely additive layer on Phases 1–6 (§12): `INTERVAL` duration arithmetic, `RecursiveCte` + semi-naive OLAP & nested DBSP `FixedPointOp`, `(equi_key, ts)` `ColumnarSpine` range/band joins, `ASOF JOIN`, rolling `RANGE BETWEEN` windows, and watermark-based temporal Spine GC | Cyclic/acyclic graph reachability & retraction tests (OLAP vs. DBSP equivalence under inserts & deletes); rolling 1h/24h band-join & `ASOF JOIN` differential tests against brute-force reference; watermark GC test verifying bounded disk/RAM usage over continuous event-time ingestion |
 
 ---
 
-## 12. Optional Future Extensions (Cleanly Enabled by This Spec)
+## 12. Phase 7 Detail: Recursive SQL, Rolling Time-Window & ASOF Joins (Additive Layer)
 
-1. **Feature-Gated Arrow Flight SQL (`features = ["flight-sql"]`):** Thin `arrow-flight = "60"` (`FlightSqlService`) binary streaming `SqlSession::execute_stream()` directly over gRPC via `spawn_blocking` — zero DataFusion dependency.
-2. **Per-Leaf Column Zone Maps (Optional Future Format Bump):** Storing min/max column bounds in PAX leaf headers would plug straight into `PaxRangeCursor` to skip non-matching leaves during multi-GB filtered scans.
-3. **Cold Analytical Spine Tier:** Freezing old read-only `RowId` ranges below `oldest_active_read_ts()` into compressed immutable `.spine` runs for append-heavy time-series tables while keeping hot mutations in PAX B+ tree leaves.
+Phase 7 builds directly on Phases 1–6 with **no breaking changes** to `PlanGraph`'s acyclic DAG invariants, the push-pipeline traits, the `.run`/`.spine` binary layout, or Phases 1–6's operators. Every addition is strictly opt-in and reuses `ColumnarSpine`, `MergeCursor`, and `VecExpr`.
+
+### 12.1 `INTERVAL` Duration Arithmetic
+- Extend [`src/sql/expr.rs`](../src/sql/expr.rs) and `VecExpr` with microsecond `Interval` literals (e.g., `INTERVAL '1 hour'`, `INTERVAL '30 seconds'`, `INTERVAL '7 days'`) and checked `Timestamp ± Interval` / `Timestamp - Timestamp` arithmetic (no new on-disk PAX `DataType` required; durations lower to checked `i64` microsecond offsets).
+
+### 12.2 Recursive SQL (`WITH RECURSIVE`)
+- **Additive `PlanGraph` nodes:**
+  ```rust
+  RelNode::RecursiveCte {
+      base: NodeId,       // non-recursive anchor query
+      step: NodeId,       // references `RecursiveSelfRef(cte_id)`
+      distinct: bool,     // UNION (set fixed point) vs UNION ALL (bag)
+      output_cols: Vec<ColId>,
+  }
+  RelNode::RecursiveSelfRef {
+      cte_id: u32,
+      cols: Vec<ColId>,
+  }
+  ```
+  Encapsulating the feedback edge inside `RecursiveCte` keeps the outer `PlanGraph` strictly acyclic so Phases 2–6 optimizer passes remain unchanged.
+- **OLAP Execution (Semi-Naive Fixed Point):**
+  1. Execute `base` pipeline → `delta_0` (populating a `seen` `ColumnarSpine` when `distinct == true`).
+  2. Loop while `!delta.is_empty()` (with configurable cycle-guard iteration limit for `UNION ALL`):
+     - Feed `delta` into `step` (binding `RecursiveSelfRef` to `delta`).
+     - If `distinct`, anti-probe `seen` `ColumnarSpine` to retain only unseen tuples, then append them to `seen`.
+     - Emit `delta` downstream and advance `delta = next_delta`.
+- **DBSP Materialized Views (`FixedPointOp`):**
+  - Wraps the incrementalized `step` sub-circuit in an inner iteration loop (DBSP nested fixed-point theorem): injects the outer commit delta $\Delta_t$, iterates the exact same `VecExpr` + `ColumnarSpine` operators until the inner delta converges to zero, and emits the summed inner deltas as $\Delta R_t$.
+  - Handles both **insertions and deletions/retractions** cleanly (including cyclic graphs under `UNION` distinct).
+
+### 12.3 Rolling Time-Window Joins, `ASOF JOIN` & Rolling `RANGE` Windows
+- **Additive `PlanGraph` & Optimizer support:**
+  - Extract band/range predicates (`r.ts BETWEEN l.ts - W1 AND l.ts + W2`, or `r.ts >= l.ts AND r.ts <= l.ts + W`) from `Join::residual` into an optional `Join::range_pred: Option<RangeJoinPred>`.
+  - Add `JoinKind::Asof` (`ASOF JOIN ... ON l.k = r.k AND l.ts >= r.ts`) and `WindowFrame::Range { preceding, following }` on `RelNode::Window`.
+- **Additive `ColumnarSpine` / `MergeCursor` operations (no `.spine` format break):**
+  - `seek_range(lo_encoded_key, hi_encoded_key)` — range scan using each run's existing Sparse Block Index `[first_key, last_key]` fence keys, skipping out-of-window blocks in $O(\log B)$.
+  - `seek_le(encoded_key)` — predecessor seek returning the greatest matching key $\le$ target (for `ASOF JOIN`).
+- **Execution across OLAP and DBSP (keying Spines by `(equi_key, ts)`):**
+  - **Rolling Time-Window / Band Join:** Both sides are keyed by `(equi_key, ts)`. OLAP runs a sorted range-probe over `.run` files (avoiding $O(N \times M)$ nested loops); DBSP runs the standard bilinear rule $\Delta A \bowtie_{range} \Delta B + I(A)\bowtie_{range}\Delta B + \Delta A \bowtie_{range} I(B)$ using `seek_range` on both Spines.
+  - **`ASOF JOIN`:** Right side is keyed by `(equi_key, ts)`. OLAP probes with `seek_le((k, l.ts))`; DBSP handles right-side inserts at `(k, r.ts)` by range-seeking left rows in `[r.ts, next_r_ts)` to retract their old match (`-1`) and emit the updated match (`+1`).
+  - **Rolling `RANGE BETWEEN` Window Aggregations:** OLAP performs a single $O(N)$ two-pointer sliding pass over runs sorted by `(PARTITION BY, ts)`; DBSP reacts to a delta at `(p, t)` by range-seeking `[t - W, t + W]` in the `(p, ts)` `ColumnarSpine` and emitting exact `-1`/`+1` diffs for affected timestamps only.
+- **Temporal State GC (Watermarks / Retention):**
+  - When a rolling window or temporal join carries a retention/watermark bound (`min_ts = watermark - max_window`), `ColumnarSpine` compaction invokes `retain_since(min_ts)` to drop expired runs/blocks whose `last_key` timestamp precedes `min_ts` in $O(1)$ without per-row deletes (bounding long-running DBSP state permanently).
+
+---
+
+## 13. Hardware Parallelism & Optional Tuning Extensions
+
+All core phases are designed to exploit SIMD (2K–4K L1/L2-resident `ExecBatch`es + Arrow kernels + batched hash probing), multi-core CPUs (morsel work-stealing + per-worker `LocalState` + radix-partitioned parallel spill finalize), and concurrent NVMe `pread`s. Additional non-breaking tuning upgrades cleanly enabled by this spec:
+
+1. **Sharded `BufferPool` Page Table (32+ Core Scaling):** Replace the single `Mutex<PoolState>` page-table lookup in [`src/storage/buffer_pool.rs`](../src/storage/buffer_pool.rs) with 64 striped locks so cached parallel morsel scans scale linearly on high-core-count CPUs.
+2. **Parallel Range-Split Final Merge Sort:** Partition sorted `.run` files using $N - 1$ quantile key splitters so $N$ workers run `MergeCursor` over disjoint key ranges in parallel during multi-GB `ORDER BY`.
+3. **Deep NVMe Prefetching (`fadvise` / Optional `io_uring`):** Issue `posix_fadvise(WILLNEED)` ahead on the next leaf chunk / `.spine` block (or use optional Linux `io_uring` strictly inside `DiskManager`/`SpillManager`) to reach deep NVMe queue depths while keeping the query engine 100% synchronous.
+4. **Feature-Gated Arrow Flight SQL (`features = ["flight-sql"]`):** Thin `arrow-flight = "60"` (`FlightSqlService`) binary streaming `SqlSession::execute_stream()` directly over gRPC via `spawn_blocking` — zero DataFusion dependency.
+5. **Per-Leaf Column Zone Maps (Optional Future Format Bump):** Storing min/max column bounds in PAX leaf headers would plug straight into `PaxRangeCursor` to skip non-matching leaves during multi-GB filtered scans.
+6. **Cold Analytical Spine Tier:** Freezing old read-only `RowId` ranges below `oldest_active_read_ts()` into compressed immutable `.spine` runs for append-heavy time-series tables while keeping hot mutations in PAX B+ tree leaves.
