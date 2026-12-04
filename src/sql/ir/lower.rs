@@ -4,13 +4,14 @@ use std::collections::{BTreeSet, HashMap};
 
 use crate::error::{Error, Result};
 use crate::sql::binder::{
-    BoundFrom, BoundQuery, BoundRelation, BoundSelect, BoundSetExpr, BoundSource, CteId,
-    HirAggregate, HirExpr, JoinKind, SetOpKind,
+    BoundCte, BoundFrom, BoundJoin, BoundQuery, BoundRelation, BoundSelect, BoundSetExpr,
+    BoundSource, CteId, HirAggregate, HirExpr, HirOrderBy, HirWindowExpr, JoinKind, SetOpKind,
+    collect_hir_chain, fold_balanced_hir,
 };
 use crate::sql::expr::{BinaryOp, UnaryOp};
 use crate::sql::ir::{
     ApplyKind, ColId, JoinEqKey, MirAggExpr, MirExpr, MirWindowExpr, NodeId, OrderKey, PlanGraph,
-    RelNode, TableColRef,
+    RelNode, TableColRef, fold_balanced_mir,
 };
 use crate::sql::types::ColumnMeta;
 use crate::types::{DataType, Value};
@@ -353,7 +354,8 @@ impl Lowerer {
             };
             let cid = match &expr {
                 MirExpr::Col(c)
-                    if !used_passthrough.contains(c)
+                    if cur_cols.contains(c)
+                        && !used_passthrough.contains(c)
                         && self.graph.col_info(*c).name == name
                         && self.graph.col_info(*c).data_type == data_type =>
                 {
@@ -384,10 +386,10 @@ impl Lowerer {
         from: &BoundFrom,
         outer_scopes: &[&[ColId]],
     ) -> Result<(NodeId, Vec<ColId>)> {
-        let (mut left_node, mut combined_cols) = self.lower_relation(&from.base)?;
+        let (mut left_node, mut combined_cols) = self.lower_relation(&from.base, outer_scopes)?;
 
         for j in &from.joins {
-            let (right_node, right_cols) = self.lower_relation(&j.right)?;
+            let (right_node, right_cols) = self.lower_relation(&j.right, outer_scopes)?;
             if j.kind == JoinKind::Left {
                 // Right-side columns become nullable after a LEFT JOIN.
                 for &rc in &right_cols {
@@ -397,9 +399,117 @@ impl Lowerer {
             let left_len = combined_cols.len();
             combined_cols.extend_from_slice(&right_cols);
 
+            if let Some(ref on_hir) = j.on
+                && hir_contains_subquery(on_hir)
+            {
+                match j.kind {
+                    JoinKind::Inner | JoinKind::Cross => {
+                        let mut hir_conjuncts = Vec::new();
+                        split_hir_conjuncts(on_hir, &mut hir_conjuncts);
+                        let mut pure_residual = Vec::new();
+                        let mut subq_conjuncts = Vec::new();
+                        for conj in hir_conjuncts {
+                            if hir_contains_subquery(conj) {
+                                subq_conjuncts.push(conj);
+                            } else {
+                                let mir =
+                                    self.lower_pure_expr(conj, &combined_cols, outer_scopes)?;
+                                pure_residual.extend(MirExpr::split_conjuncts(mir));
+                            }
+                        }
+                        let left_set: BTreeSet<ColId> =
+                            combined_cols[..left_len].iter().copied().collect();
+                        let right_set: BTreeSet<ColId> = right_cols.iter().copied().collect();
+                        let mut eq_keys = Vec::new();
+                        let mut kept_residual = Vec::new();
+                        for pred in pure_residual {
+                            if let Some(key) = try_extract_join_eq_key(&pred, &left_set, &right_set)
+                            {
+                                eq_keys.push(key);
+                            } else {
+                                kept_residual.push(pred);
+                            }
+                        }
+                        let eff_kind = if j.kind == JoinKind::Cross
+                            && (!eq_keys.is_empty() || !kept_residual.is_empty())
+                        {
+                            JoinKind::Inner
+                        } else {
+                            j.kind
+                        };
+                        left_node = self.graph.add_node(RelNode::Join {
+                            left: left_node,
+                            right: right_node,
+                            kind: eff_kind,
+                            mark_col: None,
+                            eq_keys,
+                            residual: kept_residual,
+                        });
+                        // Apply subquery-containing ON conjuncts on top of the inner join,
+                        // keeping `combined_cols` free of hidden mark/single columns so
+                        // subsequent JOINs keep exact positional indices.
+                        let mut filter_cols = combined_cols.clone();
+                        for conj in subq_conjuncts {
+                            left_node = self.lower_where_filter(
+                                conj,
+                                left_node,
+                                &mut filter_cols,
+                                outer_scopes,
+                            )?;
+                        }
+                        if filter_cols.len() > combined_cols.len() {
+                            let exprs: Vec<(ColId, MirExpr)> = combined_cols
+                                .iter()
+                                .map(|&c| (c, MirExpr::Col(c)))
+                                .collect();
+                            left_node = self.graph.add_node(RelNode::Project {
+                                input: left_node,
+                                exprs,
+                            });
+                        }
+                    }
+                    JoinKind::Left => {
+                        // Rewrite `A LEFT JOIN B ON P(a, b)` with subqueries in `P` as
+                        // `Apply(Left, A, Filter(P'(a, b), B))`, where `A` is pushed as a
+                        // depth-1 outer scope and `B` is the local depth-0 scope.
+                        let left_cols = &combined_cols[..left_len];
+                        let shifted_on = shift_on_hir_for_left_apply(on_hir, left_len, 0);
+                        let mut child_outers = outer_scopes.to_vec();
+                        child_outers.push(left_cols);
+                        let mut inner_cols = right_cols.clone();
+                        let mut inner_node = self.lower_where_filter(
+                            &shifted_on,
+                            right_node,
+                            &mut inner_cols,
+                            &child_outers,
+                        )?;
+                        if inner_cols.len() > right_cols.len() {
+                            let exprs: Vec<(ColId, MirExpr)> =
+                                right_cols.iter().map(|&c| (c, MirExpr::Col(c))).collect();
+                            inner_node = self.graph.add_node(RelNode::Project {
+                                input: inner_node,
+                                exprs,
+                            });
+                        }
+                        let corr = self.collect_outer_refs(inner_node, left_cols);
+                        left_node = self.graph.add_node(RelNode::Apply {
+                            outer: left_node,
+                            inner: inner_node,
+                            kind: ApplyKind::Left,
+                            correlated_cols: corr,
+                        });
+                    }
+                    other => {
+                        return Err(Error::SqlPlan(format!(
+                            "subqueries are not supported in {other:?} JOIN ON"
+                        )));
+                    }
+                }
+                continue;
+            }
+
             let mut residual = Vec::new();
             if let Some(ref on_hir) = j.on {
-                // Lower ON conjuncts (pure expressions or subqueries rare in ON).
                 let on_mir = self.lower_pure_expr(on_hir, &combined_cols, outer_scopes)?;
                 residual.extend(MirExpr::split_conjuncts(on_mir));
             }
@@ -430,7 +540,11 @@ impl Lowerer {
         Ok((left_node, combined_cols))
     }
 
-    fn lower_relation(&mut self, rel: &BoundRelation) -> Result<(NodeId, Vec<ColId>)> {
+    fn lower_relation(
+        &mut self,
+        rel: &BoundRelation,
+        outer_scopes: &[&[ColId]],
+    ) -> Result<(NodeId, Vec<ColId>)> {
         match &rel.source {
             BoundSource::Table(table_id) => {
                 let mut cols = Vec::with_capacity(rel.columns.len());
@@ -496,7 +610,8 @@ impl Lowerer {
                 Ok((proj, out_ids))
             }
             BoundSource::Derived(subquery) => {
-                let (mut sub_node, mut sub_cols) = self.lower_query_inner(subquery, &[])?;
+                let (mut sub_node, mut sub_cols) =
+                    self.lower_query_inner(subquery, outer_scopes)?;
                 // Apply derived-table column aliases if any differed.
                 let mut needs_rename = false;
                 for (sc, &cid) in rel.columns.iter().zip(sub_cols.iter()) {
@@ -799,6 +914,24 @@ impl Lowerer {
                     windows,
                 )?),
             }),
+            HirExpr::Binary {
+                left,
+                op: op @ (BinaryOp::And | BinaryOp::Or),
+                right,
+            } => {
+                let chain = collect_hir_chain(left, right, *op);
+                let mut lowered = Vec::with_capacity(chain.len());
+                for item in chain {
+                    lowered.push(self.lower_select_expr_with_windows(
+                        item,
+                        cur_node,
+                        cur_cols,
+                        outer_scopes,
+                        windows,
+                    )?);
+                }
+                Ok(fold_balanced_mir(lowered, *op))
+            }
             HirExpr::Binary { left, op, right } => Ok(MirExpr::Binary {
                 left: Box::new(self.lower_select_expr_with_windows(
                     left,
@@ -1013,6 +1146,23 @@ impl Lowerer {
                     outer_scopes,
                 )?),
             }),
+            HirExpr::Binary {
+                left,
+                op: op @ (BinaryOp::And | BinaryOp::Or),
+                right,
+            } => {
+                let chain = collect_hir_chain(left, right, *op);
+                let mut lowered = Vec::with_capacity(chain.len());
+                for item in chain {
+                    lowered.push(self.lower_expr_with_subqueries(
+                        item,
+                        cur_node,
+                        cur_cols,
+                        outer_scopes,
+                    )?);
+                }
+                Ok(fold_balanced_mir(lowered, *op))
+            }
             HirExpr::Binary { left, op, right } => Ok(MirExpr::Binary {
                 left: Box::new(self.lower_expr_with_subqueries(
                     left,
@@ -1276,6 +1426,18 @@ impl Lowerer {
                 op: *op,
                 expr: Box::new(self.lower_pure_expr(expr, cur_cols, outer_scopes)?),
             }),
+            HirExpr::Binary {
+                left,
+                op: op @ (BinaryOp::And | BinaryOp::Or),
+                right,
+            } => {
+                let chain = collect_hir_chain(left, right, *op);
+                let mut lowered = Vec::with_capacity(chain.len());
+                for item in chain {
+                    lowered.push(self.lower_pure_expr(item, cur_cols, outer_scopes)?);
+                }
+                Ok(fold_balanced_mir(lowered, *op))
+            }
             HirExpr::Binary { left, op, right } => Ok(MirExpr::Binary {
                 left: Box::new(self.lower_pure_expr(left, cur_cols, outer_scopes)?),
                 op: *op,
@@ -1367,7 +1529,7 @@ impl Lowerer {
             }),
             HirExpr::ScalarSubquery(_) | HirExpr::Exists { .. } | HirExpr::InSubquery { .. } => {
                 Err(Error::SqlPlan(
-                    "subqueries are not supported in JOIN ON / VALUES expressions".into(),
+                    "subqueries are not supported in VALUES expressions".into(),
                 ))
             }
             HirExpr::Window(_) => Err(Error::SqlPlan(
@@ -1592,15 +1754,394 @@ pub(crate) fn try_extract_join_eq_key(
 }
 
 fn split_hir_conjuncts<'a>(expr: &'a HirExpr, out: &mut Vec<&'a HirExpr>) {
-    if let HirExpr::Binary {
-        left,
-        op: BinaryOp::And,
-        right,
-    } = expr
-    {
-        split_hir_conjuncts(left, out);
-        split_hir_conjuncts(right, out);
-    } else {
-        out.push(expr);
+    let mut stack = vec![expr];
+    while let Some(cur) = stack.pop() {
+        if let HirExpr::Binary {
+            left,
+            op: BinaryOp::And,
+            right,
+        } = cur
+        {
+            stack.push(right);
+            stack.push(left);
+        } else {
+            out.push(cur);
+        }
+    }
+}
+
+fn hir_contains_subquery(expr: &HirExpr) -> bool {
+    match expr {
+        HirExpr::ScalarSubquery(_) | HirExpr::Exists { .. } | HirExpr::InSubquery { .. } => true,
+        HirExpr::ColumnRef { .. } | HirExpr::Param { .. } | HirExpr::Literal(_) => false,
+        HirExpr::Unary { expr, .. }
+        | HirExpr::IsNull(expr)
+        | HirExpr::IsNotNull(expr)
+        | HirExpr::Cast { expr, .. } => hir_contains_subquery(expr),
+        HirExpr::Binary {
+            left,
+            op: op @ (BinaryOp::And | BinaryOp::Or),
+            right,
+        } => collect_hir_chain(left, right, *op)
+            .into_iter()
+            .any(hir_contains_subquery),
+        HirExpr::Binary { left, right, .. } => {
+            hir_contains_subquery(left) || hir_contains_subquery(right)
+        }
+        HirExpr::Between {
+            expr, low, high, ..
+        } => {
+            hir_contains_subquery(expr) || hir_contains_subquery(low) || hir_contains_subquery(high)
+        }
+        HirExpr::InList { expr, list, .. } => {
+            hir_contains_subquery(expr) || list.iter().any(hir_contains_subquery)
+        }
+        HirExpr::Like { expr, pattern, .. } => {
+            hir_contains_subquery(expr) || hir_contains_subquery(pattern)
+        }
+        HirExpr::Case {
+            operand,
+            when_then,
+            else_expr,
+        } => {
+            operand.as_deref().is_some_and(hir_contains_subquery)
+                || when_then
+                    .iter()
+                    .any(|(w, t)| hir_contains_subquery(w) || hir_contains_subquery(t))
+                || else_expr.as_deref().is_some_and(hir_contains_subquery)
+        }
+        HirExpr::ScalarFunc { args, .. } => args.iter().any(hir_contains_subquery),
+        HirExpr::Window(w) => {
+            w.args.iter().any(hir_contains_subquery)
+                || w.partition_by.iter().any(hir_contains_subquery)
+                || w.order_by.iter().any(|o| hir_contains_subquery(&o.expr))
+        }
+    }
+}
+
+/// Remap column references inside a `LEFT JOIN ... ON` predicate so that `B` (`index >= left_len`)
+/// becomes the local depth-0 scope and `A` (`index < left_len`) is inserted as a depth-1 outer
+/// scope (shifting any pre-existing outer references by `+1`).
+fn shift_on_hir_for_left_apply(expr: &HirExpr, left_len: usize, cur_depth: usize) -> HirExpr {
+    match expr {
+        HirExpr::ColumnRef {
+            depth,
+            index,
+            name,
+            data_type,
+        } => {
+            let (new_depth, new_index) = if *depth == cur_depth {
+                if *index < left_len {
+                    (cur_depth + 1, *index)
+                } else {
+                    (cur_depth, *index - left_len)
+                }
+            } else if *depth > cur_depth {
+                (*depth + 1, *index)
+            } else {
+                (*depth, *index)
+            };
+            HirExpr::ColumnRef {
+                depth: new_depth,
+                index: new_index,
+                name: name.clone(),
+                data_type: *data_type,
+            }
+        }
+        HirExpr::Param { index } => HirExpr::Param { index: *index },
+        HirExpr::Literal(v) => HirExpr::Literal(v.clone()),
+        HirExpr::Unary { op, expr } => HirExpr::Unary {
+            op: *op,
+            expr: Box::new(shift_on_hir_for_left_apply(expr, left_len, cur_depth)),
+        },
+        HirExpr::Binary {
+            left,
+            op: op @ (BinaryOp::And | BinaryOp::Or),
+            right,
+        } => {
+            let items = collect_hir_chain(left, right, *op)
+                .into_iter()
+                .map(|e| shift_on_hir_for_left_apply(e, left_len, cur_depth))
+                .collect();
+            fold_balanced_hir(items, *op)
+        }
+        HirExpr::Binary { left, op, right } => HirExpr::Binary {
+            left: Box::new(shift_on_hir_for_left_apply(left, left_len, cur_depth)),
+            op: *op,
+            right: Box::new(shift_on_hir_for_left_apply(right, left_len, cur_depth)),
+        },
+        HirExpr::IsNull(e) => HirExpr::IsNull(Box::new(shift_on_hir_for_left_apply(
+            e, left_len, cur_depth,
+        ))),
+        HirExpr::IsNotNull(e) => HirExpr::IsNotNull(Box::new(shift_on_hir_for_left_apply(
+            e, left_len, cur_depth,
+        ))),
+        HirExpr::Between {
+            expr,
+            low,
+            high,
+            negated,
+        } => HirExpr::Between {
+            expr: Box::new(shift_on_hir_for_left_apply(expr, left_len, cur_depth)),
+            low: Box::new(shift_on_hir_for_left_apply(low, left_len, cur_depth)),
+            high: Box::new(shift_on_hir_for_left_apply(high, left_len, cur_depth)),
+            negated: *negated,
+        },
+        HirExpr::InList {
+            expr,
+            list,
+            negated,
+        } => HirExpr::InList {
+            expr: Box::new(shift_on_hir_for_left_apply(expr, left_len, cur_depth)),
+            list: list
+                .iter()
+                .map(|e| shift_on_hir_for_left_apply(e, left_len, cur_depth))
+                .collect(),
+            negated: *negated,
+        },
+        HirExpr::Like {
+            expr,
+            pattern,
+            negated,
+            case_insensitive,
+        } => HirExpr::Like {
+            expr: Box::new(shift_on_hir_for_left_apply(expr, left_len, cur_depth)),
+            pattern: Box::new(shift_on_hir_for_left_apply(pattern, left_len, cur_depth)),
+            negated: *negated,
+            case_insensitive: *case_insensitive,
+        },
+        HirExpr::Case {
+            operand,
+            when_then,
+            else_expr,
+        } => HirExpr::Case {
+            operand: operand
+                .as_deref()
+                .map(|o| Box::new(shift_on_hir_for_left_apply(o, left_len, cur_depth))),
+            when_then: when_then
+                .iter()
+                .map(|(w, t)| {
+                    (
+                        shift_on_hir_for_left_apply(w, left_len, cur_depth),
+                        shift_on_hir_for_left_apply(t, left_len, cur_depth),
+                    )
+                })
+                .collect(),
+            else_expr: else_expr
+                .as_deref()
+                .map(|e| Box::new(shift_on_hir_for_left_apply(e, left_len, cur_depth))),
+        },
+        HirExpr::Cast { expr, target } => HirExpr::Cast {
+            expr: Box::new(shift_on_hir_for_left_apply(expr, left_len, cur_depth)),
+            target: *target,
+        },
+        HirExpr::ScalarFunc { func, args } => HirExpr::ScalarFunc {
+            func: *func,
+            args: args
+                .iter()
+                .map(|a| shift_on_hir_for_left_apply(a, left_len, cur_depth))
+                .collect(),
+        },
+        HirExpr::ScalarSubquery(q) => HirExpr::ScalarSubquery(Box::new(
+            shift_query_for_left_apply(q, left_len, cur_depth + 1),
+        )),
+        HirExpr::Exists { subquery, negated } => HirExpr::Exists {
+            subquery: Box::new(shift_query_for_left_apply(
+                subquery,
+                left_len,
+                cur_depth + 1,
+            )),
+            negated: *negated,
+        },
+        HirExpr::InSubquery {
+            expr,
+            subquery,
+            negated,
+        } => HirExpr::InSubquery {
+            expr: Box::new(shift_on_hir_for_left_apply(expr, left_len, cur_depth)),
+            subquery: Box::new(shift_query_for_left_apply(
+                subquery,
+                left_len,
+                cur_depth + 1,
+            )),
+            negated: *negated,
+        },
+        HirExpr::Window(w) => HirExpr::Window(Box::new(HirWindowExpr {
+            func: w.func,
+            args: w
+                .args
+                .iter()
+                .map(|a| shift_on_hir_for_left_apply(a, left_len, cur_depth))
+                .collect(),
+            partition_by: w
+                .partition_by
+                .iter()
+                .map(|p| shift_on_hir_for_left_apply(p, left_len, cur_depth))
+                .collect(),
+            order_by: w
+                .order_by
+                .iter()
+                .map(|o| shift_order_by_for_left_apply(o, left_len, cur_depth))
+                .collect(),
+            frame: w.frame,
+            output_type: w.output_type,
+            nullable: w.nullable,
+        })),
+    }
+}
+
+fn shift_order_by_for_left_apply(ob: &HirOrderBy, left_len: usize, cur_depth: usize) -> HirOrderBy {
+    HirOrderBy {
+        expr: shift_on_hir_for_left_apply(&ob.expr, left_len, cur_depth),
+        asc: ob.asc,
+        nulls_first: ob.nulls_first,
+    }
+}
+
+fn shift_query_for_left_apply(q: &BoundQuery, left_len: usize, cur_depth: usize) -> BoundQuery {
+    BoundQuery {
+        ctes: q
+            .ctes
+            .iter()
+            .map(|c| BoundCte {
+                id: c.id,
+                name: c.name.clone(),
+                query: shift_query_for_left_apply(&c.query, left_len, cur_depth),
+            })
+            .collect(),
+        body: shift_set_expr_for_left_apply(&q.body, left_len, cur_depth),
+        order_by: q
+            .order_by
+            .iter()
+            .map(|o| shift_order_by_for_left_apply(o, left_len, cur_depth))
+            .collect(),
+        limit: q.limit.clone(),
+        offset: q.offset.clone(),
+        output_columns: q.output_columns.clone(),
+    }
+}
+
+fn shift_set_expr_for_left_apply(
+    se: &BoundSetExpr,
+    left_len: usize,
+    cur_depth: usize,
+) -> BoundSetExpr {
+    match se {
+        BoundSetExpr::Select(sel) => BoundSetExpr::Select(Box::new(shift_select_for_left_apply(
+            sel, left_len, cur_depth,
+        ))),
+        BoundSetExpr::SetOperation {
+            op,
+            all,
+            left,
+            right,
+            output_columns,
+        } => BoundSetExpr::SetOperation {
+            op: *op,
+            all: *all,
+            left: Box::new(shift_set_expr_for_left_apply(left, left_len, cur_depth)),
+            right: Box::new(shift_set_expr_for_left_apply(right, left_len, cur_depth)),
+            output_columns: output_columns.clone(),
+        },
+        BoundSetExpr::Values {
+            rows,
+            output_columns,
+        } => BoundSetExpr::Values {
+            rows: rows
+                .iter()
+                .map(|r| {
+                    r.iter()
+                        .map(|e| shift_on_hir_for_left_apply(e, left_len, cur_depth))
+                        .collect()
+                })
+                .collect(),
+            output_columns: output_columns.clone(),
+        },
+        BoundSetExpr::Query(q) => {
+            BoundSetExpr::Query(Box::new(shift_query_for_left_apply(q, left_len, cur_depth)))
+        }
+    }
+}
+
+fn shift_relation_for_left_apply(
+    rel: &BoundRelation,
+    left_len: usize,
+    cur_depth: usize,
+) -> BoundRelation {
+    let source = match &rel.source {
+        BoundSource::Derived(sub) => BoundSource::Derived(Box::new(shift_query_for_left_apply(
+            sub, left_len, cur_depth,
+        ))),
+        other => other.clone(),
+    };
+    BoundRelation {
+        source,
+        name: rel.name.clone(),
+        alias: rel.alias.clone(),
+        offset: rel.offset,
+        width: rel.width,
+        user_col_count: rel.user_col_count,
+        columns: rel.columns.clone(),
+        schema_version: rel.schema_version,
+        indexes: rel.indexes.clone(),
+    }
+}
+
+fn shift_select_for_left_apply(
+    sel: &BoundSelect,
+    left_len: usize,
+    cur_depth: usize,
+) -> BoundSelect {
+    let from = sel.from.as_ref().map(|f| BoundFrom {
+        base: shift_relation_for_left_apply(&f.base, left_len, cur_depth),
+        joins: f
+            .joins
+            .iter()
+            .map(|j| BoundJoin {
+                kind: j.kind,
+                right: shift_relation_for_left_apply(&j.right, left_len, cur_depth),
+                on: j
+                    .on
+                    .as_ref()
+                    .map(|e| shift_on_hir_for_left_apply(e, left_len, cur_depth)),
+            })
+            .collect(),
+    });
+    BoundSelect {
+        from,
+        filter: sel
+            .filter
+            .as_ref()
+            .map(|e| shift_on_hir_for_left_apply(e, left_len, cur_depth)),
+        distinct: sel.distinct,
+        group_by: sel
+            .group_by
+            .iter()
+            .map(|e| shift_on_hir_for_left_apply(e, left_len, cur_depth))
+            .collect(),
+        aggregates: sel
+            .aggregates
+            .iter()
+            .map(|a| HirAggregate {
+                kind: a.kind,
+                arg: a
+                    .arg
+                    .as_ref()
+                    .map(|e| shift_on_hir_for_left_apply(e, left_len, cur_depth)),
+                distinct: a.distinct,
+                output_type: a.output_type,
+            })
+            .collect(),
+        has_aggregates: sel.has_aggregates,
+        having: sel
+            .having
+            .as_ref()
+            .map(|e| shift_on_hir_for_left_apply(e, left_len, cur_depth)),
+        select_exprs: sel
+            .select_exprs
+            .iter()
+            .map(|e| shift_on_hir_for_left_apply(e, left_len, cur_depth))
+            .collect(),
+        output_columns: sel.output_columns.clone(),
     }
 }

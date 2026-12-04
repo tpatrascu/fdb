@@ -88,12 +88,22 @@ pub fn validate(graph: &PlanGraph, allow_apply: bool) -> Result<()> {
                 output_cols,
             } => {
                 for &child in inputs {
-                    let clen = schemas[child.0 as usize].len();
-                    if clen != output_cols.len() {
+                    let cschema = &schemas[child.0 as usize];
+                    if cschema.len() != output_cols.len() {
                         return Err(Error::SqlPlan(format!(
-                            "PlanGraph validation failed: UnionAll node {id} child {child} arity {clen} != output arity {}",
+                            "PlanGraph validation failed: UnionAll node {id} child {child} arity {} != output arity {}",
+                            cschema.len(),
                             output_cols.len()
                         )));
+                    }
+                    for (pos, (&cc, &oc)) in cschema.iter().zip(output_cols.iter()).enumerate() {
+                        let cty = graph.col_info(cc).data_type;
+                        let oty = graph.col_info(oc).data_type;
+                        if cty != oty {
+                            return Err(Error::SqlPlan(format!(
+                                "PlanGraph validation failed: UnionAll node {id} child {child} col {pos} type {cty:?} != output type {oty:?}"
+                            )));
+                        }
                     }
                 }
             }

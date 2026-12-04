@@ -776,4 +776,373 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn dpccp_reorders_four_way_and_ten_way_joins_and_orients_build_side() {
+        // 1. 4-way chain join in bad order: ((t0(100k) ⋈ t1(50k)) ⋈ t2(1k)) ⋈ t3(5)
+        {
+            let mut g = PlanGraph::new();
+            let mut provider = StaticStatsProvider::default();
+            let sizes = [100_000.0, 50_000.0, 1_000.0, 5.0];
+            let mut nodes = Vec::new();
+            let mut cols = Vec::new();
+            for (i, &sz) in sizes.iter().enumerate() {
+                let (n, c) = add_table(&mut g, &mut provider, (i + 1) as u32, &format!("t{i}"), sz);
+                nodes.push(n);
+                cols.push(c);
+            }
+            let mut cur = nodes[0];
+            for i in 1..4 {
+                cur = g.add_node(RelNode::Join {
+                    left: cur,
+                    right: nodes[i],
+                    kind: JoinKind::Inner,
+                    mark_col: None,
+                    eq_keys: vec![JoinEqKey {
+                        left: MirExpr::Col(cols[i - 1]),
+                        right: MirExpr::Col(cols[i]),
+                        null_safe: false,
+                    }],
+                    residual: vec![],
+                });
+            }
+            g.root = cur;
+            g.output_cols = cols.clone();
+
+            assert!(reorder_joins(&mut g, &provider).unwrap());
+            validate(&g, false).unwrap();
+
+            let meta = compute_meta(&g, &provider).unwrap();
+            for node in &g.nodes {
+                if let RelNode::Join {
+                    left,
+                    right,
+                    kind,
+                    eq_keys,
+                    ..
+                } = node
+                {
+                    assert_eq!(*kind, JoinKind::Inner);
+                    assert!(
+                        !eq_keys.is_empty(),
+                        "4-way chain must have zero cross joins"
+                    );
+                    let l_est = meta.stats[left.0 as usize].est_rows;
+                    let r_est = meta.stats[right.0 as usize].est_rows;
+                    assert!(
+                        r_est <= l_est,
+                        "build side (right={r_est}) must be <= probe side (left={l_est})"
+                    );
+                }
+            }
+            // The smallest table `t3` must be joined directly with `t2` before touching `t0`.
+            let joined_t2_t3 = g.nodes.iter().any(|n| {
+                if let RelNode::Join { left, right, .. } = n {
+                    let names: BTreeSet<&str> = [*left, *right]
+                        .iter()
+                        .filter_map(|&id| match g.node(id) {
+                            RelNode::Scan { table_name, .. } => Some(table_name.as_str()),
+                            _ => None,
+                        })
+                        .collect();
+                    names.contains("t2") && names.contains("t3")
+                } else {
+                    false
+                }
+            });
+            assert!(
+                joined_t2_t3,
+                "DPccp should join selective pair (t2, t3) first:\n{}",
+                g.explain_logical(Some(&meta))
+            );
+        }
+
+        // 2. 10-way chain join (exact DPccp at DPCCP_MAX_RELATIONS = 10)
+        {
+            let mut g = PlanGraph::new();
+            let mut provider = StaticStatsProvider::default();
+            let sizes = [
+                50_000.0, 10_000.0, 5_000.0, 2_000.0, 1_000.0, 500.0, 200.0, 100.0, 50.0, 10.0,
+            ];
+            let mut nodes = Vec::new();
+            let mut cols = Vec::new();
+            for (i, &sz) in sizes.iter().enumerate() {
+                let (n, c) = add_table(&mut g, &mut provider, (i + 1) as u32, &format!("r{i}"), sz);
+                nodes.push(n);
+                cols.push(c);
+            }
+            let mut cur = nodes[0];
+            for i in 1..10 {
+                cur = g.add_node(RelNode::Join {
+                    left: cur,
+                    right: nodes[i],
+                    kind: JoinKind::Inner,
+                    mark_col: None,
+                    eq_keys: vec![JoinEqKey {
+                        left: MirExpr::Col(cols[i - 1]),
+                        right: MirExpr::Col(cols[i]),
+                        null_safe: false,
+                    }],
+                    residual: vec![],
+                });
+            }
+            g.root = cur;
+            g.output_cols = vec![cols[0], cols[9]];
+
+            assert!(reorder_joins(&mut g, &provider).unwrap());
+            validate(&g, false).unwrap();
+
+            let meta = compute_meta(&g, &provider).unwrap();
+            for node in &g.nodes {
+                if let RelNode::Join {
+                    left,
+                    right,
+                    kind,
+                    eq_keys,
+                    ..
+                } = node
+                {
+                    assert_eq!(*kind, JoinKind::Inner);
+                    assert!(
+                        !eq_keys.is_empty(),
+                        "10-way chain must have zero cross joins"
+                    );
+                    let l_est = meta.stats[left.0 as usize].est_rows;
+                    let r_est = meta.stats[right.0 as usize].est_rows;
+                    assert!(
+                        r_est <= l_est,
+                        "build side (right={r_est}) must be <= probe side (left={l_est})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn reorder_joins_respects_left_join_and_shared_cte_barriers() {
+        // 1. LeftJoin barrier: (big LEFT JOIN med) INNER JOIN small
+        //    The LeftJoin must keep `big` on its left and `med` on its right (never flattened or flipped).
+        {
+            let mut g = PlanGraph::new();
+            let mut provider = StaticStatsProvider::default();
+            let (big, bk) = add_table(&mut g, &mut provider, 1, "big", 10_000.0);
+            let (med, mk) = add_table(&mut g, &mut provider, 2, "med", 1_000.0);
+            let (small, sk) = add_table(&mut g, &mut provider, 3, "small", 10.0);
+
+            let lj = g.add_node(RelNode::Join {
+                left: big,
+                right: med,
+                kind: JoinKind::Left,
+                mark_col: None,
+                eq_keys: vec![JoinEqKey {
+                    left: MirExpr::Col(bk),
+                    right: MirExpr::Col(mk),
+                    null_safe: false,
+                }],
+                residual: vec![],
+            });
+            let top = g.add_node(RelNode::Join {
+                left: lj,
+                right: small,
+                kind: JoinKind::Inner,
+                mark_col: None,
+                eq_keys: vec![JoinEqKey {
+                    left: MirExpr::Col(bk),
+                    right: MirExpr::Col(sk),
+                    null_safe: false,
+                }],
+                residual: vec![],
+            });
+            g.root = top;
+            g.output_cols = vec![bk, mk, sk];
+
+            let _ = reorder_joins(&mut g, &provider).unwrap();
+            validate(&g, false).unwrap();
+
+            let lj_node = g
+                .nodes
+                .iter()
+                .find(|n| {
+                    matches!(
+                        n,
+                        RelNode::Join {
+                            kind: JoinKind::Left,
+                            ..
+                        }
+                    )
+                })
+                .expect("LeftJoin barrier must remain intact");
+            let RelNode::Join { left, right, .. } = lj_node else {
+                unreachable!()
+            };
+            assert!(matches!(
+                g.node(*left),
+                RelNode::Scan { table_name, .. } if table_name == "big"
+            ));
+            assert!(matches!(
+                g.node(*right),
+                RelNode::Scan { table_name, .. } if table_name == "med"
+            ));
+        }
+
+        // 2. Shared CTE join (`ref_count > 1`) acts as a reordering barrier for the outer hypergraph.
+        {
+            let mut g = PlanGraph::new();
+            let mut provider = StaticStatsProvider::default();
+            let (a, ak) = add_table(&mut g, &mut provider, 1, "a", 10_000.0);
+            let (b, bk) = add_table(&mut g, &mut provider, 2, "b", 1_000.0);
+            let (small, sk) = add_table(&mut g, &mut provider, 3, "small", 5.0);
+
+            let shared_join = g.add_node(RelNode::Join {
+                left: a,
+                right: b,
+                kind: JoinKind::Inner,
+                mark_col: None,
+                eq_keys: vec![JoinEqKey {
+                    left: MirExpr::Col(ak),
+                    right: MirExpr::Col(bk),
+                    null_safe: false,
+                }],
+                residual: vec![],
+            });
+
+            // Consumer 1 (fresh SSA ColIds)
+            let c1_a = g.mint_col("c1_a", DataType::Int64, false);
+            let p1 = g.add_node(RelNode::Project {
+                input: shared_join,
+                exprs: vec![(c1_a, MirExpr::Col(ak))],
+            });
+            // Consumer 2 (fresh SSA ColIds)
+            let c2_b = g.mint_col("c2_b", DataType::Int64, false);
+            let p2 = g.add_node(RelNode::Project {
+                input: shared_join,
+                exprs: vec![(c2_b, MirExpr::Col(bk))],
+            });
+
+            let j_outer1 = g.add_node(RelNode::Join {
+                left: p1,
+                right: p2,
+                kind: JoinKind::Inner,
+                mark_col: None,
+                eq_keys: vec![JoinEqKey {
+                    left: MirExpr::Col(c1_a),
+                    right: MirExpr::Col(c2_b),
+                    null_safe: false,
+                }],
+                residual: vec![],
+            });
+            let j_outer2 = g.add_node(RelNode::Join {
+                left: j_outer1,
+                right: small,
+                kind: JoinKind::Inner,
+                mark_col: None,
+                eq_keys: vec![JoinEqKey {
+                    left: MirExpr::Col(c1_a),
+                    right: MirExpr::Col(sk),
+                    null_safe: false,
+                }],
+                residual: vec![],
+            });
+            g.root = j_outer2;
+            g.output_cols = vec![c1_a, c2_b, sk];
+
+            let _ = reorder_joins(&mut g, &provider).unwrap();
+            validate(&g, false).unwrap();
+
+            let ref_counts = g.compute_ref_counts();
+            assert!(
+                g.nodes.iter().enumerate().any(|(i, n)| {
+                    matches!(
+                        n,
+                        RelNode::Join {
+                            kind: JoinKind::Inner,
+                            ..
+                        }
+                    ) && ref_counts[i] == 2
+                }),
+                "shared CTE join (ref_count=2) must remain intact as a reordering barrier:\n{}",
+                g.explain_logical(None)
+            );
+        }
+    }
+
+    #[test]
+    fn dpccp_prefers_unique_pk_join_over_non_unique_join_on_equal_sized_tables() {
+        use crate::types::{IndexDef, IndexId};
+
+        let mut g = PlanGraph::new();
+        let mut provider = StaticStatsProvider::default();
+
+        // `fact` (100 rows), `dim_pk` (500 rows, UNIQUE PK on col 0), `dim_nonuniq` (500 rows, no unique key).
+        let (fact, fk) = add_table(&mut g, &mut provider, 1, "fact", 100.0);
+        let (dim_pk, pk_k) = add_table(&mut g, &mut provider, 2, "dim_pk", 500.0);
+        provider
+            .tables
+            .get_mut(&TableId(2))
+            .unwrap()
+            .indexes
+            .push(IndexDef {
+                index_id: IndexId(1),
+                table_id: TableId(2),
+                name: "dim_pk_pkey".into(),
+                column_indices: vec![0],
+                unique: true,
+                is_primary: true,
+            });
+        let (dim_nonuniq, nu_k) = add_table(&mut g, &mut provider, 3, "dim_nonuniq", 500.0);
+
+        // Start in suboptimal order: (fact ⋈ dim_nonuniq) ⋈ dim_pk
+        let j1 = g.add_node(RelNode::Join {
+            left: fact,
+            right: dim_nonuniq,
+            kind: JoinKind::Inner,
+            mark_col: None,
+            eq_keys: vec![JoinEqKey {
+                left: MirExpr::Col(fk),
+                right: MirExpr::Col(nu_k),
+                null_safe: false,
+            }],
+            residual: vec![],
+        });
+        let j2 = g.add_node(RelNode::Join {
+            left: j1,
+            right: dim_pk,
+            kind: JoinKind::Inner,
+            mark_col: None,
+            eq_keys: vec![JoinEqKey {
+                left: MirExpr::Col(fk),
+                right: MirExpr::Col(pk_k),
+                null_safe: false,
+            }],
+            residual: vec![],
+        });
+        g.root = j2;
+        g.output_cols = vec![fk, pk_k, nu_k];
+
+        assert!(reorder_joins(&mut g, &provider).unwrap());
+        validate(&g, false).unwrap();
+
+        let meta = compute_meta(&g, &provider).unwrap();
+        // With F-13, `fact(100) ⋈ dim_pk(500)` estimates 100 rows whereas `fact(100) ⋈ dim_nonuniq(500)`
+        // estimates ~472.9 rows, so DPccp MUST join `fact` with `dim_pk` first!
+        let inner_join_connects_fact_and_dim_pk = g.nodes.iter().any(|n| {
+            if let RelNode::Join { left, right, .. } = n {
+                let names: BTreeSet<&str> = [*left, *right]
+                    .iter()
+                    .filter_map(|&id| match g.node(id) {
+                        RelNode::Scan { table_name, .. } => Some(table_name.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                names.contains("fact") && names.contains("dim_pk")
+            } else {
+                false
+            }
+        });
+        assert!(
+            inner_join_connects_fact_and_dim_pk,
+            "DPccp must join `fact` with unique-key `dim_pk` before non-unique `dim_nonuniq`:\n{}",
+            g.explain_logical(Some(&meta))
+        );
+    }
 }

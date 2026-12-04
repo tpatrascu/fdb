@@ -183,6 +183,15 @@ impl BoundExpr {
             | BoundExpr::IsNull(expr)
             | BoundExpr::IsNotNull(expr)
             | BoundExpr::Cast { expr, .. } => expr.collect_col_refs(out),
+            BoundExpr::Binary {
+                left,
+                op: op @ (BinaryOp::And | BinaryOp::Or),
+                right,
+            } => {
+                for item in collect_bound_chain(left, right, *op) {
+                    item.collect_col_refs(out);
+                }
+            }
             BoundExpr::Binary { left, right, .. } => {
                 left.collect_col_refs(out);
                 right.collect_col_refs(out);
@@ -246,6 +255,18 @@ impl BoundExpr {
                 op: *op,
                 expr: Box::new(expr.remap_columns(remap)?),
             },
+            BoundExpr::Binary {
+                left,
+                op: op @ (BinaryOp::And | BinaryOp::Or),
+                right,
+            } => {
+                let chain = collect_bound_chain(left, right, *op);
+                let mut remapped = Vec::with_capacity(chain.len());
+                for item in chain {
+                    remapped.push(item.remap_columns(remap)?);
+                }
+                fold_balanced_bound(remapped, *op)
+            }
             BoundExpr::Binary { left, op, right } => BoundExpr::Binary {
                 left: Box::new(left.remap_columns(remap)?),
                 op: *op,
@@ -345,6 +366,26 @@ impl fmt::Display for BoundExpr {
                 UnaryOp::Pos => write!(f, "+({expr})"),
                 UnaryOp::Not => write!(f, "NOT ({expr})"),
             },
+            BoundExpr::Binary {
+                left,
+                op: op @ (BinaryOp::And | BinaryOp::Or),
+                right,
+            } => {
+                let sym = match op {
+                    BinaryOp::And => "AND",
+                    BinaryOp::Or => "OR",
+                    _ => unreachable!(),
+                };
+                let chain = collect_bound_chain(left, right, *op);
+                write!(f, "(")?;
+                for (i, item) in chain.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, " {sym} ")?;
+                    }
+                    write!(f, "{item}")?;
+                }
+                write!(f, ")")
+            }
             BoundExpr::Binary { left, op, right } => {
                 let sym = match op {
                     BinaryOp::Add => "+",
@@ -464,27 +505,103 @@ pub fn eval_expr(expr: &BoundExpr, row: &[Value], params: &[Value]) -> Result<Va
         }
         BoundExpr::Binary { left, op, right } => match op {
             BinaryOp::And => {
-                let lv = eval_bool_opt(left, row, params)?;
-                if lv == Some(false) {
-                    return Ok(Value::Bool(false));
+                if !matches!(
+                    left.as_ref(),
+                    BoundExpr::Binary {
+                        op: BinaryOp::And,
+                        ..
+                    }
+                ) && !matches!(
+                    right.as_ref(),
+                    BoundExpr::Binary {
+                        op: BinaryOp::And,
+                        ..
+                    }
+                ) {
+                    let lv = eval_bool_opt(left, row, params)?;
+                    if lv == Some(false) {
+                        return Ok(Value::Bool(false));
+                    }
+                    let rv = eval_bool_opt(right, row, params)?;
+                    return Ok(match (lv, rv) {
+                        (Some(true), Some(true)) => Value::Bool(true),
+                        (Some(false), _) | (_, Some(false)) => Value::Bool(false),
+                        _ => Value::Null,
+                    });
                 }
-                let rv = eval_bool_opt(right, row, params)?;
-                Ok(match (lv, rv) {
-                    (Some(true), Some(true)) => Value::Bool(true),
-                    (Some(false), _) | (_, Some(false)) => Value::Bool(false),
-                    _ => Value::Null,
+                let mut saw_null = false;
+                let mut stack = vec![right.as_ref(), left.as_ref()];
+                while let Some(cur) = stack.pop() {
+                    if let BoundExpr::Binary {
+                        left: l,
+                        op: BinaryOp::And,
+                        right: r,
+                    } = cur
+                    {
+                        stack.push(r.as_ref());
+                        stack.push(l.as_ref());
+                        continue;
+                    }
+                    match eval_bool_opt(cur, row, params)? {
+                        Some(false) => return Ok(Value::Bool(false)),
+                        Some(true) => {}
+                        None => saw_null = true,
+                    }
+                }
+                Ok(if saw_null {
+                    Value::Null
+                } else {
+                    Value::Bool(true)
                 })
             }
             BinaryOp::Or => {
-                let lv = eval_bool_opt(left, row, params)?;
-                if lv == Some(true) {
-                    return Ok(Value::Bool(true));
+                if !matches!(
+                    left.as_ref(),
+                    BoundExpr::Binary {
+                        op: BinaryOp::Or,
+                        ..
+                    }
+                ) && !matches!(
+                    right.as_ref(),
+                    BoundExpr::Binary {
+                        op: BinaryOp::Or,
+                        ..
+                    }
+                ) {
+                    let lv = eval_bool_opt(left, row, params)?;
+                    if lv == Some(true) {
+                        return Ok(Value::Bool(true));
+                    }
+                    let rv = eval_bool_opt(right, row, params)?;
+                    return Ok(match (lv, rv) {
+                        (Some(true), _) | (_, Some(true)) => Value::Bool(true),
+                        (Some(false), Some(false)) => Value::Bool(false),
+                        _ => Value::Null,
+                    });
                 }
-                let rv = eval_bool_opt(right, row, params)?;
-                Ok(match (lv, rv) {
-                    (Some(true), _) | (_, Some(true)) => Value::Bool(true),
-                    (Some(false), Some(false)) => Value::Bool(false),
-                    _ => Value::Null,
+                let mut saw_null = false;
+                let mut stack = vec![right.as_ref(), left.as_ref()];
+                while let Some(cur) = stack.pop() {
+                    if let BoundExpr::Binary {
+                        left: l,
+                        op: BinaryOp::Or,
+                        right: r,
+                    } = cur
+                    {
+                        stack.push(r.as_ref());
+                        stack.push(l.as_ref());
+                        continue;
+                    }
+                    match eval_bool_opt(cur, row, params)? {
+                        Some(true) => return Ok(Value::Bool(true)),
+                        Some(false) => {}
+                        None => saw_null = true,
+                    }
+                }
+                Ok(if saw_null {
+                    Value::Null
+                } else {
+                    Value::Bool(false)
                 })
             }
             BinaryOp::Concat => {
@@ -997,41 +1114,98 @@ pub fn like_match(text: &str, pattern: &str, case_insensitive: bool) -> bool {
     pi == p.len()
 }
 
-/// Split top-level `AND` conjuncts into a flat list.
+/// Iteratively collect all contiguous operands of a `BinaryOp::And` or `BinaryOp::Or` tree
+/// in exact left-to-right order.
+pub(crate) fn collect_bound_chain<'a>(
+    left: &'a BoundExpr,
+    right: &'a BoundExpr,
+    target: BinaryOp,
+) -> Vec<&'a BoundExpr> {
+    let mut out = Vec::new();
+    let mut stack = vec![right, left];
+    while let Some(cur) = stack.pop() {
+        if let BoundExpr::Binary { left, op, right } = cur
+            && *op == target
+        {
+            stack.push(right);
+            stack.push(left);
+        } else {
+            out.push(cur);
+        }
+    }
+    out
+}
+
+/// Fold a non-empty list of `BoundExpr`s into a balanced binary tree of `op` nodes
+/// (height `ceil(log2(N))`), preserving exact left-to-right leaf order with zero recursion.
+pub(crate) fn fold_balanced_bound(mut items: Vec<BoundExpr>, op: BinaryOp) -> BoundExpr {
+    debug_assert!(!items.is_empty());
+    while items.len() > 1 {
+        let mut next = Vec::with_capacity(items.len().div_ceil(2));
+        let mut iter = items.into_iter();
+        while let Some(left) = iter.next() {
+            if let Some(right) = iter.next() {
+                next.push(BoundExpr::Binary {
+                    left: Box::new(left),
+                    op,
+                    right: Box::new(right),
+                });
+            } else {
+                next.push(left);
+            }
+        }
+        items = next;
+    }
+    items.pop().unwrap()
+}
+
+fn fold_balanced_col_pred(mut items: Vec<ColumnPredicate>, is_and: bool) -> ColumnPredicate {
+    debug_assert!(!items.is_empty());
+    while items.len() > 1 {
+        let mut next = Vec::with_capacity(items.len().div_ceil(2));
+        let mut iter = items.into_iter();
+        while let Some(left) = iter.next() {
+            if let Some(right) = iter.next() {
+                next.push(if is_and {
+                    ColumnPredicate::And(Box::new(left), Box::new(right))
+                } else {
+                    ColumnPredicate::Or(Box::new(left), Box::new(right))
+                });
+            } else {
+                next.push(left);
+            }
+        }
+        items = next;
+    }
+    items.pop().unwrap()
+}
+
+/// Split top-level `AND` conjuncts into a flat list iteratively.
 pub fn split_conjuncts(expr: &BoundExpr) -> Vec<BoundExpr> {
     let mut out = Vec::new();
-    fn rec(e: &BoundExpr, out: &mut Vec<BoundExpr>) {
+    let mut stack = vec![expr];
+    while let Some(e) = stack.pop() {
         if let BoundExpr::Binary {
             left,
             op: BinaryOp::And,
             right,
         } = e
         {
-            rec(left, out);
-            rec(right, out);
+            stack.push(right);
+            stack.push(left);
         } else {
             out.push(e.clone());
         }
     }
-    rec(expr, &mut out);
     out
 }
 
-/// Combine conjuncts back into a single `AND` expression.
-pub fn combine_conjuncts(mut exprs: Vec<BoundExpr>) -> Option<BoundExpr> {
+/// Combine conjuncts back into a balanced `AND` expression.
+pub fn combine_conjuncts(exprs: Vec<BoundExpr>) -> Option<BoundExpr> {
     if exprs.is_empty() {
         return None;
     }
-    let mut iter = exprs.drain(..);
-    let mut acc = iter.next().unwrap();
-    for e in iter {
-        acc = BoundExpr::Binary {
-            left: Box::new(acc),
-            op: BinaryOp::And,
-            right: Box::new(e),
-        };
-    }
-    Some(acc)
+    Some(fold_balanced_bound(exprs, BinaryOp::And))
 }
 
 /// Try converting a `BoundExpr` (whose `ColumnRef` indices already match the projected Arrow batch
@@ -1052,20 +1226,16 @@ pub fn try_to_column_predicate(
         },
         BoundExpr::Binary {
             left,
-            op: BinaryOp::And,
+            op: op @ (BinaryOp::And | BinaryOp::Or),
             right,
-        } => Some(ColumnPredicate::And(
-            Box::new(try_to_column_predicate(left, batch_col_types, params)?),
-            Box::new(try_to_column_predicate(right, batch_col_types, params)?),
-        )),
-        BoundExpr::Binary {
-            left,
-            op: BinaryOp::Or,
-            right,
-        } => Some(ColumnPredicate::Or(
-            Box::new(try_to_column_predicate(left, batch_col_types, params)?),
-            Box::new(try_to_column_predicate(right, batch_col_types, params)?),
-        )),
+        } => {
+            let chain = collect_bound_chain(left, right, *op);
+            let mut preds = Vec::with_capacity(chain.len());
+            for item in chain {
+                preds.push(try_to_column_predicate(item, batch_col_types, params)?);
+            }
+            Some(fold_balanced_col_pred(preds, *op == BinaryOp::And))
+        }
         BoundExpr::Binary { left, op, right } => {
             let (col_idx, raw_val, effective_op) = match (left.as_ref(), right.as_ref()) {
                 (BoundExpr::ColumnRef { index, .. }, rhs) => {

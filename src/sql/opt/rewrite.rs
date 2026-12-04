@@ -10,7 +10,10 @@ use crate::error::Result;
 use crate::sql::binder::JoinKind;
 use crate::sql::expr::{BinaryOp, ScalarFunc, UnaryOp, eval_expr};
 use crate::sql::ir::lower::try_extract_join_eq_key;
-use crate::sql::ir::{ColId, ColInfo, MirExpr, NodeId, PlanGraph, RelNode};
+use crate::sql::ir::{
+    ApplyKind, ColId, ColInfo, MirExpr, NodeId, PlanGraph, RelNode, collect_mir_chain,
+    fold_balanced_mir,
+};
 use crate::sql::opt::stats::{TableStatsProvider, compute_meta, is_unique_on};
 use crate::types::{DataType, Value};
 
@@ -26,7 +29,7 @@ pub fn simplify_exprs(graph: &mut PlanGraph) -> bool {
                 row_id_range,
                 ..
             } => {
-                changed |= simplify_pred_list(pushed_filters, &cols);
+                changed |= simplify_scan_pred_list(pushed_filters, &cols);
                 if let Some(rr) = row_id_range {
                     if let Some((ref mut e, _)) = rr.lower {
                         changed |= simplify_expr_in_place(e, &cols);
@@ -113,6 +116,49 @@ pub fn simplify_exprs(graph: &mut PlanGraph) -> bool {
     changed
 }
 
+const MAX_FLAT_SCAN_FILTERS: usize = 16;
+
+fn is_access_path_candidate(pred: &MirExpr) -> bool {
+    matches!(
+        pred,
+        MirExpr::Binary {
+            op: BinaryOp::Eq | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge,
+            ..
+        } | MirExpr::Between { negated: false, .. }
+            | MirExpr::InList { negated: false, .. }
+            | MirExpr::IsNull(_)
+    )
+}
+
+/// Keep access-path candidates at top level (up to `MAX_FLAT_SCAN_FILTERS`) and fold any excess
+/// scan conjuncts into a single balanced `AND` tree so downstream vectorized `ColumnPredicate`
+/// folding in `PaxScan` never builds a deep linear chain.
+fn compact_scan_filters(preds: &mut Vec<MirExpr>) {
+    if preds.len() <= MAX_FLAT_SCAN_FILTERS {
+        return;
+    }
+    let mut kept = Vec::with_capacity(MAX_FLAT_SCAN_FILTERS + 1);
+    let mut bulk = Vec::with_capacity(preds.len());
+    for p in preds.drain(..) {
+        if kept.len() < MAX_FLAT_SCAN_FILTERS && is_access_path_candidate(&p) {
+            kept.push(p);
+        } else {
+            bulk.push(p);
+        }
+    }
+    if !bulk.is_empty() {
+        kept.push(fold_balanced_mir(bulk, BinaryOp::And));
+    }
+    *preds = kept;
+}
+
+fn simplify_scan_pred_list(preds: &mut Vec<MirExpr>, cols: &[ColInfo]) -> bool {
+    let orig = preds.clone();
+    simplify_pred_list(preds, cols);
+    compact_scan_filters(preds);
+    *preds != orig
+}
+
 fn simplify_pred_list(preds: &mut Vec<MirExpr>, cols: &[ColInfo]) -> bool {
     let orig = preds.clone();
     let mut flat = Vec::with_capacity(preds.len());
@@ -193,43 +239,65 @@ fn simplify_expr(expr: MirExpr, cols: &[ColInfo]) -> MirExpr {
                 },
             }
         }
+        MirExpr::Binary {
+            left,
+            op: op @ (BinaryOp::And | BinaryOp::Or),
+            right,
+        } => {
+            // Iteratively flatten contiguous same-op chains in exact left-to-right order
+            // so arbitrarily long flat AND/OR expressions use O(1) stack frames.
+            let mut raw_operands = Vec::new();
+            let mut stack = vec![*right, *left];
+            while let Some(cur) = stack.pop() {
+                match cur {
+                    MirExpr::Binary {
+                        left: l,
+                        op: cop,
+                        right: r,
+                    } if cop == op => {
+                        stack.push(*r);
+                        stack.push(*l);
+                    }
+                    other => {
+                        raw_operands.push(other);
+                    }
+                }
+            }
+            let identity = op == BinaryOp::And;
+            let absorb = !identity;
+            let mut kept: Vec<MirExpr> = Vec::with_capacity(raw_operands.len());
+            let mut absorbed = false;
+            for operand in raw_operands {
+                let s = simplify_expr(operand, cols);
+                if matches!(s, MirExpr::Literal(Value::Bool(b)) if b == identity) {
+                    continue;
+                }
+                if matches!(s, MirExpr::Literal(Value::Bool(b)) if b == absorb) {
+                    if kept.iter().all(is_infallible) {
+                        absorbed = true;
+                        break;
+                    }
+                    // Preserve any preceding fallible operands, but short-circuit everything after.
+                    kept.push(MirExpr::Literal(Value::Bool(absorb)));
+                    break;
+                }
+                kept.push(s);
+            }
+            if absorbed {
+                MirExpr::Literal(Value::Bool(absorb))
+            } else if kept.is_empty() {
+                MirExpr::Literal(Value::Bool(identity))
+            } else {
+                fold_balanced_mir(kept, op)
+            }
+        }
         MirExpr::Binary { left, op, right } => {
             let left = simplify_expr(*left, cols);
             let right = simplify_expr(*right, cols);
-            match op {
-                BinaryOp::And => match (&left, &right) {
-                    (MirExpr::Literal(Value::Bool(true)), _) => right,
-                    (_, MirExpr::Literal(Value::Bool(true))) => left,
-                    (MirExpr::Literal(Value::Bool(false)), _) => {
-                        MirExpr::Literal(Value::Bool(false))
-                    }
-                    (_, MirExpr::Literal(Value::Bool(false))) if is_infallible(&left) => {
-                        MirExpr::Literal(Value::Bool(false))
-                    }
-                    _ => MirExpr::Binary {
-                        left: Box::new(left),
-                        op,
-                        right: Box::new(right),
-                    },
-                },
-                BinaryOp::Or => match (&left, &right) {
-                    (MirExpr::Literal(Value::Bool(false)), _) => right,
-                    (_, MirExpr::Literal(Value::Bool(false))) => left,
-                    (MirExpr::Literal(Value::Bool(true)), _) => MirExpr::Literal(Value::Bool(true)),
-                    (_, MirExpr::Literal(Value::Bool(true))) if is_infallible(&left) => {
-                        MirExpr::Literal(Value::Bool(true))
-                    }
-                    _ => MirExpr::Binary {
-                        left: Box::new(left),
-                        op,
-                        right: Box::new(right),
-                    },
-                },
-                _ => MirExpr::Binary {
-                    left: Box::new(left),
-                    op,
-                    right: Box::new(right),
-                },
+            MirExpr::Binary {
+                left: Box::new(left),
+                op,
+                right: Box::new(right),
             }
         }
         MirExpr::IsNull(e) => {
@@ -378,12 +446,12 @@ pub fn is_null_rejecting(pred: &MirExpr, nullable_cols: &BTreeSet<ColId>) -> boo
         }
         MirExpr::Unary { expr, .. } => expr_is_null_when_all_null(expr, nullable_cols),
         MirExpr::Binary { left, op, right } => match op {
-            BinaryOp::And => {
-                is_null_rejecting(left, nullable_cols) || is_null_rejecting(right, nullable_cols)
-            }
-            BinaryOp::Or => {
-                is_null_rejecting(left, nullable_cols) && is_null_rejecting(right, nullable_cols)
-            }
+            BinaryOp::And => collect_mir_chain(left, right, BinaryOp::And)
+                .into_iter()
+                .any(|e| is_null_rejecting(e, nullable_cols)),
+            BinaryOp::Or => collect_mir_chain(left, right, BinaryOp::Or)
+                .into_iter()
+                .all(|e| is_null_rejecting(e, nullable_cols)),
             BinaryOp::IsDistinctFrom | BinaryOp::IsNotDistinctFrom => false,
             _ => {
                 expr_is_null_when_all_null(left, nullable_cols)
@@ -449,16 +517,35 @@ fn expr_is_null_when_all_null(expr: &MirExpr, nullable_cols: &BTreeSet<ColId>) -
     }
 }
 
+fn add_filter_node(
+    graph: &mut PlanGraph,
+    schemas: &mut Vec<Vec<ColId>>,
+    input: NodeId,
+    predicates: Vec<MirExpr>,
+) -> NodeId {
+    let id = graph.add_node(RelNode::Filter { input, predicates });
+    let out_schema = schemas[input.0 as usize].clone();
+    schemas.push(out_schema);
+    debug_assert_eq!(schemas.len(), graph.nodes.len());
+    id
+}
+
 /// Pass 2b: CNF Predicate Pushdown (respecting shared DAG nodes `ref_count > 1` and
 /// `LEFT JOIN` NULL-preservation rules).
 pub fn pushdown_predicates(graph: &mut PlanGraph) -> Result<bool> {
     let mut changed = false;
-    let schemas = graph.compute_output_schemas()?;
-    let ref_counts = graph.compute_ref_counts();
+    let mut schemas = graph.compute_output_schemas()?;
+    let mut ref_counts = graph.compute_ref_counts();
     let topo = graph.topological_order()?;
 
     // Walk top-down (reverse topological order) so outer filters cascade down in one sweep.
     for id in topo.into_iter().rev() {
+        debug_assert_eq!(schemas.len(), graph.nodes.len());
+        debug_assert_eq!(ref_counts.len(), graph.nodes.len());
+        if ref_counts[id.0 as usize] == 0 {
+            continue;
+        }
+
         // Also push single-side residual predicates inside Joins down to their children!
         if let RelNode::Join {
             left,
@@ -518,18 +605,12 @@ pub fn pushdown_predicates(graph: &mut PlanGraph) -> Result<bool> {
                 let new_left = if left_push.is_empty() {
                     left
                 } else {
-                    graph.add_node(RelNode::Filter {
-                        input: left,
-                        predicates: left_push,
-                    })
+                    add_filter_node(graph, &mut schemas, left, left_push)
                 };
                 let new_right = if right_push.is_empty() {
                     right
                 } else {
-                    graph.add_node(RelNode::Filter {
-                        input: right,
-                        predicates: right_push,
-                    })
+                    add_filter_node(graph, &mut schemas, right, right_push)
                 };
                 let new_kind = if kind == JoinKind::Cross && !new_eq.is_empty() {
                     JoinKind::Inner
@@ -552,6 +633,7 @@ pub fn pushdown_predicates(graph: &mut PlanGraph) -> Result<bool> {
                     *res = kept_res;
                 }
                 changed = true;
+                ref_counts = graph.compute_ref_counts();
                 continue;
             }
         }
@@ -564,28 +646,40 @@ pub fn pushdown_predicates(graph: &mut PlanGraph) -> Result<bool> {
         }
 
         // Never mutate a shared child node in-place (`ref_count > 1`).
-        let child_shared = ref_counts.get(input.0 as usize).copied().unwrap_or(1) > 1;
+        let child_shared = ref_counts[input.0 as usize] > 1;
         if child_shared {
             continue;
         }
 
+        let mut step_changed = false;
         match graph.node(input).clone() {
             RelNode::Scan {
                 mut pushed_filters, ..
             } => {
-                for p in predicates {
-                    if !pushed_filters.contains(&p) {
-                        pushed_filters.push(p);
+                let mut flat = Vec::with_capacity(pushed_filters.len() + predicates.len());
+                for existing in pushed_filters.drain(..) {
+                    for c in MirExpr::split_conjuncts(existing) {
+                        if !flat.contains(&c) {
+                            flat.push(c);
+                        }
                     }
                 }
+                for p in predicates {
+                    for c in MirExpr::split_conjuncts(p) {
+                        if !flat.contains(&c) {
+                            flat.push(c);
+                        }
+                    }
+                }
+                compact_scan_filters(&mut flat);
                 if let RelNode::Scan {
                     pushed_filters: pf, ..
                 } = graph.node_mut(input)
                 {
-                    *pf = pushed_filters;
+                    *pf = flat;
                 }
                 replace_node_uses(graph, id, input);
-                changed = true;
+                step_changed = true;
             }
             RelNode::Filter {
                 input: inner_in,
@@ -604,7 +698,7 @@ pub fn pushdown_predicates(graph: &mut PlanGraph) -> Result<bool> {
                     *fi = inner_in;
                     *fp = inner_preds;
                 }
-                changed = true;
+                step_changed = true;
             }
             RelNode::Project {
                 input: proj_in,
@@ -626,10 +720,7 @@ pub fn pushdown_predicates(graph: &mut PlanGraph) -> Result<bool> {
                     }
                 }
                 if !pushable.is_empty() {
-                    let new_in = graph.add_node(RelNode::Filter {
-                        input: proj_in,
-                        predicates: pushable,
-                    });
+                    let new_in = add_filter_node(graph, &mut schemas, proj_in, pushable);
                     if let RelNode::Project { input: pi, .. } = graph.node_mut(input) {
                         *pi = new_in;
                     }
@@ -638,7 +729,7 @@ pub fn pushdown_predicates(graph: &mut PlanGraph) -> Result<bool> {
                     } else if let RelNode::Filter { predicates: fp, .. } = graph.node_mut(id) {
                         *fp = kept;
                     }
-                    changed = true;
+                    step_changed = true;
                 }
             }
             RelNode::Join {
@@ -653,14 +744,17 @@ pub fn pushdown_predicates(graph: &mut PlanGraph) -> Result<bool> {
                 let r_set: BTreeSet<ColId> = schemas[right.0 as usize].iter().copied().collect();
 
                 // Check if any WHERE predicate rejects NULL-padded right rows on a LEFT JOIN -> convert to INNER!
+                let mut join_converted = false;
                 if kind == JoinKind::Left && predicates.iter().any(|p| is_null_rejecting(p, &r_set))
                 {
                     kind = JoinKind::Inner;
-                    changed = true;
+                    join_converted = true;
                 }
 
                 let mut left_push = Vec::new();
                 let mut right_push = Vec::new();
+                let orig_eq_len = eq_keys.len();
+                let orig_res_len = residual.len();
                 let mut new_eq = eq_keys;
                 let mut new_res = residual;
                 let mut kept_above = Vec::new();
@@ -703,34 +797,19 @@ pub fn pushdown_predicates(graph: &mut PlanGraph) -> Result<bool> {
 
                 let pushed_any = !left_push.is_empty()
                     || !right_push.is_empty()
-                    || matches!(kind, JoinKind::Inner | JoinKind::Cross)
-                        && (new_eq.len()
-                            != match graph.node(input) {
-                                RelNode::Join { eq_keys, .. } => eq_keys.len(),
-                                _ => 0,
-                            }
-                            || new_res.len()
-                                != match graph.node(input) {
-                                    RelNode::Join { residual, .. } => residual.len(),
-                                    _ => 0,
-                                });
+                    || (matches!(kind, JoinKind::Inner | JoinKind::Cross)
+                        && (new_eq.len() != orig_eq_len || new_res.len() != orig_res_len));
 
-                if pushed_any || changed {
+                if pushed_any || join_converted {
                     let new_left = if left_push.is_empty() {
                         left
                     } else {
-                        graph.add_node(RelNode::Filter {
-                            input: left,
-                            predicates: left_push,
-                        })
+                        add_filter_node(graph, &mut schemas, left, left_push)
                     };
                     let new_right = if right_push.is_empty() {
                         right
                     } else {
-                        graph.add_node(RelNode::Filter {
-                            input: right,
-                            predicates: right_push,
-                        })
+                        add_filter_node(graph, &mut schemas, right, right_push)
                     };
                     let eff_kind = if kind == JoinKind::Cross && !new_eq.is_empty() {
                         JoinKind::Inner
@@ -757,20 +836,17 @@ pub fn pushdown_predicates(graph: &mut PlanGraph) -> Result<bool> {
                     } else if let RelNode::Filter { predicates: fp, .. } = graph.node_mut(id) {
                         *fp = kept_above;
                     }
-                    changed = true;
+                    step_changed = true;
                 }
             }
             RelNode::Distinct { input: inner_in } | RelNode::Negate { input: inner_in } => {
-                let new_filt = graph.add_node(RelNode::Filter {
-                    input: inner_in,
-                    predicates,
-                });
+                let new_filt = add_filter_node(graph, &mut schemas, inner_in, predicates);
                 match graph.node_mut(input) {
                     RelNode::Distinct { input: i } | RelNode::Negate { input: i } => *i = new_filt,
                     _ => unreachable!(),
                 }
                 replace_node_uses(graph, id, input);
-                changed = true;
+                step_changed = true;
             }
             RelNode::Aggregate {
                 input: agg_in,
@@ -796,10 +872,7 @@ pub fn pushdown_predicates(graph: &mut PlanGraph) -> Result<bool> {
                     }
                 }
                 if !pushable.is_empty() {
-                    let new_in = graph.add_node(RelNode::Filter {
-                        input: agg_in,
-                        predicates: pushable,
-                    });
+                    let new_in = add_filter_node(graph, &mut schemas, agg_in, pushable);
                     if let RelNode::Aggregate { input: ai, .. } = graph.node_mut(input) {
                         *ai = new_in;
                     }
@@ -808,7 +881,7 @@ pub fn pushdown_predicates(graph: &mut PlanGraph) -> Result<bool> {
                     } else if let RelNode::Filter { predicates: fp, .. } = graph.node_mut(id) {
                         *fp = kept;
                     }
-                    changed = true;
+                    step_changed = true;
                 }
             }
             RelNode::Window {
@@ -836,10 +909,7 @@ pub fn pushdown_predicates(graph: &mut PlanGraph) -> Result<bool> {
                         }
                     }
                     if !pushable.is_empty() {
-                        let new_in = graph.add_node(RelNode::Filter {
-                            input: win_in,
-                            predicates: pushable,
-                        });
+                        let new_in = add_filter_node(graph, &mut schemas, win_in, pushable);
                         if let RelNode::Window { input: wi, .. } = graph.node_mut(input) {
                             *wi = new_in;
                         }
@@ -848,7 +918,7 @@ pub fn pushdown_predicates(graph: &mut PlanGraph) -> Result<bool> {
                         } else if let RelNode::Filter { predicates: fp, .. } = graph.node_mut(id) {
                             *fp = kept;
                         }
-                        changed = true;
+                        step_changed = true;
                     }
                 }
             }
@@ -866,18 +936,20 @@ pub fn pushdown_predicates(graph: &mut PlanGraph) -> Result<bool> {
                         .collect();
                     let remapped: Vec<MirExpr> =
                         predicates.iter().map(|p| p.remap_cols(&map)).collect();
-                    new_inputs.push(graph.add_node(RelNode::Filter {
-                        input: ch,
-                        predicates: remapped,
-                    }));
+                    new_inputs.push(add_filter_node(graph, &mut schemas, ch, remapped));
                 }
                 if let RelNode::UnionAll { inputs: ui, .. } = graph.node_mut(input) {
                     *ui = new_inputs;
                 }
                 replace_node_uses(graph, id, input);
-                changed = true;
+                step_changed = true;
             }
             _ => {}
+        }
+
+        if step_changed {
+            changed = true;
+            ref_counts = graph.compute_ref_counts();
         }
     }
 
@@ -894,11 +966,71 @@ fn is_cheap_substitutable(expr: &MirExpr) -> bool {
     )
 }
 
+fn node_output_schema(node: &RelNode, schemas: &[Vec<ColId>]) -> Vec<ColId> {
+    match node {
+        RelNode::Scan { cols, .. } => cols.iter().map(|(_, c)| *c).collect(),
+        RelNode::ViewScan { cols, .. } => cols.iter().map(|(_, c)| *c).collect(),
+        RelNode::Values { cols, .. } | RelNode::Empty { cols } => cols.clone(),
+        RelNode::Filter { input, .. }
+        | RelNode::Negate { input }
+        | RelNode::Distinct { input }
+        | RelNode::TopK { input, .. } => schemas[input.0 as usize].clone(),
+        RelNode::Project { exprs, .. } => exprs.iter().map(|(c, _)| *c).collect(),
+        RelNode::UnionAll { output_cols, .. } => output_cols.clone(),
+        RelNode::Join {
+            left,
+            right,
+            kind,
+            mark_col,
+            ..
+        } => match kind {
+            JoinKind::Semi | JoinKind::Anti => schemas[left.0 as usize].clone(),
+            JoinKind::Mark { .. } => {
+                let mut cols = schemas[left.0 as usize].clone();
+                if let Some(mc) = mark_col {
+                    cols.push(*mc);
+                }
+                cols
+            }
+            JoinKind::Inner | JoinKind::Left | JoinKind::Cross | JoinKind::Single => {
+                let mut cols = schemas[left.0 as usize].clone();
+                cols.extend_from_slice(&schemas[right.0 as usize]);
+                cols
+            }
+        },
+        RelNode::Aggregate { group_by, aggs, .. } => {
+            let mut cols = group_by.clone();
+            cols.extend(aggs.iter().map(|(c, _)| *c));
+            cols
+        }
+        RelNode::Window { input, funcs, .. } => {
+            let mut cols = schemas[input.0 as usize].clone();
+            cols.extend(funcs.iter().map(|(c, _)| *c));
+            cols
+        }
+        RelNode::Apply {
+            outer, inner, kind, ..
+        } => match kind {
+            ApplyKind::Semi | ApplyKind::Anti => schemas[outer.0 as usize].clone(),
+            ApplyKind::Left => {
+                let mut cols = schemas[outer.0 as usize].clone();
+                cols.extend_from_slice(&schemas[inner.0 as usize]);
+                cols
+            }
+            ApplyKind::Single { out_col } | ApplyKind::Mark { out_col, .. } => {
+                let mut cols = schemas[outer.0 as usize].clone();
+                cols.push(*out_col);
+                cols
+            }
+        },
+    }
+}
+
 /// Pass 2c: Top-down `ColId` dead-column pruning (unioning required columns across all parents
 /// of shared DAG nodes).
 pub fn prune_columns(graph: &mut PlanGraph) -> Result<bool> {
     let n = graph.nodes.len();
-    let schemas = graph.compute_output_schemas()?;
+    let orig_schemas = graph.compute_output_schemas()?;
     let topo = graph.topological_order()?;
 
     let mut live: Vec<BTreeSet<ColId>> = vec![BTreeSet::new(); n];
@@ -942,7 +1074,7 @@ pub fn prune_columns(graph: &mut PlanGraph) -> Result<bool> {
                     .filter_map(|(pos, c)| cur_live.contains(c).then_some(pos))
                     .collect();
                 for &ch in inputs {
-                    let ch_schema = &schemas[ch.0 as usize];
+                    let ch_schema = &orig_schemas[ch.0 as usize];
                     let child = &mut live[ch.0 as usize];
                     for &pos in &live_positions {
                         if let Some(&cc) = ch_schema.get(pos) {
@@ -954,7 +1086,7 @@ pub fn prune_columns(graph: &mut PlanGraph) -> Result<bool> {
             RelNode::Negate { input } | RelNode::Distinct { input } => {
                 // All columns of Distinct/Negate determine tuple identity!
                 let child = &mut live[input.0 as usize];
-                child.extend(schemas[input.0 as usize].iter().copied());
+                child.extend(orig_schemas[input.0 as usize].iter().copied());
             }
             RelNode::Join {
                 left,
@@ -963,8 +1095,10 @@ pub fn prune_columns(graph: &mut PlanGraph) -> Result<bool> {
                 residual,
                 ..
             } => {
-                let l_schema: BTreeSet<ColId> = schemas[left.0 as usize].iter().copied().collect();
-                let r_schema: BTreeSet<ColId> = schemas[right.0 as usize].iter().copied().collect();
+                let l_schema: BTreeSet<ColId> =
+                    orig_schemas[left.0 as usize].iter().copied().collect();
+                let r_schema: BTreeSet<ColId> =
+                    orig_schemas[right.0 as usize].iter().copied().collect();
                 let mut needed = cur_live;
                 for k in eq_keys {
                     k.left.collect_cols(&mut needed);
@@ -1006,7 +1140,7 @@ pub fn prune_columns(graph: &mut PlanGraph) -> Result<bool> {
             } => {
                 let child = &mut live[input.0 as usize];
                 let in_schema: BTreeSet<ColId> =
-                    schemas[input.0 as usize].iter().copied().collect();
+                    orig_schemas[input.0 as usize].iter().copied().collect();
                 for &c in &cur_live {
                     if in_schema.contains(&c) {
                         child.insert(c);
@@ -1046,15 +1180,17 @@ pub fn prune_columns(graph: &mut PlanGraph) -> Result<bool> {
                 }
             }
             RelNode::Apply { outer, inner, .. } => {
-                live[outer.0 as usize].extend(schemas[outer.0 as usize].iter().copied());
-                live[inner.0 as usize].extend(schemas[inner.0 as usize].iter().copied());
+                live[outer.0 as usize].extend(orig_schemas[outer.0 as usize].iter().copied());
+                live[inner.0 as usize].extend(orig_schemas[inner.0 as usize].iter().copied());
             }
         }
     }
 
-    // Apply pruning to each node.
+    // Apply pruning to each node bottom-up, tracking post-pruning output schemas so UnionAll
+    // aligns every branch (shared or unshared, including 0-column pruning) against its actual
+    // current schema.
     let mut changed = false;
-    let ref_counts = graph.compute_ref_counts();
+    let mut post_schemas: Vec<Vec<ColId>> = vec![Vec::new(); n];
     for &id in &topo {
         let idx = id.0 as usize;
         let cur_live = &live[idx];
@@ -1138,50 +1274,52 @@ pub fn prune_columns(graph: &mut PlanGraph) -> Result<bool> {
                 inputs,
                 output_cols,
             } => {
+                let orig_len = output_cols.len();
                 let keep: Vec<usize> = output_cols
                     .iter()
                     .enumerate()
                     .filter_map(|(i, c)| cur_live.contains(c).then_some(i))
                     .collect();
-                // Only prune UnionAll columns if every branch can be cleanly projected/pruned
-                // without affecting another parent (all branches unshared or already matching).
-                if keep.len() != output_cols.len() && !keep.is_empty() {
-                    let all_branches_unshared = inputs
+                let branches = inputs.clone();
+                let new_out: Vec<ColId> = keep.iter().map(|&i| output_cols[i]).collect();
+                let mut new_branches = Vec::with_capacity(branches.len());
+                let mut branch_changed = false;
+                for ch in branches {
+                    let expected_cols: Vec<ColId> = keep
                         .iter()
-                        .all(|ch| ref_counts.get(ch.0 as usize).copied().unwrap_or(1) == 1);
-                    if all_branches_unshared {
-                        let branches = inputs.clone();
-                        let new_out: Vec<ColId> = keep.iter().map(|&i| output_cols[i]).collect();
-                        let mut new_branches = Vec::with_capacity(branches.len());
-                        for ch in branches {
-                            let ch_schema = &schemas[ch.0 as usize];
-                            if ch_schema.len() == keep.len() {
-                                new_branches.push(ch);
-                            } else {
-                                let proj_exprs: Vec<(ColId, MirExpr)> = keep
-                                    .iter()
-                                    .map(|&i| (ch_schema[i], MirExpr::Col(ch_schema[i])))
-                                    .collect();
-                                new_branches.push(graph.add_node(RelNode::Project {
-                                    input: ch,
-                                    exprs: proj_exprs,
-                                }));
-                            }
-                        }
-                        if let RelNode::UnionAll {
-                            inputs: ui,
-                            output_cols: uo,
-                        } = graph.node_mut(id)
-                        {
-                            *ui = new_branches;
-                            *uo = new_out;
-                        }
-                        changed = true;
+                        .map(|&i| orig_schemas[ch.0 as usize][i])
+                        .collect();
+                    if post_schemas[ch.0 as usize] == expected_cols {
+                        new_branches.push(ch);
+                    } else {
+                        let proj_exprs: Vec<(ColId, MirExpr)> = expected_cols
+                            .iter()
+                            .map(|&c| (c, MirExpr::Col(c)))
+                            .collect();
+                        let proj_id = graph.add_node(RelNode::Project {
+                            input: ch,
+                            exprs: proj_exprs,
+                        });
+                        post_schemas.push(expected_cols);
+                        new_branches.push(proj_id);
+                        branch_changed = true;
                     }
+                }
+                if keep.len() != orig_len || branch_changed {
+                    if let RelNode::UnionAll {
+                        inputs: ui,
+                        output_cols: uo,
+                    } = graph.node_mut(id)
+                    {
+                        *ui = new_branches;
+                        *uo = new_out;
+                    }
+                    changed = true;
                 }
             }
             _ => {}
         }
+        post_schemas[idx] = node_output_schema(graph.node(id), &post_schemas);
     }
 
     // Drop any `Window` whose `funcs` became completely empty.
@@ -1207,23 +1345,28 @@ pub fn eliminate_redundant(
 ) -> Result<bool> {
     let mut changed = false;
     let meta = compute_meta(graph, provider)?;
+    let mut ref_counts = meta.ref_counts.clone();
     let topo = graph.topological_order()?;
 
     // 1. Propagate `Empty` and eliminate trivial/redundant nodes bottom-up.
     for &id in &topo {
+        if ref_counts[id.0 as usize] == 0 {
+            continue;
+        }
+        let mut step_changed = false;
         let out_cols = meta.output_schema[id.0 as usize].clone();
         match graph.node(id).clone() {
             RelNode::Filter { input, predicates } => {
                 if predicates.is_empty() {
                     replace_node_uses(graph, id, input);
-                    changed = true;
+                    step_changed = true;
                 } else if matches!(graph.node(input), RelNode::Empty { .. })
                     || predicates
                         .iter()
                         .any(|p| matches!(p, MirExpr::Literal(Value::Bool(false) | Value::Null)))
                 {
                     *graph.node_mut(id) = RelNode::Empty { cols: out_cols };
-                    changed = true;
+                    step_changed = true;
                 }
             }
             RelNode::Scan { pushed_filters, .. }
@@ -1232,56 +1375,58 @@ pub fn eliminate_redundant(
                     .any(|p| matches!(p, MirExpr::Literal(Value::Bool(false) | Value::Null))) =>
             {
                 *graph.node_mut(id) = RelNode::Empty { cols: out_cols };
-                changed = true;
+                step_changed = true;
             }
             RelNode::Project { input, exprs } => {
                 if matches!(graph.node(input), RelNode::Empty { .. }) {
                     *graph.node_mut(id) = RelNode::Empty { cols: out_cols };
-                    changed = true;
-                    continue;
-                }
-                // Drop identity Project when output ColIds match input schema in exact order.
-                let in_schema = &meta.output_schema[input.0 as usize];
-                let is_identity = exprs.len() == in_schema.len()
-                    && exprs.iter().zip(in_schema.iter()).all(|((c, e), in_c)| {
-                        c == in_c && matches!(e, MirExpr::Col(x) if x == in_c)
-                    });
-                if is_identity {
-                    replace_node_uses(graph, id, input);
-                    changed = true;
-                    continue;
-                }
-                // Fuse Project(Project(x)) when inner Project is unshared and substitution is cheap.
-                let inner_shared = meta.ref_counts.get(input.0 as usize).copied().unwrap_or(1) > 1;
-                if !inner_shared
-                    && let RelNode::Project {
-                        input: inner_in,
-                        exprs: inner_exprs,
-                    } = graph.node(input).clone()
-                {
-                    // Count how many times each inner output col is referenced by outer exprs.
-                    let mut use_count: BTreeMap<ColId, usize> = BTreeMap::new();
-                    for (_, e) in &exprs {
-                        let mut refs = BTreeSet::new();
-                        e.collect_cols(&mut refs);
-                        for r in refs {
-                            *use_count.entry(r).or_insert(0) += 1;
+                    step_changed = true;
+                } else {
+                    // Drop identity Project when output ColIds match input schema in exact order.
+                    let in_schema = &meta.output_schema[input.0 as usize];
+                    let is_identity = exprs.len() == in_schema.len()
+                        && exprs.iter().zip(in_schema.iter()).all(|((c, e), in_c)| {
+                            c == in_c && matches!(e, MirExpr::Col(x) if x == in_c)
+                        });
+                    if is_identity {
+                        replace_node_uses(graph, id, input);
+                        step_changed = true;
+                    } else {
+                        // Fuse Project(Project(x)) when inner Project is unshared and substitution is cheap.
+                        let inner_shared = ref_counts[input.0 as usize] > 1;
+                        if !inner_shared
+                            && let RelNode::Project {
+                                input: inner_in,
+                                exprs: inner_exprs,
+                            } = graph.node(input).clone()
+                        {
+                            // Count how many times each inner output col is referenced by outer exprs.
+                            let mut use_count: BTreeMap<ColId, usize> = BTreeMap::new();
+                            for (_, e) in &exprs {
+                                let mut refs = BTreeSet::new();
+                                e.collect_cols(&mut refs);
+                                for r in refs {
+                                    *use_count.entry(r).or_insert(0) += 1;
+                                }
+                            }
+                            let inner_map: BTreeMap<ColId, MirExpr> =
+                                inner_exprs.into_iter().collect();
+                            let can_fuse = inner_map.iter().all(|(c, e)| {
+                                is_cheap_substitutable(e)
+                                    || use_count.get(c).copied().unwrap_or(0) <= 1
+                            });
+                            if can_fuse {
+                                let fused: Vec<(ColId, MirExpr)> = exprs
+                                    .into_iter()
+                                    .map(|(c, e)| (c, e.substitute(&inner_map)))
+                                    .collect();
+                                *graph.node_mut(id) = RelNode::Project {
+                                    input: inner_in,
+                                    exprs: fused,
+                                };
+                                step_changed = true;
+                            }
                         }
-                    }
-                    let inner_map: BTreeMap<ColId, MirExpr> = inner_exprs.into_iter().collect();
-                    let can_fuse = inner_map.iter().all(|(c, e)| {
-                        is_cheap_substitutable(e) || use_count.get(c).copied().unwrap_or(0) <= 1
-                    });
-                    if can_fuse {
-                        let fused: Vec<(ColId, MirExpr)> = exprs
-                            .into_iter()
-                            .map(|(c, e)| (c, e.substitute(&inner_map)))
-                            .collect();
-                        *graph.node_mut(id) = RelNode::Project {
-                            input: inner_in,
-                            exprs: fused,
-                        };
-                        changed = true;
                     }
                 }
             }
@@ -1294,26 +1439,26 @@ pub fn eliminate_redundant(
                     );
                 if matches!(graph.node(input), RelNode::Empty { .. }) || is_negated {
                     *graph.node_mut(id) = RelNode::Empty { cols: out_cols };
-                    changed = true;
+                    step_changed = true;
                 } else if is_unique_on(
                     &meta.unique_keys[input.0 as usize],
                     &meta.output_schema[input.0 as usize],
                 ) {
                     // Input already has a unique key subset -> Distinct is a no-op!
                     replace_node_uses(graph, id, input);
-                    changed = true;
+                    step_changed = true;
                 }
             }
             RelNode::Negate { input } => {
                 if matches!(graph.node(input), RelNode::Empty { .. }) {
                     *graph.node_mut(id) = RelNode::Empty { cols: out_cols };
-                    changed = true;
+                    step_changed = true;
                 }
             }
             RelNode::Window { input, .. } => {
                 if matches!(graph.node(input), RelNode::Empty { .. }) {
                     *graph.node_mut(id) = RelNode::Empty { cols: out_cols };
-                    changed = true;
+                    step_changed = true;
                 }
             }
             RelNode::TopK {
@@ -1326,10 +1471,10 @@ pub fn eliminate_redundant(
                     || matches!(limit, Some(MirExpr::Literal(Value::Int64(0))))
                 {
                     *graph.node_mut(id) = RelNode::Empty { cols: out_cols };
-                    changed = true;
+                    step_changed = true;
                 } else if order_by.is_empty() && limit.is_none() && offset.is_none() {
                     replace_node_uses(graph, id, input);
-                    changed = true;
+                    step_changed = true;
                 }
             }
             // Only grouped aggregates become Empty on empty input; ungrouped aggregates
@@ -1338,7 +1483,7 @@ pub fn eliminate_redundant(
                 input, group_by, ..
             } if !group_by.is_empty() && matches!(graph.node(input), RelNode::Empty { .. }) => {
                 *graph.node_mut(id) = RelNode::Empty { cols: out_cols };
-                changed = true;
+                step_changed = true;
             }
             RelNode::Join {
                 left, right, kind, ..
@@ -1348,17 +1493,17 @@ pub fn eliminate_redundant(
                 match kind {
                     JoinKind::Inner | JoinKind::Cross | JoinKind::Semi if l_empty || r_empty => {
                         *graph.node_mut(id) = RelNode::Empty { cols: out_cols };
-                        changed = true;
+                        step_changed = true;
                     }
                     JoinKind::Left | JoinKind::Anti | JoinKind::Single | JoinKind::Mark { .. }
                         if l_empty =>
                     {
                         *graph.node_mut(id) = RelNode::Empty { cols: out_cols };
-                        changed = true;
+                        step_changed = true;
                     }
                     JoinKind::Anti if r_empty => {
                         replace_node_uses(graph, id, left);
-                        changed = true;
+                        step_changed = true;
                     }
                     _ => {}
                 }
@@ -1374,7 +1519,7 @@ pub fn eliminate_redundant(
                     .collect();
                 if non_empty.is_empty() {
                     *graph.node_mut(id) = RelNode::Empty { cols: output_cols };
-                    changed = true;
+                    step_changed = true;
                 } else if non_empty.len() == 1 {
                     let only = non_empty[0];
                     let only_cols = &meta.output_schema[only.0 as usize];
@@ -1387,39 +1532,64 @@ pub fn eliminate_redundant(
                         input: only,
                         exprs: proj_exprs,
                     };
-                    changed = true;
+                    step_changed = true;
                 } else if non_empty.len() != inputs.len() {
                     if let RelNode::UnionAll { inputs: ui, .. } = graph.node_mut(id) {
                         *ui = non_empty;
                     }
-                    changed = true;
+                    step_changed = true;
                 }
             }
             _ => {}
         }
+        if step_changed {
+            changed = true;
+            ref_counts = graph.compute_ref_counts();
+        }
     }
 
-    // 2. Drop inner order-only TopK (no limit/offset) beneath non-order-preserving operators.
+    // 2. Drop inner order-only TopK (no limit/offset) beneath non-order-preserving operators,
+    // looking through transparent unshared Project chains.
     for &id in &topo {
+        if ref_counts[id.0 as usize] == 0 {
+            continue;
+        }
         let non_order_preserving_children: Vec<NodeId> = match graph.node(id) {
             RelNode::Filter { input, .. }
             | RelNode::Aggregate { input, .. }
-            | RelNode::Distinct { input }
-            | RelNode::TopK { input, .. } => vec![*input],
+            | RelNode::Distinct { input } => vec![*input],
+            RelNode::TopK {
+                input, order_by, ..
+            } if !order_by.is_empty() => vec![*input],
             RelNode::Join { left, right, .. } => vec![*left, *right],
             RelNode::UnionAll { inputs, .. } => inputs.clone(),
             _ => Vec::new(),
         };
         for child in non_order_preserving_children {
-            if let RelNode::TopK {
-                input: inner,
-                limit: None,
-                offset: None,
-                ..
-            } = graph.node(child).clone()
-            {
-                graph.node_mut(id).replace_child(child, inner);
-                changed = true;
+            let mut parent = id;
+            let mut cur = child;
+            loop {
+                if ref_counts[cur.0 as usize] != 1 {
+                    break;
+                }
+                match graph.node(cur).clone() {
+                    RelNode::Project { input, .. } => {
+                        parent = cur;
+                        cur = input;
+                    }
+                    RelNode::TopK {
+                        input: inner,
+                        limit: None,
+                        offset: None,
+                        ..
+                    } => {
+                        graph.node_mut(parent).replace_child(cur, inner);
+                        changed = true;
+                        ref_counts = graph.compute_ref_counts();
+                        cur = inner;
+                    }
+                    _ => break,
+                }
             }
         }
     }
@@ -1732,5 +1902,711 @@ mod tests {
         let _ = eliminate_redundant(&mut g2, &provider).unwrap();
         validate(&g2, false).unwrap();
         assert!(matches!(g2.node(g2.root), RelNode::Aggregate { .. }));
+    }
+
+    #[test]
+    fn pushdown_multi_conjunct_join_on_and_where_tracks_schemas_and_ref_counts() {
+        let mut g = PlanGraph::new();
+        let (a, ac) = make_table_scan(&mut g, 1, "a1", 2, false);
+        let (b, bc) = make_table_scan(&mut g, 2, "b1", 2, false);
+        let join = g.add_node(RelNode::Join {
+            left: a,
+            right: b,
+            kind: JoinKind::Inner,
+            mark_col: None,
+            eq_keys: vec![crate::sql::ir::JoinEqKey {
+                left: MirExpr::Col(ac[1]),
+                right: MirExpr::Col(bc[0]),
+                null_safe: false,
+            }],
+            residual: vec![MirExpr::Binary {
+                left: Box::new(MirExpr::Col(bc[1])),
+                op: BinaryOp::Gt,
+                right: Box::new(MirExpr::Literal(Value::Int64(100))),
+            }],
+        });
+        let filt = g.add_node(RelNode::Filter {
+            input: join,
+            predicates: vec![MirExpr::Binary {
+                left: Box::new(MirExpr::Col(ac[0])),
+                op: BinaryOp::Lt,
+                right: Box::new(MirExpr::Literal(Value::Int64(5))),
+            }],
+        });
+        g.root = filt;
+        g.output_cols = vec![ac[0]];
+
+        // Round 1 pushes WHERE into join.left (creating a new Filter node) and then pushes
+        // join.residual into join.right in the SAME pass without stale-schema panic!
+        assert!(pushdown_predicates(&mut g).unwrap());
+        validate(&g, false).unwrap();
+        // Round 2 pushes both newly created filters down into the Scans.
+        assert!(pushdown_predicates(&mut g).unwrap());
+        validate(&g, false).unwrap();
+        assert!(!pushdown_predicates(&mut g).unwrap());
+
+        let RelNode::Join {
+            left,
+            right,
+            residual,
+            ..
+        } = g.node(g.root)
+        else {
+            panic!("expected Join at root");
+        };
+        assert!(residual.is_empty());
+        let RelNode::Scan {
+            pushed_filters: lf, ..
+        } = g.node(*left)
+        else {
+            panic!("expected Scan on left");
+        };
+        let RelNode::Scan {
+            pushed_filters: rf, ..
+        } = g.node(*right)
+        else {
+            panic!("expected Scan on right");
+        };
+        assert_eq!(lf.len(), 1);
+        assert_eq!(rf.len(), 1);
+    }
+
+    #[test]
+    fn pushdown_join_changed_flag_is_local_not_pass_wide() {
+        // Outer filter pushes into Scan/Project (setting pass `changed = true`), while a lower
+        // Filter over LeftJoin has only a non-null-rejecting IS NULL predicate that cannot push.
+        let mut g = PlanGraph::new();
+        let (l, lc) = make_table_scan(&mut g, 1, "l", 2, false);
+        let (r, rc) = make_table_scan(&mut g, 2, "r", 2, true);
+        let lj = g.add_node(RelNode::Join {
+            left: l,
+            right: r,
+            kind: JoinKind::Left,
+            mark_col: None,
+            eq_keys: vec![crate::sql::ir::JoinEqKey {
+                left: MirExpr::Col(lc[0]),
+                right: MirExpr::Col(rc[0]),
+                null_safe: false,
+            }],
+            residual: vec![],
+        });
+        let f_is_null = g.add_node(RelNode::Filter {
+            input: lj,
+            predicates: vec![MirExpr::IsNull(Box::new(MirExpr::Col(rc[1])))],
+        });
+        let p_c0 = g.mint_col("p_c0", DataType::Int64, false);
+        let p_r1 = g.mint_col("p_r1", DataType::Int64, true);
+        let proj = g.add_node(RelNode::Project {
+            input: f_is_null,
+            exprs: vec![(p_c0, MirExpr::Col(lc[0])), (p_r1, MirExpr::Col(rc[1]))],
+        });
+        let f_outer = g.add_node(RelNode::Filter {
+            input: proj,
+            predicates: vec![MirExpr::Binary {
+                left: Box::new(MirExpr::Col(p_c0)),
+                op: BinaryOp::Gt,
+                right: Box::new(MirExpr::Literal(Value::Int64(0))),
+            }],
+        });
+        g.root = f_outer;
+        g.output_cols = vec![p_c0];
+
+        assert!(pushdown_predicates(&mut g).unwrap());
+        validate(&g, false).unwrap();
+        // Left join must remain Left, and IS NULL predicate must stay above it.
+        assert!(g.nodes.iter().any(|n| matches!(
+            n,
+            RelNode::Join {
+                kind: JoinKind::Left,
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn prune_columns_handles_zero_live_union_all_including_shared_branch() {
+        // Case A: unshared branches pruned to 0 columns beneath COUNT(*)
+        let mut g = PlanGraph::new();
+        let c0 = g.mint_col("v1", DataType::Int64, false);
+        let c1 = g.mint_col("v2", DataType::Int64, false);
+        let v1 = g.add_node(RelNode::Values {
+            cols: vec![c0],
+            rows: vec![vec![MirExpr::Literal(Value::Int64(1))]],
+        });
+        let v2 = g.add_node(RelNode::Values {
+            cols: vec![c1],
+            rows: vec![vec![MirExpr::Literal(Value::Int64(2))]],
+        });
+        let u_out = g.mint_col("u", DataType::Int64, false);
+        let union = g.add_node(RelNode::UnionAll {
+            inputs: vec![v1, v2],
+            output_cols: vec![u_out],
+        });
+        let cnt = g.mint_col("cnt", DataType::Int64, false);
+        let agg = g.add_node(RelNode::Aggregate {
+            input: union,
+            group_by: vec![],
+            aggs: vec![(
+                cnt,
+                MirAggExpr {
+                    kind: crate::sql::binder::AggKind::CountStar,
+                    arg: None,
+                    distinct: false,
+                    output_type: DataType::Int64,
+                },
+            )],
+        });
+        g.root = agg;
+        g.output_cols = vec![cnt];
+
+        assert!(prune_columns(&mut g).unwrap());
+        validate(&g, false).unwrap();
+        assert!(!prune_columns(&mut g).unwrap());
+
+        let u_node = g
+            .nodes
+            .iter()
+            .find(|n| matches!(n, RelNode::UnionAll { .. }))
+            .unwrap();
+        let RelNode::UnionAll { output_cols, .. } = u_node else {
+            unreachable!()
+        };
+        assert!(output_cols.is_empty());
+
+        // Case B: one branch of UnionAll is shared with another consumer that keeps a column!
+        let mut g2 = PlanGraph::new();
+        let (shared_scan, sc) = make_table_scan(&mut g2, 1, "t", 2, false);
+        let (other_scan, oc) = make_table_scan(&mut g2, 2, "u", 2, false);
+        let u2_c0 = g2.mint_col("u2_0", DataType::Int64, false);
+        let u2_c1 = g2.mint_col("u2_1", DataType::Int64, false);
+        let union2 = g2.add_node(RelNode::UnionAll {
+            inputs: vec![shared_scan, other_scan],
+            output_cols: vec![u2_c0, u2_c1],
+        });
+        let cnt2 = g2.mint_col("cnt2", DataType::Int64, false);
+        let agg2 = g2.add_node(RelNode::Aggregate {
+            input: union2,
+            group_by: vec![],
+            aggs: vec![(
+                cnt2,
+                MirAggExpr {
+                    kind: crate::sql::binder::AggKind::CountStar,
+                    arg: None,
+                    distinct: false,
+                    output_type: DataType::Int64,
+                },
+            )],
+        });
+        // Second consumer of `shared_scan` keeps sc[1].
+        let p_other_c = g2.mint_col("keep_sc1", DataType::Int64, false);
+        let p_other = g2.add_node(RelNode::Project {
+            input: shared_scan,
+            exprs: vec![(p_other_c, MirExpr::Col(sc[1]))],
+        });
+        let cross = g2.add_node(RelNode::Join {
+            left: agg2,
+            right: p_other,
+            kind: JoinKind::Cross,
+            mark_col: None,
+            eq_keys: vec![],
+            residual: vec![],
+        });
+        g2.root = cross;
+        g2.output_cols = vec![cnt2, p_other_c];
+        let _ = oc;
+
+        assert!(prune_columns(&mut g2).unwrap());
+        validate(&g2, false).unwrap();
+        // Fixed-point: second prune makes no further changes.
+        assert!(!prune_columns(&mut g2).unwrap());
+        validate(&g2, false).unwrap();
+    }
+
+    #[test]
+    fn redundant_drops_dead_topk_beneath_project_but_preserves_limit_and_shared_topk() {
+        let provider = StaticStatsProvider::default();
+
+        // Case A: Aggregate -> Project -> TopK(no limit/offset) -> Scan => TopK eliminated
+        let mut g = PlanGraph::new();
+        let (scan, c) = make_table_scan(&mut g, 1, "big", 2, false);
+        let topk = g.add_node(RelNode::TopK {
+            input: scan,
+            order_by: vec![crate::sql::ir::OrderKey {
+                expr: MirExpr::Col(c[1]),
+                asc: true,
+                nulls_first: false,
+            }],
+            limit: None,
+            offset: None,
+        });
+        let pk = g.mint_col("pk", DataType::Int64, false);
+        let proj = g.add_node(RelNode::Project {
+            input: topk,
+            exprs: vec![(pk, MirExpr::Col(c[0]))],
+        });
+        let cnt = g.mint_col("cnt", DataType::Int64, false);
+        let agg = g.add_node(RelNode::Aggregate {
+            input: proj,
+            group_by: vec![],
+            aggs: vec![(
+                cnt,
+                MirAggExpr {
+                    kind: crate::sql::binder::AggKind::CountStar,
+                    arg: None,
+                    distinct: false,
+                    output_type: DataType::Int64,
+                },
+            )],
+        });
+        g.root = agg;
+        g.output_cols = vec![cnt];
+
+        assert!(eliminate_redundant(&mut g, &provider).unwrap());
+        validate(&g, false).unwrap();
+        assert!(
+            !g.nodes.iter().any(|n| matches!(n, RelNode::TopK { .. })),
+            "dead order-only TopK beneath Project+Aggregate must be eliminated"
+        );
+
+        // Case B: TopK with limit: Some(5) beneath Project+Aggregate => MUST be preserved!
+        let mut g2 = PlanGraph::new();
+        let (scan2, c2) = make_table_scan(&mut g2, 1, "big", 2, false);
+        let topk2 = g2.add_node(RelNode::TopK {
+            input: scan2,
+            order_by: vec![crate::sql::ir::OrderKey {
+                expr: MirExpr::Col(c2[1]),
+                asc: true,
+                nulls_first: false,
+            }],
+            limit: Some(MirExpr::Literal(Value::Int64(5))),
+            offset: None,
+        });
+        let pk2 = g2.mint_col("pk2", DataType::Int64, false);
+        let proj2 = g2.add_node(RelNode::Project {
+            input: topk2,
+            exprs: vec![(pk2, MirExpr::Col(c2[0]))],
+        });
+        let cnt2 = g2.mint_col("cnt2", DataType::Int64, false);
+        let agg2 = g2.add_node(RelNode::Aggregate {
+            input: proj2,
+            group_by: vec![],
+            aggs: vec![(
+                cnt2,
+                MirAggExpr {
+                    kind: crate::sql::binder::AggKind::CountStar,
+                    arg: None,
+                    distinct: false,
+                    output_type: DataType::Int64,
+                },
+            )],
+        });
+        g2.root = agg2;
+        g2.output_cols = vec![cnt2];
+
+        let _ = eliminate_redundant(&mut g2, &provider).unwrap();
+        validate(&g2, false).unwrap();
+        assert!(
+            g2.nodes.iter().any(|n| matches!(n, RelNode::TopK { .. })),
+            "TopK with LIMIT must be preserved"
+        );
+
+        // Case C: Shared TopK (referenced by two consumers) => MUST be preserved!
+        let mut g3 = PlanGraph::new();
+        let (scan3, c3) = make_table_scan(&mut g3, 1, "big", 2, false);
+        let topk3 = g3.add_node(RelNode::TopK {
+            input: scan3,
+            order_by: vec![crate::sql::ir::OrderKey {
+                expr: MirExpr::Col(c3[1]),
+                asc: true,
+                nulls_first: false,
+            }],
+            limit: None,
+            offset: None,
+        });
+        let pk3 = g3.mint_col("pk3", DataType::Int64, false);
+        let proj3 = g3.add_node(RelNode::Project {
+            input: topk3,
+            exprs: vec![(pk3, MirExpr::Col(c3[0]))],
+        });
+        let cnt3 = g3.mint_col("cnt3", DataType::Int64, false);
+        let agg3 = g3.add_node(RelNode::Aggregate {
+            input: proj3,
+            group_by: vec![],
+            aggs: vec![(
+                cnt3,
+                MirAggExpr {
+                    kind: crate::sql::binder::AggKind::CountStar,
+                    arg: None,
+                    distinct: false,
+                    output_type: DataType::Int64,
+                },
+            )],
+        });
+        let pk3_b = g3.mint_col("pk3_b", DataType::Int64, false);
+        let proj3_b = g3.add_node(RelNode::Project {
+            input: topk3,
+            exprs: vec![(pk3_b, MirExpr::Col(c3[0]))],
+        });
+        let join3 = g3.add_node(RelNode::Join {
+            left: agg3,
+            right: proj3_b,
+            kind: JoinKind::Cross,
+            mark_col: None,
+            eq_keys: vec![],
+            residual: vec![],
+        });
+        g3.root = join3;
+        g3.output_cols = vec![cnt3, pk3_b];
+
+        let _ = eliminate_redundant(&mut g3, &provider).unwrap();
+        validate(&g3, false).unwrap();
+        assert!(
+            g3.nodes.iter().any(|n| matches!(n, RelNode::TopK { .. })),
+            "shared TopK must not be stripped"
+        );
+    }
+
+    #[test]
+    fn simplify_negated_float_comparison_matches_total_cmp_and_simplifies_null_checks() {
+        let mut g = PlanGraph::new();
+        let c_float = g.mint_col("f", DataType::Float64, true);
+        let c_not_null = g.mint_col("nn", DataType::Int64, false);
+        let c_nullable = g.mint_col("nu", DataType::Int64, true);
+        let scan = g.add_node(RelNode::Scan {
+            table_id: TableId(1),
+            table_name: "t".into(),
+            schema_version: 1,
+            cols: vec![
+                (TableColRef::User(0), c_float),
+                (TableColRef::User(1), c_not_null),
+                (TableColRef::User(2), c_nullable),
+            ],
+            row_id_range: None,
+            pushed_filters: vec![],
+            index_hint: None,
+        });
+
+        let orig_neg_lt = MirExpr::Unary {
+            op: UnaryOp::Not,
+            expr: Box::new(MirExpr::Binary {
+                left: Box::new(MirExpr::Col(c_float)),
+                op: BinaryOp::Lt,
+                right: Box::new(MirExpr::Literal(Value::Float64(0.0))),
+            }),
+        };
+
+        let p_out_nn_is_null = g.mint_col("nn_is_null", DataType::Bool, false);
+        let p_out_nn_is_not_null = g.mint_col("nn_is_not_null", DataType::Bool, false);
+        let p_out_nu_is_null = g.mint_col("nu_is_null", DataType::Bool, false);
+        let p_out_nu_is_not_null = g.mint_col("nu_is_not_null", DataType::Bool, false);
+        let p_out_cmp = g.mint_col("cmp", DataType::Bool, true);
+        let proj = g.add_node(RelNode::Project {
+            input: scan,
+            exprs: vec![
+                (p_out_cmp, orig_neg_lt.clone()),
+                (
+                    p_out_nn_is_null,
+                    MirExpr::IsNull(Box::new(MirExpr::Col(c_not_null))),
+                ),
+                (
+                    p_out_nn_is_not_null,
+                    MirExpr::IsNotNull(Box::new(MirExpr::Col(c_not_null))),
+                ),
+                (
+                    p_out_nu_is_null,
+                    MirExpr::IsNull(Box::new(MirExpr::Col(c_nullable))),
+                ),
+                (
+                    p_out_nu_is_not_null,
+                    MirExpr::IsNotNull(Box::new(MirExpr::Col(c_nullable))),
+                ),
+            ],
+        });
+        g.root = proj;
+        g.output_cols = vec![
+            p_out_cmp,
+            p_out_nn_is_null,
+            p_out_nn_is_not_null,
+            p_out_nu_is_null,
+            p_out_nu_is_not_null,
+        ];
+
+        assert!(simplify_exprs(&mut g));
+        validate(&g, false).unwrap();
+
+        let RelNode::Project { exprs, .. } = g.node(g.root) else {
+            panic!("expected Project");
+        };
+        let simplified_cmp = &exprs[0].1;
+        assert_eq!(
+            *simplified_cmp,
+            MirExpr::Binary {
+                left: Box::new(MirExpr::Col(c_float)),
+                op: BinaryOp::Ge,
+                right: Box::new(MirExpr::Literal(Value::Float64(0.0))),
+            }
+        );
+
+        // Verify exact semantic equivalence between `NOT (f < 0.0)` and `f >= 0.0` across
+        // total_cmp edge cases (-NaN, -0.0, +0.0, +1.0, +NaN, NULL).
+        let mut slots = BTreeMap::new();
+        slots.insert(c_float, 0usize);
+        let bound_orig = orig_neg_lt.to_bound_expr(&slots, &g.cols).unwrap();
+        let bound_simp = simplified_cmp.to_bound_expr(&slots, &g.cols).unwrap();
+        for sample in [
+            Value::Float64(-f64::NAN),
+            Value::Float64(-1.0),
+            Value::Float64(-0.0),
+            Value::Float64(0.0),
+            Value::Float64(1.0),
+            Value::Float64(f64::NAN),
+            Value::Null,
+        ] {
+            let v_orig = eval_expr(&bound_orig, std::slice::from_ref(&sample), &[]).unwrap();
+            let v_simp = eval_expr(&bound_simp, std::slice::from_ref(&sample), &[]).unwrap();
+            assert_eq!(v_orig, v_simp, "mismatch on float sample {sample:?}");
+        }
+
+        // Non-nullable IS [NOT] NULL simplified to constants; nullable IS [NOT] NULL preserved.
+        assert_eq!(exprs[1].1, MirExpr::Literal(Value::Bool(false)));
+        assert_eq!(exprs[2].1, MirExpr::Literal(Value::Bool(true)));
+        assert!(matches!(exprs[3].1, MirExpr::IsNull(_)));
+        assert!(matches!(exprs[4].1, MirExpr::IsNotNull(_)));
+    }
+
+    #[test]
+    fn empty_propagation_across_joins_union_all_and_grouped_aggregate() {
+        let provider = StaticStatsProvider::default();
+
+        // 1. Inner, Cross, Semi with either side empty -> Empty.
+        for (kind, empty_left) in [
+            (JoinKind::Inner, true),
+            (JoinKind::Inner, false),
+            (JoinKind::Cross, false),
+            (JoinKind::Semi, false),
+            (JoinKind::Left, true),
+            (JoinKind::Anti, true),
+        ] {
+            let mut g = PlanGraph::new();
+            let (l, lc) = if empty_left {
+                let c = g.mint_col("l0", DataType::Int64, false);
+                (g.add_node(RelNode::Empty { cols: vec![c] }), vec![c])
+            } else {
+                make_table_scan(&mut g, 1, "l", 1, false)
+            };
+            let (r, rc) = if !empty_left {
+                let c = g.mint_col("r0", DataType::Int64, false);
+                (g.add_node(RelNode::Empty { cols: vec![c] }), vec![c])
+            } else {
+                make_table_scan(&mut g, 2, "r", 1, false)
+            };
+            let eq_keys = if kind == JoinKind::Cross {
+                vec![]
+            } else {
+                vec![crate::sql::ir::JoinEqKey {
+                    left: MirExpr::Col(lc[0]),
+                    right: MirExpr::Col(rc[0]),
+                    null_safe: false,
+                }]
+            };
+            let j = g.add_node(RelNode::Join {
+                left: l,
+                right: r,
+                kind,
+                mark_col: None,
+                eq_keys,
+                residual: vec![],
+            });
+            g.root = j;
+            g.output_cols = vec![lc[0]];
+            assert!(eliminate_redundant(&mut g, &provider).unwrap());
+            validate(&g, false).unwrap();
+            assert!(
+                matches!(g.node(g.root), RelNode::Empty { .. }),
+                "expected Empty for {kind:?} (empty_left={empty_left})"
+            );
+        }
+
+        // 2. Left join with right-empty MUST NOT become Empty (preserves NULL-padded left rows).
+        {
+            let mut g = PlanGraph::new();
+            let (l, lc) = make_table_scan(&mut g, 1, "l", 1, false);
+            let r_c = g.mint_col("r0", DataType::Int64, true);
+            let r = g.add_node(RelNode::Empty { cols: vec![r_c] });
+            let j = g.add_node(RelNode::Join {
+                left: l,
+                right: r,
+                kind: JoinKind::Left,
+                mark_col: None,
+                eq_keys: vec![crate::sql::ir::JoinEqKey {
+                    left: MirExpr::Col(lc[0]),
+                    right: MirExpr::Col(r_c),
+                    null_safe: false,
+                }],
+                residual: vec![],
+            });
+            g.root = j;
+            g.output_cols = vec![lc[0], r_c];
+            let _ = eliminate_redundant(&mut g, &provider).unwrap();
+            validate(&g, false).unwrap();
+            assert!(matches!(
+                g.node(g.root),
+                RelNode::Join {
+                    kind: JoinKind::Left,
+                    ..
+                }
+            ));
+        }
+
+        // 3. Anti join with right-empty simplifies directly to `left` Scan!
+        {
+            let mut g = PlanGraph::new();
+            let (l, lc) = make_table_scan(&mut g, 1, "l", 1, false);
+            let r_c = g.mint_col("r0", DataType::Int64, false);
+            let r = g.add_node(RelNode::Empty { cols: vec![r_c] });
+            let j = g.add_node(RelNode::Join {
+                left: l,
+                right: r,
+                kind: JoinKind::Anti,
+                mark_col: None,
+                eq_keys: vec![crate::sql::ir::JoinEqKey {
+                    left: MirExpr::Col(lc[0]),
+                    right: MirExpr::Col(r_c),
+                    null_safe: false,
+                }],
+                residual: vec![],
+            });
+            g.root = j;
+            g.output_cols = vec![lc[0]];
+            assert!(eliminate_redundant(&mut g, &provider).unwrap());
+            validate(&g, false).unwrap();
+            assert!(matches!(g.node(g.root), RelNode::Scan { .. }));
+        }
+
+        // 4. UnionAll: one empty branch -> Project over non-empty; all empty -> Empty.
+        {
+            let mut g = PlanGraph::new();
+            let (s, sc) = make_table_scan(&mut g, 1, "t", 1, false);
+            let ec = g.mint_col("e0", DataType::Int64, false);
+            let emp = g.add_node(RelNode::Empty { cols: vec![ec] });
+            let uc = g.mint_col("u0", DataType::Int64, false);
+            let u = g.add_node(RelNode::UnionAll {
+                inputs: vec![emp, s],
+                output_cols: vec![uc],
+            });
+            g.root = u;
+            g.output_cols = vec![uc];
+            assert!(eliminate_redundant(&mut g, &provider).unwrap());
+            validate(&g, false).unwrap();
+            assert!(matches!(g.node(g.root), RelNode::Project { .. }));
+            assert!(
+                !g.nodes
+                    .iter()
+                    .any(|n| matches!(n, RelNode::UnionAll { .. }))
+            );
+            let _ = sc;
+        }
+        {
+            let mut g = PlanGraph::new();
+            let e1c = g.mint_col("e1", DataType::Int64, false);
+            let e2c = g.mint_col("e2", DataType::Int64, false);
+            let e1 = g.add_node(RelNode::Empty { cols: vec![e1c] });
+            let e2 = g.add_node(RelNode::Empty { cols: vec![e2c] });
+            let uc = g.mint_col("u0", DataType::Int64, false);
+            let u = g.add_node(RelNode::UnionAll {
+                inputs: vec![e1, e2],
+                output_cols: vec![uc],
+            });
+            g.root = u;
+            g.output_cols = vec![uc];
+            assert!(eliminate_redundant(&mut g, &provider).unwrap());
+            validate(&g, false).unwrap();
+            assert!(matches!(g.node(g.root), RelNode::Empty { .. }));
+        }
+
+        // 5. Grouped Aggregate over Empty -> Empty!
+        {
+            let mut g = PlanGraph::new();
+            let c0 = g.mint_col("g", DataType::Int64, false);
+            let emp = g.add_node(RelNode::Empty { cols: vec![c0] });
+            let cnt = g.mint_col("cnt", DataType::Int64, false);
+            let agg = g.add_node(RelNode::Aggregate {
+                input: emp,
+                group_by: vec![c0],
+                aggs: vec![(
+                    cnt,
+                    MirAggExpr {
+                        kind: crate::sql::binder::AggKind::CountStar,
+                        arg: None,
+                        distinct: false,
+                        output_type: DataType::Int64,
+                    },
+                )],
+            });
+            g.root = agg;
+            g.output_cols = vec![c0, cnt];
+            assert!(eliminate_redundant(&mut g, &provider).unwrap());
+            validate(&g, false).unwrap();
+            assert!(matches!(g.node(g.root), RelNode::Empty { .. }));
+        }
+    }
+
+    #[test]
+    fn prune_columns_drops_dead_window_and_its_unused_order_cols() {
+        let mut g = PlanGraph::new();
+        let (scan, sc) = make_table_scan(&mut g, 1, "t", 2, false);
+        let rn = g.mint_col("rn", DataType::Int64, false);
+        let win = g.add_node(RelNode::Window {
+            input: scan,
+            partition_by: vec![],
+            order_by: vec![crate::sql::ir::OrderKey {
+                expr: MirExpr::Col(sc[1]),
+                asc: true,
+                nulls_first: false,
+            }],
+            funcs: vec![(
+                rn,
+                crate::sql::ir::MirWindowExpr {
+                    func: crate::sql::binder::WindowFuncKind::RowNumber,
+                    args: vec![],
+                    frame: crate::sql::binder::WindowFrameSpec {
+                        units: crate::sql::binder::WindowFrameUnits::Rows,
+                        start: crate::sql::binder::WindowFrameBoundSpec::UnboundedPreceding,
+                        end: crate::sql::binder::WindowFrameBoundSpec::CurrentRow,
+                    },
+                    output_type: DataType::Int64,
+                    nullable: false,
+                },
+            )],
+        });
+        let out_c = g.mint_col("out_c0", DataType::Int64, false);
+        let proj = g.add_node(RelNode::Project {
+            input: win,
+            exprs: vec![(out_c, MirExpr::Col(sc[0]))],
+        });
+        g.root = proj;
+        g.output_cols = vec![out_c];
+
+        assert!(prune_columns(&mut g).unwrap());
+        validate(&g, false).unwrap();
+
+        assert!(
+            !g.nodes.iter().any(|n| matches!(n, RelNode::Window { .. })),
+            "dead Window with zero live funcs must be dropped:\n{}",
+            g.explain_logical(None)
+        );
+        let scan_node = g
+            .nodes
+            .iter()
+            .find(|n| matches!(n, RelNode::Scan { .. }))
+            .unwrap();
+        let RelNode::Scan { cols, .. } = scan_node else {
+            unreachable!()
+        };
+        assert_eq!(
+            cols.len(),
+            1,
+            "unused window order col sc[1] must be pruned"
+        );
     }
 }

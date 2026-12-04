@@ -476,10 +476,14 @@ pub fn estimate_join_rows(
     } else if left_key_unique {
         r_rows
     } else {
-        // Standard containment heuristic: (|L| * |R|) / max(|L|, |R|) * 0.5^(extra_keys)
-        let denom = l_rows.max(r_rows).max(1.0);
+        // Without column NDV histograms, assume non-unique keys have sublinear
+        // distinctness (`n^0.75`) so many-to-many joins estimate strictly higher
+        // cardinality than unique PK/FK joins (letting DPccp prefer selective
+        // unique joins first) while avoiding quadratic blow-up.
+        let denom = l_rows.max(r_rows).powf(0.75).max(1.0);
         let extra = eq_key_count.saturating_sub(1);
-        (l_rows * r_rows / denom) * 0.5_f64.powi(extra as i32)
+        let est = (l_rows * r_rows / denom) * 0.5_f64.powi(extra as i32);
+        est.min(l_rows * r_rows).max(1.0)
     };
     let res_sel = estimate_filter_selectivity(residual, base, &[]);
     (base * res_sel).max(1.0)
@@ -582,4 +586,564 @@ pub fn is_unique_on(unique_keys: &[Vec<ColId>], cols: &[ColId]) -> bool {
 /// Helper to check whether `id` is a `Scan` whose estimated rows are known.
 pub fn node_est_rows(meta: &PlanMeta, id: NodeId) -> f64 {
     meta.stats.get(id.0 as usize).map_or(100.0, |s| s.est_rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::db::DbConfig;
+    use crate::sql::SqlSession;
+    use crate::sql::binder::AggKind;
+    use crate::sql::ir::{ApplyKind, JoinEqKey, MirAggExpr, OrderKey};
+    use crate::types::{IndexId, Value};
+
+    fn eq_col_lit(col: ColId, val: i64) -> MirExpr {
+        MirExpr::Binary {
+            left: Box::new(MirExpr::Col(col)),
+            op: BinaryOp::Eq,
+            right: Box::new(MirExpr::Literal(Value::Int64(val))),
+        }
+    }
+
+    fn cmp_col_lit(col: ColId, op: BinaryOp, val: i64) -> MirExpr {
+        MirExpr::Binary {
+            left: Box::new(MirExpr::Col(col)),
+            op,
+            right: Box::new(MirExpr::Literal(Value::Int64(val))),
+        }
+    }
+
+    #[test]
+    fn estimate_filter_selectivity_covers_predicates_unique_keys_and_floor() {
+        let c0 = ColId(0);
+        let c1 = ColId(1);
+
+        // Empty & literal TRUE / FALSE / NULL
+        assert_eq!(estimate_filter_selectivity(&[], 1000.0, &[]), 1.0);
+        assert_eq!(
+            estimate_filter_selectivity(&[MirExpr::Literal(Value::Bool(true))], 1000.0, &[]),
+            1.0
+        );
+        assert_eq!(
+            estimate_filter_selectivity(&[MirExpr::Literal(Value::Bool(false))], 1000.0, &[]),
+            0.0
+        );
+        assert_eq!(
+            estimate_filter_selectivity(&[MirExpr::Literal(Value::Null)], 1000.0, &[]),
+            0.0
+        );
+        // FALSE dominates even alongside selective predicates.
+        assert_eq!(
+            estimate_filter_selectivity(
+                &[eq_col_lit(c0, 1), MirExpr::Literal(Value::Bool(false))],
+                1000.0,
+                &[vec![c0]]
+            ),
+            0.0
+        );
+
+        // Non-unique Eq & IsNotDistinctFrom -> 0.1
+        assert!(
+            (estimate_filter_selectivity(&[eq_col_lit(c0, 42)], 1000.0, &[]) - 0.1).abs() < 1e-9
+        );
+        assert!(
+            (estimate_filter_selectivity(
+                &[cmp_col_lit(c0, BinaryOp::IsNotDistinctFrom, 42)],
+                1000.0,
+                &[]
+            ) - 0.1)
+                .abs()
+                < 1e-9
+        );
+
+        // Unique-key Eq (both `col = lit` and `lit = col`) -> 1 / n
+        let sel_pk = estimate_filter_selectivity(&[eq_col_lit(c0, 42)], 500.0, &[vec![c0]]);
+        assert!((sel_pk - (1.0 / 500.0)).abs() < 1e-9, "got {sel_pk}");
+        let flipped_eq = MirExpr::Binary {
+            left: Box::new(MirExpr::Literal(Value::Int64(42))),
+            op: BinaryOp::Eq,
+            right: Box::new(MirExpr::Col(c0)),
+        };
+        let sel_pk_flip = estimate_filter_selectivity(&[flipped_eq], 500.0, &[vec![c0]]);
+        assert!((sel_pk_flip - (1.0 / 500.0)).abs() < 1e-9);
+
+        // Composite unique key only triggers when ALL key columns are equality-constrained.
+        let sel_partial = estimate_filter_selectivity(&[eq_col_lit(c0, 1)], 500.0, &[vec![c0, c1]]);
+        assert!((sel_partial - 0.1).abs() < 1e-9);
+        let sel_full_comp = estimate_filter_selectivity(
+            &[eq_col_lit(c0, 1), eq_col_lit(c1, 2)],
+            500.0,
+            &[vec![c0, c1]],
+        );
+        assert!((sel_full_comp - (1.0 / 500.0)).abs() < 1e-9);
+
+        // Range (<, <=, >, >=) and BETWEEN -> 0.33
+        for op in [BinaryOp::Lt, BinaryOp::Le, BinaryOp::Gt, BinaryOp::Ge] {
+            let s = estimate_filter_selectivity(&[cmp_col_lit(c0, op, 10)], 1000.0, &[]);
+            assert!((s - 0.33).abs() < 1e-9, "op {op:?}: {s}");
+        }
+        let between = MirExpr::Between {
+            expr: Box::new(MirExpr::Col(c0)),
+            low: Box::new(MirExpr::Literal(Value::Int64(1))),
+            high: Box::new(MirExpr::Literal(Value::Int64(10))),
+            negated: false,
+        };
+        assert!((estimate_filter_selectivity(&[between], 1000.0, &[]) - 0.33).abs() < 1e-9);
+
+        // IS NULL (0.05) and IS NOT NULL (0.95)
+        let is_null = MirExpr::IsNull(Box::new(MirExpr::Col(c0)));
+        let is_not_null = MirExpr::IsNotNull(Box::new(MirExpr::Col(c0)));
+        assert!((estimate_filter_selectivity(&[is_null], 1000.0, &[]) - 0.05).abs() < 1e-9);
+        assert!((estimate_filter_selectivity(&[is_not_null], 1000.0, &[]) - 0.95).abs() < 1e-9);
+
+        // IN list (0.1 * len, capped at 0.8)
+        let in3 = MirExpr::InList {
+            expr: Box::new(MirExpr::Col(c0)),
+            list: vec![
+                MirExpr::Literal(Value::Int64(1)),
+                MirExpr::Literal(Value::Int64(2)),
+                MirExpr::Literal(Value::Int64(3)),
+            ],
+            negated: false,
+        };
+        assert!((estimate_filter_selectivity(&[in3], 1000.0, &[]) - 0.3).abs() < 1e-9);
+        let in12 = MirExpr::InList {
+            expr: Box::new(MirExpr::Col(c0)),
+            list: (0..12).map(|i| MirExpr::Literal(Value::Int64(i))).collect(),
+            negated: false,
+        };
+        assert!((estimate_filter_selectivity(&[in12], 1000.0, &[]) - 0.8).abs() < 1e-9);
+
+        // OR: s1 + s2 - s1 * s2 = 0.1 + 0.1 - 0.01 = 0.19
+        let or_pred = MirExpr::Binary {
+            left: Box::new(eq_col_lit(c0, 1)),
+            op: BinaryOp::Or,
+            right: Box::new(eq_col_lit(c1, 2)),
+        };
+        assert!((estimate_filter_selectivity(&[or_pred], 1000.0, &[]) - 0.19).abs() < 1e-9);
+
+        // Multiplicative combination with floor `1.0 / base_rows.max(1000.0)`
+        let many_eqs = vec![
+            eq_col_lit(c0, 1),
+            eq_col_lit(c1, 2),
+            cmp_col_lit(c0, BinaryOp::Gt, 0),
+            MirExpr::IsNull(Box::new(MirExpr::Col(c1))),
+        ];
+        // Raw product: 0.1 * 0.1 * 0.33 * 0.05 = 0.000165 < 1/1000 = 0.001
+        let floored = estimate_filter_selectivity(&many_eqs, 500.0, &[]);
+        assert!((floored - 0.001).abs() < 1e-9, "got {floored}");
+        let floored_large = estimate_filter_selectivity(&many_eqs, 100_000.0, &[]);
+        assert!(
+            (floored_large - 0.000165).abs() < 1e-9,
+            "got {floored_large}"
+        );
+    }
+
+    #[test]
+    fn estimate_join_rows_covers_all_join_regimes_and_non_unique_f13() {
+        // Empty side -> 0.0
+        assert_eq!(estimate_join_rows(0.0, 500.0, 1, &[], false, true), 0.0);
+        assert_eq!(estimate_join_rows(500.0, 0.0, 1, &[], true, false), 0.0);
+
+        // Cross join (eq_key_count == 0) -> |L| * |R|
+        assert_eq!(estimate_join_rows(20.0, 30.0, 0, &[], false, false), 600.0);
+
+        // Unique-unique -> min(|L|, |R|)
+        assert_eq!(estimate_join_rows(100.0, 500.0, 1, &[], true, true), 100.0);
+        assert_eq!(estimate_join_rows(500.0, 100.0, 1, &[], true, true), 100.0);
+
+        // FK-PK (right unique) -> |L|
+        assert_eq!(estimate_join_rows(100.0, 500.0, 1, &[], false, true), 100.0);
+        // PK-FK (left unique) -> |R|
+        assert_eq!(estimate_join_rows(500.0, 100.0, 1, &[], true, false), 100.0);
+
+        // Non-unique many-to-many (F-13):
+        // 1) filtered(100) ⋈ lookup(500): strictly > FK-PK (100.0) and strictly < cross (50_000.0)
+        let fk_pk = estimate_join_rows(100.0, 500.0, 1, &[], false, true);
+        let m2m = estimate_join_rows(100.0, 500.0, 1, &[], false, false);
+        let expected_m2m = 100.0 * 500.0 / 500.0_f64.powf(0.75);
+        assert!((m2m - expected_m2m).abs() < 1e-6);
+        assert!(
+            m2m > fk_pk && m2m < 100.0 * 500.0,
+            "non-unique join ({m2m}) must exceed FK-PK ({fk_pk}) without quadratic blow-up"
+        );
+
+        // 2) Equal sizes (500, 500): strictly > FK-PK (500.0)
+        let eq_fk_pk = estimate_join_rows(500.0, 500.0, 1, &[], false, true);
+        let eq_m2m = estimate_join_rows(500.0, 500.0, 1, &[], false, false);
+        assert!(eq_m2m > eq_fk_pk, "m2m={eq_m2m}, fk_pk={eq_fk_pk}");
+
+        // 3) big(3000) ⋈ mid(300): strictly > min(3000, 300) = 300
+        let big_mid = estimate_join_rows(3000.0, 300.0, 1, &[], false, false);
+        assert!(big_mid > 300.0 && big_mid < 3000.0 * 300.0, "got {big_mid}");
+
+        // 4) Extra equi-keys decrease non-unique estimate monotonically via 0.5^extra, floored at 1.0
+        let m2m_k1 = estimate_join_rows(100.0, 500.0, 1, &[], false, false);
+        let m2m_k2 = estimate_join_rows(100.0, 500.0, 2, &[], false, false);
+        let m2m_k3 = estimate_join_rows(100.0, 500.0, 3, &[], false, false);
+        assert!((m2m_k2 - m2m_k1 * 0.5).abs() < 1e-6);
+        assert!((m2m_k3 - m2m_k1 * 0.25).abs() < 1e-6);
+        let m2m_many = estimate_join_rows(10.0, 10.0, 20, &[], false, false);
+        assert_eq!(m2m_many, 1.0);
+
+        // Residual selectivity applies on top of join base cardinality.
+        let with_res = estimate_join_rows(
+            100.0,
+            500.0,
+            1,
+            &[cmp_col_lit(ColId(0), BinaryOp::Gt, 5)],
+            false,
+            true,
+        );
+        assert!((with_res - 33.0).abs() < 1e-9, "got {with_res}");
+    }
+
+    #[test]
+    fn compute_meta_propagates_unique_keys_and_dbsp_compat() {
+        let mut g = PlanGraph::new();
+        let mut provider = StaticStatsProvider::default();
+
+        // Table 1 (`a`): PK on u0 (not null), UNIQUE NOT NULL on u1, nullable UNIQUE on u2, plus _row_id.
+        let a_pk = g.mint_col("a_pk", DataType::Int64, false);
+        let a_uniq = g.mint_col("a_uniq", DataType::Int64, false);
+        let a_null_uniq = g.mint_col("a_null_uniq", DataType::Int64, true);
+        let a_rid = g.mint_col("_row_id", DataType::UInt64, false);
+        provider.tables.insert(
+            TableId(1),
+            TableStats {
+                est_rows: 1000.0,
+                avg_row_bytes: 24,
+                indexes: vec![
+                    IndexDef {
+                        index_id: IndexId(1),
+                        table_id: TableId(1),
+                        name: "a_pkey".into(),
+                        column_indices: vec![0],
+                        unique: true,
+                        is_primary: true,
+                    },
+                    IndexDef {
+                        index_id: IndexId(2),
+                        table_id: TableId(1),
+                        name: "a_u1_uniq".into(),
+                        column_indices: vec![1],
+                        unique: true,
+                        is_primary: false,
+                    },
+                    IndexDef {
+                        index_id: IndexId(3),
+                        table_id: TableId(1),
+                        name: "a_u2_null_uniq".into(),
+                        column_indices: vec![2],
+                        unique: true,
+                        is_primary: false,
+                    },
+                ],
+                col_types: vec![DataType::Int64, DataType::Int64, DataType::Int64],
+                col_nullable: vec![false, false, true],
+            },
+        );
+        let scan_a = g.add_node(RelNode::Scan {
+            table_id: TableId(1),
+            table_name: "a".into(),
+            schema_version: 1,
+            cols: vec![
+                (TableColRef::User(0), a_pk),
+                (TableColRef::User(1), a_uniq),
+                (TableColRef::User(2), a_null_uniq),
+                (TableColRef::RowId, a_rid),
+            ],
+            row_id_range: None,
+            pushed_filters: vec![],
+            index_hint: None,
+        });
+
+        // Table 2 (`b`): PK on u0, non-unique u1.
+        let b_pk = g.mint_col("b_pk", DataType::Int64, false);
+        let b_fk = g.mint_col("b_fk", DataType::Int64, false);
+        provider.tables.insert(
+            TableId(2),
+            TableStats {
+                est_rows: 200.0,
+                avg_row_bytes: 16,
+                indexes: vec![IndexDef {
+                    index_id: IndexId(4),
+                    table_id: TableId(2),
+                    name: "b_pkey".into(),
+                    column_indices: vec![0],
+                    unique: true,
+                    is_primary: true,
+                }],
+                col_types: vec![DataType::Int64, DataType::Int64],
+                col_nullable: vec![false, false],
+            },
+        );
+        let scan_b = g.add_node(RelNode::Scan {
+            table_id: TableId(2),
+            table_name: "b".into(),
+            schema_version: 1,
+            cols: vec![(TableColRef::User(0), b_pk), (TableColRef::User(1), b_fk)],
+            row_id_range: None,
+            pushed_filters: vec![],
+            index_hint: None,
+        });
+
+        // Filter over scan_a (Linear, preserves unique keys)
+        let filt_a = g.add_node(RelNode::Filter {
+            input: scan_a,
+            predicates: vec![cmp_col_lit(a_uniq, BinaryOp::Gt, 10)],
+        });
+
+        // Project renaming a_pk -> p_pk and dropping a_uniq & a_rid (Linear, preserves [p_pk] only)
+        let p_pk = g.mint_col("p_pk", DataType::Int64, false);
+        let p_null = g.mint_col("p_null", DataType::Int64, true);
+        let proj_a = g.add_node(RelNode::Project {
+            input: filt_a,
+            exprs: vec![
+                (p_pk, MirExpr::Col(a_pk)),
+                (p_null, MirExpr::Col(a_null_uniq)),
+            ],
+        });
+
+        // Inner Join on non-unique b_fk = p_pk (left unique -> preserves right unique key b_pk; Bilinear)
+        let j_inner_pk = g.add_node(RelNode::Join {
+            left: proj_a,
+            right: scan_b,
+            kind: JoinKind::Inner,
+            mark_col: None,
+            eq_keys: vec![JoinEqKey {
+                left: MirExpr::Col(p_pk),
+                right: MirExpr::Col(b_fk),
+                null_safe: false,
+            }],
+            residual: vec![],
+        });
+
+        // Left Join on b_fk = p_pk (right_key_unique=false -> combined key [p_pk, b_pk]; Stateful)
+        let j_left = g.add_node(RelNode::Join {
+            left: proj_a,
+            right: scan_b,
+            kind: JoinKind::Left,
+            mark_col: None,
+            eq_keys: vec![JoinEqKey {
+                left: MirExpr::Col(p_pk),
+                right: MirExpr::Col(b_fk),
+                null_safe: false,
+            }],
+            residual: vec![],
+        });
+
+        // Semi & Anti joins preserve left unique keys and are Stateful.
+        let j_semi = g.add_node(RelNode::Join {
+            left: proj_a,
+            right: scan_b,
+            kind: JoinKind::Semi,
+            mark_col: None,
+            eq_keys: vec![JoinEqKey {
+                left: MirExpr::Col(p_pk),
+                right: MirExpr::Col(b_fk),
+                null_safe: false,
+            }],
+            residual: vec![],
+        });
+        let j_anti = g.add_node(RelNode::Join {
+            left: proj_a,
+            right: scan_b,
+            kind: JoinKind::Anti,
+            mark_col: None,
+            eq_keys: vec![JoinEqKey {
+                left: MirExpr::Col(p_pk),
+                right: MirExpr::Col(b_fk),
+                null_safe: false,
+            }],
+            residual: vec![],
+        });
+
+        // Grouped Aggregate sets unique_keys = [group_by] and is Stateful.
+        let agg_cnt = g.mint_col("cnt", DataType::Int64, false);
+        let agg = g.add_node(RelNode::Aggregate {
+            input: j_inner_pk,
+            group_by: vec![b_fk],
+            aggs: vec![(
+                agg_cnt,
+                MirAggExpr {
+                    kind: AggKind::CountStar,
+                    arg: None,
+                    distinct: false,
+                    output_type: DataType::Int64,
+                },
+            )],
+        });
+
+        // Distinct adds full output schema to unique_keys and is Stateful.
+        let dist = g.add_node(RelNode::Distinct { input: proj_a });
+
+        // TopK with unbounded ORDER BY -> BatchOnly; with LIMIT -> Stateful.
+        let topk_unbounded = g.add_node(RelNode::TopK {
+            input: proj_a,
+            order_by: vec![OrderKey {
+                expr: MirExpr::Col(p_pk),
+                asc: true,
+                nulls_first: false,
+            }],
+            limit: None,
+            offset: None,
+        });
+        let topk_limited = g.add_node(RelNode::TopK {
+            input: proj_a,
+            order_by: vec![OrderKey {
+                expr: MirExpr::Col(p_pk),
+                asc: true,
+                nulls_first: false,
+            }],
+            limit: Some(MirExpr::Literal(Value::Int64(10))),
+            offset: None,
+        });
+
+        // Apply -> BatchOnly
+        let app = g.add_node(RelNode::Apply {
+            outer: proj_a,
+            inner: scan_b,
+            kind: ApplyKind::Semi,
+            correlated_cols: vec![],
+        });
+
+        // Verify each operator as a reachable root of `compute_meta`.
+        let meta_for = |graph: &mut PlanGraph, root: NodeId| {
+            graph.root = root;
+            compute_meta(graph, &provider).unwrap()
+        };
+
+        let meta_agg = meta_for(&mut g, agg);
+
+        // Scan unique keys: `_row_id`, `a_pk`, `a_uniq` — NOT nullable `a_null_uniq`!
+        let a_uks = &meta_agg.unique_keys[scan_a.0 as usize];
+        assert!(a_uks.contains(&vec![a_rid]));
+        assert!(a_uks.contains(&vec![a_pk]));
+        assert!(a_uks.contains(&vec![a_uniq]));
+        assert!(!a_uks.contains(&vec![a_null_uniq]));
+        assert_eq!(meta_agg.dbsp_compat[scan_a.0 as usize], DbspCompat::Linear);
+
+        // Filter preserves unique keys & Linear
+        assert_eq!(meta_agg.unique_keys[filt_a.0 as usize], *a_uks);
+        assert_eq!(meta_agg.dbsp_compat[filt_a.0 as usize], DbspCompat::Linear);
+
+        // Project keeps renamed [p_pk], drops unprojected keys
+        assert_eq!(meta_agg.unique_keys[proj_a.0 as usize], vec![vec![p_pk]]);
+        assert_eq!(meta_agg.dbsp_compat[proj_a.0 as usize], DbspCompat::Linear);
+
+        // Inner join (left unique): preserves right unique key [b_pk], Bilinear
+        assert_eq!(
+            meta_agg.unique_keys[j_inner_pk.0 as usize],
+            vec![vec![b_pk]]
+        );
+        assert_eq!(
+            meta_agg.dbsp_compat[j_inner_pk.0 as usize],
+            DbspCompat::Bilinear
+        );
+
+        // Aggregate: unique on group_by [b_fk], Stateful
+        assert_eq!(meta_agg.unique_keys[agg.0 as usize], vec![vec![b_fk]]);
+        assert_eq!(meta_agg.dbsp_compat[agg.0 as usize], DbspCompat::Stateful);
+
+        // Left join (right not unique): combined [p_pk, b_pk], Stateful
+        let meta_left = meta_for(&mut g, j_left);
+        assert_eq!(
+            meta_left.unique_keys[j_left.0 as usize],
+            vec![vec![p_pk, b_pk]]
+        );
+        assert_eq!(
+            meta_left.dbsp_compat[j_left.0 as usize],
+            DbspCompat::Stateful
+        );
+
+        // Semi & Anti preserve left unique keys [p_pk], Stateful
+        let meta_semi = meta_for(&mut g, j_semi);
+        assert_eq!(meta_semi.unique_keys[j_semi.0 as usize], vec![vec![p_pk]]);
+        assert_eq!(
+            meta_semi.dbsp_compat[j_semi.0 as usize],
+            DbspCompat::Stateful
+        );
+
+        let meta_anti = meta_for(&mut g, j_anti);
+        assert_eq!(meta_anti.unique_keys[j_anti.0 as usize], vec![vec![p_pk]]);
+        assert_eq!(
+            meta_anti.dbsp_compat[j_anti.0 as usize],
+            DbspCompat::Stateful
+        );
+
+        // Distinct: preserves [p_pk] and adds full output schema [p_pk, p_null], Stateful
+        let meta_dist = meta_for(&mut g, dist);
+        assert!(meta_dist.unique_keys[dist.0 as usize].contains(&vec![p_pk]));
+        assert!(meta_dist.unique_keys[dist.0 as usize].contains(&vec![p_pk, p_null]));
+        assert_eq!(meta_dist.dbsp_compat[dist.0 as usize], DbspCompat::Stateful);
+
+        // TopK & Apply dbsp_compat
+        let meta_topk_unb = meta_for(&mut g, topk_unbounded);
+        assert!(matches!(
+            meta_topk_unb.dbsp_compat[topk_unbounded.0 as usize],
+            DbspCompat::BatchOnly(_)
+        ));
+        let meta_topk_lim = meta_for(&mut g, topk_limited);
+        assert_eq!(
+            meta_topk_lim.dbsp_compat[topk_limited.0 as usize],
+            DbspCompat::Stateful
+        );
+        let meta_app = meta_for(&mut g, app);
+        assert!(matches!(
+            meta_app.dbsp_compat[app.0 as usize],
+            DbspCompat::BatchOnly(_)
+        ));
+    }
+
+    #[test]
+    fn database_table_stats_provider_returns_morsel_est_rows_and_indexes() {
+        let dir = std::env::temp_dir().join(format!(
+            "fdb_stats_provider_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        {
+            let db = Arc::new(Database::open(&dir, DbConfig::default()).unwrap());
+            let mut s = SqlSession::new(Arc::clone(&db));
+            s.execute(
+                "CREATE TABLE stats_t (id BIGINT PRIMARY KEY, name VARCHAR NOT NULL, score INT)",
+            )
+            .unwrap();
+            s.execute("CREATE INDEX idx_stats_score ON stats_t (score)")
+                .unwrap();
+            for i in 1..=25i64 {
+                s.execute(&format!(
+                    "INSERT INTO stats_t VALUES ({i}, 'user_{i}', {})",
+                    i * 10
+                ))
+                .unwrap();
+            }
+
+            let tid = db.table_id("stats_t").unwrap();
+            let ts = db
+                .table_stats(tid)
+                .expect("table_stats should succeed for existing table");
+            assert_eq!(ts.est_rows, 25.0);
+            assert_eq!(
+                ts.col_types,
+                vec![DataType::Int64, DataType::VarChar, DataType::Int32]
+            );
+            assert_eq!(ts.col_nullable, vec![false, false, true]);
+            assert_eq!(ts.avg_row_bytes, 8 + 24 + 4);
+            assert_eq!(ts.indexes.len(), 2);
+            assert!(ts.indexes.iter().any(|idx| idx.is_primary && idx.unique));
+            assert!(
+                ts.indexes
+                    .iter()
+                    .any(|idx| idx.name == "idx_stats_score" && !idx.unique)
+            );
+
+            assert!(db.table_stats(TableId(999_999)).is_none());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

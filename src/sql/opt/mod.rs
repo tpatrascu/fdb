@@ -25,7 +25,7 @@ impl Default for OptimizeConfig {
             max_rewrite_rounds: 16,
             enable_join_reorder: true,
             enable_access_paths: true,
-            validate_each_pass: cfg!(any(debug_assertions, test)),
+            validate_each_pass: true,
         }
     }
 }
@@ -122,4 +122,14 @@ pub fn decorrelate_only(mut graph: PlanGraph) -> Result<PlanGraph> {
     decorrelate::decorrelate(&mut graph)?;
     validate(&graph, false)?;
     Ok(graph)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_config_validates_each_pass() {
+        assert!(OptimizeConfig::default().validate_each_pass);
+    }
 }

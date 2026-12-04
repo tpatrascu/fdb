@@ -9,7 +9,7 @@ use sqlparser::tokenizer::{Location, Token, Tokenizer};
 
 use crate::db::Database;
 use crate::error::{Error, Result};
-use crate::sql::expr::{BinaryOp, BoundExpr, ScalarFunc, UnaryOp, eval_expr};
+use crate::sql::expr::{BinaryOp, BoundExpr, ScalarFunc, UnaryOp, eval_expr, fold_balanced_bound};
 use crate::sql::types::{
     ColumnMeta, coerce_value, normalize_ident, normalize_object_name, promote_numeric_type,
     sql_data_type_to_fdb, value_data_type,
@@ -119,6 +119,17 @@ pub struct BoundRelation {
     pub columns: Vec<ScopeColumn>,
     pub schema_version: Option<u32>,
     pub indexes: Vec<IndexDef>,
+}
+
+impl BoundRelation {
+    /// Returns `true` if `qualifier` matches this relation's visible SQL qualifier.
+    ///
+    /// In SQL, an explicit table alias hides the underlying base table/CTE/view name,
+    /// while an un-aliased table/CTE/view uses its own name as `alias`. Un-aliased
+    /// derived tables have an empty `alias` and cannot be referenced by a qualifier.
+    pub(crate) fn matches_qualifier(&self, qualifier: &str) -> bool {
+        !self.alias.is_empty() && self.alias == qualifier
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -322,6 +333,51 @@ pub enum HirExpr {
     Window(Box<HirWindowExpr>),
 }
 
+/// Iteratively collect all contiguous operands of a `BinaryOp::And` or `BinaryOp::Or` tree
+/// in exact left-to-right order.
+pub(crate) fn collect_hir_chain<'a>(
+    left: &'a HirExpr,
+    right: &'a HirExpr,
+    target: BinaryOp,
+) -> Vec<&'a HirExpr> {
+    let mut out = Vec::new();
+    let mut stack = vec![right, left];
+    while let Some(cur) = stack.pop() {
+        if let HirExpr::Binary { left, op, right } = cur
+            && *op == target
+        {
+            stack.push(right);
+            stack.push(left);
+        } else {
+            out.push(cur);
+        }
+    }
+    out
+}
+
+/// Fold a non-empty list of `HirExpr`s into a balanced binary tree of `op` nodes
+/// (height `ceil(log2(N))`), preserving exact left-to-right leaf order with zero recursion.
+pub(crate) fn fold_balanced_hir(mut items: Vec<HirExpr>, op: BinaryOp) -> HirExpr {
+    debug_assert!(!items.is_empty());
+    while items.len() > 1 {
+        let mut next = Vec::with_capacity(items.len().div_ceil(2));
+        let mut iter = items.into_iter();
+        while let Some(left) = iter.next() {
+            if let Some(right) = iter.next() {
+                next.push(HirExpr::Binary {
+                    left: Box::new(left),
+                    op,
+                    right: Box::new(right),
+                });
+            } else {
+                next.push(left);
+            }
+        }
+        items = next;
+    }
+    items.pop().unwrap()
+}
+
 impl HirExpr {
     pub fn inferred_type(&self) -> Option<DataType> {
         match self {
@@ -397,6 +453,13 @@ impl HirExpr {
             | HirExpr::IsNull(expr)
             | HirExpr::IsNotNull(expr)
             | HirExpr::Cast { expr, .. } => expr.has_local_col_refs(),
+            HirExpr::Binary {
+                left,
+                op: op @ (BinaryOp::And | BinaryOp::Or),
+                right,
+            } => collect_hir_chain(left, right, *op)
+                .into_iter()
+                .any(HirExpr::has_local_col_refs),
             HirExpr::Binary { left, right, .. } => {
                 left.has_local_col_refs() || right.has_local_col_refs()
             }
@@ -445,6 +508,13 @@ impl HirExpr {
             | HirExpr::IsNull(expr)
             | HirExpr::IsNotNull(expr)
             | HirExpr::Cast { expr, .. } => expr.references_outer_depth(target_depth),
+            HirExpr::Binary {
+                left,
+                op: op @ (BinaryOp::And | BinaryOp::Or),
+                right,
+            } => collect_hir_chain(left, right, *op)
+                .into_iter()
+                .any(|e| e.references_outer_depth(target_depth)),
             HirExpr::Binary { left, right, .. } => {
                 left.references_outer_depth(target_depth)
                     || right.references_outer_depth(target_depth)
@@ -528,6 +598,18 @@ impl HirExpr {
                 op: *op,
                 expr: Box::new(expr.to_bound_expr()?),
             },
+            HirExpr::Binary {
+                left,
+                op: op @ (BinaryOp::And | BinaryOp::Or),
+                right,
+            } => {
+                let chain = collect_hir_chain(left, right, *op);
+                let mut bound = Vec::with_capacity(chain.len());
+                for item in chain {
+                    bound.push(item.to_bound_expr()?);
+                }
+                fold_balanced_bound(bound, *op)
+            }
             HirExpr::Binary { left, op, right } => BoundExpr::Binary {
                 left: Box::new(left.to_bound_expr()?),
                 op: *op,
@@ -660,6 +742,13 @@ impl BoundSelect {
 
     pub fn references_outer_depth(&self, depth: usize) -> bool {
         if let Some(ref from) = self.from {
+            for rel in from.relations() {
+                if let BoundSource::Derived(sub) = &rel.source
+                    && sub.references_outer_depth(depth)
+                {
+                    return true;
+                }
+            }
             for j in &from.joins {
                 if j.on
                     .as_ref()
@@ -873,8 +962,20 @@ pub fn parse_and_bind(db: &Database, sql: &str) -> Result<BoundStatement> {
 
     if significant.len() >= 2
         && matches!(significant[0], Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("explain"))
+        && matches!(significant[1], Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("explain"))
+    {
+        return Err(Error::SqlPlan("nested EXPLAIN is not supported".into()));
+    }
+
+    if significant.len() >= 2
+        && matches!(significant[0], Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("explain"))
         && matches!(significant[1], Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("logical"))
     {
+        if significant.len() >= 3
+            && matches!(significant[2], Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("explain"))
+        {
+            return Err(Error::SqlPlan("nested EXPLAIN is not supported".into()));
+        }
         // Locate the LOGICAL token in the full token stream and parse the remainder.
         let mut seen_sig = 0usize;
         let mut logical_pos = None;
@@ -903,6 +1004,9 @@ pub fn parse_and_bind(db: &Database, sql: &str) -> Result<BoundStatement> {
             ));
         }
         let inner = bind_statement(db, stmts.remove(0))?;
+        if matches!(inner, BoundStatement::Explain { .. }) {
+            return Err(Error::SqlPlan("nested EXPLAIN is not supported".into()));
+        }
         return Ok(BoundStatement::Explain {
             mode: ExplainMode::Logical,
             statement: Box::new(inner),
@@ -1043,8 +1147,42 @@ pub fn bind_statement(db: &Database, stmt: AstStmt) -> Result<BoundStatement> {
             };
             Ok(BoundStatement::Vacuum { table_name })
         }
-        AstStmt::Explain { statement, .. } => {
+        AstStmt::Explain {
+            describe_alias: _,
+            analyze,
+            verbose,
+            query_plan,
+            estimate,
+            statement,
+            format,
+            options,
+        } => {
+            if analyze {
+                return Err(Error::SqlPlan("EXPLAIN ANALYZE is not supported".into()));
+            }
+            if verbose {
+                return Err(Error::SqlPlan("EXPLAIN VERBOSE is not supported".into()));
+            }
+            if query_plan {
+                return Err(Error::SqlPlan("EXPLAIN QUERY PLAN is not supported".into()));
+            }
+            if estimate {
+                return Err(Error::SqlPlan("EXPLAIN ESTIMATE is not supported".into()));
+            }
+            if let Some(fmt) = format {
+                return Err(Error::SqlPlan(format!(
+                    "EXPLAIN FORMAT {fmt} is not supported"
+                )));
+            }
+            if options.as_ref().is_some_and(|opts| !opts.is_empty()) {
+                return Err(Error::SqlPlan(
+                    "EXPLAIN (...) options are not supported".into(),
+                ));
+            }
             let inner = bind_statement(db, *statement)?;
+            if matches!(inner, BoundStatement::Explain { .. }) {
+                return Err(Error::SqlPlan("nested EXPLAIN is not supported".into()));
+            }
             Ok(BoundStatement::Explain {
                 mode: ExplainMode::Physical,
                 statement: Box::new(inner),
@@ -1607,13 +1745,90 @@ fn bind_relation(
     Err(Error::TableNotFound(name.to_string()))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn reject_unsupported_table_modifiers(
+    args: Option<&ast::TableFunctionArgs>,
+    with_hints: &[AstExpr],
+    version: Option<&ast::TableVersion>,
+    with_ordinality: bool,
+    partitions: &[ast::Ident],
+    json_path: Option<&ast::JsonPath>,
+    sample: Option<&ast::TableSampleKind>,
+    index_directives: &[ast::TableIndexDirective],
+    inheritance: Option<&ast::TableInheritance>,
+) -> Result<()> {
+    if args.is_some() {
+        return Err(Error::SqlPlan(
+            "table-valued function arguments in FROM are not supported".into(),
+        ));
+    }
+    if !with_hints.is_empty() {
+        return Err(Error::SqlPlan("table WITH hints are not supported".into()));
+    }
+    if version.is_some() {
+        return Err(Error::SqlPlan(
+            "table time-travel / version clauses are not supported".into(),
+        ));
+    }
+    if with_ordinality {
+        return Err(Error::SqlPlan("WITH ORDINALITY is not supported".into()));
+    }
+    if !partitions.is_empty() {
+        return Err(Error::SqlPlan(
+            "table PARTITION selection is not supported".into(),
+        ));
+    }
+    if json_path.is_some() {
+        return Err(Error::SqlPlan(
+            "table JSON path expressions are not supported".into(),
+        ));
+    }
+    if sample.is_some() {
+        return Err(Error::SqlPlan("TABLESAMPLE is not supported".into()));
+    }
+    if !index_directives.is_empty() {
+        return Err(Error::SqlPlan(
+            "table index hints / directives are not supported".into(),
+        ));
+    }
+    if inheritance.is_some() {
+        return Err(Error::SqlPlan(
+            "table inheritance modifiers (ONLY / *) are not supported".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn bind_table_factor_dml(
     db: &Database,
     factor: ast::TableFactor,
     offset: usize,
 ) -> Result<BoundRelation> {
     match factor {
-        ast::TableFactor::Table { name, alias, .. } => {
+        ast::TableFactor::Table {
+            name,
+            alias,
+            args,
+            with_hints,
+            version,
+            with_ordinality,
+            partitions,
+            json_path,
+            sample,
+            index_directives,
+            inheritance,
+        } => {
+            reject_unsupported_table_modifiers(
+                args.as_ref(),
+                &with_hints,
+                version.as_ref(),
+                with_ordinality,
+                &partitions,
+                json_path.as_ref(),
+                sample.as_ref(),
+                &index_directives,
+                inheritance.as_ref(),
+            )?;
             let tname = normalize_object_name(&name)?;
             bind_relation(db, &tname, alias.as_ref().map(|a| &a.name), offset)
         }
@@ -1627,9 +1842,33 @@ fn bind_table_factor_query(
     ctx: &mut BinderCtx<'_>,
     factor: ast::TableFactor,
     offset: usize,
+    outer_scopes: &[&Scope<'_>],
 ) -> Result<BoundRelation> {
     match factor {
-        ast::TableFactor::Table { name, alias, .. } => {
+        ast::TableFactor::Table {
+            name,
+            alias,
+            args,
+            with_hints,
+            version,
+            with_ordinality,
+            partitions,
+            json_path,
+            sample,
+            index_directives,
+            inheritance,
+        } => {
+            reject_unsupported_table_modifiers(
+                args.as_ref(),
+                &with_hints,
+                version.as_ref(),
+                with_ordinality,
+                &partitions,
+                json_path.as_ref(),
+                sample.as_ref(),
+                &index_directives,
+                inheritance.as_ref(),
+            )?;
             let tname = normalize_object_name(&name)?;
             if let Some(cte) = ctx.lookup_cte(&tname).cloned() {
                 let rel_alias = alias
@@ -1647,7 +1886,7 @@ fn bind_table_factor_query(
                         is_system: false,
                     })
                     .collect();
-                apply_column_aliases(&mut columns, user_col_count, alias.as_ref(), &tname)?;
+                apply_column_aliases(&mut columns, user_col_count, alias.as_ref(), &rel_alias)?;
                 let width = columns.len();
                 return Ok(BoundRelation {
                     source: BoundSource::Cte(cte.id),
@@ -1662,25 +1901,33 @@ fn bind_table_factor_query(
                 });
             }
             let mut rel = bind_relation(ctx.db, &tname, alias.as_ref().map(|a| &a.name), offset)?;
-            apply_column_aliases(&mut rel.columns, rel.user_col_count, alias.as_ref(), &tname)?;
+            apply_column_aliases(
+                &mut rel.columns,
+                rel.user_col_count,
+                alias.as_ref(),
+                &rel.alias,
+            )?;
             Ok(rel)
         }
         ast::TableFactor::Derived {
             lateral,
             subquery,
             alias,
-            ..
+            sample,
         } => {
             if lateral {
                 return Err(Error::SqlPlan(
                     "LATERAL derived tables are not yet supported".into(),
                 ));
             }
-            let bound_sub = bind_query_ctx(ctx, *subquery, &[])?;
+            if sample.is_some() {
+                return Err(Error::SqlPlan("TABLESAMPLE is not supported".into()));
+            }
+            let bound_sub = bind_query_ctx(ctx, *subquery, outer_scopes)?;
             let rel_alias = alias
                 .as_ref()
                 .map(|a| normalize_ident(&a.name))
-                .unwrap_or_else(|| "__subquery".to_string());
+                .unwrap_or_default();
             let user_col_count = bound_sub.output_columns.len();
             let mut columns: Vec<ScopeColumn> = bound_sub
                 .output_columns
@@ -1692,12 +1939,12 @@ fn bind_table_factor_query(
                     is_system: false,
                 })
                 .collect();
-            apply_column_aliases(
-                &mut columns,
-                user_col_count,
-                alias.as_ref(),
-                "derived table",
-            )?;
+            let col_alias_ctx = if rel_alias.is_empty() {
+                "derived table"
+            } else {
+                &rel_alias
+            };
+            apply_column_aliases(&mut columns, user_col_count, alias.as_ref(), col_alias_ctx)?;
             let width = columns.len();
             Ok(BoundRelation {
                 source: BoundSource::Derived(Box::new(bound_sub)),
@@ -1787,7 +2034,7 @@ impl<'a> Scope<'a> {
     fn resolve_qualified(&self, qualifier: &str, col_name: &str) -> Result<(usize, &ScopeColumn)> {
         let mut matched_rel = None;
         for rel in &self.relations {
-            if rel.alias == qualifier || rel.name == qualifier {
+            if rel.matches_qualifier(qualifier) {
                 if matched_rel.is_some() {
                     return Err(Error::SqlPlan(format!(
                         "ambiguous table qualifier '{qualifier}'"
@@ -2267,6 +2514,7 @@ fn bind_returning(rel: &BoundRelation, items: Vec<ast::SelectItem>) -> Result<Bo
                 }
             }
             ast::SelectItem::UnnamedExpr(e) => {
+                check_ast_expr_budget(&e)?;
                 let alias = default_expr_name(&e);
                 let bound = bind_scalar_expr(&e, &scope)?;
                 let ty = bound.inferred_type().unwrap_or(DataType::VarChar);
@@ -2293,20 +2541,29 @@ fn bind_returning(rel: &BoundRelation, items: Vec<ast::SelectItem>) -> Result<Bo
 struct ExprFlags {
     allow_subqueries: bool,
     allow_windows: bool,
+    subquery_context: &'static str,
 }
 
 impl ExprFlags {
     const SCALAR_ONLY: Self = Self {
         allow_subqueries: false,
         allow_windows: false,
+        subquery_context: "this clause",
+    };
+    const VALUES: Self = Self {
+        allow_subqueries: false,
+        allow_windows: false,
+        subquery_context: "VALUES expressions",
     };
     const FILTER: Self = Self {
         allow_subqueries: true,
         allow_windows: false,
+        subquery_context: "this clause",
     };
     const SELECT: Self = Self {
         allow_subqueries: true,
         allow_windows: true,
+        subquery_context: "this clause",
     };
 }
 
@@ -2320,65 +2577,75 @@ fn bind_query_ctx(
     query: ast::Query,
     outer_scopes: &[&Scope<'_>],
 ) -> Result<BoundQuery> {
-    let mut ctes = Vec::new();
-    let pushed_cte_scope = if let Some(with) = query.with {
+    if let Some(with) = query.with {
         if with.recursive {
             return Err(Error::SqlPlan(
                 "WITH RECURSIVE is not yet supported (scheduled for Phase 7)".into(),
             ));
         }
         ctx.cte_scopes.push(HashMap::new());
-        for cte in with.cte_tables {
-            let cte_name = normalize_ident(&cte.alias.name);
-            let mut bound_cte_query = bind_query_ctx(ctx, *cte.query, outer_scopes)?;
-            if !cte.alias.columns.is_empty() {
-                if cte.alias.columns.len() != bound_cte_query.output_columns.len() {
+        let result = (|| -> Result<BoundQuery> {
+            let mut ctes = Vec::with_capacity(with.cte_tables.len());
+            for cte in with.cte_tables {
+                let cte_name = normalize_ident(&cte.alias.name);
+                if ctx.cte_scopes.last().unwrap().contains_key(&cte_name) {
                     return Err(Error::SqlPlan(format!(
-                        "CTE '{cte_name}' specifies {} column aliases, but query returns {} columns",
-                        cte.alias.columns.len(),
-                        bound_cte_query.output_columns.len()
+                        "WITH query name '{cte_name}' specified more than once"
                     )));
                 }
-                for (col, alias_col) in bound_cte_query
-                    .output_columns
-                    .iter_mut()
-                    .zip(cte.alias.columns.iter())
-                {
-                    col.name = normalize_ident(&alias_col.name);
+                let mut bound_cte_query = bind_query_ctx(ctx, *cte.query, outer_scopes)?;
+                if !cte.alias.columns.is_empty() {
+                    if cte.alias.columns.len() != bound_cte_query.output_columns.len() {
+                        return Err(Error::SqlPlan(format!(
+                            "CTE '{cte_name}' specifies {} column aliases, but query returns {} columns",
+                            cte.alias.columns.len(),
+                            bound_cte_query.output_columns.len()
+                        )));
+                    }
+                    for (col, alias_col) in bound_cte_query
+                        .output_columns
+                        .iter_mut()
+                        .zip(cte.alias.columns.iter())
+                    {
+                        col.name = normalize_ident(&alias_col.name);
+                    }
                 }
+                let id = ctx.alloc_cte_id();
+                let entry = CteEntry {
+                    id,
+                    columns: bound_cte_query.output_columns.clone(),
+                };
+                ctx.cte_scopes
+                    .last_mut()
+                    .unwrap()
+                    .insert(cte_name.clone(), entry);
+                ctes.push(BoundCte {
+                    id,
+                    name: cte_name,
+                    query: bound_cte_query,
+                });
             }
-            let id = ctx.alloc_cte_id();
-            let entry = CteEntry {
-                id,
-                columns: bound_cte_query.output_columns.clone(),
-            };
-            ctx.cte_scopes
-                .last_mut()
-                .unwrap()
-                .insert(cte_name.clone(), entry);
-            ctes.push(BoundCte {
-                id,
-                name: cte_name,
-                query: bound_cte_query,
-            });
-        }
-        true
-    } else {
-        false
-    };
-
-    let result = bind_query_body_and_tail(
-        ctx,
-        *query.body,
-        query.order_by,
-        query.limit_clause,
-        ctes,
-        outer_scopes,
-    );
-    if pushed_cte_scope {
+            bind_query_body_and_tail(
+                ctx,
+                *query.body,
+                query.order_by,
+                query.limit_clause,
+                ctes,
+                outer_scopes,
+            )
+        })();
         ctx.cte_scopes.pop();
+        result
+    } else {
+        bind_query_body_and_tail(
+            ctx,
+            *query.body,
+            query.order_by,
+            query.limit_clause,
+            Vec::new(),
+            outer_scopes,
+        )
     }
-    result
 }
 
 fn bind_query_body_and_tail(
@@ -2470,11 +2737,14 @@ fn bind_output_only_order_by(
     let out_scope = Scope::from_single(&synthetic_rel);
     let mut order_by = Vec::with_capacity(order_by_asts.len());
     for oe in order_by_asts {
+        check_ast_expr_budget(&oe.expr)?;
         let asc = !matches!(oe.options.sort, Some(ast::OrderBySort::Desc));
         let nulls_first = oe.options.nulls_first.unwrap_or(!asc);
-        let bound_expr = if let Some(pos) = try_order_by_ordinal(&oe.expr, output_columns.len())
-            .or_else(|| try_order_by_alias(&oe.expr, output_columns))
-        {
+        let output_pos = match try_order_by_ordinal(&oe.expr, output_columns.len())? {
+            Some(pos) => Some(pos),
+            None => try_order_by_alias(&oe.expr, output_columns),
+        };
+        let bound_expr = if let Some(pos) = output_pos {
             HirExpr::ColumnRef {
                 depth: 0,
                 index: pos,
@@ -2606,7 +2876,7 @@ fn bind_set_expr(
                 }
                 let mut bound_row = Vec::with_capacity(exprs.len());
                 for (i, e) in exprs.iter().enumerate() {
-                    let b = bind_hir_expr(ctx, e, &empty_scope, outer_scopes, ExprFlags::FILTER)?;
+                    let b = bind_hir_expr(ctx, e, &empty_scope, outer_scopes, ExprFlags::VALUES)?;
                     let inferred = b.inferred_type();
                     if inferred.is_none() || matches!(b, HirExpr::Literal(Value::Null)) {
                         col_nullable[i] = true;
@@ -2724,12 +2994,12 @@ fn bind_select(
     } else {
         let mut from_iter = select.from.into_iter();
         let first = from_iter.next().unwrap();
-        let base = bind_table_factor_query(ctx, first.relation, 0)?;
+        let base = bind_table_factor_query(ctx, first.relation, 0, outer_scopes)?;
         let mut next_offset = base.width;
         let mut joins: Vec<BoundJoin> = Vec::new();
 
         for j in first.joins {
-            let mut right = bind_table_factor_query(ctx, j.relation, next_offset)?;
+            let mut right = bind_table_factor_query(ctx, j.relation, next_offset, outer_scopes)?;
             next_offset += right.width;
             let (kind, on_ast) = match j.join_operator {
                 ast::JoinOperator::Inner(c) | ast::JoinOperator::Join(c) => {
@@ -2772,7 +3042,7 @@ fn bind_select(
                     "mixing comma-joins with explicit JOINs is not supported".into(),
                 ));
             }
-            let right = bind_table_factor_query(ctx, extra.relation, next_offset)?;
+            let right = bind_table_factor_query(ctx, extra.relation, next_offset, outer_scopes)?;
             next_offset += right.width;
             joins.push(BoundJoin {
                 kind: JoinKind::Cross,
@@ -2815,6 +3085,22 @@ fn bind_select(
             outer_scopes,
             ExprFlags::SCALAR_ONLY,
         )?);
+    }
+
+    // Validate AST expression depth/complexity budgets upfront before any inspection
+    // (`expr_contains_aggregate`, `default_expr_name`) touches projection / HAVING / ORDER BY.
+    for item in &select.projection {
+        if let ast::SelectItem::UnnamedExpr(e) | ast::SelectItem::ExprWithAlias { expr: e, .. } =
+            item
+        {
+            check_ast_expr_budget(e)?;
+        }
+    }
+    if let Some(ref h) = select.having {
+        check_ast_expr_budget(h)?;
+    }
+    for order in order_by_asts {
+        check_ast_expr_budget(&order.expr)?;
     }
 
     // Detect if this is an aggregate/grouped query (excluding windowed aggregates like `SUM(x) OVER (...)`).
@@ -2876,13 +3162,20 @@ fn bind_select(
                         )));
                     }
                 };
-                let rel = scope
-                    .relations
-                    .iter()
-                    .find(|r| r.alias == qual || r.name == qual)
-                    .ok_or_else(|| {
-                        Error::SqlPlan(format!("unknown table qualifier '{qual}' in {qual}.*"))
-                    })?;
+                let mut matched_rel = None;
+                for r in &scope.relations {
+                    if r.matches_qualifier(&qual) {
+                        if matched_rel.is_some() {
+                            return Err(Error::SqlPlan(format!(
+                                "ambiguous table qualifier '{qual}' in {qual}.*"
+                            )));
+                        }
+                        matched_rel = Some(*r);
+                    }
+                }
+                let rel = matched_rel.ok_or_else(|| {
+                    Error::SqlPlan(format!("unknown table qualifier '{qual}' in {qual}.*"))
+                })?;
                 for (local_idx, c) in rel.columns.iter().enumerate() {
                     if c.is_system {
                         continue;
@@ -2955,8 +3248,10 @@ fn bind_select(
         let asc = !matches!(oe.options.sort, Some(ast::OrderBySort::Desc));
         let nulls_first = oe.options.nulls_first.unwrap_or(!asc);
 
-        let output_pos = try_order_by_ordinal(&oe.expr, output_columns.len())
-            .or_else(|| try_order_by_alias(&oe.expr, &output_columns));
+        let output_pos = match try_order_by_ordinal(&oe.expr, output_columns.len())? {
+            Some(pos) => Some(pos),
+            None => try_order_by_alias(&oe.expr, &output_columns),
+        };
 
         let bound_ob = if let Some(pos) = output_pos {
             HirExpr::ColumnRef {
@@ -3111,7 +3406,13 @@ fn remap_post_agg_set_expr(
     match se {
         BoundSetExpr::Select(s) => {
             if let Some(ref mut from) = s.from {
+                if let BoundSource::Derived(ref mut sub) = from.base.source {
+                    remap_post_agg_subquery_depth1(sub, group_by, target_depth)?;
+                }
                 for j in &mut from.joins {
+                    if let BoundSource::Derived(ref mut sub) = j.right.source {
+                        remap_post_agg_subquery_depth1(sub, group_by, target_depth)?;
+                    }
                     if let Some(ref mut on) = j.on {
                         remap_post_agg_hir_expr(on, group_by, target_depth)?;
                     }
@@ -3152,30 +3453,227 @@ fn remap_post_agg_set_expr(
     }
 }
 
+/// Returns `true` if `inner` (evaluated inside a subquery nested `target_depth` levels
+/// beneath a grouped query) is structurally identical to `outer_group` (a `GROUP BY`
+/// expression of that grouped query).
+///
+/// Depth mapping:
+/// - `inner` depth `< target_depth`: inner-only column, never matches `outer_group`.
+/// - `inner` depth `== target_depth`: maps to `outer_group` depth `0` (grouped query's `FROM`).
+/// - `inner` depth `> target_depth`: maps to `outer_group` depth `d - target_depth`.
+fn hir_expr_eq_at_depth(inner: &HirExpr, outer_group: &HirExpr, target_depth: usize) -> bool {
+    match (inner, outer_group) {
+        (
+            HirExpr::ColumnRef {
+                depth: id,
+                index: ii,
+                data_type: it,
+                ..
+            },
+            HirExpr::ColumnRef {
+                depth: od,
+                index: oi,
+                data_type: ot,
+                ..
+            },
+        ) => id.checked_sub(target_depth) == Some(*od) && ii == oi && it == ot,
+        (HirExpr::Param { index: a }, HirExpr::Param { index: b }) => a == b,
+        (HirExpr::Literal(a), HirExpr::Literal(b)) => a == b,
+        (HirExpr::Unary { op: op1, expr: e1 }, HirExpr::Unary { op: op2, expr: e2 }) => {
+            op1 == op2 && hir_expr_eq_at_depth(e1, e2, target_depth)
+        }
+        (
+            HirExpr::Binary {
+                left: l1,
+                op: op1,
+                right: r1,
+            },
+            HirExpr::Binary {
+                left: l2,
+                op: op2,
+                right: r2,
+            },
+        ) => {
+            op1 == op2
+                && hir_expr_eq_at_depth(l1, l2, target_depth)
+                && hir_expr_eq_at_depth(r1, r2, target_depth)
+        }
+        (HirExpr::IsNull(a), HirExpr::IsNull(b))
+        | (HirExpr::IsNotNull(a), HirExpr::IsNotNull(b)) => {
+            hir_expr_eq_at_depth(a, b, target_depth)
+        }
+        (
+            HirExpr::Between {
+                expr: e1,
+                low: l1,
+                high: h1,
+                negated: n1,
+            },
+            HirExpr::Between {
+                expr: e2,
+                low: l2,
+                high: h2,
+                negated: n2,
+            },
+        ) => {
+            n1 == n2
+                && hir_expr_eq_at_depth(e1, e2, target_depth)
+                && hir_expr_eq_at_depth(l1, l2, target_depth)
+                && hir_expr_eq_at_depth(h1, h2, target_depth)
+        }
+        (
+            HirExpr::InList {
+                expr: e1,
+                list: ls1,
+                negated: n1,
+            },
+            HirExpr::InList {
+                expr: e2,
+                list: ls2,
+                negated: n2,
+            },
+        ) => {
+            n1 == n2
+                && ls1.len() == ls2.len()
+                && hir_expr_eq_at_depth(e1, e2, target_depth)
+                && ls1
+                    .iter()
+                    .zip(ls2.iter())
+                    .all(|(a, b)| hir_expr_eq_at_depth(a, b, target_depth))
+        }
+        (
+            HirExpr::Like {
+                expr: e1,
+                pattern: p1,
+                negated: n1,
+                case_insensitive: ci1,
+            },
+            HirExpr::Like {
+                expr: e2,
+                pattern: p2,
+                negated: n2,
+                case_insensitive: ci2,
+            },
+        ) => {
+            n1 == n2
+                && ci1 == ci2
+                && hir_expr_eq_at_depth(e1, e2, target_depth)
+                && hir_expr_eq_at_depth(p1, p2, target_depth)
+        }
+        (
+            HirExpr::Case {
+                operand: o1,
+                when_then: wt1,
+                else_expr: el1,
+            },
+            HirExpr::Case {
+                operand: o2,
+                when_then: wt2,
+                else_expr: el2,
+            },
+        ) => {
+            let op_eq = match (o1, o2) {
+                (Some(a), Some(b)) => hir_expr_eq_at_depth(a, b, target_depth),
+                (None, None) => true,
+                _ => false,
+            };
+            let el_eq = match (el1, el2) {
+                (Some(a), Some(b)) => hir_expr_eq_at_depth(a, b, target_depth),
+                (None, None) => true,
+                _ => false,
+            };
+            op_eq
+                && el_eq
+                && wt1.len() == wt2.len()
+                && wt1.iter().zip(wt2.iter()).all(|((w1, t1), (w2, t2))| {
+                    hir_expr_eq_at_depth(w1, w2, target_depth)
+                        && hir_expr_eq_at_depth(t1, t2, target_depth)
+                })
+        }
+        (
+            HirExpr::Cast {
+                expr: e1,
+                target: t1,
+            },
+            HirExpr::Cast {
+                expr: e2,
+                target: t2,
+            },
+        ) => t1 == t2 && hir_expr_eq_at_depth(e1, e2, target_depth),
+        (
+            HirExpr::ScalarFunc { func: f1, args: a1 },
+            HirExpr::ScalarFunc { func: f2, args: a2 },
+        ) => {
+            f1 == f2
+                && a1.len() == a2.len()
+                && a1
+                    .iter()
+                    .zip(a2.iter())
+                    .all(|(x, y)| hir_expr_eq_at_depth(x, y, target_depth))
+        }
+        _ => false,
+    }
+}
+
 fn remap_post_agg_hir_expr(
     expr: &mut HirExpr,
     group_by: &[HirExpr],
     target_depth: usize,
 ) -> Result<()> {
+    if expr.references_outer_depth(target_depth)
+        && let Some(gpos) = group_by
+            .iter()
+            .position(|g| hir_expr_eq_at_depth(expr, g, target_depth))
+    {
+        let name = match expr {
+            HirExpr::ColumnRef { name, .. } => name.clone(),
+            _ => format!("__grp_{gpos}"),
+        };
+        let data_type = expr.inferred_type().unwrap_or(DataType::VarChar);
+        *expr = HirExpr::ColumnRef {
+            depth: target_depth,
+            index: gpos,
+            name,
+            data_type,
+        };
+        return Ok(());
+    }
     match expr {
-        HirExpr::ColumnRef {
-            depth, index, name, ..
-        } if *depth == target_depth => {
-            let Some(gpos) = group_by.iter().position(
-                |g| matches!(g, HirExpr::ColumnRef { depth: 0, index: gi, .. } if gi == index),
-            ) else {
-                return Err(Error::SqlPlan(format!(
-                    "correlated column '{name}' in subquery must appear in GROUP BY"
-                )));
-            };
-            *index = gpos;
-            Ok(())
-        }
+        HirExpr::ColumnRef { depth, name, .. } if *depth == target_depth => Err(Error::SqlPlan(
+            format!("correlated column '{name}' in subquery must appear in GROUP BY"),
+        )),
         HirExpr::ColumnRef { .. } | HirExpr::Param { .. } | HirExpr::Literal(_) => Ok(()),
         HirExpr::Unary { expr: e, .. }
         | HirExpr::IsNull(e)
         | HirExpr::IsNotNull(e)
         | HirExpr::Cast { expr: e, .. } => remap_post_agg_hir_expr(e, group_by, target_depth),
+        HirExpr::Binary {
+            left,
+            op: op @ (BinaryOp::And | BinaryOp::Or),
+            right,
+        } => {
+            let target_op = *op;
+            let mut stack: Vec<&mut HirExpr> = vec![right.as_mut(), left.as_mut()];
+            while let Some(cur) = stack.pop() {
+                let unwind = matches!(cur, HirExpr::Binary { op: cop, .. } if *cop == target_op)
+                    && !(cur.references_outer_depth(target_depth)
+                        && group_by
+                            .iter()
+                            .any(|g| hir_expr_eq_at_depth(cur, g, target_depth)));
+                if unwind {
+                    if let HirExpr::Binary {
+                        left: l, right: r, ..
+                    } = cur
+                    {
+                        stack.push(r.as_mut());
+                        stack.push(l.as_mut());
+                    }
+                } else {
+                    remap_post_agg_hir_expr(cur, group_by, target_depth)?;
+                }
+            }
+            Ok(())
+        }
         HirExpr::Binary { left, right, .. } => {
             remap_post_agg_hir_expr(left, group_by, target_depth)?;
             remap_post_agg_hir_expr(right, group_by, target_depth)
@@ -3257,6 +3755,28 @@ fn bind_post_agg_expr(
     aggregates: &mut Vec<HirAggregate>,
     allow_windows: bool,
 ) -> Result<HirExpr> {
+    check_ast_expr_budget(expr)?;
+    bind_post_agg_expr_inner(
+        ctx,
+        expr,
+        scope,
+        outer_scopes,
+        group_by,
+        aggregates,
+        allow_windows,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bind_post_agg_expr_inner(
+    ctx: &mut BinderCtx<'_>,
+    expr: &AstExpr,
+    scope: &Scope<'_>,
+    outer_scopes: &[&Scope<'_>],
+    group_by: &[HirExpr],
+    aggregates: &mut Vec<HirAggregate>,
+    allow_windows: bool,
+) -> Result<HirExpr> {
     // Window function over post-aggregate expressions (e.g., `RANK() OVER (ORDER BY SUM(x) DESC)`).
     if let AstExpr::Function(f) = expr
         && f.over.is_some()
@@ -3286,7 +3806,16 @@ fn bind_post_agg_expr(
     if !expr_contains_aggregate(expr)
         && !expr_contains_window(expr)
         && !expr_contains_subquery(expr)
-        && let Ok(bound) = bind_hir_expr(ctx, expr, scope, outer_scopes, ExprFlags::SCALAR_ONLY)
+        && let Ok(bound) = {
+            let mut opt_ctx = Some(&mut *ctx);
+            bind_hir_expr_inner(
+                &mut opt_ctx,
+                expr,
+                scope,
+                outer_scopes,
+                ExprFlags::SCALAR_ONLY,
+            )
+        }
     {
         if let Some(gpos) = group_by.iter().position(|g| g == &bound) {
             let ty = bound.inferred_type().unwrap_or(DataType::VarChar);
@@ -3304,7 +3833,7 @@ fn bind_post_agg_expr(
 
     // Recurse structurally on compound expressions over group keys & aggregates.
     match expr {
-        AstExpr::Nested(inner) => bind_post_agg_expr(
+        AstExpr::Nested(inner) => bind_post_agg_expr_inner(
             ctx,
             inner,
             scope,
@@ -3315,7 +3844,7 @@ fn bind_post_agg_expr(
         ),
         AstExpr::UnaryOp { op, expr: inner } => Ok(HirExpr::Unary {
             op: map_unary_op(op)?,
-            expr: Box::new(bind_post_agg_expr(
+            expr: Box::new(bind_post_agg_expr_inner(
                 ctx,
                 inner,
                 scope,
@@ -3325,8 +3854,29 @@ fn bind_post_agg_expr(
                 allow_windows,
             )?),
         }),
+        AstExpr::BinaryOp {
+            left,
+            op: op @ (ast::BinaryOperator::And | ast::BinaryOperator::Or),
+            right,
+        } => {
+            let mapped = map_binary_op(op)?;
+            let chain = collect_ast_chain(left, right, op);
+            let mut bound_items = Vec::with_capacity(chain.len());
+            for item in chain {
+                bound_items.push(bind_post_agg_expr_inner(
+                    ctx,
+                    item,
+                    scope,
+                    outer_scopes,
+                    group_by,
+                    aggregates,
+                    allow_windows,
+                )?);
+            }
+            Ok(fold_balanced_hir(bound_items, mapped))
+        }
         AstExpr::BinaryOp { left, op, right } => Ok(HirExpr::Binary {
-            left: Box::new(bind_post_agg_expr(
+            left: Box::new(bind_post_agg_expr_inner(
                 ctx,
                 left,
                 scope,
@@ -3336,7 +3886,7 @@ fn bind_post_agg_expr(
                 allow_windows,
             )?),
             op: map_binary_op(op)?,
-            right: Box::new(bind_post_agg_expr(
+            right: Box::new(bind_post_agg_expr_inner(
                 ctx,
                 right,
                 scope,
@@ -3346,7 +3896,7 @@ fn bind_post_agg_expr(
                 allow_windows,
             )?),
         }),
-        AstExpr::IsNull(e) => Ok(HirExpr::IsNull(Box::new(bind_post_agg_expr(
+        AstExpr::IsNull(e) => Ok(HirExpr::IsNull(Box::new(bind_post_agg_expr_inner(
             ctx,
             e,
             scope,
@@ -3355,7 +3905,7 @@ fn bind_post_agg_expr(
             aggregates,
             allow_windows,
         )?))),
-        AstExpr::IsNotNull(e) => Ok(HirExpr::IsNotNull(Box::new(bind_post_agg_expr(
+        AstExpr::IsNotNull(e) => Ok(HirExpr::IsNotNull(Box::new(bind_post_agg_expr_inner(
             ctx,
             e,
             scope,
@@ -3365,7 +3915,7 @@ fn bind_post_agg_expr(
             allow_windows,
         )?))),
         AstExpr::IsDistinctFrom(l, r) => Ok(HirExpr::Binary {
-            left: Box::new(bind_post_agg_expr(
+            left: Box::new(bind_post_agg_expr_inner(
                 ctx,
                 l,
                 scope,
@@ -3375,7 +3925,7 @@ fn bind_post_agg_expr(
                 allow_windows,
             )?),
             op: BinaryOp::IsDistinctFrom,
-            right: Box::new(bind_post_agg_expr(
+            right: Box::new(bind_post_agg_expr_inner(
                 ctx,
                 r,
                 scope,
@@ -3386,7 +3936,7 @@ fn bind_post_agg_expr(
             )?),
         }),
         AstExpr::IsNotDistinctFrom(l, r) => Ok(HirExpr::Binary {
-            left: Box::new(bind_post_agg_expr(
+            left: Box::new(bind_post_agg_expr_inner(
                 ctx,
                 l,
                 scope,
@@ -3396,7 +3946,7 @@ fn bind_post_agg_expr(
                 allow_windows,
             )?),
             op: BinaryOp::IsNotDistinctFrom,
-            right: Box::new(bind_post_agg_expr(
+            right: Box::new(bind_post_agg_expr_inner(
                 ctx,
                 r,
                 scope,
@@ -3412,7 +3962,7 @@ fn bind_post_agg_expr(
             low,
             high,
         } => Ok(HirExpr::Between {
-            expr: Box::new(bind_post_agg_expr(
+            expr: Box::new(bind_post_agg_expr_inner(
                 ctx,
                 e,
                 scope,
@@ -3421,7 +3971,7 @@ fn bind_post_agg_expr(
                 aggregates,
                 allow_windows,
             )?),
-            low: Box::new(bind_post_agg_expr(
+            low: Box::new(bind_post_agg_expr_inner(
                 ctx,
                 low,
                 scope,
@@ -3430,7 +3980,7 @@ fn bind_post_agg_expr(
                 aggregates,
                 allow_windows,
             )?),
-            high: Box::new(bind_post_agg_expr(
+            high: Box::new(bind_post_agg_expr_inner(
                 ctx,
                 high,
                 scope,
@@ -3447,7 +3997,7 @@ fn bind_post_agg_expr(
             negated,
             ..
         } => {
-            let lhs = bind_post_agg_expr(
+            let lhs = bind_post_agg_expr_inner(
                 ctx,
                 e,
                 scope,
@@ -3460,7 +4010,7 @@ fn bind_post_agg_expr(
                 ast::InTarget::List(list) => {
                     let mut out = Vec::with_capacity(list.len());
                     for item in list {
-                        out.push(bind_post_agg_expr(
+                        out.push(bind_post_agg_expr_inner(
                             ctx,
                             item,
                             scope,
@@ -3524,7 +4074,7 @@ fn bind_post_agg_expr(
             data_type,
             ..
         } => Ok(HirExpr::Cast {
-            expr: Box::new(bind_post_agg_expr(
+            expr: Box::new(bind_post_agg_expr_inner(
                 ctx,
                 inner,
                 scope,
@@ -3544,7 +4094,7 @@ fn bind_post_agg_expr(
             let op = operand
                 .as_ref()
                 .map(|o| {
-                    bind_post_agg_expr(
+                    bind_post_agg_expr_inner(
                         ctx,
                         o,
                         scope,
@@ -3559,7 +4109,7 @@ fn bind_post_agg_expr(
             let mut wt = Vec::with_capacity(conditions.len());
             for cw in conditions {
                 wt.push((
-                    bind_post_agg_expr(
+                    bind_post_agg_expr_inner(
                         ctx,
                         &cw.condition,
                         scope,
@@ -3568,7 +4118,7 @@ fn bind_post_agg_expr(
                         aggregates,
                         allow_windows,
                     )?,
-                    bind_post_agg_expr(
+                    bind_post_agg_expr_inner(
                         ctx,
                         &cw.result,
                         scope,
@@ -3582,7 +4132,7 @@ fn bind_post_agg_expr(
             let el = else_result
                 .as_ref()
                 .map(|e| {
-                    bind_post_agg_expr(
+                    bind_post_agg_expr_inner(
                         ctx,
                         e,
                         scope,
@@ -3605,7 +4155,7 @@ fn bind_post_agg_expr(
             let raw_args = extract_function_args(&f.args)?;
             let mut args = Vec::with_capacity(raw_args.len());
             for a in raw_args {
-                args.push(bind_post_agg_expr(
+                args.push(bind_post_agg_expr_inner(
                     ctx,
                     &a,
                     scope,
@@ -3634,16 +4184,61 @@ fn extract_join_on(constraint: ast::JoinConstraint) -> Result<Option<AstExpr>> {
     }
 }
 
-fn try_order_by_ordinal(expr: &AstExpr, n_cols: usize) -> Option<usize> {
-    if let AstExpr::Value(vs) = expr
-        && let AstValue::Number(s, _) = &vs.value
-        && let Ok(n) = s.parse::<usize>()
-        && n >= 1
-        && n <= n_cols
-    {
-        return Some(n - 1);
+fn try_order_by_ordinal(expr: &AstExpr, n_cols: usize) -> Result<Option<usize>> {
+    match expr {
+        AstExpr::Value(vs) => {
+            if let AstValue::Number(s, _) = &vs.value {
+                if let Ok(n) = s.parse::<usize>() {
+                    if n >= 1 && n <= n_cols {
+                        return Ok(Some(n - 1));
+                    }
+                    return Err(Error::SqlPlan(format!(
+                        "ORDER BY position {s} is not in select list (1..={n_cols})"
+                    )));
+                }
+                if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(Error::SqlPlan(format!(
+                        "ORDER BY position {s} is not in select list (1..={n_cols})"
+                    )));
+                }
+                return Err(Error::SqlPlan(format!(
+                    "non-integer constant '{s}' in ORDER BY"
+                )));
+            }
+            Ok(None)
+        }
+        AstExpr::UnaryOp {
+            op: op @ (ast::UnaryOperator::Minus | ast::UnaryOperator::Plus),
+            expr: inner,
+        } => {
+            if let AstExpr::Value(vs) = inner.as_ref()
+                && let AstValue::Number(s, _) = &vs.value
+            {
+                let sign = if matches!(op, ast::UnaryOperator::Minus) {
+                    "-"
+                } else {
+                    "+"
+                };
+                if matches!(op, ast::UnaryOperator::Plus)
+                    && let Ok(n) = s.parse::<usize>()
+                    && n >= 1
+                    && n <= n_cols
+                {
+                    return Ok(Some(n - 1));
+                }
+                if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(Error::SqlPlan(format!(
+                        "ORDER BY position {sign}{s} is not in select list (1..={n_cols})"
+                    )));
+                }
+                return Err(Error::SqlPlan(format!(
+                    "non-integer constant '{sign}{s}' in ORDER BY"
+                )));
+            }
+            Ok(None)
+        }
+        _ => Ok(None),
     }
-    None
 }
 
 fn try_order_by_alias(expr: &AstExpr, output_columns: &[ColumnMeta]) -> Option<usize> {
@@ -3654,189 +4249,189 @@ fn try_order_by_alias(expr: &AstExpr, output_columns: &[ColumnMeta]) -> Option<u
     None
 }
 
-fn expr_contains_aggregate(expr: &AstExpr) -> bool {
+fn push_ast_expr_children<'a>(expr: &'a AstExpr, stack: &mut Vec<&'a AstExpr>) {
     match expr {
-        AstExpr::Function(f) => {
-            if f.over.is_none() {
-                let name = normalize_object_name(&f.name).unwrap_or_default();
-                if matches!(name.as_str(), "count" | "sum" | "avg" | "min" | "max") {
+        AstExpr::Nested(e)
+        | AstExpr::UnaryOp { expr: e, .. }
+        | AstExpr::IsNull(e)
+        | AstExpr::IsNotNull(e)
+        | AstExpr::Cast { expr: e, .. } => stack.push(e),
+        AstExpr::BinaryOp { left, right, .. }
+        | AstExpr::IsDistinctFrom(left, right)
+        | AstExpr::IsNotDistinctFrom(left, right) => {
+            stack.push(right);
+            stack.push(left);
+        }
+        AstExpr::Case {
+            operand,
+            conditions,
+            else_result,
+            ..
+        } => {
+            if let Some(e) = else_result {
+                stack.push(e);
+            }
+            for cw in conditions {
+                stack.push(&cw.result);
+                stack.push(&cw.condition);
+            }
+            if let Some(o) = operand {
+                stack.push(o);
+            }
+        }
+        AstExpr::Between {
+            expr, low, high, ..
+        } => {
+            stack.push(high);
+            stack.push(low);
+            stack.push(expr);
+        }
+        AstExpr::In { expr, target, .. } => {
+            if let ast::InTarget::List(list) = target {
+                for item in list {
+                    stack.push(item);
+                }
+            }
+            stack.push(expr);
+        }
+        AstExpr::Like { expr, pattern, .. } | AstExpr::ILike { expr, pattern, .. } => {
+            stack.push(pattern);
+            stack.push(expr);
+        }
+        AstExpr::Substring {
+            expr,
+            substring_from,
+            substring_for,
+            ..
+        } => {
+            if let Some(f) = substring_for {
+                stack.push(f);
+            }
+            if let Some(f) = substring_from {
+                stack.push(f);
+            }
+            stack.push(expr);
+        }
+        AstExpr::Trim {
+            expr,
+            trim_what,
+            trim_characters,
+            ..
+        } => {
+            if let Some(chars) = trim_characters {
+                for c in chars {
+                    stack.push(c);
+                }
+            }
+            if let Some(w) = trim_what {
+                stack.push(w);
+            }
+            stack.push(expr);
+        }
+        _ => {}
+    }
+}
+
+fn expr_contains_aggregate(root: &AstExpr) -> bool {
+    let mut stack = vec![root];
+    while let Some(expr) = stack.pop() {
+        match expr {
+            AstExpr::Function(f) => {
+                if f.over.is_none() {
+                    let name = normalize_object_name(&f.name).unwrap_or_default();
+                    if matches!(name.as_str(), "count" | "sum" | "avg" | "min" | "max") {
+                        return true;
+                    }
+                }
+                if let ast::FunctionArguments::List(list) = &f.args {
+                    for a in &list.args {
+                        match a {
+                            ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(e))
+                            | ast::FunctionArg::Named {
+                                arg: ast::FunctionArgExpr::Expr(e),
+                                ..
+                            } => stack.push(e),
+                            _ => {}
+                        }
+                    }
+                }
+                if let Some(ast::WindowType::WindowSpec(spec)) = &f.over {
+                    for p in &spec.partition_by {
+                        stack.push(p);
+                    }
+                    for o in &spec.order_by {
+                        stack.push(&o.expr);
+                    }
+                }
+            }
+            other => push_ast_expr_children(other, &mut stack),
+        }
+    }
+    false
+}
+
+fn expr_contains_window(root: &AstExpr) -> bool {
+    let mut stack = vec![root];
+    while let Some(expr) = stack.pop() {
+        match expr {
+            AstExpr::Function(f) => {
+                if f.over.is_some() {
                     return true;
                 }
+                if let ast::FunctionArguments::List(list) = &f.args {
+                    for a in &list.args {
+                        match a {
+                            ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(e))
+                            | ast::FunctionArg::Named {
+                                arg: ast::FunctionArgExpr::Expr(e),
+                                ..
+                            } => stack.push(e),
+                            _ => {}
+                        }
+                    }
+                }
             }
-            let args_have_agg = if let ast::FunctionArguments::List(list) = &f.args {
-                list.args.iter().any(|a| match a {
-                    ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(e))
-                    | ast::FunctionArg::Named {
-                        arg: ast::FunctionArgExpr::Expr(e),
-                        ..
-                    } => expr_contains_aggregate(e),
-                    _ => false,
-                })
-            } else {
-                false
-            };
-            let over_has_agg = match &f.over {
-                Some(ast::WindowType::WindowSpec(spec)) => {
-                    spec.partition_by.iter().any(expr_contains_aggregate)
-                        || spec
-                            .order_by
-                            .iter()
-                            .any(|o| expr_contains_aggregate(&o.expr))
-                }
-                _ => false,
-            };
-            args_have_agg || over_has_agg
+            other => push_ast_expr_children(other, &mut stack),
         }
-        AstExpr::Nested(e)
-        | AstExpr::UnaryOp { expr: e, .. }
-        | AstExpr::IsNull(e)
-        | AstExpr::IsNotNull(e)
-        | AstExpr::Cast { expr: e, .. } => expr_contains_aggregate(e),
-        AstExpr::BinaryOp { left, right, .. }
-        | AstExpr::IsDistinctFrom(left, right)
-        | AstExpr::IsNotDistinctFrom(left, right) => {
-            expr_contains_aggregate(left) || expr_contains_aggregate(right)
-        }
-        AstExpr::Case {
-            operand,
-            conditions,
-            else_result,
-            ..
-        } => {
-            operand.as_deref().is_some_and(expr_contains_aggregate)
-                || conditions.iter().any(|cw| {
-                    expr_contains_aggregate(&cw.condition) || expr_contains_aggregate(&cw.result)
-                })
-                || else_result.as_deref().is_some_and(expr_contains_aggregate)
-        }
-        AstExpr::Between {
-            expr, low, high, ..
-        } => {
-            expr_contains_aggregate(expr)
-                || expr_contains_aggregate(low)
-                || expr_contains_aggregate(high)
-        }
-        AstExpr::In { expr, target, .. } => {
-            expr_contains_aggregate(expr)
-                || match target {
-                    ast::InTarget::List(list) => list.iter().any(expr_contains_aggregate),
-                    _ => false,
-                }
-        }
-        _ => false,
     }
+    false
 }
 
-fn expr_contains_window(expr: &AstExpr) -> bool {
-    match expr {
-        AstExpr::Function(f) => {
-            if f.over.is_some() {
-                return true;
-            }
-            if let ast::FunctionArguments::List(list) = &f.args {
-                return list.args.iter().any(|a| match a {
-                    ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(e))
-                    | ast::FunctionArg::Named {
-                        arg: ast::FunctionArgExpr::Expr(e),
-                        ..
-                    } => expr_contains_window(e),
-                    _ => false,
-                });
-            }
-            false
-        }
-        AstExpr::Nested(e)
-        | AstExpr::UnaryOp { expr: e, .. }
-        | AstExpr::IsNull(e)
-        | AstExpr::IsNotNull(e)
-        | AstExpr::Cast { expr: e, .. } => expr_contains_window(e),
-        AstExpr::BinaryOp { left, right, .. }
-        | AstExpr::IsDistinctFrom(left, right)
-        | AstExpr::IsNotDistinctFrom(left, right) => {
-            expr_contains_window(left) || expr_contains_window(right)
-        }
-        AstExpr::Case {
-            operand,
-            conditions,
-            else_result,
-            ..
-        } => {
-            operand.as_deref().is_some_and(expr_contains_window)
-                || conditions.iter().any(|cw| {
-                    expr_contains_window(&cw.condition) || expr_contains_window(&cw.result)
-                })
-                || else_result.as_deref().is_some_and(expr_contains_window)
-        }
-        AstExpr::Between {
-            expr, low, high, ..
-        } => expr_contains_window(expr) || expr_contains_window(low) || expr_contains_window(high),
-        AstExpr::In { expr, target, .. } => {
-            expr_contains_window(expr)
-                || match target {
-                    ast::InTarget::List(list) => list.iter().any(expr_contains_window),
-                    _ => false,
+fn expr_contains_subquery(root: &AstExpr) -> bool {
+    let mut stack = vec![root];
+    while let Some(expr) = stack.pop() {
+        match expr {
+            AstExpr::Subquery(_) | AstExpr::Exists { .. } => return true,
+            AstExpr::In { expr, target, .. } => {
+                match target {
+                    ast::InTarget::Subquery(_) => return true,
+                    ast::InTarget::List(list) => {
+                        for item in list {
+                            stack.push(item);
+                        }
+                    }
+                    _ => {}
                 }
-        }
-        _ => false,
-    }
-}
-
-fn expr_contains_subquery(expr: &AstExpr) -> bool {
-    match expr {
-        AstExpr::Subquery(_) | AstExpr::Exists { .. } => true,
-        AstExpr::In { expr, target, .. } => {
-            expr_contains_subquery(expr)
-                || match target {
-                    ast::InTarget::Subquery(_) => true,
-                    ast::InTarget::List(list) => list.iter().any(expr_contains_subquery),
-                    _ => false,
-                }
-        }
-        AstExpr::Nested(e)
-        | AstExpr::UnaryOp { expr: e, .. }
-        | AstExpr::IsNull(e)
-        | AstExpr::IsNotNull(e)
-        | AstExpr::Cast { expr: e, .. } => expr_contains_subquery(e),
-        AstExpr::BinaryOp { left, right, .. }
-        | AstExpr::IsDistinctFrom(left, right)
-        | AstExpr::IsNotDistinctFrom(left, right) => {
-            expr_contains_subquery(left) || expr_contains_subquery(right)
-        }
-        AstExpr::Case {
-            operand,
-            conditions,
-            else_result,
-            ..
-        } => {
-            operand.as_deref().is_some_and(expr_contains_subquery)
-                || conditions.iter().any(|cw| {
-                    expr_contains_subquery(&cw.condition) || expr_contains_subquery(&cw.result)
-                })
-                || else_result.as_deref().is_some_and(expr_contains_subquery)
-        }
-        AstExpr::Between {
-            expr, low, high, ..
-        } => {
-            expr_contains_subquery(expr)
-                || expr_contains_subquery(low)
-                || expr_contains_subquery(high)
-        }
-        AstExpr::Function(f) => {
-            if let ast::FunctionArguments::List(list) = &f.args {
-                list.args.iter().any(|a| match a {
-                    ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(e))
-                    | ast::FunctionArg::Named {
-                        arg: ast::FunctionArgExpr::Expr(e),
-                        ..
-                    } => expr_contains_subquery(e),
-                    _ => false,
-                })
-            } else {
-                false
+                stack.push(expr);
             }
+            AstExpr::Function(f) => {
+                if let ast::FunctionArguments::List(list) = &f.args {
+                    for a in &list.args {
+                        match a {
+                            ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(e))
+                            | ast::FunctionArg::Named {
+                                arg: ast::FunctionArgExpr::Expr(e),
+                                ..
+                            } => stack.push(e),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            other => push_ast_expr_children(other, &mut stack),
         }
-        _ => false,
     }
+    false
 }
 
 fn try_bind_aggregate(
@@ -4320,11 +4915,188 @@ fn bind_window_function_post_agg(
     })))
 }
 
+const MAX_EXPR_DEPTH: usize = 128;
+const MAX_EXPR_NODES: usize = 8192;
+
+/// Iteratively validate AST expression nesting depth and total node complexity before
+/// binding so adversarial queries return `Err(Error::SqlPlan)` instead of overflowing the stack.
+///
+/// Flat chains of the same `AND` / `OR` operator do not increment nesting depth (they are
+/// unwound iteratively and folded into balanced trees), while all other nesting increments depth.
+fn check_ast_expr_budget(root: &AstExpr) -> Result<()> {
+    let mut stack: Vec<(&AstExpr, usize)> = vec![(root, 0)];
+    let mut node_count: usize = 0;
+
+    while let Some((expr, depth)) = stack.pop() {
+        node_count += 1;
+        if node_count > MAX_EXPR_NODES {
+            return Err(Error::SqlPlan(
+                "expression complexity limit exceeded".into(),
+            ));
+        }
+        if depth > MAX_EXPR_DEPTH {
+            return Err(Error::SqlPlan("expression nesting too deep".into()));
+        }
+
+        match expr {
+            AstExpr::BinaryOp { left, op, right }
+                if matches!(op, ast::BinaryOperator::And | ast::BinaryOperator::Or) =>
+            {
+                let left_depth = if matches!(
+                    left.as_ref(),
+                    AstExpr::BinaryOp { op: lop, .. } if lop == op
+                ) {
+                    depth
+                } else {
+                    depth + 1
+                };
+                let right_depth = if matches!(
+                    right.as_ref(),
+                    AstExpr::BinaryOp { op: rop, .. } if rop == op
+                ) {
+                    depth
+                } else {
+                    depth + 1
+                };
+                stack.push((right, right_depth));
+                stack.push((left, left_depth));
+            }
+            AstExpr::BinaryOp { left, right, .. }
+            | AstExpr::IsDistinctFrom(left, right)
+            | AstExpr::IsNotDistinctFrom(left, right) => {
+                stack.push((right, depth + 1));
+                stack.push((left, depth + 1));
+            }
+            AstExpr::Nested(inner)
+            | AstExpr::UnaryOp { expr: inner, .. }
+            | AstExpr::IsNull(inner)
+            | AstExpr::IsNotNull(inner)
+            | AstExpr::Cast { expr: inner, .. } => {
+                stack.push((inner, depth + 1));
+            }
+            AstExpr::Between {
+                expr, low, high, ..
+            } => {
+                stack.push((high, depth + 1));
+                stack.push((low, depth + 1));
+                stack.push((expr, depth + 1));
+            }
+            AstExpr::In { expr, target, .. } => {
+                if let ast::InTarget::List(list) = target {
+                    for item in list {
+                        stack.push((item, depth + 1));
+                    }
+                }
+                stack.push((expr, depth + 1));
+            }
+            AstExpr::Like { expr, pattern, .. } | AstExpr::ILike { expr, pattern, .. } => {
+                stack.push((pattern, depth + 1));
+                stack.push((expr, depth + 1));
+            }
+            AstExpr::Case {
+                operand,
+                conditions,
+                else_result,
+                ..
+            } => {
+                if let Some(el) = else_result {
+                    stack.push((el, depth + 1));
+                }
+                for cw in conditions {
+                    stack.push((&cw.result, depth + 1));
+                    stack.push((&cw.condition, depth + 1));
+                }
+                if let Some(op) = operand {
+                    stack.push((op, depth + 1));
+                }
+            }
+            AstExpr::Substring {
+                expr,
+                substring_from,
+                substring_for,
+                ..
+            } => {
+                if let Some(f) = substring_for {
+                    stack.push((f, depth + 1));
+                }
+                if let Some(f) = substring_from {
+                    stack.push((f, depth + 1));
+                }
+                stack.push((expr, depth + 1));
+            }
+            AstExpr::Trim {
+                expr,
+                trim_what,
+                trim_characters,
+                ..
+            } => {
+                if let Some(chars) = trim_characters {
+                    for c in chars {
+                        stack.push((c, depth + 1));
+                    }
+                }
+                if let Some(w) = trim_what {
+                    stack.push((w, depth + 1));
+                }
+                stack.push((expr, depth + 1));
+            }
+            AstExpr::Function(f) => {
+                if let ast::FunctionArguments::List(list) = &f.args {
+                    for arg in &list.args {
+                        match arg {
+                            ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(e))
+                            | ast::FunctionArg::Named {
+                                arg: ast::FunctionArgExpr::Expr(e),
+                                ..
+                            } => stack.push((e, depth + 1)),
+                            _ => {}
+                        }
+                    }
+                }
+                if let Some(ast::WindowType::WindowSpec(spec)) = &f.over {
+                    for p in &spec.partition_by {
+                        stack.push((p, depth + 1));
+                    }
+                    for o in &spec.order_by {
+                        stack.push((&o.expr, depth + 1));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Ok(())
+}
+
+/// Iteratively collect all contiguous operands of an `AstExpr::BinaryOp` with `target`
+/// (`And` / `Or`) in exact left-to-right order.
+fn collect_ast_chain<'a>(
+    left: &'a AstExpr,
+    right: &'a AstExpr,
+    target: &ast::BinaryOperator,
+) -> Vec<&'a AstExpr> {
+    let mut out = Vec::new();
+    let mut stack = vec![right, left];
+    while let Some(cur) = stack.pop() {
+        if let AstExpr::BinaryOp { left, op, right } = cur
+            && op == target
+        {
+            stack.push(right);
+            stack.push(left);
+        } else {
+            out.push(cur);
+        }
+    }
+    out
+}
+
 fn bind_expr_no_scope(expr: &AstExpr) -> Result<BoundExpr> {
     bind_scalar_expr(expr, &Scope::empty())
 }
 
 fn bind_scalar_expr(expr: &AstExpr, scope: &Scope<'_>) -> Result<BoundExpr> {
+    check_ast_expr_budget(expr)?;
     let mut no_ctx = None;
     let hir = bind_hir_expr_inner(&mut no_ctx, expr, scope, &[], ExprFlags::SCALAR_ONLY)?;
     hir.to_bound_expr()
@@ -4337,6 +5109,7 @@ fn bind_hir_expr(
     outer_scopes: &[&Scope<'_>],
     flags: ExprFlags,
 ) -> Result<HirExpr> {
+    check_ast_expr_budget(expr)?;
     let mut opt_ctx = Some(ctx);
     bind_hir_expr_inner(&mut opt_ctx, expr, scope, outer_scopes, flags)
 }
@@ -4390,6 +5163,19 @@ fn bind_hir_expr_inner(
             op: map_unary_op(op)?,
             expr: Box::new(bind_hir_expr_inner(ctx, expr, scope, outer_scopes, flags)?),
         }),
+        AstExpr::BinaryOp {
+            left,
+            op: op @ (ast::BinaryOperator::And | ast::BinaryOperator::Or),
+            right,
+        } => {
+            let mapped = map_binary_op(op)?;
+            let chain = collect_ast_chain(left, right, op);
+            let mut bound_items = Vec::with_capacity(chain.len());
+            for item in chain {
+                bound_items.push(bind_hir_expr_inner(ctx, item, scope, outer_scopes, flags)?);
+            }
+            Ok(fold_balanced_hir(bound_items, mapped))
+        }
         AstExpr::BinaryOp { left, op, right } => Ok(HirExpr::Binary {
             left: Box::new(bind_hir_expr_inner(ctx, left, scope, outer_scopes, flags)?),
             op: map_binary_op(op)?,
@@ -4450,9 +5236,10 @@ fn bind_hir_expr_inner(
             }
             ast::InTarget::Subquery(sub) => {
                 if !flags.allow_subqueries {
-                    return Err(Error::SqlPlan(
-                        "IN (subquery) is not allowed in this clause".into(),
-                    ));
+                    return Err(Error::SqlPlan(format!(
+                        "IN (subquery) is not allowed in {}",
+                        flags.subquery_context
+                    )));
                 }
                 let lhs = bind_hir_expr_inner(ctx, expr, scope, outer_scopes, flags)?;
                 let binder_ctx = ctx
@@ -4477,9 +5264,10 @@ fn bind_hir_expr_inner(
         },
         AstExpr::Exists { subquery, negated } => {
             if !flags.allow_subqueries {
-                return Err(Error::SqlPlan(
-                    "EXISTS (subquery) is not allowed in this clause".into(),
-                ));
+                return Err(Error::SqlPlan(format!(
+                    "EXISTS (subquery) is not allowed in {}",
+                    flags.subquery_context
+                )));
             }
             let binder_ctx = ctx
                 .as_deref_mut()
@@ -4494,9 +5282,10 @@ fn bind_hir_expr_inner(
         }
         AstExpr::Subquery(sub) => {
             if !flags.allow_subqueries {
-                return Err(Error::SqlPlan(
-                    "scalar subquery is not allowed in this clause".into(),
-                ));
+                return Err(Error::SqlPlan(format!(
+                    "scalar subquery is not allowed in {}",
+                    flags.subquery_context
+                )));
             }
             let binder_ctx = ctx
                 .as_deref_mut()
@@ -4677,6 +5466,9 @@ fn decode_hex_bytes(hex: &str) -> Result<Vec<u8>> {
         .strip_prefix("0x")
         .or_else(|| hex.strip_prefix("0X"))
         .unwrap_or(hex);
+    if !s.is_ascii() {
+        return Err(Error::SqlParse(format!("invalid hex literal '{hex}'")));
+    }
     if !s.len().is_multiple_of(2) {
         return Err(Error::SqlParse(format!(
             "hex literal '{hex}' must have an even number of digits"
@@ -4684,7 +5476,8 @@ fn decode_hex_bytes(hex: &str) -> Result<Vec<u8>> {
     }
     let mut out = Vec::with_capacity(s.len() / 2);
     for pair in s.as_bytes().chunks_exact(2) {
-        let pair_str = std::str::from_utf8(pair).unwrap();
+        let pair_str = std::str::from_utf8(pair)
+            .map_err(|_| Error::SqlParse(format!("invalid hex literal '{hex}'")))?;
         let b = u8::from_str_radix(pair_str, 16)
             .map_err(|_| Error::SqlParse(format!("invalid hex literal '{hex}'")))?;
         out.push(b);
@@ -4786,6 +5579,17 @@ fn default_expr_name(expr: &AstExpr) -> String {
             .map(normalize_ident)
             .unwrap_or_else(|| expr.to_string()),
         AstExpr::Function(f) => normalize_object_name(&f.name).unwrap_or_else(|_| "func".into()),
+        AstExpr::BinaryOp {
+            left,
+            op: op @ (ast::BinaryOperator::And | ast::BinaryOperator::Or),
+            right,
+        } => {
+            let parts: Vec<String> = collect_ast_chain(left, right, op)
+                .into_iter()
+                .map(ToString::to_string)
+                .collect();
+            parts.join(&format!(" {op} "))
+        }
         other => other.to_string(),
     }
 }

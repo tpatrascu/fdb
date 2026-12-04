@@ -406,4 +406,336 @@ mod tests {
         assert_eq!(idx.index_name, "users_pkey");
         assert_eq!(idx.eq_prefix.len(), 1);
     }
+
+    #[test]
+    fn extracts_row_id_lower_upper_and_exact_equality_skips_secondary_index() {
+        let mut provider = StaticStatsProvider::default();
+        provider.tables.insert(
+            TableId(1),
+            TableStats {
+                est_rows: 1000.0,
+                avg_row_bytes: 16,
+                indexes: vec![IndexDef {
+                    index_id: IndexId(1),
+                    table_id: TableId(1),
+                    name: "idx_a".into(),
+                    column_indices: vec![0],
+                    unique: false,
+                    is_primary: false,
+                }],
+                col_types: vec![DataType::Int64],
+                col_nullable: vec![false],
+            },
+        );
+
+        // Case A: `_row_id >= 10 AND _row_id < 50` (testing flipped `10 <= _row_id` as well)
+        let mut g = PlanGraph::new();
+        let c_a = g.mint_col("a", DataType::Int64, false);
+        let c_rid = g.mint_col("_row_id", DataType::UInt64, false);
+        let scan = g.add_node(RelNode::Scan {
+            table_id: TableId(1),
+            table_name: "t".into(),
+            schema_version: 1,
+            cols: vec![(TableColRef::User(0), c_a), (TableColRef::RowId, c_rid)],
+            row_id_range: None,
+            pushed_filters: vec![
+                MirExpr::Binary {
+                    left: Box::new(MirExpr::Literal(Value::Int64(10))),
+                    op: BinaryOp::Le,
+                    right: Box::new(MirExpr::Col(c_rid)),
+                },
+                MirExpr::Binary {
+                    left: Box::new(MirExpr::Col(c_rid)),
+                    op: BinaryOp::Lt,
+                    right: Box::new(MirExpr::Literal(Value::Int64(50))),
+                },
+            ],
+            index_hint: None,
+        });
+        g.root = scan;
+        g.output_cols = vec![c_a];
+
+        extract_access_paths(&mut g, &provider);
+        let RelNode::Scan {
+            row_id_range,
+            index_hint,
+            ..
+        } = g.node(scan)
+        else {
+            unreachable!()
+        };
+        let rr = row_id_range
+            .as_ref()
+            .expect("expected both lower and upper row_id bounds");
+        assert_eq!(rr.lower, Some((MirExpr::Literal(Value::Int64(10)), true)));
+        assert_eq!(rr.upper, Some((MirExpr::Literal(Value::Int64(50)), false)));
+        assert!(index_hint.is_none());
+
+        // Case B: `_row_id = 7 AND a = 1` sets inclusive [7, 7] bounds AND skips secondary index.
+        let mut g2 = PlanGraph::new();
+        let c_a2 = g2.mint_col("a", DataType::Int64, false);
+        let c_rid2 = g2.mint_col("_row_id", DataType::UInt64, false);
+        let scan2 = g2.add_node(RelNode::Scan {
+            table_id: TableId(1),
+            table_name: "t".into(),
+            schema_version: 1,
+            cols: vec![(TableColRef::User(0), c_a2), (TableColRef::RowId, c_rid2)],
+            row_id_range: None,
+            pushed_filters: vec![
+                MirExpr::Binary {
+                    left: Box::new(MirExpr::Col(c_rid2)),
+                    op: BinaryOp::Eq,
+                    right: Box::new(MirExpr::Literal(Value::Int64(7))),
+                },
+                MirExpr::Binary {
+                    left: Box::new(MirExpr::Col(c_a2)),
+                    op: BinaryOp::Eq,
+                    right: Box::new(MirExpr::Literal(Value::Int64(1))),
+                },
+            ],
+            index_hint: None,
+        });
+        g2.root = scan2;
+        g2.output_cols = vec![c_a2];
+
+        extract_access_paths(&mut g2, &provider);
+        let RelNode::Scan {
+            row_id_range: rr2,
+            index_hint: ih2,
+            ..
+        } = g2.node(scan2)
+        else {
+            unreachable!()
+        };
+        let rr2 = rr2.as_ref().expect("expected _row_id equality bounds");
+        assert_eq!(rr2.lower, Some((MirExpr::Literal(Value::Int64(7)), true)));
+        assert_eq!(rr2.upper, Some((MirExpr::Literal(Value::Int64(7)), true)));
+        assert!(
+            ih2.is_none(),
+            "exact _row_id point lookup must suppress secondary index hint"
+        );
+    }
+
+    #[test]
+    fn extracts_composite_index_prefix_eq_range_and_handles_is_null_prefix_safely() {
+        let mut provider = StaticStatsProvider::default();
+        provider.tables.insert(
+            TableId(1),
+            TableStats {
+                est_rows: 10_000.0,
+                avg_row_bytes: 24,
+                indexes: vec![IndexDef {
+                    index_id: IndexId(10),
+                    table_id: TableId(1),
+                    name: "idx_ab".into(),
+                    column_indices: vec![0, 1],
+                    unique: false,
+                    is_primary: false,
+                }],
+                col_types: vec![DataType::Int64, DataType::Int64],
+                col_nullable: vec![true, true],
+            },
+        );
+
+        // Case A: `a = 1 AND b > 5 AND b <= 20` -> eq_prefix=[1], range_lower=(5, false), range_upper=(20, true)
+        {
+            let mut g = PlanGraph::new();
+            let c_a = g.mint_col("a", DataType::Int64, true);
+            let c_b = g.mint_col("b", DataType::Int64, true);
+            let scan = g.add_node(RelNode::Scan {
+                table_id: TableId(1),
+                table_name: "t".into(),
+                schema_version: 1,
+                cols: vec![(TableColRef::User(0), c_a), (TableColRef::User(1), c_b)],
+                row_id_range: None,
+                pushed_filters: vec![
+                    MirExpr::Binary {
+                        left: Box::new(MirExpr::Col(c_a)),
+                        op: BinaryOp::Eq,
+                        right: Box::new(MirExpr::Literal(Value::Int64(1))),
+                    },
+                    MirExpr::Binary {
+                        left: Box::new(MirExpr::Col(c_b)),
+                        op: BinaryOp::Gt,
+                        right: Box::new(MirExpr::Literal(Value::Int64(5))),
+                    },
+                    MirExpr::Binary {
+                        left: Box::new(MirExpr::Col(c_b)),
+                        op: BinaryOp::Le,
+                        right: Box::new(MirExpr::Literal(Value::Int64(20))),
+                    },
+                ],
+                index_hint: None,
+            });
+            g.root = scan;
+            g.output_cols = vec![c_a, c_b];
+
+            extract_access_paths(&mut g, &provider);
+            let RelNode::Scan { index_hint, .. } = g.node(scan) else {
+                unreachable!()
+            };
+            let idx = index_hint.as_ref().expect("should choose composite idx_ab");
+            assert_eq!(idx.index_name, "idx_ab");
+            assert_eq!(idx.eq_prefix, vec![MirExpr::Literal(Value::Int64(1))]);
+            assert_eq!(
+                idx.range_lower,
+                Some((MirExpr::Literal(Value::Int64(5)), false))
+            );
+            assert_eq!(
+                idx.range_upper,
+                Some((MirExpr::Literal(Value::Int64(20)), true))
+            );
+            assert_eq!(idx.key_col_types, vec![DataType::Int64, DataType::Int64]);
+        }
+
+        // Case B: `a IS NULL AND b = 5` must NOT produce an `eq_prefix` on `a` (since IndexScan
+        // uses non-null SQL equality semantics via `coerce_index_eq_value`, falling back to table scan).
+        {
+            let mut g = PlanGraph::new();
+            let c_a = g.mint_col("a", DataType::Int64, true);
+            let c_b = g.mint_col("b", DataType::Int64, true);
+            let scan = g.add_node(RelNode::Scan {
+                table_id: TableId(1),
+                table_name: "t".into(),
+                schema_version: 1,
+                cols: vec![(TableColRef::User(0), c_a), (TableColRef::User(1), c_b)],
+                row_id_range: None,
+                pushed_filters: vec![
+                    MirExpr::IsNull(Box::new(MirExpr::Col(c_a))),
+                    MirExpr::Binary {
+                        left: Box::new(MirExpr::Col(c_b)),
+                        op: BinaryOp::Eq,
+                        right: Box::new(MirExpr::Literal(Value::Int64(5))),
+                    },
+                ],
+                index_hint: None,
+            });
+            g.root = scan;
+            g.output_cols = vec![c_a, c_b];
+
+            extract_access_paths(&mut g, &provider);
+            let RelNode::Scan { index_hint, .. } = g.node(scan) else {
+                unreachable!()
+            };
+            assert!(
+                index_hint.is_none(),
+                "IS NULL on leading index column must not emit an equality-prefix IndexScan"
+            );
+        }
+
+        // Case C: `a = 1 AND b IS NULL` uses `a = 1` prefix only, leaving `b IS NULL` as residual.
+        {
+            let mut g = PlanGraph::new();
+            let c_a = g.mint_col("a", DataType::Int64, true);
+            let c_b = g.mint_col("b", DataType::Int64, true);
+            let scan = g.add_node(RelNode::Scan {
+                table_id: TableId(1),
+                table_name: "t".into(),
+                schema_version: 1,
+                cols: vec![(TableColRef::User(0), c_a), (TableColRef::User(1), c_b)],
+                row_id_range: None,
+                pushed_filters: vec![
+                    MirExpr::Binary {
+                        left: Box::new(MirExpr::Col(c_a)),
+                        op: BinaryOp::Eq,
+                        right: Box::new(MirExpr::Literal(Value::Int64(1))),
+                    },
+                    MirExpr::IsNull(Box::new(MirExpr::Col(c_b))),
+                ],
+                index_hint: None,
+            });
+            g.root = scan;
+            g.output_cols = vec![c_a, c_b];
+
+            extract_access_paths(&mut g, &provider);
+            let RelNode::Scan { index_hint, .. } = g.node(scan) else {
+                unreachable!()
+            };
+            let idx = index_hint
+                .as_ref()
+                .expect("should match leading prefix a = 1");
+            assert_eq!(idx.index_name, "idx_ab");
+            assert_eq!(idx.eq_prefix, vec![MirExpr::Literal(Value::Int64(1))]);
+            assert!(idx.range_lower.is_none());
+            assert!(idx.range_upper.is_none());
+        }
+    }
+
+    #[test]
+    fn prefers_unique_pk_lookup_over_non_unique_composite_secondary_index() {
+        let mut g = PlanGraph::new();
+        let c_id = g.mint_col("id", DataType::Int64, false);
+        let c_a = g.mint_col("a", DataType::Int64, false);
+        let c_b = g.mint_col("b", DataType::Int64, false);
+        let scan = g.add_node(RelNode::Scan {
+            table_id: TableId(1),
+            table_name: "items".into(),
+            schema_version: 1,
+            cols: vec![
+                (TableColRef::User(0), c_id),
+                (TableColRef::User(1), c_a),
+                (TableColRef::User(2), c_b),
+            ],
+            row_id_range: None,
+            pushed_filters: vec![
+                MirExpr::Binary {
+                    left: Box::new(MirExpr::Col(c_id)),
+                    op: BinaryOp::Eq,
+                    right: Box::new(MirExpr::Literal(Value::Int64(42))),
+                },
+                MirExpr::Binary {
+                    left: Box::new(MirExpr::Col(c_a)),
+                    op: BinaryOp::Eq,
+                    right: Box::new(MirExpr::Literal(Value::Int64(1))),
+                },
+                MirExpr::Binary {
+                    left: Box::new(MirExpr::Col(c_b)),
+                    op: BinaryOp::Eq,
+                    right: Box::new(MirExpr::Literal(Value::Int64(2))),
+                },
+            ],
+            index_hint: None,
+        });
+        g.root = scan;
+        g.output_cols = vec![c_id];
+
+        let mut provider = StaticStatsProvider::default();
+        provider.tables.insert(
+            TableId(1),
+            TableStats {
+                est_rows: 10_000.0,
+                avg_row_bytes: 24,
+                indexes: vec![
+                    // Put non-unique 2-column index FIRST to ensure scoring (not ordering) selects PK.
+                    IndexDef {
+                        index_id: IndexId(1),
+                        table_id: TableId(1),
+                        name: "idx_ab".into(),
+                        column_indices: vec![1, 2],
+                        unique: false,
+                        is_primary: false,
+                    },
+                    IndexDef {
+                        index_id: IndexId(2),
+                        table_id: TableId(1),
+                        name: "items_pkey".into(),
+                        column_indices: vec![0],
+                        unique: true,
+                        is_primary: true,
+                    },
+                ],
+                col_types: vec![DataType::Int64, DataType::Int64, DataType::Int64],
+                col_nullable: vec![false, false, false],
+            },
+        );
+
+        extract_access_paths(&mut g, &provider);
+        let RelNode::Scan { index_hint, .. } = g.node(scan) else {
+            unreachable!()
+        };
+        let idx = index_hint.as_ref().expect("should select items_pkey");
+        assert_eq!(idx.index_name, "items_pkey");
+        assert!(idx.is_unique);
+        assert_eq!(idx.eq_prefix, vec![MirExpr::Literal(Value::Int64(42))]);
+    }
 }

@@ -8,7 +8,9 @@ use std::fmt::{self, Write as _};
 
 use crate::error::{Error, Result};
 use crate::sql::binder::{AggKind, JoinKind, WindowFrameSpec, WindowFuncKind};
-use crate::sql::expr::{BinaryOp, BoundExpr, ScalarFunc, UnaryOp};
+use crate::sql::expr::{
+    BinaryOp, BoundExpr, ScalarFunc, UnaryOp, collect_bound_chain, fold_balanced_bound,
+};
 use crate::sql::types::{format_value, promote_numeric_type, value_data_type};
 use crate::types::{DataType, IndexId, TableId, Value};
 
@@ -105,6 +107,51 @@ pub enum MirExpr {
     },
 }
 
+/// Iteratively collect all contiguous operands of a `BinaryOp::And` or `BinaryOp::Or` tree
+/// in exact left-to-right order.
+pub(crate) fn collect_mir_chain<'a>(
+    left: &'a MirExpr,
+    right: &'a MirExpr,
+    target: BinaryOp,
+) -> Vec<&'a MirExpr> {
+    let mut out = Vec::new();
+    let mut stack = vec![right, left];
+    while let Some(cur) = stack.pop() {
+        if let MirExpr::Binary { left, op, right } = cur
+            && *op == target
+        {
+            stack.push(right);
+            stack.push(left);
+        } else {
+            out.push(cur);
+        }
+    }
+    out
+}
+
+/// Fold a non-empty list of `MirExpr`s into a balanced binary tree of `op` nodes
+/// (height `ceil(log2(N))`), preserving exact left-to-right leaf order with zero recursion.
+pub(crate) fn fold_balanced_mir(mut items: Vec<MirExpr>, op: BinaryOp) -> MirExpr {
+    debug_assert!(!items.is_empty());
+    while items.len() > 1 {
+        let mut next = Vec::with_capacity(items.len().div_ceil(2));
+        let mut iter = items.into_iter();
+        while let Some(left) = iter.next() {
+            if let Some(right) = iter.next() {
+                next.push(MirExpr::Binary {
+                    left: Box::new(left),
+                    op,
+                    right: Box::new(right),
+                });
+            } else {
+                next.push(left);
+            }
+        }
+        items = next;
+    }
+    items.pop().unwrap()
+}
+
 impl MirExpr {
     pub fn collect_cols(&self, out: &mut BTreeSet<ColId>) {
         match self {
@@ -116,6 +163,15 @@ impl MirExpr {
             | MirExpr::IsNull(expr)
             | MirExpr::IsNotNull(expr)
             | MirExpr::Cast { expr, .. } => expr.collect_cols(out),
+            MirExpr::Binary {
+                left,
+                op: op @ (BinaryOp::And | BinaryOp::Or),
+                right,
+            } => {
+                for item in collect_mir_chain(left, right, *op) {
+                    item.collect_cols(out);
+                }
+            }
             MirExpr::Binary { left, right, .. } => {
                 left.collect_cols(out);
                 right.collect_cols(out);
@@ -169,6 +225,13 @@ impl MirExpr {
             | MirExpr::IsNull(expr)
             | MirExpr::IsNotNull(expr)
             | MirExpr::Cast { expr, .. } => expr.has_params(),
+            MirExpr::Binary {
+                left,
+                op: op @ (BinaryOp::And | BinaryOp::Or),
+                right,
+            } => collect_mir_chain(left, right, *op)
+                .into_iter()
+                .any(MirExpr::has_params),
             MirExpr::Binary { left, right, .. } => left.has_params() || right.has_params(),
             MirExpr::Between {
                 expr, low, high, ..
@@ -269,6 +332,17 @@ impl MirExpr {
                 op: *op,
                 expr: Box::new(expr.remap_cols(map)),
             },
+            MirExpr::Binary {
+                left,
+                op: op @ (BinaryOp::And | BinaryOp::Or),
+                right,
+            } => {
+                let items = collect_mir_chain(left, right, *op)
+                    .into_iter()
+                    .map(|e| e.remap_cols(map))
+                    .collect();
+                fold_balanced_mir(items, *op)
+            }
             MirExpr::Binary { left, op, right } => MirExpr::Binary {
                 left: Box::new(left.remap_cols(map)),
                 op: *op,
@@ -339,6 +413,17 @@ impl MirExpr {
                 op: *op,
                 expr: Box::new(expr.substitute(map)),
             },
+            MirExpr::Binary {
+                left,
+                op: op @ (BinaryOp::And | BinaryOp::Or),
+                right,
+            } => {
+                let items = collect_mir_chain(left, right, *op)
+                    .into_iter()
+                    .map(|e| e.substitute(map))
+                    .collect();
+                fold_balanced_mir(items, *op)
+            }
             MirExpr::Binary { left, op, right } => MirExpr::Binary {
                 left: Box::new(left.substitute(map)),
                 op: *op,
@@ -426,6 +511,18 @@ impl MirExpr {
                 op: *op,
                 expr: Box::new(expr.to_bound_expr(col_slots, cols)?),
             },
+            MirExpr::Binary {
+                left,
+                op: op @ (BinaryOp::And | BinaryOp::Or),
+                right,
+            } => {
+                let chain = collect_mir_chain(left, right, *op);
+                let mut bound = Vec::with_capacity(chain.len());
+                for item in chain {
+                    bound.push(item.to_bound_expr(col_slots, cols)?);
+                }
+                fold_balanced_bound(bound, *op)
+            }
             MirExpr::Binary { left, op, right } => BoundExpr::Binary {
                 left: Box::new(left.to_bound_expr(col_slots, cols)?),
                 op: *op,
@@ -528,6 +625,18 @@ impl MirExpr {
                 op: *op,
                 expr: Box::new(Self::from_bound_expr_no_cols(expr)?),
             },
+            BoundExpr::Binary {
+                left,
+                op: op @ (BinaryOp::And | BinaryOp::Or),
+                right,
+            } => {
+                let chain = collect_bound_chain(left, right, *op);
+                let mut mirs = Vec::with_capacity(chain.len());
+                for item in chain {
+                    mirs.push(Self::from_bound_expr_no_cols(item)?);
+                }
+                fold_balanced_mir(mirs, *op)
+            }
             BoundExpr::Binary { left, op, right } => MirExpr::Binary {
                 left: Box::new(Self::from_bound_expr_no_cols(left)?),
                 op: *op,
@@ -619,37 +728,28 @@ impl MirExpr {
 
     pub fn split_conjuncts(expr: MirExpr) -> Vec<MirExpr> {
         let mut out = Vec::new();
-        fn rec(e: MirExpr, out: &mut Vec<MirExpr>) {
+        let mut stack = vec![expr];
+        while let Some(e) = stack.pop() {
             if let MirExpr::Binary {
                 left,
                 op: BinaryOp::And,
                 right,
             } = e
             {
-                rec(*left, out);
-                rec(*right, out);
+                stack.push(*right);
+                stack.push(*left);
             } else {
                 out.push(e);
             }
         }
-        rec(expr, &mut out);
         out
     }
 
-    pub fn combine_conjuncts(mut exprs: Vec<MirExpr>) -> Option<MirExpr> {
+    pub fn combine_conjuncts(exprs: Vec<MirExpr>) -> Option<MirExpr> {
         if exprs.is_empty() {
             return None;
         }
-        let mut iter = exprs.drain(..);
-        let mut acc = iter.next().unwrap();
-        for e in iter {
-            acc = MirExpr::Binary {
-                left: Box::new(acc),
-                op: BinaryOp::And,
-                right: Box::new(e),
-            };
-        }
-        Some(acc)
+        Some(fold_balanced_mir(exprs, BinaryOp::And))
     }
 
     pub fn fmt_with_cols(&self, cols: &[ColInfo]) -> String {
@@ -673,6 +773,22 @@ impl MirExpr {
                     UnaryOp::Pos => format!("+({e})"),
                     UnaryOp::Not => format!("NOT ({e})"),
                 }
+            }
+            MirExpr::Binary {
+                left,
+                op: op @ (BinaryOp::And | BinaryOp::Or),
+                right,
+            } => {
+                let sym = match op {
+                    BinaryOp::And => "AND",
+                    BinaryOp::Or => "OR",
+                    _ => unreachable!(),
+                };
+                let parts: Vec<String> = collect_mir_chain(left, right, *op)
+                    .into_iter()
+                    .map(|e| e.fmt_with_cols(cols))
+                    .collect();
+                format!("({})", parts.join(&format!(" {sym} ")))
             }
             MirExpr::Binary { left, op, right } => {
                 let sym = match op {

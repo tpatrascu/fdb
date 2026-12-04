@@ -100,8 +100,9 @@ impl SqlSession {
         Ok(statement)
     }
 
-    /// Parse, bind, and plan a SQL statement using only decorrelation (no rewrite/join-order
-    /// optimizations), for equivalence testing against [`Self::prepare`].
+    /// Internal testing hook: parse, bind, and plan a SQL statement using only decorrelation
+    /// (no rewrite/join-order optimizations), for equivalence testing against [`Self::prepare`].
+    #[doc(hidden)]
     pub fn prepare_unoptimized(&self, sql: &str) -> Result<PreparedStatement> {
         let bound = parse_and_bind(&self.db, sql)?;
         let mut statement = plan_statement_unoptimized(&self.db, bound)?;

@@ -184,8 +184,10 @@ fn unnest_apply(
         .zip(d_cols.iter().copied())
         .collect();
 
-    let (unnested_inner, cur_d_cols, unnested_inner_cols) =
-        push_dependent_join(graph, d_node, &d_cols, &corr_map, inner)?;
+    let mut memo = DependentJoinMemo::new();
+    let (unnested_inner, cur_d_cols, unnested_inner_cols, inner_remap) = push_dependent_join(
+        graph, &schemas, d_node, &d_cols, &corr_map, inner, &mut memo,
+    )?;
 
     let eq_keys: Vec<JoinEqKey> = correlated_cols
         .iter()
@@ -265,7 +267,16 @@ fn unnest_apply(
             // `eq_keys` match the correlated domain key (IS NOT DISTINCT FROM);
             // `residual` evaluates the 3-valued IN predicate (or empty for EXISTS) over
             // only the right rows matching the correlation key!
-            let residual = predicate.into_iter().collect();
+            let residual = predicate
+                .map(|p| {
+                    if inner_remap.is_empty() {
+                        p
+                    } else {
+                        p.remap_cols(&inner_remap)
+                    }
+                })
+                .into_iter()
+                .collect();
             graph.add_node(RelNode::Join {
                 left: outer,
                 right: unnested_inner,
@@ -424,18 +435,91 @@ fn clone_domain_ref(
     (proj, fresh)
 }
 
+type DependentJoinMemo = BTreeMap<NodeId, (NodeId, Vec<ColId>, Vec<ColId>)>;
+type DependentJoinResult = (NodeId, Vec<ColId>, Vec<ColId>, BTreeMap<ColId, ColId>);
+
+fn build_local_map(
+    corr_map: &BTreeMap<ColId, ColId>,
+    cur_d: &[ColId],
+    child_remap: &BTreeMap<ColId, ColId>,
+) -> BTreeMap<ColId, ColId> {
+    let mut map: BTreeMap<ColId, ColId> = corr_map
+        .keys()
+        .copied()
+        .zip(cur_d.iter().copied())
+        .collect();
+    for (&old, &new) in child_remap {
+        map.insert(old, new);
+    }
+    map
+}
+
+fn expr_uses_any(expr: &MirExpr, target_cols: &BTreeSet<ColId>) -> bool {
+    let mut refs = BTreeSet::new();
+    expr.collect_cols(&mut refs);
+    refs.iter().any(|c| target_cols.contains(c))
+}
+
 /// Push dependent join `D ⋈ node` down through `node`, returning
-/// `(unnested_node, current_domain_cols, node_output_cols)`.
+/// `(unnested_node, current_domain_cols, node_output_cols, out_col_remap)`.
+///
+/// Invariant: the output schema of `unnested_node` is strictly
+/// `current_domain_cols ++ node_output_cols`.
+/// `out_col_remap` maps any original output `ColId` of `node_id` whose `ColId` changed
+/// (for instance, when cloning a memoized shared CTE or domain node) to its fresh `ColId`.
 fn push_dependent_join(
     graph: &mut PlanGraph,
+    orig_schemas: &[Vec<ColId>],
     d_node: NodeId,
     d_cols: &[ColId],
     corr_map: &BTreeMap<ColId, ColId>,
     node_id: NodeId,
-) -> Result<(NodeId, Vec<ColId>, Vec<ColId>)> {
+    memo: &mut DependentJoinMemo,
+) -> Result<DependentJoinResult> {
+    let orig_out_cols = orig_schemas[node_id.0 as usize].clone();
+
+    // Memoization hit on a shared DAG node (e.g., correlated CTE referenced multiple times,
+    // or a correlated inner Apply's outer/domain subgraph): clone its output schema via a
+    // single renaming Project so the shared decorrelated subgraph stays SSA-valid.
+    if let Some((memo_node, memo_d, memo_out)) = memo.get(&node_id).cloned() {
+        let fresh_d: Vec<ColId> = memo_d
+            .iter()
+            .map(|&dc| {
+                let info = graph.col_info(dc).clone();
+                graph.mint_col(info.name, info.data_type, info.nullable)
+            })
+            .collect();
+        let fresh_out: Vec<ColId> = memo_out
+            .iter()
+            .map(|&oc| {
+                let info = graph.col_info(oc).clone();
+                graph.mint_col(info.name, info.data_type, info.nullable)
+            })
+            .collect();
+        let mut exprs: Vec<(ColId, MirExpr)> = fresh_d
+            .iter()
+            .zip(memo_d.iter())
+            .map(|(&fc, &mc)| (fc, MirExpr::Col(mc)))
+            .collect();
+        exprs.extend(
+            fresh_out
+                .iter()
+                .zip(memo_out.iter())
+                .map(|(&fc, &mc)| (fc, MirExpr::Col(mc))),
+        );
+        let proj = graph.add_node(RelNode::Project {
+            input: memo_node,
+            exprs,
+        });
+        let out_remap: BTreeMap<ColId, ColId> = orig_out_cols
+            .iter()
+            .copied()
+            .zip(fresh_out.iter().copied())
+            .collect();
+        return Ok((proj, fresh_d, fresh_out, out_remap));
+    }
+
     let corr_keys: BTreeSet<ColId> = corr_map.keys().copied().collect();
-    let schemas = graph.compute_output_schemas()?;
-    let orig_out_cols = schemas[node_id.0 as usize].clone();
 
     // Base case: subtree has zero references to correlated outer columns.
     if !subtree_uses_any(graph, node_id, &corr_keys) {
@@ -448,12 +532,13 @@ fn push_dependent_join(
             eq_keys: Vec::new(),
             residual: Vec::new(),
         });
-        return Ok((joined, d_fresh, orig_out_cols));
+        memo.insert(node_id, (joined, d_fresh.clone(), orig_out_cols.clone()));
+        return Ok((joined, d_fresh, orig_out_cols, BTreeMap::new()));
     }
 
-    match graph.node(node_id).clone() {
+    let (res_node, res_d, res_out, res_remap) = match graph.node(node_id).clone() {
         RelNode::Filter { input, predicates } => {
-            if !subtree_uses_any(graph, input, &corr_keys) {
+            if !subtree_uses_any(graph, input, &corr_keys) && !memo.contains_key(&input) {
                 // Directly join `D` with `input` using the remapped filter predicates!
                 let (d_ref, d_fresh) = clone_domain_ref(graph, d_node, d_cols);
                 let local_map: BTreeMap<ColId, ColId> = corr_map
@@ -467,7 +552,7 @@ fn push_dependent_join(
                     .collect();
                 let left_set: BTreeSet<ColId> = d_fresh.iter().copied().collect();
                 let right_set: BTreeSet<ColId> =
-                    schemas[input.0 as usize].iter().copied().collect();
+                    orig_schemas[input.0 as usize].iter().copied().collect();
                 let (eq_keys, residual) = split_join_preds(remapped, &left_set, &right_set);
                 let joined = graph.add_node(RelNode::Join {
                     left: d_ref,
@@ -477,59 +562,79 @@ fn push_dependent_join(
                     eq_keys,
                     residual,
                 });
-                return Ok((joined, d_fresh, orig_out_cols));
+                (joined, d_fresh, orig_out_cols, BTreeMap::new())
+            } else {
+                let (child, cur_d, child_cols, child_remap) = push_dependent_join(
+                    graph,
+                    orig_schemas,
+                    d_node,
+                    d_cols,
+                    corr_map,
+                    input,
+                    memo,
+                )?;
+                let local_map = build_local_map(corr_map, &cur_d, &child_remap);
+                let remapped: Vec<MirExpr> = predicates
+                    .iter()
+                    .map(|p| p.remap_cols(&local_map))
+                    .collect();
+                let filt = graph.add_node(RelNode::Filter {
+                    input: child,
+                    predicates: remapped,
+                });
+                (filt, cur_d, child_cols, child_remap)
             }
-            let (child, cur_d, child_cols) =
-                push_dependent_join(graph, d_node, d_cols, corr_map, input)?;
-            let local_map: BTreeMap<ColId, ColId> = corr_map
-                .keys()
-                .copied()
-                .zip(cur_d.iter().copied())
-                .collect();
-            let remapped: Vec<MirExpr> = predicates
-                .iter()
-                .map(|p| p.remap_cols(&local_map))
-                .collect();
-            let filt = graph.add_node(RelNode::Filter {
-                input: child,
-                predicates: remapped,
-            });
-            Ok((filt, cur_d, child_cols))
         }
         RelNode::Project { input, exprs } => {
-            let (child, cur_d, _) = push_dependent_join(graph, d_node, d_cols, corr_map, input)?;
-            let local_map: BTreeMap<ColId, ColId> = corr_map
-                .keys()
-                .copied()
-                .zip(cur_d.iter().copied())
-                .collect();
+            let (child, cur_d, _, child_remap) =
+                push_dependent_join(graph, orig_schemas, d_node, d_cols, corr_map, input, memo)?;
+            let local_map = build_local_map(corr_map, &cur_d, &child_remap);
             let mut new_exprs: Vec<(ColId, MirExpr)> =
                 cur_d.iter().map(|&dc| (dc, MirExpr::Col(dc))).collect();
             let mut out_cols = Vec::with_capacity(exprs.len());
+            let mut out_remap = BTreeMap::new();
+            let mut used_passthru = BTreeSet::new();
             for (c, e) in exprs {
-                out_cols.push(c);
-                new_exprs.push((c, e.remap_cols(&local_map)));
+                let remapped_e = e.remap_cols(&local_map);
+                let out_c = if let Some(&remapped_c) = child_remap.get(&c) {
+                    if matches!(&remapped_e, MirExpr::Col(rc) if *rc == remapped_c)
+                        && used_passthru.insert(remapped_c)
+                    {
+                        out_remap.insert(c, remapped_c);
+                        remapped_c
+                    } else {
+                        let info = graph.col_info(c).clone();
+                        let fc = graph.mint_col(info.name, info.data_type, info.nullable);
+                        out_remap.insert(c, fc);
+                        fc
+                    }
+                } else {
+                    c
+                };
+                out_cols.push(out_c);
+                new_exprs.push((out_c, remapped_e));
             }
             let proj = graph.add_node(RelNode::Project {
                 input: child,
                 exprs: new_exprs,
             });
-            Ok((proj, cur_d, out_cols))
+            (proj, cur_d, out_cols, out_remap)
         }
         RelNode::Aggregate {
             input,
             group_by,
             aggs,
         } => {
-            let (child, cur_d, _) = push_dependent_join(graph, d_node, d_cols, corr_map, input)?;
-            let local_map: BTreeMap<ColId, ColId> = corr_map
-                .keys()
-                .copied()
-                .zip(cur_d.iter().copied())
-                .collect();
+            let (child, cur_d, _, child_remap) =
+                push_dependent_join(graph, orig_schemas, d_node, d_cols, corr_map, input, memo)?;
+            let local_map = build_local_map(corr_map, &cur_d, &child_remap);
 
+            let remapped_group_by: Vec<ColId> = group_by
+                .iter()
+                .map(|g| child_remap.get(g).copied().unwrap_or(*g))
+                .collect();
             let mut new_group_by = cur_d.clone();
-            new_group_by.extend_from_slice(&group_by);
+            new_group_by.extend_from_slice(&remapped_group_by);
 
             if group_by.is_empty() {
                 // Ungrouped scalar aggregate: preserve exact SQL empty-group defaults
@@ -594,33 +699,39 @@ fn push_dependent_join(
                     input: lj,
                     exprs: final_proj,
                 });
-                Ok((proj, d_left_cols, agg_out_cols))
+                (proj, d_left_cols, agg_out_cols, BTreeMap::new())
             } else {
                 let remapped_aggs: Vec<_> = aggs
                     .into_iter()
                     .map(|(c, a)| (c, a.remap_cols(&local_map)))
                     .collect();
-                let mut out_cols = group_by.clone();
+                let mut out_cols = remapped_group_by.clone();
                 out_cols.extend(remapped_aggs.iter().map(|(c, _)| *c));
+                let mut out_remap = BTreeMap::new();
+                for (&orig_g, &new_g) in group_by.iter().zip(remapped_group_by.iter()) {
+                    if orig_g != new_g {
+                        out_remap.insert(orig_g, new_g);
+                    }
+                }
                 let agg_node = graph.add_node(RelNode::Aggregate {
                     input: child,
                     group_by: new_group_by,
                     aggs: remapped_aggs,
                 });
-                Ok((agg_node, cur_d, out_cols))
+                (agg_node, cur_d, out_cols, out_remap)
             }
         }
         RelNode::Distinct { input } => {
-            let (child, cur_d, child_cols) =
-                push_dependent_join(graph, d_node, d_cols, corr_map, input)?;
+            let (child, cur_d, child_cols, child_remap) =
+                push_dependent_join(graph, orig_schemas, d_node, d_cols, corr_map, input, memo)?;
             let dist = graph.add_node(RelNode::Distinct { input: child });
-            Ok((dist, cur_d, child_cols))
+            (dist, cur_d, child_cols, child_remap)
         }
         RelNode::Negate { input } => {
-            let (child, cur_d, child_cols) =
-                push_dependent_join(graph, d_node, d_cols, corr_map, input)?;
+            let (child, cur_d, child_cols, child_remap) =
+                push_dependent_join(graph, orig_schemas, d_node, d_cols, corr_map, input, memo)?;
             let neg = graph.add_node(RelNode::Negate { input: child });
-            Ok((neg, cur_d, child_cols))
+            (neg, cur_d, child_cols, child_remap)
         }
         RelNode::UnionAll {
             inputs,
@@ -628,7 +739,15 @@ fn push_dependent_join(
         } => {
             let mut new_inputs = Vec::with_capacity(inputs.len());
             for branch in inputs {
-                let (nb, _, _) = push_dependent_join(graph, d_node, d_cols, corr_map, branch)?;
+                let (nb, _, _, _) = push_dependent_join(
+                    graph,
+                    orig_schemas,
+                    d_node,
+                    d_cols,
+                    corr_map,
+                    branch,
+                    memo,
+                )?;
                 new_inputs.push(nb);
             }
             let u_d_cols: Vec<ColId> = d_cols
@@ -644,7 +763,7 @@ fn push_dependent_join(
                 inputs: new_inputs,
                 output_cols: new_out,
             });
-            Ok((u, u_d_cols, output_cols))
+            (u, u_d_cols, output_cols, BTreeMap::new())
         }
         RelNode::Join {
             left,
@@ -656,21 +775,27 @@ fn push_dependent_join(
         } => {
             let l_corr = subtree_uses_any(graph, left, &corr_keys);
             let r_corr = subtree_uses_any(graph, right, &corr_keys);
-            if l_corr && !r_corr {
-                let (nl, dl, _) = push_dependent_join(graph, d_node, d_cols, corr_map, left)?;
-                let local_map: BTreeMap<ColId, ColId> =
-                    corr_map.keys().copied().zip(dl.iter().copied()).collect();
+            let eq_left_corr = eq_keys.iter().any(|k| expr_uses_any(&k.left, &corr_keys));
+            let eq_right_corr = eq_keys.iter().any(|k| expr_uses_any(&k.right, &corr_keys));
+            if l_corr && !r_corr && !eq_right_corr && !memo.contains_key(&right) {
+                let (nl, dl, _, l_remap) =
+                    push_dependent_join(graph, orig_schemas, d_node, d_cols, corr_map, left, memo)?;
+                let local_map = build_local_map(corr_map, &dl, &l_remap);
                 let new_eq: Vec<JoinEqKey> = eq_keys
                     .into_iter()
                     .map(|k| JoinEqKey {
                         left: k.left.remap_cols(&local_map),
-                        right: k.right.remap_cols(&local_map),
+                        right: k.right,
                         null_safe: k.null_safe,
                     })
                     .collect();
                 let new_res: Vec<MirExpr> = residual
                     .into_iter()
                     .map(|r| r.remap_cols(&local_map))
+                    .collect();
+                let out_cols: Vec<ColId> = orig_out_cols
+                    .iter()
+                    .map(|c| l_remap.get(c).copied().unwrap_or(*c))
                     .collect();
                 let j = graph.add_node(RelNode::Join {
                     left: nl,
@@ -680,15 +805,27 @@ fn push_dependent_join(
                     eq_keys: new_eq,
                     residual: new_res,
                 });
-                Ok((j, dl, orig_out_cols))
-            } else if !l_corr && r_corr && matches!(kind, JoinKind::Inner | JoinKind::Cross) {
-                let (nr, dr, _) = push_dependent_join(graph, d_node, d_cols, corr_map, right)?;
-                let local_map: BTreeMap<ColId, ColId> =
-                    corr_map.keys().copied().zip(dr.iter().copied()).collect();
+                (j, dl, out_cols, l_remap)
+            } else if !l_corr
+                && r_corr
+                && matches!(kind, JoinKind::Inner | JoinKind::Cross)
+                && !eq_left_corr
+                && !memo.contains_key(&left)
+            {
+                let (nr, dr, _, r_remap) = push_dependent_join(
+                    graph,
+                    orig_schemas,
+                    d_node,
+                    d_cols,
+                    corr_map,
+                    right,
+                    memo,
+                )?;
+                let local_map = build_local_map(corr_map, &dr, &r_remap);
                 let new_eq: Vec<JoinEqKey> = eq_keys
                     .into_iter()
                     .map(|k| JoinEqKey {
-                        left: k.left.remap_cols(&local_map),
+                        left: k.left,
                         right: k.right.remap_cols(&local_map),
                         null_safe: k.null_safe,
                     })
@@ -696,6 +833,10 @@ fn push_dependent_join(
                 let new_res: Vec<MirExpr> = residual
                     .into_iter()
                     .map(|r| r.remap_cols(&local_map))
+                    .collect();
+                let out_cols: Vec<ColId> = orig_out_cols
+                    .iter()
+                    .map(|c| r_remap.get(c).copied().unwrap_or(*c))
                     .collect();
                 let j = graph.add_node(RelNode::Join {
                     left,
@@ -705,13 +846,35 @@ fn push_dependent_join(
                     eq_keys: new_eq,
                     residual: new_res,
                 });
-                Ok((j, dr, orig_out_cols))
+                // Reorder output columns so domain columns `dr` are strictly at the front
+                // (`dr ++ out_cols`), preserving positional alignment under `UnionAll`.
+                let mut proj_exprs: Vec<(ColId, MirExpr)> =
+                    dr.iter().map(|&dc| (dc, MirExpr::Col(dc))).collect();
+                proj_exprs.extend(out_cols.iter().map(|&c| (c, MirExpr::Col(c))));
+                let proj = graph.add_node(RelNode::Project {
+                    input: j,
+                    exprs: proj_exprs,
+                });
+                (proj, dr, out_cols, r_remap)
             } else {
                 // Push D into both sides and equate their domain columns (null-safe).
-                let (nl, dl, _) = push_dependent_join(graph, d_node, d_cols, corr_map, left)?;
-                let (nr, dr, _) = push_dependent_join(graph, d_node, d_cols, corr_map, right)?;
-                let local_map: BTreeMap<ColId, ColId> =
-                    corr_map.keys().copied().zip(dl.iter().copied()).collect();
+                let (nl, dl, _, l_remap) =
+                    push_dependent_join(graph, orig_schemas, d_node, d_cols, corr_map, left, memo)?;
+                let (nr, dr, _, r_remap) = push_dependent_join(
+                    graph,
+                    orig_schemas,
+                    d_node,
+                    d_cols,
+                    corr_map,
+                    right,
+                    memo,
+                )?;
+                let dl_map = build_local_map(corr_map, &dl, &l_remap);
+                let dr_map = build_local_map(corr_map, &dr, &r_remap);
+                let mut both_map = dl_map.clone();
+                for (&old, &new) in &r_remap {
+                    both_map.insert(old, new);
+                }
                 let mut new_eq: Vec<JoinEqKey> = dl
                     .iter()
                     .zip(dr.iter())
@@ -723,38 +886,53 @@ fn push_dependent_join(
                     .collect();
                 for k in eq_keys {
                     new_eq.push(JoinEqKey {
-                        left: k.left.remap_cols(&local_map),
-                        right: k.right.remap_cols(&local_map),
+                        left: k.left.remap_cols(&dl_map),
+                        right: k.right.remap_cols(&dr_map),
                         null_safe: k.null_safe,
                     });
                 }
                 let new_res: Vec<MirExpr> = residual
                     .into_iter()
-                    .map(|r| r.remap_cols(&local_map))
+                    .map(|r| r.remap_cols(&both_map))
                     .collect();
+                let mut out_remap = BTreeMap::new();
+                let mut out_cols = Vec::with_capacity(orig_out_cols.len());
+                for &c in &orig_out_cols {
+                    if let Some(&nc) = l_remap.get(&c).or_else(|| r_remap.get(&c)) {
+                        out_remap.insert(c, nc);
+                        out_cols.push(nc);
+                    } else {
+                        out_cols.push(c);
+                    }
+                }
+                let eff_kind = if kind == JoinKind::Cross && !new_eq.is_empty() {
+                    JoinKind::Inner
+                } else {
+                    kind
+                };
                 let j = graph.add_node(RelNode::Join {
                     left: nl,
                     right: nr,
-                    kind,
+                    kind: eff_kind,
                     mark_col,
                     eq_keys: new_eq,
                     residual: new_res,
                 });
                 if matches!(
-                    kind,
+                    eff_kind,
                     JoinKind::Semi | JoinKind::Anti | JoinKind::Mark { .. }
                 ) {
-                    Ok((j, dl, orig_out_cols))
+                    (j, dl, out_cols, out_remap)
                 } else {
                     // Drop duplicate `dr` columns from the output.
                     let mut proj_exprs: Vec<(ColId, MirExpr)> =
                         dl.iter().map(|&dc| (dc, MirExpr::Col(dc))).collect();
-                    proj_exprs.extend(orig_out_cols.iter().map(|&c| (c, MirExpr::Col(c))));
+                    proj_exprs.extend(out_cols.iter().map(|&c| (c, MirExpr::Col(c))));
                     let p = graph.add_node(RelNode::Project {
                         input: j,
                         exprs: proj_exprs,
                     });
-                    Ok((p, dl, orig_out_cols))
+                    (p, dl, out_cols, out_remap)
                 }
             }
         }
@@ -764,19 +942,20 @@ fn push_dependent_join(
             order_by,
             funcs,
         } => {
-            let (child, cur_d, _) = push_dependent_join(graph, d_node, d_cols, corr_map, input)?;
-            let local_map: BTreeMap<ColId, ColId> = corr_map
-                .keys()
-                .copied()
-                .zip(cur_d.iter().copied())
-                .collect();
+            let (child, cur_d, child_cols, child_remap) =
+                push_dependent_join(graph, orig_schemas, d_node, d_cols, corr_map, input, memo)?;
+            let local_map = build_local_map(corr_map, &cur_d, &child_remap);
             let mut new_part: Vec<MirExpr> = cur_d.iter().map(|&dc| MirExpr::Col(dc)).collect();
             new_part.extend(partition_by.iter().map(|p| p.remap_cols(&local_map)));
             let new_ord: Vec<OrderKey> =
                 order_by.iter().map(|o| o.remap_cols(&local_map)).collect();
+            let mut out_cols = child_cols;
             let new_funcs: Vec<_> = funcs
                 .into_iter()
-                .map(|(c, f)| (c, f.remap_cols(&local_map)))
+                .map(|(c, f)| {
+                    out_cols.push(c);
+                    (c, f.remap_cols(&local_map))
+                })
                 .collect();
             let win = graph.add_node(RelNode::Window {
                 input: child,
@@ -784,7 +963,7 @@ fn push_dependent_join(
                 order_by: new_ord,
                 funcs: new_funcs,
             });
-            Ok((win, cur_d, orig_out_cols))
+            (win, cur_d, out_cols, child_remap)
         }
         RelNode::TopK {
             input,
@@ -792,77 +971,75 @@ fn push_dependent_join(
             limit,
             offset,
         } => {
-            let (child, cur_d, child_cols) =
-                push_dependent_join(graph, d_node, d_cols, corr_map, input)?;
-            let local_map: BTreeMap<ColId, ColId> = corr_map
-                .keys()
-                .copied()
-                .zip(cur_d.iter().copied())
-                .collect();
+            let (child, cur_d, child_cols, child_remap) =
+                push_dependent_join(graph, orig_schemas, d_node, d_cols, corr_map, input, memo)?;
+            let local_map = build_local_map(corr_map, &cur_d, &child_remap);
             if limit.is_none() && offset.is_none() {
                 // Unbounded ORDER BY inside correlated subquery: preserve partition-local ordering.
-                return Ok((child, cur_d, child_cols));
-            }
-            // Rewrite per-outer-row LIMIT/OFFSET using ROW_NUMBER() OVER (PARTITION BY cur_d ORDER BY ...).
-            let rn_col = graph.mint_col("__corr_rn", DataType::Int64, false);
-            let part: Vec<MirExpr> = cur_d.iter().map(|&dc| MirExpr::Col(dc)).collect();
-            let ord: Vec<OrderKey> = order_by.iter().map(|o| o.remap_cols(&local_map)).collect();
-            let win = graph.add_node(RelNode::Window {
-                input: child,
-                partition_by: part,
-                order_by: ord,
-                funcs: vec![(
-                    rn_col,
-                    crate::sql::ir::MirWindowExpr {
-                        func: WindowFuncKind::RowNumber,
-                        args: Vec::new(),
-                        frame: WindowFrameSpec {
-                            units: WindowFrameUnits::Rows,
-                            start: WindowFrameBoundSpec::UnboundedPreceding,
-                            end: WindowFrameBoundSpec::CurrentRow,
+                (child, cur_d, child_cols, child_remap)
+            } else {
+                // Rewrite per-outer-row LIMIT/OFFSET using ROW_NUMBER() OVER (PARTITION BY cur_d ORDER BY ...).
+                let rn_col = graph.mint_col("__corr_rn", DataType::Int64, false);
+                let part: Vec<MirExpr> = cur_d.iter().map(|&dc| MirExpr::Col(dc)).collect();
+                let ord: Vec<OrderKey> =
+                    order_by.iter().map(|o| o.remap_cols(&local_map)).collect();
+                let win = graph.add_node(RelNode::Window {
+                    input: child,
+                    partition_by: part,
+                    order_by: ord,
+                    funcs: vec![(
+                        rn_col,
+                        crate::sql::ir::MirWindowExpr {
+                            func: WindowFuncKind::RowNumber,
+                            args: Vec::new(),
+                            frame: WindowFrameSpec {
+                                units: WindowFrameUnits::Rows,
+                                start: WindowFrameBoundSpec::UnboundedPreceding,
+                                end: WindowFrameBoundSpec::CurrentRow,
+                            },
+                            output_type: DataType::Int64,
+                            nullable: false,
                         },
-                        output_type: DataType::Int64,
-                        nullable: false,
-                    },
-                )],
-            });
-            let mut preds = Vec::new();
-            let off_expr = offset.map(|o| o.remap_cols(&local_map));
-            if let Some(ref off) = off_expr {
-                preds.push(MirExpr::Binary {
-                    left: Box::new(MirExpr::Col(rn_col)),
-                    op: BinaryOp::Gt,
-                    right: Box::new(off.clone()),
+                    )],
                 });
-            }
-            if let Some(lim) = limit {
-                let lim_m = lim.remap_cols(&local_map);
-                let upper = match off_expr {
-                    Some(off) => MirExpr::Binary {
-                        left: Box::new(off),
-                        op: BinaryOp::Add,
-                        right: Box::new(lim_m),
-                    },
-                    None => lim_m,
-                };
-                preds.push(MirExpr::Binary {
-                    left: Box::new(MirExpr::Col(rn_col)),
-                    op: BinaryOp::Le,
-                    right: Box::new(upper),
+                let mut preds = Vec::new();
+                let off_expr = offset.map(|o| o.remap_cols(&local_map));
+                if let Some(ref off) = off_expr {
+                    preds.push(MirExpr::Binary {
+                        left: Box::new(MirExpr::Col(rn_col)),
+                        op: BinaryOp::Gt,
+                        right: Box::new(off.clone()),
+                    });
+                }
+                if let Some(lim) = limit {
+                    let lim_m = lim.remap_cols(&local_map);
+                    let upper = match off_expr {
+                        Some(off) => MirExpr::Binary {
+                            left: Box::new(off),
+                            op: BinaryOp::Add,
+                            right: Box::new(lim_m),
+                        },
+                        None => lim_m,
+                    };
+                    preds.push(MirExpr::Binary {
+                        left: Box::new(MirExpr::Col(rn_col)),
+                        op: BinaryOp::Le,
+                        right: Box::new(upper),
+                    });
+                }
+                let filt = graph.add_node(RelNode::Filter {
+                    input: win,
+                    predicates: preds,
                 });
+                let mut proj_exprs: Vec<(ColId, MirExpr)> =
+                    cur_d.iter().map(|&dc| (dc, MirExpr::Col(dc))).collect();
+                proj_exprs.extend(child_cols.iter().map(|&c| (c, MirExpr::Col(c))));
+                let proj = graph.add_node(RelNode::Project {
+                    input: filt,
+                    exprs: proj_exprs,
+                });
+                (proj, cur_d, child_cols, child_remap)
             }
-            let filt = graph.add_node(RelNode::Filter {
-                input: win,
-                predicates: preds,
-            });
-            let mut proj_exprs: Vec<(ColId, MirExpr)> =
-                cur_d.iter().map(|&dc| (dc, MirExpr::Col(dc))).collect();
-            proj_exprs.extend(child_cols.iter().map(|&c| (c, MirExpr::Col(c))));
-            let proj = graph.add_node(RelNode::Project {
-                input: filt,
-                exprs: proj_exprs,
-            });
-            Ok((proj, cur_d, child_cols))
         }
         RelNode::Values { cols, rows } => {
             if rows.is_empty() {
@@ -871,9 +1048,8 @@ fn push_dependent_join(
                 empty_cols.extend_from_slice(&cols);
                 let _ = d_ref;
                 let emp = graph.add_node(RelNode::Empty { cols: empty_cols });
-                return Ok((emp, d_fresh, cols));
-            }
-            if rows.len() == 1 {
+                (emp, d_fresh, cols, BTreeMap::new())
+            } else if rows.len() == 1 {
                 let (d_ref, d_fresh) = clone_domain_ref(graph, d_node, d_cols);
                 let local_map: BTreeMap<ColId, ColId> = corr_map
                     .keys()
@@ -889,47 +1065,53 @@ fn push_dependent_join(
                     input: d_ref,
                     exprs,
                 });
-                return Ok((p, d_fresh, cols));
-            }
-            let mut branches = Vec::with_capacity(rows.len());
-            for r in rows {
-                let (d_ref, d_fresh) = clone_domain_ref(graph, d_node, d_cols);
-                let local_map: BTreeMap<ColId, ColId> = corr_map
-                    .keys()
-                    .copied()
-                    .zip(d_fresh.iter().copied())
-                    .collect();
-                let mut exprs: Vec<(ColId, MirExpr)> =
-                    d_fresh.iter().map(|&dc| (dc, MirExpr::Col(dc))).collect();
-                for (&c, e) in cols.iter().zip(r.iter()) {
-                    let ci = graph.col_info(c).clone();
-                    let fc = graph.mint_col(ci.name, ci.data_type, ci.nullable);
-                    exprs.push((fc, e.remap_cols(&local_map)));
+                (p, d_fresh, cols, BTreeMap::new())
+            } else {
+                let mut branches = Vec::with_capacity(rows.len());
+                for r in rows {
+                    let (d_ref, d_fresh) = clone_domain_ref(graph, d_node, d_cols);
+                    let local_map: BTreeMap<ColId, ColId> = corr_map
+                        .keys()
+                        .copied()
+                        .zip(d_fresh.iter().copied())
+                        .collect();
+                    let mut exprs: Vec<(ColId, MirExpr)> =
+                        d_fresh.iter().map(|&dc| (dc, MirExpr::Col(dc))).collect();
+                    for (&c, e) in cols.iter().zip(r.iter()) {
+                        let ci = graph.col_info(c).clone();
+                        let fc = graph.mint_col(ci.name, ci.data_type, ci.nullable);
+                        exprs.push((fc, e.remap_cols(&local_map)));
+                    }
+                    branches.push(graph.add_node(RelNode::Project {
+                        input: d_ref,
+                        exprs,
+                    }));
                 }
-                branches.push(graph.add_node(RelNode::Project {
-                    input: d_ref,
-                    exprs,
-                }));
+                let u_d: Vec<ColId> = d_cols
+                    .iter()
+                    .map(|&dc| {
+                        let info = graph.col_info(dc).clone();
+                        graph.mint_col(info.name, info.data_type, info.nullable)
+                    })
+                    .collect();
+                let mut out = u_d.clone();
+                out.extend_from_slice(&cols);
+                let u = graph.add_node(RelNode::UnionAll {
+                    inputs: branches,
+                    output_cols: out,
+                });
+                (u, u_d, cols, BTreeMap::new())
             }
-            let u_d: Vec<ColId> = d_cols
-                .iter()
-                .map(|&dc| {
-                    let info = graph.col_info(dc).clone();
-                    graph.mint_col(info.name, info.data_type, info.nullable)
-                })
-                .collect();
-            let mut out = u_d.clone();
-            out.extend_from_slice(&cols);
-            let u = graph.add_node(RelNode::UnionAll {
-                inputs: branches,
-                output_cols: out,
-            });
-            Ok((u, u_d, cols))
         }
-        other => Err(Error::SqlPlan(format!(
-            "cannot decorrelate subquery containing {other:?}"
-        ))),
-    }
+        other => {
+            return Err(Error::SqlPlan(format!(
+                "cannot decorrelate subquery containing {other:?}"
+            )));
+        }
+    };
+
+    memo.insert(node_id, (res_node, res_d.clone(), res_out.clone()));
+    Ok((res_node, res_d, res_out, res_remap))
 }
 
 fn subtree_uses_any(graph: &PlanGraph, node_id: NodeId, target_cols: &BTreeSet<ColId>) -> bool {
@@ -1072,5 +1254,835 @@ mod tests {
             text.contains("IS NOT DISTINCT FROM"),
             "expected null-safe domain join:\n{text}"
         );
+    }
+
+    #[test]
+    fn correlated_shared_cte_memoizes_without_duplicate_definers() {
+        let mut g = PlanGraph::new();
+        let (oa, oa_g) = make_scan(&mut g, 1, "oa");
+        let (b1, b1_g) = make_scan(&mut g, 2, "b1");
+        let cte_filt = g.add_node(RelNode::Filter {
+            input: b1,
+            predicates: vec![MirExpr::Binary {
+                left: Box::new(MirExpr::Col(b1_g)),
+                op: BinaryOp::Eq,
+                right: Box::new(MirExpr::Col(oa_g)),
+            }],
+        });
+        let cte_cnt = g.mint_col("cnt", DataType::Int64, false);
+        let cte_agg = g.add_node(RelNode::Aggregate {
+            input: cte_filt,
+            group_by: vec![b1_g],
+            aggs: vec![(
+                cte_cnt,
+                MirAggExpr {
+                    kind: AggKind::CountStar,
+                    arg: None,
+                    distinct: false,
+                    output_type: DataType::Int64,
+                },
+            )],
+        });
+
+        let c1_g = g.mint_col("g", DataType::Int64, true);
+        let c1_cnt = g.mint_col("cnt", DataType::Int64, false);
+        let c1 = g.add_node(RelNode::Project {
+            input: cte_agg,
+            exprs: vec![(c1_g, MirExpr::Col(b1_g)), (c1_cnt, MirExpr::Col(cte_cnt))],
+        });
+
+        let c2_g = g.mint_col("g", DataType::Int64, true);
+        let c2_cnt = g.mint_col("cnt", DataType::Int64, false);
+        let c2 = g.add_node(RelNode::Project {
+            input: cte_agg,
+            exprs: vec![(c2_g, MirExpr::Col(b1_g)), (c2_cnt, MirExpr::Col(cte_cnt))],
+        });
+
+        let join = g.add_node(RelNode::Join {
+            left: c1,
+            right: c2,
+            kind: JoinKind::Inner,
+            mark_col: None,
+            eq_keys: vec![
+                JoinEqKey {
+                    left: MirExpr::Col(c1_g),
+                    right: MirExpr::Col(c2_g),
+                    null_safe: false,
+                },
+                JoinEqKey {
+                    left: MirExpr::Col(c1_cnt),
+                    right: MirExpr::Col(c2_cnt),
+                    null_safe: false,
+                },
+            ],
+            residual: vec![],
+        });
+
+        let app = g.add_node(RelNode::Apply {
+            outer: oa,
+            inner: join,
+            kind: ApplyKind::Semi,
+            correlated_cols: vec![oa_g],
+        });
+        g.root = app;
+        g.output_cols = vec![oa_g];
+
+        validate(&g, true).unwrap();
+        decorrelate(&mut g).unwrap();
+        validate(&g, false).unwrap();
+
+        let agg_count = g
+            .nodes
+            .iter()
+            .filter(|n| matches!(n, RelNode::Aggregate { .. }))
+            .count();
+        assert_eq!(
+            agg_count,
+            1,
+            "shared correlated CTE aggregate should be decorrelated once:\n{}",
+            g.explain_logical(None)
+        );
+    }
+
+    #[test]
+    fn union_all_over_right_correlated_inner_join_aligns_domain_columns() {
+        let mut g = PlanGraph::new();
+        let oa_tag = g.mint_col("tag", DataType::VarChar, true);
+        let oa = g.add_node(RelNode::Scan {
+            table_id: TableId(1),
+            table_name: "oa".into(),
+            schema_version: 1,
+            cols: vec![(TableColRef::User(0), oa_tag)],
+            row_id_range: None,
+            pushed_filters: vec![],
+            index_hint: None,
+        });
+
+        // Branch 1: Join(Inner, uncorrelated_left, correlated_right)
+        let (l_scan, l_k) = make_scan(&mut g, 2, "l");
+        let r_k = g.mint_col("k", DataType::Int64, true);
+        let r_tag = g.mint_col("tag", DataType::VarChar, true);
+        let r_scan = g.add_node(RelNode::Scan {
+            table_id: TableId(3),
+            table_name: "r".into(),
+            schema_version: 1,
+            cols: vec![(TableColRef::User(0), r_k), (TableColRef::User(1), r_tag)],
+            row_id_range: None,
+            pushed_filters: vec![],
+            index_hint: None,
+        });
+        let r_filt = g.add_node(RelNode::Filter {
+            input: r_scan,
+            predicates: vec![MirExpr::Binary {
+                left: Box::new(MirExpr::Col(r_tag)),
+                op: BinaryOp::Eq,
+                right: Box::new(MirExpr::Col(oa_tag)),
+            }],
+        });
+        let branch1 = g.add_node(RelNode::Join {
+            left: l_scan,
+            right: r_filt,
+            kind: JoinKind::Inner,
+            mark_col: None,
+            eq_keys: vec![JoinEqKey {
+                left: MirExpr::Col(l_k),
+                right: MirExpr::Col(r_k),
+                null_safe: false,
+            }],
+            residual: vec![],
+        });
+
+        // Branch 2: correlated Filter with matching [Int64, Int64, VarChar] output schema
+        let b2_l = g.mint_col("lk", DataType::Int64, true);
+        let b2_r = g.mint_col("rk", DataType::Int64, true);
+        let b2_tag = g.mint_col("tag", DataType::VarChar, true);
+        let b2_scan = g.add_node(RelNode::Scan {
+            table_id: TableId(4),
+            table_name: "b2".into(),
+            schema_version: 1,
+            cols: vec![
+                (TableColRef::User(0), b2_l),
+                (TableColRef::User(1), b2_r),
+                (TableColRef::User(2), b2_tag),
+            ],
+            row_id_range: None,
+            pushed_filters: vec![],
+            index_hint: None,
+        });
+        let branch2 = g.add_node(RelNode::Filter {
+            input: b2_scan,
+            predicates: vec![MirExpr::Binary {
+                left: Box::new(MirExpr::Col(b2_tag)),
+                op: BinaryOp::Eq,
+                right: Box::new(MirExpr::Col(oa_tag)),
+            }],
+        });
+
+        let u0 = g.mint_col("u0", DataType::Int64, true);
+        let u1 = g.mint_col("u1", DataType::Int64, true);
+        let u2 = g.mint_col("u2", DataType::VarChar, true);
+        let union = g.add_node(RelNode::UnionAll {
+            inputs: vec![branch1, branch2],
+            output_cols: vec![u0, u1, u2],
+        });
+
+        let app = g.add_node(RelNode::Apply {
+            outer: oa,
+            inner: union,
+            kind: ApplyKind::Semi,
+            correlated_cols: vec![oa_tag],
+        });
+        g.root = app;
+        g.output_cols = vec![oa_tag];
+
+        validate(&g, true).unwrap();
+        decorrelate(&mut g).unwrap();
+        validate(&g, false).unwrap();
+
+        let schemas = g.compute_output_schemas().unwrap();
+        let u_node = g
+            .nodes
+            .iter()
+            .find(|n| matches!(n, RelNode::UnionAll { .. }))
+            .expect("expected UnionAll after decorrelation");
+        let RelNode::UnionAll {
+            inputs,
+            output_cols,
+        } = u_node
+        else {
+            unreachable!()
+        };
+        let expected_types = vec![
+            DataType::VarChar,
+            DataType::Int64,
+            DataType::Int64,
+            DataType::VarChar,
+        ];
+        let out_types: Vec<DataType> = output_cols
+            .iter()
+            .map(|&c| g.col_info(c).data_type)
+            .collect();
+        assert_eq!(out_types, expected_types);
+        for &inp in inputs {
+            let inp_types: Vec<DataType> = schemas[inp.0 as usize]
+                .iter()
+                .map(|&c| g.col_info(c).data_type)
+                .collect();
+            assert_eq!(
+                inp_types,
+                expected_types,
+                "UnionAll branch {inp} domain column misaligned:\n{}",
+                g.explain_logical(None)
+            );
+        }
+    }
+
+    #[test]
+    fn join_eq_key_with_correlated_col_on_uncorrelated_side_decorrelates() {
+        let mut g = PlanGraph::new();
+        let (oa, oa_k) = make_scan(&mut g, 1, "oa");
+        let (l, l_k) = make_scan(&mut g, 2, "l");
+        let (r, r_k) = make_scan(&mut g, 3, "r");
+
+        let l_filt = g.add_node(RelNode::Filter {
+            input: l,
+            predicates: vec![MirExpr::Binary {
+                left: Box::new(MirExpr::Col(l_k)),
+                op: BinaryOp::Gt,
+                right: Box::new(MirExpr::Col(oa_k)),
+            }],
+        });
+        // `k.right` references `oa_k` even though `right` subtree (`r`) is uncorrelated.
+        let join = g.add_node(RelNode::Join {
+            left: l_filt,
+            right: r,
+            kind: JoinKind::Inner,
+            mark_col: None,
+            eq_keys: vec![JoinEqKey {
+                left: MirExpr::Col(l_k),
+                right: MirExpr::Binary {
+                    left: Box::new(MirExpr::Col(r_k)),
+                    op: BinaryOp::Add,
+                    right: Box::new(MirExpr::Col(oa_k)),
+                },
+                null_safe: false,
+            }],
+            residual: vec![],
+        });
+        let app = g.add_node(RelNode::Apply {
+            outer: oa,
+            inner: join,
+            kind: ApplyKind::Semi,
+            correlated_cols: vec![oa_k],
+        });
+        g.root = app;
+        g.output_cols = vec![oa_k];
+
+        validate(&g, true).unwrap();
+        decorrelate(&mut g).unwrap();
+        validate(&g, false).unwrap();
+    }
+
+    #[test]
+    fn uncorrelated_apply_variants_rewrite_directly_to_join_without_domain_distinct() {
+        // 1. Uncorrelated Apply(Semi)
+        {
+            let mut g = PlanGraph::new();
+            let (a, a_k) = make_scan(&mut g, 1, "a");
+            let (b, _b_k) = make_scan(&mut g, 2, "b");
+            let app = g.add_node(RelNode::Apply {
+                outer: a,
+                inner: b,
+                kind: ApplyKind::Semi,
+                correlated_cols: vec![],
+            });
+            g.root = app;
+            g.output_cols = vec![a_k];
+
+            validate(&g, true).unwrap();
+            decorrelate(&mut g).unwrap();
+            validate(&g, false).unwrap();
+            assert!(
+                !g.nodes
+                    .iter()
+                    .any(|n| matches!(n, RelNode::Distinct { .. }))
+            );
+            assert!(matches!(
+                g.node(g.root),
+                RelNode::Join {
+                    kind: JoinKind::Semi,
+                    ..
+                }
+            ));
+        }
+
+        // 2. Uncorrelated Apply(Anti)
+        {
+            let mut g = PlanGraph::new();
+            let (a, a_k) = make_scan(&mut g, 1, "a");
+            let (b, _b_k) = make_scan(&mut g, 2, "b");
+            let app = g.add_node(RelNode::Apply {
+                outer: a,
+                inner: b,
+                kind: ApplyKind::Anti,
+                correlated_cols: vec![],
+            });
+            g.root = app;
+            g.output_cols = vec![a_k];
+
+            validate(&g, true).unwrap();
+            decorrelate(&mut g).unwrap();
+            validate(&g, false).unwrap();
+            assert!(
+                !g.nodes
+                    .iter()
+                    .any(|n| matches!(n, RelNode::Distinct { .. }))
+            );
+            assert!(matches!(
+                g.node(g.root),
+                RelNode::Join {
+                    kind: JoinKind::Anti,
+                    ..
+                }
+            ));
+        }
+
+        // 3. Uncorrelated Apply(Single)
+        {
+            let mut g = PlanGraph::new();
+            let (a, a_k) = make_scan(&mut g, 1, "a");
+            let (b, _b_k) = make_scan(&mut g, 2, "b");
+            let out_col = g.mint_col("sub_val", DataType::Int64, true);
+            let app = g.add_node(RelNode::Apply {
+                outer: a,
+                inner: b,
+                kind: ApplyKind::Single { out_col },
+                correlated_cols: vec![],
+            });
+            g.root = app;
+            g.output_cols = vec![a_k, out_col];
+
+            validate(&g, true).unwrap();
+            decorrelate(&mut g).unwrap();
+            validate(&g, false).unwrap();
+            assert!(
+                !g.nodes
+                    .iter()
+                    .any(|n| matches!(n, RelNode::Distinct { .. }))
+            );
+            assert!(matches!(
+                g.node(g.root),
+                RelNode::Join {
+                    kind: JoinKind::Single,
+                    ..
+                }
+            ));
+        }
+
+        // 4. Uncorrelated Apply(Mark { is_in: false }) extracts eq_key directly
+        {
+            let mut g = PlanGraph::new();
+            let (a, a_k) = make_scan(&mut g, 1, "a");
+            let (b, b_k) = make_scan(&mut g, 2, "b");
+            let mark_col = g.mint_col("has_b", DataType::Bool, false);
+            let app = g.add_node(RelNode::Apply {
+                outer: a,
+                inner: b,
+                kind: ApplyKind::Mark {
+                    out_col: mark_col,
+                    is_in: false,
+                    predicate: Some(MirExpr::Binary {
+                        left: Box::new(MirExpr::Col(a_k)),
+                        op: BinaryOp::Eq,
+                        right: Box::new(MirExpr::Col(b_k)),
+                    }),
+                },
+                correlated_cols: vec![],
+            });
+            g.root = app;
+            g.output_cols = vec![a_k, mark_col];
+
+            validate(&g, true).unwrap();
+            decorrelate(&mut g).unwrap();
+            validate(&g, false).unwrap();
+            assert!(
+                !g.nodes
+                    .iter()
+                    .any(|n| matches!(n, RelNode::Distinct { .. }))
+            );
+            assert!(matches!(
+                g.node(g.root),
+                RelNode::Join {
+                    kind: JoinKind::Mark { is_in: false },
+                    mark_col: Some(mc),
+                    eq_keys,
+                    residual,
+                    ..
+                } if *mc == mark_col && eq_keys.len() == 1 && residual.is_empty()
+            ));
+        }
+
+        // 5. Uncorrelated Apply(Mark { is_in: true }) keeps predicate in residual (3-valued NULLs)
+        {
+            let mut g = PlanGraph::new();
+            let (a, a_k) = make_scan(&mut g, 1, "a");
+            let (b, b_k) = make_scan(&mut g, 2, "b");
+            let mark_col = g.mint_col("in_b", DataType::Bool, true);
+            let app = g.add_node(RelNode::Apply {
+                outer: a,
+                inner: b,
+                kind: ApplyKind::Mark {
+                    out_col: mark_col,
+                    is_in: true,
+                    predicate: Some(MirExpr::Binary {
+                        left: Box::new(MirExpr::Col(a_k)),
+                        op: BinaryOp::Eq,
+                        right: Box::new(MirExpr::Col(b_k)),
+                    }),
+                },
+                correlated_cols: vec![],
+            });
+            g.root = app;
+            g.output_cols = vec![a_k, mark_col];
+
+            validate(&g, true).unwrap();
+            decorrelate(&mut g).unwrap();
+            validate(&g, false).unwrap();
+            assert!(
+                !g.nodes
+                    .iter()
+                    .any(|n| matches!(n, RelNode::Distinct { .. }))
+            );
+            assert!(matches!(
+                g.node(g.root),
+                RelNode::Join {
+                    kind: JoinKind::Mark { is_in: true },
+                    mark_col: Some(mc),
+                    eq_keys,
+                    residual,
+                    ..
+                } if *mc == mark_col && eq_keys.is_empty() && residual.len() == 1
+            ));
+        }
+    }
+
+    #[test]
+    fn correlated_anti_fast_path_and_general_having_path() {
+        // Fast path: correlated Apply(Anti) over Filter(b.k = a.k) -> direct Join(Anti), zero Distinct.
+        {
+            let mut g = PlanGraph::new();
+            let (a, a_k) = make_scan(&mut g, 1, "a");
+            let (b, b_k) = make_scan(&mut g, 2, "b");
+            let inner_filt = g.add_node(RelNode::Filter {
+                input: b,
+                predicates: vec![MirExpr::Binary {
+                    left: Box::new(MirExpr::Col(b_k)),
+                    op: BinaryOp::Eq,
+                    right: Box::new(MirExpr::Col(a_k)),
+                }],
+            });
+            let app = g.add_node(RelNode::Apply {
+                outer: a,
+                inner: inner_filt,
+                kind: ApplyKind::Anti,
+                correlated_cols: vec![a_k],
+            });
+            g.root = app;
+            g.output_cols = vec![a_k];
+
+            validate(&g, true).unwrap();
+            decorrelate(&mut g).unwrap();
+            validate(&g, false).unwrap();
+
+            assert!(
+                !g.nodes
+                    .iter()
+                    .any(|n| matches!(n, RelNode::Distinct { .. }))
+            );
+            assert!(matches!(
+                g.node(g.root),
+                RelNode::Join {
+                    kind: JoinKind::Anti,
+                    eq_keys,
+                    ..
+                } if eq_keys.len() == 1 && !eq_keys[0].null_safe
+            ));
+        }
+
+        // General path: correlated Apply(Anti) over Aggregate + HAVING -> Distinct domain + LeftJoin/Coalesce + Anti.
+        {
+            let mut g = PlanGraph::new();
+            let (a, a_k) = make_scan(&mut g, 1, "a");
+            let (b, b_k) = make_scan(&mut g, 2, "b");
+            let inner_filt = g.add_node(RelNode::Filter {
+                input: b,
+                predicates: vec![MirExpr::Binary {
+                    left: Box::new(MirExpr::Col(b_k)),
+                    op: BinaryOp::Eq,
+                    right: Box::new(MirExpr::Col(a_k)),
+                }],
+            });
+            let cnt_col = g.mint_col("cnt", DataType::Int64, false);
+            let agg = g.add_node(RelNode::Aggregate {
+                input: inner_filt,
+                group_by: vec![],
+                aggs: vec![(
+                    cnt_col,
+                    MirAggExpr {
+                        kind: AggKind::CountStar,
+                        arg: None,
+                        distinct: false,
+                        output_type: DataType::Int64,
+                    },
+                )],
+            });
+            let having = g.add_node(RelNode::Filter {
+                input: agg,
+                predicates: vec![MirExpr::Binary {
+                    left: Box::new(MirExpr::Col(cnt_col)),
+                    op: BinaryOp::Gt,
+                    right: Box::new(MirExpr::Literal(Value::Int64(1))),
+                }],
+            });
+            let app = g.add_node(RelNode::Apply {
+                outer: a,
+                inner: having,
+                kind: ApplyKind::Anti,
+                correlated_cols: vec![a_k],
+            });
+            g.root = app;
+            g.output_cols = vec![a_k];
+
+            validate(&g, true).unwrap();
+            decorrelate(&mut g).unwrap();
+            validate(&g, false).unwrap();
+
+            assert!(
+                g.nodes
+                    .iter()
+                    .any(|n| matches!(n, RelNode::Distinct { .. }))
+            );
+            assert!(matches!(
+                g.node(g.root),
+                RelNode::Join {
+                    kind: JoinKind::Anti,
+                    eq_keys,
+                    ..
+                } if eq_keys.len() == 1 && eq_keys[0].null_safe
+            ));
+        }
+    }
+
+    #[test]
+    fn correlated_mark_is_in_true_skips_fast_path_for_3valued_null_semantics() {
+        let mut g = PlanGraph::new();
+        let a_k = g.mint_col("a_k", DataType::Int64, true);
+        let a_v = g.mint_col("a_v", DataType::Int64, true);
+        let a = g.add_node(RelNode::Scan {
+            table_id: TableId(1),
+            table_name: "a".into(),
+            schema_version: 1,
+            cols: vec![(TableColRef::User(0), a_k), (TableColRef::User(1), a_v)],
+            row_id_range: None,
+            pushed_filters: vec![],
+            index_hint: None,
+        });
+        let b_k = g.mint_col("b_k", DataType::Int64, true);
+        let b_v = g.mint_col("b_v", DataType::Int64, true);
+        let b = g.add_node(RelNode::Scan {
+            table_id: TableId(2),
+            table_name: "b".into(),
+            schema_version: 1,
+            cols: vec![(TableColRef::User(0), b_k), (TableColRef::User(1), b_v)],
+            row_id_range: None,
+            pushed_filters: vec![],
+            index_hint: None,
+        });
+        let inner_filt = g.add_node(RelNode::Filter {
+            input: b,
+            predicates: vec![MirExpr::Binary {
+                left: Box::new(MirExpr::Col(b_k)),
+                op: BinaryOp::Eq,
+                right: Box::new(MirExpr::Col(a_k)),
+            }],
+        });
+        let mark_col = g.mint_col("in_flag", DataType::Bool, true);
+        let app = g.add_node(RelNode::Apply {
+            outer: a,
+            inner: inner_filt,
+            kind: ApplyKind::Mark {
+                out_col: mark_col,
+                is_in: true,
+                predicate: Some(MirExpr::Binary {
+                    left: Box::new(MirExpr::Col(a_v)),
+                    op: BinaryOp::Eq,
+                    right: Box::new(MirExpr::Col(b_v)),
+                }),
+            },
+            correlated_cols: vec![a_k],
+        });
+        g.root = app;
+        g.output_cols = vec![a_k, mark_col];
+
+        validate(&g, true).unwrap();
+        decorrelate(&mut g).unwrap();
+        validate(&g, false).unwrap();
+
+        // Must NOT take the fast path: Distinct domain must be present!
+        assert!(
+            g.nodes
+                .iter()
+                .any(|n| matches!(n, RelNode::Distinct { .. })),
+            "correlated Mark(is_in=true) must use domain join, not fast path:\n{}",
+            g.explain_logical(None)
+        );
+        // Root Join must be Mark(is_in=true) with null-safe domain eq_key and residual IN predicate.
+        assert!(matches!(
+            g.node(g.root),
+            RelNode::Join {
+                kind: JoinKind::Mark { is_in: true },
+                mark_col: Some(mc),
+                eq_keys,
+                residual,
+                ..
+            } if *mc == mark_col
+                && eq_keys.len() == 1
+                && eq_keys[0].null_safe
+                && residual.len() == 1
+        ));
+    }
+
+    #[test]
+    fn correlated_topk_limit_offset_rewrites_to_window_row_number_and_filter() {
+        let mut g = PlanGraph::new();
+        let (a, a_k) = make_scan(&mut g, 1, "a");
+        let b_k = g.mint_col("b_k", DataType::Int64, true);
+        let b_v = g.mint_col("b_v", DataType::Int64, true);
+        let b = g.add_node(RelNode::Scan {
+            table_id: TableId(2),
+            table_name: "b".into(),
+            schema_version: 1,
+            cols: vec![(TableColRef::User(0), b_k), (TableColRef::User(1), b_v)],
+            row_id_range: None,
+            pushed_filters: vec![],
+            index_hint: None,
+        });
+        let inner_filt = g.add_node(RelNode::Filter {
+            input: b,
+            predicates: vec![MirExpr::Binary {
+                left: Box::new(MirExpr::Col(b_k)),
+                op: BinaryOp::Eq,
+                right: Box::new(MirExpr::Col(a_k)),
+            }],
+        });
+        let topk = g.add_node(RelNode::TopK {
+            input: inner_filt,
+            order_by: vec![OrderKey {
+                expr: MirExpr::Col(b_v),
+                asc: false,
+                nulls_first: false,
+            }],
+            limit: Some(MirExpr::Literal(Value::Int64(1))),
+            offset: Some(MirExpr::Literal(Value::Int64(2))),
+        });
+        let inner_proj_col = g.mint_col("top_v", DataType::Int64, true);
+        let inner_proj = g.add_node(RelNode::Project {
+            input: topk,
+            exprs: vec![(inner_proj_col, MirExpr::Col(b_v))],
+        });
+        let out_col = g.mint_col("sub_top_v", DataType::Int64, true);
+        let app = g.add_node(RelNode::Apply {
+            outer: a,
+            inner: inner_proj,
+            kind: ApplyKind::Single { out_col },
+            correlated_cols: vec![a_k],
+        });
+        g.root = app;
+        g.output_cols = vec![a_k, out_col];
+
+        validate(&g, true).unwrap();
+        decorrelate(&mut g).unwrap();
+        validate(&g, false).unwrap();
+
+        assert!(
+            !g.nodes.iter().any(|n| matches!(n, RelNode::TopK { .. })),
+            "correlated TopK should be rewritten away:\n{}",
+            g.explain_logical(None)
+        );
+        let win_id = g
+            .nodes
+            .iter()
+            .enumerate()
+            .find_map(|(i, n)| match n {
+                RelNode::Window {
+                    partition_by,
+                    funcs,
+                    ..
+                } if !partition_by.is_empty()
+                    && funcs.len() == 1
+                    && funcs[0].1.func == WindowFuncKind::RowNumber =>
+                {
+                    Some(NodeId(i as u32))
+                }
+                _ => None,
+            })
+            .expect("expected ROW_NUMBER Window partitioned by domain col");
+
+        let has_rn_filter = g.nodes.iter().any(|n| {
+            matches!(
+                n,
+                RelNode::Filter { input, predicates }
+                    if *input == win_id && predicates.len() == 2
+            )
+        });
+        assert!(
+            has_rn_filter,
+            "expected Filter over ROW_NUMBER Window enforcing offset & limit:\n{}",
+            g.explain_logical(None)
+        );
+    }
+
+    #[test]
+    fn correlated_aggregate_with_having_places_left_join_coalesce_before_having() {
+        let mut g = PlanGraph::new();
+        let (a, a_k) = make_scan(&mut g, 1, "a");
+        let (b, b_k) = make_scan(&mut g, 2, "b");
+        let inner_filt = g.add_node(RelNode::Filter {
+            input: b,
+            predicates: vec![MirExpr::Binary {
+                left: Box::new(MirExpr::Col(b_k)),
+                op: BinaryOp::Eq,
+                right: Box::new(MirExpr::Col(a_k)),
+            }],
+        });
+        let cnt_col = g.mint_col("cnt", DataType::Int64, false);
+        let agg = g.add_node(RelNode::Aggregate {
+            input: inner_filt,
+            group_by: vec![],
+            aggs: vec![(
+                cnt_col,
+                MirAggExpr {
+                    kind: AggKind::CountStar,
+                    arg: None,
+                    distinct: false,
+                    output_type: DataType::Int64,
+                },
+            )],
+        });
+        let having = g.add_node(RelNode::Filter {
+            input: agg,
+            predicates: vec![MirExpr::Binary {
+                left: Box::new(MirExpr::Col(cnt_col)),
+                op: BinaryOp::Eq,
+                right: Box::new(MirExpr::Literal(Value::Int64(0))),
+            }],
+        });
+        let app = g.add_node(RelNode::Apply {
+            outer: a,
+            inner: having,
+            kind: ApplyKind::Semi,
+            correlated_cols: vec![a_k],
+        });
+        g.root = app;
+        g.output_cols = vec![a_k];
+
+        validate(&g, true).unwrap();
+        decorrelate(&mut g).unwrap();
+        validate(&g, false).unwrap();
+
+        // Root is Join(Semi, left=a, right=having_filter).
+        // Verify having_filter's input is Project(Coalesce) whose input is Join(Left, D, Aggregate)!
+        let RelNode::Join {
+            kind: JoinKind::Semi,
+            right: having_node,
+            ..
+        } = g.node(g.root)
+        else {
+            panic!("expected root Join(Semi):\n{}", g.explain_logical(None));
+        };
+        let RelNode::Filter {
+            input: coalesce_proj,
+            predicates,
+        } = g.node(*having_node)
+        else {
+            panic!(
+                "expected HAVING Filter directly under root Join(Semi):\n{}",
+                g.explain_logical(None)
+            );
+        };
+        assert_eq!(predicates.len(), 1);
+        let RelNode::Project {
+            input: left_join_node,
+            exprs,
+        } = g.node(*coalesce_proj)
+        else {
+            panic!(
+                "expected Coalesce Project directly below HAVING Filter:\n{}",
+                g.explain_logical(None)
+            );
+        };
+        assert!(
+            exprs.iter().any(|(_, e)| matches!(
+                e,
+                MirExpr::ScalarFunc {
+                    func: ScalarFunc::Coalesce,
+                    ..
+                }
+            )),
+            "expected Coalesce in Project below HAVING:\n{}",
+            g.explain_logical(None)
+        );
+        let RelNode::Join {
+            kind: JoinKind::Left,
+            right: agg_node,
+            ..
+        } = g.node(*left_join_node)
+        else {
+            panic!(
+                "expected LeftJoin(D, agg) below Coalesce Project:\n{}",
+                g.explain_logical(None)
+            );
+        };
+        assert!(matches!(g.node(*agg_node), RelNode::Aggregate { .. }));
     }
 }
