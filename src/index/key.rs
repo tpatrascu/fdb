@@ -17,9 +17,16 @@
 //! - `VarChar` / `VarBytes` use prefix-free escaped bytes (`0x00 -> 0x00 0xFF`, terminated by `0x00 0x00`).
 //! - The 8-byte big-endian `RowId` suffix makes every physical leaf entry globally unique.
 
+use arrow_array::{
+    Array, BinaryViewArray, BooleanArray, Float32Array, Float64Array, Int32Array, Int64Array,
+    RecordBatch, StringViewArray, TimestampMicrosecondArray, UInt64Array,
+};
+use arrow_schema::{DataType as ArrowDataType, TimeUnit};
+
 use crate::error::{Error, Result};
 use crate::types::{RowId, Value};
 
+pub const TAG_NULL_FIRST: u8 = 0x00;
 pub const TAG_NON_NULL: u8 = 0x01;
 pub const TAG_NULL: u8 = 0x02;
 pub const ROW_ID_SUFFIX_LEN: usize = 8;
@@ -88,6 +95,231 @@ pub fn encode_value(value: &Value, out: &mut Vec<u8>) {
             encode_ordered_bytes(b, out);
         }
     }
+}
+
+/// Append the order-preserving encoding of a single `Value` with configurable `asc` and `nulls_first`.
+///
+/// - `nulls_first = true` encodes `NULL` as `0x00` (before `TAG_NON_NULL = 0x01`).
+/// - `nulls_first = false` encodes `NULL` as `0x02` (after `TAG_NON_NULL = 0x01`).
+/// - `asc = false` bitwise-inverts every non-null payload byte (including varlen terminators) so
+///   lexicographic byte order is exact reverse `total_cmp` order.
+pub fn encode_value_ordered(value: &Value, asc: bool, nulls_first: bool, out: &mut Vec<u8>) {
+    if matches!(value, Value::Null) {
+        out.push(if nulls_first {
+            TAG_NULL_FIRST
+        } else {
+            TAG_NULL
+        });
+        return;
+    }
+    let start = out.len();
+    encode_value(value, out);
+    if !asc {
+        for b in &mut out[start + 1..] {
+            *b = !*b;
+        }
+    }
+}
+
+/// Append order-preserving encoded sort-key bytes for every row of an Arrow column into `row_keys`.
+///
+/// Operates directly on typed Arrow slices with zero `Value` allocation.
+pub fn encode_sort_key_column(
+    array: &dyn Array,
+    asc: bool,
+    nulls_first: bool,
+    row_keys: &mut [Vec<u8>],
+) -> Result<()> {
+    debug_assert_eq!(array.len(), row_keys.len());
+    let null_tag = if nulls_first {
+        TAG_NULL_FIRST
+    } else {
+        TAG_NULL
+    };
+
+    #[inline]
+    fn maybe_invert(bytes: &mut [u8], asc: bool) {
+        if !asc {
+            for b in bytes {
+                *b = !*b;
+            }
+        }
+    }
+
+    match array.data_type() {
+        ArrowDataType::Null => {
+            for k in row_keys.iter_mut() {
+                k.push(null_tag);
+            }
+        }
+        ArrowDataType::Boolean => {
+            let a = array.as_any().downcast_ref::<BooleanArray>().unwrap();
+            for (i, k) in row_keys.iter_mut().enumerate() {
+                if a.is_null(i) {
+                    k.push(null_tag);
+                } else {
+                    k.push(TAG_NON_NULL);
+                    let mut b = u8::from(a.value(i));
+                    if !asc {
+                        b = !b;
+                    }
+                    k.push(b);
+                }
+            }
+        }
+        ArrowDataType::Int32 => {
+            let a = array.as_any().downcast_ref::<Int32Array>().unwrap();
+            let vals = a.values();
+            for (i, k) in row_keys.iter_mut().enumerate() {
+                if a.is_null(i) {
+                    k.push(null_tag);
+                } else {
+                    k.push(TAG_NON_NULL);
+                    let mut ordered = (vals[i] as u32) ^ 0x8000_0000;
+                    if !asc {
+                        ordered = !ordered;
+                    }
+                    k.extend_from_slice(&ordered.to_be_bytes());
+                }
+            }
+        }
+        ArrowDataType::Int64 => {
+            let a = array.as_any().downcast_ref::<Int64Array>().unwrap();
+            let vals = a.values();
+            for (i, k) in row_keys.iter_mut().enumerate() {
+                if a.is_null(i) {
+                    k.push(null_tag);
+                } else {
+                    k.push(TAG_NON_NULL);
+                    let mut ordered = (vals[i] as u64) ^ 0x8000_0000_0000_0000;
+                    if !asc {
+                        ordered = !ordered;
+                    }
+                    k.extend_from_slice(&ordered.to_be_bytes());
+                }
+            }
+        }
+        ArrowDataType::Timestamp(TimeUnit::Microsecond, None) => {
+            let a = array
+                .as_any()
+                .downcast_ref::<TimestampMicrosecondArray>()
+                .unwrap();
+            let vals = a.values();
+            for (i, k) in row_keys.iter_mut().enumerate() {
+                if a.is_null(i) {
+                    k.push(null_tag);
+                } else {
+                    k.push(TAG_NON_NULL);
+                    let mut ordered = (vals[i] as u64) ^ 0x8000_0000_0000_0000;
+                    if !asc {
+                        ordered = !ordered;
+                    }
+                    k.extend_from_slice(&ordered.to_be_bytes());
+                }
+            }
+        }
+        ArrowDataType::UInt64 => {
+            let a = array.as_any().downcast_ref::<UInt64Array>().unwrap();
+            let vals = a.values();
+            for (i, k) in row_keys.iter_mut().enumerate() {
+                if a.is_null(i) {
+                    k.push(null_tag);
+                } else {
+                    k.push(TAG_NON_NULL);
+                    let mut ordered = vals[i];
+                    if !asc {
+                        ordered = !ordered;
+                    }
+                    k.extend_from_slice(&ordered.to_be_bytes());
+                }
+            }
+        }
+        ArrowDataType::Float32 => {
+            let a = array.as_any().downcast_ref::<Float32Array>().unwrap();
+            let vals = a.values();
+            for (i, k) in row_keys.iter_mut().enumerate() {
+                if a.is_null(i) {
+                    k.push(null_tag);
+                } else {
+                    k.push(TAG_NON_NULL);
+                    let bits = vals[i].to_bits();
+                    let mut ordered = if bits & 0x8000_0000 != 0 {
+                        !bits
+                    } else {
+                        bits ^ 0x8000_0000
+                    };
+                    if !asc {
+                        ordered = !ordered;
+                    }
+                    k.extend_from_slice(&ordered.to_be_bytes());
+                }
+            }
+        }
+        ArrowDataType::Float64 => {
+            let a = array.as_any().downcast_ref::<Float64Array>().unwrap();
+            let vals = a.values();
+            for (i, k) in row_keys.iter_mut().enumerate() {
+                if a.is_null(i) {
+                    k.push(null_tag);
+                } else {
+                    k.push(TAG_NON_NULL);
+                    let bits = vals[i].to_bits();
+                    let mut ordered = if bits & 0x8000_0000_0000_0000 != 0 {
+                        !bits
+                    } else {
+                        bits ^ 0x8000_0000_0000_0000
+                    };
+                    if !asc {
+                        ordered = !ordered;
+                    }
+                    k.extend_from_slice(&ordered.to_be_bytes());
+                }
+            }
+        }
+        ArrowDataType::Utf8View => {
+            let a = array.as_any().downcast_ref::<StringViewArray>().unwrap();
+            for (i, k) in row_keys.iter_mut().enumerate() {
+                if a.is_null(i) {
+                    k.push(null_tag);
+                } else {
+                    k.push(TAG_NON_NULL);
+                    let start = k.len();
+                    encode_ordered_bytes(a.value(i).as_bytes(), k);
+                    maybe_invert(&mut k[start..], asc);
+                }
+            }
+        }
+        ArrowDataType::BinaryView => {
+            let a = array.as_any().downcast_ref::<BinaryViewArray>().unwrap();
+            for (i, k) in row_keys.iter_mut().enumerate() {
+                if a.is_null(i) {
+                    k.push(null_tag);
+                } else {
+                    k.push(TAG_NON_NULL);
+                    let start = k.len();
+                    encode_ordered_bytes(a.value(i), k);
+                    maybe_invert(&mut k[start..], asc);
+                }
+            }
+        }
+        other => {
+            return Err(Error::Unsupported(format!(
+                "unsupported Arrow sort key type: {other}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Encode all columns of `batch` into canonical ascending `NULLS LAST` key bytes per row
+/// (exact `OrdValue` / `total_cmp` bit-identity for `Distinct` and `GROUP BY`).
+pub fn encode_row_key_columns(batch: &RecordBatch) -> Result<Vec<Vec<u8>>> {
+    let n = batch.num_rows();
+    let mut keys = vec![Vec::with_capacity(batch.num_columns() * 10); n];
+    for col in batch.columns() {
+        encode_sort_key_column(col.as_ref(), true, false, &mut keys)?;
+    }
+    Ok(keys)
 }
 
 /// Prefix-free order-preserving byte encoding: escape `0x00 -> 0x00 0xFF`, terminate with `0x00 0x00`.
@@ -552,5 +784,67 @@ mod tests {
             encode_index_entry(&[big], RowId(1), 8192),
             Err(Error::IndexKeyTooLarge { .. })
         ));
+    }
+
+    #[test]
+    fn sort_key_column_matches_ordered_value_across_all_directions_and_null_modes() {
+        use crate::exec::batch::{arrow_schema_from_types, rows_to_record_batch};
+        use crate::types::DataType;
+
+        let neg_nan = f64::from_bits(0xFFF8_0000_0000_0001);
+        let schema = arrow_schema_from_types(&[
+            ("f", DataType::Float64, true),
+            ("s", DataType::VarChar, true),
+        ]);
+        let vals_f = [
+            Value::Null,
+            Value::Float64(neg_nan),
+            Value::Float64(-0.0),
+            Value::Float64(0.0),
+            Value::Float64(f64::NAN),
+        ];
+        let vals_s = [
+            Value::Null,
+            Value::VarChar("".into()),
+            Value::VarChar("a".into()),
+            Value::VarChar("a\0".into()),
+            Value::VarChar("ab".into()),
+        ];
+        let rows: Vec<Vec<Value>> = vals_f
+            .iter()
+            .zip(vals_s.iter())
+            .map(|(f, s)| vec![f.clone(), s.clone()])
+            .collect();
+        let batch = rows_to_record_batch(&schema, &rows).unwrap();
+
+        for (asc, nulls_first) in [(true, true), (true, false), (false, true), (false, false)] {
+            // Float64 column check
+            let mut col_keys = vec![Vec::new(); vals_f.len()];
+            encode_sort_key_column(batch.column(0).as_ref(), asc, nulls_first, &mut col_keys)
+                .unwrap();
+            for (i, v) in vals_f.iter().enumerate() {
+                let mut val_key = Vec::new();
+                encode_value_ordered(v, asc, nulls_first, &mut val_key);
+                assert_eq!(col_keys[i], val_key);
+            }
+            // Verify strict ordering
+            let mut order: Vec<usize> = (0..vals_f.len()).collect();
+            order.sort_by(|&a, &b| col_keys[a].cmp(&col_keys[b]));
+            let expected = match (asc, nulls_first) {
+                (true, true) => vec![0, 1, 2, 3, 4],
+                (true, false) => vec![1, 2, 3, 4, 0],
+                (false, true) => vec![0, 4, 3, 2, 1],
+                (false, false) => vec![4, 3, 2, 1, 0],
+            };
+            assert_eq!(order, expected, "f64 asc={asc} nulls_first={nulls_first}");
+
+            // VarChar column check (prefix & embedded NUL bytes)
+            let mut s_keys = vec![Vec::new(); vals_s.len()];
+            encode_sort_key_column(batch.column(1).as_ref(), asc, nulls_first, &mut s_keys)
+                .unwrap();
+            let mut s_order: Vec<usize> = (0..vals_s.len()).collect();
+            s_order.sort_by(|&a, &b| s_keys[a].cmp(&s_keys[b]));
+            assert_eq!(s_order, expected, "str asc={asc} nulls_first={nulls_first}");
+        }
     }
 }

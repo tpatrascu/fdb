@@ -3,9 +3,13 @@
 //! Zero `tokio` or async runtime: pipelines run inline on the caller's thread when single-threaded
 //! or single-morsel, and fan out across `std::thread::scope` workers when multiple morsels exist.
 
+pub mod agg;
+pub mod join;
 pub mod scan;
 pub mod scheduler;
+pub mod sort;
 pub mod spool;
+pub mod window;
 
 use std::any::Any;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,14 +20,21 @@ use crate::exec::batch::ExecBatch;
 use crate::exec::{AtomicExecutionStats, ExecutionConfig};
 use crate::types::Value;
 
+pub use agg::{DistinctSink, HashAggregateSink, VecAggSpec};
+pub use join::{
+    HashJoinBuildSink, HashJoinProbeOp, HashJoinState, IndexNestedLoopJoinOp,
+    NestedLoopJoinBuildSink, NestedLoopJoinProbeOp, NestedLoopJoinState,
+};
 pub use scan::{
     ConcatSource, EmptySource, IndexScanSource, PaxMorselSource, ValuesSource, ViewScanSource,
 };
 pub use scheduler::{Pipeline, PipelineBatchIter, execute_pipeline, execute_pipelines};
+pub use sort::{SortKeySpec, SortSink, TopKSink};
 pub use spool::{
     CteSpoolSink, FilterOp, LimitOffsetOp, NegateOp, ProjectOp, ResultBuffer, ResultSink,
     SpoolBuffer, SpoolSource,
 };
+pub use window::{VecWindowFunc, WindowSink};
 
 /// Shared read-only execution context borrowed by all pipeline workers inside a query invocation.
 pub struct ExecContext<'a> {
