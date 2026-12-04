@@ -1,0 +1,548 @@
+//! CTE spooling (`SpoolBuffer`, `CteSpoolSink`, `SpoolSource`), `ResultSink`,
+//! and stateless/streaming operators (`FilterOp`, `ProjectOp`, `NegateOp`, `LimitOffsetOp`).
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use arrow_array::RecordBatch;
+use arrow_schema::SchemaRef;
+
+use crate::error::Result;
+use crate::exec::batch::{ExecBatch, zero_col_record_batch};
+use crate::exec::pipeline::{ExecContext, PipelineSink, PipelineSource, VectorizedOp};
+use crate::exec::vec_expr::VecExpr;
+use crate::types::DataType;
+
+// =========================================================================
+// SpoolBuffer, CteSpoolSink & SpoolSource
+// =========================================================================
+
+/// Immutable-once-finalized batch buffer shared between a `CteSpoolSink` producer and
+/// one or more `SpoolSource` consumers (O(1) Arrow `Arc` refcount sharing, zero data copy).
+pub struct SpoolBuffer {
+    staged: Mutex<Vec<ExecBatch>>,
+    finalized: OnceLock<Vec<ExecBatch>>,
+}
+
+impl Default for SpoolBuffer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SpoolBuffer {
+    pub fn new() -> Self {
+        Self {
+            staged: Mutex::new(Vec::new()),
+            finalized: OnceLock::new(),
+        }
+    }
+
+    pub fn push_batches(&self, batches: Vec<ExecBatch>) {
+        if batches.is_empty() {
+            return;
+        }
+        self.staged.lock().unwrap().extend(batches);
+    }
+
+    pub fn seal(&self) {
+        let batches = std::mem::take(&mut *self.staged.lock().unwrap());
+        let _ = self.finalized.set(batches);
+    }
+
+    #[inline]
+    pub fn batches(&self) -> &[ExecBatch] {
+        self.finalized.get().map_or(&[], Vec::as_slice)
+    }
+}
+
+/// Pipeline breaker materializing a shared CTE / decorrelation domain into a [`SpoolBuffer`].
+pub struct CteSpoolSink {
+    buffer: Arc<SpoolBuffer>,
+}
+
+impl CteSpoolSink {
+    pub fn new(buffer: Arc<SpoolBuffer>) -> Self {
+        Self { buffer }
+    }
+}
+
+impl PipelineSink for CteSpoolSink {
+    type LocalState = Vec<ExecBatch>;
+
+    fn init_local(&self, _ctx: &ExecContext<'_>) -> Result<Self::LocalState> {
+        Ok(Vec::new())
+    }
+
+    fn consume(
+        &self,
+        batch: ExecBatch,
+        local: &mut Self::LocalState,
+        _ctx: &ExecContext<'_>,
+    ) -> Result<bool> {
+        if !batch.is_empty() {
+            local.push(batch);
+        }
+        Ok(true)
+    }
+
+    fn combine(&self, local: Self::LocalState, _ctx: &ExecContext<'_>) -> Result<()> {
+        self.buffer.push_batches(local);
+        Ok(())
+    }
+
+    fn finalize(&self, _ctx: &ExecContext<'_>) -> Result<()> {
+        self.buffer.seal();
+        Ok(())
+    }
+}
+
+/// Lock-free parallel-capable reader over a finalized [`SpoolBuffer`] (or any `Vec<ExecBatch>`).
+pub struct SpoolSource {
+    buffer: Arc<SpoolBuffer>,
+    next_idx: AtomicUsize,
+}
+
+impl SpoolSource {
+    pub fn new(buffer: Arc<SpoolBuffer>) -> Self {
+        Self {
+            buffer,
+            next_idx: AtomicUsize::new(0),
+        }
+    }
+
+    /// Construct a standalone `SpoolSource` pre-loaded with `batches`.
+    pub fn from_batches(batches: Vec<ExecBatch>) -> Self {
+        let buf = Arc::new(SpoolBuffer::new());
+        buf.push_batches(batches);
+        buf.seal();
+        Self::new(buf)
+    }
+}
+
+impl PipelineSource for SpoolSource {
+    type LocalState = ();
+
+    fn init_local(&self, _ctx: &ExecContext<'_>) -> Result<()> {
+        Ok(())
+    }
+
+    fn next_batch(&self, _local: &mut (), _ctx: &ExecContext<'_>) -> Result<Option<ExecBatch>> {
+        let idx = self.next_idx.fetch_add(1, Ordering::Relaxed);
+        Ok(self.buffer.batches().get(idx).cloned())
+    }
+
+    fn max_parallelism(&self, _ctx: &ExecContext<'_>) -> usize {
+        self.buffer.batches().len().max(1)
+    }
+}
+
+// =========================================================================
+// ResultBuffer & ResultSink
+// =========================================================================
+
+/// Collects final `ExecBatch`es produced by a query pipeline for materialized execution.
+pub struct ResultBuffer {
+    batches: Mutex<Vec<ExecBatch>>,
+}
+
+impl Default for ResultBuffer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ResultBuffer {
+    pub fn new() -> Self {
+        Self {
+            batches: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub fn take_batches(&self) -> Vec<ExecBatch> {
+        std::mem::take(&mut *self.batches.lock().unwrap())
+    }
+}
+
+/// Terminal sink collecting final `ExecBatch`es into a [`ResultBuffer`].
+pub struct ResultSink {
+    buffer: Arc<ResultBuffer>,
+}
+
+impl ResultSink {
+    pub fn new(buffer: Arc<ResultBuffer>) -> Self {
+        Self { buffer }
+    }
+}
+
+impl PipelineSink for ResultSink {
+    type LocalState = Vec<ExecBatch>;
+
+    fn init_local(&self, _ctx: &ExecContext<'_>) -> Result<Self::LocalState> {
+        Ok(Vec::new())
+    }
+
+    fn consume(
+        &self,
+        batch: ExecBatch,
+        local: &mut Self::LocalState,
+        _ctx: &ExecContext<'_>,
+    ) -> Result<bool> {
+        if !batch.is_empty() {
+            local.push(batch);
+        }
+        Ok(true)
+    }
+
+    fn combine(&self, local: Self::LocalState, _ctx: &ExecContext<'_>) -> Result<()> {
+        if !local.is_empty() {
+            self.buffer.batches.lock().unwrap().extend(local);
+        }
+        Ok(())
+    }
+
+    fn finalize(&self, _ctx: &ExecContext<'_>) -> Result<()> {
+        Ok(())
+    }
+}
+
+// =========================================================================
+// Streaming Operators: FilterOp, ProjectOp, NegateOp, LimitOffsetOp
+// =========================================================================
+
+/// Stateless vectorized `WHERE` / `HAVING` filter preserving Z-set `weights` in lockstep.
+pub struct FilterOp {
+    predicate: VecExpr,
+}
+
+impl FilterOp {
+    pub fn new(predicate: VecExpr) -> Self {
+        Self { predicate }
+    }
+}
+
+impl VectorizedOp for FilterOp {
+    type LocalState = ();
+
+    fn init_local(&self, _ctx: &ExecContext<'_>) -> Result<()> {
+        Ok(())
+    }
+
+    fn process(
+        &self,
+        batch: ExecBatch,
+        _local: &mut (),
+        ctx: &ExecContext<'_>,
+        emit: &mut dyn FnMut(ExecBatch) -> Result<bool>,
+    ) -> Result<bool> {
+        if batch.is_empty() {
+            return Ok(true);
+        }
+        let mask = self.predicate.eval_bool_mask(&batch.batch, ctx.params)?;
+        let kept = mask.true_count();
+        if kept == 0 {
+            return Ok(true);
+        }
+        if kept == batch.num_rows() {
+            return emit(batch);
+        }
+        let filtered = batch.filter(&mask)?;
+        emit(filtered)
+    }
+}
+
+/// Stateless vectorized `SELECT` projection preserving Z-set `weights` unchanged.
+pub struct ProjectOp {
+    exprs: Vec<VecExpr>,
+    output_schema: SchemaRef,
+    output_types: Vec<DataType>,
+}
+
+impl ProjectOp {
+    pub fn new(exprs: Vec<VecExpr>, output_schema: SchemaRef, output_types: Vec<DataType>) -> Self {
+        debug_assert_eq!(exprs.len(), output_types.len());
+        debug_assert_eq!(exprs.len(), output_schema.fields().len());
+        Self {
+            exprs,
+            output_schema,
+            output_types,
+        }
+    }
+}
+
+impl VectorizedOp for ProjectOp {
+    type LocalState = ();
+
+    fn init_local(&self, _ctx: &ExecContext<'_>) -> Result<()> {
+        Ok(())
+    }
+
+    fn process(
+        &self,
+        batch: ExecBatch,
+        _local: &mut (),
+        ctx: &ExecContext<'_>,
+        emit: &mut dyn FnMut(ExecBatch) -> Result<bool>,
+    ) -> Result<bool> {
+        if batch.is_empty() {
+            return Ok(true);
+        }
+        let projected = if self.exprs.is_empty() {
+            zero_col_record_batch(Arc::clone(&self.output_schema), batch.num_rows())?
+        } else {
+            let mut cols = Vec::with_capacity(self.exprs.len());
+            for (expr, &ty) in self.exprs.iter().zip(self.output_types.iter()) {
+                cols.push(expr.eval_array(&batch.batch, ctx.params, ty)?);
+            }
+            RecordBatch::try_new(Arc::clone(&self.output_schema), cols)?
+        };
+        emit(ExecBatch {
+            batch: projected,
+            weights: batch.weights,
+        })
+    }
+}
+
+/// Stateless Z-set negation operator (`-A`, flipping weights to `-1` or `-w`).
+pub struct NegateOp;
+
+impl VectorizedOp for NegateOp {
+    type LocalState = ();
+
+    fn init_local(&self, _ctx: &ExecContext<'_>) -> Result<()> {
+        Ok(())
+    }
+
+    fn process(
+        &self,
+        batch: ExecBatch,
+        _local: &mut (),
+        _ctx: &ExecContext<'_>,
+        emit: &mut dyn FnMut(ExecBatch) -> Result<bool>,
+    ) -> Result<bool> {
+        if batch.is_empty() {
+            return Ok(true);
+        }
+        emit(batch.negate()?)
+    }
+}
+
+/// Streaming single-thread `LIMIT` / `OFFSET` slicer triggering immediate early stop.
+pub struct LimitOffsetOp {
+    limit: Option<usize>,
+    offset: usize,
+}
+
+pub struct LimitOffsetLocal {
+    skipped: usize,
+    emitted: usize,
+}
+
+impl LimitOffsetOp {
+    pub fn new(limit: Option<usize>, offset: usize) -> Self {
+        Self { limit, offset }
+    }
+}
+
+impl VectorizedOp for LimitOffsetOp {
+    type LocalState = LimitOffsetLocal;
+
+    fn init_local(&self, _ctx: &ExecContext<'_>) -> Result<Self::LocalState> {
+        Ok(LimitOffsetLocal {
+            skipped: 0,
+            emitted: 0,
+        })
+    }
+
+    fn process(
+        &self,
+        batch: ExecBatch,
+        local: &mut Self::LocalState,
+        _ctx: &ExecContext<'_>,
+        emit: &mut dyn FnMut(ExecBatch) -> Result<bool>,
+    ) -> Result<bool> {
+        if self.limit == Some(0) {
+            return Ok(false);
+        }
+        if let Some(lim) = self.limit
+            && local.emitted >= lim
+        {
+            return Ok(false);
+        }
+        let n = batch.num_rows();
+        if n == 0 {
+            return Ok(true);
+        }
+        let rem_skip = self.offset.saturating_sub(local.skipped);
+        if rem_skip >= n {
+            local.skipped += n;
+            return Ok(true);
+        }
+        let start = rem_skip;
+        local.skipped += rem_skip;
+        let avail = n - start;
+
+        let take_len = match self.limit {
+            Some(lim) => avail.min(lim.saturating_sub(local.emitted)),
+            None => avail,
+        };
+        if take_len == 0 {
+            return Ok(false);
+        }
+        let slice = if start == 0 && take_len == n {
+            batch
+        } else {
+            batch.slice(start, take_len)
+        };
+        local.emitted += take_len;
+        let downstream = emit(slice)?;
+        let done = self.limit.is_some_and(|lim| local.emitted >= lim);
+        Ok(downstream && !done)
+    }
+
+    fn supports_parallel(&self) -> bool {
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicBool;
+
+    use super::*;
+    use crate::exec::batch::{arrow_schema_from_types, rows_to_record_batch};
+    use crate::exec::pipeline::{Pipeline, execute_pipelines};
+    use crate::exec::{AtomicExecutionStats, ExecutionConfig};
+    use crate::sql::expr::{BinaryOp, BoundExpr};
+    use crate::types::Value;
+
+    #[test]
+    fn cte_spool_fans_out_to_multiple_consumers_with_filter_project_negate_limit() {
+        let in_schema = arrow_schema_from_types(&[("x", DataType::Int64, false)]);
+        let b1 = ExecBatch::new(
+            rows_to_record_batch(
+                &in_schema,
+                &[
+                    vec![Value::Int64(1)],
+                    vec![Value::Int64(2)],
+                    vec![Value::Int64(3)],
+                ],
+            )
+            .unwrap(),
+        );
+        let b2 = ExecBatch::new(
+            rows_to_record_batch(
+                &in_schema,
+                &[
+                    vec![Value::Int64(4)],
+                    vec![Value::Int64(5)],
+                    vec![Value::Int64(6)],
+                ],
+            )
+            .unwrap(),
+        );
+
+        let spool_buf = Arc::new(SpoolBuffer::new());
+        let p_spool = Pipeline::new(
+            "spool",
+            Box::new(SpoolSource::from_batches(vec![b1, b2])),
+            vec![Box::new(FilterOp::new(VecExpr::from_bound(
+                &BoundExpr::Binary {
+                    left: Box::new(BoundExpr::ColumnRef {
+                        index: 0,
+                        name: "x".into(),
+                        data_type: DataType::Int64,
+                    }),
+                    op: BinaryOp::Ge,
+                    right: Box::new(BoundExpr::Literal(Value::Int64(2))),
+                },
+            )))],
+            Box::new(CteSpoolSink::new(Arc::clone(&spool_buf))),
+        );
+
+        // Consumer 1: Project x * 10 + LimitOffset(limit=2, offset=1) -> [30, 40]
+        let out1 = Arc::new(ResultBuffer::new());
+        let proj_schema = arrow_schema_from_types(&[("y", DataType::Int64, false)]);
+        let p_c1 = Pipeline::new(
+            "consumer1",
+            Box::new(SpoolSource::new(Arc::clone(&spool_buf))),
+            vec![
+                Box::new(ProjectOp::new(
+                    vec![VecExpr::from_bound(&BoundExpr::Binary {
+                        left: Box::new(BoundExpr::ColumnRef {
+                            index: 0,
+                            name: "x".into(),
+                            data_type: DataType::Int64,
+                        }),
+                        op: BinaryOp::Mul,
+                        right: Box::new(BoundExpr::Literal(Value::Int64(10))),
+                    })],
+                    proj_schema,
+                    vec![DataType::Int64],
+                )),
+                Box::new(LimitOffsetOp::new(Some(2), 1)),
+            ],
+            Box::new(ResultSink::new(Arc::clone(&out1))),
+        );
+
+        // Consumer 2: NegateOp -> weights all -1 over all 5 spooled rows
+        let out2 = Arc::new(ResultBuffer::new());
+        let p_c2 = Pipeline::new(
+            "consumer2",
+            Box::new(SpoolSource::new(Arc::clone(&spool_buf))),
+            vec![Box::new(NegateOp)],
+            Box::new(ResultSink::new(Arc::clone(&out2))),
+        );
+
+        let cfg = ExecutionConfig {
+            worker_threads: 1,
+            ..ExecutionConfig::default()
+        };
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let ctx = ExecContext::for_test(&[], &cfg, &stats, &cancelled);
+
+        execute_pipelines(&[p_spool, p_c1, p_c2], &ctx).unwrap();
+
+        let mut rows1 = Vec::new();
+        for b in out1.take_batches() {
+            b.append_rows(&mut rows1).unwrap();
+        }
+        assert_eq!(rows1, vec![vec![Value::Int64(30)], vec![Value::Int64(40)]]);
+
+        let batches2 = out2.take_batches();
+        let total_w: i64 = batches2
+            .iter()
+            .flat_map(|b| b.weights_slice().unwrap().iter().copied())
+            .sum();
+        assert_eq!(total_w, -5);
+
+        // Parallel consumer over finalized spool buffer
+        let par_cfg = ExecutionConfig {
+            worker_threads: 4,
+            ..ExecutionConfig::default()
+        };
+        let par_ctx = ExecContext::for_test(&[], &par_cfg, &stats, &cancelled);
+        let out3 = Arc::new(ResultBuffer::new());
+        let p_par = Pipeline::new(
+            "par_consumer",
+            Box::new(SpoolSource::new(Arc::clone(&spool_buf))),
+            vec![],
+            Box::new(ResultSink::new(Arc::clone(&out3))),
+        );
+        crate::exec::pipeline::execute_pipeline(&p_par, &par_ctx).unwrap();
+        let mut par_rows = Vec::new();
+        for b in out3.take_batches() {
+            b.append_rows(&mut par_rows).unwrap();
+        }
+        let mut par_vals: Vec<i64> = par_rows
+            .into_iter()
+            .map(|r| match r[0] {
+                Value::Int64(v) => v,
+                _ => unreachable!(),
+            })
+            .collect();
+        par_vals.sort_unstable();
+        assert_eq!(par_vals, vec![2, 3, 4, 5, 6]);
+    }
+}

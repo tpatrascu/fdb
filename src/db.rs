@@ -25,8 +25,8 @@ use crate::dbsp::view::{
 use crate::dbsp::zset::ArrowZSetBatch;
 use crate::error::{Error, Result};
 use crate::exec::{
-    ArrowPaxBatch, ColumnPredicate, ExecutionConfig, PaxCursorTable, PaxRangeCursor,
-    diff_zset_batches_with_chunk_size, scan_arrow_batches_streaming_with_sweeper,
+    ArrowPaxBatch, ColumnPredicate, ExecutionConfig, OwnedPaxCursor, PaxCursorTable,
+    PaxRangeCursor, diff_zset_batches_with_chunk_size, scan_arrow_batches_streaming_with_sweeper,
     scan_arrow_batches_with_sweeper,
 };
 use crate::index::key::{
@@ -2855,6 +2855,52 @@ impl OwnedTransaction {
             projection,
             include_row_id,
             include_weight,
+        )
+    }
+
+    pub(crate) fn open_owned_pax_cursor(
+        &self,
+        table_id: TableId,
+        range: Range<RowId>,
+        projection: Option<&[usize]>,
+        include_row_id: bool,
+        include_weight: bool,
+    ) -> Result<OwnedPaxCursor> {
+        self.inner.ensure_active()?;
+        let handle = self.db.get_table_handle(table_id)?;
+        let schema = handle.schema_snapshot();
+        if let Some(columns) = projection
+            && let Some(column) = columns
+                .iter()
+                .find(|&&column| column >= schema.columns.len())
+        {
+            return Err(Error::InvalidSchema(format!(
+                "projection column {column} is out of bounds for table '{}'",
+                schema.name
+            )));
+        }
+        Ok(OwnedPaxCursor::new(
+            handle,
+            schema,
+            range,
+            projection,
+            include_row_id,
+            include_weight,
+            self.db.config.exec.pax_scan_config(),
+        ))
+    }
+
+    pub(crate) fn next_owned_pax_batch(
+        &self,
+        cursor: &mut OwnedPaxCursor,
+        leaf_only: bool,
+    ) -> Result<Option<RecordBatch>> {
+        cursor.poll_batch(
+            &self.db.bp,
+            &self.db.txn_mgr,
+            &self.inner.snapshot,
+            Some(&self.db.hint_sweeper),
+            leaf_only,
         )
     }
 
