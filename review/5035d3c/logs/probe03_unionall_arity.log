@@ -1,0 +1,25 @@
+## count(*) over UNION ALL: validation failure in debug builds
+### debug: SELECT count(*) FROM (SELECT k FROM a1 UNION ALL SELECT k FROM b1) z
+Error: SQL plan error: PlanGraph validation failed: UnionAll node n4 child n1 arity 0 != output arity 1
+### release: SELECT count(*) FROM (SELECT k FROM a1 UNION ALL SELECT k FROM b1) z
+| 14    |
++-------+
+(1 row(s))
+### debug: SELECT count(*) FROM (SELECT 1 UNION ALL SELECT 2) z
+Error: SQL plan error: PlanGraph validation failed: UnionAll node n4 child n1 arity 0 != output arity 1
+### release: SELECT count(*) FROM (SELECT 1 UNION ALL SELECT 2) z
+| 2     |
++-------+
+(1 row(s))
+### debug: SELECT 1 FROM (SELECT k FROM a1 UNION ALL SELECT k FROM b1) z
+Error: SQL plan error: PlanGraph validation failed: UnionAll node n4 child n1 arity 0 != output arity 1
+### release: SELECT 1 FROM (SELECT k FROM a1 UNION ALL SELECT k FROM b1) z
+| 1 |
++---+
+(14 row(s))
+### debug: SELECT count(*) FROM a1 WHERE EXISTS (SELECT 1 FROM b1 UNION ALL SELECT 1 FROM b1)
+Error: SQL plan error: PlanGraph validation failed: UnionAll node n5 child n2 arity 0 != output arity 1
+### release: SELECT count(*) FROM a1 WHERE EXISTS (SELECT 1 FROM b1 UNION ALL SELECT 1 FROM b1)
+| 8     |
++-------+
+(1 row(s))

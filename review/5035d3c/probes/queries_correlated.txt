@@ -1,0 +1,20 @@
+SELECT a1.k, (SELECT count(*) FROM b1 WHERE b1.g = a1.g) FROM a1
+SELECT a1.k, (SELECT count(*) FROM b1 WHERE b1.g = a1.g HAVING count(*) > 0) FROM a1
+SELECT a1.k, (SELECT sum(b1.v) + a1.v FROM b1 WHERE b1.g = a1.g) FROM a1
+SELECT a1.k, (SELECT b1.v FROM b1 WHERE b1.g = a1.g ORDER BY b1.k LIMIT 1) FROM a1
+SELECT a1.k, (SELECT count(DISTINCT b1.v) FROM b1 WHERE b1.g = a1.g) FROM a1
+SELECT a1.k FROM a1 WHERE a1.v IN (SELECT v FROM b1 WHERE b1.g = a1.g)
+SELECT a1.k FROM a1 WHERE a1.v NOT IN (SELECT v FROM b1 WHERE b1.g = a1.g)
+SELECT a1.k FROM a1 WHERE EXISTS (SELECT 1 FROM b1 WHERE b1.g = a1.g AND EXISTS (SELECT 1 FROM a1 a2 WHERE a2.g = b1.g AND a2.k <> a1.k))
+SELECT a1.k, (SELECT max(x.v) FROM (SELECT v, g FROM b1) x WHERE x.g = a1.g) FROM a1
+SELECT a1.k FROM a1 WHERE (SELECT count(*) FROM b1 WHERE b1.g = a1.g) > 0
+SELECT a1.k, (SELECT count(*) FROM b1) FROM a1
+SELECT a1.g, count(*) FROM a1 WHERE EXISTS (SELECT 1 FROM b1 WHERE b1.g = a1.g) GROUP BY a1.g
+SELECT a1.g, count(*) FROM a1 GROUP BY a1.g HAVING count(*) > (SELECT count(*) FROM b1 WHERE b1.g = a1.g)
+SELECT a1.k FROM a1 JOIN b1 ON a1.g = b1.g AND EXISTS (SELECT 1 FROM b1 b2 WHERE b2.g = a1.g)
+SELECT a1.k, (SELECT count(*) FROM b1 WHERE b1.v > a1.v) FROM a1
+SELECT a1.k FROM a1 WHERE a1.g = (SELECT min(g) FROM b1 WHERE b1.v > a1.v)
+SELECT a1.k, (SELECT count(*) FROM (SELECT g FROM b1 WHERE b1.g = a1.g UNION ALL SELECT g FROM b1 WHERE b1.g = a1.g) y) FROM a1
+SELECT a1.k, (SELECT count(*) FROM b1 WHERE b1.g IN (SELECT g FROM a1 a2 WHERE a2.k = a1.k)) FROM a1
+SELECT a1.k, (SELECT DISTINCT g FROM b1 WHERE b1.g = a1.g) FROM a1
+SELECT a1.k FROM a1 WHERE NOT EXISTS (SELECT 1 FROM b1 WHERE b1.g = a1.g AND b1.v IS NULL)

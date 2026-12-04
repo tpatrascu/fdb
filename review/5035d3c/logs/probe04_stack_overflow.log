@@ -1,0 +1,19 @@
+## Stack overflow on long AND chains: HEAD vs PARENT
+### n=200 HEAD:
++---+
+(0 row(s))
+### n=200 PARENT:
++---+
+(0 row(s))
+### n=300 HEAD:
+fatal runtime error: stack overflow, aborting
+timeout: the monitored command dumped core
+### n=300 PARENT:
++---+
+(0 row(s))
+### n=400 HEAD:
+fatal runtime error: stack overflow, aborting
+timeout: the monitored command dumped core
+### n=400 PARENT:
++---+
+(0 row(s))

@@ -1,0 +1,1682 @@
+Diff in /home/gigid/dev/fdb/src/bin/pax-bench.rs:34:
+         if !(keep_sample && page_size == 32_768) {
+             let _ = std::fs::remove_dir_all(&dir);
+         } else {
+[31m-            println!("  [Sample DB preserved at {} for pax-inspect]\n", dir.display());
+(B[m[32m+            println!(
+(B[m[32m+                "  [Sample DB preserved at {} for pax-inspect]\n",
+(B[m[32m+                dir.display()
+(B[m[32m+            );
+(B[m         }
+     }
+ 
+Diff in /home/gigid/dev/fdb/src/bin/pax-bench.rs:143:
+ }
+ 
+ fn run_suite_for_page_size(dir: &PathBuf, page_size: usize, num_rows: usize) -> fdb::Result<()> {
+[31m-    println!("--- Page Size: {} KB ({num_rows} rows) ---", page_size / 1024);
+(B[m[32m+    println!(
+(B[m[32m+        "--- Page Size: {} KB ({num_rows} rows) ---",
+(B[m[32m+        page_size / 1024
+(B[m[32m+    );
+(B[m 
+     let cfg = DbConfig {
+         page_size,
+Diff in /home/gigid/dev/fdb/src/bin/pax-inspect.rs:70:
+             cmd_tree(db_dir, table_name)
+         }
+         "page" => {
+[31m-            let pid: u32 = rest
+(B[m[31m-                .first()
+(B[m[31m-                .and_then(|s| s.parse().ok())
+(B[m[31m-                .unwrap_or(0);
+(B[m[32m+            let pid: u32 = rest.first().and_then(|s| s.parse().ok()).unwrap_or(0);
+(B[m             cmd_page(db_dir, PageId(pid))
+         }
+         "wal" => cmd_wal(db_dir),
+Diff in /home/gigid/dev/fdb/src/bin/pax-inspect.rs:90:
+     println!("=== fdb Database Summary: {} ===", db_dir.display());
+     // Printed so an operator can tell which build can open a file before swapping binaries;
+     // `MetaPageData::read_from` only accepts an exact match, so reaching here proves equality.
+[32m+    println!("Format Version   : {}", fdb::page::meta::FORMAT_VERSION);
+(B[m[32m+    println!("Page Size        : {} bytes", meta.page_size);
+(B[m     println!(
+[31m-        "Format Version   : {}",
+(B[m[31m-        fdb::page::meta::FORMAT_VERSION
+(B[m[32m+        "Pages on Disk    : {} (next_page_id={})",
+(B[m[32m+        total_pages, meta.next_page_id
+(B[m     );
+[31m-    println!("Page Size        : {} bytes", meta.page_size);
+(B[m[31m-    println!("Pages on Disk    : {} (next_page_id={})", total_pages, meta.next_page_id);
+(B[m     println!("Free List Head   : {}", meta.free_list_head.0);
+     println!("Checkpoint LSN   : {}", meta.checkpoint_lsn.0);
+     println!("Next TxnId       : {}", meta.next_txn_id.0);
+Diff in /home/gigid/dev/fdb/src/bin/pax-inspect.rs:326:
+             );
+             print_index_tree_node(disk, internal.leftmost_child(), indent + 1)?;
+             for i in 0..internal.entry_count() {
+[31m-                println!(
+(B[m[31m-                    "{pad}  -- sep[{i}] ({}B) -->",
+(B[m[31m-                    internal.key_at(i).len()
+(B[m[31m-                );
+(B[m[32m+                println!("{pad}  -- sep[{i}] ({}B) -->", internal.key_at(i).len());
+(B[m                 print_index_tree_node(disk, internal.child_at(i), indent + 1)?;
+             }
+         }
+Diff in /home/gigid/dev/fdb/src/bin/pax-inspect.rs:344:
+                 leaf.dead_bytes(),
+                 leaf.prev_leaf().0,
+                 leaf.next_leaf().0,
+[31m-                leaf.high_key().map_or_else(|| "+inf".to_string(), |hk| format!("{}B", hk.len()))
+(B[m[32m+                leaf.high_key()
+(B[m[32m+                    .map_or_else(|| "+inf".to_string(), |hk| format!("{}B", hk.len()))
+(B[m             );
+         }
+         other => println!("{pad}[Unexpected {:?} Page {}]", other, page_id.0),
+Diff in /home/gigid/dev/fdb/src/bin/pax-inspect.rs:402:
+         Err(_) => "INVALID CRC32C",
+     };
+     let hdr = PageHeader::read_from(&buf, None)?;
+[31m-    println!("=== Page {} ({:?}) | CRC32C: {} ===", page_id.0, hdr.page_type, crc_status);
+(B[m     println!(
+[32m+        "=== Page {} ({:?}) | CRC32C: {} ===",
+(B[m[32m+        page_id.0, hdr.page_type, crc_status
+(B[m[32m+    );
+(B[m[32m+    println!(
+(B[m         "LSN={} | table_id={} | schema_version={} | flags=0x{:04x}",
+         hdr.lsn.0, hdr.table_id.0, hdr.schema_version, hdr.flags
+     );
+Diff in /home/gigid/dev/fdb/src/bin/pax-inspect.rs:567:
+         }
+         PageType::Overflow => {
+             let (next, data) = read_overflow_page(&buf, page_id)?;
+[31m-            println!("Overflow: next_page={} data_len={} bytes", next.0, data.len());
+(B[m[32m+            println!(
+(B[m[32m+                "Overflow: next_page={} data_len={} bytes",
+(B[m[32m+                next.0,
+(B[m[32m+                data.len()
+(B[m[32m+            );
+(B[m         }
+         PageType::Free => {
+[31m-            println!("Free page -> next_free=Page {}", read_free_page_next(&buf).0);
+(B[m[32m+            println!(
+(B[m[32m+                "Free page -> next_free=Page {}",
+(B[m[32m+                read_free_page_next(&buf).0
+(B[m[32m+            );
+(B[m         }
+         _ => {}
+     }
+Diff in /home/gigid/dev/fdb/src/bin/pax-inspect.rs:580:
+ fn cmd_wal(db_dir: &Path) -> fdb::Result<()> {
+     let wal_path = db_dir.join("wal.log");
+     let (frames, tail_err) = WalManager::inspect_file(&wal_path)?;
+[31m-    println!("=== WAL Dump: {} ({} valid frames) ===", wal_path.display(), frames.len());
+(B[m[32m+    println!(
+(B[m[32m+        "=== WAL Dump: {} ({} valid frames) ===",
+(B[m[32m+        wal_path.display(),
+(B[m[32m+        frames.len()
+(B[m[32m+    );
+(B[m     for f in &frames {
+[31m-        println!("  LSN={:<6} txn={:<5} type={}", f.lsn.0, f.txn_id.0, f.record.type_name());
+(B[m[32m+        println!(
+(B[m[32m+            "  LSN={:<6} txn={:<5} type={}",
+(B[m[32m+            f.lsn.0,
+(B[m[32m+            f.txn_id.0,
+(B[m[32m+            f.record.type_name()
+(B[m[32m+        );
+(B[m     }
+     if let Some((off, msg)) = tail_err {
+         println!("  [TAIL WARNING] offset {off}: {msg}");
+Diff in /home/gigid/dev/fdb/src/bin/pax-inspect.rs:614:
+         for i in 0..leaves.len() {
+             let (pid, prev, next, min_k, max_k) = leaves[i];
+             if i == 0 {
+[31m-                assert!(prev.is_none(), "first leaf {} has non-zero prev {}", pid.0, prev.0);
+(B[m[32m+                assert!(
+(B[m[32m+                    prev.is_none(),
+(B[m[32m+                    "first leaf {} has non-zero prev {}",
+(B[m[32m+                    pid.0,
+(B[m[32m+                    prev.0
+(B[m[32m+                );
+(B[m             } else {
+                 let (prev_pid, _, _, _, prev_max) = leaves[i - 1];
+                 assert_eq!(prev, prev_pid, "broken prev_leaf pointer at leaf {}", pid.0);
+Diff in /home/gigid/dev/fdb/src/bin/pax-inspect.rs:621:
+[31m-                assert_eq!(min_k, prev_max, "gap/overlap between leaves {} and {}", prev_pid.0, pid.0);
+(B[m[32m+                assert_eq!(
+(B[m[32m+                    min_k, prev_max,
+(B[m[32m+                    "gap/overlap between leaves {} and {}",
+(B[m[32m+                    prev_pid.0, pid.0
+(B[m[32m+                );
+(B[m             }
+             if i + 1 < leaves.len() {
+[31m-                assert_eq!(next, leaves[i + 1].0, "broken next_leaf pointer at leaf {}", pid.0);
+(B[m[32m+                assert_eq!(
+(B[m[32m+                    next,
+(B[m[32m+                    leaves[i + 1].0,
+(B[m[32m+                    "broken next_leaf pointer at leaf {}",
+(B[m[32m+                    pid.0
+(B[m[32m+                );
+(B[m             } else {
+[31m-                assert!(next.is_none(), "last leaf {} has non-zero next {}", pid.0, next.0);
+(B[m[32m+                assert!(
+(B[m[32m+                    next.is_none(),
+(B[m[32m+                    "last leaf {} has non-zero next {}",
+(B[m[32m+                    pid.0,
+(B[m[32m+                    next.0
+(B[m[32m+                );
+(B[m                 assert_eq!(max_k, RowId(u64::MAX));
+             }
+         }
+Diff in /home/gigid/dev/fdb/src/bin/pax-inspect.rs:664:
+         for i in 0..leaves.len() {
+             let (pid, prev, next, high_key) = &leaves[i];
+             if i == 0 {
+[31m-                assert!(prev.is_none(), "first index leaf {} has non-zero prev {}", pid.0, prev.0);
+(B[m[32m+                assert!(
+(B[m[32m+                    prev.is_none(),
+(B[m[32m+                    "first index leaf {} has non-zero prev {}",
+(B[m[32m+                    pid.0,
+(B[m[32m+                    prev.0
+(B[m[32m+                );
+(B[m             } else {
+                 let (prev_pid, _, _, _) = &leaves[i - 1];
+[31m-                assert_eq!(prev, prev_pid, "broken prev_leaf pointer at index leaf {}", pid.0);
+(B[m[32m+                assert_eq!(
+(B[m[32m+                    prev, prev_pid,
+(B[m[32m+                    "broken prev_leaf pointer at index leaf {}",
+(B[m[32m+                    pid.0
+(B[m[32m+                );
+(B[m             }
+             if i + 1 < leaves.len() {
+[31m-                assert_eq!(*next, leaves[i + 1].0, "broken next_leaf pointer at index leaf {}", pid.0);
+(B[m[31m-                assert!(high_key.is_some(), "non-rightmost index leaf {} missing high_key", pid.0);
+(B[m[32m+                assert_eq!(
+(B[m[32m+                    *next,
+(B[m[32m+                    leaves[i + 1].0,
+(B[m[32m+                    "broken next_leaf pointer at index leaf {}",
+(B[m[32m+                    pid.0
+(B[m[32m+                );
+(B[m[32m+                assert!(
+(B[m[32m+                    high_key.is_some(),
+(B[m[32m+                    "non-rightmost index leaf {} missing high_key",
+(B[m[32m+                    pid.0
+(B[m[32m+                );
+(B[m             } else {
+[31m-                assert!(next.is_none(), "last index leaf {} has non-zero next {}", pid.0, next.0);
+(B[m[31m-                assert!(high_key.is_none(), "last index leaf {} has unexpected high_key", pid.0);
+(B[m[32m+                assert!(
+(B[m[32m+                    next.is_none(),
+(B[m[32m+                    "last index leaf {} has non-zero next {}",
+(B[m[32m+                    pid.0,
+(B[m[32m+                    next.0
+(B[m[32m+                );
+(B[m[32m+                assert!(
+(B[m[32m+                    high_key.is_none(),
+(B[m[32m+                    "last index leaf {} has unexpected high_key",
+(B[m[32m+                    pid.0
+(B[m[32m+                );
+(B[m             }
+         }
+         println!(
+Diff in /home/gigid/dev/fdb/src/bin/pax-inspect.rs:715:
+         let (frames, tail_err) = WalManager::inspect_file(&wal_path)?;
+         unreplayed_frames = frames.iter().filter(|f| f.lsn > meta.lsn).count();
+         if let Some((off, err)) = tail_err {
+[31m-            println!("  [WARN] WAL has {} valid frames + corrupt tail at {}: {}", frames.len(), off, err);
+(B[m[32m+            println!(
+(B[m[32m+                "  [WARN] WAL has {} valid frames + corrupt tail at {}: {}",
+(B[m[32m+                frames.len(),
+(B[m[32m+                off,
+(B[m[32m+                err
+(B[m[32m+            );
+(B[m         } else {
+[31m-            println!("  [OK] WAL verified ({} frames, all CRC32C valid).", frames.len());
+(B[m[32m+            println!(
+(B[m[32m+                "  [OK] WAL verified ({} frames, all CRC32C valid).",
+(B[m[32m+                frames.len()
+(B[m[32m+            );
+(B[m         }
+     }
+ 
+Diff in /home/gigid/dev/fdb/src/bin/pax-inspect.rs:837:
+                     });
+                 }
+             }
+[31m-            let first_upper = entries.first().map(|e| RowId(e.key)).unwrap_or(expected_max);
+(B[m[31m-            verify_tree_node(disk, internal.leftmost_child(), expected_min, first_upper, leaves)?;
+(B[m[32m+            let first_upper = entries
+(B[m[32m+                .first()
+(B[m[32m+                .map(|e| RowId(e.key))
+(B[m[32m+                .unwrap_or(expected_max);
+(B[m[32m+            verify_tree_node(
+(B[m[32m+                disk,
+(B[m[32m+                internal.leftmost_child(),
+(B[m[32m+                expected_min,
+(B[m[32m+                first_upper,
+(B[m[32m+                leaves,
+(B[m[32m+            )?;
+(B[m             for (i, e) in entries.iter().enumerate() {
+                 let upper = entries
+                     .get(i + 1)
+Diff in /home/gigid/dev/fdb/src/bin/pax-inspect.rs:1008:
+         other => {
+             return Err(fdb::Error::CorruptPage {
+                 page_id,
+[31m-                reason: format!("unexpected page type {:?} in secondary index B+ tree", other),
+(B[m[32m+                reason: format!(
+(B[m[32m+                    "unexpected page type {:?} in secondary index B+ tree",
+(B[m[32m+                    other
+(B[m[32m+                ),
+(B[m             });
+         }
+     }
+Diff in /home/gigid/dev/fdb/src/btree/mod.rs:23:
+ 
+ use std::collections::HashSet;
+ use std::ops::Range;
+[31m-use std::sync::{Mutex, RwLock};
+(B[m use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+[32m+use std::sync::{Mutex, RwLock};
+(B[m 
+ use crate::error::{Error, Result};
+ use crate::index::key::encode_key_prefix;
+Diff in /home/gigid/dev/fdb/src/btree/mod.rs:573:
+         }
+         (out, unhinted_committed)
+     };
+[31m-    if enqueue_for_hints
+(B[m[31m-        && let Some(sweeper) = hint_sweeper
+(B[m[31m-    {
+(B[m[32m+    if enqueue_for_hints && let Some(sweeper) = hint_sweeper {
+(B[m         sweeper.on_point_read_unhinted_leaf(leaf_id);
+     }
+     Ok(found_row)
+Diff in /home/gigid/dev/fdb/src/btree/mod.rs:619:
+             continue;
+         }
+         match state {
+[31m-            UniqueSlotState::Visible => return Ok(UniqueCheckOutcome::VisibleConflict(candidate_row_id)),
+(B[m[32m+            UniqueSlotState::Visible => {
+(B[m[32m+                return Ok(UniqueCheckOutcome::VisibleConflict(candidate_row_id));
+(B[m[32m+            }
+(B[m             UniqueSlotState::Concurrent(holder) => {
+                 concurrent = Some(holder);
+             }
+Diff in /home/gigid/dev/fdb/src/btree/mod.rs:783:
+             });
+             match res {
+                 Ok(slot) => {
+[31m-                    log_inserted_slot(bp, &mut guard, table.table_id, leaf_id, slot, row_id, weight, &schema, values, txn_id)?;
+(B[m[32m+                    log_inserted_slot(
+(B[m[32m+                        bp,
+(B[m[32m+                        &mut guard,
+(B[m[32m+                        table.table_id,
+(B[m[32m+                        leaf_id,
+(B[m[32m+                        slot,
+(B[m[32m+                        row_id,
+(B[m[32m+                        weight,
+(B[m[32m+                        &schema,
+(B[m[32m+                        values,
+(B[m[32m+                        txn_id,
+(B[m[32m+                    )?;
+(B[m                     return Ok(InsertOutcome {
+                         page_id: leaf_id,
+                         slot,
+Diff in /home/gigid/dev/fdb/src/btree/mod.rs:879:
+                 leaf.insert_row(schema, row_id, txn_id, weight, values, &mut ovf)
+             });
+             if let Ok(slot) = direct {
+[31m-                log_inserted_slot(bp, &mut guard, table.table_id, leaf_id, slot, row_id, weight, schema, values, txn_id)?;
+(B[m[32m+                log_inserted_slot(
+(B[m[32m+                    bp,
+(B[m[32m+                    &mut guard,
+(B[m[32m+                    table.table_id,
+(B[m[32m+                    leaf_id,
+(B[m[32m+                    slot,
+(B[m[32m+                    row_id,
+(B[m[32m+                    weight,
+(B[m[32m+                    schema,
+(B[m[32m+                    values,
+(B[m[32m+                    txn_id,
+(B[m[32m+                )?;
+(B[m                 return Ok(InsertOutcome {
+                     page_id: leaf_id,
+                     slot,
+Diff in /home/gigid/dev/fdb/src/btree/mod.rs:953:
+                     leaf.insert_row(schema, row_id, txn_id, weight, values, &mut ovf)
+                 });
+                 if let Ok(slot) = after_compact {
+[31m-                    log_inserted_slot(bp, &mut guard, table.table_id, leaf_id, slot, row_id, weight, schema, values, txn_id)?;
+(B[m[32m+                    log_inserted_slot(
+(B[m[32m+                        bp,
+(B[m[32m+                        &mut guard,
+(B[m[32m+                        table.table_id,
+(B[m[32m+                        leaf_id,
+(B[m[32m+                        slot,
+(B[m[32m+                        row_id,
+(B[m[32m+                        weight,
+(B[m[32m+                        schema,
+(B[m[32m+                        values,
+(B[m[32m+                        txn_id,
+(B[m[32m+                    )?;
+(B[m                     return Ok(InsertOutcome {
+                         page_id: leaf_id,
+                         slot,
+Diff in /home/gigid/dev/fdb/src/btree/mod.rs:1204:
+         let mut ovf_writer = bp.overflow_store();
+         let same_page_ins = guard.with_mut(|b| -> Result<u16> {
+             let mut leaf = PaxLeafMut::open(b)?;
+[31m-            leaf.insert_row(&schema, row_id, snap.own_txn_id, old_w, &new_vals, &mut ovf_writer)
+(B[m[32m+            leaf.insert_row(
+(B[m[32m+                &schema,
+(B[m[32m+                row_id,
+(B[m[32m+                snap.own_txn_id,
+(B[m[32m+                old_w,
+(B[m[32m+                &new_vals,
+(B[m[32m+                &mut ovf_writer,
+(B[m[32m+            )
+(B[m         });
+         if let Ok(new_slot) = same_page_ins {
+             log_inserted_slot(
+Diff in /home/gigid/dev/fdb/src/btree/mod.rs:1233:
+     };
+ 
+     // Slow path: leaf was full -> insert new MVCC version via compaction/split.
+[31m-    let ins = insert_row(bp, txn_mgr, table, row_id, weight, &new_values, snap.own_txn_id)?;
+(B[m[32m+    let ins = insert_row(
+(B[m[32m+        bp,
+(B[m[32m+        txn_mgr,
+(B[m[32m+        table,
+(B[m[32m+        row_id,
+(B[m[32m+        weight,
+(B[m[32m+        &new_values,
+(B[m[32m+        snap.own_txn_id,
+(B[m[32m+    )?;
+(B[m     Ok(Some(UpdateOutcome {
+         page_id: ins.page_id,
+         old_values,
+Diff in /home/gigid/dev/fdb/src/btree/mod.rs:1362:
+         let mut ovf_writer = bp.overflow_store();
+         let same_page = guard.with_mut(|b| -> Result<u16> {
+             let mut leaf = PaxLeafMut::open(b)?;
+[31m-            leaf.insert_row(&schema, row_id, snap.own_txn_id, new_w, &vals, &mut ovf_writer)
+(B[m[32m+            leaf.insert_row(
+(B[m[32m+                &schema,
+(B[m[32m+                row_id,
+(B[m[32m+                snap.own_txn_id,
+(B[m[32m+                new_w,
+(B[m[32m+                &vals,
+(B[m[32m+                &mut ovf_writer,
+(B[m[32m+            )
+(B[m         });
+         if let Ok(new_slot) = same_page {
+             log_inserted_slot(
+Diff in /home/gigid/dev/fdb/src/btree/mod.rs:1389:
+         (vals, old_w, new_w)
+     };
+ 
+[31m-    let ins = insert_row(bp, txn_mgr, table, row_id, new_weight, &values, snap.own_txn_id)?;
+(B[m[32m+    let ins = insert_row(
+(B[m[32m+        bp,
+(B[m[32m+        txn_mgr,
+(B[m[32m+        table,
+(B[m[32m+        row_id,
+(B[m[32m+        new_weight,
+(B[m[32m+        &values,
+(B[m[32m+        snap.own_txn_id,
+(B[m[32m+    )?;
+(B[m     Ok(Some(WeightUpdateOutcome {
+         page_id: ins.page_id,
+         values,
+Diff in /home/gigid/dev/fdb/src/db.rs:686:
+         // Backfill all visible rows at latest committed timestamp.
+         let backfill_res: Result<()> = (|| {
+             let snap = self.txn_mgr.snapshot_at(self.txn_mgr.latest_commit_ts());
+[31m-            let leaves = collect_leaves_in_range(&self.bp, &table_handle, RowId(0)..RowId(u64::MAX))?;
+(B[m[32m+            let leaves =
+(B[m[32m+                collect_leaves_in_range(&self.bp, &table_handle, RowId(0)..RowId(u64::MAX))?;
+(B[m             let ovf_reader = self.bp.overflow_store();
+             let page_size = self.config.page_size;
+ 
+Diff in /home/gigid/dev/fdb/src/db.rs:1105:
+                     schema: handle.schema_snapshot(),
+                     root_page_id: handle.root_page(),
+                     next_row_id: RowId(
+[31m-                        handle.next_row_id.load(std::sync::atomic::Ordering::Acquire),
+(B[m[32m+                        handle
+(B[m[32m+                            .next_row_id
+(B[m[32m+                            .load(std::sync::atomic::Ordering::Acquire),
+(B[m                     ),
+                     avg_varlen_budget: handle.avg_varlen_budget,
+                 });
+Diff in /home/gigid/dev/fdb/src/db.rs:1549:
+                         hook();
+                     }
+                 }
+[31m-                stats.index_entries_reclaimed +=
+(B[m[31m-                    prune_index_entries(&self.bp, &index, &dead_keys)?;
+(B[m[32m+                stats.index_entries_reclaimed += prune_index_entries(&self.bp, &index, &dead_keys)?;
+(B[m                 drop(maintenance);
+                 // `RwLock` favours queued writers, so without an explicit hand-off a long run
+                 // of batches can keep an indexed writer waiting across many of them.
+Diff in /home/gigid/dev/fdb/src/db.rs:2059:
+             if idx.def.unique {
+                 has_unique = true;
+             }
+[31m-            let entry = encode_row_index_entry(&values, &idx.def.column_indices, row_id, page_size)?;
+(B[m[32m+            let entry =
+(B[m[32m+                encode_row_index_entry(&values, &idx.def.column_indices, row_id, page_size)?;
+(B[m             let has_null = row_key_has_null(&values, &idx.def.column_indices);
+             prepared_entries.push((Arc::clone(idx), entry, has_null));
+         }
+Diff in /home/gigid/dev/fdb/src/db.rs:2186:
+         let has_unique = indexes.iter().any(|idx| idx.def.unique);
+         let _unique_guard = has_unique.then(|| handle.unique_lock.lock().unwrap());
+ 
+[31m-        let Some(existing) = point_get(
+(B[m[31m-            &db.bp,
+(B[m[31m-            &db.txn_mgr,
+(B[m[31m-            &handle,
+(B[m[31m-            row_id,
+(B[m[31m-            None,
+(B[m[31m-            &self.snapshot,
+(B[m[31m-        )?
+(B[m[32m+        let Some(existing) = point_get(&db.bp, &db.txn_mgr, &handle, row_id, None, &self.snapshot)?
+(B[m         else {
+             return Ok(false);
+         };
+Diff in /home/gigid/dev/fdb/src/db.rs:2414:
+         index_scan_range(&db.bp, &index, lower, upper, on_row_id)
+     }
+ 
+[31m-    fn index_get(&self, db: &Database, index_id: IndexId, key_values: &[Value]) -> Result<Vec<RowId>> {
+(B[m[32m+    fn index_get(
+(B[m[32m+        &self,
+(B[m[32m+        db: &Database,
+(B[m[32m+        index_id: IndexId,
+(B[m[32m+        key_values: &[Value],
+(B[m[32m+    ) -> Result<Vec<RowId>> {
+(B[m         self.ensure_active()?;
+         let index = db.get_index_handle(index_id)?;
+         let prefix = encode_key_prefix(key_values);
+Diff in /home/gigid/dev/fdb/src/db.rs:2570:
+         values: Vec<Value>,
+         weight: Weight,
+     ) -> Result<RowId> {
+[31m-        self.inner.insert_weighted(self.db, table_id, values, weight)
+(B[m[32m+        self.inner
+(B[m[32m+            .insert_weighted(self.db, table_id, values, weight)
+(B[m     }
+ 
+     /// Point lookup by stable `RowId`.
+Diff in /home/gigid/dev/fdb/src/db.rs:2697:
+         table_id: TableId,
+         projection: Option<&[usize]>,
+     ) -> Result<Vec<ArrowPaxBatch>> {
+[31m-        self.scan_arrow(table_id, RowId(0)..RowId(u64::MAX), projection, false, false)
+(B[m[32m+        self.scan_arrow(
+(B[m[32m+            table_id,
+(B[m[32m+            RowId(0)..RowId(u64::MAX),
+(B[m[32m+            projection,
+(B[m[32m+            false,
+(B[m[32m+            false,
+(B[m[32m+        )
+(B[m     }
+ 
+     /// Stream candidate `RowId`s from a secondary index within encoded byte bounds `[lower, upper)`.
+Diff in /home/gigid/dev/fdb/src/db.rs:2926:
+         table_id: TableId,
+         projection: Option<&[usize]>,
+     ) -> Result<Vec<ArrowPaxBatch>> {
+[31m-        self.scan_arrow(table_id, RowId(0)..RowId(u64::MAX), projection, false, false)
+(B[m[32m+        self.scan_arrow(
+(B[m[32m+            table_id,
+(B[m[32m+            RowId(0)..RowId(u64::MAX),
+(B[m[32m+            projection,
+(B[m[32m+            false,
+(B[m[32m+            false,
+(B[m[32m+        )
+(B[m     }
+ 
+     pub fn index_scan_range(
+Diff in /home/gigid/dev/fdb/src/db.rs:2971:
+             return self.inner.abort_internal(&self.db);
+         }
+         self.inner.finished = true;
+[31m-        self.db.txn_mgr.finish_readonly(self.inner.snapshot.own_txn_id);
+(B[m[32m+        self.db
+(B[m[32m+            .txn_mgr
+(B[m[32m+            .finish_readonly(self.inner.snapshot.own_txn_id);
+(B[m         Ok(())
+     }
+ }
+Diff in /home/gigid/dev/fdb/src/dbsp/zset.rs:222:
+     }
+ 
+     /// Bilinear equi-join on matching keys `K`: emits `(k, v1, v2)` with weight `w1 * w2`.
+[31m-    pub fn equi_join<V2: Ord + Clone>(
+(B[m[31m-        &self,
+(B[m[31m-        other: &IndexedZSet<K, V2>,
+(B[m[31m-    ) -> ZSet<(K, V, V2)> {
+(B[m[32m+    pub fn equi_join<V2: Ord + Clone>(&self, other: &IndexedZSet<K, V2>) -> ZSet<(K, V, V2)> {
+(B[m         let mut out = ZSet::new();
+         // Iterate over the smaller side for O(min(|A|, |B|) log max(|A|, |B|)).
+         if self.groups.len() <= other.groups.len() {
+Diff in /home/gigid/dev/fdb/src/dbsp/zset.rs:418:
+     }
+ 
+     /// Build an `ArrowZSetBatch` from materialized `(values, weight)` rows (e.g. transaction commit deltas).
+[31m-    pub fn from_weighted_rows(
+(B[m[31m-        schema: &TableSchema,
+(B[m[31m-        rows: &[(Vec<Value>, Weight)],
+(B[m[31m-    ) -> Result<Self> {
+(B[m[32m+    pub fn from_weighted_rows(schema: &TableSchema, rows: &[(Vec<Value>, Weight)]) -> Result<Self> {
+(B[m         let arrow_schema = schema.to_arrow_schema(None, false, false);
+         if rows.is_empty() {
+             return Ok(Self {
+Diff in /home/gigid/dev/fdb/src/error.rs:10:
+     Io(io::Error),
+     Arrow(arrow_schema::ArrowError),
+     InvalidConfig(String),
+[31m-    CorruptPage { page_id: PageId, reason: String },
+(B[m[32m+    CorruptPage {
+(B[m[32m+        page_id: PageId,
+(B[m[32m+        reason: String,
+(B[m[32m+    },
+(B[m     /// The database file was written by a build using a different on-disk format version.
+     /// `fdb` has no in-place migration: both directions are rejected deliberately.
+[31m-    UnsupportedFormatVersion { found: u32, expected: u32 },
+(B[m[31m-    CorruptWal { offset: u64, reason: String },
+(B[m[32m+    UnsupportedFormatVersion {
+(B[m[32m+        found: u32,
+(B[m[32m+        expected: u32,
+(B[m[32m+    },
+(B[m[32m+    CorruptWal {
+(B[m[32m+        offset: u64,
+(B[m[32m+        reason: String,
+(B[m[32m+    },
+(B[m     InvalidSchema(String),
+[31m-    TypeMismatch { column: String, expected: &'static str, actual: &'static str },
+(B[m[31m-    NotNullViolation { column: String },
+(B[m[32m+    TypeMismatch {
+(B[m[32m+        column: String,
+(B[m[32m+        expected: &'static str,
+(B[m[32m+        actual: &'static str,
+(B[m[32m+    },
+(B[m[32m+    NotNullViolation {
+(B[m[32m+        column: String,
+(B[m[32m+    },
+(B[m     TableNotFound(String),
+     TableIdNotFound(TableId),
+     TableAlreadyExists(String),
+Diff in /home/gigid/dev/fdb/src/error.rs:24:
+     IndexNotFound(String),
+     IndexIdNotFound(IndexId),
+     IndexAlreadyExists(String),
+[31m-    UniqueViolation { index: String, table: String },
+(B[m[31m-    IndexKeyTooLarge { len: usize, max: usize },
+(B[m[31m-    WriteConflict { row_id: u64, holder: TxnId },
+(B[m[32m+    UniqueViolation {
+(B[m[32m+        index: String,
+(B[m[32m+        table: String,
+(B[m[32m+    },
+(B[m[32m+    IndexKeyTooLarge {
+(B[m[32m+        len: usize,
+(B[m[32m+        max: usize,
+(B[m[32m+    },
+(B[m[32m+    WriteConflict {
+(B[m[32m+        row_id: u64,
+(B[m[32m+        holder: TxnId,
+(B[m[32m+    },
+(B[m     TxnNotActive(TxnId),
+     TxnNeedsAbort(TxnId),
+[31m-    PageFull { page_id: PageId },
+(B[m[31m-    PageVersionChainFull { page_id: PageId, row_id: u64 },
+(B[m[32m+    PageFull {
+(B[m[32m+        page_id: PageId,
+(B[m[32m+    },
+(B[m[32m+    PageVersionChainFull {
+(B[m[32m+        page_id: PageId,
+(B[m[32m+        row_id: u64,
+(B[m[32m+    },
+(B[m     BufferPoolFull,
+     ScanCursorFailed,
+     PagePinned(PageId),
+Diff in /home/gigid/dev/fdb/src/error.rs:67:
+                  version {found} and reload it here"
+             ),
+             Error::InvalidSchema(msg) => write!(f, "invalid schema: {msg}"),
+[31m-            Error::TypeMismatch { column, expected, actual } => {
+(B[m[31m-                write!(f, "type mismatch for column '{column}': expected {expected}, got {actual}")
+(B[m[32m+            Error::TypeMismatch {
+(B[m[32m+                column,
+(B[m[32m+                expected,
+(B[m[32m+                actual,
+(B[m[32m+            } => {
+(B[m[32m+                write!(
+(B[m[32m+                    f,
+(B[m[32m+                    "type mismatch for column '{column}': expected {expected}, got {actual}"
+(B[m[32m+                )
+(B[m             }
+             Error::NotNullViolation { column } => {
+                 write!(f, "NOT NULL constraint violated for column '{column}'")
+Diff in /home/gigid/dev/fdb/src/error.rs:86:
+                 )
+             }
+             Error::IndexKeyTooLarge { len, max } => {
+[31m-                write!(f, "index key length {len} bytes exceeds maximum {max} bytes")
+(B[m[32m+                write!(
+(B[m[32m+                    f,
+(B[m[32m+                    "index key length {len} bytes exceeds maximum {max} bytes"
+(B[m[32m+                )
+(B[m             }
+             Error::WriteConflict { row_id, holder } => {
+[31m-                write!(f, "MVCC write-write conflict on row {row_id} (conflicting txn {})", holder.0)
+(B[m[32m+                write!(
+(B[m[32m+                    f,
+(B[m[32m+                    "MVCC write-write conflict on row {row_id} (conflicting txn {})",
+(B[m[32m+                    holder.0
+(B[m[32m+                )
+(B[m             }
+             Error::TxnNotActive(txn) => write!(f, "transaction {} is not active", txn.0),
+             Error::TxnNeedsAbort(txn) => {
+Diff in /home/gigid/dev/fdb/src/error.rs:97:
+             }
+             Error::PageFull { page_id } => write!(f, "page {} is full", page_id.0),
+             Error::PageVersionChainFull { page_id, row_id } => {
+[31m-                write!(f, "page {} cannot split single row {} MVCC version chain", page_id.0, row_id)
+(B[m[32m+                write!(
+(B[m[32m+                    f,
+(B[m[32m+                    "page {} cannot split single row {} MVCC version chain",
+(B[m[32m+                    page_id.0, row_id
+(B[m[32m+                )
+(B[m             }
+             Error::BufferPoolFull => write!(f, "buffer pool has no unpinned frames to evict"),
+             Error::ScanCursorFailed => write!(f, "scan cursor cannot resume after a failed read"),
+Diff in /home/gigid/dev/fdb/src/exec/mod.rs:877:
+ }
+ 
+ fn eval_cmp(col: &Arc<dyn Array>, val: &Value, op: CmpOp) -> Result<BooleanArray> {
+[31m-    let apply = |lhs: &dyn arrow_array::Datum, rhs: &dyn arrow_array::Datum| -> Result<BooleanArray> {
+(B[m[31m-        let res = match op {
+(B[m[31m-            CmpOp::Eq => cmp::eq(lhs, rhs)?,
+(B[m[31m-            CmpOp::Ne => cmp::neq(lhs, rhs)?,
+(B[m[31m-            CmpOp::Lt => cmp::lt(lhs, rhs)?,
+(B[m[31m-            CmpOp::Le => cmp::lt_eq(lhs, rhs)?,
+(B[m[31m-            CmpOp::Gt => cmp::gt(lhs, rhs)?,
+(B[m[31m-            CmpOp::Ge => cmp::gt_eq(lhs, rhs)?,
+(B[m[32m+    let apply =
+(B[m[32m+        |lhs: &dyn arrow_array::Datum, rhs: &dyn arrow_array::Datum| -> Result<BooleanArray> {
+(B[m[32m+            let res = match op {
+(B[m[32m+                CmpOp::Eq => cmp::eq(lhs, rhs)?,
+(B[m[32m+                CmpOp::Ne => cmp::neq(lhs, rhs)?,
+(B[m[32m+                CmpOp::Lt => cmp::lt(lhs, rhs)?,
+(B[m[32m+                CmpOp::Le => cmp::lt_eq(lhs, rhs)?,
+(B[m[32m+                CmpOp::Gt => cmp::gt(lhs, rhs)?,
+(B[m[32m+                CmpOp::Ge => cmp::gt_eq(lhs, rhs)?,
+(B[m[32m+            };
+(B[m[32m+            Ok(res)
+(B[m         };
+[31m-        Ok(res)
+(B[m[31m-    };
+(B[m     match val {
+         Value::Bool(v) => apply(col, &BooleanArray::new_scalar(*v)),
+         Value::Int32(v) => apply(col, &Int32Array::new_scalar(*v)),
+Diff in /home/gigid/dev/fdb/src/mvcc/txn.rs:415:
+                 TxnStatus::Active => {}
+             }
+         }
+[31m-        (
+(B[m[31m-            TxnId(st.next_txn_id),
+(B[m[31m-            st.next_commit_ts,
+(B[m[31m-            committed,
+(B[m[31m-            aborted,
+(B[m[31m-        )
+(B[m[32m+        (TxnId(st.next_txn_id), st.next_commit_ts, committed, aborted)
+(B[m     }
+ 
+     /// Check if a version `(xmin, xmax)` is visible under `snap`.
+Diff in /home/gigid/dev/fdb/src/mvcc/txn.rs:430:
+     }
+ 
+     /// Classify a slot `(xmin, xmax)` for MVCC-safe unique constraint enforcement.
+[31m-    pub fn classify_unique_slot(&self, xmin: TxnId, xmax: TxnId, snap: &Snapshot) -> UniqueSlotState {
+(B[m[32m+    pub fn classify_unique_slot(
+(B[m[32m+        &self,
+(B[m[32m+        xmin: TxnId,
+(B[m[32m+        xmax: TxnId,
+(B[m[32m+        snap: &Snapshot,
+(B[m[32m+    ) -> UniqueSlotState {
+(B[m         let st = self.state.read().unwrap();
+         if Self::is_visible_locked(&st, xmin, xmax, snap) {
+             return UniqueSlotState::Visible;
+Diff in /home/gigid/dev/fdb/src/mvcc/txn.rs:464:
+     }
+ 
+     #[inline]
+[31m-    fn is_visible_locked(
+(B[m[31m-        st: &TxnManagerState,
+(B[m[31m-        xmin: TxnId,
+(B[m[31m-        xmax: TxnId,
+(B[m[31m-        snap: &Snapshot,
+(B[m[31m-    ) -> bool {
+(B[m[32m+    fn is_visible_locked(st: &TxnManagerState, xmin: TxnId, xmax: TxnId, snap: &Snapshot) -> bool {
+(B[m         // 1. Must be visibly created.
+         let created = if !snap.own_txn_id.is_none() && xmin == snap.own_txn_id {
+             true
+Diff in /home/gigid/dev/fdb/src/page/mod.rs:196:
+ 
+ impl std::fmt::Debug for PageBuf {
+     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+[31m-        f.debug_struct("PageBuf")
+(B[m[31m-            .field("len", &self.len())
+(B[m[31m-            .finish()
+(B[m[32m+        f.debug_struct("PageBuf").field("len", &self.len()).finish()
+(B[m     }
+ }
+ 
+Diff in /home/gigid/dev/fdb/src/page/pax_leaf.rs:625:
+             return Ok(Value::Null);
+         }
+         match col.data_type {
+[31m-            DataType::Bool => Ok(Value::Bool(bitmap_get(
+(B[m[31m-                self.bool_col_bitmap(col_idx),
+(B[m[31m-                slot,
+(B[m[31m-            ))),
+(B[m[32m+            DataType::Bool => Ok(Value::Bool(bitmap_get(self.bool_col_bitmap(col_idx), slot))),
+(B[m             DataType::Int32 => Ok(Value::Int32(self.col_slice::<i32>(col_idx)[slot])),
+             DataType::Int64 => Ok(Value::Int64(self.col_slice::<i64>(col_idx)[slot])),
+             DataType::UInt64 => Ok(Value::UInt64(self.col_slice::<u64>(col_idx)[slot])),
+Diff in /home/gigid/dev/fdb/src/page/pax_leaf.rs:723:
+             ));
+         }
+         if projection.is_some_and(|cols| cols.iter().any(|&col| col >= schema.columns.len())) {
+[31m-            return Err(Error::InvalidSchema("projection column is out of bounds".into()));
+(B[m[32m+            return Err(Error::InvalidSchema(
+(B[m[32m+                "projection column is out of bounds".into(),
+(B[m[32m+            ));
+(B[m         }
+         let cap = self.slot_capacity();
+         let arrow_schema = schema.to_arrow_schema(projection, include_row_id, include_weight);
+Diff in /home/gigid/dev/fdb/src/page/pax_leaf.rs:777:
+                 }
+                 DataType::Int32 => {
+                     let sliced = page_buf.slice_with_length(val_off, cap * 4);
+[31m-                    Arc::new(Int32Array::new(ScalarBuffer::<i32>::new(sliced, 0, cap), nulls))
+(B[m[32m+                    Arc::new(Int32Array::new(
+(B[m[32m+                        ScalarBuffer::<i32>::new(sliced, 0, cap),
+(B[m[32m+                        nulls,
+(B[m[32m+                    ))
+(B[m                 }
+                 DataType::Int64 => {
+                     let sliced = page_buf.slice_with_length(val_off, cap * 8);
+Diff in /home/gigid/dev/fdb/src/page/pax_leaf.rs:784:
+[31m-                    Arc::new(Int64Array::new(ScalarBuffer::<i64>::new(sliced, 0, cap), nulls))
+(B[m[32m+                    Arc::new(Int64Array::new(
+(B[m[32m+                        ScalarBuffer::<i64>::new(sliced, 0, cap),
+(B[m[32m+                        nulls,
+(B[m[32m+                    ))
+(B[m                 }
+                 DataType::UInt64 => {
+                     let sliced = page_buf.slice_with_length(val_off, cap * 8);
+Diff in /home/gigid/dev/fdb/src/page/pax_leaf.rs:788:
+[31m-                    Arc::new(UInt64Array::new(ScalarBuffer::<u64>::new(sliced, 0, cap), nulls))
+(B[m[32m+                    Arc::new(UInt64Array::new(
+(B[m[32m+                        ScalarBuffer::<u64>::new(sliced, 0, cap),
+(B[m[32m+                        nulls,
+(B[m[32m+                    ))
+(B[m                 }
+                 DataType::Float32 => {
+                     let sliced = page_buf.slice_with_length(val_off, cap * 4);
+Diff in /home/gigid/dev/fdb/src/page/pax_leaf.rs:850:
+         }
+ 
+         let options = arrow_array::RecordBatchOptions::new().with_row_count(Some(cap));
+[31m-        Ok(RecordBatch::try_new_with_options(arrow_schema, arrays, &options)?)
+(B[m[32m+        Ok(RecordBatch::try_new_with_options(
+(B[m[32m+            arrow_schema,
+(B[m[32m+            arrays,
+(B[m[32m+            &options,
+(B[m[32m+        )?)
+(B[m     }
+ 
+     /// Rebuild this page into a compacted Arrow-backed `PageBuf`, upgrading to the latest `schema`
+Diff in /home/gigid/dev/fdb/src/page/pax_leaf.rs:1057:
+ fn build_constant_arrow_array(col: &ColumnDef, len: usize) -> Result<ArrayRef> {
+     let val = col.default.as_ref().unwrap_or(&Value::Null);
+     if matches!(val, Value::Null) {
+[31m-        return Ok(arrow_array::new_null_array(&col.data_type.to_arrow_type(), len));
+(B[m[32m+        return Ok(arrow_array::new_null_array(
+(B[m[32m+            &col.data_type.to_arrow_type(),
+(B[m[32m+            len,
+(B[m[32m+        ));
+(B[m     }
+     let arr: ArrayRef = match (col.data_type, val) {
+[31m-        (DataType::Bool, Value::Bool(v)) => {
+(B[m[31m-            Arc::new(BooleanArray::from(vec![*v; len]))
+(B[m[31m-        }
+(B[m[32m+        (DataType::Bool, Value::Bool(v)) => Arc::new(BooleanArray::from(vec![*v; len])),
+(B[m         (DataType::Int32, Value::Int32(v)) => Arc::new(Int32Array::from_value(*v, len)),
+         (DataType::Int64, Value::Int64(v)) => Arc::new(Int64Array::from_value(*v, len)),
+         (DataType::UInt64, Value::UInt64(v)) => Arc::new(UInt64Array::from_value(*v, len)),
+Diff in /home/gigid/dev/fdb/src/page/pax_leaf.rs:1071:
+         (DataType::Timestamp, Value::Timestamp(v)) => {
+             Arc::new(TimestampMicrosecondArray::from_value(*v, len))
+         }
+[31m-        (DataType::VarChar, Value::VarChar(s)) => {
+(B[m[31m-            Arc::new(StringViewArray::from_iter_values(std::iter::repeat_n(
+(B[m[31m-                s.as_str(),
+(B[m[31m-                len,
+(B[m[31m-            )))
+(B[m[31m-        }
+(B[m[31m-        (DataType::VarBytes, Value::VarBytes(b)) => {
+(B[m[31m-            Arc::new(BinaryViewArray::from_iter_values(std::iter::repeat_n(
+(B[m[31m-                b.as_slice(),
+(B[m[31m-                len,
+(B[m[31m-            )))
+(B[m[31m-        }
+(B[m[32m+        (DataType::VarChar, Value::VarChar(s)) => Arc::new(StringViewArray::from_iter_values(
+(B[m[32m+            std::iter::repeat_n(s.as_str(), len),
+(B[m[32m+        )),
+(B[m[32m+        (DataType::VarBytes, Value::VarBytes(b)) => Arc::new(BinaryViewArray::from_iter_values(
+(B[m[32m+            std::iter::repeat_n(b.as_slice(), len),
+(B[m[32m+        )),
+(B[m         _ => arrow_array::new_null_array(&col.data_type.to_arrow_type(), len),
+     };
+     Ok(arr)
+Diff in /home/gigid/dev/fdb/src/page/pax_leaf.rs:1807:
+ ) -> Result<PageBuf> {
+     let mut layout = PaxLayout::compute(page_size, schema, budget)?;
+     if layout.slot_capacity < slots.len() {
+[31m-        layout =
+(B[m[31m-            PaxLayout::try_for_capacity(page_size, schema, slots.len().max(MIN_SLOT_CAPACITY));
+(B[m[32m+        layout = PaxLayout::try_for_capacity(page_size, schema, slots.len().max(MIN_SLOT_CAPACITY));
+(B[m     }
+     let needed_heap: usize = slots
+         .iter()
+Diff in /home/gigid/dev/fdb/src/page/pax_leaf.rs:1815:
+         .map(|&s| slot_heap_bytes(src, s as usize, schema))
+         .sum();
+     if page_size.saturating_sub(layout.heap_lower) < needed_heap {
+[31m-        layout =
+(B[m[31m-            PaxLayout::try_for_capacity(page_size, schema, slots.len().max(MIN_SLOT_CAPACITY));
+(B[m[32m+        layout = PaxLayout::try_for_capacity(page_size, schema, slots.len().max(MIN_SLOT_CAPACITY));
+(B[m     }
+ 
+     let mut buf = PageBuf::new(page_size);
+Diff in /home/gigid/dev/fdb/src/page/pax_leaf.rs:1823:
+     buf.with_mut(|b| -> Result<()> {
+         let mut dst = PaxLeafMut::init(
+[31m-            b,
+(B[m[31m-            page_id,
+(B[m[31m-            schema,
+(B[m[31m-            &layout,
+(B[m[31m-            prev_leaf,
+(B[m[31m-            next_leaf,
+(B[m[31m-            min_key,
+(B[m[31m-            max_key,
+(B[m[31m-            lsn,
+(B[m[32m+            b, page_id, schema, &layout, prev_leaf, next_leaf, min_key, max_key, lsn,
+(B[m         );
+         dst.bump_max_commit_ts(src.max_commit_ts());
+         for (dst_slot, &src_slot) in slots.iter().enumerate() {
+Diff in /home/gigid/dev/fdb/src/sql/executor.rs:828:
+                 for (cidx, val) in updates {
+                     new_vals[cidx] = val;
+                 }
+[31m-                ret_rows.push(eval_returning_row(ret, new_vals, conflict_rid, weight, params)?);
+(B[m[32m+                ret_rows.push(eval_returning_row(
+(B[m[32m+                    ret,
+(B[m[32m+                    new_vals,
+(B[m[32m+                    conflict_rid,
+(B[m[32m+                    weight,
+(B[m[32m+                    params,
+(B[m[32m+                )?);
+(B[m             }
+             Ok(())
+         }
+Diff in /home/gigid/dev/fdb/src/sql/executor.rs:1183:
+                     return Ok(true);
+                 };
+                 let mut compact = Vec::with_capacity(
+[31m-                    usize::from(*include_row_id)
+(B[m[31m-                        + usize::from(*include_weight)
+(B[m[31m-                        + row.values.len(),
+(B[m[32m+                    usize::from(*include_row_id) + usize::from(*include_weight) + row.values.len(),
+(B[m                 );
+                 if *include_row_id {
+                     compact.push(Value::UInt64(row.row_id.0));
+Diff in /home/gigid/dev/fdb/src/storage/buffer_pool.rs:836:
+     }
+ 
+     /// Write a multi-page overflow chain for `data`, logging each overflow page to WAL.
+[31m-    pub fn write_overflow_chain(
+(B[m[31m-        &self,
+(B[m[31m-        table_id: TableId,
+(B[m[31m-        data: &[u8],
+(B[m[31m-    ) -> Result<PageId> {
+(B[m[32m+    pub fn write_overflow_chain(&self, table_id: TableId, data: &[u8]) -> Result<PageId> {
+(B[m         let cap = overflow_page_capacity(self.page_size());
+         let chunks: Vec<&[u8]> = data.chunks(cap).collect();
+         let mut page_ids = Vec::with_capacity(chunks.len());
+Diff in /home/gigid/dev/fdb/src/storage/buffer_pool.rs:1481:
+         }
+         let stats_after = pool.stats();
+         assert_eq!(stats_after.cow_clones, stats_before.cow_clones);
+[31m-        assert_eq!(stats_after.inplace_mutations, stats_before.inplace_mutations);
+(B[m[32m+        assert_eq!(
+(B[m[32m+            stats_after.inplace_mutations,
+(B[m[32m+            stats_before.inplace_mutations
+(B[m[32m+        );
+(B[m         drop(snap);
+ 
+         // Once quiet and unshared, try_with_mut_inplace mutates in place and bump_wal_lsn
+Diff in /home/gigid/dev/fdb/src/types.rs:513:
+             4 => Ok(Value::UInt64(u64::from_le_bytes(read_exact::<8>(input)?))),
+             5 => Ok(Value::Float32(f32::from_le_bytes(read_exact::<4>(input)?))),
+             6 => Ok(Value::Float64(f64::from_le_bytes(read_exact::<8>(input)?))),
+[31m-            7 => Ok(Value::Timestamp(i64::from_le_bytes(read_exact::<8>(input)?))),
+(B[m[32m+            7 => Ok(Value::Timestamp(i64::from_le_bytes(read_exact::<8>(
+(B[m[32m+                input,
+(B[m[32m+            )?))),
+(B[m             8 => {
+                 let b = decode_bytes(input)?;
+                 let s = String::from_utf8(b)
+Diff in /home/gigid/dev/fdb/src/wal/record.rs:863:
+         bytes[offset + 16..offset + 24].try_into().unwrap(),
+     ));
+     let rtype = WalRecordType::from_u8(bytes[offset + 24], offset as u64)?;
+[31m-    let payload_len = u32::from_le_bytes(bytes[offset + 28..offset + 32].try_into().unwrap()) as usize;
+(B[m[32m+    let payload_len =
+(B[m[32m+        u32::from_le_bytes(bytes[offset + 28..offset + 32].try_into().unwrap()) as usize;
+(B[m 
+     let frame_end = offset + WAL_FRAME_HEADER_SIZE + payload_len;
+     if frame_end > bytes.len() {
+Diff in /home/gigid/dev/fdb/src/wal/record.rs:892:
+         offset as u64,
+     )?;
+ 
+[31m-    Ok(Some((WalFrame { lsn, txn_id, record }, frame_end)))
+(B[m[32m+    Ok(Some((
+(B[m[32m+        WalFrame {
+(B[m[32m+            lsn,
+(B[m[32m+            txn_id,
+(B[m[32m+            record,
+(B[m[32m+        },
+(B[m[32m+        frame_end,
+(B[m[32m+    )))
+(B[m }
+ 
+ #[cfg(test)]
+Diff in /home/gigid/dev/fdb/tests/dbsp_tests.rs:65:
+         ZSet::from_pairs([("a", 1), ("b", 2)]), // a: 0->1 (+1), b: 0->2 (+1)
+         ZSet::from_pairs([("a", 1), ("b", -1)]), // a: 1->2 (0), b: 2->1 (0)
+         ZSet::from_pairs([("b", -1), ("c", 1)]), // b: 1->0 (-1), c: 0->1 (+1)
+[31m-        ZSet::from_pairs([("a", -2)]),           // a: 2->0 (-1)
+(B[m[32m+        ZSet::from_pairs([("a", -2)]),          // a: 2->0 (-1)
+(B[m     ];
+ 
+     let mut full_input = ZSet::new();
+Diff in /home/gigid/dev/fdb/tests/dbsp_tests.rs:81:
+ #[test]
+ fn live_group_by_view_matches_full_recompute_across_retractions() {
+     let dir = test_dir("dbsp_groupby");
+[31m-    let db = Database::open(&dir, DbConfig { sync_on_commit: false, ..Default::default() }).unwrap();
+(B[m[32m+    let db = Database::open(
+(B[m[32m+        &dir,
+(B[m[32m+        DbConfig {
+(B[m[32m+            sync_on_commit: false,
+(B[m[32m+            ..Default::default()
+(B[m[32m+        },
+(B[m[32m+    )
+(B[m[32m+    .unwrap();
+(B[m     let tid = db
+         .create_table(
+             "sales",
+Diff in /home/gigid/dev/fdb/tests/dbsp_tests.rs:155:
+     // Txn 1: insert initial sales
+     let (r1, r2, r3, r4) = {
+         let mut t = db.begin_txn();
+[31m-        let r1 = t.insert(tid, vec![Value::VarChar("eng".into()), Value::Int64(100), Value::Bool(true)]).unwrap();
+(B[m[31m-        let r2 = t.insert(tid, vec![Value::VarChar("eng".into()), Value::Int64(500), Value::Bool(true)]).unwrap();
+(B[m[31m-        let r3 = t.insert(tid, vec![Value::VarChar("eng".into()), Value::Int64(999), Value::Bool(false)]).unwrap(); // filtered out
+(B[m[31m-        let r4 = t.insert(tid, vec![Value::VarChar("ops".into()), Value::Int64(200), Value::Bool(true)]).unwrap();
+(B[m[32m+        let r1 = t
+(B[m[32m+            .insert(
+(B[m[32m+                tid,
+(B[m[32m+                vec![
+(B[m[32m+                    Value::VarChar("eng".into()),
+(B[m[32m+                    Value::Int64(100),
+(B[m[32m+                    Value::Bool(true),
+(B[m[32m+                ],
+(B[m[32m+            )
+(B[m[32m+            .unwrap();
+(B[m[32m+        let r2 = t
+(B[m[32m+            .insert(
+(B[m[32m+                tid,
+(B[m[32m+                vec![
+(B[m[32m+                    Value::VarChar("eng".into()),
+(B[m[32m+                    Value::Int64(500),
+(B[m[32m+                    Value::Bool(true),
+(B[m[32m+                ],
+(B[m[32m+            )
+(B[m[32m+            .unwrap();
+(B[m[32m+        let r3 = t
+(B[m[32m+            .insert(
+(B[m[32m+                tid,
+(B[m[32m+                vec![
+(B[m[32m+                    Value::VarChar("eng".into()),
+(B[m[32m+                    Value::Int64(999),
+(B[m[32m+                    Value::Bool(false),
+(B[m[32m+                ],
+(B[m[32m+            )
+(B[m[32m+            .unwrap(); // filtered out
+(B[m[32m+        let r4 = t
+(B[m[32m+            .insert(
+(B[m[32m+                tid,
+(B[m[32m+                vec![
+(B[m[32m+                    Value::VarChar("ops".into()),
+(B[m[32m+                    Value::Int64(200),
+(B[m[32m+                    Value::Bool(true),
+(B[m[32m+                ],
+(B[m[32m+            )
+(B[m[32m+            .unwrap();
+(B[m         t.commit().unwrap();
+         (r1, r2, r3, r4)
+     };
+Diff in /home/gigid/dev/fdb/tests/dbsp_tests.rs:187:
+     // Txn 4: aborted transaction must NOT affect the live DBSP view!
+     {
+         let mut t = db.begin_txn();
+[31m-        t.insert(tid, vec![Value::VarChar("ghost".into()), Value::Int64(777), Value::Bool(true)]).unwrap();
+(B[m[32m+        t.insert(
+(B[m[32m+            tid,
+(B[m[32m+            vec![
+(B[m[32m+                Value::VarChar("ghost".into()),
+(B[m[32m+                Value::Int64(777),
+(B[m[32m+                Value::Bool(true),
+(B[m[32m+            ],
+(B[m[32m+        )
+(B[m[32m+        .unwrap();
+(B[m         t.abort().unwrap();
+     }
+     assert_eq!(view.snapshot(), full_recompute());
+Diff in /home/gigid/dev/fdb/tests/dbsp_tests.rs:198:
+ #[test]
+ fn live_bilinear_join_view_matches_full_recompute() {
+     let dir = test_dir("dbsp_join");
+[31m-    let db = Database::open(&dir, DbConfig { sync_on_commit: false, ..Default::default() }).unwrap();
+(B[m[32m+    let db = Database::open(
+(B[m[32m+        &dir,
+(B[m[32m+        DbConfig {
+(B[m[32m+            sync_on_commit: false,
+(B[m[32m+            ..Default::default()
+(B[m[32m+        },
+(B[m[32m+    )
+(B[m[32m+    .unwrap();
+(B[m 
+     let users = db
+         .create_table(
+Diff in /home/gigid/dev/fdb/tests/dbsp_tests.rs:222:
+     // Seed one user before registering the view (tests initial seeding!)
+     let u1 = {
+         let mut t = db.begin_txn();
+[31m-        let r = t.insert(users, vec![Value::Int64(1), Value::VarChar("Alice".into())]).unwrap();
+(B[m[32m+        let r = t
+(B[m[32m+            .insert(users, vec![Value::Int64(1), Value::VarChar("Alice".into())])
+(B[m[32m+            .unwrap();
+(B[m         t.commit().unwrap();
+         r
+     };
+Diff in /home/gigid/dev/fdb/tests/dbsp_tests.rs:247:
+     // Simultaneous insert into BOTH tables in one transaction (tests ΔA ⋈ ΔB + I(A) ⋈ ΔB + ΔA ⋈ I(B)!)
+     let (u2, o1, o2) = {
+         let mut t = db.begin_txn();
+[31m-        let u2 = t.insert(users, vec![Value::Int64(2), Value::VarChar("Bob".into())]).unwrap();
+(B[m[31m-        let o1 = t.insert(orders, vec![Value::Int64(1), Value::Int64(50)]).unwrap();
+(B[m[31m-        let o2 = t.insert(orders, vec![Value::Int64(2), Value::Int64(75)]).unwrap();
+(B[m[32m+        let u2 = t
+(B[m[32m+            .insert(users, vec![Value::Int64(2), Value::VarChar("Bob".into())])
+(B[m[32m+            .unwrap();
+(B[m[32m+        let o1 = t
+(B[m[32m+            .insert(orders, vec![Value::Int64(1), Value::Int64(50)])
+(B[m[32m+            .unwrap();
+(B[m[32m+        let o2 = t
+(B[m[32m+            .insert(orders, vec![Value::Int64(2), Value::Int64(75)])
+(B[m[32m+            .unwrap();
+(B[m         t.commit().unwrap();
+         (u2, o1, o2)
+     };
+Diff in /home/gigid/dev/fdb/tests/dbsp_tests.rs:259:
+     // Update Alice's name + move o2 from user 2 to user 1
+     {
+         let mut t = db.begin_txn();
+[31m-        t.update(users, u1, &[(1, Value::VarChar("Alice-Renamed".into()))]).unwrap();
+(B[m[32m+        t.update(users, u1, &[(1, Value::VarChar("Alice-Renamed".into()))])
+(B[m[32m+            .unwrap();
+(B[m         t.update(orders, o2, &[(0, Value::Int64(1))]).unwrap();
+         t.commit().unwrap();
+     }
+Diff in /home/gigid/dev/fdb/tests/dbsp_tests.rs:281:
+ #[test]
+ fn durable_on_disk_zset_table_weights_and_zero_elimination() {
+     let dir = test_dir("dbsp_zset_table");
+[31m-    let cfg = DbConfig { sync_on_commit: false, ..Default::default() };
+(B[m[32m+    let cfg = DbConfig {
+(B[m[32m+        sync_on_commit: false,
+(B[m[32m+        ..Default::default()
+(B[m[32m+    };
+(B[m 
+     let (tid, r1, r2, r3) = {
+         let db = Database::open(&dir, cfg.clone()).unwrap();
+Diff in /home/gigid/dev/fdb/tests/dbsp_tests.rs:302:
+ 
+         let mut t1 = db.begin_txn();
+         let r1 = t1
+[31m-            .insert_weighted(tid, vec![Value::VarChar("WIDGET".into()), Value::Int32(1)], 5)
+(B[m[32m+            .insert_weighted(
+(B[m[32m+                tid,
+(B[m[32m+                vec![Value::VarChar("WIDGET".into()), Value::Int32(1)],
+(B[m[32m+                5,
+(B[m[32m+            )
+(B[m             .unwrap();
+         let r2 = t1
+[31m-            .insert_weighted(tid, vec![Value::VarChar("GADGET".into()), Value::Int32(2)], 3)
+(B[m[32m+            .insert_weighted(
+(B[m[32m+                tid,
+(B[m[32m+                vec![Value::VarChar("GADGET".into()), Value::Int32(2)],
+(B[m[32m+                3,
+(B[m[32m+            )
+(B[m             .unwrap();
+         // Standard `insert()` (weight +1) on the exact same unified table!
+         let r3 = t1
+Diff in /home/gigid/dev/fdb/tests/dbsp_tests.rs:335:
+ 
+         // Verify via snapshot_zset
+         let mut z = ZSet::new();
+[31m-        for b in db.snapshot_zset(tid, db.latest_commit_ts(), None, false).unwrap() {
+(B[m[32m+        for b in db
+(B[m[32m+            .snapshot_zset(tid, db.latest_commit_ts(), None, false)
+(B[m[32m+            .unwrap()
+(B[m[32m+        {
+(B[m             z.add_assign(&b.to_zset().unwrap());
+         }
+         assert_eq!(
+Diff in /home/gigid/dev/fdb/tests/dbsp_tests.rs:342:
+[31m-            z.weight(&values_to_tuple(&[Value::VarChar("WIDGET".into()), Value::Int32(1)])),
+(B[m[32m+            z.weight(&values_to_tuple(&[
+(B[m[32m+                Value::VarChar("WIDGET".into()),
+(B[m[32m+                Value::Int32(1)
+(B[m[32m+            ])),
+(B[m             3
+         );
+         assert_eq!(
+Diff in /home/gigid/dev/fdb/tests/dbsp_tests.rs:346:
+[31m-            z.weight(&values_to_tuple(&[Value::VarChar("BOLT".into()), Value::Int32(1)])),
+(B[m[32m+            z.weight(&values_to_tuple(&[
+(B[m[32m+                Value::VarChar("BOLT".into()),
+(B[m[32m+                Value::Int32(1)
+(B[m[32m+            ])),
+(B[m             5
+         );
+         assert_eq!(
+Diff in /home/gigid/dev/fdb/tests/dbsp_tests.rs:350:
+[31m-            z.weight(&values_to_tuple(&[Value::VarChar("GADGET".into()), Value::Int32(2)])),
+(B[m[32m+            z.weight(&values_to_tuple(&[
+(B[m[32m+                Value::VarChar("GADGET".into()),
+(B[m[32m+                Value::Int32(2)
+(B[m[32m+            ])),
+(B[m             0
+         );
+         (tid, r1, r2, r3)
+Diff in /home/gigid/dev/fdb/tests/dbsp_tests.rs:356:
+     // Crash-reopen WITHOUT checkpoint and verify Z-set weights survived WAL recovery!
+     let db2 = Database::open(&dir, cfg).unwrap();
+     let txn = db2.begin_txn();
+[31m-    let row1 = txn.get(tid, r1).unwrap().expect("WIDGET must survive recovery");
+(B[m[32m+    let row1 = txn
+(B[m[32m+        .get(tid, r1)
+(B[m[32m+        .unwrap()
+(B[m[32m+        .expect("WIDGET must survive recovery");
+(B[m     assert_eq!(row1.weight, 3);
+[31m-    let row3 = txn.get(tid, r3).unwrap().expect("BOLT must survive recovery");
+(B[m[32m+    let row3 = txn
+(B[m[32m+        .get(tid, r3)
+(B[m[32m+        .unwrap()
+(B[m[32m+        .expect("BOLT must survive recovery");
+(B[m     assert_eq!(row3.weight, 5);
+[31m-    assert!(txn.get(tid, r2).unwrap().is_none(), "GADGET (weight 0) must stay deleted");
+(B[m[32m+    assert!(
+(B[m[32m+        txn.get(tid, r2).unwrap().is_none(),
+(B[m[32m+        "GADGET (weight 0) must stay deleted"
+(B[m[32m+    );
+(B[m 
+     let _ = std::fs::remove_dir_all(&dir);
+ }
+Diff in /home/gigid/dev/fdb/tests/mvcc_tests.rs:3:
+ //! GC horizon vacuuming, and storage-native `diff_zset(from_ts, to_ts)`.
+ 
+ use fdb::dbsp::AbelianGroup;
+[31m-use fdb::{
+(B[m[31m-    ColumnDef, DataType, Database, DbConfig, Error, OrdValue, Value, ZSet, values_to_tuple,
+(B[m[31m-};
+(B[m[32m+use fdb::{ColumnDef, DataType, Database, DbConfig, Error, OrdValue, Value, ZSet, values_to_tuple};
+(B[m 
+ fn test_dir(name: &str) -> std::path::PathBuf {
+     let dir = std::env::temp_dir().join(format!("fdb_test_{name}_{}", std::process::id()));
+Diff in /home/gigid/dev/fdb/tests/mvcc_tests.rs:16:
+ #[test]
+ fn snapshot_isolation_and_write_conflicts() {
+     let dir = test_dir("mvcc_si");
+[31m-    let db = Database::open(&dir, DbConfig { sync_on_commit: false, ..Default::default() }).unwrap();
+(B[m[32m+    let db = Database::open(
+(B[m[32m+        &dir,
+(B[m[32m+        DbConfig {
+(B[m[32m+            sync_on_commit: false,
+(B[m[32m+            ..Default::default()
+(B[m[32m+        },
+(B[m[32m+    )
+(B[m[32m+    .unwrap();
+(B[m     let tid = db
+         .create_table(
+             "accounts",
+Diff in /home/gigid/dev/fdb/tests/mvcc_tests.rs:102:
+ #[test]
+ fn aborted_txn_cleans_up_immediately_and_unblocks_writers() {
+     let dir = test_dir("mvcc_abort");
+[31m-    let db = Database::open(&dir, DbConfig { sync_on_commit: false, ..Default::default() }).unwrap();
+(B[m[32m+    let db = Database::open(
+(B[m[32m+        &dir,
+(B[m[32m+        DbConfig {
+(B[m[32m+            sync_on_commit: false,
+(B[m[32m+            ..Default::default()
+(B[m[32m+        },
+(B[m[32m+    )
+(B[m[32m+    .unwrap();
+(B[m     let tid = db
+         .create_table("kv", vec![ColumnDef::new("v", DataType::Int64, false)])
+         .unwrap();
+Diff in /home/gigid/dev/fdb/tests/mvcc_tests.rs:121:
+ 
+     // T3 should see r1 intact, NOT see r2, and be able to update r1 with no conflict!
+     let mut t3 = db.begin_txn();
+[31m-    assert_eq!(t3.get(tid, r1).unwrap().unwrap().values[0], Value::Int64(10));
+(B[m[32m+    assert_eq!(
+(B[m[32m+        t3.get(tid, r1).unwrap().unwrap().values[0],
+(B[m[32m+        Value::Int64(10)
+(B[m[32m+    );
+(B[m     assert!(t3.get(tid, r2).unwrap().is_none());
+     assert!(t3.update(tid, r1, &[(0, Value::Int64(99))]).unwrap());
+     t3.commit().unwrap();
+Diff in /home/gigid/dev/fdb/tests/mvcc_tests.rs:128:
+ 
+     let t4 = db.begin_txn();
+[31m-    assert_eq!(t4.get(tid, r1).unwrap().unwrap().values[0], Value::Int64(99));
+(B[m[32m+    assert_eq!(
+(B[m[32m+        t4.get(tid, r1).unwrap().unwrap().values[0],
+(B[m[32m+        Value::Int64(99)
+(B[m[32m+    );
+(B[m 
+     let _ = std::fs::remove_dir_all(&dir);
+ }
+Diff in /home/gigid/dev/fdb/tests/mvcc_tests.rs:135:
+ #[test]
+ fn storage_native_mvcc_diff_zset_and_self_cancellation() {
+     let dir = test_dir("mvcc_diff_zset");
+[31m-    let db = Database::open(&dir, DbConfig { sync_on_commit: false, ..Default::default() }).unwrap();
+(B[m[32m+    let db = Database::open(
+(B[m[32m+        &dir,
+(B[m[32m+        DbConfig {
+(B[m[32m+            sync_on_commit: false,
+(B[m[32m+            ..Default::default()
+(B[m[32m+        },
+(B[m[32m+    )
+(B[m[32m+    .unwrap();
+(B[m     let tid = db
+         .create_table(
+             "events",
+Diff in /home/gigid/dev/fdb/tests/mvcc_tests.rs:148:
+ 
+     // ts1: insert A=1, B=2
+     let mut t1 = db.begin_txn();
+[31m-    let ra = t1.insert(tid, vec![Value::VarChar("A".into()), Value::Int64(1)]).unwrap();
+(B[m[31m-    let rb = t1.insert(tid, vec![Value::VarChar("B".into()), Value::Int64(2)]).unwrap();
+(B[m[32m+    let ra = t1
+(B[m[32m+        .insert(tid, vec![Value::VarChar("A".into()), Value::Int64(1)])
+(B[m[32m+        .unwrap();
+(B[m[32m+    let rb = t1
+(B[m[32m+        .insert(tid, vec![Value::VarChar("B".into()), Value::Int64(2)])
+(B[m[32m+        .unwrap();
+(B[m     let ts1 = t1.commit().unwrap();
+ 
+     // ts2: update A: 1 -> 10, insert C=3
+Diff in /home/gigid/dev/fdb/tests/mvcc_tests.rs:156:
+     let mut t2 = db.begin_txn();
+     t2.update(tid, ra, &[(1, Value::Int64(10))]).unwrap();
+[31m-    let rc = t2.insert(tid, vec![Value::VarChar("C".into()), Value::Int64(3)]).unwrap();
+(B[m[32m+    let rc = t2
+(B[m[32m+        .insert(tid, vec![Value::VarChar("C".into()), Value::Int64(3)])
+(B[m[32m+        .unwrap();
+(B[m     let _ts2 = t2.commit().unwrap();
+ 
+     // ts3: delete B=2 AND delete C=3 (note C was created at ts2 and deleted at ts3!)
+Diff in /home/gigid/dev/fdb/tests/mvcc_tests.rs:174:
+         net.add_assign(&b.to_zset().unwrap());
+     }
+ 
+[31m-    assert_eq!(net.weight(&values_to_tuple(&[Value::VarChar("A".into()), Value::Int64(1)])), -1);
+(B[m[31m-    assert_eq!(net.weight(&values_to_tuple(&[Value::VarChar("A".into()), Value::Int64(10)])), 1);
+(B[m[31m-    assert_eq!(net.weight(&values_to_tuple(&[Value::VarChar("B".into()), Value::Int64(2)])), -1);
+(B[m[31m-    assert_eq!(net.weight(&values_to_tuple(&[Value::VarChar("C".into()), Value::Int64(3)])), 0);
+(B[m[32m+    assert_eq!(
+(B[m[32m+        net.weight(&values_to_tuple(&[
+(B[m[32m+            Value::VarChar("A".into()),
+(B[m[32m+            Value::Int64(1)
+(B[m[32m+        ])),
+(B[m[32m+        -1
+(B[m[32m+    );
+(B[m[32m+    assert_eq!(
+(B[m[32m+        net.weight(&values_to_tuple(&[
+(B[m[32m+            Value::VarChar("A".into()),
+(B[m[32m+            Value::Int64(10)
+(B[m[32m+        ])),
+(B[m[32m+        1
+(B[m[32m+    );
+(B[m[32m+    assert_eq!(
+(B[m[32m+        net.weight(&values_to_tuple(&[
+(B[m[32m+            Value::VarChar("B".into()),
+(B[m[32m+            Value::Int64(2)
+(B[m[32m+        ])),
+(B[m[32m+        -1
+(B[m[32m+    );
+(B[m[32m+    assert_eq!(
+(B[m[32m+        net.weight(&values_to_tuple(&[
+(B[m[32m+            Value::VarChar("C".into()),
+(B[m[32m+            Value::Int64(3)
+(B[m[32m+        ])),
+(B[m[32m+        0
+(B[m[32m+    );
+(B[m     assert_eq!(net.len(), 3);
+ 
+     // Verify Fundamental Theorem: snapshot(ts1) + diff(ts1, ts3) == snapshot(ts3)!
+Diff in /home/gigid/dev/fdb/tests/pax_page_tests.rs:6:
+     Array, BooleanArray, Float64Array, Int32Array, Int64Array, StringViewArray, UInt64Array,
+ };
+ 
+[31m-use fdb::page::pax_leaf::{
+(B[m[31m-    NoOverflowReader, NoOverflowWriter, PaxLayout, PaxLeafMut, PaxLeafRef,
+(B[m[31m-};
+(B[m[32m+use fdb::page::pax_leaf::{NoOverflowReader, NoOverflowWriter, PaxLayout, PaxLeafMut, PaxLeafRef};
+(B[m use fdb::page::varlen::{VarKind, overflow_threshold};
+ use fdb::page::{PageBuf, stamp_page_checksum, verify_page_checksum};
+ use fdb::{
+Diff in /home/gigid/dev/fdb/tests/pax_page_tests.rs:78:
+                     Value::Int32(42),
+                     Value::Float64(19.99),
+                     Value::VarChar("SHORT-12BYTE".into()),
+[31m-                    Value::VarChar("this string is definitely stored in the in-page Arrow heap".into()),
+(B[m[32m+                    Value::VarChar(
+(B[m[32m+                        "this string is definitely stored in the in-page Arrow heap".into(),
+(B[m[32m+                    ),
+(B[m                 ],
+                 &mut no_ovf,
+             )
+Diff in /home/gigid/dev/fdb/tests/pax_page_tests.rs:111:
+         assert_eq!(leaf_ref.var_slots(4)[0].kind(), VarKind::Heap);
+ 
+         let batch = leaf_ref
+[31m-            .to_arrow_record_batch(
+(B[m[31m-                &arrow_buf,
+(B[m[31m-                &schema,
+(B[m[31m-                None,
+(B[m[31m-                true,
+(B[m[31m-                true,
+(B[m[31m-                &NoOverflowReader,
+(B[m[31m-            )
+(B[m[32m+            .to_arrow_record_batch(&arrow_buf, &schema, None, true, true, &NoOverflowReader)
+(B[m             .unwrap();
+ 
+         for col in batch.columns() {
+Diff in /home/gigid/dev/fdb/tests/pax_page_tests.rs:125:
+             col.to_data().validate_full().unwrap();
+         }
+ 
+[31m-        let rids = batch.column(0).as_any().downcast_ref::<UInt64Array>().unwrap();
+(B[m[32m+        let rids = batch
+(B[m[32m+            .column(0)
+(B[m[32m+            .as_any()
+(B[m[32m+            .downcast_ref::<UInt64Array>()
+(B[m[32m+            .unwrap();
+(B[m         assert_eq!(rids.value(0), 10);
+         assert_eq!(rids.value(1), 20);
+ 
+Diff in /home/gigid/dev/fdb/tests/pax_page_tests.rs:132:
+[31m-        let ws = batch.column(1).as_any().downcast_ref::<Int64Array>().unwrap();
+(B[m[32m+        let ws = batch
+(B[m[32m+            .column(1)
+(B[m[32m+            .as_any()
+(B[m[32m+            .downcast_ref::<Int64Array>()
+(B[m[32m+            .unwrap();
+(B[m         assert_eq!(ws.value(0), 3);
+         assert_eq!(ws.value(1), -2);
+ 
+Diff in /home/gigid/dev/fdb/tests/pax_page_tests.rs:136:
+[31m-        let flags = batch.column(2).as_any().downcast_ref::<BooleanArray>().unwrap();
+(B[m[32m+        let flags = batch
+(B[m[32m+            .column(2)
+(B[m[32m+            .as_any()
+(B[m[32m+            .downcast_ref::<BooleanArray>()
+(B[m[32m+            .unwrap();
+(B[m         assert!(flags.is_valid(0) && flags.value(0));
+         assert!(flags.is_null(1));
+ 
+Diff in /home/gigid/dev/fdb/tests/pax_page_tests.rs:140:
+[31m-        let qtys = batch.column(3).as_any().downcast_ref::<Int32Array>().unwrap();
+(B[m[32m+        let qtys = batch
+(B[m[32m+            .column(3)
+(B[m[32m+            .as_any()
+(B[m[32m+            .downcast_ref::<Int32Array>()
+(B[m[32m+            .unwrap();
+(B[m         assert_eq!(qtys.value(0), 42);
+         assert_eq!(qtys.value(1), -7);
+ 
+Diff in /home/gigid/dev/fdb/tests/pax_page_tests.rs:144:
+[31m-        let prices = batch.column(4).as_any().downcast_ref::<Float64Array>().unwrap();
+(B[m[32m+        let prices = batch
+(B[m[32m+            .column(4)
+(B[m[32m+            .as_any()
+(B[m[32m+            .downcast_ref::<Float64Array>()
+(B[m[32m+            .unwrap();
+(B[m         assert!((prices.value(0) - 19.99).abs() < 1e-12);
+         assert!(prices.is_null(1));
+ 
+Diff in /home/gigid/dev/fdb/tests/pax_page_tests.rs:148:
+[31m-        let codes = batch.column(5).as_any().downcast_ref::<StringViewArray>().unwrap();
+(B[m[32m+        let codes = batch
+(B[m[32m+            .column(5)
+(B[m[32m+            .as_any()
+(B[m[32m+            .downcast_ref::<StringViewArray>()
+(B[m[32m+            .unwrap();
+(B[m         assert_eq!(codes.value(0), "SHORT-12BYTE");
+         assert_eq!(codes.value(1), "OK");
+ 
+Diff in /home/gigid/dev/fdb/tests/pax_page_tests.rs:152:
+[31m-        let descs = batch.column(6).as_any().downcast_ref::<StringViewArray>().unwrap();
+(B[m[32m+        let descs = batch
+(B[m[32m+            .column(6)
+(B[m[32m+            .as_any()
+(B[m[32m+            .downcast_ref::<StringViewArray>()
+(B[m[32m+            .unwrap();
+(B[m         assert_eq!(
+             descs.value(0),
+             "this string is definitely stored in the in-page Arrow heap"
+Diff in /home/gigid/dev/fdb/tests/pax_page_tests.rs:173:
+     let snap = buf.arrow_buffer();
+     let (_, did_cow2) = buf.with_mut_tracked(|b| b[0] = 0xBB);
+     assert!(did_cow2, "expected CoW clone while snapshot is alive");
+[31m-    assert_eq!(snap.as_slice()[0], 0xAA, "reader snapshot must remain immutable");
+(B[m[32m+    assert_eq!(
+(B[m[32m+        snap.as_slice()[0],
+(B[m[32m+        0xAA,
+(B[m[32m+        "reader snapshot must remain immutable"
+(B[m[32m+    );
+(B[m     assert_eq!(buf[0], 0xBB, "writer sees mutated copy");
+ 
+     // Once snapshot is dropped, next mutation is in-place again!
+Diff in /home/gigid/dev/fdb/tests/pax_page_tests.rs:180:
+     drop(snap);
+     let (_, did_cow3) = buf.with_mut_tracked(|b| b[0] = 0xCC);
+[31m-    assert!(!did_cow3, "expected in-place mutation after snapshot dropped");
+(B[m[32m+    assert!(
+(B[m[32m+        !did_cow3,
+(B[m[32m+        "expected in-place mutation after snapshot dropped"
+(B[m[32m+    );
+(B[m     assert_eq!(buf[0], 0xCC);
+ }
+ 
+Diff in /home/gigid/dev/fdb/tests/pax_page_tests.rs:228:
+                 )
+             };
+             let rid = txn
+[31m-                .insert(tid, vec![Value::Int64(i as i64), Value::VarChar(label), payload])
+(B[m[32m+                .insert(
+(B[m[32m+                    tid,
+(B[m[32m+                    vec![Value::Int64(i as i64), Value::VarChar(label), payload],
+(B[m[32m+                )
+(B[m                 .unwrap();
+             row_ids.push(rid);
+         }
+Diff in /home/gigid/dev/fdb/tests/recovery_tests.rs:61:
+         // Update row 0 and delete row 1 in a committed txn
+         {
+             let mut txn = db.begin_txn();
+[31m-            txn.update(tid, rids[0], &[(0, Value::Int64(999_999))]).unwrap();
+(B[m[32m+            txn.update(tid, rids[0], &[(0, Value::Int64(999_999))])
+(B[m[32m+                .unwrap();
+(B[m             txn.delete(tid, rids[1]).unwrap();
+             txn.commit().unwrap();
+         }
+Diff in /home/gigid/dev/fdb/tests/recovery_tests.rs:85:
+             flusher
+                 .insert(
+                     tid,
+[31m-                    vec![Value::Int64(500), Value::VarChar("flusher-committed".into())],
+(B[m[32m+                    vec![
+(B[m[32m+                        Value::Int64(500),
+(B[m[32m+                        Value::VarChar("flusher-committed".into()),
+(B[m[32m+                    ],
+(B[m                 )
+                 .unwrap();
+             flusher.commit().unwrap();
+Diff in /home/gigid/dev/fdb/tests/recovery_tests.rs:102:
+             .append(true)
+             .open(dir.join("wal.log"))
+             .unwrap();
+[31m-        wal_file.write_all(&[0x31, 0x4C, 0x41, 0x57, 0xDE, 0xAD, 0xBE, 0xEF, 0x01]).unwrap();
+(B[m[32m+        wal_file
+(B[m[32m+            .write_all(&[0x31, 0x4C, 0x41, 0x57, 0xDE, 0xAD, 0xBE, 0xEF, 0x01])
+(B[m[32m+            .unwrap();
+(B[m         wal_file.sync_data().unwrap();
+     }
+ 
+Diff in /home/gigid/dev/fdb/tests/recovery_tests.rs:109:
+     // Reopen and verify full crash recovery!
+     let db2 = Database::open(&dir, cfg.clone()).unwrap();
+     let rec = db2.last_recovery().expect("recovery must have run");
+[31m-    assert!(rec.truncated_corrupt_tail, "torn WAL tail should be detected & truncated");
+(B[m[31m-    assert_eq!(rec.undone_txns, 1, "leaked uncommitted txn should be undone");
+(B[m[32m+    assert!(
+(B[m[32m+        rec.truncated_corrupt_tail,
+(B[m[32m+        "torn WAL tail should be detected & truncated"
+(B[m[32m+    );
+(B[m[32m+    assert_eq!(
+(B[m[32m+        rec.undone_txns, 1,
+(B[m[32m+        "leaked uncommitted txn should be undone"
+(B[m[32m+    );
+(B[m 
+     let txn = db2.begin_txn();
+     assert_eq!(
+Diff in /home/gigid/dev/fdb/tests/recovery_tests.rs:150:
+     // Now test checkpoint + WAL truncation + subsequent writes + reopen!
+     db2.checkpoint().unwrap();
+     let wal_len_after_ck = std::fs::metadata(dir.join("wal.log")).unwrap().len();
+[31m-    assert!(wal_len_after_ck < 64 * 1024, "WAL should be truncated on checkpoint");
+(B[m[32m+    assert!(
+(B[m[32m+        wal_len_after_ck < 64 * 1024,
+(B[m[32m+        "WAL should be truncated on checkpoint"
+(B[m[32m+    );
+(B[m 
+     let post_ck_rid = {
+         let mut txn = db2.begin_txn();
+Diff in /home/gigid/dev/fdb/tests/recovery_tests.rs:157:
+         let rid = txn
+             .insert(
+                 tid,
+[31m-                vec![Value::Int64(2000), Value::VarChar("after-checkpoint".into())],
+(B[m[32m+                vec![
+(B[m[32m+                    Value::Int64(2000),
+(B[m[32m+                    Value::VarChar("after-checkpoint".into()),
+(B[m[32m+                ],
+(B[m             )
+             .unwrap();
+         txn.commit().unwrap();
+Diff in /home/gigid/dev/fdb/tests/vectorized_scan_tests.rs:86:
+     // Range scan [rids[100]..rids[450]) projected to [bytes (2), ok (3)]
+     let txn = db.begin_txn();
+     let batches = txn
+[31m-        .scan_arrow(
+(B[m[31m-            tid,
+(B[m[31m-            rids[100]..rids[450],
+(B[m[31m-            Some(&[2, 3]),
+(B[m[31m-            false,
+(B[m[31m-            false,
+(B[m[31m-        )
+(B[m[32m+        .scan_arrow(tid, rids[100]..rids[450], Some(&[2, 3]), false, false)
+(B[m         .unwrap();
+     let pred_ok = ColumnPredicate::Eq {
+         col: 1,
+Diff in /home/gigid/dev/fdb/tests/vectorized_scan_tests.rs:119:
+     for b in &all_hosts {
+         let dense = b.filter_with_predicate(&host_pred).unwrap();
+         if dense.num_rows() > 0 {
+[31m-            let sv = dense.column(0).as_any().downcast_ref::<StringViewArray>().unwrap();
+(B[m[32m+            let sv = dense
+(B[m[32m+                .column(0)
+(B[m[32m+                .as_any()
+(B[m[32m+                .downcast_ref::<StringViewArray>()
+(B[m[32m+                .unwrap();
+(B[m             assert_eq!(sv.value(0), "prod-us-east-node-0123");
+             matched += dense.num_rows();
+         }
+Diff in /home/gigid/dev/fdb/tests/vectorized_scan_tests.rs:132:
+ #[test]
+ fn schema_evolution_add_column_reads_old_and_new_pax_pages() {
+     let dir = test_dir("schema_evo");
+[31m-    let cfg = DbConfig { sync_on_commit: false, ..Default::default() };
+(B[m[32m+    let cfg = DbConfig {
+(B[m[32m+        sync_on_commit: false,
+(B[m[32m+        ..Default::default()
+(B[m[32m+    };
+(B[m     let db = Database::open(&dir, cfg.clone()).unwrap();
+ 
+     let tid = db
+Diff in /home/gigid/dev/fdb/tests/vectorized_scan_tests.rs:182:
+             ]
+         );
+         // Also via zero-copy Arrow scan!
+[31m-        let batches = txn.scan_arrow(tid, RowId(0)..RowId(u64::MAX), None, false, false).unwrap();
+(B[m[32m+        let batches = txn
+(B[m[32m+            .scan_arrow(tid, RowId(0)..RowId(u64::MAX), None, false, false)
+(B[m[32m+            .unwrap();
+(B[m         let dense = batches[0].filter_visible().unwrap();
+[31m-        let tiers = dense.column(2).as_any().downcast_ref::<Int64Array>().unwrap();
+(B[m[32m+        let tiers = dense
+(B[m[32m+            .column(2)
+(B[m[32m+            .as_any()
+(B[m[32m+            .downcast_ref::<Int64Array>()
+(B[m[32m+            .unwrap();
+(B[m         assert_eq!(tiers.value(0), 7);
+         assert!(dense.column(3).is_null(0));
+     }
+EXIT=1

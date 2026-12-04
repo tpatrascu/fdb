@@ -1,0 +1,26 @@
+=== HEAD: panic repro (debug) ===
+
+thread 'main' (219208) panicked at src/sql/opt/rewrite.rs:473:49:
+index out of bounds: the len is 5 but the index is 5
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+=== HEAD: panic repro (release) ===
+
+thread 'main' (219213) panicked at src/sql/opt/rewrite.rs:473:49:
+index out of bounds: the len is 5 but the index is 5
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+=== HEAD: correlated non-equi EXISTS + WHERE conjunct ===
+
+thread 'main' (219215) panicked at src/sql/opt/rewrite.rs:473:49:
+index out of bounds: the len is 5 but the index is 5
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+=== PARENT 46ee3f2: same query works ===
++---+
+| k |
++---+
+| 3 |
+| 4 |
++---+
+(2 row(s))
