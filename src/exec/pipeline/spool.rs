@@ -101,6 +101,7 @@ impl PipelineSink for CteSpoolSink {
 pub struct SpoolSource {
     buffer: Arc<SpoolBuffer>,
     next_idx: AtomicUsize,
+    ordered: bool,
 }
 
 impl SpoolSource {
@@ -108,6 +109,16 @@ impl SpoolSource {
         Self {
             buffer,
             next_idx: AtomicUsize::new(0),
+            ordered: false,
+        }
+    }
+
+    /// Construct a single-threaded reader that preserves batch order (e.g., after `Sort`/`TopK`).
+    pub fn new_ordered(buffer: Arc<SpoolBuffer>) -> Self {
+        Self {
+            buffer,
+            next_idx: AtomicUsize::new(0),
+            ordered: true,
         }
     }
 
@@ -133,7 +144,11 @@ impl PipelineSource for SpoolSource {
     }
 
     fn max_parallelism(&self, _ctx: &ExecContext<'_>) -> usize {
-        self.buffer.batches().len().max(1)
+        if self.ordered {
+            1
+        } else {
+            self.buffer.batches().len().max(1)
+        }
     }
 }
 

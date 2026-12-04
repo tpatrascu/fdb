@@ -1,13 +1,12 @@
 //! Synchronous OLTP-first SQL engine for `fdb` built on `sqlparser`.
 //!
-//! Pipeline: `sqlparser` AST -> [`binder`] -> [`planner`] (OLTP fast paths & pushdown)
-//! -> [`executor`] (direct `OwnedTransaction` & vectorized Arrow PAX scans).
+//! Pipeline: `sqlparser` AST -> [`binder`] -> [`planner`] (OLTP fast paths & vectorized push pipelines)
+//! -> [`executor`] (direct `OwnedTransaction` & parallel vectorized Arrow PAX pipelines).
 
 pub mod binder;
 pub mod executor;
 pub mod expr;
 pub mod ir;
-pub mod join;
 pub mod opt;
 pub mod planner;
 pub mod types;
@@ -17,8 +16,9 @@ use std::sync::Arc;
 
 use crate::db::{Database, OwnedTransaction};
 use crate::error::{Error, Result};
-use crate::sql::binder::{parse_and_bind, parse_sql_statements};
-use crate::sql::executor::{execute_plan, prepared_view};
+use crate::exec::ExecutionStats;
+pub use crate::sql::executor::{ReadOnlyGuard, SqlBatchStream};
+use crate::sql::executor::{execute_plan, execute_plan_stream, prepared_view};
 use crate::sql::planner::{PreparedStatement, plan_statement, plan_statement_unoptimized};
 use crate::sql::types::{ColumnMeta, format_value};
 use crate::types::Value;
@@ -53,6 +53,7 @@ impl SqlResult {
 pub struct SqlSession {
     db: Arc<Database>,
     active_txn: Option<OwnedTransaction>,
+    last_exec_stats: ExecutionStats,
 }
 
 impl SqlSession {
@@ -60,6 +61,7 @@ impl SqlSession {
         Self {
             db,
             active_txn: None,
+            last_exec_stats: ExecutionStats::default(),
         }
     }
 
@@ -69,6 +71,11 @@ impl SqlSession {
 
     pub fn in_transaction(&self) -> bool {
         self.active_txn.is_some()
+    }
+
+    /// Execution telemetry collected from the most recent statement executed on this session.
+    pub fn last_exec_stats(&self) -> ExecutionStats {
+        self.last_exec_stats
     }
 
     /// Parse, bind, plan, and execute a single SQL statement.
@@ -82,9 +89,20 @@ impl SqlSession {
         self.execute_prepared(&prepared, params)
     }
 
+    /// Execute a read-only SQL query and return a lazy vectorized [`SqlBatchStream`].
+    pub fn execute_stream(&self, sql: &str) -> Result<SqlBatchStream<'_>> {
+        self.execute_stream_params(sql, &[])
+    }
+
+    /// Execute a parameterized read-only SQL query and return a lazy vectorized [`SqlBatchStream`].
+    pub fn execute_stream_params(&self, sql: &str, params: &[Value]) -> Result<SqlBatchStream<'_>> {
+        let prepared = self.prepare(sql)?;
+        self.execute_prepared_stream(&prepared, params)
+    }
+
     /// Execute one or more semicolon-separated SQL statements sequentially, returning all results.
     pub fn execute_batch(&mut self, sql: &str) -> Result<Vec<SqlResult>> {
-        let stmts = parse_sql_statements(sql)?;
+        let stmts = crate::sql::binder::parse_sql_statements(sql)?;
         let mut results = Vec::with_capacity(stmts.len());
         for s in stmts {
             results.push(self.execute(&s)?);
@@ -94,7 +112,7 @@ impl SqlSession {
 
     /// Parse, bind, optimize, and plan a SQL statement once for repeated zero-replan execution.
     pub fn prepare(&self, sql: &str) -> Result<PreparedStatement> {
-        let bound = parse_and_bind(&self.db, sql)?;
+        let bound = crate::sql::binder::parse_and_bind(&self.db, sql)?;
         let mut statement = plan_statement(&self.db, bound)?;
         statement.database = Some(Arc::downgrade(&self.db));
         Ok(statement)
@@ -104,19 +122,13 @@ impl SqlSession {
     /// (no rewrite/join-order optimizations), for equivalence testing against [`Self::prepare`].
     #[doc(hidden)]
     pub fn prepare_unoptimized(&self, sql: &str) -> Result<PreparedStatement> {
-        let bound = parse_and_bind(&self.db, sql)?;
+        let bound = crate::sql::binder::parse_and_bind(&self.db, sql)?;
         let mut statement = plan_statement_unoptimized(&self.db, bound)?;
         statement.database = Some(Arc::downgrade(&self.db));
         Ok(statement)
     }
 
-    /// Execute a previously prepared statement with positional parameters (`$1`, `$2`, ...).
-    /// Fails if a referenced table's schema changed, or a referenced table or view was dropped.
-    pub fn execute_prepared(
-        &mut self,
-        stmt: &PreparedStatement,
-        params: &[Value],
-    ) -> Result<SqlResult> {
+    fn validate_prepared(&self, stmt: &PreparedStatement) -> Result<()> {
         if stmt
             .database
             .as_ref()
@@ -157,7 +169,34 @@ impl SqlSession {
                 )));
             }
         }
-        execute_plan(&self.db, &mut self.active_txn, &stmt.plan, params)
+        Ok(())
+    }
+
+    /// Execute a previously prepared statement with positional parameters (`$1`, `$2`, ...).
+    /// Fails if a referenced table's schema changed, or a referenced table or view was dropped.
+    pub fn execute_prepared(
+        &mut self,
+        stmt: &PreparedStatement,
+        params: &[Value],
+    ) -> Result<SqlResult> {
+        self.validate_prepared(stmt)?;
+        execute_plan(
+            &self.db,
+            &mut self.active_txn,
+            &stmt.plan,
+            params,
+            &mut self.last_exec_stats,
+        )
+    }
+
+    /// Execute a previously prepared read-only statement as a lazy vectorized [`SqlBatchStream`].
+    pub fn execute_prepared_stream(
+        &self,
+        stmt: &PreparedStatement,
+        params: &[Value],
+    ) -> Result<SqlBatchStream<'_>> {
+        self.validate_prepared(stmt)?;
+        execute_plan_stream(&self.db, &self.active_txn, &stmt.plan, params)
     }
 }
 

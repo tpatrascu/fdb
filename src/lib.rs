@@ -38,7 +38,7 @@ pub use mvcc::hint_sweeper::{HintSweepResult, HintSweeperConfig, HintSweeperStat
 pub use page::DEFAULT_PAGE_SIZE;
 pub use sql::planner::PreparedStatement;
 pub use sql::types::ColumnMeta;
-pub use sql::{SqlResult, SqlSession};
+pub use sql::{ReadOnlyGuard, SqlBatchStream, SqlResult, SqlSession};
 pub use storage::buffer_pool::{BufferPoolStats, FetchHint};
 pub use types::{
     ColumnDef, DataType, IndexDef, IndexId, Lsn, OrdValue, PageId, Row, RowId, RowTuple, TableId,

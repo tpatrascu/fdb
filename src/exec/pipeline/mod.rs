@@ -5,6 +5,7 @@
 
 pub mod agg;
 pub mod join;
+pub mod plan;
 pub mod scan;
 pub mod scheduler;
 pub mod sort;
@@ -24,6 +25,10 @@ pub use agg::{DistinctSink, HashAggregateSink, VecAggSpec};
 pub use join::{
     HashJoinBuildSink, HashJoinProbeOp, HashJoinState, IndexNestedLoopJoinOp,
     NestedLoopJoinBuildSink, NestedLoopJoinProbeOp, NestedLoopJoinState,
+};
+pub use plan::{
+    OpDesc, PipelinePlan, PipelineStageDesc, SinkDesc, SourceDesc, StreamingStageDesc,
+    execute_pipeline_plan, open_pipeline_plan_stream,
 };
 pub use scan::{
     ConcatSource, EmptySource, IndexScanSource, PaxMorselSource, ValuesSource, ViewScanSource,

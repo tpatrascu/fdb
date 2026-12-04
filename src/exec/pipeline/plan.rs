@@ -1,0 +1,963 @@
+//! Reusable immutable vectorized pipeline DAG blueprint (`PipelinePlan`) lowered from
+//! `PlanGraph`, plus per-execution runtime compilation, `EXPLAIN` formatting, and streaming/batch entrypoints.
+
+use std::collections::VecDeque;
+use std::fmt::Write as _;
+use std::sync::Arc;
+
+use arrow_schema::SchemaRef;
+
+use crate::error::Result;
+use crate::exec::batch::ExecBatch;
+use crate::exec::pipeline::agg::{DistinctSink, HashAggregateSink, VecAggSpec};
+use crate::exec::pipeline::join::{
+    HashJoinBuildSink, HashJoinProbeOp, HashJoinState, IndexNestedLoopJoinOp,
+    NestedLoopJoinBuildSink, NestedLoopJoinProbeOp, NestedLoopJoinState,
+};
+use crate::exec::pipeline::scan::{
+    ConcatSource, EmptySource, IndexScanSource, PaxMorselSource, ValuesSource, ViewScanSource,
+    eval_usize_limit,
+};
+use crate::exec::pipeline::scheduler::{
+    Pipeline, PipelineBatchIter, execute_pipeline, execute_pipelines,
+};
+use crate::exec::pipeline::sort::{SortKeySpec, SortSink, TopKSink};
+use crate::exec::pipeline::spool::{
+    CteSpoolSink, FilterOp, LimitOffsetOp, NegateOp, ProjectOp, ResultBuffer, ResultSink,
+    SpoolBuffer, SpoolSource,
+};
+use crate::exec::pipeline::window::{VecWindowFunc, WindowSink};
+use crate::exec::pipeline::{
+    BoxedOp, BoxedSink, BoxedSource, ExecContext, LocalStateBox, PipelineSource,
+};
+use crate::exec::vec_expr::VecExpr;
+use crate::sql::binder::JoinKind;
+use crate::sql::expr::BoundExpr;
+use crate::sql::planner::RowIdBounds;
+use crate::types::{DataType, IndexId, TableId};
+
+/// Reusable immutable vectorized push-pipeline DAG stored in `PreparedStatement`.
+///
+/// Every execution instantiates fresh runtime buffers/hash tables so a prepared statement
+/// can be executed repeatedly with different parameter bindings.
+#[derive(Debug, Clone)]
+pub struct PipelinePlan {
+    pub num_spools: usize,
+    pub num_hash_joins: usize,
+    pub num_nljs: usize,
+    /// Upstream pipeline stages executed in topological order before `final_stage`.
+    pub stages: Vec<PipelineStageDesc>,
+    /// Final streaming stage (`source -> ops*`).
+    pub final_stage: StreamingStageDesc,
+    /// Output Arrow schema of `final_stage`.
+    pub output_schema: SchemaRef,
+}
+
+#[derive(Debug, Clone)]
+pub struct PipelineStageDesc {
+    pub name: String,
+    pub stage: StreamingStageDesc,
+    pub sink: SinkDesc,
+}
+
+#[derive(Debug, Clone)]
+pub struct StreamingStageDesc {
+    pub source: SourceDesc,
+    pub ops: Vec<OpDesc>,
+}
+
+impl StreamingStageDesc {
+    pub fn from_source(source: SourceDesc) -> Self {
+        Self {
+            source,
+            ops: Vec::new(),
+        }
+    }
+
+    pub fn is_selective(&self) -> bool {
+        if self.ops.iter().any(|op| {
+            matches!(
+                op,
+                OpDesc::Filter { .. }
+                    | OpDesc::LimitOffset { limit: Some(_), .. }
+                    | OpDesc::IndexNestedLoopJoin { .. }
+                    | OpDesc::HashJoinProbe { .. }
+            )
+        }) {
+            return true;
+        }
+        match &self.source {
+            SourceDesc::Empty | SourceDesc::Values { .. } | SourceDesc::IndexScan { .. } => true,
+            SourceDesc::PaxScan {
+                row_id_bounds,
+                filters,
+                limit_hint,
+                ..
+            } => {
+                !filters.is_empty()
+                    || row_id_bounds.lower.is_some()
+                    || row_id_bounds.upper.is_some()
+                    || limit_hint.is_some()
+            }
+            SourceDesc::ViewScan { filter, .. } => filter.is_some(),
+            SourceDesc::Spool { .. } => false,
+            SourceDesc::Concat { branches } => {
+                branches.iter().all(StreamingStageDesc::is_selective)
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum SourceDesc {
+    Empty,
+    Values {
+        rows: Vec<Vec<BoundExpr>>,
+        output_schema: SchemaRef,
+    },
+    Spool {
+        spool_id: usize,
+        ordered: bool,
+    },
+    PaxScan {
+        table_id: TableId,
+        table_name: String,
+        projection: Vec<usize>,
+        include_row_id: bool,
+        include_weight: bool,
+        batch_col_types: Vec<DataType>,
+        row_id_bounds: RowIdBounds,
+        filters: Vec<BoundExpr>,
+        limit_hint: Option<BoundExpr>,
+    },
+    IndexScan {
+        table_id: TableId,
+        table_name: String,
+        index_id: IndexId,
+        index_name: String,
+        is_unique: bool,
+        key_col_types: Vec<DataType>,
+        eq_prefix: Vec<BoundExpr>,
+        range_lower: Option<(BoundExpr, bool)>,
+        range_upper: Option<(BoundExpr, bool)>,
+        projection: Vec<usize>,
+        include_row_id: bool,
+        include_weight: bool,
+        output_schema: SchemaRef,
+        filters: Vec<BoundExpr>,
+        limit_hint: Option<BoundExpr>,
+    },
+    ViewScan {
+        view_name: String,
+        registration_id: u64,
+        width: usize,
+        output_schema: SchemaRef,
+        filter: Option<VecExpr>,
+    },
+    Concat {
+        branches: Vec<StreamingStageDesc>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub enum OpDesc {
+    Filter {
+        predicate: VecExpr,
+    },
+    Project {
+        exprs: Vec<VecExpr>,
+        output_schema: SchemaRef,
+        output_types: Vec<DataType>,
+    },
+    Negate,
+    LimitOffset {
+        limit: Option<BoundExpr>,
+        offset: Option<BoundExpr>,
+    },
+    HashJoinProbe {
+        join_id: usize,
+        kind: JoinKind,
+        left_keys: Vec<VecExpr>,
+        null_safe: Vec<bool>,
+        residual_on: Option<VecExpr>,
+        combined_schema: SchemaRef,
+        output_schema: SchemaRef,
+    },
+    NestedLoopJoinProbe {
+        nlj_id: usize,
+        kind: JoinKind,
+        on: Option<VecExpr>,
+        combined_schema: SchemaRef,
+        output_schema: SchemaRef,
+    },
+    IndexNestedLoopJoin {
+        kind: JoinKind,
+        right_table_id: TableId,
+        right_table_name: String,
+        right_index_id: IndexId,
+        right_index_name: String,
+        key_col_types: Vec<DataType>,
+        probe_exprs: Vec<VecExpr>,
+        right_projection: Vec<usize>,
+        right_include_row_id: bool,
+        right_include_weight: bool,
+        right_compact_schema: SchemaRef,
+        right_widen_exprs: Vec<VecExpr>,
+        right_output_types: Vec<DataType>,
+        right_schema: SchemaRef,
+        right_filters: Vec<VecExpr>,
+        residual_on: Option<VecExpr>,
+        combined_schema: SchemaRef,
+        output_schema: SchemaRef,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub enum SinkDesc {
+    CteSpool {
+        spool_id: usize,
+    },
+    HashJoinBuild {
+        join_id: usize,
+        right_schema: SchemaRef,
+        right_keys: Vec<VecExpr>,
+        null_safe: Vec<bool>,
+    },
+    NestedLoopJoinBuild {
+        nlj_id: usize,
+        right_schema: SchemaRef,
+    },
+    HashAggregate {
+        spool_id: usize,
+        group_by: Vec<VecExpr>,
+        group_types: Vec<DataType>,
+        aggs: Vec<VecAggSpec>,
+        output_schema: SchemaRef,
+    },
+    Distinct {
+        spool_id: usize,
+        schema: SchemaRef,
+    },
+    Sort {
+        spool_id: usize,
+        schema: SchemaRef,
+        order_by: Vec<SortKeySpec>,
+    },
+    TopK {
+        spool_id: usize,
+        schema: SchemaRef,
+        order_by: Vec<SortKeySpec>,
+        limit: BoundExpr,
+        offset: Option<BoundExpr>,
+    },
+    Window {
+        spool_id: usize,
+        input_schema: SchemaRef,
+        output_schema: SchemaRef,
+        partition_by: Vec<VecExpr>,
+        order_by: Vec<SortKeySpec>,
+        funcs: Vec<VecWindowFunc>,
+    },
+}
+
+// =========================================================================
+// StageAsSource Adapter (Streams a sub-stage inside ConcatSource zero-copy)
+// =========================================================================
+
+struct StageAsSource {
+    source: BoxedSource,
+    ops: Vec<BoxedOp>,
+}
+
+struct StageAsSourceLocal {
+    src_local: LocalStateBox,
+    op_locals: Vec<LocalStateBox>,
+    buffered: VecDeque<ExecBatch>,
+    done: bool,
+}
+
+impl PipelineSource for StageAsSource {
+    type LocalState = StageAsSourceLocal;
+
+    fn init_local(&self, ctx: &ExecContext<'_>) -> Result<Self::LocalState> {
+        let src_local = self.source.init_local_dyn(ctx)?;
+        let mut op_locals = Vec::with_capacity(self.ops.len());
+        for op in &self.ops {
+            op_locals.push(op.init_local_dyn(ctx)?);
+        }
+        Ok(StageAsSourceLocal {
+            src_local,
+            op_locals,
+            buffered: VecDeque::new(),
+            done: false,
+        })
+    }
+
+    fn next_batch(
+        &self,
+        local: &mut Self::LocalState,
+        ctx: &ExecContext<'_>,
+    ) -> Result<Option<ExecBatch>> {
+        if let Some(b) = local.buffered.pop_front() {
+            return Ok(Some(b));
+        }
+        if local.done {
+            return Ok(None);
+        }
+        loop {
+            let Some(batch) = self.source.next_batch_dyn(&mut local.src_local, ctx)? else {
+                local.done = true;
+                return Ok(None);
+            };
+            ctx.stats.add_batches_processed(1);
+            let keep =
+                push_stage_ops(batch, &self.ops, &mut local.op_locals, 0, ctx, &mut |out| {
+                    if !out.is_empty() {
+                        local.buffered.push_back(out);
+                    }
+                    Ok(true)
+                })?;
+            if !keep {
+                local.done = true;
+            }
+            if let Some(b) = local.buffered.pop_front() {
+                return Ok(Some(b));
+            }
+            if local.done {
+                return Ok(None);
+            }
+        }
+    }
+}
+
+fn push_stage_ops(
+    batch: ExecBatch,
+    ops: &[BoxedOp],
+    op_locals: &mut [LocalStateBox],
+    op_idx: usize,
+    ctx: &ExecContext<'_>,
+    sink_fn: &mut dyn FnMut(ExecBatch) -> Result<bool>,
+) -> Result<bool> {
+    if op_idx >= ops.len() {
+        return sink_fn(batch);
+    }
+    let (head_local, tail_locals) = op_locals.split_first_mut().unwrap();
+    let mut keep_going = true;
+    let op_keep = ops[op_idx].process_dyn(batch, head_local, ctx, &mut |out| {
+        if !keep_going {
+            return Ok(false);
+        }
+        let downstream = push_stage_ops(out, ops, tail_locals, op_idx + 1, ctx, sink_fn)?;
+        if !downstream {
+            keep_going = false;
+        }
+        Ok(keep_going)
+    })?;
+    Ok(keep_going && op_keep)
+}
+
+// =========================================================================
+// Runtime Compilation & Execution
+// =========================================================================
+
+struct RuntimeState {
+    spools: Vec<Arc<SpoolBuffer>>,
+    hash_joins: Vec<Option<Arc<HashJoinState>>>,
+    nljs: Vec<Option<Arc<NestedLoopJoinState>>>,
+}
+
+impl RuntimeState {
+    fn new(plan: &PipelinePlan) -> Self {
+        let spools = (0..plan.num_spools)
+            .map(|_| Arc::new(SpoolBuffer::new()))
+            .collect();
+        let mut hash_joins: Vec<Option<Arc<HashJoinState>>> = vec![None; plan.num_hash_joins];
+        let mut nljs: Vec<Option<Arc<NestedLoopJoinState>>> = vec![None; plan.num_nljs];
+
+        for st in &plan.stages {
+            match &st.sink {
+                SinkDesc::HashJoinBuild {
+                    join_id,
+                    right_schema,
+                    right_keys,
+                    null_safe,
+                } => {
+                    hash_joins[*join_id] = Some(Arc::new(HashJoinState::new(
+                        Arc::clone(right_schema),
+                        right_keys.clone(),
+                        null_safe.clone(),
+                    )));
+                }
+                SinkDesc::NestedLoopJoinBuild {
+                    nlj_id,
+                    right_schema,
+                } => {
+                    nljs[*nlj_id] =
+                        Some(Arc::new(NestedLoopJoinState::new(Arc::clone(right_schema))));
+                }
+                _ => {}
+            }
+        }
+        Self {
+            spools,
+            hash_joins,
+            nljs,
+        }
+    }
+
+    fn build_source(&self, desc: &SourceDesc, ctx: &ExecContext<'_>) -> Result<BoxedSource> {
+        Ok(match desc {
+            SourceDesc::Empty => Box::new(EmptySource),
+            SourceDesc::Values {
+                rows,
+                output_schema,
+            } => Box::new(ValuesSource::new(rows.clone(), Arc::clone(output_schema))),
+            SourceDesc::Spool { spool_id, ordered } => {
+                let buf = Arc::clone(&self.spools[*spool_id]);
+                if *ordered {
+                    Box::new(SpoolSource::new_ordered(buf))
+                } else {
+                    Box::new(SpoolSource::new(buf))
+                }
+            }
+            SourceDesc::PaxScan {
+                table_id,
+                projection,
+                include_row_id,
+                include_weight,
+                batch_col_types,
+                row_id_bounds,
+                filters,
+                limit_hint,
+                ..
+            } => Box::new(PaxMorselSource::new(
+                *table_id,
+                projection.clone(),
+                *include_row_id,
+                *include_weight,
+                batch_col_types,
+                row_id_bounds,
+                filters,
+                limit_hint.as_ref(),
+                ctx,
+            )?),
+            SourceDesc::IndexScan {
+                table_id,
+                index_id,
+                output_schema,
+                key_col_types,
+                eq_prefix,
+                range_lower,
+                range_upper,
+                projection,
+                include_row_id,
+                include_weight,
+                filters,
+                limit_hint,
+                ..
+            } => Box::new(IndexScanSource::new(
+                *table_id,
+                *index_id,
+                Arc::clone(output_schema),
+                key_col_types,
+                eq_prefix,
+                range_lower.as_ref(),
+                range_upper.as_ref(),
+                projection.clone(),
+                *include_row_id,
+                *include_weight,
+                filters,
+                limit_hint.as_ref(),
+                ctx.params,
+            )?),
+            SourceDesc::ViewScan {
+                view_name,
+                registration_id,
+                width,
+                output_schema,
+                filter,
+            } => Box::new(ViewScanSource::new(
+                view_name.clone(),
+                *registration_id,
+                *width,
+                Arc::clone(output_schema),
+                filter.clone(),
+            )),
+            SourceDesc::Concat { branches } => {
+                let mut sources = Vec::with_capacity(branches.len());
+                for br in branches {
+                    let src = self.build_source(&br.source, ctx)?;
+                    if br.ops.is_empty() {
+                        sources.push(src);
+                    } else {
+                        let ops = self.build_ops(&br.ops, ctx)?;
+                        sources.push(Box::new(StageAsSource { source: src, ops }));
+                    }
+                }
+                Box::new(ConcatSource::new(sources))
+            }
+        })
+    }
+
+    fn build_ops(&self, descs: &[OpDesc], ctx: &ExecContext<'_>) -> Result<Vec<BoxedOp>> {
+        let mut ops: Vec<BoxedOp> = Vec::with_capacity(descs.len());
+        for d in descs {
+            let op: BoxedOp = match d {
+                OpDesc::Filter { predicate } => Box::new(FilterOp::new(predicate.clone())),
+                OpDesc::Project {
+                    exprs,
+                    output_schema,
+                    output_types,
+                } => Box::new(ProjectOp::new(
+                    exprs.clone(),
+                    Arc::clone(output_schema),
+                    output_types.clone(),
+                )),
+                OpDesc::Negate => Box::new(NegateOp),
+                OpDesc::LimitOffset { limit, offset } => {
+                    let lim = limit
+                        .as_ref()
+                        .map(|e| eval_usize_limit(e, ctx.params, "LIMIT"))
+                        .transpose()?;
+                    let off = offset
+                        .as_ref()
+                        .map(|e| eval_usize_limit(e, ctx.params, "OFFSET"))
+                        .transpose()?
+                        .unwrap_or(0);
+                    Box::new(LimitOffsetOp::new(lim, off))
+                }
+                OpDesc::HashJoinProbe {
+                    join_id,
+                    kind,
+                    left_keys,
+                    null_safe,
+                    residual_on,
+                    combined_schema,
+                    output_schema,
+                } => Box::new(HashJoinProbeOp::new(
+                    Arc::clone(self.hash_joins[*join_id].as_ref().unwrap()),
+                    *kind,
+                    left_keys.clone(),
+                    null_safe.clone(),
+                    residual_on.clone(),
+                    Arc::clone(combined_schema),
+                    Arc::clone(output_schema),
+                )),
+                OpDesc::NestedLoopJoinProbe {
+                    nlj_id,
+                    kind,
+                    on,
+                    combined_schema,
+                    output_schema,
+                } => Box::new(NestedLoopJoinProbeOp::new(
+                    Arc::clone(self.nljs[*nlj_id].as_ref().unwrap()),
+                    *kind,
+                    on.clone(),
+                    Arc::clone(combined_schema),
+                    Arc::clone(output_schema),
+                )),
+                OpDesc::IndexNestedLoopJoin {
+                    kind,
+                    right_table_id,
+                    right_index_id,
+                    key_col_types,
+                    probe_exprs,
+                    right_projection,
+                    right_include_row_id,
+                    right_include_weight,
+                    right_compact_schema,
+                    right_widen_exprs,
+                    right_output_types,
+                    right_schema,
+                    right_filters,
+                    residual_on,
+                    combined_schema,
+                    output_schema,
+                    ..
+                } => Box::new(IndexNestedLoopJoinOp::new(
+                    *kind,
+                    *right_table_id,
+                    *right_index_id,
+                    key_col_types.clone(),
+                    probe_exprs.clone(),
+                    right_projection.clone(),
+                    *right_include_row_id,
+                    *right_include_weight,
+                    Arc::clone(right_compact_schema),
+                    right_widen_exprs.clone(),
+                    right_output_types.clone(),
+                    Arc::clone(right_schema),
+                    right_filters.clone(),
+                    residual_on.clone(),
+                    Arc::clone(combined_schema),
+                    Arc::clone(output_schema),
+                )),
+            };
+            ops.push(op);
+        }
+        Ok(ops)
+    }
+
+    fn build_sink(&self, desc: &SinkDesc, ctx: &ExecContext<'_>) -> Result<BoxedSink> {
+        Ok(match desc {
+            SinkDesc::CteSpool { spool_id } => {
+                Box::new(CteSpoolSink::new(Arc::clone(&self.spools[*spool_id])))
+            }
+            SinkDesc::HashJoinBuild { join_id, .. } => Box::new(HashJoinBuildSink::new(
+                Arc::clone(self.hash_joins[*join_id].as_ref().unwrap()),
+            )),
+            SinkDesc::NestedLoopJoinBuild { nlj_id, .. } => Box::new(NestedLoopJoinBuildSink::new(
+                Arc::clone(self.nljs[*nlj_id].as_ref().unwrap()),
+            )),
+            SinkDesc::HashAggregate {
+                spool_id,
+                group_by,
+                group_types,
+                aggs,
+                output_schema,
+            } => Box::new(HashAggregateSink::new(
+                group_by.clone(),
+                group_types.clone(),
+                aggs.clone(),
+                Arc::clone(output_schema),
+                Arc::clone(&self.spools[*spool_id]),
+            )),
+            SinkDesc::Distinct { spool_id, schema } => Box::new(DistinctSink::new(
+                Arc::clone(schema),
+                Arc::clone(&self.spools[*spool_id]),
+            )),
+            SinkDesc::Sort {
+                spool_id,
+                schema,
+                order_by,
+            } => Box::new(SortSink::new(
+                Arc::clone(schema),
+                order_by.clone(),
+                Arc::clone(&self.spools[*spool_id]),
+            )),
+            SinkDesc::TopK {
+                spool_id,
+                schema,
+                order_by,
+                limit,
+                offset,
+            } => {
+                let lim = eval_usize_limit(limit, ctx.params, "LIMIT")?;
+                let off = offset
+                    .as_ref()
+                    .map(|e| eval_usize_limit(e, ctx.params, "OFFSET"))
+                    .transpose()?
+                    .unwrap_or(0);
+                Box::new(TopKSink::new(
+                    Arc::clone(schema),
+                    order_by.clone(),
+                    lim,
+                    off,
+                    Arc::clone(&self.spools[*spool_id]),
+                ))
+            }
+            SinkDesc::Window {
+                spool_id,
+                input_schema,
+                output_schema,
+                partition_by,
+                order_by,
+                funcs,
+            } => Box::new(WindowSink::new(
+                Arc::clone(input_schema),
+                Arc::clone(output_schema),
+                partition_by.clone(),
+                order_by.clone(),
+                funcs.clone(),
+                Arc::clone(&self.spools[*spool_id]),
+            )),
+        })
+    }
+
+    fn run_upstream(&self, plan: &PipelinePlan, ctx: &ExecContext<'_>) -> Result<()> {
+        let mut pipelines = Vec::with_capacity(plan.stages.len());
+        for st in &plan.stages {
+            let source = self.build_source(&st.stage.source, ctx)?;
+            let ops = self.build_ops(&st.stage.ops, ctx)?;
+            let sink = self.build_sink(&st.sink, ctx)?;
+            pipelines.push(Pipeline::new(st.name.clone(), source, ops, sink));
+        }
+        execute_pipelines(&pipelines, ctx)
+    }
+}
+
+/// Execute `plan` completely (upstream breakers + final parallel/single-thread pipeline)
+/// and collect all resulting `ExecBatch`es.
+pub fn execute_pipeline_plan(plan: &PipelinePlan, ctx: &ExecContext<'_>) -> Result<Vec<ExecBatch>> {
+    let rt = RuntimeState::new(plan);
+    rt.run_upstream(plan, ctx)?;
+    let source = rt.build_source(&plan.final_stage.source, ctx)?;
+    let ops = rt.build_ops(&plan.final_stage.ops, ctx)?;
+    let out_buf = Arc::new(ResultBuffer::new());
+    let final_pipe = Pipeline::new(
+        "final",
+        source,
+        ops,
+        Box::new(ResultSink::new(Arc::clone(&out_buf))),
+    );
+    execute_pipeline(&final_pipe, ctx)?;
+    Ok(out_buf.take_batches())
+}
+
+/// Execute upstream breaker pipelines of `plan` and return a lazy [`PipelineBatchIter`]
+/// over `plan.final_stage` (backing `SqlSession::execute_stream`).
+pub fn open_pipeline_plan_stream(
+    plan: &PipelinePlan,
+    ctx: &ExecContext<'_>,
+) -> Result<PipelineBatchIter> {
+    let rt = RuntimeState::new(plan);
+    rt.run_upstream(plan, ctx)?;
+    let source = rt.build_source(&plan.final_stage.source, ctx)?;
+    let ops = rt.build_ops(&plan.final_stage.ops, ctx)?;
+    Ok(PipelineBatchIter::new(source, ops))
+}
+
+// =========================================================================
+// EXPLAIN Formatting
+// =========================================================================
+
+impl PipelinePlan {
+    pub fn fmt_explain(&self, out: &mut String, indent: usize) {
+        let pad = "  ".repeat(indent);
+        for (i, st) in self.stages.iter().enumerate() {
+            let _ = writeln!(out, "{pad}Pipeline #{i} [{}]:", st.name);
+            st.stage.fmt_explain(out, indent + 1);
+            out.push('\n');
+            st.sink.fmt_explain(out, indent + 1);
+            out.push('\n');
+        }
+        if !self.stages.is_empty() {
+            let _ = writeln!(out, "{pad}FinalPipeline:");
+            self.final_stage.fmt_explain(out, indent + 1);
+        } else {
+            self.final_stage.fmt_explain(out, indent);
+        }
+    }
+}
+
+impl StreamingStageDesc {
+    fn fmt_explain(&self, out: &mut String, indent: usize) {
+        let pad = "  ".repeat(indent);
+        self.source.fmt_explain(out, indent);
+        for op in &self.ops {
+            out.push('\n');
+            let _ = write!(out, "{pad}-> ");
+            op.fmt_explain(out);
+        }
+    }
+}
+
+impl SourceDesc {
+    fn fmt_explain(&self, out: &mut String, indent: usize) {
+        let pad = "  ".repeat(indent);
+        match self {
+            SourceDesc::Empty => {
+                let _ = write!(out, "{pad}Empty");
+            }
+            SourceDesc::Values { rows, .. } => {
+                let _ = write!(out, "{pad}Values [rows={}]", rows.len());
+            }
+            SourceDesc::Spool { spool_id, .. } => {
+                let _ = write!(out, "{pad}SpoolSource [spool=#{spool_id}]");
+            }
+            SourceDesc::PaxScan {
+                table_name,
+                projection,
+                include_row_id,
+                filters,
+                limit_hint,
+                ..
+            } => {
+                let _ = write!(
+                    out,
+                    "{pad}PaxMorselSource [table={table_name}, projection={projection:?}, row_id={include_row_id}"
+                );
+                if !filters.is_empty() {
+                    let fs: Vec<String> = filters.iter().map(ToString::to_string).collect();
+                    let _ = write!(out, ", filters=[{}]", fs.join(" AND "));
+                }
+                if let Some(lim) = limit_hint {
+                    let _ = write!(out, ", limit_hint={lim}");
+                }
+                out.push(']');
+            }
+            SourceDesc::IndexScan {
+                table_name,
+                index_name,
+                is_unique,
+                eq_prefix,
+                range_lower,
+                range_upper,
+                projection,
+                limit_hint,
+                ..
+            } => {
+                let _ = write!(
+                    out,
+                    "{pad}IndexScan [table={table_name}, index={index_name}, unique={is_unique}, eq_prefix={}, range=({},{})",
+                    eq_prefix.len(),
+                    range_lower.is_some(),
+                    range_upper.is_some(),
+                );
+                let _ = write!(out, ", projection={projection:?}");
+                if let Some(lim) = limit_hint {
+                    let _ = write!(out, ", limit_hint={lim}");
+                }
+                out.push(']');
+            }
+            SourceDesc::ViewScan {
+                view_name, filter, ..
+            } => {
+                let _ = write!(out, "{pad}MaterializedViewScan [view={view_name}");
+                if let Some(f) = filter {
+                    let _ = write!(out, ", filter={f}");
+                }
+                out.push(']');
+            }
+            SourceDesc::Concat { branches } => {
+                let _ = writeln!(out, "{pad}ConcatSource [branches={}]", branches.len());
+                for (i, br) in branches.iter().enumerate() {
+                    if i > 0 {
+                        out.push('\n');
+                    }
+                    br.fmt_explain(out, indent + 1);
+                }
+            }
+        }
+    }
+}
+
+impl OpDesc {
+    fn fmt_explain(&self, out: &mut String) {
+        match self {
+            OpDesc::Filter { predicate } => {
+                let _ = write!(out, "Filter [predicate={predicate}]");
+            }
+            OpDesc::Project { exprs, .. } => {
+                let _ = write!(out, "Project [cols={}]", exprs.len());
+            }
+            OpDesc::Negate => {
+                let _ = write!(out, "Negate");
+            }
+            OpDesc::LimitOffset { limit, offset } => {
+                let _ = write!(out, "LimitOffset [limit={limit:?}, offset={offset:?}]");
+            }
+            OpDesc::HashJoinProbe {
+                join_id,
+                kind,
+                left_keys,
+                ..
+            } => {
+                let ks: Vec<String> = left_keys.iter().map(ToString::to_string).collect();
+                let _ = write!(
+                    out,
+                    "HashJoin [#{join_id}, {kind:?}, probe_keys=[{}]]",
+                    ks.join(", ")
+                );
+            }
+            OpDesc::NestedLoopJoinProbe {
+                nlj_id, kind, on, ..
+            } => {
+                let _ = write!(out, "NestedLoopJoin [#{nlj_id}, {kind:?}, on={on:?}]");
+            }
+            OpDesc::IndexNestedLoopJoin {
+                kind,
+                right_table_name,
+                right_index_name,
+                probe_exprs,
+                ..
+            } => {
+                let ps: Vec<String> = probe_exprs.iter().map(ToString::to_string).collect();
+                let _ = write!(
+                    out,
+                    "IndexNestedLoopJoin [{kind:?}, table={right_table_name}, index={right_index_name}, probes=[{}]]",
+                    ps.join(", ")
+                );
+            }
+        }
+    }
+}
+
+impl SinkDesc {
+    fn fmt_explain(&self, out: &mut String, indent: usize) {
+        let pad = "  ".repeat(indent);
+        match self {
+            SinkDesc::CteSpool { spool_id } => {
+                let _ = write!(out, "{pad}=> CteSpoolSink [spool=#{spool_id}]");
+            }
+            SinkDesc::HashJoinBuild {
+                join_id,
+                right_keys,
+                ..
+            } => {
+                let ks: Vec<String> = right_keys.iter().map(ToString::to_string).collect();
+                let _ = write!(
+                    out,
+                    "{pad}=> HashJoinBuildSink [#{join_id}, build_keys=[{}]]",
+                    ks.join(", ")
+                );
+            }
+            SinkDesc::NestedLoopJoinBuild { nlj_id, .. } => {
+                let _ = write!(out, "{pad}=> NestedLoopJoinBuildSink [#{nlj_id}]");
+            }
+            SinkDesc::HashAggregate {
+                spool_id,
+                group_by,
+                aggs,
+                ..
+            } => {
+                let _ = write!(
+                    out,
+                    "{pad}=> HashAggregate [spool=#{spool_id}, groups={}, aggs={}]",
+                    group_by.len(),
+                    aggs.len()
+                );
+            }
+            SinkDesc::Distinct { spool_id, .. } => {
+                let _ = write!(out, "{pad}=> Distinct [spool=#{spool_id}]");
+            }
+            SinkDesc::Sort {
+                spool_id, order_by, ..
+            } => {
+                let _ = write!(
+                    out,
+                    "{pad}=> Sort [spool=#{spool_id}, keys={}]",
+                    order_by.len()
+                );
+            }
+            SinkDesc::TopK {
+                spool_id,
+                order_by,
+                limit,
+                offset,
+                ..
+            } => {
+                let _ = write!(
+                    out,
+                    "{pad}=> TopK [spool=#{spool_id}, keys={}, limit={limit}, offset={offset:?}]",
+                    order_by.len()
+                );
+            }
+            SinkDesc::Window {
+                spool_id,
+                partition_by,
+                order_by,
+                funcs,
+                ..
+            } => {
+                let _ = write!(
+                    out,
+                    "{pad}=> Window [spool=#{spool_id}, partition={}, order={}, funcs={}]",
+                    partition_by.len(),
+                    order_by.len(),
+                    funcs.len()
+                );
+            }
+        }
+    }
+}

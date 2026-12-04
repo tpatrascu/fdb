@@ -1,40 +1,190 @@
-//! Synchronous SQL physical plan executor operating directly on `Database` and `OwnedTransaction`.
+//! Synchronous SQL physical plan executor operating directly on `Database` and `OwnedTransaction`,
+//! delegating analytical and general queries to the vectorized push-pipeline engine.
 
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
-use std::ops::Range;
+use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+
+use arrow_schema::{Field, Schema, SchemaRef};
 
 use crate::db::{Database, OwnedTransaction};
 use crate::dbsp::view::RegisteredView;
 use crate::error::{Error, Result};
-use crate::exec::ColumnPredicate;
-use crate::index::key::encode_scan_bounds;
+use crate::exec::batch::{ExecBatch, rows_to_record_batch};
+use crate::exec::pipeline::plan::{PipelinePlan, execute_pipeline_plan, open_pipeline_plan_stream};
+use crate::exec::pipeline::{ExecContext, PipelineBatchIter};
+use crate::exec::{AtomicExecutionStats, ExecutionStats};
 use crate::sql::SqlResult;
 use crate::sql::binder::{
-    AggKind, BoundAggregate, BoundConflictAction, BoundConflictTarget, BoundOnConflict,
-    BoundOrderBy, BoundReturning, WindowFrameBoundSpec, WindowFrameUnits, WindowFuncKind,
+    BoundConflictAction, BoundConflictTarget, BoundOnConflict, BoundReturning,
 };
-use crate::sql::expr::{
-    BoundExpr, eval_expr, eval_predicate, sql_compare, try_to_column_predicate,
-};
-use crate::sql::join::{
-    coerce_index_eq_value, coerce_index_range_bound, execute_hash_join,
-    execute_index_nested_loop_join, execute_nested_loop_join,
-};
-use crate::sql::planner::{BoundWindowFunc, PhysicalPlan, QueryNode, RowIdBounds};
+use crate::sql::expr::{BoundExpr, eval_expr, eval_predicate};
+use crate::sql::planner::PhysicalPlan;
 use crate::sql::types::{
     ColumnMeta, append_record_batch_rows, coerce_value, format_value, numeric_comparison_pivot,
 };
-use crate::sql::views::{create_dbsp_materialized_view, materialize_view_rows, view_columns};
-use crate::types::{DataType, OrdValue, RowId, RowTuple, TableSchema, Value};
+use crate::sql::views::{create_dbsp_materialized_view, view_columns};
+use crate::types::{DataType, RowId, TableSchema, Value};
+
+/// RAII guard for autocommit read-only transactions.
+///
+/// Ensures `OwnedTransaction::finish_readonly()` is always invoked on error, early stream drop,
+/// or normal completion so `oldest_active_read_ts()` never leaks.
+pub struct ReadOnlyGuard(Option<OwnedTransaction>);
+
+impl ReadOnlyGuard {
+    pub fn new(txn: OwnedTransaction) -> Self {
+        Self(Some(txn))
+    }
+
+    pub fn txn(&self) -> &OwnedTransaction {
+        self.0
+            .as_ref()
+            .expect("ReadOnlyGuard accessed after finish/release")
+    }
+
+    /// Explicitly finalize the read-only transaction and propagate any error.
+    pub fn finish(mut self) -> Result<()> {
+        if let Some(txn) = self.0.take() {
+            txn.finish_readonly()?;
+        }
+        Ok(())
+    }
+
+    /// Release the read-only transaction in place (idempotent).
+    pub fn release(&mut self) {
+        if let Some(txn) = self.0.take() {
+            let _ = txn.finish_readonly();
+        }
+    }
+}
+
+impl Drop for ReadOnlyGuard {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+enum StreamTxn<'a> {
+    Borrowed(&'a OwnedTransaction),
+    Owned(Box<ReadOnlyGuard>),
+}
+
+impl<'a> StreamTxn<'a> {
+    fn as_txn(&self) -> &OwnedTransaction {
+        match self {
+            StreamTxn::Borrowed(t) => t,
+            StreamTxn::Owned(g) => g.txn(),
+        }
+    }
+
+    fn release_if_owned(&mut self) {
+        if let StreamTxn::Owned(g) = self {
+            g.release();
+        }
+    }
+}
+
+enum StreamInner {
+    Pipeline(PipelineBatchIter),
+    Static(std::vec::IntoIter<ExecBatch>),
+    Done,
+}
+
+/// Lazy vectorized batch iterator returned by [`crate::sql::SqlSession::execute_stream`].
+///
+/// Holds either a borrowed reference to an explicit session transaction or an owned
+/// [`ReadOnlyGuard`] for autocommit reads, guaranteeing MVCC snapshot cleanup on drop,
+/// cancellation, error, or exhaustion.
+pub struct SqlBatchStream<'a> {
+    db: Arc<Database>,
+    txn: StreamTxn<'a>,
+    params: Vec<Value>,
+    columns: Vec<ColumnMeta>,
+    schema: SchemaRef,
+    stats: AtomicExecutionStats,
+    cancelled: AtomicBool,
+    inner: StreamInner,
+}
+
+impl<'a> SqlBatchStream<'a> {
+    /// Pull the next non-empty [`ExecBatch`], returning `None` when exhausted or cancelled.
+    pub fn next_batch(&mut self) -> Option<Result<ExecBatch>> {
+        if self.cancelled.load(AtomicOrdering::Relaxed) {
+            self.inner = StreamInner::Done;
+            self.txn.release_if_owned();
+            return None;
+        }
+        match &mut self.inner {
+            StreamInner::Done => None,
+            StreamInner::Static(iter) => match iter.next() {
+                Some(b) => Some(Ok(b)),
+                None => {
+                    self.inner = StreamInner::Done;
+                    self.txn.release_if_owned();
+                    None
+                }
+            },
+            StreamInner::Pipeline(iter) => {
+                let ctx = ExecContext::new(
+                    &self.db,
+                    self.txn.as_txn(),
+                    &self.params,
+                    &self.db.config().exec,
+                    &self.stats,
+                    &self.cancelled,
+                );
+                match iter.next_batch(&ctx) {
+                    Ok(Some(batch)) => Some(Ok(batch)),
+                    Ok(None) => {
+                        self.inner = StreamInner::Done;
+                        self.txn.release_if_owned();
+                        None
+                    }
+                    Err(e) => {
+                        self.inner = StreamInner::Done;
+                        self.txn.release_if_owned();
+                        Some(Err(e))
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn columns(&self) -> &[ColumnMeta] {
+        &self.columns
+    }
+
+    pub fn schema(&self) -> SchemaRef {
+        Arc::clone(&self.schema)
+    }
+
+    pub fn stats(&self) -> ExecutionStats {
+        self.stats.snapshot()
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, AtomicOrdering::Relaxed);
+    }
+}
+
+impl Iterator for SqlBatchStream<'_> {
+    type Item = Result<ExecBatch>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.next_batch()
+    }
+}
 
 pub fn execute_plan(
     db: &Arc<Database>,
     active_txn: &mut Option<OwnedTransaction>,
     plan: &PhysicalPlan,
     params: &[Value],
+    last_stats: &mut ExecutionStats,
 ) -> Result<SqlResult> {
+    *last_stats = ExecutionStats::default();
     if !matches!(plan, PhysicalPlan::RollbackTxn)
         && let Some(txn) = active_txn.as_ref()
     {
@@ -357,14 +507,16 @@ pub fn execute_plan(
             })
         }
 
-        // --- Read Queries (Autocommit uses zero-WAL finish_readonly) ---
+        // --- Read Queries (Autocommit uses zero-WAL ReadOnlyGuard) ---
         PhysicalPlan::PointGet { .. } | PhysicalPlan::Query { .. } => {
             if let Some(txn) = active_txn.as_ref() {
-                execute_read_plan(db, txn, plan, params)
+                execute_read_plan(db, txn, plan, params, last_stats)
             } else {
-                let txn = db.begin_owned_txn();
-                let res = execute_read_plan(db, &txn, plan, params);
-                txn.finish_readonly()?;
+                let guard = ReadOnlyGuard::new(db.begin_owned_txn());
+                let res = execute_read_plan(db, guard.txn(), plan, params, last_stats);
+                if res.is_ok() {
+                    guard.finish()?;
+                }
                 res
             }
         }
@@ -377,10 +529,10 @@ pub fn execute_plan(
         | PhysicalPlan::PointDelete { .. }
         | PhysicalPlan::ScanDelete { .. } => {
             if let Some(txn) = active_txn.as_mut() {
-                txn.write_statement(|txn| execute_write_plan(db, txn, plan, params))
+                txn.write_statement(|txn| execute_write_plan(db, txn, plan, params, last_stats))
             } else {
                 let mut txn = db.begin_owned_txn();
-                let res = execute_write_plan(db, &mut txn, plan, params);
+                let res = execute_write_plan(db, &mut txn, plan, params, last_stats);
                 match res {
                     Ok(result) => {
                         txn.commit()?;
@@ -394,6 +546,140 @@ pub fn execute_plan(
             }
         }
     }
+}
+
+/// Open a lazy vectorized [`SqlBatchStream`] over a read-only `PhysicalPlan`.
+pub fn execute_plan_stream<'a>(
+    db: &Arc<Database>,
+    active_txn: &'a Option<OwnedTransaction>,
+    plan: &PhysicalPlan,
+    params: &[Value],
+) -> Result<SqlBatchStream<'a>> {
+    if let Some(txn) = active_txn.as_ref() {
+        txn.ensure_active()?;
+    }
+
+    match plan {
+        PhysicalPlan::Query {
+            plan: pipe_plan,
+            output_columns,
+        } => {
+            let txn = match active_txn.as_ref() {
+                Some(t) => StreamTxn::Borrowed(t),
+                None => StreamTxn::Owned(Box::new(ReadOnlyGuard::new(db.begin_owned_txn()))),
+            };
+            let stats = AtomicExecutionStats::default();
+            let cancelled = AtomicBool::new(false);
+            let iter = {
+                let ctx = ExecContext::new(
+                    db,
+                    txn.as_txn(),
+                    params,
+                    &db.config().exec,
+                    &stats,
+                    &cancelled,
+                );
+                open_pipeline_plan_stream(pipe_plan, &ctx)?
+            };
+            Ok(SqlBatchStream {
+                db: Arc::clone(db),
+                txn,
+                params: params.to_vec(),
+                columns: output_columns.clone(),
+                schema: Arc::clone(&pipe_plan.output_schema),
+                stats,
+                cancelled,
+                inner: StreamInner::Pipeline(iter),
+            })
+        }
+        PhysicalPlan::PointGet { .. } => {
+            let mut txn = match active_txn.as_ref() {
+                Some(t) => StreamTxn::Borrowed(t),
+                None => StreamTxn::Owned(Box::new(ReadOnlyGuard::new(db.begin_owned_txn()))),
+            };
+            let mut stats_val = ExecutionStats::default();
+            let SqlResult::Query { columns, rows } =
+                execute_read_plan(db, txn.as_txn(), plan, params, &mut stats_val)?
+            else {
+                unreachable!();
+            };
+            txn.release_if_owned();
+            let schema = nullable_schema_from_metas(&columns);
+            let batches = if rows.is_empty() {
+                Vec::new()
+            } else {
+                vec![ExecBatch::new(rows_to_record_batch(&schema, &rows)?)]
+            };
+            Ok(SqlBatchStream {
+                db: Arc::clone(db),
+                txn,
+                params: Vec::new(),
+                columns,
+                schema,
+                stats: AtomicExecutionStats::default(),
+                cancelled: AtomicBool::new(false),
+                inner: StreamInner::Static(batches.into_iter()),
+            })
+        }
+        PhysicalPlan::Explain(_)
+        | PhysicalPlan::ExplainText(_)
+        | PhysicalPlan::ShowTables
+        | PhysicalPlan::DescribeTable { .. }
+        | PhysicalPlan::ShowIndexes { .. } => {
+            let mut no_txn = None;
+            let mut ignored_stats = ExecutionStats::default();
+            let SqlResult::Query { columns, rows } =
+                execute_plan(db, &mut no_txn, plan, params, &mut ignored_stats)?
+            else {
+                unreachable!();
+            };
+            let schema = nullable_schema_from_metas(&columns);
+            let batches = if rows.is_empty() {
+                Vec::new()
+            } else {
+                vec![ExecBatch::new(rows_to_record_batch(&schema, &rows)?)]
+            };
+            Ok(SqlBatchStream {
+                db: Arc::clone(db),
+                txn: StreamTxn::Owned(Box::new(ReadOnlyGuard(None))),
+                params: Vec::new(),
+                columns,
+                schema,
+                stats: AtomicExecutionStats::default(),
+                cancelled: AtomicBool::new(false),
+                inner: StreamInner::Static(batches.into_iter()),
+            })
+        }
+        _ => Err(Error::SqlExec(
+            "execute_stream only supports read queries (SELECT / EXPLAIN / SHOW / DESCRIBE)".into(),
+        )),
+    }
+}
+
+fn nullable_schema_from_metas(columns: &[ColumnMeta]) -> SchemaRef {
+    let fields: Vec<Field> = columns
+        .iter()
+        .map(|c| Field::new(&c.name, c.data_type.to_arrow_type(), true))
+        .collect();
+    Arc::new(Schema::new(fields))
+}
+
+fn run_pipeline_to_rows(
+    db: &Database,
+    txn: &OwnedTransaction,
+    plan: &PipelinePlan,
+    params: &[Value],
+) -> Result<(Vec<Vec<Value>>, ExecutionStats)> {
+    let stats = AtomicExecutionStats::default();
+    let cancelled = AtomicBool::new(false);
+    let ctx = ExecContext::new(db, txn, params, &db.config().exec, &stats, &cancelled);
+    let batches = execute_pipeline_plan(plan, &ctx)?;
+    let total_rows: usize = batches.iter().map(ExecBatch::num_rows).sum();
+    let mut rows = Vec::with_capacity(total_rows);
+    for eb in &batches {
+        append_record_batch_rows(&eb.batch, &mut rows)?;
+    }
+    Ok((rows, stats.snapshot()))
 }
 
 fn ensure_no_open_txn(active_txn: &Option<OwnedTransaction>, op: &str) -> Result<()> {
@@ -424,6 +710,7 @@ fn execute_read_plan(
     txn: &OwnedTransaction,
     plan: &PhysicalPlan,
     params: &[Value],
+    last_stats: &mut ExecutionStats,
 ) -> Result<SqlResult> {
     match plan {
         PhysicalPlan::PointGet {
@@ -449,6 +736,7 @@ fn execute_read_plan(
                     rows: Vec::new(),
                 });
             };
+            last_stats.rows_scanned = 1;
             let mut compact = row.values;
             if *include_row_id {
                 compact.push(Value::UInt64(row.row_id.0));
@@ -474,12 +762,11 @@ fn execute_read_plan(
             })
         }
         PhysicalPlan::Query {
-            cte_spools,
-            root,
+            plan,
             output_columns,
         } => {
-            let spools = eval_spools(db, txn, cte_spools, params)?;
-            let rows = eval_query_node(db, txn, root, &spools, params)?;
+            let (rows, stats) = run_pipeline_to_rows(db, txn, plan, params)?;
+            *last_stats = stats;
             Ok(SqlResult::Query {
                 columns: output_columns.clone(),
                 rows,
@@ -494,6 +781,7 @@ fn execute_write_plan(
     txn: &mut OwnedTransaction,
     plan: &PhysicalPlan,
     params: &[Value],
+    last_stats: &mut ExecutionStats,
 ) -> Result<SqlResult> {
     match plan {
         PhysicalPlan::ValuesInsert {
@@ -534,15 +822,14 @@ fn execute_write_plan(
             table_id,
             schema,
             col_mapping,
-            cte_spools,
-            input,
+            plan,
             on_conflict,
             returning,
             ..
         } => {
             // Materialize SELECT first so `INSERT INTO t SELECT * FROM t` never loops forever.
-            let spools = eval_spools(db, txn, cte_spools, params)?;
-            let src_rows = eval_query_node(db, txn, input, &spools, params)?;
+            let (src_rows, stats) = run_pipeline_to_rows(db, txn, plan, params)?;
+            *last_stats = stats;
             let mut affected = 0u64;
             let mut ret_rows = Vec::new();
             let mut updated_in_stmt = HashSet::new();
@@ -615,7 +902,8 @@ fn execute_write_plan(
             ..
         } => {
             // Collect all matched rows first (Halloween-problem protection & releases smo_lock before writing).
-            let matched = eval_query_node(db, txn, scan, &[], params)?;
+            let (matched, stats) = run_pipeline_to_rows(db, txn, scan, params)?;
+            *last_stats = stats;
             let n_user = schema.columns.len();
             let mut planned_updates = Vec::with_capacity(matched.len());
             for full_row in matched {
@@ -694,7 +982,8 @@ fn execute_write_plan(
             returning,
             ..
         } => {
-            let matched = eval_query_node(db, txn, scan, &[], params)?;
+            let (matched, stats) = run_pipeline_to_rows(db, txn, scan, params)?;
+            *last_stats = stats;
             let n_user = schema.columns.len();
             let mut deleted_count = 0u64;
             let mut ret_rows = Vec::new();
@@ -828,7 +1117,13 @@ fn execute_insert_or_upsert_row(
                 for (cidx, val) in updates {
                     new_vals[cidx] = val;
                 }
-                ret_rows.push(eval_returning_row(ret, new_vals, conflict_rid, weight, params)?);
+                ret_rows.push(eval_returning_row(
+                    ret,
+                    new_vals,
+                    conflict_rid,
+                    weight,
+                    params,
+                )?);
             }
             Ok(())
         }
@@ -927,1166 +1222,4 @@ fn row_id_comparison_pivot(value: &Value) -> Option<(u64, Ordering)> {
         Ok(id) => (id, Ordering::Equal),
         Err(_) => (0, Ordering::Greater),
     })
-}
-
-fn eval_row_id_range(bounds: &RowIdBounds, params: &[Value]) -> Result<Option<Range<RowId>>> {
-    let mut start = 0u64;
-    let mut end = u64::MAX;
-
-    if let Some((ref expr, inclusive)) = bounds.lower {
-        let v = eval_expr(expr, &[], params)?;
-        if matches!(v, Value::Null) {
-            return Ok(None);
-        }
-        if let Some((pivot, order)) = row_id_comparison_pivot(&v) {
-            let after_pivot = order == Ordering::Less || (order == Ordering::Equal && !inclusive);
-            let Some(lo) = pivot.checked_add(u64::from(after_pivot)) else {
-                return Ok(None);
-            };
-            start = start.max(lo);
-        }
-    }
-
-    if let Some((ref expr, inclusive)) = bounds.upper {
-        let v = eval_expr(expr, &[], params)?;
-        if matches!(v, Value::Null) {
-            return Ok(None);
-        }
-        if let Some((pivot, order)) = row_id_comparison_pivot(&v) {
-            let include_pivot = order == Ordering::Less || (order == Ordering::Equal && inclusive);
-            end = end.min(pivot.saturating_add(u64::from(include_pivot)));
-        }
-    }
-
-    if start >= end {
-        Ok(None)
-    } else {
-        Ok(Some(RowId(start)..RowId(end)))
-    }
-}
-
-fn eval_usize_limit(expr: &BoundExpr, params: &[Value], label: &str) -> Result<usize> {
-    let v = eval_expr(expr, &[], params)?;
-    let n = match coerce_value(v, DataType::Int64)? {
-        Value::Int64(n) if n >= 0 => n as usize,
-        Value::Int64(n) => {
-            return Err(Error::SqlExec(format!(
-                "{label} must be non-negative, got {n}"
-            )));
-        }
-        Value::Null => return Err(Error::SqlExec(format!("{label} cannot be NULL"))),
-        _ => unreachable!(),
-    };
-    Ok(n)
-}
-
-fn eval_spools(
-    db: &Database,
-    txn: &OwnedTransaction,
-    cte_spools: &[QueryNode],
-    params: &[Value],
-) -> Result<Vec<Vec<Vec<Value>>>> {
-    let mut spools = Vec::with_capacity(cte_spools.len());
-    for sp in cte_spools {
-        let rows = eval_query_node(db, txn, sp, &spools, params)?;
-        spools.push(rows);
-    }
-    Ok(spools)
-}
-
-fn eval_query_node(
-    db: &Database,
-    txn: &OwnedTransaction,
-    node: &QueryNode,
-    spools: &[Vec<Vec<Value>>],
-    params: &[Value],
-) -> Result<Vec<Vec<Value>>> {
-    match node {
-        QueryNode::Empty => Ok(Vec::new()),
-
-        QueryNode::Values { rows } => {
-            let mut out = Vec::with_capacity(rows.len());
-            for expr_row in rows {
-                let mut r = Vec::with_capacity(expr_row.len());
-                for e in expr_row {
-                    r.push(eval_expr(e, &[], params)?);
-                }
-                out.push(r);
-            }
-            Ok(out)
-        }
-
-        QueryNode::SpoolRef { spool_id } => spools
-            .get(*spool_id)
-            .cloned()
-            .ok_or_else(|| Error::SqlExec(format!("invalid spool id {spool_id}"))),
-
-        QueryNode::PaxScan {
-            table_id,
-            projection,
-            include_row_id,
-            include_weight,
-            batch_col_types,
-            row_id_bounds,
-            filters,
-            limit_hint,
-            ..
-        } => {
-            let Some(range) = eval_row_id_range(row_id_bounds, params)? else {
-                return Ok(Vec::new());
-            };
-            let max_rows = limit_hint
-                .as_ref()
-                .map(|e| eval_usize_limit(e, params, "LIMIT"))
-                .transpose()?;
-            if max_rows == Some(0) {
-                return Ok(Vec::new());
-            }
-
-            // Split filters into Arrow vectorized ColumnPredicate + residual BoundExprs
-            let mut pushed: Option<ColumnPredicate> = None;
-            let mut residuals: Vec<&BoundExpr> = Vec::new();
-            for f in filters {
-                if let Some(cp) = try_to_column_predicate(f, batch_col_types, params) {
-                    pushed = Some(match pushed {
-                        Some(prev) => ColumnPredicate::And(Box::new(prev), Box::new(cp)),
-                        None => cp,
-                    });
-                } else {
-                    residuals.push(f);
-                }
-            }
-
-            let mut out = Vec::new();
-            let mut batch_rows = Vec::new();
-
-            txn.scan_arrow_streaming_with_limit(
-                *table_id,
-                range,
-                Some(projection.as_slice()),
-                *include_row_id,
-                *include_weight,
-                max_rows,
-                |pax_batch| {
-                    let rb = match &pushed {
-                        Some(pred) => pax_batch.filter_with_predicate(pred)?,
-                        None => pax_batch.filter_visible()?,
-                    };
-                    if rb.num_rows() == 0 {
-                        return Ok(true);
-                    }
-                    if residuals.is_empty() {
-                        append_record_batch_rows(&rb, &mut out)?;
-                    } else {
-                        batch_rows.clear();
-                        append_record_batch_rows(&rb, &mut batch_rows)?;
-                        for row in batch_rows.drain(..) {
-                            let mut keep = true;
-                            for r in &residuals {
-                                if !eval_predicate(r, &row, params)? {
-                                    keep = false;
-                                    break;
-                                }
-                            }
-                            if keep {
-                                out.push(row);
-                                if let Some(lim) = max_rows
-                                    && out.len() >= lim
-                                {
-                                    return Ok(false);
-                                }
-                            }
-                        }
-                    }
-                    if let Some(lim) = max_rows
-                        && out.len() >= lim
-                    {
-                        out.truncate(lim);
-                        return Ok(false);
-                    }
-                    Ok(true)
-                },
-            )?;
-
-            Ok(out)
-        }
-
-        QueryNode::IndexScan {
-            table_id,
-            index_id,
-            key_col_types,
-            eq_prefix,
-            range_lower,
-            range_upper,
-            projection,
-            include_row_id,
-            include_weight,
-            filters,
-            limit_hint,
-            ..
-        } => {
-            let max_rows = limit_hint
-                .as_ref()
-                .map(|e| eval_usize_limit(e, params, "LIMIT"))
-                .transpose()?;
-            if max_rows == Some(0) {
-                return Ok(Vec::new());
-            }
-
-            let mut eq_vals = Vec::with_capacity(eq_prefix.len());
-            for (expr, &col_type) in eq_prefix.iter().zip(key_col_types.iter()) {
-                let raw = eval_expr(expr, &[], params)?;
-                let Some(val) = coerce_index_eq_value(raw, col_type)? else {
-                    return Ok(Vec::new());
-                };
-                eq_vals.push(val);
-            }
-
-            let range_col_type = key_col_types.get(eq_prefix.len()).copied();
-            let lo_bound = match (range_lower, range_col_type) {
-                (Some((expr, incl)), Some(col_type)) => {
-                    let raw = eval_expr(expr, &[], params)?;
-                    let Some(bound) = coerce_index_range_bound(raw, *incl, true, col_type)? else {
-                        return Ok(Vec::new());
-                    };
-                    Some(bound)
-                }
-                _ => None,
-            };
-            let hi_bound = match (range_upper, range_col_type) {
-                (Some((expr, incl)), Some(col_type)) => {
-                    let raw = eval_expr(expr, &[], params)?;
-                    let Some(bound) = coerce_index_range_bound(raw, *incl, false, col_type)? else {
-                        return Ok(Vec::new());
-                    };
-                    Some(bound)
-                }
-                _ => None,
-            };
-
-            let Some((lower, upper)) = encode_scan_bounds(
-                &eq_vals,
-                lo_bound.as_ref().map(|(v, i)| (v, *i)),
-                hi_bound.as_ref().map(|(v, i)| (v, *i)),
-            ) else {
-                return Ok(Vec::new());
-            };
-
-            let mut out = Vec::new();
-            let mut seen_rids: HashSet<RowId> = HashSet::new();
-            txn.index_scan_range(*index_id, &lower, upper.as_deref(), |rid| {
-                if !seen_rids.insert(rid) {
-                    return Ok(true);
-                }
-                let Some(row) = txn.get_projected(*table_id, rid, Some(projection.as_slice()))?
-                else {
-                    return Ok(true);
-                };
-                let mut compact = Vec::with_capacity(
-                    usize::from(*include_row_id)
-                        + usize::from(*include_weight)
-                        + row.values.len(),
-                );
-                if *include_row_id {
-                    compact.push(Value::UInt64(row.row_id.0));
-                }
-                if *include_weight {
-                    compact.push(Value::Int64(row.weight));
-                }
-                compact.extend(row.values);
-
-                // Always evaluate filters (includes MVCC recheck of indexed columns!).
-                for f in filters {
-                    if !eval_predicate(f, &compact, params)? {
-                        return Ok(true);
-                    }
-                }
-                out.push(compact);
-                if let Some(lim) = max_rows
-                    && out.len() >= lim
-                {
-                    return Ok(false);
-                }
-                Ok(true)
-            })?;
-
-            Ok(out)
-        }
-
-        QueryNode::ViewScan {
-            view_name,
-            registration_id,
-            filter,
-            width,
-        } => {
-            let view = prepared_view(db, view_name, *registration_id)?;
-            let rows = materialize_view_rows(&view);
-            if rows.iter().any(|row| row.len() != *width) {
-                return Err(Error::SqlExec(format!(
-                    "materialized view '{view_name}' returned a different row width than the bound schema"
-                )));
-            }
-            match filter {
-                None => Ok(rows),
-                Some(pred) => {
-                    let mut out = Vec::new();
-                    for row in rows {
-                        if eval_predicate(pred, &row, params)? {
-                            out.push(row);
-                        }
-                    }
-                    Ok(out)
-                }
-            }
-        }
-
-        QueryNode::Filter { input, predicate } => {
-            let rows = eval_query_node(db, txn, input, spools, params)?;
-            let mut out = Vec::with_capacity(rows.len());
-            for row in rows {
-                if eval_predicate(predicate, &row, params)? {
-                    out.push(row);
-                }
-            }
-            Ok(out)
-        }
-
-        QueryNode::Project { input, exprs } => {
-            let rows = eval_query_node(db, txn, input, spools, params)?;
-            let mut out = Vec::with_capacity(rows.len());
-            for row in rows {
-                let mut proj = Vec::with_capacity(exprs.len());
-                for e in exprs {
-                    proj.push(eval_expr(e, &row, params)?);
-                }
-                out.push(proj);
-            }
-            Ok(out)
-        }
-
-        QueryNode::UnionAll { inputs } => {
-            let mut out = Vec::new();
-            for ch in inputs {
-                out.extend(eval_query_node(db, txn, ch, spools, params)?);
-            }
-            Ok(out)
-        }
-
-        QueryNode::ZSetDistinct { positive, negative } => {
-            let mut weights: HashMap<RowTuple, (i64, Vec<Value>)> = HashMap::new();
-            let mut order: Vec<RowTuple> = Vec::new();
-            for ch in positive {
-                for row in eval_query_node(db, txn, ch, spools, params)? {
-                    let key: RowTuple = row.iter().map(|v| OrdValue(v.clone())).collect();
-                    weights
-                        .entry(key.clone())
-                        .and_modify(|(w, _)| *w += 1)
-                        .or_insert_with(|| {
-                            order.push(key);
-                            (1, row)
-                        });
-                }
-            }
-            for ch in negative {
-                for row in eval_query_node(db, txn, ch, spools, params)? {
-                    let key: RowTuple = row.iter().map(|v| OrdValue(v.clone())).collect();
-                    if let Some((w, _)) = weights.get_mut(&key) {
-                        *w -= 1;
-                    }
-                }
-            }
-            let mut out = Vec::new();
-            for key in order {
-                if let Some((w, row)) = weights.remove(&key)
-                    && w > 0
-                {
-                    out.push(row);
-                }
-            }
-            Ok(out)
-        }
-
-        QueryNode::HashJoin {
-            left,
-            right,
-            kind,
-            left_width,
-            right_width,
-            left_keys,
-            right_keys,
-            null_safe,
-            residual_on,
-        } => {
-            let l_rows = eval_query_node(db, txn, left, spools, params)?;
-            let r_rows = eval_query_node(db, txn, right, spools, params)?;
-            execute_hash_join(
-                l_rows,
-                r_rows,
-                *kind,
-                *left_width,
-                *right_width,
-                left_keys,
-                right_keys,
-                null_safe,
-                residual_on.as_ref(),
-                params,
-            )
-        }
-
-        QueryNode::IndexNestedLoopJoin {
-            left,
-            kind,
-            right_width,
-            right_table_id,
-            right_index_id,
-            key_col_types,
-            probe_exprs,
-            right_projection,
-            right_include_row_id,
-            right_include_weight,
-            right_widen_exprs,
-            right_filters,
-            residual_on,
-            ..
-        } => {
-            let l_rows = eval_query_node(db, txn, left, spools, params)?;
-            execute_index_nested_loop_join(
-                txn,
-                l_rows,
-                *kind,
-                *right_width,
-                *right_table_id,
-                *right_index_id,
-                key_col_types,
-                probe_exprs,
-                right_projection,
-                *right_include_row_id,
-                *right_include_weight,
-                right_widen_exprs,
-                right_filters,
-                residual_on.as_ref(),
-                params,
-            )
-        }
-
-        QueryNode::NestedLoopJoin {
-            left,
-            right,
-            kind,
-            left_width,
-            right_width,
-            on,
-        } => {
-            let l_rows = eval_query_node(db, txn, left, spools, params)?;
-            let r_rows = eval_query_node(db, txn, right, spools, params)?;
-            execute_nested_loop_join(
-                l_rows,
-                r_rows,
-                *kind,
-                *left_width,
-                *right_width,
-                on.as_ref(),
-                params,
-            )
-        }
-
-        QueryNode::HashAggregate {
-            input,
-            group_by,
-            aggregates,
-            having,
-            post_select,
-        } => {
-            let rows = eval_query_node(db, txn, input, spools, params)?;
-            execute_hash_aggregate(
-                rows,
-                group_by,
-                aggregates,
-                having.as_ref(),
-                post_select,
-                params,
-            )
-        }
-
-        QueryNode::Distinct { input } => {
-            let rows = eval_query_node(db, txn, input, spools, params)?;
-            let mut seen: HashSet<RowTuple> = HashSet::with_capacity(rows.len());
-            let mut out = Vec::with_capacity(rows.len());
-            for row in rows {
-                let key: RowTuple = row.iter().map(|v| OrdValue(v.clone())).collect();
-                if seen.insert(key) {
-                    out.push(row);
-                }
-            }
-            Ok(out)
-        }
-
-        QueryNode::Window {
-            input,
-            partition_by,
-            order_by,
-            funcs,
-        } => {
-            let rows = eval_query_node(db, txn, input, spools, params)?;
-            execute_window(rows, partition_by, order_by, funcs, params)
-        }
-
-        QueryNode::Sort { input, order_by } => {
-            let rows = eval_query_node(db, txn, input, spools, params)?;
-            execute_sort(rows, order_by, params)
-        }
-
-        QueryNode::LimitOffset {
-            input,
-            limit,
-            offset,
-        } => {
-            let mut rows = eval_query_node(db, txn, input, spools, params)?;
-            let off = offset
-                .as_ref()
-                .map(|e| eval_usize_limit(e, params, "OFFSET"))
-                .transpose()?
-                .unwrap_or(0);
-            if off >= rows.len() {
-                return Ok(Vec::new());
-            }
-            if off > 0 {
-                rows.drain(..off);
-            }
-            if let Some(lim_expr) = limit {
-                let lim = eval_usize_limit(lim_expr, params, "LIMIT")?;
-                rows.truncate(lim);
-            }
-            Ok(rows)
-        }
-    }
-}
-
-enum AggAcc {
-    Count(i64),
-    CountDistinct(HashSet<OrdValue>),
-    SumI64 {
-        sum: i64,
-        saw_any: bool,
-    },
-    SumU64 {
-        sum: u64,
-        saw_any: bool,
-    },
-    SumF64 {
-        sum: f64,
-        saw_any: bool,
-    },
-    Avg {
-        int_sum: i128,
-        float_sum: f64,
-        count: u64,
-    },
-    Min(Option<Value>),
-    Max(Option<Value>),
-}
-
-impl AggAcc {
-    fn new(spec: &BoundAggregate) -> Self {
-        match spec.kind {
-            AggKind::CountStar => Self::Count(0),
-            AggKind::Count => {
-                if spec.distinct {
-                    Self::CountDistinct(HashSet::new())
-                } else {
-                    Self::Count(0)
-                }
-            }
-            AggKind::Sum => match spec.output_type {
-                DataType::Float64 | DataType::Float32 => Self::SumF64 {
-                    sum: 0.0,
-                    saw_any: false,
-                },
-                DataType::UInt64 => Self::SumU64 {
-                    sum: 0,
-                    saw_any: false,
-                },
-                _ => Self::SumI64 {
-                    sum: 0,
-                    saw_any: false,
-                },
-            },
-            AggKind::Avg => Self::Avg {
-                int_sum: 0,
-                float_sum: 0.0,
-                count: 0,
-            },
-            AggKind::Min => Self::Min(None),
-            AggKind::Max => Self::Max(None),
-        }
-    }
-
-    fn update(&mut self, val: Value) -> Result<()> {
-        match self {
-            Self::Count(n) => {
-                if !matches!(val, Value::Null) {
-                    *n += 1;
-                }
-            }
-            Self::CountDistinct(set) => {
-                if !matches!(val, Value::Null) {
-                    set.insert(OrdValue(val));
-                }
-            }
-            Self::SumI64 { sum, saw_any } => {
-                if !matches!(val, Value::Null) {
-                    let Value::Int64(x) = coerce_value(val, DataType::Int64)? else {
-                        unreachable!()
-                    };
-                    *sum = sum
-                        .checked_add(x)
-                        .ok_or_else(|| Error::SqlExec("SUM(INT64) overflow".into()))?;
-                    *saw_any = true;
-                }
-            }
-            Self::SumU64 { sum, saw_any } => {
-                if !matches!(val, Value::Null) {
-                    let Value::UInt64(x) = coerce_value(val, DataType::UInt64)? else {
-                        unreachable!()
-                    };
-                    *sum = sum
-                        .checked_add(x)
-                        .ok_or_else(|| Error::SqlExec("SUM(UINT64) overflow".into()))?;
-                    *saw_any = true;
-                }
-            }
-            Self::SumF64 { sum, saw_any } => {
-                if !matches!(val, Value::Null) {
-                    let Value::Float64(x) = coerce_value(val, DataType::Float64)? else {
-                        unreachable!()
-                    };
-                    *sum += x;
-                    *saw_any = true;
-                }
-            }
-            Self::Avg {
-                int_sum,
-                float_sum,
-                count,
-            } => {
-                // The input row vector has fewer than i64::MAX rows, so even summing u64::MAX
-                // for every row fits in i128.
-                match val {
-                    Value::Null => return Ok(()),
-                    Value::Int32(x) => *int_sum += i128::from(x),
-                    Value::Int64(x) => *int_sum += i128::from(x),
-                    Value::UInt64(x) => *int_sum += i128::from(x),
-                    other => {
-                        let Value::Float64(x) = coerce_value(other, DataType::Float64)? else {
-                            unreachable!()
-                        };
-                        *float_sum += x;
-                    }
-                }
-                *count += 1;
-            }
-            Self::Min(cur) => {
-                if !matches!(val, Value::Null) {
-                    let replace = match cur {
-                        None => true,
-                        Some(existing) => {
-                            matches!(sql_compare(&val, existing)?, Some(Ordering::Less))
-                        }
-                    };
-                    if replace {
-                        *cur = Some(val);
-                    }
-                }
-            }
-            Self::Max(cur) => {
-                if !matches!(val, Value::Null) {
-                    let replace = match cur {
-                        None => true,
-                        Some(existing) => {
-                            matches!(sql_compare(&val, existing)?, Some(Ordering::Greater))
-                        }
-                    };
-                    if replace {
-                        *cur = Some(val);
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn finalize(self) -> Value {
-        match self {
-            Self::Count(n) => Value::Int64(n),
-            Self::CountDistinct(set) => Value::Int64(set.len() as i64),
-            Self::SumI64 { sum, saw_any } => {
-                if saw_any {
-                    Value::Int64(sum)
-                } else {
-                    Value::Null
-                }
-            }
-            Self::SumU64 { sum, saw_any } => {
-                if saw_any {
-                    Value::UInt64(sum)
-                } else {
-                    Value::Null
-                }
-            }
-            Self::SumF64 { sum, saw_any } => {
-                if saw_any {
-                    Value::Float64(sum)
-                } else {
-                    Value::Null
-                }
-            }
-            Self::Avg {
-                int_sum,
-                float_sum,
-                count,
-            } => {
-                if count == 0 {
-                    Value::Null
-                } else {
-                    Value::Float64((int_sum as f64 + float_sum) / count as f64)
-                }
-            }
-            Self::Min(v) | Self::Max(v) => v.unwrap_or(Value::Null),
-        }
-    }
-}
-
-fn execute_hash_aggregate(
-    rows: Vec<Vec<Value>>,
-    group_by: &[BoundExpr],
-    aggregates: &[BoundAggregate],
-    having: Option<&BoundExpr>,
-    post_select: &[BoundExpr],
-    params: &[Value],
-) -> Result<Vec<Vec<Value>>> {
-    let mut group_order: Vec<RowTuple> = Vec::new();
-    let mut groups: HashMap<RowTuple, (Vec<Value>, Vec<AggAcc>)> = HashMap::new();
-
-    // Ungrouped aggregate on empty input must still produce 1 row (e.g., COUNT(*) = 0).
-    if rows.is_empty() && group_by.is_empty() {
-        let accs: Vec<AggAcc> = aggregates.iter().map(AggAcc::new).collect();
-        group_order.push(Vec::new());
-        groups.insert(Vec::new(), (Vec::new(), accs));
-    } else {
-        for row in &rows {
-            let mut key_vals = Vec::with_capacity(group_by.len());
-            let mut key_ord = Vec::with_capacity(group_by.len());
-            for g in group_by {
-                let v = eval_expr(g, row, params)?;
-                key_ord.push(OrdValue(v.clone()));
-                key_vals.push(v);
-            }
-
-            let entry = groups.entry(key_ord.clone()).or_insert_with(|| {
-                group_order.push(key_ord);
-                let accs = aggregates.iter().map(AggAcc::new).collect();
-                (key_vals, accs)
-            });
-
-            for (agg_spec, acc) in aggregates.iter().zip(entry.1.iter_mut()) {
-                match agg_spec.kind {
-                    AggKind::CountStar => {
-                        if let AggAcc::Count(n) = acc {
-                            *n += 1;
-                        }
-                    }
-                    _ => {
-                        let v = eval_expr(agg_spec.arg.as_ref().unwrap(), row, params)?;
-                        acc.update(v)?;
-                    }
-                }
-            }
-        }
-    }
-
-    let mut out = Vec::with_capacity(group_order.len());
-    for key in group_order {
-        let (group_vals, accs) = groups.remove(&key).unwrap();
-        let mut combined = Vec::with_capacity(group_vals.len() + accs.len());
-        combined.extend(group_vals);
-        for acc in accs {
-            combined.push(acc.finalize());
-        }
-        if let Some(h) = having
-            && !eval_predicate(h, &combined, params)?
-        {
-            continue;
-        }
-        let mut proj = Vec::with_capacity(post_select.len());
-        for e in post_select {
-            proj.push(eval_expr(e, &combined, params)?);
-        }
-        out.push(proj);
-    }
-
-    Ok(out)
-}
-
-fn execute_sort(
-    rows: Vec<Vec<Value>>,
-    order_by: &[BoundOrderBy],
-    params: &[Value],
-) -> Result<Vec<Vec<Value>>> {
-    let mut keyed: Vec<(Vec<Value>, Vec<Value>)> = Vec::with_capacity(rows.len());
-    for row in rows {
-        let mut keys = Vec::with_capacity(order_by.len());
-        for ob in order_by {
-            keys.push(eval_expr(&ob.expr, &row, params)?);
-        }
-        keyed.push((keys, row));
-    }
-
-    let mut sort_err: Option<Error> = None;
-    keyed.sort_by(|(ka, _), (kb, _)| {
-        if sort_err.is_some() {
-            return Ordering::Equal;
-        }
-        for ((va, vb), ob) in ka.iter().zip(kb.iter()).zip(order_by.iter()) {
-            let ord = match (va, vb) {
-                (Value::Null, Value::Null) => Ordering::Equal,
-                (Value::Null, _) => {
-                    if ob.nulls_first {
-                        Ordering::Less
-                    } else {
-                        Ordering::Greater
-                    }
-                }
-                (_, Value::Null) => {
-                    if ob.nulls_first {
-                        Ordering::Greater
-                    } else {
-                        Ordering::Less
-                    }
-                }
-                _ => match sql_compare(va, vb) {
-                    Ok(Some(o)) => {
-                        if ob.asc {
-                            o
-                        } else {
-                            o.reverse()
-                        }
-                    }
-                    Ok(None) => Ordering::Equal,
-                    Err(e) => {
-                        sort_err = Some(e);
-                        return Ordering::Equal;
-                    }
-                },
-            };
-            if ord != Ordering::Equal {
-                return ord;
-            }
-        }
-        Ordering::Equal
-    });
-
-    if let Some(e) = sort_err {
-        return Err(e);
-    }
-    Ok(keyed.into_iter().map(|(_, r)| r).collect())
-}
-
-fn execute_window(
-    rows: Vec<Vec<Value>>,
-    partition_by: &[BoundExpr],
-    order_by: &[BoundOrderBy],
-    funcs: &[BoundWindowFunc],
-    params: &[Value],
-) -> Result<Vec<Vec<Value>>> {
-    if rows.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    // Group row indices by partition key, preserving first-seen partition order.
-    let mut part_order: Vec<RowTuple> = Vec::new();
-    let mut part_map: HashMap<RowTuple, Vec<usize>> = HashMap::new();
-    for (idx, row) in rows.iter().enumerate() {
-        let mut pkey = Vec::with_capacity(partition_by.len());
-        for pe in partition_by {
-            pkey.push(OrdValue(eval_expr(pe, row, params)?));
-        }
-        part_map
-            .entry(pkey.clone())
-            .or_insert_with(|| {
-                part_order.push(pkey);
-                Vec::new()
-            })
-            .push(idx);
-    }
-
-    let mut out_rows: Vec<Option<Vec<Value>>> = vec![None; rows.len()];
-
-    for pkey in part_order {
-        let indices = part_map.remove(&pkey).unwrap();
-        let part_len = indices.len();
-
-        // Evaluate order-by keys and sort partition rows.
-        let mut keyed: Vec<(Vec<Value>, usize)> = Vec::with_capacity(part_len);
-        for orig_idx in indices {
-            let mut okeys = Vec::with_capacity(order_by.len());
-            for ob in order_by {
-                okeys.push(eval_expr(&ob.expr, &rows[orig_idx], params)?);
-            }
-            keyed.push((okeys, orig_idx));
-        }
-
-        if !order_by.is_empty() {
-            let mut sort_err: Option<Error> = None;
-            keyed.sort_by(|(ka, _), (kb, _)| {
-                if sort_err.is_some() {
-                    return Ordering::Equal;
-                }
-                for ((va, vb), ob) in ka.iter().zip(kb.iter()).zip(order_by.iter()) {
-                    let ord = match (va, vb) {
-                        (Value::Null, Value::Null) => Ordering::Equal,
-                        (Value::Null, _) => {
-                            if ob.nulls_first {
-                                Ordering::Less
-                            } else {
-                                Ordering::Greater
-                            }
-                        }
-                        (_, Value::Null) => {
-                            if ob.nulls_first {
-                                Ordering::Greater
-                            } else {
-                                Ordering::Less
-                            }
-                        }
-                        _ => match sql_compare(va, vb) {
-                            Ok(Some(o)) => {
-                                if ob.asc {
-                                    o
-                                } else {
-                                    o.reverse()
-                                }
-                            }
-                            Ok(None) => Ordering::Equal,
-                            Err(e) => {
-                                sort_err = Some(e);
-                                return Ordering::Equal;
-                            }
-                        },
-                    };
-                    if ord != Ordering::Equal {
-                        return ord;
-                    }
-                }
-                Ordering::Equal
-            });
-            if let Some(e) = sort_err {
-                return Err(e);
-            }
-        }
-
-        // Precompute peer groups (rows with equal ORDER BY keys).
-        let mut peer_start = vec![0usize; part_len];
-        let mut peer_end = vec![part_len - 1; part_len];
-        let mut dense_ranks = vec![1i64; part_len];
-        if !order_by.is_empty() {
-            let mut group_start = 0usize;
-            let mut d_rank = 1i64;
-            for i in 0..part_len {
-                if i > 0 && !order_keys_equal(&keyed[i - 1].0, &keyed[i].0)? {
-                    for slot in &mut peer_end[group_start..i] {
-                        *slot = i - 1;
-                    }
-                    group_start = i;
-                    d_rank += 1;
-                }
-                peer_start[i] = group_start;
-                dense_ranks[i] = d_rank;
-            }
-            for slot in &mut peer_end[group_start..part_len] {
-                *slot = part_len - 1;
-            }
-        }
-
-        // Evaluate each window function for every row in the sorted partition.
-        let mut computed: Vec<Vec<Value>> = vec![Vec::with_capacity(funcs.len()); part_len];
-        for wf in funcs {
-            for (i, slot) in computed.iter_mut().enumerate().take(part_len) {
-                let val = eval_window_cell(
-                    wf,
-                    i,
-                    &keyed,
-                    &rows,
-                    &peer_start,
-                    &peer_end,
-                    &dense_ranks,
-                    params,
-                )?;
-                slot.push(val);
-            }
-        }
-
-        for (pos, (_, orig_idx)) in keyed.into_iter().enumerate() {
-            let mut full = rows[orig_idx].clone();
-            full.append(&mut computed[pos]);
-            out_rows[orig_idx] = Some(full);
-        }
-    }
-
-    Ok(out_rows.into_iter().map(Option::unwrap).collect())
-}
-
-fn order_keys_equal(a: &[Value], b: &[Value]) -> Result<bool> {
-    for (va, vb) in a.iter().zip(b.iter()) {
-        let eq = match (va, vb) {
-            (Value::Null, Value::Null) => true,
-            (Value::Null, _) | (_, Value::Null) => false,
-            _ => matches!(sql_compare(va, vb)?, Some(Ordering::Equal)),
-        };
-        if !eq {
-            return Ok(false);
-        }
-    }
-    Ok(true)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn eval_window_cell(
-    wf: &BoundWindowFunc,
-    i: usize,
-    keyed: &[(Vec<Value>, usize)],
-    rows: &[Vec<Value>],
-    peer_start: &[usize],
-    peer_end: &[usize],
-    dense_ranks: &[i64],
-    params: &[Value],
-) -> Result<Value> {
-    let part_len = keyed.len();
-    match wf.func {
-        WindowFuncKind::RowNumber => Ok(Value::Int64((i + 1) as i64)),
-        WindowFuncKind::Rank => Ok(Value::Int64((peer_start[i] + 1) as i64)),
-        WindowFuncKind::DenseRank => Ok(Value::Int64(dense_ranks[i])),
-        WindowFuncKind::Lag | WindowFuncKind::Lead => {
-            let offset: usize = if wf.args.len() >= 2 {
-                let v = eval_expr(&wf.args[1], &rows[keyed[i].1], params)?;
-                match v {
-                    Value::Null => return Ok(Value::Null),
-                    other => match coerce_value(other, DataType::Int64)? {
-                        Value::Int64(n) if n >= 0 => n as usize,
-                        Value::Int64(n) => {
-                            return Err(Error::SqlExec(format!(
-                                "LAG/LEAD offset must be non-negative, got {n}"
-                            )));
-                        }
-                        _ => unreachable!(),
-                    },
-                }
-            } else {
-                1
-            };
-            let target_pos = if wf.func == WindowFuncKind::Lag {
-                i.checked_sub(offset)
-            } else {
-                let p = i + offset;
-                (p < part_len).then_some(p)
-            };
-            if let Some(tp) = target_pos {
-                eval_expr(&wf.args[0], &rows[keyed[tp].1], params)
-            } else if wf.args.len() == 3 {
-                eval_expr(&wf.args[2], &rows[keyed[i].1], params)
-            } else {
-                Ok(Value::Null)
-            }
-        }
-        WindowFuncKind::FirstValue
-        | WindowFuncKind::LastValue
-        | WindowFuncKind::CountStar
-        | WindowFuncKind::Count
-        | WindowFuncKind::Sum
-        | WindowFuncKind::Avg
-        | WindowFuncKind::Min
-        | WindowFuncKind::Max => {
-            let (lo, hi) = resolve_frame_bounds(wf.frame, i, part_len, peer_start, peer_end);
-            let is_empty = lo > hi || lo >= part_len as isize || hi < 0;
-            if is_empty {
-                return Ok(match wf.func {
-                    WindowFuncKind::CountStar | WindowFuncKind::Count => Value::Int64(0),
-                    _ => Value::Null,
-                });
-            }
-            let lo_u = lo.max(0) as usize;
-            let hi_u = (hi as usize).min(part_len - 1);
-            match wf.func {
-                WindowFuncKind::FirstValue => eval_expr(&wf.args[0], &rows[keyed[lo_u].1], params),
-                WindowFuncKind::LastValue => eval_expr(&wf.args[0], &rows[keyed[hi_u].1], params),
-                WindowFuncKind::CountStar => Ok(Value::Int64((hi_u - lo_u + 1) as i64)),
-                _ => {
-                    let agg_kind = match wf.func {
-                        WindowFuncKind::Count => AggKind::Count,
-                        WindowFuncKind::Sum => AggKind::Sum,
-                        WindowFuncKind::Avg => AggKind::Avg,
-                        WindowFuncKind::Min => AggKind::Min,
-                        WindowFuncKind::Max => AggKind::Max,
-                        _ => unreachable!(),
-                    };
-                    let spec = BoundAggregate {
-                        kind: agg_kind,
-                        arg: None,
-                        distinct: false,
-                        output_type: wf.output_type,
-                    };
-                    let mut acc = AggAcc::new(&spec);
-                    for pos in lo_u..=hi_u {
-                        let v = eval_expr(&wf.args[0], &rows[keyed[pos].1], params)?;
-                        acc.update(v)?;
-                    }
-                    Ok(acc.finalize())
-                }
-            }
-        }
-    }
-}
-
-fn resolve_frame_bounds(
-    frame: crate::sql::binder::WindowFrameSpec,
-    i: usize,
-    part_len: usize,
-    peer_start: &[usize],
-    peer_end: &[usize],
-) -> (isize, isize) {
-    let i_s = i as isize;
-    let last = (part_len as isize) - 1;
-    match frame.units {
-        WindowFrameUnits::Rows => {
-            let lo = match frame.start {
-                WindowFrameBoundSpec::UnboundedPreceding => 0,
-                WindowFrameBoundSpec::Preceding(n) => i_s - (n as isize),
-                WindowFrameBoundSpec::CurrentRow => i_s,
-                WindowFrameBoundSpec::Following(n) => i_s + (n as isize),
-                WindowFrameBoundSpec::UnboundedFollowing => last,
-            };
-            let hi = match frame.end {
-                WindowFrameBoundSpec::UnboundedPreceding => 0,
-                WindowFrameBoundSpec::Preceding(n) => i_s - (n as isize),
-                WindowFrameBoundSpec::CurrentRow => i_s,
-                WindowFrameBoundSpec::Following(n) => i_s + (n as isize),
-                WindowFrameBoundSpec::UnboundedFollowing => last,
-            };
-            (lo, hi)
-        }
-        WindowFrameUnits::Range => {
-            let lo = match frame.start {
-                WindowFrameBoundSpec::UnboundedPreceding => 0,
-                WindowFrameBoundSpec::CurrentRow => peer_start[i] as isize,
-                WindowFrameBoundSpec::UnboundedFollowing => last,
-                _ => 0,
-            };
-            let hi = match frame.end {
-                WindowFrameBoundSpec::UnboundedPreceding => 0,
-                WindowFrameBoundSpec::CurrentRow => peer_end[i] as isize,
-                WindowFrameBoundSpec::UnboundedFollowing => last,
-                _ => last,
-            };
-            (lo, hi)
-        }
-    }
 }
