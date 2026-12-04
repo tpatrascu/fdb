@@ -5,7 +5,9 @@ use crate::db::Database;
 use crate::dbsp::operator::{AggSpec, AggValue};
 use crate::dbsp::view::{JoinKeyTransform, RegisteredView};
 use crate::error::{Error, Result};
-use crate::sql::binder::{AggKind, BoundFrom, BoundQuery, BoundSelectExpr, BoundSource, JoinKind};
+use crate::sql::binder::{
+    AggKind, BoundFrom, BoundQuery, BoundSelect, BoundSetExpr, BoundSource, HirExpr, JoinKind,
+};
 use crate::sql::expr::{BinaryOp, BoundExpr, split_conjuncts, try_to_view_predicate};
 use crate::sql::types::{ColumnMeta, SqlNumber, coerce_value, promote_numeric_type};
 use crate::types::{DataType, OrdValue, TableId, Value};
@@ -188,24 +190,36 @@ pub fn create_dbsp_materialized_view(
         )));
     }
 
-    if query.having.is_some()
+    if !query.ctes.is_empty()
         || !query.order_by.is_empty()
         || query.limit.is_some()
         || query.offset.is_some()
     {
         return Err(Error::SqlPlan(
-            "CREATE MATERIALIZED VIEW does not support HAVING, ORDER BY, LIMIT, or OFFSET".into(),
+            "CREATE MATERIALIZED VIEW does not support WITH, ORDER BY, LIMIT, or OFFSET".into(),
         ));
     }
 
-    let from = query
+    let BoundSetExpr::Select(sel) = &query.body else {
+        return Err(Error::SqlPlan(
+            "CREATE MATERIALIZED VIEW currently requires a single SELECT query".into(),
+        ));
+    };
+
+    if sel.having.is_some() {
+        return Err(Error::SqlPlan(
+            "CREATE MATERIALIZED VIEW does not support HAVING".into(),
+        ));
+    }
+
+    let from = sel
         .from
         .as_ref()
         .ok_or_else(|| Error::SqlPlan("CREATE MATERIALIZED VIEW requires a FROM clause".into()))?;
 
     // Case 1: Two-table Inner Equi-Join -> JoinView
     if !from.joins.is_empty() {
-        return register_join_mv(db, name, from, query);
+        return register_join_mv(db, name, from, sel);
     }
 
     // Single base table required for DistinctView and GroupByView
@@ -217,12 +231,18 @@ pub fn create_dbsp_materialized_view(
                 "CREATE MATERIALIZED VIEW over another view '{vn}' is not yet supported"
             )));
         }
+        BoundSource::Cte(_) | BoundSource::Derived(_) => {
+            return Err(Error::SqlPlan(
+                "CREATE MATERIALIZED VIEW requires a base table source".into(),
+            ));
+        }
     };
     let schema = db.table_schema(table_id)?;
     let n_user_cols = schema.columns.len();
 
     // Translate optional WHERE predicate to pushable ColumnPredicate
-    let predicate = if let Some(ref filter) = query.filter {
+    let predicate = if let Some(ref hir_filter) = sel.filter {
+        let filter = hir_filter.to_bound_expr()?;
         let remapped_ok = {
             let mut refs = std::collections::BTreeSet::new();
             filter.collect_col_refs(&mut refs);
@@ -233,7 +253,7 @@ pub fn create_dbsp_materialized_view(
                 "CREATE MATERIALIZED VIEW WHERE clause cannot reference system columns".into(),
             ));
         }
-        let pred = try_to_view_predicate(filter, &schema).ok_or_else(|| {
+        let pred = try_to_view_predicate(&filter, &schema).ok_or_else(|| {
             Error::SqlPlan(
                 "CREATE MATERIALIZED VIEW WHERE clause must use simple column comparisons (=, !=, <, <=, >, >=, IS [NOT] NULL, AND, OR)".into(),
             )
@@ -244,11 +264,13 @@ pub fn create_dbsp_materialized_view(
     };
 
     // Case 2: Group-By / Aggregation -> GroupByView
-    if query.has_aggregates || !query.group_by.is_empty() {
-        let mut group_cols = Vec::with_capacity(query.group_by.len());
-        for g in &query.group_by {
+    if sel.is_grouped() {
+        let mut group_cols = Vec::with_capacity(sel.group_by.len());
+        for g in &sel.group_by {
             match g {
-                BoundExpr::ColumnRef { index, .. } if *index < n_user_cols => {
+                HirExpr::ColumnRef {
+                    depth: 0, index, ..
+                } if *index < n_user_cols => {
                     group_cols.push(*index);
                 }
                 _ => {
@@ -264,27 +286,28 @@ pub fn create_dbsp_materialized_view(
         let mut col_names = Vec::new();
         let mut expected_group_pos = 0usize;
 
-        for item in &query.select_items {
-            match &item.expr {
-                BoundSelectExpr::Expr(BoundExpr::ColumnRef { index, .. })
-                    if *index < n_user_cols =>
-                {
-                    if expected_group_pos >= group_cols.len()
-                        || group_cols[expected_group_pos] != *index
-                    {
+        for (expr, col_meta) in sel.select_exprs.iter().zip(sel.output_columns.iter()) {
+            match expr {
+                HirExpr::ColumnRef {
+                    depth: 0, index, ..
+                } if *index < group_cols.len() => {
+                    if *index != expected_group_pos {
                         return Err(Error::SqlPlan(
                             "CREATE MATERIALIZED VIEW SELECT must list GROUP BY columns first in order, followed by aggregates".into(),
                         ));
                     }
                     expected_group_pos += 1;
-                    col_names.push(item.alias.clone());
+                    col_names.push(col_meta.name.clone());
                 }
-                BoundSelectExpr::Aggregate(agg) => {
+                HirExpr::ColumnRef {
+                    depth: 0, index, ..
+                } if *index >= group_cols.len() => {
                     if expected_group_pos < group_cols.len() {
                         return Err(Error::SqlPlan(
                             "CREATE MATERIALIZED VIEW SELECT must list all GROUP BY columns before aggregate functions".into(),
                         ));
                     }
+                    let agg = &sel.aggregates[*index - group_cols.len()];
                     if agg.distinct {
                         return Err(Error::SqlPlan(
                             "CREATE MATERIALIZED VIEW does not support DISTINCT inside aggregate functions".into(),
@@ -293,10 +316,10 @@ pub fn create_dbsp_materialized_view(
                     let spec = match agg.kind {
                         AggKind::CountStar => AggSpec::Count,
                         AggKind::Count => AggSpec::CountNonNull {
-                            col: extract_plain_col(agg.arg.as_ref(), n_user_cols)?,
+                            col: extract_plain_col_hir(agg.arg.as_ref(), n_user_cols)?,
                         },
                         AggKind::Sum => {
-                            let col = extract_plain_col(agg.arg.as_ref(), n_user_cols)?;
+                            let col = extract_plain_col_hir(agg.arg.as_ref(), n_user_cols)?;
                             match schema.columns[col].data_type {
                                 DataType::Int64 | DataType::Int32 => AggSpec::SumI64 { col },
                                 DataType::Float64 | DataType::Float32 => AggSpec::SumF64 { col },
@@ -309,20 +332,20 @@ pub fn create_dbsp_materialized_view(
                             }
                         }
                         AggKind::Avg => {
-                            let col = extract_plain_col(agg.arg.as_ref(), n_user_cols)?;
+                            let col = extract_plain_col_hir(agg.arg.as_ref(), n_user_cols)?;
                             AggSpec::AvgF64 { col }
                         }
                         AggKind::Min => {
-                            let col = extract_plain_col(agg.arg.as_ref(), n_user_cols)?;
+                            let col = extract_plain_col_hir(agg.arg.as_ref(), n_user_cols)?;
                             AggSpec::Min { col }
                         }
                         AggKind::Max => {
-                            let col = extract_plain_col(agg.arg.as_ref(), n_user_cols)?;
+                            let col = extract_plain_col_hir(agg.arg.as_ref(), n_user_cols)?;
                             AggSpec::Max { col }
                         }
                     };
                     specs.push(spec);
-                    col_names.push(item.alias.clone());
+                    col_names.push(col_meta.name.clone());
                 }
                 _ => {
                     return Err(Error::SqlPlan(
@@ -349,16 +372,16 @@ pub fn create_dbsp_materialized_view(
     }
 
     // Case 3: SELECT DISTINCT ... -> DistinctView
-    if query.distinct {
-        let mut proj = Vec::with_capacity(query.select_items.len());
-        let mut col_names = Vec::with_capacity(query.select_items.len());
-        for item in &query.select_items {
-            match &item.expr {
-                BoundSelectExpr::Expr(BoundExpr::ColumnRef { index, .. })
-                    if *index < n_user_cols =>
-                {
+    if sel.distinct {
+        let mut proj = Vec::with_capacity(sel.output_columns.len());
+        let mut col_names = Vec::with_capacity(sel.output_columns.len());
+        for (expr, col_meta) in sel.select_exprs.iter().zip(sel.output_columns.iter()) {
+            match expr {
+                HirExpr::ColumnRef {
+                    depth: 0, index, ..
+                } if *index < n_user_cols => {
                     proj.push(*index);
-                    col_names.push(item.alias.clone());
+                    col_names.push(col_meta.name.clone());
                 }
                 _ => {
                     return Err(Error::SqlPlan(
@@ -388,9 +411,11 @@ pub fn create_dbsp_materialized_view(
     ))
 }
 
-fn extract_plain_col(arg: Option<&BoundExpr>, n_user_cols: usize) -> Result<usize> {
+fn extract_plain_col_hir(arg: Option<&HirExpr>, n_user_cols: usize) -> Result<usize> {
     match arg {
-        Some(BoundExpr::ColumnRef { index, .. }) if *index < n_user_cols => Ok(*index),
+        Some(HirExpr::ColumnRef {
+            depth: 0, index, ..
+        }) if *index < n_user_cols => Ok(*index),
         _ => Err(Error::SqlPlan(
             "aggregate argument in CREATE MATERIALIZED VIEW must be a plain base-table column"
                 .into(),
@@ -398,13 +423,8 @@ fn extract_plain_col(arg: Option<&BoundExpr>, n_user_cols: usize) -> Result<usiz
     }
 }
 
-fn register_join_mv(db: &Database, name: &str, from: &BoundFrom, query: &BoundQuery) -> Result<()> {
-    if from.joins.len() != 1
-        || query.filter.is_some()
-        || query.has_aggregates
-        || !query.group_by.is_empty()
-        || query.distinct
-    {
+fn register_join_mv(db: &Database, name: &str, from: &BoundFrom, sel: &BoundSelect) -> Result<()> {
+    if from.joins.len() != 1 || sel.filter.is_some() || sel.is_grouped() || sel.distinct {
         return Err(Error::SqlPlan(
             "CREATE MATERIALIZED VIEW join supports a single INNER JOIN between two base tables without WHERE/GROUP BY/DISTINCT".into(),
         ));
@@ -435,10 +455,11 @@ fn register_join_mv(db: &Database, name: &str, from: &BoundFrom, query: &BoundQu
     let right_schema = db.table_schema(right_tid)?;
     let left_width = from.base.width;
 
-    let on_expr = join.on.as_ref().ok_or_else(|| {
+    let on_hir = join.on.as_ref().ok_or_else(|| {
         Error::SqlPlan("CREATE MATERIALIZED VIEW join requires an ON t1.col = t2.col clause".into())
     })?;
-    let conjuncts = split_conjuncts(on_expr);
+    let on_expr = on_hir.to_bound_expr()?;
+    let conjuncts = split_conjuncts(&on_expr);
     if conjuncts.len() != 1 {
         return Err(Error::SqlPlan(
             "CREATE MATERIALIZED VIEW join requires a single equi-join key predicate (t1.k = t2.k)"
@@ -487,24 +508,29 @@ fn register_join_mv(db: &Database, name: &str, from: &BoundFrom, query: &BoundQu
 
     // The incremental join returns all columns in source order.
     let expected_len = left_schema.columns.len() + right_schema.columns.len();
-    let matches_default = query.select_items.len() == expected_len
-        && query.select_items.iter().enumerate().all(|(pos, item)| {
-            let expected_idx = if pos < left_schema.columns.len() {
-                pos
-            } else {
-                left_width + (pos - left_schema.columns.len())
-            };
-            matches!(
-                &item.expr,
-                BoundSelectExpr::Expr(BoundExpr::ColumnRef { index, .. }) if *index == expected_idx
-            )
-        });
+    let matches_default = sel.output_columns.len() == expected_len
+        && sel
+            .select_exprs
+            .iter()
+            .take(expected_len)
+            .enumerate()
+            .all(|(pos, expr)| {
+                let expected_idx = if pos < left_schema.columns.len() {
+                    pos
+                } else {
+                    left_width + (pos - left_schema.columns.len())
+                };
+                matches!(
+                    expr,
+                    HirExpr::ColumnRef { depth: 0, index, .. } if *index == expected_idx
+                )
+            });
     if !matches_default {
         return Err(Error::SqlPlan(
             "CREATE MATERIALIZED VIEW join must select all source columns in order".into(),
         ));
     }
-    let aliases = query.select_items.iter().map(|i| i.alias.clone()).collect();
+    let aliases = sel.output_columns.iter().map(|c| c.name.clone()).collect();
     let left_type = left_schema.columns[left_key].data_type;
     let right_type = right_schema.columns[right_key].data_type;
     let key: JoinKeyTransform = match (left_type, right_type) {

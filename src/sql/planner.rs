@@ -1,19 +1,26 @@
-//! Rule-based physical query planner with OLTP point-lookup fast paths,
-//! projection & predicate pushdown, `RowId` range extraction, and `EXPLAIN` formatting.
+//! Target lowering from optimized `PlanGraph` -> `PhysicalPlan` / `QueryNode`
+//! (with OLTP fast paths, `IndexScan`, `IndexNestedLoopJoin`, CTE spooling, and `EXPLAIN`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::sync::Weak;
 
 use crate::db::Database;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::sql::binder::{
-    BoundAggregate, BoundConflictTarget, BoundDelete, BoundFrom, BoundInsert, BoundInsertSource,
-    BoundOnConflict, BoundOrderBy, BoundQuery, BoundRelation, BoundReturning, BoundSelectExpr,
-    BoundSource, BoundStatement, BoundTableIndexSpec, BoundUpdate, JoinKind,
+    BoundAggregate, BoundConflictTarget, BoundDelete, BoundInsert, BoundInsertSource,
+    BoundOnConflict, BoundOrderBy, BoundQuery, BoundRelation, BoundReturning, BoundStatement,
+    BoundTableIndexSpec, BoundUpdate, ExplainMode, JoinKind, WindowFrameSpec, WindowFuncKind,
 };
 use crate::sql::expr::{BinaryOp, BoundExpr, combine_conjuncts, split_conjuncts};
+use crate::sql::ir::lower::lower_query;
+use crate::sql::ir::{
+    ColId, JoinEqKey, MirExpr, MirRowIdBounds, NodeId, PlanGraph, RelNode, TableColRef,
+};
+use crate::sql::opt::access_path::extract_row_id_point_lookup as mir_extract_row_id_point_lookup;
+use crate::sql::opt::{self, stats};
 use crate::sql::types::ColumnMeta;
+use crate::sql::views::view_columns;
 use crate::types::{ColumnDef, DataType, IndexId, TableId, TableSchema};
 
 #[derive(Debug, Clone)]
@@ -29,24 +36,30 @@ pub struct PreparedStatement {
 }
 
 #[derive(Debug, Clone)]
+pub struct BoundWindowFunc {
+    pub func: WindowFuncKind,
+    pub args: Vec<BoundExpr>,
+    pub frame: WindowFrameSpec,
+    pub output_type: DataType,
+}
+
+#[derive(Debug, Clone)]
 pub enum PhysicalPlan {
     /// OLTP fast path: direct B+ tree point lookup via `Transaction::get_projected`.
     PointGet {
         table_id: TableId,
         table_name: String,
         row_id_expr: BoundExpr,
-        /// User column indices to fetch via `get_projected`.
         projection: Vec<usize>,
-        /// Original relation width (for remapping `_row_id`/`_weight` cleanly).
         include_row_id: bool,
         include_weight: bool,
         residual_filter: Option<BoundExpr>,
-        /// Output expressions remapped to the fetched compact row `[proj..., (_row_id), (_weight)]`.
         output_exprs: Vec<BoundExpr>,
         output_columns: Vec<ColumnMeta>,
     },
-    /// General query operator tree returning rows + column metadata.
+    /// General query operator tree (plus topologically-ordered shared CTE/domain spools).
     Query {
+        cte_spools: Vec<QueryNode>,
         root: Box<QueryNode>,
         output_columns: Vec<ColumnMeta>,
     },
@@ -65,6 +78,7 @@ pub enum PhysicalPlan {
         table_name: String,
         schema: TableSchema,
         col_mapping: Vec<Option<usize>>,
+        cte_spools: Vec<QueryNode>,
         input: Box<QueryNode>,
         on_conflict: Option<BoundOnConflict>,
         returning: Option<BoundReturning>,
@@ -154,33 +168,39 @@ pub enum PhysicalPlan {
     },
     Checkpoint,
     Explain(Box<PhysicalPlan>),
+    /// Pre-formatted `EXPLAIN LOGICAL` output.
+    ExplainText(String),
 }
 
 /// Optional `RowId` range constraint extracted from `WHERE _row_id >= / > / <= / < ...`.
 #[derive(Debug, Clone, Default)]
 pub struct RowIdBounds {
-    pub lower: Option<(BoundExpr, bool)>, // (expr, inclusive)
-    pub upper: Option<(BoundExpr, bool)>, // (expr, inclusive)
+    pub lower: Option<(BoundExpr, bool)>,
+    pub upper: Option<(BoundExpr, bool)>,
 }
 
 #[derive(Debug, Clone)]
 pub enum QueryNode {
-    /// Constant single-row source (for `SELECT 1 + 2` without `FROM`).
-    SingleEmptyRow,
+    /// Zero-row relation.
+    Empty,
+    /// Constant / expression row source (`VALUES (...)` or 1-row 0-col empty row for `SELECT 1 + 2`).
+    Values {
+        rows: Vec<Vec<BoundExpr>>,
+    },
+    /// Reference to a shared CTE / decorrelation domain evaluated once in `cte_spools[spool_id]`.
+    SpoolRef {
+        spool_id: usize,
+    },
     /// Vectorized PAX leaf scan with projection, `RowId` range, and `ColumnPredicate` pushdown.
     PaxScan {
         table_id: TableId,
         table_name: String,
-        /// User column indices projected from PAX leaves.
         projection: Vec<usize>,
         include_row_id: bool,
         include_weight: bool,
-        /// Types of each column in the Arrow batch (`[_row_id?][_weight?][proj...]`).
         batch_col_types: Vec<DataType>,
         row_id_bounds: RowIdBounds,
-        /// Conjuncts bound to Arrow batch column positions; converted to `ColumnPredicate` at runtime if possible, else evaluated as residual.
         filters: Vec<BoundExpr>,
-        /// Optional early-stop row limit when safe to stop leaf streaming early.
         limit_hint: Option<BoundExpr>,
     },
     /// Secondary B+ tree index scan followed by projected PAX point lookups + MVCC recheck.
@@ -190,22 +210,14 @@ pub enum QueryNode {
         index_id: IndexId,
         index_name: String,
         is_unique: bool,
-        /// Column types of the indexed columns used by `eq_prefix` and optional range bound.
         key_col_types: Vec<DataType>,
-        /// Equality expressions for leading index columns `0..eq_prefix.len()`.
         eq_prefix: Vec<BoundExpr>,
-        /// Optional lower bound `(expr, inclusive)` on column `eq_prefix.len()`.
         range_lower: Option<(BoundExpr, bool)>,
-        /// Optional upper bound `(expr, inclusive)` on column `eq_prefix.len()`.
         range_upper: Option<(BoundExpr, bool)>,
-        /// User column indices projected from PAX leaves via `get_projected`.
         projection: Vec<usize>,
         include_row_id: bool,
         include_weight: bool,
-        /// All single-table predicates (including index predicates for MVCC recheck),
-        /// remapped to the compact row `[_row_id?][_weight?][projection...]`.
         filters: Vec<BoundExpr>,
-        /// Optional early-stop row limit when safe.
         limit_hint: Option<BoundExpr>,
     },
     /// Scan a registered live DBSP materialized view snapshot.
@@ -223,6 +235,14 @@ pub enum QueryNode {
         input: Box<QueryNode>,
         exprs: Vec<BoundExpr>,
     },
+    UnionAll {
+        inputs: Vec<QueryNode>,
+    },
+    /// Z-set distinct over positive (+1) and negated (-1) inputs (used by `EXCEPT`).
+    ZSetDistinct {
+        positive: Vec<QueryNode>,
+        negative: Vec<QueryNode>,
+    },
     HashJoin {
         left: Box<QueryNode>,
         right: Box<QueryNode>,
@@ -231,6 +251,7 @@ pub enum QueryNode {
         right_width: usize,
         left_keys: Vec<BoundExpr>,
         right_keys: Vec<BoundExpr>,
+        null_safe: Vec<bool>,
         residual_on: Option<BoundExpr>,
     },
     /// Index nested-loop join probing a right-side secondary B+ tree index per outer row.
@@ -243,19 +264,13 @@ pub enum QueryNode {
         right_table_name: String,
         right_index_id: IndexId,
         right_index_name: String,
-        /// Column types of the matched leading index prefix columns.
         key_col_types: Vec<DataType>,
-        /// Probe expressions evaluated against each outer (`left`) row.
         probe_exprs: Vec<BoundExpr>,
-        /// Minimal user columns fetched from the right table via `get_projected`.
         right_projection: Vec<usize>,
         right_include_row_id: bool,
         right_include_weight: bool,
-        /// Projects fetched right row `[_row_id?][_weight?][right_projection...]` to `0..right_width`.
         right_widen_exprs: Vec<BoundExpr>,
-        /// Single-table right predicates (bound to `0..right_width`), rechecked after MVCC fetch.
         right_filters: Vec<BoundExpr>,
-        /// Full join ON predicate (including equi-join keys for MVCC recheck), bound to combined row.
         residual_on: Option<BoundExpr>,
     },
     NestedLoopJoin {
@@ -276,6 +291,12 @@ pub enum QueryNode {
     Distinct {
         input: Box<QueryNode>,
     },
+    Window {
+        input: Box<QueryNode>,
+        partition_by: Vec<BoundExpr>,
+        order_by: Vec<BoundOrderBy>,
+        funcs: Vec<BoundWindowFunc>,
+    },
     Sort {
         input: Box<QueryNode>,
         order_by: Vec<BoundOrderBy>,
@@ -287,11 +308,36 @@ pub enum QueryNode {
     },
 }
 
-pub fn plan_statement(stmt: BoundStatement) -> Result<PreparedStatement> {
-    let view_stamps = statement_view_stamps(&stmt);
+/// Optimize and plan a bound SQL statement into a cached `PreparedStatement`.
+pub fn plan_statement(db: &Database, stmt: BoundStatement) -> Result<PreparedStatement> {
+    plan_statement_with_mode(db, stmt, true)
+}
+
+/// Plan a bound SQL statement using only Phase 1 decorrelation (no logical rewrites,
+/// join reordering, or index shortcuts), for differential equivalence testing.
+pub fn plan_statement_unoptimized(
+    db: &Database,
+    stmt: BoundStatement,
+) -> Result<PreparedStatement> {
+    plan_statement_with_mode(db, stmt, false)
+}
+
+fn plan_statement_with_mode(
+    db: &Database,
+    stmt: BoundStatement,
+    optimize_enabled: bool,
+) -> Result<PreparedStatement> {
     let mut stamps = Vec::new();
+    let mut view_stamps = Vec::new();
     let mut index_stamps = Vec::new();
-    let plan = plan_stmt_inner(stmt, &mut stamps, &mut index_stamps)?;
+    let plan = plan_stmt_inner(
+        db,
+        stmt,
+        optimize_enabled,
+        &mut stamps,
+        &mut view_stamps,
+        &mut index_stamps,
+    )?;
     Ok(PreparedStatement {
         plan,
         schema_stamps: stamps,
@@ -301,32 +347,15 @@ pub fn plan_statement(stmt: BoundStatement) -> Result<PreparedStatement> {
     })
 }
 
-fn statement_view_stamps(stmt: &BoundStatement) -> Vec<(String, u64)> {
-    let query = match stmt {
-        BoundStatement::Query(query) | BoundStatement::CreateMaterializedView { query, .. } => {
-            query
-        }
-        BoundStatement::Insert(BoundInsert {
-            source: BoundInsertSource::Query(query),
-            ..
-        }) => query,
-        BoundStatement::Explain(inner) => return statement_view_stamps(inner),
-        _ => return Vec::new(),
-    };
-    query
-        .from
-        .iter()
-        .flat_map(BoundFrom::relations)
-        .filter_map(|relation| match relation.source {
-            BoundSource::View { registration_id } => Some((relation.name.clone(), registration_id)),
-            BoundSource::Table(_) => None,
-        })
-        .collect()
-}
-
 fn push_stamp(stamps: &mut Vec<(TableId, u32)>, tid: TableId, ver: u32) {
     if !stamps.iter().any(|&(t, _)| t == tid) {
         stamps.push((tid, ver));
+    }
+}
+
+fn push_view_stamp(view_stamps: &mut Vec<(String, u64)>, name: String, reg_id: u64) {
+    if !view_stamps.iter().any(|(n, r)| n == &name && *r == reg_id) {
+        view_stamps.push((name, reg_id));
     }
 }
 
@@ -337,13 +366,20 @@ fn push_index_stamp(index_stamps: &mut Vec<(IndexId, TableId)>, iid: IndexId, ti
 }
 
 fn plan_stmt_inner(
+    db: &Database,
     stmt: BoundStatement,
+    optimize_enabled: bool,
     stamps: &mut Vec<(TableId, u32)>,
+    view_stamps: &mut Vec<(String, u64)>,
     index_stamps: &mut Vec<(IndexId, TableId)>,
 ) -> Result<PhysicalPlan> {
     match stmt {
-        BoundStatement::Query(q) => plan_query_top(q, stamps, index_stamps),
-        BoundStatement::Insert(ins) => plan_insert(ins, stamps, index_stamps),
+        BoundStatement::Query(q) => {
+            plan_query_top(db, q, optimize_enabled, stamps, view_stamps, index_stamps)
+        }
+        BoundStatement::Insert(ins) => {
+            plan_insert(db, ins, optimize_enabled, stamps, view_stamps, index_stamps)
+        }
         BoundStatement::Update(upd) => plan_update(upd, stamps, index_stamps),
         BoundStatement::Delete(del) => plan_delete(del, stamps, index_stamps),
         BoundStatement::CreateTable {
@@ -395,21 +431,15 @@ fn plan_stmt_inner(
         BoundStatement::DropIndex { name, if_exists } => {
             Ok(PhysicalPlan::DropIndex { name, if_exists })
         }
-        BoundStatement::ShowIndexes { table_name } => {
-            Ok(PhysicalPlan::ShowIndexes { table_name })
-        }
+        BoundStatement::ShowIndexes { table_name } => Ok(PhysicalPlan::ShowIndexes { table_name }),
         BoundStatement::CreateMaterializedView {
             name,
             query,
             if_not_exists,
         } => {
-            for relation in query.from.iter().flat_map(BoundFrom::relations) {
-                if let BoundSource::Table(id) = relation.source
-                    && let Some(version) = relation.schema_version
-                {
-                    push_stamp(stamps, id, version);
-                }
-            }
+            // Collect stamps by lowering the view query (validating references).
+            let raw = lower_query(&query)?;
+            collect_graph_stamps(&raw, stamps, view_stamps);
             Ok(PhysicalPlan::CreateMaterializedView {
                 name,
                 query: Box::new(query),
@@ -426,16 +456,1219 @@ fn plan_stmt_inner(
         BoundStatement::DescribeTable { name } => Ok(PhysicalPlan::DescribeTable { name }),
         BoundStatement::Vacuum { table_name } => Ok(PhysicalPlan::Vacuum { table_name }),
         BoundStatement::Checkpoint => Ok(PhysicalPlan::Checkpoint),
-        BoundStatement::Explain(inner) => {
-            let p = plan_stmt_inner(*inner, stamps, index_stamps)?;
-            Ok(PhysicalPlan::Explain(Box::new(p)))
+        BoundStatement::Explain { mode, statement } => match mode {
+            ExplainMode::Physical => {
+                let p = plan_stmt_inner(
+                    db,
+                    *statement,
+                    optimize_enabled,
+                    stamps,
+                    view_stamps,
+                    index_stamps,
+                )?;
+                Ok(PhysicalPlan::Explain(Box::new(p)))
+            }
+            ExplainMode::Logical => match *statement {
+                BoundStatement::Query(q) => {
+                    let raw = lower_query(&q)?;
+                    let graph = if optimize_enabled {
+                        opt::optimize(raw, db)?
+                    } else {
+                        opt::decorrelate_only(raw)?
+                    };
+                    collect_graph_stamps(&graph, stamps, view_stamps);
+                    let meta = stats::compute_meta(&graph, db)?;
+                    Ok(PhysicalPlan::ExplainText(
+                        graph.explain_logical(Some(&meta)),
+                    ))
+                }
+                BoundStatement::Insert(BoundInsert {
+                    source: BoundInsertSource::Query(q),
+                    ..
+                }) => {
+                    let raw = lower_query(&q)?;
+                    let graph = if optimize_enabled {
+                        opt::optimize(raw, db)?
+                    } else {
+                        opt::decorrelate_only(raw)?
+                    };
+                    collect_graph_stamps(&graph, stamps, view_stamps);
+                    let meta = stats::compute_meta(&graph, db)?;
+                    Ok(PhysicalPlan::ExplainText(
+                        graph.explain_logical(Some(&meta)),
+                    ))
+                }
+                other => {
+                    let p = plan_stmt_inner(
+                        db,
+                        other,
+                        optimize_enabled,
+                        stamps,
+                        view_stamps,
+                        index_stamps,
+                    )?;
+                    Ok(PhysicalPlan::ExplainText(p.explain()))
+                }
+            },
+        },
+    }
+}
+
+fn collect_graph_stamps(
+    graph: &PlanGraph,
+    stamps: &mut Vec<(TableId, u32)>,
+    view_stamps: &mut Vec<(String, u64)>,
+) {
+    let Ok(topo) = graph.topological_order() else {
+        return;
+    };
+    for id in topo {
+        match graph.node(id) {
+            RelNode::Scan {
+                table_id,
+                schema_version,
+                ..
+            } => {
+                push_stamp(stamps, *table_id, *schema_version);
+            }
+            RelNode::ViewScan {
+                view_name,
+                registration_id,
+                ..
+            } => {
+                push_view_stamp(view_stamps, view_name.clone(), *registration_id);
+            }
+            _ => {}
         }
     }
 }
 
-fn plan_insert(
-    ins: BoundInsert,
+fn plan_query_top(
+    db: &Database,
+    q: BoundQuery,
+    optimize_enabled: bool,
     stamps: &mut Vec<(TableId, u32)>,
+    view_stamps: &mut Vec<(String, u64)>,
+    index_stamps: &mut Vec<(IndexId, TableId)>,
+) -> Result<PhysicalPlan> {
+    let output_columns = q.output_columns.clone();
+    let raw = lower_query(&q)?;
+    // Collect stamps from the raw graph too so prepared statement invalidation still triggers
+    // even if constant folding / Empty propagation eliminated a table scan!
+    collect_graph_stamps(&raw, stamps, view_stamps);
+
+    let graph = if optimize_enabled {
+        opt::optimize(raw, db)?
+    } else {
+        opt::decorrelate_only(raw)?
+    };
+    collect_graph_stamps(&graph, stamps, view_stamps);
+
+    if optimize_enabled && let Some(pg) = try_lower_point_get(&graph, &output_columns)? {
+        return Ok(pg);
+    }
+
+    let (cte_spools, root) = lower_graph_to_query_node(db, &graph, optimize_enabled, index_stamps)?;
+    Ok(PhysicalPlan::Query {
+        cte_spools,
+        root: Box::new(root),
+        output_columns,
+    })
+}
+
+/// Detect the OLTP `PointGet` fast path on an optimized `PlanGraph`:
+/// root is `Scan` or `Project(Scan)` with `_row_id = <no-col-expr>` in `pushed_filters`.
+fn try_lower_point_get(
+    graph: &PlanGraph,
+    output_columns: &[ColumnMeta],
+) -> Result<Option<PhysicalPlan>> {
+    let (scan_id, proj_exprs_opt) = match graph.node(graph.root) {
+        RelNode::Scan { .. } => (graph.root, None),
+        RelNode::Project { input, exprs } if matches!(graph.node(*input), RelNode::Scan { .. }) => {
+            (*input, Some(exprs))
+        }
+        _ => return Ok(None),
+    };
+
+    let RelNode::Scan {
+        table_id,
+        table_name,
+        cols,
+        pushed_filters,
+        ..
+    } = graph.node(scan_id)
+    else {
+        return Ok(None);
+    };
+
+    let Some(rid_cid) = cols
+        .iter()
+        .find(|&&(tcr, _)| tcr == TableColRef::RowId)
+        .map(|&(_, c)| c)
+    else {
+        return Ok(None);
+    };
+
+    let Some((row_id_mir, residual_mirs)) =
+        mir_extract_row_id_point_lookup(pushed_filters, rid_cid)
+    else {
+        return Ok(None);
+    };
+
+    // Determine exact columns needed by residual + output_cols.
+    let mut needed: BTreeSet<ColId> = BTreeSet::new();
+    for r in &residual_mirs {
+        r.collect_cols(&mut needed);
+    }
+    let out_mirs: Vec<MirExpr> = if let Some(proj_exprs) = proj_exprs_opt {
+        let map: BTreeMap<ColId, &MirExpr> = proj_exprs.iter().map(|(c, e)| (*c, e)).collect();
+        let mut out = Vec::with_capacity(graph.output_cols.len());
+        for c in &graph.output_cols {
+            let e = (*map.get(c).unwrap()).clone();
+            e.collect_cols(&mut needed);
+            out.push(e);
+        }
+        out
+    } else {
+        for &c in &graph.output_cols {
+            needed.insert(c);
+        }
+        graph.output_cols.iter().map(|&c| MirExpr::Col(c)).collect()
+    };
+
+    // PointGet compact row layout: `[projection...][(_row_id)?][(_weight)?]`
+    let mut projection = Vec::new();
+    let mut col_slots: BTreeMap<ColId, usize> = BTreeMap::new();
+    let mut include_row_id = false;
+    let mut include_weight = false;
+    let mut rid_col_id = None;
+    let mut wt_col_id = None;
+
+    for &(tcr, cid) in cols {
+        if !needed.contains(&cid) {
+            continue;
+        }
+        match tcr {
+            TableColRef::User(u) => {
+                col_slots.insert(cid, projection.len());
+                projection.push(u);
+            }
+            TableColRef::RowId => {
+                include_row_id = true;
+                rid_col_id = Some(cid);
+            }
+            TableColRef::Weight => {
+                include_weight = true;
+                wt_col_id = Some(cid);
+            }
+        }
+    }
+    let mut next_slot = projection.len();
+    if include_row_id {
+        col_slots.insert(rid_col_id.unwrap(), next_slot);
+        next_slot += 1;
+    }
+    if include_weight {
+        col_slots.insert(wt_col_id.unwrap(), next_slot);
+    }
+
+    let empty_slots = BTreeMap::new();
+    let row_id_expr = row_id_mir.to_bound_expr(&empty_slots, &graph.cols)?;
+    let residual_filter = MirExpr::combine_conjuncts(residual_mirs)
+        .map(|m| m.to_bound_expr(&col_slots, &graph.cols))
+        .transpose()?;
+    let output_exprs = out_mirs
+        .iter()
+        .map(|m| m.to_bound_expr(&col_slots, &graph.cols))
+        .collect::<Result<Vec<_>>>()?;
+
+    Ok(Some(PhysicalPlan::PointGet {
+        table_id: *table_id,
+        table_name: table_name.clone(),
+        row_id_expr,
+        projection,
+        include_row_id,
+        include_weight,
+        residual_filter,
+        output_exprs,
+        output_columns: output_columns.to_vec(),
+    }))
+}
+
+struct PhysicalLowerer<'a> {
+    db: &'a Database,
+    graph: &'a PlanGraph,
+    schemas: Vec<Vec<ColId>>,
+    ref_counts: Vec<u32>,
+    optimize_enabled: bool,
+    index_stamps: &'a mut Vec<(IndexId, TableId)>,
+    cte_spools: Vec<QueryNode>,
+    spool_ids: BTreeMap<NodeId, (usize, Vec<ColId>)>,
+}
+
+fn lower_graph_to_query_node(
+    db: &Database,
+    graph: &PlanGraph,
+    optimize_enabled: bool,
+    index_stamps: &mut Vec<(IndexId, TableId)>,
+) -> Result<(Vec<QueryNode>, QueryNode)> {
+    let schemas = graph.compute_output_schemas()?;
+    let ref_counts = graph.compute_ref_counts();
+    let topo = graph.topological_order()?;
+
+    let mut lowerer = PhysicalLowerer {
+        db,
+        graph,
+        schemas,
+        ref_counts,
+        optimize_enabled,
+        index_stamps,
+        cte_spools: Vec::new(),
+        spool_ids: BTreeMap::new(),
+    };
+
+    // Materialize shared DAG nodes (`ref_count > 1`, excluding root) in topological order.
+    for &id in &topo {
+        if id != graph.root && lowerer.ref_counts[id.0 as usize] > 1 {
+            let (qnode, cols) = lowerer.lower_node_uncached(id, None)?;
+            let spool_id = lowerer.cte_spools.len();
+            lowerer.cte_spools.push(qnode);
+            lowerer.spool_ids.insert(id, (spool_id, cols));
+        }
+    }
+
+    let (mut root_node, root_cols) = lowerer.lower_node(graph.root, None)?;
+
+    // Align final row layout to `graph.output_cols` if order/subset differs.
+    if root_cols != graph.output_cols {
+        let slots = cols_to_slot_map(&root_cols);
+        let exprs = graph
+            .output_cols
+            .iter()
+            .map(|&c| MirExpr::Col(c).to_bound_expr(&slots, &graph.cols))
+            .collect::<Result<Vec<_>>>()?;
+        root_node = QueryNode::Project {
+            input: Box::new(root_node),
+            exprs,
+        };
+    }
+
+    Ok((lowerer.cte_spools, root_node))
+}
+
+impl<'a> PhysicalLowerer<'a> {
+    fn lower_node(
+        &mut self,
+        id: NodeId,
+        limit_hint: Option<BoundExpr>,
+    ) -> Result<(QueryNode, Vec<ColId>)> {
+        if let Some((spool_id, cols)) = self.spool_ids.get(&id) {
+            return Ok((
+                QueryNode::SpoolRef {
+                    spool_id: *spool_id,
+                },
+                cols.clone(),
+            ));
+        }
+        self.lower_node_uncached(id, limit_hint)
+    }
+
+    fn lower_node_uncached(
+        &mut self,
+        id: NodeId,
+        limit_hint: Option<BoundExpr>,
+    ) -> Result<(QueryNode, Vec<ColId>)> {
+        match self.graph.node(id) {
+            RelNode::Empty { cols } => Ok((QueryNode::Empty, cols.clone())),
+            RelNode::Values { cols, rows } => {
+                let empty_slots = BTreeMap::new();
+                let mut bound_rows = Vec::with_capacity(rows.len());
+                for r in rows {
+                    let mut br = Vec::with_capacity(r.len());
+                    for e in r {
+                        br.push(e.to_bound_expr(&empty_slots, &self.graph.cols)?);
+                    }
+                    bound_rows.push(br);
+                }
+                Ok((QueryNode::Values { rows: bound_rows }, cols.clone()))
+            }
+            RelNode::Scan {
+                table_id,
+                table_name,
+                cols,
+                row_id_range,
+                pushed_filters,
+                index_hint,
+                ..
+            } => {
+                // Canonical scan row layout: `[_row_id?][_weight?][projection...]`
+                let mut projection = Vec::new();
+                let mut user_cids = Vec::new();
+                let mut rid_cid = None;
+                let mut wt_cid = None;
+                for &(tcr, cid) in cols {
+                    match tcr {
+                        TableColRef::User(u) => {
+                            projection.push(u);
+                            user_cids.push(cid);
+                        }
+                        TableColRef::RowId => rid_cid = Some(cid),
+                        TableColRef::Weight => wt_cid = Some(cid),
+                    }
+                }
+                let include_row_id = rid_cid.is_some();
+                let include_weight = wt_cid.is_some();
+
+                let mut scan_cols = Vec::with_capacity(cols.len());
+                let mut batch_col_types = Vec::with_capacity(cols.len());
+                if let Some(c) = rid_cid {
+                    scan_cols.push(c);
+                    batch_col_types.push(DataType::UInt64);
+                }
+                if let Some(c) = wt_cid {
+                    scan_cols.push(c);
+                    batch_col_types.push(DataType::Int64);
+                }
+                for c in user_cids {
+                    scan_cols.push(c);
+                    batch_col_types.push(self.graph.col_info(c).data_type);
+                }
+
+                let slots = cols_to_slot_map(&scan_cols);
+                let filters = pushed_filters
+                    .iter()
+                    .map(|f| f.to_bound_expr(&slots, &self.graph.cols))
+                    .collect::<Result<Vec<_>>>()?;
+
+                let empty_slots = BTreeMap::new();
+                let node = if self.optimize_enabled
+                    && let Some(idx) = index_hint
+                {
+                    push_index_stamp(self.index_stamps, idx.index_id, *table_id);
+                    let eq_prefix = idx
+                        .eq_prefix
+                        .iter()
+                        .map(|e| e.to_bound_expr(&empty_slots, &self.graph.cols))
+                        .collect::<Result<Vec<_>>>()?;
+                    let range_lower = idx
+                        .range_lower
+                        .as_ref()
+                        .map(|(e, incl)| {
+                            Ok::<_, Error>((
+                                e.to_bound_expr(&empty_slots, &self.graph.cols)?,
+                                *incl,
+                            ))
+                        })
+                        .transpose()?;
+                    let range_upper = idx
+                        .range_upper
+                        .as_ref()
+                        .map(|(e, incl)| {
+                            Ok::<_, Error>((
+                                e.to_bound_expr(&empty_slots, &self.graph.cols)?,
+                                *incl,
+                            ))
+                        })
+                        .transpose()?;
+                    QueryNode::IndexScan {
+                        table_id: *table_id,
+                        table_name: table_name.clone(),
+                        index_id: idx.index_id,
+                        index_name: idx.index_name.clone(),
+                        is_unique: idx.is_unique,
+                        key_col_types: idx.key_col_types.clone(),
+                        eq_prefix,
+                        range_lower,
+                        range_upper,
+                        projection,
+                        include_row_id,
+                        include_weight,
+                        filters,
+                        limit_hint,
+                    }
+                } else {
+                    let row_id_bounds = match row_id_range {
+                        Some(rr) => lower_row_id_bounds(rr, &self.graph.cols)?,
+                        None => RowIdBounds::default(),
+                    };
+                    QueryNode::PaxScan {
+                        table_id: *table_id,
+                        table_name: table_name.clone(),
+                        projection,
+                        include_row_id,
+                        include_weight,
+                        batch_col_types,
+                        row_id_bounds,
+                        filters,
+                        limit_hint,
+                    }
+                };
+
+                // Reorder columns if `scan_cols` differs from `cols` order? No: return `scan_cols`
+                // directly because every parent resolves via `cols_to_slot_map(&child_cols)`!
+                Ok((node, scan_cols))
+            }
+            RelNode::ViewScan {
+                view_name,
+                registration_id,
+                cols,
+            } => {
+                let full_width = self
+                    .db
+                    .get_view(view_name)
+                    .and_then(|v| view_columns(self.db, &v).ok())
+                    .map_or(cols.len(), |c| c.len());
+                let scan = QueryNode::ViewScan {
+                    view_name: view_name.clone(),
+                    registration_id: *registration_id,
+                    width: full_width,
+                    filter: None,
+                };
+                let is_full_identity = cols.len() == full_width
+                    && cols.iter().enumerate().all(|(i, &(v_idx, _))| i == v_idx);
+                let out_cols: Vec<ColId> = cols.iter().map(|(_, c)| *c).collect();
+                if is_full_identity {
+                    Ok((scan, out_cols))
+                } else {
+                    let exprs: Vec<BoundExpr> = cols
+                        .iter()
+                        .map(|&(v_idx, cid)| {
+                            let info = self.graph.col_info(cid);
+                            BoundExpr::ColumnRef {
+                                index: v_idx,
+                                name: info.name.clone(),
+                                data_type: info.data_type,
+                            }
+                        })
+                        .collect();
+                    Ok((
+                        QueryNode::Project {
+                            input: Box::new(scan),
+                            exprs,
+                        },
+                        out_cols,
+                    ))
+                }
+            }
+            RelNode::Filter { input, predicates } => {
+                let (in_node, in_cols) = self.lower_node(*input, None)?;
+                let slots = cols_to_slot_map(&in_cols);
+                let bound_preds = predicates
+                    .iter()
+                    .map(|p| p.to_bound_expr(&slots, &self.graph.cols))
+                    .collect::<Result<Vec<_>>>()?;
+                let Some(pred) = combine_conjuncts(bound_preds) else {
+                    return Ok((in_node, in_cols));
+                };
+                Ok((
+                    QueryNode::Filter {
+                        input: Box::new(in_node),
+                        predicate: pred,
+                    },
+                    in_cols,
+                ))
+            }
+            RelNode::Project { input, exprs } => {
+                let (in_node, in_cols) = self.lower_node(*input, limit_hint)?;
+                let slots = cols_to_slot_map(&in_cols);
+                let mut bound_exprs = Vec::with_capacity(exprs.len());
+                let mut out_cols = Vec::with_capacity(exprs.len());
+                for (cid, e) in exprs {
+                    bound_exprs.push(e.to_bound_expr(&slots, &self.graph.cols)?);
+                    out_cols.push(*cid);
+                }
+                Ok((
+                    QueryNode::Project {
+                        input: Box::new(in_node),
+                        exprs: bound_exprs,
+                    },
+                    out_cols,
+                ))
+            }
+            RelNode::UnionAll {
+                inputs,
+                output_cols,
+            } => {
+                let mut lowered = Vec::with_capacity(inputs.len());
+                for &ch in inputs {
+                    let (mut cn, c_cols) = self.lower_node(ch, None)?;
+                    // Ensure branch column order matches `schemas[ch]` (which matches `output_cols` by position).
+                    let expected = &self.schemas[ch.0 as usize];
+                    if &c_cols != expected {
+                        let slots = cols_to_slot_map(&c_cols);
+                        let exprs = expected
+                            .iter()
+                            .map(|&c| MirExpr::Col(c).to_bound_expr(&slots, &self.graph.cols))
+                            .collect::<Result<Vec<_>>>()?;
+                        cn = QueryNode::Project {
+                            input: Box::new(cn),
+                            exprs,
+                        };
+                    }
+                    lowered.push(cn);
+                }
+                Ok((QueryNode::UnionAll { inputs: lowered }, output_cols.clone()))
+            }
+            RelNode::Negate { .. } => Err(Error::SqlPlan(
+                "standalone Z-set Negate outside Distinct/EXCEPT is not supported in batch execution"
+                    .into(),
+            )),
+            RelNode::Distinct { input } => {
+                // Recognize Z-set EXCEPT pattern: `Distinct(UnionAll([pos..., Negate(neg)...]))`
+                if let RelNode::UnionAll {
+                    inputs,
+                    output_cols,
+                } = self.graph.node(*input)
+                {
+                    let has_negate = inputs
+                        .iter()
+                        .any(|&ch| matches!(self.graph.node(ch), RelNode::Negate { .. }));
+                    if has_negate {
+                        let mut positive = Vec::new();
+                        let mut negative = Vec::new();
+                        for &ch in inputs {
+                            let (is_neg, actual_id) = match self.graph.node(ch) {
+                                RelNode::Negate { input: inner } => (true, *inner),
+                                _ => (false, ch),
+                            };
+                            let (mut cn, c_cols) = self.lower_node(actual_id, None)?;
+                            let expected = &self.schemas[actual_id.0 as usize];
+                            if &c_cols != expected {
+                                let slots = cols_to_slot_map(&c_cols);
+                                let exprs = expected
+                                    .iter()
+                                    .map(|&c| {
+                                        MirExpr::Col(c).to_bound_expr(&slots, &self.graph.cols)
+                                    })
+                                    .collect::<Result<Vec<_>>>()?;
+                                cn = QueryNode::Project {
+                                    input: Box::new(cn),
+                                    exprs,
+                                };
+                            }
+                            if is_neg {
+                                negative.push(cn);
+                            } else {
+                                positive.push(cn);
+                            }
+                        }
+                        return Ok((
+                            QueryNode::ZSetDistinct { positive, negative },
+                            output_cols.clone(),
+                        ));
+                    }
+                }
+
+                let (in_node, in_cols) = self.lower_node(*input, None)?;
+                Ok((
+                    QueryNode::Distinct {
+                        input: Box::new(in_node),
+                    },
+                    in_cols,
+                ))
+            }
+            RelNode::Join {
+                left,
+                right,
+                kind,
+                mark_col,
+                eq_keys,
+                residual,
+            } => self.lower_join(*left, *right, *kind, *mark_col, eq_keys, residual),
+            RelNode::Aggregate {
+                input,
+                group_by,
+                aggs,
+            } => {
+                let (in_node, in_cols) = self.lower_node(*input, None)?;
+                let slots = cols_to_slot_map(&in_cols);
+                let bound_gb = group_by
+                    .iter()
+                    .map(|&c| MirExpr::Col(c).to_bound_expr(&slots, &self.graph.cols))
+                    .collect::<Result<Vec<_>>>()?;
+                let mut bound_aggs = Vec::with_capacity(aggs.len());
+                let mut out_cols = group_by.clone();
+                for (cid, a) in aggs {
+                    let arg = a
+                        .arg
+                        .as_ref()
+                        .map(|e| e.to_bound_expr(&slots, &self.graph.cols))
+                        .transpose()?;
+                    bound_aggs.push(BoundAggregate {
+                        kind: a.kind,
+                        arg,
+                        distinct: a.distinct,
+                        output_type: a.output_type,
+                    });
+                    out_cols.push(*cid);
+                }
+                let post_select: Vec<BoundExpr> = out_cols
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &cid)| {
+                        let info = self.graph.col_info(cid);
+                        BoundExpr::ColumnRef {
+                            index: i,
+                            name: info.name.clone(),
+                            data_type: info.data_type,
+                        }
+                    })
+                    .collect();
+                Ok((
+                    QueryNode::HashAggregate {
+                        input: Box::new(in_node),
+                        group_by: bound_gb,
+                        aggregates: bound_aggs,
+                        having: None,
+                        post_select,
+                    },
+                    out_cols,
+                ))
+            }
+            RelNode::Window {
+                input,
+                partition_by,
+                order_by,
+                funcs,
+            } => {
+                let (in_node, mut in_cols) = self.lower_node(*input, None)?;
+                let slots = cols_to_slot_map(&in_cols);
+                let bound_part = partition_by
+                    .iter()
+                    .map(|p| p.to_bound_expr(&slots, &self.graph.cols))
+                    .collect::<Result<Vec<_>>>()?;
+                let bound_ord = order_by
+                    .iter()
+                    .map(|o| {
+                        Ok::<_, Error>(BoundOrderBy {
+                            expr: o.expr.to_bound_expr(&slots, &self.graph.cols)?,
+                            asc: o.asc,
+                            nulls_first: o.nulls_first,
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let mut bound_funcs = Vec::with_capacity(funcs.len());
+                for (cid, f) in funcs {
+                    let args = f
+                        .args
+                        .iter()
+                        .map(|a| a.to_bound_expr(&slots, &self.graph.cols))
+                        .collect::<Result<Vec<_>>>()?;
+                    bound_funcs.push(BoundWindowFunc {
+                        func: f.func,
+                        args,
+                        frame: f.frame,
+                        output_type: f.output_type,
+                    });
+                    in_cols.push(*cid);
+                }
+                Ok((
+                    QueryNode::Window {
+                        input: Box::new(in_node),
+                        partition_by: bound_part,
+                        order_by: bound_ord,
+                        funcs: bound_funcs,
+                    },
+                    in_cols,
+                ))
+            }
+            RelNode::TopK {
+                input,
+                order_by,
+                limit,
+                offset,
+            } => {
+                let empty_slots = BTreeMap::new();
+                let bound_limit = limit
+                    .as_ref()
+                    .map(|l| l.to_bound_expr(&empty_slots, &self.graph.cols))
+                    .transpose()?;
+                let bound_offset = offset
+                    .as_ref()
+                    .map(|o| o.to_bound_expr(&empty_slots, &self.graph.cols))
+                    .transpose()?;
+
+                // Push `limit_hint` into a direct Scan/Project(Scan) when there is no ORDER BY or OFFSET.
+                let scan_limit = if self.optimize_enabled
+                    && order_by.is_empty()
+                    && bound_offset.is_none()
+                    && self.can_push_limit_hint(*input)
+                {
+                    bound_limit.clone()
+                } else {
+                    None
+                };
+
+                let (mut node, cols) = self.lower_node(*input, scan_limit)?;
+                if !order_by.is_empty() {
+                    let slots = cols_to_slot_map(&cols);
+                    let bound_ob = order_by
+                        .iter()
+                        .map(|o| {
+                            Ok::<_, Error>(BoundOrderBy {
+                                expr: o.expr.to_bound_expr(&slots, &self.graph.cols)?,
+                                asc: o.asc,
+                                nulls_first: o.nulls_first,
+                            })
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    node = QueryNode::Sort {
+                        input: Box::new(node),
+                        order_by: bound_ob,
+                    };
+                }
+                if bound_limit.is_some() || bound_offset.is_some() {
+                    node = QueryNode::LimitOffset {
+                        input: Box::new(node),
+                        limit: bound_limit,
+                        offset: bound_offset,
+                    };
+                }
+                Ok((node, cols))
+            }
+            RelNode::Apply { .. } => Err(Error::SqlPlan(
+                "internal error: undecorrelated Apply reached physical lowering".into(),
+            )),
+        }
+    }
+
+    fn can_push_limit_hint(&self, id: NodeId) -> bool {
+        if self.ref_counts[id.0 as usize] > 1 {
+            return false;
+        }
+        match self.graph.node(id) {
+            RelNode::Scan { .. } => true,
+            RelNode::Project { input, .. } => self.can_push_limit_hint(*input),
+            _ => false,
+        }
+    }
+
+    fn node_is_filtered_or_selective(&self, id: NodeId) -> bool {
+        match self.graph.node(id) {
+            RelNode::Empty { .. } | RelNode::Values { .. } | RelNode::Filter { .. } => true,
+            RelNode::Scan {
+                pushed_filters,
+                row_id_range,
+                index_hint,
+                ..
+            } => !pushed_filters.is_empty() || row_id_range.is_some() || index_hint.is_some(),
+            RelNode::Project { input, .. }
+            | RelNode::Distinct { input }
+            | RelNode::Window { input, .. } => self.node_is_filtered_or_selective(*input),
+            RelNode::TopK { input, limit, .. } => {
+                limit.is_some() || self.node_is_filtered_or_selective(*input)
+            }
+            _ => false,
+        }
+    }
+
+    fn lower_join(
+        &mut self,
+        left: NodeId,
+        right: NodeId,
+        kind: JoinKind,
+        mark_col: Option<ColId>,
+        eq_keys: &[JoinEqKey],
+        residual: &[MirExpr],
+    ) -> Result<(QueryNode, Vec<ColId>)> {
+        let can_try_inlj = self.optimize_enabled
+            && !eq_keys.is_empty()
+            && eq_keys.iter().all(|k| !k.null_safe)
+            && matches!(
+                kind,
+                JoinKind::Inner | JoinKind::Left | JoinKind::Semi | JoinKind::Anti
+            );
+
+        let left_is_scan = self.ref_counts[left.0 as usize] == 1
+            && matches!(self.graph.node(left), RelNode::Scan { .. });
+        let right_is_scan = self.ref_counts[right.0 as usize] == 1
+            && matches!(self.graph.node(right), RelNode::Scan { .. });
+
+        // For Inner joins where `right` is already selective (e.g., PK/index filter placed on
+        // the right by build-side orientation) while `left` is an unfiltered indexed scan,
+        // prefer probing `left`'s index from the selective `right` outer!
+        if can_try_inlj && kind == JoinKind::Inner && left_is_scan {
+            let right_selective = self.node_is_filtered_or_selective(right);
+            let left_selective = self.node_is_filtered_or_selective(left);
+            if right_selective && !left_selective {
+                let (r_node, r_cols) = self.lower_node(right, None)?;
+                let flipped_eq: Vec<JoinEqKey> = eq_keys
+                    .iter()
+                    .map(|k| JoinEqKey {
+                        left: k.right.clone(),
+                        right: k.left.clone(),
+                        null_safe: k.null_safe,
+                    })
+                    .collect();
+                if let Some((inlj, out_cols)) = self.try_build_inlj(
+                    r_node,
+                    &r_cols,
+                    left,
+                    JoinKind::Inner,
+                    &flipped_eq,
+                    residual,
+                    true,
+                )? {
+                    return Ok((inlj, out_cols));
+                }
+            }
+        }
+
+        // Try IndexNestedLoopJoin with `right` as the indexed inner side.
+        if can_try_inlj && right_is_scan {
+            let (l_node, l_cols) = self.lower_node(left, None)?;
+            let outer_selective = query_node_is_selective(&l_node);
+            if let Some((inlj, out_cols)) = self.try_build_inlj(
+                l_node,
+                &l_cols,
+                right,
+                kind,
+                eq_keys,
+                residual,
+                outer_selective,
+            )? {
+                return Ok((inlj, out_cols));
+            }
+        }
+
+        // Standard HashJoin or NestedLoopJoin.
+        let (l_node, l_cols) = self.lower_node(left, None)?;
+        let (r_node, r_cols) = self.lower_node(right, None)?;
+        let l_width = l_cols.len();
+        let r_width = r_cols.len();
+        let l_slots = cols_to_slot_map(&l_cols);
+        let r_slots = cols_to_slot_map(&r_cols);
+        let mut combined_slots = l_slots.clone();
+        for (&cid, &r_slot) in &r_slots {
+            combined_slots.insert(cid, l_width + r_slot);
+        }
+
+        let out_cols = match kind {
+            JoinKind::Semi | JoinKind::Anti => l_cols.clone(),
+            JoinKind::Mark { .. } => {
+                let mut c = l_cols.clone();
+                if let Some(mc) = mark_col {
+                    c.push(mc);
+                }
+                c
+            }
+            JoinKind::Inner | JoinKind::Left | JoinKind::Cross | JoinKind::Single => {
+                let mut c = l_cols.clone();
+                c.extend_from_slice(&r_cols);
+                c
+            }
+        };
+
+        if !eq_keys.is_empty() {
+            let mut left_keys = Vec::with_capacity(eq_keys.len());
+            let mut right_keys = Vec::with_capacity(eq_keys.len());
+            let mut null_safe = Vec::with_capacity(eq_keys.len());
+            for k in eq_keys {
+                left_keys.push(k.left.to_bound_expr(&l_slots, &self.graph.cols)?);
+                right_keys.push(k.right.to_bound_expr(&r_slots, &self.graph.cols)?);
+                null_safe.push(k.null_safe);
+            }
+            let bound_res = residual
+                .iter()
+                .map(|r| r.to_bound_expr(&combined_slots, &self.graph.cols))
+                .collect::<Result<Vec<_>>>()?;
+            let residual_on = combine_conjuncts(bound_res);
+            Ok((
+                QueryNode::HashJoin {
+                    left: Box::new(l_node),
+                    right: Box::new(r_node),
+                    kind,
+                    left_width: l_width,
+                    right_width: r_width,
+                    left_keys,
+                    right_keys,
+                    null_safe,
+                    residual_on,
+                },
+                out_cols,
+            ))
+        } else {
+            let bound_on = residual
+                .iter()
+                .map(|r| r.to_bound_expr(&combined_slots, &self.graph.cols))
+                .collect::<Result<Vec<_>>>()?;
+            let on = combine_conjuncts(bound_on);
+            Ok((
+                QueryNode::NestedLoopJoin {
+                    left: Box::new(l_node),
+                    right: Box::new(r_node),
+                    kind,
+                    left_width: l_width,
+                    right_width: r_width,
+                    on,
+                },
+                out_cols,
+            ))
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_build_inlj(
+        &mut self,
+        outer_node: QueryNode,
+        outer_cols: &[ColId],
+        inner_scan_id: NodeId,
+        kind: JoinKind,
+        eq_keys: &[JoinEqKey],
+        residual: &[MirExpr],
+        outer_selective: bool,
+    ) -> Result<Option<(QueryNode, Vec<ColId>)>> {
+        let RelNode::Scan {
+            table_id: right_table_id,
+            table_name: right_table_name,
+            cols: right_scan_cols,
+            pushed_filters: right_pushed_filters,
+            ..
+        } = self.graph.node(inner_scan_id)
+        else {
+            return Ok(None);
+        };
+
+        let Ok(indexes) = self.db.list_indexes(*right_table_id) else {
+            return Ok(None);
+        };
+        if indexes.is_empty() {
+            return Ok(None);
+        }
+        let Ok(schema) = self.db.table_schema(*right_table_id) else {
+            return Ok(None);
+        };
+
+        let outer_slots = cols_to_slot_map(outer_cols);
+        let mut right_cid_to_user: BTreeMap<ColId, usize> = BTreeMap::new();
+        for &(tcr, cid) in right_scan_cols {
+            if let TableColRef::User(u) = tcr {
+                right_cid_to_user.insert(cid, u);
+            }
+        }
+
+        // Map right user col -> (probe BoundExpr on outer, from_join_key)
+        let mut probe_map: BTreeMap<usize, (BoundExpr, bool)> = BTreeMap::new();
+        for k in eq_keys {
+            if let MirExpr::Col(rc) = k.right
+                && let Some(&u) = right_cid_to_user.get(&rc)
+            {
+                let col_type = schema.columns[u].data_type;
+                let probe_b = k.left.to_bound_expr(&outer_slots, &self.graph.cols)?;
+                if expr_compatible_with_index_col(&probe_b, col_type) {
+                    probe_map.entry(u).or_insert((probe_b, true));
+                }
+            }
+        }
+        let empty_slots = BTreeMap::new();
+        for conj in right_pushed_filters {
+            if let MirExpr::Binary {
+                left,
+                op: BinaryOp::Eq,
+                right,
+            } = conj
+            {
+                let pair = match (left.as_ref(), right.as_ref()) {
+                    (MirExpr::Col(c), rhs) if !rhs.has_cols() => {
+                        right_cid_to_user.get(c).map(|&u| (u, rhs))
+                    }
+                    (lhs, MirExpr::Col(c)) if !lhs.has_cols() => {
+                        right_cid_to_user.get(c).map(|&u| (u, lhs))
+                    }
+                    _ => None,
+                };
+                if let Some((u, val_mir)) = pair {
+                    let col_type = schema.columns[u].data_type;
+                    let val_b = val_mir.to_bound_expr(&empty_slots, &self.graph.cols)?;
+                    if expr_compatible_with_index_col(&val_b, col_type) {
+                        probe_map.entry(u).or_insert((val_b, false));
+                    }
+                }
+            }
+        }
+
+        type JoinScore = (u8, usize, u8, usize, u32);
+        struct Cand {
+            score: JoinScore,
+            index_id: IndexId,
+            index_name: String,
+            key_col_types: Vec<DataType>,
+            probe_exprs: Vec<BoundExpr>,
+        }
+        let mut best: Option<Cand> = None;
+        for idx in &indexes {
+            let mut probe_exprs = Vec::new();
+            let mut key_col_types = Vec::new();
+            let mut uses_join_key = false;
+            for &col_idx in &idx.column_indices {
+                if let Some((expr, from_join)) = probe_map.get(&col_idx) {
+                    probe_exprs.push(expr.clone());
+                    key_col_types.push(schema.columns[col_idx].data_type);
+                    uses_join_key |= *from_join;
+                } else {
+                    break;
+                }
+            }
+            if probe_exprs.is_empty() || !uses_join_key {
+                continue;
+            }
+            let exact_unique = idx.unique && probe_exprs.len() == idx.column_indices.len();
+            if !exact_unique && !outer_selective {
+                continue;
+            }
+            let score = (
+                u8::from(exact_unique),
+                probe_exprs.len(),
+                u8::from(idx.unique),
+                usize::MAX - idx.column_indices.len(),
+                u32::MAX - idx.index_id.0,
+            );
+            if best.as_ref().is_none_or(|c| score > c.score) {
+                best = Some(Cand {
+                    score,
+                    index_id: idx.index_id,
+                    index_name: idx.name.clone(),
+                    key_col_types,
+                    probe_exprs,
+                });
+            }
+        }
+
+        let Some(cand) = best else {
+            return Ok(None);
+        };
+
+        push_index_stamp(self.index_stamps, cand.index_id, *right_table_id);
+
+        // Build compact right fetch layout `[_row_id?][_weight?][right_projection...]`.
+        let mut right_projection = Vec::new();
+        let mut user_cids = Vec::new();
+        let mut rid_cid = None;
+        let mut wt_cid = None;
+        for &(tcr, cid) in right_scan_cols {
+            match tcr {
+                TableColRef::User(u) => {
+                    right_projection.push(u);
+                    user_cids.push(cid);
+                }
+                TableColRef::RowId => rid_cid = Some(cid),
+                TableColRef::Weight => wt_cid = Some(cid),
+            }
+        }
+        let right_include_row_id = rid_cid.is_some();
+        let right_include_weight = wt_cid.is_some();
+        let mut right_cols = Vec::with_capacity(right_scan_cols.len());
+        if let Some(c) = rid_cid {
+            right_cols.push(c);
+        }
+        if let Some(c) = wt_cid {
+            right_cols.push(c);
+        }
+        right_cols.extend(user_cids);
+
+        let right_width = right_cols.len();
+        let right_slots = cols_to_slot_map(&right_cols);
+        let right_widen_exprs: Vec<BoundExpr> = right_cols
+            .iter()
+            .enumerate()
+            .map(|(i, &cid)| {
+                let info = self.graph.col_info(cid);
+                BoundExpr::ColumnRef {
+                    index: i,
+                    name: info.name.clone(),
+                    data_type: info.data_type,
+                }
+            })
+            .collect();
+
+        let right_filters = right_pushed_filters
+            .iter()
+            .map(|f| f.to_bound_expr(&right_slots, &self.graph.cols))
+            .collect::<Result<Vec<_>>>()?;
+
+        // Full ON predicate (including eq_keys for MVCC recheck!) bound to combined row.
+        let mut combined_slots = outer_slots;
+        for (&cid, &slot) in &right_slots {
+            combined_slots.insert(cid, outer_cols.len() + slot);
+        }
+        let mut on_conjuncts = Vec::with_capacity(eq_keys.len() + residual.len());
+        for k in eq_keys {
+            on_conjuncts.push(BoundExpr::Binary {
+                left: Box::new(k.left.to_bound_expr(&combined_slots, &self.graph.cols)?),
+                op: BinaryOp::Eq,
+                right: Box::new(k.right.to_bound_expr(&combined_slots, &self.graph.cols)?),
+            });
+        }
+        for r in residual {
+            on_conjuncts.push(r.to_bound_expr(&combined_slots, &self.graph.cols)?);
+        }
+        let residual_on = combine_conjuncts(on_conjuncts);
+
+        let out_cols = match kind {
+            JoinKind::Semi | JoinKind::Anti => outer_cols.to_vec(),
+            _ => {
+                let mut c = outer_cols.to_vec();
+                c.extend_from_slice(&right_cols);
+                c
+            }
+        };
+
+        Ok(Some((
+            QueryNode::IndexNestedLoopJoin {
+                left: Box::new(outer_node),
+                kind,
+                left_width: outer_cols.len(),
+                right_width,
+                right_table_id: *right_table_id,
+                right_table_name: right_table_name.clone(),
+                right_index_id: cand.index_id,
+                right_index_name: cand.index_name,
+                key_col_types: cand.key_col_types,
+                probe_exprs: cand.probe_exprs,
+                right_projection,
+                right_include_row_id,
+                right_include_weight,
+                right_widen_exprs,
+                right_filters,
+                residual_on,
+            },
+            out_cols,
+        )))
+    }
+}
+
+fn cols_to_slot_map(cols: &[ColId]) -> BTreeMap<ColId, usize> {
+    cols.iter().enumerate().map(|(i, &c)| (c, i)).collect()
+}
+
+fn lower_row_id_bounds(
+    bounds: &MirRowIdBounds,
+    cols: &[crate::sql::ir::ColInfo],
+) -> Result<RowIdBounds> {
+    let empty = BTreeMap::new();
+    let lower = bounds
+        .lower
+        .as_ref()
+        .map(|(e, incl)| Ok::<_, Error>((e.to_bound_expr(&empty, cols)?, *incl)))
+        .transpose()?;
+    let upper = bounds
+        .upper
+        .as_ref()
+        .map(|(e, incl)| Ok::<_, Error>((e.to_bound_expr(&empty, cols)?, *incl)))
+        .transpose()?;
+    Ok(RowIdBounds { lower, upper })
+}
+
+// =========================================================================
+// DML Planning (OLTP fast paths: ValuesInsert, InsertSelect, Point/Scan Update/Delete)
+// =========================================================================
+
+fn plan_insert(
+    db: &Database,
+    ins: BoundInsert,
+    optimize_enabled: bool,
+    stamps: &mut Vec<(TableId, u32)>,
+    view_stamps: &mut Vec<(String, u64)>,
     index_stamps: &mut Vec<(IndexId, TableId)>,
 ) -> Result<PhysicalPlan> {
     push_stamp(stamps, ins.table_id, ins.schema.version);
@@ -455,12 +1688,22 @@ fn plan_insert(
             returning: ins.returning,
         }),
         BoundInsertSource::Query(q) => {
-            let input = plan_query_node(*q, stamps, index_stamps)?;
+            let raw = lower_query(&q)?;
+            collect_graph_stamps(&raw, stamps, view_stamps);
+            let graph = if optimize_enabled {
+                opt::optimize(raw, db)?
+            } else {
+                opt::decorrelate_only(raw)?
+            };
+            collect_graph_stamps(&graph, stamps, view_stamps);
+            let (cte_spools, input) =
+                lower_graph_to_query_node(db, &graph, optimize_enabled, index_stamps)?;
             Ok(PhysicalPlan::InsertSelect {
                 table_id: ins.table_id,
                 table_name: ins.table_name,
                 schema: ins.schema,
                 col_mapping: ins.col_mapping,
+                cte_spools,
                 input: Box::new(input),
                 on_conflict: ins.on_conflict,
                 returning: ins.returning,
@@ -490,7 +1733,6 @@ fn plan_update(
         });
     }
 
-    // Build full-width scan (IndexScan when a secondary index matches, else PaxScan)
     let (scan, _) = build_full_table_scan_for_dml(
         &upd.relation,
         upd.table_id,
@@ -542,8 +1784,6 @@ fn plan_delete(
     })
 }
 
-/// Build an `IndexScan` or `PaxScan` + remap to canonical relation order
-/// `[user_cols..., _row_id, _weight]` for DML (`UPDATE` / `DELETE`).
 fn build_full_table_scan_for_dml(
     rel: &BoundRelation,
     table_id: TableId,
@@ -552,13 +1792,12 @@ fn build_full_table_scan_for_dml(
 ) -> (QueryNode, Vec<Option<usize>>) {
     let n_user = rel.user_col_count;
     let projection: Vec<usize> = (0..n_user).collect();
-    // Columns appear as: `[_row_id (0), _weight (1), user_cols (2..2+n_user)]`
     let mut remap = vec![None; rel.width];
     for (u, slot) in remap.iter_mut().enumerate().take(n_user) {
         *slot = Some(2 + u);
     }
-    remap[n_user] = Some(0); // _row_id
-    remap[n_user + 1] = Some(1); // _weight
+    remap[n_user] = Some(0);
+    remap[n_user + 1] = Some(1);
 
     let mut batch_col_types = Vec::with_capacity(n_user + 2);
     batch_col_types.push(DataType::UInt64);
@@ -577,7 +1816,7 @@ fn build_full_table_scan_for_dml(
         }
     }
 
-    let scan = if let Some(choice) = choose_best_index_scan(rel, &conjuncts) {
+    let scan = if let Some(choice) = choose_best_index_scan_dml(rel, &conjuncts) {
         push_index_stamp(index_stamps, choice.index_id, table_id);
         QueryNode::IndexScan {
             table_id,
@@ -609,7 +1848,6 @@ fn build_full_table_scan_for_dml(
         }
     };
 
-    // Reorder batch columns back into relation layout `[user_0..user_k, _row_id, _weight]`
     let mut reorder_exprs = Vec::with_capacity(rel.width);
     for (u, c) in rel.columns[..n_user].iter().enumerate() {
         reorder_exprs.push(BoundExpr::ColumnRef {
@@ -638,600 +1876,6 @@ fn build_full_table_scan_for_dml(
     )
 }
 
-fn plan_query_top(
-    q: BoundQuery,
-    stamps: &mut Vec<(TableId, u32)>,
-    index_stamps: &mut Vec<(IndexId, TableId)>,
-) -> Result<PhysicalPlan> {
-    // Check OLTP PointGet fast path:
-    // Single base table, no joins, no GROUP BY / aggregates, no OFFSET, WHERE has `_row_id = <expr>`
-    if let Some(ref from) = q.from
-        && from.joins.is_empty()
-        && !q.has_aggregates
-        && q.group_by.is_empty()
-        && q.order_by.is_empty()
-        && q.limit.is_none()
-        && q.offset.is_none()
-        && let BoundSource::Table(table_id) = from.base.source
-        && let Some(ref filter) = q.filter
-        && let Some((row_id_expr, residual)) =
-            extract_row_id_point_lookup(filter, from.base.user_col_count)
-    {
-        if let Some(ver) = from.base.schema_version {
-            push_stamp(stamps, table_id, ver);
-        }
-        let n_user = from.base.user_col_count;
-        let mut needed = BTreeSet::new();
-        if let Some(ref r) = residual {
-            r.collect_col_refs(&mut needed);
-        }
-        let mut raw_select_exprs = Vec::with_capacity(q.select_items.len());
-        for item in &q.select_items {
-            match &item.expr {
-                BoundSelectExpr::Expr(e) => {
-                    e.collect_col_refs(&mut needed);
-                    raw_select_exprs.push(e.clone());
-                }
-                _ => unreachable!(),
-            }
-        }
-        let mut projection = Vec::new();
-        let mut remap = vec![None; from.base.width];
-        for &col in &needed {
-            if col < n_user {
-                remap[col] = Some(projection.len());
-                projection.push(col);
-            }
-        }
-        let include_row_id = needed.contains(&n_user);
-        let include_weight = needed.contains(&(n_user + 1));
-        let mut next_slot = projection.len();
-        if include_row_id {
-            remap[n_user] = Some(next_slot);
-            next_slot += 1;
-        }
-        if include_weight {
-            remap[n_user + 1] = Some(next_slot);
-        }
-
-        let residual_remapped = residual.and_then(|r| r.remap_columns(&remap));
-        let output_exprs: Vec<BoundExpr> = raw_select_exprs
-            .into_iter()
-            .map(|e| e.remap_columns(&remap).unwrap())
-            .collect();
-
-        return Ok(PhysicalPlan::PointGet {
-            table_id,
-            table_name: from.base.name.clone(),
-            row_id_expr,
-            projection,
-            include_row_id,
-            include_weight,
-            residual_filter: residual_remapped,
-            output_exprs,
-            output_columns: q.output_columns,
-        });
-    }
-
-    let output_columns = q.output_columns.clone();
-    let root = plan_query_node(q, stamps, index_stamps)?;
-    Ok(PhysicalPlan::Query {
-        root: Box::new(root),
-        output_columns,
-    })
-}
-
-fn plan_query_node(
-    q: BoundQuery,
-    stamps: &mut Vec<(TableId, u32)>,
-    index_stamps: &mut Vec<(IndexId, TableId)>,
-) -> Result<QueryNode> {
-    let is_grouped = q.has_aggregates || !q.group_by.is_empty();
-    let has_limit_only = q.limit.is_some()
-        && q.offset.is_none()
-        && q.order_by.is_empty()
-        && !q.distinct
-        && !is_grouped;
-
-    let needed_cols = collect_query_needed_cols(&q);
-    let mut node = match q.from {
-        None => {
-            let mut n = QueryNode::SingleEmptyRow;
-            if let Some(pred) = q.filter {
-                n = QueryNode::Filter {
-                    input: Box::new(n),
-                    predicate: pred,
-                };
-            }
-            n
-        }
-        Some(ref from) => plan_from(
-            from,
-            q.filter.as_ref(),
-            &needed_cols,
-            if has_limit_only && from.joins.is_empty() {
-                q.limit.clone()
-            } else {
-                None
-            },
-            has_limit_only,
-            stamps,
-            index_stamps,
-        )?,
-    };
-
-    if is_grouped {
-        let has_hidden_sort_keys = q.post_agg_select.len() > q.output_columns.len();
-        node = QueryNode::HashAggregate {
-            input: Box::new(node),
-            group_by: q.group_by,
-            aggregates: q.aggregates,
-            having: q.having,
-            post_select: q.post_agg_select,
-        };
-        if q.distinct {
-            node = QueryNode::Distinct {
-                input: Box::new(node),
-            };
-        }
-        if !q.order_by.is_empty() {
-            node = QueryNode::Sort {
-                input: Box::new(node),
-                order_by: q.order_by,
-            };
-        }
-        if has_hidden_sort_keys {
-            node = QueryNode::Project {
-                input: Box::new(node),
-                exprs: q
-                    .output_columns
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, column)| BoundExpr::ColumnRef {
-                        index,
-                        name: column.name,
-                        data_type: column.data_type,
-                    })
-                    .collect(),
-            };
-        }
-    } else {
-        let select_exprs: Vec<BoundExpr> = q
-            .select_items
-            .into_iter()
-            .map(|item| match item.expr {
-                BoundSelectExpr::Expr(e) => e,
-                _ => unreachable!(),
-            })
-            .collect();
-
-        if !q.order_by.is_empty() && !q.order_by_uses_output {
-            node = QueryNode::Sort {
-                input: Box::new(node),
-                order_by: q.order_by,
-            };
-            node = QueryNode::Project {
-                input: Box::new(node),
-                exprs: select_exprs,
-            };
-        } else {
-            node = QueryNode::Project {
-                input: Box::new(node),
-                exprs: select_exprs,
-            };
-            if q.distinct {
-                node = QueryNode::Distinct {
-                    input: Box::new(node),
-                };
-            }
-            if !q.order_by.is_empty() {
-                node = QueryNode::Sort {
-                    input: Box::new(node),
-                    order_by: q.order_by,
-                };
-            }
-        }
-    }
-
-    if q.limit.is_some() || q.offset.is_some() {
-        node = QueryNode::LimitOffset {
-            input: Box::new(node),
-            limit: q.limit,
-            offset: q.offset,
-        };
-    }
-
-    Ok(node)
-}
-
-fn collect_query_needed_cols(q: &BoundQuery) -> BTreeSet<usize> {
-    let mut needed = BTreeSet::new();
-    if let Some(ref f) = q.filter {
-        f.collect_col_refs(&mut needed);
-    }
-    if let Some(ref from) = q.from {
-        for j in &from.joins {
-            if let Some(ref on) = j.on {
-                on.collect_col_refs(&mut needed);
-            }
-        }
-    }
-    for g in &q.group_by {
-        g.collect_col_refs(&mut needed);
-    }
-    for agg in &q.aggregates {
-        if let Some(ref a) = agg.arg {
-            a.collect_col_refs(&mut needed);
-        }
-    }
-    for item in &q.select_items {
-        if let BoundSelectExpr::Expr(e) = &item.expr {
-            e.collect_col_refs(&mut needed);
-        }
-    }
-    if !q.order_by_uses_output {
-        for ob in &q.order_by {
-            ob.expr.collect_col_refs(&mut needed);
-        }
-    }
-    needed
-}
-
-fn plan_from(
-    from: &BoundFrom,
-    where_filter: Option<&BoundExpr>,
-    needed_cols: &BTreeSet<usize>,
-    single_table_limit: Option<BoundExpr>,
-    top_level_limit_only: bool,
-    stamps: &mut Vec<(TableId, u32)>,
-    index_stamps: &mut Vec<(IndexId, TableId)>,
-) -> Result<QueryNode> {
-    let total_width = from.total_width();
-    let mut remaining_where = Vec::new();
-    let mut per_rel_filters: Vec<Vec<BoundExpr>> = vec![Vec::new(); 1 + from.joins.len()];
-
-    // Partition WHERE conjuncts: push down single-relation predicates where semantically safe
-    // (safe on base relation always, and on join right-side only if not a LEFT JOIN).
-    if let Some(wf) = where_filter {
-        let rels: Vec<&BoundRelation> = from.relations().collect();
-        for conj in split_conjuncts(wf) {
-            let mut refs = BTreeSet::new();
-            conj.collect_col_refs(&mut refs);
-            if refs.is_empty() {
-                remaining_where.push(conj);
-                continue;
-            }
-            let owner = rels.iter().position(|r| {
-                refs.iter()
-                    .all(|&c| c >= r.offset && c < r.offset + r.width)
-            });
-            if let Some(rel_idx) = owner {
-                let is_nullable_side = rel_idx > 0
-                    && from.joins[..rel_idx]
-                        .iter()
-                        .any(|j| j.kind == JoinKind::Left);
-                if !is_nullable_side {
-                    // Shift column indices to relation-local 0..width
-                    let rel = rels[rel_idx];
-                    let mut shift = vec![None; total_width];
-                    for local in 0..rel.width {
-                        shift[rel.offset + local] = Some(local);
-                    }
-                    if let Some(local_conj) = conj.remap_columns(&shift) {
-                        per_rel_filters[rel_idx].push(local_conj);
-                        continue;
-                    }
-                }
-            }
-            remaining_where.push(conj);
-        }
-    }
-
-    let mut current = plan_single_relation(
-        &from.base,
-        &per_rel_filters[0],
-        needed_cols,
-        single_table_limit,
-        stamps,
-        index_stamps,
-    );
-    let mut current_width = from.base.width;
-
-    for (j_idx, join) in from.joins.iter().enumerate() {
-        let right_width = join.right.width;
-        let right_offset = join.right.offset;
-        let right_local_filters = &per_rel_filters[j_idx + 1];
-
-        if join.kind == JoinKind::Cross {
-            let right_node = plan_single_relation(
-                &join.right,
-                right_local_filters,
-                needed_cols,
-                None,
-                stamps,
-                index_stamps,
-            );
-            current = QueryNode::NestedLoopJoin {
-                left: Box::new(current),
-                right: Box::new(right_node),
-                kind: join.kind,
-                left_width: current_width,
-                right_width,
-                on: join.on.clone(),
-            };
-        } else if let Some(on_expr) = join.on.as_ref() {
-            // Split ON into equi-join key pairs (left_expr = right_expr) + residual
-            let mut left_keys = Vec::new();
-            let mut right_keys = Vec::new();
-            let mut residual = Vec::new();
-
-            let mut right_shift = vec![None; right_offset + right_width];
-            for local in 0..right_width {
-                right_shift[right_offset + local] = Some(local);
-            }
-
-            for conj in split_conjuncts(on_expr) {
-                if let BoundExpr::Binary {
-                    left,
-                    op: BinaryOp::Eq,
-                    right,
-                } = &conj
-                {
-                    let mut lrefs = BTreeSet::new();
-                    let mut rrefs = BTreeSet::new();
-                    left.collect_col_refs(&mut lrefs);
-                    right.collect_col_refs(&mut rrefs);
-
-                    let l_in_left = !lrefs.is_empty() && lrefs.iter().all(|&c| c < current_width);
-                    let r_in_right = !rrefs.is_empty()
-                        && rrefs
-                            .iter()
-                            .all(|&c| c >= right_offset && c < right_offset + right_width);
-
-                    let l_in_right = !lrefs.is_empty()
-                        && lrefs
-                            .iter()
-                            .all(|&c| c >= right_offset && c < right_offset + right_width);
-                    let r_in_left = !rrefs.is_empty() && rrefs.iter().all(|&c| c < current_width);
-
-                    if l_in_left && r_in_right {
-                        left_keys.push((**left).clone());
-                        right_keys.push(right.remap_columns(&right_shift).unwrap());
-                        continue;
-                    } else if l_in_right && r_in_left {
-                        left_keys.push((**right).clone());
-                        right_keys.push(left.remap_columns(&right_shift).unwrap());
-                        continue;
-                    }
-                }
-                residual.push(conj);
-            }
-
-            let outer_selective = query_node_is_selective(&current) || top_level_limit_only;
-            if !left_keys.is_empty()
-                && let Some(inlj) = try_plan_index_nested_loop_join(
-                    &join.right,
-                    right_local_filters,
-                    needed_cols,
-                    &left_keys,
-                    &right_keys,
-                    on_expr,
-                    outer_selective,
-                    stamps,
-                    index_stamps,
-                )
-            {
-                current = QueryNode::IndexNestedLoopJoin {
-                    left: Box::new(current),
-                    kind: join.kind,
-                    left_width: current_width,
-                    right_width,
-                    right_table_id: inlj.right_table_id,
-                    right_table_name: join.right.name.clone(),
-                    right_index_id: inlj.index_id,
-                    right_index_name: inlj.index_name,
-                    key_col_types: inlj.key_col_types,
-                    probe_exprs: inlj.probe_exprs,
-                    right_projection: inlj.right_projection,
-                    right_include_row_id: inlj.right_include_row_id,
-                    right_include_weight: inlj.right_include_weight,
-                    right_widen_exprs: inlj.right_widen_exprs,
-                    right_filters: right_local_filters.to_vec(),
-                    residual_on: Some(on_expr.clone()),
-                };
-            } else {
-                let right_node = plan_single_relation(
-                    &join.right,
-                    right_local_filters,
-                    needed_cols,
-                    None,
-                    stamps,
-                    index_stamps,
-                );
-                if !left_keys.is_empty() {
-                    current = QueryNode::HashJoin {
-                        left: Box::new(current),
-                        right: Box::new(right_node),
-                        kind: join.kind,
-                        left_width: current_width,
-                        right_width,
-                        left_keys,
-                        right_keys,
-                        residual_on: combine_conjuncts(residual),
-                    };
-                } else {
-                    current = QueryNode::NestedLoopJoin {
-                        left: Box::new(current),
-                        right: Box::new(right_node),
-                        kind: join.kind,
-                        left_width: current_width,
-                        right_width,
-                        on: join.on.clone(),
-                    };
-                }
-            }
-        } else {
-            let right_node = plan_single_relation(
-                &join.right,
-                right_local_filters,
-                needed_cols,
-                None,
-                stamps,
-                index_stamps,
-            );
-            current = QueryNode::NestedLoopJoin {
-                left: Box::new(current),
-                right: Box::new(right_node),
-                kind: join.kind,
-                left_width: current_width,
-                right_width,
-                on: None,
-            };
-        }
-        current_width += right_width;
-    }
-
-    if let Some(pred) = combine_conjuncts(remaining_where) {
-        current = QueryNode::Filter {
-            input: Box::new(current),
-            predicate: pred,
-        };
-    }
-
-    Ok(current)
-}
-
-/// Plan a scan of one relation, keeping output rows at full relation width `rel.width`
-/// (padding unprojected columns with `Value::Null` via `Project` only when needed) so
-/// downstream column offsets remain exact while skipping unreferenced PAX columns on disk.
-fn plan_single_relation(
-    rel: &BoundRelation,
-    local_filters: &[BoundExpr],
-    global_needed: &BTreeSet<usize>,
-    limit_hint: Option<BoundExpr>,
-    stamps: &mut Vec<(TableId, u32)>,
-    index_stamps: &mut Vec<(IndexId, TableId)>,
-) -> QueryNode {
-    match &rel.source {
-        BoundSource::View { registration_id } => QueryNode::ViewScan {
-            view_name: rel.name.clone(),
-            registration_id: *registration_id,
-            width: rel.width,
-            filter: combine_conjuncts(local_filters.to_vec()),
-        },
-        BoundSource::Table(table_id) => {
-            if let Some(ver) = rel.schema_version {
-                push_stamp(stamps, *table_id, ver);
-            }
-            let n_user = rel.user_col_count;
-            let mut local_needed = BTreeSet::new();
-            for &g in global_needed {
-                if g >= rel.offset && g < rel.offset + rel.width {
-                    local_needed.insert(g - rel.offset);
-                }
-            }
-            for f in local_filters {
-                f.collect_col_refs(&mut local_needed);
-            }
-
-            let mut projection = Vec::new();
-            for &c in &local_needed {
-                if c < n_user {
-                    projection.push(c);
-                }
-            }
-            let include_row_id = local_needed.contains(&n_user);
-            let include_weight = local_needed.contains(&(n_user + 1));
-
-            // Map relation-local column index -> compact batch/scan column index
-            // Scan order: [_row_id?][_weight?][projection...]
-            let mut remap = vec![None; rel.width];
-            let mut batch_col_types = Vec::new();
-            let mut cursor = 0usize;
-            if include_row_id {
-                remap[n_user] = Some(cursor);
-                batch_col_types.push(DataType::UInt64);
-                cursor += 1;
-            }
-            if include_weight {
-                remap[n_user + 1] = Some(cursor);
-                batch_col_types.push(DataType::Int64);
-                cursor += 1;
-            }
-            for &u in &projection {
-                remap[u] = Some(cursor);
-                batch_col_types.push(rel.columns[u].data_type);
-                cursor += 1;
-            }
-
-            let mut row_id_bounds = RowIdBounds::default();
-            let mut filters = Vec::new();
-            for conj in local_filters {
-                extract_row_id_bound(conj, n_user, &mut row_id_bounds);
-                if let Some(remapped) = conj.remap_columns(&remap) {
-                    filters.push(remapped);
-                }
-            }
-
-            let has_exact_row_id =
-                extract_row_id_point_lookup_slice(local_filters, n_user).is_some();
-
-            let scan = if !has_exact_row_id
-                && let Some(choice) = choose_best_index_scan(rel, local_filters)
-            {
-                push_index_stamp(index_stamps, choice.index_id, *table_id);
-                QueryNode::IndexScan {
-                    table_id: *table_id,
-                    table_name: rel.name.clone(),
-                    index_id: choice.index_id,
-                    index_name: choice.index_name,
-                    is_unique: choice.is_unique,
-                    key_col_types: choice.key_col_types,
-                    eq_prefix: choice.eq_prefix,
-                    range_lower: choice.range_lower,
-                    range_upper: choice.range_upper,
-                    projection,
-                    include_row_id,
-                    include_weight,
-                    filters,
-                    limit_hint,
-                }
-            } else {
-                QueryNode::PaxScan {
-                    table_id: *table_id,
-                    table_name: rel.name.clone(),
-                    projection,
-                    include_row_id,
-                    include_weight,
-                    batch_col_types,
-                    row_id_bounds,
-                    filters,
-                    limit_hint,
-                }
-            };
-
-            // Project scanned columns into relation-local slots `0..rel.width`
-            let mut widen_exprs = Vec::with_capacity(rel.width);
-            for (local_idx, col) in rel.columns.iter().enumerate() {
-                if let Some(batch_idx) = remap[local_idx] {
-                    widen_exprs.push(BoundExpr::ColumnRef {
-                        index: batch_idx,
-                        name: col.name.clone(),
-                        data_type: col.data_type,
-                    });
-                } else {
-                    widen_exprs.push(BoundExpr::Literal(crate::types::Value::Null));
-                }
-            }
-
-            QueryNode::Project {
-                input: Box::new(scan),
-                exprs: widen_exprs,
-            }
-        }
-    }
-}
-
 struct IndexScanChoice {
     index_id: IndexId,
     index_name: String,
@@ -1245,13 +1889,17 @@ struct IndexScanChoice {
 fn is_numeric_type(dt: DataType) -> bool {
     matches!(
         dt,
-        DataType::Int32 | DataType::Int64 | DataType::UInt64 | DataType::Float32 | DataType::Float64
+        DataType::Int32
+            | DataType::Int64
+            | DataType::UInt64
+            | DataType::Float32
+            | DataType::Float64
     )
 }
 
 fn expr_compatible_with_index_col(expr: &BoundExpr, col_type: DataType) -> bool {
     match expr.inferred_type() {
-        None => true, // Parameter ($1) or untyped NULL; resolved at runtime
+        None => true,
         Some(t) if t == col_type => true,
         Some(t) if is_numeric_type(t) && is_numeric_type(col_type) => true,
         Some(DataType::VarChar) if col_type == DataType::Timestamp => true,
@@ -1259,7 +1907,7 @@ fn expr_compatible_with_index_col(expr: &BoundExpr, col_type: DataType) -> bool 
     }
 }
 
-fn choose_best_index_scan(
+fn choose_best_index_scan_dml(
     rel: &BoundRelation,
     local_filters: &[BoundExpr],
 ) -> Option<IndexScanChoice> {
@@ -1309,13 +1957,17 @@ fn choose_best_index_scan(
                         lower_map.entry(col_idx).or_insert((val_expr.clone(), true));
                     }
                     BinaryOp::Gt => {
-                        lower_map.entry(col_idx).or_insert((val_expr.clone(), false));
+                        lower_map
+                            .entry(col_idx)
+                            .or_insert((val_expr.clone(), false));
                     }
                     BinaryOp::Le => {
                         upper_map.entry(col_idx).or_insert((val_expr.clone(), true));
                     }
                     BinaryOp::Lt => {
-                        upper_map.entry(col_idx).or_insert((val_expr.clone(), false));
+                        upper_map
+                            .entry(col_idx)
+                            .or_insert((val_expr.clone(), false));
                     }
                     _ => {}
                 }
@@ -1357,7 +2009,6 @@ fn choose_best_index_scan(
                 break;
             }
         }
-
         let mut range_lower = None;
         let mut range_upper = None;
         if eq_prefix.len() < idx.column_indices.len() {
@@ -1368,11 +2019,9 @@ fn choose_best_index_scan(
                 key_col_types.push(rel.columns[next_col].data_type);
             }
         }
-
         if eq_prefix.is_empty() && range_lower.is_none() && range_upper.is_none() {
             continue;
         }
-
         let exact_unique = idx.unique && eq_prefix.len() == idx.column_indices.len();
         let has_both = range_lower.is_some() && range_upper.is_some();
         let has_range = range_lower.is_some() || range_upper.is_some();
@@ -1398,218 +2047,15 @@ fn choose_best_index_scan(
             best = Some((score, choice));
         }
     }
-
     best.map(|(_, c)| c)
-}
-
-struct IndexJoinChoice {
-    right_table_id: TableId,
-    index_id: IndexId,
-    index_name: String,
-    key_col_types: Vec<DataType>,
-    probe_exprs: Vec<BoundExpr>,
-    right_projection: Vec<usize>,
-    right_include_row_id: bool,
-    right_include_weight: bool,
-    right_widen_exprs: Vec<BoundExpr>,
-}
-
-#[allow(clippy::too_many_arguments)]
-fn try_plan_index_nested_loop_join(
-    right_rel: &BoundRelation,
-    right_local_filters: &[BoundExpr],
-    global_needed: &BTreeSet<usize>,
-    left_keys: &[BoundExpr],
-    right_keys: &[BoundExpr],
-    on_expr: &BoundExpr,
-    outer_selective: bool,
-    stamps: &mut Vec<(TableId, u32)>,
-    index_stamps: &mut Vec<(IndexId, TableId)>,
-) -> Option<IndexJoinChoice> {
-    let BoundSource::Table(right_table_id) = right_rel.source else {
-        return None;
-    };
-    if right_rel.indexes.is_empty() {
-        return None;
-    }
-    let n_user = right_rel.user_col_count;
-
-    // Map right local user column -> (probe_expr_on_left, is_from_join_key)
-    let mut probe_map: std::collections::HashMap<usize, (BoundExpr, bool)> =
-        std::collections::HashMap::new();
-    for (lk, rk) in left_keys.iter().zip(right_keys.iter()) {
-        if let BoundExpr::ColumnRef { index, .. } = rk
-            && *index < n_user
-            && expr_compatible_with_index_col(lk, right_rel.columns[*index].data_type)
-        {
-            probe_map.entry(*index).or_insert_with(|| (lk.clone(), true));
-        }
-    }
-    for conj in right_local_filters {
-        if let BoundExpr::Binary {
-            left,
-            op: BinaryOp::Eq,
-            right,
-        } = conj
-        {
-            let pair = match (left.as_ref(), right.as_ref()) {
-                (BoundExpr::ColumnRef { index, .. }, rhs)
-                    if *index < n_user && has_no_col_refs(rhs) =>
-                {
-                    Some((*index, rhs))
-                }
-                (lhs, BoundExpr::ColumnRef { index, .. })
-                    if *index < n_user && has_no_col_refs(lhs) =>
-                {
-                    Some((*index, lhs))
-                }
-                _ => None,
-            };
-            if let Some((col_idx, const_expr)) = pair
-                && expr_compatible_with_index_col(const_expr, right_rel.columns[col_idx].data_type)
-            {
-                probe_map
-                    .entry(col_idx)
-                    .or_insert_with(|| (const_expr.clone(), false));
-            }
-        }
-    }
-
-    type JoinScore = (u8, usize, u8, usize, u32);
-    struct JoinCandidate {
-        score: JoinScore,
-        index_id: IndexId,
-        index_name: String,
-        key_col_types: Vec<DataType>,
-        probe_exprs: Vec<BoundExpr>,
-    }
-
-    let mut best: Option<JoinCandidate> = None;
-    for idx in &right_rel.indexes {
-        let mut probe_exprs = Vec::new();
-        let mut key_col_types = Vec::new();
-        let mut uses_join_key = false;
-        for &col_idx in &idx.column_indices {
-            if let Some((expr, from_join)) = probe_map.get(&col_idx) {
-                probe_exprs.push(expr.clone());
-                key_col_types.push(right_rel.columns[col_idx].data_type);
-                uses_join_key |= *from_join;
-            } else {
-                break;
-            }
-        }
-        if probe_exprs.is_empty() || !uses_join_key {
-            continue;
-        }
-        let exact_unique = idx.unique && probe_exprs.len() == idx.column_indices.len();
-        if !exact_unique && !outer_selective {
-            continue;
-        }
-        let score = (
-            u8::from(exact_unique),
-            probe_exprs.len(),
-            u8::from(idx.unique),
-            usize::MAX - idx.column_indices.len(),
-            u32::MAX - idx.index_id.0,
-        );
-        if best.as_ref().is_none_or(|cand| score > cand.score) {
-            best = Some(JoinCandidate {
-                score,
-                index_id: idx.index_id,
-                index_name: idx.name.clone(),
-                key_col_types,
-                probe_exprs,
-            });
-        }
-    }
-
-    let JoinCandidate {
-        index_id,
-        index_name,
-        key_col_types,
-        probe_exprs,
-        ..
-    } = best?;
-
-    if let Some(ver) = right_rel.schema_version {
-        push_stamp(stamps, right_table_id, ver);
-    }
-    push_index_stamp(index_stamps, index_id, right_table_id);
-
-    // Compute minimal right-side projection needed for output, right filters, and ON recheck.
-    let mut local_needed = BTreeSet::new();
-    for &g in global_needed {
-        if g >= right_rel.offset && g < right_rel.offset + right_rel.width {
-            local_needed.insert(g - right_rel.offset);
-        }
-    }
-    let mut on_refs = BTreeSet::new();
-    on_expr.collect_col_refs(&mut on_refs);
-    for g in on_refs {
-        if g >= right_rel.offset && g < right_rel.offset + right_rel.width {
-            local_needed.insert(g - right_rel.offset);
-        }
-    }
-    for f in right_local_filters {
-        f.collect_col_refs(&mut local_needed);
-    }
-
-    let mut right_projection = Vec::new();
-    for &c in &local_needed {
-        if c < n_user {
-            right_projection.push(c);
-        }
-    }
-    let right_include_row_id = local_needed.contains(&n_user);
-    let right_include_weight = local_needed.contains(&(n_user + 1));
-
-    let mut remap = vec![None; right_rel.width];
-    let mut cursor = 0usize;
-    if right_include_row_id {
-        remap[n_user] = Some(cursor);
-        cursor += 1;
-    }
-    if right_include_weight {
-        remap[n_user + 1] = Some(cursor);
-        cursor += 1;
-    }
-    for &u in &right_projection {
-        remap[u] = Some(cursor);
-        cursor += 1;
-    }
-
-    let mut right_widen_exprs = Vec::with_capacity(right_rel.width);
-    for (local_idx, col) in right_rel.columns.iter().enumerate() {
-        if let Some(compact_idx) = remap[local_idx] {
-            right_widen_exprs.push(BoundExpr::ColumnRef {
-                index: compact_idx,
-                name: col.name.clone(),
-                data_type: col.data_type,
-            });
-        } else {
-            right_widen_exprs.push(BoundExpr::Literal(crate::types::Value::Null));
-        }
-    }
-
-    Some(IndexJoinChoice {
-        right_table_id,
-        index_id,
-        index_name,
-        key_col_types,
-        probe_exprs,
-        right_projection,
-        right_include_row_id,
-        right_include_weight,
-        right_widen_exprs,
-    })
 }
 
 fn query_node_is_selective(node: &QueryNode) -> bool {
     match node {
-        QueryNode::SingleEmptyRow => true,
-        QueryNode::IndexScan { .. } | QueryNode::IndexNestedLoopJoin { .. } | QueryNode::Filter { .. } => {
-            true
-        }
+        QueryNode::Empty | QueryNode::Values { .. } => true,
+        QueryNode::IndexScan { .. }
+        | QueryNode::IndexNestedLoopJoin { .. }
+        | QueryNode::Filter { .. } => true,
         QueryNode::PaxScan {
             row_id_bounds,
             filters,
@@ -1622,8 +2068,10 @@ fn query_node_is_selective(node: &QueryNode) -> bool {
                 || limit_hint.is_some()
         }
         QueryNode::ViewScan { filter, .. } => filter.is_some(),
+        QueryNode::SpoolRef { .. } => false,
         QueryNode::Project { input, .. }
         | QueryNode::Distinct { input }
+        | QueryNode::Window { input, .. }
         | QueryNode::Sort { input, .. } => query_node_is_selective(input),
         QueryNode::LimitOffset { input, limit, .. } => {
             limit.is_some() || query_node_is_selective(input)
@@ -1634,40 +2082,11 @@ fn query_node_is_selective(node: &QueryNode) -> bool {
         QueryNode::HashJoin { left, right, .. } | QueryNode::NestedLoopJoin { left, right, .. } => {
             query_node_is_selective(left) || query_node_is_selective(right)
         }
+        QueryNode::UnionAll { inputs } => inputs.iter().all(query_node_is_selective),
+        QueryNode::ZSetDistinct { positive, .. } => positive.iter().all(query_node_is_selective),
     }
 }
 
-fn extract_row_id_point_lookup_slice(
-    conjuncts: &[BoundExpr],
-    row_id_slot: usize,
-) -> Option<BoundExpr> {
-    for conj in conjuncts {
-        if let BoundExpr::Binary {
-            left,
-            op: BinaryOp::Eq,
-            right,
-        } = conj
-        {
-            match (left.as_ref(), right.as_ref()) {
-                (BoundExpr::ColumnRef { index, .. }, rhs)
-                    if *index == row_id_slot && has_no_col_refs(rhs) =>
-                {
-                    return Some(rhs.clone());
-                }
-                (lhs, BoundExpr::ColumnRef { index, .. })
-                    if *index == row_id_slot && has_no_col_refs(lhs) =>
-                {
-                    return Some(lhs.clone());
-                }
-                _ => {}
-            }
-        }
-    }
-    None
-}
-
-/// If `filter` contains a top-level `_row_id = <no-col-expr>` conjunct, extract it and
-/// return `(row_id_expr, remaining_filter)`.
 fn extract_row_id_point_lookup(
     filter: &BoundExpr,
     row_id_slot: usize,
@@ -1675,7 +2094,6 @@ fn extract_row_id_point_lookup(
     let conjuncts = split_conjuncts(filter);
     let mut found_idx = None;
     let mut found_expr = None;
-
     for (i, conj) in conjuncts.iter().enumerate() {
         if let BoundExpr::Binary {
             left,
@@ -1702,7 +2120,6 @@ fn extract_row_id_point_lookup(
             }
         }
     }
-
     let idx = found_idx?;
     let residual: Vec<BoundExpr> = conjuncts
         .into_iter()
@@ -1737,7 +2154,6 @@ fn extract_row_id_bound(conj: &BoundExpr, row_id_slot: usize, bounds: &mut RowId
         }
         _ => return,
     };
-
     match effective_op {
         BinaryOp::Eq => {
             bounds.lower = Some((val_expr.clone(), true));
@@ -1756,6 +2172,10 @@ fn has_no_col_refs(expr: &BoundExpr) -> bool {
     expr.collect_col_refs(&mut refs);
     refs.is_empty()
 }
+
+// =========================================================================
+// EXPLAIN Formatting
+// =========================================================================
 
 impl PhysicalPlan {
     /// Format a human-readable tree for `EXPLAIN <statement>`.
@@ -1784,7 +2204,16 @@ impl PhysicalPlan {
                 }
                 out.push(']');
             }
-            PhysicalPlan::Query { root, .. } => root.fmt_explain(out, indent),
+            PhysicalPlan::Query {
+                cte_spools, root, ..
+            } => {
+                for (i, sp) in cte_spools.iter().enumerate() {
+                    let _ = writeln!(out, "{pad}Spool #{i}:");
+                    sp.fmt_explain(out, indent + 1);
+                    out.push('\n');
+                }
+                root.fmt_explain(out, indent);
+            }
             PhysicalPlan::ValuesInsert {
                 table_name,
                 rows,
@@ -1803,14 +2232,23 @@ impl PhysicalPlan {
             }
             PhysicalPlan::InsertSelect {
                 table_name,
+                cte_spools,
                 input,
                 on_conflict,
                 ..
             } => {
                 if on_conflict.is_some() {
-                    let _ = writeln!(out, "{pad}InsertSelect [table={table_name}, on_conflict=true]");
+                    let _ = writeln!(
+                        out,
+                        "{pad}InsertSelect [table={table_name}, on_conflict=true]"
+                    );
                 } else {
                     let _ = writeln!(out, "{pad}InsertSelect [table={table_name}]");
+                }
+                for (i, sp) in cte_spools.iter().enumerate() {
+                    let _ = writeln!(out, "{pad}  Spool #{i}:");
+                    sp.fmt_explain(out, indent + 2);
+                    out.push('\n');
                 }
                 input.fmt_explain(out, indent + 1);
             }
@@ -1918,6 +2356,9 @@ impl PhysicalPlan {
                 let _ = writeln!(out, "{pad}Explain");
                 inner.fmt_explain(out, indent + 1);
             }
+            PhysicalPlan::ExplainText(text) => {
+                out.push_str(text);
+            }
         }
     }
 }
@@ -1926,8 +2367,14 @@ impl QueryNode {
     fn fmt_explain(&self, out: &mut String, indent: usize) {
         let pad = "  ".repeat(indent);
         match self {
-            QueryNode::SingleEmptyRow => {
-                let _ = write!(out, "{pad}SingleEmptyRow");
+            QueryNode::Empty => {
+                let _ = write!(out, "{pad}Empty");
+            }
+            QueryNode::Values { rows } => {
+                let _ = write!(out, "{pad}Values [rows={}]", rows.len());
+            }
+            QueryNode::SpoolRef { spool_id } => {
+                let _ = write!(out, "{pad}SpoolRef [spool=#{spool_id}]");
             }
             QueryNode::PaxScan {
                 table_name,
@@ -1990,6 +2437,29 @@ impl QueryNode {
             QueryNode::Project { input, exprs } => {
                 let _ = writeln!(out, "{pad}Project [cols={}]", exprs.len());
                 input.fmt_explain(out, indent + 1);
+            }
+            QueryNode::UnionAll { inputs } => {
+                let _ = writeln!(out, "{pad}UnionAll [branches={}]", inputs.len());
+                for (i, ch) in inputs.iter().enumerate() {
+                    if i > 0 {
+                        out.push('\n');
+                    }
+                    ch.fmt_explain(out, indent + 1);
+                }
+            }
+            QueryNode::ZSetDistinct { positive, negative } => {
+                let _ = writeln!(
+                    out,
+                    "{pad}ZSetDistinct [pos={}, neg={}]",
+                    positive.len(),
+                    negative.len()
+                );
+                for (i, ch) in positive.iter().chain(negative.iter()).enumerate() {
+                    if i > 0 {
+                        out.push('\n');
+                    }
+                    ch.fmt_explain(out, indent + 1);
+                }
             }
             QueryNode::HashJoin {
                 left,
@@ -2059,6 +2529,21 @@ impl QueryNode {
             }
             QueryNode::Distinct { input } => {
                 let _ = writeln!(out, "{pad}Distinct");
+                input.fmt_explain(out, indent + 1);
+            }
+            QueryNode::Window {
+                input,
+                partition_by,
+                order_by,
+                funcs,
+            } => {
+                let _ = writeln!(
+                    out,
+                    "{pad}Window [partition={}, order={}, funcs={}]",
+                    partition_by.len(),
+                    order_by.len(),
+                    funcs.len()
+                );
                 input.fmt_explain(out, indent + 1);
             }
             QueryNode::Sort { input, order_by } => {

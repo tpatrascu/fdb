@@ -13,7 +13,7 @@ use crate::index::key::encode_scan_bounds;
 use crate::sql::SqlResult;
 use crate::sql::binder::{
     AggKind, BoundAggregate, BoundConflictAction, BoundConflictTarget, BoundOnConflict,
-    BoundOrderBy, BoundReturning,
+    BoundOrderBy, BoundReturning, WindowFrameBoundSpec, WindowFrameUnits, WindowFuncKind,
 };
 use crate::sql::expr::{
     BoundExpr, eval_expr, eval_predicate, sql_compare, try_to_column_predicate,
@@ -22,7 +22,7 @@ use crate::sql::join::{
     coerce_index_eq_value, coerce_index_range_bound, execute_hash_join,
     execute_index_nested_loop_join, execute_nested_loop_join,
 };
-use crate::sql::planner::{PhysicalPlan, QueryNode, RowIdBounds};
+use crate::sql::planner::{BoundWindowFunc, PhysicalPlan, QueryNode, RowIdBounds};
 use crate::sql::types::{
     ColumnMeta, append_record_batch_rows, coerce_value, format_value, numeric_comparison_pivot,
 };
@@ -75,6 +75,16 @@ pub fn execute_plan(
         // --- Metadata / Explain ---
         PhysicalPlan::Explain(inner) => {
             let text = inner.explain();
+            let rows = text
+                .lines()
+                .map(|line| vec![Value::VarChar(line.to_string())])
+                .collect();
+            Ok(SqlResult::Query {
+                columns: vec![ColumnMeta::new("QUERY PLAN", DataType::VarChar, false)],
+                rows,
+            })
+        }
+        PhysicalPlan::ExplainText(text) => {
             let rows = text
                 .lines()
                 .map(|line| vec![Value::VarChar(line.to_string())])
@@ -464,10 +474,12 @@ fn execute_read_plan(
             })
         }
         PhysicalPlan::Query {
+            cte_spools,
             root,
             output_columns,
         } => {
-            let rows = eval_query_node(db, txn, root, params)?;
+            let spools = eval_spools(db, txn, cte_spools, params)?;
+            let rows = eval_query_node(db, txn, root, &spools, params)?;
             Ok(SqlResult::Query {
                 columns: output_columns.clone(),
                 rows,
@@ -522,13 +534,15 @@ fn execute_write_plan(
             table_id,
             schema,
             col_mapping,
+            cte_spools,
             input,
             on_conflict,
             returning,
             ..
         } => {
             // Materialize SELECT first so `INSERT INTO t SELECT * FROM t` never loops forever.
-            let src_rows = eval_query_node(db, txn, input, params)?;
+            let spools = eval_spools(db, txn, cte_spools, params)?;
+            let src_rows = eval_query_node(db, txn, input, &spools, params)?;
             let mut affected = 0u64;
             let mut ret_rows = Vec::new();
             let mut updated_in_stmt = HashSet::new();
@@ -601,7 +615,7 @@ fn execute_write_plan(
             ..
         } => {
             // Collect all matched rows first (Halloween-problem protection & releases smo_lock before writing).
-            let matched = eval_query_node(db, txn, scan, params)?;
+            let matched = eval_query_node(db, txn, scan, &[], params)?;
             let n_user = schema.columns.len();
             let mut planned_updates = Vec::with_capacity(matched.len());
             for full_row in matched {
@@ -680,7 +694,7 @@ fn execute_write_plan(
             returning,
             ..
         } => {
-            let matched = eval_query_node(db, txn, scan, params)?;
+            let matched = eval_query_node(db, txn, scan, &[], params)?;
             let n_user = schema.columns.len();
             let mut deleted_count = 0u64;
             let mut ret_rows = Vec::new();
@@ -966,14 +980,46 @@ fn eval_usize_limit(expr: &BoundExpr, params: &[Value], label: &str) -> Result<u
     Ok(n)
 }
 
+fn eval_spools(
+    db: &Database,
+    txn: &OwnedTransaction,
+    cte_spools: &[QueryNode],
+    params: &[Value],
+) -> Result<Vec<Vec<Vec<Value>>>> {
+    let mut spools = Vec::with_capacity(cte_spools.len());
+    for sp in cte_spools {
+        let rows = eval_query_node(db, txn, sp, &spools, params)?;
+        spools.push(rows);
+    }
+    Ok(spools)
+}
+
 fn eval_query_node(
     db: &Database,
     txn: &OwnedTransaction,
     node: &QueryNode,
+    spools: &[Vec<Vec<Value>>],
     params: &[Value],
 ) -> Result<Vec<Vec<Value>>> {
     match node {
-        QueryNode::SingleEmptyRow => Ok(vec![Vec::new()]),
+        QueryNode::Empty => Ok(Vec::new()),
+
+        QueryNode::Values { rows } => {
+            let mut out = Vec::with_capacity(rows.len());
+            for expr_row in rows {
+                let mut r = Vec::with_capacity(expr_row.len());
+                for e in expr_row {
+                    r.push(eval_expr(e, &[], params)?);
+                }
+                out.push(r);
+            }
+            Ok(out)
+        }
+
+        QueryNode::SpoolRef { spool_id } => spools
+            .get(*spool_id)
+            .cloned()
+            .ok_or_else(|| Error::SqlExec(format!("invalid spool id {spool_id}"))),
 
         QueryNode::PaxScan {
             table_id,
@@ -1195,7 +1241,7 @@ fn eval_query_node(
         }
 
         QueryNode::Filter { input, predicate } => {
-            let rows = eval_query_node(db, txn, input, params)?;
+            let rows = eval_query_node(db, txn, input, spools, params)?;
             let mut out = Vec::with_capacity(rows.len());
             for row in rows {
                 if eval_predicate(predicate, &row, params)? {
@@ -1206,7 +1252,7 @@ fn eval_query_node(
         }
 
         QueryNode::Project { input, exprs } => {
-            let rows = eval_query_node(db, txn, input, params)?;
+            let rows = eval_query_node(db, txn, input, spools, params)?;
             let mut out = Vec::with_capacity(rows.len());
             for row in rows {
                 let mut proj = Vec::with_capacity(exprs.len());
@@ -1214,6 +1260,48 @@ fn eval_query_node(
                     proj.push(eval_expr(e, &row, params)?);
                 }
                 out.push(proj);
+            }
+            Ok(out)
+        }
+
+        QueryNode::UnionAll { inputs } => {
+            let mut out = Vec::new();
+            for ch in inputs {
+                out.extend(eval_query_node(db, txn, ch, spools, params)?);
+            }
+            Ok(out)
+        }
+
+        QueryNode::ZSetDistinct { positive, negative } => {
+            let mut weights: HashMap<RowTuple, (i64, Vec<Value>)> = HashMap::new();
+            let mut order: Vec<RowTuple> = Vec::new();
+            for ch in positive {
+                for row in eval_query_node(db, txn, ch, spools, params)? {
+                    let key: RowTuple = row.iter().map(|v| OrdValue(v.clone())).collect();
+                    weights
+                        .entry(key.clone())
+                        .and_modify(|(w, _)| *w += 1)
+                        .or_insert_with(|| {
+                            order.push(key);
+                            (1, row)
+                        });
+                }
+            }
+            for ch in negative {
+                for row in eval_query_node(db, txn, ch, spools, params)? {
+                    let key: RowTuple = row.iter().map(|v| OrdValue(v.clone())).collect();
+                    if let Some((w, _)) = weights.get_mut(&key) {
+                        *w -= 1;
+                    }
+                }
+            }
+            let mut out = Vec::new();
+            for key in order {
+                if let Some((w, row)) = weights.remove(&key)
+                    && w > 0
+                {
+                    out.push(row);
+                }
             }
             Ok(out)
         }
@@ -1226,10 +1314,11 @@ fn eval_query_node(
             right_width,
             left_keys,
             right_keys,
+            null_safe,
             residual_on,
         } => {
-            let l_rows = eval_query_node(db, txn, left, params)?;
-            let r_rows = eval_query_node(db, txn, right, params)?;
+            let l_rows = eval_query_node(db, txn, left, spools, params)?;
+            let r_rows = eval_query_node(db, txn, right, spools, params)?;
             execute_hash_join(
                 l_rows,
                 r_rows,
@@ -1238,6 +1327,7 @@ fn eval_query_node(
                 *right_width,
                 left_keys,
                 right_keys,
+                null_safe,
                 residual_on.as_ref(),
                 params,
             )
@@ -1259,7 +1349,7 @@ fn eval_query_node(
             residual_on,
             ..
         } => {
-            let l_rows = eval_query_node(db, txn, left, params)?;
+            let l_rows = eval_query_node(db, txn, left, spools, params)?;
             execute_index_nested_loop_join(
                 txn,
                 l_rows,
@@ -1287,8 +1377,8 @@ fn eval_query_node(
             right_width,
             on,
         } => {
-            let l_rows = eval_query_node(db, txn, left, params)?;
-            let r_rows = eval_query_node(db, txn, right, params)?;
+            let l_rows = eval_query_node(db, txn, left, spools, params)?;
+            let r_rows = eval_query_node(db, txn, right, spools, params)?;
             execute_nested_loop_join(
                 l_rows,
                 r_rows,
@@ -1307,7 +1397,7 @@ fn eval_query_node(
             having,
             post_select,
         } => {
-            let rows = eval_query_node(db, txn, input, params)?;
+            let rows = eval_query_node(db, txn, input, spools, params)?;
             execute_hash_aggregate(
                 rows,
                 group_by,
@@ -1319,7 +1409,7 @@ fn eval_query_node(
         }
 
         QueryNode::Distinct { input } => {
-            let rows = eval_query_node(db, txn, input, params)?;
+            let rows = eval_query_node(db, txn, input, spools, params)?;
             let mut seen: HashSet<RowTuple> = HashSet::with_capacity(rows.len());
             let mut out = Vec::with_capacity(rows.len());
             for row in rows {
@@ -1331,8 +1421,18 @@ fn eval_query_node(
             Ok(out)
         }
 
+        QueryNode::Window {
+            input,
+            partition_by,
+            order_by,
+            funcs,
+        } => {
+            let rows = eval_query_node(db, txn, input, spools, params)?;
+            execute_window(rows, partition_by, order_by, funcs, params)
+        }
+
         QueryNode::Sort { input, order_by } => {
-            let rows = eval_query_node(db, txn, input, params)?;
+            let rows = eval_query_node(db, txn, input, spools, params)?;
             execute_sort(rows, order_by, params)
         }
 
@@ -1341,7 +1441,7 @@ fn eval_query_node(
             limit,
             offset,
         } => {
-            let mut rows = eval_query_node(db, txn, input, params)?;
+            let mut rows = eval_query_node(db, txn, input, spools, params)?;
             let off = offset
                 .as_ref()
                 .map(|e| eval_usize_limit(e, params, "OFFSET"))
@@ -1689,4 +1789,304 @@ fn execute_sort(
         return Err(e);
     }
     Ok(keyed.into_iter().map(|(_, r)| r).collect())
+}
+
+fn execute_window(
+    rows: Vec<Vec<Value>>,
+    partition_by: &[BoundExpr],
+    order_by: &[BoundOrderBy],
+    funcs: &[BoundWindowFunc],
+    params: &[Value],
+) -> Result<Vec<Vec<Value>>> {
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // Group row indices by partition key, preserving first-seen partition order.
+    let mut part_order: Vec<RowTuple> = Vec::new();
+    let mut part_map: HashMap<RowTuple, Vec<usize>> = HashMap::new();
+    for (idx, row) in rows.iter().enumerate() {
+        let mut pkey = Vec::with_capacity(partition_by.len());
+        for pe in partition_by {
+            pkey.push(OrdValue(eval_expr(pe, row, params)?));
+        }
+        part_map
+            .entry(pkey.clone())
+            .or_insert_with(|| {
+                part_order.push(pkey);
+                Vec::new()
+            })
+            .push(idx);
+    }
+
+    let mut out_rows: Vec<Option<Vec<Value>>> = vec![None; rows.len()];
+
+    for pkey in part_order {
+        let indices = part_map.remove(&pkey).unwrap();
+        let part_len = indices.len();
+
+        // Evaluate order-by keys and sort partition rows.
+        let mut keyed: Vec<(Vec<Value>, usize)> = Vec::with_capacity(part_len);
+        for orig_idx in indices {
+            let mut okeys = Vec::with_capacity(order_by.len());
+            for ob in order_by {
+                okeys.push(eval_expr(&ob.expr, &rows[orig_idx], params)?);
+            }
+            keyed.push((okeys, orig_idx));
+        }
+
+        if !order_by.is_empty() {
+            let mut sort_err: Option<Error> = None;
+            keyed.sort_by(|(ka, _), (kb, _)| {
+                if sort_err.is_some() {
+                    return Ordering::Equal;
+                }
+                for ((va, vb), ob) in ka.iter().zip(kb.iter()).zip(order_by.iter()) {
+                    let ord = match (va, vb) {
+                        (Value::Null, Value::Null) => Ordering::Equal,
+                        (Value::Null, _) => {
+                            if ob.nulls_first {
+                                Ordering::Less
+                            } else {
+                                Ordering::Greater
+                            }
+                        }
+                        (_, Value::Null) => {
+                            if ob.nulls_first {
+                                Ordering::Greater
+                            } else {
+                                Ordering::Less
+                            }
+                        }
+                        _ => match sql_compare(va, vb) {
+                            Ok(Some(o)) => {
+                                if ob.asc {
+                                    o
+                                } else {
+                                    o.reverse()
+                                }
+                            }
+                            Ok(None) => Ordering::Equal,
+                            Err(e) => {
+                                sort_err = Some(e);
+                                return Ordering::Equal;
+                            }
+                        },
+                    };
+                    if ord != Ordering::Equal {
+                        return ord;
+                    }
+                }
+                Ordering::Equal
+            });
+            if let Some(e) = sort_err {
+                return Err(e);
+            }
+        }
+
+        // Precompute peer groups (rows with equal ORDER BY keys).
+        let mut peer_start = vec![0usize; part_len];
+        let mut peer_end = vec![part_len - 1; part_len];
+        let mut dense_ranks = vec![1i64; part_len];
+        if !order_by.is_empty() {
+            let mut group_start = 0usize;
+            let mut d_rank = 1i64;
+            for i in 0..part_len {
+                if i > 0 && !order_keys_equal(&keyed[i - 1].0, &keyed[i].0)? {
+                    for slot in &mut peer_end[group_start..i] {
+                        *slot = i - 1;
+                    }
+                    group_start = i;
+                    d_rank += 1;
+                }
+                peer_start[i] = group_start;
+                dense_ranks[i] = d_rank;
+            }
+            for slot in &mut peer_end[group_start..part_len] {
+                *slot = part_len - 1;
+            }
+        }
+
+        // Evaluate each window function for every row in the sorted partition.
+        let mut computed: Vec<Vec<Value>> = vec![Vec::with_capacity(funcs.len()); part_len];
+        for wf in funcs {
+            for (i, slot) in computed.iter_mut().enumerate().take(part_len) {
+                let val = eval_window_cell(
+                    wf,
+                    i,
+                    &keyed,
+                    &rows,
+                    &peer_start,
+                    &peer_end,
+                    &dense_ranks,
+                    params,
+                )?;
+                slot.push(val);
+            }
+        }
+
+        for (pos, (_, orig_idx)) in keyed.into_iter().enumerate() {
+            let mut full = rows[orig_idx].clone();
+            full.append(&mut computed[pos]);
+            out_rows[orig_idx] = Some(full);
+        }
+    }
+
+    Ok(out_rows.into_iter().map(Option::unwrap).collect())
+}
+
+fn order_keys_equal(a: &[Value], b: &[Value]) -> Result<bool> {
+    for (va, vb) in a.iter().zip(b.iter()) {
+        let eq = match (va, vb) {
+            (Value::Null, Value::Null) => true,
+            (Value::Null, _) | (_, Value::Null) => false,
+            _ => matches!(sql_compare(va, vb)?, Some(Ordering::Equal)),
+        };
+        if !eq {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_window_cell(
+    wf: &BoundWindowFunc,
+    i: usize,
+    keyed: &[(Vec<Value>, usize)],
+    rows: &[Vec<Value>],
+    peer_start: &[usize],
+    peer_end: &[usize],
+    dense_ranks: &[i64],
+    params: &[Value],
+) -> Result<Value> {
+    let part_len = keyed.len();
+    match wf.func {
+        WindowFuncKind::RowNumber => Ok(Value::Int64((i + 1) as i64)),
+        WindowFuncKind::Rank => Ok(Value::Int64((peer_start[i] + 1) as i64)),
+        WindowFuncKind::DenseRank => Ok(Value::Int64(dense_ranks[i])),
+        WindowFuncKind::Lag | WindowFuncKind::Lead => {
+            let offset: usize = if wf.args.len() >= 2 {
+                let v = eval_expr(&wf.args[1], &rows[keyed[i].1], params)?;
+                match v {
+                    Value::Null => return Ok(Value::Null),
+                    other => match coerce_value(other, DataType::Int64)? {
+                        Value::Int64(n) if n >= 0 => n as usize,
+                        Value::Int64(n) => {
+                            return Err(Error::SqlExec(format!(
+                                "LAG/LEAD offset must be non-negative, got {n}"
+                            )));
+                        }
+                        _ => unreachable!(),
+                    },
+                }
+            } else {
+                1
+            };
+            let target_pos = if wf.func == WindowFuncKind::Lag {
+                i.checked_sub(offset)
+            } else {
+                let p = i + offset;
+                (p < part_len).then_some(p)
+            };
+            if let Some(tp) = target_pos {
+                eval_expr(&wf.args[0], &rows[keyed[tp].1], params)
+            } else if wf.args.len() == 3 {
+                eval_expr(&wf.args[2], &rows[keyed[i].1], params)
+            } else {
+                Ok(Value::Null)
+            }
+        }
+        WindowFuncKind::FirstValue
+        | WindowFuncKind::LastValue
+        | WindowFuncKind::CountStar
+        | WindowFuncKind::Count
+        | WindowFuncKind::Sum
+        | WindowFuncKind::Avg
+        | WindowFuncKind::Min
+        | WindowFuncKind::Max => {
+            let (lo, hi) = resolve_frame_bounds(wf.frame, i, part_len, peer_start, peer_end);
+            let is_empty = lo > hi || lo >= part_len as isize || hi < 0;
+            if is_empty {
+                return Ok(match wf.func {
+                    WindowFuncKind::CountStar | WindowFuncKind::Count => Value::Int64(0),
+                    _ => Value::Null,
+                });
+            }
+            let lo_u = lo.max(0) as usize;
+            let hi_u = (hi as usize).min(part_len - 1);
+            match wf.func {
+                WindowFuncKind::FirstValue => eval_expr(&wf.args[0], &rows[keyed[lo_u].1], params),
+                WindowFuncKind::LastValue => eval_expr(&wf.args[0], &rows[keyed[hi_u].1], params),
+                WindowFuncKind::CountStar => Ok(Value::Int64((hi_u - lo_u + 1) as i64)),
+                _ => {
+                    let agg_kind = match wf.func {
+                        WindowFuncKind::Count => AggKind::Count,
+                        WindowFuncKind::Sum => AggKind::Sum,
+                        WindowFuncKind::Avg => AggKind::Avg,
+                        WindowFuncKind::Min => AggKind::Min,
+                        WindowFuncKind::Max => AggKind::Max,
+                        _ => unreachable!(),
+                    };
+                    let spec = BoundAggregate {
+                        kind: agg_kind,
+                        arg: None,
+                        distinct: false,
+                        output_type: wf.output_type,
+                    };
+                    let mut acc = AggAcc::new(&spec);
+                    for pos in lo_u..=hi_u {
+                        let v = eval_expr(&wf.args[0], &rows[keyed[pos].1], params)?;
+                        acc.update(v)?;
+                    }
+                    Ok(acc.finalize())
+                }
+            }
+        }
+    }
+}
+
+fn resolve_frame_bounds(
+    frame: crate::sql::binder::WindowFrameSpec,
+    i: usize,
+    part_len: usize,
+    peer_start: &[usize],
+    peer_end: &[usize],
+) -> (isize, isize) {
+    let i_s = i as isize;
+    let last = (part_len as isize) - 1;
+    match frame.units {
+        WindowFrameUnits::Rows => {
+            let lo = match frame.start {
+                WindowFrameBoundSpec::UnboundedPreceding => 0,
+                WindowFrameBoundSpec::Preceding(n) => i_s - (n as isize),
+                WindowFrameBoundSpec::CurrentRow => i_s,
+                WindowFrameBoundSpec::Following(n) => i_s + (n as isize),
+                WindowFrameBoundSpec::UnboundedFollowing => last,
+            };
+            let hi = match frame.end {
+                WindowFrameBoundSpec::UnboundedPreceding => 0,
+                WindowFrameBoundSpec::Preceding(n) => i_s - (n as isize),
+                WindowFrameBoundSpec::CurrentRow => i_s,
+                WindowFrameBoundSpec::Following(n) => i_s + (n as isize),
+                WindowFrameBoundSpec::UnboundedFollowing => last,
+            };
+            (lo, hi)
+        }
+        WindowFrameUnits::Range => {
+            let lo = match frame.start {
+                WindowFrameBoundSpec::UnboundedPreceding => 0,
+                WindowFrameBoundSpec::CurrentRow => peer_start[i] as isize,
+                WindowFrameBoundSpec::UnboundedFollowing => last,
+                _ => 0,
+            };
+            let hi = match frame.end {
+                WindowFrameBoundSpec::UnboundedPreceding => 0,
+                WindowFrameBoundSpec::CurrentRow => peer_end[i] as isize,
+                WindowFrameBoundSpec::UnboundedFollowing => last,
+                _ => last,
+            };
+            (lo, hi)
+        }
+    }
 }

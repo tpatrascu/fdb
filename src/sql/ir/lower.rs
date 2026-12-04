@@ -1,0 +1,1606 @@
+//! HIR (`BoundQuery`) -> Logical IR (`PlanGraph`) lowering.
+
+use std::collections::{BTreeSet, HashMap};
+
+use crate::error::{Error, Result};
+use crate::sql::binder::{
+    BoundFrom, BoundQuery, BoundRelation, BoundSelect, BoundSetExpr, BoundSource, CteId,
+    HirAggregate, HirExpr, JoinKind, SetOpKind,
+};
+use crate::sql::expr::{BinaryOp, UnaryOp};
+use crate::sql::ir::{
+    ApplyKind, ColId, JoinEqKey, MirAggExpr, MirExpr, MirWindowExpr, NodeId, OrderKey, PlanGraph,
+    RelNode, TableColRef,
+};
+use crate::sql::types::ColumnMeta;
+use crate::types::{DataType, Value};
+
+/// Lower a bound HIR query into a normalized `PlanGraph` (may contain `RelNode::Apply`
+/// until Phase 1 decorrelation runs).
+pub fn lower_query(query: &BoundQuery) -> Result<PlanGraph> {
+    let mut lowerer = Lowerer {
+        graph: PlanGraph::new(),
+        cte_map: HashMap::new(),
+    };
+    let (root, out_cols) = lowerer.lower_query_inner(query, &[])?;
+    lowerer.graph.root = root;
+    lowerer.graph.output_cols = out_cols;
+    Ok(lowerer.graph)
+}
+
+struct Lowerer {
+    graph: PlanGraph,
+    cte_map: HashMap<CteId, (NodeId, Vec<ColId>)>,
+}
+
+impl Lowerer {
+    fn lower_query_inner(
+        &mut self,
+        query: &BoundQuery,
+        outer_scopes: &[&[ColId]],
+    ) -> Result<(NodeId, Vec<ColId>)> {
+        for cte in &query.ctes {
+            let (cte_node, cte_cols) = self.lower_query_inner(&cte.query, outer_scopes)?;
+            // Update column names on minted CTE outputs if explicit CTE aliases were specified.
+            for (c, meta) in cte_cols.iter().zip(cte.query.output_columns.iter()) {
+                self.graph.cols[c.0 as usize].name.clone_from(&meta.name);
+            }
+            self.cte_map.insert(cte.id, (cte_node, cte_cols));
+        }
+
+        let (mut node, mut cols) = self.lower_set_expr(&query.body, outer_scopes)?;
+
+        // Apply ORDER BY / LIMIT / OFFSET if present.
+        if !query.order_by.is_empty() || query.limit.is_some() || query.offset.is_some() {
+            let mut order_keys = Vec::with_capacity(query.order_by.len());
+            for ob in &query.order_by {
+                let expr =
+                    self.lower_expr_with_subqueries(&ob.expr, &mut node, &mut cols, outer_scopes)?;
+                order_keys.push(OrderKey {
+                    expr,
+                    asc: ob.asc,
+                    nulls_first: ob.nulls_first,
+                });
+            }
+            let limit = query
+                .limit
+                .as_ref()
+                .map(MirExpr::from_bound_expr_no_cols)
+                .transpose()?;
+            let offset = query
+                .offset
+                .as_ref()
+                .map(MirExpr::from_bound_expr_no_cols)
+                .transpose()?;
+            node = self.graph.add_node(RelNode::TopK {
+                input: node,
+                order_by: order_keys,
+                limit,
+                offset,
+            });
+        }
+
+        // Trim any hidden ORDER BY sort columns appended to `select_exprs`.
+        let out_len = query.output_columns.len();
+        if cols.len() > out_len {
+            let trimmed = cols[..out_len].to_vec();
+            let exprs: Vec<(ColId, MirExpr)> =
+                trimmed.iter().map(|&c| (c, MirExpr::Col(c))).collect();
+            node = self.graph.add_node(RelNode::Project { input: node, exprs });
+            cols = trimmed;
+        }
+
+        Ok((node, cols))
+    }
+
+    fn lower_set_expr(
+        &mut self,
+        expr: &BoundSetExpr,
+        outer_scopes: &[&[ColId]],
+    ) -> Result<(NodeId, Vec<ColId>)> {
+        match expr {
+            BoundSetExpr::Select(sel) => self.lower_select(sel, outer_scopes),
+            BoundSetExpr::Query(q) => self.lower_query_inner(q, outer_scopes),
+            BoundSetExpr::Values {
+                rows,
+                output_columns,
+            } => {
+                let mut cols = Vec::with_capacity(output_columns.len());
+                for c in output_columns {
+                    cols.push(self.graph.mint_col(&c.name, c.data_type, c.nullable));
+                }
+                let mut mir_rows = Vec::with_capacity(rows.len());
+                for r in rows {
+                    let mut mir_row = Vec::with_capacity(r.len());
+                    for (e, meta) in r.iter().zip(output_columns.iter()) {
+                        let mut m = self.lower_pure_expr(e, &[], outer_scopes)?;
+                        if m.inferred_type(&self.graph.cols)
+                            .is_some_and(|t| t != meta.data_type)
+                        {
+                            m = MirExpr::Cast {
+                                expr: Box::new(m),
+                                target: meta.data_type,
+                            };
+                        }
+                        mir_row.push(m);
+                    }
+                    mir_rows.push(mir_row);
+                }
+                let node = self.graph.add_node(RelNode::Values {
+                    cols: cols.clone(),
+                    rows: mir_rows,
+                });
+                Ok((node, cols))
+            }
+            BoundSetExpr::SetOperation {
+                op,
+                all,
+                left,
+                right,
+                output_columns,
+            } => {
+                let (mut l_node, mut l_cols) = self.lower_set_expr(left, outer_scopes)?;
+                let (mut r_node, mut r_cols) = self.lower_set_expr(right, outer_scopes)?;
+
+                // Insert coercing CASTs if branch types differ from the unified set-op schema.
+                l_node = self.coerce_branch(l_node, &mut l_cols, output_columns);
+                r_node = self.coerce_branch(r_node, &mut r_cols, output_columns);
+
+                let out_cols: Vec<ColId> = output_columns
+                    .iter()
+                    .map(|c| self.graph.mint_col(&c.name, c.data_type, c.nullable))
+                    .collect();
+
+                match (op, *all) {
+                    (SetOpKind::Union, true) => {
+                        let u = self.graph.add_node(RelNode::UnionAll {
+                            inputs: vec![l_node, r_node],
+                            output_cols: out_cols.clone(),
+                        });
+                        Ok((u, out_cols))
+                    }
+                    (SetOpKind::Union, false) => {
+                        let u = self.graph.add_node(RelNode::UnionAll {
+                            inputs: vec![l_node, r_node],
+                            output_cols: out_cols.clone(),
+                        });
+                        let d = self.graph.add_node(RelNode::Distinct { input: u });
+                        Ok((d, out_cols))
+                    }
+                    (SetOpKind::Except, false) => {
+                        // Z-set algebra: Distinct(UnionAll([Distinct(A), Negate(Distinct(B))]))
+                        let d_l = self.graph.add_node(RelNode::Distinct { input: l_node });
+                        let d_r = self.graph.add_node(RelNode::Distinct { input: r_node });
+                        let neg_r = self.graph.add_node(RelNode::Negate { input: d_r });
+                        let u = self.graph.add_node(RelNode::UnionAll {
+                            inputs: vec![d_l, neg_r],
+                            output_cols: out_cols.clone(),
+                        });
+                        let d = self.graph.add_node(RelNode::Distinct { input: u });
+                        Ok((d, out_cols))
+                    }
+                    (SetOpKind::Intersect, false) => {
+                        // Z-set algebra: Distinct(Join(Semi, A, B, eq_all_cols [null_safe]))
+                        let eq_keys: Vec<JoinEqKey> = l_cols
+                            .iter()
+                            .zip(r_cols.iter())
+                            .map(|(&l, &r)| JoinEqKey {
+                                left: MirExpr::Col(l),
+                                right: MirExpr::Col(r),
+                                null_safe: true,
+                            })
+                            .collect();
+                        let semi = self.graph.add_node(RelNode::Join {
+                            left: l_node,
+                            right: r_node,
+                            kind: JoinKind::Semi,
+                            mark_col: None,
+                            eq_keys,
+                            residual: Vec::new(),
+                        });
+                        let d = self.graph.add_node(RelNode::Distinct { input: semi });
+                        // Rename output columns to match unified `output_columns` metadata.
+                        let proj_exprs: Vec<(ColId, MirExpr)> = out_cols
+                            .iter()
+                            .zip(l_cols.iter())
+                            .map(|(&oc, &lc)| (oc, MirExpr::Col(lc)))
+                            .collect();
+                        let proj = self.graph.add_node(RelNode::Project {
+                            input: d,
+                            exprs: proj_exprs,
+                        });
+                        Ok((proj, out_cols))
+                    }
+                    _ => Err(Error::SqlPlan(format!(
+                        "unsupported set operation ({op:?}, all={all})"
+                    ))),
+                }
+            }
+        }
+    }
+
+    fn coerce_branch(
+        &mut self,
+        node: NodeId,
+        cols: &mut Vec<ColId>,
+        target: &[ColumnMeta],
+    ) -> NodeId {
+        let needs_cast = cols
+            .iter()
+            .zip(target.iter())
+            .any(|(&c, meta)| self.graph.col_info(c).data_type != meta.data_type);
+        if !needs_cast {
+            return node;
+        }
+        let mut new_cols = Vec::with_capacity(cols.len());
+        let mut exprs = Vec::with_capacity(cols.len());
+        for (&c, meta) in cols.iter().zip(target.iter()) {
+            let ci = self.graph.col_info(c).clone();
+            if ci.data_type == meta.data_type {
+                new_cols.push(c);
+                exprs.push((c, MirExpr::Col(c)));
+            } else {
+                let nc =
+                    self.graph
+                        .mint_col(&ci.name, meta.data_type, ci.nullable || meta.nullable);
+                new_cols.push(nc);
+                exprs.push((
+                    nc,
+                    MirExpr::Cast {
+                        expr: Box::new(MirExpr::Col(c)),
+                        target: meta.data_type,
+                    },
+                ));
+            }
+        }
+        *cols = new_cols;
+        self.graph.add_node(RelNode::Project { input: node, exprs })
+    }
+
+    fn lower_select(
+        &mut self,
+        sel: &BoundSelect,
+        outer_scopes: &[&[ColId]],
+    ) -> Result<(NodeId, Vec<ColId>)> {
+        // 1. Lower FROM / JOINs
+        let (mut cur_node, mut cur_cols) = match &sel.from {
+            None => {
+                // Single empty row: 1-row, 0-column Values node.
+                let n = self.graph.add_node(RelNode::Values {
+                    cols: Vec::new(),
+                    rows: vec![Vec::new()],
+                });
+                (n, Vec::new())
+            }
+            Some(from) => self.lower_from(from, outer_scopes)?,
+        };
+
+        // 2. Lower WHERE (converting top-level EXISTS/IN/NOT IN into Apply(Semi/Anti)
+        //    and expression-position subqueries into Apply(Single/Mark)).
+        if let Some(ref filter) = sel.filter {
+            cur_node = self.lower_where_filter(filter, cur_node, &mut cur_cols, outer_scopes)?;
+        }
+
+        // 3. Lower GROUP BY + Aggregates + HAVING (if grouped)
+        if sel.is_grouped() {
+            let (agg_node, agg_cols) = self.lower_group_by_and_agg(
+                cur_node,
+                &mut cur_cols,
+                &sel.group_by,
+                &sel.aggregates,
+                outer_scopes,
+            )?;
+            cur_node = agg_node;
+            cur_cols = agg_cols;
+
+            if let Some(ref having) = sel.having {
+                cur_node =
+                    self.lower_where_filter(having, cur_node, &mut cur_cols, outer_scopes)?;
+            }
+        }
+
+        // 4. Lower Window functions & subqueries inside SELECT expressions
+        let mut projected_exprs: Vec<MirExpr> = Vec::with_capacity(sel.select_exprs.len());
+        let mut raw_windows: Vec<(Vec<MirExpr>, Vec<OrderKey>, ColId, MirWindowExpr)> = Vec::new();
+        for hir in &sel.select_exprs {
+            let mir = self.lower_select_expr_with_windows(
+                hir,
+                &mut cur_node,
+                &mut cur_cols,
+                outer_scopes,
+                &mut raw_windows,
+            )?;
+            projected_exprs.push(mir);
+        }
+
+        // Group window functions with identical `(partition_by, order_by)` into stacked `RelNode::Window` nodes.
+        if !raw_windows.is_empty() {
+            type WindowGroup = (Vec<MirExpr>, Vec<OrderKey>, Vec<(ColId, MirWindowExpr)>);
+            let mut groups: Vec<WindowGroup> = Vec::new();
+            for (part, ord, cid, wexpr) in raw_windows {
+                if let Some(existing) = groups.iter_mut().find(|(p, o, _)| p == &part && o == &ord)
+                {
+                    existing.2.push((cid, wexpr));
+                } else {
+                    groups.push((part, ord, vec![(cid, wexpr)]));
+                }
+            }
+            for (partition_by, order_by, funcs) in groups {
+                for (cid, _) in &funcs {
+                    cur_cols.push(*cid);
+                }
+                cur_node = self.graph.add_node(RelNode::Window {
+                    input: cur_node,
+                    partition_by,
+                    order_by,
+                    funcs,
+                });
+            }
+        }
+
+        // 5. Emit SELECT Project (minting fresh ColIds when renaming/computing/duplicating)
+        let mut out_cols = Vec::with_capacity(projected_exprs.len());
+        let mut proj_pairs = Vec::with_capacity(projected_exprs.len());
+        let mut used_passthrough = BTreeSet::new();
+        for (i, expr) in projected_exprs.into_iter().enumerate() {
+            let (name, data_type, nullable) = if let Some(meta) = sel.output_columns.get(i) {
+                (meta.name.clone(), meta.data_type, meta.nullable)
+            } else {
+                let ty = expr
+                    .inferred_type(&self.graph.cols)
+                    .unwrap_or(DataType::VarChar);
+                (format!("__sort_{i}"), ty, true)
+            };
+            let cid = match &expr {
+                MirExpr::Col(c)
+                    if !used_passthrough.contains(c)
+                        && self.graph.col_info(*c).name == name
+                        && self.graph.col_info(*c).data_type == data_type =>
+                {
+                    used_passthrough.insert(*c);
+                    *c
+                }
+                _ => self.graph.mint_col(name, data_type, nullable),
+            };
+            out_cols.push(cid);
+            proj_pairs.push((cid, expr));
+        }
+
+        cur_node = self.graph.add_node(RelNode::Project {
+            input: cur_node,
+            exprs: proj_pairs,
+        });
+
+        // 6. Optional DISTINCT
+        if sel.distinct {
+            cur_node = self.graph.add_node(RelNode::Distinct { input: cur_node });
+        }
+
+        Ok((cur_node, out_cols))
+    }
+
+    fn lower_from(
+        &mut self,
+        from: &BoundFrom,
+        outer_scopes: &[&[ColId]],
+    ) -> Result<(NodeId, Vec<ColId>)> {
+        let (mut left_node, mut combined_cols) = self.lower_relation(&from.base)?;
+
+        for j in &from.joins {
+            let (right_node, right_cols) = self.lower_relation(&j.right)?;
+            if j.kind == JoinKind::Left {
+                // Right-side columns become nullable after a LEFT JOIN.
+                for &rc in &right_cols {
+                    self.graph.cols[rc.0 as usize].nullable = true;
+                }
+            }
+            let left_len = combined_cols.len();
+            combined_cols.extend_from_slice(&right_cols);
+
+            let mut residual = Vec::new();
+            if let Some(ref on_hir) = j.on {
+                // Lower ON conjuncts (pure expressions or subqueries rare in ON).
+                let on_mir = self.lower_pure_expr(on_hir, &combined_cols, outer_scopes)?;
+                residual.extend(MirExpr::split_conjuncts(on_mir));
+            }
+
+            // Extract immediate equi-join keys where one side references only left and the other only right.
+            let left_set: BTreeSet<ColId> = combined_cols[..left_len].iter().copied().collect();
+            let right_set: BTreeSet<ColId> = right_cols.iter().copied().collect();
+            let mut eq_keys = Vec::new();
+            let mut kept_residual = Vec::new();
+            for pred in residual {
+                if let Some(key) = try_extract_join_eq_key(&pred, &left_set, &right_set) {
+                    eq_keys.push(key);
+                } else {
+                    kept_residual.push(pred);
+                }
+            }
+
+            left_node = self.graph.add_node(RelNode::Join {
+                left: left_node,
+                right: right_node,
+                kind: j.kind,
+                mark_col: None,
+                eq_keys,
+                residual: kept_residual,
+            });
+        }
+
+        Ok((left_node, combined_cols))
+    }
+
+    fn lower_relation(&mut self, rel: &BoundRelation) -> Result<(NodeId, Vec<ColId>)> {
+        match &rel.source {
+            BoundSource::Table(table_id) => {
+                let mut cols = Vec::with_capacity(rel.columns.len());
+                let mut out_ids = Vec::with_capacity(rel.columns.len());
+                for (i, c) in rel.columns.iter().enumerate() {
+                    let tcr = if i < rel.user_col_count {
+                        TableColRef::User(i)
+                    } else if i == rel.user_col_count {
+                        TableColRef::RowId
+                    } else {
+                        TableColRef::Weight
+                    };
+                    let cid = self.graph.mint_col(&c.name, c.data_type, c.nullable);
+                    cols.push((tcr, cid));
+                    out_ids.push(cid);
+                }
+                let node = self.graph.add_node(RelNode::Scan {
+                    table_id: *table_id,
+                    table_name: rel.name.clone(),
+                    schema_version: rel.schema_version.unwrap_or(0),
+                    cols,
+                    row_id_range: None,
+                    pushed_filters: Vec::new(),
+                    index_hint: None,
+                });
+                Ok((node, out_ids))
+            }
+            BoundSource::View { registration_id } => {
+                let mut cols = Vec::with_capacity(rel.columns.len());
+                let mut out_ids = Vec::with_capacity(rel.columns.len());
+                for (i, c) in rel.columns.iter().enumerate() {
+                    let cid = self.graph.mint_col(&c.name, c.data_type, c.nullable);
+                    cols.push((i, cid));
+                    out_ids.push(cid);
+                }
+                let node = self.graph.add_node(RelNode::ViewScan {
+                    view_name: rel.name.clone(),
+                    registration_id: *registration_id,
+                    cols,
+                });
+                Ok((node, out_ids))
+            }
+            BoundSource::Cte(cte_id) => {
+                let Some(&(cte_node, ref cte_cols)) = self.cte_map.get(cte_id) else {
+                    return Err(Error::SqlPlan(format!(
+                        "internal error: unresolved CTE id {:?}",
+                        cte_id
+                    )));
+                };
+                let cte_cols = cte_cols.clone();
+                // Wrap shared CTE node with a consumer renaming Project to preserve SSA ColId uniqueness.
+                let mut out_ids = Vec::with_capacity(rel.columns.len());
+                let mut exprs = Vec::with_capacity(rel.columns.len());
+                for (sc, &src_cid) in rel.columns.iter().zip(cte_cols.iter()) {
+                    let cid = self.graph.mint_col(&sc.name, sc.data_type, sc.nullable);
+                    out_ids.push(cid);
+                    exprs.push((cid, MirExpr::Col(src_cid)));
+                }
+                let proj = self.graph.add_node(RelNode::Project {
+                    input: cte_node,
+                    exprs,
+                });
+                Ok((proj, out_ids))
+            }
+            BoundSource::Derived(subquery) => {
+                let (mut sub_node, mut sub_cols) = self.lower_query_inner(subquery, &[])?;
+                // Apply derived-table column aliases if any differed.
+                let mut needs_rename = false;
+                for (sc, &cid) in rel.columns.iter().zip(sub_cols.iter()) {
+                    if self.graph.col_info(cid).name != sc.name {
+                        needs_rename = true;
+                        break;
+                    }
+                }
+                if needs_rename {
+                    let mut new_cols = Vec::with_capacity(sub_cols.len());
+                    let mut exprs = Vec::with_capacity(sub_cols.len());
+                    for (sc, &src_cid) in rel.columns.iter().zip(sub_cols.iter()) {
+                        let cid = self.graph.mint_col(&sc.name, sc.data_type, sc.nullable);
+                        new_cols.push(cid);
+                        exprs.push((cid, MirExpr::Col(src_cid)));
+                    }
+                    sub_node = self.graph.add_node(RelNode::Project {
+                        input: sub_node,
+                        exprs,
+                    });
+                    sub_cols = new_cols;
+                }
+                Ok((sub_node, sub_cols))
+            }
+        }
+    }
+
+    fn lower_where_filter(
+        &mut self,
+        filter: &HirExpr,
+        mut cur_node: NodeId,
+        cur_cols: &mut Vec<ColId>,
+        outer_scopes: &[&[ColId]],
+    ) -> Result<NodeId> {
+        let mut conjuncts = Vec::new();
+        split_hir_conjuncts(filter, &mut conjuncts);
+        let mut plain_preds = Vec::new();
+
+        for conj in conjuncts {
+            match conj {
+                HirExpr::Exists { subquery, negated } => {
+                    // Flush any accumulated plain predicates before Semi/Anti Apply so they
+                    // run before the subquery check if order matters.
+                    if !plain_preds.is_empty() {
+                        cur_node = self.graph.add_node(RelNode::Filter {
+                            input: cur_node,
+                            predicates: std::mem::take(&mut plain_preds),
+                        });
+                    }
+                    let mut child_outers = outer_scopes.to_vec();
+                    child_outers.push(cur_cols.as_slice());
+                    let (inner_node, _) = self.lower_query_inner(subquery, &child_outers)?;
+                    let corr = self.collect_outer_refs(inner_node, cur_cols);
+                    cur_node = self.graph.add_node(RelNode::Apply {
+                        outer: cur_node,
+                        inner: inner_node,
+                        kind: if *negated {
+                            ApplyKind::Anti
+                        } else {
+                            ApplyKind::Semi
+                        },
+                        correlated_cols: corr,
+                    });
+                }
+                HirExpr::InSubquery {
+                    expr,
+                    subquery,
+                    negated,
+                } => {
+                    if !plain_preds.is_empty() {
+                        cur_node = self.graph.add_node(RelNode::Filter {
+                            input: cur_node,
+                            predicates: std::mem::take(&mut plain_preds),
+                        });
+                    }
+                    let lhs_mir = self.lower_expr_with_subqueries(
+                        expr,
+                        &mut cur_node,
+                        cur_cols,
+                        outer_scopes,
+                    )?;
+                    let mut child_outers = outer_scopes.to_vec();
+                    child_outers.push(cur_cols.as_slice());
+                    let (inner_node, inner_cols) =
+                        self.lower_query_inner(subquery, &child_outers)?;
+                    let rhs_col = inner_cols[0];
+                    let eq_pred = MirExpr::Binary {
+                        left: Box::new(lhs_mir.clone()),
+                        op: BinaryOp::Eq,
+                        right: Box::new(MirExpr::Col(rhs_col)),
+                    };
+                    let match_pred = if *negated {
+                        // Null-aware NOT IN: match if `lhs = rhs OR lhs IS NULL OR rhs IS NULL`
+                        let lhs_nullable = self.mir_expr_nullable(&lhs_mir);
+                        let rhs_nullable = self.graph.col_info(rhs_col).nullable;
+                        let mut pred = eq_pred;
+                        if lhs_nullable {
+                            pred = MirExpr::Binary {
+                                left: Box::new(pred),
+                                op: BinaryOp::Or,
+                                right: Box::new(MirExpr::IsNull(Box::new(lhs_mir))),
+                            };
+                        }
+                        if rhs_nullable {
+                            pred = MirExpr::Binary {
+                                left: Box::new(pred),
+                                op: BinaryOp::Or,
+                                right: Box::new(MirExpr::IsNull(Box::new(MirExpr::Col(rhs_col)))),
+                            };
+                        }
+                        pred
+                    } else {
+                        eq_pred
+                    };
+                    let filtered_inner = self.graph.add_node(RelNode::Filter {
+                        input: inner_node,
+                        predicates: vec![match_pred],
+                    });
+                    let corr = self.collect_outer_refs(filtered_inner, cur_cols);
+                    cur_node = self.graph.add_node(RelNode::Apply {
+                        outer: cur_node,
+                        inner: filtered_inner,
+                        kind: if *negated {
+                            ApplyKind::Anti
+                        } else {
+                            ApplyKind::Semi
+                        },
+                        correlated_cols: corr,
+                    });
+                }
+                other => {
+                    let mir = self.lower_expr_with_subqueries(
+                        other,
+                        &mut cur_node,
+                        cur_cols,
+                        outer_scopes,
+                    )?;
+                    plain_preds.extend(MirExpr::split_conjuncts(mir));
+                }
+            }
+        }
+
+        if !plain_preds.is_empty() {
+            cur_node = self.graph.add_node(RelNode::Filter {
+                input: cur_node,
+                predicates: plain_preds,
+            });
+        }
+
+        Ok(cur_node)
+    }
+
+    fn lower_group_by_and_agg(
+        &mut self,
+        mut input: NodeId,
+        cur_cols: &mut Vec<ColId>,
+        group_by: &[HirExpr],
+        aggregates: &[HirAggregate],
+        outer_scopes: &[&[ColId]],
+    ) -> Result<(NodeId, Vec<ColId>)> {
+        // Compute any non-plain group-by expressions in a pre-Aggregate Project so
+        // `RelNode::Aggregate::group_by` is strictly `Vec<ColId>`.
+        let mut group_col_ids = Vec::with_capacity(group_by.len());
+        let mut extra_proj: Vec<(ColId, MirExpr)> = Vec::new();
+        for (i, g) in group_by.iter().enumerate() {
+            let mir = self.lower_expr_with_subqueries(g, &mut input, cur_cols, outer_scopes)?;
+            match mir {
+                MirExpr::Col(c) if cur_cols.contains(&c) => {
+                    group_col_ids.push(c);
+                }
+                other => {
+                    let ty = other
+                        .inferred_type(&self.graph.cols)
+                        .unwrap_or(DataType::VarChar);
+                    let nullable = self.mir_expr_nullable(&other);
+                    let cid = self.graph.mint_col(format!("__grp_{i}"), ty, nullable);
+                    extra_proj.push((cid, other));
+                    group_col_ids.push(cid);
+                }
+            }
+        }
+
+        // Lower aggregate arguments (extracting any subqueries inside agg args first).
+        let mut mir_aggs: Vec<(ColId, MirAggExpr)> = Vec::with_capacity(aggregates.len());
+        for (i, agg) in aggregates.iter().enumerate() {
+            let mir_arg = agg
+                .arg
+                .as_ref()
+                .map(|a| self.lower_expr_with_subqueries(a, &mut input, cur_cols, outer_scopes))
+                .transpose()?;
+            let nullable = !matches!(
+                agg.kind,
+                crate::sql::binder::AggKind::CountStar | crate::sql::binder::AggKind::Count
+            );
+            let cid = self
+                .graph
+                .mint_col(format!("__agg_{i}"), agg.output_type, nullable);
+            mir_aggs.push((
+                cid,
+                MirAggExpr {
+                    kind: agg.kind,
+                    arg: mir_arg,
+                    distinct: agg.distinct,
+                    output_type: agg.output_type,
+                },
+            ));
+        }
+
+        if !extra_proj.is_empty() {
+            let mut proj_exprs: Vec<(ColId, MirExpr)> =
+                cur_cols.iter().map(|&c| (c, MirExpr::Col(c))).collect();
+            proj_exprs.extend(extra_proj);
+            input = self.graph.add_node(RelNode::Project {
+                input,
+                exprs: proj_exprs,
+            });
+        }
+
+        let mut agg_out_cols = group_col_ids.clone();
+        agg_out_cols.extend(mir_aggs.iter().map(|(c, _)| *c));
+
+        let agg_node = self.graph.add_node(RelNode::Aggregate {
+            input,
+            group_by: group_col_ids,
+            aggs: mir_aggs,
+        });
+        Ok((agg_node, agg_out_cols))
+    }
+
+    fn lower_select_expr_with_windows(
+        &mut self,
+        expr: &HirExpr,
+        cur_node: &mut NodeId,
+        cur_cols: &mut Vec<ColId>,
+        outer_scopes: &[&[ColId]],
+        windows: &mut Vec<(Vec<MirExpr>, Vec<OrderKey>, ColId, MirWindowExpr)>,
+    ) -> Result<MirExpr> {
+        match expr {
+            HirExpr::Window(w) => {
+                let mut mir_args = Vec::with_capacity(w.args.len());
+                for a in &w.args {
+                    mir_args.push(self.lower_expr_with_subqueries(
+                        a,
+                        cur_node,
+                        cur_cols,
+                        outer_scopes,
+                    )?);
+                }
+                let mut part = Vec::with_capacity(w.partition_by.len());
+                for p in &w.partition_by {
+                    part.push(self.lower_expr_with_subqueries(
+                        p,
+                        cur_node,
+                        cur_cols,
+                        outer_scopes,
+                    )?);
+                }
+                let mut ord = Vec::with_capacity(w.order_by.len());
+                for o in &w.order_by {
+                    ord.push(OrderKey {
+                        expr: self.lower_expr_with_subqueries(
+                            &o.expr,
+                            cur_node,
+                            cur_cols,
+                            outer_scopes,
+                        )?,
+                        asc: o.asc,
+                        nulls_first: o.nulls_first,
+                    });
+                }
+                let wexpr = MirWindowExpr {
+                    func: w.func,
+                    args: mir_args,
+                    frame: w.frame,
+                    output_type: w.output_type,
+                    nullable: w.nullable,
+                };
+                // Deduplicate identical window calls in the same SELECT.
+                if let Some((_, _, cid, _)) = windows
+                    .iter()
+                    .find(|(p, o, _, we)| p == &part && o == &ord && we == &wexpr)
+                {
+                    return Ok(MirExpr::Col(*cid));
+                }
+                let cid = self.graph.mint_col(
+                    format!("__win_{}", windows.len()),
+                    w.output_type,
+                    w.nullable,
+                );
+                windows.push((part, ord, cid, wexpr));
+                Ok(MirExpr::Col(cid))
+            }
+            HirExpr::Unary { op, expr: inner } => Ok(MirExpr::Unary {
+                op: *op,
+                expr: Box::new(self.lower_select_expr_with_windows(
+                    inner,
+                    cur_node,
+                    cur_cols,
+                    outer_scopes,
+                    windows,
+                )?),
+            }),
+            HirExpr::Binary { left, op, right } => Ok(MirExpr::Binary {
+                left: Box::new(self.lower_select_expr_with_windows(
+                    left,
+                    cur_node,
+                    cur_cols,
+                    outer_scopes,
+                    windows,
+                )?),
+                op: *op,
+                right: Box::new(self.lower_select_expr_with_windows(
+                    right,
+                    cur_node,
+                    cur_cols,
+                    outer_scopes,
+                    windows,
+                )?),
+            }),
+            HirExpr::IsNull(e) => Ok(MirExpr::IsNull(Box::new(
+                self.lower_select_expr_with_windows(e, cur_node, cur_cols, outer_scopes, windows)?,
+            ))),
+            HirExpr::IsNotNull(e) => Ok(MirExpr::IsNotNull(Box::new(
+                self.lower_select_expr_with_windows(e, cur_node, cur_cols, outer_scopes, windows)?,
+            ))),
+            HirExpr::Between {
+                expr: e,
+                low,
+                high,
+                negated,
+            } => Ok(MirExpr::Between {
+                expr: Box::new(self.lower_select_expr_with_windows(
+                    e,
+                    cur_node,
+                    cur_cols,
+                    outer_scopes,
+                    windows,
+                )?),
+                low: Box::new(self.lower_select_expr_with_windows(
+                    low,
+                    cur_node,
+                    cur_cols,
+                    outer_scopes,
+                    windows,
+                )?),
+                high: Box::new(self.lower_select_expr_with_windows(
+                    high,
+                    cur_node,
+                    cur_cols,
+                    outer_scopes,
+                    windows,
+                )?),
+                negated: *negated,
+            }),
+            HirExpr::InList {
+                expr: e,
+                list,
+                negated,
+            } => {
+                let me = self.lower_select_expr_with_windows(
+                    e,
+                    cur_node,
+                    cur_cols,
+                    outer_scopes,
+                    windows,
+                )?;
+                let mut mlist = Vec::with_capacity(list.len());
+                for item in list {
+                    mlist.push(self.lower_select_expr_with_windows(
+                        item,
+                        cur_node,
+                        cur_cols,
+                        outer_scopes,
+                        windows,
+                    )?);
+                }
+                Ok(MirExpr::InList {
+                    expr: Box::new(me),
+                    list: mlist,
+                    negated: *negated,
+                })
+            }
+            HirExpr::Like {
+                expr: e,
+                pattern,
+                negated,
+                case_insensitive,
+            } => Ok(MirExpr::Like {
+                expr: Box::new(self.lower_select_expr_with_windows(
+                    e,
+                    cur_node,
+                    cur_cols,
+                    outer_scopes,
+                    windows,
+                )?),
+                pattern: Box::new(self.lower_select_expr_with_windows(
+                    pattern,
+                    cur_node,
+                    cur_cols,
+                    outer_scopes,
+                    windows,
+                )?),
+                negated: *negated,
+                case_insensitive: *case_insensitive,
+            }),
+            HirExpr::Case {
+                operand,
+                when_then,
+                else_expr,
+            } => {
+                let op = operand
+                    .as_ref()
+                    .map(|o| {
+                        self.lower_select_expr_with_windows(
+                            o,
+                            cur_node,
+                            cur_cols,
+                            outer_scopes,
+                            windows,
+                        )
+                        .map(Box::new)
+                    })
+                    .transpose()?;
+                let mut wt = Vec::with_capacity(when_then.len());
+                for (w, t) in when_then {
+                    wt.push((
+                        self.lower_select_expr_with_windows(
+                            w,
+                            cur_node,
+                            cur_cols,
+                            outer_scopes,
+                            windows,
+                        )?,
+                        self.lower_select_expr_with_windows(
+                            t,
+                            cur_node,
+                            cur_cols,
+                            outer_scopes,
+                            windows,
+                        )?,
+                    ));
+                }
+                let el = else_expr
+                    .as_ref()
+                    .map(|e| {
+                        self.lower_select_expr_with_windows(
+                            e,
+                            cur_node,
+                            cur_cols,
+                            outer_scopes,
+                            windows,
+                        )
+                        .map(Box::new)
+                    })
+                    .transpose()?;
+                Ok(MirExpr::Case {
+                    operand: op,
+                    when_then: wt,
+                    else_expr: el,
+                })
+            }
+            HirExpr::Cast { expr: e, target } => Ok(MirExpr::Cast {
+                expr: Box::new(self.lower_select_expr_with_windows(
+                    e,
+                    cur_node,
+                    cur_cols,
+                    outer_scopes,
+                    windows,
+                )?),
+                target: *target,
+            }),
+            HirExpr::ScalarFunc { func, args } => {
+                let mut margs = Vec::with_capacity(args.len());
+                for a in args {
+                    margs.push(self.lower_select_expr_with_windows(
+                        a,
+                        cur_node,
+                        cur_cols,
+                        outer_scopes,
+                        windows,
+                    )?);
+                }
+                Ok(MirExpr::ScalarFunc {
+                    func: *func,
+                    args: margs,
+                })
+            }
+            other => self.lower_expr_with_subqueries(other, cur_node, cur_cols, outer_scopes),
+        }
+    }
+
+    fn lower_expr_with_subqueries(
+        &mut self,
+        expr: &HirExpr,
+        cur_node: &mut NodeId,
+        cur_cols: &mut Vec<ColId>,
+        outer_scopes: &[&[ColId]],
+    ) -> Result<MirExpr> {
+        match expr {
+            HirExpr::ColumnRef { depth, index, .. } => Ok(MirExpr::Col(self.resolve_col(
+                *depth,
+                *index,
+                cur_cols,
+                outer_scopes,
+            )?)),
+            HirExpr::Param { index } => Ok(MirExpr::Param { index: *index }),
+            HirExpr::Literal(v) => Ok(MirExpr::Literal(v.clone())),
+            HirExpr::Unary { op, expr } => Ok(MirExpr::Unary {
+                op: *op,
+                expr: Box::new(self.lower_expr_with_subqueries(
+                    expr,
+                    cur_node,
+                    cur_cols,
+                    outer_scopes,
+                )?),
+            }),
+            HirExpr::Binary { left, op, right } => Ok(MirExpr::Binary {
+                left: Box::new(self.lower_expr_with_subqueries(
+                    left,
+                    cur_node,
+                    cur_cols,
+                    outer_scopes,
+                )?),
+                op: *op,
+                right: Box::new(self.lower_expr_with_subqueries(
+                    right,
+                    cur_node,
+                    cur_cols,
+                    outer_scopes,
+                )?),
+            }),
+            HirExpr::IsNull(e) => Ok(MirExpr::IsNull(Box::new(self.lower_expr_with_subqueries(
+                e,
+                cur_node,
+                cur_cols,
+                outer_scopes,
+            )?))),
+            HirExpr::IsNotNull(e) => Ok(MirExpr::IsNotNull(Box::new(
+                self.lower_expr_with_subqueries(e, cur_node, cur_cols, outer_scopes)?,
+            ))),
+            HirExpr::Between {
+                expr,
+                low,
+                high,
+                negated,
+            } => Ok(MirExpr::Between {
+                expr: Box::new(self.lower_expr_with_subqueries(
+                    expr,
+                    cur_node,
+                    cur_cols,
+                    outer_scopes,
+                )?),
+                low: Box::new(self.lower_expr_with_subqueries(
+                    low,
+                    cur_node,
+                    cur_cols,
+                    outer_scopes,
+                )?),
+                high: Box::new(self.lower_expr_with_subqueries(
+                    high,
+                    cur_node,
+                    cur_cols,
+                    outer_scopes,
+                )?),
+                negated: *negated,
+            }),
+            HirExpr::InList {
+                expr,
+                list,
+                negated,
+            } => {
+                let me = self.lower_expr_with_subqueries(expr, cur_node, cur_cols, outer_scopes)?;
+                let mut mlist = Vec::with_capacity(list.len());
+                for item in list {
+                    mlist.push(self.lower_expr_with_subqueries(
+                        item,
+                        cur_node,
+                        cur_cols,
+                        outer_scopes,
+                    )?);
+                }
+                Ok(MirExpr::InList {
+                    expr: Box::new(me),
+                    list: mlist,
+                    negated: *negated,
+                })
+            }
+            HirExpr::Like {
+                expr,
+                pattern,
+                negated,
+                case_insensitive,
+            } => Ok(MirExpr::Like {
+                expr: Box::new(self.lower_expr_with_subqueries(
+                    expr,
+                    cur_node,
+                    cur_cols,
+                    outer_scopes,
+                )?),
+                pattern: Box::new(self.lower_expr_with_subqueries(
+                    pattern,
+                    cur_node,
+                    cur_cols,
+                    outer_scopes,
+                )?),
+                negated: *negated,
+                case_insensitive: *case_insensitive,
+            }),
+            HirExpr::Case {
+                operand,
+                when_then,
+                else_expr,
+            } => {
+                let op = operand
+                    .as_ref()
+                    .map(|o| {
+                        self.lower_expr_with_subqueries(o, cur_node, cur_cols, outer_scopes)
+                            .map(Box::new)
+                    })
+                    .transpose()?;
+                let mut wt = Vec::with_capacity(when_then.len());
+                for (w, t) in when_then {
+                    wt.push((
+                        self.lower_expr_with_subqueries(w, cur_node, cur_cols, outer_scopes)?,
+                        self.lower_expr_with_subqueries(t, cur_node, cur_cols, outer_scopes)?,
+                    ));
+                }
+                let el = else_expr
+                    .as_ref()
+                    .map(|e| {
+                        self.lower_expr_with_subqueries(e, cur_node, cur_cols, outer_scopes)
+                            .map(Box::new)
+                    })
+                    .transpose()?;
+                Ok(MirExpr::Case {
+                    operand: op,
+                    when_then: wt,
+                    else_expr: el,
+                })
+            }
+            HirExpr::Cast { expr, target } => Ok(MirExpr::Cast {
+                expr: Box::new(self.lower_expr_with_subqueries(
+                    expr,
+                    cur_node,
+                    cur_cols,
+                    outer_scopes,
+                )?),
+                target: *target,
+            }),
+            HirExpr::ScalarFunc { func, args } => {
+                let mut margs = Vec::with_capacity(args.len());
+                for a in args {
+                    margs.push(self.lower_expr_with_subqueries(
+                        a,
+                        cur_node,
+                        cur_cols,
+                        outer_scopes,
+                    )?);
+                }
+                Ok(MirExpr::ScalarFunc {
+                    func: *func,
+                    args: margs,
+                })
+            }
+            HirExpr::ScalarSubquery(sub) => {
+                let mut child_outers = outer_scopes.to_vec();
+                child_outers.push(cur_cols.as_slice());
+                let (inner_node, inner_cols) = self.lower_query_inner(sub, &child_outers)?;
+                let sub_col = inner_cols[0];
+                let sub_info = self.graph.col_info(sub_col).clone();
+                let out_col = self.graph.mint_col(
+                    format!("__subq_{}", sub_info.name),
+                    sub_info.data_type,
+                    true,
+                );
+                let corr = self.collect_outer_refs(inner_node, cur_cols);
+                *cur_node = self.graph.add_node(RelNode::Apply {
+                    outer: *cur_node,
+                    inner: inner_node,
+                    kind: ApplyKind::Single { out_col },
+                    correlated_cols: corr,
+                });
+                cur_cols.push(out_col);
+                Ok(MirExpr::Col(out_col))
+            }
+            HirExpr::Exists { subquery, negated } => {
+                let mut child_outers = outer_scopes.to_vec();
+                child_outers.push(cur_cols.as_slice());
+                let (inner_node, _) = self.lower_query_inner(subquery, &child_outers)?;
+                let out_col = self.graph.mint_col("__exists", DataType::Bool, false);
+                let corr = self.collect_outer_refs(inner_node, cur_cols);
+                *cur_node = self.graph.add_node(RelNode::Apply {
+                    outer: *cur_node,
+                    inner: inner_node,
+                    kind: ApplyKind::Mark {
+                        out_col,
+                        is_in: false,
+                        predicate: None,
+                    },
+                    correlated_cols: corr,
+                });
+                cur_cols.push(out_col);
+                if *negated {
+                    Ok(MirExpr::Unary {
+                        op: UnaryOp::Not,
+                        expr: Box::new(MirExpr::Col(out_col)),
+                    })
+                } else {
+                    Ok(MirExpr::Col(out_col))
+                }
+            }
+            HirExpr::InSubquery {
+                expr,
+                subquery,
+                negated,
+            } => {
+                let lhs_mir =
+                    self.lower_expr_with_subqueries(expr, cur_node, cur_cols, outer_scopes)?;
+                let mut child_outers = outer_scopes.to_vec();
+                child_outers.push(cur_cols.as_slice());
+                let (inner_node, inner_cols) = self.lower_query_inner(subquery, &child_outers)?;
+                let rhs_col = inner_cols[0];
+                let out_col = self.graph.mint_col("__in_mark", DataType::Bool, true);
+                let pred = MirExpr::Binary {
+                    left: Box::new(lhs_mir),
+                    op: BinaryOp::Eq,
+                    right: Box::new(MirExpr::Col(rhs_col)),
+                };
+                let mut corr = self.collect_outer_refs(inner_node, cur_cols);
+                // Include outer cols referenced by `lhs_mir` if needed? No: `predicate` is
+                // evaluated on the Mark join between outer & inner, so `corr` is strictly
+                // the inner subquery's correlation columns.
+                corr.sort();
+                corr.dedup();
+                *cur_node = self.graph.add_node(RelNode::Apply {
+                    outer: *cur_node,
+                    inner: inner_node,
+                    kind: ApplyKind::Mark {
+                        out_col,
+                        is_in: true,
+                        predicate: Some(pred),
+                    },
+                    correlated_cols: corr,
+                });
+                cur_cols.push(out_col);
+                if *negated {
+                    Ok(MirExpr::Unary {
+                        op: UnaryOp::Not,
+                        expr: Box::new(MirExpr::Col(out_col)),
+                    })
+                } else {
+                    Ok(MirExpr::Col(out_col))
+                }
+            }
+            HirExpr::Window(_) => Err(Error::SqlPlan(
+                "window functions are not allowed in this expression context".into(),
+            )),
+        }
+    }
+
+    fn lower_pure_expr(
+        &self,
+        expr: &HirExpr,
+        cur_cols: &[ColId],
+        outer_scopes: &[&[ColId]],
+    ) -> Result<MirExpr> {
+        match expr {
+            HirExpr::ColumnRef { depth, index, .. } => Ok(MirExpr::Col(self.resolve_col(
+                *depth,
+                *index,
+                cur_cols,
+                outer_scopes,
+            )?)),
+            HirExpr::Param { index } => Ok(MirExpr::Param { index: *index }),
+            HirExpr::Literal(v) => Ok(MirExpr::Literal(v.clone())),
+            HirExpr::Unary { op, expr } => Ok(MirExpr::Unary {
+                op: *op,
+                expr: Box::new(self.lower_pure_expr(expr, cur_cols, outer_scopes)?),
+            }),
+            HirExpr::Binary { left, op, right } => Ok(MirExpr::Binary {
+                left: Box::new(self.lower_pure_expr(left, cur_cols, outer_scopes)?),
+                op: *op,
+                right: Box::new(self.lower_pure_expr(right, cur_cols, outer_scopes)?),
+            }),
+            HirExpr::IsNull(e) => Ok(MirExpr::IsNull(Box::new(self.lower_pure_expr(
+                e,
+                cur_cols,
+                outer_scopes,
+            )?))),
+            HirExpr::IsNotNull(e) => Ok(MirExpr::IsNotNull(Box::new(self.lower_pure_expr(
+                e,
+                cur_cols,
+                outer_scopes,
+            )?))),
+            HirExpr::Between {
+                expr,
+                low,
+                high,
+                negated,
+            } => Ok(MirExpr::Between {
+                expr: Box::new(self.lower_pure_expr(expr, cur_cols, outer_scopes)?),
+                low: Box::new(self.lower_pure_expr(low, cur_cols, outer_scopes)?),
+                high: Box::new(self.lower_pure_expr(high, cur_cols, outer_scopes)?),
+                negated: *negated,
+            }),
+            HirExpr::InList {
+                expr,
+                list,
+                negated,
+            } => Ok(MirExpr::InList {
+                expr: Box::new(self.lower_pure_expr(expr, cur_cols, outer_scopes)?),
+                list: list
+                    .iter()
+                    .map(|e| self.lower_pure_expr(e, cur_cols, outer_scopes))
+                    .collect::<Result<Vec<_>>>()?,
+                negated: *negated,
+            }),
+            HirExpr::Like {
+                expr,
+                pattern,
+                negated,
+                case_insensitive,
+            } => Ok(MirExpr::Like {
+                expr: Box::new(self.lower_pure_expr(expr, cur_cols, outer_scopes)?),
+                pattern: Box::new(self.lower_pure_expr(pattern, cur_cols, outer_scopes)?),
+                negated: *negated,
+                case_insensitive: *case_insensitive,
+            }),
+            HirExpr::Case {
+                operand,
+                when_then,
+                else_expr,
+            } => Ok(MirExpr::Case {
+                operand: operand
+                    .as_ref()
+                    .map(|o| {
+                        self.lower_pure_expr(o, cur_cols, outer_scopes)
+                            .map(Box::new)
+                    })
+                    .transpose()?,
+                when_then: when_then
+                    .iter()
+                    .map(|(w, t)| {
+                        Ok((
+                            self.lower_pure_expr(w, cur_cols, outer_scopes)?,
+                            self.lower_pure_expr(t, cur_cols, outer_scopes)?,
+                        ))
+                    })
+                    .collect::<Result<Vec<_>>>()?,
+                else_expr: else_expr
+                    .as_ref()
+                    .map(|e| {
+                        self.lower_pure_expr(e, cur_cols, outer_scopes)
+                            .map(Box::new)
+                    })
+                    .transpose()?,
+            }),
+            HirExpr::Cast { expr, target } => Ok(MirExpr::Cast {
+                expr: Box::new(self.lower_pure_expr(expr, cur_cols, outer_scopes)?),
+                target: *target,
+            }),
+            HirExpr::ScalarFunc { func, args } => Ok(MirExpr::ScalarFunc {
+                func: *func,
+                args: args
+                    .iter()
+                    .map(|a| self.lower_pure_expr(a, cur_cols, outer_scopes))
+                    .collect::<Result<Vec<_>>>()?,
+            }),
+            HirExpr::ScalarSubquery(_) | HirExpr::Exists { .. } | HirExpr::InSubquery { .. } => {
+                Err(Error::SqlPlan(
+                    "subqueries are not supported in JOIN ON / VALUES expressions".into(),
+                ))
+            }
+            HirExpr::Window(_) => Err(Error::SqlPlan(
+                "window functions are not allowed in this expression context".into(),
+            )),
+        }
+    }
+
+    fn resolve_col(
+        &self,
+        depth: usize,
+        index: usize,
+        cur_cols: &[ColId],
+        outer_scopes: &[&[ColId]],
+    ) -> Result<ColId> {
+        if depth == 0 {
+            cur_cols.get(index).copied().ok_or_else(|| {
+                Error::SqlPlan(format!(
+                    "internal error: local col index {index} out of bounds"
+                ))
+            })
+        } else {
+            let scope_idx = outer_scopes.len().checked_sub(depth).ok_or_else(|| {
+                Error::SqlPlan(format!("internal error: outer depth {depth} out of bounds"))
+            })?;
+            outer_scopes[scope_idx].get(index).copied().ok_or_else(|| {
+                Error::SqlPlan(format!(
+                    "internal error: outer col index {index} (depth {depth}) out of bounds"
+                ))
+            })
+        }
+    }
+
+    /// Collect all `ColId`s in `outer_cols` that are referenced anywhere inside `inner_root`.
+    fn collect_outer_refs(&self, inner_root: NodeId, outer_cols: &[ColId]) -> Vec<ColId> {
+        let outer_set: BTreeSet<ColId> = outer_cols.iter().copied().collect();
+        let mut referenced = BTreeSet::new();
+        let mut visited = BTreeSet::new();
+        collect_subtree_col_refs(&self.graph, inner_root, &mut visited, &mut referenced);
+        let mut corr: Vec<ColId> = referenced.intersection(&outer_set).copied().collect();
+        corr.sort();
+        corr
+    }
+
+    fn mir_expr_nullable(&self, expr: &MirExpr) -> bool {
+        match expr {
+            MirExpr::Col(c) => self.graph.col_info(*c).nullable,
+            MirExpr::Literal(v) => matches!(v, Value::Null),
+            MirExpr::IsNull(_) | MirExpr::IsNotNull(_) => false,
+            _ => true,
+        }
+    }
+}
+
+pub(crate) fn collect_subtree_col_refs(
+    graph: &PlanGraph,
+    node_id: NodeId,
+    visited: &mut BTreeSet<NodeId>,
+    out: &mut BTreeSet<ColId>,
+) {
+    if !visited.insert(node_id) {
+        return;
+    }
+    match graph.node(node_id) {
+        RelNode::Scan { pushed_filters, .. } => {
+            for f in pushed_filters {
+                f.collect_cols(out);
+            }
+        }
+        RelNode::ViewScan { .. } | RelNode::Empty { .. } => {}
+        RelNode::Values { rows, .. } => {
+            for r in rows {
+                for e in r {
+                    e.collect_cols(out);
+                }
+            }
+        }
+        RelNode::Filter { input, predicates } => {
+            for p in predicates {
+                p.collect_cols(out);
+            }
+            collect_subtree_col_refs(graph, *input, visited, out);
+        }
+        RelNode::Project { input, exprs } => {
+            for (_, e) in exprs {
+                e.collect_cols(out);
+            }
+            collect_subtree_col_refs(graph, *input, visited, out);
+        }
+        RelNode::UnionAll { inputs, .. } => {
+            for &child in inputs {
+                collect_subtree_col_refs(graph, child, visited, out);
+            }
+        }
+        RelNode::Negate { input } | RelNode::Distinct { input } => {
+            collect_subtree_col_refs(graph, *input, visited, out);
+        }
+        RelNode::Join {
+            left,
+            right,
+            eq_keys,
+            residual,
+            ..
+        } => {
+            for k in eq_keys {
+                k.left.collect_cols(out);
+                k.right.collect_cols(out);
+            }
+            for r in residual {
+                r.collect_cols(out);
+            }
+            collect_subtree_col_refs(graph, *left, visited, out);
+            collect_subtree_col_refs(graph, *right, visited, out);
+        }
+        RelNode::Aggregate {
+            input,
+            group_by,
+            aggs,
+        } => {
+            for &g in group_by {
+                out.insert(g);
+            }
+            for (_, a) in aggs {
+                a.collect_cols(out);
+            }
+            collect_subtree_col_refs(graph, *input, visited, out);
+        }
+        RelNode::Window {
+            input,
+            partition_by,
+            order_by,
+            funcs,
+        } => {
+            for p in partition_by {
+                p.collect_cols(out);
+            }
+            for o in order_by {
+                o.collect_cols(out);
+            }
+            for (_, f) in funcs {
+                f.collect_cols(out);
+            }
+            collect_subtree_col_refs(graph, *input, visited, out);
+        }
+        RelNode::TopK {
+            input,
+            order_by,
+            limit,
+            offset,
+        } => {
+            for o in order_by {
+                o.collect_cols(out);
+            }
+            if let Some(l) = limit {
+                l.collect_cols(out);
+            }
+            if let Some(o) = offset {
+                o.collect_cols(out);
+            }
+            collect_subtree_col_refs(graph, *input, visited, out);
+        }
+        RelNode::Apply {
+            outer,
+            inner,
+            kind,
+            correlated_cols,
+        } => {
+            for &c in correlated_cols {
+                out.insert(c);
+            }
+            if let ApplyKind::Mark {
+                predicate: Some(p), ..
+            } = kind
+            {
+                p.collect_cols(out);
+            }
+            collect_subtree_col_refs(graph, *outer, visited, out);
+            collect_subtree_col_refs(graph, *inner, visited, out);
+        }
+    }
+}
+
+pub(crate) fn try_extract_join_eq_key(
+    pred: &MirExpr,
+    left_set: &BTreeSet<ColId>,
+    right_set: &BTreeSet<ColId>,
+) -> Option<JoinEqKey> {
+    let MirExpr::Binary { left, op, right } = pred else {
+        return None;
+    };
+    let null_safe = match op {
+        BinaryOp::Eq => false,
+        BinaryOp::IsNotDistinctFrom => true,
+        _ => return None,
+    };
+    let mut lrefs = BTreeSet::new();
+    let mut rrefs = BTreeSet::new();
+    left.collect_cols(&mut lrefs);
+    right.collect_cols(&mut rrefs);
+    if lrefs.is_empty() || rrefs.is_empty() {
+        return None;
+    }
+    let l_in_l = lrefs.iter().all(|c| left_set.contains(c));
+    let r_in_r = rrefs.iter().all(|c| right_set.contains(c));
+    if l_in_l && r_in_r {
+        return Some(JoinEqKey {
+            left: (**left).clone(),
+            right: (**right).clone(),
+            null_safe,
+        });
+    }
+    let l_in_r = lrefs.iter().all(|c| right_set.contains(c));
+    let r_in_l = rrefs.iter().all(|c| left_set.contains(c));
+    if l_in_r && r_in_l {
+        return Some(JoinEqKey {
+            left: (**right).clone(),
+            right: (**left).clone(),
+            null_safe,
+        });
+    }
+    None
+}
+
+fn split_hir_conjuncts<'a>(expr: &'a HirExpr, out: &mut Vec<&'a HirExpr>) {
+    if let HirExpr::Binary {
+        left,
+        op: BinaryOp::And,
+        right,
+    } = expr
+    {
+        split_hir_conjuncts(left, out);
+        split_hir_conjuncts(right, out);
+    } else {
+        out.push(expr);
+    }
+}

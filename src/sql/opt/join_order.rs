@@ -1,0 +1,779 @@
+//! Phase 3b: Cost-based join ordering (DPccp for <= 10 relations, greedy fallback for > 10)
+//! and HashJoin build-side orientation (smaller estimated input on right).
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::error::Result;
+use crate::sql::binder::JoinKind;
+use crate::sql::ir::lower::try_extract_join_eq_key;
+use crate::sql::ir::{ColId, JoinEqKey, MirExpr, NodeId, PlanGraph, PlanMeta, RelNode};
+use crate::sql::opt::stats::{TableStatsProvider, compute_meta, estimate_join_rows};
+
+const DPCCP_MAX_RELATIONS: usize = 10;
+
+/// Reorder connected `Inner`/`Cross` join trees using DPccp (<= 10 leaves) or greedy
+/// min-cardinality (> 10 leaves), and orient every `Inner`/`Cross` join so the smaller
+/// estimated side is on the right (build side of `HashJoin`).
+pub fn reorder_joins(graph: &mut PlanGraph, provider: &dyn TableStatsProvider) -> Result<bool> {
+    let meta = compute_meta(graph, provider)?;
+    let topo = graph.topological_order()?;
+    let mut visited_in_hypergraph: BTreeSet<NodeId> = BTreeSet::new();
+    let mut changed = false;
+
+    // Walk top-down so we find maximal connected Inner/Cross join roots first.
+    for id in topo.into_iter().rev() {
+        if visited_in_hypergraph.contains(&id) {
+            continue;
+        }
+        let RelNode::Join { kind, .. } = graph.node(id) else {
+            continue;
+        };
+        if !matches!(kind, JoinKind::Inner | JoinKind::Cross) {
+            continue;
+        }
+
+        // Collect the maximal inner/cross join hypergraph rooted at `id`.
+        let mut leaves: Vec<NodeId> = Vec::new();
+        let mut join_edges: Vec<JoinPred> = Vec::new();
+        let mut internal_joins: Vec<NodeId> = Vec::new();
+        collect_inner_hypergraph(
+            graph,
+            &meta,
+            id,
+            true,
+            &mut leaves,
+            &mut join_edges,
+            &mut internal_joins,
+        );
+        for &jn in &internal_joins {
+            visited_in_hypergraph.insert(jn);
+        }
+
+        if leaves.len() < 2 {
+            continue;
+        }
+
+        // Build leaf metadata: columns, est_rows, unique_keys.
+        let n = leaves.len();
+        let leaf_cols: Vec<BTreeSet<ColId>> = leaves
+            .iter()
+            .map(|&l| meta.output_schema[l.0 as usize].iter().copied().collect())
+            .collect();
+        let leaf_rows: Vec<f64> = leaves
+            .iter()
+            .map(|&l| meta.stats[l.0 as usize].est_rows)
+            .collect();
+        let leaf_ukeys: Vec<Vec<Vec<ColId>>> = leaves
+            .iter()
+            .map(|&l| meta.unique_keys[l.0 as usize].clone())
+            .collect();
+
+        // Map each ColId to its leaf index for fast predicate-to-subset bitmask resolution.
+        let mut col_to_leaf: BTreeMap<ColId, usize> = BTreeMap::new();
+        for (li, cols) in leaf_cols.iter().enumerate() {
+            for &c in cols {
+                col_to_leaf.insert(c, li);
+            }
+        }
+
+        let preds: Vec<IndexedPred> = join_edges
+            .into_iter()
+            .map(|jp| {
+                let mut mask = 0u64;
+                let mut refs = BTreeSet::new();
+                match &jp {
+                    JoinPred::Eq(k) => {
+                        k.left.collect_cols(&mut refs);
+                        k.right.collect_cols(&mut refs);
+                    }
+                    JoinPred::Residual(e) => {
+                        e.collect_cols(&mut refs);
+                    }
+                }
+                for c in refs {
+                    if let Some(&li) = col_to_leaf.get(&c)
+                        && li < 64
+                    {
+                        mask |= 1u64 << li;
+                    }
+                }
+                IndexedPred { pred: jp, mask }
+            })
+            .collect();
+
+        let best_tree = if n <= DPCCP_MAX_RELATIONS {
+            solve_dpccp(n, &leaf_rows, &leaf_cols, &leaf_ukeys, &preds)
+        } else {
+            solve_greedy(n, &leaf_rows, &leaf_cols, &leaf_ukeys, &preds)
+        };
+
+        let new_root = materialize_join_tree(
+            graph,
+            &best_tree,
+            &leaves,
+            &leaf_cols,
+            &preds,
+            &mut BTreeSet::new(),
+        );
+
+        if new_root != id {
+            if graph.root == id {
+                graph.root = new_root;
+            }
+            for nid in 0..graph.nodes.len() {
+                if nid != id.0 as usize && !visited_in_hypergraph.contains(&NodeId(nid as u32)) {
+                    graph.nodes[nid].replace_child(id, new_root);
+                }
+            }
+            // Also update any parent inside another outer/semi join that wasn't in this hypergraph.
+            for nid in 0..graph.nodes.len() {
+                if nid != id.0 as usize && nid != new_root.0 as usize {
+                    graph.nodes[nid].replace_child(id, new_root);
+                }
+            }
+            changed = true;
+        }
+    }
+
+    if changed {
+        graph.compact()?;
+    }
+    Ok(changed)
+}
+
+#[derive(Debug, Clone)]
+enum JoinPred {
+    Eq(JoinEqKey),
+    Residual(MirExpr),
+}
+
+#[derive(Debug, Clone)]
+struct IndexedPred {
+    pred: JoinPred,
+    mask: u64,
+}
+
+#[derive(Debug, Clone)]
+enum JoinPlanTree {
+    Leaf(usize),
+    Join {
+        left: Box<JoinPlanTree>,
+        right: Box<JoinPlanTree>,
+    },
+}
+
+fn collect_inner_hypergraph(
+    graph: &PlanGraph,
+    meta: &PlanMeta,
+    node_id: NodeId,
+    is_root: bool,
+    leaves: &mut Vec<NodeId>,
+    preds: &mut Vec<JoinPred>,
+    internal_joins: &mut Vec<NodeId>,
+) {
+    // Shared join nodes (`ref_count > 1`) act as reordering barriers unless it's the root.
+    if !is_root
+        && meta
+            .ref_counts
+            .get(node_id.0 as usize)
+            .copied()
+            .unwrap_or(1)
+            > 1
+    {
+        leaves.push(node_id);
+        return;
+    }
+    if let RelNode::Join {
+        left,
+        right,
+        kind: JoinKind::Inner | JoinKind::Cross,
+        eq_keys,
+        residual,
+        ..
+    } = graph.node(node_id)
+    {
+        internal_joins.push(node_id);
+        for k in eq_keys {
+            preds.push(JoinPred::Eq(k.clone()));
+        }
+        for r in residual {
+            preds.push(JoinPred::Residual(r.clone()));
+        }
+        collect_inner_hypergraph(graph, meta, *left, false, leaves, preds, internal_joins);
+        collect_inner_hypergraph(graph, meta, *right, false, leaves, preds, internal_joins);
+    } else {
+        leaves.push(node_id);
+    }
+}
+
+#[derive(Clone)]
+struct DpEntry {
+    tree: JoinPlanTree,
+    est_rows: f64,
+    cost: f64,
+}
+
+/// Exact DPccp join ordering for `n <= 10` relations using connected-subgraph bitmask enumeration.
+fn solve_dpccp(
+    n: usize,
+    leaf_rows: &[f64],
+    leaf_cols: &[BTreeSet<ColId>],
+    leaf_ukeys: &[Vec<Vec<ColId>>],
+    preds: &[IndexedPred],
+) -> JoinPlanTree {
+    // Build adjacency bitmasks for connected components (using predicates connecting 2+ leaves).
+    let mut adj = vec![0u32; n];
+    for p in preds {
+        let m = p.mask as u32;
+        if m.count_ones() >= 2 {
+            for (i, slot) in adj.iter_mut().enumerate().take(n) {
+                if (m & (1u32 << i)) != 0 {
+                    *slot |= m & !(1u32 << i);
+                }
+            }
+        }
+    }
+
+    // Partition into connected components so disconnected subgraphs only cross-join at the end.
+    let mut comp_masks: Vec<u32> = Vec::new();
+    let mut seen = 0u32;
+    for start in 0..n {
+        if (seen & (1u32 << start)) != 0 {
+            continue;
+        }
+        let mut comp = 0u32;
+        let mut stack = vec![start];
+        while let Some(u) = stack.pop() {
+            if (comp & (1u32 << u)) != 0 {
+                continue;
+            }
+            comp |= 1u32 << u;
+            let mut nb = adj[u] & !comp;
+            while nb != 0 {
+                let v = nb.trailing_zeros() as usize;
+                nb &= nb - 1;
+                stack.push(v);
+            }
+        }
+        seen |= comp;
+        comp_masks.push(comp);
+    }
+
+    let mut dp: Vec<Option<DpEntry>> = vec![None; 1usize << n];
+    for i in 0..n {
+        dp[1usize << i] = Some(DpEntry {
+            tree: JoinPlanTree::Leaf(i),
+            est_rows: leaf_rows[i],
+            cost: 0.0,
+        });
+    }
+
+    // Enumerate connected subgraphs (csg) and their connected complements (cmp) per DPccp.
+    for &comp in &comp_masks {
+        let mut csg_list = Vec::new();
+        enumerate_csg(n, comp, &adj, &mut csg_list);
+        csg_list.sort_by_key(|m| m.count_ones());
+
+        for s1 in csg_list {
+            let mut cmps = Vec::new();
+            enumerate_cmp(n, s1, comp, &adj, &mut cmps);
+            for s2 in cmps {
+                let (Some(e1), Some(e2)) = (&dp[s1 as usize], &dp[s2 as usize]) else {
+                    continue;
+                };
+                let cand =
+                    combine_dp_entries(s1 as u64, e1, s2 as u64, e2, leaf_cols, leaf_ukeys, preds);
+                let union_mask = (s1 | s2) as usize;
+                let replace = dp[union_mask]
+                    .as_ref()
+                    .is_none_or(|prev| cand.cost < prev.cost);
+                if replace {
+                    dp[union_mask] = Some(cand);
+                }
+            }
+        }
+    }
+
+    // Combine disconnected components (if any) greedily by lowest output cardinality.
+    let mut comp_entries: Vec<(u64, DpEntry)> = comp_masks
+        .into_iter()
+        .map(|m| (m as u64, dp[m as usize].clone().unwrap()))
+        .collect();
+    while comp_entries.len() > 1 {
+        comp_entries.sort_by(|a, b| a.1.est_rows.total_cmp(&b.1.est_rows));
+        let (m1, e1) = comp_entries.remove(0);
+        let (m2, e2) = comp_entries.remove(0);
+        let merged = combine_dp_entries(m1, &e1, m2, &e2, leaf_cols, leaf_ukeys, preds);
+        comp_entries.push((m1 | m2, merged));
+    }
+
+    comp_entries.pop().unwrap().1.tree
+}
+
+fn neighborhood(s: u32, excl: u32, adj: &[u32]) -> u32 {
+    let mut nb = 0u32;
+    let mut m = s;
+    while m != 0 {
+        let i = m.trailing_zeros() as usize;
+        m &= m - 1;
+        nb |= adj[i];
+    }
+    nb & !excl
+}
+
+fn enumerate_csg(n: usize, comp: u32, adj: &[u32], out: &mut Vec<u32>) {
+    for i in (0..n).rev() {
+        let bit = 1u32 << i;
+        if (comp & bit) == 0 {
+            continue;
+        }
+        out.push(bit);
+        let b_i = (bit - 1) | bit; // {0..=i}
+        let excl = b_i | !comp;
+        enumerate_csg_rec(bit, excl, adj, out);
+    }
+}
+
+fn enumerate_csg_rec(s: u32, excl: u32, adj: &[u32], out: &mut Vec<u32>) {
+    let n_set = neighborhood(s, excl, adj);
+    if n_set == 0 {
+        return;
+    }
+    // Iterate non-empty subsets of `n_set`.
+    let mut sub = n_set;
+    let mut subs = Vec::new();
+    while sub != 0 {
+        subs.push(sub);
+        sub = (sub - 1) & n_set;
+    }
+    subs.reverse();
+    for s_add in &subs {
+        out.push(s | *s_add);
+    }
+    let next_excl = excl | n_set;
+    for s_add in subs {
+        enumerate_csg_rec(s | s_add, next_excl, adj, out);
+    }
+}
+
+fn enumerate_cmp(n: usize, s1: u32, comp: u32, adj: &[u32], out: &mut Vec<u32>) {
+    let min_v = s1.trailing_zeros() as usize;
+    let b_min = (1u32 << (min_v + 1)) - 1; // {0..=min_v}
+    let x = b_min | s1 | !comp;
+    let n_set = neighborhood(s1, x, adj);
+    for i in (0..n).rev() {
+        let bit = 1u32 << i;
+        if (n_set & bit) == 0 {
+            continue;
+        }
+        out.push(bit);
+        let b_i = (bit - 1) | bit;
+        let excl = x | b_i;
+        enumerate_csg_rec(bit, excl, adj, out);
+    }
+}
+
+/// Greedy min-cardinality join ordering fallback for > 10 relations.
+fn solve_greedy(
+    n: usize,
+    leaf_rows: &[f64],
+    leaf_cols: &[BTreeSet<ColId>],
+    leaf_ukeys: &[Vec<Vec<ColId>>],
+    preds: &[IndexedPred],
+) -> JoinPlanTree {
+    let mut active: Vec<(u64, DpEntry)> = (0..n)
+        .map(|i| {
+            let mask = if i < 64 { 1u64 << i } else { 0 };
+            (
+                mask,
+                DpEntry {
+                    tree: JoinPlanTree::Leaf(i),
+                    est_rows: leaf_rows[i],
+                    cost: 0.0,
+                },
+            )
+        })
+        .collect();
+
+    while active.len() > 1 {
+        let mut best_pair: Option<(usize, usize, DpEntry)> = None;
+        for i in 0..active.len() {
+            for j in (i + 1)..active.len() {
+                let cand = combine_dp_entries(
+                    active[i].0,
+                    &active[i].1,
+                    active[j].0,
+                    &active[j].1,
+                    leaf_cols,
+                    leaf_ukeys,
+                    preds,
+                );
+                let better = best_pair
+                    .as_ref()
+                    .is_none_or(|(_, _, prev)| cand.cost < prev.cost);
+                if better {
+                    best_pair = Some((i, j, cand));
+                }
+            }
+        }
+        let (i, j, merged) = best_pair.unwrap();
+        let m_j = active.remove(j).0;
+        let m_i = active.remove(i).0;
+        active.push((m_i | m_j, merged));
+    }
+
+    active.pop().unwrap().1.tree
+}
+
+fn combine_dp_entries(
+    m1: u64,
+    e1: &DpEntry,
+    m2: u64,
+    e2: &DpEntry,
+    leaf_cols: &[BTreeSet<ColId>],
+    leaf_ukeys: &[Vec<Vec<ColId>>],
+    preds: &[IndexedPred],
+) -> DpEntry {
+    let union = m1 | m2;
+    let mut eq_count = 0usize;
+    let mut residuals = Vec::new();
+    let mut l_eq_cols = BTreeSet::new();
+    let mut r_eq_cols = BTreeSet::new();
+
+    for p in preds {
+        if p.mask != 0 && (p.mask & union) == p.mask && (p.mask & m1) != 0 && (p.mask & m2) != 0 {
+            match &p.pred {
+                JoinPred::Eq(k) => {
+                    eq_count += 1;
+                    if let MirExpr::Col(c) = k.left {
+                        if mask_has_col(m1, c, leaf_cols) {
+                            l_eq_cols.insert(c);
+                        } else {
+                            r_eq_cols.insert(c);
+                        }
+                    }
+                    if let MirExpr::Col(c) = k.right {
+                        if mask_has_col(m1, c, leaf_cols) {
+                            l_eq_cols.insert(c);
+                        } else {
+                            r_eq_cols.insert(c);
+                        }
+                    }
+                }
+                JoinPred::Residual(e) => residuals.push(e.clone()),
+            }
+        }
+    }
+
+    let l_unique = mask_is_unique_on(m1, &l_eq_cols, leaf_ukeys);
+    let r_unique = mask_is_unique_on(m2, &r_eq_cols, leaf_ukeys);
+
+    let est_rows = estimate_join_rows(
+        e1.est_rows,
+        e2.est_rows,
+        eq_count,
+        &residuals,
+        l_unique,
+        r_unique,
+    );
+
+    // Orient smaller estimated side on the right (build side of HashJoin).
+    let (left_e, right_e) = if e1.est_rows >= e2.est_rows {
+        (e1, e2)
+    } else {
+        (e2, e1)
+    };
+
+    // HashJoin cost model: build_cost (2.0 * |R|) + probe_cost (1.0 * |L|) + output + cross penalty.
+    let cross_penalty = if eq_count == 0 {
+        10.0 * (left_e.est_rows * right_e.est_rows)
+    } else {
+        0.0
+    };
+    let step_cost = 2.0 * right_e.est_rows + left_e.est_rows + est_rows + cross_penalty;
+    let total_cost = left_e.cost + right_e.cost + step_cost;
+
+    DpEntry {
+        tree: JoinPlanTree::Join {
+            left: Box::new(left_e.tree.clone()),
+            right: Box::new(right_e.tree.clone()),
+        },
+        est_rows,
+        cost: total_cost,
+    }
+}
+
+fn mask_has_col(mask: u64, col: ColId, leaf_cols: &[BTreeSet<ColId>]) -> bool {
+    let mut m = mask;
+    while m != 0 {
+        let i = m.trailing_zeros() as usize;
+        m &= m - 1;
+        if leaf_cols.get(i).is_some_and(|s| s.contains(&col)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn mask_is_unique_on(mask: u64, eq_cols: &BTreeSet<ColId>, leaf_ukeys: &[Vec<Vec<ColId>>]) -> bool {
+    if mask.count_ones() != 1 || eq_cols.is_empty() {
+        return false;
+    }
+    let idx = mask.trailing_zeros() as usize;
+    leaf_ukeys.get(idx).is_some_and(|uks| {
+        uks.iter()
+            .any(|uk| !uk.is_empty() && uk.iter().all(|c| eq_cols.contains(c)))
+    })
+}
+
+fn materialize_join_tree(
+    graph: &mut PlanGraph,
+    tree: &JoinPlanTree,
+    leaves: &[NodeId],
+    leaf_cols: &[BTreeSet<ColId>],
+    preds: &[IndexedPred],
+    consumed_preds: &mut BTreeSet<usize>,
+) -> NodeId {
+    match tree {
+        JoinPlanTree::Leaf(i) => leaves[*i],
+        JoinPlanTree::Join { left, right } => {
+            let l_node =
+                materialize_join_tree(graph, left, leaves, leaf_cols, preds, consumed_preds);
+            let r_node =
+                materialize_join_tree(graph, right, leaves, leaf_cols, preds, consumed_preds);
+
+            let l_cols = collect_tree_cols(left, leaf_cols);
+            let r_cols = collect_tree_cols(right, leaf_cols);
+            let mut both_cols = l_cols.clone();
+            both_cols.extend(&r_cols);
+
+            let mut eq_keys = Vec::new();
+            let mut residual = Vec::new();
+
+            for (idx, p) in preds.iter().enumerate() {
+                if consumed_preds.contains(&idx) {
+                    continue;
+                }
+                let mut refs = BTreeSet::new();
+                match &p.pred {
+                    JoinPred::Eq(k) => {
+                        k.left.collect_cols(&mut refs);
+                        k.right.collect_cols(&mut refs);
+                    }
+                    JoinPred::Residual(e) => {
+                        e.collect_cols(&mut refs);
+                    }
+                }
+                if !refs.iter().all(|c| both_cols.contains(c)) {
+                    continue;
+                }
+                consumed_preds.insert(idx);
+                match &p.pred {
+                    JoinPred::Eq(k) => {
+                        let mut k_l = BTreeSet::new();
+                        let mut k_r = BTreeSet::new();
+                        k.left.collect_cols(&mut k_l);
+                        k.right.collect_cols(&mut k_r);
+                        let kl_in_l = k_l.iter().all(|c| l_cols.contains(c));
+                        let kr_in_r = k_r.iter().all(|c| r_cols.contains(c));
+                        let kl_in_r = k_l.iter().all(|c| r_cols.contains(c));
+                        let kr_in_l = k_r.iter().all(|c| l_cols.contains(c));
+                        if kl_in_l && kr_in_r {
+                            eq_keys.push(k.clone());
+                        } else if kl_in_r && kr_in_l {
+                            eq_keys.push(JoinEqKey {
+                                left: k.right.clone(),
+                                right: k.left.clone(),
+                                null_safe: k.null_safe,
+                            });
+                        } else {
+                            // Predicate spans multiple leaves on one side after reordering:
+                            // keep as residual equality.
+                            residual.push(MirExpr::Binary {
+                                left: Box::new(k.left.clone()),
+                                op: if k.null_safe {
+                                    crate::sql::expr::BinaryOp::IsNotDistinctFrom
+                                } else {
+                                    crate::sql::expr::BinaryOp::Eq
+                                },
+                                right: Box::new(k.right.clone()),
+                            });
+                        }
+                    }
+                    JoinPred::Residual(e) => {
+                        if let Some(key) = try_extract_join_eq_key(e, &l_cols, &r_cols) {
+                            eq_keys.push(key);
+                        } else {
+                            residual.push(e.clone());
+                        }
+                    }
+                }
+            }
+
+            let kind = if eq_keys.is_empty() && residual.is_empty() {
+                JoinKind::Cross
+            } else {
+                JoinKind::Inner
+            };
+
+            graph.add_node(RelNode::Join {
+                left: l_node,
+                right: r_node,
+                kind,
+                mark_col: None,
+                eq_keys,
+                residual,
+            })
+        }
+    }
+}
+
+fn collect_tree_cols(tree: &JoinPlanTree, leaf_cols: &[BTreeSet<ColId>]) -> BTreeSet<ColId> {
+    match tree {
+        JoinPlanTree::Leaf(i) => leaf_cols[*i].clone(),
+        JoinPlanTree::Join { left, right } => {
+            let mut out = collect_tree_cols(left, leaf_cols);
+            out.extend(collect_tree_cols(right, leaf_cols));
+            out
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sql::ir::TableColRef;
+    use crate::sql::ir::validate::validate;
+    use crate::sql::opt::stats::{StaticStatsProvider, TableStats};
+    use crate::types::{DataType, TableId};
+
+    fn add_table(
+        g: &mut PlanGraph,
+        provider: &mut StaticStatsProvider,
+        tid: u32,
+        name: &str,
+        est_rows: f64,
+    ) -> (NodeId, ColId) {
+        let c = g.mint_col(format!("{name}_k"), DataType::Int64, false);
+        provider.tables.insert(
+            TableId(tid),
+            TableStats {
+                est_rows,
+                avg_row_bytes: 16,
+                indexes: vec![],
+                col_types: vec![DataType::Int64],
+                col_nullable: vec![false],
+            },
+        );
+        let n = g.add_node(RelNode::Scan {
+            table_id: TableId(tid),
+            table_name: name.into(),
+            schema_version: 1,
+            cols: vec![(TableColRef::User(0), c)],
+            row_id_range: None,
+            pushed_filters: vec![],
+            index_hint: None,
+        });
+        (n, c)
+    }
+
+    #[test]
+    fn dpccp_reorders_star_join_and_orients_smaller_side_right() {
+        let mut g = PlanGraph::new();
+        let mut provider = StaticStatsProvider::default();
+        let (big, bk) = add_table(&mut g, &mut provider, 1, "big", 100_000.0);
+        let (med, mk) = add_table(&mut g, &mut provider, 2, "med", 1_000.0);
+        let (small, sk) = add_table(&mut g, &mut provider, 3, "small", 10.0);
+
+        // Start with bad order: (big ⋈ med) ⋈ small
+        let j1 = g.add_node(RelNode::Join {
+            left: big,
+            right: med,
+            kind: JoinKind::Inner,
+            mark_col: None,
+            eq_keys: vec![JoinEqKey {
+                left: MirExpr::Col(bk),
+                right: MirExpr::Col(mk),
+                null_safe: false,
+            }],
+            residual: vec![],
+        });
+        let j2 = g.add_node(RelNode::Join {
+            left: j1,
+            right: small,
+            kind: JoinKind::Inner,
+            mark_col: None,
+            eq_keys: vec![JoinEqKey {
+                left: MirExpr::Col(bk),
+                right: MirExpr::Col(sk),
+                null_safe: false,
+            }],
+            residual: vec![],
+        });
+        g.root = j2;
+        g.output_cols = vec![bk, mk, sk];
+
+        assert!(reorder_joins(&mut g, &provider).unwrap());
+        validate(&g, false).unwrap();
+
+        // Check that `big` joins `small` first (or smaller build side is on right of every join)
+        let meta = compute_meta(&g, &provider).unwrap();
+        for node in &g.nodes {
+            if let RelNode::Join { left, right, .. } = node {
+                let l_est = meta.stats[left.0 as usize].est_rows;
+                let r_est = meta.stats[right.0 as usize].est_rows;
+                assert!(
+                    r_est <= l_est,
+                    "build side (right={r_est}) should be <= probe side (left={l_est})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn greedy_fallback_handles_twelve_way_chain_join_without_cross_products() {
+        let mut g = PlanGraph::new();
+        let mut provider = StaticStatsProvider::default();
+        let mut nodes = Vec::new();
+        let mut cols = Vec::new();
+        for i in 0..12u32 {
+            let (n, c) = add_table(
+                &mut g,
+                &mut provider,
+                i + 1,
+                &format!("t{i}"),
+                ((i + 1) * 50) as f64,
+            );
+            nodes.push(n);
+            cols.push(c);
+        }
+
+        let mut cur = nodes[0];
+        for i in 1..12 {
+            cur = g.add_node(RelNode::Join {
+                left: cur,
+                right: nodes[i],
+                kind: JoinKind::Inner,
+                mark_col: None,
+                eq_keys: vec![JoinEqKey {
+                    left: MirExpr::Col(cols[i - 1]),
+                    right: MirExpr::Col(cols[i]),
+                    null_safe: false,
+                }],
+                residual: vec![],
+            });
+        }
+        g.root = cur;
+        g.output_cols = vec![cols[0], cols[11]];
+
+        assert!(reorder_joins(&mut g, &provider).unwrap());
+        validate(&g, false).unwrap();
+        // Zero cross products in a connected chain!
+        for node in &g.nodes {
+            if let RelNode::Join { kind, eq_keys, .. } = node {
+                assert_eq!(*kind, JoinKind::Inner);
+                assert!(!eq_keys.is_empty());
+            }
+        }
+    }
+}

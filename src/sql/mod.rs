@@ -6,7 +6,9 @@
 pub mod binder;
 pub mod executor;
 pub mod expr;
+pub mod ir;
 pub mod join;
+pub mod opt;
 pub mod planner;
 pub mod types;
 pub mod views;
@@ -17,7 +19,7 @@ use crate::db::{Database, OwnedTransaction};
 use crate::error::{Error, Result};
 use crate::sql::binder::{parse_and_bind, parse_sql_statements};
 use crate::sql::executor::{execute_plan, prepared_view};
-use crate::sql::planner::{PreparedStatement, plan_statement};
+use crate::sql::planner::{PreparedStatement, plan_statement, plan_statement_unoptimized};
 use crate::sql::types::{ColumnMeta, format_value};
 use crate::types::Value;
 
@@ -90,10 +92,19 @@ impl SqlSession {
         Ok(results)
     }
 
-    /// Parse, bind, and plan a SQL statement once for repeated zero-replan execution.
+    /// Parse, bind, optimize, and plan a SQL statement once for repeated zero-replan execution.
     pub fn prepare(&self, sql: &str) -> Result<PreparedStatement> {
         let bound = parse_and_bind(&self.db, sql)?;
-        let mut statement = plan_statement(bound)?;
+        let mut statement = plan_statement(&self.db, bound)?;
+        statement.database = Some(Arc::downgrade(&self.db));
+        Ok(statement)
+    }
+
+    /// Parse, bind, and plan a SQL statement using only decorrelation (no rewrite/join-order
+    /// optimizations), for equivalence testing against [`Self::prepare`].
+    pub fn prepare_unoptimized(&self, sql: &str) -> Result<PreparedStatement> {
+        let bound = parse_and_bind(&self.db, sql)?;
+        let mut statement = plan_statement_unoptimized(&self.db, bound)?;
         statement.database = Some(Arc::downgrade(&self.db));
         Ok(statement)
     }

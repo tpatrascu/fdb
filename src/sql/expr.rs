@@ -33,6 +33,8 @@ pub enum BinaryOp {
     Le,
     Gt,
     Ge,
+    IsDistinctFrom,
+    IsNotDistinctFrom,
     And,
     Or,
     Concat,
@@ -124,6 +126,8 @@ impl BoundExpr {
                 | BinaryOp::Le
                 | BinaryOp::Gt
                 | BinaryOp::Ge
+                | BinaryOp::IsDistinctFrom
+                | BinaryOp::IsNotDistinctFrom
                 | BinaryOp::And
                 | BinaryOp::Or => Some(DataType::Bool),
                 BinaryOp::Concat => Some(DataType::VarChar),
@@ -354,6 +358,8 @@ impl fmt::Display for BoundExpr {
                     BinaryOp::Le => "<=",
                     BinaryOp::Gt => ">",
                     BinaryOp::Ge => ">=",
+                    BinaryOp::IsDistinctFrom => "IS DISTINCT FROM",
+                    BinaryOp::IsNotDistinctFrom => "IS NOT DISTINCT FROM",
                     BinaryOp::And => "AND",
                     BinaryOp::Or => "OR",
                     BinaryOp::Concat => "||",
@@ -497,6 +503,20 @@ pub fn eval_expr(expr: &BoundExpr, row: &[Value], params: &[Value]) -> Result<Va
                 let lv = eval_expr(left, row, params)?;
                 let rv = eval_expr(right, row, params)?;
                 eval_arith(&lv, *op, &rv)
+            }
+            BinaryOp::IsDistinctFrom | BinaryOp::IsNotDistinctFrom => {
+                let lv = eval_expr(left, row, params)?;
+                let rv = eval_expr(right, row, params)?;
+                let eq = match (&lv, &rv) {
+                    (Value::Null, Value::Null) => true,
+                    (Value::Null, _) | (_, Value::Null) => false,
+                    _ => matches!(sql_compare(&lv, &rv)?, Some(Ordering::Equal)),
+                };
+                Ok(Value::Bool(if matches!(op, BinaryOp::IsDistinctFrom) {
+                    !eq
+                } else {
+                    eq
+                }))
             }
             BinaryOp::Eq
             | BinaryOp::Ne
