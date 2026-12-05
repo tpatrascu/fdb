@@ -16,7 +16,7 @@ use arrow_schema::SchemaRef;
 use arrow_select::take;
 
 use crate::error::{Error, Result};
-use crate::exec::batch::{ExecBatch, extract_value_at, value_to_array};
+use crate::exec::batch::{ExecBatch, compact_sparse_byte_view_record_batch, value_to_array};
 use crate::exec::pipeline::agg::encode_columnar_sort_key;
 use crate::exec::pipeline::join::concat_record_batches;
 use crate::exec::pipeline::sort::{SortKeySpec, compare_sort_values};
@@ -25,7 +25,7 @@ use crate::exec::pipeline::{ExecContext, PipelineSink};
 use crate::exec::vec_expr::{ColumnarValue, VecExpr};
 use crate::sql::binder::{WindowFrameBoundSpec, WindowFrameSpec, WindowFrameUnits, WindowFuncKind};
 use crate::sql::expr::sql_compare;
-use crate::sql::types::coerce_value;
+use crate::sql::types::{ColumnReader, coerce_value};
 use crate::types::{DataType, Value};
 
 /// Compiled vectorized window function specification.
@@ -83,7 +83,7 @@ impl PipelineSink for WindowSink {
         _ctx: &ExecContext<'_>,
     ) -> Result<bool> {
         if !batch.is_empty() {
-            local.push(batch.batch);
+            local.push(compact_sparse_byte_view_record_batch(batch.batch)?);
         }
         Ok(true)
     }
@@ -598,20 +598,21 @@ fn eval_lag_lead(
     };
 
     // Fast path when no default argument is supplied: single Arrow `take` with nullable UInt32Array!
-    if default_arr.is_none() {
+    let Some(default_arr) = default_arr else {
         let idx = UInt32Array::from(target_idx);
         return Ok(take::take(val_arr.as_ref(), &idx, None)?);
-    }
+    };
 
-    let def_arr = default_arr.unwrap();
+    let values = ColumnReader::from_array(val_arr.as_ref())?;
+    let defaults = ColumnReader::from_array(default_arr.as_ref())?;
     let mut vals = Vec::with_capacity(n);
     for i in 0..n {
         if offset_is_null[i] {
             vals.push(Value::Null);
         } else if let Some(tp) = target_idx[i] {
-            vals.push(extract_value_at(val_arr.as_ref(), tp as usize)?);
+            vals.push(values.get(tp as usize));
         } else {
-            vals.push(extract_value_at(def_arr.as_ref(), i)?);
+            vals.push(defaults.get(i));
         }
     }
     values_to_typed_array(&vals, wf.output_type)

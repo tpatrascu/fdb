@@ -53,7 +53,7 @@ flowchart LR
     TAKE --> OUT["ArrowZSetBatch { RecordBatch, Int64Array }"]
 ```
 
-Differences borrow the configured leaf chunk size from `DbConfig::scan` and read overflow payloads only for rows with nonzero delta weights. While extraction is active, its starting timestamp protects the remaining history from reclamation. Historical snapshots similarly protect their requested timestamp until extraction finishes.
+Differences use `cursor_chunk_leaves` from `DbConfig::exec` and read overflow payloads only for rows with nonzero delta weights. While extraction is active, its starting timestamp protects the remaining history from reclamation. Historical snapshots similarly protect their requested timestamp until extraction finishes.
 
 This satisfies the fundamental snapshot-diff invariant (verified in [`tests/mvcc_tests.rs`](../tests/mvcc_tests.rs)):
 

@@ -7,7 +7,6 @@ use arrow_array::{
     Array, BinaryViewArray, BooleanArray, Float32Array, Float64Array, Int32Array, Int64Array,
     RecordBatch, StringViewArray, TimestampMicrosecondArray, UInt64Array,
 };
-use arrow_schema::{DataType as ArrowDataType, TimeUnit};
 use sqlparser::ast;
 
 use crate::error::{Error, Result};
@@ -618,7 +617,7 @@ pub fn format_value(v: &Value) -> String {
 }
 
 /// Downcasted Arrow column accessor to extract rows from a `RecordBatch` without per-cell downcasting.
-enum ColumnReader<'a> {
+pub(crate) enum ColumnReader<'a> {
     Bool(&'a BooleanArray),
     Int32(&'a Int32Array),
     Int64(&'a Int64Array),
@@ -631,27 +630,26 @@ enum ColumnReader<'a> {
 }
 
 impl<'a> ColumnReader<'a> {
-    fn from_array(arr: &'a dyn Array) -> Result<Self> {
-        match arr.data_type() {
-            ArrowDataType::Boolean => Ok(Self::Bool(arr.as_any().downcast_ref().unwrap())),
-            ArrowDataType::Int32 => Ok(Self::Int32(arr.as_any().downcast_ref().unwrap())),
-            ArrowDataType::Int64 => Ok(Self::Int64(arr.as_any().downcast_ref().unwrap())),
-            ArrowDataType::UInt64 => Ok(Self::UInt64(arr.as_any().downcast_ref().unwrap())),
-            ArrowDataType::Float32 => Ok(Self::Float32(arr.as_any().downcast_ref().unwrap())),
-            ArrowDataType::Float64 => Ok(Self::Float64(arr.as_any().downcast_ref().unwrap())),
-            ArrowDataType::Timestamp(TimeUnit::Microsecond, None) => {
-                Ok(Self::Timestamp(arr.as_any().downcast_ref().unwrap()))
-            }
-            ArrowDataType::Utf8View => Ok(Self::VarChar(arr.as_any().downcast_ref().unwrap())),
-            ArrowDataType::BinaryView => Ok(Self::VarBytes(arr.as_any().downcast_ref().unwrap())),
-            other => Err(Error::Unsupported(format!(
-                "unsupported Arrow column type in SQL scan: {other}"
+    pub(crate) fn from_array(arr: &'a dyn Array) -> Result<Self> {
+        match DataType::from_arrow_type(arr.data_type()) {
+            Some(DataType::Bool) => Ok(Self::Bool(arr.as_any().downcast_ref().unwrap())),
+            Some(DataType::Int32) => Ok(Self::Int32(arr.as_any().downcast_ref().unwrap())),
+            Some(DataType::Int64) => Ok(Self::Int64(arr.as_any().downcast_ref().unwrap())),
+            Some(DataType::UInt64) => Ok(Self::UInt64(arr.as_any().downcast_ref().unwrap())),
+            Some(DataType::Float32) => Ok(Self::Float32(arr.as_any().downcast_ref().unwrap())),
+            Some(DataType::Float64) => Ok(Self::Float64(arr.as_any().downcast_ref().unwrap())),
+            Some(DataType::Timestamp) => Ok(Self::Timestamp(arr.as_any().downcast_ref().unwrap())),
+            Some(DataType::VarChar) => Ok(Self::VarChar(arr.as_any().downcast_ref().unwrap())),
+            Some(DataType::VarBytes) => Ok(Self::VarBytes(arr.as_any().downcast_ref().unwrap())),
+            None => Err(Error::Unsupported(format!(
+                "unsupported Arrow column type in SQL scan: {}",
+                arr.data_type()
             ))),
         }
     }
 
     #[inline]
-    fn get(&self, row: usize) -> Value {
+    pub(crate) fn get(&self, row: usize) -> Value {
         match self {
             Self::Bool(a) => {
                 if a.is_null(row) {

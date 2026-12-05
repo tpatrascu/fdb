@@ -340,7 +340,10 @@ fn transaction_pax_cursors_keep_the_range_projection_and_snapshot() {
         .pax_cursor(tid, range.clone(), Some(&[1]), true, false)
         .unwrap();
     let mut coalesced_cursor = owned
-        .pax_cursor(tid, range, Some(&[1]), true, false)
+        .pax_cursor(tid, range.clone(), Some(&[1]), true, false)
+        .unwrap();
+    let mut count_cursor = borrowed
+        .pax_cursor(tid, range, Some(&[]), false, false)
         .unwrap();
 
     let read = |batch: RecordBatch| -> Vec<_> {
@@ -390,7 +393,13 @@ fn transaction_pax_cursors_keep_the_range_projection_and_snapshot() {
     let expected: Vec<_> = (4..155).map(|i| (ids[i].0, text(i as i64))).collect();
     assert_eq!(leaf_rows, expected);
     assert_eq!(coalesced_rows, expected);
-    drop((leaf_cursor, coalesced_cursor));
+    let mut chunk_sizes = Vec::new();
+    while let Some(batch) = count_cursor.next_batch().unwrap() {
+        assert_eq!(batch.num_columns(), 0);
+        chunk_sizes.push(batch.num_rows());
+    }
+    assert_eq!(chunk_sizes, [17, 17, 17, 17, 17, 17, 17, 17, 15]);
+    drop((leaf_cursor, coalesced_cursor, count_cursor));
     drop((borrowed, owned));
     drop(db);
     std::fs::remove_dir_all(dir).unwrap();

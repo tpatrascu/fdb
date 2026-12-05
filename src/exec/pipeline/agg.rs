@@ -23,7 +23,7 @@ use crate::exec::pipeline::{ExecContext, PipelineSink};
 use crate::exec::vec_expr::{ColumnarValue, VecExpr};
 use crate::index::key::{encode_row_key_columns, encode_sort_key_column, encode_value_ordered};
 use crate::sql::binder::AggKind;
-use crate::sql::types::coerce_value;
+use crate::sql::types::{ColumnReader, coerce_value};
 use crate::types::{DataType, OrdValue, Value};
 
 /// Vectorized aggregate specification for `HashAggregateSink`.
@@ -972,6 +972,10 @@ impl PipelineSink for HashAggregateSink {
                 encode_sort_key_column(arr.as_ref(), true, false, &mut row_keys)?;
                 key_cols.push(arr);
             }
+            let key_readers = key_cols
+                .iter()
+                .map(|column| ColumnReader::from_array(column.as_ref()))
+                .collect::<Result<Vec<_>>>()?;
             let mut gids = Vec::with_capacity(n);
             for (row_idx, key) in row_keys.into_iter().enumerate() {
                 let gid = if let Some(&existing) = local.key_map.get(&key) {
@@ -981,12 +985,8 @@ impl PipelineSink for HashAggregateSink {
                     local.num_groups += 1;
                     local.key_map.insert(key.clone(), gid);
                     local.key_bytes_order.push(key);
-                    for (col_idx, gcol) in local.group_cols.iter_mut().enumerate() {
-                        let v = crate::exec::batch::extract_value_at(
-                            key_cols[col_idx].as_ref(),
-                            row_idx,
-                        )?;
-                        gcol.push_value(v)?;
+                    for (column, reader) in local.group_cols.iter_mut().zip(&key_readers) {
+                        column.push_value(reader.get(row_idx))?;
                     }
                     for acc in &mut local.accs {
                         acc.push_empty_group();

@@ -231,6 +231,21 @@ impl DataType {
             DataType::VarBytes => ArrowDataType::BinaryView,
         }
     }
+
+    pub(crate) fn from_arrow_type(data_type: &ArrowDataType) -> Option<Self> {
+        Some(match data_type {
+            ArrowDataType::Boolean => Self::Bool,
+            ArrowDataType::Int32 => Self::Int32,
+            ArrowDataType::Int64 => Self::Int64,
+            ArrowDataType::UInt64 => Self::UInt64,
+            ArrowDataType::Float32 => Self::Float32,
+            ArrowDataType::Float64 => Self::Float64,
+            ArrowDataType::Timestamp(TimeUnit::Microsecond, None) => Self::Timestamp,
+            ArrowDataType::Utf8View => Self::VarChar,
+            ArrowDataType::BinaryView => Self::VarBytes,
+            _ => return None,
+        })
+    }
 }
 
 /// Column definition inside a `TableSchema`.

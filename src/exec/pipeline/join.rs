@@ -14,7 +14,9 @@ use arrow_schema::SchemaRef;
 use arrow_select::{concat, take};
 
 use crate::error::{Error, Result};
-use crate::exec::batch::{ExecBatch, rows_to_record_batch, zero_col_record_batch};
+use crate::exec::batch::{
+    ExecBatch, compact_sparse_byte_view_record_batch, rows_to_record_batch, zero_col_record_batch,
+};
 use crate::exec::pipeline::scan::coerce_index_eq_value;
 use crate::exec::pipeline::{ExecContext, PipelineSink, VectorizedOp};
 use crate::exec::vec_expr::{ColumnarValue, VecExpr};
@@ -373,7 +375,7 @@ impl PipelineSink for HashJoinBuildSink {
         _ctx: &ExecContext<'_>,
     ) -> Result<bool> {
         if !batch.is_empty() {
-            local.push(batch.batch);
+            local.push(compact_sparse_byte_view_record_batch(batch.batch)?);
         }
         Ok(true)
     }
@@ -559,7 +561,7 @@ impl PipelineSink for NestedLoopJoinBuildSink {
         _ctx: &ExecContext<'_>,
     ) -> Result<bool> {
         if !batch.is_empty() {
-            local.push(batch.batch);
+            local.push(compact_sparse_byte_view_record_batch(batch.batch)?);
         }
         Ok(true)
     }
@@ -1215,7 +1217,7 @@ pub(crate) fn concat_record_batches(
         let total: usize = batches.iter().map(RecordBatch::num_rows).sum();
         return zero_col_record_batch(Arc::clone(schema), total);
     }
-    Ok(concat::concat_batches(schema, batches)?)
+    compact_sparse_byte_view_record_batch(concat::concat_batches(schema, batches)?)
 }
 
 fn build_combined_batch(

@@ -10,7 +10,7 @@ use arrow_schema::SchemaRef;
 use arrow_select::take;
 
 use crate::error::{Error, Result};
-use crate::exec::batch::{ExecBatch, zero_col_record_batch};
+use crate::exec::batch::{ExecBatch, compact_sparse_byte_view_record_batch, zero_col_record_batch};
 use crate::exec::pipeline::agg::encode_columnar_sort_key;
 use crate::exec::pipeline::join::concat_record_batches;
 use crate::exec::pipeline::spool::SpoolBuffer;
@@ -154,7 +154,12 @@ fn gather_sorted_batches(
             let idx_arr = UInt32Array::from(slice.to_vec());
             take::take_record_batch(full_batch, &idx_arr)?
         };
-        out.push(ExecBatch::new(rb));
+        let batch = ExecBatch::new(rb);
+        out.push(if indices.len() < full_batch.num_rows() {
+            batch.compact_sparse_views()?
+        } else {
+            batch
+        });
     }
     Ok(out)
 }
@@ -196,7 +201,7 @@ impl PipelineSink for SortSink {
         _ctx: &ExecContext<'_>,
     ) -> Result<bool> {
         if !batch.is_empty() {
-            local.push(batch.batch);
+            local.push(compact_sparse_byte_view_record_batch(batch.batch)?);
         }
         Ok(true)
     }
@@ -323,7 +328,7 @@ fn gather_entries_into_batch(
     }
     if batches.len() == 1 {
         let idx = UInt32Array::from(entries.iter().map(|e| e.row_idx).collect::<Vec<_>>());
-        return Ok(take::take_record_batch(&batches[0], &idx)?);
+        return compact_sparse_byte_view_record_batch(take::take_record_batch(&batches[0], &idx)?);
     }
     // Group rows by batch index (preserving `entries` order via a single concat + take).
     let mut offsets = Vec::with_capacity(batches.len());
@@ -338,7 +343,7 @@ fn gather_entries_into_batch(
         .map(|e| offsets[e.batch_idx as usize] + e.row_idx)
         .collect();
     let idx_arr = UInt32Array::from(global_idx);
-    Ok(take::take_record_batch(&full, &idx_arr)?)
+    compact_sparse_byte_view_record_batch(take::take_record_batch(&full, &idx_arr)?)
 }
 
 /// Fused `ORDER BY ... LIMIT k [OFFSET o]` breaker keeping strictly O(k + o) surviving rows
@@ -396,7 +401,9 @@ impl PipelineSink for TopKSink {
         }
         if local.fallback_dynamic || self.heap_cap == usize::MAX {
             local.fallback_dynamic = true;
-            local.batches.push(batch.batch);
+            local
+                .batches
+                .push(compact_sparse_byte_view_record_batch(batch.batch)?);
             return Ok(true);
         }
 
@@ -412,7 +419,9 @@ impl PipelineSink for TopKSink {
 
         if has_dynamic {
             local.fallback_dynamic = true;
-            local.batches.push(batch.batch);
+            local
+                .batches
+                .push(compact_sparse_byte_view_record_batch(batch.batch)?);
             return Ok(true);
         }
 
@@ -445,7 +454,9 @@ impl PipelineSink for TopKSink {
         }
 
         if accepted_any {
-            local.batches.push(batch.batch);
+            local
+                .batches
+                .push(compact_sparse_byte_view_record_batch(batch.batch)?);
             local.retained_rows += n;
             let compact_threshold = self.heap_cap.saturating_mul(4).max(4096);
             if local.retained_rows > compact_threshold {

@@ -21,7 +21,6 @@ use arrow_array::{
 use arrow_buffer::{BooleanBuffer, Buffer, NullBuffer, ScalarBuffer};
 use arrow_ord::cmp;
 use arrow_schema::{DataType, SchemaRef, TimeUnit};
-use arrow_select::coalesce::BatchCoalescer;
 use arrow_select::{filter, take};
 
 pub use batch::{
@@ -66,7 +65,8 @@ pub struct ExecutionConfig {
     pub memory_limit_bytes: usize,
     /// Spill trigger ratio of `memory_limit_bytes` (default: 0.75).
     pub spill_trigger_ratio: f64,
-    /// Directory for temporary OLAP spill files (default: `<db_dir>/tmp_spill`).
+    /// Directory for temporary OLAP spill files. Defaults to `None`, meaning that
+    /// a spill uses `<db_dir>/tmp_spill` when no directory is configured.
     pub spill_dir: Option<PathBuf>,
     /// Worker threads for morsel-driven parallel pipelines (default: available parallelism, min 1).
     pub worker_threads: usize,
@@ -97,7 +97,7 @@ impl Default for ExecutionConfig {
 }
 
 impl ExecutionConfig {
-    /// Derive the low-level [`PaxScanConfig`] for [`PaxRangeCursor`].
+    /// Derive the low-level [`PaxScanConfig`] for [`PaxRangeCursor`], clamping both sizes to at least one.
     #[inline]
     pub fn pax_scan_config(&self) -> PaxScanConfig {
         PaxScanConfig {
@@ -122,10 +122,15 @@ impl ExecutionConfig {
                 self.spill_trigger_ratio
             )));
         }
-        if self.spine_mem_budget_bytes == 0 {
-            return Err(Error::InvalidConfig(
-                "exec.spine_mem_budget_bytes must be > 0".into(),
-            ));
+        for (field, size) in [
+            ("spine_mem_budget_bytes", self.spine_mem_budget_bytes),
+            ("worker_threads", self.worker_threads),
+            ("target_batch_size", self.target_batch_size),
+            ("cursor_chunk_leaves", self.cursor_chunk_leaves),
+        ] {
+            if size == 0 {
+                return Err(Error::InvalidConfig(format!("exec.{field} must be > 0")));
+            }
         }
         Ok(())
     }
@@ -137,9 +142,13 @@ pub struct ExecutionStats {
     pub rows_scanned: u64,
     pub batches_processed: u64,
     pub pipelines_executed: u64,
+    /// Peak tracked query memory. SQL reports zero until execution memory tracking is available.
     pub peak_memory_bytes: u64,
+    /// Bytes written by spill operators. SQL reports zero until spilling is available.
     pub bytes_spilled: u64,
+    /// Spill files created. SQL reports zero until spilling is available.
     pub spill_files_created: u64,
+    /// Spine compactions performed. SQL reports zero until Spine accounting is available.
     pub spine_compactions: u64,
 }
 
@@ -191,7 +200,8 @@ impl AtomicExecutionStats {
         self.spine_compactions.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Capture a point-in-time snapshot of all telemetry counters.
+    /// Read each counter independently. During concurrent updates the values may reflect
+    /// different instants. Read after workers have finished for stable totals.
     pub fn snapshot(&self) -> ExecutionStats {
         ExecutionStats {
             rows_scanned: self.rows_scanned.load(Ordering::Relaxed),
@@ -353,7 +363,7 @@ fn detach_full_batch(raw_batch: &RecordBatch) -> Result<RecordBatch> {
 /// never retain `page_buf` in `data_buffers()`.
 #[inline]
 fn compact_byte_view_columns(batch: RecordBatch) -> Result<RecordBatch> {
-    compact_byte_view_record_batch(&batch)
+    batch::compact_owned_byte_view_record_batch(batch)
 }
 
 fn validate_pax_projection_types(batch: &RecordBatch) -> Result<()> {
@@ -577,7 +587,7 @@ pub struct PaxRangeCursor<'a> {
     finished: bool,
     failed: bool,
     occupancy: Option<(u64, u64, u64)>,
-    coalescer: BatchCoalescer,
+    coalescer: ExecBatchCoalescer,
 }
 
 impl<'a> PaxRangeCursor<'a> {
@@ -624,7 +634,7 @@ impl<'a> PaxRangeCursor<'a> {
     ) -> Self {
         let arrow_schema: SchemaRef =
             schema.to_arrow_schema(projection, include_row_id, include_weight);
-        let target_batch_size = config.target_batch_size.max(1);
+        let target_batch_size = config.target_batch_size;
         let history = snap.own_txn_id.is_none().then_some((txn_mgr, snap.read_ts));
         let occupancy = (range.start <= RowId(1) && range.end == RowId(u64::MAX))
             .then(|| (table.as_ref().smo_epoch(), 0, 0));
@@ -640,7 +650,7 @@ impl<'a> PaxRangeCursor<'a> {
             finished: false,
             failed: false,
             occupancy,
-            coalescer: BatchCoalescer::new(arrow_schema, target_batch_size),
+            coalescer: ExecBatchCoalescer::new(arrow_schema, target_batch_size),
         }
     }
 
@@ -727,19 +737,19 @@ impl<'a> PaxRangeCursor<'a> {
 
     fn coalesce_next_batch(&mut self) -> Result<Option<RecordBatch>> {
         loop {
-            if let Some(batch) = self.coalescer.next_completed_batch() {
-                return Ok(Some(batch));
+            if let Some(batch) = self.coalescer.next_completed() {
+                return Ok(Some(batch.into_record_batch()));
             }
             if self.finished {
                 return Ok(None);
             }
             match self.extract_next_leaf_batch()? {
                 Some(leaf_batch) => {
-                    self.coalescer.push_batch(leaf_batch)?;
+                    self.coalescer.push(ExecBatch::new(leaf_batch))?;
                 }
                 None => {
                     self.finished = true;
-                    self.coalescer.finish_buffered_batch()?;
+                    self.coalescer.finish()?;
                 }
             }
         }
@@ -759,7 +769,7 @@ impl<'a> PaxRangeCursor<'a> {
 /// Owned `'static + Send` fence-key PAX cursor state for morsel-driven push pipelines.
 ///
 /// Mirrors [`PaxRangeCursor`] (chunked `smo_lock.read()`, `smo_epoch` sibling reuse,
-/// `FetchHint::BulkScan`, vectorized extraction, and `BatchCoalescer`) while borrowing
+/// `FetchHint::BulkScan`, vectorized extraction, and `ExecBatchCoalescer`) while borrowing
 /// `&BufferPool`, `&TxnManager`, `&Snapshot`, and `Option<&HintSweeper>` only during each poll.
 pub(crate) struct OwnedPaxCursor {
     table: Arc<TableHandle>,
@@ -779,7 +789,7 @@ pub(crate) struct OwnedPaxCursor {
     finished: bool,
     failed: bool,
     occupancy: Option<(u64, u64, u64)>,
-    coalescer: BatchCoalescer,
+    coalescer: ExecBatchCoalescer,
 }
 
 impl OwnedPaxCursor {
@@ -796,7 +806,7 @@ impl OwnedPaxCursor {
         let arrow_schema: SchemaRef =
             schema.to_arrow_schema(projection, include_row_id, include_weight);
         let max_chunk_leaves = config.cursor_chunk_leaves.max(1);
-        let target_batch_size = config.target_batch_size.max(1);
+        let target_batch_size = config.target_batch_size;
         let exhausted = range.start >= range.end;
         let occupancy = (range.start <= RowId(1) && range.end == RowId(u64::MAX))
             .then(|| (table.smo_epoch(), 0, 0));
@@ -818,7 +828,7 @@ impl OwnedPaxCursor {
             finished: false,
             failed: false,
             occupancy,
-            coalescer: BatchCoalescer::new(arrow_schema, target_batch_size),
+            coalescer: ExecBatchCoalescer::new(arrow_schema, target_batch_size),
         }
     }
 
@@ -975,19 +985,19 @@ impl OwnedPaxCursor {
         hint_sweeper: Option<&HintSweeper>,
     ) -> Result<Option<RecordBatch>> {
         loop {
-            if let Some(batch) = self.coalescer.next_completed_batch() {
-                return Ok(Some(batch));
+            if let Some(batch) = self.coalescer.next_completed() {
+                return Ok(Some(batch.into_record_batch()));
             }
             if self.finished {
                 return Ok(None);
             }
             match self.extract_next_leaf_batch(bp, txn_mgr, snap, hint_sweeper)? {
                 Some(leaf_batch) => {
-                    self.coalescer.push_batch(leaf_batch)?;
+                    self.coalescer.push(ExecBatch::new(leaf_batch))?;
                 }
                 None => {
                     self.finished = true;
-                    self.coalescer.finish_buffered_batch()?;
+                    self.coalescer.finish()?;
                 }
             }
         }
@@ -1754,6 +1764,7 @@ mod tests {
         assert_eq!(cfg.pax_scan_config().cursor_chunk_leaves, 64);
         assert_eq!(cfg.pax_scan_config().target_batch_size, 4096);
         assert!(cfg.worker_threads >= 1);
+        assert_eq!(cfg.spill_dir, None);
 
         let bad_mem = ExecutionConfig {
             memory_limit_bytes: 0,
@@ -1797,6 +1808,22 @@ mod tests {
                 spill_files_created: 1,
                 spine_compactions: 1,
             }
+        );
+    }
+
+    #[test]
+    fn execution_config_standalone_pax_adapter_clamps_zero_sizes() {
+        let config = ExecutionConfig {
+            cursor_chunk_leaves: 0,
+            target_batch_size: 0,
+            ..ExecutionConfig::default()
+        };
+        assert_eq!(
+            config.pax_scan_config(),
+            PaxScanConfig {
+                cursor_chunk_leaves: 1,
+                target_batch_size: 1,
+            },
         );
     }
 }

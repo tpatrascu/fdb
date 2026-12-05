@@ -686,7 +686,7 @@ impl PipelineSource for ViewScanSource {
                     eb = eb.filter(&mask)?;
                 }
                 if !eb.is_empty() {
-                    local.pending.push_back(eb);
+                    local.pending.push_back(eb.compact_sparse_views()?);
                 }
             }
         }

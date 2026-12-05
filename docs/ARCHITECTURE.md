@@ -146,7 +146,9 @@ sequenceDiagram
 
 Only selected slots are used to read overflow chains. Active transaction snapshots prevent reclamation of versions visible to the reader. Historical snapshots and DBSP differences temporarily register their read timestamp with that same horizon. History that was reclaimed before a scan started remains unavailable. Arrow output owns its fixed-width data and any string or binary payloads it retains.
 
-`DbConfig::scan` defaults to 64 leaves per chunk and 4,096 rows per coalesced batch. The leaf chunk starts at up to four pages, then grows to the configured cap. Use `next_batch` for coalesced output or `next_leaf_batch` for per-leaf delivery. Eligible small SQL limits use per-leaf delivery to stop after filtering. DBSP differences share the configured chunk bound and emit per-leaf signed batches.
+`DbConfig::exec` holds the execution config. Its `cursor_chunk_leaves` defaults to 64 and `target_batch_size` defaults to 4,096 rows. The leaf chunk starts at up to four pages, then grows to the configured cap. Use `next_batch` for coalesced output or `next_leaf_batch` for per-leaf delivery. Eligible small SQL limits use per-leaf delivery to stop after filtering. DBSP differences share the configured chunk bound and emit per-leaf signed batches.
+
+`worker_threads` defaults to the available parallelism. Database open requires positive worker, batch, and chunk sizes. Execution config also defines the planned spill and Spine settings. The memory limit defaults to 512 MiB, the spill trigger ratio to 0.75, and the per-Spine budget to 32 MiB. A `spill_dir` of `None` specifies the database-local `tmp_spill` directory for future spill operators.
 
 `Database::split_table_morsels` holds the checkpoint read gate through table lookup and planning. It partitions a half-open range into disjoint morsels and estimates row and leaf counts. For trees of height two or more, planning visits internal nodes without reading leaf pages. The storage lock order places the checkpoint gate before table index maintenance and uniqueness locks, then table and index structure locks, then page latches.
 

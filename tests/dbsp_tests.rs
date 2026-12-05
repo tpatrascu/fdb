@@ -13,8 +13,8 @@ use std::sync::Barrier;
 use fdb::dbsp::AbelianGroup;
 use fdb::{
     AggSpec, AggValue, ArrowZSetBatch, ColumnDef, ColumnPredicate, DataType, Database, DbConfig,
-    Differentiate, ExecutionConfig, IncrementalDistinct, Integrate, OrdValue, RowId, RowTuple, Value,
-    ZSet, values_to_tuple,
+    Differentiate, ExecutionConfig, IncrementalDistinct, Integrate, OrdValue, RowId, RowTuple,
+    Value, ZSet, values_to_tuple,
 };
 
 fn test_dir(name: &str) -> std::path::PathBuf {

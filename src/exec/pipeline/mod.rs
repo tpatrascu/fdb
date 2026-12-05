@@ -172,7 +172,8 @@ pub trait PipelineSink: Send + Sync {
 
     fn init_local(&self, ctx: &ExecContext<'_>) -> Result<Self::LocalState>;
 
-    /// Consume one batch into this worker's local state. Returning `Ok(false)` requests early stop.
+    /// Consume one batch into this worker's local state. The scheduler removes zero-weight rows.
+    /// Returning `Ok(false)` requests early stop.
     fn consume(
         &self,
         batch: ExecBatch,

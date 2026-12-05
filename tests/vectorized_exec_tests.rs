@@ -13,7 +13,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use fdb::sql::types::append_record_batch_rows;
-use fdb::{Database, DbConfig, ExecutionConfig, OrdValue, RowId, SqlResult, SqlSession, Value};
+use fdb::{
+    Database, DbConfig, Error, ExecutionConfig, OrdValue, RowId, SqlResult, SqlSession, Value,
+};
 
 static NEXT_DIR_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -46,6 +48,49 @@ fn open_db(path: &PathBuf, worker_threads: usize, target_batch_size: usize) -> A
         )
         .expect("open db"),
     )
+}
+
+#[test]
+fn database_open_rejects_zero_execution_sizes_before_creating_directory() {
+    let defaults = ExecutionConfig::default();
+    let cases = [
+        (
+            "worker_threads",
+            ExecutionConfig {
+                worker_threads: 0,
+                ..defaults.clone()
+            },
+        ),
+        (
+            "target_batch_size",
+            ExecutionConfig {
+                target_batch_size: 0,
+                ..defaults.clone()
+            },
+        ),
+        (
+            "cursor_chunk_leaves",
+            ExecutionConfig {
+                cursor_chunk_leaves: 0,
+                ..defaults
+            },
+        ),
+    ];
+    for (field, exec) in cases {
+        let path = temp_dir(field);
+        let result = Database::open(
+            &path,
+            DbConfig {
+                exec,
+                ..DbConfig::default()
+            },
+        );
+        assert!(matches!(
+            result,
+            Err(Error::InvalidConfig(message)) if message.contains(field)
+        ));
+        assert!(!path.exists());
+    }
 }
 
 fn query_rows(res: SqlResult) -> Vec<Vec<Value>> {

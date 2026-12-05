@@ -81,7 +81,7 @@ impl PipelineSink for CteSpoolSink {
         _ctx: &ExecContext<'_>,
     ) -> Result<bool> {
         if !batch.is_empty() {
-            local.push(batch);
+            local.push(batch.compact_sparse_views()?);
         }
         Ok(true)
     }
@@ -204,7 +204,7 @@ impl PipelineSink for ResultSink {
         _ctx: &ExecContext<'_>,
     ) -> Result<bool> {
         if !batch.is_empty() {
-            local.push(batch);
+            local.push(batch.compact_sparse_views()?);
         }
         Ok(true)
     }

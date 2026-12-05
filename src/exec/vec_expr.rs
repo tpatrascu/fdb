@@ -34,7 +34,7 @@ use crate::sql::expr::{
 };
 use crate::sql::ir::{ColId, ColInfo, MirExpr, collect_mir_chain};
 use crate::sql::types::{
-    SqlNumber, coerce_value, float_to_integer, format_value, parse_timestamp_micros,
+    ColumnReader, SqlNumber, coerce_value, float_to_integer, format_value, parse_timestamp_micros,
     promote_numeric_type, value_data_type,
 };
 use crate::types::{DataType, Value};
@@ -3584,8 +3584,9 @@ pub(crate) fn cast_array(arr: &dyn Array, target: DataType) -> Result<ArrayRef> 
         // --- Any other type -> VarChar (using `format_value` for exact `-NaN` / timestamp formatting) ---
         (_, DataType::VarChar) => {
             let mut b = StringViewBuilder::with_capacity(len);
+            let reader = ColumnReader::from_array(arr)?;
             for i in 0..len {
-                let v = extract_value_at(arr, i)?;
+                let v = reader.get(i);
                 if matches!(v, Value::Null) {
                     b.append_null();
                 } else {

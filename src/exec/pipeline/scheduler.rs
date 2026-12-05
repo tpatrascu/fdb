@@ -96,6 +96,18 @@ fn run_worker(
                 if pipeline_stop.load(Ordering::Relaxed) || ctx.is_cancelled() {
                     return Ok(false);
                 }
+                let out = if out
+                    .weights_slice()
+                    .is_some_and(|weights| weights.contains(&0))
+                {
+                    let nonzero = out.drop_zero_weights()?;
+                    if nonzero.is_empty() {
+                        return Ok(true);
+                    }
+                    nonzero
+                } else {
+                    out
+                };
                 pipeline.sink.consume_dyn(out, &mut sink_local, ctx)
             })?;
         if !keep_going {
@@ -240,13 +252,14 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
     use std::sync::{Arc, Mutex};
 
-    use arrow_array::{BooleanArray, Int64Array};
+    use arrow_array::{BooleanArray, Int64Array, StringViewArray};
     use arrow_buffer::BooleanBuffer;
     use arrow_schema::SchemaRef;
 
     use super::*;
     use crate::error::Error;
     use crate::exec::batch::{arrow_schema_from_types, rows_to_record_batch};
+    use crate::exec::pipeline::spool::{CteSpoolSink, SpoolBuffer};
     use crate::exec::pipeline::{PipelineSink, PipelineSource, VectorizedOp};
     use crate::exec::{AtomicExecutionStats, ExecutionConfig};
     use crate::types::{DataType, Value};
@@ -413,6 +426,60 @@ mod tests {
             out.push(ExecBatch::new(rows_to_record_batch(schema, &rows).unwrap()));
         }
         out
+    }
+
+    #[test]
+    fn scheduler_spools_only_nonzero_rows_and_releases_sparse_view_buffers() {
+        let schema = arrow_schema_from_types(&[("text", DataType::VarChar, true)]);
+        let rows: Vec<_> = (0..256)
+            .map(|i| vec![Value::VarChar(format!("{i}-{}", "x".repeat(256)))])
+            .collect();
+        let batch = rows_to_record_batch(&schema, &rows).unwrap();
+        let mut weights = vec![0; rows.len()];
+        weights[3] = 2;
+        weights[19] = -1;
+        let mixed = ExecBatch::with_weights(batch.clone(), Int64Array::from(weights)).unwrap();
+        let zero = ExecBatch::with_weights(batch, Int64Array::from(vec![0; rows.len()])).unwrap();
+        for worker_threads in [1, 2] {
+            let config = ExecutionConfig {
+                worker_threads,
+                ..ExecutionConfig::default()
+            };
+            let stats = AtomicExecutionStats::default();
+            let cancelled = AtomicBool::new(false);
+            let ctx = ExecContext::for_test(&[], &config, &stats, &cancelled);
+            let buffer = Arc::new(SpoolBuffer::new());
+            let pipeline = Pipeline::new(
+                "weighted_spool",
+                Box::new(VecMorselSource::new(vec![mixed.clone(), zero.clone()])),
+                vec![],
+                Box::new(CteSpoolSink::new(Arc::clone(&buffer))),
+            );
+            assert_eq!(pipeline.effective_workers(&ctx), worker_threads);
+            execute_pipeline(&pipeline, &ctx).unwrap();
+
+            let [output] = buffer.batches() else {
+                panic!("expected exactly one nonempty output batch");
+            };
+            assert_eq!(output.weights_slice(), Some(&[2, -1][..]));
+            let mut output_rows = Vec::new();
+            output.append_rows(&mut output_rows).unwrap();
+            assert_eq!(output_rows, [rows[3].clone(), rows[19].clone()]);
+            let views = output
+                .batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<StringViewArray>()
+                .unwrap();
+            assert!(
+                views
+                    .data_buffers()
+                    .iter()
+                    .map(|b| b.capacity())
+                    .sum::<usize>()
+                    < 2048
+            );
+        }
     }
 
     #[test]
