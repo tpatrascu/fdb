@@ -507,6 +507,10 @@ impl VectorizedOp for HashJoinProbeOp {
             emit,
         )
     }
+
+    fn can_amplify(&self) -> bool {
+        true
+    }
 }
 
 // =========================================================================
@@ -677,6 +681,10 @@ impl VectorizedOp for NestedLoopJoinProbeOp {
             }
         }
         Ok(true)
+    }
+
+    fn can_amplify(&self) -> bool {
+        true
     }
 }
 
@@ -1197,6 +1205,10 @@ impl VectorizedOp for IndexNestedLoopJoinOp {
             emit,
         )
     }
+
+    fn can_amplify(&self) -> bool {
+        true
+    }
 }
 
 // =========================================================================
@@ -1364,45 +1376,51 @@ mod tests {
             data_type: DataType::Float64,
         })];
 
-        let run =
-            |kind: JoinKind, null_safe: bool, out_schema: SchemaRef| -> Result<Vec<Vec<Value>>> {
-                let state = Arc::new(HashJoinState::new(
-                    Arc::clone(&r_schema),
-                    rk.clone(),
+        let run = |kind: JoinKind,
+                   null_safe: bool,
+                   out_schema: SchemaRef|
+         -> Result<Vec<Vec<Value>>> {
+            let state = Arc::new(HashJoinState::new(
+                Arc::clone(&r_schema),
+                rk.clone(),
+                vec![null_safe],
+            ));
+            let p_build = Pipeline::new(
+                "build",
+                crate::exec::pipeline::BoxedSource::new(SpoolSource::from_batches(vec![
+                    right_batch.clone(),
+                ])),
+                vec![],
+                crate::exec::pipeline::BoxedSink::new(HashJoinBuildSink::new(Arc::clone(&state))),
+            );
+            let out_buf = Arc::new(ResultBuffer::new());
+            let p_probe = Pipeline::new(
+                "probe",
+                crate::exec::pipeline::BoxedSource::new(SpoolSource::from_batches(vec![
+                    left_batch.clone(),
+                ])),
+                vec![crate::exec::pipeline::BoxedOp::new(HashJoinProbeOp::new(
+                    state,
+                    kind,
+                    lk.clone(),
                     vec![null_safe],
-                ));
-                let p_build = Pipeline::new(
-                    "build",
-                    Box::new(SpoolSource::from_batches(vec![right_batch.clone()])),
-                    vec![],
-                    Box::new(HashJoinBuildSink::new(Arc::clone(&state))),
-                );
-                let out_buf = Arc::new(ResultBuffer::new());
-                let p_probe = Pipeline::new(
-                    "probe",
-                    Box::new(SpoolSource::from_batches(vec![left_batch.clone()])),
-                    vec![Box::new(HashJoinProbeOp::new(
-                        state,
-                        kind,
-                        lk.clone(),
-                        vec![null_safe],
-                        None,
-                        Arc::clone(&combined_schema),
-                        out_schema,
-                    ))],
-                    Box::new(ResultSink::new(Arc::clone(&out_buf))),
-                );
-                let cfg = ExecutionConfig::default();
-                let stats = AtomicExecutionStats::default();
-                let cancelled = AtomicBool::new(false);
-                let ctx = ExecContext::for_test(&[], &cfg, &stats, &cancelled);
-                execute_pipelines(&[p_build, p_probe], &ctx)?;
-                let mut rows = Vec::new();
-                for b in out_buf.take_batches() {
-                    b.append_rows(&mut rows)?;
-                }
-                Ok(rows)
-            };
+                    None,
+                    Arc::clone(&combined_schema),
+                    out_schema,
+                ))],
+                crate::exec::pipeline::BoxedSink::new(ResultSink::new(Arc::clone(&out_buf))),
+            );
+            let cfg = ExecutionConfig::default();
+            let stats = AtomicExecutionStats::default();
+            let cancelled = AtomicBool::new(false);
+            let ctx = ExecContext::for_test(&[], &cfg, &stats, &cancelled);
+            execute_pipelines(&[p_build, p_probe], &ctx)?;
+            let mut rows = Vec::new();
+            for b in out_buf.take_batches() {
+                b.append_rows(&mut rows)?;
+            }
+            Ok(rows)
+        };
 
         // Inner (standard SQL NULL != NULL)
         let inner = run(JoinKind::Inner, false, Arc::clone(&combined_schema)).unwrap();
@@ -1449,9 +1467,11 @@ mod tests {
         let nlj_state = Arc::new(NestedLoopJoinState::new(Arc::clone(&r_schema)));
         let p_b = Pipeline::new(
             "nlj_b",
-            Box::new(SpoolSource::from_batches(vec![right_batch])),
+            crate::exec::pipeline::BoxedSource::new(SpoolSource::from_batches(vec![right_batch])),
             vec![],
-            Box::new(NestedLoopJoinBuildSink::new(Arc::clone(&nlj_state))),
+            crate::exec::pipeline::BoxedSink::new(NestedLoopJoinBuildSink::new(Arc::clone(
+                &nlj_state,
+            ))),
         );
         let on_in = VecExpr::from_bound(&BoundExpr::Binary {
             left: Box::new(BoundExpr::ColumnRef {
@@ -1469,15 +1489,17 @@ mod tests {
         let out_buf = Arc::new(ResultBuffer::new());
         let p_p = Pipeline::new(
             "nlj_p",
-            Box::new(SpoolSource::from_batches(vec![left_batch])),
-            vec![Box::new(NestedLoopJoinProbeOp::new(
-                nlj_state,
-                JoinKind::Mark { is_in: true },
-                Some(on_in),
-                combined_schema,
-                mark_schema,
-            ))],
-            Box::new(ResultSink::new(Arc::clone(&out_buf))),
+            crate::exec::pipeline::BoxedSource::new(SpoolSource::from_batches(vec![left_batch])),
+            vec![crate::exec::pipeline::BoxedOp::new(
+                NestedLoopJoinProbeOp::new(
+                    nlj_state,
+                    JoinKind::Mark { is_in: true },
+                    Some(on_in),
+                    combined_schema,
+                    mark_schema,
+                ),
+            )],
+            crate::exec::pipeline::BoxedSink::new(ResultSink::new(Arc::clone(&out_buf))),
         );
         let cfg = ExecutionConfig::default();
         let stats = AtomicExecutionStats::default();

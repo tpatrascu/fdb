@@ -39,6 +39,7 @@ pub enum Error {
     SqlParse(String),
     SqlPlan(String),
     SqlExec(String),
+    Cancelled,
     /// WAL could not confirm either transaction outcome. Reopen to resolve from the log.
     CommitOutcomeUnknown {
         txn_id: TxnId,
@@ -111,6 +112,7 @@ impl fmt::Display for Error {
             Error::SqlParse(msg) => write!(f, "SQL parse error: {msg}"),
             Error::SqlPlan(msg) => write!(f, "SQL plan error: {msg}"),
             Error::SqlExec(msg) => write!(f, "SQL execution error: {msg}"),
+            Error::Cancelled => write!(f, "query cancelled"),
             Error::CommitOutcomeUnknown {
                 txn_id,
                 commit_error,

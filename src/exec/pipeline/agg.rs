@@ -1374,9 +1374,9 @@ mod tests {
         let out_spool = Arc::new(SpoolBuffer::new());
         let p = Pipeline::new(
             "agg",
-            Box::new(SpoolSource::from_batches(vec![b1, b2])),
+            crate::exec::pipeline::BoxedSource::new(SpoolSource::from_batches(vec![b1, b2])),
             vec![],
-            Box::new(HashAggregateSink::new(
+            crate::exec::pipeline::BoxedSink::new(HashAggregateSink::new(
                 vec![col_g],
                 vec![DataType::VarChar],
                 specs,
@@ -1424,9 +1424,11 @@ mod tests {
         let ovf_out = Arc::new(SpoolBuffer::new());
         let p_ovf = Pipeline::new(
             "ovf_agg",
-            Box::new(SpoolSource::from_batches(vec![ovf_b1, ovf_b2])),
+            crate::exec::pipeline::BoxedSource::new(SpoolSource::from_batches(vec![
+                ovf_b1, ovf_b2,
+            ])),
             vec![],
-            Box::new(HashAggregateSink::new(
+            crate::exec::pipeline::BoxedSink::new(HashAggregateSink::new(
                 vec![],
                 vec![],
                 vec![VecAggSpec {
@@ -1456,9 +1458,9 @@ mod tests {
         let empty_spool = Arc::new(SpoolBuffer::new());
         let p_empty = Pipeline::new(
             "empty_agg",
-            Box::new(SpoolSource::from_batches(vec![])),
+            crate::exec::pipeline::BoxedSource::new(SpoolSource::from_batches(vec![])),
             vec![],
-            Box::new(HashAggregateSink::new(
+            crate::exec::pipeline::BoxedSink::new(HashAggregateSink::new(
                 vec![],
                 vec![],
                 vec![
@@ -1530,11 +1532,11 @@ mod tests {
         let neg_spool = Arc::new(SpoolBuffer::new());
         let p_neg = Pipeline::new(
             "neg",
-            Box::new(SpoolSource::from_batches(vec![b_neg])),
-            vec![Box::new(NegateOp)],
-            Box::new(crate::exec::pipeline::spool::CteSpoolSink::new(Arc::clone(
-                &neg_spool,
-            ))),
+            crate::exec::pipeline::BoxedSource::new(SpoolSource::from_batches(vec![b_neg])),
+            vec![crate::exec::pipeline::BoxedOp::new(NegateOp)],
+            crate::exec::pipeline::BoxedSink::new(crate::exec::pipeline::spool::CteSpoolSink::new(
+                Arc::clone(&neg_spool),
+            )),
         );
         execute_pipeline(&p_neg, &ctx).unwrap();
         let mut combined_inputs = vec![a];
@@ -1543,9 +1545,9 @@ mod tests {
         let out_spool = Arc::new(SpoolBuffer::new());
         let p_dist = Pipeline::new(
             "except_distinct",
-            Box::new(SpoolSource::from_batches(combined_inputs)),
+            crate::exec::pipeline::BoxedSource::new(SpoolSource::from_batches(combined_inputs)),
             vec![],
-            Box::new(DistinctSink::new(
+            crate::exec::pipeline::BoxedSink::new(DistinctSink::new(
                 Arc::clone(&schema),
                 Arc::clone(&out_spool),
             )),

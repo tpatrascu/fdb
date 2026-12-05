@@ -608,7 +608,7 @@ fn lower_graph_to_pipeline_plan(
         if id != graph.root && lowerer.ref_counts[id.0 as usize] > 1 {
             let (stage, cols) = lowerer.lower_node_uncached(id, None)?;
             let ordered = matches!(stage.source, SourceDesc::Spool { ordered: true, .. })
-                && stage.ops.is_empty();
+                && stage.ops.iter().all(OpDesc::preserves_order);
             let spool_id = lowerer.alloc_spool();
             lowerer.stages.push(PipelineStageDesc {
                 name: format!("cte_spool_{spool_id}"),

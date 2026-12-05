@@ -269,6 +269,49 @@ impl ExecBatch {
         self.filter(&mask)
     }
 
+    /// Consume this batch, removing any rows whose Z-set weight is 0 and compacting sparse
+    /// byte-view buffers if rows were dropped.
+    ///
+    /// Returns `Ok(None)` if the batch is empty or all rows had weight 0. Scans `weights` in a
+    /// single pass without cloning on the common non-zero / unweighted paths.
+    pub fn into_nonzero_weights(self) -> Result<Option<Self>> {
+        if self.is_empty() {
+            return Ok(None);
+        }
+        let Some(w) = &self.weights else {
+            return Ok(Some(self));
+        };
+        Self::validate_weights(&self.batch, w)?;
+        let vals = w.values();
+        let Some(first_zero) = vals.iter().position(|&v| v == 0) else {
+            return Ok(Some(self));
+        };
+        let mut nonzero_count = first_zero;
+        let mask = BooleanArray::new(
+            BooleanBuffer::collect_bool(vals.len(), |i| {
+                if i < first_zero {
+                    true
+                } else {
+                    let nz = vals[i] != 0;
+                    if nz {
+                        nonzero_count += 1;
+                    }
+                    nz
+                }
+            }),
+            None,
+        );
+        if nonzero_count == 0 {
+            return Ok(None);
+        }
+        let filtered = self.filter(&mask)?.compact_sparse_views()?;
+        if filtered.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(filtered))
+        }
+    }
+
     /// Compact `Utf8View`/`BinaryView` payloads and detach oversized view and validity buffers.
     pub fn compact_views(&self) -> Result<Self> {
         let compacted = compact_byte_view_record_batch(&self.batch)?;

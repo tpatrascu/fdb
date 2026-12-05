@@ -6,12 +6,13 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
+use arrow_array::RecordBatch;
 use arrow_schema::{Field, Schema, SchemaRef};
 
 use crate::db::{Database, OwnedTransaction};
 use crate::dbsp::view::RegisteredView;
 use crate::error::{Error, Result};
-use crate::exec::batch::{ExecBatch, rows_to_record_batch};
+use crate::exec::batch::{ExecBatch, rows_to_record_batch, zero_col_record_batch};
 use crate::exec::pipeline::plan::{PipelinePlan, execute_pipeline_plan, open_pipeline_plan_stream};
 use crate::exec::pipeline::{ExecContext, PipelineBatchIter};
 use crate::exec::{AtomicExecutionStats, ExecutionStats};
@@ -87,7 +88,7 @@ impl<'a> StreamTxn<'a> {
 }
 
 enum StreamInner {
-    Pipeline(PipelineBatchIter),
+    Pipeline(Box<PipelineBatchIter>),
     Static(std::vec::IntoIter<ExecBatch>),
     Done,
 }
@@ -136,7 +137,14 @@ impl<'a> SqlBatchStream<'a> {
                     &self.cancelled,
                 );
                 match iter.next_batch(&ctx) {
-                    Ok(Some(batch)) => Some(Ok(batch)),
+                    Ok(Some(batch)) => match align_batch_schema(batch, &self.schema) {
+                        Ok(aligned) => Some(Ok(aligned)),
+                        Err(e) => {
+                            self.inner = StreamInner::Done;
+                            self.txn.release_if_owned();
+                            Some(Err(e))
+                        }
+                    },
                     Ok(None) => {
                         self.inner = StreamInner::Done;
                         self.txn.release_if_owned();
@@ -175,6 +183,24 @@ impl Iterator for SqlBatchStream<'_> {
     fn next(&mut self) -> Option<Self::Item> {
         self.next_batch()
     }
+}
+
+/// Zero-copy schema alignment so every batch yielded by `SqlBatchStream` carries the exact
+/// `SchemaRef` returned by `SqlBatchStream::schema()` (matching field names & nullability across
+/// `UNION ALL` branches and `NOT NULL` scans).
+fn align_batch_schema(batch: ExecBatch, target_schema: &SchemaRef) -> Result<ExecBatch> {
+    if batch.batch.schema() == *target_schema {
+        return Ok(batch);
+    }
+    let aligned = if target_schema.fields().is_empty() {
+        zero_col_record_batch(Arc::clone(target_schema), batch.num_rows())?
+    } else {
+        RecordBatch::try_new(Arc::clone(target_schema), batch.batch.columns().to_vec())?
+    };
+    Ok(ExecBatch {
+        batch: aligned,
+        weights: batch.weights,
+    })
 }
 
 pub fn execute_plan(
@@ -589,7 +615,7 @@ pub fn execute_plan_stream<'a>(
                 schema: Arc::clone(&pipe_plan.output_schema),
                 stats,
                 cancelled,
-                inner: StreamInner::Pipeline(iter),
+                inner: StreamInner::Pipeline(Box::new(iter)),
             })
         }
         PhysicalPlan::PointGet { .. } => {
@@ -616,7 +642,7 @@ pub fn execute_plan_stream<'a>(
                 params: Vec::new(),
                 columns,
                 schema,
-                stats: AtomicExecutionStats::default(),
+                stats: AtomicExecutionStats::from_stats(stats_val),
                 cancelled: AtomicBool::new(false),
                 inner: StreamInner::Static(batches.into_iter()),
             })
@@ -866,6 +892,7 @@ fn execute_write_plan(
             let Some(row) = txn.get(*table_id, row_id)? else {
                 return finish_dml_result(0, returning.as_ref(), Vec::new());
             };
+            last_stats.rows_scanned = 1;
             let mut full_row = row.values;
             let weight = row.weight;
             full_row.push(Value::UInt64(row_id.0));
@@ -951,6 +978,7 @@ fn execute_write_plan(
                 let Some(row) = txn.get(*table_id, row_id)? else {
                     return finish_dml_result(0, returning.as_ref(), Vec::new());
                 };
+                last_stats.rows_scanned = 1;
                 let mut full_row = row.values;
                 let weight = row.weight;
                 full_row.push(Value::UInt64(row_id.0));
@@ -968,6 +996,9 @@ fn execute_write_plan(
             let deleted = txn.delete(*table_id, row_id)?;
             if !deleted {
                 return finish_dml_result(0, returning.as_ref(), Vec::new());
+            }
+            if !need_fetch {
+                last_stats.rows_scanned = 1;
             }
             let mut ret_rows = Vec::new();
             if let (Some(ret), Some((vals, weight))) = (returning, fetched) {

@@ -1,7 +1,6 @@
 //! Reusable immutable vectorized pipeline DAG blueprint (`PipelinePlan`) lowered from
 //! `PlanGraph`, plus per-execution runtime compilation, `EXPLAIN` formatting, and streaming/batch entrypoints.
 
-use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::sync::Arc;
 
@@ -19,7 +18,7 @@ use crate::exec::pipeline::scan::{
     eval_usize_limit,
 };
 use crate::exec::pipeline::scheduler::{
-    Pipeline, PipelineBatchIter, execute_pipeline, execute_pipelines,
+    Pipeline, PipelineBatchIter, StageStepperState, execute_pipeline, execute_pipelines,
 };
 use crate::exec::pipeline::sort::{SortKeySpec, SortSink, TopKSink};
 use crate::exec::pipeline::spool::{
@@ -27,9 +26,7 @@ use crate::exec::pipeline::spool::{
     SpoolBuffer, SpoolSource,
 };
 use crate::exec::pipeline::window::{VecWindowFunc, WindowSink};
-use crate::exec::pipeline::{
-    BoxedOp, BoxedSink, BoxedSource, ExecContext, LocalStateBox, PipelineSource,
-};
+use crate::exec::pipeline::{BoxedOp, BoxedSink, BoxedSource, ExecContext, PipelineSource};
 use crate::exec::vec_expr::VecExpr;
 use crate::sql::binder::JoinKind;
 use crate::sql::expr::BoundExpr;
@@ -212,6 +209,19 @@ pub enum OpDesc {
     },
 }
 
+impl OpDesc {
+    /// Whether this streaming operator preserves input row order when executed sequentially.
+    pub fn preserves_order(&self) -> bool {
+        matches!(
+            self,
+            OpDesc::Filter { .. }
+                | OpDesc::Project { .. }
+                | OpDesc::Negate
+                | OpDesc::LimitOffset { .. }
+        )
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum SinkDesc {
     CteSpool {
@@ -269,28 +279,11 @@ struct StageAsSource {
     ops: Vec<BoxedOp>,
 }
 
-struct StageAsSourceLocal {
-    src_local: LocalStateBox,
-    op_locals: Vec<LocalStateBox>,
-    buffered: VecDeque<ExecBatch>,
-    done: bool,
-}
-
 impl PipelineSource for StageAsSource {
-    type LocalState = StageAsSourceLocal;
+    type LocalState = StageStepperState;
 
     fn init_local(&self, ctx: &ExecContext<'_>) -> Result<Self::LocalState> {
-        let src_local = self.source.init_local_dyn(ctx)?;
-        let mut op_locals = Vec::with_capacity(self.ops.len());
-        for op in &self.ops {
-            op_locals.push(op.init_local_dyn(ctx)?);
-        }
-        Ok(StageAsSourceLocal {
-            src_local,
-            op_locals,
-            buffered: VecDeque::new(),
-            done: false,
-        })
+        StageStepperState::init_eager(self.source.0.as_ref(), &self.ops, ctx)
     }
 
     fn next_batch(
@@ -298,62 +291,10 @@ impl PipelineSource for StageAsSource {
         local: &mut Self::LocalState,
         ctx: &ExecContext<'_>,
     ) -> Result<Option<ExecBatch>> {
-        if let Some(b) = local.buffered.pop_front() {
-            return Ok(Some(b));
-        }
-        if local.done {
-            return Ok(None);
-        }
-        loop {
-            let Some(batch) = self.source.next_batch_dyn(&mut local.src_local, ctx)? else {
-                local.done = true;
-                return Ok(None);
-            };
-            ctx.stats.add_batches_processed(1);
-            let keep =
-                push_stage_ops(batch, &self.ops, &mut local.op_locals, 0, ctx, &mut |out| {
-                    if !out.is_empty() {
-                        local.buffered.push_back(out);
-                    }
-                    Ok(true)
-                })?;
-            if !keep {
-                local.done = true;
-            }
-            if let Some(b) = local.buffered.pop_front() {
-                return Ok(Some(b));
-            }
-            if local.done {
-                return Ok(None);
-            }
-        }
+        // The enclosing `run_worker` or `PipelineBatchIter` accounts for `pipelines_executed`
+        // and `batches_processed` on batches emitted by `ConcatSource`.
+        local.next_batch(self.source.0.as_ref(), &self.ops, ctx, false)
     }
-}
-
-fn push_stage_ops(
-    batch: ExecBatch,
-    ops: &[BoxedOp],
-    op_locals: &mut [LocalStateBox],
-    op_idx: usize,
-    ctx: &ExecContext<'_>,
-    sink_fn: &mut dyn FnMut(ExecBatch) -> Result<bool>,
-) -> Result<bool> {
-    if op_idx >= ops.len() {
-        return sink_fn(batch);
-    }
-    let (head_local, tail_locals) = op_locals.split_first_mut().unwrap();
-    let mut keep_going = true;
-    let op_keep = ops[op_idx].process_dyn(batch, head_local, ctx, &mut |out| {
-        if !keep_going {
-            return Ok(false);
-        }
-        let downstream = push_stage_ops(out, ops, tail_locals, op_idx + 1, ctx, sink_fn)?;
-        if !downstream {
-            keep_going = false;
-        }
-        Ok(keep_going)
-    })?;
-    Ok(keep_going && op_keep)
 }
 
 // =========================================================================
@@ -407,17 +348,17 @@ impl RuntimeState {
 
     fn build_source(&self, desc: &SourceDesc, ctx: &ExecContext<'_>) -> Result<BoxedSource> {
         Ok(match desc {
-            SourceDesc::Empty => Box::new(EmptySource),
+            SourceDesc::Empty => BoxedSource::new(EmptySource),
             SourceDesc::Values {
                 rows,
                 output_schema,
-            } => Box::new(ValuesSource::new(rows.clone(), Arc::clone(output_schema))),
+            } => BoxedSource::new(ValuesSource::new(rows.clone(), Arc::clone(output_schema))),
             SourceDesc::Spool { spool_id, ordered } => {
                 let buf = Arc::clone(&self.spools[*spool_id]);
                 if *ordered {
-                    Box::new(SpoolSource::new_ordered(buf))
+                    BoxedSource::new(SpoolSource::new_ordered(buf))
                 } else {
-                    Box::new(SpoolSource::new(buf))
+                    BoxedSource::new(SpoolSource::new(buf))
                 }
             }
             SourceDesc::PaxScan {
@@ -430,7 +371,7 @@ impl RuntimeState {
                 filters,
                 limit_hint,
                 ..
-            } => Box::new(PaxMorselSource::new(
+            } => BoxedSource::new(PaxMorselSource::new(
                 *table_id,
                 projection.clone(),
                 *include_row_id,
@@ -455,7 +396,7 @@ impl RuntimeState {
                 filters,
                 limit_hint,
                 ..
-            } => Box::new(IndexScanSource::new(
+            } => BoxedSource::new(IndexScanSource::new(
                 *table_id,
                 *index_id,
                 Arc::clone(output_schema),
@@ -476,7 +417,7 @@ impl RuntimeState {
                 width,
                 output_schema,
                 filter,
-            } => Box::new(ViewScanSource::new(
+            } => BoxedSource::new(ViewScanSource::new(
                 view_name.clone(),
                 *registration_id,
                 *width,
@@ -491,10 +432,10 @@ impl RuntimeState {
                         sources.push(src);
                     } else {
                         let ops = self.build_ops(&br.ops, ctx)?;
-                        sources.push(Box::new(StageAsSource { source: src, ops }));
+                        sources.push(BoxedSource::new(StageAsSource { source: src, ops }));
                     }
                 }
-                Box::new(ConcatSource::new(sources))
+                BoxedSource::new(ConcatSource::new(sources))
             }
         })
     }
@@ -503,17 +444,17 @@ impl RuntimeState {
         let mut ops: Vec<BoxedOp> = Vec::with_capacity(descs.len());
         for d in descs {
             let op: BoxedOp = match d {
-                OpDesc::Filter { predicate } => Box::new(FilterOp::new(predicate.clone())),
+                OpDesc::Filter { predicate } => BoxedOp::new(FilterOp::new(predicate.clone())),
                 OpDesc::Project {
                     exprs,
                     output_schema,
                     output_types,
-                } => Box::new(ProjectOp::new(
+                } => BoxedOp::new(ProjectOp::new(
                     exprs.clone(),
                     Arc::clone(output_schema),
                     output_types.clone(),
                 )),
-                OpDesc::Negate => Box::new(NegateOp),
+                OpDesc::Negate => BoxedOp::new(NegateOp),
                 OpDesc::LimitOffset { limit, offset } => {
                     let lim = limit
                         .as_ref()
@@ -524,7 +465,7 @@ impl RuntimeState {
                         .map(|e| eval_usize_limit(e, ctx.params, "OFFSET"))
                         .transpose()?
                         .unwrap_or(0);
-                    Box::new(LimitOffsetOp::new(lim, off))
+                    BoxedOp::new(LimitOffsetOp::new(lim, off))
                 }
                 OpDesc::HashJoinProbe {
                     join_id,
@@ -534,7 +475,7 @@ impl RuntimeState {
                     residual_on,
                     combined_schema,
                     output_schema,
-                } => Box::new(HashJoinProbeOp::new(
+                } => BoxedOp::new(HashJoinProbeOp::new(
                     Arc::clone(self.hash_joins[*join_id].as_ref().unwrap()),
                     *kind,
                     left_keys.clone(),
@@ -549,7 +490,7 @@ impl RuntimeState {
                     on,
                     combined_schema,
                     output_schema,
-                } => Box::new(NestedLoopJoinProbeOp::new(
+                } => BoxedOp::new(NestedLoopJoinProbeOp::new(
                     Arc::clone(self.nljs[*nlj_id].as_ref().unwrap()),
                     *kind,
                     on.clone(),
@@ -574,7 +515,7 @@ impl RuntimeState {
                     combined_schema,
                     output_schema,
                     ..
-                } => Box::new(IndexNestedLoopJoinOp::new(
+                } => BoxedOp::new(IndexNestedLoopJoinOp::new(
                     *kind,
                     *right_table_id,
                     *right_index_id,
@@ -601,28 +542,28 @@ impl RuntimeState {
     fn build_sink(&self, desc: &SinkDesc, ctx: &ExecContext<'_>) -> Result<BoxedSink> {
         Ok(match desc {
             SinkDesc::CteSpool { spool_id } => {
-                Box::new(CteSpoolSink::new(Arc::clone(&self.spools[*spool_id])))
+                BoxedSink::new(CteSpoolSink::new(Arc::clone(&self.spools[*spool_id])))
             }
-            SinkDesc::HashJoinBuild { join_id, .. } => Box::new(HashJoinBuildSink::new(
+            SinkDesc::HashJoinBuild { join_id, .. } => BoxedSink::new(HashJoinBuildSink::new(
                 Arc::clone(self.hash_joins[*join_id].as_ref().unwrap()),
             )),
-            SinkDesc::NestedLoopJoinBuild { nlj_id, .. } => Box::new(NestedLoopJoinBuildSink::new(
-                Arc::clone(self.nljs[*nlj_id].as_ref().unwrap()),
-            )),
+            SinkDesc::NestedLoopJoinBuild { nlj_id, .. } => BoxedSink::new(
+                NestedLoopJoinBuildSink::new(Arc::clone(self.nljs[*nlj_id].as_ref().unwrap())),
+            ),
             SinkDesc::HashAggregate {
                 spool_id,
                 group_by,
                 group_types,
                 aggs,
                 output_schema,
-            } => Box::new(HashAggregateSink::new(
+            } => BoxedSink::new(HashAggregateSink::new(
                 group_by.clone(),
                 group_types.clone(),
                 aggs.clone(),
                 Arc::clone(output_schema),
                 Arc::clone(&self.spools[*spool_id]),
             )),
-            SinkDesc::Distinct { spool_id, schema } => Box::new(DistinctSink::new(
+            SinkDesc::Distinct { spool_id, schema } => BoxedSink::new(DistinctSink::new(
                 Arc::clone(schema),
                 Arc::clone(&self.spools[*spool_id]),
             )),
@@ -630,7 +571,7 @@ impl RuntimeState {
                 spool_id,
                 schema,
                 order_by,
-            } => Box::new(SortSink::new(
+            } => BoxedSink::new(SortSink::new(
                 Arc::clone(schema),
                 order_by.clone(),
                 Arc::clone(&self.spools[*spool_id]),
@@ -648,7 +589,7 @@ impl RuntimeState {
                     .map(|e| eval_usize_limit(e, ctx.params, "OFFSET"))
                     .transpose()?
                     .unwrap_or(0);
-                Box::new(TopKSink::new(
+                BoxedSink::new(TopKSink::new(
                     Arc::clone(schema),
                     order_by.clone(),
                     lim,
@@ -663,7 +604,7 @@ impl RuntimeState {
                 partition_by,
                 order_by,
                 funcs,
-            } => Box::new(WindowSink::new(
+            } => BoxedSink::new(WindowSink::new(
                 Arc::clone(input_schema),
                 Arc::clone(output_schema),
                 partition_by.clone(),
@@ -698,7 +639,7 @@ pub fn execute_pipeline_plan(plan: &PipelinePlan, ctx: &ExecContext<'_>) -> Resu
         "final",
         source,
         ops,
-        Box::new(ResultSink::new(Arc::clone(&out_buf))),
+        BoxedSink::new(ResultSink::new(Arc::clone(&out_buf))),
     );
     execute_pipeline(&final_pipe, ctx)?;
     Ok(out_buf.take_batches())

@@ -27,12 +27,13 @@ pub use dbsp::view::{DistinctView, GroupByView, JoinView, RegisteredView};
 pub use dbsp::zset::{ArrowZSetBatch, IndexedZSet, ZSet};
 pub use error::{Error, Result};
 pub use exec::{
-    ArrowPaxBatch, AtomicExecutionStats, ColumnPredicate, ColumnarValue,
-    DEFAULT_CURSOR_CHUNK_LEAVES, DEFAULT_MEMORY_LIMIT_BYTES, DEFAULT_SPILL_TRIGGER_RATIO,
-    DEFAULT_SPINE_MEM_BUDGET_BYTES, DEFAULT_TARGET_BATCH_SIZE, ExecBatch, ExecBatchCoalescer,
-    ExecContext, ExecutionConfig, ExecutionStats, NumericAggSummary, PaxRangeCursor, PaxScanConfig,
-    Pipeline, PipelineBatchIter, PipelineSink, PipelineSource, VecExpr, VectorizedOp,
-    aggregate_f64_batches, aggregate_i64_batches,
+    ArrowPaxBatch, AtomicExecutionStats, BoxedOp, BoxedSink, BoxedSource, ColumnPredicate,
+    ColumnarValue, DEFAULT_CURSOR_CHUNK_LEAVES, DEFAULT_MEMORY_LIMIT_BYTES,
+    DEFAULT_SPILL_TRIGGER_RATIO, DEFAULT_SPINE_MEM_BUDGET_BYTES, DEFAULT_TARGET_BATCH_SIZE,
+    ExecBatch, ExecBatchCoalescer, ExecContext, ExecutionConfig, ExecutionStats,
+    MAX_WORKER_THREADS, NumericAggSummary, PaxRangeCursor, PaxScanConfig, Pipeline,
+    PipelineBatchIter, PipelineSink, PipelineSource, VecExpr, VectorizedOp, aggregate_f64_batches,
+    aggregate_i64_batches, execute_pipeline, execute_pipelines,
 };
 pub use mvcc::hint_sweeper::{HintSweepResult, HintSweeperConfig, HintSweeperStats};
 pub use page::DEFAULT_PAGE_SIZE;

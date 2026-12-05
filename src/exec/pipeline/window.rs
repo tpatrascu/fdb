@@ -1396,9 +1396,9 @@ mod tests {
         let out_spool = Arc::new(SpoolBuffer::new());
         let p = Pipeline::new(
             "win",
-            Box::new(SpoolSource::from_batches(vec![batch])),
+            crate::exec::pipeline::BoxedSource::new(SpoolSource::from_batches(vec![batch])),
             vec![],
-            Box::new(WindowSink::new(
+            crate::exec::pipeline::BoxedSink::new(WindowSink::new(
                 in_schema,
                 out_schema,
                 vec![col_dept],

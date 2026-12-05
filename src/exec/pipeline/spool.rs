@@ -143,12 +143,19 @@ impl PipelineSource for SpoolSource {
         Ok(self.buffer.batches().get(idx).cloned())
     }
 
-    fn max_parallelism(&self, _ctx: &ExecContext<'_>) -> usize {
+    fn max_parallelism(&self, ctx: &ExecContext<'_>) -> usize {
         if self.ordered {
-            1
-        } else {
-            self.buffer.batches().len().max(1)
+            return 1;
         }
+        let batches = self.buffer.batches();
+        if batches.len() <= 1 {
+            return 1;
+        }
+        let total_rows: usize = batches.iter().map(ExecBatch::num_rows).sum();
+        if total_rows < ctx.target_batch_size().saturating_mul(2) {
+            return 1;
+        }
+        batches.len()
     }
 }
 
@@ -426,7 +433,7 @@ mod tests {
 
     use super::*;
     use crate::exec::batch::{arrow_schema_from_types, rows_to_record_batch};
-    use crate::exec::pipeline::{Pipeline, execute_pipelines};
+    use crate::exec::pipeline::{BoxedOp, BoxedSink, BoxedSource, Pipeline, execute_pipelines};
     use crate::exec::{AtomicExecutionStats, ExecutionConfig};
     use crate::sql::expr::{BinaryOp, BoundExpr};
     use crate::types::Value;
@@ -460,8 +467,8 @@ mod tests {
         let spool_buf = Arc::new(SpoolBuffer::new());
         let p_spool = Pipeline::new(
             "spool",
-            Box::new(SpoolSource::from_batches(vec![b1, b2])),
-            vec![Box::new(FilterOp::new(VecExpr::from_bound(
+            BoxedSource::new(SpoolSource::from_batches(vec![b1, b2])),
+            vec![BoxedOp::new(FilterOp::new(VecExpr::from_bound(
                 &BoundExpr::Binary {
                     left: Box::new(BoundExpr::ColumnRef {
                         index: 0,
@@ -472,7 +479,7 @@ mod tests {
                     right: Box::new(BoundExpr::Literal(Value::Int64(2))),
                 },
             )))],
-            Box::new(CteSpoolSink::new(Arc::clone(&spool_buf))),
+            BoxedSink::new(CteSpoolSink::new(Arc::clone(&spool_buf))),
         );
 
         // Consumer 1: Project x * 10 + LimitOffset(limit=2, offset=1) -> [30, 40]
@@ -480,9 +487,9 @@ mod tests {
         let proj_schema = arrow_schema_from_types(&[("y", DataType::Int64, false)]);
         let p_c1 = Pipeline::new(
             "consumer1",
-            Box::new(SpoolSource::new(Arc::clone(&spool_buf))),
+            BoxedSource::new(SpoolSource::new(Arc::clone(&spool_buf))),
             vec![
-                Box::new(ProjectOp::new(
+                BoxedOp::new(ProjectOp::new(
                     vec![VecExpr::from_bound(&BoundExpr::Binary {
                         left: Box::new(BoundExpr::ColumnRef {
                             index: 0,
@@ -495,18 +502,18 @@ mod tests {
                     proj_schema,
                     vec![DataType::Int64],
                 )),
-                Box::new(LimitOffsetOp::new(Some(2), 1)),
+                BoxedOp::new(LimitOffsetOp::new(Some(2), 1)),
             ],
-            Box::new(ResultSink::new(Arc::clone(&out1))),
+            BoxedSink::new(ResultSink::new(Arc::clone(&out1))),
         );
 
         // Consumer 2: NegateOp -> weights all -1 over all 5 spooled rows
         let out2 = Arc::new(ResultBuffer::new());
         let p_c2 = Pipeline::new(
             "consumer2",
-            Box::new(SpoolSource::new(Arc::clone(&spool_buf))),
-            vec![Box::new(NegateOp)],
-            Box::new(ResultSink::new(Arc::clone(&out2))),
+            BoxedSource::new(SpoolSource::new(Arc::clone(&spool_buf))),
+            vec![BoxedOp::new(NegateOp)],
+            BoxedSink::new(ResultSink::new(Arc::clone(&out2))),
         );
 
         let cfg = ExecutionConfig {
@@ -541,9 +548,9 @@ mod tests {
         let out3 = Arc::new(ResultBuffer::new());
         let p_par = Pipeline::new(
             "par_consumer",
-            Box::new(SpoolSource::new(Arc::clone(&spool_buf))),
+            BoxedSource::new(SpoolSource::new(Arc::clone(&spool_buf))),
             vec![],
-            Box::new(ResultSink::new(Arc::clone(&out3))),
+            BoxedSink::new(ResultSink::new(Arc::clone(&out3))),
         );
         crate::exec::pipeline::execute_pipeline(&p_par, &par_ctx).unwrap();
         let mut par_rows = Vec::new();
@@ -559,5 +566,46 @@ mod tests {
             .collect();
         par_vals.sort_unstable();
         assert_eq!(par_vals, vec![2, 3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn small_spool_avoids_parallel_thread_fan_out() {
+        let schema = arrow_schema_from_types(&[("x", DataType::Int64, false)]);
+        let tiny_batches: Vec<ExecBatch> = (0..16)
+            .map(|i| {
+                ExecBatch::new(rows_to_record_batch(&schema, &[vec![Value::Int64(i)]]).unwrap())
+            })
+            .collect();
+        let cfg = ExecutionConfig {
+            worker_threads: 8,
+            target_batch_size: 64,
+            ..ExecutionConfig::default()
+        };
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let ctx = ExecContext::for_test(&[], &cfg, &stats, &cancelled);
+
+        let p_tiny = Pipeline::new(
+            "tiny_spool",
+            BoxedSource::new(SpoolSource::from_batches(tiny_batches)),
+            vec![],
+            BoxedSink::new(ResultSink::new(Arc::new(ResultBuffer::new()))),
+        );
+        assert_eq!(p_tiny.effective_workers(&ctx), 1);
+
+        // Once total rows >= 2 * target_batch_size across multiple batches, parallelism engages.
+        let large_batches: Vec<ExecBatch> = (0..4)
+            .map(|c| {
+                let rows: Vec<_> = (0..64).map(|j| vec![Value::Int64(c * 64 + j)]).collect();
+                ExecBatch::new(rows_to_record_batch(&schema, &rows).unwrap())
+            })
+            .collect();
+        let p_large = Pipeline::new(
+            "large_spool",
+            BoxedSource::new(SpoolSource::from_batches(large_batches)),
+            vec![],
+            BoxedSink::new(ResultSink::new(Arc::new(ResultBuffer::new()))),
+        );
+        assert_eq!(p_large.effective_workers(&ctx), 4);
     }
 }

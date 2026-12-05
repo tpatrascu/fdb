@@ -267,11 +267,11 @@ pub struct TopKLocal {
 }
 
 impl TopKLocal {
-    fn new(cap: usize) -> Self {
+    fn new(_cap: usize) -> Self {
         Self {
             batches: Vec::new(),
             retained_rows: 0,
-            heap: BinaryHeap::with_capacity(cap.min(65_536) + 1),
+            heap: BinaryHeap::new(),
             fallback_dynamic: false,
         }
     }
@@ -570,9 +570,12 @@ mod tests {
         let sort_out = Arc::new(SpoolBuffer::new());
         let p_sort = Pipeline::new(
             "sort",
-            Box::new(SpoolSource::from_batches(vec![b1.clone(), b2.clone()])),
+            crate::exec::pipeline::BoxedSource::new(SpoolSource::from_batches(vec![
+                b1.clone(),
+                b2.clone(),
+            ])),
             vec![],
-            Box::new(SortSink::new(
+            crate::exec::pipeline::BoxedSink::new(SortSink::new(
                 Arc::clone(&schema),
                 ob.clone(),
                 Arc::clone(&sort_out),
@@ -594,9 +597,9 @@ mod tests {
         let topk_out = Arc::new(SpoolBuffer::new());
         let p_topk = Pipeline::new(
             "topk",
-            Box::new(SpoolSource::from_batches(vec![b1, b2])),
+            crate::exec::pipeline::BoxedSource::new(SpoolSource::from_batches(vec![b1, b2])),
             vec![],
-            Box::new(TopKSink::new(
+            crate::exec::pipeline::BoxedSink::new(TopKSink::new(
                 Arc::clone(&schema),
                 ob,
                 3,
@@ -641,9 +644,15 @@ mod tests {
         let out = Arc::new(SpoolBuffer::new());
         let p = Pipeline::new(
             "topk_compact",
-            Box::new(SpoolSource::from_batches(batches)),
+            crate::exec::pipeline::BoxedSource::new(SpoolSource::from_batches(batches)),
             vec![],
-            Box::new(TopKSink::new(schema, ob, 5, 2, Arc::clone(&out))),
+            crate::exec::pipeline::BoxedSink::new(TopKSink::new(
+                schema,
+                ob,
+                5,
+                2,
+                Arc::clone(&out),
+            )),
         );
         let cfg = ExecutionConfig {
             worker_threads: 4,
@@ -668,5 +677,11 @@ mod tests {
                 vec![Value::Int64(7)],
             ]
         );
+    }
+
+    #[test]
+    fn topk_local_allocates_heap_lazily() {
+        let local = TopKLocal::new(100_000);
+        assert_eq!(local.heap.capacity(), 0);
     }
 }

@@ -950,3 +950,256 @@ fn overflow_views_total_cmp_floats_checked_ints_and_explain_pipeline_tags() {
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Regression tests for review/f040a6b/ cross-module findings:
+/// - `F-006`: shared ordered CTEs with streaming ops (hidden sort column `Project`, `OFFSET`)
+///   preserve exact row order under `worker_threads = 4` vs `worker_threads = 1`.
+/// - `F-009`: streaming `CROSS JOIN` bounds work on pull 1 and drops cleanly.
+/// - `F-012`: crate-root pipeline API (`Pipeline`, `BoxedSource`, `BoxedSink`, `execute_pipeline`)
+///   is usable end-to-end from external callers.
+/// - `F-013`: `UNION ALL` with streaming ops does not double-count `batches_processed`.
+/// - `F-018`: streaming `PointGet` preserves `rows_scanned`, `PointUpdate`/`PointDelete` report
+///   `rows_scanned == 1`, and streaming `UNION ALL` aligns every batch's schema to `stream.schema()`.
+#[test]
+fn shared_ordered_ctes_streaming_telemetry_schema_alignment_and_public_pipeline_api() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    // 1. Shared ordered CTEs with hidden ORDER BY column and with OFFSET (F-006).
+    let run_ordered_cte_queries = |workers: usize| -> (Vec<Vec<Value>>, Vec<Vec<Value>>) {
+        let dir = temp_dir(&format!("ordered_cte_w{workers}"));
+        let cfg = DbConfig {
+            page_size: 8192,
+            sync_on_commit: false,
+            exec: ExecutionConfig {
+                worker_threads: workers,
+                target_batch_size: 32,
+                ..ExecutionConfig::default()
+            },
+            ..DbConfig::default()
+        };
+        let db = Arc::new(Database::open(&dir, cfg).unwrap());
+        let mut s = SqlSession::new(Arc::clone(&db));
+        s.execute("CREATE TABLE orders (id INT64 NOT NULL, amount INT64 NOT NULL)")
+            .unwrap();
+        s.execute("BEGIN").unwrap();
+        for i in 1..=320i64 {
+            // Scramble amount relative to id so sort order is completely distinct from RowId order.
+            let amount = ((i * 73) % 320) * 10 + (i % 7);
+            s.execute(&format!("INSERT INTO orders VALUES ({i}, {amount})"))
+                .unwrap();
+        }
+        s.execute("COMMIT").unwrap();
+
+        // Shared ordered CTE with hidden sort column (`amount` trimmed by ProjectOp) chained into
+        // a second shared CTE with streaming ProjectOp + outer LIMIT 10.
+        let r1 = query_rows(
+            s.execute(
+                "WITH
+                   c1 AS (SELECT id FROM orders ORDER BY amount DESC, id ASC),
+                   c2 AS (SELECT id + 0 AS id FROM c1)
+                 SELECT id FROM c2
+                 WHERE id >= (SELECT MIN(id) FROM c1)
+                   AND id <= (SELECT MAX(id) FROM c2)
+                 LIMIT 10",
+            )
+            .unwrap(),
+        );
+
+        // Shared ordered CTE with OFFSET (LimitOffsetOp attached to ordered SpoolSource).
+        let r2 = query_rows(
+            s.execute(
+                "WITH c AS (SELECT id FROM orders ORDER BY amount DESC, id ASC OFFSET 10)
+                 SELECT id FROM c
+                 WHERE id >= (SELECT MIN(id) FROM c)
+                 LIMIT 15",
+            )
+            .unwrap(),
+        );
+
+        drop(s);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+        (r1, r2)
+    };
+
+    let (st_r1, st_r2) = run_ordered_cte_queries(1);
+    assert_eq!(st_r1.len(), 10);
+    assert_eq!(st_r2.len(), 15);
+    for _ in 0..3 {
+        let (par_r1, par_r2) = run_ordered_cte_queries(4);
+        assert_eq!(
+            par_r1, st_r1,
+            "parallel shared ordered CTE with hidden sort column scrambled row order"
+        );
+        assert_eq!(
+            par_r2, st_r2,
+            "parallel shared ordered CTE with OFFSET scrambled row order"
+        );
+    }
+
+    // 2. UNION ALL batches_processed parity (F-013), streaming PointGet & DML rows_scanned,
+    //    streaming UNION ALL schema equality (F-018), streaming CROSS JOIN (F-009),
+    //    and crate-root Pipeline API (F-012).
+    let dir = temp_dir("telemetry_schema_stream");
+    let cfg = DbConfig {
+        page_size: 8192,
+        sync_on_commit: false,
+        exec: ExecutionConfig {
+            worker_threads: 1,
+            target_batch_size: 128,
+            ..ExecutionConfig::default()
+        },
+        ..DbConfig::default()
+    };
+    let db = Arc::new(Database::open(&dir, cfg).unwrap());
+    let mut s = SqlSession::new(Arc::clone(&db));
+    s.execute("CREATE TABLE t1 (a INT64 NOT NULL)").unwrap();
+    s.execute("CREATE TABLE t2 (b INT64 NOT NULL)").unwrap();
+    s.execute("BEGIN").unwrap();
+    for i in 1..=20i64 {
+        s.execute(&format!("INSERT INTO t1 VALUES ({i})")).unwrap();
+        s.execute(&format!("INSERT INTO t2 VALUES ({})", i + 100))
+            .unwrap();
+    }
+    s.execute("COMMIT").unwrap();
+
+    // F-013: UNION ALL with streaming ProjectOp reports same batches_processed as plain UNION ALL.
+    let _ = s
+        .execute("SELECT a FROM t1 UNION ALL SELECT b FROM t2")
+        .unwrap();
+    let plain_batches = s.last_exec_stats().batches_processed;
+    let _ = s
+        .execute("SELECT a + 1 FROM t1 UNION ALL SELECT b + 2 FROM t2")
+        .unwrap();
+    let ops_batches = s.last_exec_stats().batches_processed;
+    assert_eq!(
+        ops_batches, plain_batches,
+        "StageAsSource must not double-count batches_processed"
+    );
+
+    // F-018: Streaming UNION ALL must align every yielded ExecBatch's schema to stream.schema().
+    {
+        let mut stream = s
+            .execute_stream("SELECT a FROM t1 UNION ALL SELECT b FROM t2")
+            .unwrap();
+        let expected_schema = stream.schema();
+        let mut batch_count = 0usize;
+        let mut row_count = 0usize;
+        for item in &mut stream {
+            let eb = item.unwrap();
+            assert_eq!(
+                eb.batch.schema(),
+                expected_schema,
+                "yielded batch schema must equal SqlBatchStream::schema()"
+            );
+            batch_count += 1;
+            row_count += eb.num_rows();
+        }
+        assert!(batch_count >= 2);
+        assert_eq!(row_count, 40);
+    }
+
+    // F-018: Streaming PointGet preserves rows_scanned == 1.
+    {
+        let mut pg_stream = s
+            .execute_stream("SELECT a FROM t1 WHERE _row_id = 1")
+            .unwrap();
+        assert_eq!(pg_stream.stats().rows_scanned, 1);
+        let first = pg_stream.next_batch().unwrap().unwrap();
+        assert_eq!(first.batch.schema(), pg_stream.schema());
+        assert_eq!(first.num_rows(), 1);
+        assert!(pg_stream.next_batch().is_none());
+    }
+
+    // F-018: PointUpdate and PointDelete report rows_scanned == 1.
+    s.execute("UPDATE t1 SET a = 999 WHERE _row_id = 1")
+        .unwrap();
+    assert_eq!(s.last_exec_stats().rows_scanned, 1);
+    s.execute("DELETE FROM t1 WHERE _row_id = 1").unwrap();
+    assert_eq!(s.last_exec_stats().rows_scanned, 1);
+
+    // F-009: Streaming CROSS JOIN pulls only 1 bounded batch and releases cleanly on early drop.
+    s.execute("CREATE TABLE cj_left (x INT64 NOT NULL)")
+        .unwrap();
+    s.execute("CREATE TABLE cj_right (y INT64 NOT NULL)")
+        .unwrap();
+    s.execute("BEGIN").unwrap();
+    for i in 0..256i64 {
+        s.execute(&format!("INSERT INTO cj_left VALUES ({i})"))
+            .unwrap();
+    }
+    for j in 0..64i64 {
+        s.execute(&format!("INSERT INTO cj_right VALUES ({j})"))
+            .unwrap();
+    }
+    s.execute("COMMIT").unwrap();
+    {
+        let mut cj_stream = s
+            .execute_stream("SELECT x, y FROM cj_left CROSS JOIN cj_right")
+            .unwrap();
+        let first = cj_stream.next_batch().unwrap().unwrap();
+        assert_eq!(first.num_rows(), 128);
+        assert_eq!(first.batch.schema(), cj_stream.schema());
+        drop(cj_stream);
+    }
+
+    // F-012: Crate-root public pipeline API is coherent and usable directly from `fdb::*`.
+    {
+        struct OneEmptySource;
+        impl fdb::PipelineSource for OneEmptySource {
+            type LocalState = ();
+            fn init_local(&self, _ctx: &fdb::ExecContext<'_>) -> fdb::Result<()> {
+                Ok(())
+            }
+            fn next_batch(
+                &self,
+                _local: &mut (),
+                _ctx: &fdb::ExecContext<'_>,
+            ) -> fdb::Result<Option<fdb::ExecBatch>> {
+                Ok(None)
+            }
+        }
+        struct FlagSink(Arc<AtomicUsize>);
+        impl fdb::PipelineSink for FlagSink {
+            type LocalState = ();
+            fn init_local(&self, _ctx: &fdb::ExecContext<'_>) -> fdb::Result<()> {
+                Ok(())
+            }
+            fn consume(
+                &self,
+                _batch: fdb::ExecBatch,
+                _local: &mut (),
+                _ctx: &fdb::ExecContext<'_>,
+            ) -> fdb::Result<bool> {
+                Ok(true)
+            }
+            fn combine(&self, _local: (), _ctx: &fdb::ExecContext<'_>) -> fdb::Result<()> {
+                Ok(())
+            }
+            fn finalize(&self, _ctx: &fdb::ExecContext<'_>) -> fdb::Result<()> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+        }
+
+        let txn = db.begin_owned_txn();
+        let stats = fdb::AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let ctx = fdb::ExecContext::new(&db, &txn, &[], &db.config().exec, &stats, &cancelled);
+        let fin_count = Arc::new(AtomicUsize::new(0));
+        let p = fdb::Pipeline::new(
+            "crate_root_smoke",
+            fdb::BoxedSource::new(OneEmptySource),
+            vec![],
+            fdb::BoxedSink::new(FlagSink(Arc::clone(&fin_count))),
+        );
+        assert_eq!(p.name(), "crate_root_smoke");
+        fdb::execute_pipeline(&p, &ctx).unwrap();
+        assert_eq!(fin_count.load(Ordering::Relaxed), 1);
+        txn.finish_readonly().unwrap();
+    }
+
+    drop(s);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}

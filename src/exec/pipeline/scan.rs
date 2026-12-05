@@ -312,6 +312,9 @@ impl PipelineSource for PaxMorselSource {
     ) -> Result<Option<ExecBatch>> {
         let txn = ctx.txn()?;
         loop {
+            if ctx.is_cancelled() {
+                return Ok(None);
+            }
             if let Some(lim) = self.limit_hint
                 && self.emitted_rows.load(AtomicOrdering::Relaxed) >= lim
             {
@@ -558,6 +561,10 @@ impl PipelineSource for IndexScanSource {
         local: &mut Self::LocalState,
         ctx: &ExecContext<'_>,
     ) -> Result<Option<ExecBatch>> {
+        if ctx.is_cancelled() {
+            local.pending.clear();
+            return Ok(None);
+        }
         if !local.initialized {
             local.initialized = true;
             let Some((ref lower, ref upper)) = self.bounds else {
@@ -573,6 +580,9 @@ impl PipelineSource for IndexScanSource {
             let mut emitted = 0usize;
 
             txn.index_scan_range(self.index_id, lower, upper.as_deref(), |rid| {
+                if ctx.is_cancelled() {
+                    return Ok(false);
+                }
                 if !seen_rids.insert(rid) {
                     return Ok(true);
                 }
@@ -606,9 +616,17 @@ impl PipelineSource for IndexScanSource {
                 Ok(true)
             })?;
 
+            if ctx.is_cancelled() {
+                local.pending.clear();
+                return Ok(None);
+            }
             if !chunk_rows.is_empty() {
                 self.flush_chunk(&mut chunk_rows, &mut local.pending, &mut emitted, ctx)?;
             }
+        }
+        if ctx.is_cancelled() {
+            local.pending.clear();
+            return Ok(None);
         }
         Ok(local.pending.pop_front())
     }
@@ -665,6 +683,10 @@ impl PipelineSource for ViewScanSource {
         local: &mut Self::LocalState,
         ctx: &ExecContext<'_>,
     ) -> Result<Option<ExecBatch>> {
+        if ctx.is_cancelled() {
+            local.pending.clear();
+            return Ok(None);
+        }
         if !local.initialized {
             local.initialized = true;
             let db = ctx.db()?;
@@ -679,6 +701,10 @@ impl PipelineSource for ViewScanSource {
             ctx.stats.add_rows_scanned(rows.len() as u64);
             let chunk_size = ctx.target_batch_size();
             for chunk in rows.chunks(chunk_size) {
+                if ctx.is_cancelled() {
+                    local.pending.clear();
+                    return Ok(None);
+                }
                 let rb = rows_to_record_batch(&self.output_schema, chunk)?;
                 let mut eb = ExecBatch::new(rb);
                 if let Some(ref pred) = self.filter {
@@ -729,7 +755,7 @@ impl PipelineSource for ValuesSource {
         local: &mut Self::LocalState,
         ctx: &ExecContext<'_>,
     ) -> Result<Option<ExecBatch>> {
-        if local.offset >= self.rows.len() {
+        if ctx.is_cancelled() || local.offset >= self.rows.len() {
             return Ok(None);
         }
         let end = (local.offset + ctx.target_batch_size()).min(self.rows.len());
@@ -796,15 +822,17 @@ impl PipelineSource for ConcatSource {
         ctx: &ExecContext<'_>,
     ) -> Result<Option<ExecBatch>> {
         loop {
-            if local.cur_idx >= self.sources.len() {
+            if ctx.is_cancelled() || local.cur_idx >= self.sources.len() {
                 return Ok(None);
             }
             if local.cur_local.is_none() {
-                local.cur_local = Some(self.sources[local.cur_idx].init_local_dyn(ctx)?);
+                local.cur_local = Some(self.sources[local.cur_idx].0.init_local_dyn(ctx)?);
             }
             let src = &self.sources[local.cur_idx];
-            let state = local.cur_local.as_mut().unwrap();
-            match src.next_batch_dyn(state, ctx)? {
+            let Some(state) = local.cur_local.as_mut() else {
+                return Err(Error::SqlExec("concat source local state missing".into()));
+            };
+            match src.0.next_batch_dyn(state, ctx)? {
                 Some(batch) if !batch.is_empty() => return Ok(Some(batch)),
                 Some(_) => continue,
                 None => {
@@ -825,7 +853,7 @@ mod tests {
     use crate::db::{Database, DbConfig};
     use crate::exec::batch::arrow_schema_from_types;
     use crate::exec::pipeline::spool::{ResultBuffer, ResultSink};
-    use crate::exec::pipeline::{Pipeline, execute_pipeline};
+    use crate::exec::pipeline::{BoxedSink, Pipeline, execute_pipeline};
     use crate::exec::{AtomicExecutionStats, ExecutionConfig};
     use crate::sql::expr::BinaryOp;
     use crate::types::ColumnDef;
@@ -930,9 +958,9 @@ mod tests {
             let out_buf = Arc::new(ResultBuffer::new());
             let p = Pipeline::new(
                 "pax_scan",
-                Box::new(src),
+                BoxedSource::new(src),
                 vec![],
-                Box::new(ResultSink::new(Arc::clone(&out_buf))),
+                BoxedSink::new(ResultSink::new(Arc::clone(&out_buf))),
             );
             execute_pipeline(&p, &ctx).unwrap();
 
@@ -981,9 +1009,9 @@ mod tests {
         let out_buf = Arc::new(ResultBuffer::new());
         let p = Pipeline::new(
             "pax_limit",
-            Box::new(src),
+            BoxedSource::new(src),
             vec![],
-            Box::new(ResultSink::new(Arc::clone(&out_buf))),
+            BoxedSink::new(ResultSink::new(Arc::clone(&out_buf))),
         );
         execute_pipeline(&p, &ctx).unwrap();
         let total: usize = out_buf.take_batches().iter().map(ExecBatch::num_rows).sum();
@@ -1018,14 +1046,18 @@ mod tests {
             vec![vec![BoundExpr::Literal(Value::Int64(4))]],
             Arc::clone(&schema),
         );
-        let concat = ConcatSource::new(vec![Box::new(v1), Box::new(EmptySource), Box::new(v2)]);
+        let concat = ConcatSource::new(vec![
+            BoxedSource::new(v1),
+            BoxedSource::new(EmptySource),
+            BoxedSource::new(v2),
+        ]);
 
         let out_buf = Arc::new(ResultBuffer::new());
         let p = Pipeline::new(
             "concat",
-            Box::new(concat),
+            BoxedSource::new(concat),
             vec![],
-            Box::new(ResultSink::new(Arc::clone(&out_buf))),
+            BoxedSink::new(ResultSink::new(Arc::clone(&out_buf))),
         );
         execute_pipeline(&p, &ctx).unwrap();
 
@@ -1109,9 +1141,9 @@ mod tests {
         let out_buf = Arc::new(ResultBuffer::new());
         let p = Pipeline::new(
             "idx_scan",
-            Box::new(src),
+            BoxedSource::new(src),
             vec![],
-            Box::new(ResultSink::new(Arc::clone(&out_buf))),
+            BoxedSink::new(ResultSink::new(Arc::clone(&out_buf))),
         );
         execute_pipeline(&p, &ctx).unwrap();
 
@@ -1126,6 +1158,97 @@ mod tests {
                 vec![Value::VarChar("book".into()), Value::Int64(30)],
             ]
         );
+
+        // Cancelled IndexScanSource returns Ok(None) immediately without scanning rows.
+        let cancel_stats = AtomicExecutionStats::default();
+        let cancel_flag = AtomicBool::new(true);
+        let cancel_ctx = ExecContext::new(&db, &txn, &[], &ecfg, &cancel_stats, &cancel_flag);
+        let cancel_src = IndexScanSource::new(
+            tid,
+            iid,
+            arrow_schema_from_types(&[
+                ("cat", DataType::VarChar, false),
+                ("price", DataType::Int64, false),
+            ]),
+            &[DataType::VarChar, DataType::Int64],
+            &eq_prefix,
+            Some(&lo),
+            Some(&hi),
+            vec![0, 1],
+            false,
+            false,
+            &[],
+            None,
+            &[],
+        )
+        .unwrap();
+        let mut cancel_local = cancel_src.init_local(&cancel_ctx).unwrap();
+        assert!(
+            cancel_src
+                .next_batch(&mut cancel_local, &cancel_ctx)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(cancel_stats.snapshot().rows_scanned, 0);
+
+        txn.finish_readonly().unwrap();
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn pax_morsel_source_stops_immediately_on_cancellation() {
+        let dir = test_dir("pax_cancel");
+        let cfg = DbConfig {
+            page_size: 8192,
+            sync_on_commit: false,
+            ..DbConfig::default()
+        };
+        let db = Arc::new(Database::open(&dir, cfg).unwrap());
+        let tid = db
+            .create_table("items", vec![ColumnDef::new("v", DataType::Int64, false)])
+            .unwrap();
+        let mut w = db.begin_txn();
+        for i in 0..500i64 {
+            w.insert(tid, vec![Value::Int64(i)]).unwrap();
+        }
+        w.commit().unwrap();
+
+        let txn = db.begin_owned_txn();
+        let ecfg = ExecutionConfig {
+            worker_threads: 1,
+            target_batch_size: 32,
+            ..ExecutionConfig::default()
+        };
+        // 0%-match predicate: without cancel checks inside next_batch loop, this would scan all 500 rows.
+        let never_match = vec![BoundExpr::Binary {
+            left: Box::new(BoundExpr::ColumnRef {
+                index: 0,
+                name: "v".into(),
+                data_type: DataType::Int64,
+            }),
+            op: BinaryOp::Lt,
+            right: Box::new(BoundExpr::Literal(Value::Int64(-1))),
+        }];
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(true);
+        let ctx = ExecContext::new(&db, &txn, &[], &ecfg, &stats, &cancelled);
+        let src = PaxMorselSource::new(
+            tid,
+            vec![0],
+            false,
+            false,
+            &[DataType::Int64],
+            &RowIdBounds::default(),
+            &never_match,
+            None,
+            &ctx,
+        )
+        .unwrap();
+        let mut local = src.init_local(&ctx).unwrap();
+        assert!(src.next_batch(&mut local, &ctx).unwrap().is_none());
+        assert_eq!(stats.snapshot().rows_scanned, 0);
+
         txn.finish_readonly().unwrap();
         drop(db);
         std::fs::remove_dir_all(dir).unwrap();

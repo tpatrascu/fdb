@@ -73,7 +73,9 @@ impl SqlSession {
         self.active_txn.is_some()
     }
 
-    /// Execution telemetry collected from the most recent statement executed on this session.
+    /// Execution telemetry collected from the most recent materialized statement executed via
+    /// [`Self::execute`], [`Self::execute_params`], [`Self::execute_prepared`], or
+    /// [`Self::execute_batch`]. Streaming queries report telemetry via [`SqlBatchStream::stats`].
     pub fn last_exec_stats(&self) -> ExecutionStats {
         self.last_exec_stats
     }

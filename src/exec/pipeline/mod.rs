@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::db::{Database, OwnedTransaction};
 use crate::error::{Error, Result};
 use crate::exec::batch::ExecBatch;
-use crate::exec::{AtomicExecutionStats, ExecutionConfig};
+use crate::exec::{AtomicExecutionStats, ExecutionConfig, MAX_WORKER_THREADS};
 use crate::types::Value;
 
 pub use agg::{DistinctSink, HashAggregateSink, VecAggSpec};
@@ -43,7 +43,13 @@ pub use window::{VecWindowFunc, WindowSink};
 
 /// Shared read-only execution context borrowed by all pipeline workers inside a query invocation.
 pub struct ExecContext<'a> {
+    #[cfg(not(test))]
+    db: &'a Database,
+    #[cfg(not(test))]
+    txn: &'a OwnedTransaction,
+    #[cfg(test)]
     db: Option<&'a Database>,
+    #[cfg(test)]
     txn: Option<&'a OwnedTransaction>,
     pub params: &'a [Value],
     pub config: &'a ExecutionConfig,
@@ -62,7 +68,13 @@ impl<'a> ExecContext<'a> {
         cancelled: &'a AtomicBool,
     ) -> Self {
         Self {
+            #[cfg(not(test))]
+            db,
+            #[cfg(not(test))]
+            txn,
+            #[cfg(test)]
             db: Some(db),
+            #[cfg(test)]
             txn: Some(txn),
             params,
             config,
@@ -72,7 +84,8 @@ impl<'a> ExecContext<'a> {
     }
 
     /// Construct a lightweight context without a database handle (for pure in-memory operator tests).
-    pub fn for_test(
+    #[cfg(test)]
+    pub(crate) fn for_test(
         params: &'a [Value],
         config: &'a ExecutionConfig,
         stats: &'a AtomicExecutionStats,
@@ -90,16 +103,30 @@ impl<'a> ExecContext<'a> {
 
     #[inline]
     pub fn db(&self) -> Result<&'a Database> {
-        self.db.ok_or_else(|| {
-            Error::SqlExec("execution context has no database handle attached".into())
-        })
+        #[cfg(not(test))]
+        {
+            Ok(self.db)
+        }
+        #[cfg(test)]
+        {
+            self.db.ok_or_else(|| {
+                Error::SqlExec("execution context has no database handle attached".into())
+            })
+        }
     }
 
     #[inline]
     pub fn txn(&self) -> Result<&'a OwnedTransaction> {
-        self.txn.ok_or_else(|| {
-            Error::SqlExec("execution context has no active transaction attached".into())
-        })
+        #[cfg(not(test))]
+        {
+            Ok(self.txn)
+        }
+        #[cfg(test)]
+        {
+            self.txn.ok_or_else(|| {
+                Error::SqlExec("execution context has no active transaction attached".into())
+            })
+        }
     }
 
     #[inline]
@@ -114,7 +141,7 @@ impl<'a> ExecContext<'a> {
 
     #[inline]
     pub fn worker_threads(&self) -> usize {
-        self.config.worker_threads.max(1)
+        self.config.worker_threads.clamp(1, MAX_WORKER_THREADS)
     }
 
     #[inline]
@@ -164,6 +191,13 @@ pub trait VectorizedOp: Send + Sync {
     fn supports_parallel(&self) -> bool {
         true
     }
+
+    /// Whether this operator can amplify one input batch into many output rows/batches
+    /// (e.g., join probes). Streaming iterators use this to bound buffered output memory
+    /// via adaptive input sub-slicing. Default: `false`.
+    fn can_amplify(&self) -> bool {
+        false
+    }
 }
 
 /// Pipeline breaker consuming `ExecBatch`es with per-worker `LocalState` merged in `combine`.
@@ -198,12 +232,54 @@ pub trait PipelineSink: Send + Sync {
 // Type-Erased Dynamic Adapters for Heterogeneous Pipeline Composition
 // =========================================================================
 
-pub type LocalStateBox = Box<dyn Any + Send>;
-pub type BoxedSource = Box<dyn DynPipelineSource>;
-pub type BoxedOp = Box<dyn DynVectorizedOp>;
-pub type BoxedSink = Box<dyn DynPipelineSink>;
+pub(crate) type LocalStateBox = Box<dyn Any + Send>;
 
-pub trait DynPipelineSource: Send + Sync {
+/// Opaque type-erased [`PipelineSource`] for composing heterogeneous pipelines.
+pub struct BoxedSource(pub(crate) Box<dyn DynPipelineSource>);
+
+impl BoxedSource {
+    pub fn new<T: PipelineSource + 'static>(source: T) -> Self {
+        Self(Box::new(source))
+    }
+}
+
+impl<T: PipelineSource + 'static> From<T> for BoxedSource {
+    fn from(source: T) -> Self {
+        Self::new(source)
+    }
+}
+
+/// Opaque type-erased [`VectorizedOp`] for composing heterogeneous pipelines.
+pub struct BoxedOp(pub(crate) Box<dyn DynVectorizedOp>);
+
+impl BoxedOp {
+    pub fn new<T: VectorizedOp + 'static>(op: T) -> Self {
+        Self(Box::new(op))
+    }
+}
+
+impl<T: VectorizedOp + 'static> From<T> for BoxedOp {
+    fn from(op: T) -> Self {
+        Self::new(op)
+    }
+}
+
+/// Opaque type-erased [`PipelineSink`] for composing heterogeneous pipelines.
+pub struct BoxedSink(pub(crate) Box<dyn DynPipelineSink>);
+
+impl BoxedSink {
+    pub fn new<T: PipelineSink + 'static>(sink: T) -> Self {
+        Self(Box::new(sink))
+    }
+}
+
+impl<T: PipelineSink + 'static> From<T> for BoxedSink {
+    fn from(sink: T) -> Self {
+        Self::new(sink)
+    }
+}
+
+pub(crate) trait DynPipelineSource: Send + Sync {
     fn init_local_dyn(&self, ctx: &ExecContext<'_>) -> Result<LocalStateBox>;
     fn next_batch_dyn(
         &self,
@@ -225,7 +301,7 @@ impl<T: PipelineSource> DynPipelineSource for T {
     ) -> Result<Option<ExecBatch>> {
         let state = local
             .downcast_mut::<T::LocalState>()
-            .expect("PipelineSource LocalState type mismatch");
+            .ok_or_else(|| Error::SqlExec("PipelineSource LocalState type mismatch".into()))?;
         self.next_batch(state, ctx)
     }
 
@@ -234,7 +310,7 @@ impl<T: PipelineSource> DynPipelineSource for T {
     }
 }
 
-pub trait DynVectorizedOp: Send + Sync {
+pub(crate) trait DynVectorizedOp: Send + Sync {
     fn init_local_dyn(&self, ctx: &ExecContext<'_>) -> Result<LocalStateBox>;
     fn process_dyn(
         &self,
@@ -244,6 +320,7 @@ pub trait DynVectorizedOp: Send + Sync {
         emit: &mut dyn FnMut(ExecBatch) -> Result<bool>,
     ) -> Result<bool>;
     fn supports_parallel_dyn(&self) -> bool;
+    fn can_amplify_dyn(&self) -> bool;
 }
 
 impl<T: VectorizedOp> DynVectorizedOp for T {
@@ -260,16 +337,20 @@ impl<T: VectorizedOp> DynVectorizedOp for T {
     ) -> Result<bool> {
         let state = local
             .downcast_mut::<T::LocalState>()
-            .expect("VectorizedOp LocalState type mismatch");
+            .ok_or_else(|| Error::SqlExec("VectorizedOp LocalState type mismatch".into()))?;
         self.process(batch, state, ctx, emit)
     }
 
     fn supports_parallel_dyn(&self) -> bool {
         self.supports_parallel()
     }
+
+    fn can_amplify_dyn(&self) -> bool {
+        self.can_amplify()
+    }
 }
 
-pub trait DynPipelineSink: Send + Sync {
+pub(crate) trait DynPipelineSink: Send + Sync {
     fn init_local_dyn(&self, ctx: &ExecContext<'_>) -> Result<LocalStateBox>;
     fn consume_dyn(
         &self,
@@ -295,14 +376,14 @@ impl<T: PipelineSink> DynPipelineSink for T {
     ) -> Result<bool> {
         let state = local
             .downcast_mut::<T::LocalState>()
-            .expect("PipelineSink LocalState type mismatch");
+            .ok_or_else(|| Error::SqlExec("PipelineSink LocalState type mismatch".into()))?;
         self.consume(batch, state, ctx)
     }
 
     fn combine_dyn(&self, local: LocalStateBox, ctx: &ExecContext<'_>) -> Result<()> {
         let state = *local
             .downcast::<T::LocalState>()
-            .expect("PipelineSink LocalState type mismatch");
+            .map_err(|_| Error::SqlExec("PipelineSink LocalState type mismatch".into()))?;
         self.combine(state, ctx)
     }
 
@@ -312,5 +393,77 @@ impl<T: PipelineSink> DynPipelineSink for T {
 
     fn supports_parallel_dyn(&self) -> bool {
         self.supports_parallel()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicBool;
+
+    use arrow_schema::Schema;
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::exec::pipeline::scan::EmptySource;
+    use crate::exec::pipeline::spool::{NegateOp, ResultBuffer, ResultSink};
+
+    #[test]
+    fn exec_context_for_test_guards_db_txn_and_clamps_config() {
+        let zero_cfg = ExecutionConfig {
+            worker_threads: 0,
+            target_batch_size: 0,
+            ..ExecutionConfig::default()
+        };
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let ctx = ExecContext::for_test(&[], &zero_cfg, &stats, &cancelled);
+
+        assert!(matches!(ctx.db(), Err(Error::SqlExec(_))));
+        assert!(matches!(ctx.txn(), Err(Error::SqlExec(_))));
+        assert_eq!(ctx.worker_threads(), 1);
+        assert_eq!(ctx.target_batch_size(), 1);
+        assert!(!ctx.is_cancelled());
+        ctx.cancel();
+        assert!(ctx.is_cancelled());
+
+        let huge_cfg = ExecutionConfig {
+            worker_threads: MAX_WORKER_THREADS + 500,
+            ..ExecutionConfig::default()
+        };
+        assert!(matches!(huge_cfg.validate(), Err(Error::InvalidConfig(_))));
+        let huge_ctx = ExecContext::for_test(&[], &huge_cfg, &stats, &cancelled);
+        assert_eq!(huge_ctx.worker_threads(), MAX_WORKER_THREADS);
+    }
+
+    #[test]
+    fn dyn_adapters_return_err_on_local_state_mismatch_instead_of_panicking() {
+        let cfg = ExecutionConfig::default();
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let ctx = ExecContext::for_test(&[], &cfg, &stats, &cancelled);
+        let empty = ExecBatch::empty(Arc::new(Schema::empty()));
+
+        let src = BoxedSource::new(EmptySource);
+        let mut wrong: LocalStateBox = Box::new(42usize);
+        assert!(matches!(
+            src.0.next_batch_dyn(&mut wrong, &ctx),
+            Err(Error::SqlExec(_))
+        ));
+
+        let op = BoxedOp::new(NegateOp);
+        assert!(matches!(
+            op.0.process_dyn(empty.clone(), &mut wrong, &ctx, &mut |_| Ok(true)),
+            Err(Error::SqlExec(_))
+        ));
+
+        let sink = BoxedSink::new(ResultSink::new(Arc::new(ResultBuffer::new())));
+        assert!(matches!(
+            sink.0.consume_dyn(empty, &mut wrong, &ctx),
+            Err(Error::SqlExec(_))
+        ));
+        assert!(matches!(
+            sink.0.combine_dyn(wrong, &ctx),
+            Err(Error::SqlExec(_))
+        ));
     }
 }
