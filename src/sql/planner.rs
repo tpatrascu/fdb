@@ -922,7 +922,7 @@ impl<'a> PhysicalLowerer<'a> {
                 let predicate = match vec_preds.len() {
                     0 => return Ok((stage, in_cols)),
                     1 => vec_preds.pop().unwrap(),
-                    _ => VecExpr::AndChain(vec_preds),
+                    _ => VecExpr::AndChain(vec_preds).compile(),
                 };
                 stage.ops.push(OpDesc::Filter { predicate });
                 Ok((stage, in_cols))
@@ -1379,7 +1379,7 @@ impl<'a> PhysicalLowerer<'a> {
             let residual_on = match res_exprs.len() {
                 0 => None,
                 1 => res_exprs.pop(),
-                _ => Some(VecExpr::AndChain(res_exprs)),
+                _ => Some(VecExpr::AndChain(res_exprs).compile()),
             };
             let join_id = self.alloc_hash_join();
             self.stages.push(PipelineStageDesc {
@@ -1410,7 +1410,7 @@ impl<'a> PhysicalLowerer<'a> {
             let on = match on_exprs.len() {
                 0 => None,
                 1 => on_exprs.pop(),
-                _ => Some(VecExpr::AndChain(on_exprs)),
+                _ => Some(VecExpr::AndChain(on_exprs).compile()),
             };
             let nlj_id = self.alloc_nlj();
             self.stages.push(PipelineStageDesc {
@@ -1622,19 +1622,22 @@ impl<'a> PhysicalLowerer<'a> {
         }
         let mut on_conjuncts = Vec::with_capacity(eq_keys.len() + residual.len());
         for k in eq_keys {
-            on_conjuncts.push(VecExpr::Binary {
-                left: Box::new(VecExpr::from_mir(
-                    &k.left,
-                    &combined_slots,
-                    &self.graph.cols,
-                )?),
-                op: BinaryOp::Eq,
-                right: Box::new(VecExpr::from_mir(
-                    &k.right,
-                    &combined_slots,
-                    &self.graph.cols,
-                )?),
-            });
+            on_conjuncts.push(
+                VecExpr::Binary {
+                    left: Box::new(VecExpr::from_mir(
+                        &k.left,
+                        &combined_slots,
+                        &self.graph.cols,
+                    )?),
+                    op: BinaryOp::Eq,
+                    right: Box::new(VecExpr::from_mir(
+                        &k.right,
+                        &combined_slots,
+                        &self.graph.cols,
+                    )?),
+                }
+                .compile(),
+            );
         }
         for r in residual {
             on_conjuncts.push(VecExpr::from_mir(r, &combined_slots, &self.graph.cols)?);
@@ -1642,7 +1645,7 @@ impl<'a> PhysicalLowerer<'a> {
         let residual_on = match on_conjuncts.len() {
             0 => None,
             1 => on_conjuncts.pop(),
-            _ => Some(VecExpr::AndChain(on_conjuncts)),
+            _ => Some(VecExpr::AndChain(on_conjuncts).compile()),
         };
 
         let out_cols = match kind {

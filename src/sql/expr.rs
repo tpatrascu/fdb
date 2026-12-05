@@ -13,11 +13,39 @@ use crate::sql::types::{
 };
 use crate::types::{DataType, TableSchema, Value};
 
+pub(crate) mod like;
+
+use like::LikeMatcher;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnaryOp {
     Neg,
     Pos,
     Not,
+}
+
+impl UnaryOp {
+    pub(crate) fn inferred_type(
+        self,
+        operand: impl FnOnce() -> Option<DataType>,
+    ) -> Option<DataType> {
+        match self {
+            Self::Not => Some(DataType::Bool),
+            Self::Neg | Self::Pos => operand(),
+        }
+    }
+
+    pub(crate) fn format(
+        self,
+        f: &mut fmt::Formatter<'_>,
+        operand: &impl fmt::Display,
+    ) -> fmt::Result {
+        match self {
+            Self::Neg => write!(f, "-({operand})"),
+            Self::Pos => write!(f, "+({operand})"),
+            Self::Not => write!(f, "NOT ({operand})"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,6 +68,52 @@ pub enum BinaryOp {
     Concat,
 }
 
+impl BinaryOp {
+    pub(crate) fn inferred_type(
+        self,
+        operands: impl FnOnce() -> (Option<DataType>, Option<DataType>),
+    ) -> Option<DataType> {
+        match self {
+            Self::Add | Self::Sub | Self::Mul | Self::Div | Self::Mod => match operands() {
+                (Some(a), Some(b)) => promote_numeric_type(a, b),
+                (a, b) => a.or(b),
+            },
+            Self::Concat => Some(DataType::VarChar),
+            Self::Eq
+            | Self::Ne
+            | Self::Lt
+            | Self::Le
+            | Self::Gt
+            | Self::Ge
+            | Self::IsDistinctFrom
+            | Self::IsNotDistinctFrom
+            | Self::And
+            | Self::Or => Some(DataType::Bool),
+        }
+    }
+
+    pub(crate) fn symbol(self) -> &'static str {
+        match self {
+            Self::Add => "+",
+            Self::Sub => "-",
+            Self::Mul => "*",
+            Self::Div => "/",
+            Self::Mod => "%",
+            Self::Eq => "=",
+            Self::Ne => "!=",
+            Self::Lt => "<",
+            Self::Le => "<=",
+            Self::Gt => ">",
+            Self::Ge => ">=",
+            Self::IsDistinctFrom => "IS DISTINCT FROM",
+            Self::IsNotDistinctFrom => "IS NOT DISTINCT FROM",
+            Self::And => "AND",
+            Self::Or => "OR",
+            Self::Concat => "||",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScalarFunc {
     Lower,
@@ -51,6 +125,22 @@ pub enum ScalarFunc {
     Coalesce,
     NullIf,
     Abs,
+}
+
+impl ScalarFunc {
+    pub(crate) fn inferred_type(
+        self,
+        mut args: impl Iterator<Item = Option<DataType>>,
+    ) -> Option<DataType> {
+        match self {
+            Self::Lower | Self::Upper | Self::Substring | Self::Trim | Self::Concat => {
+                Some(DataType::VarChar)
+            }
+            Self::Length => Some(DataType::Int64),
+            Self::Coalesce => args.flatten().next(),
+            Self::NullIf | Self::Abs => args.next().flatten(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -115,30 +205,10 @@ impl BoundExpr {
             BoundExpr::ColumnRef { data_type, .. } => Some(*data_type),
             BoundExpr::Param { .. } => None,
             BoundExpr::Literal(v) => value_data_type(v),
-            BoundExpr::Unary {
-                op: UnaryOp::Not, ..
-            } => Some(DataType::Bool),
-            BoundExpr::Unary { expr, .. } => expr.inferred_type(),
-            BoundExpr::Binary { op, left, right } => match op {
-                BinaryOp::Eq
-                | BinaryOp::Ne
-                | BinaryOp::Lt
-                | BinaryOp::Le
-                | BinaryOp::Gt
-                | BinaryOp::Ge
-                | BinaryOp::IsDistinctFrom
-                | BinaryOp::IsNotDistinctFrom
-                | BinaryOp::And
-                | BinaryOp::Or => Some(DataType::Bool),
-                BinaryOp::Concat => Some(DataType::VarChar),
-                BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
-                    match (left.inferred_type(), right.inferred_type()) {
-                        (Some(a), Some(b)) => promote_numeric_type(a, b),
-                        (Some(t), None) | (None, Some(t)) => Some(t),
-                        (None, None) => None,
-                    }
-                }
-            },
+            BoundExpr::Unary { op, expr } => op.inferred_type(|| expr.inferred_type()),
+            BoundExpr::Binary { op, left, right } => {
+                op.inferred_type(|| (left.inferred_type(), right.inferred_type()))
+            }
             BoundExpr::IsNull(_)
             | BoundExpr::IsNotNull(_)
             | BoundExpr::Between { .. }
@@ -157,18 +227,9 @@ impl BoundExpr {
                 else_expr.as_deref().and_then(BoundExpr::inferred_type)
             }
             BoundExpr::Cast { target, .. } => Some(*target),
-            BoundExpr::ScalarFunc { func, args } => match func {
-                ScalarFunc::Lower
-                | ScalarFunc::Upper
-                | ScalarFunc::Substring
-                | ScalarFunc::Trim
-                | ScalarFunc::Concat => Some(DataType::VarChar),
-                ScalarFunc::Length => Some(DataType::Int64),
-                ScalarFunc::Coalesce => args.iter().find_map(BoundExpr::inferred_type),
-                ScalarFunc::NullIf | ScalarFunc::Abs => {
-                    args.first().and_then(BoundExpr::inferred_type)
-                }
-            },
+            BoundExpr::ScalarFunc { func, args } => {
+                func.inferred_type(args.iter().map(BoundExpr::inferred_type))
+            }
         }
     }
 
@@ -357,25 +418,14 @@ impl fmt::Display for BoundExpr {
         match self {
             BoundExpr::ColumnRef { name, .. } => write!(f, "{name}"),
             BoundExpr::Param { index } => write!(f, "${}", index + 1),
-            BoundExpr::Literal(v) => match v {
-                Value::VarChar(s) => write!(f, "'{s}'"),
-                _ => write!(f, "{}", format_value(v)),
-            },
-            BoundExpr::Unary { op, expr } => match op {
-                UnaryOp::Neg => write!(f, "-({expr})"),
-                UnaryOp::Pos => write!(f, "+({expr})"),
-                UnaryOp::Not => write!(f, "NOT ({expr})"),
-            },
+            BoundExpr::Literal(v) => format_expr_literal(f, v),
+            BoundExpr::Unary { op, expr } => op.format(f, expr),
             BoundExpr::Binary {
                 left,
                 op: op @ (BinaryOp::And | BinaryOp::Or),
                 right,
             } => {
-                let sym = match op {
-                    BinaryOp::And => "AND",
-                    BinaryOp::Or => "OR",
-                    _ => unreachable!(),
-                };
+                let sym = op.symbol();
                 let chain = collect_bound_chain(left, right, *op);
                 write!(f, "(")?;
                 for (i, item) in chain.iter().enumerate() {
@@ -386,27 +436,7 @@ impl fmt::Display for BoundExpr {
                 }
                 write!(f, ")")
             }
-            BoundExpr::Binary { left, op, right } => {
-                let sym = match op {
-                    BinaryOp::Add => "+",
-                    BinaryOp::Sub => "-",
-                    BinaryOp::Mul => "*",
-                    BinaryOp::Div => "/",
-                    BinaryOp::Mod => "%",
-                    BinaryOp::Eq => "=",
-                    BinaryOp::Ne => "!=",
-                    BinaryOp::Lt => "<",
-                    BinaryOp::Le => "<=",
-                    BinaryOp::Gt => ">",
-                    BinaryOp::Ge => ">=",
-                    BinaryOp::IsDistinctFrom => "IS DISTINCT FROM",
-                    BinaryOp::IsNotDistinctFrom => "IS NOT DISTINCT FROM",
-                    BinaryOp::And => "AND",
-                    BinaryOp::Or => "OR",
-                    BinaryOp::Concat => "||",
-                };
-                write!(f, "({left} {sym} {right})")
-            }
+            BoundExpr::Binary { left, op, right } => write!(f, "({left} {} {right})", op.symbol()),
             BoundExpr::IsNull(e) => write!(f, "({e} IS NULL)"),
             BoundExpr::IsNotNull(e) => write!(f, "({e} IS NOT NULL)"),
             BoundExpr::Between {
@@ -439,12 +469,7 @@ impl fmt::Display for BoundExpr {
                 negated,
                 case_insensitive,
             } => {
-                let kw = match (*negated, *case_insensitive) {
-                    (false, false) => "LIKE",
-                    (true, false) => "NOT LIKE",
-                    (false, true) => "ILIKE",
-                    (true, true) => "NOT ILIKE",
-                };
+                let kw = like_operator(*negated, *case_insensitive);
                 write!(f, "({expr} {kw} {pattern})")
             }
             BoundExpr::Case { .. } => write!(f, "CASE ... END"),
@@ -454,6 +479,22 @@ impl fmt::Display for BoundExpr {
                 write!(f, "{func:?}({})", items.join(", "))
             }
         }
+    }
+}
+
+pub(crate) fn format_expr_literal(f: &mut fmt::Formatter<'_>, value: &Value) -> fmt::Result {
+    match value {
+        Value::VarChar(s) => write!(f, "'{s}'"),
+        _ => write!(f, "{}", format_value(value)),
+    }
+}
+
+pub(crate) fn like_operator(negated: bool, case_insensitive: bool) -> &'static str {
+    match (negated, case_insensitive) {
+        (false, false) => "LIKE",
+        (true, false) => "NOT LIKE",
+        (false, true) => "ILIKE",
+        (true, true) => "NOT ILIKE",
     }
 }
 
@@ -469,40 +510,7 @@ pub fn eval_expr(expr: &BoundExpr, row: &[Value], params: &[Value]) -> Result<Va
             .cloned()
             .ok_or_else(|| Error::SqlExec(format!("missing SQL parameter ${}", index + 1))),
         BoundExpr::Literal(v) => Ok(v.clone()),
-        BoundExpr::Unary { op, expr } => {
-            let v = eval_expr(expr, row, params)?;
-            match (op, v) {
-                (_, Value::Null) => Ok(Value::Null),
-                (UnaryOp::Not, Value::Bool(b)) => Ok(Value::Bool(!b)),
-                (
-                    UnaryOp::Pos,
-                    v @ (Value::Int32(_)
-                    | Value::Int64(_)
-                    | Value::UInt64(_)
-                    | Value::Float32(_)
-                    | Value::Float64(_)),
-                ) => Ok(v),
-                (UnaryOp::Neg, Value::Int32(x)) => x
-                    .checked_neg()
-                    .map(Value::Int32)
-                    .ok_or_else(|| Error::SqlExec("INT32 negation overflow".into())),
-                (UnaryOp::Neg, Value::Int64(x)) => x
-                    .checked_neg()
-                    .map(Value::Int64)
-                    .ok_or_else(|| Error::SqlExec("INT64 negation overflow".into())),
-                (UnaryOp::Neg, Value::UInt64(x)) => i64::try_from(x)
-                    .ok()
-                    .and_then(i64::checked_neg)
-                    .map(Value::Int64)
-                    .ok_or_else(|| Error::SqlExec("UINT64 negation overflow".into())),
-                (UnaryOp::Neg, Value::Float32(x)) => Ok(Value::Float32(-x)),
-                (UnaryOp::Neg, Value::Float64(x)) => Ok(Value::Float64(-x)),
-                (op, other) => Err(Error::SqlExec(format!(
-                    "unary operator {op:?} unsupported for {}",
-                    other.type_name()
-                ))),
-            }
-        }
+        BoundExpr::Unary { op, expr } => eval_unary_scalar(*op, eval_expr(expr, row, params)?),
         BoundExpr::Binary { left, op, right } => match op {
             BinaryOp::And => {
                 if !matches!(
@@ -619,7 +627,7 @@ pub fn eval_expr(expr: &BoundExpr, row: &[Value], params: &[Value]) -> Result<Va
             BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
                 let lv = eval_expr(left, row, params)?;
                 let rv = eval_expr(right, row, params)?;
-                eval_arith(&lv, *op, &rv)
+                eval_arith_scalar(&lv, *op, &rv)
             }
             BinaryOp::IsDistinctFrom | BinaryOp::IsNotDistinctFrom => {
                 let lv = eval_expr(left, row, params)?;
@@ -820,7 +828,62 @@ pub fn sql_compare(lhs: &Value, rhs: &Value) -> Result<Option<Ordering>> {
     }
 }
 
-fn eval_arith(lhs: &Value, op: BinaryOp, rhs: &Value) -> Result<Value> {
+pub(crate) fn eval_unary_scalar(op: UnaryOp, v: Value) -> Result<Value> {
+    match (op, v) {
+        (_, Value::Null) => Ok(Value::Null),
+        (UnaryOp::Not, Value::Bool(b)) => Ok(Value::Bool(!b)),
+        (
+            UnaryOp::Pos,
+            v @ (Value::Int32(_)
+            | Value::Int64(_)
+            | Value::UInt64(_)
+            | Value::Float32(_)
+            | Value::Float64(_)),
+        ) => Ok(v),
+        (UnaryOp::Neg, Value::Int32(x)) => x
+            .checked_neg()
+            .map(Value::Int32)
+            .ok_or_else(|| Error::SqlExec("INT32 negation overflow".into())),
+        (UnaryOp::Neg, Value::Int64(x)) => x
+            .checked_neg()
+            .map(Value::Int64)
+            .ok_or_else(|| Error::SqlExec("INT64 negation overflow".into())),
+        (UnaryOp::Neg, Value::UInt64(x)) => i64::try_from(x)
+            .ok()
+            .and_then(i64::checked_neg)
+            .map(Value::Int64)
+            .ok_or_else(|| Error::SqlExec("UINT64 negation overflow".into())),
+        (UnaryOp::Neg, Value::Float32(x)) => Ok(Value::Float32(-x)),
+        (UnaryOp::Neg, Value::Float64(x)) => Ok(Value::Float64(-x)),
+        (op, other) => Err(Error::SqlExec(format!(
+            "unary operator {op:?} unsupported for {}",
+            other.type_name()
+        ))),
+    }
+}
+
+pub(crate) fn eval_abs_scalar(v: Value) -> Result<Value> {
+    match v {
+        Value::Null => Ok(Value::Null),
+        Value::Int32(x) => x
+            .checked_abs()
+            .map(Value::Int32)
+            .ok_or_else(|| Error::SqlExec("ABS(INT32) overflow".into())),
+        Value::Int64(x) => x
+            .checked_abs()
+            .map(Value::Int64)
+            .ok_or_else(|| Error::SqlExec("ABS(INT64) overflow".into())),
+        Value::UInt64(x) => Ok(Value::UInt64(x)),
+        Value::Float32(x) => Ok(Value::Float32(x.abs())),
+        Value::Float64(x) => Ok(Value::Float64(x.abs())),
+        other => Err(Error::SqlExec(format!(
+            "ABS expects numeric argument, got {}",
+            other.type_name()
+        ))),
+    }
+}
+
+pub(crate) fn eval_arith_scalar(lhs: &Value, op: BinaryOp, rhs: &Value) -> Result<Value> {
     if matches!(lhs, Value::Null) || matches!(rhs, Value::Null) {
         return Ok(Value::Null);
     }
@@ -1043,75 +1106,14 @@ fn eval_scalar_func(
             };
             Ok(Value::VarChar(result))
         }
-        ScalarFunc::Abs => match eval_expr(&args[0], row, params)? {
-            Value::Null => Ok(Value::Null),
-            Value::Int32(x) => x
-                .checked_abs()
-                .map(Value::Int32)
-                .ok_or_else(|| Error::SqlExec("ABS(INT32) overflow".into())),
-            Value::Int64(x) => x
-                .checked_abs()
-                .map(Value::Int64)
-                .ok_or_else(|| Error::SqlExec("ABS(INT64) overflow".into())),
-            Value::UInt64(x) => Ok(Value::UInt64(x)),
-            Value::Float32(x) => Ok(Value::Float32(x.abs())),
-            Value::Float64(x) => Ok(Value::Float64(x.abs())),
-            other => Err(Error::SqlExec(format!(
-                "ABS expects numeric argument, got {}",
-                other.type_name()
-            ))),
-        },
+        ScalarFunc::Abs => eval_abs_scalar(eval_expr(&args[0], row, params)?),
     }
 }
 
-/// Linear-time SQL `LIKE` / `ILIKE` matcher supporting `%` (0+ chars), `_` (1 char), and `\`.
+/// Match SQL `LIKE` / `ILIKE`, with `%` for any sequence, `_` for one code point,
+/// and `\` to escape the next character. A final `\` is literal.
 pub fn like_match(text: &str, pattern: &str, case_insensitive: bool) -> bool {
-    let t: Vec<char> = if case_insensitive {
-        text.to_lowercase().chars().collect()
-    } else {
-        text.chars().collect()
-    };
-    let p: Vec<char> = if case_insensitive {
-        pattern.to_lowercase().chars().collect()
-    } else {
-        pattern.chars().collect()
-    };
-
-    let (mut ti, mut pi) = (0usize, 0usize);
-    let mut star_pi: Option<usize> = None;
-    let mut star_ti: usize = 0;
-
-    while ti < t.len() {
-        if pi < p.len() && p[pi] == '\\' && pi + 1 < p.len() {
-            if t[ti] == p[pi + 1] {
-                ti += 1;
-                pi += 2;
-                continue;
-            }
-        } else if pi < p.len() && p[pi] == '%' {
-            star_pi = Some(pi);
-            pi += 1;
-            star_ti = ti;
-            continue;
-        } else if pi < p.len() && (p[pi] == '_' || p[pi] == t[ti]) {
-            ti += 1;
-            pi += 1;
-            continue;
-        }
-
-        if let Some(sp) = star_pi {
-            pi = sp + 1;
-            star_ti += 1;
-            ti = star_ti;
-        } else {
-            return false;
-        }
-    }
-
-    while pi < p.len() && p[pi] == '%' {
-        pi += 1;
-    }
-    pi == p.len()
+    LikeMatcher::default().matches(text, pattern, case_insensitive)
 }
 
 /// Iteratively collect all contiguous operands of a `BinaryOp::And` or `BinaryOp::Or` tree

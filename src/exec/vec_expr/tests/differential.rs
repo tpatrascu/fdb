@@ -1,0 +1,579 @@
+use super::*;
+
+const TYPES: [DataType; 9] = [
+    DataType::Bool,
+    DataType::Int32,
+    DataType::Int64,
+    DataType::UInt64,
+    DataType::Float32,
+    DataType::Float64,
+    DataType::Timestamp,
+    DataType::VarChar,
+    DataType::VarBytes,
+];
+
+const COMPARISONS: [BinaryOp; 8] = [
+    BinaryOp::Eq,
+    BinaryOp::Ne,
+    BinaryOp::Lt,
+    BinaryOp::Le,
+    BinaryOp::Gt,
+    BinaryOp::Ge,
+    BinaryOp::IsDistinctFrom,
+    BinaryOp::IsNotDistinctFrom,
+];
+
+const OTHER_BINARY_OPS: [BinaryOp; 8] = [
+    BinaryOp::Add,
+    BinaryOp::Sub,
+    BinaryOp::Mul,
+    BinaryOp::Div,
+    BinaryOp::Mod,
+    BinaryOp::And,
+    BinaryOp::Or,
+    BinaryOp::Concat,
+];
+
+fn samples(data_type: DataType) -> Vec<Value> {
+    let mut values: Vec<_> = match data_type {
+        DataType::Bool => [false, true].into_iter().map(Value::Bool).collect(),
+        DataType::Int32 => [i32::MIN, -1, 0, 1, 2, i32::MAX]
+            .into_iter()
+            .map(Value::Int32)
+            .collect(),
+        DataType::Int64 => [i64::MIN, -1, 0, 1, 9_007_199_254_740_993, i64::MAX]
+            .into_iter()
+            .map(Value::Int64)
+            .collect(),
+        DataType::UInt64 => [0, 1, 9_007_199_254_740_993, 1 << 63, u64::MAX]
+            .into_iter()
+            .map(Value::UInt64)
+            .collect(),
+        // Keep the arithmetic inputs finite. The ordering test below covers NaN payloads.
+        DataType::Float32 => [-16_777_216.0, -1.5, -0.0, 0.0, 1.0, 16_777_216.0]
+            .into_iter()
+            .map(Value::Float32)
+            .collect(),
+        DataType::Float64 => [
+            -9_007_199_254_740_992.0,
+            -1.5,
+            -0.0,
+            0.0,
+            1.0,
+            9_007_199_254_740_992.0,
+        ]
+        .into_iter()
+        .map(Value::Float64)
+        .collect(),
+        DataType::Timestamp => [-1_234_567, 0, 1, 1_700_000_000_000_000]
+            .into_iter()
+            .map(Value::Timestamp)
+            .collect(),
+        DataType::VarChar => [
+            "",
+            "0",
+            "Ab",
+            "  HéLlO — storage  ",
+            "1970-01-01 00:00:00.000001",
+        ]
+        .into_iter()
+        .map(|s| Value::VarChar(s.into()))
+        .collect(),
+        DataType::VarBytes => [b"".as_slice(), b"a", b"long byte value", b"\xff"]
+            .into_iter()
+            .map(|b| Value::VarBytes(b.to_vec()))
+            .collect(),
+    };
+    values.push(Value::Null);
+    values
+}
+
+fn binary(left: BoundExpr, op: BinaryOp, right: BoundExpr) -> BoundExpr {
+    BoundExpr::Binary {
+        left: Box::new(left),
+        op,
+        right: Box::new(right),
+    }
+}
+
+fn function(func: ScalarFunc, args: Vec<BoundExpr>) -> BoundExpr {
+    BoundExpr::ScalarFunc { func, args }
+}
+
+fn paired_rows(lhs: &[Value], rhs: &[Value]) -> Vec<Vec<Value>> {
+    lhs.iter()
+        .flat_map(|left| rhs.iter().map(|right| vec![left.clone(), right.clone()]))
+        .collect()
+}
+
+#[test]
+fn binary_operators_across_all_column_types_and_null_combinations() {
+    let null_rows = [vec![Value::Null; 2], vec![Value::Null; 2]];
+    for lhs_type in TYPES {
+        let lhs = samples(lhs_type);
+        for rhs_type in TYPES {
+            let rows = paired_rows(&lhs, &samples(rhs_type));
+            let schema =
+                arrow_schema_from_types(&[("lhs", lhs_type, true), ("rhs", rhs_type, true)]);
+            let batch = rows_to_record_batch(&schema, &rows).unwrap();
+            let null_batch = rows_to_record_batch(&schema, &null_rows).unwrap();
+            for op in COMPARISONS.into_iter().chain(OTHER_BINARY_OPS) {
+                let expr = binary(col(0, "lhs", lhs_type), op, col(1, "rhs", rhs_type));
+                let vector = VecExpr::from_bound(&expr);
+                assert_scalar_vec_batch_equiv(&expr, &vector, &batch, &rows, &[]);
+                assert_scalar_vec_batch_equiv(&expr, &vector, &null_batch, &null_rows, &[]);
+            }
+        }
+    }
+}
+
+#[test]
+fn float32_nan_sign_and_payload_ordering_across_float_widths() {
+    let narrow_bits = [
+        0xffc0_0002,
+        0xffc0_0001,
+        0xff80_0001,
+        f32::NEG_INFINITY.to_bits(),
+        (-0.0f32).to_bits(),
+        0,
+        f32::INFINITY.to_bits(),
+        0x7f80_0001,
+        0x7fc0_0001,
+        0x7fc0_0002,
+    ];
+    let wide_bits = [
+        0xfff8_0000_4000_0000,
+        0xfff8_0000_2000_0000,
+        0xfff0_0000_2000_0000,
+        f64::NEG_INFINITY.to_bits(),
+        (-0.0f64).to_bits(),
+        0,
+        f64::INFINITY.to_bits(),
+        0x7ff0_0000_2000_0000,
+        0x7ff8_0000_2000_0000,
+        0x7ff8_0000_2000_0001,
+        0x7ff8_0000_4000_0000,
+    ];
+    let narrow = narrow_bits.map(|bits| Value::Float32(f32::from_bits(bits)));
+    let wide = wide_bits.map(|bits| Value::Float64(f64::from_bits(bits)));
+    for (lhs_type, lhs, rhs_type, rhs) in [
+        (
+            DataType::Float32,
+            narrow.as_slice(),
+            DataType::Float32,
+            narrow.as_slice(),
+        ),
+        (
+            DataType::Float32,
+            narrow.as_slice(),
+            DataType::Float64,
+            wide.as_slice(),
+        ),
+        (
+            DataType::Float64,
+            wide.as_slice(),
+            DataType::Float32,
+            narrow.as_slice(),
+        ),
+    ] {
+        let rows = paired_rows(lhs, rhs);
+        let schema = [("lhs", lhs_type, true), ("rhs", rhs_type, true)];
+        for op in COMPARISONS {
+            let expr = binary(col(0, "lhs", lhs_type), op, col(1, "rhs", rhs_type));
+            assert_scalar_vec_equiv(&expr, &schema, &rows, &[]);
+        }
+    }
+}
+
+#[test]
+fn null_safe_comparisons_against_an_untyped_null_literal() {
+    for data_type in TYPES {
+        let schema = [("value", data_type, true)];
+        let rows: Vec<_> = samples(data_type)
+            .into_iter()
+            .map(|value| vec![value])
+            .collect();
+        let column = col(0, "value", data_type);
+        let null = BoundExpr::Literal(Value::Null);
+        for op in [BinaryOp::IsDistinctFrom, BinaryOp::IsNotDistinctFrom] {
+            for (lhs, rhs) in [
+                (column.clone(), null.clone()),
+                (null.clone(), column.clone()),
+                (null.clone(), null.clone()),
+            ] {
+                assert_scalar_vec_equiv(&binary(lhs, op, rhs), &schema, &rows, &[]);
+            }
+        }
+    }
+}
+
+#[test]
+fn unary_operators_and_scalar_functions_across_all_column_types() {
+    for data_type in TYPES {
+        let schema = [("value", data_type, true)];
+        let values = samples(data_type);
+        let first = BoundExpr::Literal(values[0].clone());
+        let rows: Vec<_> = values.into_iter().map(|value| vec![value]).collect();
+        let column = col(0, "value", data_type);
+        for op in [UnaryOp::Neg, UnaryOp::Pos, UnaryOp::Not] {
+            let expr = BoundExpr::Unary {
+                op,
+                expr: Box::new(column.clone()),
+            };
+            assert_scalar_vec_equiv(&expr, &schema, &rows, &[]);
+        }
+        for expr in [
+            BoundExpr::IsNull(Box::new(column.clone())),
+            BoundExpr::IsNotNull(Box::new(column.clone())),
+            function(ScalarFunc::Lower, vec![column.clone()]),
+            function(ScalarFunc::Upper, vec![column.clone()]),
+            function(ScalarFunc::Trim, vec![column.clone()]),
+            function(ScalarFunc::Length, vec![column.clone()]),
+            function(ScalarFunc::Abs, vec![column.clone()]),
+            function(
+                ScalarFunc::Substring,
+                vec![column.clone(), BoundExpr::Literal(Value::Int64(2))],
+            ),
+            function(ScalarFunc::Concat, vec![column.clone(), first.clone()]),
+            function(ScalarFunc::Coalesce, vec![column.clone(), first.clone()]),
+            function(ScalarFunc::NullIf, vec![column, first]),
+        ] {
+            assert_scalar_vec_equiv(&expr, &schema, &rows, &[]);
+        }
+    }
+}
+
+#[test]
+fn casts_across_all_column_types_and_conversion_boundaries() {
+    for source in TYPES {
+        let schema = [("value", source, true)];
+        let mut values = samples(source);
+        match source {
+            DataType::Float32 => values.extend(
+                [f32::NEG_INFINITY, f32::INFINITY, f32::NAN, f32::MAX]
+                    .into_iter()
+                    .map(Value::Float32),
+            ),
+            DataType::Float64 => {
+                let i64_end = -(i64::MIN as f64);
+                let u64_end = 18_446_744_073_709_551_616.0f64;
+                values.extend(
+                    [
+                        f64::NEG_INFINITY,
+                        f64::INFINITY,
+                        f64::NAN,
+                        f64::MAX,
+                        -0.5,
+                        -2_147_483_649.0,
+                        -2_147_483_648.75,
+                        2_147_483_647.75,
+                        2_147_483_648.0,
+                        -i64_end,
+                        f64::from_bits(i64_end.to_bits() - 1),
+                        i64_end,
+                        f64::from_bits(u64_end.to_bits() - 1),
+                        u64_end,
+                    ]
+                    .into_iter()
+                    .map(Value::Float64),
+                );
+            }
+            DataType::Timestamp => {
+                values.extend([Value::Timestamp(i64::MIN), Value::Timestamp(i64::MAX)])
+            }
+            DataType::VarChar => values.extend(
+                [
+                    " yEs ",
+                    " -42 ",
+                    "2147483648",
+                    "18446744073709551615",
+                    "18446744073709551616",
+                ]
+                .into_iter()
+                .map(|s| Value::VarChar(s.into())),
+            ),
+            _ => {}
+        }
+        let rows: Vec<_> = values.into_iter().map(|value| vec![value]).collect();
+        for target in TYPES {
+            let expr = BoundExpr::Cast {
+                expr: Box::new(col(0, "value", source)),
+                target,
+            };
+            assert_scalar_vec_equiv(&expr, &schema, &rows, &[]);
+        }
+    }
+}
+
+#[test]
+fn substring_boundaries_on_sliced_unicode_views() {
+    let schema = [
+        ("text", DataType::VarChar, true),
+        ("start", DataType::Int64, true),
+        ("length", DataType::Int64, true),
+    ];
+    let rows = [
+        vec![
+            Value::VarChar("padding".into()),
+            Value::Int64(3),
+            Value::Int64(-1),
+        ],
+        vec![
+            Value::VarChar("é🙂xyz".into()),
+            Value::Int64(2),
+            Value::Int64(1),
+        ],
+        vec![
+            Value::VarChar("é🙂xyz".into()),
+            Value::Int64(0),
+            Value::Int64(2),
+        ],
+        vec![
+            Value::VarChar("overflow view é🙂xyz".into()),
+            Value::Int64(-2),
+            Value::Int64(5),
+        ],
+        vec![
+            Value::VarChar("xyz".into()),
+            Value::Int64(i64::MIN),
+            Value::Int64(i64::MAX),
+        ],
+        vec![
+            Value::VarChar("xyz".into()),
+            Value::Int64(i64::MAX),
+            Value::Int64(i64::MAX),
+        ],
+        vec![
+            Value::VarChar("xyz".into()),
+            Value::Int64(1),
+            Value::Int64(0),
+        ],
+        vec![Value::VarChar("".into()), Value::Int64(1), Value::Int64(2)],
+        vec![Value::VarChar("xyz".into()), Value::Int64(2), Value::Null],
+        vec![Value::VarChar("xyz".into()), Value::Null, Value::Int64(-1)],
+        vec![Value::Null, Value::Int64(2), Value::Int64(-1)],
+        vec![
+            Value::VarChar("xyz".into()),
+            Value::Int64(2),
+            Value::Int64(-1),
+        ],
+    ];
+    let mut args = vec![
+        col(0, "text", DataType::VarChar),
+        col(1, "start", DataType::Int64),
+    ];
+    assert_sliced_scalar_vec_equiv(
+        &function(ScalarFunc::Substring, args.clone()),
+        &schema,
+        &rows,
+    );
+    args.push(col(2, "length", DataType::Int64));
+    assert_sliced_scalar_vec_equiv(&function(ScalarFunc::Substring, args), &schema, &rows);
+}
+
+#[test]
+fn mir_boolean_chains_lower_membership_and_patterns_on_sliced_batches() {
+    let schema = arrow_schema_from_types(&[
+        ("ready", DataType::Bool, true),
+        ("n", DataType::Int64, true),
+        ("text", DataType::VarChar, true),
+    ]);
+    let slots = BTreeMap::from([(ColId(0), 2), (ColId(1), 0), (ColId(2), 1)]);
+    let cols = [
+        ColInfo {
+            name: "text".into(),
+            data_type: DataType::VarChar,
+            nullable: true,
+        },
+        ColInfo {
+            name: "ready".into(),
+            data_type: DataType::Bool,
+            nullable: true,
+        },
+        ColInfo {
+            name: "n".into(),
+            data_type: DataType::Int64,
+            nullable: true,
+        },
+    ];
+    let rows = [
+        vec![Value::Null; 3],
+        vec![
+            Value::Bool(true),
+            Value::Int64(10),
+            Value::VarChar("prefixAlpha!".into()),
+        ],
+        vec![
+            Value::Bool(true),
+            Value::Int64(20),
+            Value::VarChar("PREFIXlonger!".into()),
+        ],
+        vec![
+            Value::Bool(false),
+            Value::Int64(30),
+            Value::VarChar("other".into()),
+        ],
+        vec![
+            Value::Null,
+            Value::Int64(10),
+            Value::VarChar("prefixAlpha!".into()),
+        ],
+        vec![
+            Value::Bool(true),
+            Value::Null,
+            Value::VarChar("PREFIXlonger!".into()),
+        ],
+        vec![Value::Bool(true), Value::Int64(30), Value::Null],
+        vec![
+            Value::Bool(false),
+            Value::Int64(10),
+            Value::VarChar("prefixIgnored".into()),
+        ],
+    ];
+    let rows_in_slice = 1..rows.len() - 1;
+    let batch = rows_to_record_batch(&schema, &rows)
+        .unwrap()
+        .slice(rows_in_slice.start, rows_in_slice.len());
+    let rows = &rows[rows_in_slice];
+    let ready = MirExpr::Col(ColId(1));
+    let pattern = MirExpr::Like {
+        expr: Box::new(MirExpr::Col(ColId(0))),
+        pattern: Box::new(MirExpr::Literal(Value::VarChar("prefix%".into()))),
+        negated: false,
+        case_insensitive: true,
+    };
+    let compiled = VecExpr::from_mir(&pattern, &slots, &cols).unwrap();
+    assert!(matches!(
+        compiled,
+        VecExpr::Compiled(node) if matches!(&node.expr, VecExpr::Like { const_pattern: Some(_), .. })
+    ));
+
+    let combine = |left, op, right| MirExpr::Binary {
+        left: Box::new(left),
+        op,
+        right: Box::new(right),
+    };
+    for (items, negated, expect_const_set) in [
+        ([Value::Int64(10), Value::Int64(20)], false, true),
+        ([Value::Int64(10), Value::Null], true, false),
+    ] {
+        let membership = MirExpr::InList {
+            expr: Box::new(MirExpr::Col(ColId(2))),
+            list: items.into_iter().map(MirExpr::Literal).collect(),
+            negated,
+        };
+        let compiled = VecExpr::from_mir(&membership, &slots, &cols).unwrap();
+        let VecExpr::Compiled(node) = compiled else {
+            panic!("expected compiled IN list");
+        };
+        let VecExpr::InList { const_set, .. } = &node.expr else {
+            panic!("expected lowered IN list");
+        };
+        assert_eq!(const_set.is_some(), expect_const_set);
+
+        for op in [BinaryOp::And, BinaryOp::Or] {
+            let mir = combine(
+                ready.clone(),
+                op,
+                combine(membership.clone(), op, pattern.clone()),
+            );
+            let bound = mir.to_bound_expr(&slots, &cols).unwrap();
+            let vector = VecExpr::from_mir(&mir, &slots, &cols).unwrap();
+            let VecExpr::Compiled(node) = &vector else {
+                panic!("expected compiled boolean chain");
+            };
+            match (&node.expr, op) {
+                (VecExpr::AndChain(terms), BinaryOp::And)
+                | (VecExpr::OrChain(terms), BinaryOp::Or) => assert_eq!(terms.len(), 3),
+                _ => panic!("expected lowered {op:?} chain"),
+            }
+            assert_scalar_vec_batch_equiv(&bound, &vector, &batch, rows, &[]);
+        }
+    }
+}
+
+#[test]
+fn evaluation_preserves_row_count_on_zero_column_batches() {
+    let schema = arrow_schema_from_types(&[]);
+    let rows = vec![vec![]; 4];
+    let batch = rows_to_record_batch(&schema, &rows).unwrap().slice(1, 3);
+    assert_eq!(batch.num_columns(), 0);
+    let params = [Value::Int64(8)];
+    let first = BoundExpr::Param { index: 0 };
+    let missing = BoundExpr::Param { index: 1 };
+    let expr = BoundExpr::Case {
+        operand: None,
+        when_then: vec![(
+            binary(
+                first.clone(),
+                BinaryOp::Eq,
+                BoundExpr::Literal(Value::Int64(8)),
+            ),
+            first,
+        )],
+        else_expr: Some(Box::new(missing.clone())),
+    };
+    let vector = VecExpr::from_bound(&expr);
+    assert_scalar_vec_batch_equiv(&expr, &vector, &batch, &rows[1..], &params);
+    let materialized = vector.eval_array(&batch, &params, DataType::Int64).unwrap();
+    assert_eq!(
+        materialized.as_primitive::<Int64Type>().values().as_ref(),
+        &[8, 8, 8]
+    );
+
+    let empty = batch.slice(0, 0);
+    let vector = VecExpr::from_bound(&missing);
+    assert_scalar_vec_batch_equiv(&missing, &vector, &empty, &[], &params);
+    assert_scalar_vec_batch_equiv(&missing, &vector, &batch, &rows[1..], &params);
+}
+
+#[test]
+fn nested_case_and_coalesce_short_circuit_inside_boolean_chains() {
+    let schema = [
+        ("enabled", DataType::Bool, true),
+        ("choose", DataType::Bool, true),
+        ("n", DataType::Int64, true),
+        ("d", DataType::Int64, true),
+    ];
+    let mut rows = Vec::new();
+    let bools = [Value::Bool(false), Value::Bool(true), Value::Null];
+    for enabled in &bools {
+        for choose in &bools {
+            for n in [Value::Int64(8), Value::Int64(i64::MIN), Value::Null] {
+                for d in [
+                    Value::Int64(-1),
+                    Value::Int64(0),
+                    Value::Int64(2),
+                    Value::Null,
+                ] {
+                    rows.push(vec![enabled.clone(), choose.clone(), n.clone(), d]);
+                }
+            }
+        }
+    }
+    let divisor = col(3, "d", DataType::Int64);
+    let quotient = binary(col(2, "n", DataType::Int64), BinaryOp::Div, divisor.clone());
+    let branch = BoundExpr::Case {
+        operand: None,
+        when_then: vec![(col(1, "choose", DataType::Bool), quotient)],
+        else_expr: None,
+    };
+    let fallback = binary(
+        BoundExpr::Literal(Value::Int64(1)),
+        BinaryOp::Div,
+        divisor.clone(),
+    );
+    let comparison = binary(
+        function(ScalarFunc::Coalesce, vec![branch, fallback]),
+        BinaryOp::Gt,
+        BoundExpr::Literal(Value::Int64(2)),
+    );
+    let zero = binary(divisor, BinaryOp::Eq, BoundExpr::Literal(Value::Int64(0)));
+    let enabled = col(0, "enabled", DataType::Bool);
+    let expr = binary(
+        enabled,
+        BinaryOp::And,
+        binary(zero, BinaryOp::Or, comparison),
+    );
+    assert_scalar_vec_equiv(&expr, &schema, &rows, &[]);
+}
