@@ -1,0 +1,53 @@
+   Compiling fdb v0.1.0 (/tmp/claude-1000/-home-gigid-dev-fdb/3244b189-f2b7-418d-8980-20a4c99536ad/scratchpad/wt-46612f)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.74s
+     Running tests/comp1_findings_probe.rs (target/debug/deps/comp1_findings_probe-6e1f5b3a5d98b211)
+
+running 11 tests
+test f01_push_after_finish_silently_drops_rows ... F01 arrow fast path: flushed 2, then pushed 3 more -> recovered 0
+F01 general path: pushed 3 after finish -> recovered 0
+ok
+test f02_coalescer_loses_rows_on_concat_error_and_reports_success ... F02 push #1 (wrong schema) err = None
+F02 push #2 (wrong schema) err = Some("Arrow error: Invalid argument error: column types must match schema types, expected Int64 but found Utf8View at column index 0")
+F02 finish_and_drain -> Ok with 0 batches; the 2 buffered rows are gone
+ok
+test f03_concat_amplifies_retained_buffers ... F03 source batch retains 114688 bytes
+F03 ExecBatch::filter(1 of 200) retains 114688 bytes  <-- NOT compacted
+F03 ExecBatch::slice(7,1)       retains 114688 bytes  <-- NOT compacted
+F03 concat of 2 1-row slices -> 2 rows, retains 229376 bytes (2x source)
+F03 concat of 4 1-row slices -> 4 rows, retains 458752 bytes (4x source)
+F03 concat of 8 1-row slices -> 8 rows, retains 917504 bytes (8x source)
+F03 ...after .compact_views(): 2456 bytes
+ok
+test f04_coalescer_general_path_retains_far_more_than_fast_path ... F04 same 4 one-row slices: arrow fast path retains 8192, general (weighted) path retains 458752
+ok
+test f05_take_contract_is_inconsistent ... F05 1-column take(oob) is_err = true
+F05 0-column unweighted take(oob) -> Ok(3 rows)  <-- no bounds check
+
+thread 'f05_take_contract_is_inconsistent' (71748) panicked at /home/gigid/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/arrow-select-60.2.0/src/take.rs:594:34:
+index out of bounds: the len is 3 but the index is 99
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+F05 0-column WEIGHTED take(oob) -> Err("PANIC inside arrow_select::take")
+ok
+test f06_schema_is_not_validated ... F06 concat(requested=Utf8View, 1 Int64 input) -> produced Int64
+F06 concat(requested=0 fields, 2 Int64 inputs) -> 0 cols / 3 rows (column dropped silently)
+F06 0-field coalescer fed 1-column batches -> [(1, 2), (1, 1)] (cols, rows) per batch
+ok
+test f07_fast_path_schema_mismatch_panics ... 
+thread 'f07_fast_path_schema_mismatch_panics' (71750) panicked at /home/gigid/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/arrow-array-60.2.0/src/cast.rs:885:33:
+primitive array
+F07 fast-path push(wrong schema) -> Err("PANIC in arrow_array::cast ('primitive array')")
+ok
+test f08_execution_config_validation_gaps ... F08 validate(worker_threads=0, target_batch_size=0, cursor_chunk_leaves=0) -> ok = true
+F08 pax_scan_config() clamps to (1, 1), but cfg.target_batch_size stays 0
+F08 spill_dir doc says '<db_dir>/tmp_spill'; actual default = None
+ok
+test f09_empty_rows_bypasses_schema_type_validation ... F09 rows_to_record_batch(Date32, 1 row)  -> Some("unsupported: unsupported Arrow data type in fdb executor: Date32")
+F09 rows_to_record_batch(Date32, 0 rows) -> is_ok = true
+ok
+test f10_control_chunking_and_weights_are_correct ... F10 300 randomized trials: row order, weights and chunk bounds all correct
+ok
+test f11_control_zero_column_row_counts_preserved ... F11 200 randomized 0-column trials: row counts preserved, chunk bounds respected
+ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+

@@ -1,0 +1,385 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.23s
+     Running unittests src/lib.rs (target/debug/deps/fdb-8251dd82ca3b3b8d)
+
+running 113 tests
+test btree::tests::explicit_hint_sweep_walks_the_terminal_fence ... ok
+test checksum::tests::crc32c_standard_vector ... ok
+test btree::tests::explicit_hint_sweep_rejects_failed_structure_without_touching_pages ... ok
+test db::tests::database_manager_rejects_direct_commit_without_consuming_a_slot ... ok
+test db::tests::drop_excludes_transaction_admission_until_catalog_removal ... ok
+test db::tests::exact_group_by_commit_allows_view_reads_while_wal_syncs ... ok
+test db::tests::failed_schema_compaction_preserves_unhinted_leaf_until_reopen ... ok
+test db::tests::failed_compaction_spill_cannot_strand_the_overflow_pages_its_image_drops ... ok
+test db::tests::failed_compaction_wal_append_preserves_slots_deletes_and_overflow_chains ... ok
+test db::tests::failed_commit_is_canceled_durably_or_reports_an_unknown_outcome ... ok
+test db::tests::failed_catalog_wal_write_keeps_its_published_index_pages ... ok
+test db::tests::failed_checkpoint_io_preserves_committed_indexed_rows_on_reopen ... ok
+test db::tests::morsel_planning_takes_the_catalog_gate_before_resolving_the_table ... ok
+test db::tests::leaf_split_preserves_hints_stamped_during_its_snapshot_window ... ok
+test db::tests::resident_sweep_hints_rows_migrated_by_another_transactions_split ... ok
+test db::tests::reopen_keeps_an_aborted_tail_slot_out_of_the_commit_frontier ... ok
+test db::tests::pinned_root_rejects_drop_before_logging_or_changing_catalog ... ok
+test exec::batch::tests::coalescer_handles_unweighted_weighted_and_zero_column_streams ... ok
+test exec::batch::tests::compact_views_reduces_pinned_buffer_size ... ok
+test exec::batch::tests::rows_roundtrip_all_types_and_nulls_and_long_views ... ok
+test exec::batch::tests::value_to_array_broadcasts_scalars_and_nulls ... ok
+test exec::batch::tests::weighted_filter_take_slice_negate_drop_zero_and_concat ... ok
+test exec::batch::tests::zero_column_batches_preserve_row_counts_everywhere ... ok
+test exec::tests::execution_config_validation_and_stats ... ok
+test db::tests::historical_cursor_retains_overflow_versions_between_chunks ... ok
+test exec::tests::unsupported_projection_type_is_rejected_for_all_selection_paths ... ok
+test exec::tests::vectorized_extraction_detaches_page_buf_across_all_selectivity_paths ... ok
+test index::key::tests::byte_order_matches_the_engine_comparator_for_every_type ... ok
+test index::key::tests::composite_prefix_and_scan_bounds_exclude_nulls ... ok
+test index::key::tests::enforces_max_index_key_len ... ok
+test index::key::tests::preserves_order_for_all_scalar_types_and_nulls_last ... ok
+test mvcc::hint_sweeper::tests::extreme_batch_sizes_are_bounded_and_background_worker_still_hints ... ok
+test mvcc::hint_sweeper::tests::iterator_panic_leaves_queue_usable_and_poison_does_not_break_shutdown ... ok
+test mvcc::hint_sweeper::tests::malformed_leaf_candidates_do_not_panic_or_poison_resident_frames ... ok
+test db::tests::stage_one_and_two_failures_release_view_reservations_and_publish_slots ... ok
+test mvcc::hint_sweeper::tests::worker_spawn_failure_is_returned_instead_of_enabling_a_dead_queue ... ok
+test mvcc::hint_sweeper::tests::resident_sweep_recovers_busy_and_overflowed_candidates_under_continuous_queue_traffic ... ok
+test mvcc::txn::tests::duplicate_commit_preserves_reservation_and_hinted_snapshot_visibility ... ok
+test mvcc::txn::tests::aborted_slot_resolves_without_advancing_visibility ... ok
+test mvcc::txn::tests::publication_rejects_an_unresolved_predecessor - should panic ... ok
+test mvcc::txn::tests::exact_hint_max_requires_inspecting_every_occupied_creator ... ok
+test page::index_page::tests::internal_max_key_split_guarantees_non_degenerate_children ... ok
+test page::tests::page_mutation_unwind_restores_allocation_and_allows_later_writes ... ok
+test page::tests::try_with_mut_inplace_skips_when_shared_without_copying ... ok
+test sql::ir::validate::tests::validator_rejects_apply_after_decorrelation ... ok
+test sql::ir::validate::tests::validator_rejects_cycles ... ok
+test sql::ir::validate::tests::validator_rejects_duplicate_defining_col ... ok
+test sql::ir::validate::tests::validator_rejects_out_of_scope_col ... ok
+test page::index_page::tests::leaf_insert_delete_compact_and_max_key_split_across_page_sizes ... ok
+test sql::opt::access_path::tests::extracts_row_id_bounds_and_best_index_path ... ok
+test sql::opt::access_path::tests::extracts_composite_index_prefix_eq_range_and_handles_is_null_prefix_safely ... ok
+test sql::opt::access_path::tests::extracts_row_id_lower_upper_and_exact_equality_skips_secondary_index ... ok
+test sql::opt::access_path::tests::prefers_unique_pk_lookup_over_non_unique_composite_secondary_index ... ok
+test sql::opt::decorrelate::tests::correlated_anti_fast_path_and_general_having_path ... ok
+test sql::opt::decorrelate::tests::correlated_aggregate_with_having_places_left_join_coalesce_before_having ... ok
+test sql::opt::decorrelate::tests::correlated_mark_is_in_true_skips_fast_path_for_3valued_null_semantics ... ok
+test sql::opt::decorrelate::tests::correlated_count_star_preserves_zero_via_left_join_coalesce ... ok
+test sql::opt::decorrelate::tests::correlated_topk_limit_offset_rewrites_to_window_row_number_and_filter ... ok
+test sql::opt::decorrelate::tests::fast_path_correlated_semi_avoids_domain_distinct ... ok
+test sql::opt::decorrelate::tests::correlated_shared_cte_memoizes_without_duplicate_definers ... ok
+test sql::opt::decorrelate::tests::uncorrelated_apply_variants_rewrite_directly_to_join_without_domain_distinct ... ok
+test sql::opt::decorrelate::tests::join_eq_key_with_correlated_col_on_uncorrelated_side_decorrelates ... ok
+test sql::opt::join_order::tests::dpccp_prefers_unique_pk_join_over_non_unique_join_on_equal_sized_tables ... ok
+test sql::opt::decorrelate::tests::union_all_over_right_correlated_inner_join_aligns_domain_columns ... ok
+test sql::opt::join_order::tests::dpccp_reorders_four_way_and_ten_way_joins_and_orients_build_side ... ok
+test sql::opt::join_order::tests::dpccp_reorders_star_join_and_orients_smaller_side_right ... ok
+test sql::opt::join_order::tests::reorder_joins_respects_left_join_and_shared_cte_barriers ... ok
+test sql::opt::join_order::tests::greedy_fallback_handles_twelve_way_chain_join_without_cross_products ... ok
+test sql::opt::rewrite::tests::empty_propagation_across_joins_union_all_and_grouped_aggregate ... ok
+test sql::opt::rewrite::tests::prune_columns_drops_dead_window_and_its_unused_order_cols ... ok
+test sql::opt::rewrite::tests::left_join_converts_to_inner_only_on_null_rejecting_where ... ok
+test sql::opt::rewrite::tests::pushdown_join_changed_flag_is_local_not_pass_wide ... ok
+test sql::opt::rewrite::tests::prune_columns_handles_zero_live_union_all_including_shared_branch ... ok
+test sql::opt::rewrite::tests::redundant_drops_dead_topk_beneath_project_but_preserves_limit_and_shared_topk ... ok
+test sql::opt::rewrite::tests::pushdown_multi_conjunct_join_on_and_where_tracks_schemas_and_ref_counts ... ok
+test sql::opt::rewrite::tests::redundant_eliminates_distinct_on_pk_and_preserves_ungrouped_empty_agg ... ok
+test sql::opt::rewrite::tests::shared_cte_node_blocks_in_place_pushdown_and_unions_live_cols ... ok
+test sql::opt::rewrite::tests::simplify_folds_constants_and_flips_negated_comparisons_without_folding_errors ... ok
+test sql::opt::rewrite::tests::simplify_negated_float_comparison_matches_total_cmp_and_simplifies_null_checks ... ok
+test sql::opt::stats::tests::compute_meta_propagates_unique_keys_and_dbsp_compat ... ok
+test sql::opt::stats::tests::estimate_filter_selectivity_covers_predicates_unique_keys_and_floor ... ok
+test sql::opt::stats::tests::estimate_join_rows_covers_all_join_regimes_and_non_unique_f13 ... ok
+test sql::opt::tests::default_config_validates_each_pass ... ok
+test db::tests::view_apply_unwind_preserves_committed_rows_and_releases_publish_slot ... ok
+test db::tests::wal_sync_unwind_cancels_the_commit_and_preserves_later_view_updates ... ok
+test storage::buffer_pool::tests::concurrent_cold_misses_deduplicate_and_load_in_parallel ... ok
+test storage::buffer_pool::tests::failed_disk_read_cleans_up_loading_frame_and_wakes_waiters ... ok
+test sql::opt::stats::tests::database_table_stats_provider_returns_morsel_est_rows_and_indexes ... ok
+test storage::buffer_pool::tests::quiet_leaf_write_rejects_recycled_overflow_candidates_before_pinning ... ok
+test storage::buffer_pool::tests::quiet_write_skips_pinned_shared_and_tracks_wal_lsn ... ok
+test storage::buffer_pool::tests::reclamation_preserves_pinned_pages_and_reuses_them_after_release ... ok
+test storage::buffer_pool::tests::quiet_stamp_preserves_the_last_victim_for_demand_reads ... ok
+test storage::buffer_pool::tests::rejected_hint_stamp_leaves_a_clean_frame_unchanged ... ok
+test db::tests::vacuum_cannot_prune_an_index_entry_a_writer_revived ... ok
+test wal::manager::tests::auto_spill_writes_an_ordered_suffix_without_syncing_it ... ok
+test storage::buffer_pool::tests::setting_redo_lsn_preserves_a_newer_wal_flush_watermark ... ok
+test wal::manager::tests::failed_epoch_reaches_post_drain_waiters_and_survives_retry ... ok
+test wal::manager::tests::group_commit_linger_window_coalesces_staggered_arrivals_with_early_exit ... ok
+test wal::manager::tests::lone_sync_skips_a_configured_linger_window ... ok
+test wal::manager::tests::group_commit_batches_concurrent_syncs_and_keeps_lsns_intact ... ok
+test wal::manager::tests::leader_unwind_notifies_followers_and_preserves_wal_for_retry ... ok
+test wal::manager::tests::sync_error_propagates_to_followers_and_subsequent_epoch_recovers ... ok
+test storage::buffer_pool::tests::bulk_scan_hint_preserves_hot_oltp_working_set ... ok
+test wal::record::tests::drop_wal_round_trips_dense_and_sparse_page_ids ... ok
+test wal::record::tests::index_wal_records_round_trip ... ok
+test wal::record::tests::leaf_compaction_round_trips_with_and_without_retired_chains ... ok
+test wal::manager::tests::write_error_restores_pending_buffer_and_propagates_to_followers ... ok
+test wal::manager::tests::oversized_drain_leaves_a_bounded_spare_for_the_next_swap ... ok
+test wal::manager::tests::sync_of_old_lsn_retries_a_failed_checkpoint_directory_barrier ... ok
+test db::tests::morsel_estimate_uses_full_occupancy_and_refreshes_after_vacuum ... ok
+test storage::buffer_pool::tests::concurrent_dirty_eviction_never_exposes_stale_disk_bytes ... ok
+test exec::tests::pax_range_cursor_coalesces_and_stops_after_a_partial_chunk_error ... ok
+test btree::tests::split_table_morsels_partitions_height_1_2_and_3_trees_with_zero_leaf_io ... ok
+
+test result: ok. 113 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.79s
+
+     Running unittests src/bin/fdb-sql.rs (target/debug/deps/fdb_sql-6d543ecafbdd08db)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/bin/pax-bench.rs (target/debug/deps/pax_bench-b1365359a10c1ce0)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/bin/pax-inspect.rs (target/debug/deps/pax_inspect-509815e4512ae826)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/concurrency_tests.rs (target/debug/deps/concurrency_tests-c64fabde7d5e0205)
+
+running 8 tests
+test a_reader_keeps_all_snapshot_rows_during_leaf_splits ... ok
+test active_reader_blocks_drop_and_retained_batch_survives_page_reuse ... ok
+test concurrent_unique_index_contention_and_indexed_htap ... ok
+test checkpoint_and_concurrent_commits_survive_reopen ... ok
+test continuous_chunked_scans_and_parallel_morsels_do_not_starve_splits_or_miss_rows ... ok
+test concurrent_htap_oltp_writers_arrow_scans_and_dbsp_view ... ok
+test concurrent_bulk_scans_preserve_oltp_buffer_pool_hit_rate ... ok
+test concurrent_indexed_key_updates_and_vacuum_preserve_every_candidate ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.09s
+
+     Running tests/dbsp_tests.rs (target/debug/deps/dbsp_tests-4d9e8201ffbfbe81)
+
+running 7 tests
+test incremental_distinct_tracks_multiplicity_boundaries ... ok
+test zset_abelian_group_laws_and_integration_differentiation_inverses ... ok
+test live_group_by_view_matches_full_recompute_across_retractions ... ok
+test live_bilinear_join_view_matches_full_recompute ... ok
+test validate_view_before_registration_and_commit_across_added_columns ... ok
+test durable_on_disk_zset_table_weights_and_zero_elimination ... ok
+test historical_diff_stays_exact_during_later_inserts_and_vacuum ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.52s
+
+     Running tests/group_commit_tests.rs (target/debug/deps/group_commit_tests-48e7f903a1daa07e)
+
+running 12 tests
+test viewless_writes_validate_rows_and_seed_a_later_view ... ok
+test checkpoint_replaces_wal_between_concurrent_commit_waves_and_replays_both ... ok
+test weighted_count_and_negative_sum_overflow_are_rejected_before_commit_wal ... ok
+test weighted_distinct_tracks_membership_above_i64_max_and_retracts_exactly ... ok
+test group_commit_disabled_runs_serial_sync_per_commit ... ok
+test weighted_join_seed_consolidates_opposing_weights_across_pages ... ok
+test group_commit_preserves_mvcc_prefix_visibility_and_diff_zset ... ok
+test weighted_join_validates_final_weights_before_wal_and_allows_cancellation ... ok
+test group_commit_with_live_dbsp_views_and_exact_overflow_rejection ... ok
+test concurrent_durable_commits_survive_reopen_without_checkpoint ... ok
+test group_commit_sql_sessions_durable_concurrency ... ok
+test group_commit_concurrent_with_ddl_view_registration_and_checkpoint ... ok
+
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.95s
+
+     Running tests/hint_sweeper_tests.rs (target/debug/deps/hint_sweeper_tests-5468ea8498292125)
+
+running 11 tests
+test deletes_disable_fast_path_and_vacuum_restores_it ... ok
+test explicit_sweeps_are_counted_separately_from_background_work ... ok
+test historical_snapshots_and_view_seeding_do_not_attempt_inline_hint_stamps ... ok
+test snapshot_isolation_and_concurrent_all_visible_ts_fast_path ... ok
+test background_sweeper_warms_hints_so_first_scan_hits_fast_path ... ok
+test quiet_read_lazily_stamps_hints_with_zero_cow_clones ... ok
+test hints_persist_across_checkpoint_and_reopen_with_valid_checksums ... ok
+test crash_aborted_delete_xmax_cleared_by_vacuum_restores_fast_path ... ok
+test vacuum_stamps_hints_without_compaction_and_enables_fast_path ... ok
+test drop_table_succeeds_cleanly_while_background_sweeper_is_active ... ok
+test background_sweeper_does_not_pin_overflow_pages_during_concurrent_abort ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.95s
+
+     Running tests/index_tests.rs (target/debug/deps/index_tests-972cf562aef1a4ed)
+
+running 11 tests
+test catalog_full_create_table_publishes_nothing ... ok
+test catalog_full_create_table_with_indexes_publishes_nothing ... ok
+test catalog_full_create_index_publishes_nothing_and_leaves_the_database_usable ... ok
+test secondary_index_mvcc_snapshot_recheck_abort_and_vacuum ... ok
+test secondary_index_unique_nulls_and_cross_txn_write_conflict ... ok
+test index_dropped_with_its_table_keeps_its_identity_across_reopen ... ok
+test secondary_index_multi_level_splits_composite_and_pax_inspect_verify ... ok
+test failed_index_build_keeps_its_identity_and_never_redirects_a_later_index ... ok
+test secondary_index_crash_recovery_without_checkpoint_and_drop_reclamation ... ok
+test secondary_index_immune_to_pax_compaction_splits_and_alter_table ... ok
+test deep_secondary_index_asserts_root_height_and_survives_maintenance ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 13.26s
+
+     Running tests/mvcc_tests.rs (target/debug/deps/mvcc_tests-8c4ba144ef616054)
+
+running 6 tests
+test aborted_txn_cleans_up_immediately_and_unblocks_writers ... ok
+test storage_native_mvcc_diff_zset_and_self_cancellation ... ok
+test snapshot_isolation_and_write_conflicts ... ok
+test abort_follows_versions_moved_by_a_leaf_split ... ok
+test failed_version_append_cannot_commit_a_deletion ... ok
+test vacuum_reclaims_versions_with_missing_transaction_statuses ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.26s
+
+     Running tests/pax_page_tests.rs (target/debug/deps/pax_page_tests-e8379730d382c021)
+
+running 6 tests
+test clear_aborted_xmax_slots_only_clears_matching_markers ... ok
+test cow_page_buf_mutates_inplace_when_unique_and_clones_when_shared ... ok
+test hint_bitmap_length_mismatch_panics_before_changing_page_in_all_builds ... ok
+test malformed_pax_structure_is_rejected_before_typed_access ... ok
+test pax_layout_alignment_and_zero_copy_arrow_projection ... ok
+test overflow_values_compaction_and_splits_end_to_end ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.30s
+
+     Running tests/recovery_tests.rs (target/debug/deps/recovery_tests-68323977507bd910)
+
+running 13 tests
+test checkpoint_wal_can_restore_the_meta_page ... ok
+test a_foreign_on_disk_format_version_is_rejected_with_an_actionable_error ... ok
+test recovering_at_the_split_frame_restores_the_new_root_and_existing_rows ... ok
+test redo_of_a_fixed_column_update_needs_no_additional_varlen_space ... ok
+test crash_after_durable_drop_recovers_catalog_before_pages_are_reclaimed ... ok
+test catalog_full_alter_table_add_column_leaves_the_database_openable ... ok
+test interrupted_free_list_relink_replays_from_wal ... ok
+test recovery_preserves_checkpointed_free_pages_after_head_reuse ... ok
+test crash_recovery_redo_committed_and_undo_uncommitted_with_splits ... ok
+test writable_database_is_exclusive_until_the_handle_closes ... ok
+test repeated_interrupted_index_builds_do_not_strand_storage ... ok
+test reopen_survives_concurrent_subprocess_spawning_in_the_host ... ok
+test interrupted_index_build_publishes_nothing_and_reclaims_every_page ... ok
+
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.43s
+
+     Running tests/sql_index_tests.rs (target/debug/deps/sql_index_tests-0448462e5cf46986)
+
+running 8 tests
+test sql_rejects_deferred_constraints_and_non_btree_index_methods ... ok
+test sql_index_scan_planner_explain_cross_numeric_and_invalidation ... ok
+test sql_insert_on_conflict_do_nothing_do_update_and_dbsp_views ... ok
+test sql_index_nested_loop_join_planner_and_execution ... ok
+test sql_upsert_multiple_constraints_nullable_composites_and_key_changes ... ok
+test sql_primary_key_unique_and_create_drop_index_lifecycle ... ok
+test prepared_plans_are_invalidated_for_every_index_consumer ... ok
+test sql_float_index_bounds_agree_with_unindexed_comparisons ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.13s
+
+     Running tests/sql_numeric_tests.rs (target/debug/deps/sql_numeric_tests-ffc25ab1ca63ca6d)
+
+running 8 tests
+test timestamp_coercion_checks_calendar_dates_and_epoch_range ... ok
+test float_text_preserves_width_and_nan_sign ... ok
+test substring_intersects_the_signed_window_and_checks_length ... ok
+test float_to_integer_conversion_checks_bounds_for_both_precisions ... ok
+test row_id_fast_paths_keep_comparison_semantics_for_reads_and_writes ... ok
+test pushed_view_filters_preserve_fractional_comparisons_and_null_logic ... ok
+test mixed_numeric_predicates_match_scalar_comparisons ... ok
+test prepared_hash_joins_match_runtime_numeric_keys_and_preserve_left_nulls ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.17s
+
+     Running tests/sql_optimizer_tests.rs (target/debug/deps/sql_optimizer_tests-2046e821b496c1f1)
+
+running 21 tests
+test explain_modifiers_and_nesting_rejected_regression ... ok
+test dead_inner_order_by_beneath_project_eliminated ... ok
+test ctes_and_derived_tables_equivalence ... ok
+test from_table_factor_modifiers_rejected_regression ... ok
+test correlated_derived_table_inside_subquery_regression ... ok
+test correlated_group_by_expression_and_cte_and_unaliased_derived_regressions ... ok
+test non_ascii_hex_literal_returns_parse_error_regression ... ok
+test order_by_ordinal_validation_regression ... ok
+test join_on_subqueries_and_values_subquery_rejection_regression ... ok
+test pushdown_join_multi_conjunct_and_subqueries_regression ... ok
+test binder_alias_hides_base_name_and_depth2_correlation_regression ... ok
+test set_operations_equivalence_with_nulls_duplicates_and_total_cmp_floats ... ok
+test correlated_cte_multi_reference_and_depth2_depth3_regression ... ok
+test external_oracle_verified_sql_results ... ok
+test union_all_zero_live_columns_pruning_regression ... ok
+test window_functions_equivalence ... ok
+test subqueries_decorrelation_equivalence ... ok
+test subquery_projecting_outer_column_ssa_regression ... ok
+test optimizer_rewrites_and_multiway_joins_equivalence ... ok
+test stack_safe_long_and_or_chains_and_expr_budget_regression ... ok
+test explain_logical_golden_tests ... ok
+
+test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.62s
+
+     Running tests/sql_query_tests.rs (target/debug/deps/sql_query_tests-1f941d4591e638e5)
+
+running 12 tests
+test avg_accumulates_integer_values_before_converting_to_float ... ok
+test incremental_avg_preserves_large_integer_weights_and_retractions ... ok
+test left_join_metadata_marks_null_padded_columns ... ok
+test materialized_view_sum_accepts_a_commit_with_cancelling_integer_weights ... ok
+test materialized_view_counts_only_non_null_argument_weights ... ok
+test incremental_avg_keeps_exact_weighted_sum_beyond_i128 ... ok
+test grouped_order_by_can_sort_on_unprojected_aggregates ... ok
+test sql_scripts_split_comments_and_quoted_semicolons ... ok
+test materialized_view_sum_overflow_aborts_the_table_write_before_commit ... ok
+test count_star_preserves_rows_across_zero_column_batches ... ok
+test sql_cli_accepts_block_comments_around_statements_and_across_lines ... ok
+test small_pax_scan_limits_stop_after_enough_qualifying_rows ... ok
+
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.83s
+
+     Running tests/sql_tests.rs (target/debug/deps/sql_tests-14e7c7595e29f588)
+
+running 7 tests
+test sql_expressions_and_three_valued_null_logic ... ok
+test sql_oltp_fast_paths_and_prepared_statements ... ok
+test sql_joins_inner_left_cross_and_multiway ... ok
+test sql_dbsp_materialized_views_live_updates ... ok
+test sql_aggregates_group_by_having_distinct_order_limit ... ok
+test sql_mvcc_transactions_isolation_conflicts_and_halloween ... ok
+test sql_ddl_all_types_alter_drop_and_reopen ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.37s
+
+     Running tests/sql_transaction_tests.rs (target/debug/deps/sql_transaction_tests-b3d2c18bdf7d72c0)
+
+running 7 tests
+test dml_error_before_mutation_preserves_previous_explicit_writes ... ok
+test prepared_alter_rejects_changed_or_dropped_table ... ok
+test prepared_view_queries_pin_the_binding_across_commits_but_reject_replacement ... ok
+test sql_materialized_equi_join_preserves_numeric_and_null_semantics ... ok
+test prepared_statements_can_share_a_database_handle ... ok
+test materialized_view_shape_and_retractions_survive_alter_table ... ok
+test failed_dml_with_mutations_requires_rollback_and_never_commits ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.31s
+
+     Running tests/vectorized_scan_tests.rs (target/debug/deps/vectorized_scan_tests-a1e633f75d9007f4)
+
+running 5 tests
+test scans_materialize_only_the_requested_visible_rows ... ok
+test transaction_pax_cursors_keep_the_range_projection_and_snapshot ... ok
+test vectorized_arrow_scans_predicates_aggregations_and_range_trim ... ok
+test schema_evolution_add_column_reads_old_and_new_pax_pages ... ok
+test morsel_partitions_cover_ranges_and_preserve_every_scan_row ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.32s
+
+     Running tests/zz_ir_probe.rs (target/debug/deps/zz_ir_probe-1b084a25d9327efb)
+
+running 2 tests
+test raw_lowered_plans ... ok
+test release_mode_no_validate ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.26s
+
+     Running tests/zz_recursion.rs (target/debug/deps/zz_recursion-6a176d00862fc58e)
+
+running 1 test
+test stage_recursion_one_shot ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
+

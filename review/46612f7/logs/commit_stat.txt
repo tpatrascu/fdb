@@ -1,0 +1,17 @@
+commit 46612f7fe71d902dd3ea9634078a9d675eeeeb86
+Author: gigi <gigi@gigi.lan>
+Date:   Fri Dec 4 22:02:21 2026 +0200
+
+    vectorized_optimizer_dbsp_spine phase 3 plan comp 1 impl
+
+ progress/phase3_vectorized_push_pipelines.md |    2 +-
+ src/db.rs                                    |   32 +-
+ src/exec/batch.rs                            | 1088 ++++++++++++++++++++++++++
+ src/exec/mod.rs                              |  249 +++++-
+ src/lib.rs                                   |    4 +-
+ tests/concurrency_tests.rs                   |    5 +-
+ tests/dbsp_tests.rs                          |    6 +-
+ tests/group_commit_tests.rs                  |    2 +-
+ tests/sql_query_tests.rs                     |    7 +-
+ tests/vectorized_scan_tests.rs               |    7 +-
+ 10 files changed, 1343 insertions(+), 59 deletions(-)
