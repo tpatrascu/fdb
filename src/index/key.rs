@@ -130,7 +130,13 @@ pub fn encode_sort_key_column(
     nulls_first: bool,
     row_keys: &mut [Vec<u8>],
 ) -> Result<()> {
-    debug_assert_eq!(array.len(), row_keys.len());
+    if array.len() != row_keys.len() {
+        return Err(Error::InvalidSchema(format!(
+            "encode_sort_key_column length mismatch: array has {} rows, row_keys has {}",
+            array.len(),
+            row_keys.len()
+        )));
+    }
     let null_tag = if nulls_first {
         TAG_NULL_FIRST
     } else {
@@ -845,6 +851,594 @@ mod tests {
             let mut s_order: Vec<usize> = (0..vals_s.len()).collect();
             s_order.sort_by(|&a, &b| s_keys[a].cmp(&s_keys[b]));
             assert_eq!(s_order, expected, "str asc={asc} nulls_first={nulls_first}");
+        }
+    }
+
+    #[test]
+    fn sort_key_column_rejects_row_key_length_mismatch() {
+        let arr = Int64Array::from(vec![1i64, 2, 3]);
+        let mut shorter = vec![Vec::new(); 2];
+        assert!(matches!(
+            encode_sort_key_column(&arr, true, false, &mut shorter),
+            Err(Error::InvalidSchema(_))
+        ));
+
+        let mut longer = vec![Vec::new(); 4];
+        assert!(matches!(
+            encode_sort_key_column(&arr, true, false, &mut longer),
+            Err(Error::InvalidSchema(_))
+        ));
+
+        let null_arr = arrow_array::NullArray::new(2);
+        let mut longer_null = vec![Vec::new(); 3];
+        assert!(matches!(
+            encode_sort_key_column(&null_arr, true, false, &mut longer_null),
+            Err(Error::InvalidSchema(_))
+        ));
+    }
+
+    #[test]
+    fn sort_key_column_parity_all_10_types_all_4_modes() {
+        use arrow_array::{ArrayRef, NullArray};
+        use std::sync::Arc;
+
+        let neg_nan_f32 = f32::from_bits(0xFFC0_0001);
+        let pos_nan_f32 = f32::NAN;
+        let neg_nan_f64 = f64::from_bits(0xFFF8_0000_0000_0001);
+        let pos_nan_f64 = f64::NAN;
+
+        // Each entry is `(name, arrow_array, ascending_non_null_values_with_leading_null, strict_order)`.
+        // Values are placed in canonical strictly ascending order after the leading `Value::Null`
+        // (except `Null`, where all elements are equal).
+        let cases: Vec<(&str, ArrayRef, Vec<Value>, bool)> = vec![
+            (
+                "Null",
+                Arc::new(NullArray::new(4)),
+                vec![Value::Null, Value::Null, Value::Null, Value::Null],
+                false,
+            ),
+            (
+                "Boolean",
+                Arc::new(BooleanArray::from(vec![None, Some(false), Some(true)])),
+                vec![Value::Null, Value::Bool(false), Value::Bool(true)],
+                true,
+            ),
+            (
+                "Int32",
+                Arc::new(Int32Array::from(vec![
+                    None,
+                    Some(i32::MIN),
+                    Some(-1),
+                    Some(0),
+                    Some(1),
+                    Some(i32::MAX),
+                ])),
+                vec![
+                    Value::Null,
+                    Value::Int32(i32::MIN),
+                    Value::Int32(-1),
+                    Value::Int32(0),
+                    Value::Int32(1),
+                    Value::Int32(i32::MAX),
+                ],
+                true,
+            ),
+            (
+                "Int64",
+                Arc::new(Int64Array::from(vec![
+                    None,
+                    Some(i64::MIN),
+                    Some(-1),
+                    Some(0),
+                    Some(1),
+                    Some(i64::MAX),
+                ])),
+                vec![
+                    Value::Null,
+                    Value::Int64(i64::MIN),
+                    Value::Int64(-1),
+                    Value::Int64(0),
+                    Value::Int64(1),
+                    Value::Int64(i64::MAX),
+                ],
+                true,
+            ),
+            (
+                "UInt64",
+                Arc::new(UInt64Array::from(vec![
+                    None,
+                    Some(0),
+                    Some(1),
+                    Some(i64::MAX as u64),
+                    Some(u64::MAX),
+                ])),
+                vec![
+                    Value::Null,
+                    Value::UInt64(0),
+                    Value::UInt64(1),
+                    Value::UInt64(i64::MAX as u64),
+                    Value::UInt64(u64::MAX),
+                ],
+                true,
+            ),
+            (
+                "Float32",
+                Arc::new(Float32Array::from(vec![
+                    None,
+                    Some(neg_nan_f32),
+                    Some(f32::NEG_INFINITY),
+                    Some(-1.5),
+                    Some(-0.0),
+                    Some(0.0),
+                    Some(1.5),
+                    Some(f32::INFINITY),
+                    Some(pos_nan_f32),
+                ])),
+                vec![
+                    Value::Null,
+                    Value::Float32(neg_nan_f32),
+                    Value::Float32(f32::NEG_INFINITY),
+                    Value::Float32(-1.5),
+                    Value::Float32(-0.0),
+                    Value::Float32(0.0),
+                    Value::Float32(1.5),
+                    Value::Float32(f32::INFINITY),
+                    Value::Float32(pos_nan_f32),
+                ],
+                true,
+            ),
+            (
+                "Float64",
+                Arc::new(Float64Array::from(vec![
+                    None,
+                    Some(neg_nan_f64),
+                    Some(f64::NEG_INFINITY),
+                    Some(-1.5),
+                    Some(-0.0),
+                    Some(0.0),
+                    Some(1.5),
+                    Some(f64::INFINITY),
+                    Some(pos_nan_f64),
+                ])),
+                vec![
+                    Value::Null,
+                    Value::Float64(neg_nan_f64),
+                    Value::Float64(f64::NEG_INFINITY),
+                    Value::Float64(-1.5),
+                    Value::Float64(-0.0),
+                    Value::Float64(0.0),
+                    Value::Float64(1.5),
+                    Value::Float64(f64::INFINITY),
+                    Value::Float64(pos_nan_f64),
+                ],
+                true,
+            ),
+            (
+                "Timestamp",
+                Arc::new(TimestampMicrosecondArray::from(vec![
+                    None,
+                    Some(i64::MIN),
+                    Some(-1),
+                    Some(0),
+                    Some(1_700_000_000_000_000),
+                    Some(i64::MAX),
+                ])),
+                vec![
+                    Value::Null,
+                    Value::Timestamp(i64::MIN),
+                    Value::Timestamp(-1),
+                    Value::Timestamp(0),
+                    Value::Timestamp(1_700_000_000_000_000),
+                    Value::Timestamp(i64::MAX),
+                ],
+                true,
+            ),
+            (
+                "Utf8View",
+                Arc::new(StringViewArray::from(vec![
+                    None,
+                    Some(""),
+                    Some("\0"),
+                    Some("a"),
+                    Some("a\0"),
+                    Some("a\0b"),
+                    Some("ab"),
+                    Some("long_string_exceeding_12_byte_inline_view\0tail"),
+                ])),
+                vec![
+                    Value::Null,
+                    Value::VarChar("".into()),
+                    Value::VarChar("\0".into()),
+                    Value::VarChar("a".into()),
+                    Value::VarChar("a\0".into()),
+                    Value::VarChar("a\0b".into()),
+                    Value::VarChar("ab".into()),
+                    Value::VarChar("long_string_exceeding_12_byte_inline_view\0tail".into()),
+                ],
+                true,
+            ),
+            (
+                "BinaryView",
+                Arc::new(BinaryViewArray::from(vec![
+                    None,
+                    Some(b"".as_slice()),
+                    Some(b"\x00".as_slice()),
+                    Some(b"\x00\xff".as_slice()),
+                    Some(b"a".as_slice()),
+                    Some(b"a\x00".as_slice()),
+                    Some(b"ab".as_slice()),
+                    Some(b"\xff".as_slice()),
+                    Some(b"\xff\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff".as_slice()),
+                ])),
+                vec![
+                    Value::Null,
+                    Value::VarBytes(b"".to_vec()),
+                    Value::VarBytes(b"\x00".to_vec()),
+                    Value::VarBytes(b"\x00\xff".to_vec()),
+                    Value::VarBytes(b"a".to_vec()),
+                    Value::VarBytes(b"a\x00".to_vec()),
+                    Value::VarBytes(b"ab".to_vec()),
+                    Value::VarBytes(b"\xff".to_vec()),
+                    Value::VarBytes(
+                        b"\xff\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff".to_vec(),
+                    ),
+                ],
+                true,
+            ),
+        ];
+
+        assert_eq!(cases.len(), 10);
+
+        for (name, arr, vals, strict_order) in &cases {
+            let n = vals.len();
+            assert_eq!(arr.len(), n);
+            for (asc, nulls_first) in [(true, true), (true, false), (false, true), (false, false)] {
+                let mut col_keys = vec![Vec::new(); n];
+                encode_sort_key_column(arr.as_ref(), asc, nulls_first, &mut col_keys).unwrap();
+                for (i, v) in vals.iter().enumerate() {
+                    let mut expected_bytes = Vec::new();
+                    encode_value_ordered(v, asc, nulls_first, &mut expected_bytes);
+                    assert_eq!(
+                        col_keys[i], expected_bytes,
+                        "mismatch for {name} row {i} asc={asc} nulls_first={nulls_first}"
+                    );
+                }
+
+                if *strict_order {
+                    let expected_idx: Vec<usize> = match (asc, nulls_first) {
+                        (true, true) => (0..n).collect(),
+                        (true, false) => (1..n).chain(std::iter::once(0)).collect(),
+                        (false, true) => std::iter::once(0).chain((1..n).rev()).collect(),
+                        (false, false) => (1..n).rev().chain(std::iter::once(0)).collect(),
+                    };
+                    for w in expected_idx.windows(2) {
+                        assert!(
+                            col_keys[w[0]] < col_keys[w[1]],
+                            "strict order failed for {name} asc={asc} nulls_first={nulls_first}: {:?} !< {:?}",
+                            vals[w[0]],
+                            vals[w[1]]
+                        );
+                    }
+                } else {
+                    for k in &col_keys {
+                        assert_eq!(k, &col_keys[0]);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sort_key_column_sliced_arrays_match_ordered_value() {
+        use arrow_array::{ArrayRef, NullArray};
+        use std::sync::Arc;
+
+        let neg_nan_f32 = f32::from_bits(0xFFC0_0001);
+        let neg_nan_f64 = f64::from_bits(0xFFF8_0000_0000_0001);
+
+        let cases: Vec<(&str, ArrayRef, Vec<Value>)> = vec![
+            ("Null", Arc::new(NullArray::new(7)), vec![Value::Null; 7]),
+            (
+                "Boolean",
+                Arc::new(BooleanArray::from(vec![
+                    Some(true),
+                    None,
+                    Some(false),
+                    None,
+                    Some(true),
+                    Some(false),
+                    Some(true),
+                ])),
+                vec![
+                    Value::Bool(true),
+                    Value::Null,
+                    Value::Bool(false),
+                    Value::Null,
+                    Value::Bool(true),
+                    Value::Bool(false),
+                    Value::Bool(true),
+                ],
+            ),
+            (
+                "Int32",
+                Arc::new(Int32Array::from(vec![
+                    Some(10),
+                    Some(20),
+                    Some(i32::MIN),
+                    None,
+                    Some(0),
+                    Some(i32::MAX),
+                    Some(-5),
+                ])),
+                vec![
+                    Value::Int32(10),
+                    Value::Int32(20),
+                    Value::Int32(i32::MIN),
+                    Value::Null,
+                    Value::Int32(0),
+                    Value::Int32(i32::MAX),
+                    Value::Int32(-5),
+                ],
+            ),
+            (
+                "Int64",
+                Arc::new(Int64Array::from(vec![
+                    Some(1),
+                    None,
+                    Some(i64::MAX),
+                    Some(-1),
+                    None,
+                    Some(i64::MIN),
+                    Some(99),
+                ])),
+                vec![
+                    Value::Int64(1),
+                    Value::Null,
+                    Value::Int64(i64::MAX),
+                    Value::Int64(-1),
+                    Value::Null,
+                    Value::Int64(i64::MIN),
+                    Value::Int64(99),
+                ],
+            ),
+            (
+                "UInt64",
+                Arc::new(UInt64Array::from(vec![
+                    Some(7),
+                    Some(8),
+                    Some(0),
+                    Some(u64::MAX),
+                    None,
+                    Some(42),
+                    Some(99),
+                ])),
+                vec![
+                    Value::UInt64(7),
+                    Value::UInt64(8),
+                    Value::UInt64(0),
+                    Value::UInt64(u64::MAX),
+                    Value::Null,
+                    Value::UInt64(42),
+                    Value::UInt64(99),
+                ],
+            ),
+            (
+                "Float32",
+                Arc::new(Float32Array::from(vec![
+                    Some(9.0),
+                    Some(-9.0),
+                    Some(-0.0),
+                    Some(0.0),
+                    Some(neg_nan_f32),
+                    None,
+                    Some(f32::NAN),
+                ])),
+                vec![
+                    Value::Float32(9.0),
+                    Value::Float32(-9.0),
+                    Value::Float32(-0.0),
+                    Value::Float32(0.0),
+                    Value::Float32(neg_nan_f32),
+                    Value::Null,
+                    Value::Float32(f32::NAN),
+                ],
+            ),
+            (
+                "Float64",
+                Arc::new(Float64Array::from(vec![
+                    Some(9.0),
+                    Some(-9.0),
+                    Some(neg_nan_f64),
+                    Some(-0.0),
+                    None,
+                    Some(0.0),
+                    Some(f64::NAN),
+                ])),
+                vec![
+                    Value::Float64(9.0),
+                    Value::Float64(-9.0),
+                    Value::Float64(neg_nan_f64),
+                    Value::Float64(-0.0),
+                    Value::Null,
+                    Value::Float64(0.0),
+                    Value::Float64(f64::NAN),
+                ],
+            ),
+            (
+                "Timestamp",
+                Arc::new(TimestampMicrosecondArray::from(vec![
+                    Some(100),
+                    Some(200),
+                    Some(i64::MIN),
+                    None,
+                    Some(0),
+                    Some(i64::MAX),
+                    Some(300),
+                ])),
+                vec![
+                    Value::Timestamp(100),
+                    Value::Timestamp(200),
+                    Value::Timestamp(i64::MIN),
+                    Value::Null,
+                    Value::Timestamp(0),
+                    Value::Timestamp(i64::MAX),
+                    Value::Timestamp(300),
+                ],
+            ),
+            (
+                "Utf8View",
+                Arc::new(StringViewArray::from(vec![
+                    Some("prefix0"),
+                    Some("prefix1"),
+                    Some("a\0b"),
+                    None,
+                    Some("long_out_of_line_view_string_0123456789"),
+                    Some(""),
+                    Some("tail"),
+                ])),
+                vec![
+                    Value::VarChar("prefix0".into()),
+                    Value::VarChar("prefix1".into()),
+                    Value::VarChar("a\0b".into()),
+                    Value::Null,
+                    Value::VarChar("long_out_of_line_view_string_0123456789".into()),
+                    Value::VarChar("".into()),
+                    Value::VarChar("tail".into()),
+                ],
+            ),
+            (
+                "BinaryView",
+                Arc::new(BinaryViewArray::from(vec![
+                    Some(b"p0".as_slice()),
+                    Some(b"p1".as_slice()),
+                    Some(b"\x00\xff".as_slice()),
+                    Some(b"\xff\xff\x00\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a".as_slice()),
+                    None,
+                    Some(b"".as_slice()),
+                    Some(b"end".as_slice()),
+                ])),
+                vec![
+                    Value::VarBytes(b"p0".to_vec()),
+                    Value::VarBytes(b"p1".to_vec()),
+                    Value::VarBytes(b"\x00\xff".to_vec()),
+                    Value::VarBytes(
+                        b"\xff\xff\x00\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a".to_vec(),
+                    ),
+                    Value::Null,
+                    Value::VarBytes(b"".to_vec()),
+                    Value::VarBytes(b"end".to_vec()),
+                ],
+            ),
+        ];
+
+        for (name, arr, vals) in &cases {
+            let sliced = arr.slice(2, 4);
+            for (asc, nulls_first) in [(true, true), (true, false), (false, true), (false, false)] {
+                let mut col_keys = vec![Vec::new(); 4];
+                encode_sort_key_column(sliced.as_ref(), asc, nulls_first, &mut col_keys).unwrap();
+                for i in 0..4 {
+                    let mut expected = Vec::new();
+                    encode_value_ordered(&vals[2 + i], asc, nulls_first, &mut expected);
+                    assert_eq!(
+                        col_keys[i], expected,
+                        "sliced(2, 4) mismatch for {name} idx={i} asc={asc} nulls_first={nulls_first}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn composite_varbytes_desc_int64_asc_prefix_free_with_nuls_and_0xff() {
+        use std::cmp::Ordering;
+
+        let byte_vals: Vec<Option<&[u8]>> = vec![
+            None,
+            Some(b""),
+            Some(b"\x00"),
+            Some(b"a"),
+            Some(b"a\x00"),
+            Some(b"ab"),
+            Some(b"\xff"),
+        ];
+        let int_vals: Vec<Option<i64>> =
+            vec![None, Some(i64::MIN), Some(-1), Some(0), Some(i64::MAX)];
+
+        let mut col0_raw = Vec::new();
+        let mut col1_raw = Vec::new();
+        for &b in &byte_vals {
+            for &n in &int_vals {
+                col0_raw.push(b);
+                col1_raw.push(n);
+            }
+        }
+        let num_rows = col0_raw.len();
+        let arr0 = BinaryViewArray::from(col0_raw.clone());
+        let arr1 = Int64Array::from(col1_raw.clone());
+
+        for (nf0, nf1) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut col_keys = vec![Vec::new(); num_rows];
+            encode_sort_key_column(&arr0, false, nf0, &mut col_keys).unwrap();
+            encode_sort_key_column(&arr1, true, nf1, &mut col_keys).unwrap();
+
+            // Verify byte-for-byte parity with scalar `encode_value_ordered`.
+            for i in 0..num_rows {
+                let mut expected = Vec::new();
+                let v0 = col0_raw[i].map_or(Value::Null, |b| Value::VarBytes(b.to_vec()));
+                let v1 = col1_raw[i].map_or(Value::Null, Value::Int64);
+                encode_value_ordered(&v0, false, nf0, &mut expected);
+                encode_value_ordered(&v1, true, nf1, &mut expected);
+                assert_eq!(col_keys[i], expected);
+            }
+
+            // Exhaustive all-pairs verification of composite `(VarBytes DESC, Int64 ASC)` order.
+            for i in 0..num_rows {
+                for j in 0..num_rows {
+                    let cmp0 = match (col0_raw[i], col0_raw[j]) {
+                        (None, None) => Ordering::Equal,
+                        (None, Some(_)) => {
+                            if nf0 {
+                                Ordering::Less
+                            } else {
+                                Ordering::Greater
+                            }
+                        }
+                        (Some(_), None) => {
+                            if nf0 {
+                                Ordering::Greater
+                            } else {
+                                Ordering::Less
+                            }
+                        }
+                        (Some(a), Some(b)) => b.cmp(a), // DESC
+                    };
+                    let cmp1 = match (col1_raw[i], col1_raw[j]) {
+                        (None, None) => Ordering::Equal,
+                        (None, Some(_)) => {
+                            if nf1 {
+                                Ordering::Less
+                            } else {
+                                Ordering::Greater
+                            }
+                        }
+                        (Some(_), None) => {
+                            if nf1 {
+                                Ordering::Greater
+                            } else {
+                                Ordering::Less
+                            }
+                        }
+                        (Some(a), Some(b)) => a.cmp(&b), // ASC
+                    };
+                    let expected_ord = cmp0.then(cmp1);
+                    let actual_ord = col_keys[i].cmp(&col_keys[j]);
+                    assert_eq!(
+                        actual_ord, expected_ord,
+                        "composite order mismatch (nf0={nf0}, nf1={nf1}) for ({:?}, {:?}) vs ({:?}, {:?})",
+                        col0_raw[i], col1_raw[i], col0_raw[j], col1_raw[j]
+                    );
+                }
+            }
         }
     }
 }

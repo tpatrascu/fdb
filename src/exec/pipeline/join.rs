@@ -6,9 +6,13 @@
 
 use std::cmp::Ordering;
 use std::collections::HashSet;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::collections::hash_map::RandomState;
+use std::hash::BuildHasher;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
-use arrow_array::{Array, ArrayRef, BooleanArray, RecordBatch, UInt32Array, new_null_array};
+use arrow_array::{
+    Array, ArrayRef, BooleanArray, Int64Array, RecordBatch, UInt32Array, new_null_array,
+};
 use arrow_buffer::BooleanBuffer;
 use arrow_schema::SchemaRef;
 use arrow_select::{concat, take};
@@ -28,6 +32,24 @@ use crate::types::{DataType, IndexId, RowId, TableId, Value};
 
 const EMPTY_SLOT: u32 = u32::MAX;
 
+/// Acquire a join staging mutex, returning a structured error if poisoned.
+#[inline]
+fn lock_staged<'a, T>(m: &'a Mutex<T>, label: &str) -> Result<MutexGuard<'a, T>> {
+    m.lock()
+        .map_err(|_| Error::SqlExec(format!("{label} mutex poisoned")))
+}
+
+/// Validate that a batch row count fits in `u32` (so all `0..n` indices fit in `u32` without truncation).
+#[inline]
+pub(crate) fn checked_row_count_u32(n: usize, ctx: &str) -> Result<u32> {
+    u32::try_from(n).map_err(|_| {
+        Error::SqlExec(format!(
+            "{ctx}: row count {n} exceeds maximum u32 index ({})",
+            u32::MAX
+        ))
+    })
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum KeyFamily {
     Numeric,
@@ -45,18 +67,6 @@ fn key_family(value: &Value) -> Option<KeyFamily> {
         | Value::Float64(_) => Some(KeyFamily::Numeric),
         other => value_data_type(other).map(KeyFamily::Other),
     }
-}
-
-/// FNV-1a 64-bit hash over canonical join-key bytes.
-#[inline]
-fn hash_bytes(bytes: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in bytes {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0100_0000_01b3);
-    }
-    // Mix top bits into low bits for power-of-2 modulo indexing.
-    h ^ (h >> 33)
 }
 
 /// Encode a single canonical join-key component into `out`:
@@ -124,15 +134,17 @@ fn encode_join_row_key(
 /// Concatenated build-side batch + flat-chain hash table (lock-free & `Sync` during probe).
 pub struct HashJoinTable {
     right_batch: RecordBatch,
+    /// Per-table randomized hasher defending against deterministic hash-collision flooding.
+    hash_builder: RandomState,
     /// Open-addressed hash table: slot -> head build row index (`EMPTY_SLOT` if empty).
     buckets: Vec<u32>,
     mask: usize,
     /// Singly linked chain per build row: `next[row] = next build row with same key` or `EMPTY_SLOT`.
     next: Vec<u32>,
-    /// Contiguous encoded canonical key bytes for all inserted build rows.
+    /// Contiguous encoded canonical key bytes for distinct inserted build keys.
     key_bytes: Vec<u8>,
-    /// Byte offset range `(start, len)` per build row (len == 0 && start == u32::MAX if not inserted).
-    key_spans: Vec<(u32, u32)>,
+    /// Byte offset range `(start, len)` per build row (reused across duplicate keys; `(usize::MAX, 0)` if not inserted).
+    key_spans: Vec<(usize, usize)>,
     key_hashes: Vec<u64>,
     /// Observed key families per equi-key column on the build side (detects cross-family fallback).
     right_families: Vec<Option<KeyFamily>>,
@@ -148,32 +160,69 @@ impl HashJoinTable {
         staged: Vec<RecordBatch>,
         right_keys: &[VecExpr],
         null_safe: &[bool],
-        params: &[Value],
+        ctx: &ExecContext<'_>,
     ) -> Result<Self> {
+        if ctx.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        if right_keys.len() != null_safe.len() {
+            return Err(Error::InvalidSchema(format!(
+                "hash join right_keys length ({}) does not match null_safe length ({})",
+                right_keys.len(),
+                null_safe.len()
+            )));
+        }
         let right_batch = concat_record_batches(right_schema, &staged)?;
+        if ctx.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
         let n = right_batch.num_rows();
+        if n >= EMPTY_SLOT as usize {
+            return Err(Error::SqlExec(format!(
+                "hash join build side has {n} rows, exceeding maximum {}",
+                EMPTY_SLOT - 1
+            )));
+        }
+        let n_u32 = u32::try_from(n).expect("checked n < EMPTY_SLOT");
+
+        let bucket_cap = n
+            .checked_mul(2)
+            .map(|v| v.max(16))
+            .and_then(usize::checked_next_power_of_two)
+            .ok_or_else(|| {
+                Error::SqlExec(format!("hash join bucket capacity overflow for {n} rows"))
+            })?;
 
         let mut right_key_cols = Vec::with_capacity(right_keys.len());
         if n > 0 {
             for k in right_keys {
-                right_key_cols.push(k.eval(&right_batch, params)?);
+                if ctx.is_cancelled() {
+                    return Err(Error::Cancelled);
+                }
+                right_key_cols.push(k.eval(&right_batch, ctx.params)?);
             }
         }
 
-        let bucket_cap = (n.saturating_mul(2).max(16)).next_power_of_two();
+        let hash_builder = RandomState::new();
         let mask = bucket_cap - 1;
         let mut buckets = vec![EMPTY_SLOT; bucket_cap];
+        let mut tails = vec![EMPTY_SLOT; bucket_cap];
         let mut next = vec![EMPTY_SLOT; n];
-        let mut key_bytes = Vec::with_capacity(n * right_keys.len().max(1) * 9);
-        let mut key_spans = vec![(u32::MAX, 0u32); n];
+        let key_bytes_cap = n.min(1 << 20).saturating_mul(16);
+        let mut key_bytes = Vec::with_capacity(key_bytes_cap);
+        let mut key_spans = vec![(usize::MAX, 0usize); n];
         let mut key_hashes = vec![0u64; n];
         let mut right_families: Vec<Option<KeyFamily>> = vec![None; right_keys.len()];
         let mut mixed_families = false;
 
-        let mut tmp_key = Vec::with_capacity(right_keys.len() * 10);
+        let mut tmp_key = Vec::with_capacity(right_keys.len().saturating_mul(10));
         let mut row_fams = Vec::with_capacity(right_keys.len());
 
-        for r_idx in 0..n {
+        for r_idx_u32 in 0..n_u32 {
+            let r_idx = r_idx_u32 as usize;
+            if r_idx & 1023 == 0 && ctx.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
             row_fams.clear();
             if !encode_join_row_key(
                 &right_key_cols,
@@ -194,11 +243,7 @@ impl HashJoinTable {
                 }
             }
 
-            let h = hash_bytes(&tmp_key);
-            let start = key_bytes.len() as u32;
-            let len = tmp_key.len() as u32;
-            key_bytes.extend_from_slice(&tmp_key);
-            key_spans[r_idx] = (start, len);
+            let h = hash_builder.hash_one(tmp_key.as_slice());
             key_hashes[r_idx] = h;
 
             // Open-addressed linear probing into `buckets` by exact key bytes.
@@ -206,17 +251,25 @@ impl HashJoinTable {
             loop {
                 let head = buckets[slot];
                 if head == EMPTY_SLOT {
-                    buckets[slot] = r_idx as u32;
+                    let start = key_bytes.len();
+                    let len = tmp_key.len();
+                    key_bytes.extend_from_slice(&tmp_key);
+                    key_spans[r_idx] = (start, len);
+                    buckets[slot] = r_idx_u32;
+                    tails[slot] = r_idx_u32;
                     break;
                 }
                 let head_idx = head as usize;
                 if key_hashes[head_idx] == h {
                     let (hs, hl) = key_spans[head_idx];
-                    let existing = &key_bytes[hs as usize..(hs + hl) as usize];
+                    let existing = &key_bytes[hs..hs + hl];
                     if existing == tmp_key.as_slice() {
-                        // Prepend to this key's match chain.
-                        next[r_idx] = head;
-                        buckets[slot] = r_idx as u32;
+                        // Reuse the existing distinct key span and append to the tail so chain
+                        // traversal streams matches in original build order without reversing.
+                        key_spans[r_idx] = (hs, hl);
+                        let tail = tails[slot];
+                        next[tail as usize] = r_idx_u32;
+                        tails[slot] = r_idx_u32;
                         break;
                     }
                 }
@@ -226,6 +279,7 @@ impl HashJoinTable {
 
         Ok(Self {
             right_batch,
+            hash_builder,
             buckets,
             mask,
             next,
@@ -249,53 +303,75 @@ impl HashJoinTable {
             })
     }
 
-    /// Look up matching build-row indices for `probe_key` into `out` (in build order).
-    fn probe_exact(&self, probe_key: &[u8], out: &mut Vec<u32>) {
-        out.clear();
+    /// Return the first matching build-row index in the forward chain for `probe_key`,
+    /// or `EMPTY_SLOT` if not found.
+    fn probe_exact_head(&self, probe_key: &[u8]) -> u32 {
         if self.right_batch.num_rows() == 0 {
-            return;
+            return EMPTY_SLOT;
         }
-        let h = hash_bytes(probe_key);
+        let h = self.hash_builder.hash_one(probe_key);
         let mut slot = (h as usize) & self.mask;
         loop {
             let head = self.buckets[slot];
             if head == EMPTY_SLOT {
-                return;
+                return EMPTY_SLOT;
             }
             let head_idx = head as usize;
             if self.key_hashes[head_idx] == h {
                 let (hs, hl) = self.key_spans[head_idx];
-                if &self.key_bytes[hs as usize..(hs + hl) as usize] == probe_key {
-                    let mut cur = head;
-                    while cur != EMPTY_SLOT {
-                        out.push(cur);
-                        cur = self.next[cur as usize];
-                    }
-                    // Restore original build order (we prepended during build).
-                    out.reverse();
-                    return;
+                if &self.key_bytes[hs..hs + hl] == probe_key {
+                    return head;
                 }
             }
             slot = (slot + 1) & self.mask;
         }
     }
 
+    /// Stream matching build-row indices for `probe_key` in build order with O(1) memory.
+    #[inline]
+    fn probe_exact_iter(&self, probe_key: &[u8]) -> HashJoinMatchIter<'_> {
+        HashJoinMatchIter {
+            next: &self.next,
+            cur: self.probe_exact_head(probe_key),
+        }
+    }
+
+    /// Look up all matching build-row indices for `probe_key` into `out` (in build order).
+    #[cfg(test)]
+    fn probe_exact(&self, probe_key: &[u8], out: &mut Vec<u32>) {
+        out.clear();
+        out.extend(self.probe_exact_iter(probe_key));
+    }
+
     /// Fallback exact comparison when probe & build families differ (e.g., `Timestamp` vs `VarChar`
-    /// or type error validation).
-    fn probe_fallback(
+    /// or type error validation), streaming matches directly to `on_match` with early-stop.
+    fn probe_fallback_each(
         &self,
         probe_cols: &[ColumnarValue],
         probe_row: usize,
         null_safe: &[bool],
-        out: &mut Vec<u32>,
-    ) -> Result<()> {
-        out.clear();
-        let n_right = self.right_batch.num_rows();
+        ctx: &ExecContext<'_>,
+        mut on_match: impl FnMut(u32) -> Result<ProbeAction>,
+    ) -> Result<ProbeAction> {
+        let expected_keys = self.right_families.len();
+        if probe_cols.len() != expected_keys || null_safe.len() != expected_keys {
+            return Err(Error::InvalidSchema(format!(
+                "hash join fallback key mismatch: probe_cols={}, null_safe={}, expected={expected_keys}",
+                probe_cols.len(),
+                null_safe.len(),
+            )));
+        }
+        let n_right_u32 =
+            checked_row_count_u32(self.right_batch.num_rows(), "hash join probe_fallback")?;
         let mut p_vals = Vec::with_capacity(probe_cols.len());
         for col in probe_cols {
             p_vals.push(col.value_at(probe_row)?);
         }
-        for r_idx in 0..n_right {
+        for r_idx_u32 in 0..n_right_u32 {
+            let r_idx = r_idx_u32 as usize;
+            if r_idx & 1023 == 0 && ctx.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
             let mut eq_all = true;
             for (k, pv) in p_vals.iter().enumerate() {
                 let rv = self.right_key_cols[k].value_at(r_idx)?;
@@ -315,10 +391,35 @@ impl HashJoinTable {
                 }
             }
             if eq_all {
-                out.push(r_idx as u32);
+                match on_match(r_idx_u32)? {
+                    ProbeAction::Continue => {}
+                    action @ (ProbeAction::SkipLeftRow | ProbeAction::StopPipeline) => {
+                        return Ok(action);
+                    }
+                }
             }
         }
-        Ok(())
+        Ok(ProbeAction::Continue)
+    }
+}
+
+struct HashJoinMatchIter<'a> {
+    next: &'a [u32],
+    cur: u32,
+}
+
+impl Iterator for HashJoinMatchIter<'_> {
+    type Item = u32;
+
+    #[inline]
+    fn next(&mut self) -> Option<u32> {
+        if self.cur == EMPTY_SLOT {
+            None
+        } else {
+            let r = self.cur;
+            self.cur = self.next[r as usize];
+            Some(r)
+        }
     }
 }
 
@@ -343,10 +444,22 @@ impl HashJoinState {
     }
 
     #[inline]
-    fn table(&self) -> &HashJoinTable {
-        self.table
-            .get()
-            .expect("HashJoinBuildSink::finalize must run before HashJoinProbeOp")
+    fn validate_build_keys(&self) -> Result<()> {
+        if self.right_keys.len() != self.null_safe.len() {
+            return Err(Error::InvalidSchema(format!(
+                "hash join right_keys length ({}) does not match null_safe length ({})",
+                self.right_keys.len(),
+                self.null_safe.len()
+            )));
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn table(&self) -> Result<&HashJoinTable> {
+        self.table.get().ok_or_else(|| {
+            Error::SqlExec("HashJoinBuildSink::finalize must run before HashJoinProbeOp".into())
+        })
     }
 }
 
@@ -365,6 +478,7 @@ impl PipelineSink for HashJoinBuildSink {
     type LocalState = Vec<RecordBatch>;
 
     fn init_local(&self, _ctx: &ExecContext<'_>) -> Result<Self::LocalState> {
+        self.state.validate_build_keys()?;
         Ok(Vec::new())
     }
 
@@ -372,31 +486,60 @@ impl PipelineSink for HashJoinBuildSink {
         &self,
         batch: ExecBatch,
         local: &mut Self::LocalState,
-        _ctx: &ExecContext<'_>,
+        ctx: &ExecContext<'_>,
     ) -> Result<bool> {
+        if ctx.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        if batch.weights.is_some() {
+            return Err(Error::Unsupported(
+                "HashJoinBuildSink does not support weighted Z-set batches".into(),
+            ));
+        }
         if !batch.is_empty() {
             local.push(compact_sparse_byte_view_record_batch(batch.batch)?);
         }
         Ok(true)
     }
 
-    fn combine(&self, local: Self::LocalState, _ctx: &ExecContext<'_>) -> Result<()> {
+    fn combine(&self, local: Self::LocalState, ctx: &ExecContext<'_>) -> Result<()> {
+        if ctx.is_cancelled() {
+            lock_staged(&self.state.staged, "HashJoinState::staged")?.clear();
+            return Err(Error::Cancelled);
+        }
         if !local.is_empty() {
-            self.state.staged.lock().unwrap().extend(local);
+            lock_staged(&self.state.staged, "HashJoinState::staged")?.extend(local);
         }
         Ok(())
     }
 
     fn finalize(&self, ctx: &ExecContext<'_>) -> Result<()> {
-        let staged = std::mem::take(&mut *self.state.staged.lock().unwrap());
+        if ctx.is_cancelled() {
+            lock_staged(&self.state.staged, "HashJoinState::staged")?.clear();
+            return Err(Error::Cancelled);
+        }
+        self.state.validate_build_keys()?;
+        if self.state.table.get().is_some() {
+            return Err(Error::SqlExec("HashJoinState already finalized".into()));
+        }
+        let staged = std::mem::take(&mut *lock_staged(
+            &self.state.staged,
+            "HashJoinState::staged",
+        )?);
         let tbl = HashJoinTable::build(
             &self.state.right_schema,
             staged,
             &self.state.right_keys,
             &self.state.null_safe,
-            ctx.params,
+            ctx,
         )?;
-        let _ = self.state.table.set(tbl);
+        if ctx.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        self.state
+            .table
+            .set(tbl)
+            .map_err(|_| Error::SqlExec("HashJoinState already finalized".into()))?;
         Ok(())
     }
 }
@@ -406,7 +549,6 @@ pub struct HashJoinProbeOp {
     state: Arc<HashJoinState>,
     kind: JoinKind,
     left_keys: Vec<VecExpr>,
-    null_safe: Vec<bool>,
     residual_on: Option<VecExpr>,
     /// Combined `[left_cols..., right_cols...]` schema (used for residual evaluation and
     /// `Inner`/`Cross`/`Left`/`Single` output).
@@ -416,12 +558,10 @@ pub struct HashJoinProbeOp {
 }
 
 impl HashJoinProbeOp {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         state: Arc<HashJoinState>,
         kind: JoinKind,
         left_keys: Vec<VecExpr>,
-        null_safe: Vec<bool>,
         residual_on: Option<VecExpr>,
         combined_schema: SchemaRef,
         output_schema: SchemaRef,
@@ -430,11 +570,23 @@ impl HashJoinProbeOp {
             state,
             kind,
             left_keys,
-            null_safe,
             residual_on,
             combined_schema,
             output_schema,
         }
+    }
+
+    #[inline]
+    fn validate_keys(&self) -> Result<()> {
+        self.state.validate_build_keys()?;
+        if self.left_keys.len() != self.state.right_keys.len() {
+            return Err(Error::InvalidSchema(format!(
+                "hash join left_keys length ({}) does not match right_keys length ({})",
+                self.left_keys.len(),
+                self.state.right_keys.len()
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -442,7 +594,7 @@ impl VectorizedOp for HashJoinProbeOp {
     type LocalState = ();
 
     fn init_local(&self, _ctx: &ExecContext<'_>) -> Result<()> {
-        Ok(())
+        self.validate_keys()
     }
 
     fn process(
@@ -452,60 +604,92 @@ impl VectorizedOp for HashJoinProbeOp {
         ctx: &ExecContext<'_>,
         emit: &mut dyn FnMut(ExecBatch) -> Result<bool>,
     ) -> Result<bool> {
+        if ctx.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        if batch.weights.is_some() {
+            return Err(Error::Unsupported(
+                "HashJoinProbeOp does not support weighted Z-set batches".into(),
+            ));
+        }
+        self.validate_keys()?;
+        let tbl = self.state.table()?;
         let n_left = batch.num_rows();
         if n_left == 0 {
             return Ok(true);
         }
-        let tbl = self.state.table();
-        let left_batch = &batch.batch;
+        checked_row_count_u32(n_left, "hash join probe")?;
         let right_batch = &tbl.right_batch;
+        let chunk_size = ctx.target_batch_size().max(1);
 
         let mut probe_cols = Vec::with_capacity(self.left_keys.len());
-        for k in &self.left_keys {
-            probe_cols.push(k.eval(left_batch, ctx.params)?);
-        }
-
-        // Collect candidate `(left_idx, right_idx)` matches for every probe row.
-        let mut cand_l: Vec<u32> = Vec::new();
-        let mut cand_r: Vec<u32> = Vec::new();
-        let mut tmp_key = Vec::with_capacity(self.left_keys.len() * 10);
+        let mut tmp_key = Vec::with_capacity(self.left_keys.len().saturating_mul(10));
         let mut probe_fams = Vec::with_capacity(self.left_keys.len());
-        let mut row_matches = Vec::new();
 
-        for l_idx in 0..n_left {
-            probe_fams.clear();
-            if !encode_join_row_key(
-                &probe_cols,
-                &self.null_safe,
-                l_idx,
-                &mut tmp_key,
-                Some(&mut probe_fams),
-            )? {
-                continue;
+        let mut offset = 0usize;
+        while offset < n_left {
+            if ctx.is_cancelled() {
+                return Err(Error::Cancelled);
             }
-            if tbl.mixed_families || !tbl.has_compatible_families(&probe_fams) {
-                tbl.probe_fallback(&probe_cols, l_idx, &self.null_safe, &mut row_matches)?;
-            } else {
-                tbl.probe_exact(&tmp_key, &mut row_matches);
+            let take_l = (n_left - offset).min(chunk_size);
+            let take_l_u32 = checked_row_count_u32(take_l, "hash join probe tile")?;
+            let sub_left = batch.batch.slice(offset, take_l);
+            offset += take_l;
+
+            probe_cols.clear();
+            for k in &self.left_keys {
+                probe_cols.push(k.eval(&sub_left, ctx.params)?);
             }
-            for &r_idx in &row_matches {
-                cand_l.push(l_idx as u32);
-                cand_r.push(r_idx);
+
+            let mut eval = JoinStreamEvaluator::new(
+                &sub_left,
+                right_batch,
+                self.kind,
+                self.residual_on.as_ref(),
+                &self.combined_schema,
+                &self.output_schema,
+                ctx,
+            )?;
+
+            for l_idx_u32 in 0..take_l_u32 {
+                let l_idx = l_idx_u32 as usize;
+                probe_fams.clear();
+                if !encode_join_row_key(
+                    &probe_cols,
+                    &self.state.null_safe,
+                    l_idx,
+                    &mut tmp_key,
+                    Some(&mut probe_fams),
+                )? {
+                    continue;
+                }
+                if tbl.mixed_families || !tbl.has_compatible_families(&probe_fams) {
+                    match tbl.probe_fallback_each(
+                        &probe_cols,
+                        l_idx,
+                        &self.state.null_safe,
+                        ctx,
+                        |r_idx| eval.push_candidate(l_idx_u32, r_idx, emit),
+                    )? {
+                        ProbeAction::Continue | ProbeAction::SkipLeftRow => {}
+                        ProbeAction::StopPipeline => return Ok(false),
+                    }
+                } else {
+                    for r_idx in tbl.probe_exact_iter(&tmp_key) {
+                        match eval.push_candidate(l_idx_u32, r_idx, emit)? {
+                            ProbeAction::Continue => {}
+                            ProbeAction::SkipLeftRow => break,
+                            ProbeAction::StopPipeline => return Ok(false),
+                        }
+                    }
+                }
+            }
+
+            if !eval.finish(emit)? {
+                return Ok(false);
             }
         }
-
-        emit_join_candidates(
-            left_batch,
-            right_batch,
-            &cand_l,
-            &cand_r,
-            self.kind,
-            self.residual_on.as_ref(),
-            &self.combined_schema,
-            &self.output_schema,
-            ctx,
-            emit,
-        )
+        Ok(true)
     }
 
     fn can_amplify(&self) -> bool {
@@ -534,10 +718,12 @@ impl NestedLoopJoinState {
     }
 
     #[inline]
-    fn right_batch(&self) -> &RecordBatch {
-        self.right_batch
-            .get()
-            .expect("NestedLoopJoinBuildSink::finalize must run before probe")
+    fn right_batch(&self) -> Result<&RecordBatch> {
+        self.right_batch.get().ok_or_else(|| {
+            Error::SqlExec(
+                "NestedLoopJoinBuildSink::finalize must run before NestedLoopJoinProbeOp".into(),
+            )
+        })
     }
 }
 
@@ -562,25 +748,56 @@ impl PipelineSink for NestedLoopJoinBuildSink {
         &self,
         batch: ExecBatch,
         local: &mut Self::LocalState,
-        _ctx: &ExecContext<'_>,
+        ctx: &ExecContext<'_>,
     ) -> Result<bool> {
+        if ctx.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        if batch.weights.is_some() {
+            return Err(Error::Unsupported(
+                "NestedLoopJoinBuildSink does not support weighted Z-set batches".into(),
+            ));
+        }
         if !batch.is_empty() {
             local.push(compact_sparse_byte_view_record_batch(batch.batch)?);
         }
         Ok(true)
     }
 
-    fn combine(&self, local: Self::LocalState, _ctx: &ExecContext<'_>) -> Result<()> {
+    fn combine(&self, local: Self::LocalState, ctx: &ExecContext<'_>) -> Result<()> {
+        if ctx.is_cancelled() {
+            lock_staged(&self.state.staged, "NestedLoopJoinState::staged")?.clear();
+            return Err(Error::Cancelled);
+        }
         if !local.is_empty() {
-            self.state.staged.lock().unwrap().extend(local);
+            lock_staged(&self.state.staged, "NestedLoopJoinState::staged")?.extend(local);
         }
         Ok(())
     }
 
-    fn finalize(&self, _ctx: &ExecContext<'_>) -> Result<()> {
-        let staged = std::mem::take(&mut *self.state.staged.lock().unwrap());
+    fn finalize(&self, ctx: &ExecContext<'_>) -> Result<()> {
+        if ctx.is_cancelled() {
+            lock_staged(&self.state.staged, "NestedLoopJoinState::staged")?.clear();
+            return Err(Error::Cancelled);
+        }
+        if self.state.right_batch.get().is_some() {
+            return Err(Error::SqlExec(
+                "NestedLoopJoinState already finalized".into(),
+            ));
+        }
+        let staged = std::mem::take(&mut *lock_staged(
+            &self.state.staged,
+            "NestedLoopJoinState::staged",
+        )?);
         let rb = concat_record_batches(&self.state.right_schema, &staged)?;
-        let _ = self.state.right_batch.set(rb);
+        if ctx.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        checked_row_count_u32(rb.num_rows(), "nested loop join build")?;
+        self.state
+            .right_batch
+            .set(rb)
+            .map_err(|_| Error::SqlExec("NestedLoopJoinState already finalized".into()))?;
         Ok(())
     }
 }
@@ -626,57 +843,59 @@ impl VectorizedOp for NestedLoopJoinProbeOp {
         ctx: &ExecContext<'_>,
         emit: &mut dyn FnMut(ExecBatch) -> Result<bool>,
     ) -> Result<bool> {
+        if ctx.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        if batch.weights.is_some() {
+            return Err(Error::Unsupported(
+                "NestedLoopJoinProbeOp does not support weighted Z-set batches".into(),
+            ));
+        }
+        let right_batch = self.state.right_batch()?;
         let n_left = batch.num_rows();
         if n_left == 0 {
             return Ok(true);
         }
-        let right_batch = self.state.right_batch();
+        checked_row_count_u32(n_left, "nested loop join probe left")?;
         let n_right = right_batch.num_rows();
-        let tile_rows = ctx.target_batch_size();
+        let n_right_u32 = checked_row_count_u32(n_right, "nested loop join probe right")?;
+        let chunk_size = ctx.target_batch_size().max(1);
 
-        if n_right == 0 {
-            return emit_join_candidates(
-                &batch.batch,
-                right_batch,
-                &[],
-                &[],
-                self.kind,
-                self.on.as_ref(),
-                &self.combined_schema,
-                &self.output_schema,
-                ctx,
-                emit,
-            );
-        }
-
-        // Slice left batch into sub-tiles so `sub_left * n_right` stays reasonably bounded.
-        let left_tile = (tile_rows / n_right).max(1).min(n_left);
+        // 2D streaming tile: slice left in `chunk_size` tiles and stream right rows in bounded
+        // candidate chunks of at most `chunk_size` pairs with immediate early-stop.
         let mut offset = 0usize;
         while offset < n_left {
-            let take_l = (n_left - offset).min(left_tile);
+            if ctx.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            let take_l = (n_left - offset).min(chunk_size);
+            let take_l_u32 = checked_row_count_u32(take_l, "nested loop join tile")?;
             let sub_left = batch.batch.slice(offset, take_l);
             offset += take_l;
 
-            let mut cand_l = Vec::with_capacity(take_l * n_right);
-            let mut cand_r = Vec::with_capacity(take_l * n_right);
-            for l in 0..take_l as u32 {
-                for r in 0..n_right as u32 {
-                    cand_l.push(l);
-                    cand_r.push(r);
-                }
-            }
-            if !emit_join_candidates(
+            let mut eval = JoinStreamEvaluator::new(
                 &sub_left,
                 right_batch,
-                &cand_l,
-                &cand_r,
                 self.kind,
                 self.on.as_ref(),
                 &self.combined_schema,
                 &self.output_schema,
                 ctx,
-                emit,
-            )? {
+            )?;
+
+            if n_right > 0 {
+                for l_idx_u32 in 0..take_l_u32 {
+                    for r_idx_u32 in 0..n_right_u32 {
+                        match eval.push_candidate(l_idx_u32, r_idx_u32, emit)? {
+                            ProbeAction::Continue => {}
+                            ProbeAction::SkipLeftRow => break,
+                            ProbeAction::StopPipeline => return Ok(false),
+                        }
+                    }
+                }
+            }
+
+            if !eval.finish(emit)? {
                 return Ok(false);
             }
         }
@@ -689,65 +908,234 @@ impl VectorizedOp for NestedLoopJoinProbeOp {
 }
 
 // =========================================================================
-// Shared Vectorized Join Candidate Evaluator (All 7 JoinKinds)
+// Shared Streaming Vectorized Join Candidate Evaluator (All 7 JoinKinds)
 // =========================================================================
 
-#[allow(clippy::too_many_arguments)]
-fn emit_join_candidates(
-    left_batch: &RecordBatch,
-    right_batch: &RecordBatch,
-    cand_l: &[u32],
-    cand_r: &[u32],
-    kind: JoinKind,
-    residual_on: Option<&VecExpr>,
-    combined_schema: &SchemaRef,
-    output_schema: &SchemaRef,
-    ctx: &ExecContext<'_>,
-    emit: &mut dyn FnMut(ExecBatch) -> Result<bool>,
-) -> Result<bool> {
-    let n_left = left_batch.num_rows();
-    let chunk_size = ctx.target_batch_size();
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProbeAction {
+    /// Keep probing additional right rows for the current left row.
+    Continue,
+    /// Current left row is already decided (`Semi`/`Anti`/`Mark` matched); advance to next left row.
+    SkipLeftRow,
+    /// Downstream `emit` returned `Ok(false)`; stop the probe pipeline immediately.
+    StopPipeline,
+}
 
-    match kind {
-        JoinKind::Inner | JoinKind::Cross => {
-            if cand_l.is_empty() {
-                return Ok(true);
+enum JoinAccState {
+    InnerOrCross,
+    Left {
+        matched: Vec<bool>,
+    },
+    SemiOrAnti {
+        matched: Vec<bool>,
+    },
+    Single {
+        first_match: Vec<Option<u32>>,
+    },
+    MarkExists {
+        matched: Vec<bool>,
+    },
+    MarkIn {
+        saw_true: Vec<bool>,
+        saw_null: Vec<bool>,
+    },
+}
+
+/// Incremental bounded-chunk join evaluator shared by `HashJoinProbeOp` and
+/// `NestedLoopJoinProbeOp`. Buffers at most `chunk_size` candidate `(l_idx, r_idx)` pairs before
+/// evaluating `residual_on` and emitting, keeping working memory strictly `O(chunk_size + n_left)`
+/// and honoring downstream early-stop immediately.
+struct JoinStreamEvaluator<'a, 'c> {
+    left_batch: &'a RecordBatch,
+    right_batch: &'a RecordBatch,
+    kind: JoinKind,
+    residual_on: Option<&'a VecExpr>,
+    combined_schema: &'a SchemaRef,
+    output_schema: &'a SchemaRef,
+    ctx: &'a ExecContext<'c>,
+    chunk_size: usize,
+    n_left_u32: u32,
+    cand_l: Vec<u32>,
+    cand_r: Vec<u32>,
+    state: JoinAccState,
+}
+
+impl<'a, 'c> JoinStreamEvaluator<'a, 'c> {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        left_batch: &'a RecordBatch,
+        right_batch: &'a RecordBatch,
+        kind: JoinKind,
+        residual_on: Option<&'a VecExpr>,
+        combined_schema: &'a SchemaRef,
+        output_schema: &'a SchemaRef,
+        ctx: &'a ExecContext<'c>,
+    ) -> Result<Self> {
+        let n_left = left_batch.num_rows();
+        let n_left_u32 = checked_row_count_u32(n_left, "join output left")?;
+        checked_row_count_u32(right_batch.num_rows(), "join output right")?;
+        let chunk_size = ctx.target_batch_size().max(1);
+
+        let state = match kind {
+            JoinKind::Inner | JoinKind::Cross => JoinAccState::InnerOrCross,
+            JoinKind::Left => JoinAccState::Left {
+                matched: vec![false; n_left],
+            },
+            JoinKind::Semi | JoinKind::Anti => JoinAccState::SemiOrAnti {
+                matched: vec![false; n_left],
+            },
+            JoinKind::Single => JoinAccState::Single {
+                first_match: vec![None; n_left],
+            },
+            JoinKind::Mark { is_in: false } => JoinAccState::MarkExists {
+                matched: vec![false; n_left],
+            },
+            JoinKind::Mark { is_in: true } => JoinAccState::MarkIn {
+                saw_true: vec![false; n_left],
+                saw_null: vec![false; n_left],
+            },
+        };
+
+        Ok(Self {
+            left_batch,
+            right_batch,
+            kind,
+            residual_on,
+            combined_schema,
+            output_schema,
+            ctx,
+            chunk_size,
+            n_left_u32,
+            cand_l: Vec::new(),
+            cand_r: Vec::new(),
+            state,
+        })
+    }
+
+    #[inline]
+    fn is_left_row_decided(&self, l_idx: usize) -> bool {
+        match &self.state {
+            JoinAccState::SemiOrAnti { matched } | JoinAccState::MarkExists { matched } => {
+                matched[l_idx]
             }
-            for start in (0..cand_l.len()).step_by(chunk_size) {
-                let end = (start + chunk_size).min(cand_l.len());
+            JoinAccState::MarkIn { saw_true, .. } => saw_true[l_idx],
+            _ => false,
+        }
+    }
+
+    fn push_candidate(
+        &mut self,
+        l_idx: u32,
+        r_idx: u32,
+        emit: &mut dyn FnMut(ExecBatch) -> Result<bool>,
+    ) -> Result<ProbeAction> {
+        match &mut self.state {
+            JoinAccState::InnerOrCross | JoinAccState::Left { .. } => {
+                self.cand_l.push(l_idx);
+                self.cand_r.push(r_idx);
+                if self.cand_l.len() >= self.chunk_size && !self.flush_candidates(emit)? {
+                    return Ok(ProbeAction::StopPipeline);
+                }
+                Ok(ProbeAction::Continue)
+            }
+            JoinAccState::SemiOrAnti { matched } | JoinAccState::MarkExists { matched } => {
+                if matched[l_idx as usize] {
+                    return Ok(ProbeAction::SkipLeftRow);
+                }
+                if self.residual_on.is_none() {
+                    matched[l_idx as usize] = true;
+                    return Ok(ProbeAction::SkipLeftRow);
+                }
+                self.cand_l.push(l_idx);
+                self.cand_r.push(r_idx);
+                if self.cand_l.len() >= self.chunk_size {
+                    self.flush_candidates(emit)?;
+                    if self.is_left_row_decided(l_idx as usize) {
+                        return Ok(ProbeAction::SkipLeftRow);
+                    }
+                }
+                Ok(ProbeAction::Continue)
+            }
+            JoinAccState::MarkIn { saw_true, .. } => {
+                if saw_true[l_idx as usize] {
+                    return Ok(ProbeAction::SkipLeftRow);
+                }
+                if self.residual_on.is_none() {
+                    saw_true[l_idx as usize] = true;
+                    return Ok(ProbeAction::SkipLeftRow);
+                }
+                self.cand_l.push(l_idx);
+                self.cand_r.push(r_idx);
+                if self.cand_l.len() >= self.chunk_size {
+                    self.flush_candidates(emit)?;
+                    if self.is_left_row_decided(l_idx as usize) {
+                        return Ok(ProbeAction::SkipLeftRow);
+                    }
+                }
+                Ok(ProbeAction::Continue)
+            }
+            JoinAccState::Single { first_match } => {
+                if self.residual_on.is_none() {
+                    let slot = &mut first_match[l_idx as usize];
+                    if slot.is_some() {
+                        return Err(Error::SqlExec(
+                            "scalar subquery produced more than one row".into(),
+                        ));
+                    }
+                    *slot = Some(r_idx);
+                    return Ok(ProbeAction::Continue);
+                }
+                self.cand_l.push(l_idx);
+                self.cand_r.push(r_idx);
+                if self.cand_l.len() >= self.chunk_size {
+                    self.flush_candidates(emit)?;
+                }
+                Ok(ProbeAction::Continue)
+            }
+        }
+    }
+
+    fn flush_candidates(
+        &mut self,
+        emit: &mut dyn FnMut(ExecBatch) -> Result<bool>,
+    ) -> Result<bool> {
+        if self.cand_l.is_empty() {
+            return Ok(true);
+        }
+        if self.ctx.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+
+        let res = match &mut self.state {
+            JoinAccState::InnerOrCross => {
                 let combined = build_combined_batch(
-                    left_batch,
-                    right_batch,
-                    &cand_l[start..end],
-                    &cand_r[start..end],
-                    combined_schema,
+                    self.left_batch,
+                    self.right_batch,
+                    &self.cand_l,
+                    &self.cand_r,
+                    self.output_schema,
                 )?;
-                let out = match residual_on {
+                let out = match self.residual_on {
                     Some(pred) => {
-                        let mask = pred.eval_bool_mask(&combined, ctx.params)?;
+                        let mask = pred.eval_bool_mask(&combined, self.ctx.params)?;
                         ExecBatch::new(combined).filter(&mask)?
                     }
                     None => ExecBatch::new(combined),
                 };
-                if !out.is_empty() && !emit(out)? {
-                    return Ok(false);
-                }
+                if !out.is_empty() { emit(out) } else { Ok(true) }
             }
-            Ok(true)
-        }
-
-        JoinKind::Left => {
-            let mut matched = vec![false; n_left];
-            for start in (0..cand_l.len()).step_by(chunk_size) {
-                let end = (start + chunk_size).min(cand_l.len());
-                let sl = &cand_l[start..end];
-                let sr = &cand_r[start..end];
-                let combined =
-                    build_combined_batch(left_batch, right_batch, sl, sr, combined_schema)?;
-                let out = match residual_on {
+            JoinAccState::Left { matched } => {
+                let combined = build_combined_batch(
+                    self.left_batch,
+                    self.right_batch,
+                    &self.cand_l,
+                    &self.cand_r,
+                    self.output_schema,
+                )?;
+                let out = match self.residual_on {
                     Some(pred) => {
-                        let mask = pred.eval_bool_mask(&combined, ctx.params)?;
-                        for (pos, &l_idx) in sl.iter().enumerate() {
+                        let mask = pred.eval_bool_mask(&combined, self.ctx.params)?;
+                        for (pos, &l_idx) in self.cand_l.iter().enumerate() {
                             if mask.value(pos) {
                                 matched[l_idx as usize] = true;
                             }
@@ -755,95 +1143,72 @@ fn emit_join_candidates(
                         ExecBatch::new(combined).filter(&mask)?
                     }
                     None => {
-                        for &l_idx in sl {
+                        for &l_idx in &self.cand_l {
                             matched[l_idx as usize] = true;
                         }
                         ExecBatch::new(combined)
                     }
                 };
-                if !out.is_empty() && !emit(out)? {
-                    return Ok(false);
-                }
+                if !out.is_empty() { emit(out) } else { Ok(true) }
             }
-            // Emit unmatched left rows with NULL-padded right columns.
-            let unmatched: Vec<u32> = matched
-                .iter()
-                .enumerate()
-                .filter_map(|(i, &m)| (!m).then_some(i as u32))
-                .collect();
-            if !unmatched.is_empty() {
-                let padded = build_null_padded_left(
-                    left_batch,
-                    &unmatched,
-                    right_batch.num_columns(),
-                    output_schema,
+            JoinAccState::SemiOrAnti { matched } | JoinAccState::MarkExists { matched } => {
+                let pred = self
+                    .residual_on
+                    .expect("candidates are buffered only when residual_on is Some");
+                let combined = build_combined_batch(
+                    self.left_batch,
+                    self.right_batch,
+                    &self.cand_l,
+                    &self.cand_r,
+                    self.combined_schema,
                 )?;
-                if !emit(ExecBatch::new(padded))? {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
-        }
-
-        JoinKind::Semi | JoinKind::Anti => {
-            let mut matched = vec![false; n_left];
-            match residual_on {
-                None => {
-                    for &l_idx in cand_l {
+                let mask = pred.eval_bool_mask(&combined, self.ctx.params)?;
+                for (pos, &l_idx) in self.cand_l.iter().enumerate() {
+                    if mask.value(pos) {
                         matched[l_idx as usize] = true;
                     }
                 }
-                Some(pred) => {
-                    for start in (0..cand_l.len()).step_by(chunk_size) {
-                        let end = (start + chunk_size).min(cand_l.len());
-                        // Filter out pairs whose left row already matched.
-                        let mut fl = Vec::with_capacity(end - start);
-                        let mut fr = Vec::with_capacity(end - start);
-                        for (&l, &r) in cand_l[start..end].iter().zip(&cand_r[start..end]) {
-                            if !matched[l as usize] {
-                                fl.push(l);
-                                fr.push(r);
-                            }
-                        }
-                        if fl.is_empty() {
-                            continue;
-                        }
-                        let combined = build_combined_batch(
-                            left_batch,
-                            right_batch,
-                            &fl,
-                            &fr,
-                            combined_schema,
-                        )?;
-                        let mask = pred.eval_bool_mask(&combined, ctx.params)?;
-                        for (pos, &l_idx) in fl.iter().enumerate() {
-                            if mask.value(pos) {
-                                matched[l_idx as usize] = true;
-                            }
-                        }
+                Ok(true)
+            }
+            JoinAccState::MarkIn { saw_true, saw_null } => {
+                let pred = self
+                    .residual_on
+                    .expect("candidates are buffered only when residual_on is Some");
+                let combined = build_combined_batch(
+                    self.left_batch,
+                    self.right_batch,
+                    &self.cand_l,
+                    &self.cand_r,
+                    self.combined_schema,
+                )?;
+                let b3 = pred.eval_bool_3vl(&combined, self.ctx.params)?;
+                for (pos, &l_idx) in self.cand_l.iter().enumerate() {
+                    if b3.is_null(pos) {
+                        saw_null[l_idx as usize] = true;
+                    } else if b3.value(pos) {
+                        saw_true[l_idx as usize] = true;
                     }
                 }
+                Ok(true)
             }
-            let keep_matched = kind == JoinKind::Semi;
-            let keep_indices: Vec<u32> = matched
-                .iter()
-                .enumerate()
-                .filter_map(|(i, &m)| (m == keep_matched).then_some(i as u32))
-                .collect();
-            if keep_indices.is_empty() {
-                return Ok(true);
-            }
-            let out = ExecBatch::new(left_batch.clone()).take(&UInt32Array::from(keep_indices))?;
-            emit(out)
-        }
-
-        JoinKind::Single => {
-            let mut first_match: Vec<Option<u32>> = vec![None; n_left];
-            match residual_on {
-                None => {
-                    for (&l, &r) in cand_l.iter().zip(cand_r.iter()) {
+            JoinAccState::Single { first_match } => {
+                let pred = self
+                    .residual_on
+                    .expect("candidates are buffered only when residual_on is Some");
+                let combined = build_combined_batch(
+                    self.left_batch,
+                    self.right_batch,
+                    &self.cand_l,
+                    &self.cand_r,
+                    self.combined_schema,
+                )?;
+                let mask = pred.eval_bool_mask(&combined, self.ctx.params)?;
+                for (pos, (&l, &r)) in self.cand_l.iter().zip(self.cand_r.iter()).enumerate() {
+                    if mask.value(pos) {
                         let slot = &mut first_match[l as usize];
                         if slot.is_some() {
+                            self.cand_l.clear();
+                            self.cand_r.clear();
                             return Err(Error::SqlExec(
                                 "scalar subquery produced more than one row".into(),
                             ));
@@ -851,140 +1216,248 @@ fn emit_join_candidates(
                         *slot = Some(r);
                     }
                 }
-                Some(pred) => {
-                    for start in (0..cand_l.len()).step_by(chunk_size) {
-                        let end = (start + chunk_size).min(cand_l.len());
-                        let sl = &cand_l[start..end];
-                        let sr = &cand_r[start..end];
-                        let combined =
-                            build_combined_batch(left_batch, right_batch, sl, sr, combined_schema)?;
-                        let mask = pred.eval_bool_mask(&combined, ctx.params)?;
-                        for (pos, (&l, &r)) in sl.iter().zip(sr.iter()).enumerate() {
-                            if mask.value(pos) {
-                                let slot = &mut first_match[l as usize];
-                                if slot.is_some() {
-                                    return Err(Error::SqlExec(
-                                        "scalar subquery produced more than one row".into(),
-                                    ));
-                                }
-                                *slot = Some(r);
-                            }
-                        }
-                    }
-                }
+                Ok(true)
             }
-            let out =
-                build_single_join_batch(left_batch, right_batch, &first_match, output_schema)?;
-            emit(ExecBatch::new(out))
-        }
+        };
 
-        JoinKind::Mark { is_in: false } => {
-            let mut matched = vec![false; n_left];
-            match residual_on {
-                None => {
-                    for &l_idx in cand_l {
-                        matched[l_idx as usize] = true;
-                    }
-                }
-                Some(pred) => {
-                    for start in (0..cand_l.len()).step_by(chunk_size) {
-                        let end = (start + chunk_size).min(cand_l.len());
-                        let mut fl = Vec::with_capacity(end - start);
-                        let mut fr = Vec::with_capacity(end - start);
-                        for (&l, &r) in cand_l[start..end].iter().zip(&cand_r[start..end]) {
-                            if !matched[l as usize] {
-                                fl.push(l);
-                                fr.push(r);
-                            }
-                        }
-                        if fl.is_empty() {
-                            continue;
-                        }
-                        let combined = build_combined_batch(
-                            left_batch,
-                            right_batch,
-                            &fl,
-                            &fr,
-                            combined_schema,
-                        )?;
-                        let mask = pred.eval_bool_mask(&combined, ctx.params)?;
-                        for (pos, &l_idx) in fl.iter().enumerate() {
-                            if mask.value(pos) {
-                                matched[l_idx as usize] = true;
-                            }
-                        }
-                    }
-                }
-            }
-            let mark_col: ArrayRef = Arc::new(BooleanArray::new(
-                BooleanBuffer::collect_bool(n_left, |i| matched[i]),
-                None,
-            ));
-            let mut cols = left_batch.columns().to_vec();
-            cols.push(mark_col);
-            let out = RecordBatch::try_new(Arc::clone(output_schema), cols)?;
-            emit(ExecBatch::new(out))
-        }
+        self.cand_l.clear();
+        self.cand_r.clear();
+        res
+    }
 
-        JoinKind::Mark { is_in: true } => {
-            let mut saw_true = vec![false; n_left];
-            let mut saw_null = vec![false; n_left];
-            match residual_on {
-                None => {
-                    for &l_idx in cand_l {
-                        saw_true[l_idx as usize] = true;
-                    }
-                }
-                Some(pred) => {
-                    for start in (0..cand_l.len()).step_by(chunk_size) {
-                        let end = (start + chunk_size).min(cand_l.len());
-                        let mut fl = Vec::with_capacity(end - start);
-                        let mut fr = Vec::with_capacity(end - start);
-                        for (&l, &r) in cand_l[start..end].iter().zip(&cand_r[start..end]) {
-                            if !saw_true[l as usize] {
-                                fl.push(l);
-                                fr.push(r);
-                            }
-                        }
-                        if fl.is_empty() {
-                            continue;
-                        }
-                        let combined = build_combined_batch(
-                            left_batch,
-                            right_batch,
-                            &fl,
-                            &fr,
-                            combined_schema,
-                        )?;
-                        let b3 = pred.eval_bool_3vl(&combined, ctx.params)?;
-                        for (pos, &l_idx) in fl.iter().enumerate() {
-                            if b3.is_null(pos) {
-                                saw_null[l_idx as usize] = true;
-                            } else if b3.value(pos) {
-                                saw_true[l_idx as usize] = true;
-                            }
-                        }
-                    }
-                }
-            }
-            let marks: Vec<Option<bool>> = (0..n_left)
-                .map(|i| {
-                    if saw_true[i] {
-                        Some(true)
-                    } else if saw_null[i] {
-                        None
-                    } else {
-                        Some(false)
-                    }
-                })
-                .collect();
-            let mark_col: ArrayRef = Arc::new(BooleanArray::from(marks));
-            let mut cols = left_batch.columns().to_vec();
-            cols.push(mark_col);
-            let out = RecordBatch::try_new(Arc::clone(output_schema), cols)?;
-            emit(ExecBatch::new(out))
+    fn finish(mut self, emit: &mut dyn FnMut(ExecBatch) -> Result<bool>) -> Result<bool> {
+        if !self.flush_candidates(emit)? {
+            return Ok(false);
+        }
+        match self.state {
+            JoinAccState::InnerOrCross => Ok(true),
+            JoinAccState::Left { matched } => emit_left_unmatched_chunks(
+                self.left_batch,
+                self.n_left_u32,
+                &matched,
+                self.right_batch.num_columns(),
+                self.output_schema,
+                self.chunk_size,
+                self.ctx,
+                emit,
+            ),
+            JoinAccState::SemiOrAnti { matched } => emit_semi_anti_chunks(
+                self.left_batch,
+                self.n_left_u32,
+                &matched,
+                self.kind == JoinKind::Semi,
+                self.chunk_size,
+                self.ctx,
+                emit,
+            ),
+            JoinAccState::Single { first_match } => emit_single_chunks(
+                self.left_batch,
+                self.right_batch,
+                &first_match,
+                self.output_schema,
+                self.chunk_size,
+                self.ctx,
+                emit,
+            ),
+            JoinAccState::MarkExists { matched } => emit_mark_exists_chunks(
+                self.left_batch,
+                &matched,
+                self.output_schema,
+                self.chunk_size,
+                self.ctx,
+                emit,
+            ),
+            JoinAccState::MarkIn { saw_true, saw_null } => emit_mark_in_chunks(
+                self.left_batch,
+                &saw_true,
+                &saw_null,
+                self.output_schema,
+                self.chunk_size,
+                self.ctx,
+                emit,
+            ),
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_left_unmatched_chunks(
+    left_batch: &RecordBatch,
+    n_left_u32: u32,
+    matched: &[bool],
+    right_width: usize,
+    output_schema: &SchemaRef,
+    chunk_size: usize,
+    ctx: &ExecContext<'_>,
+    emit: &mut dyn FnMut(ExecBatch) -> Result<bool>,
+) -> Result<bool> {
+    let mut unmatched_chunk = Vec::with_capacity(chunk_size.min(left_batch.num_rows()));
+    for l_idx_u32 in 0..n_left_u32 {
+        if !matched[l_idx_u32 as usize] {
+            unmatched_chunk.push(l_idx_u32);
+            if unmatched_chunk.len() == chunk_size {
+                if ctx.is_cancelled() {
+                    return Err(Error::Cancelled);
+                }
+                let padded = build_null_padded_left(
+                    left_batch,
+                    &unmatched_chunk,
+                    right_width,
+                    output_schema,
+                )?;
+                unmatched_chunk.clear();
+                if !emit(ExecBatch::new(padded))? {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    if !unmatched_chunk.is_empty() {
+        if ctx.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let padded =
+            build_null_padded_left(left_batch, &unmatched_chunk, right_width, output_schema)?;
+        if !emit(ExecBatch::new(padded))? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn emit_semi_anti_chunks(
+    left_batch: &RecordBatch,
+    n_left_u32: u32,
+    matched: &[bool],
+    keep_matched: bool,
+    chunk_size: usize,
+    ctx: &ExecContext<'_>,
+    emit: &mut dyn FnMut(ExecBatch) -> Result<bool>,
+) -> Result<bool> {
+    let mut keep_chunk = Vec::with_capacity(chunk_size.min(left_batch.num_rows()));
+    for l_idx_u32 in 0..n_left_u32 {
+        if matched[l_idx_u32 as usize] == keep_matched {
+            keep_chunk.push(l_idx_u32);
+            if keep_chunk.len() == chunk_size {
+                if ctx.is_cancelled() {
+                    return Err(Error::Cancelled);
+                }
+                let idx = UInt32Array::from_iter_values(keep_chunk.iter().copied());
+                keep_chunk.clear();
+                let out = ExecBatch::new(left_batch.clone()).take(&idx)?;
+                if !emit(out)? {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    if !keep_chunk.is_empty() {
+        if ctx.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let idx = UInt32Array::from(keep_chunk);
+        let out = ExecBatch::new(left_batch.clone()).take(&idx)?;
+        if !emit(out)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn emit_single_chunks(
+    left_batch: &RecordBatch,
+    right_batch: &RecordBatch,
+    first_match: &[Option<u32>],
+    output_schema: &SchemaRef,
+    chunk_size: usize,
+    ctx: &ExecContext<'_>,
+    emit: &mut dyn FnMut(ExecBatch) -> Result<bool>,
+) -> Result<bool> {
+    let n_left = left_batch.num_rows();
+    for start in (0..n_left).step_by(chunk_size) {
+        if ctx.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let len = (n_left - start).min(chunk_size);
+        let left_slice = left_batch.slice(start, len);
+        let out = build_single_join_batch(
+            &left_slice,
+            right_batch,
+            &first_match[start..start + len],
+            output_schema,
+        )?;
+        if !emit(ExecBatch::new(out))? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn emit_mark_exists_chunks(
+    left_batch: &RecordBatch,
+    matched: &[bool],
+    output_schema: &SchemaRef,
+    chunk_size: usize,
+    ctx: &ExecContext<'_>,
+    emit: &mut dyn FnMut(ExecBatch) -> Result<bool>,
+) -> Result<bool> {
+    let n_left = left_batch.num_rows();
+    for start in (0..n_left).step_by(chunk_size) {
+        if ctx.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let len = (n_left - start).min(chunk_size);
+        let left_slice = left_batch.slice(start, len);
+        let mark_col: ArrayRef = Arc::new(BooleanArray::new(
+            BooleanBuffer::collect_bool(len, |i| matched[start + i]),
+            None,
+        ));
+        let mut cols = left_slice.columns().to_vec();
+        cols.push(mark_col);
+        let out = RecordBatch::try_new(Arc::clone(output_schema), cols)?;
+        if !emit(ExecBatch::new(out))? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn emit_mark_in_chunks(
+    left_batch: &RecordBatch,
+    saw_true: &[bool],
+    saw_null: &[bool],
+    output_schema: &SchemaRef,
+    chunk_size: usize,
+    ctx: &ExecContext<'_>,
+    emit: &mut dyn FnMut(ExecBatch) -> Result<bool>,
+) -> Result<bool> {
+    let n_left = left_batch.num_rows();
+    for start in (0..n_left).step_by(chunk_size) {
+        if ctx.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let len = (n_left - start).min(chunk_size);
+        let left_slice = left_batch.slice(start, len);
+        let marks: Vec<Option<bool>> = (start..start + len)
+            .map(|i| {
+                if saw_true[i] {
+                    Some(true)
+                } else if saw_null[i] {
+                    None
+                } else {
+                    Some(false)
+                }
+            })
+            .collect();
+        let mark_col: ArrayRef = Arc::new(BooleanArray::from(marks));
+        let mut cols = left_slice.columns().to_vec();
+        cols.push(mark_col);
+        let out = RecordBatch::try_new(Arc::clone(output_schema), cols)?;
+        if !emit(ExecBatch::new(out))? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 // =========================================================================
@@ -1009,6 +1482,69 @@ pub struct IndexNestedLoopJoinOp {
     residual_on: Option<VecExpr>,
     combined_schema: SchemaRef,
     output_schema: SchemaRef,
+}
+
+enum InljTileState {
+    InnerOrCross,
+    Left {
+        matched: Vec<bool>,
+    },
+    SemiOrAnti {
+        matched: Vec<bool>,
+    },
+    Single {
+        first_match: Vec<Option<u32>>,
+        retained_batches: Vec<RecordBatch>,
+        retained_count: u32,
+    },
+    MarkExists {
+        matched: Vec<bool>,
+    },
+}
+
+impl InljTileState {
+    fn new(kind: JoinKind, n_left: usize) -> Result<Self> {
+        Ok(match kind {
+            JoinKind::Inner | JoinKind::Cross => Self::InnerOrCross,
+            JoinKind::Left => Self::Left {
+                matched: vec![false; n_left],
+            },
+            JoinKind::Semi | JoinKind::Anti => Self::SemiOrAnti {
+                matched: vec![false; n_left],
+            },
+            JoinKind::Single => Self::Single {
+                first_match: vec![None; n_left],
+                retained_batches: Vec::new(),
+                retained_count: 0,
+            },
+            JoinKind::Mark { is_in: false } => Self::MarkExists {
+                matched: vec![false; n_left],
+            },
+            JoinKind::Mark { is_in: true } => {
+                return Err(Error::Unsupported(
+                    "IndexNestedLoopJoinOp does not support JoinKind::Mark { is_in: true }".into(),
+                ));
+            }
+        })
+    }
+
+    #[inline]
+    fn is_left_row_decided(&self, l_idx: usize) -> bool {
+        match self {
+            Self::SemiOrAnti { matched } | Self::MarkExists { matched } => matched[l_idx],
+            _ => false,
+        }
+    }
+
+    #[inline]
+    fn mark_direct_match(&mut self, l_idx: usize) {
+        match self {
+            Self::SemiOrAnti { matched } | Self::MarkExists { matched } => {
+                matched[l_idx] = true;
+            }
+            _ => {}
+        }
+    }
 }
 
 impl IndexNestedLoopJoinOp {
@@ -1050,114 +1586,52 @@ impl IndexNestedLoopJoinOp {
             output_schema,
         }
     }
-}
 
-impl VectorizedOp for IndexNestedLoopJoinOp {
-    type LocalState = ();
-
-    fn init_local(&self, _ctx: &ExecContext<'_>) -> Result<()> {
+    fn validate(&self) -> Result<()> {
+        if matches!(self.kind, JoinKind::Mark { is_in: true }) {
+            return Err(Error::Unsupported(
+                "IndexNestedLoopJoinOp does not support JoinKind::Mark { is_in: true }".into(),
+            ));
+        }
+        if self.key_col_types.is_empty() {
+            return Err(Error::InvalidSchema(
+                "IndexNestedLoopJoinOp requires at least one index probe key".into(),
+            ));
+        }
+        if self.key_col_types.len() != self.probe_exprs.len() {
+            return Err(Error::InvalidSchema(format!(
+                "IndexNestedLoopJoinOp key_col_types length ({}) does not match probe_exprs length ({})",
+                self.key_col_types.len(),
+                self.probe_exprs.len()
+            )));
+        }
+        if self.right_widen_exprs.len() != self.right_output_types.len() {
+            return Err(Error::InvalidSchema(format!(
+                "IndexNestedLoopJoinOp right_widen_exprs length ({}) does not match right_output_types length ({})",
+                self.right_widen_exprs.len(),
+                self.right_output_types.len()
+            )));
+        }
         Ok(())
     }
 
-    fn process(
+    #[inline]
+    fn can_short_circuit_first_live_row(&self) -> bool {
+        matches!(
+            self.kind,
+            JoinKind::Semi | JoinKind::Anti | JoinKind::Mark { is_in: false }
+        ) && self.right_filters.is_empty()
+            && self.residual_on.is_none()
+    }
+
+    fn materialize_right_chunk(
         &self,
-        batch: ExecBatch,
-        _local: &mut (),
+        cand_l: Vec<u32>,
+        compact_rows: Vec<Vec<Value>>,
         ctx: &ExecContext<'_>,
-        emit: &mut dyn FnMut(ExecBatch) -> Result<bool>,
-    ) -> Result<bool> {
-        let n_left = batch.num_rows();
-        if n_left == 0 {
-            return Ok(true);
-        }
-        let txn = ctx.txn()?;
-        let left_batch = &batch.batch;
-
-        let mut probe_cols = Vec::with_capacity(self.probe_exprs.len());
-        for pe in &self.probe_exprs {
-            probe_cols.push(pe.eval(left_batch, ctx.params)?);
-        }
-
-        let mut cand_l: Vec<u32> = Vec::new();
-        let mut right_compact_rows: Vec<Vec<Value>> = Vec::new();
-        let mut probe_vals = Vec::with_capacity(self.probe_exprs.len());
-        let mut seen_rids: HashSet<RowId> = HashSet::new();
-
-        for l_idx in 0..n_left {
-            probe_vals.clear();
-            let mut satisfiable = true;
-            for (k, (&col_type, pcol)) in
-                self.key_col_types.iter().zip(probe_cols.iter()).enumerate()
-            {
-                let _ = k;
-                let raw = pcol.value_at(l_idx)?;
-                match coerce_index_eq_value(raw, col_type)? {
-                    Some(v) => probe_vals.push(v),
-                    None => {
-                        satisfiable = false;
-                        break;
-                    }
-                }
-            }
-            if !satisfiable {
-                continue;
-            }
-            let Some((lower, upper)) = encode_scan_bounds(&probe_vals, None, None) else {
-                continue;
-            };
-            seen_rids.clear();
-            let mut candidate_rids = Vec::new();
-            txn.index_scan_range(self.right_index_id, &lower, upper.as_deref(), |rid| {
-                if seen_rids.insert(rid) {
-                    candidate_rids.push(rid);
-                }
-                Ok(true)
-            })?;
-
-            for rid in candidate_rids {
-                let Some(row) = txn.get_projected(
-                    self.right_table_id,
-                    rid,
-                    Some(self.right_projection.as_slice()),
-                )?
-                else {
-                    continue;
-                };
-                let mut compact = Vec::with_capacity(
-                    usize::from(self.right_include_row_id)
-                        + usize::from(self.right_include_weight)
-                        + row.values.len(),
-                );
-                if self.right_include_row_id {
-                    compact.push(Value::UInt64(row.row_id.0));
-                }
-                if self.right_include_weight {
-                    compact.push(Value::Int64(row.weight));
-                }
-                compact.extend(row.values);
-                cand_l.push(l_idx as u32);
-                right_compact_rows.push(compact);
-            }
-        }
-
-        if right_compact_rows.is_empty() {
-            let empty_right = RecordBatch::new_empty(Arc::clone(&self.right_schema));
-            return emit_join_candidates(
-                left_batch,
-                &empty_right,
-                &[],
-                &[],
-                self.kind,
-                self.residual_on.as_ref(),
-                &self.combined_schema,
-                &self.output_schema,
-                ctx,
-                emit,
-            );
-        }
-
-        ctx.stats.add_rows_scanned(right_compact_rows.len() as u64);
-        let compact_rb = rows_to_record_batch(&self.right_compact_schema, &right_compact_rows)?;
+    ) -> Result<(Vec<u32>, RecordBatch)> {
+        ctx.stats.add_rows_scanned(compact_rows.len() as u64);
+        let compact_rb = rows_to_record_batch(&self.right_compact_schema, &compact_rows)?;
 
         // Widen right columns vectorially.
         let right_rb = if self.right_widen_exprs.is_empty() {
@@ -1191,19 +1665,384 @@ impl VectorizedOp for IndexNestedLoopJoinOp {
             live_right = ExecBatch::new(live_right).filter(&mask)?.batch;
         }
 
-        let cand_r: Vec<u32> = (0..live_right.num_rows() as u32).collect();
-        emit_join_candidates(
-            left_batch,
-            &live_right,
-            &live_cand_l,
-            &cand_r,
-            self.kind,
-            self.residual_on.as_ref(),
-            &self.combined_schema,
-            &self.output_schema,
-            ctx,
-            emit,
-        )
+        Ok((live_cand_l, live_right))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn flush_chunk(
+        &self,
+        sub_left: &RecordBatch,
+        cand_l: &mut Vec<u32>,
+        compact_rows: &mut Vec<Vec<Value>>,
+        state: &mut InljTileState,
+        ctx: &ExecContext<'_>,
+        emit: &mut dyn FnMut(ExecBatch) -> Result<bool>,
+    ) -> Result<bool> {
+        if compact_rows.is_empty() {
+            return Ok(true);
+        }
+        if ctx.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+
+        let chunk_l = std::mem::take(cand_l);
+        let chunk_rows = std::mem::take(compact_rows);
+        let (live_cand_l, live_right) = self.materialize_right_chunk(chunk_l, chunk_rows, ctx)?;
+        let n_live = live_right.num_rows();
+        if n_live == 0 {
+            return Ok(true);
+        }
+        let n_live_u32 = checked_row_count_u32(n_live, "index nested loop join right")?;
+        let cand_r: Vec<u32> = (0..n_live_u32).collect();
+
+        match state {
+            InljTileState::InnerOrCross => {
+                let combined = build_combined_batch(
+                    sub_left,
+                    &live_right,
+                    &live_cand_l,
+                    &cand_r,
+                    &self.output_schema,
+                )?;
+                let out = match &self.residual_on {
+                    Some(pred) => {
+                        let mask = pred.eval_bool_mask(&combined, ctx.params)?;
+                        ExecBatch::new(combined).filter(&mask)?
+                    }
+                    None => ExecBatch::new(combined),
+                };
+                if !out.is_empty() { emit(out) } else { Ok(true) }
+            }
+            InljTileState::Left { matched } => {
+                let combined = build_combined_batch(
+                    sub_left,
+                    &live_right,
+                    &live_cand_l,
+                    &cand_r,
+                    &self.output_schema,
+                )?;
+                let out = match &self.residual_on {
+                    Some(pred) => {
+                        let mask = pred.eval_bool_mask(&combined, ctx.params)?;
+                        for (pos, &l_idx) in live_cand_l.iter().enumerate() {
+                            if mask.value(pos) {
+                                matched[l_idx as usize] = true;
+                            }
+                        }
+                        ExecBatch::new(combined).filter(&mask)?
+                    }
+                    None => {
+                        for &l_idx in &live_cand_l {
+                            matched[l_idx as usize] = true;
+                        }
+                        ExecBatch::new(combined)
+                    }
+                };
+                if !out.is_empty() { emit(out) } else { Ok(true) }
+            }
+            InljTileState::SemiOrAnti { matched } | InljTileState::MarkExists { matched } => {
+                match &self.residual_on {
+                    None => {
+                        for &l_idx in &live_cand_l {
+                            matched[l_idx as usize] = true;
+                        }
+                    }
+                    Some(pred) => {
+                        let combined = build_combined_batch(
+                            sub_left,
+                            &live_right,
+                            &live_cand_l,
+                            &cand_r,
+                            &self.combined_schema,
+                        )?;
+                        let mask = pred.eval_bool_mask(&combined, ctx.params)?;
+                        for (pos, &l_idx) in live_cand_l.iter().enumerate() {
+                            if mask.value(pos) {
+                                matched[l_idx as usize] = true;
+                            }
+                        }
+                    }
+                }
+                Ok(true)
+            }
+            InljTileState::Single {
+                first_match,
+                retained_batches,
+                retained_count,
+            } => {
+                let mut keep_r: Vec<u32> = Vec::new();
+                match &self.residual_on {
+                    None => {
+                        for (pos, &l_idx) in live_cand_l.iter().enumerate() {
+                            let slot = &mut first_match[l_idx as usize];
+                            if slot.is_some() {
+                                return Err(Error::SqlExec(
+                                    "scalar subquery produced more than one row".into(),
+                                ));
+                            }
+                            *slot = Some(*retained_count);
+                            *retained_count += 1;
+                            keep_r.push(pos as u32);
+                        }
+                    }
+                    Some(pred) => {
+                        let combined = build_combined_batch(
+                            sub_left,
+                            &live_right,
+                            &live_cand_l,
+                            &cand_r,
+                            &self.combined_schema,
+                        )?;
+                        let mask = pred.eval_bool_mask(&combined, ctx.params)?;
+                        for (pos, &l_idx) in live_cand_l.iter().enumerate() {
+                            if mask.value(pos) {
+                                let slot = &mut first_match[l_idx as usize];
+                                if slot.is_some() {
+                                    return Err(Error::SqlExec(
+                                        "scalar subquery produced more than one row".into(),
+                                    ));
+                                }
+                                *slot = Some(*retained_count);
+                                *retained_count += 1;
+                                keep_r.push(pos as u32);
+                            }
+                        }
+                    }
+                }
+                if !keep_r.is_empty() {
+                    let retained = if live_right.num_columns() > 0 {
+                        let idx = UInt32Array::from(keep_r);
+                        compact_sparse_byte_view_record_batch(take::take_record_batch(
+                            &live_right,
+                            &idx,
+                        )?)?
+                    } else {
+                        zero_col_record_batch(Arc::clone(&self.right_schema), keep_r.len())?
+                    };
+                    retained_batches.push(retained);
+                }
+                Ok(true)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_tile(
+        &self,
+        sub_left: &RecordBatch,
+        take_l_u32: u32,
+        cand_l: &mut Vec<u32>,
+        compact_rows: &mut Vec<Vec<Value>>,
+        mut state: InljTileState,
+        chunk_size: usize,
+        ctx: &ExecContext<'_>,
+        emit: &mut dyn FnMut(ExecBatch) -> Result<bool>,
+    ) -> Result<bool> {
+        if !self.flush_chunk(sub_left, cand_l, compact_rows, &mut state, ctx, emit)? {
+            return Ok(false);
+        }
+        match state {
+            InljTileState::InnerOrCross => Ok(true),
+            InljTileState::Left { matched } => emit_left_unmatched_chunks(
+                sub_left,
+                take_l_u32,
+                &matched,
+                self.right_schema.fields().len(),
+                &self.output_schema,
+                chunk_size,
+                ctx,
+                emit,
+            ),
+            InljTileState::SemiOrAnti { matched } => emit_semi_anti_chunks(
+                sub_left,
+                take_l_u32,
+                &matched,
+                self.kind == JoinKind::Semi,
+                chunk_size,
+                ctx,
+                emit,
+            ),
+            InljTileState::Single {
+                first_match,
+                retained_batches,
+                ..
+            } => {
+                let retained_right = concat_record_batches(&self.right_schema, &retained_batches)?;
+                emit_single_chunks(
+                    sub_left,
+                    &retained_right,
+                    &first_match,
+                    &self.output_schema,
+                    chunk_size,
+                    ctx,
+                    emit,
+                )
+            }
+            InljTileState::MarkExists { matched } => emit_mark_exists_chunks(
+                sub_left,
+                &matched,
+                &self.output_schema,
+                chunk_size,
+                ctx,
+                emit,
+            ),
+        }
+    }
+}
+
+impl VectorizedOp for IndexNestedLoopJoinOp {
+    type LocalState = ();
+
+    fn init_local(&self, _ctx: &ExecContext<'_>) -> Result<()> {
+        self.validate()
+    }
+
+    fn process(
+        &self,
+        batch: ExecBatch,
+        _local: &mut (),
+        ctx: &ExecContext<'_>,
+        emit: &mut dyn FnMut(ExecBatch) -> Result<bool>,
+    ) -> Result<bool> {
+        if ctx.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        if batch.weights.is_some() {
+            return Err(Error::Unsupported(
+                "IndexNestedLoopJoinOp does not support weighted Z-set batches".into(),
+            ));
+        }
+        self.validate()?;
+        let n_left = batch.num_rows();
+        if n_left == 0 {
+            return Ok(true);
+        }
+        checked_row_count_u32(n_left, "index nested loop join probe")?;
+        let txn = ctx.txn()?;
+        let chunk_size = ctx.target_batch_size().max(1);
+        let fast_short_circuit = self.can_short_circuit_first_live_row();
+
+        let mut probe_cols = Vec::with_capacity(self.probe_exprs.len());
+        let mut probe_vals = Vec::with_capacity(self.probe_exprs.len());
+        let mut seen_rids: HashSet<RowId> = HashSet::new();
+        let mut cand_l: Vec<u32> = Vec::with_capacity(chunk_size);
+        let mut right_compact_rows: Vec<Vec<Value>> = Vec::with_capacity(chunk_size);
+
+        let mut offset = 0usize;
+        while offset < n_left {
+            if ctx.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            let take_l = (n_left - offset).min(chunk_size);
+            let take_l_u32 = checked_row_count_u32(take_l, "index nested loop join tile")?;
+            let sub_left = batch.batch.slice(offset, take_l);
+            offset += take_l;
+
+            probe_cols.clear();
+            for pe in &self.probe_exprs {
+                probe_cols.push(pe.eval(&sub_left, ctx.params)?);
+            }
+
+            let mut state = InljTileState::new(self.kind, take_l)?;
+            cand_l.clear();
+            right_compact_rows.clear();
+
+            for l_idx_u32 in 0..take_l_u32 {
+                let l_idx = l_idx_u32 as usize;
+                probe_vals.clear();
+                let mut satisfiable = true;
+                for (&col_type, pcol) in self.key_col_types.iter().zip(probe_cols.iter()) {
+                    let raw = pcol.value_at(l_idx)?;
+                    match coerce_index_eq_value(raw, col_type)? {
+                        Some(v) => probe_vals.push(v),
+                        None => {
+                            satisfiable = false;
+                            break;
+                        }
+                    }
+                }
+                if !satisfiable {
+                    continue;
+                }
+                let Some((lower, upper)) = encode_scan_bounds(&probe_vals, None, None) else {
+                    continue;
+                };
+                seen_rids.clear();
+                let mut stopped = false;
+
+                txn.index_scan_range(self.right_index_id, &lower, upper.as_deref(), |rid| {
+                    if ctx.is_cancelled() {
+                        return Err(Error::Cancelled);
+                    }
+                    if !seen_rids.insert(rid) {
+                        return Ok(true);
+                    }
+                    let Some(row) = txn.get_projected(
+                        self.right_table_id,
+                        rid,
+                        Some(self.right_projection.as_slice()),
+                    )?
+                    else {
+                        return Ok(true);
+                    };
+                    if fast_short_circuit {
+                        ctx.stats.add_rows_scanned(1);
+                        state.mark_direct_match(l_idx);
+                        return Ok(false);
+                    }
+                    let mut compact = Vec::with_capacity(
+                        usize::from(self.right_include_row_id)
+                            + usize::from(self.right_include_weight)
+                            + row.values.len(),
+                    );
+                    if self.right_include_row_id {
+                        compact.push(Value::UInt64(row.row_id.0));
+                    }
+                    if self.right_include_weight {
+                        compact.push(Value::Int64(row.weight));
+                    }
+                    compact.extend(row.values);
+                    cand_l.push(l_idx_u32);
+                    right_compact_rows.push(compact);
+
+                    if right_compact_rows.len() >= chunk_size {
+                        if !self.flush_chunk(
+                            &sub_left,
+                            &mut cand_l,
+                            &mut right_compact_rows,
+                            &mut state,
+                            ctx,
+                            emit,
+                        )? {
+                            stopped = true;
+                            return Ok(false);
+                        }
+                        if state.is_left_row_decided(l_idx) {
+                            return Ok(false);
+                        }
+                    }
+                    Ok(true)
+                })?;
+
+                if stopped {
+                    return Ok(false);
+                }
+            }
+
+            if !self.finish_tile(
+                &sub_left,
+                take_l_u32,
+                &mut cand_l,
+                &mut right_compact_rows,
+                state,
+                chunk_size,
+                ctx,
+                emit,
+            )? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     fn can_amplify(&self) -> bool {
@@ -1223,13 +2062,87 @@ pub(crate) fn concat_record_batches(
         return Ok(RecordBatch::new_empty(Arc::clone(schema)));
     }
     if batches.len() == 1 {
-        return Ok(batches[0].clone());
+        let batch = &batches[0];
+        if batch.schema_ref() == schema {
+            return Ok(batch.clone());
+        }
+        if schema.fields().is_empty() {
+            return zero_col_record_batch(Arc::clone(schema), batch.num_rows());
+        }
+        return Ok(RecordBatch::try_new(
+            Arc::clone(schema),
+            batch.columns().to_vec(),
+        )?);
     }
     if schema.fields().is_empty() {
-        let total: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        let total = batches.iter().try_fold(0usize, |acc, b| {
+            acc.checked_add(b.num_rows()).ok_or_else(|| {
+                Error::SqlExec("concat_record_batches: total row count overflow".into())
+            })
+        })?;
         return zero_col_record_batch(Arc::clone(schema), total);
     }
     compact_sparse_byte_view_record_batch(concat::concat_batches(schema, batches)?)
+}
+
+/// Concatenate multiple `ExecBatch`es into `schema`, preserving `concat_record_batches`'s
+/// schema rewrap semantics (e.g., across aliased/nullable `UNION ALL` inputs) while keeping
+/// Z-set `weights` in lockstep (promoting unweighted batches to `+1` on mixed streams).
+pub(crate) fn concat_exec_batches(schema: &SchemaRef, batches: &[ExecBatch]) -> Result<ExecBatch> {
+    if batches.is_empty() {
+        return Ok(ExecBatch::empty(Arc::clone(schema)));
+    }
+    if batches.len() == 1 {
+        let single = &batches[0];
+        let rb = concat_record_batches(schema, std::slice::from_ref(&single.batch))?;
+        let eb = match &single.weights {
+            Some(w) => ExecBatch::with_weights(rb, w.clone())?,
+            None => ExecBatch::new(rb),
+        };
+        return eb.compact_sparse_views();
+    }
+    let total_rows = batches.iter().try_fold(0usize, |acc, b| {
+        if let Some(w) = &b.weights {
+            if w.len() != b.num_rows() {
+                return Err(Error::InvalidSchema(format!(
+                    "ExecBatch weight length {} does not match batch row count {}",
+                    w.len(),
+                    b.num_rows()
+                )));
+            }
+            if w.null_count() != 0 {
+                return Err(Error::InvalidSchema(format!(
+                    "ExecBatch weights must not contain NULLs (found {})",
+                    w.null_count()
+                )));
+            }
+        }
+        acc.checked_add(b.num_rows())
+            .ok_or_else(|| Error::SqlExec("concat_exec_batches: total row count overflow".into()))
+    })?;
+    let batch = if schema.fields().is_empty() {
+        zero_col_record_batch(Arc::clone(schema), total_rows)?
+    } else {
+        concat::concat_batches(schema, batches.iter().map(|b| &b.batch))?
+    };
+    let weights = if batches.iter().any(|b| b.weights.is_some()) {
+        let mut merged = Vec::new();
+        merged.try_reserve_exact(total_rows).map_err(|err| {
+            Error::SqlExec(format!(
+                "cannot allocate concatenated ExecBatch weights: {err}"
+            ))
+        })?;
+        for b in batches {
+            match &b.weights {
+                Some(w) => merged.extend_from_slice(w.values().as_ref()),
+                None => merged.resize(merged.len() + b.num_rows(), 1),
+            }
+        }
+        Some(Int64Array::from(merged))
+    } else {
+        None
+    };
+    ExecBatch { batch, weights }.compact_sparse_views()
 }
 
 fn build_combined_batch(
@@ -1305,8 +2218,9 @@ fn build_single_join_batch(
             }
         } else {
             let r_idx = UInt32Array::from(right_matches.to_vec());
-            let rt = take::take_record_batch(right_batch, &r_idx)?;
-            cols.extend_from_slice(rt.columns());
+            for col in right_batch.columns() {
+                cols.push(take::take(col.as_ref(), &r_idx, None)?);
+            }
         }
     }
     Ok(RecordBatch::try_new(Arc::clone(output_schema), cols)?)
@@ -1403,7 +2317,6 @@ mod tests {
                     state,
                     kind,
                     lk.clone(),
-                    vec![null_safe],
                     None,
                     Arc::clone(&combined_schema),
                     out_schema,
@@ -1424,17 +2337,60 @@ mod tests {
 
         // Inner (standard SQL NULL != NULL)
         let inner = run(JoinKind::Inner, false, Arc::clone(&combined_schema)).unwrap();
-        assert_eq!(inner.len(), 2);
+        assert_eq!(
+            inner,
+            vec![
+                vec![
+                    Value::UInt64(1),
+                    Value::Float64(1.0),
+                    Value::VarChar("one".into()),
+                ],
+                vec![
+                    Value::UInt64(2),
+                    Value::Float64(2.0),
+                    Value::VarChar("two".into()),
+                ],
+            ]
+        );
 
         // Inner null_safe (NULL IS NOT DISTINCT FROM NULL matches!)
         let inner_ns = run(JoinKind::Inner, true, Arc::clone(&combined_schema)).unwrap();
-        assert_eq!(inner_ns.len(), 3);
+        assert_eq!(
+            inner_ns,
+            vec![
+                vec![
+                    Value::UInt64(1),
+                    Value::Float64(1.0),
+                    Value::VarChar("one".into()),
+                ],
+                vec![
+                    Value::UInt64(2),
+                    Value::Float64(2.0),
+                    Value::VarChar("two".into()),
+                ],
+                vec![Value::Null, Value::Null, Value::VarChar("nil".into())],
+            ]
+        );
 
         // Left
         let left = run(JoinKind::Left, false, Arc::clone(&combined_schema)).unwrap();
-        assert_eq!(left.len(), 4);
-        assert_eq!(left[2], vec![Value::UInt64(3), Value::Null, Value::Null]);
-        assert_eq!(left[3], vec![Value::Null, Value::Null, Value::Null]);
+        assert_eq!(
+            left,
+            vec![
+                vec![
+                    Value::UInt64(1),
+                    Value::Float64(1.0),
+                    Value::VarChar("one".into()),
+                ],
+                vec![
+                    Value::UInt64(2),
+                    Value::Float64(2.0),
+                    Value::VarChar("two".into()),
+                ],
+                vec![Value::UInt64(3), Value::Null, Value::Null],
+                vec![Value::Null, Value::Null, Value::Null],
+            ]
+        );
 
         // Semi & Anti
         let semi = run(JoinKind::Semi, false, Arc::clone(&l_schema)).unwrap();
@@ -1444,7 +2400,23 @@ mod tests {
 
         // Single (succeeds on <= 1 match, NULL-pads unmatched)
         let single = run(JoinKind::Single, false, Arc::clone(&combined_schema)).unwrap();
-        assert_eq!(single.len(), 4);
+        assert_eq!(
+            single,
+            vec![
+                vec![
+                    Value::UInt64(1),
+                    Value::Float64(1.0),
+                    Value::VarChar("one".into()),
+                ],
+                vec![
+                    Value::UInt64(2),
+                    Value::Float64(2.0),
+                    Value::VarChar("two".into()),
+                ],
+                vec![Value::UInt64(3), Value::Null, Value::Null],
+                vec![Value::Null, Value::Null, Value::Null],
+            ]
+        );
 
         // Mark (EXISTS)
         let mark = run(
@@ -1519,5 +2491,3155 @@ mod tests {
                 vec![Value::Null, Value::Null],      // NULL = anything => NULL!
             ]
         );
+    }
+
+    fn temp_db_dir(label: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "fdb_join_test_{label}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn single_and_left_join_preserve_nullable_output_schema_for_non_nullable_right() {
+        use crate::{ColumnDef, Database, DbConfig};
+
+        let l_schema = arrow_schema_from_types(&[("lk", DataType::Int64, false)]);
+        let r_schema_non_null = arrow_schema_from_types(&[("rk", DataType::Int64, false)]);
+        let r_schema_nullable = arrow_schema_from_types(&[("rk", DataType::Int64, true)]);
+        let combined_non_null = arrow_schema_from_types(&[
+            ("lk", DataType::Int64, false),
+            ("rk", DataType::Int64, false),
+        ]);
+        let output_nullable = arrow_schema_from_types(&[
+            ("lk", DataType::Int64, false),
+            ("rk", DataType::Int64, true),
+        ]);
+
+        let left_batch = ExecBatch::new(
+            rows_to_record_batch(
+                &l_schema,
+                &[
+                    vec![Value::Int64(1)],
+                    vec![Value::Int64(2)],
+                    vec![Value::Int64(3)],
+                ],
+            )
+            .unwrap(),
+        );
+        let r_single = rows_to_record_batch(
+            &r_schema_non_null,
+            &[vec![Value::Int64(1)], vec![Value::Int64(3)]],
+        )
+        .unwrap();
+        let r_part1 = rows_to_record_batch(&r_schema_non_null, &[vec![Value::Int64(1)]]).unwrap();
+        let r_part2 = rows_to_record_batch(&r_schema_non_null, &[vec![Value::Int64(3)]]).unwrap();
+
+        // 1. concat_record_batches rewraps a single batch to the requested schema.
+        let rewrapped =
+            concat_record_batches(&r_schema_nullable, std::slice::from_ref(&r_single)).unwrap();
+        assert_eq!(rewrapped.schema(), r_schema_nullable);
+
+        let lk = vec![VecExpr::from_bound(&BoundExpr::ColumnRef {
+            index: 0,
+            name: "lk".into(),
+            data_type: DataType::Int64,
+        })];
+        let rk = vec![VecExpr::from_bound(&BoundExpr::ColumnRef {
+            index: 0,
+            name: "rk".into(),
+            data_type: DataType::Int64,
+        })];
+        let eq_on = VecExpr::from_bound(&BoundExpr::Binary {
+            left: Box::new(BoundExpr::ColumnRef {
+                index: 0,
+                name: "lk".into(),
+                data_type: DataType::Int64,
+            }),
+            op: BinaryOp::Eq,
+            right: Box::new(BoundExpr::ColumnRef {
+                index: 1,
+                name: "rk".into(),
+                data_type: DataType::Int64,
+            }),
+        });
+
+        // 2. HashJoin (1 build batch and 2 build batches): Single & Left.
+        for right_batches in [
+            vec![ExecBatch::new(r_single.clone())],
+            vec![ExecBatch::new(r_part1), ExecBatch::new(r_part2)],
+        ] {
+            for kind in [JoinKind::Single, JoinKind::Left] {
+                let state = Arc::new(HashJoinState::new(
+                    Arc::clone(&r_schema_non_null),
+                    rk.clone(),
+                    vec![false],
+                ));
+                let p_build = Pipeline::new(
+                    "hj_build",
+                    crate::exec::pipeline::BoxedSource::new(SpoolSource::from_batches(
+                        right_batches.clone(),
+                    )),
+                    vec![],
+                    crate::exec::pipeline::BoxedSink::new(HashJoinBuildSink::new(Arc::clone(
+                        &state,
+                    ))),
+                );
+                let out_buf = Arc::new(ResultBuffer::new());
+                let p_probe = Pipeline::new(
+                    "hj_probe",
+                    crate::exec::pipeline::BoxedSource::new(SpoolSource::from_batches(vec![
+                        left_batch.clone(),
+                    ])),
+                    vec![crate::exec::pipeline::BoxedOp::new(HashJoinProbeOp::new(
+                        state,
+                        kind,
+                        lk.clone(),
+                        None,
+                        Arc::clone(&combined_non_null),
+                        Arc::clone(&output_nullable),
+                    ))],
+                    crate::exec::pipeline::BoxedSink::new(ResultSink::new(Arc::clone(&out_buf))),
+                );
+                let cfg = ExecutionConfig::default();
+                let stats = AtomicExecutionStats::default();
+                let cancelled = AtomicBool::new(false);
+                let ctx = ExecContext::for_test(&[], &cfg, &stats, &cancelled);
+                execute_pipelines(&[p_build, p_probe], &ctx).unwrap();
+
+                let out_batches = out_buf.take_batches();
+                let rbs: Vec<RecordBatch> = out_batches
+                    .iter()
+                    .map(|b| {
+                        assert_eq!(b.batch.schema(), output_nullable);
+                        b.batch.clone()
+                    })
+                    .collect();
+                let glued = concat::concat_batches(&output_nullable, &rbs).unwrap();
+                let mut rows = Vec::new();
+                ExecBatch::new(glued).append_rows(&mut rows).unwrap();
+                rows.sort_by_key(|r| match r[0] {
+                    Value::Int64(v) => v,
+                    _ => i64::MIN,
+                });
+                assert_eq!(
+                    rows,
+                    vec![
+                        vec![Value::Int64(1), Value::Int64(1)],
+                        vec![Value::Int64(2), Value::Null],
+                        vec![Value::Int64(3), Value::Int64(3)],
+                    ]
+                );
+            }
+        }
+
+        // 3. NestedLoopJoin: Single & Left with non-nullable right schema.
+        for kind in [JoinKind::Single, JoinKind::Left] {
+            let state = Arc::new(NestedLoopJoinState::new(Arc::clone(&r_schema_non_null)));
+            let p_build = Pipeline::new(
+                "nlj_build",
+                crate::exec::pipeline::BoxedSource::new(SpoolSource::from_batches(vec![
+                    ExecBatch::new(r_single.clone()),
+                ])),
+                vec![],
+                crate::exec::pipeline::BoxedSink::new(NestedLoopJoinBuildSink::new(Arc::clone(
+                    &state,
+                ))),
+            );
+            let out_buf = Arc::new(ResultBuffer::new());
+            let p_probe = Pipeline::new(
+                "nlj_probe",
+                crate::exec::pipeline::BoxedSource::new(SpoolSource::from_batches(vec![
+                    left_batch.clone(),
+                ])),
+                vec![crate::exec::pipeline::BoxedOp::new(
+                    NestedLoopJoinProbeOp::new(
+                        state,
+                        kind,
+                        Some(eq_on.clone()),
+                        Arc::clone(&combined_non_null),
+                        Arc::clone(&output_nullable),
+                    ),
+                )],
+                crate::exec::pipeline::BoxedSink::new(ResultSink::new(Arc::clone(&out_buf))),
+            );
+            let cfg = ExecutionConfig::default();
+            let stats = AtomicExecutionStats::default();
+            let cancelled = AtomicBool::new(false);
+            let ctx = ExecContext::for_test(&[], &cfg, &stats, &cancelled);
+            execute_pipelines(&[p_build, p_probe], &ctx).unwrap();
+
+            let rbs: Vec<RecordBatch> = out_buf
+                .take_batches()
+                .into_iter()
+                .map(|b| {
+                    assert_eq!(b.batch.schema(), output_nullable);
+                    b.batch
+                })
+                .collect();
+            let glued = concat::concat_batches(&output_nullable, &rbs).unwrap();
+            let mut rows = Vec::new();
+            ExecBatch::new(glued).append_rows(&mut rows).unwrap();
+            rows.sort_by_key(|r| match r[0] {
+                Value::Int64(v) => v,
+                _ => i64::MIN,
+            });
+            assert_eq!(
+                rows,
+                vec![
+                    vec![Value::Int64(1), Value::Int64(1)],
+                    vec![Value::Int64(2), Value::Null],
+                    vec![Value::Int64(3), Value::Int64(3)],
+                ]
+            );
+        }
+
+        // 4. IndexNestedLoopJoinOp: Single & Left against non-nullable PK right table.
+        let dir = temp_db_dir("single_left_non_null");
+        let db = Arc::new(
+            Database::open(
+                &dir,
+                DbConfig {
+                    sync_on_commit: false,
+                    ..DbConfig::default()
+                },
+            )
+            .unwrap(),
+        );
+        let tid = db
+            .create_table("r", vec![ColumnDef::new("rk", DataType::Int64, false)])
+            .unwrap();
+        let iid = db.create_index("idx_rk", tid, vec![0], false).unwrap();
+        let mut w = db.begin_txn();
+        w.insert(tid, vec![Value::Int64(1)]).unwrap();
+        w.insert(tid, vec![Value::Int64(3)]).unwrap();
+        w.commit().unwrap();
+
+        let txn = db.begin_owned_txn();
+        let cfg = ExecutionConfig::default();
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let ctx = ExecContext::new(&db, &txn, &[], &cfg, &stats, &cancelled);
+
+        for kind in [JoinKind::Single, JoinKind::Left] {
+            let out_buf = Arc::new(ResultBuffer::new());
+            let p = Pipeline::new(
+                "inlj_probe",
+                crate::exec::pipeline::BoxedSource::new(SpoolSource::from_batches(vec![
+                    left_batch.clone(),
+                ])),
+                vec![crate::exec::pipeline::BoxedOp::new(
+                    IndexNestedLoopJoinOp::new(
+                        kind,
+                        tid,
+                        iid,
+                        vec![DataType::Int64],
+                        lk.clone(),
+                        vec![0],
+                        false,
+                        false,
+                        Arc::clone(&r_schema_non_null),
+                        vec![VecExpr::from_bound(&BoundExpr::ColumnRef {
+                            index: 0,
+                            name: "rk".into(),
+                            data_type: DataType::Int64,
+                        })],
+                        vec![DataType::Int64],
+                        Arc::clone(&r_schema_non_null),
+                        vec![],
+                        None,
+                        Arc::clone(&combined_non_null),
+                        Arc::clone(&output_nullable),
+                    ),
+                )],
+                crate::exec::pipeline::BoxedSink::new(ResultSink::new(Arc::clone(&out_buf))),
+            );
+            execute_pipelines(&[p], &ctx).unwrap();
+
+            let rbs: Vec<RecordBatch> = out_buf
+                .take_batches()
+                .into_iter()
+                .map(|b| {
+                    assert_eq!(b.batch.schema(), output_nullable);
+                    b.batch
+                })
+                .collect();
+            let glued = concat::concat_batches(&output_nullable, &rbs).unwrap();
+            let mut rows = Vec::new();
+            ExecBatch::new(glued).append_rows(&mut rows).unwrap();
+            rows.sort_by_key(|r| match r[0] {
+                Value::Int64(v) => v,
+                _ => i64::MIN,
+            });
+            assert_eq!(
+                rows,
+                vec![
+                    vec![Value::Int64(1), Value::Int64(1)],
+                    vec![Value::Int64(2), Value::Null],
+                    vec![Value::Int64(3), Value::Int64(3)],
+                ]
+            );
+        }
+
+        txn.finish_readonly().unwrap();
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hash_join_table_deduplicates_key_bytes_for_duplicate_keys() {
+        let schema = arrow_schema_from_types(&[("k", DataType::VarChar, false)]);
+        let rows: Vec<Vec<Value>> = (0..1_000)
+            .map(|i| {
+                let s = if i % 2 == 0 {
+                    "repeated_key_alpha"
+                } else {
+                    "repeated_key_beta"
+                };
+                vec![Value::VarChar(s.into())]
+            })
+            .collect();
+        let batch = rows_to_record_batch(&schema, &rows).unwrap();
+        let right_keys = vec![VecExpr::from_bound(&BoundExpr::ColumnRef {
+            index: 0,
+            name: "k".into(),
+            data_type: DataType::VarChar,
+        })];
+
+        let cfg = ExecutionConfig::default();
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let ctx = ExecContext::for_test(&[], &cfg, &stats, &cancelled);
+
+        let table =
+            HashJoinTable::build(&schema, vec![batch], &right_keys, &[false], &ctx).unwrap();
+
+        let mut enc_alpha = Vec::new();
+        assert!(encode_join_key_value(
+            &Value::VarChar("repeated_key_alpha".into()),
+            false,
+            &mut enc_alpha
+        ));
+        let mut enc_beta = Vec::new();
+        assert!(encode_join_key_value(
+            &Value::VarChar("repeated_key_beta".into()),
+            false,
+            &mut enc_beta
+        ));
+
+        assert_eq!(
+            table.key_bytes.len(),
+            enc_alpha.len() + enc_beta.len(),
+            "key_bytes must store each distinct key only once"
+        );
+
+        let mut matches = Vec::new();
+        table.probe_exact(&enc_alpha, &mut matches);
+        let expected_alpha: Vec<u32> = (0..1_000u32).filter(|i| i % 2 == 0).collect();
+        assert_eq!(matches, expected_alpha);
+
+        table.probe_exact(&enc_beta, &mut matches);
+        let expected_beta: Vec<u32> = (0..1_000u32).filter(|i| i % 2 == 1).collect();
+        assert_eq!(matches, expected_beta);
+    }
+
+    #[test]
+    fn hash_join_table_rejects_empty_slot_boundary_without_allocating() {
+        let schema = arrow_schema_from_types(&[]);
+        let huge = zero_col_record_batch(Arc::clone(&schema), u32::MAX as usize).unwrap();
+        let cfg = ExecutionConfig::default();
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let ctx = ExecContext::for_test(&[], &cfg, &stats, &cancelled);
+        let err = match HashJoinTable::build(&schema, vec![huge], &[], &[], &ctx) {
+            Ok(_) => panic!("expected SqlExec error at EMPTY_SLOT boundary"),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(err, Error::SqlExec(_)),
+            "expected SqlExec error, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn concat_record_batches_rejects_zero_col_row_count_overflow() {
+        let schema = arrow_schema_from_types(&[]);
+        let b1 = zero_col_record_batch(Arc::clone(&schema), usize::MAX - 1).unwrap();
+        let b2 = zero_col_record_batch(Arc::clone(&schema), 2).unwrap();
+        let err = concat_record_batches(&schema, &[b1, b2]).unwrap_err();
+        assert!(
+            matches!(err, Error::SqlExec(_)),
+            "expected SqlExec error on overflow, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn hash_join_table_uses_randomized_per_table_hash_seed() {
+        let schema = arrow_schema_from_types(&[("k", DataType::VarChar, false)]);
+        let rows = vec![
+            vec![Value::VarChar("k0".into())],
+            vec![Value::VarChar("k1".into())],
+            vec![Value::VarChar("k2".into())],
+            vec![Value::VarChar("k3".into())],
+        ];
+        let batch = rows_to_record_batch(&schema, &rows).unwrap();
+        let right_keys = vec![VecExpr::from_bound(&BoundExpr::ColumnRef {
+            index: 0,
+            name: "k".into(),
+            data_type: DataType::VarChar,
+        })];
+
+        let cfg = ExecutionConfig::default();
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let ctx = ExecContext::for_test(&[], &cfg, &stats, &cancelled);
+
+        let t1 = HashJoinTable::build(&schema, vec![batch.clone()], &right_keys, &[false], &ctx)
+            .unwrap();
+        let t2 = HashJoinTable::build(&schema, vec![batch], &right_keys, &[false], &ctx).unwrap();
+
+        assert_ne!(
+            t1.key_hashes, t2.key_hashes,
+            "independent HashJoinTables must use randomized hash seeds"
+        );
+
+        let mut probe_key = Vec::new();
+        for (expected_idx, label) in ["k0", "k1", "k2", "k3"].iter().enumerate() {
+            probe_key.clear();
+            encode_join_key_value(&Value::VarChar((*label).into()), false, &mut probe_key);
+            let mut m1 = Vec::new();
+            let mut m2 = Vec::new();
+            t1.probe_exact(&probe_key, &mut m1);
+            t2.probe_exact(&probe_key, &mut m2);
+            assert_eq!(m1, vec![expected_idx as u32]);
+            assert_eq!(m2, vec![expected_idx as u32]);
+        }
+    }
+
+    struct BatchSpyStats {
+        batches: std::sync::atomic::AtomicUsize,
+        max_rows: std::sync::atomic::AtomicUsize,
+    }
+
+    impl BatchSpyStats {
+        fn new() -> Self {
+            Self {
+                batches: std::sync::atomic::AtomicUsize::new(0),
+                max_rows: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+
+        fn batches(&self) -> usize {
+            self.batches.load(std::sync::atomic::Ordering::Relaxed)
+        }
+
+        fn max_rows(&self) -> usize {
+            self.max_rows.load(std::sync::atomic::Ordering::Relaxed)
+        }
+    }
+
+    struct BatchSpyOp {
+        stats: Arc<BatchSpyStats>,
+    }
+
+    impl VectorizedOp for BatchSpyOp {
+        type LocalState = ();
+
+        fn init_local(&self, _ctx: &ExecContext<'_>) -> Result<()> {
+            Ok(())
+        }
+
+        fn process(
+            &self,
+            batch: ExecBatch,
+            _local: &mut (),
+            _ctx: &ExecContext<'_>,
+            emit: &mut dyn FnMut(ExecBatch) -> Result<bool>,
+        ) -> Result<bool> {
+            self.stats
+                .batches
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.stats
+                .max_rows
+                .fetch_max(batch.num_rows(), std::sync::atomic::Ordering::Relaxed);
+            emit(batch)
+        }
+    }
+
+    #[test]
+    fn hash_join_skewed_many_to_many_streams_and_early_stops_under_limit() {
+        use crate::exec::pipeline::LimitOffsetOp;
+
+        let l_schema = arrow_schema_from_types(&[
+            ("lk", DataType::Int64, false),
+            ("l_id", DataType::Int64, false),
+        ]);
+        let r_schema = arrow_schema_from_types(&[
+            ("rk", DataType::Int64, false),
+            ("r_id", DataType::Int64, false),
+        ]);
+        let combined_schema = arrow_schema_from_types(&[
+            ("lk", DataType::Int64, false),
+            ("l_id", DataType::Int64, false),
+            ("rk", DataType::Int64, false),
+            ("r_id", DataType::Int64, false),
+        ]);
+
+        // 5,000 x 5,000 = 25,000,000 potential pairs on a single skewed key.
+        let left_rows: Vec<Vec<Value>> = (0..5_000i64)
+            .map(|i| vec![Value::Int64(1), Value::Int64(i)])
+            .collect();
+        let right_rows: Vec<Vec<Value>> = (0..5_000i64)
+            .map(|i| vec![Value::Int64(1), Value::Int64(i)])
+            .collect();
+        let left_batch = ExecBatch::new(rows_to_record_batch(&l_schema, &left_rows).unwrap());
+        let right_batch = ExecBatch::new(rows_to_record_batch(&r_schema, &right_rows).unwrap());
+
+        let lk = vec![VecExpr::from_bound(&BoundExpr::ColumnRef {
+            index: 0,
+            name: "lk".into(),
+            data_type: DataType::Int64,
+        })];
+        let rk = vec![VecExpr::from_bound(&BoundExpr::ColumnRef {
+            index: 0,
+            name: "rk".into(),
+            data_type: DataType::Int64,
+        })];
+
+        let state = Arc::new(HashJoinState::new(Arc::clone(&r_schema), rk, vec![false]));
+        let p_build = Pipeline::new(
+            "skew_build",
+            crate::exec::pipeline::BoxedSource::new(SpoolSource::from_batches(vec![right_batch])),
+            vec![],
+            crate::exec::pipeline::BoxedSink::new(HashJoinBuildSink::new(Arc::clone(&state))),
+        );
+        let spy = Arc::new(BatchSpyStats::new());
+        let out_buf = Arc::new(ResultBuffer::new());
+        let p_probe = Pipeline::new(
+            "skew_probe",
+            crate::exec::pipeline::BoxedSource::new(SpoolSource::from_batches(vec![left_batch])),
+            vec![
+                crate::exec::pipeline::BoxedOp::new(HashJoinProbeOp::new(
+                    state,
+                    JoinKind::Inner,
+                    lk,
+                    None,
+                    Arc::clone(&combined_schema),
+                    Arc::clone(&combined_schema),
+                )),
+                crate::exec::pipeline::BoxedOp::new(BatchSpyOp {
+                    stats: Arc::clone(&spy),
+                }),
+                crate::exec::pipeline::BoxedOp::new(LimitOffsetOp::new(Some(3), 0)),
+            ],
+            crate::exec::pipeline::BoxedSink::new(ResultSink::new(Arc::clone(&out_buf))),
+        );
+
+        let cfg = ExecutionConfig {
+            target_batch_size: 16,
+            worker_threads: 1,
+            ..ExecutionConfig::default()
+        };
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let ctx = ExecContext::for_test(&[], &cfg, &stats, &cancelled);
+        execute_pipelines(&[p_build, p_probe], &ctx).unwrap();
+
+        let mut rows = Vec::new();
+        for b in out_buf.take_batches() {
+            b.append_rows(&mut rows).unwrap();
+        }
+        assert_eq!(
+            rows,
+            vec![
+                vec![
+                    Value::Int64(1),
+                    Value::Int64(0),
+                    Value::Int64(1),
+                    Value::Int64(0),
+                ],
+                vec![
+                    Value::Int64(1),
+                    Value::Int64(0),
+                    Value::Int64(1),
+                    Value::Int64(1),
+                ],
+                vec![
+                    Value::Int64(1),
+                    Value::Int64(0),
+                    Value::Int64(1),
+                    Value::Int64(2),
+                ],
+            ]
+        );
+        assert_eq!(
+            spy.batches(),
+            1,
+            "HashJoinProbeOp must stop after emitting 1 chunk under LIMIT 3"
+        );
+        assert_eq!(spy.max_rows(), 16);
+    }
+
+    #[test]
+    fn nested_loop_join_2d_tiling_and_early_stop() {
+        use crate::exec::pipeline::LimitOffsetOp;
+
+        let l_schema = arrow_schema_from_types(&[("l", DataType::Int64, false)]);
+        let r_schema = arrow_schema_from_types(&[("r", DataType::Int64, false)]);
+        let combined_schema =
+            arrow_schema_from_types(&[("l", DataType::Int64, false), ("r", DataType::Int64, true)]);
+        let mark_schema =
+            arrow_schema_from_types(&[("l", DataType::Int64, false), ("m", DataType::Bool, true)]);
+
+        let left_rows: Vec<Vec<Value>> = (0..200i64).map(|i| vec![Value::Int64(i)]).collect();
+        let right_rows: Vec<Vec<Value>> = (0..200i64).map(|i| vec![Value::Int64(i)]).collect();
+        let left_batch = ExecBatch::new(rows_to_record_batch(&l_schema, &left_rows).unwrap());
+        let right_batch = ExecBatch::new(rows_to_record_batch(&r_schema, &right_rows).unwrap());
+
+        let state = Arc::new(NestedLoopJoinState::new(Arc::clone(&r_schema)));
+        let p_build = Pipeline::new(
+            "nlj_2d_build",
+            crate::exec::pipeline::BoxedSource::new(SpoolSource::from_batches(vec![right_batch])),
+            vec![],
+            crate::exec::pipeline::BoxedSink::new(NestedLoopJoinBuildSink::new(Arc::clone(&state))),
+        );
+        let cfg = ExecutionConfig {
+            target_batch_size: 16,
+            worker_threads: 1,
+            ..ExecutionConfig::default()
+        };
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let ctx = ExecContext::for_test(&[], &cfg, &stats, &cancelled);
+        execute_pipelines(&[p_build], &ctx).unwrap();
+
+        // 1. Inner join with n_right = 200 > target_batch_size = 16 under LIMIT 5.
+        let spy = Arc::new(BatchSpyStats::new());
+        let out_buf = Arc::new(ResultBuffer::new());
+        let p_inner = Pipeline::new(
+            "nlj_2d_inner",
+            crate::exec::pipeline::BoxedSource::new(SpoolSource::from_batches(vec![
+                left_batch.clone(),
+            ])),
+            vec![
+                crate::exec::pipeline::BoxedOp::new(NestedLoopJoinProbeOp::new(
+                    Arc::clone(&state),
+                    JoinKind::Inner,
+                    None,
+                    Arc::clone(&combined_schema),
+                    Arc::clone(&combined_schema),
+                )),
+                crate::exec::pipeline::BoxedOp::new(BatchSpyOp {
+                    stats: Arc::clone(&spy),
+                }),
+                crate::exec::pipeline::BoxedOp::new(LimitOffsetOp::new(Some(5), 0)),
+            ],
+            crate::exec::pipeline::BoxedSink::new(ResultSink::new(Arc::clone(&out_buf))),
+        );
+        execute_pipelines(&[p_inner], &ctx).unwrap();
+        let mut inner_rows = Vec::new();
+        for b in out_buf.take_batches() {
+            b.append_rows(&mut inner_rows).unwrap();
+        }
+        assert_eq!(inner_rows.len(), 5);
+        assert_eq!(
+            spy.batches(),
+            1,
+            "NLJ must flush after 16 pairs and stop immediately under LIMIT 5"
+        );
+        assert!(spy.max_rows() <= 16);
+
+        // 2. Left, Single, Mark { is_in: false | true } with equality predicate `l = r` on 200x200.
+        let eq_on = VecExpr::from_bound(&BoundExpr::Binary {
+            left: Box::new(BoundExpr::ColumnRef {
+                index: 0,
+                name: "l".into(),
+                data_type: DataType::Int64,
+            }),
+            op: BinaryOp::Eq,
+            right: Box::new(BoundExpr::ColumnRef {
+                index: 1,
+                name: "r".into(),
+                data_type: DataType::Int64,
+            }),
+        });
+        for (kind, out_schema) in [
+            (JoinKind::Left, Arc::clone(&combined_schema)),
+            (JoinKind::Single, Arc::clone(&combined_schema)),
+            (JoinKind::Mark { is_in: false }, Arc::clone(&mark_schema)),
+            (JoinKind::Mark { is_in: true }, Arc::clone(&mark_schema)),
+        ] {
+            let spy = Arc::new(BatchSpyStats::new());
+            let out_buf = Arc::new(ResultBuffer::new());
+            let p = Pipeline::new(
+                "nlj_2d_kind",
+                crate::exec::pipeline::BoxedSource::new(SpoolSource::from_batches(vec![
+                    left_batch.clone(),
+                ])),
+                vec![
+                    crate::exec::pipeline::BoxedOp::new(NestedLoopJoinProbeOp::new(
+                        Arc::clone(&state),
+                        kind,
+                        Some(eq_on.clone()),
+                        Arc::clone(&combined_schema),
+                        out_schema,
+                    )),
+                    crate::exec::pipeline::BoxedOp::new(BatchSpyOp {
+                        stats: Arc::clone(&spy),
+                    }),
+                ],
+                crate::exec::pipeline::BoxedSink::new(ResultSink::new(Arc::clone(&out_buf))),
+            );
+            execute_pipelines(&[p], &ctx).unwrap();
+            let batches = out_buf.take_batches();
+            let total: usize = batches.iter().map(ExecBatch::num_rows).sum();
+            assert_eq!(total, 200, "unexpected total rows for {kind:?}");
+            assert!(
+                spy.max_rows() <= 16,
+                "batch exceeded target_batch_size for {kind:?}: {}",
+                spy.max_rows()
+            );
+            assert!(
+                spy.batches() >= 13,
+                "expected chunked emission for {kind:?}, got {} batches",
+                spy.batches()
+            );
+        }
+    }
+
+    #[test]
+    fn join_final_outputs_are_chunked_for_all_kinds_when_left_exceeds_target_batch_size() {
+        let l_schema = arrow_schema_from_types(&[("lk", DataType::Int64, true)]);
+        let r_schema = arrow_schema_from_types(&[("rk", DataType::Int64, true)]);
+        let combined_schema = arrow_schema_from_types(&[
+            ("lk", DataType::Int64, true),
+            ("rk", DataType::Int64, true),
+        ]);
+        let mark_schema = arrow_schema_from_types(&[
+            ("lk", DataType::Int64, true),
+            ("mark", DataType::Bool, true),
+        ]);
+
+        // n_left = 50, right has only even keys 0, 2, ..., 28 (15 matches, 35 unmatched).
+        let left_rows: Vec<Vec<Value>> = (0..50i64).map(|i| vec![Value::Int64(i)]).collect();
+        let right_rows: Vec<Vec<Value>> = (0..30i64)
+            .step_by(2)
+            .map(|i| vec![Value::Int64(i)])
+            .collect();
+        let left_batch = ExecBatch::new(rows_to_record_batch(&l_schema, &left_rows).unwrap());
+        let right_batch = ExecBatch::new(rows_to_record_batch(&r_schema, &right_rows).unwrap());
+
+        let lk = vec![VecExpr::from_bound(&BoundExpr::ColumnRef {
+            index: 0,
+            name: "lk".into(),
+            data_type: DataType::Int64,
+        })];
+        let rk = vec![VecExpr::from_bound(&BoundExpr::ColumnRef {
+            index: 0,
+            name: "rk".into(),
+            data_type: DataType::Int64,
+        })];
+
+        let cfg = ExecutionConfig {
+            target_batch_size: 16,
+            worker_threads: 1,
+            ..ExecutionConfig::default()
+        };
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let ctx = ExecContext::for_test(&[], &cfg, &stats, &cancelled);
+
+        let hj_state = Arc::new(HashJoinState::new(Arc::clone(&r_schema), rk, vec![false]));
+        let p_build = Pipeline::new(
+            "chunk_hj_build",
+            crate::exec::pipeline::BoxedSource::new(SpoolSource::from_batches(vec![
+                right_batch.clone(),
+            ])),
+            vec![],
+            crate::exec::pipeline::BoxedSink::new(HashJoinBuildSink::new(Arc::clone(&hj_state))),
+        );
+        execute_pipelines(&[p_build], &ctx).unwrap();
+
+        let cases = [
+            (JoinKind::Left, Arc::clone(&combined_schema), 50usize),
+            (JoinKind::Semi, Arc::clone(&l_schema), 15usize),
+            (JoinKind::Anti, Arc::clone(&l_schema), 35usize),
+            (JoinKind::Single, Arc::clone(&combined_schema), 50usize),
+            (
+                JoinKind::Mark { is_in: false },
+                Arc::clone(&mark_schema),
+                50usize,
+            ),
+            (
+                JoinKind::Mark { is_in: true },
+                Arc::clone(&mark_schema),
+                50usize,
+            ),
+        ];
+
+        for (kind, out_schema, expected_rows) in cases {
+            let out_buf = Arc::new(ResultBuffer::new());
+            let p_probe = Pipeline::new(
+                "chunk_hj_probe",
+                crate::exec::pipeline::BoxedSource::new(SpoolSource::from_batches(vec![
+                    left_batch.clone(),
+                ])),
+                vec![crate::exec::pipeline::BoxedOp::new(HashJoinProbeOp::new(
+                    Arc::clone(&hj_state),
+                    kind,
+                    lk.clone(),
+                    None,
+                    Arc::clone(&combined_schema),
+                    Arc::clone(&out_schema),
+                ))],
+                crate::exec::pipeline::BoxedSink::new(ResultSink::new(Arc::clone(&out_buf))),
+            );
+            execute_pipelines(&[p_probe], &ctx).unwrap();
+            let batches = out_buf.take_batches();
+            let mut total = 0usize;
+            for b in &batches {
+                assert!(
+                    b.num_rows() <= 16,
+                    "HashJoin {kind:?} emitted unchunked batch of {} rows (> 16)",
+                    b.num_rows()
+                );
+                total += b.num_rows();
+            }
+            assert_eq!(total, expected_rows, "HashJoin {kind:?} row count mismatch");
+        }
+
+        // Also check empty right side chunking in NestedLoopJoin for unmatched Left/Anti/Single/Mark.
+        let empty_nlj_state = Arc::new(NestedLoopJoinState::new(Arc::clone(&r_schema)));
+        let p_empty_build = Pipeline::new(
+            "chunk_empty_nlj_build",
+            crate::exec::pipeline::BoxedSource::new(SpoolSource::from_batches(vec![])),
+            vec![],
+            crate::exec::pipeline::BoxedSink::new(NestedLoopJoinBuildSink::new(Arc::clone(
+                &empty_nlj_state,
+            ))),
+        );
+        execute_pipelines(&[p_empty_build], &ctx).unwrap();
+
+        for (kind, out_schema, expected_rows) in [
+            (JoinKind::Left, Arc::clone(&combined_schema), 50usize),
+            (JoinKind::Anti, Arc::clone(&l_schema), 50usize),
+            (JoinKind::Single, Arc::clone(&combined_schema), 50usize),
+            (
+                JoinKind::Mark { is_in: false },
+                Arc::clone(&mark_schema),
+                50usize,
+            ),
+            (
+                JoinKind::Mark { is_in: true },
+                Arc::clone(&mark_schema),
+                50usize,
+            ),
+        ] {
+            let out_buf = Arc::new(ResultBuffer::new());
+            let p_probe = Pipeline::new(
+                "chunk_empty_nlj_probe",
+                crate::exec::pipeline::BoxedSource::new(SpoolSource::from_batches(vec![
+                    left_batch.clone(),
+                ])),
+                vec![crate::exec::pipeline::BoxedOp::new(
+                    NestedLoopJoinProbeOp::new(
+                        Arc::clone(&empty_nlj_state),
+                        kind,
+                        None,
+                        Arc::clone(&combined_schema),
+                        out_schema,
+                    ),
+                )],
+                crate::exec::pipeline::BoxedSink::new(ResultSink::new(Arc::clone(&out_buf))),
+            );
+            execute_pipelines(&[p_probe], &ctx).unwrap();
+            let batches = out_buf.take_batches();
+            let mut total = 0usize;
+            for b in &batches {
+                assert!(
+                    b.num_rows() <= 16,
+                    "Empty-right NLJ {kind:?} emitted unchunked batch of {} rows (> 16)",
+                    b.num_rows()
+                );
+                total += b.num_rows();
+            }
+            assert_eq!(
+                total, expected_rows,
+                "Empty-right NLJ {kind:?} row count mismatch"
+            );
+        }
+    }
+
+    #[test]
+    fn index_nested_loop_join_streams_chunks_short_circuits_and_checks_single_across_chunks() {
+        use crate::exec::pipeline::LimitOffsetOp;
+        use crate::{ColumnDef, Database, DbConfig};
+
+        let dir = temp_db_dir("inlj_streaming");
+        let db = Arc::new(
+            Database::open(
+                &dir,
+                DbConfig {
+                    sync_on_commit: false,
+                    ..DbConfig::default()
+                },
+            )
+            .unwrap(),
+        );
+        let tid = db
+            .create_table(
+                "r",
+                vec![
+                    ColumnDef::new("rk", DataType::Int64, false),
+                    ColumnDef::new("val", DataType::Int64, false),
+                ],
+            )
+            .unwrap();
+        let iid = db.create_index("idx_rk", tid, vec![0], false).unwrap();
+        let mut w = db.begin_txn();
+        for v in 0..50i64 {
+            w.insert(tid, vec![Value::Int64(1), Value::Int64(v)])
+                .unwrap();
+        }
+        w.commit().unwrap();
+
+        let l_schema = arrow_schema_from_types(&[("lk", DataType::Int64, false)]);
+        let r_schema = arrow_schema_from_types(&[
+            ("rk", DataType::Int64, false),
+            ("val", DataType::Int64, false),
+        ]);
+        let combined_non_null = arrow_schema_from_types(&[
+            ("lk", DataType::Int64, false),
+            ("rk", DataType::Int64, false),
+            ("val", DataType::Int64, false),
+        ]);
+        let output_nullable = arrow_schema_from_types(&[
+            ("lk", DataType::Int64, false),
+            ("rk", DataType::Int64, true),
+            ("val", DataType::Int64, true),
+        ]);
+
+        let left_batch =
+            ExecBatch::new(rows_to_record_batch(&l_schema, &[vec![Value::Int64(1)]]).unwrap());
+        let lk = vec![VecExpr::from_bound(&BoundExpr::ColumnRef {
+            index: 0,
+            name: "lk".into(),
+            data_type: DataType::Int64,
+        })];
+        let widen_exprs = vec![
+            VecExpr::from_bound(&BoundExpr::ColumnRef {
+                index: 0,
+                name: "rk".into(),
+                data_type: DataType::Int64,
+            }),
+            VecExpr::from_bound(&BoundExpr::ColumnRef {
+                index: 1,
+                name: "val".into(),
+                data_type: DataType::Int64,
+            }),
+        ];
+
+        let txn = db.begin_owned_txn();
+        let cfg = ExecutionConfig {
+            target_batch_size: 8,
+            worker_threads: 1,
+            ..ExecutionConfig::default()
+        };
+
+        let make_inlj = |kind: JoinKind, right_filters: Vec<VecExpr>, out_schema: SchemaRef| {
+            IndexNestedLoopJoinOp::new(
+                kind,
+                tid,
+                iid,
+                vec![DataType::Int64],
+                lk.clone(),
+                vec![0, 1],
+                false,
+                false,
+                Arc::clone(&r_schema),
+                widen_exprs.clone(),
+                vec![DataType::Int64, DataType::Int64],
+                Arc::clone(&r_schema),
+                right_filters,
+                None,
+                Arc::clone(&combined_non_null),
+                out_schema,
+            )
+        };
+
+        // 1. Inner + LimitOffsetOp(Some(3), 0): fetches/emits at most 1 chunk (8 rows < 50).
+        {
+            let stats = AtomicExecutionStats::default();
+            let cancelled = AtomicBool::new(false);
+            let ctx = ExecContext::new(&db, &txn, &[], &cfg, &stats, &cancelled);
+            let spy = Arc::new(BatchSpyStats::new());
+            let out_buf = Arc::new(ResultBuffer::new());
+            let p = Pipeline::new(
+                "inlj_inner_limit",
+                crate::exec::pipeline::BoxedSource::new(SpoolSource::from_batches(vec![
+                    left_batch.clone(),
+                ])),
+                vec![
+                    crate::exec::pipeline::BoxedOp::new(make_inlj(
+                        JoinKind::Inner,
+                        vec![],
+                        Arc::clone(&combined_non_null),
+                    )),
+                    crate::exec::pipeline::BoxedOp::new(BatchSpyOp {
+                        stats: Arc::clone(&spy),
+                    }),
+                    crate::exec::pipeline::BoxedOp::new(LimitOffsetOp::new(Some(3), 0)),
+                ],
+                crate::exec::pipeline::BoxedSink::new(ResultSink::new(Arc::clone(&out_buf))),
+            );
+            execute_pipelines(&[p], &ctx).unwrap();
+            let mut rows = Vec::new();
+            for b in out_buf.take_batches() {
+                b.append_rows(&mut rows).unwrap();
+            }
+            assert_eq!(rows.len(), 3);
+            assert_eq!(spy.batches(), 1);
+            assert!(spy.max_rows() <= 8);
+            assert!(
+                stats.snapshot().rows_scanned <= 8,
+                "expected <= 8 rows scanned under LIMIT 3, got {}",
+                stats.snapshot().rows_scanned
+            );
+        }
+
+        // 2. Semi & Anti short-circuit on the first matching row (rows_scanned < 50).
+        for (kind, expected_rows) in [(JoinKind::Semi, 1usize), (JoinKind::Anti, 0usize)] {
+            let stats = AtomicExecutionStats::default();
+            let cancelled = AtomicBool::new(false);
+            let ctx = ExecContext::new(&db, &txn, &[], &cfg, &stats, &cancelled);
+            let out_buf = Arc::new(ResultBuffer::new());
+            let p = Pipeline::new(
+                "inlj_semi_anti",
+                crate::exec::pipeline::BoxedSource::new(SpoolSource::from_batches(vec![
+                    left_batch.clone(),
+                ])),
+                vec![crate::exec::pipeline::BoxedOp::new(make_inlj(
+                    kind,
+                    vec![],
+                    Arc::clone(&l_schema),
+                ))],
+                crate::exec::pipeline::BoxedSink::new(ResultSink::new(Arc::clone(&out_buf))),
+            );
+            execute_pipelines(&[p], &ctx).unwrap();
+            let total: usize = out_buf.take_batches().iter().map(ExecBatch::num_rows).sum();
+            assert_eq!(total, expected_rows);
+            assert!(
+                stats.snapshot().rows_scanned < 50,
+                "INLJ {kind:?} must short-circuit, scanned {}",
+                stats.snapshot().rows_scanned
+            );
+            assert_eq!(stats.snapshot().rows_scanned, 1);
+        }
+
+        // 2b. Semi with a right_filter still short-circuits after the first matching chunk.
+        {
+            let filter_ge_10 = VecExpr::from_bound(&BoundExpr::Binary {
+                left: Box::new(BoundExpr::ColumnRef {
+                    index: 1,
+                    name: "val".into(),
+                    data_type: DataType::Int64,
+                }),
+                op: BinaryOp::Ge,
+                right: Box::new(BoundExpr::Literal(Value::Int64(10))),
+            });
+            let stats = AtomicExecutionStats::default();
+            let cancelled = AtomicBool::new(false);
+            let ctx = ExecContext::new(&db, &txn, &[], &cfg, &stats, &cancelled);
+            let out_buf = Arc::new(ResultBuffer::new());
+            let p = Pipeline::new(
+                "inlj_semi_filtered",
+                crate::exec::pipeline::BoxedSource::new(SpoolSource::from_batches(vec![
+                    left_batch.clone(),
+                ])),
+                vec![crate::exec::pipeline::BoxedOp::new(make_inlj(
+                    JoinKind::Semi,
+                    vec![filter_ge_10],
+                    Arc::clone(&l_schema),
+                ))],
+                crate::exec::pipeline::BoxedSink::new(ResultSink::new(Arc::clone(&out_buf))),
+            );
+            execute_pipelines(&[p], &ctx).unwrap();
+            let total: usize = out_buf.take_batches().iter().map(ExecBatch::num_rows).sum();
+            assert_eq!(total, 1);
+            assert!(
+                stats.snapshot().rows_scanned <= 16 && stats.snapshot().rows_scanned < 50,
+                "filtered Semi must short-circuit after matching chunk, scanned {}",
+                stats.snapshot().rows_scanned
+            );
+        }
+
+        // 3. Single detects >1 match across chunk boundary (match at val=2 in chunk 1 and val=20 in chunk 3).
+        {
+            let filter_two_chunks = VecExpr::from_bound(&BoundExpr::Binary {
+                left: Box::new(BoundExpr::Binary {
+                    left: Box::new(BoundExpr::ColumnRef {
+                        index: 1,
+                        name: "val".into(),
+                        data_type: DataType::Int64,
+                    }),
+                    op: BinaryOp::Eq,
+                    right: Box::new(BoundExpr::Literal(Value::Int64(2))),
+                }),
+                op: BinaryOp::Or,
+                right: Box::new(BoundExpr::Binary {
+                    left: Box::new(BoundExpr::ColumnRef {
+                        index: 1,
+                        name: "val".into(),
+                        data_type: DataType::Int64,
+                    }),
+                    op: BinaryOp::Eq,
+                    right: Box::new(BoundExpr::Literal(Value::Int64(20))),
+                }),
+            });
+            let stats = AtomicExecutionStats::default();
+            let cancelled = AtomicBool::new(false);
+            let ctx = ExecContext::new(&db, &txn, &[], &cfg, &stats, &cancelled);
+            let out_buf = Arc::new(ResultBuffer::new());
+            let p = Pipeline::new(
+                "inlj_single_multi_chunk_err",
+                crate::exec::pipeline::BoxedSource::new(SpoolSource::from_batches(vec![
+                    left_batch.clone(),
+                ])),
+                vec![crate::exec::pipeline::BoxedOp::new(make_inlj(
+                    JoinKind::Single,
+                    vec![filter_two_chunks],
+                    Arc::clone(&output_nullable),
+                ))],
+                crate::exec::pipeline::BoxedSink::new(ResultSink::new(Arc::clone(&out_buf))),
+            );
+            let err = execute_pipelines(&[p], &ctx).unwrap_err();
+            assert!(
+                matches!(err, Error::SqlExec(ref msg) if msg.contains("more than one row")),
+                "expected Single >1 match SqlExec error, got {err:?}"
+            );
+            assert!(
+                stats.snapshot().rows_scanned < 50,
+                "Single error must stop immediately upon 2nd match, scanned {}",
+                stats.snapshot().rows_scanned
+            );
+        }
+
+        // 4. Single succeeds when exactly 1 row survives right_filters across multiple chunks.
+        {
+            let filter_only_20 = VecExpr::from_bound(&BoundExpr::Binary {
+                left: Box::new(BoundExpr::ColumnRef {
+                    index: 1,
+                    name: "val".into(),
+                    data_type: DataType::Int64,
+                }),
+                op: BinaryOp::Eq,
+                right: Box::new(BoundExpr::Literal(Value::Int64(20))),
+            });
+            let stats = AtomicExecutionStats::default();
+            let cancelled = AtomicBool::new(false);
+            let ctx = ExecContext::new(&db, &txn, &[], &cfg, &stats, &cancelled);
+            let out_buf = Arc::new(ResultBuffer::new());
+            let p = Pipeline::new(
+                "inlj_single_ok",
+                crate::exec::pipeline::BoxedSource::new(SpoolSource::from_batches(vec![
+                    left_batch,
+                ])),
+                vec![crate::exec::pipeline::BoxedOp::new(make_inlj(
+                    JoinKind::Single,
+                    vec![filter_only_20],
+                    Arc::clone(&output_nullable),
+                ))],
+                crate::exec::pipeline::BoxedSink::new(ResultSink::new(Arc::clone(&out_buf))),
+            );
+            execute_pipelines(&[p], &ctx).unwrap();
+            let mut rows = Vec::new();
+            for b in out_buf.take_batches() {
+                assert_eq!(b.batch.schema(), output_nullable);
+                b.append_rows(&mut rows).unwrap();
+            }
+            assert_eq!(
+                rows,
+                vec![vec![Value::Int64(1), Value::Int64(1), Value::Int64(20)]]
+            );
+        }
+
+        txn.finish_readonly().unwrap();
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn join_build_sinks_and_probe_ops_respect_cancellation() {
+        use std::sync::atomic::Ordering as AtomicOrdering;
+
+        struct CancelAfterOneOp {
+            fired: AtomicBool,
+        }
+        impl VectorizedOp for CancelAfterOneOp {
+            type LocalState = ();
+            fn init_local(&self, _ctx: &ExecContext<'_>) -> Result<()> {
+                Ok(())
+            }
+            fn process(
+                &self,
+                batch: ExecBatch,
+                _local: &mut (),
+                ctx: &ExecContext<'_>,
+                emit: &mut dyn FnMut(ExecBatch) -> Result<bool>,
+            ) -> Result<bool> {
+                if !self.fired.swap(true, AtomicOrdering::Relaxed) {
+                    ctx.cancel();
+                }
+                emit(batch)
+            }
+        }
+
+        let schema = arrow_schema_from_types(&[("k", DataType::Int64, false)]);
+        let combined_schema = arrow_schema_from_types(&[
+            ("lk", DataType::Int64, false),
+            ("rk", DataType::Int64, false),
+        ]);
+        let col0 = VecExpr::from_bound(&BoundExpr::ColumnRef {
+            index: 0,
+            name: "k".into(),
+            data_type: DataType::Int64,
+        });
+        let batch = ExecBatch::new(
+            rows_to_record_batch(&schema, &[vec![Value::Int64(1)], vec![Value::Int64(2)]]).unwrap(),
+        );
+
+        let cfg = ExecutionConfig::default();
+        let stats = AtomicExecutionStats::default();
+
+        // 1. HashJoinBuildSink direct consume / combine / finalize cancellation
+        {
+            let state = Arc::new(HashJoinState::new(
+                Arc::clone(&schema),
+                vec![col0.clone()],
+                vec![false],
+            ));
+            let sink = HashJoinBuildSink::new(Arc::clone(&state));
+            let live_flag = AtomicBool::new(false);
+            let live_ctx = ExecContext::for_test(&[], &cfg, &stats, &live_flag);
+            let cancel_flag = AtomicBool::new(true);
+            let cancel_ctx = ExecContext::for_test(&[], &cfg, &stats, &cancel_flag);
+
+            let mut local = sink.init_local(&live_ctx).unwrap();
+            assert!(matches!(
+                sink.consume(batch.clone(), &mut local, &cancel_ctx),
+                Err(Error::Cancelled)
+            ));
+            sink.consume(batch.clone(), &mut local, &live_ctx).unwrap();
+            assert!(matches!(
+                sink.combine(local, &cancel_ctx),
+                Err(Error::Cancelled)
+            ));
+            assert!(state.staged.lock().unwrap().is_empty());
+            assert!(state.table.get().is_none());
+
+            let mut local2 = sink.init_local(&live_ctx).unwrap();
+            sink.consume(batch.clone(), &mut local2, &live_ctx).unwrap();
+            sink.combine(local2, &live_ctx).unwrap();
+            assert!(!state.staged.lock().unwrap().is_empty());
+            assert!(matches!(sink.finalize(&cancel_ctx), Err(Error::Cancelled)));
+            assert!(state.staged.lock().unwrap().is_empty());
+            assert!(state.table.get().is_none());
+
+            // Direct HashJoinTable::build cancellation
+            assert!(matches!(
+                HashJoinTable::build(
+                    &schema,
+                    vec![batch.batch.clone()],
+                    std::slice::from_ref(&col0),
+                    &[false],
+                    &cancel_ctx,
+                ),
+                Err(Error::Cancelled)
+            ));
+        }
+
+        // 2. NestedLoopJoinBuildSink direct consume / combine / finalize cancellation
+        {
+            let state = Arc::new(NestedLoopJoinState::new(Arc::clone(&schema)));
+            let sink = NestedLoopJoinBuildSink::new(Arc::clone(&state));
+            let live_flag = AtomicBool::new(false);
+            let live_ctx = ExecContext::for_test(&[], &cfg, &stats, &live_flag);
+            let cancel_flag = AtomicBool::new(true);
+            let cancel_ctx = ExecContext::for_test(&[], &cfg, &stats, &cancel_flag);
+
+            let mut local = sink.init_local(&live_ctx).unwrap();
+            assert!(matches!(
+                sink.consume(batch.clone(), &mut local, &cancel_ctx),
+                Err(Error::Cancelled)
+            ));
+            sink.consume(batch.clone(), &mut local, &live_ctx).unwrap();
+            assert!(matches!(
+                sink.combine(local, &cancel_ctx),
+                Err(Error::Cancelled)
+            ));
+            assert!(state.staged.lock().unwrap().is_empty());
+            assert!(state.right_batch.get().is_none());
+
+            let mut local2 = sink.init_local(&live_ctx).unwrap();
+            sink.consume(batch.clone(), &mut local2, &live_ctx).unwrap();
+            sink.combine(local2, &live_ctx).unwrap();
+            assert!(matches!(sink.finalize(&cancel_ctx), Err(Error::Cancelled)));
+            assert!(state.staged.lock().unwrap().is_empty());
+            assert!(state.right_batch.get().is_none());
+        }
+
+        // 3. HashJoinProbeOp, HashJoinTable::probe_fallback_each, and NestedLoopJoinProbeOp
+        {
+            let live_flag = AtomicBool::new(false);
+            let live_ctx = ExecContext::for_test(&[], &cfg, &stats, &live_flag);
+            let cancel_flag = AtomicBool::new(true);
+            let cancel_ctx = ExecContext::for_test(&[], &cfg, &stats, &cancel_flag);
+
+            let hj_state = Arc::new(HashJoinState::new(
+                Arc::clone(&schema),
+                vec![col0.clone()],
+                vec![false],
+            ));
+            let hj_sink = HashJoinBuildSink::new(Arc::clone(&hj_state));
+            let mut local = hj_sink.init_local(&live_ctx).unwrap();
+            hj_sink
+                .consume(batch.clone(), &mut local, &live_ctx)
+                .unwrap();
+            hj_sink.combine(local, &live_ctx).unwrap();
+            hj_sink.finalize(&live_ctx).unwrap();
+
+            let hj_probe = HashJoinProbeOp::new(
+                Arc::clone(&hj_state),
+                JoinKind::Inner,
+                vec![col0.clone()],
+                None,
+                Arc::clone(&combined_schema),
+                Arc::clone(&combined_schema),
+            );
+            assert!(matches!(
+                hj_probe.process(batch.clone(), &mut (), &cancel_ctx, &mut |_| Ok(true)),
+                Err(Error::Cancelled)
+            ));
+
+            let probe_col = col0.eval(&batch.batch, &[]).unwrap();
+            assert!(matches!(
+                hj_state.table().unwrap().probe_fallback_each(
+                    &[probe_col],
+                    0,
+                    &[false],
+                    &cancel_ctx,
+                    |_| Ok(ProbeAction::Continue),
+                ),
+                Err(Error::Cancelled)
+            ));
+
+            let nlj_state = Arc::new(NestedLoopJoinState::new(Arc::clone(&schema)));
+            let nlj_sink = NestedLoopJoinBuildSink::new(Arc::clone(&nlj_state));
+            let mut nlj_local = nlj_sink.init_local(&live_ctx).unwrap();
+            nlj_sink
+                .consume(batch.clone(), &mut nlj_local, &live_ctx)
+                .unwrap();
+            nlj_sink.combine(nlj_local, &live_ctx).unwrap();
+            nlj_sink.finalize(&live_ctx).unwrap();
+
+            let nlj_probe = NestedLoopJoinProbeOp::new(
+                nlj_state,
+                JoinKind::Cross,
+                None,
+                Arc::clone(&combined_schema),
+                Arc::clone(&combined_schema),
+            );
+            assert!(matches!(
+                nlj_probe.process(batch.clone(), &mut (), &cancel_ctx, &mut |_| Ok(true)),
+                Err(Error::Cancelled)
+            ));
+        }
+
+        // 4. execute_pipeline mid-run cancellation on HashJoinBuildSink and NestedLoopJoinBuildSink
+        for workers in [1usize, 2] {
+            let wcfg = ExecutionConfig {
+                worker_threads: workers,
+                ..ExecutionConfig::default()
+            };
+
+            let hj_state = Arc::new(HashJoinState::new(
+                Arc::clone(&schema),
+                vec![col0.clone()],
+                vec![false],
+            ));
+            let hj_cancel = AtomicBool::new(false);
+            let hj_ctx = ExecContext::for_test(&[], &wcfg, &stats, &hj_cancel);
+            let p_hj = Pipeline::new(
+                "hj_mid_cancel",
+                crate::exec::pipeline::BoxedSource::new(SpoolSource::from_batches(vec![
+                    batch.clone(),
+                    batch.clone(),
+                ])),
+                vec![crate::exec::pipeline::BoxedOp::new(CancelAfterOneOp {
+                    fired: AtomicBool::new(false),
+                })],
+                crate::exec::pipeline::BoxedSink::new(HashJoinBuildSink::new(Arc::clone(
+                    &hj_state,
+                ))),
+            );
+            assert!(matches!(
+                crate::exec::pipeline::execute_pipeline(&p_hj, &hj_ctx),
+                Err(Error::Cancelled)
+            ));
+            assert!(hj_state.table.get().is_none());
+
+            let nlj_state = Arc::new(NestedLoopJoinState::new(Arc::clone(&schema)));
+            let nlj_cancel = AtomicBool::new(false);
+            let nlj_ctx = ExecContext::for_test(&[], &wcfg, &stats, &nlj_cancel);
+            let p_nlj = Pipeline::new(
+                "nlj_mid_cancel",
+                crate::exec::pipeline::BoxedSource::new(SpoolSource::from_batches(vec![
+                    batch.clone(),
+                    batch.clone(),
+                ])),
+                vec![crate::exec::pipeline::BoxedOp::new(CancelAfterOneOp {
+                    fired: AtomicBool::new(false),
+                })],
+                crate::exec::pipeline::BoxedSink::new(NestedLoopJoinBuildSink::new(Arc::clone(
+                    &nlj_state,
+                ))),
+            );
+            assert!(matches!(
+                crate::exec::pipeline::execute_pipeline(&p_nlj, &nlj_ctx),
+                Err(Error::Cancelled)
+            ));
+            assert!(nlj_state.right_batch.get().is_none());
+        }
+    }
+
+    #[test]
+    fn join_operators_reject_weighted_zset_batches() {
+        let schema = arrow_schema_from_types(&[("k", DataType::Int64, false)]);
+        let combined_schema = arrow_schema_from_types(&[
+            ("lk", DataType::Int64, false),
+            ("rk", DataType::Int64, false),
+        ]);
+        let col0 = VecExpr::from_bound(&BoundExpr::ColumnRef {
+            index: 0,
+            name: "k".into(),
+            data_type: DataType::Int64,
+        });
+        let unweighted =
+            ExecBatch::new(rows_to_record_batch(&schema, &[vec![Value::Int64(1)]]).unwrap());
+        let weighted = ExecBatch::with_weights(
+            rows_to_record_batch(&schema, &[vec![Value::Int64(1)]]).unwrap(),
+            Int64Array::from(vec![-1i64]),
+        )
+        .unwrap();
+        let empty_weighted = ExecBatch::with_weights(
+            RecordBatch::new_empty(Arc::clone(&schema)),
+            Int64Array::from(Vec::<i64>::new()),
+        )
+        .unwrap();
+
+        let cfg = ExecutionConfig::default();
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let ctx = ExecContext::for_test(&[], &cfg, &stats, &cancelled);
+
+        // 1. HashJoinBuildSink & HashJoinProbeOp
+        let hj_state = Arc::new(HashJoinState::new(
+            Arc::clone(&schema),
+            vec![col0.clone()],
+            vec![false],
+        ));
+        let hj_sink = HashJoinBuildSink::new(Arc::clone(&hj_state));
+        for wb in [&weighted, &empty_weighted] {
+            let mut local = hj_sink.init_local(&ctx).unwrap();
+            assert!(matches!(
+                hj_sink.consume(wb.clone(), &mut local, &ctx),
+                Err(Error::Unsupported(_))
+            ));
+        }
+        let mut local = hj_sink.init_local(&ctx).unwrap();
+        hj_sink
+            .consume(unweighted.clone(), &mut local, &ctx)
+            .unwrap();
+        hj_sink.combine(local, &ctx).unwrap();
+        hj_sink.finalize(&ctx).unwrap();
+
+        let hj_probe = HashJoinProbeOp::new(
+            hj_state,
+            JoinKind::Inner,
+            vec![col0.clone()],
+            None,
+            Arc::clone(&combined_schema),
+            Arc::clone(&combined_schema),
+        );
+        for wb in [&weighted, &empty_weighted] {
+            assert!(matches!(
+                hj_probe.process(wb.clone(), &mut (), &ctx, &mut |_| Ok(true)),
+                Err(Error::Unsupported(_))
+            ));
+        }
+
+        // 2. NestedLoopJoinBuildSink & NestedLoopJoinProbeOp
+        let nlj_state = Arc::new(NestedLoopJoinState::new(Arc::clone(&schema)));
+        let nlj_sink = NestedLoopJoinBuildSink::new(Arc::clone(&nlj_state));
+        for wb in [&weighted, &empty_weighted] {
+            let mut local = nlj_sink.init_local(&ctx).unwrap();
+            assert!(matches!(
+                nlj_sink.consume(wb.clone(), &mut local, &ctx),
+                Err(Error::Unsupported(_))
+            ));
+        }
+        let mut local = nlj_sink.init_local(&ctx).unwrap();
+        nlj_sink.consume(unweighted, &mut local, &ctx).unwrap();
+        nlj_sink.combine(local, &ctx).unwrap();
+        nlj_sink.finalize(&ctx).unwrap();
+
+        let nlj_probe = NestedLoopJoinProbeOp::new(
+            nlj_state,
+            JoinKind::Cross,
+            None,
+            Arc::clone(&combined_schema),
+            Arc::clone(&combined_schema),
+        );
+        for wb in [&weighted, &empty_weighted] {
+            assert!(matches!(
+                nlj_probe.process(wb.clone(), &mut (), &ctx, &mut |_| Ok(true)),
+                Err(Error::Unsupported(_))
+            ));
+        }
+
+        // 3. IndexNestedLoopJoinOp
+        let inlj_op = IndexNestedLoopJoinOp::new(
+            JoinKind::Inner,
+            TableId(1),
+            IndexId(1),
+            vec![DataType::Int64],
+            vec![col0.clone()],
+            vec![0],
+            false,
+            false,
+            Arc::clone(&schema),
+            vec![col0],
+            vec![DataType::Int64],
+            Arc::clone(&schema),
+            vec![],
+            None,
+            Arc::clone(&combined_schema),
+            Arc::clone(&combined_schema),
+        );
+        for wb in [&weighted, &empty_weighted] {
+            assert!(matches!(
+                inlj_op.process(wb.clone(), &mut (), &ctx, &mut |_| Ok(true)),
+                Err(Error::Unsupported(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn join_state_unfinalized_probe_double_finalize_and_poisoned_mutex_return_errors() {
+        let schema = arrow_schema_from_types(&[("k", DataType::Int64, false)]);
+        let combined_schema = arrow_schema_from_types(&[
+            ("lk", DataType::Int64, false),
+            ("rk", DataType::Int64, false),
+        ]);
+        let col0 = VecExpr::from_bound(&BoundExpr::ColumnRef {
+            index: 0,
+            name: "k".into(),
+            data_type: DataType::Int64,
+        });
+        let batch = ExecBatch::new(
+            rows_to_record_batch(&schema, &[vec![Value::Int64(1)], vec![Value::Int64(2)]]).unwrap(),
+        );
+        let empty_batch = ExecBatch::new(RecordBatch::new_empty(Arc::clone(&schema)));
+
+        let cfg = ExecutionConfig::default();
+        let stats = AtomicExecutionStats::default();
+        let live = AtomicBool::new(false);
+        let live_ctx = ExecContext::for_test(&[], &cfg, &stats, &live);
+        let cancelled = AtomicBool::new(true);
+        let cancel_ctx = ExecContext::for_test(&[], &cfg, &stats, &cancelled);
+
+        // 1. HashJoinProbeOp before finalize (and after cancelled build) returns SqlExec instead of panicking.
+        let hj_uninit = Arc::new(HashJoinState::new(
+            Arc::clone(&schema),
+            vec![col0.clone()],
+            vec![false],
+        ));
+        let hj_sink_cancelled = HashJoinBuildSink::new(Arc::clone(&hj_uninit));
+        assert!(matches!(
+            hj_sink_cancelled.finalize(&cancel_ctx),
+            Err(Error::Cancelled)
+        ));
+        let hj_probe_uninit = HashJoinProbeOp::new(
+            Arc::clone(&hj_uninit),
+            JoinKind::Inner,
+            vec![col0.clone()],
+            None,
+            Arc::clone(&combined_schema),
+            Arc::clone(&combined_schema),
+        );
+        for b in [&batch, &empty_batch] {
+            assert!(matches!(
+                hj_probe_uninit.process(b.clone(), &mut (), &live_ctx, &mut |_| Ok(true)),
+                Err(Error::SqlExec(_))
+            ));
+        }
+
+        // 2. HashJoinBuildSink double finalize returns SqlExec instead of silently dropping.
+        let hj_state = Arc::new(HashJoinState::new(
+            Arc::clone(&schema),
+            vec![col0.clone()],
+            vec![false],
+        ));
+        let hj_sink = HashJoinBuildSink::new(Arc::clone(&hj_state));
+        let mut hj_local = hj_sink.init_local(&live_ctx).unwrap();
+        hj_sink
+            .consume(batch.clone(), &mut hj_local, &live_ctx)
+            .unwrap();
+        hj_sink.combine(hj_local, &live_ctx).unwrap();
+        hj_sink.finalize(&live_ctx).unwrap();
+        assert!(matches!(
+            hj_sink.finalize(&live_ctx),
+            Err(Error::SqlExec(_))
+        ));
+
+        // 3. NestedLoopJoinProbeOp before finalize (and after cancelled build) returns SqlExec instead of panicking.
+        let nlj_uninit = Arc::new(NestedLoopJoinState::new(Arc::clone(&schema)));
+        let nlj_sink_cancelled = NestedLoopJoinBuildSink::new(Arc::clone(&nlj_uninit));
+        assert!(matches!(
+            nlj_sink_cancelled.finalize(&cancel_ctx),
+            Err(Error::Cancelled)
+        ));
+        let nlj_probe_uninit = NestedLoopJoinProbeOp::new(
+            Arc::clone(&nlj_uninit),
+            JoinKind::Cross,
+            None,
+            Arc::clone(&combined_schema),
+            Arc::clone(&combined_schema),
+        );
+        for b in [&batch, &empty_batch] {
+            assert!(matches!(
+                nlj_probe_uninit.process(b.clone(), &mut (), &live_ctx, &mut |_| Ok(true)),
+                Err(Error::SqlExec(_))
+            ));
+        }
+
+        // 4. NestedLoopJoinBuildSink double finalize returns SqlExec instead of silently dropping.
+        let nlj_state = Arc::new(NestedLoopJoinState::new(Arc::clone(&schema)));
+        let nlj_sink = NestedLoopJoinBuildSink::new(Arc::clone(&nlj_state));
+        let mut nlj_local = nlj_sink.init_local(&live_ctx).unwrap();
+        nlj_sink
+            .consume(batch.clone(), &mut nlj_local, &live_ctx)
+            .unwrap();
+        nlj_sink.combine(nlj_local, &live_ctx).unwrap();
+        nlj_sink.finalize(&live_ctx).unwrap();
+        assert!(matches!(
+            nlj_sink.finalize(&live_ctx),
+            Err(Error::SqlExec(_))
+        ));
+
+        // 5. Poisoned staging mutex returns SqlExec error instead of panicking.
+        let hj_poisoned = Arc::new(HashJoinState::new(
+            Arc::clone(&schema),
+            vec![col0],
+            vec![false],
+        ));
+        let hj_p_clone = Arc::clone(&hj_poisoned);
+        let _ = std::thread::spawn(move || {
+            let _guard = hj_p_clone.staged.lock().unwrap();
+            panic!("intentional poison");
+        })
+        .join();
+        let hj_poison_sink = HashJoinBuildSink::new(hj_poisoned);
+        assert!(matches!(
+            hj_poison_sink.combine(vec![batch.batch.clone()], &live_ctx),
+            Err(Error::SqlExec(_))
+        ));
+        assert!(matches!(
+            hj_poison_sink.finalize(&live_ctx),
+            Err(Error::SqlExec(_))
+        ));
+
+        let nlj_poisoned = Arc::new(NestedLoopJoinState::new(Arc::clone(&schema)));
+        let nlj_p_clone = Arc::clone(&nlj_poisoned);
+        let _ = std::thread::spawn(move || {
+            let _guard = nlj_p_clone.staged.lock().unwrap();
+            panic!("intentional poison");
+        })
+        .join();
+        let nlj_poison_sink = NestedLoopJoinBuildSink::new(nlj_poisoned);
+        assert!(matches!(
+            nlj_poison_sink.combine(vec![batch.batch], &live_ctx),
+            Err(Error::SqlExec(_))
+        ));
+        assert!(matches!(
+            nlj_poison_sink.finalize(&live_ctx),
+            Err(Error::SqlExec(_))
+        ));
+    }
+
+    #[test]
+    fn join_operators_validate_key_and_inlj_invariants() {
+        let schema = arrow_schema_from_types(&[("k", DataType::Int64, false)]);
+        let combined_schema = arrow_schema_from_types(&[
+            ("lk", DataType::Int64, false),
+            ("rk", DataType::Int64, false),
+        ]);
+        let col0 = VecExpr::from_bound(&BoundExpr::ColumnRef {
+            index: 0,
+            name: "k".into(),
+            data_type: DataType::Int64,
+        });
+        let batch =
+            ExecBatch::new(rows_to_record_batch(&schema, &[vec![Value::Int64(1)]]).unwrap());
+
+        let cfg = ExecutionConfig::default();
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let ctx = ExecContext::for_test(&[], &cfg, &stats, &cancelled);
+
+        // 1. HashJoinBuildSink with right_keys.len() != null_safe.len() returns InvalidSchema.
+        let bad_build_state = Arc::new(HashJoinState::new(
+            Arc::clone(&schema),
+            vec![col0.clone(), col0.clone()],
+            vec![false],
+        ));
+        let bad_build_sink = HashJoinBuildSink::new(Arc::clone(&bad_build_state));
+        assert!(matches!(
+            bad_build_sink.init_local(&ctx),
+            Err(Error::InvalidSchema(_))
+        ));
+        assert!(matches!(
+            bad_build_sink.finalize(&ctx),
+            Err(Error::InvalidSchema(_))
+        ));
+
+        // 2. HashJoinProbeOp with left_keys.len() != state.right_keys.len() returns InvalidSchema (no panic).
+        let good_state = Arc::new(HashJoinState::new(
+            Arc::clone(&schema),
+            vec![col0.clone()],
+            vec![false],
+        ));
+        let good_sink = HashJoinBuildSink::new(Arc::clone(&good_state));
+        let mut local = good_sink.init_local(&ctx).unwrap();
+        good_sink.consume(batch.clone(), &mut local, &ctx).unwrap();
+        good_sink.combine(local, &ctx).unwrap();
+        good_sink.finalize(&ctx).unwrap();
+
+        let bad_probe = HashJoinProbeOp::new(
+            Arc::clone(&good_state),
+            JoinKind::Inner,
+            vec![col0.clone(), col0.clone()],
+            None,
+            Arc::clone(&combined_schema),
+            Arc::clone(&combined_schema),
+        );
+        assert!(matches!(
+            bad_probe.init_local(&ctx),
+            Err(Error::InvalidSchema(_))
+        ));
+        assert!(matches!(
+            bad_probe.process(batch.clone(), &mut (), &ctx, &mut |_| Ok(true)),
+            Err(Error::InvalidSchema(_))
+        ));
+
+        // Also check probe_fallback_each rejects mismatched key counts.
+        let probe_col = col0.eval(&batch.batch, &[]).unwrap();
+        assert!(matches!(
+            good_state.table().unwrap().probe_fallback_each(
+                &[probe_col.clone(), probe_col],
+                0,
+                &[false],
+                &ctx,
+                |_| Ok(ProbeAction::Continue),
+            ),
+            Err(Error::InvalidSchema(_))
+        ));
+
+        // 3. IndexNestedLoopJoinOp rejects JoinKind::Mark { is_in: true } with Unsupported.
+        let mark_in_op = IndexNestedLoopJoinOp::new(
+            JoinKind::Mark { is_in: true },
+            TableId(1),
+            IndexId(1),
+            vec![DataType::Int64],
+            vec![col0.clone()],
+            vec![0],
+            false,
+            false,
+            Arc::clone(&schema),
+            vec![col0.clone()],
+            vec![DataType::Int64],
+            Arc::clone(&schema),
+            vec![],
+            None,
+            Arc::clone(&combined_schema),
+            Arc::clone(&combined_schema),
+        );
+        assert!(matches!(
+            mark_in_op.init_local(&ctx),
+            Err(Error::Unsupported(_))
+        ));
+        assert!(matches!(
+            mark_in_op.process(batch.clone(), &mut (), &ctx, &mut |_| Ok(true)),
+            Err(Error::Unsupported(_))
+        ));
+
+        // 4. IndexNestedLoopJoinOp rejects empty key_col_types with InvalidSchema.
+        let empty_keys_op = IndexNestedLoopJoinOp::new(
+            JoinKind::Inner,
+            TableId(1),
+            IndexId(1),
+            vec![],
+            vec![],
+            vec![0],
+            false,
+            false,
+            Arc::clone(&schema),
+            vec![col0.clone()],
+            vec![DataType::Int64],
+            Arc::clone(&schema),
+            vec![],
+            None,
+            Arc::clone(&combined_schema),
+            Arc::clone(&combined_schema),
+        );
+        assert!(matches!(
+            empty_keys_op.init_local(&ctx),
+            Err(Error::InvalidSchema(_))
+        ));
+        assert!(matches!(
+            empty_keys_op.process(batch.clone(), &mut (), &ctx, &mut |_| Ok(true)),
+            Err(Error::InvalidSchema(_))
+        ));
+
+        // 5. IndexNestedLoopJoinOp rejects mismatched key_col_types / probe_exprs with InvalidSchema.
+        let mismatched_probe_op = IndexNestedLoopJoinOp::new(
+            JoinKind::Inner,
+            TableId(1),
+            IndexId(1),
+            vec![DataType::Int64, DataType::Int64],
+            vec![col0.clone()],
+            vec![0],
+            false,
+            false,
+            Arc::clone(&schema),
+            vec![col0.clone()],
+            vec![DataType::Int64],
+            Arc::clone(&schema),
+            vec![],
+            None,
+            Arc::clone(&combined_schema),
+            Arc::clone(&combined_schema),
+        );
+        assert!(matches!(
+            mismatched_probe_op.init_local(&ctx),
+            Err(Error::InvalidSchema(_))
+        ));
+        assert!(matches!(
+            mismatched_probe_op.process(batch.clone(), &mut (), &ctx, &mut |_| Ok(true)),
+            Err(Error::InvalidSchema(_))
+        ));
+
+        // 6. IndexNestedLoopJoinOp rejects mismatched right_widen_exprs / right_output_types with InvalidSchema.
+        let mismatched_widen_op = IndexNestedLoopJoinOp::new(
+            JoinKind::Inner,
+            TableId(1),
+            IndexId(1),
+            vec![DataType::Int64],
+            vec![col0.clone()],
+            vec![0],
+            false,
+            false,
+            Arc::clone(&schema),
+            vec![col0],
+            vec![DataType::Int64, DataType::Int64],
+            Arc::clone(&schema),
+            vec![],
+            None,
+            Arc::clone(&combined_schema),
+            Arc::clone(&combined_schema),
+        );
+        assert!(matches!(
+            mismatched_widen_op.init_local(&ctx),
+            Err(Error::InvalidSchema(_))
+        ));
+        assert!(matches!(
+            mismatched_widen_op.process(batch, &mut (), &ctx, &mut |_| Ok(true)),
+            Err(Error::InvalidSchema(_))
+        ));
+    }
+
+    #[test]
+    fn hash_join_numeric_total_cmp_signed_zero_nan_u64_max_and_cross_single_errors() {
+        let cfg = ExecutionConfig::default();
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let ctx = ExecContext::for_test(&[], &cfg, &stats, &cancelled);
+
+        // 1. Cross-numeric float/int total_cmp edge cases verified against `sql_compare`:
+        //    - `-0.0` vs `+0.0` must NOT match (and `UInt64(0)` matches `+0.0` but NOT `-0.0`)
+        //    - `Float32(NaN)` vs `Float64(NaN)` matches iff `sql_compare == Equal`
+        //    - `-NaN` vs `+NaN` must NOT match
+        //    - `u64::MAX` vs `u64::MAX as f64` (`2^64`) must NOT falsely match
+        assert_ne!(
+            sql_compare(&Value::Float64(-0.0), &Value::Float64(0.0)).unwrap(),
+            Some(Ordering::Equal)
+        );
+        assert_ne!(
+            sql_compare(&Value::UInt64(0), &Value::Float64(-0.0)).unwrap(),
+            Some(Ordering::Equal)
+        );
+        assert_eq!(
+            sql_compare(&Value::UInt64(0), &Value::Float64(0.0)).unwrap(),
+            Some(Ordering::Equal)
+        );
+        assert_eq!(
+            sql_compare(&Value::Float32(f32::NAN), &Value::Float64(f64::NAN)).unwrap(),
+            Some(Ordering::Equal)
+        );
+        assert_ne!(
+            sql_compare(&Value::Float32(-f32::NAN), &Value::Float64(f64::NAN)).unwrap(),
+            Some(Ordering::Equal)
+        );
+        assert_eq!(
+            sql_compare(&Value::Float32(-f32::NAN), &Value::Float64(-f64::NAN)).unwrap(),
+            Some(Ordering::Equal)
+        );
+        assert_ne!(
+            sql_compare(&Value::UInt64(u64::MAX), &Value::Float64(u64::MAX as f64)).unwrap(),
+            Some(Ordering::Equal)
+        );
+
+        // 1a. Float32 left vs Float64 right: -0.0, +0.0, -NaN, +NaN
+        {
+            let l_schema = arrow_schema_from_types(&[
+                ("lid", DataType::Int64, false),
+                ("lk", DataType::Float32, true),
+            ]);
+            let r_schema = arrow_schema_from_types(&[
+                ("rid", DataType::Int64, false),
+                ("rk", DataType::Float64, true),
+            ]);
+            let combined = arrow_schema_from_types(&[
+                ("lid", DataType::Int64, false),
+                ("lk", DataType::Float32, true),
+                ("rid", DataType::Int64, false),
+                ("rk", DataType::Float64, true),
+            ]);
+            let left_rows = vec![
+                vec![Value::Int64(1), Value::Float32(-0.0)],
+                vec![Value::Int64(2), Value::Float32(0.0)],
+                vec![Value::Int64(3), Value::Float32(f32::NAN)],
+                vec![Value::Int64(4), Value::Float32(-f32::NAN)],
+            ];
+            let right_rows = vec![
+                vec![Value::Int64(10), Value::Float64(0.0)],
+                vec![Value::Int64(20), Value::Float64(-0.0)],
+                vec![Value::Int64(30), Value::Float64(f64::NAN)],
+                vec![Value::Int64(40), Value::Float64(-f64::NAN)],
+            ];
+            let state = Arc::new(HashJoinState::new(
+                Arc::clone(&r_schema),
+                vec![VecExpr::Column {
+                    index: 1,
+                    name: "rk".into(),
+                    data_type: DataType::Float64,
+                }],
+                vec![false],
+            ));
+            let p_b = Pipeline::new(
+                "f32_f64_build",
+                crate::exec::pipeline::BoxedSource::new(SpoolSource::from_batches(vec![
+                    ExecBatch::new(rows_to_record_batch(&r_schema, &right_rows).unwrap()),
+                ])),
+                vec![],
+                crate::exec::pipeline::BoxedSink::new(HashJoinBuildSink::new(Arc::clone(&state))),
+            );
+            let out_buf = Arc::new(ResultBuffer::new());
+            let p_p = Pipeline::new(
+                "f32_f64_probe",
+                crate::exec::pipeline::BoxedSource::new(SpoolSource::from_batches(vec![
+                    ExecBatch::new(rows_to_record_batch(&l_schema, &left_rows).unwrap()),
+                ])),
+                vec![crate::exec::pipeline::BoxedOp::new(HashJoinProbeOp::new(
+                    state,
+                    JoinKind::Inner,
+                    vec![VecExpr::Column {
+                        index: 1,
+                        name: "lk".into(),
+                        data_type: DataType::Float32,
+                    }],
+                    None,
+                    Arc::clone(&combined),
+                    Arc::clone(&combined),
+                ))],
+                crate::exec::pipeline::BoxedSink::new(ResultSink::new(Arc::clone(&out_buf))),
+            );
+            execute_pipelines(&[p_b, p_p], &ctx).unwrap();
+            let mut got = Vec::new();
+            for b in out_buf.take_batches() {
+                b.append_rows(&mut got).unwrap();
+            }
+            let pairs: Vec<(i64, i64)> = got
+                .iter()
+                .map(|r| match (&r[0], &r[2]) {
+                    (Value::Int64(l), Value::Int64(ri)) => (*l, *ri),
+                    _ => unreachable!(),
+                })
+                .collect();
+            // Exact total_cmp matches: (-0.0 == -0.0), (+0.0 == +0.0), (+NaN == +NaN), (-NaN == -NaN).
+            assert_eq!(pairs, vec![(1, 20), (2, 10), (3, 30), (4, 40)]);
+        }
+
+        // 1b. UInt64 left vs Float64 right: 0 vs -0.0/+0.0, u64::MAX vs u64::MAX as f64, 2^53 vs 2^53+1
+        {
+            let l_schema = arrow_schema_from_types(&[
+                ("lid", DataType::Int64, false),
+                ("lk", DataType::UInt64, true),
+            ]);
+            let r_schema = arrow_schema_from_types(&[
+                ("rid", DataType::Int64, false),
+                ("rk", DataType::Float64, true),
+            ]);
+            let combined = arrow_schema_from_types(&[
+                ("lid", DataType::Int64, false),
+                ("lk", DataType::UInt64, true),
+                ("rid", DataType::Int64, false),
+                ("rk", DataType::Float64, true),
+            ]);
+            let exact_pow53 = 1u64 << 53;
+            let left_rows = vec![
+                vec![Value::Int64(1), Value::UInt64(0)],
+                vec![Value::Int64(2), Value::UInt64(u64::MAX)],
+                vec![Value::Int64(3), Value::UInt64(exact_pow53)],
+                vec![Value::Int64(4), Value::UInt64(exact_pow53 + 1)],
+            ];
+            let right_rows = vec![
+                vec![Value::Int64(10), Value::Float64(-0.0)],
+                vec![Value::Int64(11), Value::Float64(0.0)],
+                vec![Value::Int64(20), Value::Float64(u64::MAX as f64)],
+                vec![Value::Int64(30), Value::Float64(exact_pow53 as f64)],
+            ];
+            let state = Arc::new(HashJoinState::new(
+                Arc::clone(&r_schema),
+                vec![VecExpr::Column {
+                    index: 1,
+                    name: "rk".into(),
+                    data_type: DataType::Float64,
+                }],
+                vec![false],
+            ));
+            let p_b = Pipeline::new(
+                "u64_f64_build",
+                crate::exec::pipeline::BoxedSource::new(SpoolSource::from_batches(vec![
+                    ExecBatch::new(rows_to_record_batch(&r_schema, &right_rows).unwrap()),
+                ])),
+                vec![],
+                crate::exec::pipeline::BoxedSink::new(HashJoinBuildSink::new(Arc::clone(&state))),
+            );
+            let out_buf = Arc::new(ResultBuffer::new());
+            let p_p = Pipeline::new(
+                "u64_f64_probe",
+                crate::exec::pipeline::BoxedSource::new(SpoolSource::from_batches(vec![
+                    ExecBatch::new(rows_to_record_batch(&l_schema, &left_rows).unwrap()),
+                ])),
+                vec![crate::exec::pipeline::BoxedOp::new(HashJoinProbeOp::new(
+                    state,
+                    JoinKind::Inner,
+                    vec![VecExpr::Column {
+                        index: 1,
+                        name: "lk".into(),
+                        data_type: DataType::UInt64,
+                    }],
+                    None,
+                    Arc::clone(&combined),
+                    Arc::clone(&combined),
+                ))],
+                crate::exec::pipeline::BoxedSink::new(ResultSink::new(Arc::clone(&out_buf))),
+            );
+            execute_pipelines(&[p_b, p_p], &ctx).unwrap();
+            let mut got = Vec::new();
+            for b in out_buf.take_batches() {
+                b.append_rows(&mut got).unwrap();
+            }
+            assert_eq!(
+                got,
+                vec![
+                    vec![
+                        Value::Int64(1),
+                        Value::UInt64(0),
+                        Value::Int64(11),
+                        Value::Float64(0.0),
+                    ],
+                    vec![
+                        Value::Int64(3),
+                        Value::UInt64(exact_pow53),
+                        Value::Int64(30),
+                        Value::Float64(exact_pow53 as f64),
+                    ],
+                ]
+            );
+        }
+
+        // 2. Cross join exact rows on both HashJoin (0 keys) and NestedLoopJoin
+        {
+            let l_schema = arrow_schema_from_types(&[("lk", DataType::Int64, true)]);
+            let r_schema = arrow_schema_from_types(&[("rk", DataType::VarChar, true)]);
+            let combined = arrow_schema_from_types(&[
+                ("lk", DataType::Int64, true),
+                ("rk", DataType::VarChar, true),
+            ]);
+            let l_batch = ExecBatch::new(
+                rows_to_record_batch(&l_schema, &[vec![Value::Int64(1)], vec![Value::Null]])
+                    .unwrap(),
+            );
+            let r_batch = ExecBatch::new(
+                rows_to_record_batch(
+                    &r_schema,
+                    &[vec![Value::VarChar("x".into())], vec![Value::Null]],
+                )
+                .unwrap(),
+            );
+            let expected_cross = vec![
+                vec![Value::Int64(1), Value::VarChar("x".into())],
+                vec![Value::Int64(1), Value::Null],
+                vec![Value::Null, Value::VarChar("x".into())],
+                vec![Value::Null, Value::Null],
+            ];
+
+            // HashJoin Cross (0 equi keys)
+            let hj_state = Arc::new(HashJoinState::new(Arc::clone(&r_schema), vec![], vec![]));
+            let p_hb = Pipeline::new(
+                "hj_cross_b",
+                crate::exec::pipeline::BoxedSource::new(SpoolSource::from_batches(vec![
+                    r_batch.clone(),
+                ])),
+                vec![],
+                crate::exec::pipeline::BoxedSink::new(HashJoinBuildSink::new(Arc::clone(
+                    &hj_state,
+                ))),
+            );
+            let hj_buf = Arc::new(ResultBuffer::new());
+            let p_hp = Pipeline::new(
+                "hj_cross_p",
+                crate::exec::pipeline::BoxedSource::new(SpoolSource::from_batches(vec![
+                    l_batch.clone(),
+                ])),
+                vec![crate::exec::pipeline::BoxedOp::new(HashJoinProbeOp::new(
+                    hj_state,
+                    JoinKind::Cross,
+                    vec![],
+                    None,
+                    Arc::clone(&combined),
+                    Arc::clone(&combined),
+                ))],
+                crate::exec::pipeline::BoxedSink::new(ResultSink::new(Arc::clone(&hj_buf))),
+            );
+            execute_pipelines(&[p_hb, p_hp], &ctx).unwrap();
+            let mut hj_rows = Vec::new();
+            for b in hj_buf.take_batches() {
+                b.append_rows(&mut hj_rows).unwrap();
+            }
+            assert_eq!(hj_rows, expected_cross);
+
+            // NestedLoopJoin Cross
+            let nlj_state = Arc::new(NestedLoopJoinState::new(Arc::clone(&r_schema)));
+            let p_nb = Pipeline::new(
+                "nlj_cross_b",
+                crate::exec::pipeline::BoxedSource::new(SpoolSource::from_batches(vec![r_batch])),
+                vec![],
+                crate::exec::pipeline::BoxedSink::new(NestedLoopJoinBuildSink::new(Arc::clone(
+                    &nlj_state,
+                ))),
+            );
+            let nlj_buf = Arc::new(ResultBuffer::new());
+            let p_np = Pipeline::new(
+                "nlj_cross_p",
+                crate::exec::pipeline::BoxedSource::new(SpoolSource::from_batches(vec![l_batch])),
+                vec![crate::exec::pipeline::BoxedOp::new(
+                    NestedLoopJoinProbeOp::new(
+                        nlj_state,
+                        JoinKind::Cross,
+                        None,
+                        Arc::clone(&combined),
+                        Arc::clone(&combined),
+                    ),
+                )],
+                crate::exec::pipeline::BoxedSink::new(ResultSink::new(Arc::clone(&nlj_buf))),
+            );
+            execute_pipelines(&[p_nb, p_np], &ctx).unwrap();
+            let mut nlj_rows = Vec::new();
+            for b in nlj_buf.take_batches() {
+                b.append_rows(&mut nlj_rows).unwrap();
+            }
+            assert_eq!(nlj_rows, expected_cross);
+        }
+
+        // 3. Single > 1 match error on BOTH HashJoin and NestedLoopJoin (with and without residual)
+        {
+            let l_schema = arrow_schema_from_types(&[("lk", DataType::Int64, false)]);
+            let r_schema = arrow_schema_from_types(&[
+                ("rk", DataType::Int64, false),
+                ("rv", DataType::Int64, false),
+            ]);
+            let combined = arrow_schema_from_types(&[
+                ("lk", DataType::Int64, false),
+                ("rk", DataType::Int64, true),
+                ("rv", DataType::Int64, true),
+            ]);
+            let l_batch =
+                ExecBatch::new(rows_to_record_batch(&l_schema, &[vec![Value::Int64(1)]]).unwrap());
+            let r_batch = ExecBatch::new(
+                rows_to_record_batch(
+                    &r_schema,
+                    &[
+                        vec![Value::Int64(1), Value::Int64(10)],
+                        vec![Value::Int64(1), Value::Int64(20)],
+                    ],
+                )
+                .unwrap(),
+            );
+            let residual_gt_0 = VecExpr::Binary {
+                left: Box::new(VecExpr::Column {
+                    index: 2,
+                    name: "rv".into(),
+                    data_type: DataType::Int64,
+                }),
+                op: BinaryOp::Gt,
+                right: Box::new(VecExpr::Literal(Value::Int64(0))),
+            };
+            let eq_on = VecExpr::Binary {
+                left: Box::new(VecExpr::Column {
+                    index: 0,
+                    name: "lk".into(),
+                    data_type: DataType::Int64,
+                }),
+                op: BinaryOp::Eq,
+                right: Box::new(VecExpr::Column {
+                    index: 1,
+                    name: "rk".into(),
+                    data_type: DataType::Int64,
+                }),
+            };
+
+            // HashJoin Single (>1 match without residual and with residual)
+            for residual in [None, Some(residual_gt_0.clone())] {
+                let hj_state = Arc::new(HashJoinState::new(
+                    Arc::clone(&r_schema),
+                    vec![VecExpr::Column {
+                        index: 0,
+                        name: "rk".into(),
+                        data_type: DataType::Int64,
+                    }],
+                    vec![false],
+                ));
+                let p_b = Pipeline::new(
+                    "hj_single_err_b",
+                    crate::exec::pipeline::BoxedSource::new(SpoolSource::from_batches(vec![
+                        r_batch.clone(),
+                    ])),
+                    vec![],
+                    crate::exec::pipeline::BoxedSink::new(HashJoinBuildSink::new(Arc::clone(
+                        &hj_state,
+                    ))),
+                );
+                let p_p = Pipeline::new(
+                    "hj_single_err_p",
+                    crate::exec::pipeline::BoxedSource::new(SpoolSource::from_batches(vec![
+                        l_batch.clone(),
+                    ])),
+                    vec![crate::exec::pipeline::BoxedOp::new(HashJoinProbeOp::new(
+                        hj_state,
+                        JoinKind::Single,
+                        vec![VecExpr::Column {
+                            index: 0,
+                            name: "lk".into(),
+                            data_type: DataType::Int64,
+                        }],
+                        residual,
+                        Arc::clone(&combined),
+                        Arc::clone(&combined),
+                    ))],
+                    crate::exec::pipeline::BoxedSink::new(ResultSink::new(Arc::new(
+                        ResultBuffer::new(),
+                    ))),
+                );
+                let err = execute_pipelines(&[p_b, p_p], &ctx).unwrap_err();
+                assert!(
+                    matches!(err, Error::SqlExec(ref m) if m.contains("more than one row")),
+                    "expected HashJoin Single >1 match error, got {err:?}"
+                );
+            }
+
+            // NestedLoopJoin Single (>1 match without ON and with ON)
+            for on_expr in [None, Some(eq_on)] {
+                let nlj_state = Arc::new(NestedLoopJoinState::new(Arc::clone(&r_schema)));
+                let p_b = Pipeline::new(
+                    "nlj_single_err_b",
+                    crate::exec::pipeline::BoxedSource::new(SpoolSource::from_batches(vec![
+                        r_batch.clone(),
+                    ])),
+                    vec![],
+                    crate::exec::pipeline::BoxedSink::new(NestedLoopJoinBuildSink::new(
+                        Arc::clone(&nlj_state),
+                    )),
+                );
+                let p_p = Pipeline::new(
+                    "nlj_single_err_p",
+                    crate::exec::pipeline::BoxedSource::new(SpoolSource::from_batches(vec![
+                        l_batch.clone(),
+                    ])),
+                    vec![crate::exec::pipeline::BoxedOp::new(
+                        NestedLoopJoinProbeOp::new(
+                            nlj_state,
+                            JoinKind::Single,
+                            on_expr,
+                            Arc::clone(&combined),
+                            Arc::clone(&combined),
+                        ),
+                    )],
+                    crate::exec::pipeline::BoxedSink::new(ResultSink::new(Arc::new(
+                        ResultBuffer::new(),
+                    ))),
+                );
+                let err = execute_pipelines(&[p_b, p_p], &ctx).unwrap_err();
+                assert!(
+                    matches!(err, Error::SqlExec(ref m) if m.contains("more than one row")),
+                    "expected NestedLoopJoin Single >1 match error, got {err:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn hash_join_timestamp_varchar_cross_family_fallback_and_empty_mark_in_null() {
+        use crate::sql::types::parse_timestamp_micros;
+
+        let cfg = ExecutionConfig::default();
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let ctx = ExecContext::for_test(&[], &cfg, &stats, &cancelled);
+
+        // 1. Timestamp vs VarChar cross-family join exercising `HashJoinTable::probe_fallback_each`.
+        let ts1 = parse_timestamp_micros("2024-01-02 03:04:05").unwrap();
+        let ts2 = parse_timestamp_micros("2025-06-07 08:09:10").unwrap();
+        let l_schema = arrow_schema_from_types(&[("ls", DataType::VarChar, true)]);
+        let r_schema = arrow_schema_from_types(&[
+            ("rt", DataType::Timestamp, true),
+            ("tag", DataType::VarChar, true),
+        ]);
+        let combined = arrow_schema_from_types(&[
+            ("ls", DataType::VarChar, true),
+            ("rt", DataType::Timestamp, true),
+            ("tag", DataType::VarChar, true),
+        ]);
+        let l_batch = ExecBatch::new(
+            rows_to_record_batch(
+                &l_schema,
+                &[
+                    vec![Value::VarChar("2024-01-02 03:04:05".into())],
+                    vec![Value::VarChar("1999-12-31 23:59:59".into())],
+                    vec![Value::Null],
+                ],
+            )
+            .unwrap(),
+        );
+        let r_batch = ExecBatch::new(
+            rows_to_record_batch(
+                &r_schema,
+                &[
+                    vec![Value::Timestamp(ts1), Value::VarChar("hit".into())],
+                    vec![Value::Timestamp(ts2), Value::VarChar("miss".into())],
+                    vec![Value::Null, Value::VarChar("nil".into())],
+                ],
+            )
+            .unwrap(),
+        );
+        let lk = vec![VecExpr::Column {
+            index: 0,
+            name: "ls".into(),
+            data_type: DataType::VarChar,
+        }];
+        let rk = vec![VecExpr::Column {
+            index: 0,
+            name: "rt".into(),
+            data_type: DataType::Timestamp,
+        }];
+
+        for (null_safe, expected_inner) in [
+            (
+                false,
+                vec![vec![
+                    Value::VarChar("2024-01-02 03:04:05".into()),
+                    Value::Timestamp(ts1),
+                    Value::VarChar("hit".into()),
+                ]],
+            ),
+            (
+                true,
+                vec![
+                    vec![
+                        Value::VarChar("2024-01-02 03:04:05".into()),
+                        Value::Timestamp(ts1),
+                        Value::VarChar("hit".into()),
+                    ],
+                    vec![Value::Null, Value::Null, Value::VarChar("nil".into())],
+                ],
+            ),
+        ] {
+            let state = Arc::new(HashJoinState::new(
+                Arc::clone(&r_schema),
+                rk.clone(),
+                vec![null_safe],
+            ));
+            let p_b = Pipeline::new(
+                "ts_vc_build",
+                crate::exec::pipeline::BoxedSource::new(SpoolSource::from_batches(vec![
+                    r_batch.clone(),
+                ])),
+                vec![],
+                crate::exec::pipeline::BoxedSink::new(HashJoinBuildSink::new(Arc::clone(&state))),
+            );
+            let out_buf = Arc::new(ResultBuffer::new());
+            let p_p = Pipeline::new(
+                "ts_vc_probe",
+                crate::exec::pipeline::BoxedSource::new(SpoolSource::from_batches(vec![
+                    l_batch.clone(),
+                ])),
+                vec![crate::exec::pipeline::BoxedOp::new(HashJoinProbeOp::new(
+                    Arc::clone(&state),
+                    JoinKind::Inner,
+                    lk.clone(),
+                    None,
+                    Arc::clone(&combined),
+                    Arc::clone(&combined),
+                ))],
+                crate::exec::pipeline::BoxedSink::new(ResultSink::new(Arc::clone(&out_buf))),
+            );
+            execute_pipelines(&[p_b, p_p], &ctx).unwrap();
+            // Confirm families are indeed incompatible so `probe_fallback_each` was taken.
+            assert!(
+                !state
+                    .table()
+                    .unwrap()
+                    .has_compatible_families(&[Some(KeyFamily::Other(DataType::VarChar))])
+            );
+            let mut got = Vec::new();
+            for b in out_buf.take_batches() {
+                b.append_rows(&mut got).unwrap();
+            }
+            assert_eq!(got, expected_inner);
+        }
+
+        // Also test Left join on Timestamp(probe) vs VarChar(build).
+        {
+            let rev_combined = arrow_schema_from_types(&[
+                ("rt", DataType::Timestamp, true),
+                ("tag", DataType::VarChar, true),
+                ("ls", DataType::VarChar, true),
+            ]);
+            let state = Arc::new(HashJoinState::new(
+                Arc::clone(&l_schema),
+                lk.clone(),
+                vec![false],
+            ));
+            let p_b = Pipeline::new(
+                "vc_ts_build",
+                crate::exec::pipeline::BoxedSource::new(SpoolSource::from_batches(vec![l_batch])),
+                vec![],
+                crate::exec::pipeline::BoxedSink::new(HashJoinBuildSink::new(Arc::clone(&state))),
+            );
+            let out_buf = Arc::new(ResultBuffer::new());
+            let p_p = Pipeline::new(
+                "vc_ts_probe",
+                crate::exec::pipeline::BoxedSource::new(SpoolSource::from_batches(vec![r_batch])),
+                vec![crate::exec::pipeline::BoxedOp::new(HashJoinProbeOp::new(
+                    state,
+                    JoinKind::Left,
+                    rk,
+                    None,
+                    Arc::clone(&rev_combined),
+                    Arc::clone(&rev_combined),
+                ))],
+                crate::exec::pipeline::BoxedSink::new(ResultSink::new(Arc::clone(&out_buf))),
+            );
+            execute_pipelines(&[p_b, p_p], &ctx).unwrap();
+            let mut got = Vec::new();
+            for b in out_buf.take_batches() {
+                b.append_rows(&mut got).unwrap();
+            }
+            assert_eq!(
+                got,
+                vec![
+                    vec![
+                        Value::Timestamp(ts1),
+                        Value::VarChar("hit".into()),
+                        Value::VarChar("2024-01-02 03:04:05".into()),
+                    ],
+                    vec![
+                        Value::Timestamp(ts2),
+                        Value::VarChar("miss".into()),
+                        Value::Null
+                    ],
+                    vec![Value::Null, Value::VarChar("nil".into()), Value::Null],
+                ]
+            );
+        }
+
+        // 2. Mark { is_in: true } on EMPTY build side with a NULL left key -> must return `Some(false)`, NOT `NULL`!
+        {
+            let ml_schema = arrow_schema_from_types(&[("lk", DataType::Int64, true)]);
+            let mr_schema = arrow_schema_from_types(&[("rk", DataType::Int64, true)]);
+            let m_combined = arrow_schema_from_types(&[
+                ("lk", DataType::Int64, true),
+                ("rk", DataType::Int64, true),
+            ]);
+            let m_out = arrow_schema_from_types(&[
+                ("lk", DataType::Int64, true),
+                ("mark", DataType::Bool, true),
+            ]);
+            let ml_batch = ExecBatch::new(
+                rows_to_record_batch(&ml_schema, &[vec![Value::Int64(1)], vec![Value::Null]])
+                    .unwrap(),
+            );
+            let eq_on = VecExpr::Binary {
+                left: Box::new(VecExpr::Column {
+                    index: 0,
+                    name: "lk".into(),
+                    data_type: DataType::Int64,
+                }),
+                op: BinaryOp::Eq,
+                right: Box::new(VecExpr::Column {
+                    index: 1,
+                    name: "rk".into(),
+                    data_type: DataType::Int64,
+                }),
+            };
+            let expected = vec![
+                vec![Value::Int64(1), Value::Bool(false)],
+                vec![Value::Null, Value::Bool(false)],
+            ];
+
+            // NestedLoopJoin empty right
+            let nlj_state = Arc::new(NestedLoopJoinState::new(Arc::clone(&mr_schema)));
+            let p_nb = Pipeline::new(
+                "empty_mark_in_nlj_b",
+                crate::exec::pipeline::BoxedSource::new(SpoolSource::from_batches(vec![])),
+                vec![],
+                crate::exec::pipeline::BoxedSink::new(NestedLoopJoinBuildSink::new(Arc::clone(
+                    &nlj_state,
+                ))),
+            );
+            let nlj_buf = Arc::new(ResultBuffer::new());
+            let p_np = Pipeline::new(
+                "empty_mark_in_nlj_p",
+                crate::exec::pipeline::BoxedSource::new(SpoolSource::from_batches(vec![
+                    ml_batch.clone(),
+                ])),
+                vec![crate::exec::pipeline::BoxedOp::new(
+                    NestedLoopJoinProbeOp::new(
+                        nlj_state,
+                        JoinKind::Mark { is_in: true },
+                        Some(eq_on.clone()),
+                        Arc::clone(&m_combined),
+                        Arc::clone(&m_out),
+                    ),
+                )],
+                crate::exec::pipeline::BoxedSink::new(ResultSink::new(Arc::clone(&nlj_buf))),
+            );
+            execute_pipelines(&[p_nb, p_np], &ctx).unwrap();
+            let mut nlj_rows = Vec::new();
+            for b in nlj_buf.take_batches() {
+                b.append_rows(&mut nlj_rows).unwrap();
+            }
+            assert_eq!(nlj_rows, expected);
+
+            // HashJoin empty right (both without and with residual_on)
+            for residual in [None, Some(eq_on)] {
+                let hj_state = Arc::new(HashJoinState::new(
+                    Arc::clone(&mr_schema),
+                    vec![VecExpr::Column {
+                        index: 0,
+                        name: "rk".into(),
+                        data_type: DataType::Int64,
+                    }],
+                    vec![false],
+                ));
+                let p_hb = Pipeline::new(
+                    "empty_mark_in_hj_b",
+                    crate::exec::pipeline::BoxedSource::new(SpoolSource::from_batches(vec![])),
+                    vec![],
+                    crate::exec::pipeline::BoxedSink::new(HashJoinBuildSink::new(Arc::clone(
+                        &hj_state,
+                    ))),
+                );
+                let hj_buf = Arc::new(ResultBuffer::new());
+                let p_hp = Pipeline::new(
+                    "empty_mark_in_hj_p",
+                    crate::exec::pipeline::BoxedSource::new(SpoolSource::from_batches(vec![
+                        ml_batch.clone(),
+                    ])),
+                    vec![crate::exec::pipeline::BoxedOp::new(HashJoinProbeOp::new(
+                        hj_state,
+                        JoinKind::Mark { is_in: true },
+                        vec![VecExpr::Column {
+                            index: 0,
+                            name: "lk".into(),
+                            data_type: DataType::Int64,
+                        }],
+                        residual,
+                        Arc::clone(&m_combined),
+                        Arc::clone(&m_out),
+                    ))],
+                    crate::exec::pipeline::BoxedSink::new(ResultSink::new(Arc::clone(&hj_buf))),
+                );
+                execute_pipelines(&[p_hb, p_hp], &ctx).unwrap();
+                let mut hj_rows = Vec::new();
+                for b in hj_buf.take_batches() {
+                    b.append_rows(&mut hj_rows).unwrap();
+                }
+                assert_eq!(hj_rows, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn hash_join_parallel_workers_match_single_thread_across_join_kinds() {
+        use crate::types::OrdValue;
+
+        let l_schema = arrow_schema_from_types(&[
+            ("lid", DataType::Int64, false),
+            ("lk", DataType::Int64, true),
+        ]);
+        let r_schema = arrow_schema_from_types(&[
+            ("rid", DataType::Int64, false),
+            ("rk", DataType::Int64, true),
+        ]);
+        let combined = arrow_schema_from_types(&[
+            ("lid", DataType::Int64, false),
+            ("lk", DataType::Int64, true),
+            ("rid", DataType::Int64, true),
+            ("rk", DataType::Int64, true),
+        ]);
+        let mark_schema = arrow_schema_from_types(&[
+            ("lid", DataType::Int64, false),
+            ("lk", DataType::Int64, true),
+            ("mark", DataType::Bool, true),
+        ]);
+
+        // 8 probe morsels (64 rows with hits, misses, NULLs) and 4 build morsels (20 rows with dupes + NULL).
+        let left_batches: Vec<ExecBatch> = (0..8i64)
+            .map(|m| {
+                let rows: Vec<Vec<Value>> = (0..8i64)
+                    .map(|j| {
+                        let lid = m * 8 + j;
+                        let lk = if lid % 11 == 0 {
+                            Value::Null
+                        } else {
+                            Value::Int64(lid % 12)
+                        };
+                        vec![Value::Int64(lid), lk]
+                    })
+                    .collect();
+                ExecBatch::new(rows_to_record_batch(&l_schema, &rows).unwrap())
+            })
+            .collect();
+
+        let right_batches_dup: Vec<ExecBatch> = (0..4i64)
+            .map(|m| {
+                let rows: Vec<Vec<Value>> = (0..5i64)
+                    .map(|j| {
+                        let rid = m * 5 + j;
+                        let rk = if rid == 19 {
+                            Value::Null
+                        } else {
+                            Value::Int64(rid % 8)
+                        };
+                        vec![Value::Int64(rid), rk]
+                    })
+                    .collect();
+                ExecBatch::new(rows_to_record_batch(&r_schema, &rows).unwrap())
+            })
+            .collect();
+
+        let right_batches_unique: Vec<ExecBatch> = (0..4i64)
+            .map(|m| {
+                let rows: Vec<Vec<Value>> = (0..2i64)
+                    .map(|j| {
+                        let k = m * 2 + j;
+                        vec![Value::Int64(100 + k), Value::Int64(k)]
+                    })
+                    .collect();
+                ExecBatch::new(rows_to_record_batch(&r_schema, &rows).unwrap())
+            })
+            .collect();
+
+        let lk = vec![VecExpr::Column {
+            index: 1,
+            name: "lk".into(),
+            data_type: DataType::Int64,
+        }];
+        let rk = vec![VecExpr::Column {
+            index: 1,
+            name: "rk".into(),
+            data_type: DataType::Int64,
+        }];
+
+        let run_with_workers = |workers: usize,
+                                kind: JoinKind,
+                                null_safe: bool,
+                                right_batches: &[ExecBatch],
+                                out_schema: &SchemaRef|
+         -> Vec<Vec<Value>> {
+            let state = Arc::new(HashJoinState::new(
+                Arc::clone(&r_schema),
+                rk.clone(),
+                vec![null_safe],
+            ));
+            let p_b = Pipeline::new(
+                "par_hj_build",
+                crate::exec::pipeline::BoxedSource::new(SpoolSource::from_batches(
+                    right_batches.to_vec(),
+                )),
+                vec![],
+                crate::exec::pipeline::BoxedSink::new(HashJoinBuildSink::new(Arc::clone(&state))),
+            );
+            let out_buf = Arc::new(ResultBuffer::new());
+            let p_p = Pipeline::new(
+                "par_hj_probe",
+                crate::exec::pipeline::BoxedSource::new(SpoolSource::from_batches(
+                    left_batches.clone(),
+                )),
+                vec![crate::exec::pipeline::BoxedOp::new(HashJoinProbeOp::new(
+                    state,
+                    kind,
+                    lk.clone(),
+                    None,
+                    Arc::clone(&combined),
+                    Arc::clone(out_schema),
+                ))],
+                crate::exec::pipeline::BoxedSink::new(ResultSink::new(Arc::clone(&out_buf))),
+            );
+            let cfg = ExecutionConfig {
+                worker_threads: workers,
+                target_batch_size: 16,
+                ..ExecutionConfig::default()
+            };
+            let stats = AtomicExecutionStats::default();
+            let cancelled = AtomicBool::new(false);
+            let ctx = ExecContext::for_test(&[], &cfg, &stats, &cancelled);
+            execute_pipelines(&[p_b, p_p], &ctx).unwrap();
+
+            let mut rows = Vec::new();
+            for b in out_buf.take_batches() {
+                b.append_rows(&mut rows).unwrap();
+            }
+            rows.sort_by_key(|r| r.iter().cloned().map(OrdValue).collect::<Vec<_>>());
+            rows
+        };
+
+        for (kind, null_safe, right_batches, out_schema) in [
+            (JoinKind::Inner, false, &right_batches_dup, &combined),
+            (JoinKind::Inner, true, &right_batches_dup, &combined),
+            (JoinKind::Left, false, &right_batches_dup, &combined),
+            (JoinKind::Semi, false, &right_batches_dup, &l_schema),
+            (JoinKind::Anti, false, &right_batches_dup, &l_schema),
+            (JoinKind::Single, false, &right_batches_unique, &combined),
+            (
+                JoinKind::Mark { is_in: false },
+                false,
+                &right_batches_dup,
+                &mark_schema,
+            ),
+        ] {
+            let single = run_with_workers(1, kind, null_safe, right_batches, out_schema);
+            let parallel = run_with_workers(4, kind, null_safe, right_batches, out_schema);
+            assert!(
+                !single.is_empty(),
+                "expected non-empty output for {kind:?} (null_safe={null_safe})"
+            );
+            assert_eq!(
+                parallel, single,
+                "worker_threads=4 diverged from worker_threads=1 for {kind:?} (null_safe={null_safe})"
+            );
+        }
+    }
+
+    #[test]
+    fn index_nested_loop_join_mvcc_visibility_widen_filters_and_residual_end_to_end() {
+        use crate::{ColumnDef, Database, DbConfig};
+
+        let dir = temp_db_dir("inlj_mvcc_e2e");
+        let db = Arc::new(
+            Database::open(
+                &dir,
+                DbConfig {
+                    sync_on_commit: false,
+                    ..DbConfig::default()
+                },
+            )
+            .unwrap(),
+        );
+        let tid = db
+            .create_table(
+                "r",
+                vec![
+                    ColumnDef::new("rk", DataType::Int64, false),
+                    ColumnDef::new("val", DataType::Int64, false),
+                    ColumnDef::new("tag", DataType::VarChar, false),
+                ],
+            )
+            .unwrap();
+        let iid = db.create_index("idx_rk", tid, vec![0], false).unwrap();
+
+        // 1. Committed baseline rows (some will be deleted before the read snapshot).
+        let (rid_del_10, rid_del_20) = {
+            let mut w = db.begin_txn();
+            // Live match: rk=10, val=5 -> scaled = 51, passes right_filters (scaled >= 30) & residual (51 > 45).
+            w.insert(
+                tid,
+                vec![
+                    Value::Int64(10),
+                    Value::Int64(5),
+                    Value::VarChar("live_match".into()),
+                ],
+            )
+            .unwrap();
+            // Live but rejected by right_filters (val=1 -> scaled=11 < 30).
+            w.insert(
+                tid,
+                vec![
+                    Value::Int64(10),
+                    Value::Int64(1),
+                    Value::VarChar("filtered_by_right".into()),
+                ],
+            )
+            .unwrap();
+            // Live & passes right_filters (val=4 -> scaled=41 >= 30), rejected by residual_on (41 <= 45).
+            w.insert(
+                tid,
+                vec![
+                    Value::Int64(10),
+                    Value::Int64(4),
+                    Value::VarChar("filtered_by_residual".into()),
+                ],
+            )
+            .unwrap();
+            // Rows to delete before snapshot (index entries exist, MVCC versions are deleted).
+            let rid_del_10 = w
+                .insert(
+                    tid,
+                    vec![
+                        Value::Int64(10),
+                        Value::Int64(9),
+                        Value::VarChar("deleted_10".into()),
+                    ],
+                )
+                .unwrap();
+            let rid_del_20 = w
+                .insert(
+                    tid,
+                    vec![
+                        Value::Int64(20),
+                        Value::Int64(9),
+                        Value::VarChar("deleted_20".into()),
+                    ],
+                )
+                .unwrap();
+            w.commit().unwrap();
+            (rid_del_10, rid_del_20)
+        };
+
+        // 2. Delete both deleted_* rows and commit before snapshot.
+        {
+            let mut w_del = db.begin_txn();
+            assert!(w_del.delete(tid, rid_del_10).unwrap());
+            assert!(w_del.delete(tid, rid_del_20).unwrap());
+            w_del.commit().unwrap();
+        }
+
+        // 3. Aborted insert before snapshot (must be invisible).
+        {
+            let mut w_abort = db.begin_txn();
+            w_abort
+                .insert(
+                    tid,
+                    vec![
+                        Value::Int64(10),
+                        Value::Int64(99),
+                        Value::VarChar("aborted_10".into()),
+                    ],
+                )
+                .unwrap();
+            w_abort
+                .insert(
+                    tid,
+                    vec![
+                        Value::Int64(20),
+                        Value::Int64(99),
+                        Value::VarChar("aborted_20".into()),
+                    ],
+                )
+                .unwrap();
+            w_abort.abort().unwrap();
+        }
+
+        // 4. Uncommitted in-flight write txn held open across the read snapshot.
+        let mut w_uncommitted = db.begin_txn();
+        w_uncommitted
+            .insert(
+                tid,
+                vec![
+                    Value::Int64(10),
+                    Value::Int64(88),
+                    Value::VarChar("uncommitted_10".into()),
+                ],
+            )
+            .unwrap();
+        w_uncommitted
+            .insert(
+                tid,
+                vec![
+                    Value::Int64(20),
+                    Value::Int64(88),
+                    Value::VarChar("uncommitted_20".into()),
+                ],
+            )
+            .unwrap();
+
+        // 5. Open read snapshot BEFORE future committed writes.
+        let txn = db.begin_owned_txn();
+
+        // 6. Future committed insert AFTER read snapshot opened (must be invisible to `txn`).
+        {
+            let mut w_future = db.begin_txn();
+            w_future
+                .insert(
+                    tid,
+                    vec![
+                        Value::Int64(10),
+                        Value::Int64(77),
+                        Value::VarChar("future_10".into()),
+                    ],
+                )
+                .unwrap();
+            w_future
+                .insert(
+                    tid,
+                    vec![
+                        Value::Int64(20),
+                        Value::Int64(77),
+                        Value::VarChar("future_20".into()),
+                    ],
+                )
+                .unwrap();
+            w_future.commit().unwrap();
+        }
+
+        let l_schema = arrow_schema_from_types(&[
+            ("lk", DataType::Int64, true),
+            ("min_scaled", DataType::Int64, false),
+        ]);
+        let r_compact_schema = arrow_schema_from_types(&[
+            ("rk", DataType::Int64, false),
+            ("val", DataType::Int64, false),
+            ("tag", DataType::VarChar, false),
+        ]);
+        // Widened right schema computes `scaled = val * 10 + 1` and reorders `(tag, scaled)`.
+        let r_widened_schema = arrow_schema_from_types(&[
+            ("tag", DataType::VarChar, false),
+            ("scaled", DataType::Int64, false),
+        ]);
+        let combined_non_null = arrow_schema_from_types(&[
+            ("lk", DataType::Int64, true),
+            ("min_scaled", DataType::Int64, false),
+            ("tag", DataType::VarChar, false),
+            ("scaled", DataType::Int64, false),
+        ]);
+        let combined_nullable = arrow_schema_from_types(&[
+            ("lk", DataType::Int64, true),
+            ("min_scaled", DataType::Int64, false),
+            ("tag", DataType::VarChar, true),
+            ("scaled", DataType::Int64, true),
+        ]);
+        let mark_schema = arrow_schema_from_types(&[
+            ("lk", DataType::Int64, true),
+            ("min_scaled", DataType::Int64, false),
+            ("mark", DataType::Bool, false),
+        ]);
+
+        let left_batch = ExecBatch::new(
+            rows_to_record_batch(
+                &l_schema,
+                &[
+                    vec![Value::Int64(10), Value::Int64(45)],
+                    vec![Value::Int64(20), Value::Int64(10)],
+                    vec![Value::Null, Value::Int64(10)],
+                ],
+            )
+            .unwrap(),
+        );
+        let probe_exprs = vec![VecExpr::Column {
+            index: 0,
+            name: "lk".into(),
+            data_type: DataType::Int64,
+        }];
+        let scaled_expr = VecExpr::Binary {
+            left: Box::new(VecExpr::Binary {
+                left: Box::new(VecExpr::Column {
+                    index: 1,
+                    name: "val".into(),
+                    data_type: DataType::Int64,
+                }),
+                op: BinaryOp::Mul,
+                right: Box::new(VecExpr::Literal(Value::Int64(10))),
+            }),
+            op: BinaryOp::Add,
+            right: Box::new(VecExpr::Literal(Value::Int64(1))),
+        };
+        let widen_exprs = vec![
+            VecExpr::Column {
+                index: 2,
+                name: "tag".into(),
+                data_type: DataType::VarChar,
+            },
+            scaled_expr,
+        ];
+        // `right_filters` evaluates on `r_widened_schema`: `scaled >= 30` (drops val=1 => 11).
+        let right_filter = VecExpr::Binary {
+            left: Box::new(VecExpr::Column {
+                index: 1,
+                name: "scaled".into(),
+                data_type: DataType::Int64,
+            }),
+            op: BinaryOp::Ge,
+            right: Box::new(VecExpr::Literal(Value::Int64(30))),
+        };
+        // `residual_on` evaluates on `combined`: `scaled > min_scaled` (col 3 > col 1; drops val=4 => 41).
+        let residual_on = VecExpr::Binary {
+            left: Box::new(VecExpr::Column {
+                index: 3,
+                name: "scaled".into(),
+                data_type: DataType::Int64,
+            }),
+            op: BinaryOp::Gt,
+            right: Box::new(VecExpr::Column {
+                index: 1,
+                name: "min_scaled".into(),
+                data_type: DataType::Int64,
+            }),
+        };
+
+        let cfg = ExecutionConfig {
+            target_batch_size: 4,
+            worker_threads: 1,
+            ..ExecutionConfig::default()
+        };
+
+        let run_inlj = |kind: JoinKind, out_schema: SchemaRef| -> Vec<Vec<Value>> {
+            let stats = AtomicExecutionStats::default();
+            let cancelled = AtomicBool::new(false);
+            let ctx = ExecContext::new(&db, &txn, &[], &cfg, &stats, &cancelled);
+            let out_buf = Arc::new(ResultBuffer::new());
+            let op = IndexNestedLoopJoinOp::new(
+                kind,
+                tid,
+                iid,
+                vec![DataType::Int64],
+                probe_exprs.clone(),
+                vec![0, 1, 2],
+                false,
+                false,
+                Arc::clone(&r_compact_schema),
+                widen_exprs.clone(),
+                vec![DataType::VarChar, DataType::Int64],
+                Arc::clone(&r_widened_schema),
+                vec![right_filter.clone()],
+                Some(residual_on.clone()),
+                Arc::clone(&combined_non_null),
+                out_schema,
+            );
+            let p = Pipeline::new(
+                "inlj_mvcc",
+                crate::exec::pipeline::BoxedSource::new(SpoolSource::from_batches(vec![
+                    left_batch.clone(),
+                ])),
+                vec![crate::exec::pipeline::BoxedOp::new(op)],
+                crate::exec::pipeline::BoxedSink::new(ResultSink::new(Arc::clone(&out_buf))),
+            );
+            execute_pipelines(&[p], &ctx).unwrap();
+            let mut rows = Vec::new();
+            for b in out_buf.take_batches() {
+                b.append_rows(&mut rows).unwrap();
+            }
+            rows
+        };
+
+        // Only `(10, 45) -> ("live_match", 51)` survives MVCC + right_filters + residual_on.
+        assert_eq!(
+            run_inlj(JoinKind::Inner, Arc::clone(&combined_non_null)),
+            vec![vec![
+                Value::Int64(10),
+                Value::Int64(45),
+                Value::VarChar("live_match".into()),
+                Value::Int64(51),
+            ]]
+        );
+        assert_eq!(
+            run_inlj(JoinKind::Left, Arc::clone(&combined_nullable)),
+            vec![
+                vec![
+                    Value::Int64(10),
+                    Value::Int64(45),
+                    Value::VarChar("live_match".into()),
+                    Value::Int64(51),
+                ],
+                vec![Value::Int64(20), Value::Int64(10), Value::Null, Value::Null],
+                vec![Value::Null, Value::Int64(10), Value::Null, Value::Null],
+            ]
+        );
+        // Single succeeds because all invisible/filtered rows are excluded, leaving exactly 1 match for lk=10!
+        assert_eq!(
+            run_inlj(JoinKind::Single, Arc::clone(&combined_nullable)),
+            vec![
+                vec![
+                    Value::Int64(10),
+                    Value::Int64(45),
+                    Value::VarChar("live_match".into()),
+                    Value::Int64(51),
+                ],
+                vec![Value::Int64(20), Value::Int64(10), Value::Null, Value::Null],
+                vec![Value::Null, Value::Int64(10), Value::Null, Value::Null],
+            ]
+        );
+        assert_eq!(
+            run_inlj(JoinKind::Semi, Arc::clone(&l_schema)),
+            vec![vec![Value::Int64(10), Value::Int64(45)]]
+        );
+        assert_eq!(
+            run_inlj(JoinKind::Anti, Arc::clone(&l_schema)),
+            vec![
+                vec![Value::Int64(20), Value::Int64(10)],
+                vec![Value::Null, Value::Int64(10)],
+            ]
+        );
+        assert_eq!(
+            run_inlj(JoinKind::Mark { is_in: false }, Arc::clone(&mark_schema)),
+            vec![
+                vec![Value::Int64(10), Value::Int64(45), Value::Bool(true)],
+                vec![Value::Int64(20), Value::Int64(10), Value::Bool(false)],
+                vec![Value::Null, Value::Int64(10), Value::Bool(false)],
+            ]
+        );
+
+        w_uncommitted.abort().unwrap();
+        txn.finish_readonly().unwrap();
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

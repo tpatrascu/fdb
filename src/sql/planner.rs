@@ -1389,14 +1389,13 @@ impl<'a> PhysicalLowerer<'a> {
                     join_id,
                     right_schema,
                     right_keys,
-                    null_safe: null_safe.clone(),
+                    null_safe,
                 },
             });
             l_stage.ops.push(OpDesc::HashJoinProbe {
                 join_id,
                 kind,
                 left_keys,
-                null_safe,
                 residual_on,
                 combined_schema,
                 output_schema,
