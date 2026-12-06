@@ -268,7 +268,7 @@ impl VectorizedOp for FilterOp {
         if kept == batch.num_rows() {
             return emit(batch);
         }
-        let filtered = batch.filter(&mask)?;
+        let filtered = batch.filter(&mask)?.compact_sparse_views()?;
         emit(filtered)
     }
 }
@@ -369,6 +369,10 @@ impl LimitOffsetOp {
 impl VectorizedOp for LimitOffsetOp {
     type LocalState = LimitOffsetLocal;
 
+    fn requires_input(&self) -> bool {
+        self.limit != Some(0)
+    }
+
     fn init_local(&self, _ctx: &ExecContext<'_>) -> Result<Self::LocalState> {
         Ok(LimitOffsetLocal {
             skipped: 0,
@@ -383,9 +387,6 @@ impl VectorizedOp for LimitOffsetOp {
         _ctx: &ExecContext<'_>,
         emit: &mut dyn FnMut(ExecBatch) -> Result<bool>,
     ) -> Result<bool> {
-        if self.limit == Some(0) {
-            return Ok(false);
-        }
         if let Some(lim) = self.limit
             && local.emitted >= lim
         {
@@ -414,7 +415,7 @@ impl VectorizedOp for LimitOffsetOp {
         let slice = if start == 0 && take_len == n {
             batch
         } else {
-            batch.slice(start, take_len)
+            batch.slice(start, take_len).compact_sparse_views()?
         };
         local.emitted += take_len;
         let downstream = emit(slice)?;
@@ -431,12 +432,108 @@ impl VectorizedOp for LimitOffsetOp {
 mod tests {
     use std::sync::atomic::AtomicBool;
 
+    use arrow_array::{BinaryViewArray, Int64Array, StringViewArray, UInt32Array};
+
     use super::*;
     use crate::exec::batch::{arrow_schema_from_types, rows_to_record_batch};
     use crate::exec::pipeline::{BoxedOp, BoxedSink, BoxedSource, Pipeline, execute_pipelines};
     use crate::exec::{AtomicExecutionStats, ExecutionConfig};
     use crate::sql::expr::{BinaryOp, BoundExpr};
     use crate::types::Value;
+
+    fn weighted_view_batch() -> ExecBatch {
+        let schema = arrow_schema_from_types(&[
+            ("keep", DataType::Bool, false),
+            ("text", DataType::VarChar, false),
+            ("bytes", DataType::VarBytes, false),
+        ]);
+        let padding = "x".repeat(254);
+        let rows: Vec<_> = (0u8..16)
+            .map(|i| {
+                vec![
+                    Value::Bool(matches!(i, 3 | 12)),
+                    Value::VarChar(format!("{i:02}{padding}")),
+                    Value::VarBytes(vec![i; 256]),
+                ]
+            })
+            .collect();
+        let weights =
+            Int64Array::from_iter_values((1..=16).map(|w| if w % 2 == 0 { -w } else { w }));
+        ExecBatch::with_weights(rows_to_record_batch(&schema, &rows).unwrap(), weights).unwrap()
+    }
+
+    fn assert_compact_view_payloads(batch: &ExecBatch) {
+        let text = batch
+            .batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringViewArray>()
+            .unwrap();
+        let bytes = batch
+            .batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<BinaryViewArray>()
+            .unwrap();
+        for buffers in [text.data_buffers(), bytes.data_buffers()] {
+            let capacity: usize = buffers.iter().map(|buffer| buffer.capacity()).sum();
+            assert!(
+                capacity <= batch.num_rows() * 512,
+                "retained {capacity} bytes"
+            );
+        }
+    }
+
+    #[test]
+    fn filter_compacts_views_and_preserves_weighted_rows() {
+        let cfg = ExecutionConfig::default();
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let ctx = ExecContext::for_test(&[], &cfg, &stats, &cancelled);
+        let op = FilterOp::new(VecExpr::Column {
+            index: 0,
+            name: "keep".into(),
+            data_type: DataType::Bool,
+        });
+        let input = weighted_view_batch();
+        let expected = input.take(&UInt32Array::from(vec![3, 12])).unwrap();
+        let mut output = Vec::new();
+        let keep_going = op
+            .process(input, &mut (), &ctx, &mut |batch| {
+                output.push(batch);
+                Ok(true)
+            })
+            .unwrap();
+        assert!(keep_going);
+        assert_eq!(output.len(), 1);
+        assert_eq!(output[0].batch, expected.batch);
+        assert_eq!(output[0].weights_slice(), Some(&[-4, 13][..]));
+        assert_compact_view_payloads(&output[0]);
+    }
+
+    #[test]
+    fn limit_offset_compacts_views_and_preserves_weighted_rows() {
+        let cfg = ExecutionConfig::default();
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let ctx = ExecContext::for_test(&[], &cfg, &stats, &cancelled);
+        let op = LimitOffsetOp::new(Some(2), 5);
+        let input = weighted_view_batch();
+        let expected = input.slice(5, 2);
+        let mut local = op.init_local(&ctx).unwrap();
+        let mut output = Vec::new();
+        let keep_going = op
+            .process(input, &mut local, &ctx, &mut |batch| {
+                output.push(batch);
+                Ok(true)
+            })
+            .unwrap();
+        assert!(!keep_going);
+        assert_eq!(output.len(), 1);
+        assert_eq!(output[0].batch, expected.batch);
+        assert_eq!(output[0].weights_slice(), Some(&[-6, 7][..]));
+        assert_compact_view_payloads(&output[0]);
+    }
 
     #[test]
     fn cte_spool_fans_out_to_multiple_consumers_with_filter_project_negate_limit() {

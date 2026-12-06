@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use arrow_schema::SchemaRef;
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::exec::batch::ExecBatch;
 use crate::exec::pipeline::agg::{DistinctSink, HashAggregateSink, VecAggSpec};
 use crate::exec::pipeline::join::{
@@ -26,7 +26,9 @@ use crate::exec::pipeline::spool::{
     SpoolBuffer, SpoolSource,
 };
 use crate::exec::pipeline::window::{VecWindowFunc, WindowSink};
-use crate::exec::pipeline::{BoxedOp, BoxedSink, BoxedSource, ExecContext, PipelineSource};
+use crate::exec::pipeline::{
+    BoxedOp, BoxedSink, BoxedSource, ExecContext, PipelineSource, VectorizedOp,
+};
 use crate::exec::vec_expr::VecExpr;
 use crate::sql::binder::JoinKind;
 use crate::sql::expr::BoundExpr;
@@ -42,7 +44,7 @@ pub struct PipelinePlan {
     pub num_spools: usize,
     pub num_hash_joins: usize,
     pub num_nljs: usize,
-    /// Upstream pipeline stages executed in topological order before `final_stage`.
+    /// Upstream pipeline stages in topological order. Required stages run before `final_stage`.
     pub stages: Vec<PipelineStageDesc>,
     /// Final streaming stage (`source -> ops*`).
     pub final_stage: StreamingStageDesc,
@@ -301,6 +303,46 @@ impl PipelineSource for StageAsSource {
 // Runtime Compilation & Execution
 // =========================================================================
 
+struct RequiredProducers {
+    spools: Vec<bool>,
+    hash_joins: Vec<bool>,
+    nljs: Vec<bool>,
+}
+
+impl RequiredProducers {
+    fn new(plan: &PipelinePlan) -> Self {
+        Self {
+            spools: vec![false; plan.num_spools],
+            hash_joins: vec![false; plan.num_hash_joins],
+            nljs: vec![false; plan.num_nljs],
+        }
+    }
+
+    fn contains(&self, sink: &SinkDesc) -> bool {
+        match sink {
+            SinkDesc::CteSpool { spool_id }
+            | SinkDesc::HashAggregate { spool_id, .. }
+            | SinkDesc::Distinct { spool_id, .. }
+            | SinkDesc::Sort { spool_id, .. }
+            | SinkDesc::TopK { spool_id, .. }
+            | SinkDesc::Window { spool_id, .. } => self.spools[*spool_id],
+            SinkDesc::HashJoinBuild { join_id, .. } => self.hash_joins[*join_id],
+            SinkDesc::NestedLoopJoinBuild { nlj_id, .. } => self.nljs[*nlj_id],
+        }
+    }
+}
+
+fn eval_offset(offset: Option<&BoundExpr>, ctx: &ExecContext<'_>) -> Result<usize> {
+    Ok(offset
+        .map(|expr| eval_usize_limit(expr, ctx.params, "OFFSET"))
+        .transpose()?
+        .unwrap_or(0))
+}
+
+fn empty_input(limit: LimitOffsetOp) -> (BoxedSource, Vec<BoxedOp>) {
+    (BoxedSource::new(EmptySource), vec![BoxedOp::new(limit)])
+}
+
 struct RuntimeState {
     spools: Vec<Arc<SpoolBuffer>>,
     hash_joins: Vec<Option<Arc<HashJoinState>>>,
@@ -346,7 +388,47 @@ impl RuntimeState {
         }
     }
 
-    fn build_source(&self, desc: &SourceDesc, ctx: &ExecContext<'_>) -> Result<BoxedSource> {
+    fn build_stage(
+        &self,
+        desc: &StreamingStageDesc,
+        ctx: &ExecContext<'_>,
+        required: &mut RequiredProducers,
+    ) -> Result<(BoxedSource, Vec<BoxedOp>)> {
+        // Check bounds from downstream to upstream. A zero limit still validates its own
+        // offset, but nothing before that operator can contribute to the result.
+        let mut limits = Vec::new();
+        for op in desc.ops.iter().rev() {
+            if let OpDesc::LimitOffset { limit, offset } = op {
+                let limit = limit
+                    .as_ref()
+                    .map(|expr| eval_usize_limit(expr, ctx.params, "LIMIT"))
+                    .transpose()?;
+                let op = LimitOffsetOp::new(limit, eval_offset(offset.as_ref(), ctx)?);
+                if !op.requires_input() {
+                    return Ok(empty_input(op));
+                }
+                limits.push(op);
+            }
+        }
+
+        for op in &desc.ops {
+            match op {
+                OpDesc::HashJoinProbe { join_id, .. } => required.hash_joins[*join_id] = true,
+                OpDesc::NestedLoopJoinProbe { nlj_id, .. } => required.nljs[*nlj_id] = true,
+                _ => {}
+            }
+        }
+        let source = self.build_source(&desc.source, ctx, required)?;
+        let ops = self.build_ops(&desc.ops, limits);
+        Ok((source, ops))
+    }
+
+    fn build_source(
+        &self,
+        desc: &SourceDesc,
+        ctx: &ExecContext<'_>,
+        required: &mut RequiredProducers,
+    ) -> Result<BoxedSource> {
         Ok(match desc {
             SourceDesc::Empty => BoxedSource::new(EmptySource),
             SourceDesc::Values {
@@ -354,6 +436,7 @@ impl RuntimeState {
                 output_schema,
             } => BoxedSource::new(ValuesSource::new(rows.clone(), Arc::clone(output_schema))),
             SourceDesc::Spool { spool_id, ordered } => {
+                required.spools[*spool_id] = true;
                 let buf = Arc::clone(&self.spools[*spool_id]);
                 if *ordered {
                     BoxedSource::new(SpoolSource::new_ordered(buf))
@@ -427,12 +510,11 @@ impl RuntimeState {
             SourceDesc::Concat { branches } => {
                 let mut sources = Vec::with_capacity(branches.len());
                 for br in branches {
-                    let src = self.build_source(&br.source, ctx)?;
-                    if br.ops.is_empty() {
-                        sources.push(src);
+                    let (source, ops) = self.build_stage(br, ctx, required)?;
+                    if ops.is_empty() {
+                        sources.push(source);
                     } else {
-                        let ops = self.build_ops(&br.ops, ctx)?;
-                        sources.push(BoxedSource::new(StageAsSource { source: src, ops }));
+                        sources.push(BoxedSource::new(StageAsSource { source, ops }));
                     }
                 }
                 BoxedSource::new(ConcatSource::new(sources))
@@ -440,7 +522,7 @@ impl RuntimeState {
         })
     }
 
-    fn build_ops(&self, descs: &[OpDesc], ctx: &ExecContext<'_>) -> Result<Vec<BoxedOp>> {
+    fn build_ops(&self, descs: &[OpDesc], mut limits: Vec<LimitOffsetOp>) -> Vec<BoxedOp> {
         let mut ops: Vec<BoxedOp> = Vec::with_capacity(descs.len());
         for d in descs {
             let op: BoxedOp = match d {
@@ -455,17 +537,8 @@ impl RuntimeState {
                     output_types.clone(),
                 )),
                 OpDesc::Negate => BoxedOp::new(NegateOp),
-                OpDesc::LimitOffset { limit, offset } => {
-                    let lim = limit
-                        .as_ref()
-                        .map(|e| eval_usize_limit(e, ctx.params, "LIMIT"))
-                        .transpose()?;
-                    let off = offset
-                        .as_ref()
-                        .map(|e| eval_usize_limit(e, ctx.params, "OFFSET"))
-                        .transpose()?
-                        .unwrap_or(0);
-                    BoxedOp::new(LimitOffsetOp::new(lim, off))
+                OpDesc::LimitOffset { .. } => {
+                    BoxedOp::new(limits.pop().expect("resolved LIMIT/OFFSET operator"))
                 }
                 OpDesc::HashJoinProbe {
                     join_id,
@@ -536,11 +609,15 @@ impl RuntimeState {
             };
             ops.push(op);
         }
-        Ok(ops)
+        ops
     }
 
-    fn build_sink(&self, desc: &SinkDesc, ctx: &ExecContext<'_>) -> Result<BoxedSink> {
-        Ok(match desc {
+    fn build_sink(
+        &self,
+        desc: &SinkDesc,
+        ctx: &ExecContext<'_>,
+    ) -> Result<(BoxedSink, Option<LimitOffsetOp>)> {
+        let sink = match desc {
             SinkDesc::CteSpool { spool_id } => {
                 BoxedSink::new(CteSpoolSink::new(Arc::clone(&self.spools[*spool_id])))
             }
@@ -584,18 +661,15 @@ impl RuntimeState {
                 offset,
             } => {
                 let lim = eval_usize_limit(limit, ctx.params, "LIMIT")?;
-                let off = offset
-                    .as_ref()
-                    .map(|e| eval_usize_limit(e, ctx.params, "OFFSET"))
-                    .transpose()?
-                    .unwrap_or(0);
-                BoxedSink::new(TopKSink::new(
+                let off = eval_offset(offset.as_ref(), ctx)?;
+                let sink = BoxedSink::new(TopKSink::new(
                     Arc::clone(schema),
                     order_by.clone(),
                     lim,
                     off,
                     Arc::clone(&self.spools[*spool_id]),
-                ))
+                ));
+                return Ok((sink, (lim == 0).then(|| LimitOffsetOp::new(Some(lim), off))));
             }
             SinkDesc::Window {
                 spool_id,
@@ -612,18 +686,38 @@ impl RuntimeState {
                 funcs.clone(),
                 Arc::clone(&self.spools[*spool_id]),
             )),
-        })
+        };
+        Ok((sink, None))
     }
 
-    fn run_upstream(&self, plan: &PipelinePlan, ctx: &ExecContext<'_>) -> Result<()> {
-        let mut pipelines = Vec::with_capacity(plan.stages.len());
-        for st in &plan.stages {
-            let source = self.build_source(&st.stage.source, ctx)?;
-            let ops = self.build_ops(&st.stage.ops, ctx)?;
-            let sink = self.build_sink(&st.sink, ctx)?;
+    fn prepare_final_stage(
+        &self,
+        plan: &PipelinePlan,
+        ctx: &ExecContext<'_>,
+    ) -> Result<(BoxedSource, Vec<BoxedOp>)> {
+        if ctx.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let mut required = RequiredProducers::new(plan);
+        let final_stage = self.build_stage(&plan.final_stage, ctx, &mut required)?;
+        let mut pipelines = Vec::new();
+
+        // A live consumer marks its producer. Walking backwards ensures all consumers of
+        // a shared producer have been considered before deciding whether to build it.
+        for st in plan.stages.iter().rev() {
+            if !required.contains(&st.sink) {
+                continue;
+            }
+            let (sink, zero_limit) = self.build_sink(&st.sink, ctx)?;
+            let (source, ops) = match zero_limit {
+                Some(limit) => empty_input(limit),
+                None => self.build_stage(&st.stage, ctx, &mut required)?,
+            };
             pipelines.push(Pipeline::new(st.name.clone(), source, ops, sink));
         }
-        execute_pipelines(&pipelines, ctx)
+        pipelines.reverse();
+        execute_pipelines(&pipelines, ctx)?;
+        Ok(final_stage)
     }
 }
 
@@ -631,9 +725,7 @@ impl RuntimeState {
 /// and collect all resulting `ExecBatch`es.
 pub fn execute_pipeline_plan(plan: &PipelinePlan, ctx: &ExecContext<'_>) -> Result<Vec<ExecBatch>> {
     let rt = RuntimeState::new(plan);
-    rt.run_upstream(plan, ctx)?;
-    let source = rt.build_source(&plan.final_stage.source, ctx)?;
-    let ops = rt.build_ops(&plan.final_stage.ops, ctx)?;
+    let (source, ops) = rt.prepare_final_stage(plan, ctx)?;
     let out_buf = Arc::new(ResultBuffer::new());
     let final_pipe = Pipeline::new(
         "final",
@@ -645,16 +737,14 @@ pub fn execute_pipeline_plan(plan: &PipelinePlan, ctx: &ExecContext<'_>) -> Resu
     Ok(out_buf.take_batches())
 }
 
-/// Execute upstream breaker pipelines of `plan` and return a lazy [`PipelineBatchIter`]
+/// Execute required upstream breaker pipelines of `plan` and return a lazy [`PipelineBatchIter`]
 /// over `plan.final_stage` (backing `SqlSession::execute_stream`).
 pub fn open_pipeline_plan_stream(
     plan: &PipelinePlan,
     ctx: &ExecContext<'_>,
 ) -> Result<PipelineBatchIter> {
     let rt = RuntimeState::new(plan);
-    rt.run_upstream(plan, ctx)?;
-    let source = rt.build_source(&plan.final_stage.source, ctx)?;
-    let ops = rt.build_ops(&plan.final_stage.ops, ctx)?;
+    let (source, ops) = rt.prepare_final_stage(plan, ctx)?;
     Ok(PipelineBatchIter::new(source, ops))
 }
 

@@ -66,6 +66,10 @@ impl Pipeline {
     }
 }
 
+fn ops_require_input(ops: &[BoxedOp]) -> bool {
+    ops.iter().all(|op| op.0.requires_input_dyn())
+}
+
 /// Push `batch` recursively through `ops[op_idx..]` and into `sink_fn`.
 /// Returns `Ok(false)` if any operator or sink requested early stop.
 pub(crate) fn push_through_ops(
@@ -198,11 +202,20 @@ pub fn execute_pipeline(pipeline: &Pipeline, ctx: &ExecContext<'_>) -> Result<()
         return Err(Error::Cancelled);
     }
     ctx.stats.inc_pipelines_executed();
-    let workers = pipeline.effective_workers(ctx);
+    let needs_input = ops_require_input(&pipeline.ops);
+    let workers = if needs_input {
+        pipeline.effective_workers(ctx)
+    } else {
+        1
+    };
     let pipeline_stop = AtomicBool::new(false);
 
     if workers <= 1 {
-        let sink_local = run_worker(pipeline, ctx, &pipeline_stop)?;
+        let sink_local = if needs_input {
+            run_worker(pipeline, ctx, &pipeline_stop)?
+        } else {
+            Some(pipeline.sink.0.init_local_dyn(ctx)?)
+        };
         if ctx.is_cancelled() {
             return Err(Error::Cancelled);
         }
@@ -344,6 +357,12 @@ impl StageStepperState {
         ops: &[BoxedOp],
         ctx: &ExecContext<'_>,
     ) -> Result<Self> {
+        if !ops_require_input(ops) {
+            return Ok(Self {
+                done: true,
+                ..Self::new()
+            });
+        }
         let (src_local, op_locals) = Self::init_locals(source, ops, ctx)?;
         let input_chunk_rows = if ops.iter().any(|op| op.0.can_amplify_dyn()) {
             INITIAL_AMPLIFYING_CHUNK_ROWS
@@ -401,21 +420,15 @@ impl StageStepperState {
             if count_pipeline_and_batches {
                 ctx.stats.inc_pipelines_executed();
             }
-            match Self::init_locals(source, ops, ctx) {
-                Ok((src_local, op_locals)) => {
-                    self.src_local = Some(src_local);
-                    self.op_locals = op_locals;
-                    self.input_chunk_rows = if ops.iter().any(|op| op.0.can_amplify_dyn()) {
-                        INITIAL_AMPLIFYING_CHUNK_ROWS
-                    } else {
-                        usize::MAX
-                    };
-                    self.initialized = true;
-                }
+            match Self::init_eager(source, ops, ctx) {
+                Ok(state) => *self = state,
                 Err(e) => {
                     self.fail_or_cancel();
                     return Err(e);
                 }
+            }
+            if self.done {
+                return Ok(None);
             }
         }
 
@@ -1255,6 +1268,65 @@ mod tests {
     }
 
     #[test]
+    fn zero_limit_skips_fallible_source_and_finalizes_empty_sink() {
+        use crate::exec::pipeline::spool::LimitOffsetOp;
+
+        struct FailSource;
+        impl PipelineSource for FailSource {
+            type LocalState = ();
+
+            fn init_local(&self, _ctx: &ExecContext<'_>) -> Result<()> {
+                Err(Error::SqlExec("unexpected source initialization".into()))
+            }
+
+            fn next_batch(
+                &self,
+                _local: &mut (),
+                _ctx: &ExecContext<'_>,
+            ) -> Result<Option<ExecBatch>> {
+                Err(Error::SqlExec("unexpected source pull".into()))
+            }
+        }
+
+        let config = ExecutionConfig::default();
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let ctx = ExecContext::for_test(&[], &config, &stats, &cancelled);
+        let total = Arc::new(Mutex::new(0));
+        let finalized = Arc::new(AtomicBool::new(false));
+        let pipeline = Pipeline::new(
+            "zero_limit",
+            BoxedSource::new(FailSource),
+            vec![BoxedOp::new(LimitOffsetOp::new(Some(0), 5))],
+            BoxedSink::new(SumSink {
+                total: Arc::clone(&total),
+                finalized: Arc::clone(&finalized),
+                stop_after_rows: None,
+                seen_rows: AtomicUsize::new(0),
+            }),
+        );
+
+        ctx.cancel();
+        assert!(matches!(
+            execute_pipeline(&pipeline, &ctx),
+            Err(Error::Cancelled)
+        ));
+        assert!(!finalized.load(Ordering::Relaxed));
+        cancelled.store(false, Ordering::Relaxed);
+        execute_pipeline(&pipeline, &ctx).unwrap();
+        assert!(finalized.load(Ordering::Relaxed));
+        assert_eq!(*total.lock().unwrap(), 0);
+
+        let mut iter = PipelineBatchIter::new(
+            BoxedSource::new(FailSource),
+            vec![BoxedOp::new(LimitOffsetOp::new(Some(0), 5))],
+        );
+        assert!(iter.next_batch(&ctx).unwrap().is_none());
+        assert!(iter.next_batch(&ctx).unwrap().is_none());
+        assert_eq!(stats.snapshot().batches_processed, 0);
+    }
+
+    #[test]
     fn pipeline_batch_iter_buffering_early_stop_cancellation_and_amplification_bound() {
         use crate::exec::pipeline::spool::LimitOffsetOp;
 
@@ -1326,7 +1398,7 @@ mod tests {
         assert!(pre_iter.next_batch(&pre_ctx).unwrap().is_none());
         assert_eq!(pre_stats.snapshot().pipelines_executed, 0);
 
-        // 3. LIMIT 0 early stop with 0 batches emitted terminates cleanly.
+        // 3. LIMIT 0 terminates before pulling any source batch.
         let lim0_stats = AtomicExecutionStats::default();
         let lim0_cancel = AtomicBool::new(false);
         let lim0_ctx = ExecContext::for_test(&[], &cfg, &lim0_stats, &lim0_cancel);
@@ -1335,7 +1407,7 @@ mod tests {
             vec![BoxedOp::new(LimitOffsetOp::new(Some(0), 0))],
         );
         assert!(lim0_iter.next_batch(&lim0_ctx).unwrap().is_none());
-        assert_eq!(lim0_stats.snapshot().batches_processed, 1);
+        assert_eq!(lim0_stats.snapshot().batches_processed, 0);
 
         // 4. Amplifying op (`can_amplify() == true`) over a 1024-row input batch emitting
         //    16 rows per input row (16,384 total rows): adaptive sub-slicing bounds buffered output (F-009).

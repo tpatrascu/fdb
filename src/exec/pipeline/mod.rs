@@ -192,6 +192,12 @@ pub trait VectorizedOp: Send + Sync {
         true
     }
 
+    /// Return `false` if this operator is guaranteed to emit no rows for any input.
+    /// The scheduler can then skip source and operator initialization and polling.
+    fn requires_input(&self) -> bool {
+        true
+    }
+
     /// Whether this operator can amplify one input batch into many output rows/batches
     /// (e.g., join probes). Streaming iterators use this to bound buffered output memory
     /// via adaptive input sub-slicing. Default: `false`.
@@ -320,6 +326,7 @@ pub(crate) trait DynVectorizedOp: Send + Sync {
         emit: &mut dyn FnMut(ExecBatch) -> Result<bool>,
     ) -> Result<bool>;
     fn supports_parallel_dyn(&self) -> bool;
+    fn requires_input_dyn(&self) -> bool;
     fn can_amplify_dyn(&self) -> bool;
 }
 
@@ -343,6 +350,10 @@ impl<T: VectorizedOp> DynVectorizedOp for T {
 
     fn supports_parallel_dyn(&self) -> bool {
         self.supports_parallel()
+    }
+
+    fn requires_input_dyn(&self) -> bool {
+        self.requires_input()
     }
 
     fn can_amplify_dyn(&self) -> bool {

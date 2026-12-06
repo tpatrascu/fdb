@@ -422,8 +422,94 @@ pub fn index_delete(bp: &BufferPool, index: &IndexHandle, entry_key: &[u8]) -> R
     Ok(true)
 }
 
+enum IndexScanPosition {
+    At(Vec<u8>),
+    After(Vec<u8>),
+}
+
+/// Resumes from the current root using byte keys, including across splits and pruning.
+pub(crate) struct IndexRangeCursor {
+    next: Option<IndexScanPosition>,
+}
+
+impl IndexRangeCursor {
+    pub(crate) fn new(lower: &[u8]) -> Self {
+        Self {
+            next: Some(IndexScanPosition::At(lower.to_vec())),
+        }
+    }
+
+    /// Copy at most one leaf's worth of keys, capped at 256 entries, per SMO acquisition.
+    /// An empty chunk can advance past a pruned leaf; `None` means the range is exhausted.
+    pub(crate) fn next_keys(
+        &mut self,
+        bp: &BufferPool,
+        index: &IndexHandle,
+        upper: Option<&[u8]>,
+        max_entries: usize,
+    ) -> Result<Option<Vec<Vec<u8>>>> {
+        const ENTRY_BUDGET: usize = 256;
+        let Some(position) = self.next.take() else {
+            return Ok(None);
+        };
+        let (lower, exclusive) = match &position {
+            IndexScanPosition::At(key) => (key.as_slice(), false),
+            IndexScanPosition::After(key) => (key.as_slice(), true),
+        };
+        if upper.is_some_and(|upper| lower >= upper) {
+            return Ok(None);
+        }
+        let entry_limit = max_entries.clamp(1, ENTRY_BUDGET);
+        let _smo = index.smo_lock.read().unwrap();
+        let (leaf_id, _) = descend_to_leaf(bp, index, lower)?;
+        let guard = bp.fetch_read(leaf_id)?;
+        let leaf = IndexLeafRef::new(&guard)?;
+        if leaf.index_id() != index.index_id() || leaf.table_id() != index.table_id() {
+            return Err(Error::CorruptPage {
+                page_id: leaf_id,
+                reason: "secondary index leaf belongs to a different index".into(),
+            });
+        }
+        let start = match leaf.search(lower) {
+            Ok(slot) if exclusive => slot + 1,
+            Ok(slot) | Err(slot) => slot,
+        };
+        let count = leaf.entry_count();
+        let mut keys = Vec::with_capacity(entry_limit.min(count - start));
+        for slot in start..count {
+            let key = leaf.key_at(slot);
+            if upper.is_some_and(|upper| key >= upper) {
+                return Ok(Some(keys));
+            }
+            keys.push(key.to_vec());
+            if keys.len() == entry_limit && slot + 1 < count {
+                self.next = Some(IndexScanPosition::After(key.to_vec()));
+                return Ok(Some(keys));
+            }
+        }
+
+        // The exclusive high key is also the inclusive lower fence of the next leaf.
+        // It advances the scan even when vacuum removed every entry on this leaf.
+        match (leaf.next_leaf().is_none(), leaf.high_key()) {
+            (true, None) => {}
+            (false, Some(fence)) if fence > lower => {
+                if upper.is_none_or(|upper| fence < upper) {
+                    self.next = Some(IndexScanPosition::At(fence.to_vec()));
+                }
+            }
+            _ => {
+                return Err(Error::CorruptPage {
+                    page_id: leaf_id,
+                    reason: "invalid secondary index leaf fence".into(),
+                });
+            }
+        }
+        Ok(Some(keys))
+    }
+}
+
 /// Stream matching `RowId`s in the half-open byte range `[lower, upper)`.
-/// Callback `on_row_id` returns `Ok(true)` to continue or `Ok(false)` to stop early.
+/// Callback `on_row_id` runs without index locks and returns `Ok(false)` to stop early.
 pub fn index_scan_range(
     bp: &BufferPool,
     index: &IndexHandle,
@@ -431,57 +517,13 @@ pub fn index_scan_range(
     upper: Option<&[u8]>,
     mut on_row_id: impl FnMut(RowId) -> Result<bool>,
 ) -> Result<()> {
-    if let Some(hi) = upper
-        && lower >= hi
-    {
-        return Ok(());
-    }
-    let _smo = index.smo_lock.read().unwrap();
-    let (mut cur, _) = descend_to_leaf(bp, index, lower)?;
-    let mut first_leaf = true;
-    let mut hops = 0usize;
-
-    while !cur.is_none() {
-        hops += 1;
-        if hops > 10_000_000 {
-            return Err(Error::CorruptPage {
-                page_id: cur,
-                reason: "cycle detected in secondary index leaf sibling chain".into(),
-            });
-        }
-        let guard = bp.fetch_read(cur)?;
-        let leaf = IndexLeafRef::new(&guard)?;
-        let start_idx = if first_leaf {
-            first_leaf = false;
-            leaf.lower_bound(lower)
-        } else {
-            0
-        };
-        let count = leaf.entry_count();
-        let next = leaf.next_leaf();
-        let mut hit_upper = false;
-        let mut entries_rids = Vec::new();
-        for i in start_idx..count {
-            let k = leaf.key_at(i);
-            if let Some(hi) = upper
-                && k >= hi
-            {
-                hit_upper = true;
-                break;
-            }
-            entries_rids.push(decode_entry_row_id(k)?);
-        }
-        drop(guard);
-
-        for rid in entries_rids {
-            if !on_row_id(rid)? {
+    let mut cursor = IndexRangeCursor::new(lower);
+    while let Some(keys) = cursor.next_keys(bp, index, upper, usize::MAX)? {
+        for key in keys {
+            if !on_row_id(decode_entry_row_id(&key)?)? {
                 return Ok(());
             }
         }
-        if hit_upper {
-            break;
-        }
-        cur = next;
     }
     Ok(())
 }

@@ -1161,7 +1161,11 @@ pub(crate) fn fold_balanced_bound(mut items: Vec<BoundExpr>, op: BinaryOp) -> Bo
     items.pop().unwrap()
 }
 
-fn fold_balanced_col_pred(mut items: Vec<ColumnPredicate>, is_and: bool) -> ColumnPredicate {
+/// Fold a non-empty list of predicates into a balanced tree, preserving leaf order.
+pub(crate) fn fold_balanced_col_pred(
+    mut items: Vec<ColumnPredicate>,
+    is_and: bool,
+) -> ColumnPredicate {
     debug_assert!(!items.is_empty());
     while items.len() > 1 {
         let mut next = Vec::with_capacity(items.len().div_ceil(2));

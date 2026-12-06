@@ -2,12 +2,13 @@
 //! `ValuesSource`, `EmptySource`, and streaming `ConcatSource`.
 
 use std::cmp::Ordering;
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
 use arrow_schema::SchemaRef;
 
+use crate::db::OwnedIndexScan;
 use crate::error::{Error, Result};
 use crate::exec::batch::{ExecBatch, rows_to_record_batch};
 use crate::exec::pipeline::{BoxedSource, ExecContext, LocalStateBox, PipelineSource};
@@ -15,7 +16,7 @@ use crate::exec::vec_expr::VecExpr;
 use crate::exec::{ArrowPaxBatch, ColumnPredicate, OwnedPaxCursor};
 use crate::index::key::encode_scan_bounds;
 use crate::sql::executor::prepared_view;
-use crate::sql::expr::{BoundExpr, eval_expr, try_to_column_predicate};
+use crate::sql::expr::{BoundExpr, eval_expr, fold_balanced_col_pred, try_to_column_predicate};
 use crate::sql::planner::RowIdBounds;
 use crate::sql::types::{coerce_value, numeric_comparison_pivot, value_data_type};
 use crate::sql::views::materialize_view_rows;
@@ -48,39 +49,38 @@ pub(crate) fn eval_row_id_range(
     bounds: &RowIdBounds,
     params: &[Value],
 ) -> Result<Option<Range<RowId>>> {
-    let mut start = 0u64;
-    let mut end = u64::MAX;
+    let start = match &bounds.lower {
+        Some((expr, inclusive)) => eval_row_id_bound(expr, params)?.and_then(|(pivot, order)| {
+            let after_pivot = order == Ordering::Less || (order == Ordering::Equal && !*inclusive);
+            pivot.checked_add(u64::from(after_pivot))
+        }),
+        None => Some(0),
+    };
 
-    if let Some((ref expr, inclusive)) = bounds.lower {
-        let v = eval_expr(expr, &[], params)?;
-        if matches!(v, Value::Null) {
-            return Ok(None);
-        }
-        if let Some((pivot, order)) = row_id_comparison_pivot(&v) {
-            let after_pivot = order == Ordering::Less || (order == Ordering::Equal && !inclusive);
-            let Some(lo) = pivot.checked_add(u64::from(after_pivot)) else {
-                return Ok(None);
-            };
-            start = start.max(lo);
-        }
-    }
+    // Validate the upper bound even when the lower bound makes the range empty.
+    let end = match &bounds.upper {
+        Some((expr, inclusive)) => eval_row_id_bound(expr, params)?.map(|(pivot, order)| {
+            let include_pivot = order == Ordering::Less || (order == Ordering::Equal && *inclusive);
+            pivot.saturating_add(u64::from(include_pivot))
+        }),
+        None => Some(u64::MAX),
+    };
 
-    if let Some((ref expr, inclusive)) = bounds.upper {
-        let v = eval_expr(expr, &[], params)?;
-        if matches!(v, Value::Null) {
-            return Ok(None);
-        }
-        if let Some((pivot, order)) = row_id_comparison_pivot(&v) {
-            let include_pivot = order == Ordering::Less || (order == Ordering::Equal && inclusive);
-            end = end.min(pivot.saturating_add(u64::from(include_pivot)));
-        }
-    }
+    Ok(match (start, end) {
+        (Some(start), Some(end)) if start < end => Some(RowId(start)..RowId(end)),
+        _ => None,
+    })
+}
 
-    if start >= end {
-        Ok(None)
-    } else {
-        Ok(Some(RowId(start)..RowId(end)))
+fn eval_row_id_bound(expr: &BoundExpr, params: &[Value]) -> Result<Option<(u64, Ordering)>> {
+    let value = eval_expr(expr, &[], params)?;
+    if matches!(value, Value::Null) {
+        return Ok(None);
     }
+    let pivot = row_id_comparison_pivot(&value).ok_or_else(|| {
+        Error::SqlExec(format!("cannot compare UINT64 and {}", value.type_name()))
+    })?;
+    Ok(Some(pivot))
 }
 
 pub(crate) fn eval_usize_limit(expr: &BoundExpr, params: &[Value], label: &str) -> Result<usize> {
@@ -253,18 +253,17 @@ impl PaxMorselSource {
             eval_row_id_range(row_id_bounds, ctx.params)?
         };
 
-        let mut pushed_pred: Option<ColumnPredicate> = None;
+        let mut pushed_preds = Vec::new();
         let mut residual_filters = Vec::new();
         for f in filters {
             if let Some(cp) = try_to_column_predicate(f, batch_col_types, ctx.params) {
-                pushed_pred = Some(match pushed_pred {
-                    Some(prev) => ColumnPredicate::And(Box::new(prev), Box::new(cp)),
-                    None => cp,
-                });
+                pushed_preds.push(cp);
             } else {
                 residual_filters.push(VecExpr::from_bound(f));
             }
         }
+        let pushed_pred =
+            (!pushed_preds.is_empty()).then(|| fold_balanced_col_pred(pushed_preds, true));
 
         let target_batch = ctx.target_batch_size();
         let leaf_only = limit_hint.is_some_and(|l| l < target_batch);
@@ -341,7 +340,8 @@ impl PipelineSource for PaxMorselSource {
                 local.cursor = None;
                 continue;
             };
-            ctx.stats.add_rows_scanned(rb.num_rows() as u64);
+            let scanned_rows = rb.num_rows();
+            ctx.stats.add_rows_scanned(scanned_rows as u64);
 
             let filtered_rb = match &self.pushed_pred {
                 Some(pred) => ArrowPaxBatch::new(rb).filter_with_predicate(pred)?,
@@ -372,6 +372,9 @@ impl PipelineSource for PaxMorselSource {
                 if prev + n > lim {
                     exec_batch = exec_batch.slice(0, lim - prev);
                 }
+            }
+            if exec_batch.num_rows() < scanned_rows {
+                exec_batch = exec_batch.compact_sparse_views()?;
             }
             return Ok(Some(exec_batch));
         }
@@ -405,8 +408,17 @@ pub struct IndexScanSource {
 }
 
 pub struct IndexScanLocal {
-    initialized: bool,
-    pending: VecDeque<ExecBatch>,
+    state: IndexScanState,
+}
+
+enum IndexScanState {
+    Start,
+    Reading {
+        scan: OwnedIndexScan,
+        remaining: Option<usize>,
+    },
+    Finished,
+    Failed,
 }
 
 impl IndexScanSource {
@@ -426,6 +438,14 @@ impl IndexScanSource {
         limit_hint_expr: Option<&BoundExpr>,
         params: &[Value],
     ) -> Result<Self> {
+        let output_width =
+            usize::from(include_row_id) + usize::from(include_weight) + projection.len();
+        if output_schema.fields().len() != output_width {
+            return Err(Error::InvalidSchema(format!(
+                "index scan output has {} fields, expected {output_width}",
+                output_schema.fields().len()
+            )));
+        }
         let limit_hint = limit_hint_expr
             .map(|e| eval_usize_limit(e, params, "LIMIT"))
             .transpose()?;
@@ -505,43 +525,93 @@ impl IndexScanSource {
         })
     }
 
-    fn flush_chunk(
+    fn pull_batch(
         &self,
-        chunk_rows: &mut Vec<Vec<Value>>,
-        pending: &mut VecDeque<ExecBatch>,
-        emitted: &mut usize,
+        local: &mut IndexScanLocal,
         ctx: &ExecContext<'_>,
-    ) -> Result<bool> {
-        if chunk_rows.is_empty() {
-            return Ok(true);
+    ) -> Result<Option<ExecBatch>> {
+        let Some((lower, upper)) = &self.bounds else {
+            return Ok(None);
+        };
+        let txn = ctx.txn()?;
+        if matches!(local.state, IndexScanState::Start) {
+            local.state = IndexScanState::Reading {
+                scan: txn.open_owned_index_scan(
+                    self.table_id,
+                    self.index_id,
+                    lower,
+                    &self.projection,
+                )?,
+                remaining: self.limit_hint,
+            };
         }
-        ctx.stats.add_rows_scanned(chunk_rows.len() as u64);
-        let rb = rows_to_record_batch(&self.output_schema, chunk_rows)?;
-        chunk_rows.clear();
+        let IndexScanState::Reading { scan, remaining } = &mut local.state else {
+            return Ok(None);
+        };
+        let batch_cap = ctx
+            .target_batch_size()
+            .min(self.limit_hint.unwrap_or(usize::MAX));
+        let mut rows = Vec::with_capacity(batch_cap.min(4096));
 
-        let mut eb = ExecBatch::new(rb);
-        for f in &self.filters {
-            let mask = f.eval_bool_mask(&eb.batch, ctx.params)?;
-            eb = eb.filter(&mask)?;
-            if eb.is_empty() {
-                return Ok(true);
+        loop {
+            while rows.len() < batch_cap && !ctx.is_cancelled() {
+                let Some(chunk) = txn.next_owned_index_rows(
+                    scan,
+                    upper.as_deref(),
+                    batch_cap - rows.len(),
+                    || ctx.is_cancelled(),
+                )?
+                else {
+                    break;
+                };
+                for row in chunk {
+                    if !self.include_row_id && !self.include_weight {
+                        rows.push(row.values);
+                        continue;
+                    }
+                    let mut values = Vec::with_capacity(self.output_schema.fields().len());
+                    if self.include_row_id {
+                        values.push(Value::UInt64(row.row_id.0));
+                    }
+                    if self.include_weight {
+                        values.push(Value::Int64(row.weight));
+                    }
+                    values.extend(row.values);
+                    rows.push(values);
+                }
             }
-        }
-        if let Some(lim) = self.limit_hint {
-            let rem = lim.saturating_sub(*emitted);
-            if rem == 0 {
-                return Ok(false);
+            if ctx.is_cancelled() || rows.is_empty() {
+                return Ok(None);
             }
-            if eb.num_rows() > rem {
-                eb = eb.slice(0, rem);
+
+            // Count snapshot-visible keys before residual filters and the output limit.
+            ctx.stats.add_rows_scanned(rows.len() as u64);
+            let mut batch = ExecBatch::new(rows_to_record_batch(&self.output_schema, &rows)?);
+            rows.clear();
+            for filter in &self.filters {
+                let mask = filter.eval_bool_mask(&batch.batch, ctx.params)?;
+                batch = batch.filter(&mask)?;
+                if batch.is_empty() {
+                    break;
+                }
             }
-            *emitted += eb.num_rows();
-            pending.push_back(eb);
-            Ok(*emitted < lim)
-        } else {
-            *emitted += eb.num_rows();
-            pending.push_back(eb);
-            Ok(true)
+            if batch.is_empty() {
+                continue;
+            }
+            if let Some(left) = remaining {
+                if batch.num_rows() > *left {
+                    batch = batch.slice(0, *left);
+                }
+                *left -= batch.num_rows();
+            }
+            let batch = batch.compact_sparse_views()?;
+            if ctx.is_cancelled() {
+                return Ok(None);
+            }
+            if *remaining == Some(0) {
+                local.state = IndexScanState::Finished;
+            }
+            return Ok(Some(batch));
         }
     }
 }
@@ -551,8 +621,7 @@ impl PipelineSource for IndexScanSource {
 
     fn init_local(&self, _ctx: &ExecContext<'_>) -> Result<Self::LocalState> {
         Ok(IndexScanLocal {
-            initialized: false,
-            pending: VecDeque::new(),
+            state: IndexScanState::Start,
         })
     }
 
@@ -561,74 +630,20 @@ impl PipelineSource for IndexScanSource {
         local: &mut Self::LocalState,
         ctx: &ExecContext<'_>,
     ) -> Result<Option<ExecBatch>> {
-        if ctx.is_cancelled() {
-            local.pending.clear();
+        if matches!(local.state, IndexScanState::Failed) {
+            return Err(Error::ScanCursorFailed);
+        }
+        if ctx.is_cancelled() || matches!(local.state, IndexScanState::Finished) {
+            local.state = IndexScanState::Finished;
             return Ok(None);
         }
-        if !local.initialized {
-            local.initialized = true;
-            let Some((ref lower, ref upper)) = self.bounds else {
-                return Ok(None);
-            };
-            let txn = ctx.txn()?;
-            let batch_cap = match self.limit_hint {
-                Some(lim) if lim < ctx.target_batch_size() => lim.max(1),
-                _ => ctx.target_batch_size(),
-            };
-            let mut seen_rids: HashSet<RowId> = HashSet::new();
-            let mut chunk_rows: Vec<Vec<Value>> = Vec::with_capacity(batch_cap.min(4096));
-            let mut emitted = 0usize;
-
-            txn.index_scan_range(self.index_id, lower, upper.as_deref(), |rid| {
-                if ctx.is_cancelled() {
-                    return Ok(false);
-                }
-                if !seen_rids.insert(rid) {
-                    return Ok(true);
-                }
-                let Some(row) =
-                    txn.get_projected(self.table_id, rid, Some(self.projection.as_slice()))?
-                else {
-                    return Ok(true);
-                };
-                let mut compact = Vec::with_capacity(
-                    usize::from(self.include_row_id)
-                        + usize::from(self.include_weight)
-                        + row.values.len(),
-                );
-                if self.include_row_id {
-                    compact.push(Value::UInt64(row.row_id.0));
-                }
-                if self.include_weight {
-                    compact.push(Value::Int64(row.weight));
-                }
-                compact.extend(row.values);
-                chunk_rows.push(compact);
-
-                if chunk_rows.len() >= batch_cap {
-                    return self.flush_chunk(
-                        &mut chunk_rows,
-                        &mut local.pending,
-                        &mut emitted,
-                        ctx,
-                    );
-                }
-                Ok(true)
-            })?;
-
-            if ctx.is_cancelled() {
-                local.pending.clear();
-                return Ok(None);
-            }
-            if !chunk_rows.is_empty() {
-                self.flush_chunk(&mut chunk_rows, &mut local.pending, &mut emitted, ctx)?;
-            }
+        let result = self.pull_batch(local, ctx);
+        match result {
+            Ok(None) => local.state = IndexScanState::Finished,
+            Err(_) => local.state = IndexScanState::Failed,
+            Ok(Some(_)) => {}
         }
-        if ctx.is_cancelled() {
-            local.pending.clear();
-            return Ok(None);
-        }
-        Ok(local.pending.pop_front())
+        result
     }
 }
 
@@ -849,6 +864,8 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
 
+    use arrow_array::StringViewArray;
+
     use super::*;
     use crate::db::{Database, DbConfig};
     use crate::exec::batch::arrow_schema_from_types;
@@ -870,6 +887,150 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         dir
+    }
+
+    #[test]
+    fn eval_row_id_range_rejects_nonnumeric_bounds() {
+        let bounds = RowIdBounds {
+            lower: Some((BoundExpr::Param { index: 0 }, false)),
+            upper: Some((BoundExpr::Param { index: 1 }, false)),
+        };
+        for value in [
+            Value::VarChar("abc".into()),
+            Value::Bool(true),
+            Value::Timestamp(0),
+            Value::VarBytes(vec![0]),
+        ] {
+            let expected = format!("cannot compare UINT64 and {}", value.type_name());
+            for params in [
+                [value.clone(), Value::Int32(0)],
+                [Value::UInt64(u64::MAX), value.clone()],
+                [Value::Null, value.clone()],
+                [value, Value::Null],
+            ] {
+                let result = eval_row_id_range(&bounds, &params);
+                assert!(
+                    matches!(&result, Err(Error::SqlExec(message)) if message == &expected),
+                    "bounds {params:?} returned {result:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn eval_row_id_range_preserves_numeric_and_null_boundaries() {
+        for ((lo, lo_inclusive), (hi, hi_inclusive), expected) in [
+            (
+                (Value::Float32(1.5), false),
+                (Value::Float64(3.5), false),
+                Some(RowId(2)..RowId(4)),
+            ),
+            (
+                (Value::Int32(-1), false),
+                (Value::Int64(2), true),
+                Some(RowId(0)..RowId(3)),
+            ),
+            (
+                (Value::Int64(1), true),
+                (Value::Int32(2), false),
+                Some(RowId(1)..RowId(2)),
+            ),
+            (
+                (Value::UInt64(u64::MAX - 1), true),
+                (Value::UInt64(u64::MAX), true),
+                Some(RowId(u64::MAX - 1)..RowId(u64::MAX)),
+            ),
+            (
+                (Value::UInt64(u64::MAX), false),
+                (Value::Float64(f64::INFINITY), true),
+                None,
+            ),
+            ((Value::Null, true), (Value::Int32(2), true), None),
+            ((Value::Int32(0), true), (Value::Null, true), None),
+        ] {
+            let bounds = RowIdBounds {
+                lower: Some((BoundExpr::Literal(lo), lo_inclusive)),
+                upper: Some((BoundExpr::Literal(hi), hi_inclusive)),
+            };
+            assert_eq!(
+                eval_row_id_range(&bounds, &[]).unwrap(),
+                expected,
+                "{bounds:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn pax_morsel_source_balances_pushed_predicates_in_input_order() {
+        let filters: Vec<_> = (0..24)
+            .map(|threshold| BoundExpr::Binary {
+                left: Box::new(BoundExpr::ColumnRef {
+                    index: 0,
+                    name: "v".into(),
+                    data_type: DataType::Int64,
+                }),
+                op: BinaryOp::Ge,
+                right: Box::new(BoundExpr::Literal(Value::Int64(threshold))),
+            })
+            .collect();
+        let config = ExecutionConfig {
+            worker_threads: 1,
+            ..ExecutionConfig::default()
+        };
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let ctx = ExecContext::for_test(&[], &config, &stats, &cancelled);
+        let source = PaxMorselSource::new(
+            TableId(1),
+            vec![0],
+            false,
+            false,
+            &[DataType::Int64],
+            &RowIdBounds::default(),
+            &filters,
+            None,
+            &ctx,
+        )
+        .unwrap();
+
+        let predicate = source.pushed_pred.as_ref().unwrap();
+        let mut stack = vec![(predicate, 0)];
+        let mut max_depth = 0;
+        let mut thresholds = Vec::new();
+        while let Some((node, depth)) = stack.pop() {
+            max_depth = max_depth.max(depth);
+            match node {
+                ColumnPredicate::And(left, right) => {
+                    stack.push((right, depth + 1));
+                    stack.push((left, depth + 1));
+                }
+                ColumnPredicate::Ge {
+                    col: 0,
+                    value: Value::Int64(threshold),
+                } => thresholds.push(*threshold),
+                other => panic!("expected a conjunction of comparisons, got {other:?}"),
+            }
+        }
+        assert_eq!(max_depth, 5);
+        assert_eq!(thresholds, (0..24).collect::<Vec<_>>());
+
+        let schema = arrow_schema_from_types(&[("v", DataType::Int64, true)]);
+        let batch = rows_to_record_batch(
+            &schema,
+            &[
+                vec![Value::Int64(22)],
+                vec![Value::Int64(23)],
+                vec![Value::Int64(24)],
+                vec![Value::Null],
+            ],
+        )
+        .unwrap();
+        let filtered = ArrowPaxBatch::new(batch)
+            .filter_with_predicate(predicate)
+            .unwrap();
+        let mut rows = Vec::new();
+        ExecBatch::new(filtered).append_rows(&mut rows).unwrap();
+        assert_eq!(rows, vec![vec![Value::Int64(23)], vec![Value::Int64(24)]]);
     }
 
     #[test]
@@ -1024,6 +1185,119 @@ mod tests {
     }
 
     #[test]
+    fn pax_morsel_source_compacts_views_after_filters_and_limit() {
+        let dir = test_dir("pax_views");
+        let cfg = DbConfig {
+            page_size: 8192,
+            sync_on_commit: false,
+            exec: ExecutionConfig {
+                worker_threads: 1,
+                target_batch_size: 16,
+                ..ExecutionConfig::default()
+            },
+            ..DbConfig::default()
+        };
+        let db = Arc::new(Database::open(&dir, cfg.clone()).unwrap());
+        let tid = db
+            .create_table(
+                "items",
+                vec![
+                    ColumnDef::new("key", DataType::Int64, false),
+                    ColumnDef::new("payload", DataType::VarChar, false),
+                ],
+            )
+            .unwrap();
+        let padding = "p".repeat(254);
+        let mut writer = db.begin_txn();
+        for key in 0..12 {
+            writer
+                .insert(
+                    tid,
+                    vec![
+                        Value::Int64(key),
+                        Value::VarChar(format!("{key:02}{padding}")),
+                    ],
+                )
+                .unwrap();
+        }
+        writer.commit().unwrap();
+
+        let key = BoundExpr::ColumnRef {
+            index: 0,
+            name: "key".into(),
+            data_type: DataType::Int64,
+        };
+        let eq_seven = |left| BoundExpr::Binary {
+            left: Box::new(left),
+            op: BinaryOp::Eq,
+            right: Box::new(BoundExpr::Literal(Value::Int64(7))),
+        };
+        let pushed = [eq_seven(key.clone())];
+        let residual = [eq_seven(BoundExpr::Binary {
+            left: Box::new(key),
+            op: BinaryOp::Mod,
+            right: Box::new(BoundExpr::Literal(Value::Int64(16))),
+        })];
+        let limit = BoundExpr::Literal(Value::Int64(1));
+        let txn = db.begin_owned_txn();
+        let cancelled = AtomicBool::new(false);
+        for (case, filters, limit, key) in [
+            ("pushed filter", pushed.as_slice(), None, 7),
+            ("residual filter", residual.as_slice(), None, 7),
+            ("limit", &[], Some(&limit), 0),
+        ] {
+            let stats = AtomicExecutionStats::default();
+            let ctx = ExecContext::new(&db, &txn, &[], &cfg.exec, &stats, &cancelled);
+            let source = PaxMorselSource::new(
+                tid,
+                vec![0, 1],
+                false,
+                false,
+                &[DataType::Int64, DataType::VarChar],
+                &RowIdBounds::default(),
+                filters,
+                limit,
+                &ctx,
+            )
+            .unwrap();
+            let mut local = source.init_local(&ctx).unwrap();
+            let output = source.next_batch(&mut local, &ctx).unwrap().unwrap();
+            let mut rows = Vec::new();
+            output.append_rows(&mut rows).unwrap();
+            assert_eq!(
+                rows,
+                vec![vec![
+                    Value::Int64(key),
+                    Value::VarChar(format!("{key:02}{padding}")),
+                ]],
+                "{case}"
+            );
+            assert!(source.next_batch(&mut local, &ctx).unwrap().is_none());
+            let rows_scanned = stats.snapshot().rows_scanned;
+            if limit.is_none() {
+                assert_eq!(rows_scanned, 12, "{case}");
+            } else {
+                assert!(rows_scanned > 2, "{case} scanned only {rows_scanned} rows");
+            }
+            let payloads = output
+                .batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<StringViewArray>()
+                .unwrap();
+            let bytes: usize = payloads.data_buffers().iter().map(|b| b.capacity()).sum();
+            assert!(
+                bytes <= payloads.value(0).len() * 2,
+                "{case} retained {bytes} bytes"
+            );
+        }
+
+        txn.finish_readonly().unwrap();
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn values_empty_and_concat_sources_stream_cleanly() {
         let schema = arrow_schema_from_types(&[("x", DataType::Int64, false)]);
         let cfg = ExecutionConfig {
@@ -1105,6 +1379,16 @@ mod tests {
         }
         w.insert(tid, vec![Value::VarChar("pen".into()), Value::Int64(25)])
             .unwrap();
+        let changed = w
+            .insert(tid, vec![Value::VarChar("book".into()), Value::Int64(21)])
+            .unwrap();
+        w.commit().unwrap();
+        let older = db.begin_owned_txn();
+        let mut w = db.begin_txn();
+        assert!(
+            w.update(tid, changed, &[(0, Value::VarChar("pen".into()))])
+                .unwrap()
+        );
         w.commit().unwrap();
 
         let txn = db.begin_owned_txn();
@@ -1113,10 +1397,7 @@ mod tests {
         let cancelled = AtomicBool::new(false);
         let ctx = ExecContext::new(&db, &txn, &[], &ecfg, &stats, &cancelled);
 
-        let schema = arrow_schema_from_types(&[
-            ("cat", DataType::VarChar, false),
-            ("price", DataType::Int64, false),
-        ]);
+        let schema = arrow_schema_from_types(&[("price", DataType::Int64, false)]);
         let eq_prefix = vec![BoundExpr::Literal(Value::VarChar("book".into()))];
         let lo = (BoundExpr::Literal(Value::Int64(20)), true);
         let hi = (BoundExpr::Literal(Value::Int64(50)), false);
@@ -1129,7 +1410,7 @@ mod tests {
             &eq_prefix,
             Some(&lo),
             Some(&hi),
-            vec![0, 1],
+            vec![1],
             false,
             false,
             &[],
@@ -1137,6 +1418,19 @@ mod tests {
             &[],
         )
         .unwrap();
+
+        let older_stats = AtomicExecutionStats::default();
+        let older_ctx = ExecContext::new(&db, &older, &[], &ecfg, &older_stats, &cancelled);
+        let mut older_local = src.init_local(&older_ctx).unwrap();
+        let mut older_rows = Vec::new();
+        while let Some(batch) = src.next_batch(&mut older_local, &older_ctx).unwrap() {
+            batch.append_rows(&mut older_rows).unwrap();
+        }
+        assert_eq!(
+            older_rows,
+            vec![vec![Value::Int64(20)], vec![Value::Int64(21)]]
+        );
+        older.finish_readonly().unwrap();
 
         let out_buf = Arc::new(ResultBuffer::new());
         let p = Pipeline::new(
@@ -1151,13 +1445,7 @@ mod tests {
         for b in out_buf.take_batches() {
             b.append_rows(&mut rows).unwrap();
         }
-        assert_eq!(
-            rows,
-            vec![
-                vec![Value::VarChar("book".into()), Value::Int64(20)],
-                vec![Value::VarChar("book".into()), Value::Int64(30)],
-            ]
-        );
+        assert_eq!(rows, vec![vec![Value::Int64(20)], vec![Value::Int64(30)]]);
 
         // Cancelled IndexScanSource returns Ok(None) immediately without scanning rows.
         let cancel_stats = AtomicExecutionStats::default();
@@ -1190,6 +1478,329 @@ mod tests {
                 .is_none()
         );
         assert_eq!(cancel_stats.snapshot().rows_scanned, 0);
+
+        txn.finish_readonly().unwrap();
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn index_scan_source_pulls_incrementally_across_splits_and_vacuum() {
+        let dir = test_dir("idx_resume");
+        let db = Arc::new(
+            Database::open(
+                &dir,
+                DbConfig {
+                    page_size: 8192,
+                    sync_on_commit: false,
+                    ..DbConfig::default()
+                },
+            )
+            .unwrap(),
+        );
+        let tid = db
+            .create_table(
+                "items",
+                vec![ColumnDef::new("key", DataType::VarChar, false)],
+            )
+            .unwrap();
+        let iid = db.create_index("idx_items", tid, vec![0], false).unwrap();
+        let key = Value::VarChar("m".repeat(300));
+        let former_key = Value::VarChar("a".repeat(300));
+        let mut w = db.begin_txn();
+        let stale = w.insert(tid, vec![former_key.clone()]).unwrap();
+        w.commit().unwrap();
+        let mut w = db.begin_txn();
+        assert!(w.delete(tid, stale).unwrap());
+        w.commit().unwrap();
+        let mut w = db.begin_txn();
+        let mut expected = Vec::new();
+        for i in 0..16i64 {
+            let weight = i + 2;
+            let rid = w.insert_weighted(tid, vec![key.clone()], weight).unwrap();
+            expected.push(vec![Value::UInt64(rid.0), Value::Int64(weight)]);
+        }
+        w.commit().unwrap();
+
+        let txn = db.begin_owned_txn();
+        let ecfg = ExecutionConfig {
+            target_batch_size: 3,
+            ..ExecutionConfig::default()
+        };
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let ctx = ExecContext::new(&db, &txn, &[], &ecfg, &stats, &cancelled);
+        let schema = arrow_schema_from_types(&[
+            ("_row_id", DataType::UInt64, false),
+            ("_weight", DataType::Int64, false),
+        ]);
+        let src = IndexScanSource::new(
+            tid,
+            iid,
+            schema.clone(),
+            &[DataType::VarChar],
+            &[],
+            None,
+            None,
+            vec![],
+            true,
+            true,
+            &[],
+            None,
+            &[],
+        )
+        .unwrap();
+        let mut local = src.init_local(&ctx).unwrap();
+        let first = src.next_batch(&mut local, &ctx).unwrap().unwrap();
+        assert_eq!(first.schema(), schema);
+        assert_eq!(first.num_rows(), 3);
+        assert_eq!(stats.snapshot().rows_scanned, 3);
+        let mut rows = Vec::new();
+        first.append_rows(&mut rows).unwrap();
+        assert_eq!(rows, expected[..3]);
+
+        // Insert enough wide keys on both sides of the resume key to split the index.
+        let db_writer = Arc::clone(&db);
+        std::thread::spawn(move || {
+            let mut w = db_writer.begin_txn();
+            for value in [former_key, key] {
+                for _ in 0..32 {
+                    w.insert(tid, vec![value.clone()]).unwrap();
+                }
+            }
+            w.commit().unwrap();
+            assert!(db_writer.vacuum(tid).unwrap().index_entries_reclaimed > 0);
+        })
+        .join()
+        .unwrap();
+
+        while let Some(batch) = src.next_batch(&mut local, &ctx).unwrap() {
+            batch.append_rows(&mut rows).unwrap();
+        }
+        assert_eq!(rows, expected);
+        assert_eq!(stats.snapshot().rows_scanned, 16);
+
+        let mut local = src.init_local(&ctx).unwrap();
+        assert!(src.next_batch(&mut local, &ctx).unwrap().is_some());
+        ctx.cancel();
+        assert!(src.next_batch(&mut local, &ctx).unwrap().is_none());
+        assert_eq!(stats.snapshot().rows_scanned, 19);
+
+        txn.finish_readonly().unwrap();
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn index_scan_source_compacts_filtered_views_and_preserves_projection() {
+        let dir = test_dir("idx_views");
+        let cfg = DbConfig {
+            page_size: 8192,
+            sync_on_commit: false,
+            ..DbConfig::default()
+        };
+        let db = Arc::new(Database::open(&dir, cfg).unwrap());
+        let tid = db
+            .create_table(
+                "items",
+                vec![
+                    ColumnDef::new("key", DataType::Int64, false),
+                    ColumnDef::new("payload", DataType::VarChar, false),
+                ],
+            )
+            .unwrap();
+        let iid = db.create_index("idx_items", tid, vec![0], false).unwrap();
+        let payload = "p".repeat(512);
+        let mut w = db.begin_txn();
+        for key in 0..16i64 {
+            w.insert(
+                tid,
+                vec![Value::Int64(key), Value::VarChar(payload.clone())],
+            )
+            .unwrap();
+        }
+        w.commit().unwrap();
+
+        let txn = db.begin_owned_txn();
+        let ecfg = ExecutionConfig {
+            target_batch_size: 16,
+            ..ExecutionConfig::default()
+        };
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let ctx = ExecContext::new(&db, &txn, &[], &ecfg, &stats, &cancelled);
+        let key = BoundExpr::Literal(Value::Int64(7));
+        let filters = [BoundExpr::Binary {
+            left: Box::new(BoundExpr::ColumnRef {
+                index: 1,
+                name: "key".into(),
+                data_type: DataType::Int64,
+            }),
+            op: BinaryOp::Eq,
+            right: Box::new(key.clone()),
+        }];
+        let schema = arrow_schema_from_types(&[
+            ("payload", DataType::VarChar, false),
+            ("key", DataType::Int64, false),
+            ("payload_again", DataType::VarChar, false),
+        ]);
+        let src = IndexScanSource::new(
+            tid,
+            iid,
+            schema.clone(),
+            &[DataType::Int64],
+            &[],
+            None,
+            None,
+            vec![1, 0, 1],
+            false,
+            false,
+            &filters,
+            None,
+            &[],
+        )
+        .unwrap();
+        let mut local = src.init_local(&ctx).unwrap();
+        let batch = src.next_batch(&mut local, &ctx).unwrap().unwrap();
+        assert_eq!(batch.schema(), schema);
+        assert_eq!(batch.num_rows(), 1);
+        for slot in [0, 2] {
+            let payloads = batch
+                .batch
+                .column(slot)
+                .as_any()
+                .downcast_ref::<StringViewArray>()
+                .unwrap();
+            assert_eq!(payloads.value(0), payload);
+            let bytes: usize = payloads.data_buffers().iter().map(|b| b.capacity()).sum();
+            assert!(bytes <= payload.len() * 2, "retained {bytes} bytes");
+        }
+        assert!(src.next_batch(&mut local, &ctx).unwrap().is_none());
+        assert_eq!(stats.snapshot().rows_scanned, 16);
+
+        let empty_schema = arrow_schema_from_types(&[]);
+        let zero_columns = IndexScanSource::new(
+            tid,
+            iid,
+            empty_schema.clone(),
+            &[DataType::Int64],
+            &[key],
+            None,
+            None,
+            vec![],
+            false,
+            false,
+            &[],
+            None,
+            &[],
+        )
+        .unwrap();
+        let mut local = zero_columns.init_local(&ctx).unwrap();
+        let batch = zero_columns.next_batch(&mut local, &ctx).unwrap().unwrap();
+        assert_eq!(batch.schema(), empty_schema);
+        assert_eq!(batch.num_rows(), 1);
+        assert!(zero_columns.next_batch(&mut local, &ctx).unwrap().is_none());
+
+        txn.finish_readonly().unwrap();
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn index_scan_source_errors_are_terminal() {
+        let dir = test_dir("idx_error");
+        let cfg = DbConfig {
+            sync_on_commit: false,
+            ..DbConfig::default()
+        };
+        let db = Arc::new(Database::open(&dir, cfg).unwrap());
+        let tid = db
+            .create_table("items", vec![ColumnDef::new("key", DataType::Int64, false)])
+            .unwrap();
+        let iid = db.create_index("idx_items", tid, vec![0], false).unwrap();
+        let mut w = db.begin_txn();
+        for key in [-1, 0, 1] {
+            w.insert(tid, vec![Value::Int64(key)]).unwrap();
+        }
+        w.commit().unwrap();
+
+        let txn = db.begin_owned_txn();
+        let ecfg = ExecutionConfig {
+            target_batch_size: 1,
+            ..ExecutionConfig::default()
+        };
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let ctx = ExecContext::new(&db, &txn, &[], &ecfg, &stats, &cancelled);
+        let filters = [BoundExpr::Binary {
+            left: Box::new(BoundExpr::Binary {
+                left: Box::new(BoundExpr::Literal(Value::Int64(1))),
+                op: BinaryOp::Div,
+                right: Box::new(BoundExpr::ColumnRef {
+                    index: 0,
+                    name: "key".into(),
+                    data_type: DataType::Int64,
+                }),
+            }),
+            op: BinaryOp::Ne,
+            right: Box::new(BoundExpr::Literal(Value::Int64(0))),
+        }];
+        let schema = arrow_schema_from_types(&[("key", DataType::Int64, false)]);
+        let src = IndexScanSource::new(
+            tid,
+            iid,
+            schema.clone(),
+            &[DataType::Int64],
+            &[],
+            None,
+            None,
+            vec![0],
+            false,
+            false,
+            &filters,
+            None,
+            &[],
+        )
+        .unwrap();
+        let mut local = src.init_local(&ctx).unwrap();
+        assert!(src.next_batch(&mut local, &ctx).unwrap().is_some());
+        assert!(
+            src.next_batch(&mut local, &ctx)
+                .unwrap_err()
+                .to_string()
+                .contains("division by zero")
+        );
+        assert!(matches!(
+            src.next_batch(&mut local, &ctx),
+            Err(Error::ScanCursorFailed)
+        ));
+        assert_eq!(stats.snapshot().rows_scanned, 2);
+
+        let invalid = IndexScanSource::new(
+            tid,
+            iid,
+            schema,
+            &[DataType::Int64],
+            &[],
+            None,
+            None,
+            vec![1],
+            false,
+            false,
+            &[],
+            None,
+            &[],
+        )
+        .unwrap();
+        let mut local = invalid.init_local(&ctx).unwrap();
+        assert!(matches!(
+            invalid.next_batch(&mut local, &ctx),
+            Err(Error::InvalidSchema(_))
+        ));
+        assert!(matches!(
+            invalid.next_batch(&mut local, &ctx),
+            Err(Error::ScanCursorFailed)
+        ));
 
         txn.finish_readonly().unwrap();
         drop(db);

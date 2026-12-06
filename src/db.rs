@@ -34,9 +34,9 @@ use crate::index::key::{
     encode_row_key_prefix, row_key_has_null, strip_row_id,
 };
 use crate::index::{
-    IndexHandle, begin_index_build, collect_index_leaf_pages, collect_index_pages, index_delete,
-    index_insert, index_lookup_prefix, index_scan_range, prune_index_entries,
-    snapshot_index_leaf_entries,
+    IndexHandle, IndexRangeCursor, begin_index_build, collect_index_leaf_pages,
+    collect_index_pages, index_delete, index_insert, index_lookup_prefix, index_scan_range,
+    prune_index_entries, snapshot_index_leaf_entries,
 };
 use crate::mvcc::hint_sweeper::{
     HintSweepResult, HintSweeper, HintSweeperConfig, HintSweeperStats,
@@ -2699,6 +2699,7 @@ impl<'db> Transaction<'db> {
     }
 
     /// Stream candidate `RowId`s from a secondary index within encoded byte bounds `[lower, upper)`.
+    /// Callbacks run after the index locks have been released.
     /// Callers must verify MVCC visibility (and recheck predicates) via `get` / `get_projected`.
     pub fn index_scan_range(
         &self,
@@ -2751,6 +2752,17 @@ impl Drop for Transaction<'_> {
 pub struct OwnedTransaction {
     db: Arc<Database>,
     inner: TxnState,
+}
+
+pub(crate) struct OwnedIndexScan {
+    db: Arc<Database>,
+    txn_id: TxnId,
+    table: Arc<TableHandle>,
+    index: Arc<IndexHandle>,
+    cursor: IndexRangeCursor,
+    projection: Vec<usize>,
+    output_width: usize,
+    key_slots: Vec<usize>,
 }
 
 impl OwnedTransaction {
@@ -2973,6 +2985,109 @@ impl OwnedTransaction {
         self.scan_arrow(table_id, RowId(0)..RowId(u64::MAX), projection, false, false)
     }
 
+    pub(crate) fn open_owned_index_scan(
+        &self,
+        table_id: TableId,
+        index_id: IndexId,
+        lower: &[u8],
+        projection: &[usize],
+    ) -> Result<OwnedIndexScan> {
+        self.ensure_active()?;
+        let index = self.db.get_index_handle(index_id)?;
+        if index.table_id() != table_id {
+            return Err(Error::InvalidSchema(format!(
+                "index '{}' does not belong to table {}",
+                index.def.name, table_id.0
+            )));
+        }
+        let table = self.db.get_table_handle(table_id)?;
+        let schema = table.schema_snapshot();
+        let mut projected_slots = vec![None; schema.columns.len()];
+        for (slot, &column) in projection.iter().enumerate() {
+            let projected_slot = projected_slots.get_mut(column).ok_or_else(|| {
+                Error::InvalidSchema(format!(
+                    "projection column {column} is out of bounds for table '{}'",
+                    schema.name
+                ))
+            })?;
+            *projected_slot = Some(slot);
+        }
+
+        // Retain the requested projection order and append missing columns only for recheck.
+        let mut fetch_projection = projection.to_vec();
+        let mut key_slots = Vec::with_capacity(index.def.column_indices.len());
+        for &column in &index.def.column_indices {
+            let projected_slot = projected_slots.get_mut(column).ok_or_else(|| {
+                Error::InvalidSchema(format!(
+                    "index '{}' column {column} is out of bounds for table '{}'",
+                    index.def.name, schema.name
+                ))
+            })?;
+            key_slots.push(*projected_slot.get_or_insert_with(|| {
+                let slot = fetch_projection.len();
+                fetch_projection.push(column);
+                slot
+            }));
+        }
+        Ok(OwnedIndexScan {
+            db: Arc::clone(&self.db),
+            txn_id: self.txn_id(),
+            table,
+            index,
+            cursor: IndexRangeCursor::new(lower),
+            projection: fetch_projection,
+            output_width: projection.len(),
+            key_slots,
+        })
+    }
+
+    pub(crate) fn next_owned_index_rows(
+        &self,
+        scan: &mut OwnedIndexScan,
+        upper: Option<&[u8]>,
+        max_entries: usize,
+        is_cancelled: impl Fn() -> bool,
+    ) -> Result<Option<Vec<Row>>> {
+        self.ensure_active()?;
+        if scan.txn_id != self.txn_id() || !Arc::ptr_eq(&scan.db, &self.db) {
+            return Err(Error::SqlExec(
+                "index scan cursor belongs to a different transaction".into(),
+            ));
+        }
+        let Some(keys) = scan
+            .cursor
+            .next_keys(&self.db.bp, &scan.index, upper, max_entries)?
+        else {
+            return Ok(None);
+        };
+
+        let mut rows = Vec::with_capacity(keys.len());
+        for key in keys {
+            if is_cancelled() {
+                break;
+            }
+            let row_id = decode_entry_row_id(&key)?;
+            let Some(mut row) = point_get_with_sweeper(
+                &self.db.bp,
+                &self.db.txn_mgr,
+                &scan.table,
+                row_id,
+                Some(&scan.projection),
+                &self.inner.snapshot,
+                Some(&self.db.hint_sweeper),
+            )?
+            else {
+                continue;
+            };
+            if encode_row_key_prefix(&row.values, &scan.key_slots) == strip_row_id(&key) {
+                row.values.truncate(scan.output_width);
+                rows.push(row);
+            }
+        }
+        Ok(Some(rows))
+    }
+
+    /// Stream candidate `RowId`s in `[lower, upper)`, invoking callbacks outside index locks.
     pub fn index_scan_range(
         &self,
         index_id: IndexId,

@@ -183,6 +183,29 @@ fn row_id_fast_paths_keep_comparison_semantics_for_reads_and_writes() {
 }
 
 #[test]
+fn row_id_range_reports_incompatible_bound() {
+    let (path, mut s) = session("rowid_range");
+    s.execute("CREATE TABLE t (n INT)").unwrap();
+    s.execute("INSERT INTO t VALUES (10), (20), (30)").unwrap();
+
+    let result = s.execute("SELECT * FROM t WHERE _row_id >= 'abc' AND _row_id < 0");
+    assert!(
+        matches!(&result, Err(Error::SqlExec(message)) if message == "cannot compare UINT64 and VARCHAR"),
+        "unexpected result {result:?}"
+    );
+    assert_eq!(
+        query(
+            &mut s,
+            "SELECT n FROM t WHERE _row_id > 1.5 AND _row_id <= 2.0"
+        ),
+        vec![vec![Value::Int32(20)]]
+    );
+
+    drop(s);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
 fn pushed_view_filters_preserve_fractional_comparisons_and_null_logic() {
     let (path, mut s) = session("view_filters");
     s.execute("CREATE TABLE t (n BIGINT, blocked BOOL, name VARCHAR NOT NULL)")

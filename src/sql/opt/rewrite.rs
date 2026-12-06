@@ -1467,8 +1467,10 @@ pub fn eliminate_redundant(
                 limit,
                 offset,
             } => {
-                if matches!(graph.node(input), RelNode::Empty { .. })
-                    || matches!(limit, Some(MirExpr::Literal(Value::Int64(0))))
+                // A retained bound must be validated at execution, even over empty input.
+                if offset.is_none()
+                    && (matches!(limit, Some(MirExpr::Literal(Value::Int64(0))))
+                        || (limit.is_none() && matches!(graph.node(input), RelNode::Empty { .. })))
                 {
                     *graph.node_mut(id) = RelNode::Empty { cols: out_cols };
                     step_changed = true;

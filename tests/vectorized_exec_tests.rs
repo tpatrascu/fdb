@@ -496,6 +496,130 @@ fn parallel_four_workers_matches_single_thread_across_all_sql_operators() {
 }
 
 #[test]
+fn zero_limit_skips_sql_input_in_materialized_and_streaming_execution() {
+    let dir = temp_dir("zero_limit");
+    let db = open_db(&dir, 4, 64);
+    let mut session = SqlSession::new(Arc::clone(&db));
+    session.execute("CREATE TABLE t (x BIGINT)").unwrap();
+    session.execute("INSERT INTO t VALUES (0), (1)").unwrap();
+
+    let zero = [Value::Int64(0)];
+    for (sql, params, optimize) in [
+        ("SELECT 1 / x FROM t LIMIT $1 OFFSET 0", &zero[..], true),
+        (
+            "SELECT 1 / x FROM (VALUES (0)) AS v(x) LIMIT $1",
+            &zero[..],
+            true,
+        ),
+        ("SELECT 1 / x FROM t LIMIT 0", &[][..], false),
+        (
+            "SELECT 1 / x AS k FROM t ORDER BY k LIMIT $1 OFFSET 0",
+            &zero[..],
+            true,
+        ),
+        (
+            "SELECT k FROM (SELECT DISTINCT 1 / x AS k FROM t) AS d LIMIT $1",
+            &zero[..],
+            true,
+        ),
+    ] {
+        let stmt = if optimize {
+            session.prepare(sql)
+        } else {
+            session.prepare_unoptimized(sql)
+        }
+        .unwrap();
+        let rows = query_rows(
+            session
+                .execute_prepared(&stmt, params)
+                .unwrap_or_else(|err| panic!("{sql}: {err}")),
+        );
+        assert!(rows.is_empty(), "{sql}");
+        let stats = session.last_exec_stats();
+        assert_eq!(stats.rows_scanned, 0, "{sql}");
+        assert_eq!(stats.batches_processed, 0, "{sql}");
+
+        let mut stream = session
+            .execute_prepared_stream(&stmt, params)
+            .unwrap_or_else(|err| panic!("{sql}: {err}"));
+        assert_eq!(stream.schema().fields().len(), 1, "{sql}");
+        assert!(stream.next_batch().is_none(), "{sql}");
+        assert_eq!(stream.stats().rows_scanned, 0, "{sql}");
+        assert_eq!(stream.stats().batches_processed, 0, "{sql}");
+    }
+
+    drop(session);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn zero_limit_preserves_empty_aggregates_and_shared_producers() {
+    let dir = temp_dir("zero_limit_dag");
+    let db = open_db(&dir, 4, 64);
+    let mut session = SqlSession::new(Arc::clone(&db));
+    session.execute("CREATE TABLE t (x BIGINT)").unwrap();
+    session.execute("INSERT INTO t VALUES (0), (1)").unwrap();
+
+    let sql = "SELECT COUNT(*) FROM (
+        SELECT DISTINCT 1 / x FROM t LIMIT $1 OFFSET 0
+    ) AS d";
+    let zero = [Value::Int64(0)];
+    let rows = query_rows(session.execute_params(sql, &zero).unwrap());
+    assert_eq!(rows, vec![vec![Value::Int64(0)]]);
+    assert_eq!(session.last_exec_stats().rows_scanned, 0);
+
+    // Both branches refer to the same spool. The live branch still needs its producer.
+    let sql = "WITH c AS (SELECT DISTINCT x FROM t)
+        (SELECT 1 / x FROM c LIMIT $1 OFFSET 0) UNION ALL SELECT x FROM c";
+    let rows = query_rows(session.execute_params(sql, &zero).unwrap());
+    assert_eq!(
+        sorted_rows(rows),
+        vec![vec![Value::Int64(0)], vec![Value::Int64(1)]]
+    );
+
+    drop(session);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn zero_limit_still_validates_offset() {
+    let dir = temp_dir("zero_limit_offset");
+    let db = open_db(&dir, 4, 64);
+    let mut session = SqlSession::new(Arc::clone(&db));
+    session.execute("CREATE TABLE t (x BIGINT)").unwrap();
+    session.execute("INSERT INTO t VALUES (0)").unwrap();
+
+    let params = [Value::Int64(0), Value::Int64(-1)];
+    for (sql, params) in [
+        ("SELECT 1 / x FROM t LIMIT 0 OFFSET -1", &[][..]),
+        ("SELECT 1 / x FROM t LIMIT $1 OFFSET $2", &params[..]),
+        (
+            "SELECT 1 / x AS k FROM t ORDER BY k LIMIT 0 OFFSET -1",
+            &[][..],
+        ),
+        (
+            "SELECT 1 / x AS k FROM t ORDER BY k LIMIT $1 OFFSET $2",
+            &params[..],
+        ),
+    ] {
+        assert!(
+            matches!(session.execute_params(sql, params), Err(Error::SqlExec(err)) if err.contains("OFFSET must be non-negative")),
+            "{sql}"
+        );
+        assert!(
+            matches!(session.execute_stream_params(sql, params), Err(Error::SqlExec(err)) if err.contains("OFFSET must be non-negative")),
+            "{sql}"
+        );
+    }
+
+    drop(session);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn execute_stream_early_drop_error_cancel_and_explicit_txn_visibility() {
     let dir = temp_dir("stream_mvcc");
     let db = open_db(&dir, 4, 64);
