@@ -2,7 +2,8 @@
 
 - **Spec / Plan:** `progress/phase3_vectorized_push_pipelines.md` — Component 6 (§6) plus Design Decisions §1 (full cutover / delete legacy row engine), §2 (`ExecutionStats` exposure), §5 (immutable `PipelinePlan` blueprint), §6 (streaming `SqlBatchStream` + RAII `ReadOnlyGuard`); `specs/vectorized_optimizer_dbsp_spine_spec.md` §4, §7, §10.1, §10.3.
 - **Target Commit:** `c11bb47d18ad04da00e778a709c2563a0b6d1ad5` — "vectorized_optimizer_dbsp_spine phase 3 plan comp 6 impl", +1,900 / −2,514 across 9 files.
-- **Audit Mode:** Static read-only audit against an exact `c11bb47` worktree snapshot. No build, test, lint, or format command was executed. Code outside the change set was read only to trace callers, callees, types, and invariants.
+- **Audit Mode:** Static read-only audit against an exact `c11bb47` worktree snapshot. No build, test, lint, or format command was executed during the audit itself. Code outside the change set was read only to trace callers, callees, types, and invariants.
+- **Post-audit cross-check (Component 7):** Component 7 (`f02c07b`, the commit immediately after this one) landed `tests/vectorized_exec_tests.rs`. Its coverage was cross-checked against every test-related claim in this report and `cargo test --locked --test vectorized_exec_tests` was run at HEAD (8 tests, all pass). Findings whose only basis was "Component 7 is unlanded" have been removed; the residual gaps are listed in §6.
 
 ---
 
@@ -12,10 +13,9 @@
 
 The cutover is **structurally complete**. Every Component 6 requirement is implemented in some form: `QueryNode` and the row-oriented query engine are genuinely gone (`src/sql/join.rs` deleted, no legacy symbol survives under a new name), `PlanGraph` lowers directly into `PipelinePlan` for all `SELECT`/CTE/subquery/set-op/join/aggregate/window/sort/TopK shapes and for the scan inputs of `InsertSelect`/`ScanUpdate`/`ScanDelete`, `EXPLAIN` retains all 13 mandated tags, `ReadOnlyGuard`/`SqlBatchStream`/`execute_stream*`/`last_exec_stats` exist and are re-exported, and `PipelinePlan` is a genuinely immutable blueprint with all interior mutability confined to per-execution `RuntimeState`. R13's central guarantee — that every `SqlBatchStream` exit path releases the autocommit transaction — holds on every path I traced.
 
-Remediation is required for two High findings and seven Medium ones:
+Remediation is required for one High finding and seven Medium ones:
 
-- **Observable behavior regression with zero test coverage (`F-001`).** The deleted row engine scanned PAX strictly sequentially; the replacement runs the same scan through the parallel morsel scheduler with a `ResultSink` that defaults to `supports_parallel() == true`. Row order for unordered `SELECT`, for `UPDATE`/`DELETE … RETURNING`, and — most consequentially — the `RowId` assignment order of `INSERT INTO … SELECT` is now race-dependent on any table with more than one morsel. `ORDER BY` is correctly protected; nothing else is.
-- **The entire 1,900-line cutover ships with no tests (`F-002`).** `src/exec/pipeline/plan.rs`, `src/sql/planner.rs`, and `src/sql/executor.rs` contain zero `#[cfg(test)]` modules, and no integration test references `execute_stream`, `SqlBatchStream`, `ReadOnlyGuard`, `last_exec_stats`, or `oldest_active_read_ts`. Six of the 13 R7-mandated `EXPLAIN` tags (`PaxMorselSource`, `HashAggregate`, `TopK`, `Sort`, `Window`, `CteSpool`) are asserted nowhere, and the R14 prepared-plan-reuse guarantee is never exercised with two different parameter sets. Component 6 is marked `[x]` in the progress file on that basis.
+- **Observable behavior regression with no exact-order test coverage (`F-001`).** The deleted row engine scanned PAX strictly sequentially; the replacement runs the same scan through the parallel morsel scheduler with a `ResultSink` that defaults to `supports_parallel() == true`. Row order for unordered `SELECT`, for `UPDATE`/`DELETE … RETURNING`, and — most consequentially — the `RowId` assignment order of `INSERT INTO … SELECT` is now race-dependent on any table with more than one morsel. `ORDER BY` is correctly protected; nothing else is. Component 7's 1-vs-4-worker equivalence suite does not close this: every multi-row case in its matrix carries an `ORDER BY`.
 - **The new public streaming API has a broken schema contract (`F-003`)** — `SqlBatchStream::schema()` disagrees with the batches it yields, in nullability for bare scans and in field *names* across `UNION ALL` branches — **stale telemetry (`F-004`)**, an **effectively unusable `cancel()` (`F-005`)**, **double materialization of shared breaker nodes (`F-006`)**, **simultaneous retention of every breaker's state (`F-007`)**, **unbounded fan-out buffering in `StageAsSource` (`F-008`)**, and a **value-coercion divergence between `execute()` and `execute_stream()` on the `PointGet` path (`F-009`)**.
 
 No Critical finding survived verification. I found no confirmed data corruption, no authorization or trust-boundary defect, no Z-set weight loss, no MVCC snapshot inconsistency, and no reachable panic from valid SQL in the changed code.
@@ -49,14 +49,14 @@ Requirements extracted from the plan: §6 bullets (R1–R9), Design Decision §1
 | **R4** | `Aggregate`/`Distinct`/`Window`/`Sort`/`TopK` terminate input pipeline in a breaker sink; downstream pipeline reads its output source | 1, 2 | **Pass with Conditions** | `F-008`, `F-021` |
 | **R5** | `TopK(order_by+limit)` → `TopKSink`; `order_by` alone → `SortSink`; `limit`/`offset` alone → `LimitOffsetOp` + `limit_hint` pushdown | 2 | **Pass** (pushdown verified safe) | `F-012`, `F-019` |
 | **R6** | `UnionAll` → `ConcatSource` (streaming) or multi-input sink → `DistinctSink` | 1, 2 | **Pass** | `F-003`, `F-020` |
-| **R7** | `PhysicalPlan::explain()` prints pipeline stages, retaining all 13 tags | 1, 2 | **Pass with Conditions** | `F-018`, `F-002` |
+| **R7** | `PhysicalPlan::explain()` prints pipeline stages, retaining all 13 tags | 1, 2 | **Pass with Conditions** | `F-018` |
 | **R8** | Delete `src/sql/join.rs` and all row-oriented query execution from `executor.rs` | 3 | **Pass** | — |
 | **R9** | Add `ReadOnlyGuard`, `SqlBatchStream<'a>`, `execute_stream*`, `last_exec_stats` + `lib.rs` re-exports | 3 | **Pass with Conditions** | `F-014` |
 | **R10** | All queries + `InsertSelect`/`ScanUpdate`/`ScanDelete` scan inputs lower to `PipelinePlan` and execute over `ExecBatch` | 2, 3 | **Pass with Conditions** | `F-001`, `F-015`, `F-016`, `F-025`, `F-030`, `F-032` |
 | **R11** | Scalar `eval_expr` retained only for 1-row OLTP fast paths | 2, 3 | **Pass with Conditions** | `F-026`, `F-027` |
 | **R12** | `execute_stream*` → `SqlBatchStream: Iterator<Item = Result<ExecBatch>>`; breakers up front, final pipeline lazy | 1, 3 | **Pass with Conditions** | `F-003`, `F-007`, `F-009`, `F-013` |
 | **R13** | `ReadOnlyGuard` owns the autocommit txn, `finish_readonly()` on `Drop`; no `oldest_active_read_ts()` leak | 3 | **Pass with Conditions** | `F-005`, `F-017`, `F-028` |
-| **R14** | `PipelinePlan` immutable blueprint in `PreparedStatement`; fresh per-invocation runtime state | 1, 2 | **Pass** | `F-022`, `F-002` |
+| **R14** | `PipelinePlan` immutable blueprint in `PreparedStatement`; fresh per-invocation runtime state | 1, 2 | **Pass** | `F-022` |
 | **R15** | `ExecutionStats` on `SqlSession::last_exec_stats()` and `SqlBatchStream::stats()` | 1, 3 | **Partial** | `F-004`, `F-010`, `F-011` |
 
 ---
@@ -103,31 +103,13 @@ fn max_parallelism(&self, _ctx) -> usize {
 ```
 `ORDER BY` is correctly immune: `SpoolSource::max_parallelism` returns `1` when `ordered` (`spool.rs:146-152`) and the planner sets `ordered: true` for sort/TopK spools (`planner.rs:1170`, `:1186`). `LIMIT`/`OFFSET` queries are also immune, because `LimitOffsetOp::supports_parallel() == false` (`spool.rs:418-420`) serializes the whole pipeline. Nothing else is.
 
-**Why no test catches it.** The largest insert loop across `tests/sql_*.rs` is `for i in 0..2`, so every test table fits in one morsel and takes the `workers <= 1` inline fast path. The suite is green by accident, not by coverage.
+**Why no test catches it.** Component 7's `parallel_four_workers_matches_single_thread_across_all_sql_operators` (`tests/vectorized_exec_tests.rs`) does build a genuinely multi-morsel table (it asserts `>= 4` morsels) and compares `worker_threads = 1` against `worker_threads = 4` across every operator shape — but every multi-row case in its matrix carries an `ORDER BY`, and the two `ORDER BY`-less cases are single-row aggregates, so the race is masked by the `SpoolSource`-ordered single-worker path. No test compares *exact* row order for an unordered `SELECT`, for `UPDATE`/`DELETE … RETURNING`, or for `RowId` assignment after `INSERT INTO … SELECT`. The suite is green because the uncovered shapes are exactly the racy ones.
 
 **Recommended fix.** Decide and encode the contract rather than leaving it implicit:
 - For DML, force determinism — have `build_full_table_scan_for_dml` (`planner.rs:1831`) emit a plan the scheduler must run with one worker (e.g. a `serial: true` flag on `SourceDesc::PaxScan`, or a non-parallel marker op), restoring `RowId`-ordered `RETURNING` and deterministic `INSERT … SELECT` `RowId` assignment.
 - For reads, either accept the change and document it in the plan, or tag each emitted batch with its morsel index in `ResultSink::consume` and sort in `finalize` (cheap: one `sort_by_key` over batch count, not rows).
 
-**Adversarial / regression test.** `returning_and_insert_select_order_is_stable_under_parallelism`: build a ≥ 5,000-row multi-leaf table; for `worker_threads ∈ {1, 4}` run `DELETE … RETURNING k`, `UPDATE … RETURNING *`, `INSERT INTO t2 SELECT * FROM t1`, and `SELECT * FROM t2` 20 times each; assert every run equals the `worker_threads = 1` reference exactly (not just as a multiset).
-
----
-
-**ID:** `F-002`
-**Severity:** High · **Confidence:** Confirmed · **Category:** test-gap · **Req:** R1–R15
-
-**Location:** `src/exec/pipeline/plan.rs` (963 new lines, no `#[cfg(test)]`), `src/sql/planner.rs` (1,232 changed lines, no `#[cfg(test)]`), `src/sql/executor.rs` (1,527 changed lines, no `#[cfg(test)]`), `tests/`; `progress/phase3_vectorized_push_pipelines.md:41`
-
-**Issue & concrete failure scenario.** `grep -c '#\[test\]'` over all three changed source files returns `0`. No file in `tests/` references `execute_stream`, `SqlBatchStream`, `ReadOnlyGuard`, `last_exec_stats`, or `oldest_active_read_ts`. The only pre-existing test in `src/exec/pipeline/spool.rs:435` does not exercise either thing this commit added there (`SpoolSource::new_ordered` and the `ordered` gate). Specific consequences:
-
-1. **R13's central guarantee is unproven.** Every MVCC-horizon exit path (early drop, drop before first batch, mid-stream error, cancel-then-next, release-then-drop, panic unwind) is verified only by hand in this audit.
-2. **R7 is half-covered.** `tests/` asserts only `IndexScan`, `IndexNestedLoopJoin`, `HashJoin`, `PointGet`, `PointUpdate`, `PointDelete`, `ValuesInsert` (`tests/sql_index_tests.rs:179,189,197,218,254,266,276,344,385,407,699,992`; `tests/sql_tests.rs:163,172,178,184`). The mandated `PaxMorselSource`, `HashAggregate`, `TopK`, `Sort`, `Window`, and `CteSpool` tags are asserted nowhere. The `TopK` hits in `tests/sql_optimizer_tests.rs:1211,1228` are `EXPLAIN LOGICAL` (PlanGraph) assertions, not physical ones. The pre-cutover physical tags `PaxScan`, `UnionAll`, `ZSetDistinct`, `SpoolRef` were renamed and no test noticed.
-3. **R14 is untested.** `assert_opt_equiv` (`tests/sql_optimizer_tests.rs:51-77`) always executes with `&[]`. No test re-executes one prepared non-OLTP plan (join / aggregate / sort / distinct / CTE spool) with two different parameter sets, which is precisely the "immutable blueprint, reusable across calls with different `params`" claim.
-4. **No test inspects a `PipelinePlan`'s shape at all** — stage count, stage order, spool ids, `ordered` flags, `combined_schema` width, `out_cols` per `JoinKind`.
-
-The plan sequences tests into Component 7, but Component 6 is already checked `[x]` at `progress/phase3_vectorized_push_pipelines.md:41`, asserting completion that the repository cannot currently demonstrate.
-
-**Recommended fix.** Land the Component 7 suite before treating Component 6 as done; see §6 for the specific high-leverage tests.
+**Adversarial / regression test.** `returning_and_insert_select_order_is_stable_under_parallelism`: extend Component 7's multi-morsel fixture; for `worker_threads ∈ {1, 4}` run `DELETE … RETURNING k`, `UPDATE … RETURNING *`, `INSERT INTO t2 SELECT * FROM t1`, and `SELECT * FROM t2` 20 times each; assert every run equals the `worker_threads = 1` reference exactly (not just as a multiset).
 
 ---
 
@@ -395,50 +377,48 @@ Two inconsistent selectivity notions drive INLJ side selection: the flipped bran
 1. `F-001` — Decide and encode the ordering contract. Minimum: force single-worker execution for the three DML scan plans so `RETURNING` order and `INSERT … SELECT` `RowId` assignment are deterministic again. For reads, either document the change or tag-and-sort batches by morsel index in `ResultSink`.
 2. `F-012` — Propagate orderedness through order-preserving ops instead of requiring `ops.is_empty()`. Same root cause (an ordering property that is inferred ad hoc instead of carried); fixing `F-006` removes the no-ops half of it for free.
 
-**Group B — Test coverage for the whole cutover** (root cause: Component 6 marked `[x]` with Component 7 unlanded)
-3. `F-002` — Land the Component 7 suite, or un-check Component 6. The six tests in §6 are the minimum that makes the other Tier 1 fixes verifiable; `F-001`, `F-003`, `F-004`, and `F-012` are each untestable until streaming and multi-morsel test fixtures exist.
+**Group B — New public-API contracts** (root cause: `schema_for_cols`'s all-nullable/branch-local schema is published as the stream's self-description without normalizing the data path)
+3. `F-003` — Append a normalizing `Project` to the final stage and project `UnionAll` branches onto the union's output schema.
+4. `F-009` — Make the `PointGet` stream schema agree with the `Query` path's type rules so `execute()` and `execute_stream()` never answer the same SQL differently.
+5. `F-004` — Reset (or `Option`-ify) `last_exec_stats` at stream open so it cannot silently misattribute a prior statement's telemetry.
+6. `F-005` — Expose a cloneable cancel token covering the eager breaker phase, and document the GC-horizon pinning contract on `execute_stream`.
 
-**Group C — New public-API contracts** (root cause: `schema_for_cols`'s all-nullable/branch-local schema is published as the stream's self-description without normalizing the data path)
-4. `F-003` — Append a normalizing `Project` to the final stage and project `UnionAll` branches onto the union's output schema.
-5. `F-009` — Make the `PointGet` stream schema agree with the `Query` path's type rules so `execute()` and `execute_stream()` never answer the same SQL differently.
-6. `F-004` — Reset (or `Option`-ify) `last_exec_stats` at stream open so it cannot silently misattribute a prior statement's telemetry.
-7. `F-005` — Expose a cloneable cancel token covering the eager breaker phase, and document the GC-horizon pinning contract on `execute_stream`.
-
-**Group D — Resource retention in the new runtime** (root cause: `run_upstream` constructs the whole stage graph before executing any of it)
-8. `F-007` — Build/execute/drop one stage at a time; clear `DistinctSink` / `HashAggregateSink` state in `finalize`.
-9. `F-006` — Skip the redundant `CteSpool` wrapper when the lowered stage is already a bare `Spool` (also fixes the inflated `num_spools` / `pipelines_executed`).
-10. `F-008` — Bound `StageAsSource::buffered`.
+**Group C — Resource retention in the new runtime** (root cause: `run_upstream` constructs the whole stage graph before executing any of it)
+7. `F-007` — Build/execute/drop one stage at a time; clear `DistinctSink` / `HashAggregateSink` state in `finalize`.
+8. `F-006` — Skip the redundant `CteSpool` wrapper when the lowered stage is already a bare `Spool` (also fixes the inflated `num_spools` / `pipelines_executed`).
+9. `F-008` — Bound `StageAsSource::buffered`.
 
 ### Tier 2 — Optional / Polish (Medium / Low)
 
-**Group E — Telemetry exactness:** `F-010`, `F-011` (one patch: seed the `PointGet` accumulator, remove the inner `add_batches_processed`, move `pipelines_executed` out of the lazy init).
-**Group F — Robustness invariants made explicit:** `F-022` (`PipelinePlan::validate()`), `F-015` (replace `unreachable!()` with an error), `F-014` (`ReadOnlyGuard` API), `F-024` (`debug_assert!` the INLJ caller invariants), `F-025` (fail loudly on a missing view), `F-013` (error on cancellation + add `Error::Cancelled`).
-**Group G — EXPLAIN testability:** `F-018` (print `ordered`, row-id bounds, index-scan filters/exprs; unify Display) — a prerequisite for the golden-tag test in §6.
-**Group H — Throughput:** `F-019` (parallel-safe `LimitOffsetOp` when `offset == 0`), `F-020` (parallelize `Concat` branches), `F-029` (unify the two selectivity notions), `F-026` (columnar `VALUES`), `F-016` (`drain` the batch vector).
-**Group I — Hygiene:** `F-021` (delete the duplicated recursion), `F-017` (drop order), `F-031` (bundle), `F-027` (resolve the plan-scoping question for `ScanUpdate` assignments), `F-030` (plan-depth budget), `F-028` (re-validate stamps per batch), `F-032` (reconcile declared vs graph types).
+**Group D — Telemetry exactness:** `F-010`, `F-011` (one patch: seed the `PointGet` accumulator, remove the inner `add_batches_processed`, move `pipelines_executed` out of the lazy init).
+**Group E — Robustness invariants made explicit:** `F-022` (`PipelinePlan::validate()`), `F-015` (replace `unreachable!()` with an error), `F-014` (`ReadOnlyGuard` API), `F-024` (`debug_assert!` the INLJ caller invariants), `F-025` (fail loudly on a missing view), `F-013` (error on cancellation + add `Error::Cancelled`).
+**Group F — EXPLAIN testability:** `F-018` (print `ordered`, row-id bounds, index-scan filters/exprs; unify Display) — a prerequisite for the golden-tag test in §6.
+**Group G — Throughput:** `F-019` (parallel-safe `LimitOffsetOp` when `offset == 0`), `F-020` (parallelize `Concat` branches), `F-029` (unify the two selectivity notions), `F-026` (columnar `VALUES`), `F-016` (`drain` the batch vector).
+**Group H — Hygiene:** `F-021` (delete the duplicated recursion), `F-017` (drop order), `F-031` (bundle), `F-027` (resolve the plan-scoping question for `ScanUpdate` assignments), `F-030` (plan-depth budget), `F-028` (re-validate stamps per batch), `F-032` (reconcile declared vs graph types).
 
 ---
 
 ## 6. High-Leverage Adversarial / Differential Tests to Add
 
-Ordered by expected yield. Each is designed to fail on a specific finding above.
+Component 7 (`f02c07b`, `tests/vectorized_exec_tests.rs`, 8 tests, all green at HEAD) already lands the bulk of the suite the plan sequenced after this commit: 1-vs-4-worker equivalence across every operator shape over a verified multi-morsel table, the `execute_stream` MVCC-horizon exit-path matrix (early drop, mid-stream error, `cancel()`, errored autocommit `execute()`, explicit-`BEGIN` snapshot visibility, all proven via `db.vacuum()` reclamation), streaming schema equality for `UNION ALL` / `PointGet` / `CROSS JOIN`, `batches_processed` parity across `StageAsSource`, parameterized `PreparedStatement` reuse under `worker_threads = 4`, repeated shared-ordered-CTE runs (including the `OFFSET` shape), and `EXPLAIN` tag assertions for `PaxMorselSource` / `HashAggregate` / `TopK` / `Window` / `IndexScan` / `PointGet`.
 
-1. **Parallel-vs-single exact-order equivalence over multi-morsel tables** (`F-001`, `F-012`). Build a ≥ 5,000-row table spanning several leaves. For `worker_threads ∈ {1, 2, 4}` × 20 repetitions, compare *exact* row sequences (not multisets) for: `SELECT *` without `ORDER BY`; `DELETE … RETURNING`; `UPDATE … RETURNING`; `INSERT INTO t2 SELECT * FROM t1` followed by `SELECT _row_id, * FROM t2`; `WITH c AS (SELECT a FROM t ORDER BY a OFFSET 1) SELECT * FROM c UNION ALL SELECT * FROM c`. This is the single highest-value test in the set — it is the only one that can catch a race.
-2. **MVCC horizon exit-path matrix** (`F-002`, R13). One test per exit path: stream dropped after 1 batch; dropped before any batch; error mid-stream (`SELECT 1/(v-3) FROM t` across ≥ 2 batches, asserting `Ok` → `Err` → `None` and no panic on the call after the error); `cancel()` then `next()`; stream opened inside `BEGIN`, exhausted, dropped, then `COMMIT` must still succeed. After each, assert `db.drop_table("t")` succeeds — currently the only observable proof the transaction closed.
-3. **Stream schema contract** (`F-003`, `F-009`). For every plan shape (bare scan on a `NOT NULL` column, `UNION ALL` with differently named branches, `GROUP BY`, `ORDER BY`, `DISTINCT`, `LIMIT 0`, 0-column `SELECT`), assert `stream.schema() == batch.batch.schema()` for every yielded batch and that an arrow `StreamWriter` built from `stream.schema()` accepts all of them. Separately, assert `execute()` rows equal the stream's decoded rows for untyped-param, mixed-`CASE`, and `u64::MAX` `PointGet` projections.
-4. **Prepared-plan reuse with different parameters** (`F-002`, R14). `prepare("SELECT k, count(*) FROM t WHERE v > $1 GROUP BY k ORDER BY k LIMIT $2")`; execute with `(0, 2)`, `(5, 100)`, `(0, 2)`; assert runs 1 and 3 are identical and run 2 differs. Then execute the same `&PreparedStatement` from 8 threads concurrently and assert every result matches the single-threaded reference. This is the only test that would catch a cached `Arc<SpoolBuffer>` or an `AtomicUsize` accidentally moved into a descriptor.
-5. **`EXPLAIN` physical-tag coverage matrix** (`F-002`, `F-018`). Thirteen statements, one per R7 tag, each asserting its tag appears in `prep.plan.explain()` — including the six currently uncovered (`PaxMorselSource`, `HashAggregate`, `TopK`, `Sort`, `Window`, `CteSpool`). Extend to golden assertions on `SpoolSource [spool=#0, ordered=true]` after `F-018` lands.
-6. **Breaker-state lifetime** (`F-007`, `F-006`). A 3-breaker plan (`WITH a AS (SELECT DISTINCT …), b AS (…), c AS (…)`) with a `Drop`-counting instrumented sink, asserting stage *k*'s sink is dropped before stage *k+1* starts; plus `assert_eq!(plan.num_spools, 1)` for a shared aggregate CTE.
-7. **Streaming laziness & stats exactness** (`F-011`, R12/R15). Open a stream over a large table, pull one batch, assert `stats().rows_scanned` is a small fraction of the table and `batches_processed == 1`; assert `pipelines_executed` is identical between `execute_pipeline_plan` and `open_pipeline_plan_stream` for the same plan; assert `batches_processed` is invariant under adding a no-op `Project` to one `Concat` branch.
-8. **`PipelinePlan` malformed-input tests** (`F-022`). Hand-construct a probe with no build sink, a `Spool{spool_id: 5}` with `num_spools: 1`, and a reader stage preceding its writer; assert `Err`, not panic.
-9. **Fan-out buffering bound** (`F-008`). A `Concat` branch with a synthetic 1000× fan-out op; assert buffered depth stays under a fixed bound across a full drain.
-10. **DML scan-layout property test** (`F-015`). For a 1-column table and a 0-user-column table, assert `build_full_table_scan_for_dml` produces output columns `[user…, _row_id, _weight]` and that `ScanUpdate`/`ScanDelete` return a clean error (never a panic) on a deliberately truncated row.
+The items below are the gaps that remain, ordered by expected yield. Each is designed to fail on a specific finding above.
+
+1. **Exact-order equivalence for the shapes Component 7 compares as multisets** (`F-001`, `F-012`). Component 7's parallel matrix gives every multi-row case an `ORDER BY`, so the racy shapes are untouched. Extend its multi-morsel fixture: for `worker_threads ∈ {1, 2, 4}` × 20 repetitions, compare *exact* row sequences (not multisets) for `SELECT *` without `ORDER BY`; `DELETE … RETURNING`; `UPDATE … RETURNING`; and `INSERT INTO t2 SELECT * FROM t1` followed by `SELECT _row_id, * FROM t2`. This is the single highest-value test remaining — it is the only one that can catch a race.
+2. **Stream schema contract for the uncovered shapes** (`F-003`, `F-009`). Component 7 asserts `stream.schema() == batch.batch.schema()` for `UNION ALL`, streaming `PointGet`, and `CROSS JOIN`. Extend the matrix to a bare scan on a `NOT NULL` column (the `schema_for_cols` all-nullable divergence), `GROUP BY`, `ORDER BY`, `DISTINCT`, `LIMIT 0`, and 0-column `SELECT`, and assert an arrow `StreamWriter` built from `stream.schema()` accepts every batch. Separately, assert `execute()` rows equal the stream's decoded rows for untyped-param, mixed-`CASE`, and `u64::MAX` `PointGet` projections — the `F-009` coercion divergence is not covered.
+3. **Prepared-plan reuse: repeat-run identity and concurrency** (R14). Component 7 executes one prepared join/`LIMIT` plan with two different parameter sets under `worker_threads = 4`. Add a third execution repeating the first parameter set and assert runs 1 and 3 are byte-identical, then execute the same `&PreparedStatement` from 8 threads concurrently and assert every result matches the single-threaded reference. That is what would catch a cached `Arc<SpoolBuffer>` or an `AtomicUsize` accidentally moved into a descriptor.
+4. **The two remaining `EXPLAIN` physical tags** (`F-018`). Component 7 asserts `PaxMorselSource`, `HashAggregate`, `TopK`, `Window`, `IndexScan`, and `PointGet`. `Sort` (`plan.rs:957`, emitted for `ORDER BY` with no limit) and `CteSpoolSink` (`plan.rs:919`) are still asserted nowhere; `IndexNestedLoopJoin`, `HashJoin`, `PointUpdate`, `PointDelete`, and `ValuesInsert` are covered only by the pre-cutover assertions in `tests/sql_index_tests.rs` / `tests/sql_tests.rs`. Add the two missing ones, then extend to golden assertions on `SpoolSource [spool=#0, ordered=true]` after `F-018` lands.
+5. **Breaker-state lifetime** (`F-007`, `F-006`). A 3-breaker plan (`WITH a AS (SELECT DISTINCT …), b AS (…), c AS (…)`) with a `Drop`-counting instrumented sink, asserting stage *k*'s sink is dropped before stage *k+1* starts; plus `assert_eq!(plan.num_spools, 1)` for a shared aggregate CTE.
+6. **Streaming laziness & `pipelines_executed` parity** (`F-011`, R12/R15). Component 7 covers `batches_processed` invariance under adding ops to a `Concat` branch and `rows_scanned == 1` for streaming `PointGet`. Still uncovered: open a stream over a large table, pull one batch, and assert `stats().rows_scanned` is a small fraction of the table with `batches_processed == 1`; and assert `pipelines_executed` is identical between `execute_pipeline_plan` and `open_pipeline_plan_stream` for the same plan (the lazy-init discrepancy).
+7. **`PipelinePlan` malformed-input tests** (`F-022`). Hand-construct a probe with no build sink, a `Spool{spool_id: 5}` with `num_spools: 1`, and a reader stage preceding its writer; assert `Err`, not panic.
+8. **Fan-out buffering bound** (`F-008`). Component 7's streaming `CROSS JOIN` case asserts the first yielded batch is bounded, but not the adapter's internal depth. Add a `Concat` branch with a synthetic 1000× fan-out op and assert `StageAsSource`'s buffered depth stays under a fixed bound across a full drain.
+9. **DML scan-layout property test** (`F-015`). For a 1-column table and a 0-user-column table, assert `build_full_table_scan_for_dml` produces output columns `[user…, _row_id, _weight]` and that `ScanUpdate`/`ScanDelete` return a clean error (never a panic) on a deliberately truncated row.
 
 ---
 
 ## 7. Unverified Areas & Remaining Uncertainties
 
-- **No command was executed.** No build, test, clippy, or fmt run backs any statement here; the plan's own `Verification` line is taken on trust, not confirmed.
+- **No command was executed during the audit itself.** No build, clippy, or fmt run backs any code statement here; the plan's own `Verification` line is taken on trust, not confirmed. The one exception is the Component 7 cross-check noted in §1: `cargo test --locked --test vectorized_exec_tests` was run at HEAD and all 8 tests pass.
 - **`F-028` severity is unresolved.** Whether a concurrent `ALTER TABLE ADD COLUMN` plus a writer that lazily upgrades a leaf can make an in-flight `OwnedPaxCursor` (holding a cloned pre-`ALTER` `TableSchema`, `src/exec/mod.rs:766`) mis-decode that leaf requires a storage-level race test. If it can, `F-028` is High, not Low.
 - **`F-032` is unverified.** I could not construct an observable divergence between `PhysicalPlan::Query::output_columns`' declared types and `PipelinePlan::output_schema`, because row conversion reads actual array types.
 - **`SqlBatchStream: Send` is unasserted.** It would require `OwnedTransaction: Sync` plus `Send` on `BoxedSource`/`BoxedOp`/`LocalStateBox`. Nothing in the repo pins this down, and `F-005`'s cancellation fix depends on the answer. A `fn assert_send<T: Send>()` helper would settle it.
