@@ -148,6 +148,22 @@ impl<'a> ExecContext<'a> {
     pub fn target_batch_size(&self) -> usize {
         self.config.target_batch_size.max(1)
     }
+
+    /// Row count above which a `LIMIT` is large enough for parallel execution to pay off
+    /// (`target_batch_size * worker_threads`).
+    ///
+    /// A limit at or below this threshold fits in roughly one batch per worker, so splitting
+    /// it across workers would cost more in coordination than it saves; such limits stay on
+    /// one worker and therefore keep returning rows in scan order. Above it, `LimitOffsetOp`
+    /// switches to a shared atomic row budget and `PaxMorselSource` stops collapsing its
+    /// morsel list, so the limit is satisfied by an arbitrary qualifying subset.
+    ///
+    /// Both halves must read the threshold from here so a parallel scan can never be paired
+    /// with a serial limit (or the reverse).
+    #[inline]
+    pub fn parallel_limit_threshold(&self) -> usize {
+        self.target_batch_size().saturating_mul(self.worker_threads())
+    }
 }
 
 /// Pulls work units (morsels) and produces coalesced `ExecBatch`es.
@@ -187,7 +203,7 @@ pub trait VectorizedOp: Send + Sync {
     ) -> Result<bool>;
 
     /// Whether multiple worker threads may run this operator concurrently (default: `true`).
-    /// Order-sensitive streaming operators (e.g., `LimitOffsetOp`) return `false`.
+    /// Order-sensitive streaming operators (e.g., a serial `LimitOffsetOp`) return `false`.
     fn supports_parallel(&self) -> bool {
         true
     }

@@ -18,7 +18,7 @@ use crate::exec::pipeline::scan::{
     eval_usize_limit,
 };
 use crate::exec::pipeline::scheduler::{
-    Pipeline, PipelineBatchIter, StageStepperState, execute_pipeline, execute_pipelines,
+    Pipeline, PipelineBatchIter, StageStepperState, execute_pipeline,
 };
 use crate::exec::pipeline::sort::{SortKeySpec, SortSink, TopKSink};
 use crate::exec::pipeline::spool::{
@@ -50,6 +50,11 @@ pub struct PipelinePlan {
     pub final_stage: StreamingStageDesc,
     /// Output Arrow schema of `final_stage`.
     pub output_schema: SchemaRef,
+    /// When `true`, every pipeline of this plan executes on a single worker so that output
+    /// row order is exactly source (morsel / `RowId`) order. Required by plans whose row
+    /// order is semantically load-bearing: the DML scan plans (`RETURNING` order) and the
+    /// `INSERT INTO ... SELECT` source query (`RowId` assignment order).
+    pub serial: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -70,39 +75,6 @@ impl StreamingStageDesc {
         Self {
             source,
             ops: Vec::new(),
-        }
-    }
-
-    pub fn is_selective(&self) -> bool {
-        if self.ops.iter().any(|op| {
-            matches!(
-                op,
-                OpDesc::Filter { .. }
-                    | OpDesc::LimitOffset { limit: Some(_), .. }
-                    | OpDesc::IndexNestedLoopJoin { .. }
-                    | OpDesc::HashJoinProbe { .. }
-            )
-        }) {
-            return true;
-        }
-        match &self.source {
-            SourceDesc::Empty | SourceDesc::Values { .. } | SourceDesc::IndexScan { .. } => true,
-            SourceDesc::PaxScan {
-                row_id_bounds,
-                filters,
-                limit_hint,
-                ..
-            } => {
-                !filters.is_empty()
-                    || row_id_bounds.lower.is_some()
-                    || row_id_bounds.upper.is_some()
-                    || limit_hint.is_some()
-            }
-            SourceDesc::ViewScan { filter, .. } => filter.is_some(),
-            SourceDesc::Spool { .. } => false,
-            SourceDesc::Concat { branches } => {
-                branches.iter().all(StreamingStageDesc::is_selective)
-            }
         }
     }
 }
@@ -272,6 +244,215 @@ pub enum SinkDesc {
 }
 
 // =========================================================================
+// Plan Validation
+// =========================================================================
+
+/// Producer ids consumed by one streaming stage: spools it reads and joins it probes.
+#[derive(Default)]
+struct StageConsumes {
+    spools: Vec<usize>,
+    hash_joins: Vec<usize>,
+    nljs: Vec<usize>,
+}
+
+impl StageConsumes {
+    /// Collect every producer read or probed by `desc`, recursing into `SourceDesc::Concat`
+    /// branches (nested stages consume producers of the enclosing plan as well).
+    fn of(desc: &StreamingStageDesc) -> Self {
+        let mut out = Self::default();
+        out.push_stage(desc);
+        out
+    }
+
+    fn push_stage(&mut self, desc: &StreamingStageDesc) {
+        for op in &desc.ops {
+            match op {
+                OpDesc::HashJoinProbe { join_id, .. } => self.hash_joins.push(*join_id),
+                OpDesc::NestedLoopJoinProbe { nlj_id, .. } => self.nljs.push(*nlj_id),
+                OpDesc::Filter { .. }
+                | OpDesc::Project { .. }
+                | OpDesc::Negate
+                | OpDesc::LimitOffset { .. }
+                | OpDesc::IndexNestedLoopJoin { .. } => {}
+            }
+        }
+        match &desc.source {
+            SourceDesc::Spool { spool_id, .. } => self.spools.push(*spool_id),
+            SourceDesc::Concat { branches } => {
+                for br in branches {
+                    self.push_stage(br);
+                }
+            }
+            SourceDesc::Empty
+            | SourceDesc::Values { .. }
+            | SourceDesc::PaxScan { .. }
+            | SourceDesc::IndexScan { .. }
+            | SourceDesc::ViewScan { .. } => {}
+        }
+    }
+}
+
+/// Index of the stage producing each spool / hash join / nested-loop join of a plan,
+/// `None` while no stage has been found writing it.
+struct ProducerWriters {
+    spools: Vec<Option<usize>>,
+    hash_joins: Vec<Option<usize>>,
+    nljs: Vec<Option<usize>>,
+}
+
+impl PipelinePlan {
+    /// Check the producer-id invariants that runtime compilation relies on, returning
+    /// [`Error::SqlPlan`] naming the offending id and stage for the first violation.
+    ///
+    /// [`RuntimeState`] sizes its spool / hash-join / nested-loop-join vectors from
+    /// `num_spools` / `num_hash_joins` / `num_nljs` and then indexes them directly by the ids
+    /// embedded in descriptors, unwrapping each join's build state, so a malformed plan would
+    /// panic inside a user query. Every plan is therefore validated once at construction and
+    /// execution may assume:
+    ///
+    /// * every id in a source, operator, or sink descriptor is in range for its declared
+    ///   count;
+    /// * every spool is written by exactly one stage sink, and every hash / nested-loop join
+    ///   is built by exactly one stage sink (any number of readers is fine);
+    /// * every producer consumed by `stages[i]` is produced by a stage with index `< i`, so
+    ///   sequential stage execution always fills a producer before it is read. `final_stage`
+    ///   runs after all stages, so it may consume anything.
+    pub fn validate(&self) -> Result<()> {
+        let writers = self.collect_writers()?;
+        for (i, st) in self.stages.iter().enumerate() {
+            let label = format!("stage #{i} '{}'", st.name);
+            Self::check_consumes(&st.stage, &label, Some(i), &writers)?;
+        }
+        Self::check_consumes(&self.final_stage, "final stage", None, &writers)?;
+        for (what, past, slots) in [
+            ("spool", "written", &writers.spools),
+            ("hash join", "built", &writers.hash_joins),
+            ("nested-loop join", "built", &writers.nljs),
+        ] {
+            if let Some(id) = slots.iter().position(Option::is_none) {
+                return Err(Error::SqlPlan(format!(
+                    "PipelinePlan declares {what} #{id} but it is {past} by no stage"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Map each producer to the single stage sink writing it, rejecting out-of-range and
+    /// duplicated ids.
+    fn collect_writers(&self) -> Result<ProducerWriters> {
+        let mut writers = ProducerWriters {
+            spools: vec![None; self.num_spools],
+            hash_joins: vec![None; self.num_hash_joins],
+            nljs: vec![None; self.num_nljs],
+        };
+        for (i, st) in self.stages.iter().enumerate() {
+            let (what, verb, past, id, slots) = match &st.sink {
+                SinkDesc::CteSpool { spool_id }
+                | SinkDesc::HashAggregate { spool_id, .. }
+                | SinkDesc::Distinct { spool_id, .. }
+                | SinkDesc::Sort { spool_id, .. }
+                | SinkDesc::TopK { spool_id, .. }
+                | SinkDesc::Window { spool_id, .. } => {
+                    ("spool", "writes", "written", *spool_id, &mut writers.spools)
+                }
+                SinkDesc::HashJoinBuild { join_id, .. } => (
+                    "hash join",
+                    "builds",
+                    "built",
+                    *join_id,
+                    &mut writers.hash_joins,
+                ),
+                SinkDesc::NestedLoopJoinBuild { nlj_id, .. } => (
+                    "nested-loop join",
+                    "builds",
+                    "built",
+                    *nlj_id,
+                    &mut writers.nljs,
+                ),
+            };
+            let declared = slots.len();
+            let Some(slot) = slots.get_mut(id) else {
+                return Err(Error::SqlPlan(format!(
+                    "PipelinePlan stage #{i} '{}' {verb} {what} #{id} but the plan declares \
+                     only {declared} of them",
+                    st.name
+                )));
+            };
+            if let Some(prev) = *slot {
+                return Err(Error::SqlPlan(format!(
+                    "PipelinePlan stage #{i} '{}' {verb} {what} #{id} already {past} by \
+                     stage #{prev}",
+                    st.name
+                )));
+            }
+            *slot = Some(i);
+        }
+        Ok(writers)
+    }
+
+    /// Check that every producer consumed by `stage` exists and is produced earlier.
+    ///
+    /// `stage_index` is the stage's own index in `self.stages`, or `None` for `final_stage`,
+    /// which runs last and may therefore consume any producer.
+    fn check_consumes(
+        stage: &StreamingStageDesc,
+        label: &str,
+        stage_index: Option<usize>,
+        writers: &ProducerWriters,
+    ) -> Result<()> {
+        let consumes = StageConsumes::of(stage);
+        for (what, verb, past, ids, slots) in [
+            (
+                "spool",
+                "reads",
+                "written",
+                &consumes.spools,
+                &writers.spools,
+            ),
+            (
+                "hash join",
+                "probes",
+                "built",
+                &consumes.hash_joins,
+                &writers.hash_joins,
+            ),
+            (
+                "nested-loop join",
+                "probes",
+                "built",
+                &consumes.nljs,
+                &writers.nljs,
+            ),
+        ] {
+            for &id in ids {
+                let Some(writer) = slots.get(id) else {
+                    return Err(Error::SqlPlan(format!(
+                        "PipelinePlan {label} {verb} {what} #{id} but the plan declares only \
+                         {} of them",
+                        slots.len()
+                    )));
+                };
+                let Some(writer) = *writer else {
+                    return Err(Error::SqlPlan(format!(
+                        "PipelinePlan {label} {verb} {what} #{id} {past} by no stage"
+                    )));
+                };
+                if let Some(i) = stage_index
+                    && writer >= i
+                {
+                    return Err(Error::SqlPlan(format!(
+                        "PipelinePlan {label} {verb} {what} #{id} {past} by stage #{writer}, \
+                         which does not run before it"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+// =========================================================================
 // StageAsSource Adapter (Streams a sub-stage inside ConcatSource zero-copy)
 // =========================================================================
 
@@ -295,6 +476,23 @@ impl PipelineSource for StageAsSource {
         // The enclosing `run_worker` or `PipelineBatchIter` accounts for `pipelines_executed`
         // and `batches_processed` on batches emitted by `ConcatSource`.
         local.next_batch(self.source.0.as_ref(), &self.ops, ctx, false)
+    }
+
+    /// The inner source's parallelism, but only when every operator of the wrapped branch is
+    /// parallel-safe.
+    ///
+    /// Each worker builds its own `StageStepperState` in [`Self::init_local`], so
+    /// parallel-safe operators see an independent per-worker state and behave exactly as in
+    /// a top-level pipeline. An order-sensitive operator (a serial `LimitOffsetOp`, say)
+    /// would instead see only this worker's share of the branch and produce a per-worker
+    /// result, so one such operator pins the branch -- and through
+    /// `ConcatSource::max_parallelism`, the whole concatenation -- to a single worker.
+    fn max_parallelism(&self, ctx: &ExecContext<'_>) -> usize {
+        if self.ops.iter().all(|op| op.0.supports_parallel_dyn()) {
+            self.source.0.max_parallelism_dyn(ctx).max(1)
+        } else {
+            1
+        }
     }
 }
 
@@ -342,6 +540,33 @@ fn empty_input(limit: LimitOffsetOp) -> (BoxedSource, Vec<BoxedOp>) {
     (BoxedSource::new(EmptySource), vec![BoxedOp::new(limit)])
 }
 
+/// Outcome of resolving a streaming stage's `LIMIT`/`OFFSET` parameters.
+enum StageLimits {
+    /// Every operator resolved to a non-zero limit, so the stage consumes its source.
+    /// Carries the resolved operators in reverse (upstream-last) order, as popped by
+    /// [`RuntimeState::build_ops`].
+    Consuming(Vec<LimitOffsetOp>),
+    /// An operator resolved to `LIMIT 0`, so the stage consumes nothing: its entire input
+    /// is replaced by [`empty_input`] with the carried operator.
+    ZeroLimit(LimitOffsetOp),
+}
+
+/// Resolve the `LIMIT`/`OFFSET` parameters of a [`SinkDesc::TopK`] stage sink.
+///
+/// Shared by [`RuntimeState::build_sink`] and the requirement-marking walk in
+/// [`RuntimeState::prepare_final_stage`]: a resolved `limit == 0` means the stage consumes
+/// no input, so nothing upstream of it may be marked required.
+fn eval_topk_bounds(
+    limit: &BoundExpr,
+    offset: Option<&BoundExpr>,
+    ctx: &ExecContext<'_>,
+) -> Result<(usize, usize)> {
+    Ok((
+        eval_usize_limit(limit, ctx.params, "LIMIT")?,
+        eval_offset(offset, ctx)?,
+    ))
+}
+
 struct RuntimeState {
     spools: Vec<Arc<SpoolBuffer>>,
     hash_joins: Vec<Option<Arc<HashJoinState>>>,
@@ -349,6 +574,12 @@ struct RuntimeState {
 }
 
 impl RuntimeState {
+    /// Allocate one runtime producer per declared id.
+    ///
+    /// The direct indexing and `unwrap`s here and in `build_source` / `build_ops` /
+    /// `build_sink` are sound because every plan passes [`PipelinePlan::validate`] at
+    /// construction: ids are in range, each join has a build sink, and producers precede
+    /// their consumers.
     fn new(plan: &PipelinePlan) -> Self {
         let spools = (0..plan.num_spools)
             .map(|_| Arc::new(SpoolBuffer::new()))
@@ -387,14 +618,17 @@ impl RuntimeState {
         }
     }
 
-    fn build_stage(
-        &self,
-        desc: &StreamingStageDesc,
-        ctx: &ExecContext<'_>,
-        required: &mut RequiredProducers,
-    ) -> Result<(BoxedSource, Vec<BoxedOp>)> {
-        // Check bounds from downstream to upstream. A zero limit still validates its own
-        // offset, but nothing before that operator can contribute to the result.
+    /// Resolve the `LIMIT`/`OFFSET` operators of `desc.ops` from downstream to upstream.
+    ///
+    /// Returns `Err` for an invalid parameter binding and [`StageLimits::ZeroLimit`] when an
+    /// operator resolves to `LIMIT 0`: the stage then consumes nothing, so neither its source
+    /// nor anything upstream of it participates in the execution.
+    ///
+    /// Shared by [`Self::build_stage`] and [`Self::mark_required`] so construction and
+    /// requirement discovery can never disagree about which stages consume input.
+    fn eval_stage_limits(desc: &StreamingStageDesc, ctx: &ExecContext<'_>) -> Result<StageLimits> {
+        // A zero limit still validates its own offset, but nothing before that operator
+        // can contribute to the result.
         let mut limits = Vec::new();
         for op in desc.ops.iter().rev() {
             if let OpDesc::LimitOffset { limit, offset } = op {
@@ -402,14 +636,38 @@ impl RuntimeState {
                     .as_ref()
                     .map(|expr| eval_usize_limit(expr, ctx.params, "LIMIT"))
                     .transpose()?;
-                let op = LimitOffsetOp::new(limit, eval_offset(offset.as_ref(), ctx)?);
+                // Resolve the parallel-vs-serial mode here: this is the one place where the
+                // limit is already a `usize` *and* `ctx` is in scope, so the operator and
+                // `PaxMorselSource`'s `limit_hint` handling agree on
+                // `ExecContext::parallel_limit_threshold`.
+                let op = LimitOffsetOp::resolved(limit, eval_offset(offset.as_ref(), ctx)?, ctx);
                 if !op.requires_input() {
-                    return Ok(empty_input(op));
+                    return Ok(StageLimits::ZeroLimit(op));
                 }
                 limits.push(op);
             }
         }
+        Ok(StageLimits::Consuming(limits))
+    }
 
+    /// Mark every producer (spool / hash join / nested-loop join) that `desc` consumes.
+    ///
+    /// Purely descriptor-level: it builds nothing, so requirement discovery can run over the
+    /// whole plan before the first pipeline is constructed. It mirrors [`Self::build_stage`]
+    /// exactly, including the `LIMIT 0` short-circuit that makes a stage consume nothing.
+    fn mark_required(
+        &self,
+        desc: &StreamingStageDesc,
+        ctx: &ExecContext<'_>,
+        required: &mut RequiredProducers,
+    ) -> Result<()> {
+        if matches!(
+            Self::eval_stage_limits(desc, ctx)?,
+            StageLimits::ZeroLimit(_)
+        ) {
+            // `build_stage` substitutes `empty_input` here and never builds the source.
+            return Ok(());
+        }
         for op in &desc.ops {
             match op {
                 OpDesc::HashJoinProbe { join_id, .. } => required.hash_joins[*join_id] = true,
@@ -417,17 +675,48 @@ impl RuntimeState {
                 _ => {}
             }
         }
-        let source = self.build_source(&desc.source, ctx, required)?;
-        let ops = self.build_ops(&desc.ops, limits);
-        Ok((source, ops))
+        self.mark_source_required(&desc.source, ctx, required)
     }
 
-    fn build_source(
+    /// Mark the producers consumed by `desc`, recursing through `Concat` branches.
+    fn mark_source_required(
         &self,
         desc: &SourceDesc,
         ctx: &ExecContext<'_>,
         required: &mut RequiredProducers,
-    ) -> Result<BoxedSource> {
+    ) -> Result<()> {
+        match desc {
+            SourceDesc::Spool { spool_id, .. } => required.spools[*spool_id] = true,
+            SourceDesc::Concat { branches } => {
+                for br in branches {
+                    self.mark_required(br, ctx, required)?;
+                }
+            }
+            SourceDesc::Empty
+            | SourceDesc::Values { .. }
+            | SourceDesc::PaxScan { .. }
+            | SourceDesc::IndexScan { .. }
+            | SourceDesc::ViewScan { .. } => {}
+        }
+        Ok(())
+    }
+
+    fn build_stage(
+        &self,
+        desc: &StreamingStageDesc,
+        ctx: &ExecContext<'_>,
+    ) -> Result<(BoxedSource, Vec<BoxedOp>)> {
+        // Check bounds from downstream to upstream before building anything.
+        let limits = match Self::eval_stage_limits(desc, ctx)? {
+            StageLimits::Consuming(limits) => limits,
+            StageLimits::ZeroLimit(op) => return Ok(empty_input(op)),
+        };
+        let source = self.build_source(&desc.source, ctx)?;
+        let ops = self.build_ops(&desc.ops, limits);
+        Ok((source, ops))
+    }
+
+    fn build_source(&self, desc: &SourceDesc, ctx: &ExecContext<'_>) -> Result<BoxedSource> {
         Ok(match desc {
             SourceDesc::Empty => BoxedSource::new(EmptySource),
             SourceDesc::Values {
@@ -435,7 +724,6 @@ impl RuntimeState {
                 output_schema,
             } => BoxedSource::new(ValuesSource::new(rows.clone(), Arc::clone(output_schema))),
             SourceDesc::Spool { spool_id, ordered } => {
-                required.spools[*spool_id] = true;
                 let buf = Arc::clone(&self.spools[*spool_id]);
                 if *ordered {
                     BoxedSource::new(SpoolSource::new_ordered(buf))
@@ -509,7 +797,7 @@ impl RuntimeState {
             SourceDesc::Concat { branches } => {
                 let mut sources = Vec::with_capacity(branches.len());
                 for br in branches {
-                    let (source, ops) = self.build_stage(br, ctx, required)?;
+                    let (source, ops) = self.build_stage(br, ctx)?;
                     if ops.is_empty() {
                         sources.push(source);
                     } else {
@@ -657,8 +945,7 @@ impl RuntimeState {
                 limit,
                 offset,
             } => {
-                let lim = eval_usize_limit(limit, ctx.params, "LIMIT")?;
-                let off = eval_offset(offset.as_ref(), ctx)?;
+                let (lim, off) = eval_topk_bounds(limit, offset.as_ref(), ctx)?;
                 let sink = BoxedSink::new(TopKSink::new(
                     Arc::clone(schema),
                     order_by.clone(),
@@ -696,25 +983,63 @@ impl RuntimeState {
             return Err(Error::Cancelled);
         }
         let mut required = RequiredProducers::new(plan);
-        let final_stage = self.build_stage(&plan.final_stage, ctx, &mut required)?;
-        let mut pipelines = Vec::new();
+        // Built before anything else so that an invalid `LIMIT`/`OFFSET` parameter of the
+        // final stage is still reported before any upstream stage runs.
+        let final_stage = self.build_stage(&plan.final_stage, ctx)?;
+        self.mark_required(&plan.final_stage, ctx, &mut required)?;
 
         // A live consumer marks its producer. Walking backwards ensures all consumers of
-        // a shared producer have been considered before deciding whether to build it.
-        for st in plan.stages.iter().rev() {
+        // a shared producer have been considered before deciding whether to run it. This
+        // walk is descriptor-only: nothing is constructed, so no stage's runtime state is
+        // allocated before the stage actually runs.
+        let mut run_order: Vec<usize> = Vec::new();
+        for (i, st) in plan.stages.iter().enumerate().rev() {
             if !required.contains(&st.sink) {
                 continue;
             }
-            let (sink, zero_limit) = self.build_sink(&st.sink, ctx)?;
-            let (source, ops) = match zero_limit {
-                Some(limit) => empty_input(limit),
-                None => self.build_stage(&st.stage, ctx, &mut required)?,
-            };
-            pipelines.push(Pipeline::new(st.name.clone(), source, ops, sink));
+            run_order.push(i);
+            // A `TopK` sink resolving to `LIMIT 0` consumes nothing (`build_sink` replaces
+            // the stage input with `empty_input`), so nothing upstream of it is required.
+            if let SinkDesc::TopK { limit, offset, .. } = &st.sink
+                && eval_topk_bounds(limit, offset.as_ref(), ctx)?.0 == 0
+            {
+                continue;
+            }
+            self.mark_required(&st.stage, ctx, &mut required)?;
         }
-        pipelines.reverse();
-        execute_pipelines(&pipelines, ctx)?;
+
+        // Run the required stages in topological order, building each pipeline immediately
+        // before it executes and dropping it immediately after. Peak retention is therefore
+        // the largest single stage rather than the sum of all of them.
+        for i in run_order.into_iter().rev() {
+            if ctx.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            self.run_upstream_stage(&plan.stages[i], plan.serial, ctx)?;
+        }
         Ok(final_stage)
+    }
+
+    /// Build, execute, and drop the pipeline of a single required upstream breaker stage.
+    ///
+    /// The stage's source, operators, and sink live only for the duration of this call: the
+    /// only state surviving the return is what the sink published into the long-lived
+    /// handles owned by this [`RuntimeState`] (spool buffers, hash join and nested-loop join
+    /// states). Keeping the scope this tight is what bounds peak runtime memory to one
+    /// breaker stage at a time.
+    fn run_upstream_stage(
+        &self,
+        st: &PipelineStageDesc,
+        serial: bool,
+        ctx: &ExecContext<'_>,
+    ) -> Result<()> {
+        let (sink, zero_limit) = self.build_sink(&st.sink, ctx)?;
+        let (source, ops) = match zero_limit {
+            Some(limit) => empty_input(limit),
+            None => self.build_stage(&st.stage, ctx)?,
+        };
+        let pipe = Pipeline::new(st.name.clone(), source, ops, sink).with_serial(serial);
+        execute_pipeline(&pipe, ctx)
     }
 }
 
@@ -729,7 +1054,8 @@ pub fn execute_pipeline_plan(plan: &PipelinePlan, ctx: &ExecContext<'_>) -> Resu
         source,
         ops,
         BoxedSink::new(ResultSink::new(Arc::clone(&out_buf))),
-    );
+    )
+    .with_serial(plan.serial);
     execute_pipeline(&final_pipe, ctx)?;
     Ok(out_buf.take_batches())
 }
@@ -742,6 +1068,13 @@ pub fn open_pipeline_plan_stream(
 ) -> Result<PipelineBatchIter> {
     let rt = RuntimeState::new(plan);
     let (source, ops) = rt.prepare_final_stage(plan, ctx)?;
+    // `PipelineBatchIter` pulls the final stage on the calling thread only, so it already
+    // satisfies `plan.serial` without any worker-count adjustment.
+    //
+    // The final stage is counted here rather than on first poll, so that opening a stream and
+    // dropping it unpolled reports the same `pipelines_executed` as `execute_pipeline_plan`
+    // over the identical plan.
+    ctx.stats.inc_pipelines_executed();
     Ok(PipelineBatchIter::new(source, ops))
 }
 
@@ -780,6 +1113,38 @@ impl StreamingStageDesc {
     }
 }
 
+/// Format a `(lower, upper)` pair of `(expr, inclusive)` bounds as a half-open-aware
+/// interval (`[lo,hi)`, `[lo,..)`, `(..,hi]`), or `None` when both bounds are absent.
+///
+/// `[`/`]` mark an inclusive endpoint, `(`/`)` an exclusive one, and `..` an unbounded side,
+/// so `EXPLAIN` readers (and assertions) can see both the bound expressions and their
+/// inclusivity instead of a bare presence flag.
+fn fmt_bound_interval(
+    lower: Option<&(BoundExpr, bool)>,
+    upper: Option<&(BoundExpr, bool)>,
+) -> Option<String> {
+    if lower.is_none() && upper.is_none() {
+        return None;
+    }
+    let mut s = String::new();
+    match lower {
+        Some((expr, inclusive)) => {
+            s.push(if *inclusive { '[' } else { '(' });
+            let _ = write!(s, "{expr}");
+        }
+        None => s.push_str("(.."),
+    }
+    s.push(',');
+    match upper {
+        Some((expr, inclusive)) => {
+            let _ = write!(s, "{expr}");
+            s.push(if *inclusive { ']' } else { ')' });
+        }
+        None => s.push_str("..)"),
+    }
+    Some(s)
+}
+
 impl SourceDesc {
     fn fmt_explain(&self, out: &mut String, indent: usize) {
         let pad = "  ".repeat(indent);
@@ -790,21 +1155,31 @@ impl SourceDesc {
             SourceDesc::Values { rows, .. } => {
                 let _ = write!(out, "{pad}Values [rows={}]", rows.len());
             }
-            SourceDesc::Spool { spool_id, .. } => {
-                let _ = write!(out, "{pad}SpoolSource [spool=#{spool_id}]");
+            SourceDesc::Spool { spool_id, ordered } => {
+                let _ = write!(
+                    out,
+                    "{pad}SpoolSource [spool=#{spool_id}, ordered={ordered}]"
+                );
             }
             SourceDesc::PaxScan {
                 table_name,
                 projection,
                 include_row_id,
+                include_weight,
+                row_id_bounds,
                 filters,
                 limit_hint,
                 ..
             } => {
                 let _ = write!(
                     out,
-                    "{pad}PaxMorselSource [table={table_name}, projection={projection:?}, row_id={include_row_id}"
+                    "{pad}PaxMorselSource [table={table_name}, projection={projection:?}, row_id={include_row_id}, weight={include_weight}"
                 );
+                if let Some(bounds) =
+                    fmt_bound_interval(row_id_bounds.lower.as_ref(), row_id_bounds.upper.as_ref())
+                {
+                    let _ = write!(out, ", row_id_bounds={bounds}");
+                }
                 if !filters.is_empty() {
                     let fs: Vec<String> = filters.iter().map(ToString::to_string).collect();
                     let _ = write!(out, ", filters=[{}]", fs.join(" AND "));
@@ -822,17 +1197,32 @@ impl SourceDesc {
                 range_lower,
                 range_upper,
                 projection,
+                include_row_id,
+                include_weight,
+                filters,
                 limit_hint,
                 ..
             } => {
                 let _ = write!(
                     out,
-                    "{pad}IndexScan [table={table_name}, index={index_name}, unique={is_unique}, eq_prefix={}, range=({},{})",
-                    eq_prefix.len(),
-                    range_lower.is_some(),
-                    range_upper.is_some(),
+                    "{pad}IndexScan [table={table_name}, index={index_name}, unique={is_unique}"
                 );
-                let _ = write!(out, ", projection={projection:?}");
+                if !eq_prefix.is_empty() {
+                    let es: Vec<String> = eq_prefix.iter().map(ToString::to_string).collect();
+                    let _ = write!(out, ", eq_prefix=[{}]", es.join(", "));
+                }
+                if let Some(range) = fmt_bound_interval(range_lower.as_ref(), range_upper.as_ref())
+                {
+                    let _ = write!(out, ", range={range}");
+                }
+                let _ = write!(
+                    out,
+                    ", projection={projection:?}, row_id={include_row_id}, weight={include_weight}"
+                );
+                if !filters.is_empty() {
+                    let fs: Vec<String> = filters.iter().map(ToString::to_string).collect();
+                    let _ = write!(out, ", filters=[{}]", fs.join(" AND "));
+                }
                 if let Some(lim) = limit_hint {
                     let _ = write!(out, ", limit_hint={lim}");
                 }
@@ -873,7 +1263,14 @@ impl OpDesc {
                 let _ = write!(out, "Negate");
             }
             OpDesc::LimitOffset { limit, offset } => {
-                let _ = write!(out, "LimitOffset [limit={limit:?}, offset={offset:?}]");
+                let mut parts: Vec<String> = Vec::new();
+                if let Some(limit) = limit {
+                    parts.push(format!("limit={limit}"));
+                }
+                if let Some(offset) = offset {
+                    parts.push(format!("offset={offset}"));
+                }
+                let _ = write!(out, "LimitOffset [{}]", parts.join(", "));
             }
             OpDesc::HashJoinProbe {
                 join_id,
@@ -891,7 +1288,11 @@ impl OpDesc {
             OpDesc::NestedLoopJoinProbe {
                 nlj_id, kind, on, ..
             } => {
-                let _ = write!(out, "NestedLoopJoin [#{nlj_id}, {kind:?}, on={on:?}]");
+                let _ = write!(out, "NestedLoopJoin [#{nlj_id}, {kind:?}");
+                if let Some(on) = on {
+                    let _ = write!(out, ", on={on}");
+                }
+                out.push(']');
             }
             OpDesc::IndexNestedLoopJoin {
                 kind,
@@ -967,9 +1368,13 @@ impl SinkDesc {
             } => {
                 let _ = write!(
                     out,
-                    "{pad}=> TopK [spool=#{spool_id}, keys={}, limit={limit}, offset={offset:?}]",
+                    "{pad}=> TopK [spool=#{spool_id}, keys={}, limit={limit}",
                     order_by.len()
                 );
+                if let Some(offset) = offset {
+                    let _ = write!(out, ", offset={offset}");
+                }
+                out.push(']');
             }
             SinkDesc::Window {
                 spool_id,
@@ -987,5 +1392,513 @@ impl SinkDesc {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicBool;
+
+    use super::*;
+    use crate::exec::batch::arrow_schema_from_types;
+    use crate::exec::{AtomicExecutionStats, ExecutionConfig};
+    use crate::types::Value;
+
+    /// Values of each independent breaker stage, with duplicates for `DISTINCT` to collapse.
+    const STAGE_INPUTS: [[i64; 3]; 3] = [[1, 1, 2], [3, 4, 4], [5, 5, 6]];
+
+    /// Three independent `DISTINCT` breaker stages over literal rows, feeding a final stage
+    /// that concatenates all three spools. This is the plan shape of
+    /// `WITH a AS (SELECT DISTINCT ...), b AS (...), c AS (...) SELECT ... FROM a, b, c`.
+    fn three_breaker_plan() -> PipelinePlan {
+        let schema = arrow_schema_from_types(&[("x", DataType::Int64, false)]);
+        let stages = STAGE_INPUTS
+            .iter()
+            .enumerate()
+            .map(|(i, vals)| PipelineStageDesc {
+                name: format!("distinct{i}"),
+                stage: StreamingStageDesc::from_source(SourceDesc::Values {
+                    rows: vals
+                        .iter()
+                        .map(|v| vec![BoundExpr::Literal(Value::Int64(*v))])
+                        .collect(),
+                    output_schema: Arc::clone(&schema),
+                }),
+                sink: SinkDesc::Distinct {
+                    spool_id: i,
+                    schema: Arc::clone(&schema),
+                },
+            })
+            .collect();
+        let branches = (0..STAGE_INPUTS.len())
+            .map(|spool_id| {
+                StreamingStageDesc::from_source(SourceDesc::Spool {
+                    spool_id,
+                    ordered: false,
+                })
+            })
+            .collect();
+        PipelinePlan {
+            num_spools: STAGE_INPUTS.len(),
+            num_hash_joins: 0,
+            num_nljs: 0,
+            stages,
+            final_stage: StreamingStageDesc::from_source(SourceDesc::Concat { branches }),
+            output_schema: schema,
+            serial: false,
+        }
+    }
+
+    /// Single-column `Int64` rows materialized in a sealed spool buffer.
+    fn spool_values(buf: &SpoolBuffer) -> Vec<i64> {
+        let mut rows = Vec::new();
+        for b in buf.batches() {
+            b.append_rows(&mut rows).unwrap();
+        }
+        rows.iter()
+            .map(|r| match r.as_slice() {
+                [Value::Int64(v)] => *v,
+                other => panic!("unexpected spool row {other:?}"),
+            })
+            .collect()
+    }
+
+    fn batch_values(batches: &[ExecBatch]) -> Vec<i64> {
+        let mut rows = Vec::new();
+        for b in batches {
+            b.append_rows(&mut rows).unwrap();
+        }
+        rows.iter()
+            .map(|r| match r.as_slice() {
+                [Value::Int64(v)] => *v,
+                other => panic!("unexpected output row {other:?}"),
+            })
+            .collect()
+    }
+
+    /// `RuntimeState` owns one `Arc` clone of every spool for the whole execution, and a live
+    /// stage's sink owns a second one. So `strong_count == 1` for every spool between stages
+    /// proves each breaker stage's pipeline was dropped before the next one was built, i.e.
+    /// peak runtime retention is one stage rather than the sum of all of them.
+    #[test]
+    fn upstream_breaker_stages_are_dropped_before_the_next_is_built() {
+        let plan = three_breaker_plan();
+        let cfg = ExecutionConfig {
+            worker_threads: 2,
+            ..ExecutionConfig::default()
+        };
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let ctx = ExecContext::for_test(&[], &cfg, &stats, &cancelled);
+        let rt = RuntimeState::new(&plan);
+
+        for (i, spool) in rt.spools.iter().enumerate() {
+            assert_eq!(
+                Arc::strong_count(spool),
+                1,
+                "spool #{i} before any stage ran"
+            );
+        }
+
+        let expected = [vec![1, 2], vec![3, 4], vec![5, 6]];
+        for (i, st) in plan.stages.iter().enumerate() {
+            rt.run_upstream_stage(st, plan.serial, &ctx).unwrap();
+            for (j, spool) in rt.spools.iter().enumerate() {
+                assert_eq!(
+                    Arc::strong_count(spool),
+                    1,
+                    "spool #{j} still has a live pipeline reference after stage #{i}"
+                );
+            }
+            // Sealed (non-empty `batches()` is only observable after `seal`) and carrying the
+            // distinct rows, so a restructure that drops state but breaks execution fails here.
+            assert_eq!(
+                spool_values(&rt.spools[i]),
+                expected[i],
+                "stage #{i} output"
+            );
+            for (j, later) in rt.spools.iter().enumerate().skip(i + 1) {
+                assert!(later.batches().is_empty(), "spool #{j} ran too early");
+            }
+        }
+    }
+
+    /// The descriptor-level marking pass must still discover all three breaker stages, and
+    /// the whole plan must execute with every stage's pipeline released on return.
+    #[test]
+    fn prepare_final_stage_runs_every_required_breaker_once() {
+        let plan = three_breaker_plan();
+        let cfg = ExecutionConfig {
+            worker_threads: 2,
+            ..ExecutionConfig::default()
+        };
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let ctx = ExecContext::for_test(&[], &cfg, &stats, &cancelled);
+
+        let rt = RuntimeState::new(&plan);
+        let (source, ops) = rt.prepare_final_stage(&plan, &ctx).unwrap();
+        for (i, spool) in rt.spools.iter().enumerate() {
+            assert_eq!(
+                spool_values(spool),
+                [[1, 2], [3, 4], [5, 6]][i],
+                "spool #{i}"
+            );
+        }
+
+        let out = Arc::new(ResultBuffer::new());
+        let final_pipe = Pipeline::new(
+            "final",
+            source,
+            ops,
+            BoxedSink::new(ResultSink::new(Arc::clone(&out))),
+        );
+        execute_pipeline(&final_pipe, &ctx).unwrap();
+        let mut rows = batch_values(&out.take_batches());
+        rows.sort_unstable();
+        assert_eq!(rows, vec![1, 2, 3, 4, 5, 6]);
+    }
+
+    // =====================================================================
+    // PipelinePlan::validate
+    // =====================================================================
+
+    /// Single `Int64` column shared by every hand-built validation plan.
+    fn x_schema() -> SchemaRef {
+        arrow_schema_from_types(&[("x", DataType::Int64, false)])
+    }
+
+    fn values_source(vals: &[i64], schema: &SchemaRef) -> SourceDesc {
+        SourceDesc::Values {
+            rows: vals
+                .iter()
+                .map(|v| vec![BoundExpr::Literal(Value::Int64(*v))])
+                .collect(),
+            output_schema: Arc::clone(schema),
+        }
+    }
+
+    fn spool_stage(spool_id: usize) -> StreamingStageDesc {
+        StreamingStageDesc::from_source(SourceDesc::Spool {
+            spool_id,
+            ordered: false,
+        })
+    }
+
+    /// `Values -> Distinct(spool_id)`: the simplest spool-writing breaker stage.
+    fn distinct_stage(name: &str, spool_id: usize, schema: &SchemaRef) -> PipelineStageDesc {
+        PipelineStageDesc {
+            name: name.to_string(),
+            stage: StreamingStageDesc::from_source(values_source(&[1, 1, 2], schema)),
+            sink: SinkDesc::Distinct {
+                spool_id,
+                schema: Arc::clone(schema),
+            },
+        }
+    }
+
+    fn hash_join_build_stage(join_id: usize, schema: &SchemaRef) -> PipelineStageDesc {
+        PipelineStageDesc {
+            name: format!("hash_join_build_{join_id}"),
+            stage: StreamingStageDesc::from_source(values_source(&[1], schema)),
+            sink: SinkDesc::HashJoinBuild {
+                join_id,
+                right_schema: Arc::clone(schema),
+                right_keys: Vec::new(),
+                null_safe: Vec::new(),
+            },
+        }
+    }
+
+    fn hash_join_probe(join_id: usize, schema: &SchemaRef) -> OpDesc {
+        OpDesc::HashJoinProbe {
+            join_id,
+            kind: JoinKind::Inner,
+            left_keys: Vec::new(),
+            residual_on: None,
+            combined_schema: Arc::clone(schema),
+            output_schema: Arc::clone(schema),
+        }
+    }
+
+    fn nlj_build_stage(nlj_id: usize, schema: &SchemaRef) -> PipelineStageDesc {
+        PipelineStageDesc {
+            name: format!("nlj_build_{nlj_id}"),
+            stage: StreamingStageDesc::from_source(values_source(&[1], schema)),
+            sink: SinkDesc::NestedLoopJoinBuild {
+                nlj_id,
+                right_schema: Arc::clone(schema),
+            },
+        }
+    }
+
+    fn nlj_probe(nlj_id: usize, schema: &SchemaRef) -> OpDesc {
+        OpDesc::NestedLoopJoinProbe {
+            nlj_id,
+            kind: JoinKind::Cross,
+            on: None,
+            combined_schema: Arc::clone(schema),
+            output_schema: Arc::clone(schema),
+        }
+    }
+
+    fn plan_of(
+        (num_spools, num_hash_joins, num_nljs): (usize, usize, usize),
+        stages: Vec<PipelineStageDesc>,
+        final_stage: StreamingStageDesc,
+    ) -> PipelinePlan {
+        PipelinePlan {
+            num_spools,
+            num_hash_joins,
+            num_nljs,
+            stages,
+            final_stage,
+            output_schema: x_schema(),
+            serial: false,
+        }
+    }
+
+    /// `validate` must always report a precise [`Error::SqlPlan`] instead of panicking.
+    fn validate_err(plan: &PipelinePlan) -> String {
+        match plan.validate() {
+            Err(Error::SqlPlan(msg)) => msg,
+            other => panic!("expected Error::SqlPlan, got {other:?}"),
+        }
+    }
+
+    /// Without validation this plan reaches `self.hash_joins[0].as_ref().unwrap()` in
+    /// `build_ops` and panics inside the user's query.
+    #[test]
+    fn validate_rejects_a_hash_join_probe_with_no_build_sink() {
+        let schema = x_schema();
+        // Two joins are declared but only join #0 is built, so stage #1 probes nothing.
+        let mut probe = StreamingStageDesc::from_source(values_source(&[1], &schema));
+        probe.ops.push(hash_join_probe(1, &schema));
+        let stages = vec![
+            hash_join_build_stage(0, &schema),
+            PipelineStageDesc {
+                name: "distinct0".into(),
+                stage: probe,
+                sink: SinkDesc::Distinct {
+                    spool_id: 0,
+                    schema: Arc::clone(&schema),
+                },
+            },
+        ];
+        let plan = plan_of((1, 2, 0), stages, spool_stage(0));
+        assert_eq!(
+            validate_err(&plan),
+            "PipelinePlan stage #1 'distinct0' probes hash join #1 built by no stage"
+        );
+    }
+
+    #[test]
+    fn validate_rejects_a_nested_loop_join_probe_with_no_build_sink() {
+        let schema = x_schema();
+        let mut final_stage = StreamingStageDesc::from_source(values_source(&[1], &schema));
+        final_stage.ops.push(nlj_probe(0, &schema));
+        let plan = plan_of((0, 0, 1), Vec::new(), final_stage);
+        assert_eq!(
+            validate_err(&plan),
+            "PipelinePlan final stage probes nested-loop join #0 built by no stage"
+        );
+    }
+
+    /// Without validation `mark_source_required` indexes `required.spools[5]` out of bounds.
+    #[test]
+    fn validate_rejects_an_out_of_range_spool_source_id() {
+        let schema = x_schema();
+        let stages = vec![distinct_stage("distinct0", 0, &schema)];
+        let plan = plan_of((1, 0, 0), stages, spool_stage(5));
+        assert_eq!(
+            validate_err(&plan),
+            "PipelinePlan final stage reads spool #5 but the plan declares only 1 of them"
+        );
+    }
+
+    /// Without validation `RuntimeState::new` / `build_sink` index `self.spools[3]` out of
+    /// bounds.
+    #[test]
+    fn validate_rejects_an_out_of_range_spool_sink_id() {
+        let schema = x_schema();
+        let stages = vec![distinct_stage("distinct3", 3, &schema)];
+        let plan = plan_of((1, 0, 0), stages, spool_stage(0));
+        assert_eq!(
+            validate_err(&plan),
+            "PipelinePlan stage #0 'distinct3' writes spool #3 but the plan declares only 1 \
+             of them"
+        );
+    }
+
+    #[test]
+    fn validate_rejects_an_out_of_range_hash_join_probe_id() {
+        let schema = x_schema();
+        let mut final_stage = StreamingStageDesc::from_source(values_source(&[1], &schema));
+        final_stage.ops.push(hash_join_probe(2, &schema));
+        let plan = plan_of(
+            (0, 1, 0),
+            vec![hash_join_build_stage(0, &schema)],
+            final_stage,
+        );
+        assert_eq!(
+            validate_err(&plan),
+            "PipelinePlan final stage probes hash join #2 but the plan declares only 1 of them"
+        );
+    }
+
+    /// A spool read by a stage that runs before its writer sees an unsealed buffer, so the
+    /// reader silently produces no rows. Ordering is part of the invariant.
+    #[test]
+    fn validate_rejects_a_reader_stage_placed_before_its_writer() {
+        let schema = x_schema();
+        let reader = PipelineStageDesc {
+            name: "cte_spool_1".into(),
+            stage: spool_stage(0),
+            sink: SinkDesc::CteSpool { spool_id: 1 },
+        };
+        let stages = vec![reader, distinct_stage("distinct0", 0, &schema)];
+        let plan = plan_of((2, 0, 0), stages, spool_stage(1));
+        assert_eq!(
+            validate_err(&plan),
+            "PipelinePlan stage #0 'cte_spool_1' reads spool #0 written by stage #1, which \
+             does not run before it"
+        );
+    }
+
+    /// A stage probing a join built by itself or later would read a half-built hash table.
+    #[test]
+    fn validate_rejects_a_probe_stage_placed_before_its_build() {
+        let schema = x_schema();
+        let mut probe = StreamingStageDesc::from_source(values_source(&[1], &schema));
+        probe.ops.push(nlj_probe(0, &schema));
+        let stages = vec![
+            PipelineStageDesc {
+                name: "distinct0".into(),
+                stage: probe,
+                sink: SinkDesc::Distinct {
+                    spool_id: 0,
+                    schema: Arc::clone(&schema),
+                },
+            },
+            nlj_build_stage(0, &schema),
+        ];
+        let plan = plan_of((1, 0, 1), stages, spool_stage(0));
+        assert_eq!(
+            validate_err(&plan),
+            "PipelinePlan stage #0 'distinct0' probes nested-loop join #0 built by stage #1, \
+             which does not run before it"
+        );
+    }
+
+    /// Two writers would both `push_batches` into the same buffer, doubling its rows.
+    #[test]
+    fn validate_rejects_two_stages_writing_the_same_spool() {
+        let schema = x_schema();
+        let stages = vec![
+            distinct_stage("distinct0", 0, &schema),
+            distinct_stage("distinct0_dup", 0, &schema),
+        ];
+        let plan = plan_of((1, 0, 0), stages, spool_stage(0));
+        assert_eq!(
+            validate_err(&plan),
+            "PipelinePlan stage #1 'distinct0_dup' writes spool #0 already written by stage #0"
+        );
+    }
+
+    #[test]
+    fn validate_rejects_two_stages_building_the_same_hash_join() {
+        let schema = x_schema();
+        let mut final_stage = StreamingStageDesc::from_source(values_source(&[1], &schema));
+        final_stage.ops.push(hash_join_probe(0, &schema));
+        let stages = vec![
+            hash_join_build_stage(0, &schema),
+            hash_join_build_stage(0, &schema),
+        ];
+        let plan = plan_of((0, 1, 0), stages, final_stage);
+        assert_eq!(
+            validate_err(&plan),
+            "PipelinePlan stage #1 'hash_join_build_0' builds hash join #0 already built by \
+             stage #0"
+        );
+    }
+
+    /// A declared-but-unwritten spool is rejected even when nothing reads it: it means the
+    /// counts and the stage list disagree.
+    #[test]
+    fn validate_rejects_a_declared_spool_with_no_writer() {
+        let schema = x_schema();
+        let plan = plan_of(
+            (1, 0, 0),
+            Vec::new(),
+            StreamingStageDesc::from_source(values_source(&[1], &schema)),
+        );
+        assert_eq!(
+            validate_err(&plan),
+            "PipelinePlan declares spool #0 but it is written by no stage"
+        );
+    }
+
+    /// One spool read by two later stages *and* by the final stage, which concatenates all
+    /// three: readers are unrestricted as long as every one of them runs after the writer.
+    #[test]
+    fn validate_accepts_a_spool_shared_by_several_readers_and_the_final_stage() {
+        let schema = x_schema();
+        let mut stages = vec![distinct_stage("distinct0", 0, &schema)];
+        for spool_id in [1, 2] {
+            stages.push(PipelineStageDesc {
+                name: format!("cte_spool_{spool_id}"),
+                stage: spool_stage(0),
+                sink: SinkDesc::CteSpool { spool_id },
+            });
+        }
+        let branches = (0..3).map(spool_stage).collect();
+        let plan = plan_of(
+            (3, 0, 0),
+            stages,
+            StreamingStageDesc::from_source(SourceDesc::Concat { branches }),
+        );
+        plan.validate().unwrap();
+        // The `Concat` recursion must actually inspect the branches: breaking one branch id
+        // has to be caught.
+        let mut broken = plan.clone();
+        let SourceDesc::Concat { branches } = &mut broken.final_stage.source else {
+            panic!("expected a Concat final stage");
+        };
+        branches[1] = spool_stage(7);
+        assert_eq!(
+            validate_err(&broken),
+            "PipelinePlan final stage reads spool #7 but the plan declares only 3 of them"
+        );
+    }
+
+    /// Build stages feeding both a later upstream stage and the final stage.
+    #[test]
+    fn validate_accepts_joins_probed_by_later_stages_and_the_final_stage() {
+        let schema = x_schema();
+        let mut probe = StreamingStageDesc::from_source(values_source(&[1], &schema));
+        probe.ops.push(hash_join_probe(0, &schema));
+        probe.ops.push(nlj_probe(0, &schema));
+        let stages = vec![
+            hash_join_build_stage(0, &schema),
+            nlj_build_stage(0, &schema),
+            PipelineStageDesc {
+                name: "distinct0".into(),
+                stage: probe,
+                sink: SinkDesc::Distinct {
+                    spool_id: 0,
+                    schema: Arc::clone(&schema),
+                },
+            },
+        ];
+        let mut final_stage = spool_stage(0);
+        final_stage.ops.push(hash_join_probe(0, &schema));
+        let plan = plan_of((1, 1, 1), stages, final_stage);
+        plan.validate().unwrap();
+    }
+
+    /// The plan shape exercised by the execution tests above must validate.
+    #[test]
+    fn validate_accepts_the_three_breaker_plan() {
+        three_breaker_plan().validate().unwrap();
     }
 }

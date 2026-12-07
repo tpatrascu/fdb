@@ -312,6 +312,33 @@ pub(crate) fn numeric_comparison_pivot(
     Some((pivot, order))
 }
 
+/// Pivot a `Value` onto the `UINT64` domain of `_row_id`, returning the pivot and how it
+/// orders against the original value (`Ordering::Equal` only when the value is exactly
+/// representable as a `RowId`).
+///
+/// Shared by the OLTP point paths in `sql::executor` and the scan bound/limit coercion in
+/// `exec::pipeline::scan`, which must agree on which values name a row.
+pub(crate) fn row_id_comparison_pivot(value: &Value) -> Option<(u64, Ordering)> {
+    let signed = match value {
+        Value::UInt64(id) => return Some((*id, Ordering::Equal)),
+        Value::Int32(id) => i64::from(*id),
+        Value::Int64(id) => *id,
+        other => {
+            // `numeric_comparison_pivot` with a `UInt64` target yields a `UInt64` pivot or
+            // `None`, so any other variant would be a bug in that function rather than here.
+            let (Value::UInt64(id), order) = numeric_comparison_pivot(other, DataType::UInt64)?
+            else {
+                return None;
+            };
+            return Some((id, order));
+        }
+    };
+    Some(match u64::try_from(signed) {
+        Ok(id) => (id, Ordering::Equal),
+        Err(_) => (0, Ordering::Greater),
+    })
+}
+
 /// Implicitly coerce a `Value` to `target` (e.g., for `INSERT`, `UPDATE`, `CAST`, or literals).
 pub fn coerce_value(val: Value, target: DataType) -> Result<Value> {
     if matches!(val, Value::Null) {

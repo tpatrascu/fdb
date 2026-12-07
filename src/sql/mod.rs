@@ -17,7 +17,7 @@ use std::sync::Arc;
 use crate::db::{Database, OwnedTransaction};
 use crate::error::{Error, Result};
 use crate::exec::ExecutionStats;
-pub use crate::sql::executor::{ReadOnlyGuard, SqlBatchStream};
+pub use crate::sql::executor::{CancelToken, ReadOnlyGuard, SqlBatchStream};
 use crate::sql::executor::{execute_plan, execute_plan_stream, prepared_view};
 use crate::sql::planner::{PreparedStatement, plan_statement, plan_statement_unoptimized};
 use crate::sql::types::{ColumnMeta, format_value};
@@ -92,14 +92,40 @@ impl SqlSession {
     }
 
     /// Execute a read-only SQL query and return a lazy vectorized [`SqlBatchStream`].
+    ///
+    /// The stream holds an MVCC read snapshot for its whole lifetime: on autocommit it owns a
+    /// [`ReadOnlyGuard`] that keeps a transaction in the active set, so `oldest_active_read_ts()`
+    /// stays pinned and GC cannot advance past it. Consequently a concurrent `DROP TABLE` /
+    /// `DROP INDEX` from any session fails with `"cannot drop table ... while transactions are
+    /// active"`, and `vacuum()` reclaims nothing, until the stream is fully consumed, cancelled
+    /// via [`SqlBatchStream::cancel`] / [`CancelToken::cancel`], or dropped. Streams are meant to
+    /// be drained promptly; do not park a half-consumed one across unrelated work.
     pub fn execute_stream(&self, sql: &str) -> Result<SqlBatchStream<'_>> {
         self.execute_stream_params(sql, &[])
     }
 
     /// Execute a parameterized read-only SQL query and return a lazy vectorized [`SqlBatchStream`].
+    ///
+    /// Pins the MVCC GC horizon exactly like [`Self::execute_stream`].
     pub fn execute_stream_params(&self, sql: &str, params: &[Value]) -> Result<SqlBatchStream<'_>> {
+        self.execute_stream_params_with_token(sql, params, CancelToken::new())
+    }
+
+    /// Like [`Self::execute_stream_params`], but driven by a caller-supplied [`CancelToken`].
+    ///
+    /// Because the token is supplied before planning, it also covers the eager upstream-breaker
+    /// phase (sorts, hash builds, spooled CTEs) that runs to completion inside this call: a token
+    /// cancelled beforehand, or concurrently from another thread, makes the call fail with
+    /// [`Error::Cancelled`] instead of running the breakers out. Pins the MVCC GC horizon exactly
+    /// like [`Self::execute_stream`].
+    pub fn execute_stream_params_with_token(
+        &self,
+        sql: &str,
+        params: &[Value],
+        cancel: CancelToken,
+    ) -> Result<SqlBatchStream<'_>> {
         let prepared = self.prepare(sql)?;
-        self.execute_prepared_stream(&prepared, params)
+        self.execute_prepared_stream_with_token(&prepared, params, cancel)
     }
 
     /// Execute one or more semicolon-separated SQL statements sequentially, returning all results.
@@ -192,13 +218,28 @@ impl SqlSession {
     }
 
     /// Execute a previously prepared read-only statement as a lazy vectorized [`SqlBatchStream`].
+    ///
+    /// Pins the MVCC GC horizon exactly like [`Self::execute_stream`].
     pub fn execute_prepared_stream(
         &self,
         stmt: &PreparedStatement,
         params: &[Value],
     ) -> Result<SqlBatchStream<'_>> {
+        self.execute_prepared_stream_with_token(stmt, params, CancelToken::new())
+    }
+
+    /// Like [`Self::execute_prepared_stream`], but driven by a caller-supplied [`CancelToken`],
+    /// which also covers the eager upstream-breaker phase run inside this call (see
+    /// [`Self::execute_stream_params_with_token`]). Pins the MVCC GC horizon exactly like
+    /// [`Self::execute_stream`].
+    pub fn execute_prepared_stream_with_token(
+        &self,
+        stmt: &PreparedStatement,
+        params: &[Value],
+        cancel: CancelToken,
+    ) -> Result<SqlBatchStream<'_>> {
         self.validate_prepared(stmt)?;
-        execute_plan_stream(&self.db, &self.active_txn, &stmt.plan, params)
+        execute_plan_stream(&self.db, &self.active_txn, &stmt.plan, params, cancel)
     }
 }
 

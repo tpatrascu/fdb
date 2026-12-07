@@ -116,6 +116,7 @@ flowchart TB
 - `UPDATE t SET c1 = expr1, c2 = expr2 [WHERE pred] [RETURNING ...]` — collects matching `(RowId, updates)` before mutating (protecting against the Halloween problem such as `UPDATE t SET x = x + 1`), uses `IndexScan` when `WHERE` matches a secondary index, and skips secondary index writes when indexed columns do not change.
 - `DELETE FROM t [WHERE pred] [RETURNING ...]` — uses `IndexScan` when `WHERE` matches a secondary index.
 - Omitted columns on `INSERT` receive their `DEFAULT` value (or `NULL` if nullable); `NOT NULL`, `PRIMARY KEY`, `UNIQUE`, and type constraints are enforced with automatic literal coercion.
+- **Row order:** a `SELECT` without `ORDER BY` has unspecified row order, since parallel morsel workers emit batches in claim order. DML scans are pinned to scan order, so `UPDATE`/`DELETE ... RETURNING` rows follow `RowId` order and `INSERT INTO t SELECT ...` assigns `RowId`s in source-query order, identically on every run.
 
 ### 3.5 Queries, Expressions, Joins & Aggregates
 - **Clauses:** `SELECT [DISTINCT]`, `FROM`, `INNER JOIN`, `LEFT [OUTER] JOIN`, `CROSS JOIN` (and comma joins), `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY ... [ASC | DESC] [NULLS FIRST | NULLS LAST]` (supporting output aliases and 1-based ordinals; PostgreSQL defaults `ASC → NULLS LAST`, `DESC → NULLS FIRST`), `LIMIT`, `OFFSET`.

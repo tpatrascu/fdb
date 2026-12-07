@@ -125,6 +125,7 @@ Source spec: [`specs/vectorized_optimizer_dbsp_spine_spec.md`](../specs/vectoriz
   - Update `PhysicalPlan::explain()` to print pipeline stages while retaining `PointGet`, `ValuesInsert`, `PointUpdate`, `PointDelete`, `IndexScan`, `IndexNestedLoopJoin`, `HashJoin`, `PaxMorselSource`, `HashAggregate`, `TopK`, `Sort`, `Window`, `CteSpool` tags.
 - Delete `src/sql/join.rs` and all row-oriented query execution from `src/sql/executor.rs`.
 - Add `ReadOnlyGuard`, `SqlBatchStream<'a>`, `SqlSession::execute_stream*`, and `SqlSession::last_exec_stats` in `src/sql/mod.rs` + re-exports in `src/lib.rs`.
+- **Row order contract:** a `SELECT` without `ORDER BY` has unspecified row order, because parallel morsel workers append their batches in claim order. Plans whose row order is load-bearing set `PipelinePlan::serial`, which pins every pipeline of the plan to one worker: the `ScanUpdate`/`ScanDelete` scans (so `RETURNING` follows scan order) and the `INSERT INTO ... SELECT` source query (so `RowId` assignment is deterministic).
 
 ### 7. Tests & Verification Strategy
 1. **Unit tests in new modules:**

@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::exec::batch::{ExecBatch, zero_col_record_batch};
 use crate::exec::pipeline::{ExecContext, PipelineSink, PipelineSource, VectorizedOp};
 use crate::exec::vec_expr::VecExpr;
@@ -349,20 +349,178 @@ impl VectorizedOp for NegateOp {
     }
 }
 
-/// Streaming single-thread `LIMIT` / `OFFSET` slicer triggering immediate early stop.
+/// Shared row budget backing a parallel `LIMIT` (`LimitOffsetOp` in parallel mode).
+///
+/// `remaining` is the authority for *how many more rows may be emitted*: a worker reserves
+/// from it before slicing its batch, so the workers together can never over-deliver.
+///
+/// `delivered` is the authority for *when early stop is safe*. The scheduler's pipeline-wide
+/// stop flag also suppresses the pending `emit` of every sibling worker
+/// (`scheduler::run_worker`), so requesting early stop while another worker still holds a
+/// reservation it has not pushed downstream yet would silently drop those rows and
+/// under-deliver. Stop is therefore only requested once `delivered` has reached the limit,
+/// which (given `delivered <= reserved <= limit`) proves no reservation is outstanding.
+struct SharedLimitBudget {
+    remaining: AtomicUsize,
+    delivered: AtomicUsize,
+}
+
+/// Streaming `LIMIT` / `OFFSET` slicer triggering immediate early stop.
+///
+/// The operator has two modes, fixed at construction:
+/// - **Serial** (`budget == None`, built by [`LimitOffsetOp::new`]): runs on exactly one
+///   worker ([`VectorizedOp::supports_parallel`] is `false`), and the per-worker
+///   [`LimitOffsetLocal::Serial`] counters are the sole authority. Rows come out in source
+///   order, so this is the only mode that may serve a non-zero `OFFSET`.
+/// - **Parallel** (`budget == Some(_)`, selected by [`LimitOffsetOp::resolved`]): several
+///   workers may call [`VectorizedOp::process`] concurrently and the shared
+///   [`SharedLimitBudget`] is the sole authority. The limit is then satisfied by an
+///   arbitrary subset of the qualifying rows rather than the first N in scan order, which
+///   is why it is restricted to `OFFSET 0` (a non-zero `OFFSET` needs a global ordering of
+///   the rows it skips).
 pub struct LimitOffsetOp {
     limit: Option<usize>,
     offset: usize,
+    budget: Option<SharedLimitBudget>,
 }
 
-pub struct LimitOffsetLocal {
-    skipped: usize,
-    emitted: usize,
+/// Per-worker `LIMIT` / `OFFSET` progress, created in the mode its [`LimitOffsetOp`] was
+/// built for so that exactly one counter set is authoritative per mode.
+pub enum LimitOffsetLocal {
+    /// Serial mode: these per-worker counters are the sole authority.
+    Serial { skipped: usize, emitted: usize },
+    /// Parallel mode: the operator's [`SharedLimitBudget`] is the sole authority, so this
+    /// worker deliberately keeps no counters of its own.
+    Parallel,
 }
 
 impl LimitOffsetOp {
+    /// Build a serial `LIMIT` / `OFFSET` operator (rows in source order, one worker).
     pub fn new(limit: Option<usize>, offset: usize) -> Self {
-        Self { limit, offset }
+        Self {
+            limit,
+            offset,
+            budget: None,
+        }
+    }
+
+    /// Build the operator in the widest mode `ctx` allows for an already-resolved
+    /// `limit` / `offset` pair.
+    ///
+    /// Parallel mode requires all three of:
+    /// - `offset == 0`, because skipping rows needs a global ordering of the skipped prefix;
+    /// - more than one configured worker thread;
+    /// - a limit above [`ExecContext::parallel_limit_threshold`], so that splitting the work
+    ///   actually pays for the shared-counter coordination.
+    ///
+    /// Everything else stays serial and keeps today's exact scan-order behavior.
+    pub fn resolved(limit: Option<usize>, offset: usize, ctx: &ExecContext<'_>) -> Self {
+        let budget = match limit {
+            Some(lim)
+                if offset == 0
+                    && ctx.worker_threads() > 1
+                    && lim > ctx.parallel_limit_threshold() =>
+            {
+                Some(SharedLimitBudget {
+                    remaining: AtomicUsize::new(lim),
+                    delivered: AtomicUsize::new(0),
+                })
+            }
+            _ => None,
+        };
+        Self {
+            limit,
+            offset,
+            budget,
+        }
+    }
+
+    /// Serial slicing: `local` counters decide what this (single) worker skips and emits.
+    fn process_serial(
+        &self,
+        batch: ExecBatch,
+        skipped: &mut usize,
+        emitted: &mut usize,
+        emit: &mut dyn FnMut(ExecBatch) -> Result<bool>,
+    ) -> Result<bool> {
+        if let Some(lim) = self.limit
+            && *emitted >= lim
+        {
+            return Ok(false);
+        }
+        let n = batch.num_rows();
+        if n == 0 {
+            return Ok(true);
+        }
+        let rem_skip = self.offset.saturating_sub(*skipped);
+        if rem_skip >= n {
+            *skipped += n;
+            return Ok(true);
+        }
+        let start = rem_skip;
+        *skipped += rem_skip;
+        let avail = n - start;
+
+        let take_len = match self.limit {
+            Some(lim) => avail.min(lim.saturating_sub(*emitted)),
+            None => avail,
+        };
+        if take_len == 0 {
+            return Ok(false);
+        }
+        let slice = if start == 0 && take_len == n {
+            batch
+        } else {
+            batch.slice(start, take_len).compact_sparse_views()?
+        };
+        *emitted += take_len;
+        let downstream = emit(slice)?;
+        let done = self.limit.is_some_and(|lim| *emitted >= lim);
+        Ok(downstream && !done)
+    }
+
+    /// Parallel slicing: reserve from the shared budget, emit exactly what was reserved, and
+    /// only request early stop once the full limit has actually been delivered downstream.
+    fn process_parallel(
+        &self,
+        batch: ExecBatch,
+        lim: usize,
+        budget: &SharedLimitBudget,
+        emit: &mut dyn FnMut(ExecBatch) -> Result<bool>,
+    ) -> Result<bool> {
+        let n = batch.num_rows();
+        if n == 0 {
+            return Ok(true);
+        }
+        // Reserve `min(n, remaining)` rows. `fetch_update` fails only when the closure
+        // returns `None`, i.e. the budget is already exhausted.
+        let reserved = match budget.remaining.fetch_update(
+            Ordering::AcqRel,
+            Ordering::Acquire,
+            |rem| (rem > 0).then(|| rem - rem.min(n)),
+        ) {
+            Ok(prev) => prev.min(n),
+            Err(_) => 0,
+        };
+        if reserved == 0 {
+            // No budget left, so this batch contributes nothing. Early stop is only safe
+            // once every reservation has been delivered; until then keep returning
+            // "continue" so a sibling's pending rows are not suppressed.
+            return Ok(budget.delivered.load(Ordering::Acquire) < lim);
+        }
+        let slice = if reserved == n {
+            batch
+        } else {
+            batch.slice(0, reserved).compact_sparse_views()?
+        };
+        let downstream = emit(slice)?;
+        if !downstream {
+            // Downstream stopped on its own; the reserved rows may not have landed, so they
+            // must not be counted as delivered.
+            return Ok(false);
+        }
+        let done = budget.delivered.fetch_add(reserved, Ordering::AcqRel) + reserved >= lim;
+        Ok(!done)
     }
 }
 
@@ -374,10 +532,14 @@ impl VectorizedOp for LimitOffsetOp {
     }
 
     fn init_local(&self, _ctx: &ExecContext<'_>) -> Result<Self::LocalState> {
-        Ok(LimitOffsetLocal {
-            skipped: 0,
-            emitted: 0,
-        })
+        if self.budget.is_some() {
+            Ok(LimitOffsetLocal::Parallel)
+        } else {
+            Ok(LimitOffsetLocal::Serial {
+                skipped: 0,
+                emitted: 0,
+            })
+        }
     }
 
     fn process(
@@ -387,44 +549,24 @@ impl VectorizedOp for LimitOffsetOp {
         _ctx: &ExecContext<'_>,
         emit: &mut dyn FnMut(ExecBatch) -> Result<bool>,
     ) -> Result<bool> {
-        if let Some(lim) = self.limit
-            && local.emitted >= lim
-        {
-            return Ok(false);
+        match (&self.budget, local) {
+            (Some(budget), LimitOffsetLocal::Parallel) => {
+                let lim = self.limit.ok_or_else(|| {
+                    Error::SqlExec("parallel LIMIT operator without a limit".into())
+                })?;
+                self.process_parallel(batch, lim, budget, emit)
+            }
+            (None, LimitOffsetLocal::Serial { skipped, emitted }) => {
+                self.process_serial(batch, skipped, emitted, emit)
+            }
+            _ => Err(Error::SqlExec(
+                "LIMIT/OFFSET operator local state does not match its execution mode".into(),
+            )),
         }
-        let n = batch.num_rows();
-        if n == 0 {
-            return Ok(true);
-        }
-        let rem_skip = self.offset.saturating_sub(local.skipped);
-        if rem_skip >= n {
-            local.skipped += n;
-            return Ok(true);
-        }
-        let start = rem_skip;
-        local.skipped += rem_skip;
-        let avail = n - start;
-
-        let take_len = match self.limit {
-            Some(lim) => avail.min(lim.saturating_sub(local.emitted)),
-            None => avail,
-        };
-        if take_len == 0 {
-            return Ok(false);
-        }
-        let slice = if start == 0 && take_len == n {
-            batch
-        } else {
-            batch.slice(start, take_len).compact_sparse_views()?
-        };
-        local.emitted += take_len;
-        let downstream = emit(slice)?;
-        let done = self.limit.is_some_and(|lim| local.emitted >= lim);
-        Ok(downstream && !done)
     }
 
     fn supports_parallel(&self) -> bool {
-        false
+        self.budget.is_some()
     }
 }
 

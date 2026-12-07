@@ -431,6 +431,239 @@ fn sql_index_nested_loop_join_planner_and_execution() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// F-023: `PhysicalLowerer::lower_join` first makes a *speculative* "flipped INLJ" attempt
+/// that lowers the right side, and lowering a scan with an `index_hint` stamps that index
+/// into the prepared statement. When the attempt fails and the second attempt (right side as
+/// the indexed inner) wins, the speculative stage is thrown away — so its stamp has to be
+/// thrown away with it. Otherwise the statement is pinned to an index its plan never touches
+/// and `DROP INDEX` on that unrelated index wrongly invalidates it.
+#[test]
+fn discarded_flipped_inlj_attempt_leaves_no_index_stamp() {
+    let dir = temp_dir("inlj_stamp_leak");
+    let db = Arc::new(Database::open(&dir, DbConfig::default()).unwrap());
+    let mut s = SqlSession::new(Arc::clone(&db));
+
+    // `probes` has no index at all, so the flipped attempt (probing `probes` from the
+    // selective `targets` side) cannot build an INLJ and `targets` is reached as the indexed
+    // inner side by the second attempt instead.
+    s.execute("CREATE TABLE probes (k BIGINT NOT NULL)")
+        .unwrap();
+    s.execute(
+        "CREATE TABLE targets (
+            id BIGINT PRIMARY KEY,
+            bucket BIGINT NOT NULL,
+            note VARCHAR NOT NULL
+        )",
+    )
+    .unwrap();
+    s.execute("CREATE INDEX idx_targets_bucket ON targets (bucket)")
+        .unwrap();
+    s.execute("INSERT INTO probes VALUES (1), (2), (3)")
+        .unwrap();
+    s.execute("INSERT INTO targets VALUES (1, 5, 'a'), (2, 7, 'b'), (3, 5, 'c')")
+        .unwrap();
+
+    let targets_tid = db.table_id("targets").unwrap();
+    let index_id = |name: &str| {
+        db.list_indexes(targets_tid)
+            .unwrap()
+            .into_iter()
+            .find(|i| i.name == name)
+            .unwrap_or_else(|| panic!("no index named {name} on targets"))
+            .index_id
+    };
+    let pkey = index_id("targets_pkey");
+    let bucket = index_id("idx_targets_bucket");
+
+    // `probes` is unfiltered while `targets` carries `bucket = 5`: exactly the shape that
+    // triggers the speculative flipped attempt. The plan that survives probes
+    // `targets_pkey` from `probes`, so `idx_targets_bucket` is touched only by the
+    // `IndexScan` inside the discarded attempt.
+    let sql = "SELECT p.k, t.note FROM probes p JOIN targets t ON p.k = t.id \
+               WHERE t.bucket = 5 ORDER BY p.k";
+    let prepared = s.prepare(sql).unwrap();
+    let plan = prepared.plan.explain();
+    assert!(
+        plan.contains("IndexNestedLoopJoin") && plan.contains("index=targets_pkey"),
+        "{plan}"
+    );
+    assert!(!plan.contains("idx_targets_bucket"), "{plan}");
+
+    let stamped: Vec<_> = prepared.index_stamps.iter().map(|&(i, _)| i).collect();
+    assert!(
+        stamped.contains(&pkey),
+        "the probed index must be stamped: {stamped:?}"
+    );
+    assert!(
+        !stamped.contains(&bucket),
+        "the discarded flipped-INLJ attempt leaked a stamp for idx_targets_bucket: {stamped:?}"
+    );
+
+    let expected = vec![
+        vec![Value::Int64(1), Value::VarChar("a".into())],
+        vec![Value::Int64(3), Value::VarChar("c".into())],
+    ];
+    assert_eq!(
+        query_rows(s.execute_prepared(&prepared, &[]).unwrap()),
+        expected
+    );
+
+    // Dropping the index the final plan never uses must leave the statement executable.
+    s.execute("DROP INDEX idx_targets_bucket").unwrap();
+    assert_eq!(
+        query_rows(s.execute_prepared(&prepared, &[]).unwrap()),
+        expected,
+        "dropping an index the plan never probes must not invalidate the statement"
+    );
+
+    drop(s);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// F-029: INLJ side selection used to mix two different selectivity notions — a graph-level
+/// one on the flipped branch and a descriptor-level one on the normal branch. The
+/// descriptor-level one called every pipeline breaker unselective, because a breaker lowers
+/// to an op-less spool source, so a tiny `GROUP BY` or `DISTINCT` outer side never earned an
+/// index probe into a large table unless the index happened to be exactly unique. Both
+/// branches now consult the one graph-level predicate, which counts inherently row-reducing
+/// outputs as selective.
+#[test]
+fn aggregate_and_distinct_outer_sides_choose_index_nested_loop_join() {
+    let dir = temp_dir("inlj_breaker_outer");
+    let db = Arc::new(Database::open(&dir, DbConfig::default()).unwrap());
+    let mut s = SqlSession::new(Arc::clone(&db));
+
+    s.execute("CREATE TABLE keys (k BIGINT NOT NULL, v BIGINT NOT NULL)")
+        .unwrap();
+    // `idx_big_k` is deliberately NOT unique: a unique index would have been accepted even
+    // under the old descriptor-level predicate, which hid the bug.
+    s.execute(
+        "CREATE TABLE big (
+            id BIGINT PRIMARY KEY,
+            k BIGINT NOT NULL,
+            payload BIGINT NOT NULL
+        )",
+    )
+    .unwrap();
+    s.execute("CREATE INDEX idx_big_k ON big (k)").unwrap();
+    s.execute("INSERT INTO keys VALUES (1, 10), (1, 20), (2, 30)")
+        .unwrap();
+    s.execute("INSERT INTO big VALUES (1, 1, 100), (2, 1, 200), (3, 2, 300), (4, 9, 400)")
+        .unwrap();
+
+    let expected = vec![
+        vec![Value::Int64(1), Value::Int64(100)],
+        vec![Value::Int64(1), Value::Int64(200)],
+        vec![Value::Int64(2), Value::Int64(300)],
+    ];
+
+    for outer in [
+        "SELECT k FROM keys GROUP BY k",
+        "SELECT DISTINCT k FROM keys",
+    ] {
+        let sql = format!(
+            "SELECT g.k, b.payload FROM ({outer}) g JOIN big b ON g.k = b.k \
+             ORDER BY g.k, b.payload"
+        );
+        let plan = explain_text(&mut s, &sql);
+        assert!(
+            plan.contains("IndexNestedLoopJoin") && plan.contains("index=idx_big_k"),
+            "a row-reducing outer side should probe big's index, got:\n{plan}"
+        );
+        assert!(
+            !plan.contains("HashJoinBuildSink"),
+            "the index probe should replace the hash join entirely, got:\n{plan}"
+        );
+        assert_eq!(query_rows(s.execute(&sql).unwrap()), expected, "{sql}");
+    }
+
+    drop(s);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// F-024: `try_build_inlj` ignores the inner scan's `row_id_range` and `index_hint`, and the
+/// `Scan` arm of physical lowering ignores `row_id_bounds` whenever an `index_hint` is
+/// present. Both are only safe because `pushed_filters` stays the authoritative predicate
+/// set: `opt::access_path::extract_access_paths` *adds* those hints without ever removing
+/// the conjunct it derived them from. This pins that contract down with a `WHERE` that feeds
+/// both a `_row_id` range and a secondary-index hint into an INLJ inner scan.
+#[test]
+fn inlj_inner_scan_still_enforces_predicates_behind_its_access_path_hints() {
+    let dir = temp_dir("inlj_hint_predicates");
+    let db = Arc::new(Database::open(&dir, DbConfig::default()).unwrap());
+    let mut s = SqlSession::new(Arc::clone(&db));
+
+    s.execute("CREATE TABLE drivers (k BIGINT NOT NULL)")
+        .unwrap();
+    s.execute(
+        "CREATE TABLE facts (
+            id BIGINT PRIMARY KEY,
+            bucket BIGINT NOT NULL,
+            note VARCHAR NOT NULL
+        )",
+    )
+    .unwrap();
+    s.execute("CREATE INDEX idx_facts_bucket ON facts (bucket)")
+        .unwrap();
+    s.execute("INSERT INTO drivers VALUES (1), (2), (3), (4)")
+        .unwrap();
+    s.execute("INSERT INTO facts VALUES (1, 5, 'a'), (2, 5, 'b'), (3, 7, 'c'), (4, 5, 'd')")
+        .unwrap();
+
+    // Standalone, this exact predicate set proves the `Scan` node really carries both
+    // access-path hints: `bucket = 5` becomes an `index_hint` and `_row_id > 1` a
+    // `row_id_range`. Note that the `IndexScan` drops `row_id_bounds` yet still replays the
+    // whole conjunction in `filters` — that is the contract both sites rely on.
+    let hinted = explain_text(
+        &mut s,
+        "SELECT id, note FROM facts WHERE _row_id > 1 AND bucket = 5",
+    );
+    assert!(
+        hinted.contains("IndexScan") && hinted.contains("index=idx_facts_bucket"),
+        "{hinted}"
+    );
+    assert!(
+        hinted.contains("filters=[(_row_id > 1) AND (bucket = 5)]"),
+        "the index hint must not consume either conjunct: {hinted}"
+    );
+    let bounded = explain_text(&mut s, "SELECT id, note FROM facts WHERE _row_id > 1");
+    assert!(
+        bounded.contains("row_id_bounds=(1,..)") && bounded.contains("filters=[(_row_id > 1)]"),
+        "the row-id range must not consume its conjunct either: {bounded}"
+    );
+
+    // The same scan now becomes an INLJ inner side, where both hints are dropped. Every
+    // conjunct must still be enforced, so the join agrees with the unjoined reference.
+    let sql = "SELECT d.k, f.note FROM drivers d JOIN facts f ON d.k = f.id \
+               WHERE f._row_id > 1 AND f.bucket = 5 ORDER BY d.k";
+    let plan = explain_text(&mut s, sql);
+    assert!(
+        plan.contains("IndexNestedLoopJoin") && plan.contains("index=facts_pkey"),
+        "{plan}"
+    );
+    assert_eq!(
+        query_rows(s.execute(sql).unwrap()),
+        vec![
+            vec![Value::Int64(2), Value::VarChar("b".into())],
+            vec![Value::Int64(4), Value::VarChar("d".into())],
+        ],
+        "{plan}"
+    );
+    assert_eq!(
+        query_rows(s.execute(sql).unwrap()),
+        query_rows(
+            s.execute("SELECT id, note FROM facts WHERE _row_id > 1 AND bucket = 5 ORDER BY id")
+                .unwrap()
+        )
+    );
+
+    drop(s);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn sql_insert_on_conflict_do_nothing_do_update_and_dbsp_views() {
     let dir = temp_dir("on_conflict");

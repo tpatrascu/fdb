@@ -440,10 +440,31 @@ fn plan_query_top(
     }
 
     let plan = lower_graph_to_pipeline_plan(db, &graph, optimize_enabled, index_stamps)?;
+    // Reconcile the bind-time column metadata with the types the pipeline actually emits.
+    // The optimizer inserts coercing `Cast`s (`ir::lower::coerce_branch`) and constant-folds,
+    // so a column's post-optimizer graph type can differ from the type the binder inferred.
+    // The graph type wins, because it is what `ProjectOp` builds the output arrays from:
+    // leaving the stale declared type in place would make `SqlResult::Query`'s rows disagree
+    // with their own `columns` metadata.
+    let output_columns = reconcile_output_columns(output_columns, &graph);
     Ok(PhysicalPlan::Query {
         plan: Box::new(plan),
         output_columns,
     })
+}
+
+/// Replace each declared output column type with the post-optimizer graph type it is produced
+/// from, keeping the bind-time names and nullability.
+fn reconcile_output_columns(mut columns: Vec<ColumnMeta>, graph: &PlanGraph) -> Vec<ColumnMeta> {
+    debug_assert_eq!(
+        columns.len(),
+        graph.output_cols.len(),
+        "bind-time output column count must match the plan graph's output columns"
+    );
+    for (col, &cid) in columns.iter_mut().zip(&graph.output_cols) {
+        col.data_type = graph.col_info(cid).data_type;
+    }
+    columns
 }
 
 /// Detect the OLTP `PointGet` fast path on an optimized `PlanGraph`:
@@ -607,6 +628,16 @@ fn lower_graph_to_pipeline_plan(
     for &id in &topo {
         if id != graph.root && lowerer.ref_counts[id.0 as usize] > 1 {
             let (stage, cols) = lowerer.lower_node_uncached(id, None)?;
+            // A breaker (`Aggregate`/`Distinct`/`Window`/`Sort`/`TopK`) already lowers to a
+            // bare `SpoolSource` over its own output spool, and any number of consumers can
+            // read that buffer concurrently. Wrapping it in a second `CteSpool` stage would
+            // retain the same rows twice and add a pure copying pass.
+            if stage.ops.is_empty()
+                && let SourceDesc::Spool { spool_id, ordered } = stage.source
+            {
+                lowerer.spool_ids.insert(id, (spool_id, cols, ordered));
+                continue;
+            }
             let ordered = matches!(stage.source, SourceDesc::Spool { ordered: true, .. })
                 && stage.ops.iter().all(OpDesc::preserves_order);
             let spool_id = lowerer.alloc_spool();
@@ -639,14 +670,21 @@ fn lower_graph_to_pipeline_plan(
     }
 
     let output_schema = lowerer.schema_for_cols(&graph.output_cols);
-    Ok(PipelinePlan {
+    let plan = PipelinePlan {
         num_spools: lowerer.num_spools,
         num_hash_joins: lowerer.num_hash_joins,
         num_nljs: lowerer.num_nljs,
         stages: lowerer.stages,
         final_stage,
         output_schema,
-    })
+        // Ordinary reads stay parallel: SQL does not specify row order without `ORDER BY`,
+        // and `ORDER BY` / `LIMIT` plans are pinned to one worker by their own operators.
+        serial: false,
+    };
+    // Runtime compilation indexes producers by the ids embedded in these descriptors, so a
+    // lowering bug must surface here rather than as a panic inside a user query.
+    plan.validate()?;
+    Ok(plan)
 }
 
 impl<'a> PhysicalLowerer<'a> {
@@ -791,6 +829,14 @@ impl<'a> PhysicalLowerer<'a> {
                     .collect::<Result<Vec<_>>>()?;
 
                 let empty_slots = BTreeMap::new();
+                // An index access path replaces the row-id range as the physical access
+                // method, so `row_id_bounds` is not lowered on this branch. That is safe
+                // because `pushed_filters` is the authoritative predicate set: both
+                // `row_id_range` and `index_hint` are hints that
+                // `opt::access_path::extract_access_paths` *adds* without removing the
+                // conjunct they came from, so `filters` below still enforces the predicate.
+                // Any change to that contract in `opt::access_path` must revisit this branch
+                // and the inner-scan destructure in `try_build_inlj`.
                 let source = if self.optimize_enabled
                     && let Some(idx) = index_hint
                 {
@@ -863,23 +909,28 @@ impl<'a> PhysicalLowerer<'a> {
                 registration_id,
                 cols,
             } => {
+                // The `v_idx` values in `cols` index into the view's *full* width, so a
+                // fallback width of `cols.len()` would make a prefix selection look like a
+                // full identity projection (dropping it) or emit a `VecExpr::Column` index
+                // past the source width, surfacing as "column index N out of bounds" instead
+                // of naming the real problem. Fail loudly instead: the view genuinely is not
+                // available at plan time (e.g. dropped between bind and plan).
                 let full_metas = self
                     .db
                     .get_view(view_name)
-                    .and_then(|v| view_columns(self.db, &v).ok());
-                let (full_width, full_schema) = match full_metas {
-                    Some(metas) => {
-                        let fields: Vec<Field> = metas
-                            .iter()
-                            .map(|m| Field::new(&m.name, m.data_type.to_arrow_type(), true))
-                            .collect();
-                        (metas.len(), Arc::new(Schema::new(fields)))
-                    }
-                    None => {
-                        let cids: Vec<ColId> = cols.iter().map(|(_, c)| *c).collect();
-                        (cols.len(), self.schema_for_cols(&cids))
-                    }
-                };
+                    .and_then(|v| view_columns(self.db, &v).ok())
+                    .ok_or_else(|| {
+                        Error::SqlPlan(format!(
+                            "materialized view '{view_name}' is no longer available"
+                        ))
+                    })?;
+                let full_width = full_metas.len();
+                let full_schema = Arc::new(Schema::new(
+                    full_metas
+                        .iter()
+                        .map(|m| Field::new(&m.name, m.data_type.to_arrow_type(), true))
+                        .collect::<Vec<Field>>(),
+                ));
                 let mut stage = StreamingStageDesc::from_source(SourceDesc::ViewScan {
                     view_name: view_name.clone(),
                     registration_id: *registration_id,
@@ -1230,8 +1281,21 @@ impl<'a> PhysicalLowerer<'a> {
         }
     }
 
+    /// The single selectivity notion behind every INLJ side choice in [`Self::lower_join`].
+    ///
+    /// "Selective" means "expected to emit substantially fewer rows than a plain scan of
+    /// its leaves", which is exactly what makes a subplan a good INLJ *outer* side (few
+    /// index probes) and a poor INLJ *inner* side. Both `lower_join` decisions consult this
+    /// one graph-level predicate, so the flipped branch and the normal branch can no longer
+    /// disagree. A descriptor-level equivalent cannot do this job: every pipeline breaker
+    /// (aggregate, distinct, sort) lowers to an op-less `SourceDesc::Spool`, which erases
+    /// the row-reducing shape that produced it.
+    ///
+    /// The match is exhaustive on purpose: a new `RelNode` variant must be classified
+    /// deliberately rather than silently defaulting to "not selective".
     fn node_is_filtered_or_selective(&self, id: NodeId) -> bool {
         match self.graph.node(id) {
+            // Bounded, or already carrying a predicate.
             RelNode::Empty { .. } | RelNode::Values { .. } | RelNode::Filter { .. } => true,
             RelNode::Scan {
                 pushed_filters,
@@ -1239,13 +1303,35 @@ impl<'a> PhysicalLowerer<'a> {
                 index_hint,
                 ..
             } => !pushed_filters.is_empty() || row_id_range.is_some() || index_hint.is_some(),
+            // `ViewScan` holds only a view name, a registration id and a projection: it
+            // carries no predicate of its own, so it is never selective by itself.
+            RelNode::ViewScan { .. } => false,
+            // Row-count preserving: inherit the input's selectivity.
             RelNode::Project { input, .. }
-            | RelNode::Distinct { input }
-            | RelNode::Window { input, .. } => self.node_is_filtered_or_selective(*input),
+            | RelNode::Window { input, .. }
+            | RelNode::Negate { input } => self.node_is_filtered_or_selective(*input),
+            // Inherently row-reducing: one output row per group / per distinct key,
+            // however unselective the input was.
+            RelNode::Aggregate { .. } | RelNode::Distinct { .. } => true,
             RelNode::TopK { input, limit, .. } => {
                 limit.is_some() || self.node_is_filtered_or_selective(*input)
             }
-            _ => false,
+            // A semi/anti join can only filter its left input. Every other join kind can
+            // emit more rows than its left input, so it is not selective on its own.
+            RelNode::Join { kind, .. } => match kind {
+                JoinKind::Semi | JoinKind::Anti => true,
+                JoinKind::Inner
+                | JoinKind::Left
+                | JoinKind::Cross
+                | JoinKind::Single
+                | JoinKind::Mark { .. } => false,
+            },
+            // Only as selective as its least selective branch.
+            RelNode::UnionAll { inputs, .. } => inputs
+                .iter()
+                .all(|&i| self.node_is_filtered_or_selective(i)),
+            // Removed by decorrelation before lowering; `lower_node_uncached` rejects it.
+            RelNode::Apply { .. } => false,
         }
     }
 
@@ -1274,6 +1360,9 @@ impl<'a> PhysicalLowerer<'a> {
         // Cache lowered sides so fallback to HashJoin/NLJ never duplicates upstream stages.
         let mut lowered_left: Option<(StreamingStageDesc, Vec<ColId>)> = None;
         let mut lowered_right: Option<(StreamingStageDesc, Vec<ColId>)> = None;
+        // Index stamps pushed while speculatively lowering `right` below, held back until
+        // that lowered stage is actually consumed. See the comment at the drain site.
+        let mut pending_right_stamps: Vec<(IndexId, TableId)> = Vec::new();
 
         // For Inner joins where `right` is already selective while `left` is an unfiltered
         // indexed scan, prefer probing `left`'s index from the selective `right` outer.
@@ -1281,6 +1370,10 @@ impl<'a> PhysicalLowerer<'a> {
             let right_selective = self.node_is_filtered_or_selective(right);
             let left_selective = self.node_is_filtered_or_selective(left);
             if right_selective && !left_selective {
+                // Lowering `right` stamps its `index_hint` index (if any) into
+                // `self.index_stamps`. This attempt is speculative, so those stamps are
+                // only valid if `r_stage` survives; the drain below parks them until then.
+                let stamp_mark = self.index_stamps.len();
                 let (mut r_stage, r_cols) = self.lower_node(right, None)?;
                 let flipped_eq: Vec<JoinEqKey> = eq_keys
                     .iter()
@@ -1301,14 +1394,27 @@ impl<'a> PhysicalLowerer<'a> {
                 )? {
                     return Ok((r_stage, out_cols));
                 }
+                // This attempt failed, so nothing stamped by lowering `right` is justified
+                // yet. `try_build_inlj` only stamps on success, so everything added since
+                // `stamp_mark` came from lowering `right`; park it until `r_stage` is used.
+                // Draining here also keeps the second attempt's own stamps (from lowering
+                // `left`, and from the index it picks) out of this range.
+                pending_right_stamps = self.index_stamps.drain(stamp_mark..).collect();
+                // Discarding `r_stage` cannot orphan a pushed pipeline stage: the second
+                // attempt can only return early when `right_is_scan` holds, and lowering a
+                // `RelNode::Scan` produces a bare `StreamingStageDesc` without pushing
+                // anything into `self.stages`.
                 lowered_right = Some((r_stage, r_cols));
             }
         }
 
         // Try IndexNestedLoopJoin with `right` as the indexed inner side.
         if can_try_inlj && right_is_scan {
+            // Same predicate as the flipped branch above: a descriptor-level test would
+            // call every pipeline-breaker outer side (aggregate, distinct, sort) unselective
+            // because breakers lower to an op-less `SourceDesc::Spool`.
+            let outer_selective = self.node_is_filtered_or_selective(left);
             let (mut l_stage, l_cols) = self.lower_node(left, None)?;
-            let outer_selective = l_stage.is_selective();
             if let Some(out_cols) = self.try_build_inlj(
                 &mut l_stage,
                 &l_cols,
@@ -1326,7 +1432,16 @@ impl<'a> PhysicalLowerer<'a> {
         // Standard HashJoin or NestedLoopJoin: right side builds into an upstream breaker stage,
         // left side streams through the probe operator.
         let (r_stage, r_cols) = match lowered_right {
-            Some(pair) => pair,
+            Some(pair) => {
+                // The speculative lowering of `right` is now part of the final plan, so the
+                // stamps it pushed are justified. `push_index_stamp` de-duplicates by index
+                // id, so re-adding them cannot double-stamp an index the INLJ attempts
+                // already recorded.
+                for (iid, tid) in pending_right_stamps {
+                    push_index_stamp(self.index_stamps, iid, tid);
+                }
+                pair
+            }
             None => self.lower_node(right, None)?,
         };
         let (mut l_stage, l_cols) = match lowered_left {
@@ -1442,11 +1557,36 @@ impl<'a> PhysicalLowerer<'a> {
         residual: &[MirExpr],
         outer_selective: bool,
     ) -> Result<Option<Vec<ColId>>> {
+        // Caller invariants. Inlining the inner scan into the join op removes it as a
+        // standalone node, so a shared scan would lose a consumer; and the INLJ operator
+        // only implements these four join kinds.
+        debug_assert_eq!(
+            self.ref_counts[inner_scan_id.0 as usize], 1,
+            "try_build_inlj invariant violated: ref_counts[inner_scan_id] == 1 (the inner \
+             scan must have exactly one consumer before it is inlined into the join)"
+        );
+        debug_assert!(
+            matches!(
+                kind,
+                JoinKind::Inner | JoinKind::Left | JoinKind::Semi | JoinKind::Anti
+            ),
+            "try_build_inlj invariant violated: kind in {{Inner, Left, Semi, Anti}}, got {kind:?}"
+        );
+
         let RelNode::Scan {
             table_id: right_table_id,
             table_name: right_table_name,
             cols: right_scan_cols,
+            // `pushed_filters` is the *authoritative* predicate set for this scan: it is
+            // replayed verbatim as `right_filters` on every fetched inner row below.
             pushed_filters: right_pushed_filters,
+            // `row_id_range` and `index_hint` are deliberately ignored. They are access-path
+            // *hints* derived from `pushed_filters` by `opt::access_path::extract_access_paths`,
+            // which only ever adds them and never removes the originating conjunct, so every
+            // predicate they encode is still enforced by `right_filters`. Dropping them costs
+            // an optimization, never correctness. If `extract_access_paths` ever starts
+            // consuming conjuncts, this site and the `index_hint` branch of the `Scan` arm in
+            // `lower_node_uncached` must both be revisited first.
             ..
         } = self.graph.node(inner_scan_id)
         else {
@@ -1744,7 +1884,12 @@ fn plan_insert(
                 opt::decorrelate_only(raw)?
             };
             collect_graph_stamps(&graph, stamps, view_stamps);
-            let plan = lower_graph_to_pipeline_plan(db, &graph, optimize_enabled, index_stamps)?;
+            let mut plan =
+                lower_graph_to_pipeline_plan(db, &graph, optimize_enabled, index_stamps)?;
+            // `execute_insert_or_upsert_row` assigns `RowId`s in the order the source rows are
+            // produced, so a parallel source scan would make the persisted `RowId`s (and any
+            // later unordered scan of the target) race-dependent.
+            plan.serial = true;
             Ok(PhysicalPlan::InsertSelect {
                 table_id: ins.table_id,
                 table_name: ins.table_name,
@@ -1784,7 +1929,7 @@ fn plan_update(
         upd.table_id,
         upd.filter.as_ref(),
         index_stamps,
-    );
+    )?;
     Ok(PhysicalPlan::ScanUpdate {
         table_id: upd.table_id,
         table_name: upd.table_name,
@@ -1820,7 +1965,7 @@ fn plan_delete(
         del.table_id,
         del.filter.as_ref(),
         index_stamps,
-    );
+    )?;
     Ok(PhysicalPlan::ScanDelete {
         table_id: del.table_id,
         table_name: del.table_name,
@@ -1835,7 +1980,7 @@ fn build_full_table_scan_for_dml(
     table_id: TableId,
     filter: Option<&BoundExpr>,
     index_stamps: &mut Vec<(IndexId, TableId)>,
-) -> PipelinePlan {
+) -> Result<PipelinePlan> {
     let n_user = rel.user_col_count;
     let projection: Vec<usize> = (0..n_user).collect();
     let mut remap = vec![None; rel.width];
@@ -1936,11 +2081,14 @@ fn build_full_table_scan_for_dml(
     output_types.push(DataType::Int64);
 
     let output_schema = Arc::new(Schema::new(out_fields));
-    PipelinePlan {
+    let plan = PipelinePlan {
         num_spools: 0,
         num_hash_joins: 0,
         num_nljs: 0,
         stages: Vec::new(),
+        // `ScanUpdate` / `ScanDelete` apply row mutations and emit `RETURNING` rows in scan
+        // order, so this plan must reproduce source order exactly on every execution.
+        serial: true,
         final_stage: StreamingStageDesc {
             source,
             ops: vec![OpDesc::Project {
@@ -1950,7 +2098,10 @@ fn build_full_table_scan_for_dml(
             }],
         },
         output_schema,
-    }
+    };
+    // Trivially valid today (no spools or joins), but the check must not be skippable.
+    plan.validate()?;
+    Ok(plan)
 }
 
 struct IndexScanChoice {

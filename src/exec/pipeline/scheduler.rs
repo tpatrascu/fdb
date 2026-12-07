@@ -22,6 +22,9 @@ pub struct Pipeline {
     source: BoxedSource,
     ops: Vec<BoxedOp>,
     sink: BoxedSink,
+    /// When `true`, this pipeline always runs on exactly one worker so that the sink observes
+    /// batches in source order (see [`Pipeline::with_serial`]).
+    serial: bool,
 }
 
 impl fmt::Debug for Pipeline {
@@ -45,7 +48,17 @@ impl Pipeline {
             source,
             ops,
             sink,
+            serial: false,
         }
+    }
+
+    /// Force (`serial == true`) or allow (`serial == false`) single-worker execution.
+    ///
+    /// Serial pipelines emit rows in exactly source (morsel / `RowId`) order, which plans whose
+    /// row order is semantically load-bearing require (`PipelinePlan::serial`).
+    pub fn with_serial(mut self, serial: bool) -> Self {
+        self.serial = serial;
+        self
     }
 
     pub fn name(&self) -> &str {
@@ -54,6 +67,9 @@ impl Pipeline {
 
     /// Compute the effective worker count for this pipeline under `ctx`.
     pub fn effective_workers(&self, ctx: &ExecContext<'_>) -> usize {
+        if self.serial {
+            return 1;
+        }
         let configured = ctx.worker_threads();
         if configured <= 1
             || !self.sink.0.supports_parallel_dyn()
@@ -404,7 +420,7 @@ impl StageStepperState {
         source: &dyn DynPipelineSource,
         ops: &[BoxedOp],
         ctx: &ExecContext<'_>,
-        count_pipeline_and_batches: bool,
+        count_batches: bool,
     ) -> Result<Option<ExecBatch>> {
         if ctx.is_cancelled() {
             self.fail_or_cancel();
@@ -417,9 +433,11 @@ impl StageStepperState {
             return Ok(None);
         }
         if !self.initialized {
-            if count_pipeline_and_batches {
-                ctx.stats.inc_pipelines_executed();
-            }
+            // `pipelines_executed` is counted by whoever opens the stage (`execute_pipeline`
+            // for scheduled pipelines, `open_pipeline_plan_stream` for the streaming final
+            // stage), not lazily here: counting on first poll would make a stream that is
+            // opened and dropped unpolled report one pipeline fewer than the identical
+            // materialized execution of the same plan.
             match Self::init_eager(source, ops, ctx) {
                 Ok(state) => *self = state,
                 Err(e) => {
@@ -476,7 +494,7 @@ impl StageStepperState {
                     self.fail_or_cancel();
                     return Ok(None);
                 }
-                if count_pipeline_and_batches {
+                if count_batches {
                     ctx.stats.add_batches_processed(1);
                 }
                 let Some(batch) = (match raw_batch.into_nonzero_weights() {
@@ -1044,7 +1062,10 @@ mod tests {
         }
         assert_eq!(total_rows, 20);
         assert_eq!(stats.snapshot().batches_processed, 10);
-        assert_eq!(stats.snapshot().pipelines_executed, 1);
+        // A bare iterator counts no pipeline: `pipelines_executed` is incremented by whoever
+        // opens the stage (`open_pipeline_plan_stream`), so that opening a stream and dropping
+        // it unpolled reports the same count as executing the same plan materialized.
+        assert_eq!(stats.snapshot().pipelines_executed, 0);
         // Post-exhaustion idempotency
         assert!(iter.next_batch(&ctx).unwrap().is_none());
         assert_eq!(stats.snapshot().batches_processed, 10);

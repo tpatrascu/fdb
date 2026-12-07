@@ -18,32 +18,15 @@ use crate::index::key::encode_scan_bounds;
 use crate::sql::executor::prepared_view;
 use crate::sql::expr::{BoundExpr, eval_expr, fold_balanced_col_pred, try_to_column_predicate};
 use crate::sql::planner::RowIdBounds;
-use crate::sql::types::{coerce_value, numeric_comparison_pivot, value_data_type};
+use crate::sql::types::{
+    coerce_value, numeric_comparison_pivot, row_id_comparison_pivot, value_data_type,
+};
 use crate::sql::views::materialize_view_rows;
 use crate::types::{DataType, IndexId, RowId, TableId, Value};
 
 // =========================================================================
 // Shared Bound / Limit / Index-Key Coercion Helpers
 // =========================================================================
-
-pub(crate) fn row_id_comparison_pivot(value: &Value) -> Option<(u64, Ordering)> {
-    let signed = match value {
-        Value::UInt64(id) => return Some((*id, Ordering::Equal)),
-        Value::Int32(id) => i64::from(*id),
-        Value::Int64(id) => *id,
-        other => {
-            let (Value::UInt64(id), order) = numeric_comparison_pivot(other, DataType::UInt64)?
-            else {
-                unreachable!("UInt64 comparison pivot has UInt64 type");
-            };
-            return Some((id, order));
-        }
-    };
-    Some(match u64::try_from(signed) {
-        Ok(id) => (id, Ordering::Equal),
-        Err(_) => (0, Ordering::Greater),
-    })
-}
 
 pub(crate) fn eval_row_id_range(
     bounds: &RowIdBounds,
@@ -225,6 +208,11 @@ pub struct PaxMorselSource {
     limit_hint: Option<usize>,
     emitted_rows: AtomicUsize,
     leaf_only: bool,
+    /// `true` when `limit_hint` is small enough (at or below
+    /// [`ExecContext::parallel_limit_threshold`]) that scanning in morsel order on one worker
+    /// is cheaper than splitting the range. Keeps `morsels` collapsed to a single range and
+    /// pins [`PaxMorselSource::max_parallelism`] to 1.
+    selective_limit_hint: bool,
 }
 
 pub struct PaxMorselLocal {
@@ -267,11 +255,17 @@ impl PaxMorselSource {
 
         let target_batch = ctx.target_batch_size();
         let leaf_only = limit_hint.is_some_and(|l| l < target_batch);
+        // Only a *selective* hint is worth serializing the scan for. A hint above
+        // `parallel_limit_threshold` is exactly the case where the authoritative
+        // `LimitOffsetOp` downstream also goes parallel (`LimitOffsetOp::resolved`), so the
+        // morsel list stays split and both halves exploit the same worker count. The shared
+        // `emitted_rows` cap below is what keeps a split scan from over-delivering.
+        let selective_limit_hint = limit_hint.is_some_and(|l| l <= ctx.parallel_limit_threshold());
 
         let morsels = match range {
             None => Vec::new(),
             Some(r) => {
-                if leaf_only || limit_hint.is_some() || ctx.worker_threads() <= 1 {
+                if leaf_only || selective_limit_hint || ctx.worker_threads() <= 1 {
                     vec![r]
                 } else {
                     let db = ctx.db()?;
@@ -293,6 +287,7 @@ impl PaxMorselSource {
             limit_hint,
             emitted_rows: AtomicUsize::new(0),
             leaf_only,
+            selective_limit_hint,
         })
     }
 }
@@ -363,6 +358,13 @@ impl PipelineSource for PaxMorselSource {
                 continue;
             }
 
+            // The hint is applied only here, after the pushed predicate and every residual
+            // filter, so it can never discard a qualifying row that the authoritative
+            // `LimitOffsetOp` still needs. `emitted_rows` is shared across workers and only
+            // ever moves forward, so the total handed out is exactly
+            // `min(lim, qualifying_rows)` however many workers claim morsels concurrently:
+            // a claim that starts at or past `lim` yields nothing, and the one straddling
+            // `lim` is truncated to the rows still owed.
             if let Some(lim) = self.limit_hint {
                 let n = exec_batch.num_rows();
                 let prev = self.emitted_rows.fetch_add(n, AtomicOrdering::Relaxed);
@@ -381,7 +383,9 @@ impl PipelineSource for PaxMorselSource {
     }
 
     fn max_parallelism(&self, _ctx: &ExecContext<'_>) -> usize {
-        if self.limit_hint.is_some() {
+        // Agrees with `Self::new` by construction: a selective hint collapses `morsels` to a
+        // single range, and a non-selective one leaves it split for the workers to claim.
+        if self.selective_limit_hint {
             1
         } else {
             self.morsels.len().max(1)
@@ -856,6 +860,27 @@ impl PipelineSource for ConcatSource {
                 }
             }
         }
+    }
+
+    /// The *minimum* `max_parallelism` over the branches, clamped to at least 1.
+    ///
+    /// `min` is the only sound combinator here, and neither `max` nor `sum` is usable. Every
+    /// worker gets its own [`ConcatLocal`] starting at branch 0 but pulls from the *shared*
+    /// branch source objects, so a branch may only be pulled concurrently if its own cursor
+    /// is shared across workers (`PaxMorselSource::next_morsel`, `SpoolSource::next_idx`).
+    /// The crate-wide convention is that a source reporting `max_parallelism == 1` is never
+    /// run on more than one worker and is therefore not required to be concurrency-safe:
+    /// `ValuesSource`, for example, tracks its progress in the per-worker
+    /// `ValuesLocal { offset }`, so two workers pulling it would each emit every `VALUES`
+    /// row. Taking the minimum lets a single such branch pin the whole concatenation to one
+    /// worker, which is exactly the guarantee that branch relies on.
+    fn max_parallelism(&self, ctx: &ExecContext<'_>) -> usize {
+        self.sources
+            .iter()
+            .map(|src| src.0.max_parallelism_dyn(ctx))
+            .min()
+            .unwrap_or(1)
+            .max(1)
     }
 }
 

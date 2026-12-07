@@ -12,9 +12,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use fdb::sql::types::append_record_batch_rows;
+use fdb::sql::planner::PhysicalPlan;
+use fdb::sql::types::{append_record_batch_rows, coerce_value};
 use fdb::{
-    Database, DbConfig, Error, ExecutionConfig, OrdValue, RowId, SqlResult, SqlSession, Value,
+    CancelToken, Database, DbConfig, Error, ExecutionConfig, OrdValue, RowId, SqlResult,
+    SqlSession, Value,
 };
 
 static NEXT_DIR_ID: AtomicU64 = AtomicU64::new(0);
@@ -1324,6 +1326,992 @@ fn shared_ordered_ctes_streaming_telemetry_schema_alignment_and_public_pipeline_
     }
 
     drop(s);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Regression test for `review` finding `F-001`: routing DML scans and `INSERT ... SELECT`
+/// source queries through the parallel morsel scheduler made their row order (and therefore
+/// `RowId` assignment and `RETURNING` order) race-dependent. `PipelinePlan::serial` pins those
+/// plans to one worker, so repeated runs under `worker_threads = 4` must reproduce the exact
+/// `worker_threads = 1` sequences.
+#[test]
+fn returning_and_insert_select_order_is_stable_under_parallelism() {
+    struct DmlOrder {
+        insert_select: Vec<Vec<Value>>,
+        update_returning: Vec<Vec<Value>>,
+        delete_returning: Vec<Vec<Value>>,
+    }
+
+    let run_once = |workers: usize, rep: usize| -> DmlOrder {
+        let dir = temp_dir(&format!("dml_order_w{workers}_r{rep}"));
+        let db = open_db(&dir, workers, 64);
+        let mut s = SqlSession::new(Arc::clone(&db));
+        seed_multi_leaf_schema(&mut s);
+
+        // The DML scan plans fan out only if the source table spans several morsels.
+        let orders_tid = db.table_id("orders").unwrap();
+        let morsels = db
+            .split_table_morsels(orders_tid, RowId(0)..RowId(u64::MAX), 4)
+            .unwrap();
+        assert!(
+            morsels.morsels.len() >= 4,
+            "expected >= 4 morsels for order-stability test, got {}",
+            morsels.morsels.len()
+        );
+
+        // 1. `INSERT INTO ... SELECT` must assign `RowId`s in source scan order. Read the copy
+        //    back `ORDER BY _row_id` so the verification scan itself is order-deterministic:
+        //    a permuted insert then shows up as a permuted `(_row_id, row)` pairing.
+        s.execute(
+            "CREATE TABLE orders_copy (
+                id INT NOT NULL,
+                cust_id INT NOT NULL,
+                region VARCHAR NOT NULL,
+                amount BIGINT,
+                price DOUBLE,
+                note VARCHAR
+            )",
+        )
+        .unwrap();
+        s.execute("INSERT INTO orders_copy SELECT * FROM orders")
+            .unwrap();
+        let insert_select = query_rows(
+            s.execute(
+                "SELECT _row_id, id, cust_id, region, amount, price, note
+                 FROM orders_copy ORDER BY _row_id",
+            )
+            .unwrap(),
+        );
+        assert_eq!(insert_select.len(), 900);
+
+        // 2. `UPDATE ... RETURNING *` over a predicate matching rows in every morsel.
+        let update_returning = query_rows(
+            s.execute("UPDATE orders SET amount = amount + 1 WHERE id % 7 = 0 RETURNING *")
+                .unwrap(),
+        );
+        assert!(update_returning.len() > 100, "update matched too few rows");
+
+        // 3. `DELETE ... RETURNING <col>` over a predicate matching rows in every morsel.
+        let delete_returning = query_rows(
+            s.execute("DELETE FROM orders WHERE id % 11 = 0 RETURNING id")
+                .unwrap(),
+        );
+        assert!(delete_returning.len() > 50, "delete matched too few rows");
+
+        drop(s);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+        DmlOrder {
+            insert_select,
+            update_returning,
+            delete_returning,
+        }
+    };
+
+    // Exact sequence equality, reported as the first differing position so a race does not
+    // dump nine hundred rows into the failure message.
+    fn assert_same_sequence(label: &str, got: &[Vec<Value>], expected: &[Vec<Value>]) {
+        assert_eq!(got.len(), expected.len(), "{label}: row count differs");
+        for (i, (g, e)) in got.iter().zip(expected).enumerate() {
+            assert_eq!(g, e, "{label}: row {i} differs");
+        }
+    }
+
+    let reference = run_once(1, 0);
+    for workers in [1usize, 4] {
+        for rep in 1..=5 {
+            let got = run_once(workers, rep);
+            let at = format!("workers={workers}, rep={rep}");
+            assert_same_sequence(
+                &format!("INSERT INTO ... SELECT RowId order ({at})"),
+                &got.insert_select,
+                &reference.insert_select,
+            );
+            assert_same_sequence(
+                &format!("UPDATE ... RETURNING order ({at})"),
+                &got.update_returning,
+                &reference.update_returning,
+            );
+            assert_same_sequence(
+                &format!("DELETE ... RETURNING order ({at})"),
+                &got.delete_returning,
+                &reference.delete_returning,
+            );
+        }
+    }
+}
+
+/// Three independent `DISTINCT` breaker stages feed one final cross-join stage. Upstream
+/// stages are built, executed, and dropped one at a time, so this covers that per-stage
+/// construction end to end (every stage must still run exactly once, in topological order).
+#[test]
+fn three_distinct_cte_breakers_execute_sequentially_with_correct_results() {
+    let dir = temp_dir("three_breakers");
+    for workers in [1, 4] {
+        let db = open_db(&dir, workers, 64);
+        let mut session = SqlSession::new(Arc::clone(&db));
+        session.execute("CREATE TABLE t1 (x BIGINT)").unwrap();
+        session.execute("CREATE TABLE t2 (y BIGINT)").unwrap();
+        session.execute("CREATE TABLE t3 (z BIGINT)").unwrap();
+        session
+            .execute("INSERT INTO t1 VALUES (1), (1), (2)")
+            .unwrap();
+        session
+            .execute("INSERT INTO t2 VALUES (10), (20), (20)")
+            .unwrap();
+        session
+            .execute("INSERT INTO t3 VALUES (100), (100)")
+            .unwrap();
+
+        let sql = "WITH a AS (SELECT DISTINCT x FROM t1),
+                        b AS (SELECT DISTINCT y FROM t2),
+                        c AS (SELECT DISTINCT z FROM t3)
+                   SELECT a.x, b.y, c.z FROM a, b, c";
+        let rows = sorted_rows(query_rows(session.execute(sql).unwrap()));
+        assert_eq!(
+            rows,
+            vec![
+                vec![Value::Int64(1), Value::Int64(10), Value::Int64(100)],
+                vec![Value::Int64(1), Value::Int64(20), Value::Int64(100)],
+                vec![Value::Int64(2), Value::Int64(10), Value::Int64(100)],
+                vec![Value::Int64(2), Value::Int64(20), Value::Int64(100)],
+            ],
+            "workers={workers}"
+        );
+
+        // Same three breakers behind an aggregate over the joined output.
+        let agg = "WITH a AS (SELECT DISTINCT x FROM t1),
+                        b AS (SELECT DISTINCT y FROM t2),
+                        c AS (SELECT DISTINCT z FROM t3)
+                   SELECT count(*), sum(a.x + b.y + c.z) FROM a, b, c";
+        assert_eq!(
+            query_rows(session.execute(agg).unwrap()),
+            vec![vec![Value::Int64(4), Value::Int64(466)]],
+            "workers={workers}"
+        );
+
+        drop(session);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Regression test for `review` finding `F-006`: the `ref_count > 1` pre-pass used to wrap a
+/// shared breaker in a second `CteSpool` stage even though the breaker already lowers to a bare
+/// `SpoolSource` over its own output spool, so the same rows were retained twice behind a pure
+/// copying pass (which also inflated `num_spools` and `pipelines_executed`).
+#[test]
+fn shared_breaker_cte_reuses_its_own_spool() {
+    let dir = temp_dir("shared_breaker_spool");
+    let db = open_db(&dir, 4, 64);
+    let mut session = SqlSession::new(Arc::clone(&db));
+    session
+        .execute("CREATE TABLE t (k BIGINT, v BIGINT)")
+        .unwrap();
+    session
+        .execute("INSERT INTO t VALUES (1, 10), (1, 20), (2, 30), (3, 40)")
+        .unwrap();
+
+    // `g` is a `DISTINCT` breaker referenced twice, so it lowers to a bare `SpoolSource` that
+    // both consumers can read directly from the breaker's own spool.
+    let sql = "WITH g AS (SELECT DISTINCT k FROM t) SELECT x.k, y.k FROM g x, g y";
+    let prepared = session.prepare(sql).unwrap();
+    let PhysicalPlan::Query { plan, .. } = &prepared.plan else {
+        panic!("expected a Query plan, got {:?}", prepared.plan);
+    };
+    let stage_names: Vec<&str> = plan.stages.iter().map(|s| s.name.as_str()).collect();
+
+    assert_eq!(
+        plan.num_spools, 1,
+        "shared breaker must allocate exactly one spool, got stages {stage_names:?}"
+    );
+    assert!(
+        !stage_names.iter().any(|n| n.starts_with("cte_spool_")),
+        "no copying `cte_spool` stage may wrap an already-spooled breaker, got stages {stage_names:?}"
+    );
+
+    // `g` is {1, 2, 3}, so the cross join yields all nine ordered pairs.
+    let rows = sorted_rows(query_rows(
+        session.execute_prepared(&prepared, &[]).unwrap(),
+    ));
+    assert_eq!(rows.len(), 9);
+    assert_eq!(rows[0], vec![Value::Int64(1), Value::Int64(1)]);
+    assert_eq!(rows[8], vec![Value::Int64(3), Value::Int64(3)]);
+
+    drop(session);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Regression test for `review` finding `F-022`: `PipelinePlan::validate` enforces the
+/// producer-id invariants that runtime compilation indexes and unwraps without checking, so
+/// every plan the planner actually emits must satisfy them.
+#[test]
+fn planner_output_satisfies_pipeline_plan_id_invariants() {
+    let dir = temp_dir("plan_validate");
+    let db = open_db(&dir, 4, 64);
+    let mut session = SqlSession::new(Arc::clone(&db));
+    session
+        .execute("CREATE TABLE t (k BIGINT, v BIGINT)")
+        .unwrap();
+    session
+        .execute("CREATE TABLE u (k BIGINT, w BIGINT)")
+        .unwrap();
+    session
+        .execute("INSERT INTO t VALUES (1, 10), (1, 20), (2, 30), (3, 40)")
+        .unwrap();
+    session
+        .execute("INSERT INTO u VALUES (1, 7), (2, 8)")
+        .unwrap();
+
+    let statements = [
+        // Shared CTE joined with itself: one spool with several readers.
+        "WITH g AS (SELECT DISTINCT k FROM t) SELECT x.k, y.k FROM g x, g y",
+        // Aggregate spool feeding a sort spool.
+        "SELECT k, SUM(v) FROM t GROUP BY k ORDER BY k DESC",
+        // `Concat` final stage over two branches.
+        "SELECT k FROM t UNION ALL SELECT k FROM u",
+        // Hash join build stage probed by the final stage.
+        "SELECT t.v, u.w FROM t JOIN u ON t.k = u.k",
+        // Nested-loop (non-equi) join build stage.
+        "SELECT t.v, u.w FROM t JOIN u ON t.k < u.k",
+        // Window spool.
+        "SELECT k, ROW_NUMBER() OVER (PARTITION BY k ORDER BY v) FROM t",
+        // `TopK` spool.
+        "SELECT k FROM t ORDER BY v LIMIT 2",
+        // `INSERT ... SELECT` lowers its source query through the same path.
+        "INSERT INTO u SELECT DISTINCT k, v FROM t",
+        // DML scan plans built by `build_full_table_scan_for_dml`.
+        "UPDATE t SET v = v + 1 WHERE k > 1",
+        "DELETE FROM t WHERE v > 100",
+    ];
+
+    for sql in statements {
+        let prepared = session
+            .prepare(sql)
+            .unwrap_or_else(|e| panic!("prepare {sql}: {e}"));
+        let plans: Vec<&fdb::exec::pipeline::PipelinePlan> = match &prepared.plan {
+            PhysicalPlan::Query { plan, .. } | PhysicalPlan::InsertSelect { plan, .. } => {
+                vec![plan]
+            }
+            PhysicalPlan::ScanUpdate { scan, .. } | PhysicalPlan::ScanDelete { scan, .. } => {
+                vec![scan]
+            }
+            other => panic!("{sql} lowered to an unexpected plan: {other:?}"),
+        };
+        for plan in plans {
+            plan.validate()
+                .unwrap_or_else(|e| panic!("invalid PipelinePlan for {sql}: {e}"));
+        }
+    }
+
+    drop(session);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Regression test for `review` finding `F-009`: the streaming `PointGet` arm builds its batch
+/// through `rows_to_record_batch`, which coerces each value to the declared `ColumnMeta` type,
+/// while the materialized arm returned raw `eval_expr` values. The same SQL therefore answered
+/// `Value::Int64(5)` through `execute()` and `"5"` through `execute_stream()`. Both paths must
+/// now agree, and each must agree with the column metadata it advertises.
+#[test]
+fn point_get_execute_and_stream_agree_on_types() {
+    let dir = temp_dir("point_get_types");
+    let db = open_db(&dir, 4, 64);
+    let mut session = SqlSession::new(Arc::clone(&db));
+    session
+        .execute("CREATE TABLE t (k INT PRIMARY KEY, v BIGINT)")
+        .unwrap();
+    session.execute("INSERT INTO t VALUES (1, 10)").unwrap();
+
+    let cases: [(&str, &str, Vec<Value>); 5] = [
+        // Untyped parameter: inferred as VARCHAR at bind time, so both paths must stringify.
+        (
+            "untyped param",
+            "SELECT $1 FROM t WHERE _row_id = 1",
+            vec![Value::Int64(5)],
+        ),
+        (
+            "u64::MAX param",
+            "SELECT $1 FROM t WHERE _row_id = 1",
+            vec![Value::UInt64(u64::MAX)],
+        ),
+        (
+            "NULL param",
+            "SELECT $1 FROM t WHERE _row_id = 1",
+            vec![Value::Null],
+        ),
+        // Mixed-type CASE: promoted to one type by the binder.
+        (
+            "mixed CASE",
+            "SELECT CASE WHEN k = 1 THEN 1 ELSE 2.5 END FROM t WHERE _row_id = 1",
+            vec![],
+        ),
+        (
+            "typed columns",
+            "SELECT k, v, _row_id FROM t WHERE _row_id = 1",
+            vec![],
+        ),
+    ];
+
+    for (label, sql, params) in cases {
+        let SqlResult::Query {
+            columns,
+            rows: materialized,
+        } = session.execute_params(sql, &params).unwrap()
+        else {
+            panic!("{label}: expected a query result");
+        };
+
+        let stream = session.execute_stream_params(sql, &params).unwrap();
+        let schema = stream.schema();
+        let mut streamed = Vec::new();
+        for res in stream {
+            let eb = res.unwrap_or_else(|e| panic!("{label}: stream errored: {e}"));
+            assert_eq!(
+                eb.batch.schema(),
+                schema,
+                "{label}: batch schema must equal the stream's advertised schema"
+            );
+            append_record_batch_rows(&eb.batch, &mut streamed).unwrap();
+        }
+
+        assert_eq!(
+            materialized, streamed,
+            "{label}: execute() and execute_stream() must return identical values"
+        );
+
+        // Both paths must also agree with the advertised column metadata: a value already in
+        // its declared type is left unchanged by coercing it to that type again.
+        assert_eq!(
+            columns.len(),
+            schema.fields().len(),
+            "{label}: column count"
+        );
+        for row in &materialized {
+            for (val, col) in row.iter().zip(&columns) {
+                assert_eq!(
+                    &coerce_value(val.clone(), col.data_type).unwrap(),
+                    val,
+                    "{label}: value {val:?} is not in its declared column type {:?}",
+                    col.data_type
+                );
+            }
+        }
+    }
+
+    drop(session);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A cloned `CancelToken` must be able to stop a `SqlBatchStream` that *another* thread is
+/// driving, which the stream-owned `cancel(&self)` alone could never express: `next_batch`
+/// takes `&mut self`, so the driving thread holds the only reference to the stream.
+#[test]
+fn cancel_token_from_another_thread_stops_stream() {
+    let dir = temp_dir("cancel_token_thread");
+    let db = open_db(&dir, 4, 64);
+    let mut writer = SqlSession::new(Arc::clone(&db));
+    seed_multi_leaf_schema(&mut writer);
+    let tid = db.table_id("orders").unwrap();
+
+    let reader = SqlSession::new(Arc::clone(&db));
+    // No breaker in this plan, so the stream is pulled lazily batch by batch.
+    let stream = reader
+        .execute_stream("SELECT id, region FROM orders")
+        .unwrap();
+    let token = stream.cancel_token();
+
+    // The stream itself is `Send`, so it can be driven on a worker thread while the main
+    // thread keeps the detached handle.
+    fn assert_send<T: Send>(_: &T) {}
+    assert_send(&stream);
+    assert_send(&token);
+
+    let (progress_tx, progress_rx) = std::sync::mpsc::channel::<usize>();
+    let (resume_tx, resume_rx) = std::sync::mpsc::channel::<()>();
+
+    let (mut stream, rows_after, batches) = std::thread::scope(|scope| {
+        let driver = scope.spawn(move || {
+            let mut stream = stream;
+            let mut rows = 0usize;
+            let mut batches = 0usize;
+            while let Some(res) = stream.next_batch() {
+                let eb = res.expect("batch must not error");
+                assert!(!eb.is_empty());
+                rows += eb.num_rows();
+                batches += 1;
+                if batches == 2 {
+                    // Park here until the main thread has cancelled through its clone.
+                    progress_tx.send(rows).unwrap();
+                    resume_rx.recv().unwrap();
+                }
+            }
+            (stream, rows, batches)
+        });
+
+        let rows_before_cancel = progress_rx.recv().unwrap();
+        assert!(
+            rows_before_cancel > 0 && rows_before_cancel < 900,
+            "driver thread must still be mid-table when cancelled (got {rows_before_cancel})"
+        );
+        assert!(!token.is_cancelled());
+        token.cancel();
+        assert!(token.is_cancelled());
+        resume_tx.send(()).unwrap();
+
+        let (stream, rows, batches) = driver.join().unwrap();
+        assert_eq!(
+            rows, rows_before_cancel,
+            "no further batch may be produced after the cancellation landed"
+        );
+        (stream, rows, batches)
+    });
+
+    assert_eq!(
+        batches, 2,
+        "stream must stop at the batch boundary after cancel"
+    );
+    assert!(
+        rows_after < 900,
+        "cancelled stream must yield fewer rows than the 900-row table (got {rows_after})"
+    );
+    // The loop above already ended on `None`; cancellation is sticky, so it stays `None`.
+    assert!(stream.next_batch().is_none());
+
+    // Cancelling must release the autocommit `ReadOnlyGuard` just like exhaustion or early
+    // drop does: the MVCC GC horizon is free while the cancelled stream is still in scope.
+    writer
+        .execute("DELETE FROM orders WHERE id <= 200")
+        .unwrap();
+    let vac_after_cancel = db.vacuum(tid).unwrap();
+    assert!(
+        vac_after_cancel.slots_reclaimed >= 200,
+        "token-cancelled stream must release its ReadOnlyGuard (got {})",
+        vac_after_cancel.slots_reclaimed
+    );
+
+    drop(stream);
+    drop(reader);
+    drop(writer);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `execute_stream*` runs every upstream breaker pipeline to completion before the
+/// `SqlBatchStream` value exists, so the token has to be supplied up front to make that phase
+/// interruptible at all.
+#[test]
+fn cancelled_token_stops_the_eager_breaker_phase() {
+    let dir = temp_dir("cancel_token_breaker");
+    let db = open_db(&dir, 4, 64);
+    let mut writer = SqlSession::new(Arc::clone(&db));
+    seed_multi_leaf_schema(&mut writer);
+
+    let reader = SqlSession::new(Arc::clone(&db));
+    let sorted_sql = "SELECT region, id FROM orders ORDER BY region, id";
+    let grouped_sql = "SELECT region, COUNT(*) FROM orders GROUP BY region";
+
+    for sql in [sorted_sql, grouped_sql] {
+        let token = CancelToken::new();
+        token.cancel();
+        // The error surfaces at open, not on the first poll: `open_pipeline_plan_stream`
+        // checks the flag before building or running any breaker stage.
+        let err = reader
+            .execute_stream_params_with_token(sql, &[], token)
+            .err()
+            .unwrap_or_else(|| panic!("pre-cancelled token must fail to open a stream for {sql}"));
+        assert!(
+            matches!(err, Error::Cancelled),
+            "expected Error::Cancelled for {sql}, got {err:?}"
+        );
+    }
+
+    // The failed opens released their autocommit snapshots, so the same queries still run
+    // normally with a live token.
+    let fresh = reader
+        .execute_stream_params_with_token(sorted_sql, &[], CancelToken::new())
+        .unwrap();
+    let mut rows = Vec::new();
+    for res in fresh {
+        append_record_batch_rows(&res.unwrap().batch, &mut rows).unwrap();
+    }
+    assert_eq!(rows.len(), 900);
+
+    let prepared = reader.prepare(grouped_sql).unwrap();
+    let pre_cancelled = CancelToken::new();
+    pre_cancelled.cancel();
+    assert!(matches!(
+        reader
+            .execute_prepared_stream_with_token(&prepared, &[], pre_cancelled)
+            .err(),
+        Some(Error::Cancelled)
+    ));
+
+    drop(reader);
+    drop(writer);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A live-but-idle stream keeps its read snapshot in `txn_mgr.active`, which pins
+/// `oldest_active_read_ts()` and therefore blocks DDL reclamation from every other session
+/// until the stream is consumed, cancelled, or dropped.
+#[test]
+fn idle_stream_blocks_drop_table_then_releases() {
+    let dir = temp_dir("idle_stream_drop");
+    let db = open_db(&dir, 4, 64);
+    let mut writer = SqlSession::new(Arc::clone(&db));
+    seed_multi_leaf_schema(&mut writer);
+
+    writer
+        .execute("CREATE INDEX idx_orders_region ON orders (region)")
+        .unwrap();
+
+    let reader = SqlSession::new(Arc::clone(&db));
+    let mut stream = reader
+        .execute_stream("SELECT id, region FROM orders")
+        .unwrap();
+    assert!(!stream.next_batch().unwrap().unwrap().is_empty());
+
+    // Half-consumed autocommit stream: its ReadOnlyGuard is still in the active set.
+    let blocked_table = db.drop_table("orders").unwrap_err();
+    assert!(
+        blocked_table
+            .to_string()
+            .contains("cannot drop table 'orders' while transactions are active"),
+        "unexpected error while a stream is open: {blocked_table}"
+    );
+    let blocked_index = db.drop_index("idx_orders_region").unwrap_err();
+    assert!(
+        blocked_index
+            .to_string()
+            .contains("cannot drop index 'idx_orders_region' while transactions are active"),
+        "unexpected error while a stream is open: {blocked_index}"
+    );
+    assert!(db.table_exists("orders"));
+
+    drop(stream);
+
+    db.drop_index("idx_orders_region")
+        .expect("dropping the stream must release the snapshot so DROP INDEX succeeds");
+    db.drop_table("orders")
+        .expect("dropping the stream must release the snapshot so DROP TABLE succeeds");
+    assert!(!db.table_exists("orders"));
+
+    drop(reader);
+    drop(writer);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Regression test for `review` finding `F-015` (and audit §6 item 9): the executor reads the
+/// DML scan row layout positionally as `[user columns.., _row_id, _weight]`. This pins the
+/// layout the planner actually emits, so a drift fails here rather than as an out-of-bounds
+/// index or a silently defaulted Z-set weight inside `UPDATE` / `DELETE`.
+#[test]
+fn dml_scan_plans_emit_user_columns_then_row_id_and_weight() {
+    let dir = temp_dir("dml_scan_layout");
+    let db = open_db(&dir, 4, 64);
+    let mut session = SqlSession::new(Arc::clone(&db));
+    // One user column, the narrowest shape a table can have.
+    session.execute("CREATE TABLE one (a BIGINT)").unwrap();
+    session.execute("INSERT INTO one VALUES (1), (2)").unwrap();
+    session
+        .execute("CREATE TABLE three (a BIGINT, b VARCHAR, c INT)")
+        .unwrap();
+
+    for (sql, expected) in [
+        ("UPDATE one SET a = a + 1 WHERE a > 0", vec!["a"]),
+        ("DELETE FROM one WHERE a > 0", vec!["a"]),
+        ("UPDATE three SET c = 1 WHERE a > 0", vec!["a", "b", "c"]),
+        ("DELETE FROM three WHERE a > 0", vec!["a", "b", "c"]),
+    ] {
+        let prepared = session.prepare(sql).unwrap();
+        let scan = match &prepared.plan {
+            PhysicalPlan::ScanUpdate { scan, .. } | PhysicalPlan::ScanDelete { scan, .. } => scan,
+            other => panic!("{sql}: expected a scan DML plan, got {other:?}"),
+        };
+        let names: Vec<&str> = scan
+            .output_schema
+            .fields()
+            .iter()
+            .map(|f| f.name().as_str())
+            .collect();
+        let mut want = expected.clone();
+        want.push("_row_id");
+        want.push("_weight");
+        assert_eq!(names, want, "{sql}: DML scan row layout");
+
+        // The layout contract only holds if the scan is also pinned to source order (`F-001`).
+        assert!(scan.serial, "{sql}: DML scan plan must be serial");
+        scan.validate().expect("DML scan plan must validate");
+    }
+
+    // The weight column must carry real Z-set weights, not a default: deleting then reading
+    // back through a DML scan still reports the surviving row exactly once.
+    assert_eq!(
+        query_rows(
+            session
+                .execute("DELETE FROM one WHERE a = 1 RETURNING a")
+                .unwrap()
+        ),
+        vec![vec![Value::Int64(1)]]
+    );
+    assert_eq!(
+        sorted_rows(query_rows(session.execute("SELECT a FROM one").unwrap())),
+        vec![vec![Value::Int64(2)]]
+    );
+
+    drop(session);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Regression test for `review` finding `F-011` (and audit §6 item 6): `pipelines_executed` was
+/// incremented lazily on the streaming final stage's first poll, so a stream that was opened and
+/// dropped unpolled reported one pipeline fewer than the identical materialized execution.
+#[test]
+fn pipelines_executed_matches_between_materialized_and_streaming_paths() {
+    let dir = temp_dir("pipelines_executed_parity");
+    let db = open_db(&dir, 4, 64);
+    let mut session = SqlSession::new(Arc::clone(&db));
+    session
+        .execute("CREATE TABLE t (k BIGINT, v BIGINT)")
+        .unwrap();
+    session
+        .execute("INSERT INTO t VALUES (1, 10), (1, 20), (2, 30), (3, 40), (3, 50)")
+        .unwrap();
+
+    // One plan per breaker count: 0 upstream stages, 1 (aggregate), and 2 (aggregate + sort).
+    for sql in [
+        "SELECT k FROM t",
+        "SELECT k, count(*) FROM t GROUP BY k",
+        "SELECT k, count(*) FROM t GROUP BY k ORDER BY k",
+        "WITH g AS (SELECT DISTINCT k FROM t) SELECT x.k FROM g x, g y",
+    ] {
+        session.execute(sql).unwrap();
+        let materialized = session.last_exec_stats().pipelines_executed;
+        assert!(
+            materialized >= 1,
+            "{sql}: expected at least the final pipeline"
+        );
+
+        // Opened and never polled: the count must already match.
+        let unpolled = session.execute_stream(sql).unwrap();
+        assert_eq!(
+            unpolled.stats().pipelines_executed,
+            materialized,
+            "{sql}: unpolled stream must report the same pipelines_executed"
+        );
+        drop(unpolled);
+
+        // Fully drained: still the same, i.e. polling must not double-count.
+        let mut stream = session.execute_stream(sql).unwrap();
+        while let Some(batch) = stream.next_batch() {
+            batch.unwrap();
+        }
+        assert_eq!(
+            stream.stats().pipelines_executed,
+            materialized,
+            "{sql}: drained stream must report the same pipelines_executed"
+        );
+    }
+
+    drop(session);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Regression test for `review` finding `F-018` (and audit §6 item 4): `EXPLAIN` must print the
+/// fields that discriminate one physical plan from another, not only the mandated tag names.
+///
+/// Covers the two physical tags asserted nowhere else (`Sort`, `CteSpoolSink`), the
+/// `SpoolSource` `ordered` flag that shared-CTE determinism (`F-012`) depends on, `_row_id`
+/// range pushdown on `PaxMorselSource` (bounds plus their inclusivity), `IndexScan` key bounds
+/// and residual filters, and `Display` (never `Debug`) rendering of limit/offset expressions.
+#[test]
+fn explain_prints_discriminating_plan_fields_and_breaker_tags() {
+    let dir = temp_dir("explain_fields");
+    let db = open_db(&dir, 4, 64);
+    let mut session = SqlSession::new(Arc::clone(&db));
+    session
+        .execute("CREATE TABLE items (id BIGINT, category VARCHAR NOT NULL, price BIGINT)")
+        .unwrap();
+    session
+        .execute("CREATE INDEX idx_cat_price ON items (category, price)")
+        .unwrap();
+    session
+        .execute(
+            "INSERT INTO items VALUES
+                 (1, 'book', 10), (2, 'book', 20), (3, 'book', 30),
+                 (4, 'game', 15), (5, 'game', 45)",
+        )
+        .unwrap();
+
+    let explain = |s: &mut SqlSession, sql: &str| -> String {
+        query_rows(s.execute(&format!("EXPLAIN {sql}")).unwrap())
+            .into_iter()
+            .map(|r| match &r[0] {
+                Value::VarChar(line) => line.clone(),
+                other => panic!("expected VarChar in EXPLAIN, got {other:?}"),
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    /// The single de-indented plan line whose operator starts with `tag`.
+    fn only_line(plan: &str, tag: &str) -> String {
+        let mut hits = plan
+            .lines()
+            .map(str::trim)
+            .filter(|l| l.starts_with(tag))
+            .map(str::to_string);
+        let first = hits
+            .next()
+            .unwrap_or_else(|| panic!("no `{tag}` line in plan:\n{plan}"));
+        assert_eq!(hits.next(), None, "`{tag}` is not unique in plan:\n{plan}");
+        first
+    }
+    fn lines_with(plan: &str, tag: &str) -> Vec<String> {
+        let hits: Vec<String> = plan
+            .lines()
+            .map(str::trim)
+            .filter(|l| l.starts_with(tag))
+            .map(str::to_string)
+            .collect();
+        assert!(!hits.is_empty(), "no `{tag}` line in plan:\n{plan}");
+        hits
+    }
+
+    // 1. `ORDER BY` with no limit lowers to the `Sort` breaker, read back through an *ordered*
+    //    `SpoolSource`: the two sides of order-preserving execution, both visible in EXPLAIN.
+    let sort_plan = explain(&mut session, "SELECT id FROM items ORDER BY price DESC, id");
+    assert_eq!(
+        only_line(&sort_plan, "=> Sort"),
+        "=> Sort [spool=#0, keys=2]",
+        "plan:\n{sort_plan}"
+    );
+    assert_eq!(
+        only_line(&sort_plan, "SpoolSource"),
+        "SpoolSource [spool=#0, ordered=true]",
+        "plan:\n{sort_plan}"
+    );
+
+    // 2. A shared *ordered* CTE spools the sorted rows once and every reader sees `ordered=true`.
+    let ordered_cte = explain(
+        &mut session,
+        "WITH c AS (SELECT id FROM items ORDER BY price)
+         SELECT (SELECT MIN(id) FROM c), (SELECT MAX(id) FROM c)",
+    );
+    assert_eq!(
+        only_line(&ordered_cte, "=> CteSpoolSink"),
+        "=> CteSpoolSink [spool=#1]",
+        "plan:\n{ordered_cte}"
+    );
+    let shared_readers = lines_with(&ordered_cte, "SpoolSource [spool=#1");
+    assert_eq!(shared_readers.len(), 2, "plan:\n{ordered_cte}");
+    for line in &shared_readers {
+        assert_eq!(
+            line, "SpoolSource [spool=#1, ordered=true]",
+            "ordered shared CTE reader must advertise ordered=true, plan:\n{ordered_cte}"
+        );
+    }
+
+    // 3. A shared *unordered* CTE prints `ordered=false` on every reader of its spool.
+    let unordered_cte = explain(
+        &mut session,
+        "WITH c AS (SELECT id, price FROM items WHERE price > 5)
+         SELECT a.id FROM c a JOIN c b ON a.id = b.id",
+    );
+    assert_eq!(
+        only_line(&unordered_cte, "=> CteSpoolSink"),
+        "=> CteSpoolSink [spool=#0]",
+        "plan:\n{unordered_cte}"
+    );
+    let unordered_readers = lines_with(&unordered_cte, "SpoolSource [spool=#0");
+    assert_eq!(unordered_readers.len(), 2, "plan:\n{unordered_cte}");
+    for line in &unordered_readers {
+        assert_eq!(
+            line, "SpoolSource [spool=#0, ordered=false]",
+            "unordered shared CTE reader must advertise ordered=false, plan:\n{unordered_cte}"
+        );
+    }
+
+    // 4. `_row_id` range pushdown is visible on `PaxMorselSource`, inclusivity included:
+    //    `[` / `]` for an inclusive endpoint, `(` / `)` for an exclusive one.
+    let half_open = explain(
+        &mut session,
+        "SELECT id FROM items WHERE _row_id >= 2 AND _row_id < 5",
+    );
+    let half_open_line = only_line(&half_open, "PaxMorselSource");
+    assert!(
+        half_open_line.contains("row_id_bounds=[2,5)"),
+        "missing _row_id range pushdown: {half_open_line}"
+    );
+    let flipped = explain(
+        &mut session,
+        "SELECT id FROM items WHERE _row_id > 1 AND _row_id <= 4",
+    );
+    assert!(
+        only_line(&flipped, "PaxMorselSource").contains("row_id_bounds=(1,4]"),
+        "exclusive lower / inclusive upper bounds must be distinguishable:\n{flipped}"
+    );
+    // An unbounded scan omits the key entirely rather than printing `None`.
+    let unbounded = explain(&mut session, "SELECT id FROM items");
+    assert_eq!(
+        only_line(&unbounded, "PaxMorselSource"),
+        "PaxMorselSource [table=items, projection=[0], row_id=false, weight=false]",
+        "plan:\n{unbounded}"
+    );
+
+    // 5. `IndexScan` shows its `eq_prefix` / range key expressions and residual filters.
+    let index_plan = explain(
+        &mut session,
+        "SELECT id, price FROM items WHERE category = 'book' AND price >= 15 AND price < 35",
+    );
+    let index_line = only_line(&index_plan, "IndexScan");
+    for needle in [
+        "index=idx_cat_price",
+        "unique=false",
+        "eq_prefix=['book']",
+        "range=[15,35)",
+        "filters=[(category = 'book') AND (price >= 15) AND (price < 35)]",
+    ] {
+        assert!(
+            index_line.contains(needle),
+            "IndexScan line missing `{needle}`: {index_line}"
+        );
+    }
+
+    // 6. Limit / offset expressions render through `Display`, never `Debug`.
+    let topk = explain(
+        &mut session,
+        "SELECT id FROM items ORDER BY price LIMIT 3 OFFSET 2",
+    );
+    assert_eq!(
+        only_line(&topk, "=> TopK"),
+        "=> TopK [spool=#0, keys=1, limit=3, offset=2]",
+        "plan:\n{topk}"
+    );
+    let limit_only = explain(&mut session, "SELECT id FROM items LIMIT 3 OFFSET 2");
+    assert_eq!(
+        only_line(&limit_only, "-> LimitOffset"),
+        "-> LimitOffset [limit=3, offset=2]",
+        "plan:\n{limit_only}"
+    );
+    for plan in [
+        &sort_plan,
+        &ordered_cte,
+        &unordered_cte,
+        &half_open,
+        &flipped,
+        &index_plan,
+        &topk,
+        &limit_only,
+    ] {
+        assert!(
+            !plan.contains("Some(") && !plan.contains("Literal("),
+            "EXPLAIN must not leak Debug formatting:\n{plan}"
+        );
+    }
+
+    drop(session);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Regression test for `review` finding `F-032`: `PhysicalPlan::Query::output_columns` was the
+/// bind-time `Vec<ColumnMeta>` while the pipeline builds its arrays from post-optimizer graph
+/// types. The optimizer inserts coercing `Cast`s and constant-folds, so the two could disagree
+/// and a `SqlResult::Query` could report rows that do not match its own column metadata.
+/// `F-025` is covered here too: a prefix selection over a materialized view must keep the
+/// view's full width, so the projection is neither dropped as an identity nor misindexed.
+#[test]
+fn query_rows_always_match_their_declared_column_metadata() {
+    let dir = temp_dir("declared_types");
+    let db = open_db(&dir, 4, 64);
+    let mut session = SqlSession::new(Arc::clone(&db));
+    session
+        .execute("CREATE TABLE t (a INT, b BIGINT, c DOUBLE, d VARCHAR)")
+        .unwrap();
+    session
+        .execute("INSERT INTO t VALUES (1, 10, 1.5, 'x'), (2, 20, 2.5, 'y')")
+        .unwrap();
+    // Five-column view so a prefix selection cannot be mistaken for a full identity.
+    session
+        .execute(
+            "CREATE MATERIALIZED VIEW mv AS
+             SELECT a, count(*) AS n, sum(b) AS sb, min(c) AS mc, max(d) AS md
+             FROM t GROUP BY a",
+        )
+        .unwrap();
+
+    let queries = [
+        // Set-operation branch coercion: the optimizer casts branches to a common type.
+        "SELECT NULL AS x UNION SELECT CAST(1 AS INT) UNION SELECT 2",
+        "SELECT a FROM t UNION ALL SELECT b FROM t",
+        "SELECT CAST(a AS BIGINT) + b FROM t",
+        // Constant folding.
+        "SELECT 1 + 1, 2.0 * 3, 'a' || 'b' FROM t",
+        "SELECT a, count(*), sum(b), avg(c) FROM t GROUP BY a",
+        "SELECT a, b FROM t ORDER BY b DESC LIMIT 1",
+        "SELECT DISTINCT a FROM t",
+        // Materialized view: full width, and a single-column prefix selection of it.
+        "SELECT * FROM mv",
+        "SELECT md FROM mv",
+        "SELECT a, n FROM mv ORDER BY a",
+    ];
+
+    for sql in queries {
+        let SqlResult::Query { columns, rows } = session.execute(sql).unwrap() else {
+            panic!("{sql}: expected a query result");
+        };
+        for row in &rows {
+            assert_eq!(
+                row.len(),
+                columns.len(),
+                "{sql}: row width must match column count"
+            );
+            for (val, col) in row.iter().zip(&columns) {
+                assert_eq!(
+                    &coerce_value(val.clone(), col.data_type).unwrap(),
+                    val,
+                    "{sql}: value {val:?} is not in its declared column type {:?}",
+                    col.data_type
+                );
+            }
+        }
+        // The streaming path publishes its schema from the pipeline, so it must agree with the
+        // reconciled metadata rather than with the stale bind-time types.
+        let stream = session.execute_stream(sql).unwrap();
+        let schema = stream.schema();
+        assert_eq!(schema.fields().len(), columns.len(), "{sql}: schema width");
+        for (field, col) in schema.fields().iter().zip(&columns) {
+            assert_eq!(
+                field.data_type(),
+                &col.data_type.to_arrow_type(),
+                "{sql}: column '{}' declared {:?} but the stream publishes {:?}",
+                col.name,
+                col.data_type,
+                field.data_type()
+            );
+        }
+    }
+
+    // The view's own rows are unaffected by the prefix selection above.
+    assert_eq!(
+        sorted_rows(query_rows(session.execute("SELECT md FROM mv").unwrap())),
+        vec![
+            vec![Value::VarChar("x".into())],
+            vec![Value::VarChar("y".into())]
+        ]
+    );
+
+    drop(session);
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
