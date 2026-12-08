@@ -1,4 +1,4 @@
-# `fdb` On-Disk Storage Format Specification (v3 — Arrow-Native PAX + Secondary B+ Trees + DBSP Z-Sets)
+# `fdb` On-Disk Storage Format Specification (Format v1 — Arrow-Native PAX + Secondary B+ Trees + Logical Z-Set CDC Log)
 
 All multi-byte integers and IEEE-754 floats are encoded in **little-endian** byte order.
 All pages in `data.pax` have a fixed runtime-configured `page_size` (power of 2 in `8192..=65536`; default `32768`), stored in 64-byte aligned `arrow_buffer::Buffer` frames in the Copy-on-Write buffer pool.
@@ -37,21 +37,26 @@ Starts immediately after the 32-byte common header (offset `32`):
 
 | Offset | Size | Field              | Description |
 |-------:|-----:|--------------------|-------------|
-| 32     | 8    | `file_magic`       | ASCII `"PAXDB001"` |
-| 40     | 4    | `format_version`   | `3` (see [§8 Format versions](#8-format-versions-and-compatibility)) |
-| 44     | 4    | `page_size`        | Page size in bytes (e.g. `16384`, `32768`, `65536`) |
-| 48     | 4    | `next_page_id`     | Total allocated page count (high-water mark) |
-| 52     | 4    | `free_list_head`   | Head `PageId` of free list (`0` = empty) |
-| 56     | 4    | `catalog_page_id`  | Root `PageId` of catalog (`1`) |
-| 60     | 4    | `next_table_id`    | Next `TableId` to allocate |
-| 64     | 8    | `checkpoint_lsn`   | Last completed checkpoint LSN |
-| 72     | 8    | `next_txn_id`      | Next `TxnId` watermark at checkpoint |
-| 80     | 8    | `next_commit_ts`   | Next `commit_ts` watermark at checkpoint |
-| 88     | 4    | `next_index_id`    | Next `IndexId` to allocate |
+| 32     | 8    | `file_magic`            | ASCII `"PAXDB001"` |
+| 40     | 4    | `format_version`        | `1` (see [§9 Format versions](#9-format-versions-and-compatibility)) |
+| 44     | 4    | `page_size`             | Page size in bytes (e.g. `16384`, `32768`, `65536`) |
+| 48     | 4    | `next_page_id`          | Total allocated page count (high-water mark) |
+| 52     | 4    | `free_list_head`        | Head `PageId` of free list (`0` = empty) |
+| 56     | 4    | `catalog_page_id`       | Root `PageId` of catalog (`1`) |
+| 60     | 4    | `next_table_id`         | Next `TableId` to allocate |
+| 64     | 8    | `checkpoint_lsn`        | Last completed checkpoint LSN |
+| 72     | 8    | `next_txn_id`           | Next `TxnId` watermark at checkpoint |
+| 80     | 8    | `next_commit_ts`        | Next `commit_ts` watermark at checkpoint |
+| 88     | 4    | `next_index_id`         | Next `IndexId` to allocate |
+| 92     | 4    | `next_view_id`          | Next `ViewId` to allocate |
+| 96     | 8    | `cdc_flushed_commit_ts` | Highest `commit_ts` durably flushed in `<db_dir>/cdc/` at checkpoint |
 
 ### Catalog Page (`PageId(1)`, `PageType::Catalog`)
 - Bytes `32..36`: `payload_len: u32`
-- Bytes `36..36 + payload_len`: `table_count: u32`, followed by `TableCatalogEntry` records (`TableSchema`, `root_page_id: u32`, `next_row_id: u64`, `avg_varlen_budget: u32`), immediately followed by `index_count: u32` and `IndexCatalogEntry` records (`IndexDef`, `root_page_id: u32`).
+- Bytes `36..36 + payload_len`:
+  1. `table_count: u32`, followed by `TableCatalogEntry` records (`TableSchema`, `root_page_id: u32`, `next_row_id: u64`, `avg_varlen_budget: u32`)
+  2. `index_count: u32`, followed by `IndexCatalogEntry` records (`IndexDef`, `root_page_id: u32`)
+  3. `view_count: u32`, followed by `ViewCatalogEntry` records (`view_id: u32`, `name`, `definition_sql`, `refresh_mode: u8` [`0 = Sync`, `1 = Async`], `source_tables: Vec<TableId>`, `checkpoint_commit_ts: u64`)
 
 ---
 
@@ -95,8 +100,7 @@ Each `ColumnDirEntry` (8 bytes):
 1. `row_ids: [u64; N]` -> zero-copy Arrow `UInt64Array`
 2. `xmin: [u64; N]` (creating `TxnId`)
 3. `xmax: [u64; N]` (deleting/updating `TxnId`, or `0` if live)
-4. `weights: [i64; N]` -> zero-copy Arrow `Int64Array` (DBSP Z-set signed multiplicity per slot, unconditionally present on every PAX leaf page)
-5. User columns `0..num_columns`:
+4. User columns `0..num_columns`:
    - `Bool`: `[u64; W]` LSB-first 1-bit packed -> zero-copy Arrow `BooleanArray`
    - `Int32`: `[i32; N]` -> zero-copy Arrow `Int32Array`
    - `Int64`: `[i64; N]` -> zero-copy Arrow `Int64Array`
@@ -202,54 +206,60 @@ Sequential stream of CRC32C-checksummed frames:
 | 32     | `payload_len` | `payload` | Record-specific binary payload |
 
 
-New WAL record types use the existing framing and little-endian fields:
-
 | Type | Record | Payload |
 | ---: | --- | --- |
-| 11 | `TreeSplit` | `table_id: u32`, `new_root: u32` (`PageId::NONE` if unchanged), `page_count: u32`, then `(page_id: u32, image_len: u32, image)` for each changed page |
-| 12 | `UpdateColumns` | `table_id: u32`, `page_id: u32`, `slot: u16`, `update_count: u32`, then `(column_index: u16, encoded Value)` in write order |
-| 13 | `DropTable` | `table_id: u32`, `catalog_image_len: u32`, the catalog image, and `page_encoding: u8`. Encoding 0 stores `page_count: u32` and ascending `page_id: u32` entries. Encoding 1 stores a bitmap through the end of the frame with low-bit-first indexing by page ID. Includes both table and dependent secondary index pages. |
-| 14 | `IndexInsert` | `table_id: u32`, `index_id: u32`, `page_id: u32`, `key_len: u32`, `key` bytes |
-| 15 | `IndexDelete` | `table_id: u32`, `index_id: u32`, `page_id: u32`, `key_len: u32`, `key` bytes |
-| 16 | `IndexTreeSplit` | `table_id: u32`, `index_id: u32`, `new_root: u32` (`PageId::NONE` if unchanged), `page_count: u32`, then `(page_id: u32, image_len: u32, image)` |
-| 17 | `DropIndex` | `table_id: u32`, `index_id: u32`, `catalog_image_len: u32`, catalog image, and `page_encoding: u8` + retired index page list/bitmap |
-| 18 | `IndexBuildBegin` | `table_id: u32`, `index_id: u32`, `root_page_id: u32`. Logged before the root page of a new secondary index is written, before any root or child page image is logged. |
+| 1 | `InsertSlot` | `table_id: u32`, `page_id: u32`, `slot: u16`, `row_id: u64`, `encoded Values` (empty values act as an undo anchor when followed by `PageImage` for overflow rows) |
+| 2 | `UpdateColumns` | `table_id: u32`, `page_id: u32`, `slot: u16`, `update_count: u32`, then `(column_index: u16, encoded Value)` in write order |
+| 3 | `MarkDeleted` | `table_id: u32`, `page_id: u32`, `slot: u16`, `xmax: u64` |
+| 4 | `ClearSlot` | `table_id: u32`, `page_id: u32`, `slot: u16` |
+| 5 | `PageImage` | `page_id: u32`, `image_len: u32`, full page bytes |
+| 6 | `LeafCompaction` | `table_id: u32`, `page_id: u32`, `image_len: u32`, compacted leaf image, `retired_count: u32`, retired overflow chain heads |
+| 7 | `TreeSplit` | `table_id: u32`, `new_root: u32` (`PageId::NONE` if unchanged), `page_count: u32`, then `(page_id: u32, image_len: u32, image)` |
+| 8 | `DropTable` | `table_id: u32`, `catalog_image_len: u32`, catalog image, and `page_encoding: u8` (`0` = list, `1` = bitmap) of retired table + index pages |
+| 9 | `IndexInsert` | `table_id: u32`, `index_id: u32`, `page_id: u32`, `key_len: u32`, `key` bytes |
+| 10 | `IndexDelete` | `table_id: u32`, `index_id: u32`, `page_id: u32`, `key_len: u32`, `key` bytes |
+| 11 | `IndexTreeSplit` | `table_id: u32`, `index_id: u32`, `new_root: u32`, `page_count: u32`, then `(page_id: u32, image_len: u32, image)` |
+| 12 | `DropIndex` | `table_id: u32`, `index_id: u32`, `catalog_image_len: u32`, catalog image, and retired index page list/bitmap |
+| 13 | `IndexBuildBegin` | `table_id: u32`, `index_id: u32`, `root_page_id: u32` |
+| 14 | `LogicalDeltaChunk` | `seq: u32`, `is_last: u8`, `payload_len: u32`, encoded `CdcEntry::ZSetDelta` bytes (appended atomically before `TxnCommit`) |
+| 15 | `LogicalDdl` | `commit_ts: u64`, `payload_len: u32`, encoded `CdcEntry::Ddl` bytes (appended atomically immediately before its committing `PageImage(CATALOG)` or `DropTable` record) |
+| 16 | `TxnCommit` | `txn_id: u64`, `commit_ts: u64` |
+| 17 | `TxnAbort` | `txn_id: u64` |
+| 18 | `Checkpoint` | `checkpoint_lsn: u64`, `next_txn_id: u64`, `next_commit_ts: u64`, `cdc_flushed_commit_ts: u64`, committed and aborted txn tables |
 
-The current reader accepts legacy `LeafSplit` and `UpdateInPlace` frames. A `DropTable` frame atomically records catalog removal and the set of retired tree and overflow pages. A `DropIndex` frame does the same for one secondary index. An `IndexBuildBegin` frame reserves an `IndexId` together with its allocated root page *before* the root image is logged, so recovery can both keep the `next_index_id` watermark past every identity the log ever mentions and reclaim the pages of a build that never reached the durable catalog. Recovery keeps later page owners and reconstructs the free list when redo invalidates it. Checkpoint WALs also retain a checksummed `PageImage` for page 0 so recovery can restore the meta page.
-
-Older binaries cannot read the new WAL records, and they cannot read the new disk format either — see §8.
+A `DropTable` frame atomically records catalog removal and retired tree/overflow/index pages. `IndexBuildBegin` reserves an `IndexId` and its root page before any index page image is logged so interrupted builds reclaim cleanly. Checkpoint WALs also retain a checksummed `PageImage` for page 0 so recovery can restore the meta page.
 
 ---
 
-## 8. Format versions and compatibility
+## 8. Logical Z-Set CDC Log (`<db_dir>/cdc/`)
 
-`format_version` in the MetaPage is checked for **exact equality** on every open, in both
-directions. There is **no in-place migration and no downgrade**, and a checkpoint does **not**
-convert a database between versions: a checkpoint rewrites page 0 with the *current* version, so
-checkpointing before swapping binaries does not make a newer database readable by an older one.
+Persisted in `<db_dir>/cdc/` as append-only CRC32C-checksummed `.clog` segment files (`seg_0000000000000001.clog`, ...) plus an atomically replaced `manifest.current`.
 
-| Version | Introduced by | Change |
-|--------:|---------------|--------|
-| 1 | — | PAX leaves, clustered B+ tree keyed by `RowId`, catalog v1 (tables only). |
-| 2 | secondary indexes | Catalog v2 adds secondary index entries; `IndexInternal` (6) and `IndexLeaf` (7) page types; index WAL records. |
-| 3 | float key contract fix | Secondary index float keys use IEEE-754 **total order** with no signed-zero canonicalization, matching the comparator used by SQL comparisons, sort order, DBSP keys and Arrow scan pushdown. A version 2 float index encodes `-0.0` as `+0.0`, so it would answer range and `UNIQUE` queries inconsistently with every other comparison in the engine. |
+### 8.1 Segment File (`.clog`)
+- **Header (32 B):** `magic ("FDBC")`, `version = 1u32`, `seg_id: u64`, `first_commit_ts: u64`, `reserved: u32`, `header_crc32c: u32`.
+- **Frames (28 B header + payload):** `frame_magic ("CFRM")`, `crc32c: u32` (over `commit_ts || txn_id || payload_len || payload`), `commit_ts: u64`, `txn_id: u64`, `payload_len: u32`, followed by `[entry_count: u32, CdcEntry...]` where each `ZSetDelta` carries a self-describing `ColumnarBlock` (`magic "FDBB"`, CRC32C, `DataType` tags, Arrow validity bitmaps, column arrays, and `i64` Z-set weights).
+- **Sealed Trailer (written on segment rotation):** Sparse timestamp index (`magic "CIDX"`, `entry_count: u32`, `[(commit_ts: u64, file_offset: u64)]`) + 36 B footer (`index_offset`, `min_commit_ts`, `max_commit_ts`, `frame_count`, `magic "FDBC"`, `footer_crc32c`).
 
-Opening a database whose version differs from the running build fails with
-`Error::UnsupportedFormatVersion { found, expected }`, which names both versions and states that
-no in-place migration exists.
+### 8.2 Manifest (`cdc/manifest.current`)
+- Header: `magic ("FDBM")`, `format_version = 1u32`, `payload_crc32c: u32`.
+- Body: `seq`, `next_seg_id`, `flushed_commit_ts`, `min_available_commit_ts`, `segments: Vec<CdcSegmentMeta>`, `slots: Vec<CdcSlot>`.
+- Atomically written via `manifest.<seq>.tmp` -> `sync_all` -> `rename` -> directory `fsync`.
 
-### Moving data between versions
+### 8.3 Two-Log Crash Atomicity
+1. Stage 1 logs `[LogicalDeltaChunk..., TxnCommit]` atomically into `wal.log`; Stage 2 runs one group `fdatasync`.
+2. Stage 3 appends the committed frame to `cdc/seg_*.clog` in strict `commit_ts` order.
+3. `checkpoint()` calls `cdc.flush_and_sync()` **before** truncating `wal.log`.
+4. `Database::open()` sanitizes/truncates any torn `.clog` tail, runs WAL recovery, and projects all committed frames with `commit_ts > cdc_last_ts` into `cdc/` before `sync`.
 
-The supported path is export and reload: read the data with a build that matches the file's
-version (for example `fdb-sql -c "SELECT ... "` or the library API) and insert it into a database
-created by the target build. `pax-inspect <dir> summary` reports the version of a file it can
-open. There is no tool that rewrites a database in place.
+---
 
-### Upgrade and rollback checklist
+## 9. Format versions and compatibility
 
-1. Take a copy of the database directory before swapping binaries. This is the only rollback
-   mechanism: the previous binary cannot open a database the new one has opened.
-2. Open with the new binary. A version mismatch fails immediately and leaves the files untouched,
-   so an accidental swap is detected on startup rather than part-way through a workload.
-3. To go back, restore the copy. Do **not** expect a checkpoint, `VACUUM` or `DROP`/recreate cycle
-   to produce a file the older binary accepts.
+`format_version` in the MetaPage is checked for **exact equality** (`1`) on every open, in both directions. There is **no in-place migration and no downgrade**, and a checkpoint does **not** convert a database between versions.
+
+| Version | Scope |
+|--------:|-------|
+| 1 | Clean-slate Format v1: relational Arrow-native PAX leaves (no per-slot `weights[]`), secondary B+ trees with IEEE-754 `total_cmp` float keys, `CatalogData` tables + indexes + views, WAL records `1..=18` with `LogicalDeltaChunk` and `LogicalDdl`, and the `<db_dir>/cdc/` Z-set CDC log. |
+
+Opening a database whose version differs from `1` fails immediately with
+`Error::UnsupportedFormatVersion { found, expected }` without modifying on-disk files.

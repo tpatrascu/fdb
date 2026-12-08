@@ -506,7 +506,7 @@ fn drop_table_succeeds_cleanly_while_background_sweeper_is_active() {
     );
     assert_eq!(
         reader
-            .scan_arrow(kept, RowId(0)..RowId(u64::MAX), None, false, false)
+            .scan_arrow(kept, RowId(0)..RowId(u64::MAX), None, false)
             .unwrap()
             .iter()
             .map(|b| b.visible_count())
@@ -764,7 +764,7 @@ fn explicit_sweeps_are_counted_separately_from_background_work() {
 }
 
 #[test]
-fn historical_snapshots_and_view_seeding_do_not_attempt_inline_hint_stamps() {
+fn view_seeding_does_not_attempt_inline_hint_stamps() {
     use fdb::{AggSpec, AggValue};
 
     let dir = test_dir("snapshot_view_hints");
@@ -779,20 +779,10 @@ fn historical_snapshots_and_view_seeding_do_not_attempt_inline_hint_stamps() {
     txn.insert(left, vec![Value::Int64(1)]).unwrap();
     txn.insert(left, vec![Value::Int64(2)]).unwrap();
     txn.insert(right, vec![Value::Int64(1)]).unwrap();
-    let timestamp = txn.commit().unwrap();
+    let _timestamp = txn.commit().unwrap();
     let before = db.hint_sweeper_stats();
     assert_eq!(before.pages_inspected, 0);
 
-    let snapshot = db.snapshot_zset(left, timestamp, None, false).unwrap();
-    assert_eq!(
-        snapshot
-            .iter()
-            .map(|batch| batch.to_zset().unwrap().total_weight())
-            .sum::<i64>(),
-        2
-    );
-    assert_eq!(db.hint_sweeper_stats(), before);
-    drop(snapshot);
     let distinct = db
         .register_distinct_view("distinct", left, None, None)
         .unwrap();

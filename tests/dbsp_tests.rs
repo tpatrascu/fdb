@@ -5,16 +5,14 @@
 //!    - `IncrementalDistinct` (multiplicity 0 -> 1 -> 2 -> 1 -> 0)
 //!    - Live `GroupByView` (`Count`, `SumI64`, `SumF64`, `AvgF64`, retraction-safe `Min`/`Max`)
 //!    - Live `JoinView` (bilinear equi-join across inserts/updates/deletes on both tables)
-//!    - Unified native on-disk Z-set tables (`create_table` + `insert`/`insert_weighted`/`add_weight` -> 0 deletion)
 
 use std::collections::BTreeMap;
-use std::sync::Barrier;
 
 use fdb::dbsp::AbelianGroup;
 use fdb::{
     AggSpec, AggValue, ArrowZSetBatch, ColumnDef, ColumnPredicate, DataType, Database, DbConfig,
-    Differentiate, ExecutionConfig, IncrementalDistinct, Integrate, OrdValue, RowId, RowTuple,
-    Value, ZSet, values_to_tuple,
+    Differentiate, IncrementalDistinct, Integrate, OrdValue, RowTuple, Value, ZSet,
+    values_to_tuple,
 };
 
 fn test_dir(name: &str) -> std::path::PathBuf {
@@ -115,9 +113,10 @@ fn live_group_by_view_matches_full_recompute_across_retractions() {
 
     // Helper: recompute exact group-by directly from current MVCC table snapshot
     let full_recompute = || -> BTreeMap<RowTuple, Vec<AggValue>> {
-        let ts = db.latest_commit_ts();
+        let snap_txn = db.begin_txn();
         let mut by_dept: BTreeMap<RowTuple, Vec<i64>> = BTreeMap::new();
-        for batch in db.snapshot_zset(tid, ts, None, false).unwrap() {
+        for b in snap_txn.scan_all_arrow(tid, None).unwrap() {
+            let batch = ArrowZSetBatch::from_unweighted(b.into_record_batch());
             let z = batch.to_zset().unwrap();
             for (row, w) in z.iter() {
                 if row[2].0 == Value::Bool(true) {
@@ -232,14 +231,22 @@ fn live_bilinear_join_view_matches_full_recompute() {
         .unwrap();
 
     let full_join_recompute = || -> ZSet<(OrdValue, RowTuple, RowTuple)> {
-        let ts = db.latest_commit_ts();
+        let snap_txn = db.begin_txn();
         let mut left = fdb::IndexedZSet::new();
-        for b in db.snapshot_zset(users, ts, None, false).unwrap() {
-            left.add_assign(&b.to_indexed_zset(0).unwrap());
+        for b in snap_txn.scan_all_arrow(users, None).unwrap() {
+            left.add_assign(
+                &ArrowZSetBatch::from_unweighted(b.into_record_batch())
+                    .to_indexed_zset(0)
+                    .unwrap(),
+            );
         }
         let mut right = fdb::IndexedZSet::new();
-        for b in db.snapshot_zset(orders, ts, None, false).unwrap() {
-            right.add_assign(&b.to_indexed_zset(0).unwrap());
+        for b in snap_txn.scan_all_arrow(orders, None).unwrap() {
+            right.add_assign(
+                &ArrowZSetBatch::from_unweighted(b.into_record_batch())
+                    .to_indexed_zset(0)
+                    .unwrap(),
+            );
         }
         left.equi_join(&right)
     };
@@ -274,93 +281,6 @@ fn live_bilinear_join_view_matches_full_recompute() {
     }
     assert_eq!(join_view.snapshot(), full_join_recompute());
     assert_eq!(join_view.snapshot().total_weight(), 1);
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn durable_on_disk_zset_table_weights_and_zero_elimination() {
-    let dir = test_dir("dbsp_zset_table");
-    let cfg = DbConfig { sync_on_commit: false, ..Default::default() };
-
-    let (tid, r1, r2, r3) = {
-        let db = Database::open(&dir, cfg.clone()).unwrap();
-        let tid = db
-            .create_table(
-                "inventory_zset",
-                vec![
-                    ColumnDef::new("sku", DataType::VarChar, false),
-                    ColumnDef::new("warehouse", DataType::Int32, false),
-                ],
-            )
-            .unwrap();
-
-        // Live GroupBy view tracks weighted multiplicity sums automatically!
-        let view = db
-            .register_group_by_view("sku_counts", tid, None, vec![0], vec![AggSpec::Count])
-            .unwrap();
-
-        let mut t1 = db.begin_txn();
-        let r1 = t1
-            .insert_weighted(tid, vec![Value::VarChar("WIDGET".into()), Value::Int32(1)], 5)
-            .unwrap();
-        let r2 = t1
-            .insert_weighted(tid, vec![Value::VarChar("GADGET".into()), Value::Int32(2)], 3)
-            .unwrap();
-        // Standard `insert()` (weight +1) on the exact same unified table!
-        let r3 = t1
-            .insert(tid, vec![Value::VarChar("BOLT".into()), Value::Int32(1)])
-            .unwrap();
-        t1.commit().unwrap();
-
-        // Cross-txn weight adjustments on both weighted and standard-inserted rows:
-        // WIDGET: 5 + (-2) = 3; GADGET: 3 + (-3) = 0 (auto-deleted!); BOLT: 1 + 4 = 5
-        let mut t2 = db.begin_txn();
-        assert_eq!(t2.add_weight(tid, r1, -2).unwrap(), Some(3));
-        assert_eq!(t2.add_weight(tid, r2, -3).unwrap(), Some(0));
-        assert_eq!(t2.add_weight(tid, r3, 4).unwrap(), Some(5));
-        t2.commit().unwrap();
-
-        // Verify live GroupBy view reflects exact weighted counts!
-        let vsnap = view.snapshot();
-        assert_eq!(
-            vsnap.get(&vec![OrdValue(Value::VarChar("WIDGET".into()))]),
-            Some(&vec![AggValue::Count(3)])
-        );
-        assert_eq!(
-            vsnap.get(&vec![OrdValue(Value::VarChar("BOLT".into()))]),
-            Some(&vec![AggValue::Count(5)])
-        );
-        assert!(!vsnap.contains_key(&vec![OrdValue(Value::VarChar("GADGET".into()))]));
-
-        // Verify via snapshot_zset
-        let mut z = ZSet::new();
-        for b in db.snapshot_zset(tid, db.latest_commit_ts(), None, false).unwrap() {
-            z.add_assign(&b.to_zset().unwrap());
-        }
-        assert_eq!(
-            z.weight(&values_to_tuple(&[Value::VarChar("WIDGET".into()), Value::Int32(1)])),
-            3
-        );
-        assert_eq!(
-            z.weight(&values_to_tuple(&[Value::VarChar("BOLT".into()), Value::Int32(1)])),
-            5
-        );
-        assert_eq!(
-            z.weight(&values_to_tuple(&[Value::VarChar("GADGET".into()), Value::Int32(2)])),
-            0
-        );
-        (tid, r1, r2, r3)
-    };
-
-    // Crash-reopen WITHOUT checkpoint and verify Z-set weights survived WAL recovery!
-    let db2 = Database::open(&dir, cfg).unwrap();
-    let txn = db2.begin_txn();
-    let row1 = txn.get(tid, r1).unwrap().expect("WIDGET must survive recovery");
-    assert_eq!(row1.weight, 3);
-    let row3 = txn.get(tid, r3).unwrap().expect("BOLT must survive recovery");
-    assert_eq!(row3.weight, 5);
-    assert!(txn.get(tid, r2).unwrap().is_none(), "GADGET (weight 0) must stay deleted");
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -411,106 +331,6 @@ fn validate_view_before_registration_and_commit_across_added_columns() {
     let reader = db.begin_txn();
     assert_eq!(reader.get(tid, rid).unwrap().unwrap().values, expected);
     drop(reader);
-    drop(db);
-    std::fs::remove_dir_all(dir).unwrap();
-}
-
-#[test]
-fn historical_diff_stays_exact_during_later_inserts_and_vacuum() {
-    let dir = test_dir("dbsp_concurrent_diff");
-    let db = Database::open(
-        &dir,
-        DbConfig {
-            page_size: 8192,
-            sync_on_commit: false,
-            exec: ExecutionConfig {
-                cursor_chunk_leaves: 1,
-                ..ExecutionConfig::default()
-            },
-            ..DbConfig::default()
-        },
-    )
-    .unwrap();
-    let tid = db
-        .create_table(
-            "history",
-            vec![
-                ColumnDef::new("id", DataType::Int64, false),
-                ColumnDef::new("data", DataType::VarChar, false),
-            ],
-        )
-        .unwrap();
-    let values = |id| {
-        let bytes = if id % 4 == 0 { 1500 } else { 900 };
-        vec![Value::Int64(id), Value::VarChar("x".repeat(bytes))]
-    };
-    let mut writer = db.begin_txn();
-    let rows: Vec<_> = (0..180)
-        .map(|id| writer.insert_weighted(tid, values(id), 2).unwrap())
-        .collect();
-    let from = writer.commit().unwrap();
-    // Keep the entire interval available while both endpoints are read repeatedly.
-    let anchor = db.begin_txn();
-
-    let mut writer = db.begin_txn();
-    let mut expected = ZSet::new();
-    for index in (0..rows.len()).step_by(9) {
-        assert!(writer.delete(tid, rows[index]).unwrap());
-        expected.insert(values_to_tuple(&values(index as i64)), -2);
-    }
-    for id in 180..212 {
-        writer.insert_weighted(tid, values(id), 3).unwrap();
-        expected.insert(values_to_tuple(&values(id)), 3);
-    }
-    let to = writer.commit().unwrap();
-
-    let merge = |batches: Vec<ArrowZSetBatch>| {
-        let mut out = ZSet::new();
-        for batch in batches {
-            out.add_assign(&batch.to_zset().unwrap());
-        }
-        out
-    };
-    let before = merge(db.snapshot_zset(tid, from, None, false).unwrap());
-    let after = merge(db.snapshot_zset(tid, to, None, false).unwrap());
-    let range = RowId(0)..RowId(u64::MAX);
-    let initial_leaves = db
-        .split_table_morsels(tid, range.clone(), 1)
-        .unwrap()
-        .est_leaf_count;
-
-    let start = Barrier::new(2);
-    std::thread::scope(|scope| {
-        let maintenance = scope.spawn(|| {
-            start.wait();
-            for batch in 0..12 {
-                let mut later = db.begin_txn();
-                for id in (1000 + batch * 30)..(1030 + batch * 30) {
-                    later.insert(tid, values(id)).unwrap();
-                }
-                later.commit().unwrap();
-                db.vacuum(tid).unwrap();
-            }
-        });
-        start.wait();
-        for _ in 0..6 {
-            let delta = merge(db.diff_zset(tid, from, to, None, false).unwrap());
-            assert_eq!(delta, expected);
-            assert_eq!(before.add(&delta), after);
-        }
-        maintenance.join().unwrap();
-    });
-    let final_leaves = db
-        .split_table_morsels(tid, range, 1)
-        .unwrap()
-        .est_leaf_count;
-    assert!(final_leaves > initial_leaves);
-    assert_eq!(
-        merge(db.snapshot_zset(tid, to, None, false).unwrap()),
-        after
-    );
-
-    drop(anchor);
     drop(db);
     std::fs::remove_dir_all(dir).unwrap();
 }

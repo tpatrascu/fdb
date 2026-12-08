@@ -113,7 +113,7 @@ pub struct BoundRelation {
     pub alias: String,
     /// Column offset in the combined `FROM` row.
     pub offset: usize,
-    /// Total slot width in the combined `FROM` row (for base tables: `user_cols + 2` for `_row_id`, `_weight`).
+    /// Total slot width in the combined `FROM` row (for base tables: `user_cols + 1` for `_row_id`).
     pub width: usize,
     pub user_col_count: usize,
     pub columns: Vec<ScopeColumn>,
@@ -868,7 +868,7 @@ pub enum BoundConflictTarget {
 pub enum BoundConflictAction {
     DoNothing,
     DoUpdate {
-        /// `(target_user_col_idx, rhs_expr)` bound against `[target_cols..., _row_id, _weight, excluded_cols...]`.
+        /// `(target_user_col_idx, rhs_expr)` bound against `[target_cols..., _row_id, excluded_cols...]`.
         assignments: Vec<(usize, BoundExpr)>,
         /// Optional `WHERE` predicate bound against the same combined row.
         selection: Option<BoundExpr>,
@@ -1202,7 +1202,7 @@ struct InlineColumnConstraint {
 
 fn bind_column_def(c: ast::ColumnDef) -> Result<(ColumnDef, Vec<InlineColumnConstraint>)> {
     let name = normalize_ident(&c.name);
-    if name == "_row_id" || name == "_weight" {
+    if name == "_row_id" {
         return Err(Error::SqlPlan(format!(
             "column name '{name}' is reserved for fdb system columns"
         )));
@@ -1540,7 +1540,7 @@ fn bind_create_index(db: &Database, ci: ast::CreateIndex) -> Result<BoundStateme
     let mut col_names = Vec::with_capacity(ci.columns.len());
     for ic in &ci.columns {
         let cname = extract_index_column_name(ic)?;
-        if cname == "_row_id" || cname == "_weight" {
+        if cname == "_row_id" {
             return Err(Error::SqlPlan(format!(
                 "cannot create secondary index on system column '{cname}'"
             )));
@@ -1678,7 +1678,7 @@ fn bind_relation(
     if let Ok(table_id) = db.table_id(name) {
         let schema = db.table_schema(table_id)?;
         let user_col_count = schema.columns.len();
-        let mut columns = Vec::with_capacity(user_col_count + 2);
+        let mut columns = Vec::with_capacity(user_col_count + 1);
         for c in &schema.columns {
             columns.push(ScopeColumn {
                 name: c.name.clone(),
@@ -1690,12 +1690,6 @@ fn bind_relation(
         columns.push(ScopeColumn {
             name: "_row_id".to_string(),
             data_type: DataType::UInt64,
-            nullable: false,
-            is_system: true,
-        });
-        columns.push(ScopeColumn {
-            name: "_weight".to_string(),
-            data_type: DataType::Int64,
             nullable: false,
             is_system: true,
         });
@@ -2129,7 +2123,7 @@ fn bind_insert(db: &Database, ins: ast::Insert) -> Result<BoundInsert> {
         let mut mapping = vec![None; schema.columns.len()];
         for (src_pos, col_obj) in ins.columns.iter().enumerate() {
             let cname = normalize_object_name(col_obj)?;
-            if cname == "_row_id" || cname == "_weight" {
+            if cname == "_row_id" {
                 return Err(Error::SqlPlan(format!(
                     "cannot insert into system column '{cname}'"
                 )));
@@ -2348,7 +2342,7 @@ fn bind_on_conflict(
                         ));
                     }
                 };
-                if cname == "_row_id" || cname == "_weight" {
+                if cname == "_row_id" {
                     return Err(Error::SqlPlan(format!(
                         "cannot UPDATE system column '{cname}'"
                     )));
@@ -2410,7 +2404,7 @@ fn bind_update(db: &Database, upd: ast::Update) -> Result<BoundUpdate> {
                 ));
             }
         };
-        if cname == "_row_id" || cname == "_weight" {
+        if cname == "_row_id" {
             return Err(Error::SqlPlan(format!(
                 "cannot UPDATE system column '{cname}'"
             )));

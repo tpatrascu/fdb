@@ -1,11 +1,8 @@
 //! Tests for append-only in-page MVCC: Snapshot Isolation, dirty-read/non-repeatable-read
 //! prevention, First-Updater-Wins write-write conflicts, same-txn in-place updates,
-//! GC horizon vacuuming, and storage-native `diff_zset(from_ts, to_ts)`.
+//! and GC horizon vacuuming.
 
-use fdb::dbsp::AbelianGroup;
-use fdb::{
-    ColumnDef, DataType, Database, DbConfig, Error, OrdValue, Value, ZSet, values_to_tuple,
-};
+use fdb::{ColumnDef, DataType, Database, DbConfig, Error, Value};
 
 fn test_dir(name: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("fdb_test_{name}_{}", std::process::id()));
@@ -133,69 +130,6 @@ fn aborted_txn_cleans_up_immediately_and_unblocks_writers() {
 }
 
 #[test]
-fn storage_native_mvcc_diff_zset_and_self_cancellation() {
-    let dir = test_dir("mvcc_diff_zset");
-    let db = Database::open(&dir, DbConfig { sync_on_commit: false, ..Default::default() }).unwrap();
-    let tid = db
-        .create_table(
-            "events",
-            vec![
-                ColumnDef::new("k", DataType::VarChar, false),
-                ColumnDef::new("v", DataType::Int64, false),
-            ],
-        )
-        .unwrap();
-
-    // ts1: insert A=1, B=2
-    let mut t1 = db.begin_txn();
-    let ra = t1.insert(tid, vec![Value::VarChar("A".into()), Value::Int64(1)]).unwrap();
-    let rb = t1.insert(tid, vec![Value::VarChar("B".into()), Value::Int64(2)]).unwrap();
-    let ts1 = t1.commit().unwrap();
-
-    // ts2: update A: 1 -> 10, insert C=3
-    let mut t2 = db.begin_txn();
-    t2.update(tid, ra, &[(1, Value::Int64(10))]).unwrap();
-    let rc = t2.insert(tid, vec![Value::VarChar("C".into()), Value::Int64(3)]).unwrap();
-    let _ts2 = t2.commit().unwrap();
-
-    // ts3: delete B=2 AND delete C=3 (note C was created at ts2 and deleted at ts3!)
-    let mut t3 = db.begin_txn();
-    t3.delete(tid, rb).unwrap();
-    t3.delete(tid, rc).unwrap();
-    let ts3 = t3.commit().unwrap();
-
-    // Diff over (ts1, ts3]:
-    // - A=1 deleted (-1), A=10 inserted (+1)
-    // - B=2 deleted (-1)
-    // - C=3 was inserted at ts2 and deleted at ts3 -> SELF-CANCELS to 0!
-    let batches = db.diff_zset(tid, ts1, ts3, None, false).unwrap();
-    let mut net = ZSet::new();
-    for b in batches {
-        net.add_assign(&b.to_zset().unwrap());
-    }
-
-    assert_eq!(net.weight(&values_to_tuple(&[Value::VarChar("A".into()), Value::Int64(1)])), -1);
-    assert_eq!(net.weight(&values_to_tuple(&[Value::VarChar("A".into()), Value::Int64(10)])), 1);
-    assert_eq!(net.weight(&values_to_tuple(&[Value::VarChar("B".into()), Value::Int64(2)])), -1);
-    assert_eq!(net.weight(&values_to_tuple(&[Value::VarChar("C".into()), Value::Int64(3)])), 0);
-    assert_eq!(net.len(), 3);
-
-    // Verify Fundamental Theorem: snapshot(ts1) + diff(ts1, ts3) == snapshot(ts3)!
-    let mut snap1 = ZSet::new();
-    for b in db.snapshot_zset(tid, ts1, None, false).unwrap() {
-        snap1.add_assign(&b.to_zset().unwrap());
-    }
-    let mut snap3 = ZSet::new();
-    for b in db.snapshot_zset(tid, ts3, None, false).unwrap() {
-        snap3.add_assign(&b.to_zset().unwrap());
-    }
-    assert_eq!(snap1.add(&net), snap3);
-
-    let _ = OrdValue(Value::Int64(0));
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
 fn abort_follows_versions_moved_by_a_leaf_split() {
     let dir = test_dir("abort_split");
     let cfg = DbConfig {
@@ -219,7 +153,6 @@ fn abort_follows_versions_moved_by_a_leaf_split() {
     writer
         .update(tid, moved, &[(0, Value::Int64(1001))])
         .unwrap();
-    writer.add_weight(tid, moved, 3).unwrap();
     let mut splitter = db.begin_txn();
     committed.extend((180..400).map(|v| splitter.insert(tid, vec![Value::Int64(v)]).unwrap()));
     splitter.commit().unwrap();
@@ -228,7 +161,7 @@ fn abort_follows_versions_moved_by_a_leaf_split() {
     assert!(reader.get(tid, moved).unwrap().is_none());
     for (v, rid) in committed.into_iter().enumerate() {
         let row = reader.get(tid, rid).unwrap().unwrap();
-        assert_eq!((row.values, row.weight), (vec![Value::Int64(v as i64)], 1));
+        assert_eq!(row.values, vec![Value::Int64(v as i64)]);
     }
     drop(reader);
     drop(db);
@@ -270,7 +203,7 @@ fn failed_version_append_cannot_commit_a_deletion() {
     assert!(last_value < 8191, "the version chain never filled");
     let mut writer = db.begin_txn();
     assert!(matches!(
-        writer.add_weight(tid, rid, 5),
+        writer.update(tid, rid, &[(0, Value::Int64(last_value + 1))]),
         Err(Error::PageVersionChainFull { .. })
     ));
     assert!(matches!(writer.commit(), Err(Error::TxnNeedsAbort(_))));
@@ -333,7 +266,6 @@ fn vacuum_reclaims_versions_with_missing_transaction_statuses() {
             &table.schema,
             orphan_rid,
             missing,
-            1,
             &[Value::Int64(9)],
             &mut NoOverflowWriter,
         )

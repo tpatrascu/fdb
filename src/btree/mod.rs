@@ -35,7 +35,7 @@ use crate::page::pax_leaf::{PaxLayout, PaxLeafMut, PaxLeafRef, bitmap_get};
 use crate::page::varlen::{VarKind, overflow_threshold, read_overflow_page};
 use crate::page::{PageBuf, PageHeader, PageType, stamp_page_checksum};
 use crate::storage::buffer_pool::{BufferPool, PageWriteGuard};
-use crate::types::{Lsn, PageId, Row, RowId, TableId, TableSchema, TxnId, Value, Weight};
+use crate::types::{Lsn, PageId, Row, RowId, TableId, TableSchema, TxnId, Value};
 use crate::wal::record::WalRecord;
 
 /// Live in-memory handle for a table's clustered B+ tree.
@@ -191,24 +191,13 @@ pub struct UpdateOutcome {
     pub page_id: PageId,
     pub old_values: Vec<Value>,
     pub new_values: Vec<Value>,
-    pub weight: Weight,
     pub in_place: bool,
-    pub root_changed: bool,
-}
-
-#[derive(Debug, Clone)]
-pub struct WeightUpdateOutcome {
-    pub page_id: PageId,
-    pub values: Vec<Value>,
-    pub old_weight: Weight,
-    pub new_weight: Weight,
     pub root_changed: bool,
 }
 
 #[derive(Debug, Clone)]
 pub struct DeleteOutcome {
     pub old_values: Vec<Value>,
-    pub old_weight: Weight,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -562,12 +551,7 @@ pub(crate) fn point_get_with_sweeper(
                     unhinted_committed = true;
                 }
                 let values = leaf.read_row(&schema, s, projection, &ovf_reader)?;
-                let weight = leaf.weight_at(s);
-                out = Some(Row {
-                    row_id,
-                    values,
-                    weight,
-                });
+                out = Some(Row { row_id, values });
                 break;
             }
         }
@@ -750,14 +734,13 @@ fn row_has_overflow(page_size: usize, schema: &TableSchema, values: &[Value]) ->
     })
 }
 
-/// Insert a new row version `(row_id, weight, values)` under `txn_id`.
+/// Insert a new row version `(row_id, values)` under `txn_id`.
 /// Automatically performs vacuum/compaction or B+ tree leaf splitting when the target page is full.
 pub fn insert_row(
     bp: &BufferPool,
     txn_mgr: &TxnManager,
     table: &TableHandle,
     row_id: RowId,
-    weight: Weight,
     values: &[Value],
     txn_id: TxnId,
 ) -> Result<InsertOutcome> {
@@ -779,11 +762,11 @@ pub fn insert_row(
             let mut ovf = bp.overflow_store();
             let res = guard.with_mut(|b| -> Result<u16> {
                 let mut leaf = PaxLeafMut::open(b)?;
-                leaf.insert_row(&schema, row_id, txn_id, weight, values, &mut ovf)
+                leaf.insert_row(&schema, row_id, txn_id, values, &mut ovf)
             });
             match res {
                 Ok(slot) => {
-                    log_inserted_slot(bp, &mut guard, table.table_id, leaf_id, slot, row_id, weight, &schema, values, txn_id)?;
+                    log_inserted_slot(bp, &mut guard, table.table_id, leaf_id, slot, row_id, &schema, values, txn_id)?;
                     return Ok(InsertOutcome {
                         page_id: leaf_id,
                         slot,
@@ -800,7 +783,7 @@ pub fn insert_row(
 
     // Slow path: exclusive SMO lock for compaction and/or B+ tree leaf split.
     let _smo = table.smo_lock.write().unwrap();
-    insert_row_under_smo_write(bp, txn_mgr, table, &schema, row_id, weight, values, txn_id)
+    insert_row_under_smo_write(bp, txn_mgr, table, &schema, row_id, values, txn_id)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -811,7 +794,6 @@ fn log_inserted_slot(
     page_id: PageId,
     slot: u16,
     row_id: RowId,
-    weight: Weight,
     schema: &TableSchema,
     values: &[Value],
     txn_id: TxnId,
@@ -825,7 +807,6 @@ fn log_inserted_slot(
                 page_id,
                 slot,
                 row_id,
-                weight,
                 values: Vec::new(),
             },
         )?;
@@ -845,7 +826,6 @@ fn log_inserted_slot(
                 page_id,
                 slot,
                 row_id,
-                weight,
                 values: values.to_vec(),
             },
         )?;
@@ -861,7 +841,6 @@ fn insert_row_under_smo_write(
     table: &TableHandle,
     schema: &TableSchema,
     row_id: RowId,
-    weight: Weight,
     values: &[Value],
     txn_id: TxnId,
 ) -> Result<InsertOutcome> {
@@ -876,10 +855,10 @@ fn insert_row_under_smo_write(
             let mut ovf = bp.overflow_store();
             let direct = guard.with_mut(|b| -> Result<u16> {
                 let mut leaf = PaxLeafMut::open(b)?;
-                leaf.insert_row(schema, row_id, txn_id, weight, values, &mut ovf)
+                leaf.insert_row(schema, row_id, txn_id, values, &mut ovf)
             });
             if let Ok(slot) = direct {
-                log_inserted_slot(bp, &mut guard, table.table_id, leaf_id, slot, row_id, weight, schema, values, txn_id)?;
+                log_inserted_slot(bp, &mut guard, table.table_id, leaf_id, slot, row_id, schema, values, txn_id)?;
                 return Ok(InsertOutcome {
                     page_id: leaf_id,
                     slot,
@@ -950,10 +929,10 @@ fn insert_row_under_smo_write(
                 let mut ovf = bp.overflow_store();
                 let after_compact = guard.with_mut(|b| -> Result<u16> {
                     let mut leaf = PaxLeafMut::open(b)?;
-                    leaf.insert_row(schema, row_id, txn_id, weight, values, &mut ovf)
+                    leaf.insert_row(schema, row_id, txn_id, values, &mut ovf)
                 });
                 if let Ok(slot) = after_compact {
-                    log_inserted_slot(bp, &mut guard, table.table_id, leaf_id, slot, row_id, weight, schema, values, txn_id)?;
+                    log_inserted_slot(bp, &mut guard, table.table_id, leaf_id, slot, row_id, schema, values, txn_id)?;
                     return Ok(InsertOutcome {
                         page_id: leaf_id,
                         slot,
@@ -1117,13 +1096,13 @@ pub fn update_row(
         val.validate_for_column(&schema.columns[col_idx])?;
     }
 
-    let (old_values, new_values, weight) = {
+    let (old_values, new_values) = {
         let _smo = table.smo_lock.read().unwrap();
         let (leaf_id, _) = descend_to_leaf(bp, table, row_id)?;
         let mut guard = bp.fetch_write(leaf_id)?;
         let ovf_reader = bp.overflow_store();
 
-        let (found_slot, old_vals, old_w, same_txn) = {
+        let (found_slot, old_vals, same_txn) = {
             let leaf = PaxLeafRef::new(&guard)?;
             let mut matches = Vec::new();
             leaf.find_slots_for_row_id(row_id, &mut matches);
@@ -1134,8 +1113,7 @@ pub fn update_row(
                 let xmax = TxnId(leaf.xmaxs()[s]);
                 if txn_mgr.check_modifiable(row_id.0, xmin, xmax, snap)? {
                     let vals = leaf.read_row(&schema, s, None, &ovf_reader)?;
-                    let w = leaf.weight_at(s);
-                    target = Some((slot, vals, w, xmin == snap.own_txn_id && xmax.is_none()));
+                    target = Some((slot, vals, xmin == snap.own_txn_id && xmax.is_none()));
                     break;
                 }
             }
@@ -1175,7 +1153,6 @@ pub fn update_row(
                     page_id: leaf_id,
                     old_values: old_vals.clone(),
                     new_values: new_vals,
-                    weight: old_w,
                     in_place: true,
                     root_changed: false,
                 }));
@@ -1204,7 +1181,7 @@ pub fn update_row(
         let mut ovf_writer = bp.overflow_store();
         let same_page_ins = guard.with_mut(|b| -> Result<u16> {
             let mut leaf = PaxLeafMut::open(b)?;
-            leaf.insert_row(&schema, row_id, snap.own_txn_id, old_w, &new_vals, &mut ovf_writer)
+            leaf.insert_row(&schema, row_id, snap.own_txn_id, &new_vals, &mut ovf_writer)
         });
         if let Ok(new_slot) = same_page_ins {
             log_inserted_slot(
@@ -1214,7 +1191,6 @@ pub fn update_row(
                 leaf_id,
                 new_slot,
                 row_id,
-                old_w,
                 &schema,
                 &new_vals,
                 snap.own_txn_id,
@@ -1223,178 +1199,21 @@ pub fn update_row(
                 page_id: leaf_id,
                 old_values: old_vals,
                 new_values: new_vals,
-                weight: old_w,
                 in_place: false,
                 root_changed: false,
             }));
         }
 
-        (old_vals, new_vals, old_w)
+        (old_vals, new_vals)
     };
 
     // Slow path: leaf was full -> insert new MVCC version via compaction/split.
-    let ins = insert_row(bp, txn_mgr, table, row_id, weight, &new_values, snap.own_txn_id)?;
+    let ins = insert_row(bp, txn_mgr, table, row_id, &new_values, snap.own_txn_id)?;
     Ok(Some(UpdateOutcome {
         page_id: ins.page_id,
         old_values,
         new_values,
-        weight,
         in_place: false,
-        root_changed: ins.root_changed,
-    }))
-}
-
-/// Adjust a row's DBSP Z-set multiplicity weight by `delta_w`.
-/// If `old_weight + delta_w == 0`, the row is automatically deleted (zero-weight elimination).
-pub fn add_weight(
-    bp: &BufferPool,
-    txn_mgr: &TxnManager,
-    table: &TableHandle,
-    row_id: RowId,
-    delta_w: Weight,
-    snap: &Snapshot,
-) -> Result<Option<WeightUpdateOutcome>> {
-    let schema = table.schema_snapshot();
-    if delta_w == 0 {
-        return Ok(None);
-    }
-
-    let (values, old_weight, new_weight) = {
-        let _smo = table.smo_lock.read().unwrap();
-        let (leaf_id, _) = descend_to_leaf(bp, table, row_id)?;
-        let mut guard = bp.fetch_write(leaf_id)?;
-        let ovf_reader = bp.overflow_store();
-
-        let (found_slot, vals, old_w, same_txn) = {
-            let leaf = PaxLeafRef::new(&guard)?;
-            let mut matches = Vec::new();
-            leaf.find_slots_for_row_id(row_id, &mut matches);
-            let mut target = None;
-            for slot in matches {
-                let s = slot as usize;
-                let xmin = TxnId(leaf.xmins()[s]);
-                let xmax = TxnId(leaf.xmaxs()[s]);
-                if txn_mgr.check_modifiable(row_id.0, xmin, xmax, snap)? {
-                    let vals = leaf.read_row(&schema, s, None, &ovf_reader)?;
-                    let w = leaf.weight_at(s);
-                    target = Some((slot, vals, w, xmin == snap.own_txn_id && xmax.is_none()));
-                    break;
-                }
-            }
-            match target {
-                Some(t) => t,
-                None => return Ok(None),
-            }
-        };
-
-        let new_w = old_w + delta_w;
-
-        // Case 1: Net weight becomes 0 -> mark slot deleted (zero-weight elimination!).
-        if new_w == 0 {
-            guard.with_mut(|b| -> Result<()> {
-                let mut leaf = PaxLeafMut::open(b)?;
-                leaf.mark_deleted(found_slot, snap.own_txn_id);
-                Ok(())
-            })?;
-            let lsn = bp.wal().append(
-                snap.own_txn_id,
-                WalRecord::MarkDeleted {
-                    table_id: table.table_id,
-                    page_id: leaf_id,
-                    slot: found_slot,
-                    xmax: snap.own_txn_id,
-                },
-            )?;
-            guard.set_lsn(lsn);
-            return Ok(Some(WeightUpdateOutcome {
-                page_id: leaf_id,
-                values: vals,
-                old_weight: old_w,
-                new_weight: 0,
-                root_changed: false,
-            }));
-        }
-
-        // Case 2: Same-txn in-place weight update!
-        if same_txn {
-            guard.with_mut(|b| -> Result<()> {
-                let mut leaf = PaxLeafMut::open(b)?;
-                leaf.set_weight(found_slot, new_w);
-                Ok(())
-            })?;
-            let lsn = bp.wal().append(
-                snap.own_txn_id,
-                WalRecord::UpdateWeight {
-                    table_id: table.table_id,
-                    page_id: leaf_id,
-                    slot: found_slot,
-                    old_weight: old_w,
-                    new_weight: new_w,
-                },
-            )?;
-            guard.set_lsn(lsn);
-            return Ok(Some(WeightUpdateOutcome {
-                page_id: leaf_id,
-                values: vals,
-                old_weight: old_w,
-                new_weight: new_w,
-                root_changed: false,
-            }));
-        }
-
-        // Case 3: Cross-txn MVCC weight update -> mark old deleted, insert new version with `new_w`.
-        guard.with_mut(|b| -> Result<()> {
-            let mut leaf = PaxLeafMut::open(b)?;
-            leaf.mark_deleted(found_slot, snap.own_txn_id);
-            Ok(())
-        })?;
-        let del_lsn = bp.wal().append(
-            snap.own_txn_id,
-            WalRecord::MarkDeleted {
-                table_id: table.table_id,
-                page_id: leaf_id,
-                slot: found_slot,
-                xmax: snap.own_txn_id,
-            },
-        )?;
-        guard.set_lsn(del_lsn);
-
-        let mut ovf_writer = bp.overflow_store();
-        let same_page = guard.with_mut(|b| -> Result<u16> {
-            let mut leaf = PaxLeafMut::open(b)?;
-            leaf.insert_row(&schema, row_id, snap.own_txn_id, new_w, &vals, &mut ovf_writer)
-        });
-        if let Ok(new_slot) = same_page {
-            log_inserted_slot(
-                bp,
-                &mut guard,
-                table.table_id,
-                leaf_id,
-                new_slot,
-                row_id,
-                new_w,
-                &schema,
-                &vals,
-                snap.own_txn_id,
-            )?;
-            return Ok(Some(WeightUpdateOutcome {
-                page_id: leaf_id,
-                values: vals,
-                old_weight: old_w,
-                new_weight: new_w,
-                root_changed: false,
-            }));
-        }
-
-        (vals, old_w, new_w)
-    };
-
-    let ins = insert_row(bp, txn_mgr, table, row_id, new_weight, &values, snap.own_txn_id)?;
-    Ok(Some(WeightUpdateOutcome {
-        page_id: ins.page_id,
-        values,
-        old_weight,
-        new_weight,
         root_changed: ins.root_changed,
     }))
 }
@@ -1413,7 +1232,7 @@ pub fn delete_row(
     let mut guard = bp.fetch_write(leaf_id)?;
     let ovf_reader = bp.overflow_store();
 
-    let (found_slot, old_vals, old_w) = {
+    let (found_slot, old_vals) = {
         let leaf = PaxLeafRef::new(&guard)?;
         let mut matches = Vec::new();
         leaf.find_slots_for_row_id(row_id, &mut matches);
@@ -1424,8 +1243,7 @@ pub fn delete_row(
             let xmax = TxnId(leaf.xmaxs()[s]);
             if txn_mgr.check_modifiable(row_id.0, xmin, xmax, snap)? {
                 let vals = leaf.read_row(&schema, s, None, &ovf_reader)?;
-                let w = leaf.weight_at(s);
-                target = Some((slot, vals, w));
+                target = Some((slot, vals));
                 break;
             }
         }
@@ -1453,7 +1271,6 @@ pub fn delete_row(
 
     Ok(Some(DeleteOutcome {
         old_values: old_vals,
-        old_weight: old_w,
     }))
 }
 
@@ -1799,7 +1616,6 @@ mod tests {
                 &schema,
                 bound,
                 snapshot.own_txn_id,
-                1,
                 &[Value::Int64(7)],
                 &mut NoOverflowWriter,
             )
@@ -1846,7 +1662,6 @@ mod tests {
                     &schema,
                     RowId(1),
                     snapshot.own_txn_id,
-                    1,
                     &[Value::Int64(7)],
                     &mut NoOverflowWriter,
                 )
@@ -1927,7 +1742,6 @@ mod tests {
                 &manager,
                 &table,
                 rid,
-                1,
                 &[Value::Int64(i), Value::VarChar(format!("small-{i}"))],
                 snap1.own_txn_id,
             )
@@ -1953,7 +1767,6 @@ mod tests {
                 &manager,
                 &table,
                 rid,
-                1,
                 &[Value::Int64(10 + i as i64), Value::VarChar(big_val.clone())],
                 snap2.own_txn_id,
             )
@@ -2016,7 +1829,6 @@ mod tests {
                 &manager,
                 &table,
                 rid,
-                1,
                 &[
                     Value::Int64(1000 + inserted as i64),
                     Value::VarChar(wide_val.clone()),

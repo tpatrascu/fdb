@@ -337,6 +337,22 @@ impl WalManager {
         self.buffer_record(txn_id, record).0
     }
 
+    /// Atomically buffer a sequence of records under one `append_buf` acquisition and return
+    /// the last assigned `Lsn` (or `Lsn::ZERO` if `records` is empty).
+    pub(crate) fn append_batch_buffered(&self, txn_id: TxnId, records: &[WalRecord]) -> Lsn {
+        self.buffer_records(txn_id, records).0
+    }
+
+    /// Atomically append a sequence of records under one `append_buf` acquisition (with optional
+    /// write-only auto-spill), returning the last assigned `Lsn`.
+    pub fn append_batch(&self, txn_id: TxnId, records: &[WalRecord]) -> Result<Lsn> {
+        let (lsn, auto_flush_target) = self.buffer_records(txn_id, records);
+        if let Some(target) = auto_flush_target {
+            self.flush_write_only(target)?;
+        }
+        Ok(lsn)
+    }
+
     fn buffer_record(&self, txn_id: TxnId, record: WalRecord) -> (Lsn, Option<Lsn>) {
         let mut app = self.append_buf.lock().unwrap();
         let lsn = Lsn(app.next_lsn);
@@ -349,6 +365,28 @@ impl WalManager {
         let threshold = self.group_commit.auto_flush_bytes.max(4096);
         let target = (app.pending.len() >= threshold).then_some(lsn);
         (lsn, target)
+    }
+
+    fn buffer_records(&self, txn_id: TxnId, records: &[WalRecord]) -> (Lsn, Option<Lsn>) {
+        if records.is_empty() {
+            return (Lsn::ZERO, None);
+        }
+        let mut app = self.append_buf.lock().unwrap();
+        let mut last_lsn = Lsn::ZERO;
+        for record in records {
+            let lsn = Lsn(app.next_lsn);
+            app.next_lsn += 1;
+            encode_wal_frame(lsn, txn_id, record, &mut app.pending);
+            if matches!(record, WalRecord::TxnCommit { .. }) {
+                app.pending_commits += 1;
+            }
+            last_lsn = lsn;
+        }
+        self.records_appended
+            .fetch_add(records.len() as u64, Ordering::Relaxed);
+        let threshold = self.group_commit.auto_flush_bytes.max(4096);
+        let target = (app.pending.len() >= threshold).then_some(last_lsn);
+        (last_lsn, target)
     }
 
     /// Ensure all records up to and including `target` are written (and fsynced if enabled).
@@ -1012,6 +1050,7 @@ mod tests {
                 checkpoint_lsn: Lsn(old.0 + 1),
                 next_txn_id: TxnId(2),
                 next_commit_ts: 1,
+                cdc_flushed_commit_ts: 0,
                 committed_txns: vec![],
                 aborted_txns: vec![TxnId(1)],
             };

@@ -413,11 +413,10 @@ fn cmd_page(db_dir: &Path, page_id: PageId) -> fdb::Result<()> {
             let leaf = PaxLeafRef::new(&buf)?;
             println!("┌──────────────────────────────────────────────────────────┐");
             println!(
-                "│ PAX Leaf: N={:<5} occupied={:<5} cols={:<3} weights_off={:<5} │",
+                "│ PAX Leaf: N={:<5} occupied={:<5} cols={:<3}                  │",
                 leaf.slot_capacity(),
                 leaf.occupied_count(),
                 leaf.num_columns(),
-                leaf.weights_offset()
             );
             println!(
                 "│ Fence: [{}, {}) | prev={} next={}  │",
@@ -498,12 +497,11 @@ fn cmd_page(db_dir: &Path, page_id: PageId) -> fdb::Result<()> {
                     let rid = leaf.row_ids()[s];
                     let xmin = leaf.xmins()[s];
                     let xmax = leaf.xmaxs()[s];
-                    let w = leaf.weight_at(s);
                     let vals = leaf
                         .read_row(schema, s, None, &NoOverflowReader)
                         .map(|v| format!("{v:?}"))
                         .unwrap_or_else(|_| "<contains overflow>".into());
-                    println!("  slot[{s}]: row_id={rid} xmin={xmin} xmax={xmax} w={w} => {vals}");
+                    println!("  slot[{s}]: row_id={rid} xmin={xmin} xmax={xmax} => {vals}");
                     shown += 1;
                     if shown >= 10 {
                         break;

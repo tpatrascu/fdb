@@ -43,7 +43,6 @@ pub struct ColInfo {
 pub enum TableColRef {
     User(usize),
     RowId,
-    Weight,
 }
 
 impl fmt::Display for TableColRef {
@@ -51,7 +50,6 @@ impl fmt::Display for TableColRef {
         match self {
             TableColRef::User(i) => write!(f, "u{i}"),
             TableColRef::RowId => write!(f, "_row_id"),
-            TableColRef::Weight => write!(f, "_weight"),
         }
     }
 }

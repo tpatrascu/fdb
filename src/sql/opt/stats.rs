@@ -151,7 +151,14 @@ pub fn compute_meta(graph: &PlanGraph, provider: &dyn TableStatsProvider) -> Res
                     est_rows,
                     est_row_bytes: row_bytes,
                 };
-                dbsp_compat[idx] = DbspCompat::Linear;
+                dbsp_compat[idx] = if cols
+                    .iter()
+                    .any(|(tcr, _)| matches!(tcr, TableColRef::RowId))
+                {
+                    DbspCompat::BatchOnly("_row_id is not supported in materialized views".into())
+                } else {
+                    DbspCompat::Linear
+                };
             }
             RelNode::ViewScan { .. } => {
                 stats[idx] = PlanStats {
@@ -853,8 +860,16 @@ mod tests {
                 (TableColRef::User(0), a_pk),
                 (TableColRef::User(1), a_uniq),
                 (TableColRef::User(2), a_null_uniq),
-                (TableColRef::RowId, a_rid),
             ],
+            row_id_range: None,
+            pushed_filters: vec![],
+            index_hint: None,
+        });
+        let scan_a_rid = g.add_node(RelNode::Scan {
+            table_id: TableId(1),
+            table_name: "a".into(),
+            schema_version: 1,
+            cols: vec![(TableColRef::User(0), a_pk), (TableColRef::RowId, a_rid)],
             row_id_range: None,
             pushed_filters: vec![],
             index_hint: None,
@@ -1018,13 +1033,20 @@ mod tests {
 
         let meta_agg = meta_for(&mut g, agg);
 
-        // Scan unique keys: `_row_id`, `a_pk`, `a_uniq` — NOT nullable `a_null_uniq`!
+        // Scan unique keys: `a_pk`, `a_uniq` — NOT nullable `a_null_uniq`!
         let a_uks = &meta_agg.unique_keys[scan_a.0 as usize];
-        assert!(a_uks.contains(&vec![a_rid]));
         assert!(a_uks.contains(&vec![a_pk]));
         assert!(a_uks.contains(&vec![a_uniq]));
         assert!(!a_uks.contains(&vec![a_null_uniq]));
         assert_eq!(meta_agg.dbsp_compat[scan_a.0 as usize], DbspCompat::Linear);
+
+        // Scan projecting `_row_id`: unique key includes `_row_id`, but BatchOnly for DBSP.
+        let meta_rid = meta_for(&mut g, scan_a_rid);
+        assert!(meta_rid.unique_keys[scan_a_rid.0 as usize].contains(&vec![a_rid]));
+        assert!(matches!(
+            meta_rid.dbsp_compat[scan_a_rid.0 as usize],
+            DbspCompat::BatchOnly(_)
+        ));
 
         // Filter preserves unique keys & Linear
         assert_eq!(meta_agg.unique_keys[filt_a.0 as usize], *a_uks);

@@ -1473,7 +1473,6 @@ pub struct IndexNestedLoopJoinOp {
     probe_exprs: Vec<VecExpr>,
     right_projection: Vec<usize>,
     right_include_row_id: bool,
-    right_include_weight: bool,
     right_compact_schema: SchemaRef,
     right_widen_exprs: Vec<VecExpr>,
     right_output_types: Vec<DataType>,
@@ -1557,7 +1556,6 @@ impl IndexNestedLoopJoinOp {
         probe_exprs: Vec<VecExpr>,
         right_projection: Vec<usize>,
         right_include_row_id: bool,
-        right_include_weight: bool,
         right_compact_schema: SchemaRef,
         right_widen_exprs: Vec<VecExpr>,
         right_output_types: Vec<DataType>,
@@ -1575,7 +1573,6 @@ impl IndexNestedLoopJoinOp {
             probe_exprs,
             right_projection,
             right_include_row_id,
-            right_include_weight,
             right_compact_schema,
             right_widen_exprs,
             right_output_types,
@@ -1991,15 +1988,10 @@ impl VectorizedOp for IndexNestedLoopJoinOp {
                         return Ok(false);
                     }
                     let mut compact = Vec::with_capacity(
-                        usize::from(self.right_include_row_id)
-                            + usize::from(self.right_include_weight)
-                            + row.values.len(),
+                        usize::from(self.right_include_row_id) + row.values.len(),
                     );
                     if self.right_include_row_id {
                         compact.push(Value::UInt64(row.row_id.0));
-                    }
-                    if self.right_include_weight {
-                        compact.push(Value::Int64(row.weight));
                     }
                     compact.extend(row.values);
                     cand_l.push(l_idx_u32);
@@ -2743,7 +2735,6 @@ mod tests {
                         lk.clone(),
                         vec![0],
                         false,
-                        false,
                         Arc::clone(&r_schema_non_null),
                         vec![VecExpr::from_bound(&BoundExpr::ColumnRef {
                             index: 0,
@@ -3461,7 +3452,6 @@ mod tests {
                 lk.clone(),
                 vec![0, 1],
                 false,
-                false,
                 Arc::clone(&r_schema),
                 widen_exprs.clone(),
                 vec![DataType::Int64, DataType::Int64],
@@ -4022,7 +4012,6 @@ mod tests {
             vec![col0.clone()],
             vec![0],
             false,
-            false,
             Arc::clone(&schema),
             vec![col0],
             vec![DataType::Int64],
@@ -4270,7 +4259,6 @@ mod tests {
             vec![col0.clone()],
             vec![0],
             false,
-            false,
             Arc::clone(&schema),
             vec![col0.clone()],
             vec![DataType::Int64],
@@ -4297,7 +4285,6 @@ mod tests {
             vec![],
             vec![],
             vec![0],
-            false,
             false,
             Arc::clone(&schema),
             vec![col0.clone()],
@@ -4326,7 +4313,6 @@ mod tests {
             vec![col0.clone()],
             vec![0],
             false,
-            false,
             Arc::clone(&schema),
             vec![col0.clone()],
             vec![DataType::Int64],
@@ -4353,7 +4339,6 @@ mod tests {
             vec![DataType::Int64],
             vec![col0.clone()],
             vec![0],
-            false,
             false,
             Arc::clone(&schema),
             vec![col0],
@@ -5553,7 +5538,6 @@ mod tests {
                 vec![DataType::Int64],
                 probe_exprs.clone(),
                 vec![0, 1, 2],
-                false,
                 false,
                 Arc::clone(&r_compact_schema),
                 widen_exprs.clone(),

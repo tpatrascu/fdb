@@ -134,8 +134,9 @@ fn concurrent_htap_oltp_writers_arrow_scans_and_dbsp_view() {
 
     // Verify Fundamental DBSP Theorem: live concurrent view == exact full snapshot recomputation!
     let mut expected: BTreeMap<RowTuple, (i64, i64)> = BTreeMap::new();
-    let ts = db.latest_commit_ts();
-    for batch in db.snapshot_zset(tid, ts, None, false).unwrap() {
+    let snap_txn = db.begin_txn();
+    for b in snap_txn.scan_all_arrow(tid, None).unwrap() {
+        let batch = fdb::ArrowZSetBatch::from_unweighted(b.into_record_batch());
         let z = batch.to_zset().unwrap();
         for (row, w) in z.iter() {
             let key = vec![row[0].clone()];
@@ -146,6 +147,7 @@ fn concurrent_htap_oltp_writers_arrow_scans_and_dbsp_view() {
             }
         }
     }
+    drop(snap_txn);
     let expected_aggs: BTreeMap<RowTuple, Vec<AggValue>> = expected
         .into_iter()
         .filter(|(_, (cnt, _))| *cnt > 0)
@@ -171,7 +173,7 @@ fn concurrent_htap_oltp_writers_arrow_scans_and_dbsp_view() {
     let db2 = Database::open(&dir, cfg).unwrap();
     let txn = db2.begin_txn();
     let batches = txn
-        .scan_arrow(tid, RowId(0)..RowId(u64::MAX), Some(&[1]), false, false)
+        .scan_arrow(tid, RowId(0)..RowId(u64::MAX), Some(&[1]), false)
         .unwrap();
     let agg = aggregate_i64_batches(&batches, 0, None).unwrap();
     assert_eq!(agg.count as i64, expected_total_rows);
@@ -735,7 +737,6 @@ fn continuous_chunked_scans_and_parallel_morsels_do_not_starve_splits_or_miss_ro
                             RowId(0)..RowId(u64::MAX),
                             Some(&[0]),
                             true,
-                            false,
                             |batch| {
                                 // Simulate downstream work while `smo_lock` is released.
                                 thread::sleep(Duration::from_micros(200));
@@ -790,7 +791,7 @@ fn continuous_chunked_scans_and_parallel_morsels_do_not_starve_splits_or_miss_ro
                                 let reader = Arc::clone(&reader);
                                 inner.spawn(move || {
                                     let batches = reader
-                                        .scan_arrow(tid, morsel, Some(&[0]), true, false)
+                                        .scan_arrow(tid, morsel, Some(&[0]), true)
                                         .unwrap();
                                     let mut rids = Vec::new();
                                     let mut sum = 0i64;

@@ -408,7 +408,7 @@ fn run_suite_for_page_size(dir: &PathBuf, page_size: usize, num_rows: usize) -> 
     let rec_info = recovered.last_recovery().unwrap();
     let txn = recovered.begin_txn();
     let total_after = txn
-        .scan_arrow(tid, RowId(0)..RowId(u64::MAX), Some(&[0]), false, false)?
+        .scan_arrow(tid, RowId(0)..RowId(u64::MAX), Some(&[0]), false)?
         .iter()
         .map(|b| b.visible_count())
         .sum::<usize>();

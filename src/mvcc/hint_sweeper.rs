@@ -640,7 +640,6 @@ mod tests {
                         &schema,
                         RowId(1),
                         txn.own_txn_id,
-                        1,
                         &[Value::Int64(7)],
                         &mut NoOverflowWriter,
                     )
@@ -740,7 +739,6 @@ mod tests {
                         &schema,
                         RowId(1),
                         txn.own_txn_id,
-                        1,
                         &[Value::Int64(7)],
                         &mut NoOverflowWriter,
                     )

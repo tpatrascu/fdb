@@ -302,6 +302,12 @@ impl ArrowZSetBatch {
         Ok(Self { batch, weights })
     }
 
+    /// Wrap a relational `RecordBatch` with implicit `+1` Z-set weight per row.
+    pub fn from_unweighted(batch: RecordBatch) -> Self {
+        let weights = Int64Array::from(vec![1i64; batch.num_rows()]);
+        Self { batch, weights }
+    }
+
     #[inline]
     pub fn num_rows(&self) -> usize {
         self.batch.num_rows()
@@ -422,7 +428,7 @@ impl ArrowZSetBatch {
         schema: &TableSchema,
         rows: &[(Vec<Value>, Weight)],
     ) -> Result<Self> {
-        let arrow_schema = schema.to_arrow_schema(None, false, false);
+        let arrow_schema = schema.to_arrow_schema(None, false);
         if rows.is_empty() {
             return Ok(Self {
                 batch: RecordBatch::new_empty(arrow_schema),

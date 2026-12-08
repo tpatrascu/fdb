@@ -1,5 +1,5 @@
 //! Apache Arrow vectorized scans and compute over PAX leaf pages,
-//! universal columnar `ExecBatch` primitives, and storage-native MVCC `diff_zset` extraction.
+//! and universal columnar `ExecBatch` primitives.
 
 pub mod batch;
 pub mod pipeline;
@@ -16,7 +16,7 @@ use arrow_array::types::ByteViewType;
 use arrow_array::{
     Array, ArrayRef, BinaryViewArray, BooleanArray, Float32Array, Float64Array,
     GenericByteViewArray, Int32Array, Int64Array, RecordBatch, RecordBatchOptions, StringViewArray,
-    TimestampMicrosecondArray, UInt16Array, UInt32Array, UInt64Array,
+    TimestampMicrosecondArray, UInt16Array, UInt64Array,
 };
 use arrow_buffer::{BooleanBuffer, Buffer, NullBuffer, ScalarBuffer};
 use arrow_ord::cmp;
@@ -35,7 +35,6 @@ pub use pipeline::{
 pub use vec_expr::{ColumnarValue, VecExpr};
 
 use crate::btree::{TableHandle, descend_to_leaf};
-use crate::dbsp::zset::ArrowZSetBatch;
 use crate::error::{Error, Result};
 use crate::mvcc::hint_sweeper::HintSweeper;
 use crate::mvcc::txn::{HistoryRead, Snapshot, TxnManager};
@@ -448,25 +447,6 @@ fn extract_selected_rows(
     compact_byte_view_columns(extracted)
 }
 
-fn extract_selected_rows_u32(raw_batch: &RecordBatch, slots: Vec<u32>) -> Result<RecordBatch> {
-    validate_pax_projection_types(raw_batch)?;
-    let selected = slots.len();
-    if selected == 0 {
-        return Ok(RecordBatch::new_empty(raw_batch.schema()));
-    }
-    if raw_batch.num_columns() == 0 {
-        let options = RecordBatchOptions::new().with_row_count(Some(selected));
-        return Ok(RecordBatch::try_new_with_options(
-            raw_batch.schema(),
-            Vec::new(),
-            &options,
-        )?);
-    }
-    let indices = UInt32Array::from(slots);
-    let taken = take::take_record_batch(raw_batch, &indices)?;
-    compact_byte_view_columns(taken)
-}
-
 pub(crate) enum PaxCursorTable<'a> {
     Borrowed(&'a TableHandle),
     Shared(Arc<TableHandle>),
@@ -481,8 +461,8 @@ impl AsRef<TableHandle> for PaxCursorTable<'_> {
     }
 }
 
-/// Lifetime-free fence-key PAX leaf-chunk traversal state shared by [`PaxLeafChunks`],
-/// [`PaxRangeCursor`], and [`OwnedPaxCursor`].
+/// Lifetime-free fence-key PAX leaf-chunk traversal state shared by [`PaxRangeCursor`]
+/// and [`OwnedPaxCursor`].
 struct PaxLeafChunkState {
     range: Range<RowId>,
     next_cursor: RowId,
@@ -575,47 +555,6 @@ impl PaxLeafChunkState {
     }
 }
 
-/// Shared physical traversal wrapper holding borrowed handles and MVCC history retention
-/// for historical Z-set deltas.
-struct PaxLeafChunks<'a> {
-    bp: &'a BufferPool,
-    table: PaxCursorTable<'a>,
-    state: PaxLeafChunkState,
-    history: Option<HistoryRead<'a>>,
-}
-
-impl<'a> PaxLeafChunks<'a> {
-    fn new(
-        bp: &'a BufferPool,
-        table: PaxCursorTable<'a>,
-        range: Range<RowId>,
-        chunk_leaves: usize,
-        history: Option<(&'a TxnManager, u64)>,
-    ) -> Self {
-        let state = PaxLeafChunkState::new(range, chunk_leaves);
-        let history = history
-            .filter(|_| !state.exhausted)
-            .map(|(txn_mgr, read_ts)| {
-                let _smo = table.as_ref().smo_lock.read().unwrap();
-                txn_mgr.retain_history(read_ts)
-            });
-        Self {
-            bp,
-            table,
-            state,
-            history,
-        }
-    }
-
-    fn next_leaf(&mut self) -> Result<Option<(PageId, Buffer)>> {
-        let leaf = self.state.next_leaf(self.bp, self.table.as_ref())?;
-        if leaf.is_none() {
-            self.history = None;
-        }
-        Ok(leaf)
-    }
-}
-
 /// Lifetime-free core PAX visibility-extraction and coalescing state machine shared by both
 /// [`PaxRangeCursor`] (borrowed handle API) and [`OwnedPaxCursor`] (`'static + Send` pipeline API).
 struct PaxCursorCore {
@@ -623,7 +562,6 @@ struct PaxCursorCore {
     schema: TableSchema,
     projection: Option<Vec<usize>>,
     include_row_id: bool,
-    include_weight: bool,
     finished: bool,
     failed: bool,
     occupancy: Option<(u64, u64, u64)>,
@@ -638,11 +576,9 @@ impl PaxCursorCore {
         range: Range<RowId>,
         projection: Option<&[usize]>,
         include_row_id: bool,
-        include_weight: bool,
         config: PaxScanConfig,
     ) -> Self {
-        let arrow_schema: SchemaRef =
-            schema.to_arrow_schema(projection, include_row_id, include_weight);
+        let arrow_schema: SchemaRef = schema.to_arrow_schema(projection, include_row_id);
         let occupancy = (range.start <= RowId(1) && range.end == RowId(u64::MAX))
             .then(|| (table.smo_epoch(), 0, 0));
         Self {
@@ -650,7 +586,6 @@ impl PaxCursorCore {
             schema,
             projection: projection.map(|p| p.to_vec()),
             include_row_id,
-            include_weight,
             finished: false,
             failed: false,
             occupancy,
@@ -693,7 +628,6 @@ impl PaxCursorCore {
                         &self.schema,
                         self.projection.as_deref(),
                         self.include_row_id,
-                        self.include_weight,
                         &ovf_reader,
                         |slot| {
                             if needs_range_trim {
@@ -800,7 +734,6 @@ impl<'a> PaxRangeCursor<'a> {
         range: Range<RowId>,
         projection: Option<&[usize]>,
         include_row_id: bool,
-        include_weight: bool,
         snap: &'a Snapshot,
         config: PaxScanConfig,
     ) -> Self {
@@ -812,7 +745,6 @@ impl<'a> PaxRangeCursor<'a> {
             range,
             projection,
             include_row_id,
-            include_weight,
             snap,
             None,
             config,
@@ -828,7 +760,6 @@ impl<'a> PaxRangeCursor<'a> {
         range: Range<RowId>,
         projection: Option<&[usize]>,
         include_row_id: bool,
-        include_weight: bool,
         snap: &'a Snapshot,
         hint_sweeper: Option<&'a HintSweeper>,
         config: PaxScanConfig,
@@ -839,7 +770,6 @@ impl<'a> PaxRangeCursor<'a> {
             range,
             projection,
             include_row_id,
-            include_weight,
             config,
         );
         let history = (snap.own_txn_id.is_none() && !core.chunks.exhausted).then(|| {
@@ -909,18 +839,9 @@ impl OwnedPaxCursor {
         range: Range<RowId>,
         projection: Option<&[usize]>,
         include_row_id: bool,
-        include_weight: bool,
         config: PaxScanConfig,
     ) -> Self {
-        let core = PaxCursorCore::new(
-            &table,
-            schema,
-            range,
-            projection,
-            include_row_id,
-            include_weight,
-            config,
-        );
+        let core = PaxCursorCore::new(&table, schema, range, projection, include_row_id, config);
         Self { table, core }
     }
 
@@ -946,7 +867,6 @@ pub fn scan_arrow_batches(
     range: Range<RowId>,
     projection: Option<&[usize]>,
     include_row_id: bool,
-    include_weight: bool,
     snap: &Snapshot,
 ) -> Result<Vec<ArrowPaxBatch>> {
     scan_arrow_batches_with_sweeper(
@@ -956,7 +876,6 @@ pub fn scan_arrow_batches(
         range,
         projection,
         include_row_id,
-        include_weight,
         snap,
         None,
         PaxScanConfig::default(),
@@ -971,7 +890,6 @@ pub(crate) fn scan_arrow_batches_with_sweeper(
     range: Range<RowId>,
     projection: Option<&[usize]>,
     include_row_id: bool,
-    include_weight: bool,
     snap: &Snapshot,
     hint_sweeper: Option<&HintSweeper>,
     config: PaxScanConfig,
@@ -984,7 +902,6 @@ pub(crate) fn scan_arrow_batches_with_sweeper(
         range,
         projection,
         include_row_id,
-        include_weight,
         snap,
         hint_sweeper,
         config,
@@ -1006,7 +923,6 @@ pub fn scan_arrow_batches_streaming(
     range: Range<RowId>,
     projection: Option<&[usize]>,
     include_row_id: bool,
-    include_weight: bool,
     snap: &Snapshot,
     on_batch: impl FnMut(ArrowPaxBatch) -> Result<bool>,
 ) -> Result<()> {
@@ -1017,7 +933,6 @@ pub fn scan_arrow_batches_streaming(
         range,
         projection,
         include_row_id,
-        include_weight,
         snap,
         None,
         PaxScanConfig::default(),
@@ -1034,7 +949,6 @@ pub(crate) fn scan_arrow_batches_streaming_with_sweeper(
     range: Range<RowId>,
     projection: Option<&[usize]>,
     include_row_id: bool,
-    include_weight: bool,
     snap: &Snapshot,
     hint_sweeper: Option<&HintSweeper>,
     config: PaxScanConfig,
@@ -1052,7 +966,6 @@ pub(crate) fn scan_arrow_batches_streaming_with_sweeper(
         range,
         projection,
         include_row_id,
-        include_weight,
         snap,
         hint_sweeper,
         config,
@@ -1070,77 +983,6 @@ pub(crate) fn scan_arrow_batches_streaming_with_sweeper(
         }
     }
     Ok(())
-}
-
-/// Extract columnar storage-native DBSP deltas over `(from_ts, to_ts]`
-/// using the default leaf chunk size.
-pub fn diff_zset_batches(
-    bp: &BufferPool,
-    txn_mgr: &TxnManager,
-    table: &TableHandle,
-    from_ts: u64,
-    to_ts: u64,
-    projection: Option<&[usize]>,
-    include_row_id: bool,
-) -> Result<Vec<ArrowZSetBatch>> {
-    diff_zset_batches_with_chunk_size(
-        bp,
-        txn_mgr,
-        table,
-        from_ts,
-        to_ts,
-        projection,
-        include_row_id,
-        DEFAULT_CURSOR_CHUNK_LEAVES,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn diff_zset_batches_with_chunk_size(
-    bp: &BufferPool,
-    txn_mgr: &TxnManager,
-    table: &TableHandle,
-    from_ts: u64,
-    to_ts: u64,
-    projection: Option<&[usize]>,
-    include_row_id: bool,
-    chunk_leaves: usize,
-) -> Result<Vec<ArrowZSetBatch>> {
-    if to_ts <= from_ts {
-        return Ok(Vec::new());
-    }
-    let schema = table.schema_snapshot();
-    let ovf_reader = bp.overflow_store();
-    let mut out = Vec::new();
-    let mut chunks = PaxLeafChunks::new(
-        bp,
-        PaxCursorTable::Borrowed(table),
-        RowId(0)..RowId(u64::MAX),
-        chunk_leaves,
-        Some((txn_mgr, from_ts)),
-    );
-
-    while let Some((_, page_buf)) = chunks.next_leaf()? {
-        let leaf = PaxLeafRef::new(page_buf.as_slice())?;
-        let diff = txn_mgr.build_diff_weights(&leaf, from_ts, to_ts);
-        if diff.slots.is_empty() {
-            continue;
-        }
-        let raw_batch = leaf.to_arrow_record_batch_selected(
-            &page_buf,
-            &schema,
-            projection,
-            include_row_id,
-            false,
-            &ovf_reader,
-            |slot| diff.slots.binary_search(&(slot as u32)).is_ok(),
-        )?;
-        let taken = extract_selected_rows_u32(&raw_batch, diff.slots)?;
-        let weights = Int64Array::from(diff.weights);
-        out.push(ArrowZSetBatch::new(taken, weights)?);
-    }
-
-    Ok(out)
 }
 
 /// Composable Arrow vectorized predicate operating directly on `RecordBatch` columns.
@@ -1356,7 +1198,6 @@ mod tests {
             extract_selected_rows(&raw, (0..8).collect(), None),
             extract_selected_rows(&raw, vec![0, 1, 2], Some(&mask)),
             extract_selected_rows(&raw, vec![0], None),
-            extract_selected_rows_u32(&raw, vec![0]),
         ];
         for result in results {
             assert!(matches!(
@@ -1442,7 +1283,7 @@ mod tests {
                     bin,
                 ];
                 if leaf
-                    .insert_row(&schema, RowId((i + 1) as u64), TxnId(1), 1, &row, &mut ovf)
+                    .insert_row(&schema, RowId((i + 1) as u64), TxnId(1), &row, &mut ovf)
                     .is_err()
                 {
                     break;
@@ -1463,7 +1304,6 @@ mod tests {
                 &schema,
                 Some(&[7]),
                 false,
-                false,
                 &crate::page::pax_leaf::NoOverflowReader,
                 |slot| slot == 1,
             )
@@ -1482,7 +1322,7 @@ mod tests {
             let buf = page.arrow_buffer();
             let leaf = PaxLeafRef::new(buf.as_slice()).unwrap();
             let raw = leaf
-                .to_arrow_record_batch(&buf, &schema, None, true, true, &ovf_reader)
+                .to_arrow_record_batch(&buf, &schema, None, true, &ovf_reader)
                 .unwrap();
             let mask_arr = if use_mask {
                 let mut bools = vec![false; raw.num_rows()];
@@ -1505,7 +1345,7 @@ mod tests {
                 col.to_data().validate_full().unwrap();
             }
             let sv = detached
-                .column(9)
+                .column(8)
                 .as_any()
                 .downcast_ref::<StringViewArray>()
                 .unwrap();
@@ -1517,7 +1357,7 @@ mod tests {
             assert_eq!(actual_str_bytes, expected_str_bytes);
 
             let bv = detached
-                .column(10)
+                .column(9)
                 .as_any()
                 .downcast_ref::<BinaryViewArray>()
                 .unwrap();
@@ -1555,7 +1395,7 @@ mod tests {
         let buf = page.arrow_buffer();
         let leaf = PaxLeafRef::new(buf.as_slice()).unwrap();
         let raw_empty = leaf
-            .to_arrow_record_batch(&buf, &schema, Some(&[]), false, false, &ovf_reader)
+            .to_arrow_record_batch(&buf, &schema, Some(&[]), false, &ovf_reader)
             .unwrap();
         let empty_proj = extract_selected_rows(&raw_empty, vec![0, 1, 2], None).unwrap();
         assert_eq!((empty_proj.num_rows(), empty_proj.num_columns()), (3, 0));
@@ -1598,7 +1438,6 @@ mod tests {
                 &mgr,
                 &table,
                 rid,
-                1,
                 &[Value::Int64(i), Value::VarChar("x".repeat(900))],
                 snap_w.own_txn_id,
             )
@@ -1617,7 +1456,6 @@ mod tests {
             &table,
             RowId(0)..RowId(u64::MAX),
             Some(&[0]),
-            false,
             false,
             &snap_r,
             cfg,
@@ -1664,7 +1502,6 @@ mod tests {
             &table,
             range,
             Some(&[0]),
-            false,
             false,
             &snap_r,
             PaxScanConfig {

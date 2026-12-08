@@ -945,7 +945,6 @@ fn execute_read_plan(
             row_id_expr,
             projection,
             include_row_id,
-            include_weight,
             residual_filter,
             output_exprs,
             output_columns,
@@ -967,9 +966,6 @@ fn execute_read_plan(
             let mut compact = row.values;
             if *include_row_id {
                 compact.push(Value::UInt64(row.row_id.0));
-            }
-            if *include_weight {
-                compact.push(Value::Int64(row.weight));
             }
             if let Some(pred) = residual_filter
                 && !eval_predicate(pred, &compact, params)?
@@ -1110,9 +1106,7 @@ fn execute_write_plan(
             };
             last_stats.rows_scanned = 1;
             let mut full_row = row.values;
-            let weight = row.weight;
             full_row.push(Value::UInt64(row_id.0));
-            full_row.push(Value::Int64(weight));
 
             if let Some(pred) = residual_filter
                 && !eval_predicate(pred, &full_row, params)?
@@ -1132,7 +1126,7 @@ fn execute_write_plan(
                 for (cidx, val) in updates {
                     new_vals[cidx] = val;
                 }
-                ret_rows.push(eval_returning_row(ret, new_vals, row_id, weight, params)?);
+                ret_rows.push(eval_returning_row(ret, new_vals, row_id, params)?);
             }
             finish_dml_result(1, returning.as_ref(), ret_rows)
         }
@@ -1150,22 +1144,22 @@ fn execute_write_plan(
             let n_user = schema.columns.len();
             let mut planned_updates = Vec::with_capacity(matched.len());
             for full_row in matched {
-                let (row_id, weight) = dml_scan_row_id_and_weight(&full_row, n_user)?;
+                let row_id = dml_scan_row_id(&full_row, n_user)?;
                 let updates = eval_assignments(schema, assignments, &full_row, params)?;
                 let mut new_vals = full_row[..n_user].to_vec();
                 for (cidx, val) in &updates {
                     new_vals[*cidx] = val.clone();
                 }
-                planned_updates.push((row_id, weight, updates, new_vals));
+                planned_updates.push((row_id, updates, new_vals));
             }
 
             let mut updated_count = 0u64;
             let mut ret_rows = Vec::new();
-            for (row_id, weight, updates, new_vals) in planned_updates {
+            for (row_id, updates, new_vals) in planned_updates {
                 if txn.update(*table_id, row_id, &updates)? {
                     updated_count += 1;
                     if let Some(ret) = returning {
-                        ret_rows.push(eval_returning_row(ret, new_vals, row_id, weight, params)?);
+                        ret_rows.push(eval_returning_row(ret, new_vals, row_id, params)?);
                     }
                 }
             }
@@ -1189,15 +1183,13 @@ fn execute_write_plan(
                 };
                 last_stats.rows_scanned = 1;
                 let mut full_row = row.values;
-                let weight = row.weight;
                 full_row.push(Value::UInt64(row_id.0));
-                full_row.push(Value::Int64(weight));
                 if let Some(pred) = residual_filter
                     && !eval_predicate(pred, &full_row, params)?
                 {
                     return finish_dml_result(0, returning.as_ref(), Vec::new());
                 }
-                Some((full_row[..schema.columns.len()].to_vec(), weight))
+                Some(full_row[..schema.columns.len()].to_vec())
             } else {
                 None
             };
@@ -1210,8 +1202,8 @@ fn execute_write_plan(
                 last_stats.rows_scanned = 1;
             }
             let mut ret_rows = Vec::new();
-            if let (Some(ret), Some((vals, weight))) = (returning, fetched) {
-                ret_rows.push(eval_returning_row(ret, vals, row_id, weight, params)?);
+            if let (Some(ret), Some(vals)) = (returning, fetched) {
+                ret_rows.push(eval_returning_row(ret, vals, row_id, params)?);
             }
             finish_dml_result(1, returning.as_ref(), ret_rows)
         }
@@ -1228,7 +1220,7 @@ fn execute_write_plan(
             let mut deleted_count = 0u64;
             let mut ret_rows = Vec::new();
             for full_row in matched {
-                let (row_id, weight) = dml_scan_row_id_and_weight(&full_row, n_user)?;
+                let row_id = dml_scan_row_id(&full_row, n_user)?;
                 if txn.delete(*table_id, row_id)? {
                     deleted_count += 1;
                     if let Some(ret) = returning {
@@ -1236,7 +1228,6 @@ fn execute_write_plan(
                             ret,
                             full_row[..n_user].to_vec(),
                             row_id,
-                            weight,
                             params,
                         )?);
                     }
@@ -1266,7 +1257,7 @@ fn execute_insert_or_upsert_row(
         let row_id = txn.insert(table_id, values.clone())?;
         *affected += 1;
         if let Some(ret) = returning {
-            ret_rows.push(eval_returning_row(ret, values, row_id, 1, params)?);
+            ret_rows.push(eval_returning_row(ret, values, row_id, params)?);
         }
         return Ok(());
     };
@@ -1304,7 +1295,7 @@ fn execute_insert_or_upsert_row(
         updated_in_stmt.insert(row_id);
         *affected += 1;
         if let Some(ret) = returning {
-            ret_rows.push(eval_returning_row(ret, values, row_id, 1, params)?);
+            ret_rows.push(eval_returning_row(ret, values, row_id, params)?);
         }
         return Ok(());
     };
@@ -1325,11 +1316,9 @@ fn execute_insert_or_upsert_row(
                     "conflicting row is no longer visible during ON CONFLICT DO UPDATE".into(),
                 ));
             };
-            let weight = existing.weight;
-            let mut combined = Vec::with_capacity(schema.columns.len() * 2 + 2);
+            let mut combined = Vec::with_capacity(schema.columns.len() * 2 + 1);
             combined.extend_from_slice(&existing.values);
             combined.push(Value::UInt64(conflict_rid.0));
-            combined.push(Value::Int64(weight));
             combined.extend_from_slice(&values);
 
             if let Some(pred) = selection
@@ -1350,53 +1339,33 @@ fn execute_insert_or_upsert_row(
                 for (cidx, val) in updates {
                     new_vals[cidx] = val;
                 }
-                ret_rows.push(eval_returning_row(
-                    ret,
-                    new_vals,
-                    conflict_rid,
-                    weight,
-                    params,
-                )?);
+                ret_rows.push(eval_returning_row(ret, new_vals, conflict_rid, params)?);
             }
             Ok(())
         }
     }
 }
 
-/// Split the `_row_id` and Z-set weight out of a DML scan row.
+/// Extract `_row_id` from a DML scan row.
 ///
-/// `build_full_table_scan_for_dml` always emits `[user columns.., _row_id, _weight]` with both
-/// `include_row_id` and `include_weight` set. Validating that contract here means a planner
-/// drift surfaces as an error on the statement instead of an out-of-bounds index, an
-/// `unreachable!()` panic, or a silently defaulted weight.
-fn dml_scan_row_id_and_weight(full_row: &[Value], n_user: usize) -> Result<(RowId, i64)> {
-    let expected = n_user + 2;
+/// `build_full_table_scan_for_dml` always emits `[user columns.., _row_id]` with
+/// `include_row_id` set.
+fn dml_scan_row_id(full_row: &[Value], n_user: usize) -> Result<RowId> {
+    let expected = n_user + 1;
     if full_row.len() < expected {
         return Err(Error::SqlExec(format!(
             "DML scan row has {} columns but {expected} were expected \
-             ({n_user} user columns plus _row_id and _weight)",
+             ({n_user} user columns plus _row_id)",
             full_row.len()
         )));
     }
-    let row_id = match &full_row[n_user] {
-        Value::UInt64(id) => RowId(*id),
-        other => {
-            return Err(Error::SqlExec(format!(
-                "DML scan row _row_id column is {}, expected UINT64",
-                other.type_name()
-            )));
-        }
-    };
-    let weight = match &full_row[n_user + 1] {
-        Value::Int64(w) => *w,
-        other => {
-            return Err(Error::SqlExec(format!(
-                "DML scan row _weight column is {}, expected BIGINT",
-                other.type_name()
-            )));
-        }
-    };
-    Ok((row_id, weight))
+    match &full_row[n_user] {
+        Value::UInt64(id) => Ok(RowId(*id)),
+        other => Err(Error::SqlExec(format!(
+            "DML scan row _row_id column is {}, expected UINT64",
+            other.type_name()
+        ))),
+    }
 }
 
 fn finish_dml_result(
@@ -1452,11 +1421,9 @@ fn eval_returning_row(
     ret: &BoundReturning,
     mut user_values: Vec<Value>,
     row_id: RowId,
-    weight: i64,
     params: &[Value],
 ) -> Result<Vec<Value>> {
     user_values.push(Value::UInt64(row_id.0));
-    user_values.push(Value::Int64(weight));
     let mut out = Vec::with_capacity(ret.exprs.len());
     for e in &ret.exprs {
         out.push(eval_expr(e, &user_values, params)?);
@@ -1503,30 +1470,25 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The DML scan row layout (`[user columns.., _row_id, _weight]`) used to be read with
-    /// unchecked indexing, an `unreachable!()` on a non-`UInt64` row id, and a silent `_ => 1`
-    /// default for the weight (`review` finding `F-015`). Every violation is now an error.
+    /// The DML scan row layout (`[user columns.., _row_id]`) is validated explicitly so a
+    /// planner drift surfaces as a SQL error instead of an out-of-bounds panic.
     #[test]
     fn dml_scan_row_layout_violations_are_errors() {
-        let ok = [Value::Int64(7), Value::UInt64(42), Value::Int64(-1)];
-        assert_eq!(
-            dml_scan_row_id_and_weight(&ok, 1).expect("well-formed row"),
-            (RowId(42), -1)
-        );
+        let ok = [Value::Int64(7), Value::UInt64(42)];
+        assert_eq!(dml_scan_row_id(&ok, 1).expect("well-formed row"), RowId(42));
 
         // Zero user columns is still a valid layout.
-        let zero_user = [Value::UInt64(9), Value::Int64(3)];
+        let zero_user = [Value::UInt64(9)];
         assert_eq!(
-            dml_scan_row_id_and_weight(&zero_user, 0).expect("zero-column row"),
-            (RowId(9), 3)
+            dml_scan_row_id(&zero_user, 0).expect("zero-column row"),
+            RowId(9)
         );
 
         for (label, row, n_user) in [
-            ("truncated before _weight", &ok[..2], 1usize),
-            ("truncated before _row_id", &ok[..1], 1),
+            ("truncated before _row_id", &ok[..1], 1usize),
             ("empty row", &ok[..0], 1),
         ] {
-            let err = dml_scan_row_id_and_weight(row, n_user)
+            let err = dml_scan_row_id(row, n_user)
                 .expect_err(&format!("{label} must be rejected"));
             assert!(
                 matches!(err, Error::SqlExec(ref m) if m.contains("DML scan row")),
@@ -1534,17 +1496,10 @@ mod tests {
             );
         }
 
-        let bad_row_id = [Value::Int64(7), Value::Int64(42), Value::Int64(1)];
-        let err = dml_scan_row_id_and_weight(&bad_row_id, 1).expect_err("non-UINT64 _row_id");
+        let bad_row_id = [Value::Int64(7), Value::Int64(42)];
+        let err = dml_scan_row_id(&bad_row_id, 1).expect_err("non-UINT64 _row_id");
         assert!(
             matches!(err, Error::SqlExec(ref m) if m.contains("_row_id")),
-            "unexpected error {err:?}"
-        );
-
-        let bad_weight = [Value::Int64(7), Value::UInt64(42), Value::UInt64(1)];
-        let err = dml_scan_row_id_and_weight(&bad_weight, 1).expect_err("non-BIGINT _weight");
-        assert!(
-            matches!(err, Error::SqlExec(ref m) if m.contains("_weight")),
             "unexpected error {err:?}"
         );
     }

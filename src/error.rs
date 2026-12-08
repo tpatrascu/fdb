@@ -1,5 +1,6 @@
 use std::fmt;
 use std::io;
+use std::path::PathBuf;
 
 use crate::types::{IndexId, PageId, TableId, TxnId};
 
@@ -15,6 +16,18 @@ pub enum Error {
     /// `fdb` has no in-place migration: both directions are rejected deliberately.
     UnsupportedFormatVersion { found: u32, expected: u32 },
     CorruptWal { offset: u64, reason: String },
+    CdcCorrupt {
+        path: PathBuf,
+        offset: u64,
+        reason: String,
+    },
+    CdcSlotExpired {
+        slot: String,
+        requested_ts: u64,
+        min_available_ts: u64,
+    },
+    CdcSlotNotFound(String),
+    CdcSlotAlreadyExists(String),
     InvalidSchema(String),
     TypeMismatch { column: String, expected: &'static str, actual: &'static str },
     NotNullViolation { column: String },
@@ -60,6 +73,25 @@ impl fmt::Display for Error {
             Error::CorruptWal { offset, reason } => {
                 write!(f, "corrupt WAL at offset {offset}: {reason}")
             }
+            Error::CdcCorrupt {
+                path,
+                offset,
+                reason,
+            } => write!(
+                f,
+                "corrupt CDC file '{}' at offset {offset}: {reason}",
+                path.display()
+            ),
+            Error::CdcSlotExpired {
+                slot,
+                requested_ts,
+                min_available_ts,
+            } => write!(
+                f,
+                "CDC slot '{slot}' requested commit_ts {requested_ts}, which was evicted (min available: {min_available_ts})"
+            ),
+            Error::CdcSlotNotFound(name) => write!(f, "CDC slot '{name}' not found"),
+            Error::CdcSlotAlreadyExists(name) => write!(f, "CDC slot '{name}' already exists"),
             Error::UnsupportedFormatVersion { found, expected } => write!(
                 f,
                 "on-disk format version {found} is not supported by this build (expected \

@@ -552,10 +552,8 @@ impl Lowerer {
                 for (i, c) in rel.columns.iter().enumerate() {
                     let tcr = if i < rel.user_col_count {
                         TableColRef::User(i)
-                    } else if i == rel.user_col_count {
-                        TableColRef::RowId
                     } else {
-                        TableColRef::Weight
+                        TableColRef::RowId
                     };
                     let cid = self.graph.mint_col(&c.name, c.data_type, c.nullable);
                     cols.push((tcr, cid));

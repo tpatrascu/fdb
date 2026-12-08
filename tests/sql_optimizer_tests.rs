@@ -142,11 +142,11 @@ fn explain_logical_golden_tests() {
         );
         assert!(plan_left.contains("Output: [c1(name)]"), "{plan_left}");
         assert!(
-            plan_left.contains("Join [kind=Left, eq=[c0(id) = c7(uid)], est_rows=2.0]"),
+            plan_left.contains("Join [kind=Left, eq=[c0(id) = c6(uid)], est_rows=2.0]"),
             "{plan_left}"
         );
         assert!(
-            plan_left.contains("Filter [predicates=[(c6(oid) IS NULL)], est_rows=1.0]"),
+            plan_left.contains("Filter [predicates=[(c5(oid) IS NULL)], est_rows=1.0]"),
             "{plan_left}"
         );
         let users_left_line = plan_left
@@ -169,7 +169,7 @@ fn explain_logical_golden_tests() {
             "null-rejecting WHERE should convert LEFT JOIN to INNER:\n{plan_conv}"
         );
         assert!(
-            plan_conv.contains("filters=[(c8(amount) > 50)]"),
+            plan_conv.contains("filters=[(c7(amount) > 50)]"),
             "pushed right filter should land on orders Scan:\n{plan_conv}"
         );
         let conv_join_line = plan_conv
@@ -209,7 +209,7 @@ fn explain_logical_golden_tests() {
         );
         assert!(!plan_subq.contains("Apply"), "{plan_subq}");
         assert!(
-            plan_subq.contains("Join [kind=Semi, eq=[c0(id) = c7(uid)]"),
+            plan_subq.contains("Join [kind=Semi, eq=[c0(id) = c6(uid)]"),
             "expected concrete Semi join equality key:\n{plan_subq}"
         );
         assert!(
@@ -217,7 +217,7 @@ fn explain_logical_golden_tests() {
             "outer users Scan should prune unused dept/age cols:\n{plan_subq}"
         );
         assert!(
-            plan_subq.contains("cols=[u1->c7(uid)]"),
+            plan_subq.contains("cols=[u1->c6(uid)]"),
             "inner orders Scan should prune unused oid/amount cols:\n{plan_subq}"
         );
 

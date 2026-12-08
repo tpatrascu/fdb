@@ -200,7 +200,6 @@ pub struct PaxMorselSource {
     table_id: TableId,
     projection: Vec<usize>,
     include_row_id: bool,
-    include_weight: bool,
     pushed_pred: Option<ColumnPredicate>,
     residual_filters: Vec<VecExpr>,
     morsels: Vec<Range<RowId>>,
@@ -225,7 +224,6 @@ impl PaxMorselSource {
         table_id: TableId,
         projection: Vec<usize>,
         include_row_id: bool,
-        include_weight: bool,
         batch_col_types: &[DataType],
         row_id_bounds: &RowIdBounds,
         filters: &[BoundExpr],
@@ -279,7 +277,6 @@ impl PaxMorselSource {
             table_id,
             projection,
             include_row_id,
-            include_weight,
             pushed_pred,
             residual_filters,
             morsels,
@@ -325,7 +322,6 @@ impl PipelineSource for PaxMorselSource {
                     range,
                     Some(self.projection.as_slice()),
                     self.include_row_id,
-                    self.include_weight,
                 )?;
                 local.cursor = Some(cur);
             }
@@ -406,7 +402,6 @@ pub struct IndexScanSource {
     bounds: Option<(Vec<u8>, Option<Vec<u8>>)>,
     projection: Vec<usize>,
     include_row_id: bool,
-    include_weight: bool,
     filters: Vec<VecExpr>,
     limit_hint: Option<usize>,
 }
@@ -437,13 +432,11 @@ impl IndexScanSource {
         range_upper: Option<&(BoundExpr, bool)>,
         projection: Vec<usize>,
         include_row_id: bool,
-        include_weight: bool,
         filters: &[BoundExpr],
         limit_hint_expr: Option<&BoundExpr>,
         params: &[Value],
     ) -> Result<Self> {
-        let output_width =
-            usize::from(include_row_id) + usize::from(include_weight) + projection.len();
+        let output_width = usize::from(include_row_id) + projection.len();
         if output_schema.fields().len() != output_width {
             return Err(Error::InvalidSchema(format!(
                 "index scan output has {} fields, expected {output_width}",
@@ -523,7 +516,6 @@ impl IndexScanSource {
             bounds,
             projection,
             include_row_id,
-            include_weight,
             filters: vec_filters,
             limit_hint,
         })
@@ -569,17 +561,12 @@ impl IndexScanSource {
                     break;
                 };
                 for row in chunk {
-                    if !self.include_row_id && !self.include_weight {
+                    if !self.include_row_id {
                         rows.push(row.values);
                         continue;
                     }
                     let mut values = Vec::with_capacity(self.output_schema.fields().len());
-                    if self.include_row_id {
-                        values.push(Value::UInt64(row.row_id.0));
-                    }
-                    if self.include_weight {
-                        values.push(Value::Int64(row.weight));
-                    }
+                    values.push(Value::UInt64(row.row_id.0));
                     values.extend(row.values);
                     rows.push(values);
                 }
@@ -1041,7 +1028,6 @@ mod tests {
             TableId(1),
             vec![0],
             false,
-            false,
             &[DataType::Int64],
             &RowIdBounds::default(),
             &filters,
@@ -1165,7 +1151,6 @@ mod tests {
                 tid,
                 vec![0],
                 false,
-                false,
                 &[DataType::Int64],
                 &RowIdBounds::default(),
                 &filters,
@@ -1215,7 +1200,6 @@ mod tests {
         let src = PaxMorselSource::new(
             tid,
             vec![0],
-            false,
             false,
             &[DataType::Int64],
             &RowIdBounds::default(),
@@ -1308,7 +1292,6 @@ mod tests {
             let source = PaxMorselSource::new(
                 tid,
                 vec![0, 1],
-                false,
                 false,
                 &[DataType::Int64, DataType::VarChar],
                 &RowIdBounds::default(),
@@ -1654,7 +1637,6 @@ mod tests {
             Some(&hi),
             vec![1],
             false,
-            false,
             &[],
             Some(&lim),
             &[],
@@ -1706,7 +1688,6 @@ mod tests {
             Some(&hi),
             vec![0, 1],
             false,
-            false,
             &[],
             None,
             &[],
@@ -1757,10 +1738,9 @@ mod tests {
         w.commit().unwrap();
         let mut w = db.begin_txn();
         let mut expected = Vec::new();
-        for i in 0..16i64 {
-            let weight = i + 2;
-            let rid = w.insert_weighted(tid, vec![key.clone()], weight).unwrap();
-            expected.push(vec![Value::UInt64(rid.0), Value::Int64(weight)]);
+        for _ in 0..16i64 {
+            let rid = w.insert(tid, vec![key.clone()]).unwrap();
+            expected.push(vec![Value::UInt64(rid.0)]);
         }
         w.commit().unwrap();
 
@@ -1772,10 +1752,7 @@ mod tests {
         let stats = AtomicExecutionStats::default();
         let cancelled = AtomicBool::new(false);
         let ctx = ExecContext::new(&db, &txn, &[], &ecfg, &stats, &cancelled);
-        let schema = arrow_schema_from_types(&[
-            ("_row_id", DataType::UInt64, false),
-            ("_weight", DataType::Int64, false),
-        ]);
+        let schema = arrow_schema_from_types(&[("_row_id", DataType::UInt64, false)]);
         let src = IndexScanSource::new(
             tid,
             iid,
@@ -1785,7 +1762,6 @@ mod tests {
             None,
             None,
             vec![],
-            true,
             true,
             &[],
             None,
@@ -1896,7 +1872,6 @@ mod tests {
             None,
             vec![1, 0, 1],
             false,
-            false,
             &filters,
             None,
             &[],
@@ -1930,7 +1905,6 @@ mod tests {
             None,
             None,
             vec![],
-            false,
             false,
             &[],
             None,
@@ -1998,7 +1972,6 @@ mod tests {
             None,
             vec![0],
             false,
-            false,
             &filters,
             None,
             &[],
@@ -2027,7 +2000,6 @@ mod tests {
             None,
             None,
             vec![1],
-            false,
             false,
             &[],
             None,
@@ -2089,7 +2061,6 @@ mod tests {
         let src = PaxMorselSource::new(
             tid,
             vec![0],
-            false,
             false,
             &[DataType::Int64],
             &RowIdBounds::default(),

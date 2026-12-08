@@ -172,7 +172,7 @@ fn crash_recovery_redo_committed_and_undo_uncommitted_with_splits() {
         Value::Int64(2000)
     );
     let total3: usize = txn
-        .scan_arrow(tid, RowId(0)..RowId(u64::MAX), Some(&[0]), false, false)
+        .scan_arrow(tid, RowId(0)..RowId(u64::MAX), Some(&[0]), false)
         .unwrap()
         .iter()
         .map(|b| b.visible_count())
@@ -913,7 +913,12 @@ fn copy_db_dir(from: &std::path::Path, to: &std::path::Path) {
         if name == "fdb.lock" {
             continue;
         }
-        std::fs::copy(entry.path(), to.join(name)).unwrap();
+        let dst = to.join(name);
+        if entry.file_type().unwrap().is_dir() {
+            copy_db_dir(&entry.path(), &dst);
+        } else {
+            std::fs::copy(entry.path(), dst).unwrap();
+        }
     }
 }
 
@@ -1107,4 +1112,178 @@ fn catalog_full_alter_table_add_column_leaves_the_database_openable() {
     drop(db);
     run_pax_inspect_verify(&dir);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cdc_crash_recovery_matrix_c1_through_c6() {
+    use fdb::cdc::manifest::MANIFEST_CURRENT_FILE;
+    use fdb::wal::manager::WalManager;
+    use fdb::wal::record::WalRecord;
+    use fdb::{CdcDdlEvent, CdcEntry, TxnId};
+    use std::io::Write;
+
+    let cfg = DbConfig {
+        page_size: 8192,
+        sync_on_commit: true,
+        ..Default::default()
+    };
+
+    // --- C1: Uncommitted / aborted LogicalDeltaChunk must be discarded ---
+    {
+        let dir = test_dir("cdc_c1_uncommitted");
+        let (tid, ts1) = {
+            let db = Database::open(&dir, cfg.clone()).unwrap();
+            let tid = db
+                .create_table("c1", vec![ColumnDef::new("v", DataType::Int64, false)])
+                .unwrap();
+            let mut t1 = db.begin_txn();
+            t1.insert(tid, vec![Value::Int64(1)]).unwrap();
+            let ts1 = t1.commit().unwrap();
+            (tid, ts1)
+        };
+        // Append an uncommitted LogicalDeltaChunk directly to wal.log (no TxnCommit).
+        {
+            let wal = WalManager::open_or_create(dir.join("wal.log"), true).unwrap();
+            wal.append(
+                TxnId(999),
+                WalRecord::LogicalDeltaChunk {
+                    seq: 0,
+                    is_last: true,
+                    payload: vec![1, 2, 3, 4],
+                },
+            )
+            .unwrap();
+            wal.flush_sync().unwrap();
+        }
+        let db2 = Database::open(&dir, cfg.clone()).unwrap();
+        let mut r = db2.open_cdc_reader(ts1, Some(vec![tid])).unwrap();
+        let b = r.next_batch().unwrap().unwrap();
+        assert_eq!(b.commit_ts, ts1);
+        assert!(r.next_batch().unwrap().is_none());
+        drop(r);
+        drop(db2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    // --- C2 & C3 & C5: Torn .clog tail + torn manifest.*.tmp truncated & projected from WAL ---
+    {
+        let dir = test_dir("cdc_c2_c3_c5_torn");
+        let (tid, ts1, ts2) = {
+            let db = Database::open(&dir, cfg.clone()).unwrap();
+            let tid = db
+                .create_table("c3", vec![ColumnDef::new("v", DataType::Int64, false)])
+                .unwrap();
+            let mut t1 = db.begin_txn();
+            t1.insert(tid, vec![Value::Int64(10)]).unwrap();
+            let ts1 = t1.commit().unwrap();
+            let mut t2 = db.begin_txn();
+            t2.insert(tid, vec![Value::Int64(20)]).unwrap();
+            let ts2 = t2.commit().unwrap();
+            (tid, ts1, ts2)
+        };
+        // Truncate the last few bytes of the active `.clog` segment to tear ts2's frame!
+        let seg_path = dir.join("cdc").join("seg_0000000000000001.clog");
+        let orig_len = std::fs::metadata(&seg_path).unwrap().len();
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&seg_path)
+            .unwrap();
+        f.set_len(orig_len - 5).unwrap();
+        f.sync_data().unwrap();
+        drop(f);
+
+        // Also plant a torn `manifest.9999.tmp` (Crash Case C5) alongside `manifest.current`!
+        let torn_tmp = dir.join("cdc").join("manifest.9999.tmp");
+        let mut tf = std::fs::File::create(&torn_tmp).unwrap();
+        tf.write_all(b"FDBM_torn_manifest").unwrap();
+        tf.sync_all().unwrap();
+        drop(tf);
+
+        let db2 = Database::open(&dir, cfg.clone()).unwrap();
+        assert!(!torn_tmp.exists(), "C5: torn .tmp manifest must be swept");
+        assert!(dir.join("cdc").join(MANIFEST_CURRENT_FILE).exists());
+        let mut r = db2.open_cdc_reader(ts1, Some(vec![tid])).unwrap();
+        let b1 = r.next_batch().unwrap().unwrap();
+        let b2 = r.next_batch().unwrap().unwrap();
+        assert!(r.next_batch().unwrap().is_none());
+        assert_eq!(b1.commit_ts, ts1);
+        assert_eq!(b2.commit_ts, ts2);
+        drop(r);
+        drop(db2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    // --- C4: checkpoint() flushes CDC before truncating wal.log ---
+    {
+        let dir = test_dir("cdc_c4_checkpoint");
+        let (tid, ts1, ts2) = {
+            let db = Database::open(&dir, cfg.clone()).unwrap();
+            let tid = db
+                .create_table("c4", vec![ColumnDef::new("v", DataType::Int64, false)])
+                .unwrap();
+            let mut t1 = db.begin_txn();
+            t1.insert(tid, vec![Value::Int64(100)]).unwrap();
+            let ts1 = t1.commit().unwrap();
+            db.checkpoint().unwrap(); // truncates wal.log after syncing cdc/
+            let mut t2 = db.begin_txn();
+            t2.insert(tid, vec![Value::Int64(200)]).unwrap();
+            let ts2 = t2.commit().unwrap();
+            (tid, ts1, ts2)
+        };
+        let db2 = Database::open(&dir, cfg.clone()).unwrap();
+        let mut r = db2.open_cdc_reader(1, Some(vec![tid])).unwrap();
+        let ddl = r.next_batch().unwrap().unwrap();
+        assert!(matches!(
+            ddl.entries[0],
+            CdcEntry::Ddl(CdcDdlEvent::CreateTable { .. })
+        ));
+        let b1 = r.next_batch().unwrap().unwrap();
+        let b2 = r.next_batch().unwrap().unwrap();
+        assert!(r.next_batch().unwrap().is_none());
+        assert_eq!(b1.commit_ts, ts1);
+        assert_eq!(b2.commit_ts, ts2);
+        drop(r);
+        drop(db2);
+        run_pax_inspect_verify(&dir);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    // --- C6: DDL crash recovery without checkpoint projects all DDLs from WAL ---
+    {
+        let dir = test_dir("cdc_c6_ddl_recovery");
+        let tid = {
+            let db = Database::open(&dir, cfg.clone()).unwrap();
+            let tid = db
+                .create_table("c6", vec![ColumnDef::new("a", DataType::Int64, false)])
+                .unwrap();
+            db.alter_table_add_column(tid, ColumnDef::new("b", DataType::Int64, true))
+                .unwrap();
+            db.drop_table("c6").unwrap();
+            tid
+        };
+        // Wipe cdc/ completely to force full DDL reconstruction from WAL!
+        std::fs::remove_dir_all(dir.join("cdc")).unwrap();
+        let db2 = Database::open(&dir, cfg).unwrap();
+        let mut r = db2.open_cdc_reader(1, Some(vec![tid])).unwrap();
+        let b0 = r.next_batch().unwrap().unwrap();
+        let b1 = r.next_batch().unwrap().unwrap();
+        let b2 = r.next_batch().unwrap().unwrap();
+        assert!(r.next_batch().unwrap().is_none());
+        assert!(matches!(
+            b0.entries[0],
+            CdcEntry::Ddl(CdcDdlEvent::CreateTable { .. })
+        ));
+        assert!(matches!(
+            b1.entries[0],
+            CdcEntry::Ddl(CdcDdlEvent::AddColumn { .. })
+        ));
+        assert!(matches!(
+            b2.entries[0],
+            CdcEntry::Ddl(CdcDdlEvent::DropTable { .. })
+        ));
+        assert!(b0.commit_ts < b1.commit_ts && b1.commit_ts < b2.commit_ts);
+        drop(r);
+        drop(db2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

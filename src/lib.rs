@@ -3,6 +3,7 @@
 //! WAL + checkpoint recovery, and native DBSP Z-sets & incremental materialized views.
 
 pub mod btree;
+pub mod cdc;
 pub mod checksum;
 pub mod db;
 pub mod dbsp;
@@ -17,6 +18,10 @@ pub mod types;
 pub mod wal;
 
 pub use btree::{TableMorselPlan, VacuumStats};
+pub use cdc::{
+    CdcBatch, CdcConfig, CdcDdlEvent, CdcEntry, CdcLog, CdcReader, CdcSlot, CdcStats,
+    DEFAULT_CDC_MAX_RETENTION_BYTES, DEFAULT_CDC_SEGMENT_SIZE_BYTES, DEFAULT_CDC_WAL_CHUNK_ROWS,
+};
 pub use db::{Database, DatabaseStats, DbConfig, OwnedTransaction, Transaction};
 pub use dbsp::AbelianGroup;
 pub use dbsp::operator::{
@@ -37,12 +42,13 @@ pub use exec::{
 };
 pub use mvcc::hint_sweeper::{HintSweepResult, HintSweeperConfig, HintSweeperStats};
 pub use page::DEFAULT_PAGE_SIZE;
+pub use page::meta::ViewRefreshMode;
 pub use sql::planner::PreparedStatement;
 pub use sql::types::ColumnMeta;
 pub use sql::{CancelToken, ReadOnlyGuard, SqlBatchStream, SqlResult, SqlSession};
 pub use storage::buffer_pool::{BufferPoolStats, FetchHint};
 pub use types::{
     ColumnDef, DataType, IndexDef, IndexId, Lsn, OrdValue, PageId, Row, RowId, RowTuple, TableId,
-    TableSchema, TxnId, Value, Weight, values_to_tuple,
+    TableSchema, TxnId, Value, ViewId, Weight, values_to_tuple,
 };
 pub use wal::manager::{GroupCommitConfig, WalStats};

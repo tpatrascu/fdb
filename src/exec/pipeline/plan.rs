@@ -95,7 +95,6 @@ pub enum SourceDesc {
         table_name: String,
         projection: Vec<usize>,
         include_row_id: bool,
-        include_weight: bool,
         batch_col_types: Vec<DataType>,
         row_id_bounds: RowIdBounds,
         filters: Vec<BoundExpr>,
@@ -113,7 +112,6 @@ pub enum SourceDesc {
         range_upper: Option<(BoundExpr, bool)>,
         projection: Vec<usize>,
         include_row_id: bool,
-        include_weight: bool,
         output_schema: SchemaRef,
         filters: Vec<BoundExpr>,
         limit_hint: Option<BoundExpr>,
@@ -170,7 +168,6 @@ pub enum OpDesc {
         probe_exprs: Vec<VecExpr>,
         right_projection: Vec<usize>,
         right_include_row_id: bool,
-        right_include_weight: bool,
         right_compact_schema: SchemaRef,
         right_widen_exprs: Vec<VecExpr>,
         right_output_types: Vec<DataType>,
@@ -735,7 +732,6 @@ impl RuntimeState {
                 table_id,
                 projection,
                 include_row_id,
-                include_weight,
                 batch_col_types,
                 row_id_bounds,
                 filters,
@@ -745,7 +741,6 @@ impl RuntimeState {
                 *table_id,
                 projection.clone(),
                 *include_row_id,
-                *include_weight,
                 batch_col_types,
                 row_id_bounds,
                 filters,
@@ -762,7 +757,6 @@ impl RuntimeState {
                 range_upper,
                 projection,
                 include_row_id,
-                include_weight,
                 filters,
                 limit_hint,
                 ..
@@ -776,7 +770,6 @@ impl RuntimeState {
                 range_upper.as_ref(),
                 projection.clone(),
                 *include_row_id,
-                *include_weight,
                 filters,
                 limit_hint.as_ref(),
                 ctx.params,
@@ -863,7 +856,6 @@ impl RuntimeState {
                     probe_exprs,
                     right_projection,
                     right_include_row_id,
-                    right_include_weight,
                     right_compact_schema,
                     right_widen_exprs,
                     right_output_types,
@@ -881,7 +873,6 @@ impl RuntimeState {
                     probe_exprs.clone(),
                     right_projection.clone(),
                     *right_include_row_id,
-                    *right_include_weight,
                     Arc::clone(right_compact_schema),
                     right_widen_exprs.clone(),
                     right_output_types.clone(),
@@ -1165,7 +1156,6 @@ impl SourceDesc {
                 table_name,
                 projection,
                 include_row_id,
-                include_weight,
                 row_id_bounds,
                 filters,
                 limit_hint,
@@ -1173,7 +1163,7 @@ impl SourceDesc {
             } => {
                 let _ = write!(
                     out,
-                    "{pad}PaxMorselSource [table={table_name}, projection={projection:?}, row_id={include_row_id}, weight={include_weight}"
+                    "{pad}PaxMorselSource [table={table_name}, projection={projection:?}, row_id={include_row_id}"
                 );
                 if let Some(bounds) =
                     fmt_bound_interval(row_id_bounds.lower.as_ref(), row_id_bounds.upper.as_ref())
@@ -1198,7 +1188,6 @@ impl SourceDesc {
                 range_upper,
                 projection,
                 include_row_id,
-                include_weight,
                 filters,
                 limit_hint,
                 ..
@@ -1217,7 +1206,7 @@ impl SourceDesc {
                 }
                 let _ = write!(
                     out,
-                    ", projection={projection:?}, row_id={include_row_id}, weight={include_weight}"
+                    ", projection={projection:?}, row_id={include_row_id}"
                 );
                 if !filters.is_empty() {
                     let fs: Vec<String> = filters.iter().map(ToString::to_string).collect();

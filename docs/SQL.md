@@ -83,10 +83,9 @@ flowchart TB
 
 ### 3.2 Identifiers & Virtual System Columns
 - **Case folding (PostgreSQL rules):** Unquoted identifiers fold to ASCII lowercase (`SELECT Name` → `name`); double-quoted identifiers preserve exact case (`"MixedCase"`).
-- **System columns (`_row_id`, `_weight`):** Every base table exposes two read-only virtual columns:
+- **System column (`_row_id`):** Every base table exposes a read-only virtual column:
   - `_row_id: UINT64` — the stable clustered B+ tree `RowId`.
-  - `_weight: INT64` — the row's signed DBSP Z-set multiplicity (`1` for standard SQL inserts).
-- Both system columns are **excluded from `SELECT *`** and rejected as `CREATE TABLE` / `INSERT` / `UPDATE` target columns, but can be explicitly projected, filtered (`WHERE _row_id = 42`), joined (`ON o.user_id = u._row_id`), or returned (`RETURNING _row_id, *`).
+- `_row_id` is **excluded from `SELECT *`** and rejected as a `CREATE TABLE` / `INSERT` / `UPDATE` target column (as well as in `CREATE MATERIALIZED VIEW`), but can be explicitly projected, filtered (`WHERE _row_id = 42`), joined (`ON o.user_id = u._row_id`), or returned (`RETURNING _row_id, *`).
 
 ### 3.3 DDL & Maintenance
 - `CREATE TABLE [IF NOT EXISTS] name (col type [NOT NULL | NULL] [DEFAULT literal] [PRIMARY KEY | UNIQUE], ... [, PRIMARY KEY (...)] [, [CONSTRAINT name] UNIQUE (...)])`

@@ -1,5 +1,5 @@
 //! Append-only in-page MVCC Transaction Manager, Snapshot Isolation visibility checks,
-//! Arrow `BooleanArray` visibility mask builder, and storage-native DBSP `diff_zset` extractor.
+//! and Arrow `BooleanArray` visibility mask builder.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
@@ -11,7 +11,7 @@ use arrow_buffer::{BooleanBuffer, Buffer};
 
 use crate::error::{Error, Result};
 use crate::page::pax_leaf::{PaxLeafRef, bitmap_get, bitmap_set};
-use crate::types::{Lsn, TxnId, Weight};
+use crate::types::{Lsn, TxnId};
 use crate::wal::manager::WalManager;
 use crate::wal::record::WalRecord;
 use crate::wal::recovery::RecoveredTxnStatus;
@@ -88,15 +88,6 @@ pub struct VacuumLeafPlan {
     pub dead_slots: Vec<u16>,
     /// Retained slots whose nonzero `xmax` is aborted or absent from the status table.
     pub aborted_xmax_slots: Vec<u16>,
-}
-
-/// Storage-native MVCC DBSP delta extraction result for one PAX leaf over `(from_ts, to_ts]`.
-#[derive(Debug, Clone)]
-pub struct DiffSelection {
-    /// Slot indices (`0..slot_capacity`) with non-zero net weight in `(from_ts, to_ts]`.
-    pub slots: Vec<u32>,
-    /// Signed DBSP delta weight (`+w` for created, `-w` for deleted) parallel to `slots`.
-    pub weights: Vec<Weight>,
 }
 
 struct TxnManagerState {
@@ -245,6 +236,22 @@ impl TxnManager {
     pub fn latest_commit_ts(&self) -> u64 {
         let st = self.state.read().unwrap();
         st.published_commit_ts
+    }
+
+    /// Allocate and immediately publish a monotonic system `commit_ts` (e.g., for DDL CDC events).
+    ///
+    /// Caller MUST hold `Database::commit_ddl_gate.write()` so no user commits are in flight.
+    pub(crate) fn reserve_and_publish_system_commit_ts(&self) -> u64 {
+        let mut st = self.state.write().unwrap();
+        debug_assert!(
+            st.committing.is_empty(),
+            "system commit_ts requires drained committing transactions"
+        );
+        let ts = st.next_commit_ts;
+        st.next_commit_ts += 1;
+        st.publish_cursor = ts;
+        st.published_commit_ts = ts;
+        ts
     }
 
     /// Stage 1 of pipelined group commit: reserve a monotonic `commit_ts` and record `txn_id`
@@ -845,61 +852,6 @@ impl TxnManager {
             has_unhinted_committed,
         }
     }
-
-    /// Storage-native DBSP delta extraction over `(from_ts, to_ts]`:
-    /// - Slot whose `xmin` committed in `(from_ts, to_ts]` -> `+weight`
-    /// - Slot whose `xmax` committed in `(from_ts, to_ts]` -> `-weight`
-    /// - Slot where both `xmin` and `xmax` committed inside `(from_ts, to_ts]` -> cancels to `0`!
-    pub fn build_diff_weights(
-        &self,
-        leaf: &PaxLeafRef<'_>,
-        from_ts: u64,
-        to_ts: u64,
-    ) -> DiffSelection {
-        let mut slots = Vec::new();
-        let mut weights = Vec::new();
-        if to_ts <= from_ts {
-            return DiffSelection { slots, weights };
-        }
-
-        let st = self.state.read().unwrap();
-        let occ = leaf.occupancy_bitmap();
-        let cap = leaf.slot_capacity();
-        let xmins = leaf.xmins();
-        let xmaxs = leaf.xmaxs();
-
-        for (word_idx, &w) in occ.iter().enumerate() {
-            let mut word = w;
-            let base = word_idx * 64;
-            while word != 0 {
-                let slot = base + word.trailing_zeros() as usize;
-                if slot < cap {
-                    let created_in = matches!(
-                        st.statuses.get(&TxnId(xmins[slot])),
-                        Some(TxnStatus::Committed { commit_ts, .. }) if *commit_ts > from_ts && *commit_ts <= to_ts
-                    );
-                    let deleted_in = !TxnId(xmaxs[slot]).is_none()
-                        && matches!(
-                            st.statuses.get(&TxnId(xmaxs[slot])),
-                            Some(TxnStatus::Committed { commit_ts, .. }) if *commit_ts > from_ts && *commit_ts <= to_ts
-                        );
-                    let base_w = leaf.weight_at(slot);
-                    let net_w = match (created_in, deleted_in) {
-                        (true, false) => base_w,
-                        (false, true) => -base_w,
-                        _ => 0, // Outside window OR self-cancelling (+w - w = 0)
-                    };
-                    if net_w != 0 {
-                        slots.push(slot as u32);
-                        weights.push(net_w);
-                    }
-                }
-                word &= word - 1;
-            }
-        }
-
-        DiffSelection { slots, weights }
-    }
 }
 
 #[cfg(test)]
@@ -941,7 +893,6 @@ mod tests {
                 &schema,
                 RowId(1),
                 writer,
-                1,
                 &[Value::Int64(7)],
                 &mut NoOverflowWriter,
             )
@@ -1035,7 +986,6 @@ mod tests {
                         &schema,
                         rid,
                         creator,
-                        1,
                         &[Value::Int64(7)],
                         &mut NoOverflowWriter,
                     )
@@ -1058,7 +1008,6 @@ mod tests {
                 &schema,
                 RowId(3),
                 writer.own_txn_id,
-                1,
                 &[Value::Int64(8)],
                 &mut NoOverflowWriter,
             )

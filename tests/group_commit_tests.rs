@@ -1,7 +1,7 @@
 //! End-to-end Group Commit WAL integration tests:
 //! - Concurrent durable `Transaction::commit()` and reopen via WAL replay
 //! - Serialized baseline (`group_commit.enabled = false`) vs enabled comparison
-//! - Prefix-consistent MVCC snapshots & `snapshot_zset(t1) + diff_zset(t1, t2) == snapshot_zset(t2)`
+//! - Prefix-consistent MVCC snapshots & repeatable snapshot isolation under group commit
 //! - Live DBSP `DistinctView`, `GroupByView`, and `JoinView` under concurrent group commit +
 //!   exact `SUM(INT64)` overflow fallback rejection before WAL commit
 //! - Concurrent DDL (`ALTER TABLE ADD COLUMN`), mid-flight view registration, vacuum & checkpoint
@@ -15,7 +15,7 @@ use std::thread;
 
 use fdb::wal::{manager::WalManager, record::WalRecord};
 use fdb::{
-    AbelianGroup, AggSpec, AggValue, ColumnDef, DataType, Database, DbConfig, Error,
+    AggSpec, AggValue, ArrowZSetBatch, ColumnDef, DataType, Database, DbConfig, Error,
     GroupCommitConfig, OrdValue, RowId, RowTuple, SqlResult, SqlSession, Value, ZSet,
     aggregate_i64_batches,
 };
@@ -33,13 +33,14 @@ fn viewless_writes_validate_rows_and_seed_a_later_view() {
     let table = db
         .create_table("t", vec![ColumnDef::new("n", DataType::Int64, false)])
         .unwrap();
+    let base_ts = db.latest_commit_ts();
     let mut txn = db.begin_txn();
     assert!(matches!(
         txn.insert(table, vec![Value::VarChar("invalid".into())]),
         Err(Error::TypeMismatch { .. })
     ));
     txn.insert(table, vec![Value::Int64(17)]).unwrap();
-    assert_eq!(txn.commit().unwrap(), 1);
+    assert_eq!(txn.commit().unwrap(), base_ts + 1);
     let view = db.register_distinct_view("d", table, None, None).unwrap();
     let seeded = view.snapshot();
     assert_eq!(seeded.len(), 1);
@@ -49,85 +50,32 @@ fn viewless_writes_validate_rows_and_seed_a_later_view() {
 }
 
 #[test]
-fn weighted_distinct_tracks_membership_above_i64_max_and_retracts_exactly() {
-    let dir = test_dir("wide_distinct");
+fn negative_sum_overflow_is_rejected_before_commit_wal() {
+    let dir = test_dir("sum_lower_boundary");
     let config = DbConfig::default();
     let db = Database::open(&dir, config.clone()).unwrap();
     let table = db
         .create_table("t", vec![ColumnDef::new("n", DataType::Int64, false)])
         .unwrap();
-    let view = db.register_distinct_view("d", table, None, None).unwrap();
-    let key = vec![OrdValue(Value::Int64(17))];
-    let mut first = db.begin_txn();
-    let heavy = first
-        .insert_weighted(table, vec![Value::Int64(17)], i64::MAX)
+    let base_ts = db.latest_commit_ts();
+    let view = db
+        .register_group_by_view("g", table, None, vec![], vec![AggSpec::SumI64 { col: 0 }])
         .unwrap();
-    let light = first.insert(table, vec![Value::Int64(17)]).unwrap();
-    first.commit().unwrap();
-    assert_eq!(view.snapshot().weight(&key), 1);
-    let mut next = db.begin_txn();
-    let extra = next.insert(table, vec![Value::Int64(17)]).unwrap();
-    next.commit().unwrap();
-    assert!(view.last_delta().is_empty());
-    drop(db);
-
-    let reopened = Database::open(&dir, config).unwrap();
-    let view = reopened
-        .register_distinct_view("d", table, None, None)
-        .unwrap();
-    assert_eq!(view.snapshot().weight(&key), 1);
-    let mut remove = reopened.begin_txn();
-    assert!(remove.delete(table, heavy).unwrap());
-    remove.commit().unwrap();
-    assert_eq!(view.snapshot().weight(&key), 1);
-    assert!(view.last_delta().is_empty());
-    let mut remove = reopened.begin_txn();
-    assert!(remove.delete(table, light).unwrap());
-    assert!(remove.delete(table, extra).unwrap());
-    remove.commit().unwrap();
-    assert!(view.snapshot().is_empty());
-    assert_eq!(view.last_delta().weight(&key), -1);
-    drop(reopened);
-    std::fs::remove_dir_all(dir).unwrap();
-}
-
-#[test]
-fn weighted_join_validates_final_weights_before_wal_and_allows_cancellation() {
-    let dir = test_dir("wide_join");
-    let config = DbConfig::default();
-    let db = Database::open(&dir, config.clone()).unwrap();
-    let columns = vec![ColumnDef::new("n", DataType::Int64, false)];
-    let left = db.create_table("a", columns.clone()).unwrap();
-    let right = db.create_table("b", columns).unwrap();
-    let view = db.register_join_view("j", left, 0, right, 0).unwrap();
-    let value = vec![Value::Int64(17)];
-    let ord = OrdValue(Value::Int64(17));
-    let joined = (ord.clone(), vec![ord.clone()], vec![ord]);
     let mut seed = db.begin_txn();
-    let heavy = seed.insert_weighted(left, value.clone(), i64::MAX).unwrap();
-    let rhs = seed.insert(right, value.clone()).unwrap();
-    assert_eq!(seed.commit().unwrap(), 1);
-    assert_eq!(view.snapshot().weight(&joined), i64::MAX);
-
-    let mut overflow = db.begin_txn();
-    let rejected_id = overflow.txn_id();
-    let rejected = overflow.insert(right, value.clone()).unwrap();
+    let seed_row = seed.insert(table, vec![Value::Int64(i64::MIN)]).unwrap();
+    assert_eq!(seed.commit().unwrap(), base_ts + 1);
+    let mut over = db.begin_txn();
+    let rejected_id = over.txn_id();
+    let rejected_row = over.insert(table, vec![Value::Int64(-1)]).unwrap();
     assert!(matches!(
-        overflow.commit(),
-        Err(Error::SqlExec(err)) if err == "join output weight overflow"
+        over.commit(),
+        Err(Error::SqlExec(err)) if err.contains("SUM(INT64) overflow")
     ));
-    assert_eq!(db.latest_commit_ts(), 1);
-    assert_eq!(view.snapshot().weight(&joined), i64::MAX);
-
-    // The simultaneous left retraction and right increment have bilinear terms
-    // outside i64. Their combined delta and the final weight are representable.
-    let mut cancel = db.begin_txn();
-    assert!(cancel.delete(left, heavy).unwrap());
-    cancel.insert(left, value).unwrap();
-    assert_eq!(cancel.add_weight(right, rhs, 2).unwrap(), Some(3));
-    assert_eq!(cancel.commit().unwrap(), 2);
-    assert_eq!(view.last_delta().weight(&joined), 3 - i64::MAX);
-    assert_eq!(view.snapshot().weight(&joined), 3);
+    assert_eq!(db.latest_commit_ts(), base_ts + 1);
+    assert_eq!(
+        view.snapshot().get(&vec![]),
+        Some(&vec![AggValue::SumI64(i64::MIN)])
+    );
     drop(db);
 
     let (frames, tail) = WalManager::inspect_file(dir.join("wal.log")).unwrap();
@@ -136,120 +84,15 @@ fn weighted_join_validates_final_weights_before_wal_and_allows_cancellation() {
         frame.txn_id == rejected_id && matches!(frame.record, WalRecord::TxnCommit { .. })
     }));
     let reopened = Database::open(&dir, config).unwrap();
-    let view = reopened.register_join_view("j", left, 0, right, 0).unwrap();
-    assert_eq!(view.snapshot().weight(&joined), 3);
-    assert!(reopened.begin_txn().get(right, rejected).unwrap().is_none());
+    let reader = reopened.begin_txn();
+    assert_eq!(
+        reader.get(table, seed_row).unwrap().unwrap().values,
+        vec![Value::Int64(i64::MIN)]
+    );
+    assert!(reader.get(table, rejected_row).unwrap().is_none());
+    drop(reader);
     drop(reopened);
     std::fs::remove_dir_all(dir).unwrap();
-}
-
-#[test]
-fn weighted_join_seed_consolidates_opposing_weights_across_pages() {
-    let dir = test_dir("join_seed_across_pages");
-    let config = DbConfig {
-        page_size: 8192,
-        exec: fdb::ExecutionConfig {
-            target_batch_size: 256,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    let db = Database::open(&dir, config.clone()).unwrap();
-    let columns = vec![ColumnDef::new("n", DataType::Int64, false)];
-    let left = db.create_table("a", columns.clone()).unwrap();
-    let right = db.create_table("b", columns).unwrap();
-    let mut txn = db.begin_txn();
-    txn.insert_weighted(left, vec![Value::Int64(17)], i64::MAX)
-        .unwrap();
-    txn.insert_weighted(right, vec![Value::Int64(17)], 2)
-        .unwrap();
-    for n in 100..800 {
-        txn.insert(right, vec![Value::Int64(n)]).unwrap();
-    }
-    txn.insert_weighted(right, vec![Value::Int64(17)], -1)
-        .unwrap();
-    txn.commit().unwrap();
-    drop(db);
-
-    let reopened = Database::open(&dir, config).unwrap();
-    let key = OrdValue(Value::Int64(17));
-    let row = vec![key.clone()];
-    let right_weights = reopened
-        .snapshot_zset(right, reopened.latest_commit_ts(), None, false)
-        .unwrap()
-        .iter()
-        .map(|batch| batch.to_zset().unwrap().weight(&row))
-        .filter(|&weight| weight != 0)
-        .collect::<Vec<_>>();
-    assert_eq!(right_weights, [2, -1]);
-    let view = reopened.register_join_view("j", left, 0, right, 0).unwrap();
-    assert_eq!(view.snapshot().weight(&(key, row.clone(), row)), i64::MAX);
-    drop(reopened);
-    std::fs::remove_dir_all(dir).unwrap();
-}
-
-#[test]
-fn weighted_count_and_negative_sum_overflow_are_rejected_before_commit_wal() {
-    for (spec, seed_value, seed_weight, next_value, expected, message) in [
-        (
-            AggSpec::Count,
-            1,
-            i64::MAX,
-            1,
-            AggValue::Count(i64::MAX),
-            "COUNT overflow",
-        ),
-        (
-            AggSpec::SumI64 { col: 0 },
-            i64::MIN,
-            1,
-            -1,
-            AggValue::SumI64(i64::MIN),
-            "SUM(INT64) overflow",
-        ),
-    ] {
-        let dir = test_dir(if matches!(spec, AggSpec::Count) {
-            "count_boundary"
-        } else {
-            "sum_lower_boundary"
-        });
-        let config = DbConfig::default();
-        let db = Database::open(&dir, config.clone()).unwrap();
-        let table = db
-            .create_table("t", vec![ColumnDef::new("n", DataType::Int64, false)])
-            .unwrap();
-        let view = db
-            .register_group_by_view("g", table, None, vec![], vec![spec])
-            .unwrap();
-        let mut seed = db.begin_txn();
-        let seed_row = seed
-            .insert_weighted(table, vec![Value::Int64(seed_value)], seed_weight)
-            .unwrap();
-        assert_eq!(seed.commit().unwrap(), 1);
-        let mut over = db.begin_txn();
-        let rejected_id = over.txn_id();
-        let rejected_row = over.insert(table, vec![Value::Int64(next_value)]).unwrap();
-        assert!(matches!(over.commit(), Err(Error::SqlExec(err)) if err.contains(message)));
-        assert_eq!(db.latest_commit_ts(), 1);
-        assert_eq!(view.snapshot().get(&vec![]), Some(&vec![expected]));
-        drop(db);
-
-        let (frames, tail) = WalManager::inspect_file(dir.join("wal.log")).unwrap();
-        assert!(tail.is_none());
-        assert!(!frames.iter().any(|frame| {
-            frame.txn_id == rejected_id && matches!(frame.record, WalRecord::TxnCommit { .. })
-        }));
-        let reopened = Database::open(&dir, config).unwrap();
-        let reader = reopened.begin_txn();
-        assert_eq!(
-            reader.get(table, seed_row).unwrap().unwrap().weight,
-            seed_weight
-        );
-        assert!(reader.get(table, rejected_row).unwrap().is_none());
-        drop(reader);
-        drop(reopened);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
 }
 
 #[test]
@@ -346,7 +189,7 @@ fn concurrent_durable_commits_survive_reopen_without_checkpoint() {
     let db2 = Database::open(&dir, cfg).unwrap();
     let txn = db2.begin_txn();
     let batches = txn
-        .scan_arrow(tid, RowId(0)..RowId(u64::MAX), Some(&[1]), false, false)
+        .scan_arrow(tid, RowId(0)..RowId(u64::MAX), Some(&[1]), false)
         .unwrap();
     let agg = aggregate_i64_batches(&batches, 0, None).unwrap();
     assert_eq!(agg.count as usize, expected_rows);
@@ -408,8 +251,8 @@ fn group_commit_disabled_runs_serial_sync_per_commit() {
 }
 
 #[test]
-fn group_commit_preserves_mvcc_prefix_visibility_and_diff_zset() {
-    let dir = test_dir("mvcc_prefix_diff");
+fn group_commit_preserves_mvcc_prefix_visibility_and_snapshot_isolation() {
+    let dir = test_dir("mvcc_prefix_si");
     let cfg = DbConfig {
         page_size: 16_384,
         buffer_pool_pages: 128,
@@ -435,7 +278,7 @@ fn group_commit_preserves_mvcc_prefix_visibility_and_diff_zset() {
         .unwrap();
 
     let stop = Arc::new(AtomicBool::new(false));
-    let diff_checks = Arc::new(AtomicUsize::new(0));
+    let snapshot_checks = Arc::new(AtomicUsize::new(0));
     let mut writer_handles = Vec::new();
     let mut reader_handles = Vec::new();
 
@@ -454,16 +297,11 @@ fn group_commit_preserves_mvcc_prefix_visibility_and_diff_zset() {
     for _ in 0..2 {
         let db = Arc::clone(&db);
         let stop = Arc::clone(&stop);
-        let checks = Arc::clone(&diff_checks);
+        let checks = Arc::clone(&snapshot_checks);
         reader_handles.push(thread::spawn(move || {
+            let mut prev_count = 0usize;
             while !stop.load(Ordering::Acquire) {
-                let t1 = db.latest_commit_ts();
-                let mut z1: ZSet<RowTuple> = ZSet::new();
-                for batch in db.snapshot_zset(tid, t1, None, false).unwrap() {
-                    z1.add_assign(&batch.to_zset().unwrap());
-                }
-
-                // Also verify repeatable snapshot isolation during concurrent group commits.
+                // Verify repeatable snapshot isolation & monotonic prefix visibility during concurrent group commits.
                 let snap_txn = db.begin_txn();
                 let c1: usize = snap_txn
                     .scan_all_arrow(tid, Some(&[0]))
@@ -479,26 +317,13 @@ fn group_commit_preserves_mvcc_prefix_visibility_and_diff_zset() {
                     .map(|b| b.visible_count())
                     .sum();
                 assert_eq!(c1, c2, "Snapshot Isolation violated during group commit");
+                assert!(
+                    c1 >= prev_count,
+                    "monotonic snapshot visibility regressed: {c1} < {prev_count}"
+                );
+                prev_count = c1;
                 drop(snap_txn);
-
-                let t2 = db.latest_commit_ts();
-                if t2 > t1 {
-                    let mut diff: ZSet<RowTuple> = ZSet::new();
-                    for batch in db.diff_zset(tid, t1, t2, None, false).unwrap() {
-                        diff.add_assign(&batch.to_zset().unwrap());
-                    }
-                    let mut z2: ZSet<RowTuple> = ZSet::new();
-                    for batch in db.snapshot_zset(tid, t2, None, false).unwrap() {
-                        z2.add_assign(&batch.to_zset().unwrap());
-                    }
-                    let mut reconstructed = z1;
-                    reconstructed.add_assign(&diff);
-                    assert_eq!(
-                        reconstructed, z2,
-                        "snapshot_zset({t1}) + diff_zset({t1}, {t2}) != snapshot_zset({t2})"
-                    );
-                    checks.fetch_add(1, Ordering::Relaxed);
-                }
+                checks.fetch_add(1, Ordering::Relaxed);
             }
         }));
     }
@@ -511,8 +336,8 @@ fn group_commit_preserves_mvcc_prefix_visibility_and_diff_zset() {
         h.join().unwrap();
     }
 
-    assert!(diff_checks.load(Ordering::Relaxed) > 0);
-    assert_eq!(db.latest_commit_ts(), 6 * 25);
+    assert!(snapshot_checks.load(Ordering::Relaxed) > 0);
+    assert_eq!(db.latest_commit_ts(), 1 + 6 * 25);
 
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
@@ -629,12 +454,13 @@ fn group_commit_with_live_dbsp_views_and_exact_overflow_rejection() {
         assert_eq!(wal.sync_epoch_errors, 0);
 
         // Verify Fundamental DBSP Theorem across all 3 views!
-        let ts = db.latest_commit_ts();
+        let snap_txn = db.begin_txn();
         let mut expected_distinct: ZSet<RowTuple> = ZSet::new();
         let mut expected_groups: BTreeMap<RowTuple, (i64, i64)> = BTreeMap::new();
         let mut expected_join: ZSet<(OrdValue, RowTuple, RowTuple)> = ZSet::new();
 
-        for batch in db.snapshot_zset(orders_tid, ts, None, false).unwrap() {
+        for b in snap_txn.scan_all_arrow(orders_tid, None).unwrap() {
+            let batch = ArrowZSetBatch::from_unweighted(b.into_record_batch());
             let z = batch.to_zset().unwrap();
             for (row, w) in z.iter() {
                 let key = vec![row[0].clone()];
@@ -722,10 +548,8 @@ fn group_commit_with_live_dbsp_views_and_exact_overflow_rejection() {
     let txn = db2.begin_txn();
     let mut sum_99 = 0i128;
     let mut cnt_99 = 0usize;
-    for batch in db2
-        .snapshot_zset(orders_tid, db2.latest_commit_ts(), None, false)
-        .unwrap()
-    {
+    for b in txn.scan_all_arrow(orders_tid, None).unwrap() {
+        let batch = ArrowZSetBatch::from_unweighted(b.into_record_batch());
         for (row, w) in batch.to_zset().unwrap().iter() {
             if row[0] == OrdValue(Value::Int32(99))
                 && let Value::Int64(v) = row[1].0
@@ -906,11 +730,10 @@ fn group_commit_concurrent_with_ddl_view_registration_and_checkpoint() {
     writers_done.store(true, Ordering::Release);
 
     // Verify mid-flight registered view never double-counted or missed a single in-flight commit!
+    let snap_txn = db.begin_txn();
     let mut expected: BTreeMap<RowTuple, (i64, i64)> = BTreeMap::new();
-    for batch in db
-        .snapshot_zset(tid, db.latest_commit_ts(), None, false)
-        .unwrap()
-    {
+    for b in snap_txn.scan_all_arrow(tid, None).unwrap() {
+        let batch = ArrowZSetBatch::from_unweighted(b.into_record_batch());
         for (row, w) in batch.to_zset().unwrap().iter() {
             let key = vec![row[0].clone()];
             if let Value::Int64(v) = row[1].0 {
@@ -920,6 +743,7 @@ fn group_commit_concurrent_with_ddl_view_registration_and_checkpoint() {
             }
         }
     }
+    drop(snap_txn);
     let expected_aggs: BTreeMap<RowTuple, Vec<AggValue>> = expected
         .into_iter()
         .map(|(k, (c, s))| (k, vec![AggValue::Count(c), AggValue::SumI64(s)]))

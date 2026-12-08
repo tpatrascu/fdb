@@ -4,7 +4,6 @@
 //! - 16-byte aligned bitmaps & column arrays inside 64-byte aligned `arrow_buffer::Buffer` frames.
 //! - Native Apache Arrow validity bitmaps (`1 = valid, 0 = null`), 1-bit packed `Bool`,
 //!   and 16-byte Arrow `ByteView` (`StringViewArray` / `BinaryViewArray`) descriptors.
-//! - 16-byte aligned `weights: [i64; N]` DBSP Z-set system array present on every PAX leaf page.
 //! - Zero-copy `to_arrow_record_batch(...)` projection directly over the buffer pool's `Buffer`.
 //! - O(1) bitmap slot allocation, heap compaction with adaptive `slot_capacity` resizing,
 //!   MVCC dead-slot vacuuming, and version-co-located leaf splitting.
@@ -25,7 +24,7 @@ use crate::page::{
     aligned_slice_mut, stamp_page_checksum,
 };
 use crate::types::{
-    ColumnDef, DataType, Lsn, PageId, RowId, TableId, TableSchema, TxnId, Value, Weight,
+    ColumnDef, DataType, Lsn, PageId, RowId, TableId, TableSchema, TxnId, Value,
 };
 
 pub const PAX_LEAF_HEADER_OFFSET: usize = PAGE_HEADER_SIZE; // 32
@@ -62,7 +61,6 @@ pub struct PaxLayout {
     pub row_ids_off: usize,
     pub xmin_off: usize,
     pub xmax_off: usize,
-    pub weights_off: usize,
     pub heap_lower: usize,
 }
 
@@ -151,8 +149,6 @@ impl PaxLayout {
         cursor += sys_stride;
         let xmax_off = cursor;
         cursor += sys_stride;
-        let weights_off = cursor;
-        cursor += sys_stride;
 
         for (i, col) in schema.columns.iter().enumerate() {
             cursor = align_up(cursor, COL_ALIGN);
@@ -175,7 +171,6 @@ impl PaxLayout {
             row_ids_off,
             xmin_off,
             xmax_off,
-            weights_off,
             heap_lower,
         }
     }
@@ -262,7 +257,7 @@ impl<'a> PaxLeafRef<'a> {
                 nullable_end += bitmap_stride;
             }
         }
-        let system_end = nullable_end + 4 * leaf.sys_array_stride();
+        let system_end = nullable_end + 3 * leaf.sys_array_stride();
         if system_end > leaf.heap_lower()
             || leaf.heap_lower() > leaf.heap_upper()
             || leaf.heap_upper() > buf.len()
@@ -502,11 +497,6 @@ impl<'a> PaxLeafRef<'a> {
     }
 
     #[inline]
-    pub fn weights_offset(&self) -> usize {
-        self.system_arrays_start() + 3 * self.sys_array_stride()
-    }
-
-    #[inline]
     pub fn row_ids(&self) -> &'a [u64] {
         aligned_slice(self.buf, self.row_ids_offset(), self.slot_capacity())
     }
@@ -521,16 +511,6 @@ impl<'a> PaxLeafRef<'a> {
     pub fn xmaxs(&self) -> &'a [u64] {
         let off = self.system_arrays_start() + 2 * self.sys_array_stride();
         aligned_slice(self.buf, off, self.slot_capacity())
-    }
-
-    #[inline]
-    pub fn weights(&self) -> &'a [i64] {
-        aligned_slice(self.buf, self.weights_offset(), self.slot_capacity())
-    }
-
-    #[inline]
-    pub fn weight_at(&self, slot: usize) -> Weight {
-        self.weights()[slot]
     }
 
     #[inline]
@@ -681,16 +661,15 @@ impl<'a> PaxLeafRef<'a> {
     /// Project this PAX leaf page **zero-copy** into an Apache Arrow `RecordBatch` of length
     /// `slot_capacity` backed directly by `page_buf`.
     ///
-    /// Every primitive column, 1-bit `Bool` column, Arrow validity bitmap, `_row_id`, `_weight`
-    /// (for Z-set tables), and `StringView`/`BinaryView` column (when `overflow_ref_count == 0`)
-    /// shares `page_buf` with zero heap copies.
+    /// Every primitive column, 1-bit `Bool` column, Arrow validity bitmap, `_row_id`, and
+    /// `StringView`/`BinaryView` column (when `overflow_ref_count == 0`) shares `page_buf`
+    /// with zero heap copies.
     pub fn to_arrow_record_batch(
         &self,
         page_buf: &Buffer,
         schema: &TableSchema,
         projection: Option<&[usize]>,
         include_row_id: bool,
-        include_weight: bool,
         overflow: &dyn OverflowReader,
     ) -> Result<RecordBatch> {
         self.to_arrow_record_batch_selected(
@@ -698,7 +677,6 @@ impl<'a> PaxLeafRef<'a> {
             schema,
             projection,
             include_row_id,
-            include_weight,
             overflow,
             |_| true,
         )
@@ -713,7 +691,6 @@ impl<'a> PaxLeafRef<'a> {
         schema: &TableSchema,
         projection: Option<&[usize]>,
         include_row_id: bool,
-        include_weight: bool,
         overflow: &dyn OverflowReader,
         selected: impl Fn(usize) -> bool,
     ) -> Result<RecordBatch> {
@@ -726,19 +703,13 @@ impl<'a> PaxLeafRef<'a> {
             return Err(Error::InvalidSchema("projection column is out of bounds".into()));
         }
         let cap = self.slot_capacity();
-        let arrow_schema = schema.to_arrow_schema(projection, include_row_id, include_weight);
+        let arrow_schema = schema.to_arrow_schema(projection, include_row_id);
         let mut arrays: Vec<ArrayRef> = Vec::with_capacity(arrow_schema.fields().len());
 
         if include_row_id {
             let sliced = page_buf.slice_with_length(self.row_ids_offset(), cap * 8);
             let scalar = ScalarBuffer::<u64>::new(sliced, 0, cap);
             arrays.push(Arc::new(UInt64Array::new(scalar, None)));
-        }
-
-        if include_weight {
-            let sliced = page_buf.slice_with_length(self.weights_offset(), cap * 8);
-            let scalar = ScalarBuffer::<i64>::new(sliced, 0, cap);
-            arrays.push(Arc::new(Int64Array::new(scalar, None)));
         }
 
         let col_indices: Vec<usize> = match projection {
@@ -1263,12 +1234,6 @@ impl<'a> PaxLeafMut<'a> {
         aligned_slice_mut(self.buf, off, cap)
     }
 
-    fn weights_mut(&mut self) -> &mut [i64] {
-        let off = self.as_ref().weights_offset();
-        let cap = self.as_ref().slot_capacity();
-        aligned_slice_mut(self.buf, off, cap)
-    }
-
     fn col_slice_mut<T: Pod>(&mut self, col_idx: usize) -> &mut [T] {
         let off = self.as_ref().col_dir()[col_idx].value_offset as usize;
         let cap = self.as_ref().slot_capacity();
@@ -1334,13 +1299,12 @@ impl<'a> PaxLeafMut<'a> {
         r.free_heap_bytes() >= self.required_heap_bytes(schema, values)
     }
 
-    /// Allocate a free slot and insert a row version with `(row_id, xmin, xmax=0, weight)`.
+    /// Allocate a free slot and insert a row version with `(row_id, xmin, xmax=0)`.
     pub fn insert_row(
         &mut self,
         schema: &TableSchema,
         row_id: RowId,
         xmin: TxnId,
-        weight: Weight,
         values: &[Value],
         overflow: &mut dyn OverflowWriter,
     ) -> Result<u16> {
@@ -1358,7 +1322,6 @@ impl<'a> PaxLeafMut<'a> {
             row_id,
             xmin,
             TxnId::NONE,
-            weight,
             values,
             overflow,
         )?;
@@ -1374,7 +1337,6 @@ impl<'a> PaxLeafMut<'a> {
         row_id: RowId,
         xmin: TxnId,
         xmax: TxnId,
-        weight: Weight,
         values: &[Value],
         overflow: &mut dyn OverflowWriter,
     ) -> Result<()> {
@@ -1407,7 +1369,6 @@ impl<'a> PaxLeafMut<'a> {
         self.row_ids_mut()[slot_usize] = row_id.0;
         self.xmins_mut()[slot_usize] = xmin.0;
         self.xmaxs_mut()[slot_usize] = xmax.0;
-        self.weights_mut()[slot_usize] = weight;
         bitmap_clear(self.xmin_hint_bitmap_mut(), slot_usize);
         bitmap_clear(self.xmax_hint_bitmap_mut(), slot_usize);
 
@@ -1467,11 +1428,6 @@ impl<'a> PaxLeafMut<'a> {
             self.write_column_value(col_idx, col, slot_usize, val, true, overflow)?;
         }
         Ok(())
-    }
-
-    /// Set the explicit DBSP Z-set multiplicity weight of an occupied slot.
-    pub fn set_weight(&mut self, slot: u16, weight: Weight) {
-        self.weights_mut()[slot as usize] = weight;
     }
 
     fn write_column_value(
@@ -1687,7 +1643,6 @@ impl<'a> PaxLeafMut<'a> {
         self.row_ids_mut()[s] = 0;
         self.xmins_mut()[s] = 0;
         self.xmaxs_mut()[s] = 0;
-        self.weights_mut()[s] = 0;
         let cnt = self.as_ref().occupied_count().saturating_sub(1);
         self.set_occupied_count(cnt);
     }
@@ -1963,7 +1918,6 @@ fn copy_slot_between_leaves(
     let xmax = src.xmaxs()[src_slot];
     dst.xmins_mut()[dst_slot] = xmin;
     dst.xmaxs_mut()[dst_slot] = xmax;
-    dst.weights_mut()[dst_slot] = src.weight_at(src_slot);
 
     if bitmap_get(src.xmin_hint_bitmap(), src_slot) {
         bitmap_set(dst.xmin_hint_bitmap_mut(), dst_slot);

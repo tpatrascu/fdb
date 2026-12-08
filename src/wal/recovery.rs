@@ -21,6 +21,30 @@ pub enum RecoveredTxnStatus {
     Aborted,
 }
 
+#[derive(Debug, Clone)]
+pub enum RecoveredCdcFrame {
+    Txn {
+        commit_ts: u64,
+        txn_id: TxnId,
+        /// Ordered encoded `CdcEntry::ZSetDelta` payloads from `LogicalDeltaChunk`s.
+        chunks: Vec<Vec<u8>>,
+    },
+    Ddl {
+        commit_ts: u64,
+        /// Encoded `CdcEntry::Ddl` payload from `LogicalDdl`.
+        payload: Vec<u8>,
+    },
+}
+
+impl RecoveredCdcFrame {
+    pub fn commit_ts(&self) -> u64 {
+        match self {
+            RecoveredCdcFrame::Txn { commit_ts, .. }
+            | RecoveredCdcFrame::Ddl { commit_ts, .. } => *commit_ts,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct RecoveryResult {
     pub next_lsn: Lsn,
@@ -28,7 +52,10 @@ pub struct RecoveryResult {
     pub next_commit_ts: u64,
     pub next_table_id: u32,
     pub next_index_id: u32,
+    pub next_view_id: u32,
+    pub cdc_flushed_commit_ts: u64,
     pub txn_statuses: HashMap<TxnId, RecoveredTxnStatus>,
+    pub recovered_cdc_frames: Vec<RecoveredCdcFrame>,
     pub replayed_records: usize,
     pub undone_txns: usize,
     pub truncated_corrupt_tail: bool,
@@ -64,14 +91,18 @@ pub fn recover(disk: &DiskManager, wal: &WalManager) -> Result<RecoveryResult> {
     let mut next_commit_ts = meta.next_commit_ts;
     let mut next_table_id = meta.next_table_id;
     let mut next_index_id = meta.next_index_id;
+    let mut next_view_id = meta.next_view_id;
+    let mut cdc_flushed_commit_ts = meta.cdc_flushed_commit_ts;
     let mut max_lsn = meta.lsn.0.max(meta.checkpoint_lsn.0);
 
     // --- Phase 1: Analysis ---
     // Locate the latest Checkpoint record (if any) and reconstruct transaction outcomes.
     let mut txn_statuses: HashMap<TxnId, RecoveredTxnStatus> = HashMap::new();
     let mut seen_txns: HashSet<TxnId> = HashSet::new();
+    let mut raw_delta_chunks: HashMap<TxnId, Vec<(u32, bool, Vec<u8>)>> = HashMap::new();
+    let mut recovered_ddls: Vec<(u64, Vec<u8>)> = Vec::new();
 
-    for frame in &frames {
+    for (frame_idx, frame) in frames.iter().enumerate() {
         if frame.lsn.0 > max_lsn {
             max_lsn = frame.lsn.0;
         }
@@ -86,6 +117,7 @@ pub fn recover(disk: &DiskManager, wal: &WalManager) -> Result<RecoveryResult> {
                 checkpoint_lsn,
                 next_txn_id: ck_txn,
                 next_commit_ts: ck_ts,
+                cdc_flushed_commit_ts: ck_cdc_ts,
                 committed_txns,
                 aborted_txns,
             } => {
@@ -94,11 +126,40 @@ pub fn recover(disk: &DiskManager, wal: &WalManager) -> Result<RecoveryResult> {
                 }
                 next_txn_id = next_txn_id.max(ck_txn.0);
                 next_commit_ts = next_commit_ts.max(*ck_ts);
+                cdc_flushed_commit_ts = cdc_flushed_commit_ts.max(*ck_cdc_ts);
                 for &(tid, ts) in committed_txns {
                     txn_statuses.insert(tid, RecoveredTxnStatus::Committed(ts));
                 }
                 for &tid in aborted_txns {
                     txn_statuses.insert(tid, RecoveredTxnStatus::Aborted);
+                }
+            }
+            WalRecord::LogicalDeltaChunk {
+                seq,
+                is_last,
+                payload,
+            } => {
+                raw_delta_chunks
+                    .entry(frame.txn_id)
+                    .or_default()
+                    .push((*seq, *is_last, payload.clone()));
+            }
+            WalRecord::LogicalDdl { commit_ts, payload } => {
+                // `LogicalDdl` is always appended atomically immediately BEFORE its
+                // committing `PageImage(CATALOG)` or `DropTable` frame in `append_batch`.
+                // If that committing frame was torn/missing, discard this `LogicalDdl`.
+                let ddl_committed = frames.get(frame_idx + 1).is_some_and(|next| {
+                    matches!(
+                        &next.record,
+                        WalRecord::PageImage {
+                            page_id: PageId::CATALOG,
+                            ..
+                        } | WalRecord::DropTable { .. }
+                    )
+                });
+                if ddl_committed {
+                    next_commit_ts = next_commit_ts.max(*commit_ts + 1);
+                    recovered_ddls.push((*commit_ts, payload.clone()));
                 }
             }
             WalRecord::TxnCommit { txn_id, commit_ts } => {
@@ -122,6 +183,48 @@ pub fn recover(disk: &DiskManager, wal: &WalManager) -> Result<RecoveryResult> {
             txn_statuses.insert(tid, RecoveredTxnStatus::Aborted);
         }
     }
+
+    // Assemble committed logical CDC frames in strict `commit_ts` order (uncommitted/aborted
+    // transactions' `LogicalDeltaChunk`s are discarded automatically).
+    let mut recovered_cdc_frames: Vec<RecoveredCdcFrame> = Vec::new();
+    for (txn_id, chunks) in raw_delta_chunks {
+        let Some(&RecoveredTxnStatus::Committed(commit_ts)) = txn_statuses.get(&txn_id) else {
+            continue;
+        };
+        let mut payloads = Vec::with_capacity(chunks.len());
+        let mut saw_last = false;
+        for (expected_seq, (seq, is_last, payload)) in chunks.into_iter().enumerate() {
+            if seq != expected_seq as u32 || saw_last {
+                return Err(Error::CorruptWal {
+                    offset: 0,
+                    reason: format!(
+                        "non-contiguous LogicalDeltaChunk sequence for committed txn {}",
+                        txn_id.0
+                    ),
+                });
+            }
+            saw_last = is_last;
+            payloads.push(payload);
+        }
+        if !saw_last {
+            return Err(Error::CorruptWal {
+                offset: 0,
+                reason: format!(
+                    "committed txn {} is missing final LogicalDeltaChunk",
+                    txn_id.0
+                ),
+            });
+        }
+        recovered_cdc_frames.push(RecoveredCdcFrame::Txn {
+            commit_ts,
+            txn_id,
+            chunks: payloads,
+        });
+    }
+    for (commit_ts, payload) in recovered_ddls {
+        recovered_cdc_frames.push(RecoveredCdcFrame::Ddl { commit_ts, payload });
+    }
+    recovered_cdc_frames.sort_unstable_by_key(RecoveredCdcFrame::commit_ts);
 
     let mut page_cache = HashMap::new();
     let mut dirty_pages = HashSet::new();
@@ -266,21 +369,6 @@ pub fn recover(disk: &DiskManager, wal: &WalManager) -> Result<RecoveryResult> {
                 }
                 continue;
             }
-            WalRecord::LeafSplit {
-                left_page_id,
-                right_page_id,
-                left_image,
-                right_image,
-            } => {
-                for (id, image) in [(*left_page_id, left_image), (*right_page_id, right_image)] {
-                    if apply_page_image(disk, &mut page_cache, id, image, frame.lsn)? {
-                        dirty_pages.insert(id);
-                        replayed += 1;
-                    }
-                    max_page_id_seen = max_page_id_seen.max(id.0.saturating_add(1));
-                }
-                continue;
-            }
             WalRecord::TreeSplit {
                 table_id,
                 new_root,
@@ -389,6 +477,9 @@ pub fn recover(disk: &DiskManager, wal: &WalManager) -> Result<RecoveryResult> {
     for &index_id in &surviving_indexes {
         next_index_id = next_index_id.max(index_id.0.saturating_add(1));
     }
+    for view in &catalog.views {
+        next_view_id = next_view_id.max(view.view_id.0.saturating_add(1));
+    }
     if catalog_updated {
         load_page(disk, &mut page_cache, PageId::CATALOG)?.with_mut(|buf| catalog.write_to(buf))?;
         dirty_pages.insert(PageId::CATALOG);
@@ -458,8 +549,8 @@ pub fn recover(disk: &DiskManager, wal: &WalManager) -> Result<RecoveryResult> {
         }
         let (table_id, page_id, slot) = match &frame.record {
             WalRecord::InsertSlot { values, .. } if values.is_empty() => {
-                // Overflow inserts are installed by a full image. An insert without
-                // values is a legacy marker and does not change the page on its own.
+                // Overflow inserts log an empty InsertSlot undo anchor followed by a full
+                // PageImage; the anchor alone does not carry row bytes.
                 continue;
             }
             WalRecord::InsertSlot {
@@ -468,19 +559,7 @@ pub fn recover(disk: &DiskManager, wal: &WalManager) -> Result<RecoveryResult> {
                 slot,
                 ..
             }
-            | WalRecord::UpdateInPlace {
-                table_id,
-                page_id,
-                slot,
-                ..
-            }
             | WalRecord::UpdateColumns {
-                table_id,
-                page_id,
-                slot,
-                ..
-            }
-            | WalRecord::UpdateWeight {
                 table_id,
                 page_id,
                 slot,
@@ -545,7 +624,6 @@ pub fn recover(disk: &DiskManager, wal: &WalManager) -> Result<RecoveryResult> {
             match &frame.record {
                 WalRecord::InsertSlot {
                     row_id,
-                    weight,
                     values,
                     ..
                 } => {
@@ -556,33 +634,9 @@ pub fn recover(disk: &DiskManager, wal: &WalManager) -> Result<RecoveryResult> {
                         *row_id,
                         frame.txn_id,
                         TxnId::NONE,
-                        *weight,
                         values,
                         &mut NoOverflowWriter,
                     )?;
-                }
-                WalRecord::UpdateInPlace {
-                    old_values,
-                    new_values,
-                    ..
-                } => {
-                    // Legacy records contain both rows. Compare their encodings to preserve
-                    // differences such as signed zero and NaN payloads.
-                    schema.validate_row(old_values)?;
-                    schema.validate_row(new_values)?;
-                    let mut before = Vec::new();
-                    let mut after = Vec::new();
-                    let mut updates = Vec::new();
-                    for (col, (old, new)) in old_values.iter().zip(new_values).enumerate() {
-                        before.clear();
-                        after.clear();
-                        old.encode(&mut before);
-                        new.encode(&mut after);
-                        if before != after {
-                            updates.push((col, new.clone()));
-                        }
-                    }
-                    replay_columns(&mut leaf, schema, slot, frame.txn_id, &updates)?;
                 }
                 WalRecord::UpdateColumns { updates, .. } => {
                     let updates = updates
@@ -590,10 +644,6 @@ pub fn recover(disk: &DiskManager, wal: &WalManager) -> Result<RecoveryResult> {
                         .map(|(col, value)| (usize::from(*col), value.clone()))
                         .collect::<Vec<_>>();
                     replay_columns(&mut leaf, schema, slot, frame.txn_id, &updates)?;
-                }
-                WalRecord::UpdateWeight { new_weight, .. } => {
-                    verify_update_owner(&leaf, slot, frame.txn_id)?;
-                    leaf.set_weight(slot, *new_weight);
                 }
                 WalRecord::MarkDeleted { xmax, .. } => leaf.mark_deleted(slot, *xmax),
                 WalRecord::ClearSlot { .. } => leaf.clear_slot(schema, slot, &mut Vec::new()),
@@ -673,7 +723,10 @@ pub fn recover(disk: &DiskManager, wal: &WalManager) -> Result<RecoveryResult> {
         next_commit_ts,
         next_table_id,
         next_index_id,
+        next_view_id,
+        cdc_flushed_commit_ts,
         txn_statuses,
+        recovered_cdc_frames,
         replayed_records: replayed,
         undone_txns: uncommitted_txns.len(),
         truncated_corrupt_tail: had_corrupt_tail,

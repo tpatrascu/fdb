@@ -197,7 +197,7 @@ fn left_join_metadata_marks_null_padded_columns() {
 
     let SqlResult::Query { columns, rows } = session
         .execute(
-            "SELECT a.*, b.*, b._row_id, b._weight, b.b_id + 1
+            "SELECT a.*, b.*, b._row_id, b.b_id + 1
              FROM a LEFT JOIN b ON a.a_id = b.b_id ORDER BY a.a_id",
         )
         .unwrap()
@@ -209,7 +209,7 @@ fn left_join_metadata_marks_null_padded_columns() {
             .iter()
             .map(|column| column.nullable)
             .collect::<Vec<_>>(),
-        vec![false, true, true, true, true]
+        vec![false, true, true, true]
     );
     assert_eq!(
         rows[1],
@@ -218,7 +218,6 @@ fn left_join_metadata_marks_null_padded_columns() {
             Value::Null,
             Value::Null,
             Value::Null,
-            Value::Null
         ]
     );
 
@@ -293,12 +292,13 @@ fn incremental_avg_preserves_large_integer_weights_and_retractions() {
     let db = session.db();
     let tid = db.table_id("t").unwrap();
     let mut txn = db.begin_txn();
-    txn.insert_weighted(
-        tid,
-        vec![Value::Int32(1), Value::Int64(2), Value::UInt64(4)],
-        2,
-    )
-    .unwrap();
+    for _ in 0..2 {
+        txn.insert(
+            tid,
+            vec![Value::Int32(1), Value::Int64(2), Value::UInt64(4)],
+        )
+        .unwrap();
+    }
     txn.commit().unwrap();
     assert_eq!(
         avg(&mut session),
@@ -317,41 +317,6 @@ fn incremental_avg_preserves_large_integer_weights_and_retractions() {
             Value::Float64(0.5),
             Value::Float64(14.0)
         ]]
-    );
-}
-
-#[test]
-fn incremental_avg_keeps_exact_weighted_sum_beyond_i128() {
-    let dir = TestDir::new();
-    let mut session = dir.session();
-    session
-        .execute_batch(
-            "CREATE TABLE t (g INT, x UINT64);
-             INSERT INTO t VALUES (1, 1);
-             CREATE MATERIALIZED VIEW v AS SELECT g, AVG(x) FROM t GROUP BY g;",
-        )
-        .unwrap();
-
-    let db = session.db();
-    let tid = db.table_id("t").unwrap();
-    let weight = i64::MAX - 1;
-    for i in 0..2 {
-        let mut txn = db.begin_txn();
-        txn.insert_weighted(tid, vec![Value::Int32(1), Value::UInt64(i)], -weight)
-            .unwrap();
-        txn.insert_weighted(
-            tid,
-            vec![Value::Int32(1), Value::UInt64(u64::MAX - i)],
-            weight,
-        )
-        .unwrap();
-        txn.commit().unwrap();
-    }
-
-    // Total weight is still 1. The exact weighted sum exceeds i128::MAX and rounds to 2^128.
-    assert_eq!(
-        query_rows(session.execute("SELECT * FROM v").unwrap()),
-        vec![vec![Value::Int32(1), Value::Float64(2.0_f64.powi(128))]]
     );
 }
 
@@ -517,8 +482,10 @@ fn materialized_view_counts_only_non_null_argument_weights() {
     let db = session.db();
     let tid = db.table_id("t").unwrap();
     let mut txn = db.begin_txn();
-    txn.insert_weighted(tid, vec![Value::Int32(1), Value::Int32(9)], 3)
-        .unwrap();
+    for _ in 0..3 {
+        txn.insert(tid, vec![Value::Int32(1), Value::Int32(9)])
+            .unwrap();
+    }
     txn.commit().unwrap();
     assert_eq!(
         counts(&mut session)[0],

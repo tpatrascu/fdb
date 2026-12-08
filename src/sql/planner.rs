@@ -54,7 +54,6 @@ pub enum PhysicalPlan {
         row_id_expr: BoundExpr,
         projection: Vec<usize>,
         include_row_id: bool,
-        include_weight: bool,
         residual_filter: Option<BoundExpr>,
         output_exprs: Vec<BoundExpr>,
         output_columns: Vec<ColumnMeta>,
@@ -527,13 +526,11 @@ fn try_lower_point_get(
         graph.output_cols.iter().map(|&c| MirExpr::Col(c)).collect()
     };
 
-    // PointGet compact row layout: `[projection...][(_row_id)?][(_weight)?]`
+    // PointGet compact row layout: `[projection...][(_row_id)?]`
     let mut projection = Vec::new();
     let mut col_slots: BTreeMap<ColId, usize> = BTreeMap::new();
     let mut include_row_id = false;
-    let mut include_weight = false;
     let mut rid_col_id = None;
-    let mut wt_col_id = None;
 
     for &(tcr, cid) in cols {
         if !needed.contains(&cid) {
@@ -548,19 +545,10 @@ fn try_lower_point_get(
                 include_row_id = true;
                 rid_col_id = Some(cid);
             }
-            TableColRef::Weight => {
-                include_weight = true;
-                wt_col_id = Some(cid);
-            }
         }
     }
-    let mut next_slot = projection.len();
     if include_row_id {
-        col_slots.insert(rid_col_id.unwrap(), next_slot);
-        next_slot += 1;
-    }
-    if include_weight {
-        col_slots.insert(wt_col_id.unwrap(), next_slot);
+        col_slots.insert(rid_col_id.unwrap(), projection.len());
     }
 
     let empty_slots = BTreeMap::new();
@@ -579,7 +567,6 @@ fn try_lower_point_get(
         row_id_expr,
         projection,
         include_row_id,
-        include_weight,
         residual_filter,
         output_exprs,
         output_columns: output_columns.to_vec(),
@@ -789,11 +776,10 @@ impl<'a> PhysicalLowerer<'a> {
                 index_hint,
                 ..
             } => {
-                // Canonical scan row layout: `[_row_id?][_weight?][projection...]`
+                // Canonical scan row layout: `[_row_id?][projection...]`
                 let mut projection = Vec::new();
                 let mut user_cids = Vec::new();
                 let mut rid_cid = None;
-                let mut wt_cid = None;
                 for &(tcr, cid) in cols {
                     match tcr {
                         TableColRef::User(u) => {
@@ -801,21 +787,15 @@ impl<'a> PhysicalLowerer<'a> {
                             user_cids.push(cid);
                         }
                         TableColRef::RowId => rid_cid = Some(cid),
-                        TableColRef::Weight => wt_cid = Some(cid),
                     }
                 }
                 let include_row_id = rid_cid.is_some();
-                let include_weight = wt_cid.is_some();
 
                 let mut scan_cols = Vec::with_capacity(cols.len());
                 let mut batch_col_types = Vec::with_capacity(cols.len());
                 if let Some(c) = rid_cid {
                     scan_cols.push(c);
                     batch_col_types.push(DataType::UInt64);
-                }
-                if let Some(c) = wt_cid {
-                    scan_cols.push(c);
-                    batch_col_types.push(DataType::Int64);
                 }
                 for c in user_cids {
                     scan_cols.push(c);
@@ -879,7 +859,6 @@ impl<'a> PhysicalLowerer<'a> {
                         range_upper,
                         projection,
                         include_row_id,
-                        include_weight,
                         output_schema,
                         filters,
                         limit_hint,
@@ -894,7 +873,6 @@ impl<'a> PhysicalLowerer<'a> {
                         table_name: table_name.clone(),
                         projection,
                         include_row_id,
-                        include_weight,
                         batch_col_types,
                         row_id_bounds,
                         filters,
@@ -1704,11 +1682,10 @@ impl<'a> PhysicalLowerer<'a> {
 
         push_index_stamp(self.index_stamps, cand.index_id, *right_table_id);
 
-        // Build compact right fetch layout `[_row_id?][_weight?][right_projection...]`.
+        // Build compact right fetch layout `[_row_id?][right_projection...]`.
         let mut right_projection = Vec::new();
         let mut user_cids = Vec::new();
         let mut rid_cid = None;
-        let mut wt_cid = None;
         for &(tcr, cid) in right_scan_cols {
             match tcr {
                 TableColRef::User(u) => {
@@ -1716,16 +1693,11 @@ impl<'a> PhysicalLowerer<'a> {
                     user_cids.push(cid);
                 }
                 TableColRef::RowId => rid_cid = Some(cid),
-                TableColRef::Weight => wt_cid = Some(cid),
             }
         }
         let right_include_row_id = rid_cid.is_some();
-        let right_include_weight = wt_cid.is_some();
         let mut right_cols = Vec::with_capacity(right_scan_cols.len());
         if let Some(c) = rid_cid {
-            right_cols.push(c);
-        }
-        if let Some(c) = wt_cid {
             right_cols.push(c);
         }
         right_cols.extend(user_cids);
@@ -1810,7 +1782,6 @@ impl<'a> PhysicalLowerer<'a> {
             probe_exprs,
             right_projection,
             right_include_row_id,
-            right_include_weight,
             right_compact_schema,
             right_widen_exprs,
             right_output_types,
@@ -1985,21 +1956,18 @@ fn build_full_table_scan_for_dml(
     let projection: Vec<usize> = (0..n_user).collect();
     let mut remap = vec![None; rel.width];
     for (u, slot) in remap.iter_mut().enumerate().take(n_user) {
-        *slot = Some(2 + u);
+        *slot = Some(1 + u);
     }
     remap[n_user] = Some(0);
-    remap[n_user + 1] = Some(1);
 
-    let mut batch_col_types = Vec::with_capacity(n_user + 2);
-    let mut scan_fields = Vec::with_capacity(n_user + 2);
+    let mut batch_col_types = Vec::with_capacity(n_user + 1);
+    let mut scan_fields = Vec::with_capacity(n_user + 1);
     batch_col_types.push(DataType::UInt64);
     scan_fields.push(Field::new(
         "_row_id",
         DataType::UInt64.to_arrow_type(),
         true,
     ));
-    batch_col_types.push(DataType::Int64);
-    scan_fields.push(Field::new("_weight", DataType::Int64.to_arrow_type(), true));
     for c in &rel.columns[..n_user] {
         batch_col_types.push(c.data_type);
         scan_fields.push(Field::new(&c.name, c.data_type.to_arrow_type(), true));
@@ -2030,7 +1998,6 @@ fn build_full_table_scan_for_dml(
             range_upper: choice.range_upper,
             projection,
             include_row_id: true,
-            include_weight: true,
             output_schema: scan_schema,
             filters,
             limit_hint: None,
@@ -2041,7 +2008,6 @@ fn build_full_table_scan_for_dml(
             table_name: rel.name.clone(),
             projection,
             include_row_id: true,
-            include_weight: true,
             batch_col_types,
             row_id_bounds: bounds,
             filters,
@@ -2054,7 +2020,7 @@ fn build_full_table_scan_for_dml(
     let mut output_types = Vec::with_capacity(rel.width);
     for (u, c) in rel.columns[..n_user].iter().enumerate() {
         reorder_exprs.push(VecExpr::Column {
-            index: 2 + u,
+            index: 1 + u,
             name: c.name.clone(),
             data_type: c.data_type,
         });
@@ -2072,13 +2038,6 @@ fn build_full_table_scan_for_dml(
         true,
     ));
     output_types.push(DataType::UInt64);
-    reorder_exprs.push(VecExpr::Column {
-        index: 1,
-        name: "_weight".into(),
-        data_type: DataType::Int64,
-    });
-    out_fields.push(Field::new("_weight", DataType::Int64.to_arrow_type(), true));
-    output_types.push(DataType::Int64);
 
     let output_schema = Arc::new(Schema::new(out_fields));
     let plan = PipelinePlan {

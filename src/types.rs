@@ -51,6 +51,10 @@ pub struct RowId(pub u64);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct TableId(pub u32);
 
+/// Durable materialized view identifier in the catalog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct ViewId(pub u32);
+
 /// Secondary index identifier in the catalog. `IndexId(0)` denotes "no index".
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct IndexId(pub u32);
@@ -275,9 +279,40 @@ impl ColumnDef {
     pub fn to_arrow_field(&self) -> Field {
         Field::new(&self.name, self.data_type.to_arrow_type(), self.nullable)
     }
+
+    pub(crate) fn encode(&self, out: &mut Vec<u8>) {
+        encode_str(&self.name, out);
+        out.push(self.data_type as u8);
+        out.push(u8::from(self.nullable));
+        match &self.default {
+            None => out.push(0),
+            Some(v) => {
+                out.push(1);
+                v.encode(out);
+            }
+        }
+    }
+
+    pub(crate) fn decode(input: &mut &[u8]) -> Result<Self> {
+        let name = decode_str(input)?;
+        let data_type = DataType::from_u8(read_u8(input)?)?;
+        let nullable = read_u8(input)? != 0;
+        let has_default = read_u8(input)? != 0;
+        let default = if has_default {
+            Some(Value::decode(input)?)
+        } else {
+            None
+        };
+        Ok(Self {
+            name,
+            data_type,
+            nullable,
+            default,
+        })
+    }
 }
 
-/// Versioned table schema (every table in `fdb` is natively a DBSP Z-set table).
+/// Versioned relational table schema.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TableSchema {
     pub table_id: TableId,
@@ -338,18 +373,10 @@ impl TableSchema {
     }
 
     /// Build an Apache Arrow `SchemaRef` for a projection of this table.
-    pub fn to_arrow_schema(
-        &self,
-        projection: Option<&[usize]>,
-        include_row_id: bool,
-        include_weight: bool,
-    ) -> SchemaRef {
+    pub fn to_arrow_schema(&self, projection: Option<&[usize]>, include_row_id: bool) -> SchemaRef {
         let mut fields = Vec::new();
         if include_row_id {
             fields.push(Field::new("_row_id", ArrowDataType::UInt64, false));
-        }
-        if include_weight {
-            fields.push(Field::new("_weight", ArrowDataType::Int64, false));
         }
         match projection {
             Some(cols) => {
@@ -372,16 +399,7 @@ impl TableSchema {
         encode_str(&self.name, out);
         out.extend_from_slice(&(self.columns.len() as u16).to_le_bytes());
         for col in &self.columns {
-            encode_str(&col.name, out);
-            out.push(col.data_type as u8);
-            out.push(u8::from(col.nullable));
-            match &col.default {
-                None => out.push(0),
-                Some(v) => {
-                    out.push(1);
-                    v.encode(out);
-                }
-            }
+            col.encode(out);
         }
     }
 
@@ -392,21 +410,7 @@ impl TableSchema {
         let col_count = read_u16(input)? as usize;
         let mut columns = Vec::with_capacity(col_count);
         for _ in 0..col_count {
-            let col_name = decode_str(input)?;
-            let data_type = DataType::from_u8(read_u8(input)?)?;
-            let nullable = read_u8(input)? != 0;
-            let has_default = read_u8(input)? != 0;
-            let default = if has_default {
-                Some(Value::decode(input)?)
-            } else {
-                None
-            };
-            columns.push(ColumnDef {
-                name: col_name,
-                data_type,
-                nullable,
-                default,
-            });
+            columns.push(ColumnDef::decode(input)?);
         }
         Ok(TableSchema {
             table_id,
@@ -652,8 +656,6 @@ pub fn decode_values(input: &mut &[u8]) -> Result<Vec<Value>> {
 pub struct Row {
     pub row_id: RowId,
     pub values: Vec<Value>,
-    /// Signed DBSP Z-set multiplicity weight (`1` for standard `insert`).
-    pub weight: Weight,
 }
 
 // --- Compact binary encoding helpers shared across catalog & WAL ---
@@ -717,4 +719,15 @@ pub(crate) fn read_exact<const N: usize>(input: &mut &[u8]) -> Result<[u8; N]> {
     arr.copy_from_slice(&input[..N]);
     *input = &input[N..];
     Ok(arr)
+}
+
+pub(crate) fn read_slice<'a>(input: &mut &'a [u8], len: usize) -> Result<&'a [u8]> {
+    if input.len() < len {
+        return Err(Error::InvalidSchema(format!(
+            "unexpected EOF reading {len} bytes"
+        )));
+    }
+    let (head, tail) = input.split_at(len);
+    *input = tail;
+    Ok(head)
 }

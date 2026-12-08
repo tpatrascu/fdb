@@ -3,7 +3,7 @@
 //! CoW PageBuf snapshots, compaction, adaptive slot capacity, and leaf splits.
 
 use arrow_array::{
-    Array, BooleanArray, Float64Array, Int32Array, Int64Array, StringViewArray, UInt64Array,
+    Array, BooleanArray, Float64Array, Int32Array, StringViewArray, UInt64Array,
 };
 
 use fdb::page::pax_leaf::{
@@ -45,7 +45,6 @@ fn pax_layout_alignment_and_zero_copy_arrow_projection() {
         assert_eq!(layout.row_ids_off % 16, 0);
         assert_eq!(layout.xmin_off % 16, 0);
         assert_eq!(layout.xmax_off % 16, 0);
-        assert_eq!(layout.weights_off % 16, 0);
         for entry in &layout.col_dir {
             assert_eq!(entry.value_offset as usize % 16, 0);
             if entry.validity_bitmap_offset != 0 {
@@ -67,12 +66,11 @@ fn pax_layout_alignment_and_zero_copy_arrow_projection() {
                 Lsn(1),
             );
             let mut no_ovf = NoOverflowWriter;
-            // Row 0: inline string (<= 12B) + heap string (> 12B) + non-nulls + weight 3
+            // Row 0: inline string (<= 12B) + heap string (> 12B) + non-nulls
             leaf.insert_row(
                 &schema,
                 RowId(10),
                 TxnId(1),
-                3,
                 &[
                     Value::Bool(true),
                     Value::Int32(42),
@@ -83,12 +81,11 @@ fn pax_layout_alignment_and_zero_copy_arrow_projection() {
                 &mut no_ovf,
             )
             .unwrap();
-            // Row 1: NULLs + short inline + negative weight -2
+            // Row 1: NULLs + short inline
             leaf.insert_row(
                 &schema,
                 RowId(20),
                 TxnId(1),
-                -2,
                 &[
                     Value::Null,
                     Value::Int32(-7),
@@ -104,7 +101,7 @@ fn pax_layout_alignment_and_zero_copy_arrow_projection() {
 
         verify_page_checksum(&buf, Some(PageId(2))).unwrap();
 
-        // Project zero-copy into Arrow RecordBatch (with _row_id and _weight) and validate full Arrow spec compliance!
+        // Project zero-copy into Arrow RecordBatch (with _row_id) and validate full Arrow spec compliance!
         let arrow_buf = buf.arrow_buffer();
         let leaf_ref = PaxLeafRef::new(&buf).unwrap();
         assert_eq!(leaf_ref.var_slots(3)[0].kind(), VarKind::Inline);
@@ -115,7 +112,6 @@ fn pax_layout_alignment_and_zero_copy_arrow_projection() {
                 &arrow_buf,
                 &schema,
                 None,
-                true,
                 true,
                 &NoOverflowReader,
             )
@@ -129,27 +125,23 @@ fn pax_layout_alignment_and_zero_copy_arrow_projection() {
         assert_eq!(rids.value(0), 10);
         assert_eq!(rids.value(1), 20);
 
-        let ws = batch.column(1).as_any().downcast_ref::<Int64Array>().unwrap();
-        assert_eq!(ws.value(0), 3);
-        assert_eq!(ws.value(1), -2);
-
-        let flags = batch.column(2).as_any().downcast_ref::<BooleanArray>().unwrap();
+        let flags = batch.column(1).as_any().downcast_ref::<BooleanArray>().unwrap();
         assert!(flags.is_valid(0) && flags.value(0));
         assert!(flags.is_null(1));
 
-        let qtys = batch.column(3).as_any().downcast_ref::<Int32Array>().unwrap();
+        let qtys = batch.column(2).as_any().downcast_ref::<Int32Array>().unwrap();
         assert_eq!(qtys.value(0), 42);
         assert_eq!(qtys.value(1), -7);
 
-        let prices = batch.column(4).as_any().downcast_ref::<Float64Array>().unwrap();
+        let prices = batch.column(3).as_any().downcast_ref::<Float64Array>().unwrap();
         assert!((prices.value(0) - 19.99).abs() < 1e-12);
         assert!(prices.is_null(1));
 
-        let codes = batch.column(5).as_any().downcast_ref::<StringViewArray>().unwrap();
+        let codes = batch.column(4).as_any().downcast_ref::<StringViewArray>().unwrap();
         assert_eq!(codes.value(0), "SHORT-12BYTE");
         assert_eq!(codes.value(1), "OK");
 
-        let descs = batch.column(6).as_any().downcast_ref::<StringViewArray>().unwrap();
+        let descs = batch.column(5).as_any().downcast_ref::<StringViewArray>().unwrap();
         assert_eq!(
             descs.value(0),
             "this string is definitely stored in the in-page Arrow heap"
@@ -442,7 +434,6 @@ fn clear_aborted_xmax_slots_only_clears_matching_markers() {
                 &schema,
                 RowId(id),
                 TxnId(1),
-                1,
                 &[
                     Value::Null,
                     Value::Int32(1),

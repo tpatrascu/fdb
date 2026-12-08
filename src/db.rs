@@ -10,13 +10,18 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::Duration;
 
-use arrow_array::{Int64Array, RecordBatch};
+use arrow_array::RecordBatch;
 
 use crate::btree::{
-    TableHandle, TableMorselPlan, UniqueCheckOutcome, VacuumStats, add_weight,
-    check_row_unique_conflict, collect_leaves_in_range, collect_table_pages, delete_row,
-    init_empty_table_root, insert_row, point_get, point_get_with_sweeper, row_has_live_key,
-    split_table_morsels, sweep_table_hints, undo_row, update_row, vacuum_table_with_sweeper,
+    TableHandle, TableMorselPlan, UniqueCheckOutcome, VacuumStats, check_row_unique_conflict,
+    collect_leaves_in_range, collect_table_pages, delete_row, init_empty_table_root, insert_row,
+    point_get, point_get_with_sweeper, row_has_live_key, split_table_morsels, sweep_table_hints,
+    undo_row, update_row, vacuum_table_with_sweeper,
+};
+use crate::cdc::codec::{encode_cdc_entry, pack_frame_entries};
+use crate::cdc::{
+    CdcConfig, CdcDdlEvent, CdcEntry, CdcLog, CdcReader, CdcSlot, CdcStats,
+    consolidate_pending_deltas,
 };
 use crate::dbsp::operator::AggSpec;
 use crate::dbsp::view::{
@@ -26,8 +31,7 @@ use crate::dbsp::zset::ArrowZSetBatch;
 use crate::error::{Error, Result};
 use crate::exec::{
     ArrowPaxBatch, ColumnPredicate, ExecutionConfig, OwnedPaxCursor, PaxCursorTable,
-    PaxRangeCursor, diff_zset_batches_with_chunk_size, scan_arrow_batches_streaming_with_sweeper,
-    scan_arrow_batches_with_sweeper,
+    PaxRangeCursor, scan_arrow_batches_streaming_with_sweeper, scan_arrow_batches_with_sweeper,
 };
 use crate::index::key::{
     decode_entry_row_id, encode_index_entry, encode_key_prefix, encode_row_index_entry,
@@ -43,7 +47,9 @@ use crate::mvcc::hint_sweeper::{
 };
 use crate::mvcc::txn::{Snapshot, TxnManager};
 use crate::page::btree_internal::BTreeInternalRef;
-use crate::page::meta::{CatalogData, IndexCatalogEntry, MetaPageData, TableCatalogEntry};
+use crate::page::meta::{
+    CatalogData, IndexCatalogEntry, MetaPageData, TableCatalogEntry, ViewCatalogEntry,
+};
 use crate::page::pax_leaf::{DEFAULT_AVG_VARLEN_BUDGET, PaxLeafRef};
 use crate::page::{
     DEFAULT_PAGE_SIZE, PageBuf, PageHeader, PageType, stamp_page_checksum, validate_page_size,
@@ -56,7 +62,7 @@ use crate::types::{
 };
 use crate::wal::manager::{GroupCommitConfig, WalManager, WalStats};
 use crate::wal::record::WalRecord;
-use crate::wal::recovery::{RecoveryResult, checkpoint_meta, recover};
+use crate::wal::recovery::{RecoveredCdcFrame, RecoveryResult, checkpoint_meta, recover};
 
 /// Database open settings.
 ///
@@ -86,6 +92,8 @@ pub struct DbConfig {
     pub group_commit: GroupCommitConfig,
     /// Unified execution configuration (vectorized batch sizing, scan chunking, parallel workers, memory & spill budgets).
     pub exec: ExecutionConfig,
+    /// Logical Z-set CDC log configuration (`<db_dir>/cdc/`). Enabled by default.
+    pub cdc: CdcConfig,
 }
 
 impl Default for DbConfig {
@@ -98,6 +106,7 @@ impl Default for DbConfig {
             hint_sweeper: HintSweeperConfig::default(),
             group_commit: GroupCommitConfig::default(),
             exec: ExecutionConfig::default(),
+            cdc: CdcConfig::default(),
         }
     }
 }
@@ -114,6 +123,7 @@ pub struct DatabaseStats {
     pub visibility_slow_path_scans: u64,
     pub hint_sweeper: HintSweeperStats,
     pub wal: WalStats,
+    pub cdc: CdcStats,
 }
 
 struct CommitPublishState {
@@ -123,12 +133,14 @@ struct CommitPublishState {
 struct CatalogState {
     next_table_id: u32,
     next_index_id: u32,
+    next_view_id: u32,
     incomplete_drop: Option<TableId>,
     tables_by_id: HashMap<TableId, Arc<TableHandle>>,
     table_ids_by_name: HashMap<String, TableId>,
     indexes_by_id: HashMap<IndexId, Arc<IndexHandle>>,
     index_ids_by_name: HashMap<String, IndexId>,
     table_indexes: HashMap<TableId, Vec<IndexId>>,
+    views_catalog: Vec<ViewCatalogEntry>,
 }
 
 pub struct Database {
@@ -138,6 +150,7 @@ pub struct Database {
     config: DbConfig,
     disk: Arc<DiskManager>,
     wal: Arc<WalManager>,
+    cdc: Arc<CdcLog>,
     bp: Arc<BufferPool>,
     txn_mgr: Arc<TxnManager>,
     catalog: RwLock<CatalogState>,
@@ -163,17 +176,39 @@ pub struct Database {
     test_vacuum_prune_hook: Mutex<Option<VacuumPruneHook>>,
     #[cfg(test)]
     test_apply_views_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// One-shot test hook fired in Stage 3 right before `cdc.append_committed`. Returning `false`
+    /// skips the CDC append (simulating a crash between durable WAL `TxnCommit` and Stage 3 CDC write).
+    #[cfg(test)]
+    test_before_cdc_append_hook: Mutex<Option<BeforeCdcAppendHook>>,
     _directory_lock: File,
+}
+
+impl Drop for Database {
+    fn drop(&mut self) {
+        self.cdc.close();
+    }
 }
 
 #[cfg(test)]
 type VacuumPruneHook = Box<dyn Fn() + Send + Sync>;
+
+#[cfg(test)]
+type BeforeCdcAppendHook = Box<dyn FnOnce(u64) -> bool + Send>;
+
+type PendingDdlFrame = (u64, Vec<u8>);
+
+struct PreparedCommitDeltas {
+    arrow_deltas: HashMap<TableId, ArrowZSetBatch>,
+    wal_chunks: Vec<WalRecord>,
+    cdc_frame: Option<Vec<u8>>,
+}
 
 impl Database {
     /// Open an existing database directory (running crash recovery) or create a new one.
     pub fn open(dir: impl AsRef<Path>, mut config: DbConfig) -> Result<Self> {
         validate_page_size(config.page_size)?;
         config.exec.validate()?;
+        config.cdc.validate()?;
         let dir = dir.as_ref().to_path_buf();
         std::fs::create_dir_all(&dir)?;
         let directory_lock = OpenOptions::new()
@@ -190,6 +225,11 @@ impl Database {
         if data_path.exists() && std::fs::metadata(&data_path)?.len() > 0 {
             config.page_size = stored_page_size(&data_path, &wal_path)?;
         }
+
+        // Open and sanitize `<db_dir>/cdc/` before WAL recovery so any torn `.clog` tail
+        // is truncated cleanly prior to projecting the WAL logical tail.
+        let cdc = Arc::new(CdcLog::open(dir.join("cdc"), config.cdc.clone())?);
+        let cdc_last_ts = cdc.last_commit_ts();
 
         let (disk_raw, created) = DiskManager::open_or_create(&data_path, config.page_size)?;
         let disk = Arc::new(disk_raw);
@@ -216,6 +256,36 @@ impl Database {
             let rec = recover(&disk, &wal)?;
             let meta = MetaPageData::read_from(&disk.read_page(PageId::META)?)?;
             let cat = CatalogData::read_from(&disk.read_page(PageId::CATALOG)?)?;
+            for entry in &cat.tables {
+                cdc.register_table_schema(&entry.schema);
+            }
+            let mut projected = false;
+            for frame in &rec.recovered_cdc_frames {
+                match frame {
+                    RecoveredCdcFrame::Txn {
+                        commit_ts,
+                        txn_id,
+                        chunks,
+                    } => {
+                        if *commit_ts > cdc_last_ts {
+                            let payload = pack_frame_entries(chunks)?;
+                            cdc.append_committed(*commit_ts, *txn_id, &payload)?;
+                            projected = true;
+                        }
+                    }
+                    RecoveredCdcFrame::Ddl { commit_ts, payload } => {
+                        if *commit_ts > cdc_last_ts {
+                            let frame_payload =
+                                pack_frame_entries(std::slice::from_ref(payload))?;
+                            cdc.append_committed(*commit_ts, TxnId::NONE, &frame_payload)?;
+                            projected = true;
+                        }
+                    }
+                }
+            }
+            if projected {
+                cdc.flush_and_sync()?;
+            }
             (Some(rec), meta, cat)
         };
 
@@ -249,6 +319,12 @@ impl Database {
         let mut max_iid = recovery_opt
             .as_ref()
             .map_or(meta.next_index_id, |recovery| recovery.next_index_id);
+        let mut max_vid = recovery_opt
+            .as_ref()
+            .map_or(meta.next_view_id, |recovery| recovery.next_view_id);
+        for v in &catalog_data.views {
+            max_vid = max_vid.max(v.view_id.0 + 1);
+        }
 
         for entry in catalog_data.tables {
             let tid = entry.schema.table_id;
@@ -297,17 +373,20 @@ impl Database {
             config,
             disk,
             wal,
+            cdc,
             bp,
             txn_mgr,
             catalog: RwLock::new(CatalogState {
                 next_table_id: max_tid.max(1),
                 next_index_id: max_iid.max(1),
+                next_view_id: max_vid.max(1),
                 incomplete_drop: None,
                 tables_by_id,
                 table_ids_by_name,
                 indexes_by_id,
                 index_ids_by_name,
                 table_indexes,
+                views_catalog: catalog_data.views,
             }),
             catalog_persist_lock: Mutex::new(()),
             checkpoint_gate,
@@ -322,6 +401,8 @@ impl Database {
             test_vacuum_prune_hook: Mutex::new(None),
             #[cfg(test)]
             test_apply_views_hook: Mutex::new(None),
+            #[cfg(test)]
+            test_before_cdc_append_hook: Mutex::new(None),
             _directory_lock: directory_lock,
         })
     }
@@ -348,6 +429,83 @@ impl Database {
 
     pub fn wal_stats(&self) -> WalStats {
         self.wal.stats()
+    }
+
+    pub fn cdc_stats(&self) -> CdcStats {
+        self.cdc.stats()
+    }
+
+    /// Create a durable CDC consumer slot starting at `from_commit_ts` (inclusive).
+    pub fn create_cdc_slot(
+        &self,
+        name: &str,
+        from_commit_ts: u64,
+        table_filter: Option<Vec<TableId>>,
+    ) -> Result<CdcSlot> {
+        self.cdc.create_slot(name, from_commit_ts, table_filter)
+    }
+
+    /// Atomically create a durable CDC slot aligned with a consistent MVCC snapshot transaction.
+    ///
+    /// Guarantees `snap.read_ts() == slot.acked_commit_ts` with zero gaps and zero duplicates
+    /// between scanning `snap` and tailing `open_cdc_slot(name)`.
+    pub fn create_cdc_slot_with_snapshot(
+        self: &Arc<Self>,
+        name: &str,
+        table_filter: Option<Vec<TableId>>,
+    ) -> Result<(CdcSlot, OwnedTransaction)> {
+        let _checkpoint = self.checkpoint_gate.read().unwrap();
+        let _ddl_gate = self.commit_ddl_gate.read().unwrap();
+        let _pub_st = self.commit_publish_state.lock().unwrap();
+        let snapshot = self.txn_mgr.begin();
+        match self.cdc.create_slot_acked(name, snapshot.read_ts, table_filter) {
+            Ok(slot) => Ok((
+                slot,
+                OwnedTransaction {
+                    db: Arc::clone(self),
+                    inner: TxnState::new(snapshot),
+                },
+            )),
+            Err(err) => {
+                self.txn_mgr.finish_readonly(snapshot.own_txn_id);
+                Err(err)
+            }
+        }
+    }
+
+    /// Open an ad-hoc logical Z-set CDC reader starting at `from_commit_ts` (inclusive).
+    pub fn open_cdc_reader(
+        &self,
+        from_commit_ts: u64,
+        table_filter: Option<Vec<TableId>>,
+    ) -> Result<CdcReader> {
+        CdcReader::new(Arc::clone(&self.cdc), from_commit_ts, None, table_filter)
+    }
+
+    /// Open a logical Z-set CDC reader resuming from a durable slot's `acked_commit_ts + 1`.
+    pub fn open_cdc_slot(&self, name: &str) -> Result<CdcReader> {
+        let slot = self.cdc.get_slot(name)?;
+        CdcReader::new(
+            Arc::clone(&self.cdc),
+            slot.acked_commit_ts.saturating_add(1),
+            Some(slot.name),
+            slot.table_filter,
+        )
+    }
+
+    /// Advance a durable CDC slot's acknowledged `commit_ts` watermark and trigger segment GC.
+    pub fn ack_cdc_slot(&self, name: &str, commit_ts: u64) -> Result<()> {
+        self.cdc.ack_slot(name, commit_ts)
+    }
+
+    /// Drop a durable CDC slot and trigger segment GC.
+    pub fn drop_cdc_slot(&self, name: &str) -> Result<()> {
+        self.cdc.drop_slot(name)
+    }
+
+    /// List all durable CDC slots.
+    pub fn list_cdc_slots(&self) -> Vec<CdcSlot> {
+        self.cdc.list_slots()
     }
 
     /// Partition `range` on `table_id` into disjoint `RowId` morsels by walking strictly internal
@@ -379,17 +537,18 @@ impl Database {
             visibility_slow_path_scans,
             hint_sweeper: self.hint_sweeper.stats(),
             wal: self.wal.stats(),
+            cdc: self.cdc.stats(),
         }
     }
 
-    /// Create a new table (every table in `fdb` is natively a DBSP Z-set table with a
-    /// 16-byte aligned `weights: [i64; N]` column stored directly inside every PAX leaf page).
+    /// Create a new table.
     pub fn create_table(
         &self,
         name: impl Into<String>,
         columns: Vec<ColumnDef>,
     ) -> Result<TableId> {
         let _checkpoint = self.checkpoint_gate.read().unwrap();
+        let _commit_order = self.commit_ddl_gate.write().unwrap();
         let name = name.into();
         let _persist = self.catalog_persist_lock.lock().unwrap();
         {
@@ -432,7 +591,7 @@ impl Database {
 
         let root_page_id = init_empty_table_root(&self.bp, &schema, self.config.avg_varlen_budget)?;
         let handle = Arc::new(TableHandle::new(
-            schema,
+            schema.clone(),
             root_page_id,
             RowId(1),
             self.config.avg_varlen_budget,
@@ -442,15 +601,26 @@ impl Database {
         // table. Serialization failures reclaim the staged root before anything is queued.
         let staged = [root_page_id];
         let image = self.staged_catalog_image(&[Arc::clone(&handle)], &[], &staged)?;
-        let lsn = self.log_catalog_image(&image);
+        let (lsn, pending_ddl) = self.log_catalog_image_with_ddl(
+            &image,
+            Some(CdcDdlEvent::CreateTable {
+                table_id,
+                schema: schema.clone(),
+            }),
+        )?;
 
         {
             let mut cat = self.catalog.write().unwrap();
             cat.tables_by_id.insert(table_id, handle);
             cat.table_ids_by_name.insert(name, table_id);
         }
+        self.cdc.register_table_schema(&schema);
 
         self.install_logged_catalog_image(image, lsn)?;
+        if let Some((ddl_ts, frame_payload)) = pending_ddl {
+            self.cdc
+                .append_committed(ddl_ts, TxnId::NONE, &frame_payload)?;
+        }
         Ok(table_id)
     }
 
@@ -463,6 +633,7 @@ impl Database {
         index_specs: Vec<(String, Vec<usize>, bool, bool)>,
     ) -> Result<(TableId, Vec<IndexId>)> {
         let _checkpoint = self.checkpoint_gate.read().unwrap();
+        let _commit_order = self.commit_ddl_gate.write().unwrap();
         let name = name.into();
         let _persist = self.catalog_persist_lock.lock().unwrap();
 
@@ -550,7 +721,7 @@ impl Database {
 
         let root_page_id = init_empty_table_root(&self.bp, &schema, self.config.avg_varlen_budget)?;
         let handle = Arc::new(TableHandle::new(
-            schema,
+            schema.clone(),
             root_page_id,
             RowId(1),
             self.config.avg_varlen_budget,
@@ -572,7 +743,13 @@ impl Database {
         // of its indexes becomes visible, so a failed creation publishes nothing at all.
         let image =
             self.staged_catalog_image(std::slice::from_ref(&handle), &index_handles, &staged)?;
-        let lsn = self.log_catalog_image(&image);
+        let (lsn, pending_ddl) = self.log_catalog_image_with_ddl(
+            &image,
+            Some(CdcDdlEvent::CreateTable {
+                table_id,
+                schema: schema.clone(),
+            }),
+        )?;
 
         {
             let mut cat = self.catalog.write().unwrap();
@@ -588,8 +765,13 @@ impl Database {
                 list.sort_unstable();
             }
         }
+        self.cdc.register_table_schema(&schema);
 
         self.install_logged_catalog_image(image, lsn)?;
+        if let Some((ddl_ts, frame_payload)) = pending_ddl {
+            self.cdc
+                .append_committed(ddl_ts, TxnId::NONE, &frame_payload)?;
+        }
         Ok((table_id, index_ids))
     }
 
@@ -867,7 +1049,7 @@ impl Database {
         let _commit_order = self.commit_ddl_gate.write().unwrap();
         let _persist = self.catalog_persist_lock.lock().unwrap();
         let handle = self.get_table_handle(table_id)?;
-        let new_version = {
+        let (new_version, updated_schema, added_col) = {
             let mut schema = handle.schema.write().unwrap();
             if !col.nullable && col.default.is_none() {
                 return Err(Error::InvalidSchema(format!(
@@ -875,6 +1057,7 @@ impl Database {
                     col.name
                 )));
             }
+            let added_col = col.clone();
             let mut candidate = schema.clone();
             candidate.columns.push(col);
             candidate.version += 1;
@@ -899,9 +1082,23 @@ impl Database {
                 &[],
             )?;
             *schema = candidate;
-            schema.version
+            (schema.version, schema.clone(), added_col)
         };
-        self.persist_catalog_locked()?;
+        self.cdc.register_table_schema(&updated_schema);
+        let image = self.catalog_page(None, None)?;
+        let (lsn, pending_ddl) = self.log_catalog_image_with_ddl(
+            &image,
+            Some(CdcDdlEvent::AddColumn {
+                table_id,
+                schema_version: new_version,
+                column: added_col,
+            }),
+        )?;
+        self.install_logged_catalog_image(image, lsn)?;
+        if let Some((ddl_ts, frame_payload)) = pending_ddl {
+            self.cdc
+                .append_committed(ddl_ts, TxnId::NONE, &frame_payload)?;
+        }
         Ok(new_version)
     }
 
@@ -986,6 +1183,7 @@ impl Database {
         pages.sort_unstable();
         pages.dedup();
         let catalog_page = self.catalog_page(Some(table_id), None)?;
+        let mut pending_ddl: Option<(u64, Vec<u8>)> = None;
         let lsn = self.bp.free_pages_with_wal(&pages, || {
             {
                 let mut cat = self.catalog.write().unwrap();
@@ -1003,17 +1201,40 @@ impl Database {
                     }
                 }
             }
-            self.wal.append(
-                TxnId::NONE,
-                WalRecord::DropTable {
-                    table_id,
-                    pages: pages.clone(),
-                    catalog_image: catalog_page.to_vec(),
-                },
-            )
+            let drop_rec = WalRecord::DropTable {
+                table_id,
+                pages: pages.clone(),
+                catalog_image: catalog_page.to_vec(),
+            };
+            if self.cdc.should_record() {
+                let mut entry_bytes = Vec::new();
+                encode_cdc_entry(
+                    &CdcEntry::Ddl(CdcDdlEvent::DropTable { table_id }),
+                    &mut entry_bytes,
+                )?;
+                let frame_payload = pack_frame_entries(std::slice::from_ref(&entry_bytes))?;
+                let ddl_ts = self.reserve_ddl_commit_ts_locked();
+                pending_ddl = Some((ddl_ts, frame_payload));
+                self.wal.append_batch(
+                    TxnId::NONE,
+                    &[
+                        WalRecord::LogicalDdl {
+                            commit_ts: ddl_ts,
+                            payload: entry_bytes,
+                        },
+                        drop_rec,
+                    ],
+                )
+            } else {
+                self.wal.append(TxnId::NONE, drop_rec)
+            }
         })?;
         self.install_catalog_page(catalog_page, lsn)?;
         self.catalog.write().unwrap().incomplete_drop = None;
+        if let Some((ddl_ts, frame_payload)) = pending_ddl {
+            self.cdc
+                .append_committed(ddl_ts, TxnId::NONE, &frame_payload)?;
+        }
         Ok(())
     }
 
@@ -1102,7 +1323,7 @@ impl Database {
         extra_tables: &[Arc<TableHandle>],
         extra_indexes: &[Arc<IndexHandle>],
     ) -> Result<PageBuf> {
-        let (entries, index_entries) = {
+        let (entries, index_entries, view_entries) = {
             let cat = self.catalog.read().unwrap();
             let mut v = Vec::with_capacity(cat.tables_by_id.len() + extra_tables.len());
             for handle in cat
@@ -1142,12 +1363,15 @@ impl Database {
                 });
             }
             idx.sort_by_key(|e| e.def.index_id.0);
-            (v, idx)
+            let mut views = cat.views_catalog.clone();
+            views.sort_by_key(|e| e.view_id.0);
+            (v, idx, views)
         };
 
         let cat_data = CatalogData {
             tables: entries,
             indexes: index_entries,
+            views: view_entries,
             lsn: Lsn::ZERO,
         };
         let mut buf = PageBuf::new(self.config.page_size);
@@ -1197,6 +1421,51 @@ impl Database {
     fn abandon_index_build(&self, index: &IndexHandle) {
         if let Ok(pages) = collect_index_pages(&self.bp, index) {
             let _ = self.bp.free_pages(&pages, self.wal.current_lsn());
+        }
+    }
+
+    /// Reserve and publish a monotonic system `commit_ts` for a DDL event while holding
+    /// `commit_ddl_gate.write()` (so all in-flight user commits have already drained).
+    fn reserve_ddl_commit_ts_locked(&self) -> u64 {
+        let ddl_ts = self.txn_mgr.reserve_and_publish_system_commit_ts();
+        let mut pub_st = self.commit_publish_state.lock().unwrap();
+        debug_assert_eq!(pub_st.next_publish_ts, ddl_ts);
+        pub_st.next_publish_ts = ddl_ts + 1;
+        self.commit_publish_cv.notify_all();
+        ddl_ts
+    }
+
+    /// Queue a serialized catalog image (and optional `LogicalDdl` record) without auto-spilling
+    /// the WAL.
+    fn log_catalog_image_with_ddl(
+        &self,
+        buf: &PageBuf,
+        ddl: Option<CdcDdlEvent>,
+    ) -> Result<(Lsn, Option<PendingDdlFrame>)> {
+        let page_rec = WalRecord::PageImage {
+            page_id: PageId::CATALOG,
+            image: buf.as_slice().to_vec(),
+        };
+        if let Some(event) = ddl
+            && self.cdc.should_record()
+        {
+            let mut entry_bytes = Vec::new();
+            encode_cdc_entry(&CdcEntry::Ddl(event), &mut entry_bytes)?;
+            let frame_payload = pack_frame_entries(std::slice::from_ref(&entry_bytes))?;
+            let ddl_ts = self.reserve_ddl_commit_ts_locked();
+            let lsn = self.wal.append_batch_buffered(
+                TxnId::NONE,
+                &[
+                    WalRecord::LogicalDdl {
+                        commit_ts: ddl_ts,
+                        payload: entry_bytes,
+                    },
+                    page_rec,
+                ],
+            );
+            Ok((lsn, Some((ddl_ts, frame_payload))))
+        } else {
+            Ok((self.wal.append_buffered(TxnId::NONE, page_rec), None))
         }
     }
 
@@ -1250,42 +1519,7 @@ impl Database {
         }
     }
 
-    /// Storage-native DBSP MVCC delta extraction over `(from_ts, to_ts]`.
-    pub fn diff_zset(
-        &self,
-        table_id: TableId,
-        from_ts: u64,
-        to_ts: u64,
-        projection: Option<&[usize]>,
-        include_row_id: bool,
-    ) -> Result<Vec<ArrowZSetBatch>> {
-        let _checkpoint = self.checkpoint_gate.read().unwrap();
-        let handle = self.get_table_handle(table_id)?;
-        diff_zset_batches_with_chunk_size(
-            &self.bp,
-            &self.txn_mgr,
-            &handle,
-            from_ts,
-            to_ts,
-            projection,
-            include_row_id,
-            self.config.exec.cursor_chunk_leaves.max(1),
-        )
-    }
-
-    /// Extract a historical point-in-time table snapshot at `at_ts` as columnar `ArrowZSetBatch`es.
-    pub fn snapshot_zset(
-        &self,
-        table_id: TableId,
-        at_ts: u64,
-        projection: Option<&[usize]>,
-        include_row_id: bool,
-    ) -> Result<Vec<ArrowZSetBatch>> {
-        let _checkpoint = self.checkpoint_gate.read().unwrap();
-        self.snapshot_zset_locked(table_id, at_ts, projection, include_row_id)
-    }
-
-    fn snapshot_zset_locked(
+    fn seed_view_zset_batches_locked(
         &self,
         table_id: TableId,
         at_ts: u64,
@@ -1301,32 +1535,20 @@ impl Database {
             RowId(0)..RowId(u64::MAX),
             projection,
             include_row_id,
-            true, // Always project zero-copy `_weight` Int64Array from PAX leaf
             &snap,
-            // Caller already holds checkpoint_gate and may hold commit_ddl_gate.
+            // Caller already holds checkpoint_gate and commit_ddl_gate.
             // Avoid recursive gate acquisition and inline write latches here.
             None,
             self.config.exec.pax_scan_config(),
         )?;
 
         let mut out = Vec::with_capacity(batches.len());
-        let weight_col_idx = usize::from(include_row_id);
         for b in batches {
             let visible = b.filter_visible()?;
             if visible.num_rows() == 0 {
                 continue;
             }
-            let weights = visible
-                .column(weight_col_idx)
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .unwrap()
-                .clone();
-            let keep_cols: Vec<usize> = (0..visible.num_columns())
-                .filter(|&i| i != weight_col_idx)
-                .collect();
-            let data_batch = visible.project(&keep_cols)?;
-            out.push(ArrowZSetBatch::new(data_batch, weights)?);
+            out.push(ArrowZSetBatch::from_unweighted(visible));
         }
         Ok(out)
     }
@@ -1346,7 +1568,7 @@ impl Database {
             }
         }
         if let Some(predicate) = predicate {
-            let empty = RecordBatch::new_empty(schema.to_arrow_schema(None, false, false));
+            let empty = RecordBatch::new_empty(schema.to_arrow_schema(None, false));
             predicate.eval(&empty)?;
         }
         Ok(schema)
@@ -1393,7 +1615,7 @@ impl Database {
         let view = Arc::new(view);
         let cur_ts = self.latest_commit_ts();
         if cur_ts > 0 {
-            for batch in self.snapshot_zset_locked(table_id, cur_ts, None, false)? {
+            for batch in self.seed_view_zset_batches_locked(table_id, cur_ts, None, false)? {
                 view.apply_delta(&batch)?;
             }
         }
@@ -1435,7 +1657,9 @@ impl Database {
         let view = Arc::new(view);
         let cur_ts = self.latest_commit_ts();
         if cur_ts > 0 {
-            view.apply_batches(&self.snapshot_zset_locked(table_id, cur_ts, None, false)?)?;
+            view.apply_batches(
+                &self.seed_view_zset_batches_locked(table_id, cur_ts, None, false)?,
+            )?;
         }
         self.views.register_group_by(Arc::clone(&view));
         Ok(view)
@@ -1496,15 +1720,13 @@ impl Database {
         let view = Arc::new(view);
         let cur_ts = self.latest_commit_ts();
         if cur_ts > 0 {
-            // Consolidate a side across every leaf before narrowing its weights.
-            // Opposing signed inputs can sit on different pages.
             view.apply_batches(
-                &self.snapshot_zset_locked(left_table_id, cur_ts, None, false)?,
+                &self.seed_view_zset_batches_locked(left_table_id, cur_ts, None, false)?,
                 [],
             )?;
             view.apply_batches(
                 [],
-                &self.snapshot_zset_locked(right_table_id, cur_ts, None, false)?,
+                &self.seed_view_zset_batches_locked(right_table_id, cur_ts, None, false)?,
             )?;
         }
         self.views.register_join(Arc::clone(&view));
@@ -1620,6 +1842,9 @@ impl Database {
                 index.ensure_structure_ready()?;
             }
         }
+        // Flush & fsync logical CDC segments + manifest BEFORE truncating `wal.log` so
+        // crash recovery never loses logical frames covered by a truncated WAL prefix.
+        let cdc_flushed_commit_ts = self.cdc.flush_and_sync()?;
         self.persist_catalog()?;
         self.wal.flush_sync()?;
         self.bp.flush_all()?;
@@ -1634,14 +1859,15 @@ impl Database {
             checkpoint_lsn: approx_lsn,
             next_txn_id,
             next_commit_ts,
+            cdc_flushed_commit_ts,
             committed_txns,
             aborted_txns,
         };
 
         let (next_page_id, free_list_head) = self.disk.alloc_state();
-        let (next_table_id, next_index_id) = {
+        let (next_table_id, next_index_id, next_view_id) = {
             let cat = self.catalog.read().unwrap();
-            (cat.next_table_id, cat.next_index_id)
+            (cat.next_table_id, cat.next_index_id, cat.next_view_id)
         };
         let meta = MetaPageData {
             page_size: self.config.page_size as u32,
@@ -1650,9 +1876,11 @@ impl Database {
             catalog_page_id: PageId::CATALOG,
             next_table_id,
             next_index_id,
+            next_view_id,
             checkpoint_lsn: approx_lsn,
             next_txn_id,
             next_commit_ts,
+            cdc_flushed_commit_ts,
             lsn: Lsn(approx_lsn.0 + 1),
         };
         let mut meta_buf = PageBuf::new(self.config.page_size);
@@ -1681,14 +1909,18 @@ impl Database {
         Ok(ck_lsn)
     }
 
-    /// Execute the 3-stage group commit pipeline:
-    /// 1. Stage 1 (`commit_assign_lock`): reserve monotonic `commit_ts` and append `TxnCommit`.
-    /// 2. Stage 2 (unlocked when group commit is enabled): durable WAL `fdatasync` epoch.
-    /// 3. Stage 3 (`commit_publish_state`): publish `Committed` and apply DBSP views in strict `commit_ts` order.
+    /// Execute the 3-stage group commit pipeline (Option A WAL-to-CDC atomicity):
+    /// 1. Stage 1 (`commit_assign_lock`): reserve monotonic `commit_ts` and atomically append
+    ///    `LogicalDeltaChunk`(s) + `TxnCommit` via `wal.append_batch`.
+    /// 2. Stage 2 (unlocked when group commit is enabled): single durable WAL `fdatasync` epoch.
+    /// 3. Stage 3 (`commit_publish_state`): publish `Committed`, append committed frame to
+    ///    `CdcLog`, and apply synchronous DBSP views in strict `commit_ts` order.
     fn execute_commit_stages(
         &self,
         txn_id: TxnId,
         serialize_sync: bool,
+        wal_delta_chunks: &[WalRecord],
+        cdc_frame_payload: Option<&[u8]>,
         finished: &mut bool,
         apply_views: impl FnOnce(),
     ) -> Result<(u64, std::thread::Result<()>)> {
@@ -1701,9 +1933,15 @@ impl Database {
             resolved: false,
         };
         let durability = catch_unwind(AssertUnwindSafe(|| {
-            let lsn = self
-                .wal
-                .append(txn_id, WalRecord::TxnCommit { txn_id, commit_ts })?;
+            let commit_rec = WalRecord::TxnCommit { txn_id, commit_ts };
+            let lsn = if wal_delta_chunks.is_empty() {
+                self.wal.append(txn_id, commit_rec)?
+            } else {
+                let mut records = Vec::with_capacity(wal_delta_chunks.len() + 1);
+                records.extend_from_slice(wal_delta_chunks);
+                records.push(commit_rec);
+                self.wal.append_batch(txn_id, &records)?
+            };
             if !serialize_sync {
                 drop(assign_guard.take());
             }
@@ -1712,8 +1950,13 @@ impl Database {
         }));
         let (error, panic) = match durability {
             Ok(Ok(lsn)) => {
-                let view_outcome = slot_guard.finish_ok(lsn, finished, apply_views);
-                return Ok((commit_ts, view_outcome));
+                let (view_outcome, cdc_result) =
+                    slot_guard.finish_ok(lsn, cdc_frame_payload, finished, apply_views);
+                if let Err(payload) = view_outcome {
+                    return Ok((commit_ts, Err(payload)));
+                }
+                cdc_result?;
+                return Ok((commit_ts, Ok(())));
             }
             Ok(Err(err)) => (err, None),
             Err(payload) => (
@@ -1777,9 +2020,10 @@ impl CommitSlotGuard<'_> {
     fn finish_ok(
         &mut self,
         lsn: Lsn,
+        cdc_frame_payload: Option<&[u8]>,
         finished: &mut bool,
         apply_views: impl FnOnce(),
-    ) -> std::thread::Result<()> {
+    ) -> (std::thread::Result<()>, Result<()>) {
         let mut pub_st = self.db.commit_publish_state.lock().unwrap();
         while pub_st.next_publish_ts < self.commit_ts {
             pub_st = self.db.commit_publish_cv.wait(pub_st).unwrap();
@@ -1789,8 +2033,32 @@ impl CommitSlotGuard<'_> {
             .txn_mgr
             .publish_commit(self.txn_id, self.commit_ts, lsn);
         // The WAL and MVCC outcome are committed. Transaction Drop must never undo
-        // the base rows if applying an already prepared view panics.
+        // the base rows if applying an already prepared view panics or CDC append errors.
         *finished = true;
+
+        let cdc_result = if let Some(frame_payload) = cdc_frame_payload {
+            #[cfg(test)]
+            let should_append = {
+                let hook = self.db.test_before_cdc_append_hook.lock().unwrap().take();
+                match hook {
+                    Some(f) => f(self.commit_ts),
+                    None => true,
+                }
+            };
+            #[cfg(not(test))]
+            let should_append = true;
+
+            if should_append {
+                self.db
+                    .cdc
+                    .append_committed(self.commit_ts, self.txn_id, frame_payload)
+            } else {
+                Ok(())
+            }
+        } else {
+            Ok(())
+        };
+
         // Keep publication ordered until apply returns or unwinds, then move the
         // sequencer forward before the caller resumes the panic outside its locks.
         let view_outcome = catch_unwind(AssertUnwindSafe(|| {
@@ -1806,7 +2074,7 @@ impl CommitSlotGuard<'_> {
         pub_st.next_publish_ts = self.commit_ts + 1;
         self.resolved = true;
         self.db.commit_publish_cv.notify_all();
-        view_outcome
+        (view_outcome, cdc_result)
     }
 
     fn finish_err(&mut self) {
@@ -2043,20 +2311,9 @@ impl TxnState {
         Ok(None)
     }
 
-    fn insert_weighted(
-        &mut self,
-        db: &Database,
-        table_id: TableId,
-        values: Vec<Value>,
-        weight: Weight,
-    ) -> Result<RowId> {
+    fn insert(&mut self, db: &Database, table_id: TableId, values: Vec<Value>) -> Result<RowId> {
         self.ensure_active()?;
         let _checkpoint = db.checkpoint_gate.read().unwrap();
-        if weight == 0 {
-            return Err(Error::InvalidConfig(
-                "Z-set insert weight cannot be 0".into(),
-            ));
-        }
         let handle = db.get_table_handle(table_id)?;
         let schema = handle.schema_snapshot();
         schema.validate_row(&values)?;
@@ -2106,7 +2363,6 @@ impl TxnState {
                 &db.txn_mgr,
                 &handle,
                 row_id,
-                weight,
                 &values,
                 snap.own_txn_id,
             )?;
@@ -2129,7 +2385,7 @@ impl TxnState {
         self.pending_deltas
             .entry(table_id)
             .or_default()
-            .push((values, weight));
+            .push((values, 1));
         Ok(row_id)
     }
 
@@ -2178,8 +2434,8 @@ impl TxnState {
             };
             self.written_leaf_pages.insert(outcome.page_id);
             let deltas = self.pending_deltas.entry(table_id).or_default();
-            deltas.push((outcome.old_values, -outcome.weight));
-            deltas.push((outcome.new_values, outcome.weight));
+            deltas.push((outcome.old_values, -1));
+            deltas.push((outcome.new_values, 1));
             return Ok(true);
         }
 
@@ -2267,39 +2523,9 @@ impl TxnState {
                 .push((idx.index_id(), table_id, row_id, entry));
         }
         let deltas = self.pending_deltas.entry(table_id).or_default();
-        deltas.push((outcome.old_values, -outcome.weight));
-        deltas.push((outcome.new_values, outcome.weight));
+        deltas.push((outcome.old_values, -1));
+        deltas.push((outcome.new_values, 1));
         Ok(true)
-    }
-
-    /// Changes only a row's Z-set weight, so it adds no indexed prefix to the row and needs no
-    /// `index_maintenance_lock` (see the invariant on `btree::row_has_live_key`).
-    fn add_weight(
-        &mut self,
-        db: &Database,
-        table_id: TableId,
-        row_id: RowId,
-        delta_w: Weight,
-    ) -> Result<Option<Weight>> {
-        self.ensure_active()?;
-        let _checkpoint = db.checkpoint_gate.read().unwrap();
-        let handle = db.get_table_handle(table_id)?;
-        let outcome = self.write_row(db, &handle, row_id, |db, snap| {
-            let result = add_weight(&db.bp, &db.txn_mgr, &handle, row_id, delta_w, snap)?;
-            if result.as_ref().is_some_and(|update| update.root_changed) {
-                db.persist_catalog()?;
-            }
-            Ok(result)
-        })?;
-        let Some(outcome) = outcome else {
-            return Ok(None);
-        };
-        self.written_leaf_pages.insert(outcome.page_id);
-        self.pending_deltas
-            .entry(table_id)
-            .or_default()
-            .push((outcome.values, delta_w));
-        Ok(Some(outcome.new_weight))
     }
 
     /// Marks the row's version deleted without clearing its slot, so the row's indexed
@@ -2318,7 +2544,7 @@ impl TxnState {
         self.pending_deltas
             .entry(table_id)
             .or_default()
-            .push((outcome.old_values, -outcome.old_weight));
+            .push((outcome.old_values, -1));
         Ok(true)
     }
 
@@ -2329,7 +2555,6 @@ impl TxnState {
         range: Range<RowId>,
         projection: Option<&[usize]>,
         include_row_id: bool,
-        include_weight: bool,
     ) -> Result<PaxRangeCursor<'a>> {
         self.ensure_active()?;
         let handle = db.get_table_handle(table_id)?;
@@ -2352,7 +2577,6 @@ impl TxnState {
             range,
             projection,
             include_row_id,
-            include_weight,
             &self.snapshot,
             Some(&db.hint_sweeper),
             db.config.exec.pax_scan_config(),
@@ -2366,7 +2590,6 @@ impl TxnState {
         range: Range<RowId>,
         projection: Option<&[usize]>,
         include_row_id: bool,
-        include_weight: bool,
     ) -> Result<Vec<ArrowPaxBatch>> {
         self.ensure_active()?;
         let handle = db.get_table_handle(table_id)?;
@@ -2377,7 +2600,6 @@ impl TxnState {
             range,
             projection,
             include_row_id,
-            include_weight,
             &self.snapshot,
             Some(&db.hint_sweeper),
             db.config.exec.pax_scan_config(),
@@ -2392,7 +2614,6 @@ impl TxnState {
         range: Range<RowId>,
         projection: Option<&[usize]>,
         include_row_id: bool,
-        include_weight: bool,
         max_rows: Option<usize>,
         on_batch: impl FnMut(ArrowPaxBatch) -> Result<bool>,
     ) -> Result<()> {
@@ -2405,7 +2626,6 @@ impl TxnState {
             range,
             projection,
             include_row_id,
-            include_weight,
             &self.snapshot,
             Some(&db.hint_sweeper),
             db.config.exec.pax_scan_config(),
@@ -2450,27 +2670,92 @@ impl TxnState {
         self.check_unique_prefix(db, &table, &index, &prefix, None)
     }
 
-    fn build_arrow_deltas(&self, db: &Database) -> Result<HashMap<TableId, ArrowZSetBatch>> {
+    /// Consolidate pending per-table deltas into pure Z-set `ExecBatch`es, building
+    /// `ArrowZSetBatch` inputs for synchronous views and pre-encoding bounded WAL chunks +
+    /// `.clog` frame payload outside `commit_assign_lock`.
+    fn prepare_commit_deltas(
+        &self,
+        db: &Database,
+        record_cdc: bool,
+        need_views: bool,
+    ) -> Result<PreparedCommitDeltas> {
+        if self.pending_deltas.is_empty() || (!record_cdc && !need_views) {
+            return Ok(PreparedCommitDeltas {
+                arrow_deltas: HashMap::new(),
+                wal_chunks: Vec::new(),
+                cdc_frame: None,
+            });
+        }
+        let mut table_ids: Vec<TableId> = self.pending_deltas.keys().copied().collect();
+        table_ids.sort_unstable();
+
         let mut arrow_deltas = HashMap::new();
-        for (&tid, rows) in &self.pending_deltas {
+        let mut chunk_payloads: Vec<Vec<u8>> = Vec::new();
+        let chunk_rows = db.config.cdc.wal_chunk_rows.max(1);
+
+        for tid in table_ids {
+            let rows = &self.pending_deltas[&tid];
             if rows.is_empty() {
                 continue;
             }
             let schema = db.table_schema(tid)?;
-            let mut normalized = rows.clone();
-            for (values, _) in &mut normalized {
-                if values.len() < schema.columns.len() {
-                    values.extend(
-                        schema.columns[values.len()..]
-                            .iter()
-                            .map(|column| column.default.clone().unwrap_or(Value::Null)),
-                    );
+            let Some(consolidated) = consolidate_pending_deltas(&schema, rows)? else {
+                continue;
+            };
+            if need_views {
+                let weights = consolidated
+                    .weights
+                    .clone()
+                    .expect("consolidated delta must carry weights");
+                arrow_deltas.insert(tid, ArrowZSetBatch::new(consolidated.batch.clone(), weights)?);
+            }
+            if record_cdc {
+                let total = consolidated.num_rows();
+                let mut offset = 0usize;
+                while offset < total {
+                    let len = (total - offset).min(chunk_rows);
+                    let slice = if offset == 0 && len == total {
+                        consolidated.clone()
+                    } else {
+                        consolidated.slice(offset, len)
+                    };
+                    let mut buf = Vec::new();
+                    encode_cdc_entry(
+                        &CdcEntry::ZSetDelta {
+                            table_id: tid,
+                            schema_version: schema.version,
+                            delta: slice,
+                        },
+                        &mut buf,
+                    )?;
+                    chunk_payloads.push(buf);
+                    offset += len;
                 }
             }
-            let batch = ArrowZSetBatch::from_weighted_rows(&schema, &normalized)?;
-            arrow_deltas.insert(tid, batch);
         }
-        Ok(arrow_deltas)
+
+        let (wal_chunks, cdc_frame) = if chunk_payloads.is_empty() {
+            (Vec::new(), None)
+        } else {
+            let frame = pack_frame_entries(&chunk_payloads)?;
+            let total = chunk_payloads.len();
+            let wal_recs: Vec<WalRecord> = chunk_payloads
+                .into_iter()
+                .enumerate()
+                .map(|(i, payload)| WalRecord::LogicalDeltaChunk {
+                    seq: i as u32,
+                    is_last: i + 1 == total,
+                    payload,
+                })
+                .collect();
+            (wal_recs, Some(frame))
+        };
+
+        Ok(PreparedCommitDeltas {
+            arrow_deltas,
+            wal_chunks,
+            cdc_frame,
+        })
     }
 
     fn commit(&mut self, db: &Database) -> Result<u64> {
@@ -2480,33 +2765,63 @@ impl TxnState {
         let txn_id = self.snapshot.own_txn_id;
         let serialize_sync = !db.config.group_commit.enabled;
 
-        // Row writes validate against the storage schema before mutation. Arrow
-        // conversion validates the delta representation used by subscribers.
+        let record_cdc = !self.pending_deltas.is_empty() && db.cdc.should_record();
         let has_subscribed_views = !self.pending_deltas.is_empty()
             && db
                 .views
                 .has_views_for_any(self.pending_deltas.keys().copied());
 
-        let (commit_ts, view_outcome) = if !has_subscribed_views {
-            db.execute_commit_stages(txn_id, serialize_sync, &mut self.finished, || {})?
+        let PreparedCommitDeltas {
+            arrow_deltas,
+            wal_chunks,
+            cdc_frame,
+        } = self.prepare_commit_deltas(db, record_cdc, has_subscribed_views)?;
+
+        let (commit_ts, view_outcome) = if arrow_deltas.is_empty() {
+            db.execute_commit_stages(
+                txn_id,
+                serialize_sync,
+                &wal_chunks,
+                cdc_frame.as_deref(),
+                &mut self.finished,
+                || {},
+            )?
+        } else if serialize_sync {
+            let _fallback = db.view_fallback_lock.lock().unwrap();
+            db.views
+                .commit_deltas_with_publish(&arrow_deltas, |apply_views| {
+                    db.execute_commit_stages(
+                        txn_id,
+                        true,
+                        &wal_chunks,
+                        cdc_frame.as_deref(),
+                        &mut self.finished,
+                        apply_views,
+                    )
+                })?
+        } else if let Some(prepared) = db.views.prepare_for_group_commit(&arrow_deltas)? {
+            db.execute_commit_stages(
+                txn_id,
+                false,
+                &wal_chunks,
+                cdc_frame.as_deref(),
+                &mut self.finished,
+                || prepared.apply(),
+            )?
         } else {
-            let arrow_deltas = self.build_arrow_deltas(db)?;
-            if serialize_sync {
-                let _fallback = db.view_fallback_lock.lock().unwrap();
-                db.views
-                    .commit_deltas_with_publish(&arrow_deltas, |apply_views| {
-                        db.execute_commit_stages(txn_id, true, &mut self.finished, apply_views)
-                    })?
-            } else if let Some(prepared) = db.views.prepare_for_group_commit(&arrow_deltas)? {
-                db.execute_commit_stages(txn_id, false, &mut self.finished, || prepared.apply())?
-            } else {
-                // Serialize exact view overflow validation before appending TxnCommit.
-                let _fallback = db.view_fallback_lock.lock().unwrap();
-                db.views
-                    .commit_deltas_with_publish(&arrow_deltas, |apply_views| {
-                        db.execute_commit_stages(txn_id, false, &mut self.finished, apply_views)
-                    })?
-            }
+            // Serialize exact view overflow validation before appending TxnCommit.
+            let _fallback = db.view_fallback_lock.lock().unwrap();
+            db.views
+                .commit_deltas_with_publish(&arrow_deltas, |apply_views| {
+                    db.execute_commit_stages(
+                        txn_id,
+                        false,
+                        &wal_chunks,
+                        cdc_frame.as_deref(),
+                        &mut self.finished,
+                        apply_views,
+                    )
+                })?
         };
 
         if self.finished {
@@ -2571,19 +2886,9 @@ impl<'db> Transaction<'db> {
         self.inner.snapshot.read_ts
     }
 
-    /// Insert a new row (weight = +1) and return its stable clustered `RowId`.
+    /// Insert a new row and return its stable clustered `RowId`.
     pub fn insert(&mut self, table_id: TableId, values: Vec<Value>) -> Result<RowId> {
-        self.insert_weighted(table_id, values, 1)
-    }
-
-    /// Insert a weighted row (weight must be non-zero).
-    pub fn insert_weighted(
-        &mut self,
-        table_id: TableId,
-        values: Vec<Value>,
-        weight: Weight,
-    ) -> Result<RowId> {
-        self.inner.insert_weighted(self.db, table_id, values, weight)
+        self.inner.insert(self.db, table_id, values)
     }
 
     /// Point lookup by stable `RowId`.
@@ -2614,17 +2919,6 @@ impl<'db> Transaction<'db> {
         self.inner.update(self.db, table_id, row_id, updates)
     }
 
-    /// Adjust the signed DBSP Z-set multiplicity of `row_id` by `delta_w`.
-    /// Automatically deletes the row when net weight reaches `0`.
-    pub fn add_weight(
-        &mut self,
-        table_id: TableId,
-        row_id: RowId,
-        delta_w: Weight,
-    ) -> Result<Option<Weight>> {
-        self.inner.add_weight(self.db, table_id, row_id, delta_w)
-    }
-
     /// Logically delete `row_id` under MVCC without moving data.
     pub fn delete(&mut self, table_id: TableId, row_id: RowId) -> Result<bool> {
         self.inner.delete(self.db, table_id, row_id)
@@ -2639,7 +2933,7 @@ impl<'db> Transaction<'db> {
     /// ```compile_fail,E0505
     /// use fdb::{RowId, TableId, Transaction};
     /// fn commit_with_live_cursor(txn: Transaction<'_>, table: TableId) -> fdb::Result<()> {
-    ///     let mut cursor = txn.pax_cursor(table, RowId(1)..RowId(10), None, false, false)?;
+    ///     let mut cursor = txn.pax_cursor(table, RowId(1)..RowId(10), None, false)?;
     ///     txn.commit()?;
     ///     cursor.next_batch()?;
     ///     Ok(())
@@ -2651,16 +2945,9 @@ impl<'db> Transaction<'db> {
         range: Range<RowId>,
         projection: Option<&[usize]>,
         include_row_id: bool,
-        include_weight: bool,
     ) -> Result<PaxRangeCursor<'_>> {
-        self.inner.pax_cursor(
-            self.db,
-            table_id,
-            range,
-            projection,
-            include_row_id,
-            include_weight,
-        )
+        self.inner
+            .pax_cursor(self.db, table_id, range, projection, include_row_id)
     }
 
     /// Apache Arrow vectorized scan of visible rows over `range`.
@@ -2670,16 +2957,9 @@ impl<'db> Transaction<'db> {
         range: Range<RowId>,
         projection: Option<&[usize]>,
         include_row_id: bool,
-        include_weight: bool,
     ) -> Result<Vec<ArrowPaxBatch>> {
-        self.inner.scan_arrow(
-            self.db,
-            table_id,
-            range,
-            projection,
-            include_row_id,
-            include_weight,
-        )
+        self.inner
+            .scan_arrow(self.db, table_id, range, projection, include_row_id)
     }
 
     /// Stream coalesced Arrow batches over `range`; return `Ok(false)` to stop early.
@@ -2689,7 +2969,6 @@ impl<'db> Transaction<'db> {
         range: Range<RowId>,
         projection: Option<&[usize]>,
         include_row_id: bool,
-        include_weight: bool,
         on_batch: impl FnMut(ArrowPaxBatch) -> Result<bool>,
     ) -> Result<()> {
         self.inner.scan_arrow_streaming(
@@ -2698,7 +2977,6 @@ impl<'db> Transaction<'db> {
             range,
             projection,
             include_row_id,
-            include_weight,
             None,
             on_batch,
         )
@@ -2710,7 +2988,7 @@ impl<'db> Transaction<'db> {
         table_id: TableId,
         projection: Option<&[usize]>,
     ) -> Result<Vec<ArrowPaxBatch>> {
-        self.scan_arrow(table_id, RowId(0)..RowId(u64::MAX), projection, false, false)
+        self.scan_arrow(table_id, RowId(0)..RowId(u64::MAX), projection, false)
     }
 
     /// Stream candidate `RowId`s from a secondary index within encoded byte bounds `[lower, upper)`.
@@ -2816,17 +3094,7 @@ impl OwnedTransaction {
     }
 
     pub fn insert(&mut self, table_id: TableId, values: Vec<Value>) -> Result<RowId> {
-        self.insert_weighted(table_id, values, 1)
-    }
-
-    pub fn insert_weighted(
-        &mut self,
-        table_id: TableId,
-        values: Vec<Value>,
-        weight: Weight,
-    ) -> Result<RowId> {
-        self.inner
-            .insert_weighted(&self.db, table_id, values, weight)
+        self.inner.insert(&self.db, table_id, values)
     }
 
     pub fn get(&self, table_id: TableId, row_id: RowId) -> Result<Option<Row>> {
@@ -2852,15 +3120,6 @@ impl OwnedTransaction {
         self.inner.update(&self.db, table_id, row_id, updates)
     }
 
-    pub fn add_weight(
-        &mut self,
-        table_id: TableId,
-        row_id: RowId,
-        delta_w: Weight,
-    ) -> Result<Option<Weight>> {
-        self.inner.add_weight(&self.db, table_id, row_id, delta_w)
-    }
-
     pub fn delete(&mut self, table_id: TableId, row_id: RowId) -> Result<bool> {
         self.inner.delete(&self.db, table_id, row_id)
     }
@@ -2873,16 +3132,9 @@ impl OwnedTransaction {
         range: Range<RowId>,
         projection: Option<&[usize]>,
         include_row_id: bool,
-        include_weight: bool,
     ) -> Result<PaxRangeCursor<'_>> {
-        self.inner.pax_cursor(
-            &self.db,
-            table_id,
-            range,
-            projection,
-            include_row_id,
-            include_weight,
-        )
+        self.inner
+            .pax_cursor(&self.db, table_id, range, projection, include_row_id)
     }
 
     pub(crate) fn open_owned_pax_cursor(
@@ -2891,7 +3143,6 @@ impl OwnedTransaction {
         range: Range<RowId>,
         projection: Option<&[usize]>,
         include_row_id: bool,
-        include_weight: bool,
     ) -> Result<OwnedPaxCursor> {
         self.inner.ensure_active()?;
         let handle = self.db.get_table_handle(table_id)?;
@@ -2912,7 +3163,6 @@ impl OwnedTransaction {
             range,
             projection,
             include_row_id,
-            include_weight,
             self.db.config.exec.pax_scan_config(),
         ))
     }
@@ -2937,16 +3187,9 @@ impl OwnedTransaction {
         range: Range<RowId>,
         projection: Option<&[usize]>,
         include_row_id: bool,
-        include_weight: bool,
     ) -> Result<Vec<ArrowPaxBatch>> {
-        self.inner.scan_arrow(
-            &self.db,
-            table_id,
-            range,
-            projection,
-            include_row_id,
-            include_weight,
-        )
+        self.inner
+            .scan_arrow(&self.db, table_id, range, projection, include_row_id)
     }
 
     pub fn scan_arrow_streaming(
@@ -2955,7 +3198,6 @@ impl OwnedTransaction {
         range: Range<RowId>,
         projection: Option<&[usize]>,
         include_row_id: bool,
-        include_weight: bool,
         on_batch: impl FnMut(ArrowPaxBatch) -> Result<bool>,
     ) -> Result<()> {
         self.scan_arrow_streaming_with_limit(
@@ -2963,7 +3205,6 @@ impl OwnedTransaction {
             range,
             projection,
             include_row_id,
-            include_weight,
             None,
             on_batch,
         )
@@ -2976,7 +3217,6 @@ impl OwnedTransaction {
         range: Range<RowId>,
         projection: Option<&[usize]>,
         include_row_id: bool,
-        include_weight: bool,
         max_rows: Option<usize>,
         on_batch: impl FnMut(ArrowPaxBatch) -> Result<bool>,
     ) -> Result<()> {
@@ -2986,7 +3226,6 @@ impl OwnedTransaction {
             range,
             projection,
             include_row_id,
-            include_weight,
             max_rows,
             on_batch,
         )
@@ -2997,7 +3236,7 @@ impl OwnedTransaction {
         table_id: TableId,
         projection: Option<&[usize]>,
     ) -> Result<Vec<ArrowPaxBatch>> {
-        self.scan_arrow(table_id, RowId(0)..RowId(u64::MAX), projection, false, false)
+        self.scan_arrow(table_id, RowId(0)..RowId(u64::MAX), projection, false)
     }
 
     pub(crate) fn open_owned_index_scan(
@@ -3198,7 +3437,7 @@ mod tests {
         for &row in rows.iter().skip(64) {
             writer.delete(table_id, row).unwrap();
         }
-        let after = writer.commit().unwrap();
+        let _after = writer.commit().unwrap();
 
         let table = db.get_table_handle(table_id).unwrap();
         assert!(
@@ -3215,7 +3454,6 @@ mod tests {
             RowId(0)..RowId(u64::MAX),
             None,
             true,
-            false,
             &snap,
             db.config.exec.pax_scan_config(),
         );
@@ -3251,27 +3489,6 @@ mod tests {
         for (n, row) in rows.iter().enumerate() {
             assert_eq!(seen[row], vec![n as u8; 1500]);
         }
-
-        let delta = db.diff_zset(table_id, before, after, None, true).unwrap();
-        assert_eq!(
-            delta.iter().map(|batch| batch.weights.len()).sum::<usize>(),
-            64
-        );
-        let default_delta =
-            crate::exec::diff_zset_batches(&db.bp, &db.txn_mgr, &table, before, after, None, true)
-                .unwrap();
-        assert_eq!(delta.len(), default_delta.len());
-        for (configured, default) in delta.iter().zip(default_delta) {
-            assert_eq!(configured.batch, default.batch);
-            assert_eq!(configured.weights, default.weights);
-            assert!(
-                configured
-                    .weights
-                    .values()
-                    .iter()
-                    .all(|&weight| weight == -1)
-            );
-        }
         assert_eq!(db.vacuum(table_id).unwrap().overflow_chains_freed, 64);
         drop(db);
         std::fs::remove_dir_all(dir).unwrap();
@@ -3300,6 +3517,7 @@ mod tests {
                     vec![ColumnDef::new("n", crate::DataType::Int64, false)],
                 )
                 .unwrap();
+            let base_ts = db.latest_commit_ts();
             let view = db
                 .register_group_by_view("counts", table, None, vec![], vec![AggSpec::Count])
                 .unwrap();
@@ -3310,11 +3528,11 @@ mod tests {
             assert!(catch_unwind(AssertUnwindSafe(|| failed.commit())).is_err());
             assert!(!db.txn_mgr.has_active_txns());
             assert_eq!(view.in_flight_reservations(), 0);
-            assert_eq!(db.latest_commit_ts(), 0);
+            assert_eq!(db.latest_commit_ts(), base_ts);
 
             let mut next = db.begin_txn();
             let next_row = next.insert(table, vec![Value::Int64(22)]).unwrap();
-            assert_eq!(next.commit().unwrap(), 2);
+            assert_eq!(next.commit().unwrap(), base_ts + 2);
             assert_eq!(view.steps(), 1);
             drop(db);
             let reopened = Database::open(&dir, config).unwrap();
@@ -3346,6 +3564,7 @@ mod tests {
                 vec![ColumnDef::new("n", crate::DataType::Int64, false)],
             )
             .unwrap();
+        let base_ts = db.latest_commit_ts();
         let view = db
             .register_group_by_view("counts", table, None, vec![], vec![AggSpec::Count])
             .unwrap();
@@ -3374,7 +3593,7 @@ mod tests {
             let snapshot = snapshot_ready.recv_timeout(Duration::from_secs(2));
             release.send(()).unwrap();
             assert!(snapshot.unwrap().is_empty());
-            assert_eq!(commit.join().unwrap(), 1);
+            assert_eq!(commit.join().unwrap(), base_ts + 1);
         });
         assert_eq!(view.steps(), 1);
         drop(db);
@@ -3404,6 +3623,7 @@ mod tests {
                     vec![ColumnDef::new("n", crate::DataType::Int64, false)],
                 )
                 .unwrap();
+            let base_ts = db.latest_commit_ts();
             let view = db
                 .register_group_by_view("counts", table, None, vec![], vec![AggSpec::Count])
                 .unwrap();
@@ -3425,13 +3645,13 @@ mod tests {
 
             assert!(matches!(failed.commit(), Err(Error::Io(_))));
             assert_eq!(db.wal_stats().sync_epoch_errors, u64::from(!fail_spill));
-            assert_eq!(db.latest_commit_ts(), 0);
+            assert_eq!(db.latest_commit_ts(), base_ts);
             assert_eq!(view.in_flight_reservations(), 0);
             assert!(view.snapshot().is_empty());
 
             let mut writer = db.begin_txn();
             writer.insert(table, vec![Value::Int64(22)]).unwrap();
-            assert_eq!(writer.commit().unwrap(), 2);
+            assert_eq!(writer.commit().unwrap(), base_ts + 2);
             assert_eq!(view.steps(), 1);
             assert!(db.begin_txn().get(table, failed_row).unwrap().is_none());
             drop(db);
@@ -3508,6 +3728,7 @@ mod tests {
                     vec![ColumnDef::new("n", crate::DataType::Int64, false)],
                 )
                 .unwrap();
+            let base_ts = db.latest_commit_ts();
             let mut failed = db.begin_txn();
             let failed_id = failed.txn_id();
             let failed_row = failed.insert(table, vec![Value::Int64(11)]).unwrap();
@@ -3547,10 +3768,10 @@ mod tests {
                 assert!(db.wal.durable_lsn() >= outcomes[1].lsn);
                 assert!(!db.txn_mgr.has_active_txns());
             }
-            assert_eq!(db.latest_commit_ts(), 0);
+            assert_eq!(db.latest_commit_ts(), base_ts);
             let mut next = db.begin_txn();
             let next_row = next.insert(table, vec![Value::Int64(22)]).unwrap();
-            assert_eq!(next.commit().unwrap(), 2);
+            assert_eq!(next.commit().unwrap(), base_ts + 2);
             drop(db);
 
             let reopened = Database::open(&dir, config).unwrap();
@@ -3586,6 +3807,7 @@ mod tests {
                     vec![ColumnDef::new("n", crate::DataType::Int64, false)],
                 )
                 .unwrap();
+            let base_ts = db.latest_commit_ts();
             let mut first = db.begin_txn();
             let first_row = first.insert(table, vec![Value::Int64(11)]).unwrap();
             let mut second = db.begin_txn();
@@ -3601,9 +3823,9 @@ mod tests {
                 start.recv_timeout(Duration::from_secs(5)).unwrap();
                 let second = scope.spawn(move || second.commit());
                 assert!(first.join().is_err());
-                assert_eq!(second.join().unwrap().unwrap(), 2);
+                assert_eq!(second.join().unwrap().unwrap(), base_ts + 2);
             });
-            assert_eq!(db.latest_commit_ts(), 2);
+            assert_eq!(db.latest_commit_ts(), base_ts + 2);
 
             {
                 let reader = db.begin_txn();
@@ -3875,7 +4097,7 @@ mod tests {
         let reader = db.begin_txn();
         let small_range = rows[0]..rows[2];
         reader
-            .scan_arrow(table_id, small_range, Some(&[]), false, false)
+            .scan_arrow(table_id, small_range, Some(&[]), false)
             .unwrap();
         assert_eq!(
             db.split_table_morsels(table_id, range.clone(), 4).unwrap(),
@@ -4234,9 +4456,9 @@ mod tests {
         // Use the internal transaction state so the worker can be started only
         // after arranging the exact migration and the first, pre-commit sweep.
         let mut writer = TxnState::new(db.txn_mgr.begin());
-        for _ in 0..10 {
+        for _ in 0..11 {
             writer
-                .insert_weighted(&db, tid, vec![Value::VarChar("w".repeat(400))], 1)
+                .insert(&db, tid, vec![Value::VarChar("w".repeat(400))])
                 .unwrap();
         }
         assert_eq!(writer.written_leaf_pages, HashSet::from([original_leaf]));
@@ -4322,7 +4544,7 @@ mod tests {
                 .est_leaf_count,
             2
         );
-        assert_eq!(batches.iter().map(|b| b.visible_count()).sum::<usize>(), 14);
+        assert_eq!(batches.iter().map(|b| b.visible_count()).sum::<usize>(), 15);
         let after = db.stats();
         assert_eq!(
             after.visibility_fast_path_hits - before.visibility_fast_path_hits,
@@ -4520,6 +4742,50 @@ mod tests {
         let reopened = Database::open(&dir, cfg).unwrap();
         assert_consistent(&reopened);
         drop(reopened);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn crash_case_c2_durable_wal_commit_before_stage3_cdc_append_projects_on_reopen() {
+        let dir = std::env::temp_dir().join(format!("fdb_cdc_c2_hook_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg = DbConfig {
+            sync_on_commit: true,
+            ..Default::default()
+        };
+
+        let (tid, ts1, ts2) = {
+            let db = Database::open(&dir, cfg.clone()).unwrap();
+            let tid = db
+                .create_table("events", vec![ColumnDef::new("v", crate::DataType::Int64, false)])
+                .unwrap();
+            let mut t1 = db.begin_txn();
+            t1.insert(tid, vec![Value::Int64(10)]).unwrap();
+            let ts1 = t1.commit().unwrap();
+
+            // Inject C2: skip Stage 3 `cdc.append_committed` for t2 after `TxnCommit` is durable in WAL!
+            *db.test_before_cdc_append_hook.lock().unwrap() = Some(Box::new(|_ts| false));
+            let mut t2 = db.begin_txn();
+            t2.insert(tid, vec![Value::Int64(20)]).unwrap();
+            let ts2 = t2.commit().unwrap();
+
+            // Live `cdc/` is missing ts2 right before crash!
+            assert_eq!(db.cdc.last_commit_ts(), ts1);
+            (tid, ts1, ts2)
+        };
+
+        // Reopen: WAL tail projection must restore ts2 into `cdc/` in strict commit_ts order!
+        let db2 = Database::open(&dir, cfg).unwrap();
+        assert_eq!(db2.cdc.last_commit_ts(), ts2);
+        let mut reader = db2.open_cdc_reader(ts1, Some(vec![tid])).unwrap();
+        let b1 = reader.next_batch().unwrap().unwrap();
+        let b2 = reader.next_batch().unwrap().unwrap();
+        assert!(reader.next_batch().unwrap().is_none());
+        assert_eq!(b1.commit_ts, ts1);
+        assert_eq!(b2.commit_ts, ts2);
+
+        drop(reader);
+        drop(db2);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

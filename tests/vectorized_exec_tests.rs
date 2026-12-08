@@ -1909,12 +1909,9 @@ fn idle_stream_blocks_drop_table_then_releases() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Regression test for `review` finding `F-015` (and audit §6 item 9): the executor reads the
-/// DML scan row layout positionally as `[user columns.., _row_id, _weight]`. This pins the
-/// layout the planner actually emits, so a drift fails here rather than as an out-of-bounds
-/// index or a silently defaulted Z-set weight inside `UPDATE` / `DELETE`.
+/// Pins the DML scan row layout (`[user columns.., _row_id]`) emitted by the planner.
 #[test]
-fn dml_scan_plans_emit_user_columns_then_row_id_and_weight() {
+fn dml_scan_plans_emit_user_columns_then_row_id() {
     let dir = temp_dir("dml_scan_layout");
     let db = open_db(&dir, 4, 64);
     let mut session = SqlSession::new(Arc::clone(&db));
@@ -1944,7 +1941,6 @@ fn dml_scan_plans_emit_user_columns_then_row_id_and_weight() {
             .collect();
         let mut want = expected.clone();
         want.push("_row_id");
-        want.push("_weight");
         assert_eq!(names, want, "{sql}: DML scan row layout");
 
         // The layout contract only holds if the scan is also pinned to source order (`F-001`).
@@ -2164,7 +2160,7 @@ fn explain_prints_discriminating_plan_fields_and_breaker_tags() {
     let unbounded = explain(&mut session, "SELECT id FROM items");
     assert_eq!(
         only_line(&unbounded, "PaxMorselSource"),
-        "PaxMorselSource [table=items, projection=[0], row_id=false, weight=false]",
+        "PaxMorselSource [table=items, projection=[0], row_id=false]",
         "plan:\n{unbounded}"
     );
 

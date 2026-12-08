@@ -32,41 +32,23 @@ Z-sets form an **Abelian group** (`AbelianGroup` trait in [`src/dbsp/mod.rs`](..
 
 ---
 
-## 2. Three Native Storage Integrations
+## 2. Three-Layer Architecture & Logical Z-Set CDC Integration
 
-### A. Push-Based Commit Delta Streams (`Transaction::commit`)
-Every active `Transaction` accumulates its logical row mutations (`+w` insert, `-w` delete, `-w`/`+w` update, `+delta_w` weight change):
-- Aborted or dropped transactions discard their pending deltas without notifying any view.
-- On `commit()`, `Transaction` builds a columnar `ArrowZSetBatch` per modified table, acquires `commit_order_lock` to assign `commit_ts` and dispatch deltas in **strict commit-timestamp order** to `ViewRegistry`, ensuring concurrent transactions never deliver out-of-order updates to stateful views (like joins or min/max aggregates).
+`fdb` separates OLTP storage from Z-set change streams and incremental views across three clean layers:
 
-### B. Pull-Based Storage-Native MVCC Time-Range Diffs (`Database::diff_zset`)
-Because `fdb` uses append-only in-page MVCC (`xmin`/`xmax` arrays inside PAX leaf pages), the storage layer can extract exact historical Z-set deltas over any unvacuumed timestamp window `(from_ts, to_ts]` **with zero external CDC log**:
+1. **Layer 1 — Pure Relational PAX B+ Tree (`data.pax` + `wal.log`):** Base tables store relational rows (`row_ids`, `xmin`, `xmax`, user columns) with zero per-slot Z-set weight overhead. OLTP `VACUUM` reclaims dead row versions independently of CDC or view lag.
+2. **Layer 2 — Pure Z-Set Logical CDC Log (`src/cdc/`, `<db_dir>/cdc/`):** Enabled by default (`DbConfig::cdc.enabled = true`). Every committed transaction consolidates its mutations per table (`+1` insert, `-1` delete, `-1`/`+1` update, zero-weight self-cancellation) into pure Feldera-style Z-set `ExecBatch` deltas (`weights: Some(Int64Array)`), logs bounded `WalRecord::LogicalDeltaChunk`s atomically alongside `TxnCommit` in `wal.log`, and appends committed frames to `<db_dir>/cdc/seg_*.clog` in strict `commit_ts` order. DDL events (`CreateTable`, `AddColumn`, `DropTable`) are ordered on the same `commit_ts` timeline.
+3. **Layer 3 — DBSP Views (`src/dbsp/`):** Synchronous materialized views (`DistinctView`, `GroupByView`, `JoinView`) receive the same consolidated Z-set deltas in strict `commit_ts` order during Stage 3 commit publication; external consumers and future async views tail `<db_dir>/cdc/` via `Database::open_cdc_reader`, `Database::create_cdc_slot_with_snapshot`, and `Database::open_cdc_slot`.
 
-```mermaid
-flowchart LR
-    LEAF["PAX Leaf (Arrow Buffer Snapshot)"] --> SCAN["TxnManager::build_diff_weights(from_ts, to_ts)"]
-    SCAN --> C1["xmin ∈ (from, to] only  ⇒  +w"]
-    SCAN --> C2["xmax ∈ (from, to] only  ⇒  -w"]
-    SCAN --> C3["both xmin & xmax ∈ (from, to]  ⇒  0 (self-cancelled!)"]
-    C1 --> TAKE["arrow_select::take_record_batch"]
-    C2 --> TAKE
-    TAKE --> OUT["ArrowZSetBatch { RecordBatch, Int64Array }"]
-```
+### Gap-Free Snapshot + CDC Tail Bootstrap
 
-Differences use `cursor_chunk_leaves` from `DbConfig::exec` and read overflow payloads only for rows with nonzero delta weights. While extraction is active, its starting timestamp protects the remaining history from reclamation. Historical snapshots similarly protect their requested timestamp until extraction finishes.
+Calling `Database::create_cdc_slot_with_snapshot(name, table_filter)` atomically aligns an MVCC `OwnedTransaction` snapshot (`read_ts`) with a durable `CdcSlot` (`acked_commit_ts == read_ts`), guaranteeing the exact equivalence:
 
-This satisfies the fundamental snapshot-diff invariant (verified in [`tests/mvcc_tests.rs`](../tests/mvcc_tests.rs)):
+$$\text{snapshot}(\text{read\_ts}) + \sum_{t > \text{read\_ts}} \Delta_{\text{CDC}}(t) = \text{current\_table\_state}$$
 
-$$\text{snapshot\_zset}(t_1) + \text{diff\_zset}(t_1, t_2) = \text{snapshot\_zset}(t_2)$$
-
-### C. Unified On-Disk Z-Set Tables (Every Table is a Z-Set!)
-Every table created via `db.create_table(name, columns)` unconditionally stores a 16-byte aligned **`weights: [i64; N]`** system column directly inside every PAX leaf page alongside `row_ids`, `xmin`, and `xmax`:
-- Projects **zero-copy** as an Arrow `Int64Array` (`_weight`) on every table.
-- Standard `txn.insert(table_id, values)` simply inserts with `weight = +1`; `txn.insert_weighted(table_id, values, weight)` inserts with any non-zero signed multiplicity.
-- `txn.add_weight(table_id, row_id, delta_w)` works on every table:
-  - If `old_weight + delta_w == 0`, automatically marks the slot deleted (`xmax = own_txn_id`) — **on-disk zero-weight elimination**.
-  - Same-transaction weight changes mutate `weights[slot]` in-place (`WalRecord::UpdateWeight`); cross-transaction changes create a new MVCC version.
-- Base tables, SQL bags, CDC ingestion logs, and persisted DBSP materialized views all share the exact same WAL-logged, MVCC-versioned PAX B+ tree format.
+### Segment Rotation & Retention Decoupled from `VACUUM`
+- `.clog` segments rotate at `CdcConfig::segment_size_bytes` (default 64 MiB), sealing a sparse `(commit_ts, file_offset)` index for $O(\log B)$ seeks.
+- Old sealed segments are reclaimed once all durable CDC slots (and view watermarks) acknowledge past `max_commit_ts`, or evicted oldest-first when `CdcConfig::max_retention_bytes` (default 4 GiB) is exceeded (raising `Error::CdcSlotExpired` for abandoned slots).
 
 ---
 

@@ -3,8 +3,8 @@
 use crate::checksum::crc32c;
 use crate::error::{Error, Result};
 use crate::types::{
-    IndexId, Lsn, PageId, RowId, TableId, TxnId, Value, Weight, decode_bytes, decode_values,
-    encode_bytes, encode_values, read_i64, read_u16, read_u32, read_u64,
+    IndexId, Lsn, PageId, RowId, TableId, TxnId, Value, decode_bytes, decode_values, encode_bytes,
+    encode_values, read_u8, read_u16, read_u32, read_u64,
 };
 
 pub const WAL_MAGIC: u32 = 0x5741_4C31; // "WAL1"
@@ -14,48 +14,46 @@ pub const WAL_FRAME_HEADER_SIZE: usize = 32;
 #[repr(u8)]
 pub enum WalRecordType {
     InsertSlot = 1,
-    UpdateInPlace = 2,
-    UpdateWeight = 3,
-    MarkDeleted = 4,
-    ClearSlot = 5,
-    PageImage = 6,
-    LeafSplit = 7,
-    TxnCommit = 8,
-    TxnAbort = 9,
-    Checkpoint = 10,
-    TreeSplit = 11,
-    UpdateColumns = 12,
-    DropTable = 13,
-    IndexInsert = 14,
-    IndexDelete = 15,
-    IndexTreeSplit = 16,
-    DropIndex = 17,
-    IndexBuildBegin = 18,
-    LeafCompaction = 19,
+    UpdateColumns = 2,
+    MarkDeleted = 3,
+    ClearSlot = 4,
+    PageImage = 5,
+    LeafCompaction = 6,
+    TreeSplit = 7,
+    DropTable = 8,
+    IndexInsert = 9,
+    IndexDelete = 10,
+    IndexTreeSplit = 11,
+    DropIndex = 12,
+    IndexBuildBegin = 13,
+    LogicalDeltaChunk = 14,
+    LogicalDdl = 15,
+    TxnCommit = 16,
+    TxnAbort = 17,
+    Checkpoint = 18,
 }
 
 impl WalRecordType {
     pub fn from_u8(v: u8, offset: u64) -> Result<Self> {
         match v {
             1 => Ok(WalRecordType::InsertSlot),
-            2 => Ok(WalRecordType::UpdateInPlace),
-            3 => Ok(WalRecordType::UpdateWeight),
-            4 => Ok(WalRecordType::MarkDeleted),
-            5 => Ok(WalRecordType::ClearSlot),
-            6 => Ok(WalRecordType::PageImage),
-            7 => Ok(WalRecordType::LeafSplit),
-            8 => Ok(WalRecordType::TxnCommit),
-            9 => Ok(WalRecordType::TxnAbort),
-            10 => Ok(WalRecordType::Checkpoint),
-            11 => Ok(WalRecordType::TreeSplit),
-            12 => Ok(WalRecordType::UpdateColumns),
-            13 => Ok(WalRecordType::DropTable),
-            14 => Ok(WalRecordType::IndexInsert),
-            15 => Ok(WalRecordType::IndexDelete),
-            16 => Ok(WalRecordType::IndexTreeSplit),
-            17 => Ok(WalRecordType::DropIndex),
-            18 => Ok(WalRecordType::IndexBuildBegin),
-            19 => Ok(WalRecordType::LeafCompaction),
+            2 => Ok(WalRecordType::UpdateColumns),
+            3 => Ok(WalRecordType::MarkDeleted),
+            4 => Ok(WalRecordType::ClearSlot),
+            5 => Ok(WalRecordType::PageImage),
+            6 => Ok(WalRecordType::LeafCompaction),
+            7 => Ok(WalRecordType::TreeSplit),
+            8 => Ok(WalRecordType::DropTable),
+            9 => Ok(WalRecordType::IndexInsert),
+            10 => Ok(WalRecordType::IndexDelete),
+            11 => Ok(WalRecordType::IndexTreeSplit),
+            12 => Ok(WalRecordType::DropIndex),
+            13 => Ok(WalRecordType::IndexBuildBegin),
+            14 => Ok(WalRecordType::LogicalDeltaChunk),
+            15 => Ok(WalRecordType::LogicalDdl),
+            16 => Ok(WalRecordType::TxnCommit),
+            17 => Ok(WalRecordType::TxnAbort),
+            18 => Ok(WalRecordType::Checkpoint),
             _ => Err(Error::CorruptWal {
                 offset,
                 reason: format!("unknown WAL record type {v}"),
@@ -71,22 +69,7 @@ pub enum WalRecord {
         page_id: PageId,
         slot: u16,
         row_id: RowId,
-        weight: Weight,
         values: Vec<Value>,
-    },
-    UpdateInPlace {
-        table_id: TableId,
-        page_id: PageId,
-        slot: u16,
-        old_values: Vec<Value>,
-        new_values: Vec<Value>,
-    },
-    UpdateWeight {
-        table_id: TableId,
-        page_id: PageId,
-        slot: u16,
-        old_weight: Weight,
-        new_weight: Weight,
     },
     MarkDeleted {
         table_id: TableId,
@@ -117,12 +100,6 @@ pub enum WalRecord {
         image: Vec<u8>,
         /// Ascending and unique; the pages of the chains the image abandons.
         retired_overflow: Vec<PageId>,
-    },
-    LeafSplit {
-        left_page_id: PageId,
-        right_page_id: PageId,
-        left_image: Vec<u8>,
-        right_image: Vec<u8>,
     },
     TreeSplit {
         table_id: TableId,
@@ -179,6 +156,18 @@ pub enum WalRecord {
         index_id: IndexId,
         root_page_id: PageId,
     },
+    /// Bounded columnar Z-set delta chunk for a committing transaction (projected into `cdc/`
+    /// on Stage 3 publish or during WAL crash recovery if `TxnCommit` is durable).
+    LogicalDeltaChunk {
+        seq: u32,
+        is_last: bool,
+        payload: Vec<u8>,
+    },
+    /// Durable DDL event recorded in commit-timestamp order alongside catalog persistence.
+    LogicalDdl {
+        commit_ts: u64,
+        payload: Vec<u8>,
+    },
     TxnCommit {
         txn_id: TxnId,
         commit_ts: u64,
@@ -190,6 +179,7 @@ pub enum WalRecord {
         checkpoint_lsn: Lsn,
         next_txn_id: TxnId,
         next_commit_ts: u64,
+        cdc_flushed_commit_ts: u64,
         committed_txns: Vec<(TxnId, u64)>,
         aborted_txns: Vec<TxnId>,
     },
@@ -206,21 +196,20 @@ impl WalRecord {
     pub fn record_type(&self) -> WalRecordType {
         match self {
             WalRecord::InsertSlot { .. } => WalRecordType::InsertSlot,
-            WalRecord::UpdateInPlace { .. } => WalRecordType::UpdateInPlace,
-            WalRecord::UpdateWeight { .. } => WalRecordType::UpdateWeight,
+            WalRecord::UpdateColumns { .. } => WalRecordType::UpdateColumns,
             WalRecord::MarkDeleted { .. } => WalRecordType::MarkDeleted,
             WalRecord::ClearSlot { .. } => WalRecordType::ClearSlot,
             WalRecord::PageImage { .. } => WalRecordType::PageImage,
             WalRecord::LeafCompaction { .. } => WalRecordType::LeafCompaction,
-            WalRecord::LeafSplit { .. } => WalRecordType::LeafSplit,
             WalRecord::TreeSplit { .. } => WalRecordType::TreeSplit,
-            WalRecord::UpdateColumns { .. } => WalRecordType::UpdateColumns,
             WalRecord::DropTable { .. } => WalRecordType::DropTable,
             WalRecord::IndexInsert { .. } => WalRecordType::IndexInsert,
             WalRecord::IndexDelete { .. } => WalRecordType::IndexDelete,
             WalRecord::IndexTreeSplit { .. } => WalRecordType::IndexTreeSplit,
             WalRecord::DropIndex { .. } => WalRecordType::DropIndex,
             WalRecord::IndexBuildBegin { .. } => WalRecordType::IndexBuildBegin,
+            WalRecord::LogicalDeltaChunk { .. } => WalRecordType::LogicalDeltaChunk,
+            WalRecord::LogicalDdl { .. } => WalRecordType::LogicalDdl,
             WalRecord::TxnCommit { .. } => WalRecordType::TxnCommit,
             WalRecord::TxnAbort { .. } => WalRecordType::TxnAbort,
             WalRecord::Checkpoint { .. } => WalRecordType::Checkpoint,
@@ -230,21 +219,20 @@ impl WalRecord {
     pub fn type_name(&self) -> &'static str {
         match self {
             WalRecord::InsertSlot { .. } => "InsertSlot",
-            WalRecord::UpdateInPlace { .. } => "UpdateInPlace",
-            WalRecord::UpdateWeight { .. } => "UpdateWeight",
+            WalRecord::UpdateColumns { .. } => "UpdateColumns",
             WalRecord::MarkDeleted { .. } => "MarkDeleted",
             WalRecord::ClearSlot { .. } => "ClearSlot",
             WalRecord::PageImage { .. } => "PageImage",
             WalRecord::LeafCompaction { .. } => "LeafCompaction",
-            WalRecord::LeafSplit { .. } => "LeafSplit",
             WalRecord::TreeSplit { .. } => "TreeSplit",
-            WalRecord::UpdateColumns { .. } => "UpdateColumns",
             WalRecord::DropTable { .. } => "DropTable",
             WalRecord::IndexInsert { .. } => "IndexInsert",
             WalRecord::IndexDelete { .. } => "IndexDelete",
             WalRecord::IndexTreeSplit { .. } => "IndexTreeSplit",
             WalRecord::DropIndex { .. } => "DropIndex",
             WalRecord::IndexBuildBegin { .. } => "IndexBuildBegin",
+            WalRecord::LogicalDeltaChunk { .. } => "LogicalDeltaChunk",
+            WalRecord::LogicalDdl { .. } => "LogicalDdl",
             WalRecord::TxnCommit { .. } => "TxnCommit",
             WalRecord::TxnAbort { .. } => "TxnAbort",
             WalRecord::Checkpoint { .. } => "Checkpoint",
@@ -258,41 +246,13 @@ impl WalRecord {
                 page_id,
                 slot,
                 row_id,
-                weight,
                 values,
             } => {
                 out.extend_from_slice(&table_id.0.to_le_bytes());
                 out.extend_from_slice(&page_id.0.to_le_bytes());
                 out.extend_from_slice(&slot.to_le_bytes());
                 out.extend_from_slice(&row_id.0.to_le_bytes());
-                out.extend_from_slice(&weight.to_le_bytes());
                 encode_values(values, out);
-            }
-            WalRecord::UpdateInPlace {
-                table_id,
-                page_id,
-                slot,
-                old_values,
-                new_values,
-            } => {
-                out.extend_from_slice(&table_id.0.to_le_bytes());
-                out.extend_from_slice(&page_id.0.to_le_bytes());
-                out.extend_from_slice(&slot.to_le_bytes());
-                encode_values(old_values, out);
-                encode_values(new_values, out);
-            }
-            WalRecord::UpdateWeight {
-                table_id,
-                page_id,
-                slot,
-                old_weight,
-                new_weight,
-            } => {
-                out.extend_from_slice(&table_id.0.to_le_bytes());
-                out.extend_from_slice(&page_id.0.to_le_bytes());
-                out.extend_from_slice(&slot.to_le_bytes());
-                out.extend_from_slice(&old_weight.to_le_bytes());
-                out.extend_from_slice(&new_weight.to_le_bytes());
             }
             WalRecord::MarkDeleted {
                 table_id,
@@ -328,17 +288,6 @@ impl WalRecord {
                 out.extend_from_slice(&page_id.0.to_le_bytes());
                 encode_bytes(image, out);
                 encode_drop_page_list(retired_overflow, out);
-            }
-            WalRecord::LeafSplit {
-                left_page_id,
-                right_page_id,
-                left_image,
-                right_image,
-            } => {
-                out.extend_from_slice(&left_page_id.0.to_le_bytes());
-                out.extend_from_slice(&right_page_id.0.to_le_bytes());
-                encode_bytes(left_image, out);
-                encode_bytes(right_image, out);
             }
             WalRecord::TreeSplit {
                 table_id,
@@ -429,6 +378,19 @@ impl WalRecord {
                 out.extend_from_slice(&index_id.0.to_le_bytes());
                 out.extend_from_slice(&root_page_id.0.to_le_bytes());
             }
+            WalRecord::LogicalDeltaChunk {
+                seq,
+                is_last,
+                payload,
+            } => {
+                out.extend_from_slice(&seq.to_le_bytes());
+                out.push(u8::from(*is_last));
+                encode_bytes(payload, out);
+            }
+            WalRecord::LogicalDdl { commit_ts, payload } => {
+                out.extend_from_slice(&commit_ts.to_le_bytes());
+                encode_bytes(payload, out);
+            }
             WalRecord::TxnCommit { txn_id, commit_ts } => {
                 out.extend_from_slice(&txn_id.0.to_le_bytes());
                 out.extend_from_slice(&commit_ts.to_le_bytes());
@@ -440,12 +402,14 @@ impl WalRecord {
                 checkpoint_lsn,
                 next_txn_id,
                 next_commit_ts,
+                cdc_flushed_commit_ts,
                 committed_txns,
                 aborted_txns,
             } => {
                 out.extend_from_slice(&checkpoint_lsn.0.to_le_bytes());
                 out.extend_from_slice(&next_txn_id.0.to_le_bytes());
                 out.extend_from_slice(&next_commit_ts.to_le_bytes());
+                out.extend_from_slice(&cdc_flushed_commit_ts.to_le_bytes());
                 out.extend_from_slice(&(committed_txns.len() as u32).to_le_bytes());
                 for &(tid, ts) in committed_txns {
                     out.extend_from_slice(&tid.0.to_le_bytes());
@@ -470,43 +434,13 @@ impl WalRecord {
                 let page_id = PageId(read_u32(&mut input).map_err(map_err)?);
                 let slot = read_u16(&mut input).map_err(map_err)?;
                 let row_id = RowId(read_u64(&mut input).map_err(map_err)?);
-                let weight = read_i64(&mut input).map_err(map_err)?;
                 let values = decode_values(&mut input).map_err(map_err)?;
                 Ok(WalRecord::InsertSlot {
                     table_id,
                     page_id,
                     slot,
                     row_id,
-                    weight,
                     values,
-                })
-            }
-            WalRecordType::UpdateInPlace => {
-                let table_id = TableId(read_u32(&mut input).map_err(map_err)?);
-                let page_id = PageId(read_u32(&mut input).map_err(map_err)?);
-                let slot = read_u16(&mut input).map_err(map_err)?;
-                let old_values = decode_values(&mut input).map_err(map_err)?;
-                let new_values = decode_values(&mut input).map_err(map_err)?;
-                Ok(WalRecord::UpdateInPlace {
-                    table_id,
-                    page_id,
-                    slot,
-                    old_values,
-                    new_values,
-                })
-            }
-            WalRecordType::UpdateWeight => {
-                let table_id = TableId(read_u32(&mut input).map_err(map_err)?);
-                let page_id = PageId(read_u32(&mut input).map_err(map_err)?);
-                let slot = read_u16(&mut input).map_err(map_err)?;
-                let old_weight = read_i64(&mut input).map_err(map_err)?;
-                let new_weight = read_i64(&mut input).map_err(map_err)?;
-                Ok(WalRecord::UpdateWeight {
-                    table_id,
-                    page_id,
-                    slot,
-                    old_weight,
-                    new_weight,
                 })
             }
             WalRecordType::MarkDeleted => {
@@ -552,18 +486,6 @@ impl WalRecord {
                     page_id,
                     image,
                     retired_overflow,
-                })
-            }
-            WalRecordType::LeafSplit => {
-                let left_page_id = PageId(read_u32(&mut input).map_err(map_err)?);
-                let right_page_id = PageId(read_u32(&mut input).map_err(map_err)?);
-                let left_image = decode_bytes(&mut input).map_err(map_err)?;
-                let right_image = decode_bytes(&mut input).map_err(map_err)?;
-                Ok(WalRecord::LeafSplit {
-                    left_page_id,
-                    right_page_id,
-                    left_image,
-                    right_image,
                 })
             }
             WalRecordType::TreeSplit => {
@@ -710,6 +632,27 @@ impl WalRecord {
                     root_page_id,
                 })
             }
+            WalRecordType::LogicalDeltaChunk => {
+                let seq = read_u32(&mut input).map_err(map_err)?;
+                let is_last_raw = read_u8(&mut input).map_err(map_err)?;
+                if is_last_raw > 1 {
+                    return Err(Error::CorruptWal {
+                        offset,
+                        reason: format!("invalid LogicalDeltaChunk is_last flag {is_last_raw}"),
+                    });
+                }
+                let payload = decode_bytes(&mut input).map_err(map_err)?;
+                Ok(WalRecord::LogicalDeltaChunk {
+                    seq,
+                    is_last: is_last_raw != 0,
+                    payload,
+                })
+            }
+            WalRecordType::LogicalDdl => {
+                let commit_ts = read_u64(&mut input).map_err(map_err)?;
+                let payload = decode_bytes(&mut input).map_err(map_err)?;
+                Ok(WalRecord::LogicalDdl { commit_ts, payload })
+            }
             WalRecordType::TxnCommit => {
                 let txn_id = TxnId(read_u64(&mut input).map_err(map_err)?);
                 let commit_ts = read_u64(&mut input).map_err(map_err)?;
@@ -723,6 +666,7 @@ impl WalRecord {
                 let checkpoint_lsn = Lsn(read_u64(&mut input).map_err(map_err)?);
                 let next_txn_id = TxnId(read_u64(&mut input).map_err(map_err)?);
                 let next_commit_ts = read_u64(&mut input).map_err(map_err)?;
+                let cdc_flushed_commit_ts = read_u64(&mut input).map_err(map_err)?;
                 let c_len = read_u32(&mut input).map_err(map_err)? as usize;
                 let mut committed_txns = Vec::with_capacity(c_len);
                 for _ in 0..c_len {
@@ -739,6 +683,7 @@ impl WalRecord {
                     checkpoint_lsn,
                     next_txn_id,
                     next_commit_ts,
+                    cdc_flushed_commit_ts,
                     committed_txns,
                     aborted_txns,
                 })
