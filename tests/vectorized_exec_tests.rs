@@ -2315,3 +2315,925 @@ fn query_rows_always_match_their_declared_column_metadata() {
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `F-019` / `F-020`: a large `LIMIT` and a set operation must both still produce the exact
+/// single-threaded answer once they are allowed to fan out across workers.
+///
+/// With `target_batch_size = 32` and `worker_threads = 4` the parallel-limit threshold is
+/// `128`, so `LIMIT 400` runs the shared-budget `LimitOffsetOp` over a split morsel list while
+/// `LIMIT 5` stays serial and keeps scan order. The `UNION ALL` / `EXCEPT` branches run through
+/// `ConcatSource`, which now reports the minimum parallelism over its branches instead of 1.
+#[test]
+fn large_limit_and_set_operations_match_single_thread_under_parallelism() {
+    let dir1 = temp_dir("par_limit_1");
+    let dir4 = temp_dir("par_limit_4");
+    let db1 = open_db(&dir1, 1, 32);
+    let db4 = open_db(&dir4, 4, 32);
+    let mut s1 = SqlSession::new(Arc::clone(&db1));
+    let mut s4 = SqlSession::new(Arc::clone(&db4));
+    seed_multi_leaf_schema(&mut s1);
+    seed_multi_leaf_schema(&mut s4);
+
+    // Order-insensitive shapes: the exact multiset must agree between 1 and 4 workers.
+    let set_ops = [
+        "SELECT id FROM orders UNION ALL SELECT order_id FROM refunds",
+        "SELECT id FROM orders UNION SELECT order_id FROM refunds",
+        "SELECT id FROM orders EXCEPT SELECT order_id FROM refunds",
+        "SELECT region FROM orders UNION ALL SELECT tier FROM customers",
+    ];
+    for sql in set_ops {
+        let expected = sorted_rows(query_rows(s1.execute(sql).unwrap()));
+        assert!(!expected.is_empty(), "{sql}: fixture produced no rows");
+        for attempt in 0..5 {
+            let got = sorted_rows(query_rows(s4.execute(sql).unwrap()));
+            assert_eq!(
+                got, expected,
+                "{sql}: attempt {attempt} diverged on 4 workers"
+            );
+        }
+    }
+
+    // A large `LIMIT` is satisfied by an arbitrary qualifying subset once it goes parallel, so
+    // assert the count exactly and membership against the full serial answer.
+    let filtered = "SELECT id FROM orders WHERE amount > -100";
+    let all_ids: Vec<Value> = query_rows(s1.execute(filtered).unwrap())
+        .into_iter()
+        .map(|mut r| r.pop().unwrap())
+        .collect();
+    assert!(
+        all_ids.len() > 400,
+        "fixture must exceed the limit under test, got {}",
+        all_ids.len()
+    );
+    let limited = format!("{filtered} LIMIT 400");
+    for attempt in 0..10 {
+        let rows = query_rows(s4.execute(&limited).unwrap());
+        assert_eq!(rows.len(), 400, "attempt {attempt}: wrong row count");
+        let mut ids: Vec<Value> = rows.into_iter().map(|mut r| r.pop().unwrap()).collect();
+        let before = ids.len();
+        ids.sort_by_key(|a| OrdValue(a.clone()));
+        ids.dedup();
+        assert_eq!(ids.len(), before, "attempt {attempt}: duplicate rows");
+        for id in &ids {
+            assert!(
+                all_ids.contains(id),
+                "attempt {attempt}: {id:?} does not qualify"
+            );
+        }
+    }
+
+    // A small `LIMIT` (at or below the threshold) stays serial, so it is still the first N rows
+    // in scan order and byte-identical to the single-threaded result.
+    for sql in [
+        format!("{filtered} LIMIT 5"),
+        format!("{filtered} LIMIT 5 OFFSET 7"),
+        // A non-zero OFFSET keeps even a large limit serial.
+        format!("{filtered} LIMIT 400 OFFSET 3"),
+    ] {
+        let expected = query_rows(s1.execute(&sql).unwrap());
+        for attempt in 0..5 {
+            assert_eq!(
+                query_rows(s4.execute(&sql).unwrap()),
+                expected,
+                "{sql}: attempt {attempt} must keep scan order"
+            );
+        }
+    }
+
+    drop(s1);
+    drop(s4);
+    drop(db1);
+    drop(db4);
+    let _ = std::fs::remove_dir_all(&dir1);
+    let _ = std::fs::remove_dir_all(&dir4);
+}
+
+/// `F-026`: a query-level `VALUES` relation is built columnar from cells folded once, so a large
+/// `INSERT INTO t SELECT ... FROM (VALUES ...)` no longer runs row-oriented through the pipeline.
+///
+/// Covers the shapes that reach `SourceDesc::Values`: a bare `VALUES`, a derived table, an
+/// `INSERT ... SELECT` over one, and a prepared statement whose cells are parameters.
+#[test]
+fn query_level_values_relations_are_built_columnar_and_stay_correct() {
+    let dir = temp_dir("values_columnar");
+    let db = open_db(&dir, 4, 32);
+    let mut session = SqlSession::new(Arc::clone(&db));
+    session
+        .execute("CREATE TABLE dest (k BIGINT NOT NULL, label VARCHAR)")
+        .unwrap();
+
+    // 500 rows spans many chunks at target_batch_size = 32, and mixes inline (<= 12B) with
+    // overflow (> 12B) string payloads plus NULLs.
+    const N: i64 = 500;
+    let tuples: Vec<String> = (1..=N)
+        .map(|i| {
+            if i % 7 == 0 {
+                format!("({i}, NULL)")
+            } else if i % 2 == 0 {
+                format!("({i}, 'long_overflow_values_payload_{i:05}_padding')")
+            } else {
+                format!("({i}, 'v{i}')")
+            }
+        })
+        .collect();
+    let values_list = tuples.join(", ");
+
+    let expected: Vec<Vec<Value>> = (1..=N)
+        .map(|i| {
+            let label = if i % 7 == 0 {
+                Value::Null
+            } else if i % 2 == 0 {
+                Value::VarChar(format!("long_overflow_values_payload_{i:05}_padding"))
+            } else {
+                Value::VarChar(format!("v{i}"))
+            };
+            vec![Value::Int64(i), label]
+        })
+        .collect();
+
+    // Bare `VALUES` and a derived table both lower to the same source.
+    for sql in [
+        format!("VALUES {values_list}"),
+        format!("SELECT * FROM (VALUES {values_list}) AS v"),
+    ] {
+        let rows = query_rows(session.execute(&sql).unwrap());
+        assert_eq!(rows.len(), N as usize, "row count");
+        assert_eq!(sorted_rows(rows), sorted_rows(expected.clone()));
+    }
+
+    // `INSERT ... SELECT` over a `VALUES` relation: the scan input is the columnar source.
+    session
+        .execute(&format!(
+            "INSERT INTO dest SELECT * FROM (VALUES {values_list}) AS v"
+        ))
+        .unwrap();
+    assert_eq!(
+        sorted_rows(query_rows(
+            session.execute("SELECT k, label FROM dest").unwrap()
+        )),
+        sorted_rows(expected.clone())
+    );
+
+    // A filter and an aggregate over the `VALUES` relation agree with the expected rows.
+    assert_eq!(
+        query_rows(
+            session
+                .execute(&format!(
+                    "SELECT count(*), sum(column1) FROM (VALUES {values_list}) AS v WHERE column1 > 250"
+                ))
+                .unwrap()
+        ),
+        vec![vec![Value::Int64(250), Value::Int64((251..=N).sum())]]
+    );
+
+    // Parameter cells are folded at source construction; the folded values must be the ones
+    // that reach the stream. The casts are explicit because an untyped `$n` inside `VALUES`
+    // binds as VarChar, so the declared column type (not the supplied value) would decide the
+    // output type - unchanged by this fix, but it would obscure what the test is checking.
+    let prepared = session
+        .prepare("SELECT * FROM (VALUES (CAST($1 AS BIGINT), $2), (CAST($3 AS BIGINT), $4)) AS v")
+        .unwrap();
+    assert_eq!(
+        query_rows(
+            session
+                .execute_prepared(
+                    &prepared,
+                    &[
+                        Value::Int64(11),
+                        Value::VarChar("param_overflow_payload_one".into()),
+                        Value::Int64(22),
+                        Value::Null,
+                    ],
+                )
+                .unwrap()
+        ),
+        vec![
+            vec![
+                Value::Int64(11),
+                Value::VarChar("param_overflow_payload_one".into())
+            ],
+            vec![Value::Int64(22), Value::Null],
+        ]
+    );
+
+    drop(session);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `F-028`: a `SqlBatchStream` validates its catalog stamps once at open, but then lives
+/// arbitrarily long. `ALTER TABLE ... ADD COLUMN` bumps `schema.version` in place and is *not*
+/// blocked by an active read snapshot (unlike `DROP TABLE` / `DROP INDEX`), so without a
+/// per-batch re-check the stream keeps emitting batches shaped by its captured projection after
+/// the schema it was planned against is gone.
+#[test]
+fn live_stream_fails_when_concurrent_ddl_invalidates_its_schema_stamp() {
+    let dir = temp_dir("stream_stamp_alter");
+    let db = open_db(&dir, 4, 64);
+    let mut writer = SqlSession::new(Arc::clone(&db));
+    seed_multi_leaf_schema(&mut writer);
+
+    let reader = SqlSession::new(Arc::clone(&db));
+    let mut stream = reader
+        .execute_stream("SELECT id, region FROM orders")
+        .unwrap();
+    // Drain a known number of batches first, so the handshake is deterministic rather than
+    // timing-dependent: the invalidation lands strictly between batch 2 and batch 3.
+    for i in 0..2 {
+        assert!(
+            !stream.next_batch().expect("batch").expect("ok").is_empty(),
+            "batch {i} should be non-empty before any DDL"
+        );
+    }
+
+    // DDL on an *unrelated* table must not invalidate this stream. Without this the fix could
+    // pass by being over-broad and failing every stream on any DDL at all.
+    writer
+        .execute("ALTER TABLE customers ADD COLUMN unrelated_col INT")
+        .unwrap();
+    assert!(
+        !stream.next_batch().expect("batch").expect("ok").is_empty(),
+        "DDL on customers must not invalidate a stream over orders"
+    );
+
+    // Now invalidate the stamp this stream actually holds, from a second session.
+    writer
+        .execute("ALTER TABLE orders ADD COLUMN added_mid_stream INT")
+        .unwrap();
+    let err = stream
+        .next_batch()
+        .expect("the stream must report the invalidation rather than ending cleanly")
+        .expect_err("the stream must not keep emitting batches after its schema changed");
+    let message = err.to_string();
+    assert!(
+        message.contains("invalidated") && message.contains("orders"),
+        "unexpected error: {message}"
+    );
+    // Terminal: the stream stays ended rather than resuming on the next poll.
+    assert!(stream.next_batch().is_none());
+
+    // The invalidation path must release the MVCC snapshot like every other failure exit, so a
+    // gated DDL succeeds even while the (dead) stream value is still alive.
+    db.drop_table("refunds")
+        .expect("an invalidation-terminated stream must have released its snapshot");
+
+    drop(stream);
+    drop(reader);
+    drop(writer);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `F-028`, view half: `Database::drop_view` takes only `commit_ddl_gate.write()` and is
+/// completely ungated on active transactions, so a live stream over a materialized view must
+/// notice the view disappearing mid-iteration.
+#[test]
+fn live_stream_fails_when_its_materialized_view_is_dropped() {
+    let dir = temp_dir("stream_stamp_view");
+    let db = open_db(&dir, 4, 64);
+    let mut writer = SqlSession::new(Arc::clone(&db));
+    seed_multi_leaf_schema(&mut writer);
+    // 135 distinct cust_ids spans several batches at target_batch_size = 64.
+    writer
+        .execute(
+            "CREATE MATERIALIZED VIEW orders_by_cust AS
+             SELECT cust_id, count(*) AS n FROM orders GROUP BY cust_id",
+        )
+        .unwrap();
+
+    let reader = SqlSession::new(Arc::clone(&db));
+    let mut stream = reader
+        .execute_stream("SELECT cust_id, n FROM orders_by_cust")
+        .unwrap();
+    assert!(!stream.next_batch().expect("batch").expect("ok").is_empty());
+
+    assert!(db.drop_view("orders_by_cust"));
+    let err = stream
+        .next_batch()
+        .expect("the stream must report the dropped view rather than ending cleanly")
+        .expect_err("the stream must not keep emitting batches from a dropped view");
+    let message = err.to_string();
+    assert!(
+        message.contains("invalidated") && message.contains("orders_by_cust"),
+        "unexpected error: {message}"
+    );
+    assert!(stream.next_batch().is_none());
+
+    drop(stream);
+    drop(reader);
+    drop(writer);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `F-003` (part a): `SqlBatchStream::schema()` is the schema every yielded batch actually
+/// carries, for every query shape — not just the `UNION ALL` / `PointGet` / `CROSS JOIN` shapes
+/// already covered elsewhere in this file.
+///
+/// The highest-yield case is a bare scan of a `NOT NULL` column: the planner's `schema_for_cols`
+/// hard-codes `nullable: true`, while a bare `PaxMorselSource` emits the storage schema built
+/// from the table's real flags, so the two disagree unless the final stage normalizes its
+/// batches (`align_batch_schema`). Nullability is therefore asserted explicitly — comparing
+/// `SchemaRef`s alone would still catch it, but a field-by-field check names the culprit.
+///
+/// `arrow-ipc` is not a dependency of this crate, so an IPC `StreamWriter` is not reachable
+/// without adding one. `RecordBatch::try_new` is used instead: it performs the same validation a
+/// writer would (every column's type must match its field, and a non-nullable field must contain
+/// no nulls), so a batch that it accepts under the advertised schema is one a writer would accept.
+#[test]
+fn stream_schema_is_honored_by_every_batch_across_query_shapes() {
+    let dir = temp_dir("stream_schema_matrix");
+    let db = open_db(&dir, 4, 16);
+    let mut session = SqlSession::new(Arc::clone(&db));
+    session
+        .execute(
+            "CREATE TABLE sm (
+                k INT NOT NULL PRIMARY KEY,
+                grp VARCHAR NOT NULL,
+                v BIGINT,
+                f DOUBLE
+            )",
+        )
+        .unwrap();
+    session.execute("BEGIN").unwrap();
+    for i in 1..=120i32 {
+        session
+            .execute(&format!(
+                "INSERT INTO sm VALUES ({i}, 'g{}', {}, {}.5)",
+                i % 7,
+                if i % 11 == 0 {
+                    "NULL".to_string()
+                } else {
+                    (i64::from(i) * 3).to_string()
+                },
+                i
+            ))
+            .unwrap();
+    }
+    session.execute("COMMIT").unwrap();
+    // Second table so the UNION ALL branches carry *different* source column names.
+    session.execute("CREATE TABLE sm2 (other BIGINT)").unwrap();
+    session
+        .execute("INSERT INTO sm2 VALUES (900), (901), (902)")
+        .unwrap();
+
+    let shapes: [(&str, &str); 9] = [
+        // The nullability divergence: `k` and `grp` are NOT NULL in storage.
+        ("not-null bare scan", "SELECT k, grp FROM sm"),
+        ("nullable bare scan", "SELECT v, f FROM sm"),
+        (
+            "group by",
+            "SELECT grp, count(*), sum(v) FROM sm GROUP BY grp",
+        ),
+        ("order by", "SELECT k, v FROM sm ORDER BY v DESC"),
+        ("distinct", "SELECT DISTINCT grp FROM sm"),
+        ("limit zero", "SELECT k, grp FROM sm LIMIT 0"),
+        ("zero columns", "SELECT FROM sm"),
+        // F-003 (part b): branches whose source columns are named differently must still
+        // publish one consistent set of field names.
+        (
+            "union all mismatched branch names",
+            "SELECT v FROM sm UNION ALL SELECT other FROM sm2",
+        ),
+        ("top k", "SELECT k, v FROM sm ORDER BY k LIMIT 10 OFFSET 5"),
+    ];
+
+    for (label, sql) in shapes {
+        let mut stream = session.execute_stream(sql).unwrap();
+        let advertised = stream.schema();
+        let mut batches = 0usize;
+        let mut rows = 0usize;
+        while let Some(item) = stream.next_batch() {
+            let eb = item.unwrap_or_else(|e| panic!("{label}: stream errored: {e}"));
+            assert_eq!(
+                eb.batch.schema(),
+                advertised,
+                "{label}: batch {batches} schema must equal the advertised stream schema"
+            );
+            // Field-by-field, so a nullability-only divergence names the offending column.
+            for (got, want) in eb.batch.schema().fields().iter().zip(advertised.fields()) {
+                assert_eq!(got.name(), want.name(), "{label}: field name");
+                assert_eq!(got.data_type(), want.data_type(), "{label}: field type");
+                assert_eq!(
+                    got.is_nullable(),
+                    want.is_nullable(),
+                    "{label}: field '{}' nullability",
+                    want.name()
+                );
+            }
+            // Would an IPC writer built from the advertised schema accept this batch?
+            if !advertised.fields().is_empty() {
+                arrow_array::RecordBatch::try_new(
+                    Arc::clone(&advertised),
+                    eb.batch.columns().to_vec(),
+                )
+                .unwrap_or_else(|e| {
+                    panic!("{label}: batch {batches} is not valid under the advertised schema: {e}")
+                });
+            }
+            batches += 1;
+            rows += eb.num_rows();
+        }
+        match label {
+            "limit zero" => assert_eq!(rows, 0, "{label}: must yield no rows"),
+            "zero columns" => assert_eq!(advertised.fields().len(), 0, "{label}: width"),
+            "top k" => assert_eq!(rows, 10, "{label}: row count"),
+            "union all mismatched branch names" => {
+                assert_eq!(rows, 123, "{label}: row count");
+                assert_eq!(advertised.fields().len(), 1, "{label}: width");
+            }
+            _ => assert!(rows > 0, "{label}: expected rows"),
+        }
+    }
+
+    drop(session);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `F-004`: pin the documented `ExecutionStats` reporting contract on `SqlSession`.
+///
+/// `last_exec_stats()` is documented as telemetry "from the most recent **materialized**
+/// statement executed via `execute`, `execute_params`, `execute_prepared`, or `execute_batch`",
+/// with streaming queries reporting via `SqlBatchStream::stats()` instead. Three consequences
+/// follow, and all three are asserted here because each could regress independently:
+/// per-statement reset (not cumulative), streaming leaving the materialized counter untouched,
+/// and `execute_batch` reporting its final statement.
+#[test]
+fn last_exec_stats_reports_the_last_materialized_statement_only() {
+    let dir = temp_dir("stats_contract");
+    let db = open_db(&dir, 4, 16);
+    let mut session = SqlSession::new(Arc::clone(&db));
+    session
+        .execute("CREATE TABLE st (k INT NOT NULL PRIMARY KEY, v BIGINT)")
+        .unwrap();
+    session.execute("BEGIN").unwrap();
+    for i in 1..=200i32 {
+        session
+            .execute(&format!(
+                "INSERT INTO st VALUES ({i}, {})",
+                i64::from(i) * 2
+            ))
+            .unwrap();
+    }
+    session.execute("COMMIT").unwrap();
+
+    // A materialized scan reports its own work.
+    let full = query_rows(session.execute("SELECT k, v FROM st").unwrap());
+    assert_eq!(full.len(), 200);
+    let scan_stats = session.last_exec_stats();
+    assert_eq!(
+        scan_stats.rows_scanned, 200,
+        "a full scan must report every row it scanned"
+    );
+    assert!(scan_stats.batches_processed > 1, "multi-batch at size 16");
+    assert!(scan_stats.pipelines_executed >= 1);
+
+    // Running it again reports the same numbers rather than doubling them: `execute_plan`
+    // resets the counter per statement, so the value is never cumulative.
+    let again = query_rows(session.execute("SELECT k, v FROM st").unwrap());
+    assert_eq!(again.len(), 200);
+    assert_eq!(
+        session.last_exec_stats().rows_scanned,
+        scan_stats.rows_scanned,
+        "stats must be per-statement, not accumulated across executions"
+    );
+
+    // A PointGet reports only its single row, proving the reset is real and not a coincidence
+    // of running the same statement twice.
+    let _ = session
+        .execute("SELECT v FROM st WHERE _row_id = 1")
+        .unwrap();
+    assert_eq!(
+        session.last_exec_stats().rows_scanned,
+        1,
+        "a point lookup must not inherit the previous scan's row count"
+    );
+
+    // Streaming does NOT touch the materialized counter: the stream reports separately.
+    let before_stream = session.last_exec_stats();
+    let mut stream = session.execute_stream("SELECT k, v FROM st").unwrap();
+    let mut streamed_rows = 0usize;
+    while let Some(item) = stream.next_batch() {
+        streamed_rows += item.unwrap().num_rows();
+    }
+    assert_eq!(streamed_rows, 200);
+    let stream_stats = stream.stats();
+    assert_eq!(
+        stream_stats.rows_scanned, 200,
+        "SqlBatchStream::stats() is where streaming telemetry is reported"
+    );
+    drop(stream);
+    assert_eq!(
+        session.last_exec_stats().rows_scanned,
+        before_stream.rows_scanned,
+        "a streaming query must leave last_exec_stats on its last materialized statement"
+    );
+    assert_eq!(
+        session.last_exec_stats().batches_processed,
+        before_stream.batches_processed,
+        "a streaming query must not alter materialized batches_processed"
+    );
+
+    // `execute_batch` reports its *final* statement's telemetry.
+    let results = session
+        .execute_batch("SELECT k FROM st; SELECT v FROM st WHERE _row_id = 2")
+        .unwrap();
+    assert_eq!(results.len(), 2);
+    assert_eq!(
+        session.last_exec_stats().rows_scanned,
+        1,
+        "execute_batch must report the last statement in the batch, not the sum"
+    );
+
+    // A prepared statement reports through the same counter.
+    let prepared = session.prepare("SELECT v FROM st WHERE k > $1").unwrap();
+    let _ = session
+        .execute_prepared(&prepared, &[Value::Int32(150)])
+        .unwrap();
+    assert_eq!(
+        session.last_exec_stats().rows_scanned,
+        50,
+        "k is the primary key, so `k > 150` is pushed into the scan range and only the 50 \
+         qualifying rows are ever scanned"
+    );
+
+    drop(session);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `F-027`: `UPDATE`'s per-row `SET` assignments are evaluated by scalar `eval_expr`
+/// (`eval_assignments`), while every query path evaluates the same expression through `VecExpr`.
+/// The plan accepts that scalar site, so this test is what holds the two implementations to the
+/// same answers end to end: for each expression, `UPDATE t SET target = <expr>` must store
+/// exactly the values `SELECT <expr> FROM t` produces, row for row.
+///
+/// `src/exec/vec_expr.rs` already fuzzes scalar-vs-`VecExpr` parity at the expression level; this
+/// covers the SQL level, where coercion to the target column's declared type and
+/// `validate_for_column` also apply.
+#[test]
+fn update_set_assignments_agree_with_vectorized_query_evaluation() {
+    let dir = temp_dir("set_differential");
+    let db = open_db(&dir, 4, 16);
+    let mut session = SqlSession::new(Arc::clone(&db));
+    session
+        .execute(
+            "CREATE TABLE d (
+                k INT NOT NULL PRIMARY KEY,
+                i BIGINT,
+                f DOUBLE,
+                s VARCHAR,
+                tgt_i BIGINT,
+                tgt_f DOUBLE,
+                tgt_s VARCHAR
+            )",
+        )
+        .unwrap();
+    // Rows chosen to hit the boundaries the repo's differential suite cares about: integer
+    // MIN/MAX, +/-0.0, NULL in every operand position, and inline vs overflow strings.
+    let seed: [(i32, &str, &str, &str); 8] = [
+        (1, "0", "0.0", "'a'"),
+        (
+            2,
+            "-1",
+            "-0.0",
+            "'overflow_string_payload_beyond_twelve_bytes'",
+        ),
+        (3, "9223372036854775807", "1.5", "'c'"),
+        (4, "-9223372036854775807", "-1.5", "''"),
+        (5, "NULL", "0.0", "NULL"),
+        (6, "42", "NULL", "'f'"),
+        (7, "-7", "2.25", "'gg'"),
+        (8, "1000000", "1e308", "'h'"),
+    ];
+    session.execute("BEGIN").unwrap();
+    for (k, i, f, s) in seed {
+        session
+            .execute(&format!(
+                "INSERT INTO d (k, i, f, s) VALUES ({k}, {i}, {f}, {s})"
+            ))
+            .unwrap();
+    }
+    session.execute("COMMIT").unwrap();
+
+    // (expression, target column) pairs. Each must round-trip identically through both paths.
+    let cases: [(&str, &str); 18] = [
+        // NULL propagation and arithmetic.
+        ("i + 1", "tgt_i"),
+        ("i - 1", "tgt_i"),
+        ("i * 2", "tgt_i"),
+        ("-i", "tgt_i"),
+        // Cross-numeric promotion: BIGINT operand with a DOUBLE operand.
+        ("i + f", "tgt_f"),
+        ("f * 2.0", "tgt_f"),
+        ("f / 2.0", "tgt_f"),
+        // -0.0 vs +0.0 must survive identically through both paths.
+        ("f + 0.0", "tgt_f"),
+        ("f * -1.0", "tgt_f"),
+        // Comparison / boolean folded into a stored value.
+        ("CASE WHEN i > 0 THEN 1 ELSE 0 END", "tgt_i"),
+        ("CASE WHEN f < 0.0 THEN f ELSE -f END", "tgt_f"),
+        ("CASE WHEN i IS NULL THEN -1 ELSE i END", "tgt_i"),
+        // COALESCE over a nullable column.
+        ("COALESCE(i, -999)", "tgt_i"),
+        ("COALESCE(s, 'was_null')", "tgt_s"),
+        // Strings, inline and overflow.
+        ("s || '_suffix'", "tgt_s"),
+        ("SUBSTRING(s, 1, 3)", "tgt_s"),
+        // Cross-type casts.
+        ("CAST(f AS BIGINT)", "tgt_i"),
+        ("CAST(i AS DOUBLE)", "tgt_f"),
+    ];
+
+    for (expr, target) in cases {
+        // Compare *outcomes*, not just values: with i64::MAX and i64::MIN+1 in the fixture some
+        // of these expressions legitimately raise checked-overflow errors, and the two paths
+        // must agree on those too. Asserting only on the success cases would quietly skip the
+        // most divergence-prone inputs.
+        let vectorized = session.execute(&format!("SELECT k, {expr} FROM d"));
+        let assigned = session.execute(&format!("UPDATE d SET {target} = {expr}"));
+
+        match (vectorized, assigned) {
+            (Ok(query_result), Ok(_)) => {
+                let reference = sorted_rows(query_rows(query_result));
+                let stored = sorted_rows(query_rows(
+                    session
+                        .execute(&format!("SELECT k, {target} FROM d"))
+                        .unwrap(),
+                ));
+                assert_eq!(
+                    stored, reference,
+                    "expr `{expr}` stored into {target}: scalar SET assignment disagreed with \
+                     vectorized evaluation"
+                );
+            }
+            (Err(query_err), Err(assign_err)) => {
+                assert_eq!(
+                    query_err.to_string(),
+                    assign_err.to_string(),
+                    "expr `{expr}`: both paths rejected it but with different errors"
+                );
+            }
+            (Ok(_), Err(assign_err)) => panic!(
+                "expr `{expr}`: vectorized evaluation succeeded but the scalar SET \
+                 assignment failed with {assign_err}"
+            ),
+            (Err(query_err), Ok(_)) => panic!(
+                "expr `{expr}`: the scalar SET assignment succeeded but vectorized \
+                 evaluation failed with {query_err}"
+            ),
+        }
+    }
+
+    // Both paths must also *fail* the same way, not just succeed the same way. A checked
+    // overflow is raised by the scalar assignment and by the vectorized projection alike.
+    let overflow = "i * 9223372036854775807";
+    let query_err = session
+        .execute(&format!("SELECT {overflow} FROM d"))
+        .expect_err("vectorized evaluation must reject the overflow");
+    let update_err = session
+        .execute(&format!("UPDATE d SET tgt_i = {overflow}"))
+        .expect_err("the scalar SET assignment must reject the same overflow");
+    assert_eq!(
+        query_err.to_string(),
+        update_err.to_string(),
+        "both paths must report checked overflow identically"
+    );
+
+    drop(session);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// R14: `PipelinePlan` is an immutable blueprint and every piece of mutable execution state is
+/// per-invocation, so reusing one `PreparedStatement` must be side-effect free — both when
+/// re-run sequentially and when run from many threads at once.
+///
+/// This is what catches a cached `Arc<SpoolBuffer>` or an `AtomicUsize` that leaked into a plan
+/// descriptor instead of living in per-invocation runtime state: a spool retained across runs
+/// would make run 3 differ from run 1 (stale or doubled rows), and a shared cursor would make
+/// concurrent runs interfere.
+#[test]
+fn prepared_plan_reuse_is_side_effect_free_sequentially_and_concurrently() {
+    let dir = temp_dir("prepared_reuse");
+    let db = open_db(&dir, 4, 32);
+    let mut session = SqlSession::new(Arc::clone(&db));
+    seed_multi_leaf_schema(&mut session);
+
+    // A plan with a breaker (the join build side) and a spool, so a leaked buffer would show.
+    let prepared = session
+        .prepare(
+            "SELECT o.id, o.amount, c.tier
+             FROM orders o
+             JOIN customers c ON o.cust_id = c.id
+             WHERE o.amount > $1 AND c.tier = $2
+             ORDER BY o.id
+             LIMIT $3",
+        )
+        .unwrap();
+    let params_a = [
+        Value::Int64(400),
+        Value::VarChar("gold".into()),
+        Value::Int64(10),
+    ];
+    let params_b = [
+        Value::Int64(100),
+        Value::VarChar("platinum_vip_member".into()),
+        Value::Int64(5),
+    ];
+
+    // Run A, then B, then A again: run 3 must be byte-identical to run 1.
+    let run1 = query_rows(session.execute_prepared(&prepared, &params_a).unwrap());
+    let run2 = query_rows(session.execute_prepared(&prepared, &params_b).unwrap());
+    let run3 = query_rows(session.execute_prepared(&prepared, &params_a).unwrap());
+    assert_eq!(run1.len(), 10);
+    assert_eq!(run2.len(), 5);
+    assert_ne!(
+        run1, run2,
+        "the two parameter sets must select different rows"
+    );
+    assert_eq!(
+        run1, run3,
+        "re-running the same prepared plan with the same parameters must be byte-identical"
+    );
+
+    // Interleave the two parameter sets several more times: no run may drift from its reference.
+    for round in 0..5 {
+        assert_eq!(
+            query_rows(session.execute_prepared(&prepared, &params_a).unwrap()),
+            run1,
+            "round {round}: parameter set A drifted"
+        );
+        assert_eq!(
+            query_rows(session.execute_prepared(&prepared, &params_b).unwrap()),
+            run2,
+            "round {round}: parameter set B drifted"
+        );
+    }
+
+    // The same `&PreparedStatement` shared across 8 threads. `execute_prepared` takes
+    // `&mut self`, so each thread owns a `SqlSession`, but all of them share this one immutable
+    // plan over the same `Arc<Database>` -- which is exactly the sharing R14 promises is safe.
+    fn assert_sync<T: Sync>(_: &T) {}
+    assert_sync(&prepared);
+
+    let barrier = std::sync::Barrier::new(8);
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for t in 0..8 {
+            let db = Arc::clone(&db);
+            let prepared = &prepared;
+            let barrier = &barrier;
+            let (params, expected) = if t % 2 == 0 {
+                (&params_a, &run1)
+            } else {
+                (&params_b, &run2)
+            };
+            handles.push(scope.spawn(move || {
+                let mut worker = SqlSession::new(db);
+                // Release all threads together so the executions genuinely overlap.
+                barrier.wait();
+                for round in 0..4 {
+                    let got = query_rows(worker.execute_prepared(prepared, params).unwrap());
+                    assert_eq!(
+                        &got, expected,
+                        "thread {t} round {round} diverged from the single-threaded reference"
+                    );
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("no worker thread may panic");
+        }
+    });
+
+    drop(session);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `F-011` / R12+R15: the final pipeline stage of a streaming query is lazy, so pulling one
+/// batch must scan only that batch's worth of rows rather than the whole table.
+///
+/// The contract is shape-dependent and the test pins both halves: a streaming shape (plain or
+/// filtered scan) is lazy, while a blocking operator (`ORDER BY`, `GROUP BY`, `DISTINCT`) has to
+/// consume its whole input up front to produce its first row. Asserting laziness for a blocking
+/// shape would be asserting a bug, so each shape is checked against what it actually promises.
+#[test]
+fn streaming_first_batch_scans_only_what_it_needs() {
+    let dir = temp_dir("stream_laziness");
+    let db = open_db(&dir, 1, 64);
+    let mut session = SqlSession::new(Arc::clone(&db));
+    seed_multi_leaf_schema(&mut session);
+    // `orders` holds 900 rows; one batch is 64.
+    let total_rows = 900u64;
+
+    // Lazy shapes: one batch pulled => one source batch processed, a small fraction scanned.
+    // The filtered shape yields fewer rows than the table holds because `seed_multi_leaf_schema`
+    // stores a NULL `amount` on every 17th order, and `NULL > -100000` is NULL: 900 - 52 = 848.
+    // The scan still *reads* all 900 rows either way, which is what `rows_scanned` counts.
+    for (sql, expected_rows) in [
+        ("SELECT id, amount FROM orders", 900u64),
+        ("SELECT id, amount FROM orders WHERE amount > -100000", 848),
+    ] {
+        let mut stream = session.execute_stream(sql).unwrap();
+        let first = stream.next_batch().expect("a batch").expect("ok");
+        assert!(!first.is_empty(), "{sql}: first batch must be non-empty");
+        let stats = stream.stats();
+        assert_eq!(
+            stats.batches_processed, 1,
+            "{sql}: exactly one source batch may be consumed for the first output batch"
+        );
+        assert!(
+            stats.rows_scanned < total_rows / 4,
+            "{sql}: expected a small fraction of {total_rows} rows scanned, got {}",
+            stats.rows_scanned
+        );
+        // Draining the rest does reach the whole table, confirming the fixture really is large.
+        let mut rows = first.num_rows() as u64;
+        while let Some(batch) = stream.next_batch() {
+            rows += batch.expect("ok").num_rows() as u64;
+        }
+        assert_eq!(
+            rows, expected_rows,
+            "{sql}: full drain must yield every qualifying row"
+        );
+        assert_eq!(stream.stats().rows_scanned, total_rows);
+    }
+
+    // Blocking shapes: the breaker consumes its whole input before the first batch appears.
+    for sql in [
+        "SELECT id, amount FROM orders ORDER BY amount",
+        "SELECT region, count(*) FROM orders GROUP BY region",
+        "SELECT DISTINCT region FROM orders",
+    ] {
+        let mut stream = session.execute_stream(sql).unwrap();
+        let _ = stream.next_batch().expect("a batch").expect("ok");
+        assert_eq!(
+            stream.stats().rows_scanned,
+            total_rows,
+            "{sql}: a blocking operator must have consumed its whole input up front"
+        );
+    }
+
+    drop(session);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Companion to `shared_breaker_cte_reuses_its_own_spool`: `F-006`'s fix was deliberately
+/// limited to the zero-op case, and this pins that boundary so a future "optimization" cannot
+/// quietly widen it.
+///
+/// When a shared CTE's lowered stage carries operators, the `CteSpool` wrapper is **kept on
+/// purpose**: the breaker's own spool holds the pre-`Project` row layout, so the consumers
+/// genuinely need the re-materialized one. A shared aggregate CTE therefore allocates two
+/// spools, not one. (The audit expected `num_spools == 1` here; that would mean dropping a
+/// spool whose layout differs from what the consumers read, so the expectation is wrong and
+/// the real contract is asserted instead.)
+#[test]
+fn shared_aggregate_cte_keeps_its_cte_spool_wrapper() {
+    let dir = temp_dir("shared_agg_cte");
+    let db = open_db(&dir, 4, 64);
+    let mut session = SqlSession::new(Arc::clone(&db));
+    session
+        .execute("CREATE TABLE t (k BIGINT, v BIGINT)")
+        .unwrap();
+    session
+        .execute("INSERT INTO t VALUES (1, 10), (1, 20), (2, 30), (3, 40)")
+        .unwrap();
+
+    let sql = "WITH g AS (SELECT k, count(*) c FROM t GROUP BY k)
+               SELECT x.k, y.c FROM g x, g y";
+    let prepared = session.prepare(sql).unwrap();
+    let PhysicalPlan::Query { plan, .. } = &prepared.plan else {
+        panic!("expected a Query plan, got {:?}", prepared.plan);
+    };
+    let stage_names: Vec<&str> = plan.stages.iter().map(|s| s.name.as_str()).collect();
+
+    assert_eq!(
+        plan.num_spools, 2,
+        "an aggregate CTE lowers to `Spool + Project`, so its re-materializing wrapper is \
+         required; got stages {stage_names:?}"
+    );
+    assert!(
+        stage_names.iter().any(|n| n.starts_with("hash_agg_")),
+        "expected the aggregate breaker, got {stage_names:?}"
+    );
+    assert!(
+        stage_names.iter().any(|n| n.starts_with("cte_spool_")),
+        "the `cte_spool` wrapper must be kept when the shared stage carries ops, got \
+         {stage_names:?}"
+    );
+
+    // Correctness of the shape itself: g = {(1,2), (2,1), (3,1)}, so the cross join is 9 rows.
+    let rows = sorted_rows(query_rows(
+        session.execute_prepared(&prepared, &[]).unwrap(),
+    ));
+    assert_eq!(rows.len(), 9);
+
+    drop(session);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}

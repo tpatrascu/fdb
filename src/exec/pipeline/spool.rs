@@ -494,14 +494,15 @@ impl LimitOffsetOp {
         }
         // Reserve `min(n, remaining)` rows. `fetch_update` fails only when the closure
         // returns `None`, i.e. the budget is already exhausted.
-        let reserved = match budget.remaining.fetch_update(
-            Ordering::AcqRel,
-            Ordering::Acquire,
-            |rem| (rem > 0).then(|| rem - rem.min(n)),
-        ) {
-            Ok(prev) => prev.min(n),
-            Err(_) => 0,
-        };
+        let reserved =
+            match budget
+                .remaining
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |rem| {
+                    (rem > 0).then(|| rem - rem.min(n))
+                }) {
+                Ok(prev) => prev.min(n),
+                Err(_) => 0,
+            };
         if reserved == 0 {
             // No budget left, so this batch contributes nothing. Early stop is only safe
             // once every reservation has been delivered; until then keep returning
@@ -578,7 +579,9 @@ mod tests {
 
     use super::*;
     use crate::exec::batch::{arrow_schema_from_types, rows_to_record_batch};
-    use crate::exec::pipeline::{BoxedOp, BoxedSink, BoxedSource, Pipeline, execute_pipelines};
+    use crate::exec::pipeline::{
+        BoxedOp, BoxedSink, BoxedSource, Pipeline, execute_pipeline, execute_pipelines,
+    };
     use crate::exec::{AtomicExecutionStats, ExecutionConfig};
     use crate::sql::expr::{BinaryOp, BoundExpr};
     use crate::types::Value;
@@ -846,5 +849,171 @@ mod tests {
             BoxedSink::new(ResultSink::new(Arc::new(ResultBuffer::new()))),
         );
         assert_eq!(p_large.effective_workers(&ctx), 4);
+    }
+
+    /// Builds a spool of `batches` batches of `rows_per_batch` distinct `Int64` rows,
+    /// numbered `0..batches * rows_per_batch`.
+    fn int_spool(batches: i64, rows_per_batch: i64) -> Vec<ExecBatch> {
+        let schema = arrow_schema_from_types(&[("x", DataType::Int64, false)]);
+        (0..batches)
+            .map(|b| {
+                let rows: Vec<_> = (0..rows_per_batch)
+                    .map(|j| vec![Value::Int64(b * rows_per_batch + j)])
+                    .collect();
+                ExecBatch::new(rows_to_record_batch(&schema, &rows).unwrap())
+            })
+            .collect()
+    }
+
+    fn collected_int_values(buffer: &ResultBuffer) -> Vec<i64> {
+        let mut out = Vec::new();
+        for batch in buffer.take_batches() {
+            let col = batch
+                .batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("Int64 column");
+            out.extend(col.iter().map(|v| v.expect("non-null")));
+        }
+        out
+    }
+
+    /// `F-019`: a `LIMIT` above [`ExecContext::parallel_limit_threshold`] with `OFFSET 0`
+    /// must go parallel, and every other shape must stay serial so it keeps scan order.
+    #[test]
+    fn resolved_limit_offset_goes_parallel_only_above_the_threshold() {
+        let cfg = ExecutionConfig {
+            worker_threads: 4,
+            target_batch_size: 16,
+            ..ExecutionConfig::default()
+        };
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let ctx = ExecContext::for_test(&[], &cfg, &stats, &cancelled);
+        // 16 rows/batch * 4 workers.
+        assert_eq!(ctx.parallel_limit_threshold(), 64);
+
+        // Above the threshold at `OFFSET 0`: the only parallel shape.
+        assert!(LimitOffsetOp::resolved(Some(65), 0, &ctx).supports_parallel());
+        // At the threshold: one batch per worker, not worth coordinating.
+        assert!(!LimitOffsetOp::resolved(Some(64), 0, &ctx).supports_parallel());
+        // A non-zero `OFFSET` needs a global ordering of the skipped prefix.
+        assert!(!LimitOffsetOp::resolved(Some(10_000), 1, &ctx).supports_parallel());
+        // No limit at all: nothing to split.
+        assert!(!LimitOffsetOp::resolved(None, 0, &ctx).supports_parallel());
+        // The explicit serial constructor never goes parallel.
+        assert!(!LimitOffsetOp::new(Some(10_000), 0).supports_parallel());
+
+        let single = ExecutionConfig {
+            worker_threads: 1,
+            ..cfg.clone()
+        };
+        let single_ctx = ExecContext::for_test(&[], &single, &stats, &cancelled);
+        assert!(!LimitOffsetOp::resolved(Some(10_000), 0, &single_ctx).supports_parallel());
+
+        // End to end through the scheduler: the parallel mode is what lets a large `LIMIT`
+        // fan out, and the serial mode still pins the whole pipeline to one worker.
+        let batches = int_spool(8, 64);
+        let parallel = Pipeline::new(
+            "big_limit",
+            BoxedSource::new(SpoolSource::from_batches(batches.clone())),
+            vec![BoxedOp::new(LimitOffsetOp::resolved(Some(300), 0, &ctx))],
+            BoxedSink::new(ResultSink::new(Arc::new(ResultBuffer::new()))),
+        );
+        assert_eq!(parallel.effective_workers(&ctx), 4);
+        let serial = Pipeline::new(
+            "small_limit",
+            BoxedSource::new(SpoolSource::from_batches(batches)),
+            vec![BoxedOp::new(LimitOffsetOp::resolved(Some(10), 0, &ctx))],
+            BoxedSink::new(ResultSink::new(Arc::new(ResultBuffer::new()))),
+        );
+        assert_eq!(serial.effective_workers(&ctx), 1);
+    }
+
+    /// `F-019`: the shared budget is the sole authority in parallel mode, so the pipeline
+    /// delivers exactly `min(limit, available)` distinct rows no matter how the workers
+    /// interleave — neither over-delivering past the limit nor dropping a reservation.
+    #[test]
+    fn parallel_limit_delivers_exactly_the_budget_without_duplicates() {
+        let cfg = ExecutionConfig {
+            worker_threads: 4,
+            target_batch_size: 64,
+            ..ExecutionConfig::default()
+        };
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let ctx = ExecContext::for_test(&[], &cfg, &stats, &cancelled);
+        assert_eq!(ctx.parallel_limit_threshold(), 256);
+
+        let total_rows = 32 * 64;
+        // `300` and `1000` straddle batch boundaries unevenly; `99_999` exceeds the input.
+        for limit in [300usize, 1000, 99_999] {
+            let expected = limit.min(total_rows);
+            // Repeat so a scheduling order that loses or double-counts a reservation shows up.
+            for attempt in 0..20 {
+                let batches = int_spool(32, 64);
+                let buffer = Arc::new(ResultBuffer::new());
+                let op = LimitOffsetOp::resolved(Some(limit), 0, &ctx);
+                assert!(op.supports_parallel());
+                let pipeline = Pipeline::new(
+                    "parallel_limit",
+                    BoxedSource::new(SpoolSource::from_batches(batches)),
+                    vec![BoxedOp::new(op)],
+                    BoxedSink::new(ResultSink::new(Arc::clone(&buffer))),
+                );
+                assert_eq!(pipeline.effective_workers(&ctx), 4);
+                execute_pipeline(&pipeline, &ctx).unwrap();
+
+                let mut values = collected_int_values(&buffer);
+                assert_eq!(
+                    values.len(),
+                    expected,
+                    "limit={limit} attempt={attempt}: wrong row count"
+                );
+                values.sort_unstable();
+                let before = values.len();
+                values.dedup();
+                assert_eq!(
+                    values.len(),
+                    before,
+                    "limit={limit} attempt={attempt}: duplicate rows emitted"
+                );
+                assert!(
+                    values.iter().all(|v| (0..total_rows as i64).contains(v)),
+                    "limit={limit} attempt={attempt}: fabricated row value"
+                );
+            }
+        }
+    }
+
+    /// `F-019`: serial mode is still exact, in scan order, and still honors `OFFSET`.
+    #[test]
+    fn serial_limit_offset_keeps_scan_order() {
+        let cfg = ExecutionConfig {
+            worker_threads: 4,
+            target_batch_size: 64,
+            ..ExecutionConfig::default()
+        };
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let ctx = ExecContext::for_test(&[], &cfg, &stats, &cancelled);
+
+        let batches = int_spool(32, 64);
+        let buffer = Arc::new(ResultBuffer::new());
+        // `OFFSET 10` keeps this serial even though the limit is above the threshold.
+        let op = LimitOffsetOp::resolved(Some(500), 10, &ctx);
+        assert!(!op.supports_parallel());
+        let pipeline = Pipeline::new(
+            "serial_limit",
+            BoxedSource::new(SpoolSource::from_batches(batches)),
+            vec![BoxedOp::new(op)],
+            BoxedSink::new(ResultSink::new(Arc::clone(&buffer))),
+        );
+        assert_eq!(pipeline.effective_workers(&ctx), 1);
+        execute_pipeline(&pipeline, &ctx).unwrap();
+
+        let values = collected_int_values(&buffer);
+        assert_eq!(values, (10..510).collect::<Vec<i64>>());
     }
 }

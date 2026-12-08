@@ -18,7 +18,7 @@ use crate::db::{Database, OwnedTransaction};
 use crate::error::{Error, Result};
 use crate::exec::ExecutionStats;
 pub use crate::sql::executor::{CancelToken, ReadOnlyGuard, SqlBatchStream};
-use crate::sql::executor::{execute_plan, execute_plan_stream, prepared_view};
+use crate::sql::executor::{PreparedStamps, execute_plan, execute_plan_stream, validate_stamps};
 use crate::sql::planner::{PreparedStatement, plan_statement, plan_statement_unoptimized};
 use crate::sql::types::{ColumnMeta, format_value};
 use crate::types::Value;
@@ -156,6 +156,16 @@ impl SqlSession {
         Ok(statement)
     }
 
+    /// The catalog stamps `stmt` was planned against, in the form the stream keeps for its
+    /// per-batch re-check.
+    fn stamps_of(stmt: &PreparedStatement) -> PreparedStamps {
+        PreparedStamps::new(
+            stmt.schema_stamps.clone(),
+            stmt.view_stamps.clone(),
+            stmt.index_stamps.clone(),
+        )
+    }
+
     fn validate_prepared(&self, stmt: &PreparedStatement) -> Result<()> {
         if stmt
             .database
@@ -166,38 +176,13 @@ impl SqlSession {
                 "prepared statement belongs to a different database handle".into(),
             ));
         }
-        for &(tid, expected_ver) in &stmt.schema_stamps {
-            let schema = self.db.table_schema(tid).map_err(|_| {
-                Error::SqlExec(format!(
-                    "prepared statement invalidated: table id {} no longer exists",
-                    tid.0
-                ))
-            })?;
-            if schema.version != expected_ver {
-                return Err(Error::SqlExec(format!(
-                    "prepared statement invalidated: schema of table '{}' changed (v{} -> v{})",
-                    schema.name, expected_ver, schema.version
-                )));
-            }
-        }
-        for (name, registration_id) in &stmt.view_stamps {
-            prepared_view(&self.db, name, *registration_id)?;
-        }
-        for &(iid, expected_tid) in &stmt.index_stamps {
-            let def = self.db.index_def(iid).map_err(|_| {
-                Error::SqlExec(format!(
-                    "prepared statement invalidated: index id {} no longer exists",
-                    iid.0
-                ))
-            })?;
-            if def.table_id != expected_tid {
-                return Err(Error::SqlExec(format!(
-                    "prepared statement invalidated: index '{}' no longer belongs to table {}",
-                    def.name, expected_tid.0
-                )));
-            }
-        }
-        Ok(())
+        // Validated in place: this runs on every execution, so it must not clone the stamps.
+        validate_stamps(
+            &self.db,
+            &stmt.schema_stamps,
+            &stmt.view_stamps,
+            &stmt.index_stamps,
+        )
     }
 
     /// Execute a previously prepared statement with positional parameters (`$1`, `$2`, ...).
@@ -239,7 +224,14 @@ impl SqlSession {
         cancel: CancelToken,
     ) -> Result<SqlBatchStream<'_>> {
         self.validate_prepared(stmt)?;
-        execute_plan_stream(&self.db, &self.active_txn, &stmt.plan, params, cancel)
+        execute_plan_stream(
+            &self.db,
+            &self.active_txn,
+            &stmt.plan,
+            Self::stamps_of(stmt),
+            params,
+            cancel,
+        )
     }
 }
 

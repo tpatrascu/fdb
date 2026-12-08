@@ -162,7 +162,8 @@ impl<'a> ExecContext<'a> {
     /// with a serial limit (or the reverse).
     #[inline]
     pub fn parallel_limit_threshold(&self) -> usize {
-        self.target_batch_size().saturating_mul(self.worker_threads())
+        self.target_batch_size()
+            .saturating_mul(self.worker_threads())
     }
 }
 

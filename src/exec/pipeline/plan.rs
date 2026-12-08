@@ -722,7 +722,7 @@ impl RuntimeState {
             SourceDesc::Values {
                 rows,
                 output_schema,
-            } => BoxedSource::new(ValuesSource::new(rows.clone(), Arc::clone(output_schema))),
+            } => BoxedSource::new(ValuesSource::build(rows, output_schema, ctx)?),
             SourceDesc::Spool { spool_id, ordered } => {
                 let buf = Arc::clone(&self.spools[*spool_id]);
                 if *ordered {
@@ -1900,5 +1900,125 @@ mod tests {
     #[test]
     fn validate_accepts_the_three_breaker_plan() {
         three_breaker_plan().validate().unwrap();
+    }
+
+    /// `F-008`: `StageAsSource` sub-slices its input so an amplifying operator inside a
+    /// `Concat` branch cannot buffer an unbounded number of output batches.
+    ///
+    /// The invariant is **not** a fixed constant — the bound is adaptive
+    /// (`StageStepperState::input_chunk_rows`, seeded from `INITIAL_AMPLIFYING_CHUNK_ROWS` and
+    /// then rescaled from observed fan-out). What must hold is that peak buffering depends only
+    /// on the chunk size, **not on the size of the input**: without sub-slicing a single pulled
+    /// batch of `n` rows would buffer `n * FANOUT` batches at once, so peak depth would grow
+    /// linearly with `n`. This test therefore drives the same branch over an 8x larger input and
+    /// asserts the peak does not grow, which is the property that actually bounds memory.
+    #[test]
+    fn stage_as_source_buffering_is_bounded_independently_of_input_size() {
+        /// Emits `FANOUT` single-row batches per input row.
+        struct FanOutOp;
+        const FANOUT: usize = 64;
+
+        impl VectorizedOp for FanOutOp {
+            type LocalState = ();
+
+            fn init_local(&self, _ctx: &ExecContext<'_>) -> Result<()> {
+                Ok(())
+            }
+
+            fn process(
+                &self,
+                batch: ExecBatch,
+                _local: &mut (),
+                _ctx: &ExecContext<'_>,
+                emit: &mut dyn FnMut(ExecBatch) -> Result<bool>,
+            ) -> Result<bool> {
+                let schema = batch.schema();
+                let col = batch
+                    .batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<arrow_array::Int64Array>()
+                    .expect("Int64 column");
+                for &v in col.values() {
+                    for _ in 0..FANOUT {
+                        let rb = crate::exec::batch::rows_to_record_batch(
+                            &schema,
+                            &[vec![Value::Int64(v)]],
+                        )?;
+                        if !emit(ExecBatch::new(rb))? {
+                            return Ok(false);
+                        }
+                    }
+                }
+                Ok(true)
+            }
+
+            fn can_amplify(&self) -> bool {
+                true
+            }
+        }
+
+        let schema = arrow_schema_from_types(&[("x", DataType::Int64, false)]);
+        let cfg = ExecutionConfig {
+            worker_threads: 1,
+            target_batch_size: 64,
+            ..ExecutionConfig::default()
+        };
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let ctx = ExecContext::for_test(&[], &cfg, &stats, &cancelled);
+
+        // Drain the adapter completely, returning (rows produced, peak buffered depth).
+        let drain = |rows: usize| -> (usize, usize) {
+            let vals: Vec<i64> = (0..rows as i64).collect();
+            let adapter = StageAsSource {
+                source: BoxedSource::new(
+                    crate::exec::pipeline::scan::ValuesSource::build(
+                        &vals
+                            .iter()
+                            .map(|v| vec![BoundExpr::Literal(Value::Int64(*v))])
+                            .collect::<Vec<_>>(),
+                        &schema,
+                        &ctx,
+                    )
+                    .unwrap(),
+                ),
+                ops: vec![BoxedOp::new(FanOutOp)],
+            };
+            let mut local = adapter.init_local(&ctx).unwrap();
+            let mut peak = local.buffered_len();
+            let mut produced = 0usize;
+            while let Some(batch) = adapter.next_batch(&mut local, &ctx).unwrap() {
+                produced += batch.num_rows();
+                peak = peak.max(local.buffered_len());
+            }
+            (produced, peak)
+        };
+
+        let (rows_small, peak_small) = drain(64);
+        let (rows_large, peak_large) = drain(64 * 8);
+
+        // Completeness first: a bound that silently drops rows would be worthless.
+        assert_eq!(rows_small, 64 * FANOUT);
+        assert_eq!(rows_large, 64 * 8 * FANOUT);
+
+        // The discriminating assertion. A source batch is `target_batch_size` rows, so pushing
+        // one straight through this operator would buffer `target_batch_size * FANOUT` batches
+        // at once. Sub-slicing instead feeds the operator `INITIAL_AMPLIFYING_CHUNK_ROWS` rows
+        // at a time, so the peak must land well under that. Measured: 1023 with sub-slicing
+        // versus 4095 with it disabled, so a halfway bound separates the two cleanly.
+        let unsliced_worst_case = cfg.target_batch_size * FANOUT;
+        assert!(
+            peak_large < unsliced_worst_case / 2,
+            "expected sub-slicing to hold buffering well below the un-sliced worst case of {unsliced_worst_case} batches, got {peak_large}"
+        );
+
+        // Secondary property: peak is a function of the chunk size, so 8x the input does not
+        // raise it. The source's own batching also bounds this, so it is not sufficient alone --
+        // hence the absolute bound above.
+        assert_eq!(
+            peak_large, peak_small,
+            "peak buffered depth must not grow with input size (small={peak_small}, large={peak_large})"
+        );
     }
 }

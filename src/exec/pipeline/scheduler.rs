@@ -415,6 +415,15 @@ impl StageStepperState {
         self.done = true;
     }
 
+    /// Batches this stage is holding between polls — the adapter's internal buffering depth.
+    ///
+    /// Adaptive sub-slicing (`input_chunk_rows`) is what keeps this bounded when an operator
+    /// amplifies its input; tests assert the bound through here.
+    #[cfg(test)]
+    pub(crate) fn buffered_len(&self) -> usize {
+        self.buffered.len()
+    }
+
     pub(crate) fn next_batch(
         &mut self,
         source: &dyn DynPipelineSource,
@@ -596,7 +605,7 @@ impl PipelineBatchIter {
 
     #[cfg(test)]
     pub(crate) fn buffered_len(&self) -> usize {
-        self.state.buffered.len()
+        self.state.buffered_len()
     }
 }
 

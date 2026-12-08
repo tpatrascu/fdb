@@ -919,6 +919,21 @@ impl Database {
         Ok(self.get_table_handle(table_id)?.schema_snapshot())
     }
 
+    /// Current schema version of `table_id`, without cloning the schema.
+    ///
+    /// [`Self::table_schema`] clones the whole `TableSchema`, which is wasted work for a stamp
+    /// check that only compares a version number -- and that check runs once per batch on a live
+    /// [`crate::sql::SqlBatchStream`]. Callers that need the table name for an error message
+    /// can fall back to `table_schema` on the (rare) mismatch path.
+    pub fn table_schema_version(&self, table_id: TableId) -> Result<u32> {
+        Ok(self
+            .get_table_handle(table_id)?
+            .schema
+            .read()
+            .unwrap()
+            .version)
+    }
+
     pub fn list_tables(&self) -> Vec<String> {
         let mut names: Vec<String> = self
             .catalog

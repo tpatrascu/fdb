@@ -743,22 +743,58 @@ impl PipelineSource for ViewScanSource {
 // ValuesSource, EmptySource & ConcatSource
 // =========================================================================
 
-/// Constant / expression `VALUES (...)` source emitting coalesced `ExecBatch`es.
+/// Constant / parameter `VALUES (...)` source over pre-built columnar batches.
+///
+/// R11 keeps scalar `eval_expr` out of the streaming path. Every cell is folded exactly
+/// **once**, at source construction — a constant/bound evaluation, which is the case R11
+/// explicitly exempts — and the folded `Value`s go straight into Arrow column arrays via
+/// [`rows_to_record_batch`]. Streaming then only hands out the pre-built chunks, so a large
+/// `INSERT INTO t SELECT ... FROM (VALUES ...)` no longer drives the scalar interpreter once
+/// per cell on the pipeline's hot path. `VALUES` cells are row-independent by construction
+/// (`eval_expr` is handed an empty row, so a column reference cannot even be expressed), which
+/// is what makes hoisting the evaluation sound.
+///
+/// Folding eagerly also moves a cell error (a bad parameter type, an overflowing fold) from
+/// "whichever batch happened to contain that cell" to source construction, matching how
+/// [`PaxMorselSource::new`] already evaluates its `limit_hint` and row-id bounds up front.
 pub struct ValuesSource {
-    rows: Vec<Vec<BoundExpr>>,
-    output_schema: SchemaRef,
+    batches: Vec<ExecBatch>,
 }
 
+/// Per-worker cursor over [`ValuesSource::batches`].
+///
+/// Deliberately per-worker rather than shared: `ValuesSource` keeps the default
+/// `max_parallelism` of 1 (a `VALUES` list is never large enough for fan-out to pay for
+/// itself), and `ConcatSource::max_parallelism` relies on that to pin a concatenation that
+/// contains one.
 pub struct ValuesLocal {
     offset: usize,
 }
 
 impl ValuesSource {
-    pub fn new(rows: Vec<Vec<BoundExpr>>, output_schema: SchemaRef) -> Self {
-        Self {
-            rows,
-            output_schema,
+    /// Folds every cell and builds the output chunks, each sized by `ctx.target_batch_size()`.
+    pub fn build(
+        rows: &[Vec<BoundExpr>],
+        output_schema: &SchemaRef,
+        ctx: &ExecContext<'_>,
+    ) -> Result<Self> {
+        let chunk = ctx.target_batch_size();
+        let mut batches = Vec::with_capacity(rows.len().div_ceil(chunk));
+        for slice in rows.chunks(chunk) {
+            let mut evaled = Vec::with_capacity(slice.len());
+            for expr_row in slice {
+                let mut r = Vec::with_capacity(expr_row.len());
+                for e in expr_row {
+                    r.push(eval_expr(e, &[], ctx.params)?);
+                }
+                evaled.push(r);
+            }
+            batches.push(ExecBatch::new(rows_to_record_batch(
+                output_schema,
+                &evaled,
+            )?));
         }
+        Ok(Self { batches })
     }
 }
 
@@ -774,23 +810,14 @@ impl PipelineSource for ValuesSource {
         local: &mut Self::LocalState,
         ctx: &ExecContext<'_>,
     ) -> Result<Option<ExecBatch>> {
-        if ctx.is_cancelled() || local.offset >= self.rows.len() {
+        if ctx.is_cancelled() {
             return Ok(None);
         }
-        let end = (local.offset + ctx.target_batch_size()).min(self.rows.len());
-        let slice = &self.rows[local.offset..end];
-        local.offset = end;
-
-        let mut evaled = Vec::with_capacity(slice.len());
-        for expr_row in slice {
-            let mut r = Vec::with_capacity(expr_row.len());
-            for e in expr_row {
-                r.push(eval_expr(e, &[], ctx.params)?);
-            }
-            evaled.push(r);
-        }
-        let rb = rows_to_record_batch(&self.output_schema, &evaled)?;
-        Ok(Some(ExecBatch::new(rb)))
+        let Some(batch) = self.batches.get(local.offset) else {
+            return Ok(None);
+        };
+        local.offset += 1;
+        Ok(Some(batch.clone()))
     }
 }
 
@@ -874,6 +901,11 @@ impl PipelineSource for ConcatSource {
     /// `ValuesLocal { offset }`, so two workers pulling it would each emit every `VALUES`
     /// row. Taking the minimum lets a single such branch pin the whole concatenation to one
     /// worker, which is exactly the guarantee that branch relies on.
+    ///
+    /// The conservative side of `min` is that a branch which *reports* 1 without needing to
+    /// (`EmptySource`, a `WHERE FALSE` branch) also serializes the concatenation. That is
+    /// accepted: making such a branch report "unconstrained" would fan a bare zero-row
+    /// pipeline out across every worker thread to no benefit.
     fn max_parallelism(&self, ctx: &ExecContext<'_>) -> usize {
         self.sources
             .iter()
@@ -894,7 +926,7 @@ mod tests {
     use super::*;
     use crate::db::{Database, DbConfig};
     use crate::exec::batch::arrow_schema_from_types;
-    use crate::exec::pipeline::spool::{ResultBuffer, ResultSink};
+    use crate::exec::pipeline::spool::{ResultBuffer, ResultSink, SpoolSource};
     use crate::exec::pipeline::{BoxedSink, Pipeline, execute_pipeline};
     use crate::exec::{AtomicExecutionStats, ExecutionConfig};
     use crate::sql::expr::BinaryOp;
@@ -1333,18 +1365,18 @@ mod tests {
         let cancelled = AtomicBool::new(false);
         let ctx = ExecContext::for_test(&[], &cfg, &stats, &cancelled);
 
-        let v1 = ValuesSource::new(
-            vec![
+        let v1 = ValuesSource::build(
+            &[
                 vec![BoundExpr::Literal(Value::Int64(1))],
                 vec![BoundExpr::Literal(Value::Int64(2))],
                 vec![BoundExpr::Literal(Value::Int64(3))],
             ],
-            Arc::clone(&schema),
-        );
-        let v2 = ValuesSource::new(
-            vec![vec![BoundExpr::Literal(Value::Int64(4))]],
-            Arc::clone(&schema),
-        );
+            &schema,
+            &ctx,
+        )
+        .unwrap();
+        let v2 = ValuesSource::build(&[vec![BoundExpr::Literal(Value::Int64(4))]], &schema, &ctx)
+            .unwrap();
         let concat = ConcatSource::new(vec![
             BoxedSource::new(v1),
             BoxedSource::new(EmptySource),
@@ -1373,6 +1405,191 @@ mod tests {
                 vec![Value::Int64(4)],
             ]
         );
+    }
+
+    /// `F-026`: every `VALUES` cell is folded once at construction and the chunks are built
+    /// columnar, so the streaming path runs no scalar `eval_expr` at all.
+    ///
+    /// The decisive assertion is that the batches survive being polled with a *different*
+    /// `ExecContext` carrying **no** parameters: that can only work if the parameter cells were
+    /// already folded at `build` time. Before the fix, `next_batch` re-evaluated each cell
+    /// against `ctx.params` and this poll failed outright.
+    #[test]
+    fn values_source_folds_cells_once_at_construction_and_chunks_columnar() {
+        let schema = arrow_schema_from_types(&[
+            ("n", DataType::Int64, true),
+            ("s", DataType::VarChar, true),
+        ]);
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let build_cfg = ExecutionConfig {
+            target_batch_size: 2,
+            ..ExecutionConfig::default()
+        };
+        let params = vec![Value::Int64(42), Value::VarChar("from_param".into())];
+        let build_ctx = ExecContext::for_test(&params, &build_cfg, &stats, &cancelled);
+
+        // 5 rows mixing literals, parameters and NULLs across 3 chunks of at most 2 rows.
+        let rows = vec![
+            vec![
+                BoundExpr::Literal(Value::Int64(1)),
+                BoundExpr::Literal(Value::VarChar("a".into())),
+            ],
+            vec![BoundExpr::Param { index: 0 }, BoundExpr::Param { index: 1 }],
+            vec![
+                BoundExpr::Literal(Value::Null),
+                BoundExpr::Literal(Value::VarChar("c".into())),
+            ],
+            vec![
+                BoundExpr::Literal(Value::Int64(4)),
+                BoundExpr::Literal(Value::Null),
+            ],
+            vec![
+                BoundExpr::Literal(Value::Int64(5)),
+                BoundExpr::Literal(Value::VarChar("e".into())),
+            ],
+        ];
+        let src = ValuesSource::build(&rows, &schema, &build_ctx).unwrap();
+
+        // Poll with an unrelated context that has no parameters at all.
+        let poll_cfg = ExecutionConfig {
+            target_batch_size: 4096,
+            ..ExecutionConfig::default()
+        };
+        let poll_ctx = ExecContext::for_test(&[], &poll_cfg, &stats, &cancelled);
+        let mut local = src.init_local(&poll_ctx).unwrap();
+        let mut chunk_sizes = Vec::new();
+        let mut out = Vec::new();
+        while let Some(batch) = src.next_batch(&mut local, &poll_ctx).unwrap() {
+            chunk_sizes.push(batch.num_rows());
+            batch.append_rows(&mut out).unwrap();
+        }
+        // Chunking is fixed at construction by the *build* context, not the polling one.
+        assert_eq!(chunk_sizes, vec![2, 2, 1]);
+        assert_eq!(
+            out,
+            vec![
+                vec![Value::Int64(1), Value::VarChar("a".into())],
+                vec![Value::Int64(42), Value::VarChar("from_param".into())],
+                vec![Value::Null, Value::VarChar("c".into())],
+                vec![Value::Int64(4), Value::Null],
+                vec![Value::Int64(5), Value::VarChar("e".into())],
+            ]
+        );
+        // Exhausted sources stay exhausted rather than running the cursor past the end.
+        assert!(src.next_batch(&mut local, &poll_ctx).unwrap().is_none());
+
+        // A zero-row `VALUES` yields no batches at all.
+        let empty = ValuesSource::build(&[], &schema, &build_ctx).unwrap();
+        let mut empty_local = empty.init_local(&build_ctx).unwrap();
+        assert!(
+            empty
+                .next_batch(&mut empty_local, &build_ctx)
+                .unwrap()
+                .is_none()
+        );
+
+        // A bad cell now fails fast at construction instead of on whichever batch held it.
+        let bad = vec![
+            vec![
+                BoundExpr::Literal(Value::Int64(1)),
+                BoundExpr::Literal(Value::VarChar("ok".into())),
+            ],
+            vec![
+                BoundExpr::Param { index: 9 },
+                BoundExpr::Literal(Value::VarChar("never_reached".into())),
+            ],
+        ];
+        assert!(ValuesSource::build(&bad, &schema, &build_ctx).is_err());
+    }
+
+    /// `F-020`: `ConcatSource` reports the *minimum* `max_parallelism` over its branches, so a
+    /// `UNION`/`UNION ALL`/`EXCEPT` over parallel-safe branches fans out instead of always
+    /// building single-threaded, while a single branch that tracks its progress per worker
+    /// (`ValuesSource`) still pins the whole concatenation to one worker.
+    #[test]
+    fn concat_source_parallelism_is_the_minimum_over_its_branches() {
+        let schema = arrow_schema_from_types(&[("x", DataType::Int64, false)]);
+        let cfg = ExecutionConfig {
+            worker_threads: 4,
+            target_batch_size: 64,
+            ..ExecutionConfig::default()
+        };
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let ctx = ExecContext::for_test(&[], &cfg, &stats, &cancelled);
+
+        // A spool large enough to report `batches.len()` parallelism (see
+        // `SpoolSource::max_parallelism`): 4 batches of 64 rows each.
+        let spool_batches = |base: i64| -> Vec<ExecBatch> {
+            (0..4)
+                .map(|b| {
+                    let rows: Vec<_> = (0..64)
+                        .map(|j| vec![Value::Int64(base + b * 64 + j)])
+                        .collect();
+                    ExecBatch::new(rows_to_record_batch(&schema, &rows).unwrap())
+                })
+                .collect()
+        };
+
+        let parallel_branches = ConcatSource::new(vec![
+            BoxedSource::new(SpoolSource::from_batches(spool_batches(0))),
+            BoxedSource::new(SpoolSource::from_batches(spool_batches(1_000))),
+        ]);
+        assert_eq!(parallel_branches.max_parallelism(&ctx), 4);
+
+        // One serial branch pins the whole concatenation.
+        let mixed_branches = ConcatSource::new(vec![
+            BoxedSource::new(SpoolSource::from_batches(spool_batches(0))),
+            BoxedSource::new(
+                ValuesSource::build(&[vec![BoundExpr::Literal(Value::Int64(7))]], &schema, &ctx)
+                    .unwrap(),
+            ),
+        ]);
+        assert_eq!(mixed_branches.max_parallelism(&ctx), 1);
+
+        // An empty concatenation stays at 1 rather than underflowing to 0.
+        assert_eq!(ConcatSource::new(vec![]).max_parallelism(&ctx), 1);
+
+        // `EmptySource` keeps the default `max_parallelism` of 1, so a statically empty
+        // branch (`WHERE FALSE`) also pins the concatenation. That is the conservative side
+        // of the `min` rule and is asserted here so the behavior stays deliberate.
+        let with_empty = ConcatSource::new(vec![
+            BoxedSource::new(SpoolSource::from_batches(spool_batches(0))),
+            BoxedSource::new(EmptySource),
+        ]);
+        assert_eq!(with_empty.max_parallelism(&ctx), 1);
+
+        // End to end on 4 workers: every branch row must be delivered exactly once, even
+        // though each worker drives its own `ConcatLocal` over the shared branch sources.
+        let out_buf = Arc::new(ResultBuffer::new());
+        let p = Pipeline::new(
+            "concat_parallel",
+            BoxedSource::new(ConcatSource::new(vec![
+                BoxedSource::new(SpoolSource::from_batches(spool_batches(0))),
+                BoxedSource::new(SpoolSource::from_batches(spool_batches(1_000))),
+            ])),
+            vec![],
+            BoxedSink::new(ResultSink::new(Arc::clone(&out_buf))),
+        );
+        assert_eq!(p.effective_workers(&ctx), 4);
+        execute_pipeline(&p, &ctx).unwrap();
+
+        let mut rows = Vec::new();
+        for b in out_buf.take_batches() {
+            b.append_rows(&mut rows).unwrap();
+        }
+        let mut got: Vec<i64> = rows
+            .into_iter()
+            .map(|r| match r.as_slice() {
+                [Value::Int64(v)] => *v,
+                other => panic!("unexpected row {other:?}"),
+            })
+            .collect();
+        got.sort_unstable();
+        let mut expected: Vec<i64> = (0..256).collect();
+        expected.extend(1_000..1_256);
+        assert_eq!(got, expected);
     }
 
     #[test]

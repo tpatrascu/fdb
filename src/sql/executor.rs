@@ -26,7 +26,7 @@ use crate::sql::types::{
     ColumnMeta, append_record_batch_rows, coerce_value, format_value, row_id_comparison_pivot,
 };
 use crate::sql::views::{create_dbsp_materialized_view, view_columns};
-use crate::types::{DataType, RowId, TableSchema, Value};
+use crate::types::{DataType, IndexId, RowId, TableId, TableSchema, Value};
 
 /// Cloneable cancellation handle for a running query.
 ///
@@ -168,6 +168,9 @@ pub struct SqlBatchStream<'a> {
     inner: StreamInner,
     txn: StreamTxn<'a>,
     db: Arc<Database>,
+    /// Re-checked before every pipeline batch, because the stream can outlive the DDL that
+    /// invalidates it. See [`PreparedStamps`].
+    stamps: PreparedStamps,
     params: Vec<Value>,
     columns: Vec<ColumnMeta>,
     schema: SchemaRef,
@@ -180,6 +183,19 @@ impl<'a> SqlBatchStream<'a> {
     pub fn next_batch(&mut self) -> Option<Result<ExecBatch>> {
         if self.cancelled.is_cancelled() {
             return self.finish(None);
+        }
+        // Re-check the catalog stamps before producing another pipeline batch: this stream can
+        // outlive an `ALTER TABLE ADD COLUMN` or a `DROP MATERIALIZED VIEW`, neither of which is
+        // blocked by its read snapshot. Terminating through `finish` keeps the MVCC snapshot
+        // release on this path identical to every other failure exit.
+        //
+        // `StreamInner::Static` is exempt by construction: `PointGet`, `EXPLAIN`, `SHOW` and
+        // `DESCRIBE` are fully materialized at open, so their batches already exist and nothing
+        // downstream still consults the catalog.
+        if matches!(self.inner, StreamInner::Pipeline(_))
+            && let Err(e) = self.stamps.validate(&self.db)
+        {
+            return self.finish(Some(e));
         }
         match &mut self.inner {
             StreamInner::Done => None,
@@ -661,6 +677,7 @@ pub fn execute_plan_stream<'a>(
     db: &Arc<Database>,
     active_txn: &'a Option<OwnedTransaction>,
     plan: &PhysicalPlan,
+    stamps: PreparedStamps,
     params: &[Value],
     cancel: CancelToken,
 ) -> Result<SqlBatchStream<'a>> {
@@ -692,6 +709,7 @@ pub fn execute_plan_stream<'a>(
             Ok(SqlBatchStream {
                 db: Arc::clone(db),
                 txn,
+                stamps,
                 params: params.to_vec(),
                 columns: output_columns.clone(),
                 schema: Arc::clone(&pipe_plan.output_schema),
@@ -724,6 +742,7 @@ pub fn execute_plan_stream<'a>(
             Ok(SqlBatchStream {
                 db: Arc::clone(db),
                 txn,
+                stamps,
                 params: Vec::new(),
                 columns,
                 schema,
@@ -753,6 +772,7 @@ pub fn execute_plan_stream<'a>(
             Ok(SqlBatchStream {
                 db: Arc::clone(db),
                 txn: StreamTxn::None,
+                stamps,
                 params: Vec::new(),
                 columns,
                 schema,
@@ -800,6 +820,100 @@ fn ensure_no_open_txn(active_txn: &Option<OwnedTransaction>, op: &str) -> Result
         return Err(Error::SqlExec(format!(
             "{op} cannot be executed inside an explicit transaction block"
         )));
+    }
+    Ok(())
+}
+
+/// The catalog stamps a prepared statement was planned against.
+///
+/// [`crate::sql::SqlSession::execute_prepared`] checks these once, immediately before running
+/// the plan, which is sufficient for a materialized execution. A [`SqlBatchStream`] is not
+/// materialized: it can outlive the DDL that invalidates it, so it keeps a copy of the stamps
+/// and re-checks them before every batch.
+///
+/// Re-checking is necessary rather than belt-and-braces, because the two DDL operations that
+/// can invalidate a stamp are not blocked by a live read snapshot. `Database::drop_table` and
+/// `drop_index` refuse while any transaction is active, but `alter_table_add_column` only takes
+/// `commit_ddl_gate.write()` and bumps `schema.version` in place, and `drop_view` is ungated.
+/// Without this re-check a stream keeps emitting batches shaped by its captured projection
+/// after the schema it was planned against is gone.
+#[derive(Debug, Clone, Default)]
+pub struct PreparedStamps {
+    schema: Vec<(TableId, u32)>,
+    views: Vec<(String, u64)>,
+    indexes: Vec<(IndexId, TableId)>,
+}
+
+impl PreparedStamps {
+    /// Build the stamp set to validate. `PreparedStamps::default()` is the empty set, which
+    /// validates trivially — correct only for a plan that references no catalog object.
+    pub fn new(
+        schema: Vec<(TableId, u32)>,
+        views: Vec<(String, u64)>,
+        indexes: Vec<(IndexId, TableId)>,
+    ) -> Self {
+        Self {
+            schema,
+            views,
+            indexes,
+        }
+    }
+
+    /// Re-check every stamp against the live catalog.
+    pub fn validate(&self, db: &Database) -> Result<()> {
+        validate_stamps(db, &self.schema, &self.views, &self.indexes)
+    }
+}
+
+/// Re-check a prepared statement's catalog stamps against the live catalog.
+///
+/// This is the single implementation shared by the pre-execution check in
+/// [`crate::sql::SqlSession::execute_prepared`] and the per-batch check in
+/// [`SqlBatchStream::next_batch`], so the two can never drift apart or report different errors.
+///
+/// It takes borrowed slices rather than a [`PreparedStamps`] so the pre-execution check can
+/// validate a `PreparedStatement` in place: that path runs on every OLTP execution and must not
+/// allocate just to read three stamp lists.
+pub(crate) fn validate_stamps(
+    db: &Database,
+    schema: &[(TableId, u32)],
+    views: &[(String, u64)],
+    indexes: &[(IndexId, TableId)],
+) -> Result<()> {
+    let vanished = |tid: TableId| {
+        Error::SqlExec(format!(
+            "prepared statement invalidated: table id {} no longer exists",
+            tid.0
+        ))
+    };
+    for &(tid, expected_ver) in schema {
+        let version = db.table_schema_version(tid).map_err(|_| vanished(tid))?;
+        if version != expected_ver {
+            // Only the mismatch path pays for cloning the schema to name the table. If the
+            // table also vanishes in that window, report that instead of naming it by id
+            // inside a "schema changed" message.
+            let name = db.table_schema(tid).map_err(|_| vanished(tid))?.name;
+            return Err(Error::SqlExec(format!(
+                "prepared statement invalidated: schema of table '{name}' changed (v{expected_ver} -> v{version})"
+            )));
+        }
+    }
+    for (name, registration_id) in views {
+        prepared_view(db, name, *registration_id)?;
+    }
+    for &(iid, expected_tid) in indexes {
+        let def = db.index_def(iid).map_err(|_| {
+            Error::SqlExec(format!(
+                "prepared statement invalidated: index id {} no longer exists",
+                iid.0
+            ))
+        })?;
+        if def.table_id != expected_tid {
+            return Err(Error::SqlExec(format!(
+                "prepared statement invalidated: index '{}' no longer belongs to table {}",
+                def.name, expected_tid.0
+            )));
+        }
     }
     Ok(())
 }
