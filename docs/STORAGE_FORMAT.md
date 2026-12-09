@@ -259,10 +259,10 @@ The shared self-describing columnar encoding, reused by the Phase 4B-5 spill `.r
 | `[0..4]` | `magic` = `"FDBB"` |
 | `[4..8]` | `row_count: u32` |
 | `[8..12]` | `col_count: u32` |
-| `[12..16]` | `flags: u32` — bit 0 `HAS_WEIGHTS`, bit 1 `HAS_KEYS` (**reserved**; rejected on decode until the Phase 4B/5 key section exists) |
+| `[12..16]` | `flags: u32` — bit 0 `HAS_WEIGHTS`, bit 1 `HAS_KEYS` (present in sorted `.run`/`.spine` blocks; rejected by keyless CDC decoders) |
 | `[16..20]` | `payload_len: u32` |
 | `[20..24]` | `crc32c: u32` — **over `[4..20] || payload`** |
-| `[24..]` | payload: `DataType` tags, `nullable`/`has_nulls` bitsets, Arrow validity bitmaps, column arrays, then `i64` Z-set weights if `HAS_WEIGHTS` |
+| `[24..]` | payload: `DataType` tags, `nullable`/`has_nulls` bitsets, optional packed encoded keys (`[u32; row_count + 1]` offsets + key bytes iff `HAS_KEYS`), Arrow validity bitmaps, column arrays, then `i64` Z-set weights if `HAS_WEIGHTS` |
 
 `payload_len` is part of the header because the decoder is a cursor over a buffer holding
 several consecutive entries and must know where each block ends.
@@ -337,6 +337,19 @@ Each **`CdcSlot`** is variable-length:
 - One `.clog` frame payload — i.e. one whole transaction's CDC frame — is capped at **256 MiB** (`MAX_FRAME_PAYLOAD_LEN`, tunable downward via `cdc.max_txn_frame_bytes`). The cap is enforced **before** the transaction is appended to `wal.log`, so an oversized transaction fails cleanly pre-commit with `Error::Unsupported` instead of committing durably with a CDC frame that can never be written. `Database::open()`'s WAL-tail projection applies the identical cap.
 - One `WalRecord::LogicalDeltaChunk` payload is bounded by **both** `cdc.wal_chunk_rows` (default 4096 rows) and `cdc.wal_chunk_bytes` (default 8 MiB, minimum 64 KiB); whichever binds first determines the chunk. Rows alone are not a size bound, since a few thousand rows of large `VarBytes`/`VarChar` values can encode to gigabytes.
 - A WAL frame whose payload would exceed `u32::MAX` is **rejected** at encode time rather than written with a truncated `payload_len`. A truncated length still passes its own CRC over the shorter range it claims, so recovery would have classified the frame as a torn tail and silently discarded the entire WAL suffix.
+
+---
+
+## 8.5 Columnar Run Files (`.run` / `.spine`, `"FDBR"` Format v1)
+
+Shared by ephemeral OLAP spills (`<db_dir>/tmp_spill/q_<query_id>_<seq>.run`, unlinked on drop and swept on `Database::open()`) and durable Phase 5 DBSP `ColumnarSpine` runs (`.spine`):
+
+- **File Header (64 B):** `magic ("FDBR")`, `version = 1u32`, `flags: u32` (`bit 0 = SORTED`, `bit 1 = HAS_WEIGHTS`, `bit 2 = HAS_BLOOM`), `block_count: u32`, `row_count: u64`, `index_offset: u64`, `bloom_offset: u64` (`0` if absent), `schema_offset: u64` (`64`), `schema_len: u32`, `reserved: [u8; 8]` (zero), `header_crc32c: u32` (CRC32C over `[4..60]`).
+- **Schema & Sort Descriptor (at byte 64):** `col_count: u32`, per-column `(data_type: u8, nullable: u8, name_len: u32, name_utf8)`, `sort_key_count: u32`, per-key `flags: u8` (`bit 0 = asc`, `bit 1 = nulls_first`).
+- **Data Blocks `0..M-1`:** Verbatim `ColumnarBlock` (`"FDBB"`) frames carrying `FLAG_HAS_KEYS` iff `SORTED` and `FLAG_HAS_WEIGHTS` iff `HAS_WEIGHTS`.
+- **Sparse Block Index (at `index_offset`):** `entry_count: u32`, per-block `(file_offset: u64, block_len: u32, row_count: u32, min_key_len: u32, min_key, max_key_len: u32, max_key)`, trailing `index_crc32c: u32`. Enables $O(\log B)$ block seek.
+- **Optional Blocked Bloom Filter (at `bloom_offset`, iff `HAS_BLOOM`):** `num_blocks: u32` (64-byte cache-line blocks), `hash_seed: u64`, `data: [u8; num_blocks * 64]`, trailing `bloom_crc32c: u32`.
+- **File Footer (16 B at EOF − 16):** `index_offset: u64`, `magic ("FDBR")`, `footer_crc32c: u32` (CRC32C over `[0..12]`). Any magic/CRC/bounds violation returns `Error::SpillCorrupt`.
 
 ---
 

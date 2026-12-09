@@ -3,6 +3,7 @@
 
 pub mod batch;
 pub mod pipeline;
+pub mod spill;
 pub mod vec_expr;
 
 use std::collections::VecDeque;
@@ -31,6 +32,10 @@ pub use batch::{
 pub use pipeline::{
     BoxedOp, BoxedSink, BoxedSource, ExecContext, Pipeline, PipelineBatchIter, PipelineSink,
     PipelineSource, VectorizedOp, execute_pipeline, execute_pipelines,
+};
+pub use spill::{
+    MemoryManager, MemoryPressure, MemoryReservation, MergeCursor, MergeMode, MergeRunSource,
+    QueryMemoryAccount, RunFileReader, RunFileWriter, SpillManager,
 };
 pub use vec_expr::{ColumnarValue, VecExpr};
 
@@ -150,18 +155,18 @@ pub struct ExecutionStats {
     pub rows_scanned: u64,
     pub batches_processed: u64,
     pub pipelines_executed: u64,
-    /// Peak tracked query memory. SQL reports zero until execution memory tracking is available.
+    /// Peak tracked execution memory reserved by this query (bytes).
     pub peak_memory_bytes: u64,
-    /// Bytes written by spill operators. SQL reports zero until spilling is available.
+    /// Total bytes written to temporary spill files by this query.
     pub bytes_spilled: u64,
-    /// Spill files created. SQL reports zero until spilling is available.
+    /// Total temporary spill files created by this query.
     pub spill_files_created: u64,
     /// Spine compactions performed. SQL reports zero until Spine accounting is available.
     pub spine_compactions: u64,
 }
 
 /// Thread-safe execution telemetry accumulator updated by parallel pipeline workers.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct AtomicExecutionStats {
     rows_scanned: AtomicU64,
     batches_processed: AtomicU64,
@@ -170,6 +175,22 @@ pub struct AtomicExecutionStats {
     bytes_spilled: AtomicU64,
     spill_files_created: AtomicU64,
     spine_compactions: AtomicU64,
+    query_mem: Arc<QueryMemoryAccount>,
+}
+
+impl Default for AtomicExecutionStats {
+    fn default() -> Self {
+        Self {
+            rows_scanned: AtomicU64::new(0),
+            batches_processed: AtomicU64::new(0),
+            pipelines_executed: AtomicU64::new(0),
+            peak_memory_bytes: AtomicU64::new(0),
+            bytes_spilled: AtomicU64::new(0),
+            spill_files_created: AtomicU64::new(0),
+            spine_compactions: AtomicU64::new(0),
+            query_mem: Arc::new(QueryMemoryAccount::new()),
+        }
+    }
 }
 
 impl AtomicExecutionStats {
@@ -182,7 +203,14 @@ impl AtomicExecutionStats {
             bytes_spilled: AtomicU64::new(stats.bytes_spilled),
             spill_files_created: AtomicU64::new(stats.spill_files_created),
             spine_compactions: AtomicU64::new(stats.spine_compactions),
+            query_mem: Arc::new(QueryMemoryAccount::new()),
         }
+    }
+
+    /// Borrow the per-query memory account tracked across all [`MemoryReservation`]s of this query.
+    #[inline]
+    pub fn query_memory_account(&self) -> &Arc<QueryMemoryAccount> {
+        &self.query_mem
     }
 
     #[inline]
@@ -223,11 +251,15 @@ impl AtomicExecutionStats {
     /// Read each counter independently. During concurrent updates the values may reflect
     /// different instants. Read after workers have finished for stable totals.
     pub fn snapshot(&self) -> ExecutionStats {
+        let peak_mem = self
+            .peak_memory_bytes
+            .load(Ordering::Relaxed)
+            .max(self.query_mem.peak_bytes() as u64);
         ExecutionStats {
             rows_scanned: self.rows_scanned.load(Ordering::Relaxed),
             batches_processed: self.batches_processed.load(Ordering::Relaxed),
             pipelines_executed: self.pipelines_executed.load(Ordering::Relaxed),
-            peak_memory_bytes: self.peak_memory_bytes.load(Ordering::Relaxed),
+            peak_memory_bytes: peak_mem,
             bytes_spilled: self.bytes_spilled.load(Ordering::Relaxed),
             spill_files_created: self.spill_files_created.load(Ordering::Relaxed),
             spine_compactions: self.spine_compactions.load(Ordering::Relaxed),

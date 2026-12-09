@@ -19,6 +19,14 @@ pub enum Error {
     /// `fdb` has no in-place migration: both directions are rejected deliberately.
     UnsupportedFormatVersion { found: u32, expected: u32 },
     CorruptWal { offset: u64, reason: String },
+    MemoryLimitExceeded {
+        requested: usize,
+        limit: usize,
+    },
+    SpillCorrupt {
+        path: PathBuf,
+        reason: String,
+    },
     CdcCorrupt {
         path: PathBuf,
         offset: u64,
@@ -108,6 +116,15 @@ impl fmt::Display for Error {
             Error::CorruptWal { offset, reason } => {
                 write!(f, "corrupt WAL at offset {offset}: {reason}")
             }
+            Error::MemoryLimitExceeded { requested, limit } => write!(
+                f,
+                "execution memory limit exceeded (requested {requested} bytes, limit {limit} bytes)"
+            ),
+            Error::SpillCorrupt { path, reason } => write!(
+                f,
+                "corrupt spill file '{}': {reason}",
+                path.display()
+            ),
             Error::CdcCorrupt {
                 path,
                 offset,

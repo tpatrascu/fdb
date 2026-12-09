@@ -13,11 +13,13 @@ pub mod spool;
 pub mod window;
 
 use std::any::Any;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::db::{Database, OwnedTransaction};
 use crate::error::{Error, Result};
 use crate::exec::batch::ExecBatch;
+use crate::exec::spill::{MemoryManager, MemoryReservation, SpillManager};
 use crate::exec::{AtomicExecutionStats, ExecutionConfig, MAX_WORKER_THREADS};
 use crate::types::Value;
 
@@ -55,6 +57,9 @@ pub struct ExecContext<'a> {
     pub config: &'a ExecutionConfig,
     pub stats: &'a AtomicExecutionStats,
     pub cancelled: &'a AtomicBool,
+    memory: Arc<MemoryManager>,
+    spill: Arc<SpillManager>,
+    query_id: u64,
 }
 
 impl<'a> ExecContext<'a> {
@@ -67,6 +72,9 @@ impl<'a> ExecContext<'a> {
         stats: &'a AtomicExecutionStats,
         cancelled: &'a AtomicBool,
     ) -> Self {
+        let memory = Arc::clone(db.memory_manager());
+        let spill = Arc::clone(db.spill_manager());
+        let query_id = spill.alloc_query_id();
         Self {
             #[cfg(not(test))]
             db,
@@ -80,6 +88,9 @@ impl<'a> ExecContext<'a> {
             config,
             stats,
             cancelled,
+            memory,
+            spill,
+            query_id,
         }
     }
 
@@ -91,6 +102,9 @@ impl<'a> ExecContext<'a> {
         stats: &'a AtomicExecutionStats,
         cancelled: &'a AtomicBool,
     ) -> Self {
+        let memory = Arc::new(MemoryManager::from_config(config));
+        let spill = Arc::new(SpillManager::ephemeral());
+        let query_id = spill.alloc_query_id();
         Self {
             db: None,
             txn: None,
@@ -98,7 +112,56 @@ impl<'a> ExecContext<'a> {
             config,
             stats,
             cancelled,
+            memory,
+            spill,
+            query_id,
         }
+    }
+
+    /// Construct a test context with an explicit shared `MemoryManager` and `SpillManager`.
+    #[cfg(test)]
+    pub(crate) fn for_test_with_spill(
+        params: &'a [Value],
+        config: &'a ExecutionConfig,
+        stats: &'a AtomicExecutionStats,
+        cancelled: &'a AtomicBool,
+        memory: Arc<MemoryManager>,
+        spill: Arc<SpillManager>,
+    ) -> Self {
+        let query_id = spill.alloc_query_id();
+        Self {
+            db: None,
+            txn: None,
+            params,
+            config,
+            stats,
+            cancelled,
+            memory,
+            spill,
+            query_id,
+        }
+    }
+
+    #[inline]
+    pub fn memory_manager(&self) -> &Arc<MemoryManager> {
+        &self.memory
+    }
+
+    #[inline]
+    pub fn spill_manager(&self) -> &Arc<SpillManager> {
+        &self.spill
+    }
+
+    #[inline]
+    pub fn query_id(&self) -> u64 {
+        self.query_id
+    }
+
+    /// Create an RAII [`MemoryReservation`] attached to this query's memory manager & stats account.
+    #[inline]
+    pub fn reserve_memory(&self, label: &'static str) -> MemoryReservation {
+        self.memory
+            .reserve(label, Some(Arc::clone(self.stats.query_memory_account())))
     }
 
     #[inline]
@@ -187,6 +250,17 @@ pub trait PipelineSource: Send + Sync {
     }
 }
 
+/// Result of one incremental EOF flush step on a [`VectorizedOp`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlushStatus {
+    /// More buffered or spilled output remains; call `flush_next` again.
+    More,
+    /// This operator has finished emitting all buffered/spilled output.
+    Done,
+    /// Downstream requested early stop (`emit` returned `Ok(false)`).
+    Stopped,
+}
+
 /// Stateless or per-worker streaming operator transforming `ExecBatch` -> `0..N` `ExecBatch`es.
 pub trait VectorizedOp: Send + Sync {
     type LocalState: Send + 'static;
@@ -202,6 +276,20 @@ pub trait VectorizedOp: Send + Sync {
         ctx: &ExecContext<'_>,
         emit: &mut dyn FnMut(ExecBatch) -> Result<bool>,
     ) -> Result<bool>;
+
+    /// Incrementally flush any buffered or spilled output after upstream reaches EOF.
+    ///
+    /// Stateless operators use the default no-op returning [`FlushStatus::Done`].
+    /// Spilled Grace `HashJoinProbeOp` emits at most one probe batch per call so both push
+    /// pipelines and lazy `SqlBatchStream` iterators keep buffered output bounded.
+    fn flush_next(
+        &self,
+        _local: &mut Self::LocalState,
+        _ctx: &ExecContext<'_>,
+        _emit: &mut dyn FnMut(ExecBatch) -> Result<bool>,
+    ) -> Result<FlushStatus> {
+        Ok(FlushStatus::Done)
+    }
 
     /// Whether multiple worker threads may run this operator concurrently (default: `true`).
     /// Order-sensitive streaming operators (e.g., a serial `LimitOffsetOp`) return `false`.
@@ -342,6 +430,12 @@ pub(crate) trait DynVectorizedOp: Send + Sync {
         ctx: &ExecContext<'_>,
         emit: &mut dyn FnMut(ExecBatch) -> Result<bool>,
     ) -> Result<bool>;
+    fn flush_next_dyn(
+        &self,
+        local: &mut LocalStateBox,
+        ctx: &ExecContext<'_>,
+        emit: &mut dyn FnMut(ExecBatch) -> Result<bool>,
+    ) -> Result<FlushStatus>;
     fn supports_parallel_dyn(&self) -> bool;
     fn requires_input_dyn(&self) -> bool;
     fn can_amplify_dyn(&self) -> bool;
@@ -363,6 +457,18 @@ impl<T: VectorizedOp> DynVectorizedOp for T {
             .downcast_mut::<T::LocalState>()
             .ok_or_else(|| Error::SqlExec("VectorizedOp LocalState type mismatch".into()))?;
         self.process(batch, state, ctx, emit)
+    }
+
+    fn flush_next_dyn(
+        &self,
+        local: &mut LocalStateBox,
+        ctx: &ExecContext<'_>,
+        emit: &mut dyn FnMut(ExecBatch) -> Result<bool>,
+    ) -> Result<FlushStatus> {
+        let state = local
+            .downcast_mut::<T::LocalState>()
+            .ok_or_else(|| Error::SqlExec("VectorizedOp LocalState type mismatch".into()))?;
+        self.flush_next(state, ctx, emit)
     }
 
     fn supports_parallel_dyn(&self) -> bool {

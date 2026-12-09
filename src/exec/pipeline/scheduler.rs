@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::error::{Error, Result};
 use crate::exec::batch::ExecBatch;
 use crate::exec::pipeline::{
-    BoxedOp, BoxedSink, BoxedSource, DynPipelineSource, ExecContext, LocalStateBox,
+    BoxedOp, BoxedSink, BoxedSource, DynPipelineSource, ExecContext, FlushStatus, LocalStateBox,
 };
 
 /// Initial input slice size for streaming pipelines containing an amplifying operator
@@ -204,6 +204,69 @@ fn run_worker(
         }
     }
 
+    // EOF flush phase: allow operators with buffered/spilled state (e.g., Grace HashJoinProbeOp)
+    // to drain incrementally into downstream operators and the sink in upstream-to-downstream order.
+    for op_idx in 0..pipeline.ops.len() {
+        if pipeline_stop.load(Ordering::Relaxed) || ctx.is_cancelled() {
+            break;
+        }
+        let (head, tail) = op_locals.split_at_mut(op_idx + 1);
+        let cur_local = &mut head[op_idx];
+        loop {
+            if pipeline_stop.load(Ordering::Relaxed) || ctx.is_cancelled() {
+                break;
+            }
+            let mut keep_going = true;
+            let status = pipeline.ops[op_idx].0.flush_next_dyn(cur_local, ctx, &mut |out| {
+                if !keep_going || pipeline_stop.load(Ordering::Relaxed) || ctx.is_cancelled() {
+                    return Ok(false);
+                }
+                let Some(out) = out.into_nonzero_weights()? else {
+                    return Ok(true);
+                };
+                let downstream = push_through_ops(
+                    out,
+                    &pipeline.ops,
+                    tail,
+                    op_idx + 1,
+                    ctx,
+                    &mut |final_out| {
+                        if pipeline_stop.load(Ordering::Relaxed) || ctx.is_cancelled() {
+                            return Ok(false);
+                        }
+                        let Some(final_out) = final_out.into_nonzero_weights()? else {
+                            return Ok(true);
+                        };
+                        let keep =
+                            pipeline.sink.0.consume_dyn(final_out, &mut sink_local, ctx)?;
+                        if !keep {
+                            pipeline_stop.store(true, Ordering::Relaxed);
+                        }
+                        Ok(keep)
+                    },
+                )?;
+                if !downstream {
+                    keep_going = false;
+                    pipeline_stop.store(true, Ordering::Relaxed);
+                }
+                Ok(keep_going)
+            })?;
+            match status {
+                FlushStatus::More => {
+                    if !keep_going {
+                        pipeline_stop.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                }
+                FlushStatus::Done => break,
+                FlushStatus::Stopped => {
+                    pipeline_stop.store(true, Ordering::Relaxed);
+                    break;
+                }
+            }
+        }
+    }
+
     Ok(Some(sink_local))
 }
 
@@ -351,6 +414,9 @@ pub(crate) struct StageStepperState {
     buffered: VecDeque<ExecBatch>,
     pending_input: Option<(ExecBatch, usize)>,
     input_chunk_rows: usize,
+    /// When `Some(idx)`, the source has reached EOF and operators `idx..ops.len()` are being
+    /// flushed incrementally via `VectorizedOp::flush_next`.
+    flush_op_idx: Option<usize>,
     initialized: bool,
     done: bool,
 }
@@ -363,6 +429,7 @@ impl StageStepperState {
             buffered: VecDeque::new(),
             pending_input: None,
             input_chunk_rows: usize::MAX,
+            flush_op_idx: None,
             initialized: false,
             done: false,
         }
@@ -391,6 +458,7 @@ impl StageStepperState {
             buffered: VecDeque::new(),
             pending_input: None,
             input_chunk_rows,
+            flush_op_idx: None,
             initialized: true,
             done: false,
         })
@@ -412,6 +480,7 @@ impl StageStepperState {
     fn fail_or_cancel(&mut self) {
         self.buffered.clear();
         self.pending_input = None;
+        self.flush_op_idx = None;
         self.done = true;
     }
 
@@ -475,6 +544,72 @@ impl StageStepperState {
                 return Ok(None);
             }
 
+            // EOF flush phase: step operators `flush_op_idx..ops.len()` one flush unit at a time.
+            if let Some(op_idx) = self.flush_op_idx {
+                if op_idx >= ops.len() {
+                    self.flush_op_idx = None;
+                    self.done = true;
+                    return Ok(None);
+                }
+                let (head, tail) = self.op_locals.split_at_mut(op_idx + 1);
+                let cur_local = &mut head[op_idx];
+                let buffered = &mut self.buffered;
+                let mut keep_going = true;
+                let flush_res = ops[op_idx].0.flush_next_dyn(cur_local, ctx, &mut |out| {
+                    if !keep_going || ctx.is_cancelled() {
+                        return Ok(false);
+                    }
+                    let Some(out) = out.into_nonzero_weights()? else {
+                        return Ok(true);
+                    };
+                    let downstream =
+                        push_through_ops(out, ops, tail, op_idx + 1, ctx, &mut |final_out| {
+                            if ctx.is_cancelled() {
+                                return Ok(false);
+                            }
+                            let Some(final_out) = final_out.into_nonzero_weights()? else {
+                                return Ok(true);
+                            };
+                            buffered.push_back(final_out);
+                            Ok(true)
+                        })?;
+                    if !downstream {
+                        keep_going = false;
+                    }
+                    Ok(keep_going)
+                });
+                let status = match flush_res {
+                    Ok(st) => st,
+                    Err(e) => {
+                        self.fail_or_cancel();
+                        return Err(e);
+                    }
+                };
+                if ctx.is_cancelled() {
+                    self.fail_or_cancel();
+                    return Ok(None);
+                }
+                match status {
+                    FlushStatus::More => {
+                        if !keep_going {
+                            self.flush_op_idx = None;
+                            self.done = true;
+                        }
+                    }
+                    FlushStatus::Done => {
+                        self.flush_op_idx = Some(op_idx + 1);
+                    }
+                    FlushStatus::Stopped => {
+                        self.flush_op_idx = None;
+                        self.done = true;
+                    }
+                }
+                if let Some(out) = self.buffered.pop_front() {
+                    return Ok(Some(out));
+                }
+                continue;
+            }
+
             let chunk = if let Some((pending_batch, offset)) = self.pending_input.take() {
                 let remaining = pending_batch.num_rows() - offset;
                 let take = remaining.min(self.input_chunk_rows.max(1));
@@ -496,8 +631,12 @@ impl StageStepperState {
                     }
                 };
                 let Some(raw_batch) = pulled else {
-                    self.done = true;
-                    return Ok(None);
+                    if ops.is_empty() {
+                        self.done = true;
+                        return Ok(None);
+                    }
+                    self.flush_op_idx = Some(0);
+                    continue;
                 };
                 if ctx.is_cancelled() {
                     self.fail_or_cancel();
@@ -2133,5 +2272,117 @@ mod tests {
         );
         assert!(execute_pipelines(&[p_err, p_after], &ctx1).is_err());
         assert!(!p2_fin.load(Ordering::Relaxed));
+    }
+
+    /// Operator that buffers all input batches during `process` and emits them one batch per
+    /// `flush_next` call (modeling Grace `HashJoinProbeOp` EOF flushing).
+    struct BufferingFlushOp {
+        tag_offset: i64,
+    }
+
+    impl VectorizedOp for BufferingFlushOp {
+        type LocalState = VecDeque<ExecBatch>;
+
+        fn init_local(&self, _ctx: &ExecContext<'_>) -> Result<Self::LocalState> {
+            Ok(VecDeque::new())
+        }
+
+        fn supports_parallel(&self) -> bool {
+            false
+        }
+
+        fn process(
+            &self,
+            batch: ExecBatch,
+            local: &mut Self::LocalState,
+            _ctx: &ExecContext<'_>,
+            _emit: &mut dyn FnMut(ExecBatch) -> Result<bool>,
+        ) -> Result<bool> {
+            let col = batch
+                .batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            let shifted: Vec<i64> = col.values().iter().map(|&v| v + self.tag_offset).collect();
+            let rb = arrow_array::RecordBatch::try_new(
+                batch.schema(),
+                vec![Arc::new(Int64Array::from(shifted))],
+            )?;
+            local.push_back(ExecBatch::new(rb));
+            Ok(true)
+        }
+
+        fn flush_next(
+            &self,
+            local: &mut Self::LocalState,
+            _ctx: &ExecContext<'_>,
+            emit: &mut dyn FnMut(ExecBatch) -> Result<bool>,
+        ) -> Result<FlushStatus> {
+            let Some(next) = local.pop_front() else {
+                return Ok(FlushStatus::Done);
+            };
+            if !emit(next)? {
+                local.clear();
+                return Ok(FlushStatus::Stopped);
+            }
+            Ok(if local.is_empty() {
+                FlushStatus::Done
+            } else {
+                FlushStatus::More
+            })
+        }
+    }
+
+    #[test]
+    fn chained_eof_flush_ops_work_in_both_push_pipeline_and_batch_iter_with_early_stop() {
+        let schema = arrow_schema_from_types(&[("v", crate::types::DataType::Int64, false)]);
+        let b1 = ExecBatch::new(
+            rows_to_record_batch(&schema, &[vec![crate::types::Value::Int64(1)], vec![crate::types::Value::Int64(2)]]).unwrap(),
+        );
+        let b2 = ExecBatch::new(
+            rows_to_record_batch(&schema, &[vec![crate::types::Value::Int64(3)], vec![crate::types::Value::Int64(4)]]).unwrap(),
+        );
+        let cfg = ExecutionConfig::default();
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let ctx = ExecContext::for_test(&[], &cfg, &stats, &cancelled);
+
+        // 1. Push pipeline with TWO chained buffering flush ops (+10 then +100).
+        let out_buf = Arc::new(crate::exec::pipeline::spool::ResultBuffer::new());
+        let p = Pipeline::new(
+            "chained_flush",
+            BoxedSource::new(VecMorselSource::new(vec![b1.clone(), b2.clone()])),
+            vec![
+                BoxedOp::new(BufferingFlushOp { tag_offset: 10 }),
+                BoxedOp::new(BufferingFlushOp { tag_offset: 100 }),
+            ],
+            BoxedSink::new(crate::exec::pipeline::spool::ResultSink::new(Arc::clone(
+                &out_buf,
+            ))),
+        );
+        execute_pipeline(&p, &ctx).unwrap();
+        let mut got_push = Vec::new();
+        for b in out_buf.take_batches() {
+            let col = b.batch.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+            got_push.extend(col.values().iter().copied());
+        }
+        assert_eq!(got_push, vec![111, 112, 113, 114]);
+
+        // 2. Lazy pull iterator with TWO chained flush ops + LIMIT 3 early stop.
+        let mut iter = PipelineBatchIter::new(
+            BoxedSource::new(VecMorselSource::new(vec![b1, b2])),
+            vec![
+                BoxedOp::new(BufferingFlushOp { tag_offset: 10 }),
+                BoxedOp::new(BufferingFlushOp { tag_offset: 100 }),
+                BoxedOp::new(crate::exec::pipeline::spool::LimitOffsetOp::new(Some(3), 0)),
+            ],
+        );
+        let mut got_pull = Vec::new();
+        while let Some(b) = iter.next_batch(&ctx).unwrap() {
+            let col = b.batch.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+            got_pull.extend(col.values().iter().copied());
+        }
+        assert_eq!(got_pull, vec![111, 112, 113]);
     }
 }

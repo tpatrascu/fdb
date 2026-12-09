@@ -8,12 +8,17 @@ use std::sync::{Arc, Mutex};
 use arrow_array::{RecordBatch, UInt32Array};
 use arrow_schema::SchemaRef;
 
+use crate::cdc::codec::EncodedKeys;
 use crate::error::{Error, Result};
 use crate::exec::batch::{ExecBatch, zero_col_record_batch};
 use crate::exec::pipeline::agg::encode_columnar_sort_key;
 use crate::exec::pipeline::join::{checked_row_count_u32, concat_exec_batches};
 use crate::exec::pipeline::spool::SpoolBuffer;
 use crate::exec::pipeline::{ExecContext, PipelineSink};
+use crate::exec::spill::{
+    MemoryPressure, MemoryReservation, MergeMode, RunFileReader, RunFileWriter, RunWriteOptions,
+    SortKeyDir, choose_merge_fanin, exec_batch_memory_bytes, reduce_sorted_runs,
+};
 use crate::exec::vec_expr::{ColumnarValue, VecExpr};
 use crate::sql::expr::sql_compare;
 use crate::types::{DataType, Value};
@@ -193,14 +198,178 @@ fn gather_sorted_batches(
 }
 
 // =========================================================================
-// SortSink (Unbounded ORDER BY)
+// External Sort Spill Helpers (Shared by SortSink, TopKSink & WindowSink)
 // =========================================================================
 
-/// Vectorized full-sort pipeline breaker writing sorted chunks into a [`SpoolBuffer`].
+pub(crate) fn sort_key_dirs(order_by: &[SortKeySpec]) -> Vec<SortKeyDir> {
+    order_by
+        .iter()
+        .map(|ob| SortKeyDir {
+            asc: ob.asc,
+            nulls_first: ob.nulls_first,
+        })
+        .collect()
+}
+
+/// Evaluate `order_by` into flat packed keys (`Ok(Some(keys))`) or `Ok(None)` if any sort key
+/// produced `ColumnarValue::Dynamic` (heterogeneous types requiring `sql_compare` fallback).
+pub(crate) fn try_encode_sort_keys(
+    batch: &RecordBatch,
+    order_by: &[SortKeySpec],
+    params: &[Value],
+) -> Result<Option<Vec<Vec<u8>>>> {
+    let n = batch.num_rows();
+    let mut evaled = Vec::with_capacity(order_by.len());
+    for ob in order_by {
+        let cv = ob.expr.eval(batch, params)?;
+        if matches!(cv, ColumnarValue::Dynamic(_)) {
+            return Ok(None);
+        }
+        evaled.push(cv);
+    }
+    let mut row_keys = vec![Vec::with_capacity(order_by.len().saturating_mul(10)); n];
+    for (cv, ob) in evaled.iter().zip(order_by.iter()) {
+        encode_columnar_sort_key(cv, ob.asc, ob.nulls_first, &mut row_keys)?;
+    }
+    Ok(Some(row_keys))
+}
+
+/// Sort `batches` by `order_by` and flush them into a single sorted `.run` spill file.
+///
+/// Returns `Ok(None)` if `order_by` contains a `ColumnarValue::Dynamic` key that cannot be
+/// byte-encoded across runs.
+fn flush_sorted_run(
+    schema: &SchemaRef,
+    order_by: &[SortKeySpec],
+    batches: &[ExecBatch],
+    ctx: &ExecContext<'_>,
+) -> Result<Option<Arc<RunFileReader>>> {
+    if batches.is_empty() {
+        return Ok(None);
+    }
+    let full = concat_exec_batches(schema, batches)?;
+    let n = full.num_rows();
+    if n == 0 {
+        return Ok(None);
+    }
+    if ctx.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
+    let chunk = ctx.target_batch_size();
+    let has_weights = full.weights.is_some();
+
+    if order_by.is_empty() {
+        let opts = RunWriteOptions::unsorted(has_weights);
+        let mut writer = RunFileWriter::create_spill(
+            ctx.spill_manager(),
+            ctx.query_id(),
+            Arc::clone(schema),
+            opts,
+            ctx.stats,
+        )?;
+        let mut offset = 0usize;
+        while offset < n {
+            if ctx.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            let len = (n - offset).min(chunk);
+            let slice = full.slice(offset, len).compact_sparse_views()?;
+            writer.append_block(&slice, None, Some(ctx.stats))?;
+            offset += len;
+        }
+        return Ok(Some(writer.finish(Some(ctx.stats))?));
+    }
+
+    let Some(row_keys) = try_encode_sort_keys(&full.batch, order_by, ctx.params)? else {
+        return Ok(None);
+    };
+    let n_u32 = checked_row_count_u32(n, "external sort flush")?;
+    let mut indices: Vec<u32> = (0..n_u32).collect();
+    indices.sort_by(|&a, &b| row_keys[a as usize].cmp(&row_keys[b as usize]));
+    if ctx.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
+
+    let opts = RunWriteOptions::sorted(sort_key_dirs(order_by), has_weights);
+    let mut writer = RunFileWriter::create_spill(
+        ctx.spill_manager(),
+        ctx.query_id(),
+        Arc::clone(schema),
+        opts,
+        ctx.stats,
+    )?;
+
+    for slice in indices.chunks(chunk) {
+        if ctx.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let batch = if schema.fields().is_empty() && !has_weights {
+            ExecBatch::new(zero_col_record_batch(Arc::clone(schema), slice.len())?)
+        } else {
+            let idx_arr = UInt32Array::from(slice.to_vec());
+            full.take(&idx_arr)?.compact_sparse_views()?
+        };
+        let mut packed_keys = EncodedKeys::with_capacity(slice.len(), slice.len().saturating_mul(12));
+        for &idx in slice {
+            packed_keys.push_key(&row_keys[idx as usize])?;
+        }
+        writer.append_block(&batch, Some(&packed_keys), Some(ctx.stats))?;
+    }
+    Ok(Some(writer.finish(Some(ctx.stats))?))
+}
+
+/// Target per-run in-memory staging cap leaving comfortable headroom for `concat + sort + gather`.
+#[inline]
+pub(crate) fn sort_run_flush_threshold(ctx: &ExecContext<'_>) -> usize {
+    let trigger = ctx.memory_manager().spill_trigger_bytes();
+    let workers = ctx.worker_threads().max(1);
+    (trigger / workers.saturating_mul(3)).max(32 * 1024)
+}
+
+// =========================================================================
+// SortSink (Unbounded ORDER BY with External Merge Sort Spill)
+// =========================================================================
+
+pub struct SortLocal {
+    batches: Vec<ExecBatch>,
+    reservation: MemoryReservation,
+    spilled_runs: Vec<Arc<RunFileReader>>,
+    observed_types: Vec<Option<DataType>>,
+    has_dynamic: bool,
+}
+
+struct SortShared {
+    staged: Vec<ExecBatch>,
+    reservation: Option<MemoryReservation>,
+    spilled_runs: Vec<Arc<RunFileReader>>,
+    has_dynamic: bool,
+}
+
+impl SortShared {
+    fn new() -> Self {
+        Self {
+            staged: Vec::new(),
+            reservation: None,
+            spilled_runs: Vec::new(),
+            has_dynamic: false,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.staged.clear();
+        self.spilled_runs.clear();
+        if let Some(r) = self.reservation.as_mut() {
+            r.release_all();
+        }
+    }
+}
+
+/// Vectorized full-sort pipeline breaker with external merge sort spill writing sorted chunks
+/// (or a lazy k-way `SortedMerge`) into a [`SpoolBuffer`].
 pub struct SortSink {
     schema: SchemaRef,
     order_by: Vec<SortKeySpec>,
-    staged: Mutex<Vec<ExecBatch>>,
+    shared: Mutex<SortShared>,
     output: Arc<SpoolBuffer>,
 }
 
@@ -209,17 +378,23 @@ impl SortSink {
         Self {
             schema,
             order_by,
-            staged: Mutex::new(Vec::new()),
+            shared: Mutex::new(SortShared::new()),
             output,
         }
     }
 }
 
 impl PipelineSink for SortSink {
-    type LocalState = Vec<ExecBatch>;
+    type LocalState = SortLocal;
 
-    fn init_local(&self, _ctx: &ExecContext<'_>) -> Result<Self::LocalState> {
-        Ok(Vec::new())
+    fn init_local(&self, ctx: &ExecContext<'_>) -> Result<Self::LocalState> {
+        Ok(SortLocal {
+            batches: Vec::new(),
+            reservation: ctx.reserve_memory("sort_local"),
+            spilled_runs: Vec::new(),
+            observed_types: vec![None; self.order_by.len()],
+            has_dynamic: false,
+        })
     }
 
     fn consume(
@@ -231,37 +406,210 @@ impl PipelineSink for SortSink {
         if ctx.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        if !batch.is_empty() {
-            local.push(batch.compact_sparse_views()?);
+        if batch.is_empty() {
+            return Ok(true);
         }
+        checked_row_count_u32(batch.num_rows(), "sort")?;
+        let batch = batch.compact_sparse_views()?;
+        if !local.has_dynamic {
+            for (idx, ob) in self.order_by.iter().enumerate() {
+                if let Some(dt) = ob.expr.inferred_type() {
+                    match local.observed_types[idx] {
+                        None => local.observed_types[idx] = Some(dt),
+                        Some(prev) if prev != dt => local.has_dynamic = true,
+                        Some(_) => {}
+                    }
+                }
+            }
+        }
+        let bytes = exec_batch_memory_bytes(&batch);
+        let flush_thresh = sort_run_flush_threshold(ctx);
+        let must_flush = match local.reservation.try_grow(bytes) {
+            Ok(MemoryPressure::Ok) => {
+                !local.batches.is_empty() && local.reservation.reserved() >= flush_thresh
+            }
+            Ok(MemoryPressure::ShouldSpill) | Err(_) => true,
+        };
+
+        if must_flush && !local.batches.is_empty() && !local.has_dynamic {
+            let to_flush = std::mem::take(&mut local.batches);
+            local.reservation.release_all();
+            if let Some(run) = flush_sorted_run(&self.schema, &self.order_by, &to_flush, ctx)? {
+                local.spilled_runs.push(run);
+            } else {
+                // Rare `ColumnarValue::Dynamic` sort key: cannot byte-encode across runs.
+                local.has_dynamic = true;
+                let kept_bytes: usize = to_flush.iter().map(exec_batch_memory_bytes).sum();
+                local.reservation.try_grow(kept_bytes)?;
+                local.batches = to_flush;
+            }
+            // Retry reserving the incoming batch now that prior batches were flushed.
+            if local.reservation.try_grow(bytes).is_err() && !local.has_dynamic {
+                // Single incoming batch exceeds remaining hard limit; flush it directly as a run.
+                if let Some(run) =
+                    flush_sorted_run(&self.schema, &self.order_by, std::slice::from_ref(&batch), ctx)?
+                {
+                    local.spilled_runs.push(run);
+                    return Ok(true);
+                }
+                local.has_dynamic = true;
+                local.reservation.try_grow(bytes)?;
+            }
+        } else if local.batches.is_empty()
+            && local.reservation.reserved() == 0
+            && local.reservation.try_grow(bytes).is_err()
+        {
+            if !local.has_dynamic
+                && let Some(run) = flush_sorted_run(
+                    &self.schema,
+                    &self.order_by,
+                    std::slice::from_ref(&batch),
+                    ctx,
+                )?
+            {
+                local.spilled_runs.push(run);
+                return Ok(true);
+            }
+            return Err(Error::MemoryLimitExceeded {
+                requested: bytes,
+                limit: ctx.memory_manager().limit_bytes(),
+            });
+        }
+
+        local.batches.push(batch);
         Ok(true)
     }
 
-    fn combine(&self, local: Self::LocalState, ctx: &ExecContext<'_>) -> Result<()> {
+    fn combine(&self, mut local: Self::LocalState, ctx: &ExecContext<'_>) -> Result<()> {
         if ctx.is_cancelled() {
-            self.staged.lock().unwrap().clear();
+            self.shared.lock().unwrap().clear();
             return Err(Error::Cancelled);
         }
-        if !local.is_empty() {
-            self.staged.lock().unwrap().extend(local);
+        let mut shared = self.shared.lock().unwrap();
+        shared.spilled_runs.extend(local.spilled_runs);
+        if local.has_dynamic {
+            shared.has_dynamic = true;
         }
+        if local.batches.is_empty() {
+            local.reservation.release_all();
+            return Ok(());
+        }
+
+        let already_spilled = !shared.spilled_runs.is_empty();
+        let combined_bytes = shared
+            .reservation
+            .as_ref()
+            .map_or(0, MemoryReservation::reserved)
+            .saturating_add(local.reservation.reserved());
+        let trigger = ctx.memory_manager().spill_trigger_bytes();
+        let need_spill = !shared.has_dynamic
+            && (already_spilled
+                || combined_bytes.saturating_mul(2) >= trigger
+                || ctx.memory_manager().should_spill());
+
+        if need_spill {
+            let local_batches = std::mem::take(&mut local.batches);
+            local.reservation.release_all();
+            if let Some(run) =
+                flush_sorted_run(&self.schema, &self.order_by, &local_batches, ctx)?
+            {
+                shared.spilled_runs.push(run);
+                return Ok(());
+            }
+            shared.has_dynamic = true;
+            local.batches = local_batches;
+        }
+
+        let res = shared
+            .reservation
+            .get_or_insert_with(|| ctx.reserve_memory("sort_shared"));
+        res.absorb(&mut local.reservation);
+        shared.staged.extend(local.batches);
         Ok(())
     }
 
     fn finalize(&self, ctx: &ExecContext<'_>) -> Result<()> {
+        let mut shared = {
+            let mut guard = self.shared.lock().unwrap();
+            std::mem::replace(&mut *guard, SortShared::new())
+        };
         if ctx.is_cancelled() {
-            self.staged.lock().unwrap().clear();
+            shared.clear();
             return Err(Error::Cancelled);
         }
-        let staged = std::mem::take(&mut *self.staged.lock().unwrap());
-        if staged.is_empty() {
+        if shared.staged.is_empty() && shared.spilled_runs.is_empty() {
+            self.output.seal_checked(ctx)?;
+            return Ok(());
+        }
+
+        // Check if in-memory sort needs to spill before allocating `concat + keys + gather`.
+        let staged_bytes: usize = shared.staged.iter().map(exec_batch_memory_bytes).sum();
+        if shared.spilled_runs.is_empty()
+            && !shared.has_dynamic
+            && staged_bytes.saturating_mul(2) >= ctx.memory_manager().spill_trigger_bytes()
+            && let Some(run) =
+                flush_sorted_run(&self.schema, &self.order_by, &shared.staged, ctx)?
+        {
+            shared.staged.clear();
+            if let Some(r) = shared.reservation.as_mut() {
+                r.release_all();
+            }
+            shared.spilled_runs.push(run);
+        }
+
+        if !shared.spilled_runs.is_empty() {
+            // Flush any trailing staged batches into one final sorted run.
+            if !shared.staged.is_empty() {
+                let trailing = std::mem::take(&mut shared.staged);
+                if let Some(r) = shared.reservation.as_mut() {
+                    r.release_all();
+                }
+                if let Some(run) =
+                    flush_sorted_run(&self.schema, &self.order_by, &trailing, ctx)?
+                {
+                    shared.spilled_runs.push(run);
+                }
+            }
             if ctx.is_cancelled() {
                 return Err(Error::Cancelled);
             }
-            self.output.seal();
+            if self.order_by.is_empty() {
+                self.output.seal_spilled_runs(shared.spilled_runs);
+                return Ok(());
+            }
+            let max_blk = shared
+                .spilled_runs
+                .iter()
+                .map(|r| r.max_block_bytes())
+                .max()
+                .unwrap_or(64 * 1024);
+            let max_fanin =
+                choose_merge_fanin(ctx.memory_manager().spill_trigger_bytes(), max_blk);
+            let dirs = sort_key_dirs(&self.order_by);
+            let reduced = reduce_sorted_runs(
+                shared.spilled_runs,
+                &self.schema,
+                &dirs,
+                MergeMode::RawSort,
+                max_fanin,
+                ctx.target_batch_size(),
+                ctx.query_id(),
+                ctx.memory_manager(),
+                ctx.spill_manager(),
+                ctx.stats,
+                ctx.cancelled,
+            )?;
+            self.output
+                .seal_sorted_merge(Arc::clone(&self.schema), reduced, 0, None);
             return Ok(());
         }
-        let full = concat_exec_batches(&self.schema, &staged)?;
+
+        // Pure in-memory fast path.
+        let full = concat_exec_batches(&self.schema, &shared.staged)?;
+        shared.staged.clear();
+        if let Some(r) = shared.reservation.as_mut() {
+            r.release_all();
+        }
         if ctx.is_cancelled() {
             return Err(Error::Cancelled);
         }
@@ -271,17 +619,18 @@ impl PipelineSink for SortSink {
         }
         let batches =
             gather_sorted_batches(&full, &self.schema, &indices, ctx.target_batch_size())?;
+        drop(full);
         if ctx.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        self.output.push_batches(batches);
-        self.output.seal();
+        self.output.push_batches_checked(batches, ctx)?;
+        self.output.seal_checked(ctx)?;
         Ok(())
     }
 }
 
 // =========================================================================
-// TopKSink (O(k) Bounded Max-Heap for ORDER BY ... LIMIT k [OFFSET o])
+// TopKSink (O(k) Bounded Max-Heap with External Sort Fallback)
 // =========================================================================
 
 #[derive(Clone, Eq, PartialEq)]
@@ -327,17 +676,32 @@ pub struct TopKLocal {
     /// Set if any sort key returned `ColumnarValue::Dynamic` or changed concrete type across
     /// batches (falls back to full sort over surviving prefix + remaining batches).
     fallback_dynamic: bool,
+    /// Memory reservation tracking retained batches and heap entries.
+    reservation: MemoryReservation,
+    /// When `true`, `k + offset` exceeded the memory budget so this worker switched to external
+    /// sorted-run spilling.
+    spilled_mode: bool,
+    spilled_runs: Vec<Arc<RunFileReader>>,
 }
 
 impl TopKLocal {
-    fn new(_cap: usize, num_keys: usize) -> Self {
+    fn new(_cap: usize, num_keys: usize, reservation: MemoryReservation) -> Self {
         Self {
             batches: Vec::new(),
             retained_rows: 0,
             heap: BinaryHeap::new(),
             observed_types: vec![None; num_keys],
             fallback_dynamic: false,
+            reservation,
+            spilled_mode: false,
+            spilled_runs: Vec::new(),
         }
+    }
+
+    fn estimated_bytes(&self) -> usize {
+        let batch_bytes: usize = self.batches.iter().map(exec_batch_memory_bytes).sum();
+        let heap_bytes = self.heap.len().saturating_mul(48);
+        batch_bytes.saturating_add(heap_bytes)
     }
 
     /// Compact dead rows out of `self.batches` so retained memory stays strictly O(k).
@@ -345,6 +709,7 @@ impl TopKLocal {
         if self.heap.is_empty() {
             self.batches.clear();
             self.retained_rows = 0;
+            self.reservation.release_all();
             return Ok(());
         }
         let entries: Vec<TopKEntry> = self.heap.drain().collect();
@@ -358,6 +723,38 @@ impl TopKLocal {
             entry.row_idx = checked_row_count_u32(new_row, "top-k compact")?;
             self.heap.push(entry);
         }
+        let _ = self.reservation.resize(self.estimated_bytes());
+        Ok(())
+    }
+
+    /// Drain current heap entries into a sorted `.run` file and switch to external sort spilling.
+    fn switch_to_spilled_mode(
+        &mut self,
+        schema: &SchemaRef,
+        order_by: &[SortKeySpec],
+        ctx: &ExecContext<'_>,
+    ) -> Result<()> {
+        if !self.heap.is_empty() {
+            let entries: Vec<TopKEntry> = self.heap.drain().collect();
+            let gathered = gather_entries_into_batch(schema, &self.batches, &entries)?;
+            self.batches.clear();
+            self.retained_rows = 0;
+            self.reservation.release_all();
+            if let Some(run) =
+                flush_sorted_run(schema, order_by, std::slice::from_ref(&gathered), ctx)?
+            {
+                self.spilled_runs.push(run);
+            } else {
+                self.fallback_dynamic = true;
+                self.batches.push(gathered);
+                return Ok(());
+            }
+        } else {
+            self.batches.clear();
+            self.retained_rows = 0;
+            self.reservation.release_all();
+        }
+        self.spilled_mode = true;
         Ok(())
     }
 
@@ -378,22 +775,28 @@ impl TopKLocal {
         Ok(())
     }
 
-    fn into_surviving_batch(self, schema: &SchemaRef) -> Result<Option<ExecBatch>> {
-        if self.fallback_dynamic {
+    fn into_surviving_batch(
+        mut self,
+        schema: &SchemaRef,
+    ) -> Result<(Option<ExecBatch>, Vec<Arc<RunFileReader>>, bool)> {
+        self.reservation.release_all();
+        let runs = std::mem::take(&mut self.spilled_runs);
+        let dyn_flag = self.fallback_dynamic;
+        if self.spilled_mode || self.fallback_dynamic {
             if self.batches.is_empty() {
-                return Ok(None);
+                return Ok((None, runs, dyn_flag));
             }
-            return Ok(Some(concat_exec_batches(schema, &self.batches)?));
+            return Ok((Some(concat_exec_batches(schema, &self.batches)?), runs, dyn_flag));
         }
         if self.heap.is_empty() {
-            return Ok(None);
+            return Ok((None, runs, dyn_flag));
         }
         let entries: Vec<TopKEntry> = self.heap.into_vec();
-        Ok(Some(gather_entries_into_batch(
-            schema,
-            &self.batches,
-            &entries,
-        )?))
+        Ok((
+            Some(gather_entries_into_batch(schema, &self.batches, &entries)?),
+            runs,
+            dyn_flag,
+        ))
     }
 }
 
@@ -455,15 +858,32 @@ fn gather_entries_into_batch(
     full.take(&idx_arr)?.compact_sparse_views()
 }
 
+struct TopKShared {
+    staged: Vec<ExecBatch>,
+    spilled_runs: Vec<Arc<RunFileReader>>,
+    has_dynamic: bool,
+}
+
+impl TopKShared {
+    fn new() -> Self {
+        Self {
+            staged: Vec::new(),
+            spilled_runs: Vec::new(),
+            has_dynamic: false,
+        }
+    }
+}
+
 /// Fused `ORDER BY ... LIMIT k [OFFSET o]` breaker keeping strictly O(k + o) surviving rows
-/// per worker via a bounded binary max-heap.
+/// per worker via a bounded binary max-heap, falling back cleanly to external merge sort if
+/// `k + o` itself exceeds the memory budget.
 pub struct TopKSink {
     schema: SchemaRef,
     order_by: Vec<SortKeySpec>,
     limit: usize,
     offset: usize,
     heap_cap: usize,
-    staged: Mutex<Vec<ExecBatch>>,
+    shared: Mutex<TopKShared>,
     output: Arc<SpoolBuffer>,
 }
 
@@ -486,7 +906,7 @@ impl TopKSink {
             limit,
             offset,
             heap_cap,
-            staged: Mutex::new(Vec::new()),
+            shared: Mutex::new(TopKShared::new()),
             output,
         }
     }
@@ -495,8 +915,12 @@ impl TopKSink {
 impl PipelineSink for TopKSink {
     type LocalState = TopKLocal;
 
-    fn init_local(&self, _ctx: &ExecContext<'_>) -> Result<Self::LocalState> {
-        Ok(TopKLocal::new(self.heap_cap, self.order_by.len()))
+    fn init_local(&self, ctx: &ExecContext<'_>) -> Result<Self::LocalState> {
+        Ok(TopKLocal::new(
+            self.heap_cap,
+            self.order_by.len(),
+            ctx.reserve_memory("topk_local"),
+        ))
     }
 
     fn consume(
@@ -516,6 +940,50 @@ impl PipelineSink for TopKSink {
             return Ok(true);
         }
         let n_u32 = checked_row_count_u32(n, "top-k consume")?;
+
+        // Spilled external-sort mode (when `k + offset` itself exceeded memory budget).
+        if local.spilled_mode {
+            let batch = batch.compact_sparse_views()?;
+            let bytes = exec_batch_memory_bytes(&batch);
+            let flush_thresh = sort_run_flush_threshold(ctx);
+            let must_flush = match local.reservation.try_grow(bytes) {
+                Ok(MemoryPressure::Ok) => {
+                    !local.batches.is_empty() && local.reservation.reserved() >= flush_thresh
+                }
+                Ok(MemoryPressure::ShouldSpill) | Err(_) => true,
+            };
+            if must_flush && !local.batches.is_empty() {
+                let to_flush = std::mem::take(&mut local.batches);
+                local.reservation.release_all();
+                if let Some(run) = flush_sorted_run(&self.schema, &self.order_by, &to_flush, ctx)? {
+                    local.spilled_runs.push(run);
+                } else {
+                    local.fallback_dynamic = true;
+                    local.spilled_mode = false;
+                    local.batches = to_flush;
+                    local.batches.push(batch);
+                    return Ok(true);
+                }
+                if local.reservation.try_grow(bytes).is_err() {
+                    if let Some(run) = flush_sorted_run(
+                        &self.schema,
+                        &self.order_by,
+                        std::slice::from_ref(&batch),
+                        ctx,
+                    )? {
+                        local.spilled_runs.push(run);
+                        return Ok(true);
+                    }
+                    return Err(Error::MemoryLimitExceeded {
+                        requested: bytes,
+                        limit: ctx.memory_manager().limit_bytes(),
+                    });
+                }
+            }
+            local.batches.push(batch);
+            return Ok(true);
+        }
+
         if local.fallback_dynamic || self.heap_cap == usize::MAX {
             local.fallback_dynamic = true;
             local.batches.push(batch.compact_sparse_views()?);
@@ -582,9 +1050,21 @@ impl PipelineSink for TopKSink {
         if accepted_any {
             local.batches.push(batch.compact_sparse_views()?);
             local.retained_rows = local.retained_rows.saturating_add(n);
+            let est = local.estimated_bytes();
+            let flush_thresh = sort_run_flush_threshold(ctx);
             let compact_threshold = self.heap_cap.saturating_mul(4).max(4096);
-            if local.retained_rows > compact_threshold {
+            let mem_pressure = match local.reservation.resize(est) {
+                Ok(MemoryPressure::Ok) => est >= flush_thresh,
+                Ok(MemoryPressure::ShouldSpill) | Err(_) => true,
+            };
+            if local.retained_rows > compact_threshold || mem_pressure {
                 local.compact(&self.schema)?;
+                // If after compacting dead rows, the surviving heap itself still exceeds our
+                // spill threshold, switch to external sort spilling.
+                let after = local.estimated_bytes();
+                if after >= flush_thresh || local.reservation.resize(after).is_err() {
+                    local.switch_to_spilled_mode(&self.schema, &self.order_by, ctx)?;
+                }
             }
         }
 
@@ -593,37 +1073,131 @@ impl PipelineSink for TopKSink {
 
     fn combine(&self, local: Self::LocalState, ctx: &ExecContext<'_>) -> Result<()> {
         if ctx.is_cancelled() {
-            self.staged.lock().unwrap().clear();
+            let mut sh = self.shared.lock().unwrap();
+            sh.staged.clear();
+            sh.spilled_runs.clear();
             return Err(Error::Cancelled);
         }
-        if let Some(surviving) = local.into_surviving_batch(&self.schema)? {
-            if ctx.is_cancelled() {
-                self.staged.lock().unwrap().clear();
-                return Err(Error::Cancelled);
+        let (surviving_opt, runs, is_dyn) = local.into_surviving_batch(&self.schema)?;
+        if ctx.is_cancelled() {
+            let mut sh = self.shared.lock().unwrap();
+            sh.staged.clear();
+            sh.spilled_runs.clear();
+            return Err(Error::Cancelled);
+        }
+        let mut sh = self.shared.lock().unwrap();
+        sh.spilled_runs.extend(runs);
+        if is_dyn {
+            sh.has_dynamic = true;
+        }
+        if let Some(surviving) = surviving_opt {
+            if !sh.spilled_runs.is_empty() && !sh.has_dynamic {
+                if let Some(run) = flush_sorted_run(
+                    &self.schema,
+                    &self.order_by,
+                    std::slice::from_ref(&surviving),
+                    ctx,
+                )? {
+                    sh.spilled_runs.push(run);
+                    return Ok(());
+                }
+                sh.has_dynamic = true;
             }
-            self.staged.lock().unwrap().push(surviving);
+            sh.staged.push(surviving);
         }
         Ok(())
     }
 
     fn finalize(&self, ctx: &ExecContext<'_>) -> Result<()> {
+        let mut sh = {
+            let mut guard = self.shared.lock().unwrap();
+            std::mem::replace(&mut *guard, TopKShared::new())
+        };
         if ctx.is_cancelled() {
-            self.staged.lock().unwrap().clear();
             return Err(Error::Cancelled);
         }
         if self.limit == 0 {
-            self.output.seal();
+            self.output.seal_checked(ctx)?;
             return Ok(());
         }
-        let staged = std::mem::take(&mut *self.staged.lock().unwrap());
-        if staged.is_empty() {
-            if ctx.is_cancelled() {
-                return Err(Error::Cancelled);
+        if sh.staged.is_empty() && sh.spilled_runs.is_empty() {
+            self.output.seal_checked(ctx)?;
+            return Ok(());
+        }
+
+        if !sh.spilled_runs.is_empty() {
+            if !sh.staged.is_empty() {
+                if let Some(run) = flush_sorted_run(&self.schema, &self.order_by, &sh.staged, ctx)? {
+                    sh.spilled_runs.push(run);
+                }
+                sh.staged.clear();
             }
-            self.output.seal();
+            if self.order_by.is_empty() {
+                // Unordered LIMIT/OFFSET over spilled runs: stream via a bounded slice.
+                let mut skipped = 0usize;
+                let mut taken = 0usize;
+                for r in &sh.spilled_runs {
+                    for b in 0..r.block_count() {
+                        if ctx.is_cancelled() {
+                            return Err(Error::Cancelled);
+                        }
+                        if taken >= self.limit {
+                            break;
+                        }
+                        let (mut eb, _) = r.read_block(b)?;
+                        let n = eb.num_rows();
+                        if skipped + n <= self.offset {
+                            skipped += n;
+                            continue;
+                        }
+                        if skipped < self.offset {
+                            let s = self.offset - skipped;
+                            skipped = self.offset;
+                            eb = eb.slice(s, n - s).compact_sparse_views()?;
+                        }
+                        let rem = self.limit - taken;
+                        if eb.num_rows() > rem {
+                            eb = eb.slice(0, rem).compact_sparse_views()?;
+                        }
+                        taken += eb.num_rows();
+                        self.output.push_batch_checked(eb, ctx)?;
+                    }
+                }
+                self.output.seal_checked(ctx)?;
+                return Ok(());
+            }
+            let max_blk = sh
+                .spilled_runs
+                .iter()
+                .map(|r| r.max_block_bytes())
+                .max()
+                .unwrap_or(64 * 1024);
+            let max_fanin =
+                choose_merge_fanin(ctx.memory_manager().spill_trigger_bytes(), max_blk);
+            let dirs = sort_key_dirs(&self.order_by);
+            let reduced = reduce_sorted_runs(
+                sh.spilled_runs,
+                &self.schema,
+                &dirs,
+                MergeMode::RawSort,
+                max_fanin,
+                ctx.target_batch_size(),
+                ctx.query_id(),
+                ctx.memory_manager(),
+                ctx.spill_manager(),
+                ctx.stats,
+                ctx.cancelled,
+            )?;
+            self.output.seal_sorted_merge(
+                Arc::clone(&self.schema),
+                reduced,
+                self.offset,
+                Some(self.limit),
+            );
             return Ok(());
         }
-        let full = concat_exec_batches(&self.schema, &staged)?;
+
+        let full = concat_exec_batches(&self.schema, &sh.staged)?;
         if ctx.is_cancelled() {
             return Err(Error::Cancelled);
         }
@@ -632,7 +1206,7 @@ impl PipelineSink for TopKSink {
             return Err(Error::Cancelled);
         }
         if self.offset >= indices.len() {
-            self.output.seal();
+            self.output.seal_checked(ctx)?;
             return Ok(());
         }
         let end = self.offset.saturating_add(self.limit).min(indices.len());
@@ -642,8 +1216,8 @@ impl PipelineSink for TopKSink {
         if ctx.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        self.output.push_batches(batches);
-        self.output.seal();
+        self.output.push_batches_checked(batches, ctx)?;
+        self.output.seal_checked(ctx)?;
         Ok(())
     }
 }
@@ -823,7 +1397,11 @@ mod tests {
 
     #[test]
     fn topk_local_allocates_heap_lazily() {
-        let local = TopKLocal::new(100_000, 1);
+        let cfg = ExecutionConfig::default();
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let ctx = ExecContext::for_test(&[], &cfg, &stats, &cancelled);
+        let local = TopKLocal::new(100_000, 1, ctx.reserve_memory("test"));
         assert_eq!(local.heap.capacity(), 0);
     }
 
@@ -1323,13 +1901,13 @@ mod tests {
                 sink.combine(local, &cancel_ctx),
                 Err(Error::Cancelled)
             ));
-            assert!(sink.staged.lock().unwrap().is_empty());
+            assert!(sink.shared.lock().unwrap().staged.is_empty());
 
             let mut local2 = sink.init_local(&live_ctx).unwrap();
             sink.consume(batch.clone(), &mut local2, &live_ctx).unwrap();
             sink.combine(local2, &live_ctx).unwrap();
             assert!(matches!(sink.finalize(&cancel_ctx), Err(Error::Cancelled)));
-            assert!(sink.staged.lock().unwrap().is_empty());
+            assert!(sink.shared.lock().unwrap().staged.is_empty());
             assert!(out.batches().is_empty());
 
             let mid_out = Arc::new(SpoolBuffer::new());
@@ -1371,13 +1949,13 @@ mod tests {
                 sink.combine(local, &cancel_ctx),
                 Err(Error::Cancelled)
             ));
-            assert!(sink.staged.lock().unwrap().is_empty());
+            assert!(sink.shared.lock().unwrap().staged.is_empty());
 
             let mut local2 = sink.init_local(&live_ctx).unwrap();
             sink.consume(batch.clone(), &mut local2, &live_ctx).unwrap();
             sink.combine(local2, &live_ctx).unwrap();
             assert!(matches!(sink.finalize(&cancel_ctx), Err(Error::Cancelled)));
-            assert!(sink.staged.lock().unwrap().is_empty());
+            assert!(sink.shared.lock().unwrap().staged.is_empty());
             assert!(out.batches().is_empty());
 
             let mid_out = Arc::new(SpoolBuffer::new());

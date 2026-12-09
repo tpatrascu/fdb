@@ -63,10 +63,138 @@ use crate::types::{
 pub const BLOCK_MAGIC: [u8; 4] = *b"FDBB";
 pub const BLOCK_HEADER_LEN: usize = 24;
 pub const FLAG_HAS_WEIGHTS: u32 = 1 << 0;
-/// Reserved for the Phase 4B/5 key section. No encoder sets it and no decoder can parse the
-/// section it advertises, so `decode_exec_batch*` **rejects** it: accepting it would silently
-/// decode a future `.run` block as keyless, dropping its keys without a word (F-039).
+/// Present in `.run` / `.spine` blocks carrying packed order-preserving encoded sort keys.
+///
+/// `decode_exec_batch*` (CDC path) intentionally rejects this flag so a `.run` block can never be
+/// silently decoded as keyless inside `.clog` / `wal.log`; `.run` / `.spine` readers call
+/// `decode_keyed_exec_batch`.
 pub const FLAG_HAS_KEYS: u32 = 1 << 1;
+
+/// Contiguous packed order-preserving encoded keys for a batch of `N` rows.
+///
+/// Row `i`'s key slice is `&bytes[offsets[i] as usize .. offsets[i + 1] as usize]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EncodedKeys {
+    pub offsets: Vec<u32>,
+    pub bytes: Vec<u8>,
+}
+
+impl Default for EncodedKeys {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl EncodedKeys {
+    #[inline]
+    pub fn new() -> Self {
+        Self {
+            offsets: vec![0],
+            bytes: Vec::new(),
+        }
+    }
+
+    pub fn with_capacity(rows: usize, byte_cap: usize) -> Self {
+        let mut offsets = Vec::with_capacity(rows.saturating_add(1));
+        offsets.push(0);
+        Self {
+            offsets,
+            bytes: Vec::with_capacity(byte_cap),
+        }
+    }
+
+    /// Pack per-row `Vec<u8>` keys into flat contiguous storage.
+    pub fn from_row_keys(row_keys: &[Vec<u8>]) -> Result<Self> {
+        let total_bytes: usize = row_keys.iter().map(Vec::len).sum();
+        if total_bytes > u32::MAX as usize {
+            return Err(Error::Unsupported(
+                "ColumnarBlock encoded keys exceed u32::MAX bytes".into(),
+            ));
+        }
+        let mut out = Self::with_capacity(row_keys.len(), total_bytes);
+        for k in row_keys {
+            out.push_key(k)?;
+        }
+        Ok(out)
+    }
+
+    /// Append one row's encoded key bytes.
+    #[inline]
+    pub fn push_key(&mut self, key: &[u8]) -> Result<()> {
+        let next_len = self
+            .bytes
+            .len()
+            .checked_add(key.len())
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| {
+                Error::Unsupported("ColumnarBlock encoded keys exceed u32::MAX bytes".into())
+            })?;
+        self.bytes.extend_from_slice(key);
+        self.offsets.push(next_len);
+        Ok(())
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.offsets.len().saturating_sub(1)
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    pub fn key_at(&self, row: usize) -> &[u8] {
+        let start = self.offsets[row] as usize;
+        let end = self.offsets[row + 1] as usize;
+        &self.bytes[start..end]
+    }
+
+    /// Approximate heap memory consumed by this key buffer.
+    #[inline]
+    pub fn memory_bytes(&self) -> usize {
+        self.offsets.capacity().saturating_mul(4)
+            .saturating_add(self.bytes.capacity())
+    }
+
+    /// Gather keys at `indices` into a fresh packed `EncodedKeys`.
+    pub fn take(&self, indices: &[u32]) -> Result<Self> {
+        let mut total = 0usize;
+        for &idx in indices {
+            let i = idx as usize;
+            total = total.saturating_add((self.offsets[i + 1] - self.offsets[i]) as usize);
+        }
+        if total > u32::MAX as usize {
+            return Err(Error::Unsupported(
+                "ColumnarBlock encoded keys exceed u32::MAX bytes".into(),
+            ));
+        }
+        let mut out = Self::with_capacity(indices.len(), total);
+        for &idx in indices {
+            out.push_key(self.key_at(idx as usize))?;
+        }
+        Ok(out)
+    }
+
+    /// Slice rows `[offset .. offset + len)` into a fresh packed `EncodedKeys`.
+    pub fn slice(&self, offset: usize, len: usize) -> Self {
+        if len == 0 {
+            return Self::new();
+        }
+        let byte_start = self.offsets[offset] as usize;
+        let byte_end = self.offsets[offset + len] as usize;
+        let base = self.offsets[offset];
+        let mut offsets = Vec::with_capacity(len + 1);
+        for &off in &self.offsets[offset..=offset + len] {
+            offsets.push(off - base);
+        }
+        Self {
+            offsets,
+            bytes: self.bytes[byte_start..byte_end].to_vec(),
+        }
+    }
+}
 
 /// Length of the header region the CRC covers: everything after the magic (`row_count`,
 /// `col_count`, `flags`, `payload_len`) up to but not including the checksum field itself.
@@ -151,8 +279,18 @@ fn decode_null_buffer(bytes: &[u8], row_count: usize) -> NullBuffer {
     NullBuffer::new(decode_boolean_buffer(bytes, row_count))
 }
 
-/// Encode an `ExecBatch` into a checksummed `ColumnarBlock`.
+/// Encode an `ExecBatch` (without encoded sort keys) into a checksummed `ColumnarBlock`.
 pub fn encode_exec_batch(batch: &ExecBatch, out: &mut Vec<u8>) -> Result<()> {
+    encode_keyed_exec_batch(batch, None, out)
+}
+
+/// Encode an `ExecBatch` with optional packed order-preserving sort keys (`FLAG_HAS_KEYS`)
+/// into a checksummed `ColumnarBlock`.
+pub fn encode_keyed_exec_batch(
+    batch: &ExecBatch,
+    keys: Option<&EncodedKeys>,
+    out: &mut Vec<u8>,
+) -> Result<()> {
     let row_count = batch.num_rows();
     let col_count = batch.num_columns();
     let row_count_u32 = u32::try_from(row_count)
@@ -174,6 +312,22 @@ pub fn encode_exec_batch(batch: &ExecBatch, out: &mut Vec<u8>) -> Result<()> {
             ));
         }
         flags |= FLAG_HAS_WEIGHTS;
+    }
+    if let Some(k) = keys {
+        if k.len() != row_count {
+            return Err(Error::InvalidSchema(format!(
+                "EncodedKeys length {} != row_count {row_count}",
+                k.len()
+            )));
+        }
+        if k.offsets.first().copied() != Some(0)
+            || k.offsets.last().copied() as Option<u32> != u32::try_from(k.bytes.len()).ok()
+        {
+            return Err(Error::InvalidSchema(
+                "EncodedKeys offsets do not match packed byte buffer".into(),
+            ));
+        }
+        flags |= FLAG_HAS_KEYS;
     }
 
     let schema = batch.batch.schema_ref();
@@ -199,6 +353,13 @@ pub fn encode_exec_batch(batch: &ExecBatch, out: &mut Vec<u8>) -> Result<()> {
     }
     payload.extend_from_slice(&nullable_bits);
     payload.extend_from_slice(&has_nulls_bits);
+
+    if let Some(k) = keys {
+        for &off in &k.offsets {
+            payload.extend_from_slice(&off.to_le_bytes());
+        }
+        payload.extend_from_slice(&k.bytes);
+    }
 
     for (i, &dt) in col_types.iter().enumerate() {
         let col = batch.batch.column(i);
@@ -355,33 +516,41 @@ pub fn encode_exec_batch(batch: &ExecBatch, out: &mut Vec<u8>) -> Result<()> {
     Ok(())
 }
 
-/// Decode a `ColumnarBlock` into an `ExecBatch`.
+/// Decode a keyless `ColumnarBlock` into an `ExecBatch`.
 ///
-/// If `expected_schema` is `Some`, validates that the encoded column count and types match
-/// `expected_schema` and uses its field names/nullability.
-/// If `expected_schema` is `None`, synthesizes column names (`c0`, `c1`, ...) from the
-/// self-describing block header.
+/// Rejects `FLAG_HAS_KEYS` so CDC readers never silently drop keys from a `.run`/`.spine` block.
 pub fn decode_exec_batch(
     input: &mut &[u8],
     expected_schema: Option<&SchemaRef>,
 ) -> Result<ExecBatch> {
-    decode_exec_batch_inner(input, expected_schema, None)
+    let (batch, _keys) = decode_exec_batch_inner(input, expected_schema, None, false)?;
+    Ok(batch)
 }
 
-/// Decode a `ColumnarBlock` using optional positional column names (falling back to `c{i}`
+/// Decode a keyless `ColumnarBlock` using optional positional column names (falling back to `c{i}`
 /// if a column name is unavailable, e.g. after `DROP TABLE`).
 pub fn decode_exec_batch_with_names(
     input: &mut &[u8],
     col_names: Option<&[String]>,
 ) -> Result<ExecBatch> {
-    decode_exec_batch_inner(input, None, col_names)
+    let (batch, _keys) = decode_exec_batch_inner(input, None, col_names, false)?;
+    Ok(batch)
+}
+
+/// Decode a `ColumnarBlock` (keyed or keyless) used by `.run` and `.spine` run files.
+pub fn decode_keyed_exec_batch(
+    input: &mut &[u8],
+    expected_schema: Option<&SchemaRef>,
+) -> Result<(ExecBatch, Option<EncodedKeys>)> {
+    decode_exec_batch_inner(input, expected_schema, None, true)
 }
 
 fn decode_exec_batch_inner(
     input: &mut &[u8],
     expected_schema: Option<&SchemaRef>,
     col_names: Option<&[String]>,
-) -> Result<ExecBatch> {
+    allow_keys: bool,
+) -> Result<(ExecBatch, Option<EncodedKeys>)> {
     let magic = read_slice(input, 4)?;
     if magic != BLOCK_MAGIC {
         return Err(Error::InvalidSchema(format!(
@@ -413,22 +582,14 @@ fn decode_exec_batch_inner(
             "unknown ColumnarBlock flags: 0x{unknown_flags:x}"
         )));
     }
-    // `FLAG_HAS_KEYS` is a *known* bit with no implementation: the key section it advertises is
-    // reserved for Phase 4B/5. Accepting it would decode the block as keyless and silently drop
-    // the keys, so refuse until the section exists (F-039).
-    if (flags & FLAG_HAS_KEYS) != 0 {
+    let has_keys = (flags & FLAG_HAS_KEYS) != 0;
+    if has_keys && !allow_keys {
         return Err(Error::InvalidSchema(
-            "ColumnarBlock sets the reserved FLAG_HAS_KEYS bit, but no key section decoder \
-             exists yet; refusing rather than decoding it as keyless"
-                .into(),
+            "ColumnarBlock sets FLAG_HAS_KEYS, which is disallowed in keyless CDC frames".into(),
         ));
     }
 
     // Bound the untrusted counts against the payload before reserving anything sized by them.
-    // `col_count` costs at least its one-byte type tag per column in the payload below, so a
-    // count exceeding the whole payload cannot be honoured. This one check covers `col_types`,
-    // `fields` and `arrays`; the fixed-width column paths are already bounded by the
-    // `read_slice` that precedes each of their `Vec::with_capacity(row_count)` calls.
     if col_count > payload_slice.len() {
         return Err(Error::InvalidSchema(format!(
             "ColumnarBlock col_count {col_count} exceeds the {}-byte payload",
@@ -446,6 +607,18 @@ fn decode_exec_batch_inner(
     let col_mask_bytes = bit_bytes(col_count);
     let nullable_bits = read_slice(&mut cur, col_mask_bytes)?;
     let has_nulls_bits = read_slice(&mut cur, col_mask_bytes)?;
+
+    let decoded_keys = if has_keys {
+        let key_offsets = read_offsets(&mut cur, row_count)?;
+        let total_key_bytes = *key_offsets.last().unwrap() as usize;
+        let key_bytes = read_slice(&mut cur, total_key_bytes)?.to_vec();
+        Some(EncodedKeys {
+            offsets: key_offsets,
+            bytes: key_bytes,
+        })
+    } else {
+        None
+    };
 
     let schema = if let Some(exp) = expected_schema {
         if exp.fields().len() != col_count {
@@ -648,10 +821,11 @@ fn decode_exec_batch_inner(
         let options = RecordBatchOptions::new().with_row_count(Some(row_count));
         RecordBatch::try_new_with_options(schema, arrays, &options)?
     };
-    match weights {
-        Some(w) => ExecBatch::with_weights(rb, w),
-        None => Ok(ExecBatch::new(rb)),
-    }
+    let batch = match weights {
+        Some(w) => ExecBatch::with_weights(rb, w)?,
+        None => ExecBatch::new(rb),
+    };
+    Ok((batch, decoded_keys))
 }
 
 fn read_offsets(input: &mut &[u8], row_count: usize) -> Result<Vec<u32>> {

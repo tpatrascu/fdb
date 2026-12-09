@@ -10,6 +10,10 @@ use arrow_schema::SchemaRef;
 use crate::error::{Error, Result};
 use crate::exec::batch::{ExecBatch, zero_col_record_batch};
 use crate::exec::pipeline::{ExecContext, PipelineSink, PipelineSource, VectorizedOp};
+use crate::exec::spill::{
+    MemoryPressure, MemoryReservation, MergeCursor, MergeMode, MergeRunSource, RunFileReader,
+    RunFileWriter, RunWriteOptions, exec_batch_memory_bytes,
+};
 use crate::exec::vec_expr::VecExpr;
 use crate::types::DataType;
 
@@ -17,11 +21,51 @@ use crate::types::DataType;
 // SpoolBuffer, CteSpoolSink & SpoolSource
 // =========================================================================
 
-/// Immutable-once-finalized batch buffer shared between a `CteSpoolSink` producer and
-/// one or more `SpoolSource` consumers (O(1) Arrow `Arc` refcount sharing, zero data copy).
+struct SpoolStaging {
+    batches: Vec<ExecBatch>,
+    reservation: Option<MemoryReservation>,
+    writer: Option<RunFileWriter>,
+}
+
+impl SpoolStaging {
+    fn new() -> Self {
+        Self {
+            batches: Vec::new(),
+            reservation: None,
+            writer: None,
+        }
+    }
+}
+
+enum SealedSpool {
+    /// Small / in-memory fast path: zero disk I/O, O(1) Arc batch cloning.
+    InMemory {
+        batches: Vec<ExecBatch>,
+        _reservation: Option<MemoryReservation>,
+    },
+    /// Sequential on-disk `.run` file(s) readable lock-free via `pread`.
+    SpilledRuns {
+        runs: Vec<Arc<RunFileReader>>,
+        total_blocks: usize,
+    },
+    /// Lazy k-way sorted merge over on-disk sorted `.run` files (used by external `Sort`/`TopK`).
+    SortedMerge {
+        schema: SchemaRef,
+        runs: Vec<Arc<RunFileReader>>,
+        offset: usize,
+        limit: Option<usize>,
+    },
+}
+
+/// Immutable-once-finalized batch buffer shared between a breaker sink (`CteSpoolSink`,
+/// `SortSink`, `TopKSink`, `HashAggregateSink`, `DistinctSink`, `WindowSink`) and one or more
+/// `SpoolSource` consumers.
+///
+/// Stays zero-copy in RAM when within memory budget and transparently spills to ephemeral `.run`
+/// files (or streams lazily via `MergeCursor`) under memory pressure.
 pub struct SpoolBuffer {
-    staged: Mutex<Vec<ExecBatch>>,
-    finalized: OnceLock<Vec<ExecBatch>>,
+    staged: Mutex<SpoolStaging>,
+    finalized: OnceLock<SealedSpool>,
 }
 
 impl Default for SpoolBuffer {
@@ -33,27 +77,188 @@ impl Default for SpoolBuffer {
 impl SpoolBuffer {
     pub fn new() -> Self {
         Self {
-            staged: Mutex::new(Vec::new()),
+            staged: Mutex::new(SpoolStaging::new()),
             finalized: OnceLock::new(),
         }
     }
 
+    /// Push in-memory batches without spill checking (retained for unit tests / small fast paths).
     pub fn push_batches(&self, batches: Vec<ExecBatch>) {
         if batches.is_empty() {
             return;
         }
-        self.staged.lock().unwrap().extend(batches);
+        self.staged.lock().unwrap().batches.extend(batches);
     }
 
+    /// Seal staged in-memory batches without spill checking.
     pub fn seal(&self) {
-        let batches = std::mem::take(&mut *self.staged.lock().unwrap());
-        let _ = self.finalized.set(batches);
+        let mut st = self.staged.lock().unwrap();
+        let batches = std::mem::take(&mut st.batches);
+        let res = st.reservation.take();
+        let _ = self.finalized.set(SealedSpool::InMemory {
+            batches,
+            _reservation: res,
+        });
     }
 
+    /// Push one batch under `ctx`'s memory budget, spilling staged batches to an ephemeral `.run`
+    /// file if memory reaches `spill_trigger_bytes` or `limit_bytes`.
+    pub fn push_batch_checked(&self, batch: ExecBatch, ctx: &ExecContext<'_>) -> Result<()> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let batch = batch.compact_sparse_views()?;
+        let mut st = self.staged.lock().unwrap();
+
+        if let Some(writer) = &mut st.writer {
+            return writer.append_block(&batch, None, Some(ctx.stats));
+        }
+
+        let bytes = exec_batch_memory_bytes(&batch);
+        let res = st
+            .reservation
+            .get_or_insert_with(|| ctx.reserve_memory("spool_buffer"));
+        let need_spill = match res.try_grow(bytes) {
+            Ok(MemoryPressure::Ok) => false,
+            Ok(MemoryPressure::ShouldSpill) | Err(_) => true,
+        };
+
+        if !need_spill {
+            st.batches.push(batch);
+            return Ok(());
+        }
+
+        // Spill all buffered in-memory batches plus `batch` to a sequential `.run` file.
+        let opts = RunWriteOptions::unsorted(batch.weights.is_some());
+        let mut writer = RunFileWriter::create_spill(
+            ctx.spill_manager(),
+            ctx.query_id(),
+            batch.schema(),
+            opts,
+            ctx.stats,
+        )?;
+        for existing in st.batches.drain(..) {
+            writer.append_block(&existing, None, Some(ctx.stats))?;
+        }
+        writer.append_block(&batch, None, Some(ctx.stats))?;
+        if let Some(res) = st.reservation.as_mut() {
+            res.release_all();
+        }
+        st.writer = Some(writer);
+        Ok(())
+    }
+
+    /// Push a slice of batches under `ctx`'s memory budget.
+    pub fn push_batches_checked(&self, batches: Vec<ExecBatch>, ctx: &ExecContext<'_>) -> Result<()> {
+        for b in batches {
+            self.push_batch_checked(b, ctx)?;
+        }
+        Ok(())
+    }
+
+    /// Finalize staged batches (finishing any open spill writer into `SpilledRuns`).
+    pub fn seal_checked(&self, ctx: &ExecContext<'_>) -> Result<()> {
+        let mut st = self.staged.lock().unwrap();
+        if let Some(writer) = st.writer.take() {
+            st.batches.clear();
+            st.reservation.take();
+            let reader = writer.finish(Some(ctx.stats))?;
+            let (runs, total_blocks) = if reader.row_count() > 0 {
+                let b = reader.block_count();
+                (vec![reader], b)
+            } else {
+                (Vec::new(), 0)
+            };
+            let _ = self.finalized.set(SealedSpool::SpilledRuns {
+                runs,
+                total_blocks,
+            });
+            return Ok(());
+        }
+        let batches = std::mem::take(&mut st.batches);
+        let res = st.reservation.take();
+        let _ = self.finalized.set(SealedSpool::InMemory {
+            batches,
+            _reservation: res,
+        });
+        Ok(())
+    }
+
+    /// Seal this spool directly over pre-written immutable `.run` files.
+    pub fn seal_spilled_runs(&self, runs: Vec<Arc<RunFileReader>>) {
+        {
+            let mut st = self.staged.lock().unwrap();
+            st.batches.clear();
+            st.writer = None;
+            st.reservation.take();
+        }
+        let runs: Vec<Arc<RunFileReader>> =
+            runs.into_iter().filter(|r| r.row_count() > 0).collect();
+        let total_blocks: usize = runs.iter().map(|r| r.block_count()).sum();
+        let _ = self.finalized.set(SealedSpool::SpilledRuns {
+            runs,
+            total_blocks,
+        });
+    }
+
+    /// Seal this spool as a lazy k-way sorted merge over sorted `.run` files.
+    pub fn seal_sorted_merge(
+        &self,
+        schema: SchemaRef,
+        runs: Vec<Arc<RunFileReader>>,
+        offset: usize,
+        limit: Option<usize>,
+    ) {
+        {
+            let mut st = self.staged.lock().unwrap();
+            st.batches.clear();
+            st.writer = None;
+            st.reservation.take();
+        }
+        let runs: Vec<Arc<RunFileReader>> =
+            runs.into_iter().filter(|r| r.row_count() > 0).collect();
+        let _ = self.finalized.set(SealedSpool::SortedMerge {
+            schema,
+            runs,
+            offset,
+            limit,
+        });
+    }
+
+    /// Whether this sealed spool is backed by on-disk `.run` spill file(s).
+    #[inline]
+    pub fn is_spilled(&self) -> bool {
+        matches!(
+            self.finalized.get(),
+            Some(SealedSpool::SpilledRuns { .. } | SealedSpool::SortedMerge { .. })
+        )
+    }
+
+    /// Borrow in-memory batches if this spool stayed in RAM (empty slice if spilled or unsealed).
     #[inline]
     pub fn batches(&self) -> &[ExecBatch] {
-        self.finalized.get().map_or(&[], Vec::as_slice)
+        match self.finalized.get() {
+            Some(SealedSpool::InMemory { batches, .. }) => batches.as_slice(),
+            _ => &[],
+        }
     }
+
+    /// Materialize all batches from this spool regardless of whether it is in-memory or spilled.
+    #[cfg(test)]
+    pub(crate) fn collect_all(self: &Arc<Self>, ctx: &ExecContext<'_>) -> Result<Vec<ExecBatch>> {
+        let src = SpoolSource::new_ordered(Arc::clone(self));
+        let mut local = src.init_local(ctx)?;
+        let mut out = Vec::new();
+        while let Some(b) = src.next_batch(&mut local, ctx)? {
+            out.push(b);
+        }
+        Ok(out)
+    }
+}
+
+pub struct CteSpoolLocal {
+    batches: Vec<ExecBatch>,
+    reservation: MemoryReservation,
 }
 
 /// Pipeline breaker materializing a shared CTE / decorrelation domain into a [`SpoolBuffer`].
@@ -68,36 +273,68 @@ impl CteSpoolSink {
 }
 
 impl PipelineSink for CteSpoolSink {
-    type LocalState = Vec<ExecBatch>;
+    type LocalState = CteSpoolLocal;
 
-    fn init_local(&self, _ctx: &ExecContext<'_>) -> Result<Self::LocalState> {
-        Ok(Vec::new())
+    fn init_local(&self, ctx: &ExecContext<'_>) -> Result<Self::LocalState> {
+        Ok(CteSpoolLocal {
+            batches: Vec::new(),
+            reservation: ctx.reserve_memory("cte_spool_local"),
+        })
     }
 
     fn consume(
         &self,
         batch: ExecBatch,
         local: &mut Self::LocalState,
-        _ctx: &ExecContext<'_>,
+        ctx: &ExecContext<'_>,
     ) -> Result<bool> {
-        if !batch.is_empty() {
-            local.push(batch.compact_sparse_views()?);
+        if ctx.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        if batch.is_empty() {
+            return Ok(true);
+        }
+        let batch = batch.compact_sparse_views()?;
+        let bytes = exec_batch_memory_bytes(&batch);
+        match local.reservation.try_grow(bytes) {
+            Ok(MemoryPressure::Ok) => {
+                local.batches.push(batch);
+            }
+            Ok(MemoryPressure::ShouldSpill) | Err(_) => {
+                let staged = std::mem::take(&mut local.batches);
+                local.reservation.release_all();
+                self.buffer.push_batches_checked(staged, ctx)?;
+                self.buffer.push_batch_checked(batch, ctx)?;
+            }
         }
         Ok(true)
     }
 
-    fn combine(&self, local: Self::LocalState, _ctx: &ExecContext<'_>) -> Result<()> {
-        self.buffer.push_batches(local);
-        Ok(())
+    fn combine(&self, mut local: Self::LocalState, ctx: &ExecContext<'_>) -> Result<()> {
+        let batches = std::mem::take(&mut local.batches);
+        local.reservation.release_all();
+        if batches.is_empty() {
+            return Ok(());
+        }
+        self.buffer.push_batches_checked(batches, ctx)
     }
 
-    fn finalize(&self, _ctx: &ExecContext<'_>) -> Result<()> {
-        self.buffer.seal();
-        Ok(())
+    fn finalize(&self, ctx: &ExecContext<'_>) -> Result<()> {
+        self.buffer.seal_checked(ctx)
     }
 }
 
-/// Lock-free parallel-capable reader over a finalized [`SpoolBuffer`] (or any `Vec<ExecBatch>`).
+pub enum SpoolSourceLocal {
+    Direct,
+    SortedMerge {
+        cursor: Option<MergeCursor>,
+        skip_remaining: usize,
+        take_remaining: Option<usize>,
+    },
+}
+
+/// Lock-free parallel-capable reader over a finalized [`SpoolBuffer`] (in-memory, spilled `.run`
+/// files via `pread`, or lazy k-way `MergeCursor`).
 pub struct SpoolSource {
     buffer: Arc<SpoolBuffer>,
     next_idx: AtomicUsize,
@@ -132,30 +369,151 @@ impl SpoolSource {
 }
 
 impl PipelineSource for SpoolSource {
-    type LocalState = ();
+    type LocalState = SpoolSourceLocal;
 
-    fn init_local(&self, _ctx: &ExecContext<'_>) -> Result<()> {
-        Ok(())
+    fn init_local(&self, ctx: &ExecContext<'_>) -> Result<Self::LocalState> {
+        match self.buffer.finalized.get() {
+            Some(SealedSpool::SortedMerge {
+                schema,
+                runs,
+                offset,
+                limit,
+            }) => {
+                if runs.is_empty() || *limit == Some(0) {
+                    return Ok(SpoolSourceLocal::SortedMerge {
+                        cursor: None,
+                        skip_remaining: 0,
+                        take_remaining: Some(0),
+                    });
+                }
+                let sources = runs
+                    .iter()
+                    .map(|r| MergeRunSource::OnDisk(Arc::clone(r)))
+                    .collect();
+                let cursor = MergeCursor::new(
+                    Arc::clone(schema),
+                    sources,
+                    MergeMode::RawSort,
+                    ctx.target_batch_size(),
+                    ctx.reserve_memory("spool_sorted_merge"),
+                )?;
+                Ok(SpoolSourceLocal::SortedMerge {
+                    cursor: Some(cursor),
+                    skip_remaining: *offset,
+                    take_remaining: *limit,
+                })
+            }
+            _ => Ok(SpoolSourceLocal::Direct),
+        }
     }
 
-    fn next_batch(&self, _local: &mut (), _ctx: &ExecContext<'_>) -> Result<Option<ExecBatch>> {
-        let idx = self.next_idx.fetch_add(1, Ordering::Relaxed);
-        Ok(self.buffer.batches().get(idx).cloned())
+    fn next_batch(
+        &self,
+        local: &mut Self::LocalState,
+        ctx: &ExecContext<'_>,
+    ) -> Result<Option<ExecBatch>> {
+        if ctx.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        match (self.buffer.finalized.get(), local) {
+            (None, _) => Ok(None),
+            (Some(SealedSpool::InMemory { batches, .. }), _) => {
+                let idx = self.next_idx.fetch_add(1, Ordering::Relaxed);
+                Ok(batches.get(idx).cloned())
+            }
+            (
+                Some(SealedSpool::SpilledRuns {
+                    runs,
+                    total_blocks,
+                }),
+                _,
+            ) => {
+                let mut flat = self.next_idx.fetch_add(1, Ordering::Relaxed);
+                if flat >= *total_blocks {
+                    return Ok(None);
+                }
+                for r in runs {
+                    let bc = r.block_count();
+                    if flat < bc {
+                        let (batch, _) = r.read_block(flat)?;
+                        return Ok(Some(batch));
+                    }
+                    flat -= bc;
+                }
+                Ok(None)
+            }
+            (
+                Some(SealedSpool::SortedMerge { .. }),
+                SpoolSourceLocal::SortedMerge {
+                    cursor,
+                    skip_remaining,
+                    take_remaining,
+                },
+            ) => {
+                if *take_remaining == Some(0) {
+                    *cursor = None;
+                    return Ok(None);
+                }
+                let Some(cur) = cursor.as_mut() else {
+                    return Ok(None);
+                };
+                loop {
+                    let Some((mut batch, _)) = cur.next_batch(ctx.cancelled)? else {
+                        *cursor = None;
+                        return Ok(None);
+                    };
+                    let n = batch.num_rows();
+                    if *skip_remaining >= n {
+                        *skip_remaining -= n;
+                        continue;
+                    }
+                    if *skip_remaining > 0 {
+                        let skip = *skip_remaining;
+                        *skip_remaining = 0;
+                        batch = batch.slice(skip, n - skip).compact_sparse_views()?;
+                    }
+                    if let Some(rem) = take_remaining.as_mut() {
+                        if *rem == 0 {
+                            *cursor = None;
+                            return Ok(None);
+                        }
+                        if batch.num_rows() > *rem {
+                            let take = *rem;
+                            *rem = 0;
+                            batch = batch.slice(0, take).compact_sparse_views()?;
+                            *cursor = None;
+                        } else {
+                            *rem -= batch.num_rows();
+                            if *rem == 0 {
+                                *cursor = None;
+                            }
+                        }
+                    }
+                    return Ok(Some(batch));
+                }
+            }
+            _ => Ok(None),
+        }
     }
 
     fn max_parallelism(&self, ctx: &ExecContext<'_>) -> usize {
         if self.ordered {
             return 1;
         }
-        let batches = self.buffer.batches();
-        if batches.len() <= 1 {
-            return 1;
+        match self.buffer.finalized.get() {
+            Some(SealedSpool::InMemory { batches, .. }) => {
+                if batches.len() <= 1 {
+                    return 1;
+                }
+                let total_rows: usize = batches.iter().map(ExecBatch::num_rows).sum();
+                if total_rows < ctx.target_batch_size().saturating_mul(2) {
+                    return 1;
+                }
+                batches.len()
+            }
+            Some(SealedSpool::SpilledRuns { total_blocks, .. }) => (*total_blocks).max(1),
+            Some(SealedSpool::SortedMerge { .. }) | None => 1,
         }
-        let total_rows: usize = batches.iter().map(ExecBatch::num_rows).sum();
-        if total_rows < ctx.target_batch_size().saturating_mul(2) {
-            return 1;
-        }
-        batches.len()
     }
 }
 
@@ -1015,5 +1373,59 @@ mod tests {
 
         let values = collected_int_values(&buffer);
         assert_eq!(values, (10..510).collect::<Vec<i64>>());
+    }
+
+    #[test]
+    fn cte_spool_spills_under_tight_memory_and_cleans_up_on_drop() {
+        let cfg = ExecutionConfig {
+            memory_limit_bytes: 32 * 1024,
+            spill_trigger_ratio: 0.5,
+            worker_threads: 2,
+            target_batch_size: 256,
+            ..ExecutionConfig::default()
+        };
+        let mem = Arc::new(crate::exec::spill::MemoryManager::from_config(&cfg));
+        let spill = Arc::new(crate::exec::spill::SpillManager::ephemeral());
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let ctx = ExecContext::for_test_with_spill(
+            &[],
+            &cfg,
+            &stats,
+            &cancelled,
+            Arc::clone(&mem),
+            Arc::clone(&spill),
+        );
+
+        let batches = int_spool(40, 512);
+        {
+            let spool_buf = Arc::new(SpoolBuffer::new());
+            let pipe = Pipeline::new(
+                "cte_spill",
+                BoxedSource::new(SpoolSource::from_batches(batches)),
+                vec![],
+                BoxedSink::new(CteSpoolSink::new(Arc::clone(&spool_buf))),
+            );
+            execute_pipeline(&pipe, &ctx).unwrap();
+            assert!(spool_buf.is_spilled(), "expected CTE spool to spill to disk");
+            assert!(stats.snapshot().bytes_spilled > 0);
+            assert!(stats.snapshot().spill_files_created >= 1);
+
+            let collected = spool_buf.collect_all(&ctx).unwrap();
+            let mut vals = Vec::new();
+            for b in collected {
+                let a = b
+                    .batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap();
+                vals.extend(a.values().iter().copied());
+            }
+            vals.sort_unstable();
+            assert_eq!(vals, (0..(40 * 512) as i64).collect::<Vec<_>>());
+        }
+        assert_eq!(mem.used_bytes(), 0);
+        assert_eq!(spill.active_file_count(), 0);
     }
 }

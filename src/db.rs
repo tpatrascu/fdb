@@ -31,8 +31,9 @@ use crate::dbsp::view::{
 use crate::dbsp::zset::ArrowZSetBatch;
 use crate::error::{Error, Result};
 use crate::exec::{
-    ArrowPaxBatch, ColumnPredicate, ExecutionConfig, OwnedPaxCursor, PaxCursorTable,
-    PaxRangeCursor, scan_arrow_batches_streaming_with_sweeper, scan_arrow_batches_with_sweeper,
+    ArrowPaxBatch, ColumnPredicate, ExecutionConfig, MemoryManager, OwnedPaxCursor, PaxCursorTable,
+    PaxRangeCursor, SpillManager, scan_arrow_batches_streaming_with_sweeper,
+    scan_arrow_batches_with_sweeper,
 };
 use crate::index::key::{
     decode_entry_row_id, encode_index_entry, encode_key_prefix, encode_row_index_entry,
@@ -153,6 +154,8 @@ pub struct Database {
     wal: Arc<WalManager>,
     cdc: Arc<CdcLog>,
     bp: Arc<BufferPool>,
+    memory_mgr: Arc<MemoryManager>,
+    spill_mgr: Arc<SpillManager>,
     txn_mgr: Arc<TxnManager>,
     catalog: RwLock<CatalogState>,
     catalog_persist_lock: Mutex<()>,
@@ -253,6 +256,14 @@ impl Database {
             .truncate(false)
             .open(dir.join("fdb.lock"))?;
         acquire_directory_lock(&directory_lock)?;
+
+        let memory_mgr = Arc::new(MemoryManager::from_config(&config.exec));
+        let spill_dir = config
+            .exec
+            .spill_dir
+            .clone()
+            .unwrap_or_else(|| dir.join("tmp_spill"));
+        let spill_mgr = Arc::new(SpillManager::open(spill_dir, true)?);
 
         let data_path = dir.join("data.pax");
         let wal_path = dir.join("wal.log");
@@ -464,6 +475,8 @@ impl Database {
             wal,
             cdc,
             bp,
+            memory_mgr,
+            spill_mgr,
             txn_mgr,
             catalog: RwLock::new(CatalogState {
                 next_table_id: max_tid.max(1),
@@ -505,6 +518,14 @@ impl Database {
 
     pub fn config(&self) -> &DbConfig {
         &self.config
+    }
+
+    pub fn memory_manager(&self) -> &Arc<MemoryManager> {
+        &self.memory_mgr
+    }
+
+    pub fn spill_manager(&self) -> &Arc<SpillManager> {
+        &self.spill_mgr
     }
 
     pub fn last_recovery(&self) -> Option<&RecoveryResult> {
