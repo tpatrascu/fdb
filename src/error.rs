@@ -12,6 +12,9 @@ pub enum Error {
     Arrow(arrow_schema::ArrowError),
     InvalidConfig(String),
     CorruptPage { page_id: PageId, reason: String },
+    /// The file was written by a build using a different on-disk format identity (file magic).
+    /// `format_version` numbers were reused across incompatible layouts; identity fails closed.
+    UnsupportedFileFormat { found: [u8; 8], expected: &'static [u8; 8] },
     /// The database file was written by a build using a different on-disk format version.
     /// `fdb` has no in-place migration: both directions are rejected deliberately.
     UnsupportedFormatVersion { found: u32, expected: u32 },
@@ -59,6 +62,26 @@ pub enum Error {
         commit_error: Box<Error>,
         abort_error: Box<Error>,
     },
+    /// The transaction committed durably, but Stage 3 could not append its logical CDC frame.
+    /// Only the CDC stream is affected; the transaction must **not** be retried.
+    CommittedWithDegradedCdc {
+        txn_id: TxnId,
+        commit_ts: u64,
+        source: Box<Error>,
+    },
+}
+
+/// Render an 8-byte file magic as `0x..` hex so a non-ASCII magic is still diagnosable.
+struct HexBytes<'a>(&'a [u8; 8]);
+
+impl fmt::Display for HexBytes<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "0x")?;
+        for b in self.0 {
+            write!(f, "{b:02x}")?;
+        }
+        Ok(())
+    }
 }
 
 impl fmt::Display for Error {
@@ -92,6 +115,16 @@ impl fmt::Display for Error {
             ),
             Error::CdcSlotNotFound(name) => write!(f, "CDC slot '{name}' not found"),
             Error::CdcSlotAlreadyExists(name) => write!(f, "CDC slot '{name}' already exists"),
+            Error::UnsupportedFileFormat { found, expected } => write!(
+                f,
+                "file magic \"{}\" (hex {}) was written by an incompatible fdb on-disk format \
+                 (expected \"{}\", hex {}); fdb has no in-place migration or downgrade -- export \
+                 the data with a build that reads that format and reload it here",
+                String::from_utf8_lossy(found),
+                HexBytes(found),
+                String::from_utf8_lossy(*expected),
+                HexBytes(expected)
+            ),
             Error::UnsupportedFormatVersion { found, expected } => write!(
                 f,
                 "on-disk format version {found} is not supported by this build (expected \
@@ -154,6 +187,27 @@ impl fmt::Display for Error {
                 "transaction {} outcome is unknown; reopen for recovery (commit: {commit_error}, abort: {abort_error})",
                 txn_id.0
             ),
+            Error::CommittedWithDegradedCdc {
+                txn_id,
+                commit_ts,
+                source,
+            } => {
+                // A DDL event commits under `TxnId::NONE`, so name it as such rather than
+                // reporting a nonexistent "transaction 0".
+                if txn_id.is_none() {
+                    write!(f, "the schema change")?;
+                } else {
+                    write!(f, "transaction {}", txn_id.0)?;
+                }
+                write!(
+                    f,
+                    " IS COMMITTED and durable at commit_ts {commit_ts} -- do NOT retry it; only \
+                     the logical CDC stream is affected: appending its change frame failed \
+                     ({source}), so the CDC log is marked degraded and refuses later frames \
+                     rather than leaving a silent mid-stream gap. Reopening the database \
+                     re-projects this frame from wal.log and heals the stream"
+                )
+            }
         }
     }
 }
@@ -164,6 +218,7 @@ impl std::error::Error for Error {
             Error::Io(e) => Some(e),
             Error::Arrow(e) => Some(e),
             Error::CommitOutcomeUnknown { abort_error, .. } => Some(abort_error),
+            Error::CommittedWithDegradedCdc { source, .. } => Some(source),
             _ => None,
         }
     }

@@ -7,7 +7,7 @@
 //!   [8..12]  col_count: u32
 //!   [12..16] flags: u32  (bit 0: HAS_WEIGHTS, bit 1: HAS_KEYS [reserved])
 //!   [16..20] payload_len: u32
-//!   [20..24] payload_crc32c: u32  (CRC32C over [24 .. 24 + payload_len])
+//!   [20..24] crc32c: u32  (CRC32C over [4..20] || [24 .. 24 + payload_len])
 //!   [24..]   payload:
 //!              col_types:       [DataType u8; col_count]
 //!              nullable_bits:   [u8; ceil(col_count / 8)]
@@ -29,6 +29,13 @@
 //!              if HAS_WEIGHTS:
 //!                weights: [i64 LE; row_count]
 //! ```
+//!
+//! The checksum covers the header's own fields as well as the payload. Only the magic at
+//! `[0..4]` is excluded, because it is validated by direct comparison before the CRC is even
+//! read. Covering `row_count`, `col_count`, `flags` and `payload_len` matters because this codec
+//! is the shared format for the Phase 4B-5 spill `.run` and `ColumnarSpine` `.spine` files,
+//! which have **no** outer checksum of their own: inside `.clog`/`wal.log` a flipped header bit
+//! would be caught by the enclosing frame CRC, but in a `.run` file nothing else would notice.
 //!
 //! Designed to be self-describing (data types and nullability are embedded in the header)
 //! so CDC blocks remain decodable even after `DROP TABLE`, and reusable by Phases 4B-5
@@ -56,10 +63,37 @@ use crate::types::{
 pub const BLOCK_MAGIC: [u8; 4] = *b"FDBB";
 pub const BLOCK_HEADER_LEN: usize = 24;
 pub const FLAG_HAS_WEIGHTS: u32 = 1 << 0;
+/// Reserved for the Phase 4B/5 key section. No encoder sets it and no decoder can parse the
+/// section it advertises, so `decode_exec_batch*` **rejects** it: accepting it would silently
+/// decode a future `.run` block as keyless, dropping its keys without a word (F-039).
 pub const FLAG_HAS_KEYS: u32 = 1 << 1;
+
+/// Length of the header region the CRC covers: everything after the magic (`row_count`,
+/// `col_count`, `flags`, `payload_len`) up to but not including the checksum field itself.
+const BLOCK_CRC_HEADER_LEN: usize = 16;
+
+/// CRC32C of a `ColumnarBlock`'s covered header bytes followed by its payload.
+///
+/// Encoder and decoder both go through this so the covered region can never drift between them.
+#[inline]
+fn block_crc(covered_header: &[u8], payload: &[u8]) -> u32 {
+    let mut buf = Vec::with_capacity(covered_header.len() + payload.len());
+    buf.extend_from_slice(covered_header);
+    buf.extend_from_slice(payload);
+    crc32c(&buf)
+}
 
 const ENTRY_TAG_ZSET_DELTA: u8 = 1;
 const ENTRY_TAG_DDL: u8 = 2;
+
+/// Smallest number of bytes any `CdcEntry` can occupy, used to bound an untrusted entry count
+/// before reserving for it.
+///
+/// Derived from `encode_cdc_entry` + `encode_cdc_ddl`: the cheapest variant is
+/// `CdcEntry::Ddl(CdcDdlEvent::DropTable)` = entry tag (1) + DDL tag (1) + `table_id` u32 (4).
+/// Every other variant is strictly larger (`ZSetDelta` alone carries a 24-byte `ColumnarBlock`
+/// header), so this is a true lower bound.
+const MIN_CDC_ENTRY_ENCODED_LEN: usize = 6;
 
 const DDL_TAG_CREATE_TABLE: u8 = 1;
 const DDL_TAG_ADD_COLUMN: u8 = 2;
@@ -301,14 +335,21 @@ pub fn encode_exec_batch(batch: &ExecBatch, out: &mut Vec<u8>) -> Result<()> {
 
     let payload_len = u32::try_from(payload.len())
         .map_err(|_| Error::Unsupported("ColumnarBlock payload exceeds u32::MAX".into()))?;
-    let checksum = crc32c(&payload);
+
+    // Assemble the CRC-covered header fields first: the checksum covers them *and* the payload,
+    // so a flipped `row_count`/`col_count`/`flags`/`payload_len` bit cannot pass validation
+    // (F-010). The magic is excluded because it is checked by direct comparison before the
+    // checksum is ever read.
+    let mut covered_header = [0u8; BLOCK_CRC_HEADER_LEN];
+    covered_header[0..4].copy_from_slice(&row_count_u32.to_le_bytes());
+    covered_header[4..8].copy_from_slice(&col_count_u32.to_le_bytes());
+    covered_header[8..12].copy_from_slice(&flags.to_le_bytes());
+    covered_header[12..16].copy_from_slice(&payload_len.to_le_bytes());
+    let checksum = block_crc(&covered_header, &payload);
 
     out.reserve(BLOCK_HEADER_LEN + payload.len());
     out.extend_from_slice(&BLOCK_MAGIC);
-    out.extend_from_slice(&row_count_u32.to_le_bytes());
-    out.extend_from_slice(&col_count_u32.to_le_bytes());
-    out.extend_from_slice(&flags.to_le_bytes());
-    out.extend_from_slice(&payload_len.to_le_bytes());
+    out.extend_from_slice(&covered_header);
     out.extend_from_slice(&checksum.to_le_bytes());
     out.extend_from_slice(&payload);
     Ok(())
@@ -347,22 +388,51 @@ fn decode_exec_batch_inner(
             "invalid ColumnarBlock magic: {magic:?}"
         )));
     }
-    let row_count = read_u32(input)? as usize;
-    let col_count = read_u32(input)? as usize;
-    let flags = read_u32(input)?;
+    // Keep the covered header bytes verbatim so the CRC is checked over exactly what the encoder
+    // hashed, before any of these fields is trusted.
+    let covered_header: [u8; BLOCK_CRC_HEADER_LEN] = read_slice(input, BLOCK_CRC_HEADER_LEN)?
+        .try_into()
+        .expect("read_slice returned the requested length");
+    let row_count = u32::from_le_bytes(covered_header[0..4].try_into().unwrap()) as usize;
+    let col_count = u32::from_le_bytes(covered_header[4..8].try_into().unwrap()) as usize;
+    let flags = u32::from_le_bytes(covered_header[8..12].try_into().unwrap());
+    let payload_len = u32::from_le_bytes(covered_header[12..16].try_into().unwrap()) as usize;
+    let expected_crc = read_u32(input)?;
+    let payload_slice = read_slice(input, payload_len)?;
+    let actual_crc = block_crc(&covered_header, payload_slice);
+    if actual_crc != expected_crc {
+        return Err(Error::InvalidSchema(format!(
+            "ColumnarBlock CRC32C mismatch (expected 0x{expected_crc:08x}, got 0x{actual_crc:08x})"
+        )));
+    }
+
+    // Flags are only interpreted once the CRC has vouched for them.
     let unknown_flags = flags & !(FLAG_HAS_WEIGHTS | FLAG_HAS_KEYS);
     if unknown_flags != 0 {
         return Err(Error::InvalidSchema(format!(
             "unknown ColumnarBlock flags: 0x{unknown_flags:x}"
         )));
     }
-    let payload_len = read_u32(input)? as usize;
-    let expected_crc = read_u32(input)?;
-    let payload_slice = read_slice(input, payload_len)?;
-    let actual_crc = crc32c(payload_slice);
-    if actual_crc != expected_crc {
+    // `FLAG_HAS_KEYS` is a *known* bit with no implementation: the key section it advertises is
+    // reserved for Phase 4B/5. Accepting it would decode the block as keyless and silently drop
+    // the keys, so refuse until the section exists (F-039).
+    if (flags & FLAG_HAS_KEYS) != 0 {
+        return Err(Error::InvalidSchema(
+            "ColumnarBlock sets the reserved FLAG_HAS_KEYS bit, but no key section decoder \
+             exists yet; refusing rather than decoding it as keyless"
+                .into(),
+        ));
+    }
+
+    // Bound the untrusted counts against the payload before reserving anything sized by them.
+    // `col_count` costs at least its one-byte type tag per column in the payload below, so a
+    // count exceeding the whole payload cannot be honoured. This one check covers `col_types`,
+    // `fields` and `arrays`; the fixed-width column paths are already bounded by the
+    // `read_slice` that precedes each of their `Vec::with_capacity(row_count)` calls.
+    if col_count > payload_slice.len() {
         return Err(Error::InvalidSchema(format!(
-            "ColumnarBlock CRC32C mismatch (expected 0x{expected_crc:08x}, got 0x{actual_crc:08x})"
+            "ColumnarBlock col_count {col_count} exceeds the {}-byte payload",
+            payload_slice.len()
         )));
     }
 
@@ -548,6 +618,14 @@ fn decode_exec_batch_inner(
     }
 
     let weights = if (flags & FLAG_HAS_WEIGHTS) != 0 {
+        // Unlike the column paths there is no preceding `read_slice` to bound this: the 8 bytes
+        // per weight are consumed inside the loop, i.e. after the allocation.
+        if row_count > cur.len() / 8 {
+            return Err(Error::InvalidSchema(format!(
+                "ColumnarBlock row_count {row_count} exceeds the {} weight bytes available",
+                cur.len()
+            )));
+        }
         let mut ws = Vec::with_capacity(row_count);
         for _ in 0..row_count {
             ws.push(read_i64(&mut cur)?);
@@ -580,6 +658,13 @@ fn read_offsets(input: &mut &[u8], row_count: usize) -> Result<Vec<u32>> {
     let count = row_count
         .checked_add(1)
         .ok_or_else(|| Error::InvalidSchema("offset count overflow".into()))?;
+    // Each offset is a `u32` read inside the loop below, so bound the count first.
+    if count > input.len() / 4 {
+        return Err(Error::InvalidSchema(format!(
+            "ColumnarBlock offset count {count} exceeds the {} bytes available",
+            input.len()
+        )));
+    }
     let mut offsets = Vec::with_capacity(count);
     let mut prev = 0u32;
     for i in 0..count {
@@ -608,10 +693,21 @@ pub fn encode_cdc_entry(entry: &CdcEntry, out: &mut Vec<u8>) -> Result<()> {
             schema_version,
             delta,
         } => {
-            if delta.weights.is_none() {
+            let Some(weights) = delta.weights.as_ref() else {
                 return Err(Error::InvalidSchema(
                     "CdcEntry::ZSetDelta must carry explicit Z-set weights".into(),
                 ));
+            };
+            // Enforced here, not only in `decode_cdc_entry`: a 0-weight row is not a Z-set
+            // member, and letting one be *written* produces a durable frame that every reader
+            // rejects forever -- poisoning the stream from that point instead of failing the
+            // offending commit (F-028). The decode-side check stays as defence in depth against
+            // a foreign or corrupted producer.
+            if let Some(row) = weights.values().iter().position(|&w| w == 0) {
+                return Err(Error::InvalidSchema(format!(
+                    "CdcEntry::ZSetDelta row {row} has weight 0; a Z-set delta must not carry \
+                     zero-weight rows"
+                )));
             }
             out.push(ENTRY_TAG_ZSET_DELTA);
             out.extend_from_slice(&table_id.0.to_le_bytes());
@@ -740,6 +836,13 @@ where
 {
     let mut cur = payload;
     let count = read_u32(&mut cur)? as usize;
+    // `decode_cdc_entry` consumes its bytes inside the loop, so the count must be bounded first.
+    if count > cur.len() / MIN_CDC_ENTRY_ENCODED_LEN {
+        return Err(Error::InvalidSchema(format!(
+            "CDC frame entry count {count} exceeds the {} bytes available",
+            cur.len()
+        )));
+    }
     let mut raw_entries = Vec::with_capacity(count);
     for _ in 0..count {
         raw_entries.push(decode_cdc_entry(&mut cur, &mut name_resolver)?);
@@ -816,28 +919,62 @@ where
     Ok(entries)
 }
 
-/// Normalize a historical `ZSetDelta` recorded at an earlier `schema_version` to a newer
+/// Normalize a historical `ZSetDelta` recorded under `recorded_schema` to a newer
 /// `target_schema` (after `ALTER TABLE ADD COLUMN`) by appending constant default-value
 /// columns in $O(1)$ per added column.
+///
+/// `recorded_schema` is what the delta was encoded with — `CdcEntry::ZSetDelta::schema_version`
+/// identifies it — and `target_schema` is the shape the consumer wants. The shared prefix must
+/// agree on **column name and type**, not merely on Arrow data type: without the recorded
+/// schema this function could only normalize positionally, and would silently relabel columns
+/// (adopting the target's names wholesale) if the two orders ever diverged.
+///
+/// Deliberately has no caller inside this crate. The target schema is inherently the
+/// *consumer's* choice — a `CdcReader` decodes to whatever each frame recorded and has no target
+/// to normalize toward — so this is a library function consumers call, not a read-path step.
 pub fn normalize_delta_to_schema(
     delta: ExecBatch,
+    recorded_schema: &TableSchema,
     target_schema: &TableSchema,
 ) -> Result<ExecBatch> {
     let cur_cols = delta.num_columns();
-    let target_cols = target_schema.columns.len();
-    if cur_cols > target_cols {
+    let recorded_cols = recorded_schema.columns.len();
+    if cur_cols != recorded_cols {
         return Err(Error::InvalidSchema(format!(
-            "cannot normalize delta with {cur_cols} columns to narrower schema with {target_cols} columns"
+            "delta has {cur_cols} columns but its recorded schema '{}' declares {recorded_cols}",
+            recorded_schema.name
         )));
+    }
+    let target_cols = target_schema.columns.len();
+    if recorded_cols > target_cols {
+        return Err(Error::InvalidSchema(format!(
+            "cannot normalize delta with {recorded_cols} columns to narrower schema with {target_cols} columns"
+        )));
+    }
+    // The shared prefix must be the *same columns*, by name and type. A rename or a reorder is
+    // not a normalizable evolution: padding on top of it would hand the consumer data from one
+    // column under another column's name.
+    for i in 0..recorded_cols {
+        let recorded = &recorded_schema.columns[i];
+        let target = &target_schema.columns[i];
+        if recorded.name != target.name || recorded.data_type != target.data_type {
+            return Err(Error::InvalidSchema(format!(
+                "schema mismatch normalizing column {i}: recorded '{}' {:?}, target '{}' {:?}",
+                recorded.name, recorded.data_type, target.name, target.data_type
+            )));
+        }
     }
     let row_count = delta.num_rows();
     let target_arrow = target_schema.to_arrow_schema(None, false);
+    let recorded_arrow = recorded_schema.to_arrow_schema(None, false);
+    // ...and the delta's own Arrow types must match the schema it claims to have been recorded
+    // under, so a mislabelled `schema_version` cannot slip through the prefix check above.
     for i in 0..cur_cols {
         let actual_dt = delta.batch.schema_ref().field(i).data_type();
-        let expected_dt = target_arrow.field(i).data_type();
+        let expected_dt = recorded_arrow.field(i).data_type();
         if actual_dt != expected_dt {
             return Err(Error::InvalidSchema(format!(
-                "schema mismatch normalizing column {i}: delta has {actual_dt}, target expects {expected_dt}"
+                "schema mismatch normalizing column {i}: delta has {actual_dt}, recorded schema expects {expected_dt}"
             )));
         }
     }
@@ -847,6 +984,16 @@ pub fn normalize_delta_to_schema(
 
     let mut columns: Vec<ArrayRef> = delta.batch.columns().to_vec();
     for col_def in &target_schema.columns[cur_cols..target_cols] {
+        // A NOT NULL column added without a default cannot be materialized for rows that
+        // predate it. `Database::add_column` rejects this, so reaching it means the target
+        // schema did not come from this engine.
+        if col_def.default.is_none() && !col_def.nullable && row_count > 0 {
+            return Err(Error::InvalidSchema(format!(
+                "cannot normalize {row_count} historical rows to target column '{}': it is NOT \
+                 NULL with no default",
+                col_def.name
+            )));
+        }
         let default_val = col_def.default.as_ref().unwrap_or(&Value::Null);
         columns.push(value_to_array(default_val, col_def.data_type, row_count)?);
     }
@@ -862,6 +1009,93 @@ pub fn normalize_delta_to_schema(
 mod tests {
     use super::*;
     use crate::exec::batch::rows_to_record_batch;
+
+    /// Assemble a `ColumnarBlock` with attacker-chosen counts and a *correct* CRC -- over the
+    /// covered header **and** the payload, as `encode_exec_batch` now does -- so the crafted
+    /// counts actually reach the allocations behind the checksum gate.
+    fn crafted_block(row_count: u32, col_count: u32, flags: u32, payload: &[u8]) -> Vec<u8> {
+        let mut covered_header = [0u8; BLOCK_CRC_HEADER_LEN];
+        covered_header[0..4].copy_from_slice(&row_count.to_le_bytes());
+        covered_header[4..8].copy_from_slice(&col_count.to_le_bytes());
+        covered_header[8..12].copy_from_slice(&flags.to_le_bytes());
+        covered_header[12..16].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+
+        let mut out = Vec::new();
+        out.extend_from_slice(&BLOCK_MAGIC);
+        out.extend_from_slice(&covered_header);
+        out.extend_from_slice(&block_crc(&covered_header, payload).to_le_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    /// Regression for F-011: counts read straight off disk were used to size allocations before
+    /// any check that the remaining bytes could hold that many elements, so a `u32::MAX` count
+    /// requested tens of GiB and *aborted the process* instead of returning `Err`. Each crafted
+    /// input below carries a valid CRC, so it reaches the allocation the way a real crafted file
+    /// would.
+    #[test]
+    fn columnar_block_counts_are_bounded_by_the_payload_before_allocating() {
+        // `col_count` sizes `col_types`, `fields` and `arrays`; each column costs at least its
+        // one-byte type tag in the payload.
+        let block = crafted_block(0, u32::MAX, 0, &[1u8; 8]);
+        match decode_exec_batch_with_names(&mut block.as_slice(), None) {
+            Err(Error::InvalidSchema(msg)) => {
+                assert!(msg.contains("col_count 4294967295"), "{msg}");
+                assert!(msg.contains("8-byte payload"), "{msg}");
+            }
+            other => panic!("expected a bounded col_count error, got {other:?}"),
+        }
+
+        // `row_count` sizes the weights vector, which -- unlike every column path -- has no
+        // preceding `read_slice` to bound it: the 8 bytes per weight are read inside the loop.
+        let block = crafted_block(u32::MAX, 0, FLAG_HAS_WEIGHTS, &[]);
+        match decode_exec_batch_with_names(&mut block.as_slice(), None) {
+            Err(Error::InvalidSchema(msg)) => {
+                assert!(msg.contains("row_count 4294967295"), "{msg}");
+                assert!(msg.contains("weight bytes"), "{msg}");
+            }
+            other => panic!("expected a bounded weights row_count error, got {other:?}"),
+        }
+
+        // A VarChar column reaches `read_offsets`, whose `u32` offsets are also read in-loop.
+        let mut payload = vec![DataType::VarChar as u8];
+        payload.extend_from_slice(&[0u8; 2]); // nullable + has_nulls masks for 1 column
+        let block = crafted_block(u32::MAX - 1, 1, 0, &payload);
+        match decode_exec_batch_with_names(&mut block.as_slice(), None) {
+            Err(Error::InvalidSchema(msg)) => {
+                assert!(msg.contains("offset count 4294967295"), "{msg}");
+            }
+            other => panic!("expected a bounded offset count error, got {other:?}"),
+        }
+    }
+
+    /// Companion to the above for the frame-level entry count, which has no CRC of its own (the
+    /// `.clog` frame CRC sits one layer out) and so is directly attacker-controlled.
+    #[test]
+    fn frame_entry_count_is_bounded_by_the_payload_before_allocating() {
+        let mut payload = u32::MAX.to_le_bytes().to_vec();
+        payload.extend_from_slice(&[0u8; 16]);
+        match unpack_frame_entries(&payload, |_, _| None) {
+            Err(Error::InvalidSchema(msg)) => {
+                assert!(msg.contains("entry count 4294967295"), "{msg}");
+                assert!(msg.contains("16 bytes"), "{msg}");
+            }
+            other => panic!("expected a bounded entry count error, got {other:?}"),
+        }
+
+        // The bound must not reject a legitimate frame: `MIN_CDC_ENTRY_ENCODED_LEN` is a true
+        // lower bound, so a real single-entry frame still decodes.
+        let mut entry = Vec::new();
+        encode_cdc_entry(
+            &CdcEntry::Ddl(CdcDdlEvent::DropTable {
+                table_id: TableId(3),
+            }),
+            &mut entry,
+        )
+        .unwrap();
+        let frame = pack_frame_entries(std::slice::from_ref(&entry)).unwrap();
+        assert_eq!(unpack_frame_entries(&frame, |_, _| None).unwrap().len(), 1);
+    }
 
     fn full_schema() -> TableSchema {
         TableSchema {
@@ -1010,6 +1244,262 @@ mod tests {
         }
     }
 
+    /// A minimal single-column `ExecBatch` with the given weights.
+    fn weighted_batch(ids: &[i64], weights: Vec<i64>) -> ExecBatch {
+        let schema = TableSchema {
+            table_id: TableId(1),
+            name: "t".into(),
+            version: 1,
+            columns: vec![ColumnDef::new("id", DataType::Int64, false)],
+        };
+        let rows: Vec<Vec<Value>> = ids.iter().map(|&i| vec![Value::Int64(i)]).collect();
+        let rb = rows_to_record_batch(&schema.to_arrow_schema(None, false), &rows).unwrap();
+        ExecBatch::with_weights(rb, Int64Array::from(weights)).unwrap()
+    }
+
+    /// Regression for F-010: the header layout is a published wire format shared with the Phase
+    /// 4B/5 `.run`/`.spine` files, so pin every field's byte range. A drift here silently
+    /// misparses every block written by a reader built to the old offsets.
+    #[test]
+    fn columnar_block_header_field_offsets_are_pinned() {
+        let mut out = Vec::new();
+        encode_exec_batch(&weighted_batch(&[7, 8], vec![1, -1]), &mut out).unwrap();
+        assert!(out.len() > BLOCK_HEADER_LEN);
+
+        assert_eq!(&out[0..4], &BLOCK_MAGIC, "magic at [0..4]");
+        assert_eq!(
+            u32::from_le_bytes(out[4..8].try_into().unwrap()),
+            2,
+            "row_count at [4..8]"
+        );
+        assert_eq!(
+            u32::from_le_bytes(out[8..12].try_into().unwrap()),
+            1,
+            "col_count at [8..12]"
+        );
+        assert_eq!(
+            u32::from_le_bytes(out[12..16].try_into().unwrap()),
+            FLAG_HAS_WEIGHTS,
+            "flags at [12..16]"
+        );
+        assert_eq!(
+            u32::from_le_bytes(out[16..20].try_into().unwrap()) as usize,
+            out.len() - BLOCK_HEADER_LEN,
+            "payload_len at [16..20]"
+        );
+        // The checksum at [20..24] covers [4..20] || payload -- not the payload alone. Computed
+        // here from `crc32c` directly rather than through `block_crc`: routing the expectation
+        // through the same helper the encoder uses makes the assertion self-consistent, so it
+        // would hold just as well for a payload-only CRC and assert nothing about coverage.
+        let mut covered = Vec::new();
+        covered.extend_from_slice(&out[4..20]);
+        covered.extend_from_slice(&out[BLOCK_HEADER_LEN..]);
+        assert_eq!(
+            u32::from_le_bytes(out[20..24].try_into().unwrap()),
+            crc32c(&covered),
+            "crc32c at [20..24] over the covered header || payload"
+        );
+        assert_ne!(
+            u32::from_le_bytes(out[20..24].try_into().unwrap()),
+            crc32c(&out[BLOCK_HEADER_LEN..]),
+            "the checksum must not be over the payload alone"
+        );
+        assert_eq!(BLOCK_CRC_HEADER_LEN, 20 - 4);
+        assert_eq!(BLOCK_HEADER_LEN, 24);
+    }
+
+    /// Defence-in-depth guard for F-010, deliberately **not** a red-pre-fix regression test.
+    ///
+    /// The audit states that with a payload-only CRC a flipped bit in `row_count`, `col_count`,
+    /// `flags` or `payload_len` "passes validation undetected". That premise does not actually
+    /// hold in this codec: every such flip is caught downstream anyway -- a changed
+    /// `row_count`/`col_count`/`payload_len` contradicts the payload geometry, and every `flags`
+    /// bit is rejected as either unknown or (post-F-039) reserved. So widening the CRC closes a
+    /// latent gap rather than an exploitable one; its value is for the `.run`/`.spine` files this
+    /// codec also serves, which have no outer frame CRC and whose future readers may not repeat
+    /// those downstream checks.
+    ///
+    /// This sweep therefore passes both before and after the fix. It is kept because it fails if
+    /// a future refactor removes any one of those overlapping checks. The assertion that actually
+    /// pins CRC *coverage* is in `columnar_block_header_field_offsets_are_pinned`.
+    #[test]
+    fn every_single_bit_flip_in_a_columnar_block_header_is_detected() {
+        let mut good = Vec::new();
+        encode_exec_batch(&weighted_batch(&[7, 8], vec![1, -1]), &mut good).unwrap();
+        decode_exec_batch(&mut good.as_slice(), None).expect("the unmodified block must decode");
+
+        // Bytes [4..24]: every flip must be rejected -- by the CRC, or by a field check that
+        // runs only because the CRC vouched for the bytes first.
+        for byte in 4..BLOCK_HEADER_LEN {
+            for bit in 0..8u32 {
+                let mut corrupt = good.clone();
+                corrupt[byte] ^= 1u8 << bit;
+                assert!(
+                    decode_exec_batch(&mut corrupt.as_slice(), None).is_err(),
+                    "flipping bit {bit} of header byte {byte} must not decode"
+                );
+            }
+        }
+        // Bytes [0..4] are excluded from CRC coverage on purpose; the magic comparison rejects
+        // them instead, so they must still never decode.
+        for byte in 0..4 {
+            for bit in 0..8u32 {
+                let mut corrupt = good.clone();
+                corrupt[byte] ^= 1u8 << bit;
+                assert!(
+                    decode_exec_batch(&mut corrupt.as_slice(), None).is_err(),
+                    "flipping bit {bit} of magic byte {byte} must not decode"
+                );
+            }
+        }
+    }
+
+    /// Regression for F-039: `FLAG_HAS_KEYS` is a known bit with no key-section decoder, so a
+    /// future `.run` block setting it used to decode as *keyless* -- silently dropping its keys.
+    #[test]
+    fn the_reserved_has_keys_flag_is_refused_rather_than_decoded_as_keyless() {
+        // A correct CRC, so this reaches the flag check rather than stopping at the checksum.
+        let block = crafted_block(0, 0, FLAG_HAS_KEYS, &[0u8; 0]);
+        match decode_exec_batch(&mut block.as_slice(), None) {
+            Err(Error::InvalidSchema(msg)) => {
+                assert!(msg.contains("FLAG_HAS_KEYS"), "{msg}");
+                assert!(msg.contains("keyless"), "{msg}");
+            }
+            other => panic!("expected the reserved flag to be refused, got {other:?}"),
+        }
+        // A genuinely unknown bit still reports differently, so the two cases stay separable.
+        let block = crafted_block(0, 0, 1 << 7, &[0u8; 0]);
+        match decode_exec_batch(&mut block.as_slice(), None) {
+            Err(Error::InvalidSchema(msg)) => assert!(msg.contains("unknown"), "{msg}"),
+            other => panic!("expected an unknown-flag error, got {other:?}"),
+        }
+    }
+
+    /// Regression for F-028: the no-zero-weight Z-set invariant was enforced only at decode, so
+    /// a producer bug wrote a durable frame that every reader rejected forever -- poisoning the
+    /// stream from that point instead of failing the offending commit.
+    #[test]
+    fn a_zero_weight_row_is_refused_at_encode_time_not_only_at_decode() {
+        let entry = CdcEntry::ZSetDelta {
+            table_id: TableId(1),
+            schema_version: 1,
+            delta: weighted_batch(&[1, 2, 3], vec![1, 0, -1]),
+        };
+        let mut out = Vec::new();
+        match encode_cdc_entry(&entry, &mut out) {
+            Err(Error::InvalidSchema(msg)) => {
+                assert!(msg.contains("row 1"), "the offending row is named: {msg}");
+                assert!(msg.contains("weight 0"), "{msg}");
+            }
+            other => panic!("expected encode to refuse a zero weight, got {other:?}"),
+        }
+
+        // Paired decode-side rejection: still enforced, as defence in depth against a foreign
+        // or corrupted producer that bypassed the encoder entirely.
+        let mut hand_rolled = Vec::new();
+        hand_rolled.push(ENTRY_TAG_ZSET_DELTA);
+        hand_rolled.extend_from_slice(&1u32.to_le_bytes());
+        hand_rolled.extend_from_slice(&1u32.to_le_bytes());
+        encode_exec_batch(&weighted_batch(&[1, 2], vec![1, 0]), &mut hand_rolled).unwrap();
+        match decode_cdc_entry(&mut hand_rolled.as_slice(), |_, _| None) {
+            Err(Error::InvalidSchema(msg)) => assert!(msg.contains("zero-weight"), "{msg}"),
+            other => panic!("expected decode to refuse a zero weight, got {other:?}"),
+        }
+
+        // A delta with no zero weights still encodes and round-trips.
+        let ok = CdcEntry::ZSetDelta {
+            table_id: TableId(1),
+            schema_version: 1,
+            delta: weighted_batch(&[1, 2], vec![2, -3]),
+        };
+        let mut out = Vec::new();
+        encode_cdc_entry(&ok, &mut out).unwrap();
+        assert!(decode_cdc_entry(&mut out.as_slice(), |_, _| None).is_ok());
+    }
+
+    /// Regression for F-027: without `recorded_schema` the helper normalized purely
+    /// positionally, validating the shared prefix by Arrow data type only and then adopting the
+    /// target's field names wholesale -- silently relabelling columns if the orders diverged.
+    #[test]
+    fn normalize_rejects_a_shared_prefix_that_is_not_the_same_columns() {
+        let recorded = TableSchema {
+            table_id: TableId(1),
+            name: "t".into(),
+            version: 1,
+            columns: vec![ColumnDef::new("id", DataType::Int64, false)],
+        };
+        let delta = weighted_batch(&[10, 20], vec![1, -1]);
+
+        let renamed = TableSchema {
+            version: 2,
+            columns: vec![
+                // Same Arrow type, different name: positional normalization accepted this and
+                // handed the consumer `id` data labelled `account`.
+                ColumnDef::new("account", DataType::Int64, false),
+                ColumnDef::new("tag", DataType::VarChar, true),
+            ],
+            ..recorded.clone()
+        };
+        match normalize_delta_to_schema(delta.clone(), &recorded, &renamed) {
+            Err(Error::InvalidSchema(msg)) => {
+                assert!(msg.contains("'id'") && msg.contains("'account'"), "{msg}");
+            }
+            other => panic!("expected a renamed-prefix error, got {other:?}"),
+        }
+
+        let retyped = TableSchema {
+            version: 2,
+            columns: vec![
+                ColumnDef::new("id", DataType::Int32, false),
+                ColumnDef::new("tag", DataType::VarChar, true),
+            ],
+            ..recorded.clone()
+        };
+        assert!(matches!(
+            normalize_delta_to_schema(delta.clone(), &recorded, &retyped),
+            Err(Error::InvalidSchema(_))
+        ));
+
+        let narrower = TableSchema {
+            version: 2,
+            columns: Vec::new(),
+            ..recorded.clone()
+        };
+        match normalize_delta_to_schema(delta.clone(), &recorded, &narrower) {
+            Err(Error::InvalidSchema(msg)) => assert!(msg.contains("narrower"), "{msg}"),
+            other => panic!("expected a narrower-schema error, got {other:?}"),
+        }
+
+        // A NOT NULL column added with no default cannot be materialized for historical rows.
+        let not_null_added = TableSchema {
+            version: 2,
+            columns: vec![
+                ColumnDef::new("id", DataType::Int64, false),
+                ColumnDef::new("required", DataType::Int64, false),
+            ],
+            ..recorded.clone()
+        };
+        match normalize_delta_to_schema(delta.clone(), &recorded, &not_null_added) {
+            Err(Error::InvalidSchema(msg)) => {
+                assert!(msg.contains("'required'") && msg.contains("NOT"), "{msg}");
+            }
+            other => panic!("expected a NOT NULL-without-default error, got {other:?}"),
+        }
+
+        // A delta whose column count disagrees with the schema it claims to be recorded under.
+        let wrong_recorded = TableSchema {
+            columns: vec![
+                ColumnDef::new("id", DataType::Int64, false),
+                ColumnDef::new("extra", DataType::Int64, true),
+            ],
+            ..recorded.clone()
+        };
+        match normalize_delta_to_schema(delta, &wrong_recorded, &not_null_added) {
+            Err(Error::InvalidSchema(msg)) => assert!(msg.contains("recorded schema"), "{msg}"),
+            other => panic!("expected a recorded-schema arity error, got {other:?}"),
+        }
+    }
+
     #[test]
     fn normalize_delta_pads_added_columns_with_defaults() {
         let mut schema = TableSchema {
@@ -1024,6 +1514,8 @@ mod tests {
         )
         .unwrap();
         let delta = ExecBatch::with_weights(rb, Int64Array::from(vec![1, -1])).unwrap();
+        // The delta was recorded under v1; keep it to pass as `recorded_schema`.
+        let recorded = schema.clone();
 
         schema.version = 2;
         schema.columns.push(
@@ -1034,7 +1526,7 @@ mod tests {
             .columns
             .push(ColumnDef::new("note", DataType::Int32, true));
 
-        let normalized = normalize_delta_to_schema(delta, &schema).unwrap();
+        let normalized = normalize_delta_to_schema(delta, &recorded, &schema).unwrap();
         assert_eq!(normalized.num_columns(), 3);
         assert_eq!(normalized.weights_slice(), Some(&[1i64, -1][..]));
         let tags = normalized

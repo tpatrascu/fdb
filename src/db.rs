@@ -20,8 +20,8 @@ use crate::btree::{
 };
 use crate::cdc::codec::{encode_cdc_entry, pack_frame_entries};
 use crate::cdc::{
-    CdcConfig, CdcDdlEvent, CdcEntry, CdcLog, CdcReader, CdcSlot, CdcStats,
-    consolidate_pending_deltas,
+    CdcConfig, CdcDdlEvent, CdcDegradation, CdcEntry, CdcLog, CdcReader, CdcSlot, CdcStats,
+    MAX_FRAME_PAYLOAD_LEN, consolidate_pending_deltas,
 };
 use crate::dbsp::operator::AggSpec;
 use crate::dbsp::view::{
@@ -176,10 +176,20 @@ pub struct Database {
     test_vacuum_prune_hook: Mutex<Option<VacuumPruneHook>>,
     #[cfg(test)]
     test_apply_views_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
-    /// One-shot test hook fired in Stage 3 right before `cdc.append_committed`. Returning `false`
-    /// skips the CDC append (simulating a crash between durable WAL `TxnCommit` and Stage 3 CDC write).
+    /// One-shot test hook fired in Stage 3 right before `cdc.append_committed`.
+    ///
+    /// * `Ok(false)` skips the CDC append without degrading the log (simulating a crash between
+    ///   the durable WAL `TxnCommit` and the Stage 3 CDC write).
+    /// * `Err(_)` takes the real append-failure path, degrading the log exactly as a failing
+    ///   `CdcLog::append_committed` would.
     #[cfg(test)]
     test_before_cdc_append_hook: Mutex<Option<BeforeCdcAppendHook>>,
+    /// One-shot test hook fired with the reserved `commit_ts` once Stage 2's durable WAL sync has
+    /// succeeded and before Stage 3 publishes anything. Parking a committing thread here
+    /// reproduces the exact window in which a `commit_ts` is reserved, durable and still
+    /// unpublished, which is what slot creation has to drain (F-004).
+    #[cfg(test)]
+    test_before_publish_hook: Mutex<Option<BeforePublishHook>>,
     _directory_lock: File,
 }
 
@@ -193,7 +203,10 @@ impl Drop for Database {
 type VacuumPruneHook = Box<dyn Fn() + Send + Sync>;
 
 #[cfg(test)]
-type BeforeCdcAppendHook = Box<dyn FnOnce(u64) -> bool + Send>;
+type BeforeCdcAppendHook = Box<dyn FnOnce(u64) -> Result<bool> + Send>;
+
+#[cfg(test)]
+type BeforePublishHook = Box<dyn FnOnce(u64) + Send>;
 
 type PendingDdlFrame = (u64, Vec<u8>);
 
@@ -253,32 +266,79 @@ impl Database {
             File::open(&dir)?.sync_all()?;
             (None, meta, cat)
         } else {
-            let rec = recover(&disk, &wal)?;
+            let rec = recover(&disk, &wal, cdc_last_ts)?;
             let meta = MetaPageData::read_from(&disk.read_page(PageId::META)?)?;
             let cat = CatalogData::read_from(&disk.read_page(PageId::CATALOG)?)?;
             for entry in &cat.tables {
                 cdc.register_table_schema(&entry.schema);
             }
+            // Project the WAL logical tail `(cdc_last_ts, wal_latest_ts]` into `CdcLog`.
+            //
+            // A projection failure must never escape `open()`: the transactions involved are
+            // already durably committed, so propagating the error would make the database
+            // permanently unopenable (no checkpoint can run to truncate the offending WAL
+            // records, and disabling CDC would not help). Instead the CDC log is marked
+            // degraded and the failure is classified:
+            //   * `Error::Io` is retryable (e.g. ENOSPC): stop projecting so the remaining
+            //     frames stay in `wal.log` for a later reopen to pick up.
+            //   * anything else is a permanent per-frame defect: skip that one frame and keep
+            //     projecting the later ones (their `commit_ts` are strictly larger, so
+            //     `append_recovered`'s monotonicity requirement still holds). The loop therefore
+            //     uses `append_recovered`, which -- unlike the live commit path's
+            //     `append_committed` -- does not refuse once the log is degraded.
             let mut projected = false;
             for frame in &rec.recovered_cdc_frames {
-                match frame {
+                let (commit_ts, outcome) = match frame {
                     RecoveredCdcFrame::Txn {
                         commit_ts,
                         txn_id,
                         chunks,
                     } => {
-                        if *commit_ts > cdc_last_ts {
-                            let payload = pack_frame_entries(chunks)?;
-                            cdc.append_committed(*commit_ts, *txn_id, &payload)?;
-                            projected = true;
+                        if *commit_ts <= cdc_last_ts {
+                            continue;
                         }
+                        let outcome = pack_frame_entries(chunks).and_then(|payload| {
+                            check_cdc_frame_fits(&config.cdc, payload.len())?;
+                            cdc.append_recovered(*commit_ts, *txn_id, &payload)
+                        });
+                        (*commit_ts, outcome)
                     }
                     RecoveredCdcFrame::Ddl { commit_ts, payload } => {
-                        if *commit_ts > cdc_last_ts {
-                            let frame_payload =
-                                pack_frame_entries(std::slice::from_ref(payload))?;
-                            cdc.append_committed(*commit_ts, TxnId::NONE, &frame_payload)?;
-                            projected = true;
+                        if *commit_ts <= cdc_last_ts {
+                            continue;
+                        }
+                        let outcome = pack_frame_entries(std::slice::from_ref(payload)).and_then(
+                            |frame_payload| {
+                                check_cdc_frame_fits(&config.cdc, frame_payload.len())?;
+                                cdc.append_recovered(*commit_ts, TxnId::NONE, &frame_payload)
+                            },
+                        );
+                        (*commit_ts, outcome)
+                    }
+                };
+                match outcome {
+                    Ok(()) => projected = true,
+                    Err(err) => {
+                        let retryable = matches!(err, Error::Io(_));
+                        // Block later live appends only while frames are still waiting in
+                        // `wal.log` for a reopen to re-project -- i.e. for the retryable case
+                        // that stops the loop below. A permanently skipped frame is an
+                        // acknowledged gap that later frames have already been appended past,
+                        // so refusing every subsequent commit would wedge writes for the rest
+                        // of the session without protecting anything.
+                        cdc.mark_degraded_with_blocking(
+                            CdcDegradation {
+                                reason: format!(
+                                    "WAL logical tail projection failed at commit_ts \
+                                     {commit_ts}: {err}"
+                                ),
+                                at_commit_ts: commit_ts,
+                                retryable,
+                            },
+                            retryable,
+                        );
+                        if retryable {
+                            break;
                         }
                     }
                 }
@@ -403,6 +463,8 @@ impl Database {
             test_apply_views_hook: Mutex::new(None),
             #[cfg(test)]
             test_before_cdc_append_hook: Mutex::new(None),
+            #[cfg(test)]
+            test_before_publish_hook: Mutex::new(None),
             _directory_lock: directory_lock,
         })
     }
@@ -435,13 +497,32 @@ impl Database {
         self.cdc.stats()
     }
 
+    /// Why the logical CDC stream is no longer known to be complete, if it is degraded.
+    ///
+    /// Degradation is recorded (first cause wins) when `Database::open` cannot project part of
+    /// the WAL logical tail into `<db_dir>/cdc/`. A retryable degradation may heal on the next
+    /// reopen; a permanent one is an acknowledged gap in the stream.
+    pub fn cdc_degradation(&self) -> Option<CdcDegradation> {
+        self.cdc.degradation()
+    }
+
     /// Create a durable CDC consumer slot starting at `from_commit_ts` (inclusive).
+    ///
+    /// Takes `commit_ddl_gate.write()` for the same reason as
+    /// [`Database::create_cdc_slot_with_snapshot`]: a commit decides whether to record a CDC
+    /// frame *before* Stage 1 and publishes in Stage 3, so without draining the in-flight
+    /// commits a transaction that decided "no CDC" while `cdc.enabled = false` could publish a
+    /// `commit_ts` after the slot exists and emit no frame — an undetectable hole in the middle
+    /// of the new slot's stream. After this returns, every commit that has not yet decided sees
+    /// the slot and records.
     pub fn create_cdc_slot(
         &self,
         name: &str,
         from_commit_ts: u64,
         table_filter: Option<Vec<TableId>>,
     ) -> Result<CdcSlot> {
+        let _checkpoint = self.checkpoint_gate.read().unwrap();
+        let _commit_order = self.commit_ddl_gate.write().unwrap();
         self.cdc.create_slot(name, from_commit_ts, table_filter)
     }
 
@@ -449,13 +530,24 @@ impl Database {
     ///
     /// Guarantees `snap.read_ts() == slot.acked_commit_ts` with zero gaps and zero duplicates
     /// between scanning `snap` and tailing `open_cdc_slot(name)`.
+    ///
+    /// The `commit_ddl_gate` is taken for **write** (not read) so that in-flight commits drain
+    /// first — the same reason DDL and view registration take it exclusively. `record_cdc` is
+    /// decided in `TxnState::commit` before Stage 1 and acted on in Stage 3, both under
+    /// `commit_ddl_gate.read()`. A shared lock here excludes nothing, so with
+    /// `cdc.enabled = false` a transaction that had already reserved `commit_ts` and decided
+    /// "no CDC frame" could publish *after* the slot was pinned at the lower
+    /// `published_commit_ts`: absent from the snapshot and absent from the tail, i.e. lost
+    /// (F-004). Holding it exclusively makes the two cases exhaustive — a commit either
+    /// publishes before the snapshot is taken (so the snapshot contains it) or decides after the
+    /// slot exists (so `should_record()` is true and it emits a frame).
     pub fn create_cdc_slot_with_snapshot(
         self: &Arc<Self>,
         name: &str,
         table_filter: Option<Vec<TableId>>,
     ) -> Result<(CdcSlot, OwnedTransaction)> {
         let _checkpoint = self.checkpoint_gate.read().unwrap();
-        let _ddl_gate = self.commit_ddl_gate.read().unwrap();
+        let _ddl_gate = self.commit_ddl_gate.write().unwrap();
         let _pub_st = self.commit_publish_state.lock().unwrap();
         let snapshot = self.txn_mgr.begin();
         match self.cdc.create_slot_acked(name, snapshot.read_ts, table_filter) {
@@ -616,11 +708,10 @@ impl Database {
         }
         self.cdc.register_table_schema(&schema);
 
-        self.install_logged_catalog_image(image, lsn)?;
-        if let Some((ddl_ts, frame_payload)) = pending_ddl {
-            self.cdc
-                .append_committed(ddl_ts, TxnId::NONE, &frame_payload)?;
+        if let Err(err) = self.install_logged_catalog_image(image, lsn) {
+            return Err(self.degrade_cdc_for_failed_ddl_install(pending_ddl.as_ref(), err));
         }
+        self.append_ddl_cdc_frame(pending_ddl)?;
         Ok(table_id)
     }
 
@@ -767,11 +858,10 @@ impl Database {
         }
         self.cdc.register_table_schema(&schema);
 
-        self.install_logged_catalog_image(image, lsn)?;
-        if let Some((ddl_ts, frame_payload)) = pending_ddl {
-            self.cdc
-                .append_committed(ddl_ts, TxnId::NONE, &frame_payload)?;
+        if let Err(err) = self.install_logged_catalog_image(image, lsn) {
+            return Err(self.degrade_cdc_for_failed_ddl_install(pending_ddl.as_ref(), err));
         }
+        self.append_ddl_cdc_frame(pending_ddl)?;
         Ok((table_id, index_ids))
     }
 
@@ -915,9 +1005,9 @@ impl Database {
         // returns its whole backfilled tree to the free list.
         let logged = self
             .prospective_catalog_page(&[], std::slice::from_ref(&index_handle))
-            .map(|image| {
-                let lsn = self.log_catalog_image(&image);
-                (image, lsn)
+            .and_then(|image| {
+                let lsn = self.log_catalog_image(&image)?;
+                Ok((image, lsn))
             });
         let (image, lsn) = match logged {
             Ok(pair) => pair,
@@ -1094,11 +1184,10 @@ impl Database {
                 column: added_col,
             }),
         )?;
-        self.install_logged_catalog_image(image, lsn)?;
-        if let Some((ddl_ts, frame_payload)) = pending_ddl {
-            self.cdc
-                .append_committed(ddl_ts, TxnId::NONE, &frame_payload)?;
+        if let Err(err) = self.install_logged_catalog_image(image, lsn) {
+            return Err(self.degrade_cdc_for_failed_ddl_install(pending_ddl.as_ref(), err));
         }
+        self.append_ddl_cdc_frame(pending_ddl)?;
         Ok(new_version)
     }
 
@@ -1229,12 +1318,11 @@ impl Database {
                 self.wal.append(TxnId::NONE, drop_rec)
             }
         })?;
-        self.install_catalog_page(catalog_page, lsn)?;
-        self.catalog.write().unwrap().incomplete_drop = None;
-        if let Some((ddl_ts, frame_payload)) = pending_ddl {
-            self.cdc
-                .append_committed(ddl_ts, TxnId::NONE, &frame_payload)?;
+        if let Err(err) = self.install_catalog_page(catalog_page, lsn) {
+            return Err(self.degrade_cdc_for_failed_ddl_install(pending_ddl.as_ref(), err));
         }
+        self.catalog.write().unwrap().incomplete_drop = None;
+        self.append_ddl_cdc_frame(pending_ddl)?;
         Ok(())
     }
 
@@ -1392,7 +1480,7 @@ impl Database {
     /// recovery will install it, so a later `install_catalog_page` / `flush_up_to` error leaves
     /// the outcome uncertain: the publication must be kept and the error surfaced.
     fn persist_catalog_image_locked(&self, buf: PageBuf) -> Result<Lsn> {
-        let lsn = self.log_catalog_image(&buf);
+        let lsn = self.log_catalog_image(&buf)?;
         self.install_logged_catalog_image(buf, lsn)?;
         Ok(lsn)
     }
@@ -1435,6 +1523,27 @@ impl Database {
         ddl_ts
     }
 
+    /// Append a published DDL event's CDC frame, reporting a *committed* outcome if it fails.
+    ///
+    /// The catalog image is already installed and durable by this point and `ddl_ts` has already
+    /// been published, so a bare append error would be indistinguishable from "the DDL did not
+    /// happen" and invite a pointless retry. Mirror the user-commit path (F-002) and report
+    /// `CommittedWithDegradedCdc`, which says plainly that the schema change stands and only the
+    /// CDC stream is degraded. `CdcLog::append_committed` has already marked the log degraded, so
+    /// a reopen re-projects this frame from `wal.log`.
+    fn append_ddl_cdc_frame(&self, pending_ddl: Option<PendingDdlFrame>) -> Result<()> {
+        let Some((ddl_ts, frame_payload)) = pending_ddl else {
+            return Ok(());
+        };
+        self.cdc
+            .append_committed(ddl_ts, TxnId::NONE, &frame_payload)
+            .map_err(|err| Error::CommittedWithDegradedCdc {
+                txn_id: TxnId::NONE,
+                commit_ts: ddl_ts,
+                source: Box::new(err),
+            })
+    }
+
     /// Queue a serialized catalog image (and optional `LogicalDdl` record) without auto-spilling
     /// the WAL.
     fn log_catalog_image_with_ddl(
@@ -1462,10 +1571,10 @@ impl Database {
                     },
                     page_rec,
                 ],
-            );
+            )?;
             Ok((lsn, Some((ddl_ts, frame_payload))))
         } else {
-            Ok((self.wal.append_buffered(TxnId::NONE, page_rec), None))
+            Ok((self.wal.append_buffered(TxnId::NONE, page_rec)?, None))
         }
     }
 
@@ -1473,7 +1582,7 @@ impl Database {
     /// fail after queuing its record, so reclaiming staged pages on that error would leave a
     /// future flush able to publish a catalog referencing those freed pages. Publish first and
     /// report any I/O failure from `install_logged_catalog_image` as an uncertain outcome.
-    fn log_catalog_image(&self, buf: &PageBuf) -> Lsn {
+    fn log_catalog_image(&self, buf: &PageBuf) -> Result<Lsn> {
         self.wal.append_buffered(
             TxnId::NONE,
             WalRecord::PageImage {
@@ -1481,6 +1590,33 @@ impl Database {
                 image: buf.as_slice().to_vec(),
             },
         )
+    }
+
+    /// Report a DDL catalog-install failure that left a reserved-and-published CDC `commit_ts`
+    /// with no frame in the live stream.
+    ///
+    /// `install_logged_catalog_image` is an *uncertain* outcome: the WAL record is already
+    /// queued, so recovery may or may not install the DDL. Speculatively appending the frame
+    /// would therefore publish a DDL event that may never have happened. Instead the logical
+    /// stream is marked degraded naming the DDL `commit_ts`, which (because a degraded log
+    /// refuses later appends and `checkpoint()` will not truncate `wal.log` while the
+    /// degradation is retryable) turns the former silent drop into a fail-safe gap that a reopen
+    /// re-projects from the `LogicalDdl` record. The install error is returned unchanged.
+    fn degrade_cdc_for_failed_ddl_install(
+        &self,
+        pending_ddl: Option<&PendingDdlFrame>,
+        err: Error,
+    ) -> Error {
+        if let Some((ddl_ts, _)) = pending_ddl {
+            self.cdc.mark_degraded(CdcDegradation {
+                reason: format!(
+                    "DDL catalog install failed after publishing CDC commit_ts {ddl_ts}: {err}"
+                ),
+                at_commit_ts: *ddl_ts,
+                retryable: matches!(err, Error::Io(_)),
+            });
+        }
+        err
     }
 
     /// Install a logged catalog image into the buffer pool and make its frame durable. Any
@@ -1887,7 +2023,15 @@ impl Database {
         meta_buf.with_mut(|b| meta.write_to(b));
         let image = meta_buf.to_vec();
 
-        let ck_lsn = if no_active_txns {
+        // A *retryable* CDC degradation means part of the WAL logical tail was not projected
+        // into `<db_dir>/cdc/` and is still recoverable only from `wal.log`. Truncating the WAL
+        // here would turn that transient failure into a permanent CDC gap, so take the
+        // non-truncating checkpoint branch until a reopen heals it. The trade-off is that
+        // `wal.log` keeps growing while retryably degraded; the condition is observable through
+        // `CdcStats::degraded` / `CdcStats::degraded_retryable`. A permanent (non-retryable)
+        // degradation is an already-acknowledged gap, so it must not block truncation.
+        let cdc_retryably_degraded = self.cdc.degradation().is_some_and(|d| d.retryable);
+        let ck_lsn = if no_active_txns && !cdc_retryably_degraded {
             self.wal.reset_with_checkpoint(ck_record, image)?
         } else {
             let lsn = self.wal.append(TxnId::NONE, ck_record)?;
@@ -1923,7 +2067,7 @@ impl Database {
         cdc_frame_payload: Option<&[u8]>,
         finished: &mut bool,
         apply_views: impl FnOnce(),
-    ) -> Result<(u64, std::thread::Result<()>)> {
+    ) -> Result<CommitStagesOk> {
         let mut assign_guard = Some(self.commit_assign_lock.lock().unwrap());
         let commit_ts = self.txn_mgr.reserve_commit_ts(txn_id)?;
         let mut slot_guard = CommitSlotGuard {
@@ -1950,13 +2094,24 @@ impl Database {
         }));
         let (error, panic) = match durability {
             Ok(Ok(lsn)) => {
-                let (view_outcome, cdc_result) =
-                    slot_guard.finish_ok(lsn, cdc_frame_payload, finished, apply_views);
-                if let Err(payload) = view_outcome {
-                    return Ok((commit_ts, Err(payload)));
+                // Both outcomes travel back to `TxnState::commit` instead of short-circuiting
+                // here: a Stage 3 CDC failure must not bypass the caller's `finished`
+                // bookkeeping (clearing `pending_deltas` and enqueuing the hint sweeper) for a
+                // transaction that is already committed, durable and published.
+                #[cfg(test)]
+                {
+                    let hook = self.test_before_publish_hook.lock().unwrap().take();
+                    if let Some(hook) = hook {
+                        hook(commit_ts);
+                    }
                 }
-                cdc_result?;
-                return Ok((commit_ts, Ok(())));
+                let (view_outcome, cdc_outcome) =
+                    slot_guard.finish_ok(lsn, cdc_frame_payload, finished, apply_views);
+                return Ok(CommitStagesOk {
+                    commit_ts,
+                    view_outcome,
+                    cdc_outcome,
+                });
             }
             Ok(Err(err)) => (err, None),
             Err(payload) => (
@@ -1970,10 +2125,28 @@ impl Database {
         if !*finished && let Some(payload) = panic {
             // Cancellation is durable. Resume the panic after the caller has
             // released the outer guards, so transaction Drop can safely undo.
-            return Ok((commit_ts, Err(payload)));
+            return Ok(CommitStagesOk {
+                commit_ts,
+                view_outcome: Err(payload),
+                cdc_outcome: Ok(()),
+            });
         }
         Err(error)
     }
+}
+
+/// What the 3-stage commit pipeline reports once the WAL commit itself did not fail outright.
+///
+/// Both failure channels are data rather than `?`-propagated errors so `TxnState::commit` can
+/// finish its bookkeeping first and keep the existing panic-resume ordering.
+struct CommitStagesOk {
+    commit_ts: u64,
+    /// `Err` carries a panic payload (from applying prepared DBSP views, or from a durable
+    /// cancellation) that the caller resumes after releasing its outer guards.
+    view_outcome: std::thread::Result<()>,
+    /// `Err` when Stage 3 could not append the logical CDC frame. The transaction *is*
+    /// committed; the caller reports `Error::CommittedWithDegradedCdc` after its bookkeeping.
+    cdc_outcome: Result<()>,
 }
 
 struct CommitSlotGuard<'a> {
@@ -1994,7 +2167,7 @@ impl CommitSlotGuard<'_> {
                 WalRecord::TxnAbort {
                     txn_id: self.txn_id,
                 },
-            );
+            )?;
             self.db.wal.sync_up_to(abort_lsn)
         }))
         .unwrap_or_else(|_| Err(std::io::Error::other("WAL cancellation I/O unwound").into()));
@@ -2036,24 +2209,34 @@ impl CommitSlotGuard<'_> {
         // the base rows if applying an already prepared view panics or CDC append errors.
         *finished = true;
 
-        let cdc_result = if let Some(frame_payload) = cdc_frame_payload {
+        let cdc_outcome = if let Some(frame_payload) = cdc_frame_payload {
             #[cfg(test)]
             let should_append = {
                 let hook = self.db.test_before_cdc_append_hook.lock().unwrap().take();
                 match hook {
                     Some(f) => f(self.commit_ts),
-                    None => true,
+                    None => Ok(true),
                 }
             };
             #[cfg(not(test))]
-            let should_append = true;
+            let should_append: Result<bool> = Ok(true);
 
-            if should_append {
-                self.db
-                    .cdc
-                    .append_committed(self.commit_ts, self.txn_id, frame_payload)
-            } else {
-                Ok(())
+            match should_append {
+                Ok(true) => {
+                    self.db
+                        .cdc
+                        .append_committed(self.commit_ts, self.txn_id, frame_payload)
+                }
+                // A skipped append models a crash *before* Stage 3 wrote anything, so the log
+                // stays healthy and the reopen's WAL-tail projection restores the frame.
+                Ok(false) => Ok(()),
+                #[cfg(test)]
+                Err(err) => {
+                    self.db.cdc.record_append_failure(self.commit_ts, &err);
+                    Err(err)
+                }
+                #[cfg(not(test))]
+                Err(err) => Err(err),
             }
         } else {
             Ok(())
@@ -2074,7 +2257,7 @@ impl CommitSlotGuard<'_> {
         pub_st.next_publish_ts = self.commit_ts + 1;
         self.resolved = true;
         self.db.commit_publish_cv.notify_all();
-        (view_outcome, cdc_result)
+        (view_outcome, cdc_outcome)
     }
 
     fn finish_err(&mut self) {
@@ -2101,6 +2284,28 @@ impl Drop for CommitSlotGuard<'_> {
             self.finish_err();
         }
     }
+}
+
+/// The effective per-transaction `.clog` frame payload ceiling: the configured
+/// `cdc.max_txn_frame_bytes`, never above the hard segment-level `MAX_FRAME_PAYLOAD_LEN`.
+fn effective_cdc_frame_limit(cdc: &CdcConfig) -> usize {
+    cdc.max_txn_frame_bytes.clamp(1, MAX_FRAME_PAYLOAD_LEN)
+}
+
+/// Reject a packed CDC frame that could never be appended to a `.clog` segment.
+///
+/// Both the commit path and `Database::open`'s WAL-tail projection apply this identical ceiling,
+/// so a transaction that is rejected pre-commit can never later be rebuilt from the WAL.
+fn check_cdc_frame_fits(cdc: &CdcConfig, frame_len: usize) -> Result<()> {
+    let limit = effective_cdc_frame_limit(cdc);
+    if frame_len > limit {
+        return Err(Error::Unsupported(format!(
+            "transaction CDC frame is {frame_len} bytes, which exceeds the \
+             {limit} byte per-transaction limit (cdc.max_txn_frame_bytes); \
+             split the transaction into smaller commits"
+        )));
+    }
+    Ok(())
 }
 
 /// Take the exclusive advisory lock that makes one database directory single-writer.
@@ -2692,6 +2897,7 @@ impl TxnState {
         let mut arrow_deltas = HashMap::new();
         let mut chunk_payloads: Vec<Vec<u8>> = Vec::new();
         let chunk_rows = db.config.cdc.wal_chunk_rows.max(1);
+        let chunk_bytes = db.config.cdc.wal_chunk_bytes.max(1);
 
         for tid in table_ids {
             let rows = &self.pending_deltas[&tid];
@@ -2712,23 +2918,37 @@ impl TxnState {
             if record_cdc {
                 let total = consolidated.num_rows();
                 let mut offset = 0usize;
+                // Bound each `LogicalDeltaChunk` by rows *and* bytes: wide rows (large
+                // `VarBytes`/`VarChar` values) make a row count alone useless as a size bound.
+                // `rows_per_chunk` only ever ratchets downward so one wide table does not
+                // re-halve from `wal_chunk_rows` on every single chunk.
+                let mut rows_per_chunk = chunk_rows;
                 while offset < total {
-                    let len = (total - offset).min(chunk_rows);
-                    let slice = if offset == 0 && len == total {
-                        consolidated.clone()
-                    } else {
-                        consolidated.slice(offset, len)
+                    let mut len = (total - offset).min(rows_per_chunk);
+                    let payload = loop {
+                        let slice = if offset == 0 && len == total {
+                            consolidated.clone()
+                        } else {
+                            consolidated.slice(offset, len)
+                        };
+                        let mut buf = Vec::new();
+                        encode_cdc_entry(
+                            &CdcEntry::ZSetDelta {
+                                table_id: tid,
+                                schema_version: schema.version,
+                                delta: slice,
+                            },
+                            &mut buf,
+                        )?;
+                        // A single row that still does not fit is emitted on its own; the
+                        // per-transaction frame check below is the backstop for that case.
+                        if buf.len() <= chunk_bytes || len == 1 {
+                            break buf;
+                        }
+                        len = (len / 2).max(1);
+                        rows_per_chunk = len;
                     };
-                    let mut buf = Vec::new();
-                    encode_cdc_entry(
-                        &CdcEntry::ZSetDelta {
-                            table_id: tid,
-                            schema_version: schema.version,
-                            delta: slice,
-                        },
-                        &mut buf,
-                    )?;
-                    chunk_payloads.push(buf);
+                    chunk_payloads.push(payload);
                     offset += len;
                 }
             }
@@ -2738,6 +2958,14 @@ impl TxnState {
             (Vec::new(), None)
         } else {
             let frame = pack_frame_entries(&chunk_payloads)?;
+            // `prepare_commit_deltas` runs *before* `execute_commit_stages`, so rejecting an
+            // oversized frame here fails the transaction cleanly pre-commit: nothing reaches
+            // `wal.log`, nothing is published, and `Drop` undoes the row versions as usual.
+            // Deferring this to `SegmentWriter::append_frame` (Stage 3, after `TxnCommit` is
+            // already fsynced) would durably commit a transaction whose CDC frame can never be
+            // written, and the WAL-tail projection would then rebuild the same unwritable frame
+            // on every subsequent `Database::open`.
+            check_cdc_frame_fits(&db.config.cdc, frame.len())?;
             let total = chunk_payloads.len();
             let wal_recs: Vec<WalRecord> = chunk_payloads
                 .into_iter()
@@ -2777,7 +3005,11 @@ impl TxnState {
             cdc_frame,
         } = self.prepare_commit_deltas(db, record_cdc, has_subscribed_views)?;
 
-        let (commit_ts, view_outcome) = if arrow_deltas.is_empty() {
+        let CommitStagesOk {
+            commit_ts,
+            view_outcome,
+            cdc_outcome,
+        } = if arrow_deltas.is_empty() {
             db.execute_commit_stages(
                 txn_id,
                 serialize_sync,
@@ -2835,6 +3067,16 @@ impl TxnState {
         drop(_checkpoint);
         if let Err(payload) = view_outcome {
             resume_unwind(payload);
+        }
+        // The transaction is committed, durable and published, and its bookkeeping above has
+        // run; only the CDC stream failed. Report that distinguishably so a caller never
+        // mistakes it for an abort and retries an already-applied transaction.
+        if let Err(source) = cdc_outcome {
+            return Err(Error::CommittedWithDegradedCdc {
+                txn_id,
+                commit_ts,
+                source: Box::new(source),
+            });
         }
         Ok(commit_ts)
     }
@@ -3633,7 +3875,8 @@ mod tests {
                 for id in 100..210 {
                     let txn_id = TxnId(id);
                     db.wal
-                        .append_buffered(txn_id, WalRecord::TxnAbort { txn_id });
+                        .append_buffered(txn_id, WalRecord::TxnAbort { txn_id })
+                        .unwrap();
                 }
                 &db.wal.test_write_hook
             } else {
@@ -4764,7 +5007,7 @@ mod tests {
             let ts1 = t1.commit().unwrap();
 
             // Inject C2: skip Stage 3 `cdc.append_committed` for t2 after `TxnCommit` is durable in WAL!
-            *db.test_before_cdc_append_hook.lock().unwrap() = Some(Box::new(|_ts| false));
+            *db.test_before_cdc_append_hook.lock().unwrap() = Some(Box::new(|_ts| Ok(false)));
             let mut t2 = db.begin_txn();
             t2.insert(tid, vec![Value::Int64(20)]).unwrap();
             let ts2 = t2.commit().unwrap();
@@ -4784,6 +5027,481 @@ mod tests {
         assert_eq!(b1.commit_ts, ts1);
         assert_eq!(b2.commit_ts, ts2);
 
+        drop(reader);
+        drop(db2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    /// Regression for the permanent mid-stream CDC gap (F-002): a Stage 3 append failure at `T`
+    /// used to leave `T` invisible to every consumer forever, because `T+1` appended cleanly and
+    /// advanced `last_commit_ts` past the hole (reopen only projects `commit_ts > cdc_last_ts`).
+    /// Now the first failure degrades the log, every later append is refused, and both frames
+    /// come back in order on reopen.
+    #[test]
+    fn stage3_cdc_append_failure_leaves_no_silent_mid_stream_gap() {
+        let dir = std::env::temp_dir().join(format!("fdb_cdc_stage3_fail_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg = DbConfig {
+            sync_on_commit: true,
+            ..Default::default()
+        };
+
+        let (tid, rows, ts_t, ts_next) = {
+            let db = Database::open(&dir, cfg.clone()).unwrap();
+            let tid = db
+                .create_table(
+                    "events",
+                    vec![ColumnDef::new("v", crate::DataType::Int64, false)],
+                )
+                .unwrap();
+            let mut warm = db.begin_txn();
+            warm.insert(tid, vec![Value::Int64(1)]).unwrap();
+            let ts0 = warm.commit().unwrap();
+
+            // T: make the Stage 3 CDC append fail with a retryable `Error::Io` cause.
+            *db.test_before_cdc_append_hook.lock().unwrap() = Some(Box::new(|_ts| {
+                Err(Error::Io(std::io::Error::other(
+                    "injected Stage 3 CDC append failure",
+                )))
+            }));
+            let mut t = db.begin_txn();
+            let txn_id_t = t.inner.snapshot.own_txn_id;
+            let row_t = t.insert(tid, vec![Value::Int64(10)]).unwrap();
+            let ts_t = match t.commit() {
+                Err(Error::CommittedWithDegradedCdc {
+                    txn_id, commit_ts, ..
+                }) => {
+                    assert_eq!(txn_id, txn_id_t);
+                    commit_ts
+                }
+                other => panic!("expected CommittedWithDegradedCdc, got {other:?}"),
+            };
+            assert_eq!(ts_t, ts0 + 1);
+
+            // T is committed and durable: its row is visible to a fresh snapshot.
+            {
+                let snap = db.begin_txn();
+                assert!(
+                    snap.get(tid, row_t).unwrap().is_some(),
+                    "T must be committed"
+                );
+            }
+            let degradation = db
+                .cdc_degradation()
+                .expect("T's failure must degrade the log");
+            assert!(degradation.retryable, "an Error::Io cause heals on reopen");
+            assert_eq!(degradation.at_commit_ts, ts_t);
+            assert!(db.cdc_stats().degraded);
+            assert_eq!(db.cdc.last_commit_ts(), ts0, "no frame may exist for T");
+
+            // T+1: its frame must be *refused*, not silently appended past the hole.
+            let mut t2 = db.begin_txn();
+            let row_next = t2.insert(tid, vec![Value::Int64(20)]).unwrap();
+            let ts_next = match t2.commit() {
+                Err(Error::CommittedWithDegradedCdc { commit_ts, .. }) => commit_ts,
+                other => panic!("expected CommittedWithDegradedCdc for T+1, got {other:?}"),
+            };
+            assert_eq!(ts_next, ts_t + 1);
+            assert_eq!(
+                db.cdc.last_commit_ts(),
+                ts0,
+                "a degraded log must refuse to append past the gap"
+            );
+            assert_eq!(
+                db.cdc_degradation().unwrap().at_commit_ts,
+                ts_t,
+                "the first degradation must keep naming the earliest gap"
+            );
+            (tid, vec![row_t, row_next], ts_t, ts_next)
+        };
+
+        // Reopen: the unprojected `wal.log` tail restores BOTH frames in order and heals the log.
+        let db2 = Database::open(&dir, cfg).unwrap();
+        assert!(!db2.cdc_stats().degraded);
+        assert!(db2.cdc_degradation().is_none());
+        assert_eq!(db2.cdc.last_commit_ts(), ts_next);
+        let mut reader = db2.open_cdc_reader(ts_t, Some(vec![tid])).unwrap();
+        let b1 = reader.next_batch().unwrap().unwrap();
+        let b2 = reader.next_batch().unwrap().unwrap();
+        assert!(reader.next_batch().unwrap().is_none());
+        assert_eq!(b1.commit_ts, ts_t);
+        assert_eq!(b2.commit_ts, ts_next);
+        {
+            let snap = db2.begin_txn();
+            for row in &rows {
+                assert!(snap.get(tid, *row).unwrap().is_some());
+            }
+        }
+        drop(reader);
+        drop(db2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Companion to F-009's memory fix: the recovery buffering floor must never drop a frame the
+    /// projection loop still needs. A commit whose Stage 3 CDC append was skipped (crash between
+    /// the WAL fsync and the `.clog` append) is durable in `wal.log` but absent from the CDC log,
+    /// so its `commit_ts` is above the reopened log's watermark and recovery must still
+    /// materialise it — while the frames below the watermark stay unmaterialised. This is the
+    /// property that makes `cdc_last_ts`, and not `MetaPageData::cdc_flushed_commit_ts`, the
+    /// only safe predicate.
+    #[test]
+    fn recovery_still_materialises_the_cdc_frames_the_log_is_missing() {
+        let dir = std::env::temp_dir().join(format!("fdb_cdc_tail_floor_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg = DbConfig {
+            sync_on_commit: true,
+            ..DbConfig::default()
+        };
+
+        let (tid, row_skipped, ts_projected, ts_skipped) = {
+            let db = Database::open(&dir, cfg.clone()).unwrap();
+            let tid = db
+                .create_table(
+                    "events",
+                    vec![ColumnDef::new("v", crate::DataType::Int64, false)],
+                )
+                .unwrap();
+            let mut projected = db.begin_txn();
+            projected.insert(tid, vec![Value::Int64(1)]).unwrap();
+            let ts_projected = projected.commit().unwrap();
+
+            // Crash between the WAL fsync and the `.clog` append: `Ok(false)` skips the append
+            // without degrading the log, exactly as a process death there would leave it.
+            *db.test_before_cdc_append_hook.lock().unwrap() = Some(Box::new(|_ts| Ok(false)));
+            let mut skipped = db.begin_txn();
+            let row_skipped = skipped.insert(tid, vec![Value::Int64(2)]).unwrap();
+            let ts_skipped = skipped.commit().unwrap();
+            assert_eq!(
+                db.cdc.last_commit_ts(),
+                ts_projected,
+                "the skipped commit must be absent from the CDC log"
+            );
+            assert!(db.cdc_degradation().is_none(), "a skip must not degrade");
+            (tid, row_skipped, ts_projected, ts_skipped)
+        };
+
+        let db2 = Database::open(&dir, cfg).unwrap();
+        let rec = db2.last_recovery().expect("reopen must run recovery");
+        let materialised: Vec<u64> = rec
+            .recovered_cdc_frames
+            .iter()
+            .map(|f| f.commit_ts())
+            .collect();
+        assert_eq!(
+            materialised,
+            vec![ts_skipped],
+            "exactly the frame missing from the CDC log may be materialised \
+             (projected frame {ts_projected} must be left in the WAL)"
+        );
+
+        // And it really was refilled, so the consumer sees a seamless stream.
+        assert_eq!(db2.cdc.last_commit_ts(), ts_skipped);
+        let mut reader = db2.open_cdc_reader(ts_skipped, Some(vec![tid])).unwrap();
+        let batch = reader
+            .next_batch()
+            .unwrap()
+            .expect("the refilled frame must be readable");
+        assert_eq!(batch.commit_ts, ts_skipped);
+        assert!(reader.next_batch().unwrap().is_none());
+        {
+            let snap = db2.begin_txn();
+            assert!(snap.get(tid, row_skipped).unwrap().is_some());
+        }
+
+        drop(reader);
+        drop(db2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Regression for F-004: with `cdc.enabled = false`, `create_cdc_slot_with_snapshot` used to
+    /// take `commit_ddl_gate` for *read*, which excludes nothing, because commits hold the same
+    /// shared lock. A transaction that had already reserved its `commit_ts` and decided "no CDC
+    /// frame" then published *after* the slot had been pinned at the lower
+    /// `published_commit_ts` — so it was in neither the consumer's snapshot nor its tail, and
+    /// was permanently lost to that consumer. `snapshot + slot deltas` must equal the final
+    /// table state, with zero gaps and zero duplicates.
+    #[test]
+    fn slot_creation_drains_commits_that_already_decided_not_to_record_cdc() {
+        let dir = std::env::temp_dir().join(format!("fdb_cdc_slot_drain_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = Arc::new(
+            Database::open(
+                &dir,
+                DbConfig {
+                    sync_on_commit: true,
+                    cdc: CdcConfig {
+                        enabled: false,
+                        ..CdcConfig::default()
+                    },
+                    ..DbConfig::default()
+                },
+            )
+            .unwrap(),
+        );
+        let tid = db
+            .create_table(
+                "events",
+                vec![ColumnDef::new("v", crate::DataType::Int64, false)],
+            )
+            .unwrap();
+        let mut warm = db.begin_txn();
+        let row_a = warm.insert(tid, vec![Value::Int64(1)]).unwrap();
+        warm.commit().unwrap();
+        assert!(
+            !db.cdc.should_record(),
+            "cdc is disabled and no slot exists yet"
+        );
+
+        // Park T in the F-004 window: `commit_ts` reserved, WAL durable, `record_cdc == false`,
+        // nothing published, `commit_ddl_gate.read()` still held.
+        let (parked_tx, parked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        *db.test_before_publish_hook.lock().unwrap() = Some(Box::new(move |ts| {
+            parked_tx.send(ts).unwrap();
+            release_rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap();
+        }));
+        let writer = {
+            let db = Arc::clone(&db);
+            std::thread::spawn(move || {
+                let mut t = db.begin_txn();
+                let row = t.insert(tid, vec![Value::Int64(2)]).unwrap();
+                (row, t.commit().unwrap())
+            })
+        };
+        let parked_ts = parked_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
+
+        // The consumer asks for a snapshot-aligned slot while T is reserved but unpublished.
+        let (slot_tx, slot_rx) = std::sync::mpsc::channel();
+        let consumer = {
+            let db = Arc::clone(&db);
+            std::thread::spawn(move || {
+                let created = db
+                    .create_cdc_slot_with_snapshot("c", Some(vec![tid]))
+                    .unwrap();
+                slot_tx.send(created.0.acked_commit_ts).unwrap();
+                created
+            })
+        };
+        // Give slot creation a real chance to finish while T is parked. Pre-fix it did, pinning
+        // the watermark below T's `commit_ts`; post-fix it is still blocked on the exclusive
+        // gate. Either way T is released only afterwards, so the snapshot's contents below are a
+        // deterministic consequence of which of the two happened.
+        let pinned_before_t_published = slot_rx.recv_timeout(std::time::Duration::from_millis(300));
+
+        release_tx.send(()).unwrap();
+        let (row_b, ts_b) = writer.join().unwrap();
+        assert_eq!(ts_b, parked_ts);
+        let acked = match pinned_before_t_published {
+            Ok(acked) => acked,
+            Err(_) => slot_rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap(),
+        };
+        let (_slot, snap) = consumer.join().unwrap();
+
+        // T emitted no frame, so the only place it can be delivered is the snapshot.
+        assert!(snap.get(tid, row_a).unwrap().is_some());
+        assert!(
+            snap.get(tid, row_b).unwrap().is_some(),
+            "commit {ts_b} recorded no CDC frame, so losing it from the snapshot \
+             (slot acked at {acked}) loses it from the consumer entirely"
+        );
+        assert!(
+            acked >= ts_b,
+            "the slot watermark ({acked}) must cover the drained commit ({ts_b})"
+        );
+        assert!(
+            pinned_before_t_published.is_err(),
+            "slot creation must block on the in-flight commit rather than pin a watermark \
+             below it"
+        );
+
+        // Every commit that decides after the slot exists records a frame, cdc.enabled or not.
+        assert!(db.cdc.should_record(), "the new slot pins recording on");
+        let mut t2 = db.begin_txn();
+        let row_c = t2.insert(tid, vec![Value::Int64(3)]).unwrap();
+        let ts_c = t2.commit().unwrap();
+        assert!(
+            snap.get(tid, row_c).unwrap().is_none(),
+            "C commits after the snapshot, so only the tail may deliver it"
+        );
+
+        let mut reader = db.open_cdc_slot("c").unwrap();
+        let batch = reader
+            .next_batch()
+            .unwrap()
+            .expect("C must be delivered by the slot tail");
+        assert_eq!(batch.commit_ts, ts_c);
+        assert!(
+            reader.next_batch().unwrap().is_none(),
+            "nothing may be delivered twice"
+        );
+
+        drop(reader);
+        drop(snap);
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A `CommittedWithDegradedCdc` commit must still run the caller's `finished` bookkeeping.
+    /// Pre-fix `execute_commit_stages` dropped the CDC failure through `?` *before* returning to
+    /// `TxnState::commit`, so `pending_deltas` were never cleared and the written leaf pages were
+    /// never handed to the hint sweeper even though the transaction was committed and published.
+    #[test]
+    fn committed_with_degraded_cdc_still_finishes_the_transaction() {
+        let dir = std::env::temp_dir().join(format!("fdb_cdc_degraded_bk_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = Database::open(
+            &dir,
+            DbConfig {
+                sync_on_commit: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let tid = db
+            .create_table(
+                "events",
+                vec![ColumnDef::new("v", crate::DataType::Int64, false)],
+            )
+            .unwrap();
+
+        *db.test_before_cdc_append_hook.lock().unwrap() = Some(Box::new(|_ts| {
+            Err(Error::Io(std::io::Error::other(
+                "injected Stage 3 CDC append failure",
+            )))
+        }));
+        // Drive `TxnState::commit` through the handle's fields so the transaction state stays
+        // observable after the failing commit (`Transaction::commit` consumes the handle).
+        let mut txn = db.begin_txn();
+        let row = txn
+            .inner
+            .insert(txn.db, tid, vec![Value::Int64(7)])
+            .unwrap();
+        let err = txn.inner.commit(txn.db).unwrap_err();
+        assert!(
+            matches!(err, Error::CommittedWithDegradedCdc { .. }),
+            "got {err:?}"
+        );
+        assert!(
+            txn.inner.finished,
+            "the transaction is committed, not pending"
+        );
+        assert!(
+            txn.inner.pending_deltas.is_empty(),
+            "commit() skipped clearing pending_deltas for a committed transaction"
+        );
+        assert!(
+            txn.inner.written_leaf_pages.is_empty(),
+            "commit() never handed the written leaf pages to the hint sweeper"
+        );
+        // Drop must not abort (or physically undo) an already-committed transaction.
+        drop(txn);
+
+        {
+            let snap = db.begin_txn();
+            assert!(
+                snap.get(tid, row).unwrap().is_some(),
+                "Drop undid a committed row"
+            );
+        }
+        // Ordinary maintenance and reads keep working on a degraded-CDC database.
+        db.vacuum(tid).unwrap();
+        {
+            let snap = db.begin_txn();
+            assert_eq!(
+                snap.get(tid, row).unwrap().unwrap().values[0],
+                Value::Int64(7)
+            );
+        }
+        assert!(db.cdc_stats().degraded);
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Regression for F-016: when a DDL's catalog install fails, its already-published CDC
+    /// `commit_ts` used to vanish from the live stream with no error and no record. The install
+    /// outcome is *uncertain*, so the frame must not be appended speculatively -- instead the log
+    /// is degraded naming the DDL `commit_ts`, and a reopen re-projects the event from `wal.log`.
+    #[test]
+    fn failed_ddl_catalog_install_degrades_cdc_instead_of_dropping_the_event() {
+        let dir = std::env::temp_dir().join(format!("fdb_cdc_ddl_install_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg = DbConfig {
+            sync_on_commit: true,
+            ..Default::default()
+        };
+
+        let (tid, ddl_ts, txn_ts) = {
+            let db = Database::open(&dir, cfg.clone()).unwrap();
+            let tid = db
+                .create_table(
+                    "evolve",
+                    vec![ColumnDef::new("a", crate::DataType::Int64, false)],
+                )
+                .unwrap();
+            let mut warm = db.begin_txn();
+            warm.insert(tid, vec![Value::Int64(1)]).unwrap();
+            warm.commit().unwrap();
+
+            // Fail the `wal.flush_up_to` inside `install_logged_catalog_image` for the ALTER.
+            *db.wal.test_write_hook.lock().unwrap() = Some(Box::new(|| {
+                Err(std::io::Error::other(
+                    "injected catalog install flush failure",
+                ))
+            }));
+            let err = db
+                .alter_table_add_column(tid, ColumnDef::new("b", crate::DataType::Int64, true))
+                .unwrap_err();
+            assert!(
+                matches!(err, Error::Io(_)),
+                "the install error must be returned unchanged, got {err:?}"
+            );
+
+            let degradation = db
+                .cdc_degradation()
+                .expect("a dropped DDL frame must degrade the CDC log");
+            assert!(degradation.retryable, "an Error::Io cause heals on reopen");
+            assert!(
+                degradation
+                    .reason
+                    .contains(&degradation.at_commit_ts.to_string()),
+                "the reason must name the DDL commit_ts: {}",
+                degradation.reason
+            );
+            let ddl_ts = degradation.at_commit_ts;
+
+            // A later commit flushes the queued `LogicalDdl` record; its own frame is refused
+            // because the log is already degraded.
+            let mut t = db.begin_txn();
+            t.insert(tid, vec![Value::Int64(2), Value::Null]).unwrap();
+            let txn_ts = match t.commit() {
+                Err(Error::CommittedWithDegradedCdc { commit_ts, .. }) => commit_ts,
+                other => panic!("expected CommittedWithDegradedCdc, got {other:?}"),
+            };
+            assert!(txn_ts > ddl_ts);
+            (tid, ddl_ts, txn_ts)
+        };
+
+        // Reopen heals the log and delivers the DDL event that used to be dropped silently.
+        let db2 = Database::open(&dir, cfg).unwrap();
+        assert!(!db2.cdc_stats().degraded, "a reopen must heal the gap");
+        let mut reader = db2.open_cdc_reader(ddl_ts, Some(vec![tid])).unwrap();
+        let ddl = reader.next_batch().unwrap().unwrap();
+        assert_eq!(ddl.commit_ts, ddl_ts);
+        assert!(
+            matches!(
+                ddl.entries[0],
+                crate::CdcEntry::Ddl(crate::CdcDdlEvent::AddColumn { .. })
+            ),
+            "expected the AddColumn DDL event, got {:?}",
+            ddl.entries[0]
+        );
+        let data = reader.next_batch().unwrap().unwrap();
+        assert_eq!(data.commit_ts, txn_ts);
         drop(reader);
         drop(db2);
         std::fs::remove_dir_all(dir).unwrap();

@@ -28,23 +28,60 @@ use crate::types::{ColumnDef, OrdValue, RowTuple, TableId, TableSchema, TxnId, V
 
 pub use self::log::CdcLog;
 pub use self::reader::CdcReader;
+pub use self::segment::MAX_FRAME_PAYLOAD_LEN;
 
 pub const DEFAULT_CDC_SEGMENT_SIZE_BYTES: usize = 64 * 1024 * 1024; // 64 MiB
 pub const DEFAULT_CDC_MAX_RETENTION_BYTES: usize = 4 * 1024 * 1024 * 1024; // 4 GiB
 pub const DEFAULT_CDC_WAL_CHUNK_ROWS: usize = 4096;
+pub const DEFAULT_CDC_WAL_CHUNK_BYTES: usize = 8 * 1024 * 1024; // 8 MiB
+/// Smallest accepted `CdcConfig::wal_chunk_bytes` (64 KiB).
+pub const MIN_CDC_WAL_CHUNK_BYTES: usize = 64 * 1024;
 
 /// Configuration for the logical Z-set CDC log (`<db_dir>/cdc/`).
 #[derive(Debug, Clone)]
 pub struct CdcConfig {
     /// Emit logical Z-set deltas into `<db_dir>/cdc/` on every commit (default: `true`).
+    ///
+    /// Because this defaults to on, every database writes `.clog` segments. Sealed segments are
+    /// retained only while a **durable slot** or a **subscribed view** pins them; with neither,
+    /// GC reclaims each sealed segment as soon as it is flushed, so the steady-state cost of the
+    /// default is roughly one active segment ([`CdcConfig::segment_size_bytes`], 64 MiB) rather
+    /// than the [`CdcConfig::max_retention_bytes`] cap. A consumer that needs history must
+    /// create a durable slot -- an ad-hoc `Database::open_cdc_reader` pins nothing.
     pub enabled: bool,
     /// Target byte size before rotating and sealing a `.clog` segment (default: 64 MiB).
     pub segment_size_bytes: usize,
     /// Hard cap on total bytes retained across `.clog` segments before evicting oldest sealed
     /// segments (default: 4 GiB).
+    ///
+    /// This is the *backstop* for a lagging or abandoned consumer, not the expected footprint: a
+    /// log with nothing pinning it never approaches the cap (see [`CdcConfig::enabled`]). A
+    /// consumer whose slot falls behind far enough to be evicted receives
+    /// [`crate::Error::CdcSlotExpired`].
     pub max_retention_bytes: usize,
     /// Maximum consolidated rows per `WalRecord::LogicalDeltaChunk` frame (default: 4096).
+    ///
+    /// `wal_chunk_rows` and [`CdcConfig::wal_chunk_bytes`] are **both** enforced; whichever
+    /// bound binds first determines the chunk size.
     pub wal_chunk_rows: usize,
+    /// Hard byte ceiling for the payload of one `WalRecord::LogicalDeltaChunk` (default: 8 MiB).
+    ///
+    /// Row counts alone cannot bound a chunk: 4096 rows of ~1 MiB blobs encode to ~4 GiB, which
+    /// no longer fits the WAL frame's `u32` `payload_len`. Chunking therefore encodes a candidate
+    /// row slice and halves it until the encoded entry fits this budget (a single row that still
+    /// does not fit is emitted alone and caught by the per-transaction frame check).
+    ///
+    /// `wal_chunk_rows` and `wal_chunk_bytes` are **both** enforced; whichever binds first wins.
+    pub wal_chunk_bytes: usize,
+    /// Per-transaction `.clog` frame payload ceiling, enforced *before* the transaction is
+    /// appended to the WAL (default: [`MAX_FRAME_PAYLOAD_LEN`], 256 MiB).
+    ///
+    /// A transaction whose packed CDC frame would exceed this fails cleanly pre-commit with
+    /// `Error::Unsupported` rather than committing durably with an unwritable CDC frame. The
+    /// same ceiling is applied when `Database::open` projects the WAL logical tail. Tunable
+    /// downward for tests and for operators who want to cap transaction fan-out; it is clamped
+    /// by `MAX_FRAME_PAYLOAD_LEN`, which remains the last-resort segment-level defence.
+    pub max_txn_frame_bytes: usize,
     /// If `true`, call `fdatasync` on the active `.clog` segment on every commit append
     /// (default: `false`; durability is already guaranteed by `wal.log` + recovery projection).
     pub sync_on_append: bool,
@@ -57,6 +94,8 @@ impl Default for CdcConfig {
             segment_size_bytes: DEFAULT_CDC_SEGMENT_SIZE_BYTES,
             max_retention_bytes: DEFAULT_CDC_MAX_RETENTION_BYTES,
             wal_chunk_rows: DEFAULT_CDC_WAL_CHUNK_ROWS,
+            wal_chunk_bytes: DEFAULT_CDC_WAL_CHUNK_BYTES,
+            max_txn_frame_bytes: MAX_FRAME_PAYLOAD_LEN,
             sync_on_append: false,
         }
     }
@@ -78,6 +117,26 @@ impl CdcConfig {
             return Err(Error::InvalidConfig(
                 "cdc.wal_chunk_rows must be > 0".into(),
             ));
+        }
+        if self.wal_chunk_bytes < MIN_CDC_WAL_CHUNK_BYTES {
+            return Err(Error::InvalidConfig(format!(
+                "cdc.wal_chunk_bytes must be >= {MIN_CDC_WAL_CHUNK_BYTES}"
+            )));
+        }
+        if self.wal_chunk_bytes > MAX_FRAME_PAYLOAD_LEN {
+            return Err(Error::InvalidConfig(format!(
+                "cdc.wal_chunk_bytes must be <= {MAX_FRAME_PAYLOAD_LEN}"
+            )));
+        }
+        if self.max_txn_frame_bytes == 0 {
+            return Err(Error::InvalidConfig(
+                "cdc.max_txn_frame_bytes must be > 0".into(),
+            ));
+        }
+        if self.max_txn_frame_bytes > MAX_FRAME_PAYLOAD_LEN {
+            return Err(Error::InvalidConfig(format!(
+                "cdc.max_txn_frame_bytes must be <= {MAX_FRAME_PAYLOAD_LEN}"
+            )));
         }
         Ok(())
     }
@@ -146,10 +205,41 @@ pub struct CdcStats {
     pub segments: usize,
     pub bytes_retained: u64,
     pub last_commit_ts: u64,
+    /// Oldest `commit_ts` this log can still serve. Reads below it report
+    /// [`crate::Error::CdcSlotExpired`] rather than silently starting late.
     pub min_available_commit_ts: u64,
-    pub min_pinned_commit_ts: u64,
+    /// Lowest `commit_ts` pinned by a durable slot or subscribed view, or `None` when **nothing**
+    /// pins the log -- a materially different state from "pinned at commit 0", which is what this
+    /// field used to report for an unpinned log. With nothing pinned, every sealed segment is
+    /// GC-eligible as soon as it is flushed. An ad-hoc `CdcReader` pins nothing.
+    pub min_pinned_commit_ts: Option<u64>,
     pub total_batches_appended: u64,
     pub segments_gc_deleted: u64,
+    /// Segments GC dropped from the manifest whose `.clog` file could not be unlinked. The log
+    /// stays consistent -- nothing references them -- but their bytes are leaked and still count
+    /// against the filesystem, so a non-zero value means retention is not actually being
+    /// enforced on disk and needs an operator's attention.
+    pub segments_gc_unlink_failures: u64,
+    /// `true` once the CDC stream has a known gap or an unprojected tail. The human-readable
+    /// cause is available via `Database::cdc_degradation`.
+    pub degraded: bool,
+    /// `true` when the degradation may heal on a reopen (e.g. an I/O failure such as ENOSPC);
+    /// `false` for a permanent per-frame defect that was skipped.
+    pub degraded_retryable: bool,
+}
+
+/// Why the logical CDC stream is no longer known to be complete.
+///
+/// Recorded once (the first degradation wins) and cleared only by reopening the database, which
+/// re-projects the WAL logical tail and heals a retryable degradation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CdcDegradation {
+    /// Human-readable cause of the first failure.
+    pub reason: String,
+    /// The `commit_ts` whose frame failed.
+    pub at_commit_ts: u64,
+    /// `true` if a reopen may succeed (I/O class failures); `false` for a permanent defect.
+    pub retryable: bool,
 }
 
 /// Consolidate raw per-row transaction mutations `(values, weight)` for a single table into a

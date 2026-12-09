@@ -9,12 +9,35 @@ use crate::types::{
     read_u8, read_u32, read_u64,
 };
 
-pub const FILE_MAGIC: &[u8; 8] = b"PAXDB001";
+pub const FILE_MAGIC: &[u8; 8] = b"PAXDB002";
+/// Historical magics that must fail closed, never be reinterpreted: `format_version` numbers
+/// have been reused across mutually incompatible layouts, so file identity -- not the version
+/// number -- is what distinguishes an older on-disk format from this one.
+const LEGACY_FILE_MAGICS: &[&[u8; 8]] = &[b"PAXDB001"];
 /// On-disk format version (Format v1: pure relational PAX B+ tree, IEEE-754 total-order
 /// secondary indexes, durable view catalog, and logical Z-set CDC metadata).
 /// Read paths require exact equality in both directions; there is no in-place migration or
-/// downgrade (see `docs/STORAGE_FORMAT.md`).
+/// downgrade (see `docs/STORAGE_FORMAT.md`). The version number alone does not identify the
+/// format: identity is enforced by `FILE_MAGIC`, and every magic in `LEGACY_FILE_MAGICS` fails
+/// closed with `Error::UnsupportedFileFormat`.
 pub const FORMAT_VERSION: u32 = 1;
+
+/// Smallest on-disk size of one encoded `TableCatalogEntry`, used to bound an untrusted entry
+/// count before reserving for it: `TableSchema` at its minimum (`table_id` u32 + `version` u32 +
+/// an empty `name`'s u32 length prefix + `columns` u16 count = 14) + `root_page_id` (u32) +
+/// `next_row_id` (u64) + `avg_varlen_budget` (u32). A real entry is larger, so this is a true
+/// lower bound.
+const MIN_ENCODED_TABLE_ENTRY_LEN: usize = 14 + 4 + 8 + 4;
+
+/// Smallest on-disk size of one encoded `IndexCatalogEntry`: `IndexDef` at its minimum
+/// (`index_id` u32 + `table_id` u32 + an empty `name`'s u32 length prefix + `column_indices` u16
+/// count + `unique` u8 + `is_primary` u8 = 16) + `root_page_id` (u32).
+const MIN_ENCODED_INDEX_ENTRY_LEN: usize = 16 + 4;
+
+/// Smallest on-disk size of one encoded `ViewCatalogEntry`: `view_id` (u32) + empty `name` and
+/// `sql_definition` (their u32 length prefixes) + `refresh_mode` (u8) + `source_table_ids` u32
+/// count + `created_at_commit_ts` (u64).
+const MIN_ENCODED_VIEW_ENTRY_LEN: usize = 4 + 4 + 4 + 1 + 4 + 8;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MetaPageData {
@@ -86,7 +109,16 @@ impl MetaPageData {
                 reason: format!("expected Meta page, got {:?}", hdr.page_type),
             });
         }
-        if &buf[32..40] != FILE_MAGIC {
+        let magic: [u8; 8] = buf[32..40].try_into().unwrap();
+        if &magic != FILE_MAGIC {
+            // A known historical magic is a compatibility failure, not corruption: reject it
+            // before any field below is interpreted under this build's layout.
+            if LEGACY_FILE_MAGICS.contains(&&magic) {
+                return Err(Error::UnsupportedFileFormat {
+                    found: magic,
+                    expected: FILE_MAGIC,
+                });
+            }
             return Err(Error::CorruptPage {
                 page_id: PageId::META,
                 reason: "invalid file magic in MetaPage".into(),
@@ -185,6 +217,15 @@ impl ViewCatalogEntry {
         let sql_definition = decode_str(input)?;
         let refresh_mode = ViewRefreshMode::from_u8(read_u8(input)?)?;
         let src_count = read_u32(input)? as usize;
+        // Bound the untrusted count against the bytes that remain before reserving for it: each
+        // source id is a `u32` read inside the loop below, so a `u32::MAX` count would request
+        // 16 GiB and abort the process instead of reporting corruption.
+        if src_count > input.len() / 4 {
+            return Err(Error::InvalidSchema(format!(
+                "view source_table_ids count {src_count} exceeds the {} bytes remaining",
+                input.len()
+            )));
+        }
         let mut source_table_ids = Vec::with_capacity(src_count);
         for _ in 0..src_count {
             source_table_ids.push(TableId(read_u32(input)?));
@@ -259,6 +300,14 @@ impl CatalogData {
                 reason: format!("expected Catalog page, got {:?}", hdr.page_type),
             });
         }
+        // `write_to` stamps `schema_version: FORMAT_VERSION`; a foreign catalog page must be
+        // reported as a compatibility failure, not decoded into a misleading `InvalidSchema`.
+        if hdr.schema_version != FORMAT_VERSION {
+            return Err(Error::UnsupportedFormatVersion {
+                found: hdr.schema_version,
+                expected: FORMAT_VERSION,
+            });
+        }
         let payload_len = u32::from_le_bytes(buf[32..36].try_into().unwrap()) as usize;
         if 36 + payload_len > buf.len() {
             return Err(Error::CorruptPage {
@@ -268,6 +317,22 @@ impl CatalogData {
         }
         let mut slice = &buf[36..36 + payload_len];
         let count = read_u32(&mut slice)? as usize;
+        let too_many = |kind: &str, count: usize, remaining: usize, min_len: usize| {
+            Error::CorruptPage {
+                page_id: PageId::CATALOG,
+                reason: format!(
+                    "{kind} count {count} exceeds the {remaining} bytes remaining                      (at least {min_len} bytes each)"
+                ),
+            }
+        };
+        if count > slice.len() / MIN_ENCODED_TABLE_ENTRY_LEN {
+            return Err(too_many(
+                "table",
+                count,
+                slice.len(),
+                MIN_ENCODED_TABLE_ENTRY_LEN,
+            ));
+        }
         let mut tables = Vec::with_capacity(count);
         for _ in 0..count {
             let schema = TableSchema::decode(&mut slice)?;
@@ -282,6 +347,14 @@ impl CatalogData {
             });
         }
         let index_count = read_u32(&mut slice)? as usize;
+        if index_count > slice.len() / MIN_ENCODED_INDEX_ENTRY_LEN {
+            return Err(too_many(
+                "index",
+                index_count,
+                slice.len(),
+                MIN_ENCODED_INDEX_ENTRY_LEN,
+            ));
+        }
         let mut indexes = Vec::with_capacity(index_count);
         for _ in 0..index_count {
             let def = IndexDef::decode(&mut slice)?;
@@ -289,6 +362,14 @@ impl CatalogData {
             indexes.push(IndexCatalogEntry { def, root_page_id });
         }
         let view_count = read_u32(&mut slice)? as usize;
+        if view_count > slice.len() / MIN_ENCODED_VIEW_ENTRY_LEN {
+            return Err(too_many(
+                "view",
+                view_count,
+                slice.len(),
+                MIN_ENCODED_VIEW_ENTRY_LEN,
+            ));
+        }
         let mut views = Vec::with_capacity(view_count);
         for _ in 0..view_count {
             views.push(ViewCatalogEntry::decode(&mut slice)?);
@@ -299,5 +380,97 @@ impl CatalogData {
             views,
             lsn: hdr.lsn,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Build a real, checksum-valid catalog page, then patch one payload count and re-stamp the
+    /// page checksum -- exactly what a crafted on-disk page looks like, so the count reaches the
+    /// allocation behind the checksum gate.
+    fn catalog_page_with_patched_count(offset: usize, count: u32) -> Vec<u8> {
+        let mut buf = vec![0u8; 4096];
+        CatalogData::default().write_to(&mut buf).unwrap();
+        buf[offset..offset + 4].copy_from_slice(&count.to_le_bytes());
+        // The payload must be long enough for the patched field to be inside it.
+        let payload_len = (offset + 4 - 36) as u32;
+        buf[32..36].copy_from_slice(&payload_len.to_le_bytes());
+        stamp_page_checksum(&mut buf);
+        buf
+    }
+
+    /// Regression for F-011: the catalog page's `tables`, `indexes` and `views` counts were read
+    /// straight off disk and used to size allocations before any check that the remaining payload
+    /// could hold that many entries. A `u32::MAX` count requested tens of GiB and aborted the
+    /// process instead of returning `CorruptPage`.
+    #[test]
+    fn catalog_entry_counts_are_bounded_by_the_payload_before_allocating() {
+        // Payload layout: [36] tables count, then entries; with zero tables the indexes count
+        // follows at 40, and with zero indexes the views count at 44.
+        for (offset, kind) in [(36usize, "table"), (40, "index"), (44, "view")] {
+            let buf = catalog_page_with_patched_count(offset, u32::MAX);
+            match CatalogData::read_from(&buf) {
+                Err(Error::CorruptPage { reason, .. }) => {
+                    assert!(
+                        reason.contains(kind),
+                        "expected a {kind} count error: {reason}"
+                    );
+                    assert!(reason.contains("4294967295"), "{reason}");
+                    assert!(reason.contains("bytes remaining"), "{reason}");
+                }
+                other => panic!("{kind} count must be CorruptPage, got {other:?}"),
+            }
+        }
+    }
+
+    /// A view entry's `source_table_ids` count is read inside `ViewCatalogEntry::decode`, which
+    /// has no page context, so it reports `InvalidSchema`.
+    #[test]
+    fn view_source_table_count_is_bounded_before_allocating() {
+        let mut input = Vec::new();
+        input.extend_from_slice(&1u32.to_le_bytes()); // view_id
+        input.extend_from_slice(&0u32.to_le_bytes()); // empty name
+        input.extend_from_slice(&0u32.to_le_bytes()); // empty sql_definition
+        input.push(ViewRefreshMode::Sync as u8);
+        input.extend_from_slice(&u32::MAX.to_le_bytes()); // src_count
+        match ViewCatalogEntry::decode(&mut input.as_slice()) {
+            Err(Error::InvalidSchema(msg)) => {
+                assert!(msg.contains("source_table_ids count 4294967295"), "{msg}");
+            }
+            other => panic!("expected a bounded source count error, got {other:?}"),
+        }
+    }
+
+    /// The bounds must not reject a legitimate catalog page: every per-entry size used is a true
+    /// lower bound, so a populated catalog still round-trips.
+    #[test]
+    fn bounding_the_counts_does_not_reject_a_real_catalog_page() {
+        let cat = CatalogData {
+            tables: vec![TableCatalogEntry {
+                schema: TableSchema {
+                    table_id: TableId(1),
+                    name: "t".into(),
+                    version: 1,
+                    columns: vec![crate::ColumnDef::new(
+                        "c",
+                        crate::types::DataType::Int64,
+                        false,
+                    )],
+                },
+                root_page_id: PageId(5),
+                next_row_id: RowId(9),
+                avg_varlen_budget: 16,
+            }],
+            indexes: Vec::new(),
+            views: Vec::new(),
+            lsn: Lsn(3),
+        };
+        let mut buf = vec![0u8; 4096];
+        cat.write_to(&mut buf).unwrap();
+        let back = CatalogData::read_from(&buf).unwrap();
+        assert_eq!(back.tables.len(), 1);
+        assert_eq!(back.tables[0].schema.name, "t");
     }
 }

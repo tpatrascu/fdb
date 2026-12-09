@@ -37,7 +37,7 @@ Starts immediately after the 32-byte common header (offset `32`):
 
 | Offset | Size | Field              | Description |
 |-------:|-----:|--------------------|-------------|
-| 32     | 8    | `file_magic`            | ASCII `"PAXDB001"` |
+| 32     | 8    | `file_magic`            | ASCII `"PAXDB002"` |
 | 40     | 4    | `format_version`        | `1` (see [§9 Format versions](#9-format-versions-and-compatibility)) |
 | 44     | 4    | `page_size`             | Page size in bytes (e.g. `16384`, `32768`, `65536`) |
 | 48     | 4    | `next_page_id`          | Total allocated page count (high-water mark) |
@@ -196,7 +196,7 @@ Sequential stream of CRC32C-checksummed frames:
 
 | Offset | Size | Field         | Description |
 |-------:|-----:|---------------|-------------|
-| 0      | 4    | `magic`       | `0x57414C31` (`"WAL1"`) |
+| 0      | 4    | `magic`       | `0x57414C32` (`"WAL2"`) |
 | 4      | 4    | `crc32c`      | CRC32C of bytes `8..32 + payload_len` |
 | 8      | 8    | `lsn`         | Monotonic Log Sequence Number |
 | 16     | 8    | `txn_id`      | Originating `TxnId` (`0` for system/checkpoint/SMO) |
@@ -237,8 +237,37 @@ Persisted in `<db_dir>/cdc/` as append-only CRC32C-checksummed `.clog` segment f
 
 ### 8.1 Segment File (`.clog`)
 - **Header (32 B):** `magic ("FDBC")`, `version = 1u32`, `seg_id: u64`, `first_commit_ts: u64`, `reserved: u32`, `header_crc32c: u32`.
-- **Frames (28 B header + payload):** `frame_magic ("CFRM")`, `crc32c: u32` (over `commit_ts || txn_id || payload_len || payload`), `commit_ts: u64`, `txn_id: u64`, `payload_len: u32`, followed by `[entry_count: u32, CdcEntry...]` where each `ZSetDelta` carries a self-describing `ColumnarBlock` (`magic "FDBB"`, CRC32C, `DataType` tags, Arrow validity bitmaps, column arrays, and `i64` Z-set weights).
+- **Frames (28 B header + payload):** `frame_magic ("CFRM")`, `crc32c: u32` (over `commit_ts || txn_id || payload_len || payload`), `commit_ts: u64`, `txn_id: u64`, `payload_len: u32`, followed by `[entry_count: u32, CdcEntry...]` where each `ZSetDelta` carries a self-describing `ColumnarBlock` (see below).
 - **Sealed Trailer (written on segment rotation):** Sparse timestamp index (`magic "CIDX"`, `entry_count: u32`, `[(commit_ts: u64, file_offset: u64)]`) + 36 B footer (`index_offset`, `min_commit_ts`, `max_commit_ts`, `frame_count`, `magic "FDBC"`, `footer_crc32c`).
+
+#### `ColumnarBlock` (24 B header + payload)
+
+The shared self-describing columnar encoding, reused by the Phase 4B-5 spill `.run` and
+`ColumnarSpine` `.spine` files:
+
+| Range | Field |
+| :-- | :-- |
+| `[0..4]` | `magic` = `"FDBB"` |
+| `[4..8]` | `row_count: u32` |
+| `[8..12]` | `col_count: u32` |
+| `[12..16]` | `flags: u32` — bit 0 `HAS_WEIGHTS`, bit 1 `HAS_KEYS` (**reserved**; rejected on decode until the Phase 4B/5 key section exists) |
+| `[16..20]` | `payload_len: u32` |
+| `[20..24]` | `crc32c: u32` — **over `[4..20] || payload`** |
+| `[24..]` | payload: `DataType` tags, `nullable`/`has_nulls` bitsets, Arrow validity bitmaps, column arrays, then `i64` Z-set weights if `HAS_WEIGHTS` |
+
+`payload_len` is part of the header because the decoder is a cursor over a buffer holding
+several consecutive entries and must know where each block ends.
+
+The checksum covers the header's own fields, not just the payload: a flipped bit in `row_count`,
+`col_count`, `flags` or `payload_len` is therefore detected. Only the magic is excluded, since it
+is validated by direct comparison before the checksum is read. This matters most outside
+`.clog`/`wal.log` — there the enclosing frame CRC would catch a header flip anyway, but a `.run`
+or `.spine` file has no outer checksum of its own.
+
+> **Wire-format change.** Widening the CRC from payload-only to `[4..20] || payload` changes the
+> `ColumnarBlock` encoding, and therefore the `.clog` format. Blocks written by earlier builds
+> fail the checksum. Phase 4A is pre-release and the `FILE_MAGIC`/`WAL_MAGIC` bump already
+> invalidates such databases, so there is no migration: recreate the directory.
 
 ### 8.2 Manifest (`cdc/manifest.current`)
 - Header: `magic ("FDBM")`, `format_version = 1u32`, `payload_crc32c: u32`.
@@ -249,7 +278,12 @@ Persisted in `<db_dir>/cdc/` as append-only CRC32C-checksummed `.clog` segment f
 1. Stage 1 logs `[LogicalDeltaChunk..., TxnCommit]` atomically into `wal.log`; Stage 2 runs one group `fdatasync`.
 2. Stage 3 appends the committed frame to `cdc/seg_*.clog` in strict `commit_ts` order.
 3. `checkpoint()` calls `cdc.flush_and_sync()` **before** truncating `wal.log`.
-4. `Database::open()` sanitizes/truncates any torn `.clog` tail, runs WAL recovery, and projects all committed frames with `commit_ts > cdc_last_ts` into `cdc/` before `sync`.
+4. `Database::open()` sanitizes/truncates any torn `.clog` tail, runs WAL recovery, and projects all committed frames with `commit_ts > cdc_last_ts` into `cdc/` before `sync`. A frame that cannot be projected never fails `open()`: the CDC log is marked degraded (`CdcStats::degraded`), an I/O-class failure stops projection and keeps the remaining frames in `wal.log` (`degraded_retryable`, so `checkpoint()` will not truncate it), and any other failure skips just that frame.
+
+### 8.4 Size limits
+- One `.clog` frame payload — i.e. one whole transaction's CDC frame — is capped at **256 MiB** (`MAX_FRAME_PAYLOAD_LEN`, tunable downward via `cdc.max_txn_frame_bytes`). The cap is enforced **before** the transaction is appended to `wal.log`, so an oversized transaction fails cleanly pre-commit with `Error::Unsupported` instead of committing durably with a CDC frame that can never be written. `Database::open()`'s WAL-tail projection applies the identical cap.
+- One `WalRecord::LogicalDeltaChunk` payload is bounded by **both** `cdc.wal_chunk_rows` (default 4096 rows) and `cdc.wal_chunk_bytes` (default 8 MiB, minimum 64 KiB); whichever binds first determines the chunk. Rows alone are not a size bound, since a few thousand rows of large `VarBytes`/`VarChar` values can encode to gigabytes.
+- A WAL frame whose payload would exceed `u32::MAX` is **rejected** at encode time rather than written with a truncated `payload_len`. A truncated length still passes its own CRC over the shorter range it claims, so recovery would have classified the frame as a torn tail and silently discarded the entire WAL suffix.
 
 ---
 
@@ -262,4 +296,13 @@ Persisted in `<db_dir>/cdc/` as append-only CRC32C-checksummed `.clog` segment f
 | 1 | Clean-slate Format v1: relational Arrow-native PAX leaves (no per-slot `weights[]`), secondary B+ trees with IEEE-754 `total_cmp` float keys, `CatalogData` tables + indexes + views, WAL records `1..=18` with `LogicalDeltaChunk` and `LogicalDdl`, and the `<db_dir>/cdc/` Z-set CDC log. |
 
 Opening a database whose version differs from `1` fails immediately with
-`Error::UnsupportedFormatVersion { found, expected }` without modifying on-disk files.
+`Error::UnsupportedFormatVersion { found, expected }` without modifying on-disk files. The same
+check applies to the CatalogPage's `schema_version`.
+
+Because `format_version` numbers have been reused across mutually incompatible layouts, file
+identity -- not the version number -- is what separates this format from its predecessors. The
+historical MetaPage magic `"PAXDB001"` is rejected with
+`Error::UnsupportedFileFormat { found, expected }` instead of being reinterpreted, and the
+historical WAL frame magic `"WAL1"` no longer decodes. There is no migration path: the data must
+be exported with a build that reads that format. The identity rejection happens before recovery
+reads or truncates `wal.log`, so a failed open leaves both files byte-identical.

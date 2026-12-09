@@ -54,7 +54,11 @@ pub const FOOTER_LEN: u64 = 36;
 pub const SPARSE_INDEX_STRIDE_BYTES: u64 = 64 * 1024;
 
 /// Maximum sane single CDC frame payload (256 MiB) to defend against corrupt length headers.
-const MAX_FRAME_PAYLOAD_LEN: usize = 256 * 1024 * 1024;
+///
+/// This is also the hard per-transaction `.clog` frame ceiling, enforced *before* a commit
+/// reaches the WAL (see `CdcConfig::max_txn_frame_bytes`) so an oversized transaction fails
+/// cleanly instead of committing durably with no recoverable CDC frame.
+pub const MAX_FRAME_PAYLOAD_LEN: usize = 256 * 1024 * 1024;
 
 pub fn segment_filename(seg_id: u64) -> String {
     format!("seg_{seg_id:016}.clog")
@@ -146,6 +150,16 @@ pub struct SegmentWriter {
     frame_count: u32,
     sparse_index: Vec<(u64, u64)>,
     last_indexed_offset: u64,
+    /// Set by any failed `write_all` / `sync_data`. A partial `write_all` persists N bytes and
+    /// advances the OS file cursor while `write_offset` stays stale by N, so every later append
+    /// would land at the wrong offset and `CdcLog` would record a `data_end_offset` the file
+    /// never agrees with. Once poisoned the writer refuses all further writes; only reopening
+    /// the database (which re-sanitizes the segment) resumes appends.
+    poisoned: bool,
+    /// Set once the sparse index + footer have been written. Sealing used to consume `self`;
+    /// it now takes `&mut self` so a failure leaves the writer (and the manifest meta) intact,
+    /// and this flag preserves the "no appends after sealing" invariant the move gave for free.
+    sealed: bool,
 }
 
 impl SegmentWriter {
@@ -170,6 +184,8 @@ impl SegmentWriter {
             frame_count: 0,
             sparse_index: Vec::new(),
             last_indexed_offset: 0,
+            poisoned: false,
+            sealed: false,
         })
     }
 
@@ -206,6 +222,8 @@ impl SegmentWriter {
             frame_count: info.frame_count,
             sparse_index,
             last_indexed_offset,
+            poisoned: false,
+            sealed: false,
         })
     }
 
@@ -234,8 +252,44 @@ impl SegmentWriter {
         self.frame_count
     }
 
+    #[inline]
+    pub fn is_poisoned(&self) -> bool {
+        self.poisoned
+    }
+
+    /// Mark the writer unusable and discard any bytes written past the last known-good
+    /// `write_offset`, so the file length again matches what the manifest records.
+    ///
+    /// Secondary errors from this recovery attempt are deliberately ignored: the original write
+    /// failure is the one worth reporting, and the `poisoned` flag already prevents any later
+    /// append from trusting the file.
+    fn poison_and_discard_partial_write(&mut self) {
+        self.poisoned = true;
+        if self.file.set_len(self.write_offset).is_ok() {
+            let _ = self.file.sync_data();
+        }
+    }
+
+    /// Reject a write on a writer that can no longer be trusted to append at `write_offset`.
+    fn refuse_write(&self, reason: &str) -> Error {
+        Error::CdcCorrupt {
+            path: self.path.clone(),
+            offset: self.write_offset,
+            reason: reason.to_string(),
+        }
+    }
+
     /// Append a committed frame to the active segment (does not `fdatasync` unless caller invokes `sync_data`).
     pub fn append_frame(&mut self, commit_ts: u64, txn_id: TxnId, payload: &[u8]) -> Result<u64> {
+        if self.poisoned {
+            return Err(self.refuse_write(
+                "CDC segment writer is poisoned by an earlier failed write; reopen the database \
+                 to re-sanitize the segment before appending again",
+            ));
+        }
+        if self.sealed {
+            return Err(self.refuse_write("CDC segment is already sealed and cannot be appended"));
+        }
         if self.frame_count > 0 && commit_ts <= self.max_commit_ts {
             return Err(Error::CdcCorrupt {
                 path: self.path.clone(),
@@ -267,7 +321,12 @@ impl SegmentWriter {
         buf[4..8].copy_from_slice(&crc.to_le_bytes());
 
         let frame_offset = self.write_offset;
-        self.file.write_all(&buf)?;
+        if let Err(err) = self.file.write_all(&buf) {
+            // A partial write (ENOSPC/EIO) has already persisted some prefix of `buf` and moved
+            // the file cursor; roll the file back to `write_offset` so the manifest stays true.
+            self.poison_and_discard_partial_write();
+            return Err(err.into());
+        }
 
         if self.sparse_index.is_empty()
             || frame_offset.saturating_sub(self.last_indexed_offset) >= SPARSE_INDEX_STRIDE_BYTES
@@ -287,14 +346,32 @@ impl SegmentWriter {
         Ok(self.write_offset)
     }
 
-    pub fn sync_data(&self) -> Result<()> {
-        self.file.sync_data()?;
+    /// `fdatasync` the segment. Takes `&mut self` so a failure can poison the writer: an
+    /// unreported durability failure must not be followed by appends at a trusted offset.
+    pub fn sync_data(&mut self) -> Result<()> {
+        if let Err(err) = self.file.sync_data() {
+            self.poisoned = true;
+            return Err(err.into());
+        }
         Ok(())
     }
 
     /// Seal the segment by appending the sparse timestamp index + checksummed footer and `sync_data`.
     /// Returns `(data_end_offset, total_byte_len)`.
-    pub fn seal_and_sync(mut self) -> Result<(u64, u64)> {
+    ///
+    /// Takes `&mut self` rather than consuming the writer: sealing can fail after the segment's
+    /// manifest meta still says `sealed = false`, and losing the writer there would make the
+    /// next append push a *second* unsealed segment, permanently stalling retention GC.
+    pub fn seal_and_sync(&mut self) -> Result<(u64, u64)> {
+        if self.poisoned {
+            return Err(self.refuse_write(
+                "CDC segment writer is poisoned by an earlier failed write; reopen the database \
+                 to re-sanitize the segment before sealing it",
+            ));
+        }
+        if self.sealed {
+            return Err(self.refuse_write("CDC segment is already sealed"));
+        }
         let index_offset = self.write_offset;
         let entry_count = u32::try_from(self.sparse_index.len())
             .map_err(|_| Error::Unsupported("sparse index count exceeds u32::MAX".into()))?;
@@ -317,8 +394,15 @@ impl SegmentWriter {
         let footer_crc = crc32c(&trailer[footer_start..footer_start + 32]);
         trailer.extend_from_slice(&footer_crc.to_le_bytes());
 
-        self.file.write_all(&trailer)?;
-        self.file.sync_data()?;
+        if let Err(err) = self.file.write_all(&trailer) {
+            self.poison_and_discard_partial_write();
+            return Err(err.into());
+        }
+        if let Err(err) = self.file.sync_data() {
+            self.poisoned = true;
+            return Err(err.into());
+        }
+        self.sealed = true;
         let total_len = index_offset + trailer.len() as u64;
         Ok((index_offset, total_len))
     }
@@ -443,6 +527,57 @@ pub fn sanitize_active_segment(
     })
 }
 
+/// Read-only probe: does `path` *provably* hold no valid CDC frame at all?
+///
+/// `CdcLog::open`'s orphan sweep may only unlink an unreferenced `.clog` file it can prove is
+/// not live data (F-006: a missing `manifest.current` used to make the sweep delete the entire
+/// CDC history). This answers `true` only when the file is shorter than the 32-byte segment
+/// header, holds nothing but a header, or the bytes at the header boundary are not a valid,
+/// CRC32C-checked first frame -- an append-only segment with a broken *first* frame has no
+/// readable frame at all.
+///
+/// Deliberately conservative in two ways: any read failure answers `false` (a file we cannot
+/// inspect is never treated as empty), and the segment header's own validity is ignored, so a
+/// torn header in front of intact frames never makes a file look deletable. Never writes to or
+/// truncates the file.
+pub fn segment_has_no_valid_frame(path: &Path) -> bool {
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    let file_len = meta.len();
+    if file_len < SEGMENT_HEADER_LEN + FRAME_HEADER_LEN as u64 {
+        return true;
+    }
+    if file.seek(SeekFrom::Start(SEGMENT_HEADER_LEN)).is_err() {
+        return false;
+    }
+    let mut fhdr = [0u8; FRAME_HEADER_LEN];
+    if file.read_exact(&mut fhdr).is_err() {
+        return false;
+    }
+    if fhdr[0..4] != FRAME_MAGIC {
+        return true;
+    }
+    let expected_crc = u32::from_le_bytes(fhdr[4..8].try_into().unwrap());
+    let payload_len = u32::from_le_bytes(fhdr[24..28].try_into().unwrap()) as usize;
+    if payload_len > MAX_FRAME_PAYLOAD_LEN
+        || SEGMENT_HEADER_LEN + FRAME_HEADER_LEN as u64 + payload_len as u64 > file_len
+    {
+        return true;
+    }
+    let mut payload = vec![0u8; payload_len];
+    if file.read_exact(&mut payload).is_err() {
+        return false;
+    }
+    let mut check_buf = Vec::with_capacity(FRAME_HEADER_LEN - 8 + payload_len);
+    check_buf.extend_from_slice(&fhdr[8..]);
+    check_buf.extend_from_slice(&payload);
+    crc32c(&check_buf) != expected_crc
+}
+
 fn verify_sealed_trailer(
     file: &mut File,
     index_offset: u64,
@@ -451,7 +586,13 @@ fn verify_sealed_trailer(
     max_ts: u64,
     frame_count: u32,
 ) -> Result<bool> {
-    if file_len < index_offset + 8 + FOOTER_LEN {
+    // Checked throughout: `index_offset` comes straight off disk, so a crafted value near
+    // `u64::MAX` must not wrap into a bound check that passes. The CRC below gates this, but a
+    // bound check is not allowed to depend on a checksum holding.
+    let Some(min_len) = index_offset.checked_add(8 + FOOTER_LEN) else {
+        return Ok(false);
+    };
+    if file_len < min_len {
         return Ok(false);
     }
     file.seek(SeekFrom::Start(index_offset))?;
@@ -552,7 +693,12 @@ impl SegmentReader {
                 });
             }
             let index_offset = u64::from_le_bytes(footer[0..8].try_into().unwrap());
-            if index_offset < SEGMENT_HEADER_LEN || index_offset + 8 + FOOTER_LEN > file_len {
+            // `checked_add`: an `index_offset` near `u64::MAX` would otherwise wrap and pass this
+            // bound, then drive the length check below with wrapped arithmetic. Overflow here
+            // panics in debug -- where `CdcCorrupt` is the required outcome -- and wraps in
+            // release. `verify_sealed_trailer` already computed the same thing with `checked_*`.
+            let index_min_end = index_offset.checked_add(8 + FOOTER_LEN);
+            if index_offset < SEGMENT_HEADER_LEN || index_min_end.is_none_or(|end| end > file_len) {
                 return Err(Error::CdcCorrupt {
                     path,
                     offset: file_len - FOOTER_LEN,
@@ -570,8 +716,14 @@ impl SegmentReader {
                 });
             }
             let count = u32::from_le_bytes(ihdr[4..8].try_into().unwrap()) as usize;
-            let expected_len = index_offset + 8 + (count as u64) * 16 + FOOTER_LEN;
-            if expected_len != file_len {
+            // Fully checked: `count` is an untrusted `u32`, so `count * 16` plus `index_offset`
+            // can overflow. On overflow the wrapped sum could equal `file_len` and let a crafted
+            // `count` through to the `vec![0u8; count * 16]` below -- a 64 GiB allocation.
+            let expected_len = (count as u64)
+                .checked_mul(16)
+                .and_then(|idx_bytes| idx_bytes.checked_add(8 + FOOTER_LEN))
+                .and_then(|trailer| index_offset.checked_add(trailer));
+            if expected_len != Some(file_len) {
                 return Err(Error::CdcCorrupt {
                     path,
                     offset: index_offset,
@@ -709,6 +861,66 @@ mod tests {
         dir.join(segment_filename(1))
     }
 
+    /// Rewrite a sealed segment's footer `index_offset` and fix up the footer CRC so the
+    /// crafted value reaches the arithmetic behind it.
+    fn overwrite_footer_index_offset(path: &PathBuf, index_offset: u64) {
+        let mut bytes = std::fs::read(path).unwrap();
+        let footer_start = bytes.len() - FOOTER_LEN as usize;
+        bytes[footer_start..footer_start + 8].copy_from_slice(&index_offset.to_le_bytes());
+        let crc = crc32c(&bytes[footer_start..footer_start + 32]);
+        bytes[footer_start + 32..].copy_from_slice(&crc.to_le_bytes());
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    /// Regression for F-032: the sealed-footer bound checks used unchecked `u64` arithmetic, so
+    /// an `index_offset` near `u64::MAX` overflowed -- panicking in debug builds, where
+    /// `CdcCorrupt` is the required outcome, and wrapping in release. A wrapped sum could also
+    /// satisfy the sparse-index length check and reach `vec![0u8; count * 16]`.
+    #[test]
+    fn a_sealed_footer_with_an_overflowing_index_offset_is_corrupt_not_a_panic() {
+        let path = temp_seg("footer_overflow");
+        let mut writer = SegmentWriter::create(path.clone(), 1, 1).unwrap();
+        for ts in 1..=4u64 {
+            writer.append_frame(ts, TxnId(ts), &[7u8; 64]).unwrap();
+        }
+        let (data_end, _) = writer.seal_and_sync().unwrap();
+        drop(writer);
+
+        // Sanity: the untouched segment opens.
+        SegmentReader::open(path.clone(), 1, true, data_end).unwrap();
+
+        // `index_offset + 8 + FOOTER_LEN` overflows `u64` for every one of these.
+        for index_offset in [u64::MAX, u64::MAX - 8, u64::MAX - (8 + FOOTER_LEN) + 1] {
+            overwrite_footer_index_offset(&path, index_offset);
+            // `SegmentReader::open` is read-only, so the crafted footer survives each iteration.
+            match SegmentReader::open(path.clone(), 1, true, data_end).map(|_| ()) {
+                Err(Error::CdcCorrupt { reason, .. }) => {
+                    assert!(
+                        reason.contains("invalid index_offset"),
+                        "index_offset {index_offset}: {reason}"
+                    );
+                }
+                other => panic!("index_offset {index_offset} must be CdcCorrupt, got {other:?}"),
+            }
+        }
+
+        // `verify_sealed_trailer` shares the same computation and is reached through
+        // `sanitize_active_segment`, which rewrites the file -- so give it its own copy. It must
+        // decline the crafted trailer (truncating back to the last valid frame) rather than
+        // overflow.
+        let scratch_dir = path.parent().unwrap().join("scratch");
+        std::fs::create_dir_all(&scratch_dir).unwrap();
+        let scratch = scratch_dir.join(segment_filename(1));
+        std::fs::copy(&path, &scratch).unwrap();
+        let sanitized = sanitize_active_segment(&scratch, 1, 0).unwrap();
+        assert!(
+            !sanitized.sealed,
+            "a trailer whose index_offset overflows must not be accepted as sealed"
+        );
+
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
     #[test]
     fn segment_write_seal_seek_and_sanitize_torn_tail() {
         let path = temp_seg("seek_and_torn");
@@ -754,5 +966,71 @@ mod tests {
         assert_eq!(std::fs::metadata(&path2).unwrap().len(), good_end);
 
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// Regression for the missing write-error poisoning: a failed `write_all` used to leave
+    /// `write_offset` stale while the OS file cursor had already moved, so every later append
+    /// landed at the wrong offset and `CdcLog` recorded a `data_end_offset` the file never
+    /// agreed with. A failed write must now poison the writer and leave the file at
+    /// `write_offset`.
+    #[test]
+    fn a_failed_write_poisons_the_segment_writer_and_keeps_the_file_at_write_offset() {
+        let path = temp_seg("poisoned_writer");
+        let dir = path.parent().unwrap().to_path_buf();
+        let mut writer = SegmentWriter::create(path.clone(), 1, 1).unwrap();
+        let good_end = writer.append_frame(1, TxnId(1), b"frame1").unwrap();
+        writer.sync_data().unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), good_end);
+
+        // Reach a real `write_all` failure without a product hook: swap in a read-only handle
+        // on the same file, so the append fails with EBADF exactly where ENOSPC/EIO would.
+        writer.file = File::open(&path).unwrap();
+        let err = writer.append_frame(2, TxnId(2), b"frame2").unwrap_err();
+        assert!(matches!(err, Error::Io(_)), "got {err:?}");
+        assert!(writer.is_poisoned());
+        assert_eq!(
+            writer.write_offset(),
+            good_end,
+            "write_offset must not advance past a failed write"
+        );
+        assert_eq!(writer.max_commit_ts(), 1);
+        assert_eq!(writer.frame_count(), 1);
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), good_end);
+
+        // Even with a writable handle restored, every later write is refused up front rather
+        // than landing at an offset the manifest no longer agrees with.
+        writer.file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let refused = writer.append_frame(2, TxnId(2), b"frame2").unwrap_err();
+        assert!(
+            matches!(refused, Error::CdcCorrupt { .. }),
+            "got {refused:?}"
+        );
+        let refused_seal = writer.seal_and_sync().unwrap_err();
+        assert!(
+            matches!(refused_seal, Error::CdcCorrupt { .. }),
+            "got {refused_seal:?}"
+        );
+        assert_eq!(writer.write_offset(), good_end);
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), good_end);
+
+        // The rollback half of poisoning: bytes that a *partial* write would have persisted past
+        // `write_offset` are discarded, so the file length matches the manifest again.
+        let torn_path = dir.join(segment_filename(2));
+        let mut torn = SegmentWriter::create(torn_path.clone(), 2, 1).unwrap();
+        let torn_end = torn.append_frame(1, TxnId(1), b"frame1").unwrap();
+        torn.sync_data().unwrap();
+        torn.file.write_all(b"CFRM partial frame prefix").unwrap();
+        torn.file.sync_data().unwrap();
+        assert!(std::fs::metadata(&torn_path).unwrap().len() > torn_end);
+        torn.poison_and_discard_partial_write();
+        assert!(torn.is_poisoned());
+        assert_eq!(torn.write_offset(), torn_end);
+        assert_eq!(std::fs::metadata(&torn_path).unwrap().len(), torn_end);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -7,6 +7,7 @@
 use std::fs::OpenOptions;
 use std::io::Write;
 
+use fdb::wal::{manager::WalManager, record::WalRecord};
 use fdb::{ColumnDef, DataType, Database, DbConfig, PageId, RowId, Value};
 
 fn test_dir(name: &str) -> std::path::PathBuf {
@@ -102,7 +103,7 @@ fn crash_recovery_redo_committed_and_undo_uncommitted_with_splits() {
             .append(true)
             .open(dir.join("wal.log"))
             .unwrap();
-        wal_file.write_all(&[0x31, 0x4C, 0x41, 0x57, 0xDE, 0xAD, 0xBE, 0xEF, 0x01]).unwrap();
+        wal_file.write_all(&[0x32, 0x4C, 0x41, 0x57, 0xDE, 0xAD, 0xBE, 0xEF, 0x01]).unwrap();
         wal_file.sync_data().unwrap();
     }
 
@@ -1011,6 +1012,179 @@ fn a_foreign_on_disk_format_version_is_rejected_with_an_actionable_error() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Build a checkpointed single-row database and return its directory plus the raw `data.pax`
+/// and `wal.log` bytes. The WAL deliberately keeps its checkpoint frames and gains an
+/// undecodable tail, so a reader that gets as far as `read_all_frames` *will* truncate it --
+/// which is exactly what the fail-closed identity checks must happen before.
+fn checkpointed_fixture(name: &str, cfg: &DbConfig) -> (std::path::PathBuf, Vec<u8>, Vec<u8>) {
+    let dir = test_dir(name);
+    {
+        let db = Database::open(&dir, cfg.clone()).unwrap();
+        let tid = db
+            .create_table("t", vec![ColumnDef::new("v", DataType::Int64, false)])
+            .unwrap();
+        let mut txn = db.begin_txn();
+        txn.insert(tid, vec![Value::Int64(7)]).unwrap();
+        txn.commit().unwrap();
+        db.checkpoint().unwrap();
+    }
+    let data = std::fs::read(dir.join("data.pax")).unwrap();
+    let mut wal = std::fs::read(dir.join("wal.log")).unwrap();
+    assert!(
+        !wal.is_empty(),
+        "a checkpointed WAL should carry its page-0 image"
+    );
+    // A legacy build's trailing frame: undecodable under the current framing.
+    wal.extend_from_slice(&[0xff; 32]);
+    std::fs::write(dir.join("wal.log"), &wal).unwrap();
+    (dir, data, wal)
+}
+
+/// F-003: version `1` was a real historical on-disk format, so the `format_version` gate alone
+/// cannot distinguish a legacy database from this one -- file identity has to. A page 0 bearing
+/// the historical `"PAXDB001"` magic must fail closed, and because the rejection is decided
+/// before recovery reads the log, the failed open must leave `wal.log` byte-identical rather
+/// than truncating a log it cannot parse.
+#[test]
+fn a_legacy_file_magic_fails_closed_and_leaves_the_wal_byte_identical() {
+    use fdb::Error;
+    use fdb::page::meta::{FILE_MAGIC, FORMAT_VERSION};
+
+    let cfg = DbConfig {
+        page_size: 8192,
+        sync_on_commit: true,
+        ..Default::default()
+    };
+    let (dir, original, wal_before) = checkpointed_fixture("legacy_file_magic", &cfg);
+
+    // Stamp the legacy identity onto a page whose header and CRC are otherwise genuine, so
+    // only the magic can be what rejects it.
+    let mut page = original.clone();
+    page[32..40].copy_from_slice(b"PAXDB001");
+    page[40..44].copy_from_slice(&1u32.to_le_bytes());
+    fdb::page::stamp_page_checksum(&mut page[..cfg.page_size]);
+    let header =
+        fdb::page::PageHeader::read_from(&page[..cfg.page_size], Some(PageId::META)).unwrap();
+    assert_eq!(header.page_type, fdb::page::PageType::Meta);
+    std::fs::write(dir.join("data.pax"), &page).unwrap();
+
+    let err = match Database::open(&dir, cfg.clone()) {
+        Ok(_) => panic!("a legacy on-disk format was accepted"),
+        Err(err) => err,
+    };
+    match err {
+        Error::UnsupportedFileFormat { found, expected } => {
+            assert_eq!(&found, b"PAXDB001");
+            assert_eq!(expected, FILE_MAGIC);
+            assert_ne!(
+                expected, b"PAXDB001",
+                "the current magic must not be a legacy one"
+            );
+            let text = err.to_string();
+            for expect in [
+                "PAXDB001",
+                "incompatible",
+                "no in-place migration",
+                "export",
+            ] {
+                assert!(
+                    text.contains(expect),
+                    "the compatibility error should mention {expect:?}: {text}"
+                );
+            }
+        }
+        other => panic!("expected a file format rejection, got {other:?}"),
+    }
+    assert_eq!(
+        std::fs::read(dir.join("wal.log")).unwrap(),
+        wal_before,
+        "a rejected open truncated the WAL it could not parse"
+    );
+    assert_eq!(
+        std::fs::read(dir.join("data.pax")).unwrap(),
+        page,
+        "a rejected open modified the database file"
+    );
+    // The legacy version number on its own is not what rejected the file.
+    assert_eq!(FORMAT_VERSION, 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// F-003 (version half): a foreign `format_version` must be rejected before recovery reads or
+/// truncates `wal.log`, even when the WAL still holds a checkpoint page-0 image that recovery
+/// would otherwise happily substitute for the unreadable meta page.
+#[test]
+fn a_foreign_format_version_is_rejected_before_the_wal_is_touched() {
+    use fdb::Error;
+    use fdb::page::meta::FORMAT_VERSION;
+
+    let cfg = DbConfig {
+        page_size: 8192,
+        sync_on_commit: true,
+        ..Default::default()
+    };
+    let (dir, original, wal_before) = checkpointed_fixture("foreign_version_wal", &cfg);
+
+    let foreign = FORMAT_VERSION + 1;
+    let mut page = original.clone();
+    page[40..44].copy_from_slice(&foreign.to_le_bytes());
+    fdb::page::stamp_page_checksum(&mut page[..cfg.page_size]);
+    std::fs::write(dir.join("data.pax"), &page).unwrap();
+
+    match Database::open(&dir, cfg.clone()) {
+        Ok(_) => panic!("a foreign format version {foreign} was accepted"),
+        Err(Error::UnsupportedFormatVersion { found, expected }) => {
+            assert_eq!(found, foreign);
+            assert_eq!(expected, FORMAT_VERSION);
+        }
+        Err(other) => panic!("expected a format version rejection, got {other:?}"),
+    }
+    assert_eq!(
+        std::fs::read(dir.join("wal.log")).unwrap(),
+        wal_before,
+        "a rejected open truncated the WAL before deciding the format was unsupported"
+    );
+    assert_eq!(
+        std::fs::read(dir.join("data.pax")).unwrap(),
+        page,
+        "a rejected open modified the database file"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// F-019: `CatalogData::write_to` stamps `schema_version: FORMAT_VERSION`, so the read path has
+/// to check it. Without the check a foreign catalog page is decoded under this build's layout
+/// and surfaces as a misleading `InvalidSchema("unexpected EOF")`.
+#[test]
+fn a_catalog_page_with_a_foreign_schema_version_is_rejected() {
+    use fdb::Error;
+    use fdb::page::meta::FORMAT_VERSION;
+
+    let cfg = DbConfig {
+        page_size: 8192,
+        sync_on_commit: true,
+        ..Default::default()
+    };
+    let (dir, original, _) = checkpointed_fixture("foreign_catalog_version", &cfg);
+
+    let foreign = FORMAT_VERSION + 1;
+    let mut page = original.clone();
+    let catalog = cfg.page_size * PageId::CATALOG.0 as usize;
+    page[catalog + 24..catalog + 28].copy_from_slice(&foreign.to_le_bytes());
+    fdb::page::stamp_page_checksum(&mut page[catalog..catalog + cfg.page_size]);
+    std::fs::write(dir.join("data.pax"), &page).unwrap();
+
+    match Database::open(&dir, cfg) {
+        Ok(_) => panic!("a foreign catalog schema version {foreign} was accepted"),
+        Err(Error::UnsupportedFormatVersion { found, expected }) => {
+            assert_eq!(found, foreign);
+            assert_eq!(expected, FORMAT_VERSION);
+        }
+        Err(other) => panic!("expected a format version rejection, got {other:?}"),
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// N4: a failed `ALTER TABLE ADD COLUMN` must not leave the live table handle on a schema
 /// version that no durable catalog knows about.
 ///
@@ -1286,4 +1460,70 @@ fn cdc_crash_recovery_matrix_c1_through_c6() {
         drop(db2);
         std::fs::remove_dir_all(dir).unwrap();
     }
+}
+
+/// Regression for F-009 (R44): recovery used to clone *every* `LogicalDeltaChunk` payload in the
+/// whole WAL into `raw_delta_chunks` and only filter at projection time, so recovery memory was
+/// proportional to total WAL size rather than to the unprojected CDC tail — and `checkpoint()`
+/// only truncates `wal.log` when no transaction is active, so chunks accumulate across
+/// checkpoints. Recovery now materialises a chunk payload only when its `commit_ts` exceeds the
+/// reopened `CdcLog`'s watermark, i.e. only when the projection loop would act on it.
+#[test]
+fn recovery_does_not_materialise_cdc_chunks_already_in_the_cdc_log() {
+    let dir = test_dir("recovery_cdc_tail_floor");
+    let cfg = DbConfig {
+        sync_on_commit: true,
+        ..Default::default()
+    };
+
+    let (tid, last_ts) = {
+        let db = Database::open(&dir, cfg.clone()).unwrap();
+        let tid = db
+            .create_table("ledger", vec![ColumnDef::new("v", DataType::Int64, false)])
+            .unwrap();
+        let mut last_ts = 0;
+        for i in 0..8i64 {
+            let mut tx = db.begin_txn();
+            tx.insert(tid, vec![Value::Int64(i)]).unwrap();
+            last_ts = tx.commit().unwrap();
+        }
+        (tid, last_ts)
+    };
+
+    // The chunks are still in `wal.log`: nothing truncated it, so this is exactly the state in
+    // which recovery used to buffer all of them.
+    let (frames, tail) = WalManager::inspect_file(dir.join("wal.log")).unwrap();
+    assert!(tail.is_none(), "no torn tail: {tail:?}");
+    let wal_chunks = frames
+        .iter()
+        .filter(|f| matches!(&f.record, WalRecord::LogicalDeltaChunk { .. }))
+        .count();
+    assert_eq!(
+        wal_chunks, 8,
+        "every committed transaction must still have its logical chunk in wal.log"
+    );
+
+    let db2 = Database::open(&dir, cfg).unwrap();
+    let rec = db2.last_recovery().expect("reopen must run recovery");
+    assert_eq!(
+        rec.recovered_cdc_frames.len(),
+        0,
+        "all {wal_chunks} chunks are already in the CDC log, so none may be materialised"
+    );
+
+    // The CDC stream itself is unaffected: the frames are readable from the log, not the WAL.
+    let mut reader = db2.open_cdc_reader(1, Some(vec![tid])).unwrap();
+    let mut seen = 0;
+    while let Some(batch) = reader.next_batch().unwrap() {
+        assert!(batch.commit_ts <= last_ts);
+        seen += 1;
+    }
+    assert_eq!(
+        seen, 9,
+        "the CDC log still delivers the CREATE TABLE frame plus every transaction"
+    );
+
+    drop(reader);
+    drop(db2);
+    std::fs::remove_dir_all(dir).unwrap();
 }

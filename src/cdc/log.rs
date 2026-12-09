@@ -1,19 +1,20 @@
 //! Thread-safe logical CDC log coordinator (`CdcLog`) managing `<db_dir>/cdc/`.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::cdc::manifest::{
-    CdcManifest, CdcSegmentMeta, load_manifest, sync_dir, write_manifest_atomic,
+    CdcManifest, CdcSegmentMeta, MANIFEST_CURRENT_FILE, ManifestLoad, load_manifest, sync_dir,
+    write_manifest_atomic,
 };
 use crate::cdc::segment::{
     FRAME_HEADER_LEN, SEGMENT_HEADER_LEN, SegmentWriter, parse_segment_filename,
-    sanitize_active_segment, segment_filename,
+    sanitize_active_segment, segment_filename, segment_has_no_valid_frame,
 };
-use crate::cdc::{CdcConfig, CdcSlot, CdcStats};
+use crate::cdc::{CdcConfig, CdcDegradation, CdcSlot, CdcStats};
 use crate::error::{Error, Result};
 use crate::types::{TableId, TableSchema, TxnId, ViewId};
 
@@ -23,11 +24,43 @@ struct CdcLogInner {
     last_commit_ts: u64,
     total_batches_appended: u64,
     segments_gc_deleted: u64,
+    /// Segments GC unlinked from the manifest whose file could not actually be removed. The log
+    /// stays consistent (nothing references them) but the bytes are leaked, so the count has to
+    /// be observable rather than silently folded into `segments_gc_deleted`.
+    segments_gc_unlink_failures: u64,
     /// In-memory view checkpoint watermarks (reserved for Phase 6 async/durable views).
     view_watermarks: HashMap<ViewId, u64>,
     /// Table column names keyed by `TableId` for readable Arrow schemas during CDC decode.
     table_column_names: HashMap<TableId, Vec<String>>,
+    /// First (and only recorded) reason the logical stream is no longer known to be complete.
+    /// A freshly opened `CdcLog` always starts `None`, so a successful reopen heals it.
+    degradation: Option<CdcDegradation>,
+    /// `true` once live commits must be refused because the frames behind the recorded
+    /// degradation are *still re-projectable* from the `wal.log` logical tail. Appending past
+    /// such a gap would advance `last_commit_ts` beyond it and turn a healable failure into a
+    /// permanent silent hole, so every mid-session failure sets this.
+    ///
+    /// An open-path degradation that `CdcLog::open` itself reconciled is different: it is only
+    /// set here when it is retryable. A permanent open-path gap is already acknowledged and
+    /// unrecoverable, and `Database::open` runs the WAL-tail projection *after* `CdcLog::open`,
+    /// so refusing later appends would wedge the database read-only without protecting anything.
+    appends_blocked: bool,
 }
+
+/// A segment-GC decision computed against a candidate manifest, before anything is visible.
+///
+/// Produced by `CdcLog::plan_gc` and applied by `CdcLog::commit_gc_plan_locked`, which persists
+/// `manifest` before committing it in memory and unlinking `to_unlink` (F-014).
+struct GcPlan {
+    /// The manifest as it should be once GC is durable.
+    manifest: CdcManifest,
+    /// Segment files to unlink, only after `manifest` has been persisted.
+    to_unlink: Vec<u64>,
+}
+
+/// One-shot test fault injected into the `manifest.current` write.
+#[cfg(test)]
+type ManifestWriteHook = Box<dyn FnOnce() -> Result<()> + Send>;
 
 /// Logical Z-set CDC log rooted at `<db_dir>/cdc/`.
 pub struct CdcLog {
@@ -36,60 +69,268 @@ pub struct CdcLog {
     inner: Mutex<CdcLogInner>,
     notify_cv: Condvar,
     closed: AtomicBool,
+    /// One-shot hook failing the next `manifest.current` write, so the transactional-GC
+    /// guarantee (nothing evicted in memory, nothing unlinked) is testable deterministically.
+    #[cfg(test)]
+    test_manifest_write_hook: Mutex<Option<ManifestWriteHook>>,
 }
 
 impl CdcLog {
-    /// Open or initialize `<db_dir>/cdc/`, cleaning up torn `.tmp` manifests, unreferenced
-    /// orphan `.clog` segments, and any torn active segment tail.
+    /// Open or initialize `<db_dir>/cdc/`, reconciling whatever the directory actually holds:
+    /// recovering a lost or corrupt `manifest.current`, sweeping genuinely dead orphan `.clog`
+    /// files, dropping a truncated segment tail, and truncating any torn active segment tail.
+    ///
+    /// # Fail-safe contract
+    ///
+    /// A CDC-side fault must neither take the database offline nor silently destroy data, so
+    /// three classes of damage are *reconciled* and reported through [`CdcDegradation`] instead
+    /// of returned as errors:
+    ///
+    /// 1. A missing or undecodable `manifest.current` falls back to a verifying
+    ///    `manifest.*.tmp`, and failing that is rebuilt by scanning the `.clog` segments
+    ///    (durable slot state is the only thing a scan cannot recover).
+    /// 2. The orphan sweep only unlinks a file it can prove is not live data.
+    /// 3. A referenced segment file that is missing or too short to hold its header is a
+    ///    truncated tail: its meta (and every later meta) is dropped and `Database::open`'s
+    ///    WAL-tail projection refills whatever `wal.log` can still supply.
+    ///
+    /// What stays fatal: an invalid `CdcConfig`; failure to create `cdc/`, to `read_dir` it, or
+    /// to `stat` a referenced segment for any reason other than `NotFound`; a non-`NotFound`
+    /// read failure on `manifest.current` (EIO/EACCES means the directory itself is unreadable,
+    /// so a segment scan would be no more trustworthy than the manifest); failure to persist a
+    /// recovered manifest via `write_manifest_atomic` (recovery that cannot be made durable
+    /// must not be reported as success); and a *present, header-bearing* referenced segment
+    /// that fails `sanitize_active_segment` (bad magic, header CRC mismatch, `seg_id` mismatch,
+    /// unsupported version, or an I/O error). The last case is deliberate: those bytes are
+    /// still there and every frame carries its own CRC, so the file may well hold recoverable
+    /// data -- discarding it would be exactly the silent destruction this contract exists to
+    /// prevent, so an operator is asked to look instead.
     pub fn open(cdc_dir: PathBuf, config: CdcConfig) -> Result<Self> {
         config.validate()?;
         std::fs::create_dir_all(&cdc_dir)?;
-        let mut manifest = load_manifest(&cdc_dir)?;
 
-        // Sweep unreferenced orphan `.clog` files (left behind by a crash mid-rotation or GC).
+        let mut manifest_dirty = false;
+        let mut degradation: Option<CdcDegradation> = None;
+        let mut manifest = match load_manifest(&cdc_dir)? {
+            ManifestLoad::Verified {
+                manifest,
+                adopted_tmp_seq: None,
+                ..
+            } => manifest,
+            ManifestLoad::Verified {
+                mut manifest,
+                adopted_tmp_seq: Some(seq),
+                reason,
+            } => {
+                // An adopted `.tmp` may predate segment creations, so its `next_seg_id` is not
+                // authoritative: leaving it low would both let the sweep below mistake a live
+                // segment for a crashed-mid-rotation orphan and let a later rotation overwrite
+                // an existing file. Raise it past every `.clog` on disk.
+                if let Some(highest) = highest_segment_id_on_disk(&cdc_dir)?
+                    && manifest.next_seg_id <= highest
+                {
+                    manifest.next_seg_id = highest.saturating_add(1);
+                }
+                manifest_dirty = true;
+                degradation = Some(CdcDegradation {
+                    reason: format!(
+                        "CDC {}; adopted and promoted the verified manifest.{seq}.tmp in its \
+                         place, so durable slot state may be stale by one manifest write",
+                        reason.unwrap_or_else(|| MANIFEST_CURRENT_FILE.to_string())
+                    ),
+                    at_commit_ts: manifest.flushed_commit_ts,
+                    retryable: false,
+                });
+                manifest
+            }
+            ManifestLoad::Unusable { reason } => match rebuild_manifest_from_segments(&cdc_dir)? {
+                Some(rebuilt) => {
+                    manifest_dirty = true;
+                    degradation = Some(CdcDegradation {
+                        reason: format!(
+                            "CDC manifest was rebuilt by scanning {} on-disk .clog segment(s) \
+                             because {reason}; the segment history survived but durable slot \
+                             state was lost and every CDC slot must be recreated",
+                            rebuilt.segments.len()
+                        ),
+                        at_commit_ts: rebuilt.flushed_commit_ts,
+                        retryable: false,
+                    });
+                    rebuilt
+                }
+                // Nothing on disk to reconcile: a brand-new (or fully wiped) `cdc/`.
+                None => CdcManifest::initial(),
+            },
+        };
+
+        // Sweep unreferenced orphan `.clog` files (left behind by a crash mid-rotation or GC),
+        // but only ones that are provably not live data.
+        //
+        // Pre-fix this unlinked *every* unreferenced parseable segment. Because a missing
+        // `manifest.current` used to load as an empty manifest, restoring a backup without it
+        // (or losing it to a filesystem fault) silently deleted the complete CDC history
+        // (F-006). A file is now removed only when its `seg_id` is past `next_seg_id` -- a
+        // crash mid-rotation, which can only have gotten as far as the 32-byte header, since
+        // `open_new_active_segment_locked` persists the manifest immediately after creating the
+        // file -- or when a read-only probe proves it holds no valid frame.
         let referenced: HashSet<u64> = manifest.segments.iter().map(|s| s.seg_id).collect();
         for entry in std::fs::read_dir(&cdc_dir)? {
             let entry = entry?;
             if let Some(name) = entry.file_name().to_str()
                 && let Some(seg_id) = parse_segment_filename(name)
                 && !referenced.contains(&seg_id)
+                && (seg_id >= manifest.next_seg_id || segment_has_no_valid_frame(&entry.path()))
             {
                 let _ = std::fs::remove_file(entry.path());
             }
         }
 
-        // Verify/sanitize the active tail segment if one exists in the manifest.
-        let mut active_writer: Option<SegmentWriter> = None;
-        let mut manifest_dirty = false;
-        if let Some(last_idx) = manifest.segments.len().checked_sub(1) {
-            let prev_max_ts = if last_idx > 0 {
-                manifest.segments[last_idx - 1].max_commit_ts
-            } else {
-                manifest.min_available_commit_ts.saturating_sub(1)
-            };
-            let last_seg = &mut manifest.segments[last_idx];
-            if !last_seg.sealed {
-                let path = cdc_dir.join(segment_filename(last_seg.seg_id));
-                let sanitized = sanitize_active_segment(&path, last_seg.seg_id, prev_max_ts)?;
-                if last_seg.min_commit_ts != sanitized.min_commit_ts
-                    || last_seg.max_commit_ts != sanitized.max_commit_ts
-                    || last_seg.data_end_offset != sanitized.data_end_offset
-                    || last_seg.byte_len != sanitized.byte_len
-                    || last_seg.frame_count != sanitized.frame_count
-                    || last_seg.sealed != sanitized.sealed
-                {
-                    last_seg.min_commit_ts = sanitized.min_commit_ts;
-                    last_seg.max_commit_ts = sanitized.max_commit_ts;
-                    last_seg.data_end_offset = sanitized.data_end_offset;
-                    last_seg.byte_len = sanitized.byte_len;
-                    last_seg.frame_count = sanitized.frame_count;
-                    last_seg.sealed = sanitized.sealed;
-                    manifest_dirty = true;
+        // Reconcile a referenced segment file that is missing, or too short to hold even its
+        // 32-byte header, as a *truncated tail* rather than a fatal open (F-026).
+        //
+        // The rule: let `i` be the lowest index whose segment file is absent or shorter than
+        // `SEGMENT_HEADER_LEN`. Every meta from `i` onwards is dropped, not just `i` itself.
+        // Segment metas are in ascending `commit_ts` order, so segment `i` is a hole in a
+        // totally ordered stream: a consumer could not read past it without silently skipping
+        // the gap, and every later segment holds strictly larger `commit_ts`, so dropping them
+        // keeps the manifest describing exactly a contiguous prefix of the stream. The files of
+        // the dropped segments are deliberately left on disk (never unlinked): if `wal.log` was
+        // already checkpointed past them they are the only copy of their frames.
+        let mut truncated_tail = false;
+        let mut hole: Option<(usize, &str)> = None;
+        for (idx, seg) in manifest.segments.iter().enumerate() {
+            let path = cdc_dir.join(segment_filename(seg.seg_id));
+            match std::fs::metadata(&path) {
+                Ok(md) if md.len() >= SEGMENT_HEADER_LEN => {}
+                Ok(_) => {
+                    hole = Some((idx, "is shorter than a segment header"));
+                    break;
                 }
-                if !sanitized.sealed {
-                    active_writer = Some(SegmentWriter::open_existing(path, sanitized)?);
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    hole = Some((idx, "is missing"));
+                    break;
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+        if let Some((idx, why)) = hole {
+            let dropped: Vec<u64> = manifest.segments[idx..].iter().map(|s| s.seg_id).collect();
+            let surviving_max = manifest.segments[..idx]
+                .iter()
+                .filter(|s| s.frame_count > 0)
+                .map(|s| s.max_commit_ts)
+                .max()
+                .unwrap_or(0);
+            degradation = degradation.or(Some(CdcDegradation {
+                reason: format!(
+                    "CDC segment {} {why}, so it and every later segment were dropped from the \
+                     manifest as a truncated tail (segments {dropped:?}); frames from commit_ts \
+                     {} on are only recoverable from the wal.log logical tail",
+                    dropped[0],
+                    surviving_max.saturating_add(1)
+                ),
+                at_commit_ts: surviving_max.saturating_add(1),
+                retryable: false,
+            }));
+            manifest.segments.truncate(idx);
+            manifest_dirty = true;
+            truncated_tail = true;
+        }
+
+        // Verify/sanitize *every* unsealed segment in the manifest, not just the last one.
+        //
+        // A failed `seal_and_sync` during rotation can leave an earlier segment unsealed with a
+        // later segment already appended behind it. Only the final segment may stay the live
+        // active writer: an earlier unsealed segment has its torn tail truncated and is then
+        // really sealed (index + footer), because `plan_gc_locked` phase 2 stops at the first
+        // unsealed segment and would otherwise never enforce `max_retention_bytes` again.
+        let mut active_writer: Option<SegmentWriter> = None;
+        let seg_count = manifest.segments.len();
+        let mut prev_max_ts = manifest.min_available_commit_ts.saturating_sub(1);
+        for idx in 0..seg_count {
+            let seg = &mut manifest.segments[idx];
+            if seg.sealed {
+                prev_max_ts = prev_max_ts.max(seg.max_commit_ts);
+                continue;
+            }
+            let is_last = idx + 1 == seg_count;
+            let path = cdc_dir.join(segment_filename(seg.seg_id));
+            let sanitized = sanitize_active_segment(&path, seg.seg_id, prev_max_ts)?;
+            let recorded_data_end = seg.data_end_offset;
+            let mut info = sanitized;
+
+            if !is_last && !info.sealed {
+                // Finish the rotation that failed: truncating a mid-stream segment's torn tail
+                // drops frames no later reopen can refill (every later segment already holds a
+                // strictly larger `commit_ts`), so that case is a real gap and must fail safe.
+                if info.data_end_offset < recorded_data_end {
+                    degradation = degradation.or(Some(CdcDegradation {
+                        reason: format!(
+                            "CDC segment {} lost a torn tail that later segments make \
+                             unrecoverable (data_end_offset {} -> {})",
+                            seg.seg_id, recorded_data_end, info.data_end_offset
+                        ),
+                        at_commit_ts: info.max_commit_ts,
+                        retryable: false,
+                    }));
+                }
+                match SegmentWriter::open_existing(path.clone(), info)
+                    .and_then(|mut w| w.seal_and_sync())
+                {
+                    Ok((data_end, total_len)) => {
+                        info.data_end_offset = data_end;
+                        info.byte_len = total_len;
+                        info.sealed = true;
+                    }
+                    Err(err) => {
+                        // Leave the manifest agreeing with the file and report the stall rather
+                        // than making the database unopenable; a reopen retries the seal.
+                        let retryable = matches!(err, Error::Io(_));
+                        degradation = degradation.or(Some(CdcDegradation {
+                            reason: format!(
+                                "CDC segment {} could not be sealed at open, so retention GC \
+                                 stays stalled behind it: {err}",
+                                seg.seg_id
+                            ),
+                            at_commit_ts: info.max_commit_ts,
+                            retryable,
+                        }));
+                    }
                 }
             }
+
+            if seg.min_commit_ts != info.min_commit_ts
+                || seg.max_commit_ts != info.max_commit_ts
+                || seg.data_end_offset != info.data_end_offset
+                || seg.byte_len != info.byte_len
+                || seg.frame_count != info.frame_count
+                || seg.sealed != info.sealed
+            {
+                seg.min_commit_ts = info.min_commit_ts;
+                seg.max_commit_ts = info.max_commit_ts;
+                seg.data_end_offset = info.data_end_offset;
+                seg.byte_len = info.byte_len;
+                seg.frame_count = info.frame_count;
+                seg.sealed = info.sealed;
+                manifest_dirty = true;
+            }
+            prev_max_ts = prev_max_ts.max(info.max_commit_ts);
+            if is_last && !info.sealed {
+                active_writer = Some(SegmentWriter::open_existing(path, info)?);
+            }
+        }
+
+        // Same lower bound as `append_locked`, for a log that already holds frames but whose
+        // persisted `min_available_commit_ts` predates the rule (or was never set because the
+        // earlier runs had CDC disabled): the oldest frame on disk is the honest floor (F-038).
+        // `rebuild_manifest_from_segments` sets it from the oldest *surviving* frame only when
+        // it can prove history was pruned (`seg_id > 1`); this covers the un-pruned case it
+        // deliberately leaves at 0.
+        if manifest.min_available_commit_ts == 0
+            && let Some(first) = manifest.segments.iter().find(|s| s.frame_count > 0)
+        {
+            manifest.min_available_commit_ts = first.min_commit_ts;
+            manifest_dirty = true;
         }
 
         let seg_max_ts = manifest
@@ -99,11 +340,19 @@ impl CdcLog {
             .find(|s| s.frame_count > 0)
             .map(|s| s.max_commit_ts)
             .unwrap_or(0);
-        let last_commit_ts = seg_max_ts.max(manifest.flushed_commit_ts);
+        // After a truncated tail the persisted `flushed_commit_ts` describes frames that are no
+        // longer on disk. Reconcile `last_commit_ts` down to what actually remains so
+        // `Database::open`'s WAL-tail projection refills the hole instead of skipping past it.
+        let last_commit_ts = if truncated_tail {
+            seg_max_ts
+        } else {
+            seg_max_ts.max(manifest.flushed_commit_ts)
+        };
         if manifest_dirty {
             manifest.flushed_commit_ts = last_commit_ts;
             write_manifest_atomic(&cdc_dir, &mut manifest)?;
         }
+        let appends_blocked = degradation.as_ref().is_some_and(|d| d.retryable);
 
         Ok(Self {
             cdc_dir,
@@ -114,11 +363,16 @@ impl CdcLog {
                 last_commit_ts,
                 total_batches_appended: 0,
                 segments_gc_deleted: 0,
+                segments_gc_unlink_failures: 0,
                 view_watermarks: HashMap::new(),
                 table_column_names: HashMap::new(),
+                degradation,
+                appends_blocked,
             }),
             notify_cv: Condvar::new(),
             closed: AtomicBool::new(false),
+            #[cfg(test)]
+            test_manifest_write_hook: Mutex::new(None),
         })
     }
 
@@ -166,8 +420,153 @@ impl CdcLog {
     }
 
     /// Append a committed transaction or DDL frame in strict monotonic `commit_ts` order.
+    ///
+    /// # Degraded contract
+    ///
+    /// Once the log is degraded this **refuses** to append, and *any* inner failure degrades the
+    /// log. Together those two rules keep the recovery invariant true by construction: no
+    /// `commit_ts` can ever be appended *after* a failed one, so the failed transaction always
+    /// remains in the unprojected `wal.log` tail and the next `Database::open` restores it in
+    /// order. Pre-fix a failed append at `T` let `T+1` land cleanly, which advanced
+    /// `last_commit_ts` past `T` and made `T` a permanent, silent mid-stream hole.
     pub fn append_committed(&self, commit_ts: u64, txn_id: TxnId, payload: &[u8]) -> Result<()> {
+        self.append_frame_locking(commit_ts, txn_id, payload, true)
+    }
+
+    /// Append a frame re-derived from the `wal.log` logical tail during `Database::open`.
+    ///
+    /// Unlike [`CdcLog::append_committed`] this does *not* refuse on an already-degraded log and
+    /// does not degrade it further: the projection loop owns the skip-vs-stop policy (a permanent
+    /// per-frame defect is skipped and later frames still project, because their `commit_ts` are
+    /// strictly larger) and records the authoritative degradation reason itself.
+    pub(crate) fn append_recovered(
+        &self,
+        commit_ts: u64,
+        txn_id: TxnId,
+        payload: &[u8],
+    ) -> Result<()> {
+        self.append_frame_locking(commit_ts, txn_id, payload, false)
+    }
+
+    /// Record an externally detected Stage 3 append failure for `commit_ts` with exactly the
+    /// bookkeeping [`CdcLog::append_committed`] applies to its own failures.
+    #[cfg(test)]
+    pub(crate) fn record_append_failure(&self, commit_ts: u64, err: &Error) {
         let mut guard = self.inner.lock().unwrap();
+        Self::note_append_failure_locked(&mut guard, commit_ts, err);
+    }
+
+    /// Raise the in-memory watermark above the frames the segments can actually yield,
+    /// simulating the manifest/file divergence a failed `SegmentWriter` write leaves behind
+    /// (the state `CdcLog::open`'s `seg_max_ts.max(manifest.flushed_commit_ts)` seeding can also
+    /// produce when truncation cuts below the persisted `flushed_commit_ts`).
+    #[cfg(test)]
+    pub(crate) fn test_set_last_commit_ts(&self, ts: u64) {
+        self.inner.lock().unwrap().last_commit_ts = ts;
+    }
+
+    /// Overstate one segment's recorded `max_commit_ts`, simulating the manifest/file divergence
+    /// a failed `seal_and_sync` leaves behind: the meta promises frames the file never received.
+    #[cfg(test)]
+    pub(crate) fn test_set_segment_max_commit_ts(&self, seg_id: u64, ts: u64) {
+        let mut guard = self.inner.lock().unwrap();
+        let meta = guard
+            .manifest
+            .segments
+            .iter_mut()
+            .find(|s| s.seg_id == seg_id)
+            .expect("segment must exist");
+        meta.max_commit_ts = ts;
+    }
+
+    /// Unlink the `.clog` files GC just dropped from the manifest, counting what actually
+    /// happened on the filesystem.
+    ///
+    /// Deliberately infallible: `write_manifest_atomic` has already persisted a manifest that
+    /// does not reference these segments, so the log is consistent whatever happens here and a
+    /// failed unlink only leaks bytes. Returning an error would turn a leak into a failed
+    /// `ack_slot`/`flush_and_sync`/rotation, which is strictly worse.
+    ///
+    /// It must still be *visible*, though: incrementing `segments_gc_deleted` unconditionally
+    /// (as this code used to) let the counter claim progress while every byte was still on disk,
+    /// which is exactly the retention regression the counter exists to detect (F-008). A file
+    /// that is already gone counts as deleted -- absent from disk is the intended end state.
+    fn unlink_gc_segments_locked(&self, guard: &mut CdcLogInner, unlinks: Vec<u64>) {
+        for seg_id in unlinks {
+            match std::fs::remove_file(self.cdc_dir.join(segment_filename(seg_id))) {
+                Ok(()) => guard.segments_gc_deleted += 1,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    guard.segments_gc_deleted += 1
+                }
+                Err(_) => guard.segments_gc_unlink_failures += 1,
+            }
+        }
+    }
+
+    fn append_frame_locking(
+        &self,
+        commit_ts: u64,
+        txn_id: TxnId,
+        payload: &[u8],
+        live_commit: bool,
+    ) -> Result<()> {
+        let mut guard = self.inner.lock().unwrap();
+        if live_commit
+            && guard.appends_blocked
+            && let Some(d) = guard.degradation.as_ref()
+        {
+            return Err(Error::CdcCorrupt {
+                path: self.cdc_dir.clone(),
+                offset: 0,
+                reason: format!(
+                    "CDC log is degraded at commit_ts {} ({}); refusing to append commit_ts \
+                     {commit_ts} past the gap -- reopen the database to re-project the wal.log \
+                     logical tail",
+                    d.at_commit_ts, d.reason
+                ),
+            });
+        }
+        match self.append_locked(&mut guard, commit_ts, txn_id, payload) {
+            Ok(()) => {
+                self.notify_cv.notify_all();
+                Ok(())
+            }
+            Err(err) => {
+                if live_commit {
+                    Self::note_append_failure_locked(&mut guard, commit_ts, &err);
+                } else {
+                    guard.active_writer = None;
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// Degrade the log for a failed append and drop the active writer.
+    ///
+    /// `Error::Io` is retryable (e.g. ENOSPC may clear), anything else is a permanent defect --
+    /// the same classification `Database::open`'s projection loop uses. The writer is dropped so
+    /// a later healed reopen starts from a freshly sanitized segment rather than one whose
+    /// in-memory offsets may have diverged from the file.
+    fn note_append_failure_locked(guard: &mut CdcLogInner, commit_ts: u64, err: &Error) {
+        Self::mark_degraded_locked(
+            guard,
+            CdcDegradation {
+                reason: format!("CDC append failed at commit_ts {commit_ts}: {err}"),
+                at_commit_ts: commit_ts,
+                retryable: matches!(err, Error::Io(_)),
+            },
+        );
+        guard.active_writer = None;
+    }
+
+    fn append_locked(
+        &self,
+        guard: &mut CdcLogInner,
+        commit_ts: u64,
+        txn_id: TxnId,
+        payload: &[u8],
+    ) -> Result<()> {
         if commit_ts <= guard.last_commit_ts {
             return Err(Error::CdcCorrupt {
                 path: self.cdc_dir.clone(),
@@ -190,9 +589,9 @@ impl CdcLog {
         });
 
         if needs_rotate {
-            self.rotate_active_segment_locked(&mut guard, commit_ts)?;
+            self.rotate_active_segment_locked(guard, commit_ts)?;
         } else if guard.active_writer.is_none() {
-            self.open_new_active_segment_locked(&mut guard, commit_ts)?;
+            self.open_new_active_segment_locked(guard, commit_ts)?;
         }
 
         let writer = guard
@@ -215,9 +614,15 @@ impl CdcLog {
             meta.frame_count = count;
         }
         guard.last_commit_ts = commit_ts;
+        // `min_available_commit_ts` means "the oldest `commit_ts` this log can actually serve".
+        // On a database whose earlier runs ran with `cdc.enabled = false` it stayed 0, so a slot
+        // requesting commit 1 was accepted and the consumer silently received a stream that
+        // began hundreds of commits late instead of `CdcSlotExpired` (F-038). The first frame
+        // ever recorded is that lower bound. `commit_ts` is always >= 1, so this fires once.
+        if guard.manifest.min_available_commit_ts == 0 {
+            guard.manifest.min_available_commit_ts = commit_ts;
+        }
         guard.total_batches_appended += 1;
-
-        self.notify_cv.notify_all();
         Ok(())
     }
 
@@ -240,7 +645,7 @@ impl CdcLog {
             frame_count: 0,
             sealed: false,
         });
-        write_manifest_atomic(&self.cdc_dir, &mut guard.manifest)?;
+        self.write_manifest_checked(&mut guard.manifest)?;
         guard.active_writer = Some(writer);
         Ok(())
     }
@@ -250,13 +655,23 @@ impl CdcLog {
         guard: &mut CdcLogInner,
         next_first_commit_ts: u64,
     ) -> Result<()> {
-        if let Some(old_writer) = guard.active_writer.take() {
+        // Seal through `&mut` rather than taking the writer first: a failed seal used to drop the
+        // writer while the segment's meta still said `sealed = false`, so the next append pushed
+        // a *second* unsealed segment and `plan_gc_locked` phase 2 (which stops at the first
+        // unsealed segment) could never enforce `max_retention_bytes` again.
+        if let Some(old_writer) = guard.active_writer.as_mut() {
             let (data_end, total_len) = old_writer.seal_and_sync()?;
             if let Some(meta) = guard.manifest.segments.last_mut() {
                 meta.data_end_offset = data_end;
                 meta.byte_len = total_len;
                 meta.sealed = true;
             }
+            // Only once the seal succeeded: drop the writer so a failure below (segment create,
+            // `sync_dir`, manifest write) leaves the consistent "no active writer + sealed meta"
+            // state that `append_locked` recovers from via `open_new_active_segment_locked`.
+            // Keeping a sealed writer installed would instead make the next append hit the
+            // "already sealed" refusal and degrade the log over a transient failure.
+            guard.active_writer = None;
         }
         let new_seg_id = guard.manifest.next_seg_id;
         let new_path = self.cdc_dir.join(segment_filename(new_seg_id));
@@ -275,13 +690,9 @@ impl CdcLog {
         guard.manifest.flushed_commit_ts = guard.last_commit_ts;
         guard.active_writer = Some(new_writer);
 
-        // Run segment GC + enforce `max_retention_bytes` before/with manifest write.
-        let unlinks = self.plan_gc_locked(guard);
-        write_manifest_atomic(&self.cdc_dir, &mut guard.manifest)?;
-        for seg_id in unlinks {
-            let _ = std::fs::remove_file(self.cdc_dir.join(segment_filename(seg_id)));
-            guard.segments_gc_deleted += 1;
-        }
+        // Run segment GC + enforce `max_retention_bytes`, persisting before anything is visible.
+        let plan = self.plan_gc_locked(guard);
+        self.commit_gc_plan_locked(guard, plan)?;
         Ok(())
     }
 
@@ -289,16 +700,12 @@ impl CdcLog {
     /// Must be called by `Database::checkpoint()` BEFORE truncating `wal.log`.
     pub fn flush_and_sync(&self) -> Result<u64> {
         let mut guard = self.inner.lock().unwrap();
-        if let Some(writer) = &guard.active_writer {
+        if let Some(writer) = guard.active_writer.as_mut() {
             writer.sync_data()?;
         }
         guard.manifest.flushed_commit_ts = guard.last_commit_ts;
-        let unlinks = self.plan_gc_locked(&mut guard);
-        write_manifest_atomic(&self.cdc_dir, &mut guard.manifest)?;
-        for seg_id in unlinks {
-            let _ = std::fs::remove_file(self.cdc_dir.join(segment_filename(seg_id)));
-            guard.segments_gc_deleted += 1;
-        }
+        let plan = self.plan_gc_locked(&guard);
+        self.commit_gc_plan_locked(&mut guard, plan)?;
         Ok(guard.last_commit_ts)
     }
 
@@ -346,16 +753,24 @@ impl CdcLog {
             acked_commit_ts,
             table_filter,
         };
-        guard.manifest.slots.push(slot.clone());
-        write_manifest_atomic(&self.cdc_dir, &mut guard.manifest)?;
+        // Staged on a candidate: an unpersisted slot must not become visible, or a reopen would
+        // silently un-create it.
+        let mut candidate = guard.manifest.clone();
+        candidate.slots.push(slot.clone());
+        self.write_manifest_checked(&mut candidate)?;
+        guard.manifest = candidate;
         Ok(slot)
     }
 
     /// Advance a slot's durable `acked_commit_ts` watermark and trigger segment GC.
     pub fn ack_slot(&self, name: &str, commit_ts: u64) -> Result<()> {
         let mut guard = self.inner.lock().unwrap();
-        let slot = guard
-            .manifest
+        // Stage the ack on a candidate manifest alongside the GC it unblocks, so a failed
+        // manifest write leaves neither visible: an in-memory-only ack would be lost on reopen
+        // and re-deliver already-acked batches, and the eviction it authorises must not outlive
+        // the ack that justified it.
+        let mut candidate = guard.manifest.clone();
+        let slot = candidate
             .slots
             .iter_mut()
             .find(|s| s.name == name)
@@ -363,13 +778,8 @@ impl CdcLog {
         if commit_ts > slot.acked_commit_ts {
             slot.acked_commit_ts = commit_ts;
         }
-        let unlinks = self.plan_gc_locked(&mut guard);
-        write_manifest_atomic(&self.cdc_dir, &mut guard.manifest)?;
-        for seg_id in unlinks {
-            let _ = std::fs::remove_file(self.cdc_dir.join(segment_filename(seg_id)));
-            guard.segments_gc_deleted += 1;
-        }
-        Ok(())
+        let plan = self.plan_gc(candidate, &guard.view_watermarks);
+        self.commit_gc_plan_locked(&mut guard, plan)
     }
 
     /// Delete a durable CDC slot and trigger segment GC.
@@ -381,14 +791,10 @@ impl CdcLog {
             .iter()
             .position(|s| s.name == name)
             .ok_or_else(|| Error::CdcSlotNotFound(name.to_string()))?;
-        guard.manifest.slots.remove(pos);
-        let unlinks = self.plan_gc_locked(&mut guard);
-        write_manifest_atomic(&self.cdc_dir, &mut guard.manifest)?;
-        for seg_id in unlinks {
-            let _ = std::fs::remove_file(self.cdc_dir.join(segment_filename(seg_id)));
-            guard.segments_gc_deleted += 1;
-        }
-        Ok(())
+        let mut candidate = guard.manifest.clone();
+        candidate.slots.remove(pos);
+        let plan = self.plan_gc(candidate, &guard.view_watermarks);
+        self.commit_gc_plan_locked(&mut guard, plan)
     }
 
     pub fn get_slot(&self, name: &str) -> Result<CdcSlot> {
@@ -417,11 +823,59 @@ impl CdcLog {
         guard.view_watermarks.remove(&view_id);
     }
 
+    /// Record that the logical CDC stream is no longer known to be complete, and block later
+    /// live appends.
+    ///
+    /// The **first** degradation wins: later failures never overwrite the recorded cause, so the
+    /// reason always names the earliest known gap. Cleared only by reopening the database.
+    pub fn mark_degraded(&self, d: CdcDegradation) {
+        self.mark_degraded_with_blocking(d, true);
+    }
+
+    /// Record a degradation, choosing explicitly whether live appends must be blocked.
+    ///
+    /// Blocking is warranted exactly when the frames behind the gap are **still in `wal.log`**
+    /// and a reopen is expected to re-project them: appending past such a gap would advance
+    /// `last_commit_ts` beyond them, and recovery only projects `commit_ts > cdc_last_ts`, so the
+    /// gap would become permanent and silent (F-002). It is *not* warranted for an already
+    /// acknowledged, unrecoverable gap -- a frame the projection loop deliberately skipped, with
+    /// later frames already appended past it. Blocking there would make every subsequent commit
+    /// report `CommittedWithDegradedCdc` for the rest of the session without protecting
+    /// anything, which is the very "wedged database" failure mode this remediation removed.
+    pub fn mark_degraded_with_blocking(&self, d: CdcDegradation, block_appends: bool) {
+        let mut guard = self.inner.lock().unwrap();
+        if guard.degradation.is_none() {
+            guard.degradation = Some(d);
+        }
+        guard.appends_blocked |= block_appends;
+    }
+
+    /// Record a degradation raised *during this session* (a failed append, a dropped DDL frame,
+    /// or a failed WAL-tail projection). Those always block later live appends: the frames
+    /// behind the gap are still in `wal.log`, so appending past it would advance
+    /// `last_commit_ts` beyond frames a reopen would otherwise re-project.
+    fn mark_degraded_locked(guard: &mut CdcLogInner, d: CdcDegradation) {
+        if guard.degradation.is_none() {
+            guard.degradation = Some(d);
+        }
+        guard.appends_blocked = true;
+    }
+
+    /// The recorded degradation cause, if any.
+    pub fn degradation(&self) -> Option<CdcDegradation> {
+        self.inner.lock().unwrap().degradation.clone()
+    }
+
+    #[inline]
+    pub fn is_degraded(&self) -> bool {
+        self.inner.lock().unwrap().degradation.is_some()
+    }
+
     /// Snapshot current operational statistics.
     pub fn stats(&self) -> CdcStats {
         let guard = self.inner.lock().unwrap();
         let bytes_retained: u64 = guard.manifest.segments.iter().map(|s| s.byte_len).sum();
-        let min_pinned_commit_ts = Self::min_pinned_ts_locked(&guard).unwrap_or(0);
+        let min_pinned_commit_ts = Self::pinned_commit_ts(&guard.manifest, &guard.view_watermarks);
         CdcStats {
             segments: guard.manifest.segments.len(),
             bytes_retained,
@@ -430,6 +884,9 @@ impl CdcLog {
             min_pinned_commit_ts,
             total_batches_appended: guard.total_batches_appended,
             segments_gc_deleted: guard.segments_gc_deleted,
+            segments_gc_unlink_failures: guard.segments_gc_unlink_failures,
+            degraded: guard.degradation.is_some(),
+            degraded_retryable: guard.degradation.as_ref().is_some_and(|d| d.retryable),
         }
     }
 
@@ -445,67 +902,131 @@ impl CdcLog {
         self.closed.load(Ordering::Acquire)
     }
 
-    /// Compute the minimum pinned `commit_ts` across all durable slots and view watermarks.
-    fn min_pinned_ts_locked(guard: &CdcLogInner) -> Option<u64> {
-        guard
-            .manifest
+    /// The minimum `commit_ts` pinned by a durable slot or a subscribed view, or `None` when
+    /// **nothing** pins the log.
+    ///
+    /// `None` is a materially different state from "pinned at 0" and is reported as such through
+    /// [`CdcStats::min_pinned_commit_ts`]: with no consumer, no `commit_ts` is protected at all.
+    /// An ad-hoc [`crate::cdc::CdcReader`] (`Database::open_cdc_reader`) deliberately pins
+    /// nothing -- that is what durable slots are for -- so it does not appear here.
+    fn pinned_commit_ts(
+        manifest: &CdcManifest,
+        view_watermarks: &HashMap<ViewId, u64>,
+    ) -> Option<u64> {
+        manifest
             .slots
             .iter()
             .map(|s| s.acked_commit_ts)
-            .chain(guard.view_watermarks.values().copied())
+            .chain(view_watermarks.values().copied())
             .min()
     }
 
-    /// Identify sealed segments eligible for GC either because all pinned consumers have acked
-    /// past them OR because total retained bytes exceed `config.max_retention_bytes`.
-    /// Updates `manifest.segments` and `manifest.min_available_commit_ts` in place and returns
-    /// the `seg_id`s to unlink after persisting `manifest.current`.
-    fn plan_gc_locked(&self, guard: &mut CdcLogInner) -> Vec<u64> {
+    /// Persist `manifest` as `manifest.current`.
+    ///
+    /// Wraps `write_manifest_atomic` solely to give tests a one-shot fault injection point for
+    /// the exact window F-014 is about: a GC whose manifest write fails must leave no trace.
+    fn write_manifest_checked(&self, manifest: &mut CdcManifest) -> Result<()> {
+        #[cfg(test)]
+        {
+            let hook = self.test_manifest_write_hook.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook()?;
+            }
+        }
+        write_manifest_atomic(&self.cdc_dir, manifest)
+    }
+
+    /// Fail the next `manifest.current` write with `err`, once.
+    #[cfg(test)]
+    pub(crate) fn test_fail_next_manifest_write(&self, err: Error) {
+        *self.test_manifest_write_hook.lock().unwrap() = Some(Box::new(move || Err(err)));
+    }
+
+    /// Compute GC against `manifest` -- a *candidate* that may already carry the caller's own
+    /// staged changes -- without touching any live state.
+    ///
+    /// Returns the post-GC manifest plus the `seg_id`s to unlink.
+    /// [`CdcLog::commit_gc_plan_locked`] is what makes the plan visible, and only once it is
+    /// durable: this used to evict in place and persist afterwards, so a `write_manifest_atomic`
+    /// failure left the eviction applied in memory (readers got spurious `CdcSlotExpired` for
+    /// data still on disk) and dropped the unlink list, leaking `.clog` files until the next
+    /// open (F-014).
+    ///
+    /// Scoped to GC's own mutations. `rotate_active_segment_locked` /
+    /// `open_new_active_segment_locked` have already created a segment file and installed a
+    /// writer by the time they call this, so their manifest changes are carried *into* the
+    /// candidate and are deliberately not rolled back here -- they have filesystem side effects
+    /// a manifest restore could not undo, and `CdcLog::open` reconciles them on the next open.
+    fn plan_gc(&self, mut manifest: CdcManifest, view_watermarks: &HashMap<ViewId, u64>) -> GcPlan {
         let mut to_unlink = Vec::new();
 
         // 1. Delete sealed segments fully acked by every pinned slot / view watermark.
-        if let Some(min_pinned) = Self::min_pinned_ts_locked(guard) {
-            while let Some(first) = guard.manifest.segments.first() {
-                if first.sealed && first.max_commit_ts <= min_pinned {
-                    let removed = guard.manifest.segments.remove(0);
-                    if removed.max_commit_ts > 0 {
-                        guard.manifest.min_available_commit_ts = guard
-                            .manifest
-                            .min_available_commit_ts
-                            .max(removed.max_commit_ts + 1);
-                    }
-                    to_unlink.push(removed.seg_id);
-                } else {
-                    break;
+        //
+        // With no consumer at all, everything durably flushed is eligible: `CdcConfig::enabled`
+        // defaults to `true`, so skipping this phase entirely (the old behaviour when
+        // `pinned_commit_ts` was `None`) retained sealed segments up to the 4 GiB
+        // `max_retention_bytes` cap on *every* database even though nothing read them (F-022).
+        // The trade-off is deliberate: sealed history is reclaimed eagerly unless a durable slot
+        // or a subscribed view pins it.
+        let min_pinned = Self::pinned_commit_ts(&manifest, view_watermarks)
+            .unwrap_or(manifest.flushed_commit_ts);
+        while let Some(first) = manifest.segments.first() {
+            if first.sealed && first.max_commit_ts <= min_pinned {
+                let removed = manifest.segments.remove(0);
+                if removed.max_commit_ts > 0 {
+                    manifest.min_available_commit_ts = manifest
+                        .min_available_commit_ts
+                        .max(removed.max_commit_ts + 1);
                 }
+                to_unlink.push(removed.seg_id);
+            } else {
+                break;
             }
         }
 
         // 2. Enforce `max_retention_bytes`: evict oldest sealed segments until within cap.
         let cap = self.config.max_retention_bytes as u64;
         loop {
-            let retained: u64 = guard.manifest.segments.iter().map(|s| s.byte_len).sum();
+            let retained: u64 = manifest.segments.iter().map(|s| s.byte_len).sum();
             if retained <= cap {
                 break;
             }
-            let Some(first) = guard.manifest.segments.first() else {
+            let Some(first) = manifest.segments.first() else {
                 break;
             };
             if !first.sealed {
                 // Never evict the currently active segment.
                 break;
             }
-            let removed = guard.manifest.segments.remove(0);
+            let removed = manifest.segments.remove(0);
             if removed.max_commit_ts > 0 {
-                guard.manifest.min_available_commit_ts = guard
-                    .manifest
+                manifest.min_available_commit_ts = manifest
                     .min_available_commit_ts
                     .max(removed.max_commit_ts + 1);
             }
             to_unlink.push(removed.seg_id);
         }
 
-        to_unlink
+        GcPlan {
+            manifest,
+            to_unlink,
+        }
+    }
+
+    /// Plan GC against the live manifest exactly as it stands.
+    fn plan_gc_locked(&self, guard: &CdcLogInner) -> GcPlan {
+        self.plan_gc(guard.manifest.clone(), &guard.view_watermarks)
+    }
+
+    /// Persist a [`GcPlan`], then -- and only then -- make it visible and unlink its segments.
+    ///
+    /// On failure `guard.manifest` is exactly what it was and nothing has been unlinked, so the
+    /// log keeps serving the data that is still on disk (F-014).
+    fn commit_gc_plan_locked(&self, guard: &mut CdcLogInner, mut plan: GcPlan) -> Result<()> {
+        self.write_manifest_checked(&mut plan.manifest)?;
+        guard.manifest = plan.manifest;
+        self.unlink_gc_segments_locked(guard, plan.to_unlink);
+        Ok(())
     }
 
     /// Snapshot metadata needed by `CdcReader` to locate or refresh the segment containing
@@ -579,5 +1100,687 @@ impl CdcLog {
                 }
             }
         }
+    }
+}
+
+/// Every `seg_*.clog` **regular file** in `cdc_dir`, as `(seg_id, path)` sorted by `seg_id`.
+///
+/// A directory (or anything else) that merely parses as a segment filename is ignored: it is
+/// not a segment, and treating it as one would let it stand in for real history.
+fn segment_files_on_disk(cdc_dir: &Path) -> Result<Vec<(u64, PathBuf)>> {
+    let mut out: Vec<(u64, PathBuf)> = Vec::new();
+    for entry in std::fs::read_dir(cdc_dir)? {
+        let entry = entry?;
+        let Some(seg_id) = entry.file_name().to_str().and_then(parse_segment_filename) else {
+            continue;
+        };
+        let path = entry.path();
+        if std::fs::metadata(&path).is_ok_and(|md| md.is_file()) {
+            out.push((seg_id, path));
+        }
+    }
+    out.sort_unstable_by_key(|(seg_id, _)| *seg_id);
+    Ok(out)
+}
+
+/// Highest `seg_id` among the `seg_*.clog` files in `cdc_dir`, if any.
+fn highest_segment_id_on_disk(cdc_dir: &Path) -> Result<Option<u64>> {
+    Ok(segment_files_on_disk(cdc_dir)?.last().map(|(id, _)| *id))
+}
+
+/// Rebuild a manifest by scanning every parseable `seg_*.clog` in `cdc_dir` in `seg_id` order.
+///
+/// Used when neither `manifest.current` nor any `manifest.*.tmp` could be verified: the segment
+/// files are then the authoritative record and **must not** be deleted (F-006). Each file's
+/// bounds are re-derived by [`sanitize_active_segment`], which reads a sealed segment's footer
+/// and rescans an unsealed one; a file that cannot be verified is left on disk untouched rather
+/// than adopted or unlinked, so an operator can still inspect it.
+///
+/// Returns `Ok(None)` when the directory holds no parseable segment file at all -- a brand-new
+/// or fully wiped `cdc/`, where `CdcManifest::initial()` is the correct state rather than a
+/// reconstruction. Durable slot state cannot be recovered from segment files, so the rebuilt
+/// manifest has no slots; the caller records that loss as a non-retryable `CdcDegradation`.
+fn rebuild_manifest_from_segments(cdc_dir: &Path) -> Result<Option<CdcManifest>> {
+    let files = segment_files_on_disk(cdc_dir)?;
+    let Some((highest_seg_id, _)) = files.last() else {
+        return Ok(None);
+    };
+
+    let mut manifest = CdcManifest::initial();
+    // Past the highest id *present*, not merely the highest recovered: an id whose file this
+    // scan could not verify must never be reused, or a rotation would overwrite it -- and
+    // keeping `next_seg_id` above every existing file is also what stops the orphan sweep from
+    // treating those files as crashed-mid-rotation leftovers.
+    manifest.next_seg_id = highest_seg_id.saturating_add(1);
+    let mut prev_max_ts = 0u64;
+    for (seg_id, path) in files {
+        let Ok(info) = sanitize_active_segment(&path, seg_id, prev_max_ts) else {
+            continue;
+        };
+        if info.frame_count == 0 {
+            continue;
+        }
+        prev_max_ts = info.max_commit_ts;
+        manifest.segments.push(CdcSegmentMeta {
+            seg_id,
+            min_commit_ts: info.min_commit_ts,
+            max_commit_ts: info.max_commit_ts,
+            data_end_offset: info.data_end_offset,
+            byte_len: info.byte_len,
+            frame_count: info.frame_count,
+            sealed: info.sealed,
+        });
+    }
+    manifest.flushed_commit_ts = manifest.segments.last().map_or(0, |seg| seg.max_commit_ts);
+    // `min_available_commit_ts` records history pruned by GC. Segment 1 still being present
+    // proves nothing was pruned from the start; otherwise the oldest surviving frame is the
+    // honest lower bound, so a read below it reports `CdcSlotExpired` instead of silently
+    // starting late.
+    manifest.min_available_commit_ts = match manifest.segments.first() {
+        Some(first) if first.seg_id > 1 => first.min_commit_ts,
+        _ => 0,
+    };
+    Ok(Some(manifest))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::cdc::segment::SegmentReader;
+
+    /// Regression for the unsealed-segment pile-up (F-013): a failed `seal_and_sync` during
+    /// rotation left an earlier segment unsealed behind a newer one. `CdcLog::open` only ever
+    /// sanitized the *last* segment, so the earlier one's torn tail was never truncated and
+    /// `plan_gc_locked` phase 2 -- which stops at the first unsealed segment -- could never
+    /// enforce `max_retention_bytes` again. Open must now sanitize and seal every unsealed
+    /// segment but the last.
+    #[test]
+    fn open_seals_every_unsealed_segment_but_the_last_and_unblocks_retention_gc() {
+        let dir = std::env::temp_dir()
+            .join(format!("fdb_cdc_two_unsealed_{}", std::process::id()))
+            .join("cdc");
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Segment 1: four frames plus a torn tail, left unsealed (the failed-rotation state).
+        let seg1_path = dir.join(segment_filename(1));
+        let mut w1 = SegmentWriter::create(seg1_path.clone(), 1, 1).unwrap();
+        for ts in 1..=4u64 {
+            w1.append_frame(ts, TxnId(ts), &[7u8; 256]).unwrap();
+        }
+        w1.sync_data().unwrap();
+        let seg1_end = w1.write_offset();
+        drop(w1);
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&seg1_path)
+                .unwrap();
+            f.write_all(b"CFRM torn partial frame").unwrap();
+            f.sync_data().unwrap();
+        }
+
+        // Segment 2: the live active segment appended *behind* the unsealed segment 1.
+        let seg2_path = dir.join(segment_filename(2));
+        let mut w2 = SegmentWriter::create(seg2_path, 2, 5).unwrap();
+        for ts in 5..=8u64 {
+            w2.append_frame(ts, TxnId(ts), &[9u8; 256]).unwrap();
+        }
+        w2.sync_data().unwrap();
+        let seg2_end = w2.write_offset();
+        drop(w2);
+
+        let mut manifest = CdcManifest::initial();
+        manifest.next_seg_id = 3;
+        manifest.flushed_commit_ts = 8;
+        manifest.segments = vec![
+            CdcSegmentMeta {
+                seg_id: 1,
+                min_commit_ts: 1,
+                max_commit_ts: 4,
+                data_end_offset: seg1_end,
+                byte_len: seg1_end,
+                frame_count: 4,
+                sealed: false,
+            },
+            CdcSegmentMeta {
+                seg_id: 2,
+                min_commit_ts: 5,
+                max_commit_ts: 8,
+                data_end_offset: seg2_end,
+                byte_len: seg2_end,
+                frame_count: 4,
+                sealed: false,
+            },
+        ];
+        write_manifest_atomic(&dir, &mut manifest).unwrap();
+
+        // A retention cap that only one segment fits under.
+        let config = CdcConfig {
+            segment_size_bytes: 512,
+            max_retention_bytes: (seg2_end + 512) as usize,
+            ..CdcConfig::default()
+        };
+        let log = CdcLog::open(dir.clone(), config).unwrap();
+
+        {
+            let guard = log.inner.lock().unwrap();
+            let unsealed: Vec<u64> = guard
+                .manifest
+                .segments
+                .iter()
+                .filter(|s| !s.sealed)
+                .map(|s| s.seg_id)
+                .collect();
+            assert_eq!(
+                unsealed,
+                vec![2],
+                "only the final segment may stay the live active writer"
+            );
+            let seg1 = guard
+                .manifest
+                .segments
+                .iter()
+                .find(|s| s.seg_id == 1)
+                .unwrap();
+            assert_eq!(
+                seg1.data_end_offset, seg1_end,
+                "segment 1's torn tail was not truncated"
+            );
+            assert!(
+                seg1.byte_len > seg1_end,
+                "segment 1 must carry a real sparse index + footer, not just a sealed flag"
+            );
+            assert_eq!(seg1.max_commit_ts, 4);
+            assert_eq!(seg1.frame_count, 4);
+            assert!(guard.active_writer.is_some());
+            assert_eq!(guard.active_writer.as_ref().unwrap().seg_id(), 2);
+        }
+        assert_eq!(log.last_commit_ts(), 8);
+        assert!(!log.is_degraded(), "a completed seal is not a gap");
+
+        // The sealed segment is genuinely readable through the sealed footer/index path.
+        let mut reader = SegmentReader::open(seg1_path, 1, true, seg1_end).unwrap();
+        assert!(reader.is_sealed());
+        let mut seen = Vec::new();
+        while let Some(frame) = reader.next_frame().unwrap() {
+            seen.push(frame.commit_ts);
+        }
+        assert_eq!(seen, vec![1, 2, 3, 4]);
+        drop(reader);
+
+        // With segment 1 sealed, phase 2 of `plan_gc_locked` can finally evict it.
+        let before = log.stats();
+        assert_eq!(before.segments, 2);
+        assert!(before.bytes_retained > log.config.max_retention_bytes as u64);
+        log.flush_and_sync().unwrap();
+        let after = log.stats();
+        assert_eq!(
+            after.segments, 1,
+            "max_retention_bytes could not evict the stalled segment"
+        );
+        assert!(after.bytes_retained <= log.config.max_retention_bytes as u64);
+        assert_eq!(after.min_available_commit_ts, 5);
+        assert_eq!(after.segments_gc_deleted, 1);
+        assert!(!dir.join(segment_filename(1)).exists());
+        assert_eq!(
+            segment_files_on_disk(&dir),
+            vec![2],
+            "the GC'd segment must be gone from the directory itself"
+        );
+
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    /// Sorted `seg_id`s of the `seg_*.clog` files actually present in `dir`.
+    fn segment_files_on_disk(dir: &std::path::Path) -> Vec<u64> {
+        let mut ids: Vec<u64> = std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .filter_map(|e| e.file_name().to_str().and_then(parse_segment_filename))
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// F-006: restricting the orphan sweep must not disable it. A crashed-mid-rotation file
+    /// (`seg_id >= next_seg_id`, header only) is still unlinked, and so is a frameless
+    /// unreferenced leftover -- but an unreferenced file that still holds valid frames now
+    /// survives, where pre-fix every unreferenced segment was deleted unconditionally.
+    #[test]
+    fn open_sweeps_dead_orphan_segments_but_never_one_holding_valid_frames() {
+        let dir = std::env::temp_dir()
+            .join(format!("fdb_cdc_orphan_sweep_{}", std::process::id()))
+            .join("cdc");
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Segment 1: real frames, but *not* referenced by the manifest (e.g. the manifest was
+        // recovered from an older copy). Its data must survive.
+        let mut w1 = SegmentWriter::create(dir.join(segment_filename(1)), 1, 1).unwrap();
+        for ts in 1..=3u64 {
+            w1.append_frame(ts, TxnId(ts), &[1u8; 64]).unwrap();
+        }
+        w1.sync_data().unwrap();
+        drop(w1);
+
+        // Segment 2: the referenced active segment.
+        let mut w2 = SegmentWriter::create(dir.join(segment_filename(2)), 2, 4).unwrap();
+        for ts in 4..=5u64 {
+            w2.append_frame(ts, TxnId(ts), &[2u8; 64]).unwrap();
+        }
+        w2.sync_data().unwrap();
+        let seg2_end = w2.write_offset();
+        drop(w2);
+
+        // Segment 3: `seg_id >= next_seg_id`, header only -- a genuine crash mid-rotation.
+        drop(SegmentWriter::create(dir.join(segment_filename(3)), 3, 6).unwrap());
+        // Segment 9: unreferenced and far past `next_seg_id`, also header only.
+        drop(SegmentWriter::create(dir.join(segment_filename(9)), 9, 9).unwrap());
+
+        let mut manifest = CdcManifest::initial();
+        manifest.next_seg_id = 3;
+        manifest.flushed_commit_ts = 5;
+        manifest.segments = vec![CdcSegmentMeta {
+            seg_id: 2,
+            min_commit_ts: 4,
+            max_commit_ts: 5,
+            data_end_offset: seg2_end,
+            byte_len: seg2_end,
+            frame_count: 2,
+            sealed: false,
+        }];
+        write_manifest_atomic(&dir, &mut manifest).unwrap();
+
+        let log = CdcLog::open(dir.clone(), CdcConfig::default()).unwrap();
+        assert_eq!(
+            segment_files_on_disk(&dir),
+            vec![1, 2],
+            "the sweep must unlink the frameless mid-rotation orphans and keep the rest"
+        );
+        assert_eq!(log.last_commit_ts(), 5);
+        {
+            let guard = log.inner.lock().unwrap();
+            assert_eq!(guard.active_writer.as_ref().unwrap().seg_id(), 2);
+        }
+
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    /// F-026: a referenced segment file that is missing (or too short to hold its header) is a
+    /// truncated tail, so `CdcLog::open` reconciles it instead of failing. Every meta from the
+    /// hole onwards is dropped and `last_commit_ts` falls back to the surviving prefix.
+    #[test]
+    fn open_drops_the_meta_tail_behind_a_missing_segment_instead_of_failing() {
+        let dir = std::env::temp_dir()
+            .join(format!("fdb_cdc_hole_tail_{}", std::process::id()))
+            .join("cdc");
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Segment 1 survives; segment 2 is zero-length; segment 3 is intact but sits *behind*
+        // the hole, so its meta must be dropped too.
+        let mut w1 = SegmentWriter::create(dir.join(segment_filename(1)), 1, 1).unwrap();
+        w1.append_frame(1, TxnId(1), &[1u8; 32]).unwrap();
+        w1.append_frame(2, TxnId(2), &[1u8; 32]).unwrap();
+        w1.sync_data().unwrap();
+        let (seg1_data_end, seg1_len) = w1.seal_and_sync().unwrap();
+        drop(w1);
+
+        let mut w2 = SegmentWriter::create(dir.join(segment_filename(2)), 2, 3).unwrap();
+        w2.append_frame(3, TxnId(3), &[2u8; 32]).unwrap();
+        w2.sync_data().unwrap();
+        let (seg2_data_end, seg2_len) = w2.seal_and_sync().unwrap();
+        drop(w2);
+
+        let mut w3 = SegmentWriter::create(dir.join(segment_filename(3)), 3, 4).unwrap();
+        w3.append_frame(4, TxnId(4), &[3u8; 32]).unwrap();
+        w3.sync_data().unwrap();
+        let seg3_end = w3.write_offset();
+        drop(w3);
+
+        let mut manifest = CdcManifest::initial();
+        manifest.next_seg_id = 4;
+        manifest.flushed_commit_ts = 4;
+        manifest.segments = vec![
+            CdcSegmentMeta {
+                seg_id: 1,
+                min_commit_ts: 1,
+                max_commit_ts: 2,
+                data_end_offset: seg1_data_end,
+                byte_len: seg1_len,
+                frame_count: 2,
+                sealed: true,
+            },
+            CdcSegmentMeta {
+                seg_id: 2,
+                min_commit_ts: 3,
+                max_commit_ts: 3,
+                data_end_offset: seg2_data_end,
+                byte_len: seg2_len,
+                frame_count: 1,
+                sealed: true,
+            },
+            CdcSegmentMeta {
+                seg_id: 3,
+                min_commit_ts: 4,
+                max_commit_ts: 4,
+                data_end_offset: seg3_end,
+                byte_len: seg3_end,
+                frame_count: 1,
+                sealed: false,
+            },
+        ];
+        write_manifest_atomic(&dir, &mut manifest).unwrap();
+
+        // Zero-length segment 2: present but without even a header.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(dir.join(segment_filename(2)))
+            .unwrap()
+            .set_len(0)
+            .unwrap();
+
+        // Pre-fix `sanitize_active_segment` made this a fatal `CdcCorrupt` out of `open`.
+        let log = CdcLog::open(dir.clone(), CdcConfig::default()).unwrap();
+        {
+            let guard = log.inner.lock().unwrap();
+            let kept: Vec<u64> = guard.manifest.segments.iter().map(|s| s.seg_id).collect();
+            assert_eq!(
+                kept,
+                vec![1],
+                "every meta from the hole onwards must be dropped"
+            );
+            assert_eq!(guard.manifest.flushed_commit_ts, 2);
+            assert!(
+                !guard.appends_blocked,
+                "a permanent open-path gap must not wedge the log read-only"
+            );
+        }
+        assert_eq!(log.last_commit_ts(), 2);
+        let degradation = log
+            .degradation()
+            .expect("the dropped tail must be reported");
+        assert!(!degradation.retryable);
+        assert_eq!(degradation.at_commit_ts, 3);
+        assert!(
+            degradation.reason.contains("truncated tail"),
+            "{}",
+            degradation.reason
+        );
+        assert!(degradation.reason.contains('2'), "{}", degradation.reason);
+        // Segment 3's file still holds its only copy of commit_ts 4, so it must not be deleted.
+        assert!(
+            dir.join(segment_filename(3)).exists(),
+            "a dropped-but-intact segment file must never be unlinked"
+        );
+
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    /// Builds a CDC log on disk with two segments (`commit_ts` 1..=4 and 5..=8), both written
+    /// unsealed so `CdcLog::open` seals segment 1 and keeps segment 2 as the live active writer.
+    fn open_log_with_one_sealed_segment(dir: &std::path::Path) -> CdcLog {
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+        std::fs::create_dir_all(dir).unwrap();
+
+        let mut ends = Vec::new();
+        for (seg_id, range) in [(1u64, 1..=4u64), (2u64, 5..=8u64)] {
+            let mut w =
+                SegmentWriter::create(dir.join(segment_filename(seg_id)), seg_id, *range.start())
+                    .unwrap();
+            for ts in range {
+                w.append_frame(ts, TxnId(ts), &[3u8; 128]).unwrap();
+            }
+            w.sync_data().unwrap();
+            ends.push(w.write_offset());
+            drop(w);
+        }
+
+        let mut manifest = CdcManifest::initial();
+        manifest.next_seg_id = 3;
+        manifest.flushed_commit_ts = 8;
+        manifest.segments = vec![
+            CdcSegmentMeta {
+                seg_id: 1,
+                min_commit_ts: 1,
+                max_commit_ts: 4,
+                data_end_offset: ends[0],
+                byte_len: ends[0],
+                frame_count: 4,
+                sealed: false,
+            },
+            CdcSegmentMeta {
+                seg_id: 2,
+                min_commit_ts: 5,
+                max_commit_ts: 8,
+                data_end_offset: ends[1],
+                byte_len: ends[1],
+                frame_count: 4,
+                sealed: false,
+            },
+        ];
+        write_manifest_atomic(dir, &mut manifest).unwrap();
+        CdcLog::open(dir.to_path_buf(), CdcConfig::default()).unwrap()
+    }
+
+    /// Regression for F-014: segment GC used to evict from the in-memory manifest and persist
+    /// afterwards, so a failed `manifest.current` write left the eviction applied in memory --
+    /// readers got spurious `CdcSlotExpired` for data still on disk -- and the `to_unlink` list
+    /// was dropped, leaking `.clog` files until the next open. GC is now planned against a
+    /// candidate and committed only once durable.
+    #[test]
+    fn a_failed_manifest_write_leaves_segment_gc_with_no_visible_effect() {
+        let dir = std::env::temp_dir()
+            .join(format!("fdb_cdc_gc_rollback_{}", std::process::id()))
+            .join("cdc");
+        let log = open_log_with_one_sealed_segment(&dir);
+        log.create_slot("c", 1, None).unwrap();
+
+        let before = log.stats();
+        assert_eq!(before.segments, 2);
+        assert_eq!(before.min_available_commit_ts, 1);
+        assert_eq!(
+            before.min_pinned_commit_ts,
+            Some(0),
+            "slot acked at 0 pins 1"
+        );
+
+        // Acking past sealed segment 1 would evict it; the manifest write fails instead.
+        log.test_fail_next_manifest_write(Error::Io(std::io::Error::other("injected")));
+        let err = log
+            .ack_slot("c", 4)
+            .expect_err("the injected manifest write failure must surface");
+        assert!(matches!(err, Error::Io(_)), "{err:?}");
+
+        let after = log.stats();
+        assert_eq!(
+            after.segments, before.segments,
+            "a failed manifest write must not evict a segment in memory"
+        );
+        assert_eq!(
+            after.min_available_commit_ts, before.min_available_commit_ts,
+            "min_available_commit_ts must not advance over data still on disk"
+        );
+        assert_eq!(
+            after.min_pinned_commit_ts, before.min_pinned_commit_ts,
+            "an ack that could not be persisted must not be visible either"
+        );
+        assert_eq!(
+            after.segments_gc_deleted, before.segments_gc_deleted,
+            "nothing may be unlinked when the manifest write failed"
+        );
+        for seg_id in [1u64, 2] {
+            assert!(
+                dir.join(segment_filename(seg_id)).exists(),
+                "segment {seg_id} must still be on disk"
+            );
+        }
+
+        // The exact F-014 symptom: a reader at the unchanged watermark must still be served,
+        // not told its data expired while the segment holding it sits on disk.
+        let located = log
+            .segment_for_commit_ts(1, None)
+            .expect("commit_ts 1 must not report as expired")
+            .expect("the segment holding commit_ts 1 is still in the manifest");
+        assert_eq!(located.seg_id, 1);
+        let log = Arc::new(log);
+        crate::cdc::reader::CdcReader::new(Arc::clone(&log), 1, None, None)
+            .expect("a reader at the unchanged watermark must still open");
+
+        // Retried without the fault, the same ack now applies and evicts segment 1.
+        log.ack_slot("c", 4).unwrap();
+        let retried = log.stats();
+        assert_eq!(retried.segments, 1);
+        assert_eq!(retried.min_available_commit_ts, 5);
+        assert!(!dir.join(segment_filename(1)).exists());
+
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    /// Regression for F-022: `CdcConfig::enabled` defaults to `true`, and phase-1 GC used to be
+    /// skipped entirely when nothing pinned the log, so every database retained sealed segments
+    /// up to the 4 GiB `max_retention_bytes` cap even with no consumer. `stats()` simultaneously
+    /// reported `min_pinned_commit_ts = 0`, which reads as "pinned at commit 0".
+    #[test]
+    fn with_no_consumer_sealed_segments_are_reclaimed_instead_of_retained_to_the_cap() {
+        let dir = std::env::temp_dir()
+            .join(format!("fdb_cdc_unpinned_gc_{}", std::process::id()))
+            .join("cdc");
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+        let cfg = CdcConfig {
+            // Small enough that every append rotates, and a 4 GiB retention cap that this test
+            // can never reach -- so phase 1 is provably what reclaims the segments.
+            segment_size_bytes: 512,
+            ..CdcConfig::default()
+        };
+        let log = CdcLog::open(dir.clone(), cfg).unwrap();
+
+        assert_eq!(
+            log.stats().min_pinned_commit_ts,
+            None,
+            "no slot and no view means nothing is pinned -- not 'pinned at 0'"
+        );
+
+        for ts in 1..=40u64 {
+            log.append_committed(ts, TxnId(ts), &[9u8; 256]).unwrap();
+            log.flush_and_sync().unwrap();
+        }
+
+        let stats = log.stats();
+        assert!(
+            stats.bytes_retained < 4 * 1024,
+            "an unpinned log must not accumulate: retained {} bytes in {} segments",
+            stats.bytes_retained,
+            stats.segments
+        );
+        assert!(
+            stats.segments_gc_deleted > 10,
+            "phase-1 GC must reclaim sealed segments: only {} deleted",
+            stats.segments_gc_deleted
+        );
+        assert_eq!(stats.segments_gc_unlink_failures, 0);
+        assert!(
+            stats.bytes_retained < log.config.max_retention_bytes as u64 / 1024,
+            "this must not be the retention cap doing the work"
+        );
+
+        // A slot makes the pin explicit and observable.
+        log.create_slot("c", stats.min_available_commit_ts, None)
+            .unwrap();
+        assert_eq!(
+            log.stats().min_pinned_commit_ts,
+            Some(stats.min_available_commit_ts - 1),
+            "a slot pins exactly its acked watermark"
+        );
+
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    /// Regression for F-012 guard A: `segment_for_commit_ts` keeps returning the same segment
+    /// while the reader's `next_commit_ts` cannot advance, so a sealed segment whose recorded
+    /// `max_commit_ts` overstates its readable frames made `next_raw_frame` re-open the same
+    /// file forever -- hanging even the *non-blocking* `next_batch()`.
+    #[test]
+    fn a_segment_overstating_its_max_commit_ts_fails_instead_of_reopening_forever() {
+        let dir = std::env::temp_dir()
+            .join(format!("fdb_cdc_seg_overstate_{}", std::process::id()))
+            .join("cdc");
+        let log = Arc::new(open_log_with_one_sealed_segment(&dir));
+        assert!(
+            log.segment_meta(1).expect("segment 1 must exist").sealed,
+            "open must have sealed segment 1"
+        );
+
+        // Segment 1 really holds commit_ts 1..=4; claim it reaches 100.
+        log.test_set_segment_max_commit_ts(1, 100);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let mut reader = crate::cdc::reader::CdcReader::new(log, 50, None, None).unwrap();
+            tx.send(reader.next_batch()).unwrap();
+        });
+        let result = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("next_batch must return instead of re-opening segment 1 forever");
+        worker.join().unwrap();
+
+        match result {
+            Err(Error::CdcCorrupt { reason, .. }) => {
+                assert!(reason.contains("max_commit_ts 100"), "{reason}");
+                assert!(reason.contains("commit_ts 50"), "{reason}");
+            }
+            other => panic!("expected CdcCorrupt, got {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    /// Regression for F-012 guard B: `wait_for_commit_ts` returns `true` immediately once
+    /// `last_commit_ts` reaches the target, so a watermark that overstates the readable frames
+    /// turned `next_batch_blocking` into a 100%-CPU spin -- unbounded with `timeout: None`, and
+    /// with a timeout it burned the full budget and then misreported the gap as `Ok(None)`.
+    #[test]
+    fn an_overstated_watermark_fails_instead_of_spinning_until_the_timeout() {
+        let dir = std::env::temp_dir()
+            .join(format!(
+                "fdb_cdc_watermark_overstate_{}",
+                std::process::id()
+            ))
+            .join("cdc");
+        let log = Arc::new(open_log_with_one_sealed_segment(&dir));
+
+        // Segment metas stay honest (max 8); only the watermark lies.
+        log.test_set_last_commit_ts(100);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            // Positioned at the live end: nothing is readable at or after commit_ts 9.
+            let mut reader = crate::cdc::reader::CdcReader::new(log, 9, None, None).unwrap();
+            let started = Instant::now();
+            let outcome = reader.next_batch_blocking(Some(Duration::from_millis(200)));
+            tx.send((outcome, started.elapsed())).unwrap();
+        });
+        let (result, elapsed) = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("next_batch_blocking must return instead of spinning");
+        worker.join().unwrap();
+
+        match result {
+            Err(Error::CdcCorrupt { reason, .. }) => {
+                assert!(reason.contains("last_commit_ts 100"), "{reason}");
+                assert!(reason.contains("commit_ts 9"), "{reason}");
+            }
+            other => panic!("expected CdcCorrupt, got {other:?}"),
+        }
+        assert!(
+            elapsed < Duration::from_millis(150),
+            "must fail fast rather than spin for the whole 200ms timeout, took {elapsed:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
 }

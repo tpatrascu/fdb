@@ -19,8 +19,10 @@ pub mod wal;
 
 pub use btree::{TableMorselPlan, VacuumStats};
 pub use cdc::{
-    CdcBatch, CdcConfig, CdcDdlEvent, CdcEntry, CdcLog, CdcReader, CdcSlot, CdcStats,
-    DEFAULT_CDC_MAX_RETENTION_BYTES, DEFAULT_CDC_SEGMENT_SIZE_BYTES, DEFAULT_CDC_WAL_CHUNK_ROWS,
+    CdcBatch, CdcConfig, CdcDdlEvent, CdcDegradation, CdcEntry, CdcLog, CdcReader, CdcSlot,
+    CdcStats, DEFAULT_CDC_MAX_RETENTION_BYTES, DEFAULT_CDC_SEGMENT_SIZE_BYTES,
+    DEFAULT_CDC_WAL_CHUNK_BYTES, DEFAULT_CDC_WAL_CHUNK_ROWS, MAX_FRAME_PAYLOAD_LEN,
+    MIN_CDC_WAL_CHUNK_BYTES,
 };
 pub use db::{Database, DatabaseStats, DbConfig, OwnedTransaction, Transaction};
 pub use dbsp::AbelianGroup;

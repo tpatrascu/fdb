@@ -2,7 +2,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::cdc::CdcSlot;
 use crate::checksum::crc32c;
@@ -11,6 +11,16 @@ use crate::types::{TableId, decode_str, encode_str, read_slice, read_u8, read_u3
 
 pub const MANIFEST_MAGIC: [u8; 4] = *b"FDBM";
 pub const MANIFEST_FORMAT_VERSION: u32 = 1;
+
+/// On-disk size of one encoded `CdcSegmentMeta`, used to bound an untrusted segment count
+/// before reserving for it: `seg_id` + `min_commit_ts` + `max_commit_ts` + `data_end_offset` +
+/// `byte_len` (5 * u64) + `frame_count` (u32) + `sealed` (u8). Fixed size, so the bound is exact.
+const ENCODED_SEGMENT_META_LEN: usize = 5 * 8 + 4 + 1;
+
+/// Smallest on-disk size of one encoded `CdcSlot`: an empty `name` (its u32 length prefix
+/// alone), `acked_commit_ts` (u64) and the `has_filter` tag (u8). A real slot is larger, so
+/// this is a true lower bound.
+const MIN_ENCODED_SLOT_LEN: usize = 4 + 8 + 1;
 pub const MANIFEST_CURRENT_FILE: &str = "manifest.current";
 
 /// Persistent metadata for a single `.clog` segment in `manifest.current`.
@@ -132,6 +142,16 @@ impl CdcManifest {
         let min_available_commit_ts = read_u64(&mut cur).map_err(|e| corrupt(e.to_string()))?;
 
         let seg_count = read_u32(&mut cur).map_err(|e| corrupt(e.to_string()))? as usize;
+        // Bound the untrusted count against the bytes that remain before reserving for it: a
+        // `u32::MAX` count would otherwise request ~190 GiB and abort the process instead of
+        // reporting corruption. One `CdcSegmentMeta` encodes as 5 * u64 + u32 + u8 = 45 bytes,
+        // a fixed size, so this is exact rather than a lower bound.
+        if seg_count > cur.len() / ENCODED_SEGMENT_META_LEN {
+            return Err(corrupt(format!(
+                "segment count {seg_count} exceeds the {} bytes remaining",
+                cur.len()
+            )));
+        }
         let mut segments = Vec::with_capacity(seg_count);
         for _ in 0..seg_count {
             let seg_id = read_u64(&mut cur).map_err(|e| corrupt(e.to_string()))?;
@@ -156,6 +176,12 @@ impl CdcManifest {
         }
 
         let slot_count = read_u32(&mut cur).map_err(|e| corrupt(e.to_string()))? as usize;
+        if slot_count > cur.len() / MIN_ENCODED_SLOT_LEN {
+            return Err(corrupt(format!(
+                "slot count {slot_count} exceeds the {} bytes remaining",
+                cur.len()
+            )));
+        }
         let mut slots = Vec::with_capacity(slot_count);
         for _ in 0..slot_count {
             let name = decode_str(&mut cur).map_err(|e| corrupt(e.to_string()))?;
@@ -165,6 +191,13 @@ impl CdcManifest {
                 0 => None,
                 1 => {
                     let count = read_u32(&mut cur).map_err(|e| corrupt(e.to_string()))? as usize;
+                    // Each entry is a `u32` read inside the loop below.
+                    if count > cur.len() / 4 {
+                        return Err(corrupt(format!(
+                            "table filter count {count} exceeds the {} bytes remaining",
+                            cur.len()
+                        )));
+                    }
                     let mut tables = Vec::with_capacity(count);
                     for _ in 0..count {
                         tables.push(TableId(
@@ -222,27 +255,120 @@ pub fn write_manifest_atomic(cdc_dir: &Path, manifest: &mut CdcManifest) -> Resu
     Ok(())
 }
 
-/// Clean up any leftover `manifest.*.tmp` files and load `manifest.current` if present.
-pub fn load_manifest(cdc_dir: &Path) -> Result<CdcManifest> {
-    if cdc_dir.exists() {
-        for entry in std::fs::read_dir(cdc_dir)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            if let Some(s) = name.to_str()
-                && s.starts_with("manifest.")
-                && s.ends_with(".tmp")
-            {
-                let _ = std::fs::remove_file(entry.path());
+/// Outcome of [`load_manifest`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ManifestLoad {
+    /// A CRC-verified manifest.
+    ///
+    /// `adopted_tmp_seq` is `Some(seq)` when `manifest.current` was missing or undecodable and
+    /// the verified `manifest.<seq>.tmp` was adopted and promoted in its place; `reason` then
+    /// says why `manifest.current` itself was unusable.
+    Verified {
+        manifest: CdcManifest,
+        adopted_tmp_seq: Option<u64>,
+        reason: Option<String>,
+    },
+    /// Neither `manifest.current` nor any `manifest.*.tmp` decoded. The caller must reconstruct
+    /// the state (see `CdcLog::open`'s segment-scan rebuild) instead of assuming empty history:
+    /// returning an empty manifest here is what used to make the orphan sweep delete every
+    /// `.clog` file on disk.
+    Unusable { reason: String },
+}
+
+/// Load `cdc/manifest.current`, falling back to a verifying `manifest.*.tmp`.
+///
+/// Ordering is load-bearing: `manifest.current` is read and CRC-verified **before** any leftover
+/// `manifest.*.tmp` is deleted. Pre-fix the sweep ran first, so by the time a corrupt
+/// `manifest.current` was decoded its only alternative copy had already been destroyed and
+/// recovery was impossible. Leftover `.tmp` files are swept only once a verified manifest is in
+/// hand, at which point they are genuinely redundant.
+///
+/// A `manifest.*.tmp` adopted here is promoted to `manifest.current` through
+/// [`write_manifest_atomic`] so the next open is clean.
+pub fn load_manifest(cdc_dir: &Path) -> Result<ManifestLoad> {
+    let current_path = cdc_dir.join(MANIFEST_CURRENT_FILE);
+    // A read failure that is not `NotFound` (EIO, EACCES) stays fatal: see `CdcLog::open`.
+    let reason = match std::fs::read(&current_path) {
+        Ok(bytes) => match CdcManifest::decode(&bytes, &current_path) {
+            Ok(manifest) => {
+                sweep_tmp_manifests(cdc_dir);
+                return Ok(ManifestLoad::Verified {
+                    manifest,
+                    adopted_tmp_seq: None,
+                    reason: None,
+                });
             }
+            Err(err) => format!("{MANIFEST_CURRENT_FILE} failed to decode ({err})"),
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            format!("{MANIFEST_CURRENT_FILE} is absent")
         }
+        Err(err) => return Err(err.into()),
+    };
+
+    // Newest candidate first: a higher filename `seq` was written later.
+    for (seq, path) in tmp_manifest_candidates(cdc_dir)? {
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        // The encoding is CRC32C-checksummed, so a clean decode *is* verification.
+        let Ok(mut manifest) = CdcManifest::decode(&bytes, &path) else {
+            continue;
+        };
+        write_manifest_atomic(cdc_dir, &mut manifest)?;
+        sweep_tmp_manifests(cdc_dir);
+        return Ok(ManifestLoad::Verified {
+            manifest,
+            adopted_tmp_seq: Some(seq),
+            reason: Some(reason),
+        });
     }
 
-    let current_path = cdc_dir.join(MANIFEST_CURRENT_FILE);
-    if !current_path.exists() {
-        return Ok(CdcManifest::initial());
+    Ok(ManifestLoad::Unusable { reason })
+}
+
+/// Every `manifest.<seq>.tmp` in `cdc_dir`, highest `seq` first.
+fn tmp_manifest_candidates(cdc_dir: &Path) -> Result<Vec<(u64, PathBuf)>> {
+    let mut out: Vec<(u64, PathBuf)> = Vec::new();
+    let entries = match std::fs::read_dir(cdc_dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(out),
+        Err(err) => return Err(err.into()),
+    };
+    for entry in entries {
+        let entry = entry?;
+        if let Some(seq) = entry
+            .file_name()
+            .to_str()
+            .and_then(parse_tmp_manifest_filename)
+        {
+            out.push((seq, entry.path()));
+        }
     }
-    let bytes = std::fs::read(&current_path)?;
-    CdcManifest::decode(&bytes, &current_path)
+    out.sort_unstable_by_key(|candidate| std::cmp::Reverse(candidate.0));
+    Ok(out)
+}
+
+fn parse_tmp_manifest_filename(name: &str) -> Option<u64> {
+    name.strip_prefix("manifest.")?
+        .strip_suffix(".tmp")?
+        .parse::<u64>()
+        .ok()
+}
+
+/// Delete leftover `manifest.*.tmp` files. Only ever called with a verified manifest in hand.
+fn sweep_tmp_manifests(cdc_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(cdc_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if let Some(s) = entry.file_name().to_str()
+            && s.starts_with("manifest.")
+            && s.ends_with(".tmp")
+        {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 pub fn sync_dir(dir: &Path) -> Result<()> {
@@ -254,6 +380,100 @@ pub fn sync_dir(dir: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Assemble a manifest with an attacker-chosen body and a *correct* CRC, so the crafted
+    /// counts reach the allocations behind the checksum gate.
+    fn crafted_manifest(body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&MANIFEST_MAGIC);
+        out.extend_from_slice(&MANIFEST_FORMAT_VERSION.to_le_bytes());
+        out.extend_from_slice(&crc32c(body).to_le_bytes());
+        out.extend_from_slice(body);
+        out
+    }
+
+    /// The four fixed u64 header fields every manifest body starts with.
+    fn manifest_body_prefix() -> Vec<u8> {
+        let mut body = Vec::new();
+        for v in [1u64, 1, 0, 0] {
+            body.extend_from_slice(&v.to_le_bytes());
+        }
+        body
+    }
+
+    /// Regression for F-011: `seg_count`, `slot_count` and a slot's table-filter count were read
+    /// straight off disk and used to size allocations before any check that the remaining bytes
+    /// could hold that many elements. A `u32::MAX` segment count requested ~190 GiB and aborted
+    /// the process instead of reporting corruption.
+    #[test]
+    fn manifest_counts_are_bounded_by_the_remaining_bytes_before_allocating() {
+        let path = std::path::Path::new("crafted/manifest.current");
+
+        // seg_count
+        let mut body = manifest_body_prefix();
+        body.extend_from_slice(&u32::MAX.to_le_bytes());
+        match CdcManifest::decode(&crafted_manifest(&body), path) {
+            Err(Error::CdcCorrupt { reason, .. }) => {
+                assert!(reason.contains("segment count 4294967295"), "{reason}");
+                assert!(reason.contains("0 bytes remaining"), "{reason}");
+            }
+            other => panic!("expected a bounded segment count error, got {other:?}"),
+        }
+
+        // slot_count, with zero segments so the slot count is what is reached.
+        let mut body = manifest_body_prefix();
+        body.extend_from_slice(&0u32.to_le_bytes());
+        body.extend_from_slice(&u32::MAX.to_le_bytes());
+        match CdcManifest::decode(&crafted_manifest(&body), path) {
+            Err(Error::CdcCorrupt { reason, .. }) => {
+                assert!(reason.contains("slot count 4294967295"), "{reason}");
+            }
+            other => panic!("expected a bounded slot count error, got {other:?}"),
+        }
+
+        // One real slot whose table filter claims u32::MAX entries.
+        let mut body = manifest_body_prefix();
+        body.extend_from_slice(&0u32.to_le_bytes()); // seg_count
+        body.extend_from_slice(&1u32.to_le_bytes()); // slot_count
+        body.extend_from_slice(&0u32.to_le_bytes()); // empty name
+        body.extend_from_slice(&7u64.to_le_bytes()); // acked_commit_ts
+        body.push(1); // has_filter
+        body.extend_from_slice(&u32::MAX.to_le_bytes());
+        match CdcManifest::decode(&crafted_manifest(&body), path) {
+            Err(Error::CdcCorrupt { reason, .. }) => {
+                assert!(reason.contains("table filter count 4294967295"), "{reason}");
+            }
+            other => panic!("expected a bounded table filter error, got {other:?}"),
+        }
+    }
+
+    /// The bounds above must not reject a legitimate manifest: both per-element sizes are true
+    /// lower bounds, so a real round trip still decodes.
+    #[test]
+    fn bounding_the_counts_does_not_reject_a_real_manifest() {
+        let mut m = CdcManifest::initial();
+        m.segments.push(CdcSegmentMeta {
+            seg_id: 1,
+            min_commit_ts: 1,
+            max_commit_ts: 9,
+            data_end_offset: 64,
+            byte_len: 100,
+            frame_count: 9,
+            sealed: true,
+        });
+        m.slots.push(CdcSlot {
+            name: "s".into(),
+            acked_commit_ts: 4,
+            table_filter: Some(vec![TableId(1), TableId(2)]),
+        });
+        let encoded = m.encode();
+        let back = CdcManifest::decode(&encoded, std::path::Path::new("m")).unwrap();
+        assert_eq!(back.segments.len(), 1);
+        assert_eq!(
+            back.slots[0].table_filter.as_deref(),
+            Some(&[TableId(1), TableId(2)][..])
+        );
+    }
 
     #[test]
     fn manifest_atomic_write_and_orphan_tmp_cleanup() {
@@ -286,8 +506,122 @@ mod tests {
         std::fs::write(&torn, b"partial_garbage").unwrap();
 
         let loaded = load_manifest(&dir).unwrap();
-        assert_eq!(loaded, m);
+        assert_eq!(
+            loaded,
+            ManifestLoad::Verified {
+                manifest: m,
+                adopted_tmp_seq: None,
+                reason: None,
+            }
+        );
         assert!(!torn.exists(), "torn .tmp manifest must be swept on load");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// F-006: `manifest.current` must be read and verified *before* the `.tmp` sweep, and a
+    /// corrupt (or absent) one must fall back to the newest `manifest.*.tmp` that decodes.
+    /// Pre-fix the sweep destroyed every candidate before `manifest.current` was even read.
+    #[test]
+    fn corrupt_manifest_current_adopts_the_newest_verifying_tmp_and_promotes_it() {
+        let dir = std::env::temp_dir().join(format!("fdb_manifest_tmp_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // An empty `cdc/` has no usable manifest at all; the caller decides what that means.
+        match load_manifest(&dir).unwrap() {
+            ManifestLoad::Unusable { reason } => assert!(reason.contains("absent"), "{reason}"),
+            other => panic!("expected Unusable for an empty cdc dir, got {other:?}"),
+        }
+
+        let mut stale = CdcManifest::initial();
+        stale.next_seg_id = 4;
+        stale.flushed_commit_ts = 11;
+        let mut newest = CdcManifest::initial();
+        newest.next_seg_id = 9;
+        newest.flushed_commit_ts = 77;
+        newest.segments.push(CdcSegmentMeta {
+            seg_id: 8,
+            min_commit_ts: 60,
+            max_commit_ts: 77,
+            data_end_offset: 900,
+            byte_len: 900,
+            frame_count: 5,
+            sealed: false,
+        });
+
+        // A valid `manifest.current` that we then corrupt inside the CRC-covered body.
+        let mut live = newest.clone();
+        write_manifest_atomic(&dir, &mut live).unwrap();
+        let current_path = dir.join(MANIFEST_CURRENT_FILE);
+        let mut bytes = std::fs::read(&current_path).unwrap();
+        bytes[12] ^= 0xFF;
+        std::fs::write(&current_path, &bytes).unwrap();
+        assert!(CdcManifest::decode(&bytes, &current_path).is_err());
+
+        // Candidates: garbage at the highest seq, then the newest valid one, then a stale one.
+        std::fs::write(dir.join("manifest.90.tmp"), b"not a manifest at all").unwrap();
+        std::fs::write(dir.join("manifest.70.tmp"), newest.encode()).unwrap();
+        std::fs::write(dir.join("manifest.30.tmp"), stale.encode()).unwrap();
+
+        let loaded = load_manifest(&dir).unwrap();
+        let ManifestLoad::Verified {
+            manifest,
+            adopted_tmp_seq,
+            reason,
+        } = loaded
+        else {
+            panic!("a verifying .tmp must be adopted");
+        };
+        assert_eq!(adopted_tmp_seq, Some(70), "the newest valid .tmp must win");
+        assert!(reason.unwrap().contains("failed to decode"));
+        assert_eq!(manifest.next_seg_id, newest.next_seg_id);
+        assert_eq!(manifest.flushed_commit_ts, newest.flushed_commit_ts);
+        assert_eq!(manifest.segments, newest.segments);
+
+        // The adopted copy was promoted, so a second load is clean and the candidates are gone.
+        let promoted = std::fs::read(&current_path).unwrap();
+        let decoded = CdcManifest::decode(&promoted, &current_path).unwrap();
+        assert_eq!(decoded.segments, newest.segments);
+        assert_eq!(decoded.next_seg_id, newest.next_seg_id);
+        for name in ["manifest.90.tmp", "manifest.70.tmp", "manifest.30.tmp"] {
+            assert!(
+                !dir.join(name).exists(),
+                "{name} must be swept once a verified manifest exists"
+            );
+        }
+        match load_manifest(&dir).unwrap() {
+            ManifestLoad::Verified {
+                adopted_tmp_seq, ..
+            } => assert_eq!(adopted_tmp_seq, None),
+            other => panic!("the promoted manifest must load cleanly, got {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A corrupt `manifest.current` with no adoptable `.tmp` must report `Unusable` (so the
+    /// caller can rebuild from the segments) rather than an error or empty state.
+    #[test]
+    fn corrupt_manifest_current_without_any_tmp_is_unusable_not_empty() {
+        let dir = std::env::temp_dir().join(format!("fdb_manifest_norec_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut m = CdcManifest::initial();
+        m.next_seg_id = 2;
+        write_manifest_atomic(&dir, &mut m).unwrap();
+        let current_path = dir.join(MANIFEST_CURRENT_FILE);
+        let mut bytes = std::fs::read(&current_path).unwrap();
+        bytes[14] ^= 0x01;
+        std::fs::write(&current_path, &bytes).unwrap();
+
+        match load_manifest(&dir).unwrap() {
+            ManifestLoad::Unusable { reason } => {
+                assert!(reason.contains("failed to decode"), "{reason}")
+            }
+            other => panic!("expected Unusable, got {other:?}"),
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

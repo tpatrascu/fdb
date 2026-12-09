@@ -53,8 +53,18 @@ pub struct RecoveryResult {
     pub next_table_id: u32,
     pub next_index_id: u32,
     pub next_view_id: u32,
+    /// Highest `commit_ts` that a `Checkpoint` record or the meta page *claims* was flushed to
+    /// `<db_dir>/cdc/`. **Diagnostic only — never a projection or buffering predicate.**
+    /// `CdcLog::open` reconciles a truncated segment tail downwards and deliberately ignores the
+    /// persisted `flushed_commit_ts`, so this value can overstate what the CDC log actually
+    /// holds; filtering on it would discard the only surviving copy of those frames. The
+    /// authority is `CdcLog::last_commit_ts()`, which `Database::open` passes to
+    /// [`recover`] as `cdc_projected_through` and reuses for the projection loop itself.
     pub cdc_flushed_commit_ts: u64,
     pub txn_statuses: HashMap<TxnId, RecoveredTxnStatus>,
+    /// Committed logical CDC frames above `cdc_projected_through`, in strict `commit_ts` order —
+    /// i.e. exactly the frames `Database::open` must project into `CdcLog`. Frames at or below
+    /// that floor are validated but never materialised (R44).
     pub recovered_cdc_frames: Vec<RecoveredCdcFrame>,
     pub replayed_records: usize,
     pub undone_txns: usize,
@@ -62,15 +72,47 @@ pub struct RecoveryResult {
 }
 
 /// Run crash recovery over `data.pax` + `wal.log` before bringing the buffer pool online.
-pub fn recover(disk: &DiskManager, wal: &WalManager) -> Result<RecoveryResult> {
-    let (frames, valid_len, had_corrupt_tail) = wal.read_all_frames()?;
+///
+/// `cdc_projected_through` is the highest `commit_ts` already durably present in the reopened
+/// [`crate::cdc::CdcLog`] (`CdcLog::last_commit_ts()`), and is the floor for materialising the
+/// logical CDC tail (R44): a `LogicalDeltaChunk` payload is moved out of the WAL frame exactly
+/// when its transaction's `commit_ts` exceeds it, which is exactly when `Database::open`'s
+/// projection loop would act on the frame. Without the floor every logical chunk in the whole
+/// log was cloned into memory and then discarded at projection time, making recovery memory
+/// proportional to the total WAL size rather than to the unprojected tail — and `checkpoint()`
+/// only truncates `wal.log` when no transaction is active, so chunks accumulate across
+/// checkpoints.
+///
+/// Pass the *live* CDC watermark, never `MetaPageData::cdc_flushed_commit_ts`: that persisted
+/// value can overstate what the CDC log actually holds (`CdcLog::open` reconciles a truncated
+/// segment tail *downwards* and deliberately ignores the persisted `flushed_commit_ts` so this
+/// projection refills the hole). Filtering on it would silently drop the only surviving copy of
+/// those frames.
+pub fn recover(
+    disk: &DiskManager,
+    wal: &WalManager,
+    cdc_projected_through: u64,
+) -> Result<RecoveryResult> {
+    // Decide file identity BEFORE touching `wal.log`: reading the WAL truncates a corrupt tail,
+    // which would irreversibly damage a legacy or foreign log during an open that must fail.
+    let disk_meta = disk
+        .read_page(PageId::META)
+        .and_then(|buf| MetaPageData::read_from(&buf));
+    if matches!(
+        &disk_meta,
+        Err(Error::UnsupportedFileFormat { .. }) | Err(Error::UnsupportedFormatVersion { .. })
+    ) {
+        // `Error` is not `Clone`, so surface the original after the borrow ends.
+        return Err(disk_meta.unwrap_err());
+    }
+
+    // Any other failure (torn page, checksum mismatch, missing page) stays recoverable: a
+    // checkpointed WAL may still carry a usable page-0 image.
+    let (mut frames, valid_len, had_corrupt_tail) = wal.read_all_frames()?;
     if had_corrupt_tail {
         wal.truncate_to(valid_len)?;
     }
 
-    let disk_meta = disk
-        .read_page(PageId::META)
-        .and_then(|buf| MetaPageData::read_from(&buf));
     let (meta, restore_meta) = match checkpoint_meta(&frames)? {
         Some((image, backup))
             if disk_meta
@@ -83,7 +125,10 @@ pub fn recover(disk: &DiskManager, wal: &WalManager) -> Result<RecoveryResult> {
                     reason: "checkpoint page size differs from the database".into(),
                 });
             }
-            (backup, Some(image))
+            // Copy this one page out of `frames` so the logical-tail assembly below can *move*
+            // chunk payloads out of their frames rather than clone them: borrowing the image
+            // would pin `frames` immutably until the restore write far below.
+            (backup, Some(image.to_vec()))
         }
         _ => (disk_meta?, None),
     };
@@ -99,8 +144,13 @@ pub fn recover(disk: &DiskManager, wal: &WalManager) -> Result<RecoveryResult> {
     // Locate the latest Checkpoint record (if any) and reconstruct transaction outcomes.
     let mut txn_statuses: HashMap<TxnId, RecoveredTxnStatus> = HashMap::new();
     let mut seen_txns: HashSet<TxnId> = HashSet::new();
-    let mut raw_delta_chunks: HashMap<TxnId, Vec<(u32, bool, Vec<u8>)>> = HashMap::new();
-    let mut recovered_ddls: Vec<(u64, Vec<u8>)> = Vec::new();
+    // Where each committed transaction's logical chunks live, *not* their payloads: the owning
+    // `commit_ts` is only known once this scan reaches the `TxnCommit` record, and
+    // `cdc_projected_through` cannot be applied before then. Recording `(seq, is_last, frame)`
+    // keeps the analysis pass allocation-free in payload bytes while still letting the assembly
+    // pass below validate every committed transaction's chunk sequence.
+    let mut chunk_frames: HashMap<TxnId, Vec<(u32, bool, usize)>> = HashMap::new();
+    let mut recovered_ddls: Vec<(u64, usize)> = Vec::new();
 
     for (frame_idx, frame) in frames.iter().enumerate() {
         if frame.lsn.0 > max_lsn {
@@ -134,17 +184,13 @@ pub fn recover(disk: &DiskManager, wal: &WalManager) -> Result<RecoveryResult> {
                     txn_statuses.insert(tid, RecoveredTxnStatus::Aborted);
                 }
             }
-            WalRecord::LogicalDeltaChunk {
-                seq,
-                is_last,
-                payload,
-            } => {
-                raw_delta_chunks
+            WalRecord::LogicalDeltaChunk { seq, is_last, .. } => {
+                chunk_frames
                     .entry(frame.txn_id)
                     .or_default()
-                    .push((*seq, *is_last, payload.clone()));
+                    .push((*seq, *is_last, frame_idx));
             }
-            WalRecord::LogicalDdl { commit_ts, payload } => {
+            WalRecord::LogicalDdl { commit_ts, .. } => {
                 // `LogicalDdl` is always appended atomically immediately BEFORE its
                 // committing `PageImage(CATALOG)` or `DropTable` frame in `append_batch`.
                 // If that committing frame was torn/missing, discard this `LogicalDdl`.
@@ -159,7 +205,7 @@ pub fn recover(disk: &DiskManager, wal: &WalManager) -> Result<RecoveryResult> {
                 });
                 if ddl_committed {
                     next_commit_ts = next_commit_ts.max(*commit_ts + 1);
-                    recovered_ddls.push((*commit_ts, payload.clone()));
+                    recovered_ddls.push((*commit_ts, frame_idx));
                 }
             }
             WalRecord::TxnCommit { txn_id, commit_ts } => {
@@ -185,15 +231,24 @@ pub fn recover(disk: &DiskManager, wal: &WalManager) -> Result<RecoveryResult> {
     }
 
     // Assemble committed logical CDC frames in strict `commit_ts` order (uncommitted/aborted
-    // transactions' `LogicalDeltaChunk`s are discarded automatically).
+    // transactions' `LogicalDeltaChunk`s are discarded automatically, so a never-committed
+    // transaction's chunks — however many — are never materialised at all).
+    //
+    // Only the unprojected tail is materialised: a payload is moved out of its WAL frame exactly
+    // when `commit_ts > cdc_projected_through`, which is exactly when `Database::open`'s
+    // projection loop would act on it. Chunk sequence validity is still checked for *every*
+    // committed transaction, including already-projected ones, so this bounds memory without
+    // narrowing corruption detection. Moving rather than cloning is sound because no later
+    // recovery pass reads `LogicalDeltaChunk` or `LogicalDdl` records — redo matches neither.
     let mut recovered_cdc_frames: Vec<RecoveredCdcFrame> = Vec::new();
-    for (txn_id, chunks) in raw_delta_chunks {
+    for (txn_id, chunks) in chunk_frames {
         let Some(&RecoveredTxnStatus::Committed(commit_ts)) = txn_statuses.get(&txn_id) else {
             continue;
         };
-        let mut payloads = Vec::with_capacity(chunks.len());
+        let project = commit_ts > cdc_projected_through;
+        let mut payloads = Vec::with_capacity(if project { chunks.len() } else { 0 });
         let mut saw_last = false;
-        for (expected_seq, (seq, is_last, payload)) in chunks.into_iter().enumerate() {
+        for (expected_seq, (seq, is_last, frame_idx)) in chunks.into_iter().enumerate() {
             if seq != expected_seq as u32 || saw_last {
                 return Err(Error::CorruptWal {
                     offset: 0,
@@ -204,7 +259,13 @@ pub fn recover(disk: &DiskManager, wal: &WalManager) -> Result<RecoveryResult> {
                 });
             }
             saw_last = is_last;
-            payloads.push(payload);
+            if project {
+                let WalRecord::LogicalDeltaChunk { payload, .. } = &mut frames[frame_idx].record
+                else {
+                    unreachable!("chunk_frames only records LogicalDeltaChunk frame indices");
+                };
+                payloads.push(std::mem::take(payload));
+            }
         }
         if !saw_last {
             return Err(Error::CorruptWal {
@@ -215,14 +276,25 @@ pub fn recover(disk: &DiskManager, wal: &WalManager) -> Result<RecoveryResult> {
                 ),
             });
         }
-        recovered_cdc_frames.push(RecoveredCdcFrame::Txn {
-            commit_ts,
-            txn_id,
-            chunks: payloads,
-        });
+        if project {
+            recovered_cdc_frames.push(RecoveredCdcFrame::Txn {
+                commit_ts,
+                txn_id,
+                chunks: payloads,
+            });
+        }
     }
-    for (commit_ts, payload) in recovered_ddls {
-        recovered_cdc_frames.push(RecoveredCdcFrame::Ddl { commit_ts, payload });
+    for (commit_ts, frame_idx) in recovered_ddls {
+        if commit_ts <= cdc_projected_through {
+            continue;
+        }
+        let WalRecord::LogicalDdl { payload, .. } = &mut frames[frame_idx].record else {
+            unreachable!("recovered_ddls only records LogicalDdl frame indices");
+        };
+        recovered_cdc_frames.push(RecoveredCdcFrame::Ddl {
+            commit_ts,
+            payload: std::mem::take(payload),
+        });
     }
     recovered_cdc_frames.sort_unstable_by_key(RecoveredCdcFrame::commit_ts);
 
@@ -698,7 +770,7 @@ pub fn recover(disk: &DiskManager, wal: &WalManager) -> Result<RecoveryResult> {
     // Ensure disk allocator knows about all recovered page IDs.
     let disk_pages = disk.num_pages_on_disk()?;
     let final_next_page_id = max_page_id_seen.max(disk_pages).max(2);
-    if let Some(image) = restore_meta {
+    if let Some(image) = &restore_meta {
         disk.write_page_prechecksummed(PageId::META, image)?;
     }
     wal.set_next_lsn(Lsn(max_lsn + 1));

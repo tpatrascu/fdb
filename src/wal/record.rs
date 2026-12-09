@@ -7,7 +7,7 @@ use crate::types::{
     encode_values, read_u8, read_u16, read_u32, read_u64,
 };
 
-pub const WAL_MAGIC: u32 = 0x5741_4C31; // "WAL1"
+pub const WAL_MAGIC: u32 = 0x5741_4C32; // "WAL2"
 pub const WAL_FRAME_HEADER_SIZE: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -763,12 +763,63 @@ fn decode_drop_page_list(input: &[u8], offset: u64) -> Result<Vec<PageId>> {
     Ok(pages)
 }
 
+// Test-only override of `max_frame_payload_len`. Thread-local so lowering it inside one
+// `#[test]` can never leak into tests running in parallel on other threads. It exists because
+// the real ceiling (`u32::MAX`) cannot be reached without a 4 GiB allocation.
+#[cfg(test)]
+thread_local! {
+    static TEST_MAX_FRAME_PAYLOAD_LEN: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(u32::MAX as usize) };
+}
+
+/// Override the frame payload ceiling for the current thread (tests only).
+#[cfg(test)]
+pub(crate) fn set_test_max_frame_payload_len(limit: usize) {
+    TEST_MAX_FRAME_PAYLOAD_LEN.with(|cell| cell.set(limit));
+}
+
+/// Largest payload the frame header's `u32` `payload_len` field can describe.
+#[inline]
+fn max_frame_payload_len() -> usize {
+    #[cfg(test)]
+    {
+        TEST_MAX_FRAME_PAYLOAD_LEN.with(|cell| cell.get())
+    }
+    #[cfg(not(test))]
+    {
+        u32::MAX as usize
+    }
+}
+
 /// Encode a complete checksummed WAL frame into `out`.
-pub fn encode_wal_frame(lsn: Lsn, txn_id: TxnId, record: &WalRecord, out: &mut Vec<u8>) {
+///
+/// A payload that does not fit the frame header's `u32` `payload_len` is **rejected** rather
+/// than encoded with a truncated length: a truncated length would still pass its own CRC check
+/// over the short byte range it claims, so recovery would classify the frame as a torn tail and
+/// silently discard the whole WAL suffix. On failure `out` is truncated back to its entry length
+/// so no partial frame is left behind in a shared append buffer.
+pub fn encode_wal_frame(
+    lsn: Lsn,
+    txn_id: TxnId,
+    record: &WalRecord,
+    out: &mut Vec<u8>,
+) -> Result<()> {
     let start = out.len();
     out.resize(start + WAL_FRAME_HEADER_SIZE, 0);
     record.encode_payload(out);
-    let payload_len = (out.len() - start - WAL_FRAME_HEADER_SIZE) as u32;
+    let true_payload_len = out.len() - start - WAL_FRAME_HEADER_SIZE;
+    let limit = max_frame_payload_len();
+    let payload_len = match u32::try_from(true_payload_len) {
+        Ok(len) if true_payload_len <= limit => len,
+        _ => {
+            out.truncate(start);
+            return Err(Error::Unsupported(format!(
+                "WAL record {:?} payload is {true_payload_len} bytes, which exceeds the \
+                 {limit} byte WAL frame payload limit",
+                record.record_type(),
+            )));
+        }
+    };
 
     out[start..start + 4].copy_from_slice(&WAL_MAGIC.to_le_bytes());
     out[start + 8..start + 16].copy_from_slice(&lsn.0.to_le_bytes());
@@ -779,6 +830,7 @@ pub fn encode_wal_frame(lsn: Lsn, txn_id: TxnId, record: &WalRecord, out: &mut V
 
     let csum = crc32c(&out[start + 8..]);
     out[start + 4..start + 8].copy_from_slice(&csum.to_le_bytes());
+    Ok(())
 }
 
 /// Decode one WAL frame from `bytes` starting at `offset`, returning `(frame, next_offset)`.
@@ -844,6 +896,84 @@ pub fn decode_wal_frame(bytes: &[u8], offset: usize) -> Result<Option<(WalFrame,
 mod tests {
     use super::*;
 
+    /// `encode_wal_frame` must reject a payload that cannot be described by the frame header's
+    /// `u32` `payload_len` instead of silently storing a truncated length. A truncated length
+    /// still passes its own CRC over the shorter range it claims, so recovery would classify the
+    /// frame as a torn tail and discard the entire WAL suffix.
+    #[test]
+    fn encode_wal_frame_rejects_oversized_payload_and_leaves_the_buffer_untouched() {
+        let record = WalRecord::LogicalDeltaChunk {
+            seq: 3,
+            is_last: true,
+            payload: vec![0xA5; 4096],
+        };
+        // The true ceiling is `u32::MAX`; reaching it needs a 4 GiB allocation, so the limit is
+        // lowered for this thread only. The rejection logic under test is identical.
+        set_test_max_frame_payload_len(1024);
+
+        // A frame already buffered ahead of the failing one must survive untouched: `out` is the
+        // shared `WalManager` append buffer in production.
+        let mut out = Vec::new();
+        encode_wal_frame(
+            Lsn(1),
+            TxnId(7),
+            &WalRecord::TxnAbort { txn_id: TxnId(7) },
+            &mut out,
+        )
+        .unwrap();
+        let prefix = out.clone();
+
+        let err = encode_wal_frame(Lsn(2), TxnId(7), &record, &mut out).unwrap_err();
+        match &err {
+            Error::Unsupported(msg) => {
+                assert!(msg.contains("LogicalDeltaChunk"), "{msg}");
+                assert!(msg.contains("1024"), "{msg}");
+                // The *true* payload length, not a truncated one.
+                assert!(msg.contains("4105"), "{msg}");
+            }
+            other => panic!("expected Error::Unsupported, got {other:?}"),
+        }
+        assert_eq!(out, prefix, "failed encode must leave no partial frame");
+
+        // Restore the real ceiling: the same record now encodes and round-trips.
+        set_test_max_frame_payload_len(u32::MAX as usize);
+        encode_wal_frame(Lsn(2), TxnId(7), &record, &mut out).unwrap();
+        let (first, next) = decode_wal_frame(&out, 0).unwrap().unwrap();
+        assert!(matches!(first.record, WalRecord::TxnAbort { .. }));
+        let (second, end) = decode_wal_frame(&out, next).unwrap().unwrap();
+        assert_eq!(second.record, record);
+        assert_eq!(end, out.len());
+    }
+
+    /// `u32::MAX` bytes is the largest payload the header can describe, so it must be accepted
+    /// while `u32::MAX + 1` must not. Asserted through the configurable ceiling to avoid a
+    /// multi-gigabyte allocation.
+    #[test]
+    fn frame_payload_length_boundary_is_u32_max() {
+        let record = WalRecord::LogicalDeltaChunk {
+            seq: 0,
+            is_last: true,
+            payload: vec![0u8; 64],
+        };
+        let mut encoded = Vec::new();
+        encode_wal_frame(Lsn(1), TxnId::NONE, &record, &mut encoded).unwrap();
+        let exact = encoded.len() - WAL_FRAME_HEADER_SIZE;
+
+        set_test_max_frame_payload_len(exact);
+        let mut at_limit = Vec::new();
+        encode_wal_frame(Lsn(1), TxnId::NONE, &record, &mut at_limit).unwrap();
+        assert_eq!(at_limit, encoded);
+
+        set_test_max_frame_payload_len(exact - 1);
+        let mut over = Vec::new();
+        assert!(matches!(
+            encode_wal_frame(Lsn(1), TxnId::NONE, &record, &mut over),
+            Err(Error::Unsupported(_))
+        ));
+        assert!(over.is_empty());
+        set_test_max_frame_payload_len(u32::MAX as usize);
+    }
+
     #[test]
     fn drop_wal_round_trips_dense_and_sparse_page_ids() {
         let catalog = vec![0; 8192];
@@ -857,7 +987,7 @@ mod tests {
                 catalog_image: catalog.clone(),
             };
             let mut bytes = Vec::new();
-            encode_wal_frame(Lsn(7), TxnId::NONE, &record, &mut bytes);
+            encode_wal_frame(Lsn(7), TxnId::NONE, &record, &mut bytes).unwrap();
             assert_eq!(bytes[WAL_FRAME_HEADER_SIZE + 8 + catalog.len()], encoding);
             let (decoded, end) = decode_wal_frame(&bytes, 0).unwrap().unwrap();
             assert_eq!(decoded.record, record);
@@ -880,7 +1010,7 @@ mod tests {
                 retired_overflow,
             };
             let mut bytes = Vec::new();
-            encode_wal_frame(Lsn(9), TxnId::NONE, &record, &mut bytes);
+            encode_wal_frame(Lsn(9), TxnId::NONE, &record, &mut bytes).unwrap();
             let (decoded, end) = decode_wal_frame(&bytes, 0).unwrap().unwrap();
             assert_eq!(decoded.record, record);
             assert_eq!(end, bytes.len());
@@ -922,7 +1052,7 @@ mod tests {
         ];
         for (i, record) in records.into_iter().enumerate() {
             let mut bytes = Vec::new();
-            encode_wal_frame(Lsn(i as u64 + 1), TxnId::NONE, &record, &mut bytes);
+            encode_wal_frame(Lsn(i as u64 + 1), TxnId::NONE, &record, &mut bytes).unwrap();
             let (decoded, end) = decode_wal_frame(&bytes, 0).unwrap().unwrap();
             assert_eq!(decoded.record, record);
             assert_eq!(end, bytes.len());

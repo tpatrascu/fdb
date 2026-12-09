@@ -701,7 +701,7 @@ fn publish_compacted_leaf(
             image: compacted.as_slice().to_vec(),
             retired_overflow: retired_overflow.clone(),
         },
-    );
+    )?;
     if !retired_overflow.is_empty() {
         // Reclamation needs this record durable anyway (it frees pages the log must already
         // describe as retired), so paying for it here costs no extra sync and keeps a WAL
