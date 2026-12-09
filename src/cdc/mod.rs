@@ -36,6 +36,10 @@ pub const DEFAULT_CDC_WAL_CHUNK_ROWS: usize = 4096;
 pub const DEFAULT_CDC_WAL_CHUNK_BYTES: usize = 8 * 1024 * 1024; // 8 MiB
 /// Smallest accepted `CdcConfig::wal_chunk_bytes` (64 KiB).
 pub const MIN_CDC_WAL_CHUNK_BYTES: usize = 64 * 1024;
+/// Default `CdcConfig::max_txn_delta_rows` (8 Mi delta rows).
+pub const DEFAULT_CDC_MAX_TXN_DELTA_ROWS: usize = 8 * 1024 * 1024;
+/// Default `CdcConfig::max_txn_delta_bytes` (1 GiB).
+pub const DEFAULT_CDC_MAX_TXN_DELTA_BYTES: usize = 1024 * 1024 * 1024;
 
 /// Configuration for the logical Z-set CDC log (`<db_dir>/cdc/`).
 #[derive(Debug, Clone)]
@@ -82,6 +86,38 @@ pub struct CdcConfig {
     /// downward for tests and for operators who want to cap transaction fan-out; it is clamped
     /// by `MAX_FRAME_PAYLOAD_LEN`, which remains the last-resort segment-level defence.
     pub max_txn_frame_bytes: usize,
+    /// Maximum number of buffered logical delta rows one transaction may accumulate before it
+    /// is rejected (default: 8 Mi rows; `0` means unlimited).
+    ///
+    /// A transaction buffers one delta row per `INSERT`, one per `DELETE` and **two** per
+    /// `UPDATE` (the retraction and the insertion), held in memory until commit consolidates
+    /// them. Without a cap a single bulk load grows that buffer without bound and the process
+    /// dies by OOM instead of failing cleanly; the breach is reported at the mutation call, so
+    /// nothing is durable and nothing is published.
+    ///
+    /// `max_txn_delta_rows` and [`CdcConfig::max_txn_delta_bytes`] are **both** enforced;
+    /// whichever bound binds first rejects the transaction. Row counts alone cannot bound the
+    /// buffer (wide `VarChar`/`VarBytes` rows are arbitrarily large), and byte estimates alone
+    /// make a cheap per-row ceiling expensive to reason about -- the same pairing as
+    /// [`CdcConfig::wal_chunk_rows`] + [`CdcConfig::wal_chunk_bytes`].
+    ///
+    /// The default is deliberately far above any reasonable transaction: 8 Mi rows is ~256 MiB
+    /// of buffer even for the narrowest possible row, so in practice `max_txn_delta_bytes`
+    /// binds first for wide rows and this bound catches the pathological
+    /// many-narrow-rows-with-no-blobs case.
+    pub max_txn_delta_rows: usize,
+    /// Approximate ceiling on the in-memory footprint of one transaction's buffered logical
+    /// delta rows, in bytes (default: 1 GiB; `0` means unlimited).
+    ///
+    /// Accounted per pushed row as the inline `Value` storage plus the heap payload of the
+    /// variable-length variants, so it tracks the dominant cost without re-encoding anything.
+    /// 1 GiB is four times [`CdcConfig::max_txn_frame_bytes`]'s 256 MiB default ceiling: a
+    /// transaction buffering more than that can essentially never produce a writable frame
+    /// anyway, and the 4x headroom leaves room for consolidation to cancel rows out before the
+    /// frame check runs.
+    ///
+    /// See [`CdcConfig::max_txn_delta_rows`]; both bounds are enforced.
+    pub max_txn_delta_bytes: usize,
     /// If `true`, call `fdatasync` on the active `.clog` segment on every commit append
     /// (default: `false`; durability is already guaranteed by `wal.log` + recovery projection).
     pub sync_on_append: bool,
@@ -96,6 +132,8 @@ impl Default for CdcConfig {
             wal_chunk_rows: DEFAULT_CDC_WAL_CHUNK_ROWS,
             wal_chunk_bytes: DEFAULT_CDC_WAL_CHUNK_BYTES,
             max_txn_frame_bytes: MAX_FRAME_PAYLOAD_LEN,
+            max_txn_delta_rows: DEFAULT_CDC_MAX_TXN_DELTA_ROWS,
+            max_txn_delta_bytes: DEFAULT_CDC_MAX_TXN_DELTA_BYTES,
             sync_on_append: false,
         }
     }

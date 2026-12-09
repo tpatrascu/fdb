@@ -222,7 +222,8 @@ impl TxnManager {
         }
     }
 
-    /// Create a read-only historical snapshot at `at_ts` (for `snapshot_zset` / time-travel).
+    /// Create a read-only historical snapshot at `at_ts` (for time-travel reads, view Z-set
+    /// seeding and index backfill).
     pub fn snapshot_at(&self, at_ts: u64) -> Snapshot {
         Snapshot {
             own_txn_id: TxnId::NONE,
@@ -241,17 +242,47 @@ impl TxnManager {
     /// Allocate and immediately publish a monotonic system `commit_ts` (e.g., for DDL CDC events).
     ///
     /// Caller MUST hold `Database::commit_ddl_gate.write()` so no user commits are in flight.
-    pub(crate) fn reserve_and_publish_system_commit_ts(&self) -> u64 {
+    /// That precondition is **checked**, not merely asserted (F-021): a system `commit_ts`
+    /// publishes itself immediately, so reserving one while a user commit still holds an
+    /// unresolved slot would set `publish_cursor`/`published_commit_ts` out of order and make
+    /// the next [`TxnManager::resolve_commit_slot`] trip its hard `assert_eq!` -- a panic raised
+    /// under `Database::commit_publish_state` that poisons the commit sequencer and wedges the
+    /// database permanently. The former `debug_assert!` was compiled out of release builds,
+    /// where the same mistake silently corrupted the sequencer and only panicked later, in an
+    /// unrelated commit.
+    ///
+    /// Nothing is mutated before the check, so the error leaves the manager exactly as it was.
+    pub(crate) fn reserve_and_publish_system_commit_ts(&self) -> Result<u64> {
         let mut st = self.state.write().unwrap();
-        debug_assert!(
-            st.committing.is_empty(),
-            "system commit_ts requires drained committing transactions"
-        );
+        Self::check_commit_slots_drained(&st)?;
         let ts = st.next_commit_ts;
         st.next_commit_ts += 1;
         st.publish_cursor = ts;
         st.published_commit_ts = ts;
-        ts
+        Ok(ts)
+    }
+
+    /// Verify [`TxnManager::reserve_and_publish_system_commit_ts`]'s drained-slot precondition
+    /// without reserving anything.
+    ///
+    /// For DDL paths whose reservation happens only *after* they have already mutated state
+    /// (`Database::drop_table` reserves inside `free_pages_with_wal`'s closure, once the
+    /// in-memory catalog entry is gone), so the precondition can fail up front while an early
+    /// return is still clean.
+    pub(crate) fn ensure_commit_slots_drained(&self) -> Result<()> {
+        let st = self.state.read().unwrap();
+        Self::check_commit_slots_drained(&st)
+    }
+
+    fn check_commit_slots_drained(st: &TxnManagerState) -> Result<()> {
+        if !st.committing.is_empty() {
+            return Err(Error::Unsupported(format!(
+                "a system commit_ts cannot be reserved while {} user commit slot(s) are still \
+                 in flight; the caller must hold the DDL gate exclusively so they drain first",
+                st.committing.len()
+            )));
+        }
+        Ok(())
     }
 
     /// Stage 1 of pipelined group commit: reserve a monotonic `commit_ts` and record `txn_id`
@@ -861,6 +892,49 @@ mod tests {
     use crate::page::pax_leaf::{NoOverflowWriter, PaxLayout, PaxLeafMut};
     use crate::types::{ColumnDef, DataType, PageId, RowId, TableId, TableSchema, Value};
 
+    /// F-021: the drained-slot precondition of
+    /// [`TxnManager::reserve_and_publish_system_commit_ts`] is a *checked* error rather than a
+    /// `debug_assert!` that release builds compile out.
+    ///
+    /// Pre-fix in a release build the reservation simply went ahead and overwrote
+    /// `publish_cursor`/`published_commit_ts` with the system `commit_ts`, so the in-flight
+    /// user commit's `resolve_commit_slot` then tripped its hard
+    /// `assert_eq!(commit_ts, publish_cursor + 1, ...)` -- a panic under
+    /// `Database::commit_publish_state` that poisoned the commit sequencer.
+    ///
+    /// This drives a genuine in-flight slot (Stage 1's own `reserve_commit_ts`), never a
+    /// `debug_assert`, so it runs identically in debug and release.
+    #[test]
+    fn system_commit_ts_is_refused_while_a_user_commit_slot_is_in_flight() {
+        let manager = TxnManager::new(TxnId(1), 1, HashMap::new());
+        let txn_id = manager.begin().own_txn_id;
+        // Stage 1: `commit_ts` 1 is reserved and deliberately left unresolved.
+        let user_ts = manager.reserve_commit_ts(txn_id).unwrap();
+        assert_eq!(user_ts, 1);
+
+        match manager.reserve_and_publish_system_commit_ts() {
+            Err(Error::Unsupported(msg)) => {
+                assert!(msg.contains("system commit_ts"), "{msg}");
+                assert!(msg.contains("in flight"), "{msg}");
+            }
+            other => panic!("expected a checked refusal, got {other:?}"),
+        }
+        assert!(manager.ensure_commit_slots_drained().is_err());
+
+        // Nothing was mutated by the refusal: no timestamp was published, and the user slot
+        // still resolves in order (pre-fix this `assert_eq!` inside `resolve_commit_slot` was
+        // the panic that poisoned the sequencer).
+        assert_eq!(manager.latest_commit_ts(), 0);
+        manager.publish_commit(txn_id, user_ts, Lsn(7));
+        assert_eq!(manager.latest_commit_ts(), 1);
+
+        // Drained now, so the system reservation is granted -- and lands on 2, proving the
+        // refused call never consumed `next_commit_ts` either.
+        assert!(manager.ensure_commit_slots_drained().is_ok());
+        assert_eq!(manager.reserve_and_publish_system_commit_ts().unwrap(), 2);
+        assert_eq!(manager.latest_commit_ts(), 2);
+    }
+
     #[test]
     fn duplicate_commit_preserves_reservation_and_hinted_snapshot_visibility() {
         let dir = std::env::temp_dir().join(format!("fdb_duplicate_commit_{}", std::process::id()));
@@ -993,7 +1067,7 @@ mod tests {
                 });
             leaf.set_xmin_committed_hint(old_slot, 3);
             leaf.set_xmin_committed_hint(new_slot, 14);
-            leaf.clear_slot(&schema, new_slot, &mut Vec::new());
+            leaf.clear_slot(&schema, new_slot, &mut Vec::new()).unwrap();
             // The hint stays useful for visibility, but still carries the removed creator's bound.
             let approximate = manager.plan_hint_stamps(&leaf.as_ref());
             assert!(approximate.all_slots_committed);

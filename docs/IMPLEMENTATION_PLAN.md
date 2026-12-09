@@ -1,5 +1,23 @@
 # `fdb` Implementation Plan & Architectural Decision Records (ADRs)
 
+> ### HISTORICAL DOCUMENT — records the pre-Phase-4A design
+>
+> This is a **decision record**, not a description of the engine as it stands. It captures the
+> blueprint and the reasoning as they were when `fdb` was designed, and is deliberately kept
+> intact so the *why* behind each choice survives.
+>
+> **Phase 4A superseded ADR-6 ("Unified Z-Sets Everywhere").** A PAX leaf no longer carries a
+> Z-set weight column, there is no MVCC Z-set differencing API over `xmin`/`xmax`, and there is
+> no weight-update WAL record. Z-set weights now travel **out of band**: every commit
+> consolidates its mutations into logical Z-set deltas that are logged with `TxnCommit` and
+> appended to the logical CDC log (`src/cdc/`, `<db_dir>/cdc/`), where live DBSP views and
+> external consumers read them via `CdcReader` and durable slots.
+>
+> For the system as it actually is, read [ARCHITECTURE.md](ARCHITECTURE.md),
+> [DBSP_ZSETS.md](DBSP_ZSETS.md) §2, and [STORAGE_FORMAT.md](STORAGE_FORMAT.md) §7–§8.
+> Sections below that a reader could mistake for the current API carry an inline
+> **(superseded)** note; the rest of the text is left as written.
+
 This document records the engineering blueprint, architectural decisions, module dependency structure, verification strategy, and future roadmap for `fdb`.
 
 ---
@@ -30,18 +48,20 @@ Design and implement an on-disk storage format and Rust OLTP/HTAP storage engine
 
 ### ADR-3: Append-Only In-Page MVCC + Same-Transaction In-Place Fast Path
 - **Decision**: Store contiguous `xmin: [u64; N]` and `xmax: [u64; N]` arrays + hint bitmaps inside every PAX leaf page. Cross-transaction updates mark `xmax` on the old slot and append a new slot (same page if space permits); same-transaction updates (`xmin == own_txn_id`) mutate fixed/local columns in-place.
-- **Rationale**: Keeps all versions of a `RowId` co-located on one leaf page (no out-of-page undo chain traversal during vectorized scans), enables fast vectorized visibility mask generation, and supports storage-native DBSP `diff_zset(from_ts, to_ts)` directly over `xmin`/`xmax` arrays.
+- **Rationale**: Keeps all versions of a `RowId` co-located on one leaf page (no out-of-page undo chain traversal during vectorized scans), enables fast vectorized visibility mask generation, and was intended to support storage-native DBSP differencing directly over the `xmin`/`xmax` arrays. *(Superseded: that MVCC differencing API was removed in Phase 4A; historical deltas now come from the commit-ordered CDC log.)*
 
 ### ADR-4: Hybrid Physiological + Full-Page-Image (FPI) WAL
-- **Decision**: Log compact physiological records (`InsertSlot`, `UpdateInPlace`, `UpdateWeight`, `MarkDeleted`, `TxnCommit`, `TxnAbort`, `IndexInsert`, `IndexDelete`) for OLTP row writes, and idempotent full-page images (`PageImage`, `TreeSplit`, `IndexTreeSplit`, `DropTable`, `DropIndex`) for rare structural modifications (compactions, splits, internal nodes, overflows, catalog).
+- **Decision**: Log compact physiological records for OLTP row writes (as planned: slot insert, in-place update, weight update, deletion mark, commit/abort markers, index insert/delete), and idempotent full-page images (`PageImage`, `TreeSplit`, `IndexTreeSplit`, `DropTable`, `DropIndex`) for rare structural modifications (compactions, splits, internal nodes, overflows, catalog).
+  - *(Superseded in part: the in-place-update record shipped as `UpdateColumns`, the planned weight-update record was never needed and does not exist, and the log additionally carries `ClearSlot`, `LeafCompaction`, `IndexBuildBegin`, `LogicalDeltaChunk`, `LogicalDdl` and `Checkpoint`. [STORAGE_FORMAT.md](STORAGE_FORMAT.md) §7 is the authoritative record list.)*
 - **Rationale**: Keeps hot-path OLTP WAL records tiny while eliminating fragile partial-SMO recovery edge cases. Overflow-containing inserts log an undo anchor `InsertSlot(txn_id, values=[])` followed by `PageImage(leaf)`, guaranteeing both Redo and Undo safety without leaking duplicate overflow pages.
 
 ### ADR-5: Runtime-Configurable Page Size (Default 32 KB)
 - **Decision**: Store `page_size` (power of 2 in `8 KB..=64 KB`) in `MetaPage` (Page 0) and default to **32 KB**.
 - **Rationale**: 32 KB delivers ~288–500 rows/leaf for strong Arrow vectorization throughput (0.66 ms for 20k-row projected filtered scans) while preserving ~730K point reads/sec, ~289K updates/sec, and 0.37% HTAP CoW clone rate.
 
-### ADR-6: Unified Z-Sets Everywhere (No `Standard` vs `ZSet` Split)
-- **Decision**: Make **every** table natively a DBSP Z-set table by unconditionally storing the 16-byte aligned `weights: [i64; N]` system column on every PAX leaf page, combined with MVCC `diff_zset(from_ts, to_ts)`, columnar `ArrowZSetBatch`, and commit-ordered `ViewRegistry` dispatch (`commit_order_lock`).
+### ADR-6: Unified Z-Sets Everywhere (No `Standard` vs `ZSet` Split) — **SUPERSEDED BY PHASE 4A**
+- **Status**: Superseded. Phase 4A deleted the weighted storage API: PAX leaves are purely relational (no 16-byte aligned `[i64; N]` weight column, no zero-copy `_weight` projection), the MVCC differencing API is gone, and the Z-set layer is now reached through the logical CDC log instead of through storage. What survives is the *goal* — one uniform Z-set primitive — reached through commit-time logical deltas (`src/cdc/`) rather than through a per-leaf system column. Columnar `ArrowZSetBatch` and the commit-ordered view registry dispatch did ship.
+- **Original decision**: Make **every** table natively a DBSP Z-set table by unconditionally storing a 16-byte aligned `[i64; N]` weight system column on every PAX leaf page, combined with an MVCC Z-set differencing API over `(from_ts, to_ts)`, columnar `ArrowZSetBatch`, and commit-ordered view registry dispatch under a dedicated commit-order lock.
 - **Rationale**: Eliminates API and binary-format bifurcation (`TableKind` / `PAX_FLAG_HAS_WEIGHTS` / `create_zset_table`), makes base OLTP tables, SQL bags, CDC streams, and persisted materialized view traces one uniform storage primitive, and guarantees zero-copy Arrow `_weight` projection on every table.
 
 ### ADR-7: Synchronous OLTP-First Custom SQL Engine (`sqlparser`) vs. Apache DataFusion
@@ -68,7 +88,7 @@ Design and implement an on-disk storage format and Rust OLTP/HTAP storage engine
 | **1** | `error.rs`, `checksum.rs`, `types.rs` | Typed errors (incl. SQL & unique constraint violations), pure-Rust CRC32C table, identifiers (`TableId`, `IndexId`, `RowId`), versioned `TableSchema`, `IndexDef`, `Value`, `OrdValue`, Arrow schema mapping |
 | **2** | `page/{mod,varlen,meta,btree_internal,index_page,pax_leaf}.rs` | CoW `PageBuf` (`arrow_buffer::Buffer`), 16-byte `ByteView` + overflow framing, Meta/Catalog (v2), clustered & secondary B+ tree pages, Arrow-native mutable PAX leaf pages |
 | **3** | `storage/{disk,buffer_pool}.rs`, `wal/{record,manager,recovery}.rs` | Paged positional disk I/O, Arrow CoW BufferPool with Clock-Sweep eviction & page freeing, CRC32C WAL (incl. index records), Analysis->Redo->Undo recovery, checkpointing |
-| **4** | `mvcc/txn.rs`, `btree/mod.rs`, `index/{mod,key}.rs`, `exec/mod.rs` | Snapshot Isolation, unique-slot MVCC classification, visibility masks, `diff_zset` weights, clustered & secondary B+ trees with splits/vacuum/page reclamation, wait-free & streaming Arrow scans |
+| **4** | `mvcc/txn.rs`, `btree/mod.rs`, `index/{mod,key}.rs`, `exec/mod.rs` | Snapshot Isolation, unique-slot MVCC classification, visibility masks, clustered & secondary B+ trees with splits/vacuum/page reclamation, wait-free & streaming Arrow scans |
 | **5** | `dbsp/{mod,zset,operator,view}.rs` | `AbelianGroup`, `ZSet`, `IndexedZSet`, `ArrowZSetBatch`, `Delay`/`Integrate`/`Differentiate`, linear/distinct/join/group-by operators, live `MaterializedView`s & named `ViewRegistry` lookup/drop |
 | **6** | `db.rs`, `lib.rs`, `bin/{pax-inspect,pax-bench}.rs` | `Database`, `Transaction`, `OwnedTransaction` facade, schema evolution, secondary index lifecycle, `DROP TABLE`/`DROP INDEX`, diagnostics CLI, and page-size HTAP benchmark harness |
 | **7** | `sql/{mod,types,expr,binder,planner,executor,join,views}.rs`, `bin/fdb-sql.rs` | Synchronous OLTP-first SQL engine (`SqlSession`, `PreparedStatement`, OLTP fast paths, `IndexScan`, `IndexNestedLoopJoin`, `ON CONFLICT` upserts, vectorized scan pushdown, joins, aggregates, 3-valued NULLs, SQL ↔ DBSP materialized views) and interactive `fdb-sql` CLI REPL |
@@ -80,11 +100,11 @@ Design and implement an on-disk storage format and Rust OLTP/HTAP storage engine
 | Test Suite | Target Properties Verified |
 | :--- | :--- |
 | `src/checksum.rs`, `src/index/key.rs`, `src/page/index_page.rs`, `src/wal/record.rs` (unit) | RFC 3720 CRC32C, order-preserving key encoding across all 9 types + `NULLS LAST`, max-key index page splits/compaction across 8–64 KiB pages, WAL framing |
-| `tests/pax_page_tests.rs` | 16-byte alignment, Arrow `validate_full()` across 16/32/64 KB with zero-copy `_weight` column, CoW `PageBuf` uniqueness vs shared snapshots, 3-tier `ByteView` + multi-page overflow + splits + vacuum |
+| `tests/pax_page_tests.rs` | 16-byte alignment, Arrow `validate_full()` across 16/32/64 KB, CoW `PageBuf` uniqueness vs shared snapshots, 3-tier `ByteView` + multi-page overflow + splits + vacuum |
 | `tests/index_tests.rs` | Secondary B+ tree multi-level splits, composite & varlen keys, PAX compaction/split/ALTER immunity, MVCC snapshot recheck, dead index entry vacuum, crash recovery & `DROP INDEX` / `DROP TABLE` reclamation |
 | `tests/sql_index_tests.rs` | `PRIMARY KEY` / `UNIQUE` constraints, `CREATE [UNIQUE] INDEX` backfill & `DROP INDEX`, `IndexScan` & `IndexNestedLoopJoin` planner rules (`EXPLAIN`) & cross-numeric bounds, `PreparedStatement` index invalidation, `INSERT ... ON CONFLICT DO NOTHING / DO UPDATE` with `EXCLUDED`/`WHERE`/`RETURNING` & live DBSP views |
-| `tests/mvcc_tests.rs` | Snapshot Isolation (no dirty/non-repeatable reads), First-Updater-Wins write conflicts, GC horizon vacuum protection, auto-abort cleanup, `diff_zset` self-cancellation & `snapshot(t1) + diff(t1, t3) == snapshot(t3)` |
-| `tests/dbsp_tests.rs` | Abelian group laws, $I(D(s))=s$ & $D(I(s))=s$, `IncrementalDistinct`, live `GroupByView` (incl. `Max` retraction & group removal), live bilinear `JoinView`, unified on-disk Z-set weights (`insert`/`insert_weighted`/`add_weight`), zero-elimination & crash recovery |
+| `tests/mvcc_tests.rs` | Snapshot Isolation (no dirty/non-repeatable reads), First-Updater-Wins write conflicts, GC horizon vacuum protection, auto-abort cleanup |
+| `tests/dbsp_tests.rs` | Abelian group laws, $I(D(s))=s$ & $D(I(s))=s$, `IncrementalDistinct`, live `GroupByView` (incl. `Max` retraction & group removal), live bilinear `JoinView`, per-step view deltas & zero-weight elimination |
 | `tests/recovery_tests.rs` | Crash without checkpoint, torn WAL tail truncation, uncommitted txn undo, split recovery, post-recovery `RowId` monotonicity, checkpoint + WAL truncation + post-checkpoint recovery |
 | `tests/vectorized_scan_tests.rs` | Zero-copy Arrow range scans, column projection, NULLs, `StringView` predicates, Arrow `sum`/`min`/`max`, `ALTER TABLE ADD COLUMN` across old & new PAX pages |
 | `tests/sql_tests.rs` | End-to-end SQL DDL (all 9 types, `ALTER TABLE ADD COLUMN`, `DROP TABLE` + reopen), OLTP fast paths (`PointGet`/`PointUpdate`/`PointDelete`/`ValuesInsert` via `EXPLAIN`) & `PreparedStatement` parameter binding/invalidation, 3-valued NULL logic & scalar functions, `GROUP BY`/`HAVING`/aggregates/`DISTINCT`/`ORDER BY`/`LIMIT`/`OFFSET`, MVCC transactions (`BEGIN`/`COMMIT`/`ROLLBACK`, isolation, `WriteConflict`, zero-WAL autocommit reads, Halloween protection), `INNER`/`LEFT`/`CROSS`/multi-way joins, and live SQL `CREATE MATERIALIZED VIEW` over DBSP |

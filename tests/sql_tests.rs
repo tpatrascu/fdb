@@ -811,3 +811,58 @@ fn sql_dbsp_materialized_views_live_updates() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// F-040 (R24): `_weight` is a reserved identifier again. CDC carries Z-set weights in an
+/// out-of-band weights array, so a user column literally named `_weight` would be read as the
+/// Z-set weight by any consumer keying on that name. Reserving the name must *not* resurrect
+/// `_weight` as a readable virtual column (the Phase 4A cutover removed it): `SELECT _weight`
+/// stays an unknown-column error, unlike `_row_id`, which is still projectable.
+#[test]
+fn weight_is_a_reserved_column_name_but_not_a_virtual_column() {
+    let dir = fresh_dir("reserved_weight");
+    let db = Arc::new(Database::open(&dir, DbConfig::default()).unwrap());
+    let mut s = SqlSession::new(Arc::clone(&db));
+
+    for ddl in [
+        "CREATE TABLE t (_weight BIGINT)",
+        "CREATE TABLE t (id INT, _weight BIGINT)",
+        "CREATE TABLE t (id INT, _WEIGHT BIGINT)",
+    ] {
+        let err = s.execute(ddl).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("'_weight' is reserved"),
+            "{ddl} was accepted or misreported: {msg}"
+        );
+    }
+    // `_row_id` is still reserved too, with the same message.
+    let err = s.execute("CREATE TABLE t (_row_id BIGINT)").unwrap_err();
+    assert!(err.to_string().contains("'_row_id' is reserved"), "{err}");
+
+    s.execute("CREATE TABLE t (id INT NOT NULL)").unwrap();
+    // ALTER TABLE ADD COLUMN goes through the same check.
+    let err = s
+        .execute("ALTER TABLE t ADD COLUMN _weight BIGINT")
+        .unwrap_err();
+    assert!(err.to_string().contains("'_weight' is reserved"), "{err}");
+
+    s.execute("INSERT INTO t (id) VALUES (1)").unwrap();
+
+    // `_weight` is not a column of any kind: reading it is an unknown-column error, not a
+    // successful projection of a resurrected virtual column.
+    let err = s.execute("SELECT _weight FROM t").unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("_weight") && !msg.contains("reserved"),
+        "expected an unknown-column error for `SELECT _weight`, got: {msg}"
+    );
+    assert!(s.execute("SELECT _weight FROM t WHERE id = 1").is_err());
+
+    // `_row_id`, by contrast, is still readable.
+    let rows = query_rows(s.execute("SELECT _row_id FROM t").unwrap());
+    assert_eq!(rows.len(), 1);
+
+    drop(s);
+    drop(db);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

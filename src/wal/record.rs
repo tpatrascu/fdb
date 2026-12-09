@@ -190,6 +190,10 @@ pub struct WalFrame {
     pub lsn: Lsn,
     pub txn_id: TxnId,
     pub record: WalRecord,
+    /// Byte offset of this frame's header within `wal.log`. Carried so later recovery passes
+    /// can report a real file position in [`Error::CorruptWal`] instead of a placeholder
+    /// `offset: 0` (F-033); `decode_wal_frame` already knows it.
+    pub byte_offset: u64,
 }
 
 impl WalRecord {
@@ -889,7 +893,15 @@ pub fn decode_wal_frame(bytes: &[u8], offset: usize) -> Result<Option<(WalFrame,
         offset as u64,
     )?;
 
-    Ok(Some((WalFrame { lsn, txn_id, record }, frame_end)))
+    Ok(Some((
+        WalFrame {
+            lsn,
+            txn_id,
+            record,
+            byte_offset: offset as u64,
+        },
+        frame_end,
+    )))
 }
 
 #[cfg(test)]

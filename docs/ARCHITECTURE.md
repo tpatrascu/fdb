@@ -5,7 +5,7 @@
 1. **Mutable PAX (Partition Attributes Across) leaf pages** inside a **`RowId`-clustered B+ tree** (configurable 16 KB / 32 KB default / 64 KB pages).
 2. **Apache Arrow `Buffer`-backed Copy-on-Write (CoW) buffer pool**, supporting short page latches, private Arrow projections, and in-place OLTP writes.
 3. **Append-only in-page MVCC** (`xmin`/`xmax` arrays + hint bitmaps) with Snapshot Isolation, First-Updater-Wins conflict detection, and vectorized visibility mask generation.
-4. **Native DBSP Z-sets & Incremental View Maintenance (IVM)** baked uniformly into every table: every PAX leaf carries a 16-byte aligned `weights: [i64; N]` array, every commit emits an `ArrowZSetBatch` delta stream, and MVCC `diff_zset(from_ts, to_ts)` extracts historical deltas directly from storage.
+4. **Native DBSP Z-sets & Incremental View Maintenance (IVM)** layered over purely relational storage: PAX leaves carry **no** Z-set weight column, and instead every committed transaction consolidates its mutations per table into logical Z-set deltas (signed `i64` weights) that are logged atomically with `TxnCommit`, appended to the `<db_dir>/cdc/` log in strict `commit_ts` order, and published to live `DistinctView`/`GroupByView`/`JoinView` instances during commit Stage 3.
 
 ---
 
@@ -30,7 +30,7 @@ flowchart TB
     end
 
     subgraph StorageCore["Layer 2–4 — Transactional PAX B+ Tree Core"]
-        MVCC["MVCC TxnManager (src/mvcc/txn.rs)\nSnapshots, Conflict Check, VisibilityMask, DiffSelection"]
+        MVCC["MVCC TxnManager (src/mvcc/txn.rs)\nSnapshots, Conflict Check, VisibilityMask, Vacuum & Hint-Stamp Plans"]
         BTREE["Clustered B+ Tree (src/btree/mod.rs)\nOptimistic Latch Coupling, Splits, Compaction, Vacuum, Page Reclamation"]
         PAX["Arrow-Native Page Views (src/page/)\nPaxLeafRef/Mut, BTreeInternal, VarSlot (ByteView), Overflow, Meta/Catalog"]
     end
@@ -38,6 +38,7 @@ flowchart TB
     subgraph Durability["Layer 3 — Arrow CoW Buffer Pool & Durability"]
         BP["Arrow CoW Buffer Pool (src/storage/buffer_pool.rs)\n64B-aligned arrow_buffer::Buffer Frames, RwLock, Clock-Sweep"]
         WAL["WAL & Recovery (src/wal/)\nCRC32C Framing, Analysis -> Redo -> Undo, Checkpointing"]
+        CDC["Logical Z-Set CDC Log (src/cdc/)\n.clog Segments, manifest.current, Durable Slots, CdcReader"]
         DISK["DiskManager (src/storage/disk.rs)\nPositional pread/pwrite, Free Page List, fsync"]
     end
 
@@ -50,9 +51,11 @@ flowchart TB
     TXN --> MVCC
     TXN --> BTREE
     TXN -- "Commit ArrowZSetBatch Δ" --> DBSP
+    TXN -- "Committed Z-Set Δ (commit_ts order)" --> CDC
+    WAL -- "Tail Projection on open()" --> CDC
     EXEC --> BTREE
     EXEC --> MVCC
-    DBSP -- "diff_zset / snapshot_zset" --> EXEC
+    EXEC -- "View Seeding Scans (ArrowZSetBatch)" --> DBSP
     BTREE --> PAX
     PAX --> BP
     BTREE --> WAL
@@ -85,7 +88,7 @@ Traditional row stores (`NSM`) suffer on analytical scans because every cache li
 │   occupancy | xmin_hint | xmax_hint | validity_bitmap[nullable cols]       │
 ├────────────────────────────────────────────────────────────────────────────┤
 │ 16B-Aligned Typed Column Arrays (length N):                                │
-│   row_ids [u64; N] | xmin [u64; N] | xmax [u64; N] | weights [i64; N]      │
+│   row_ids [u64; N] | xmin [u64; N] | xmax [u64; N]  (no Z-set weights)     │
 │   user cols: 1-bit Bool | i32/f32 | i64/u64/f64/Timestamp | ByteView(16B)  │
 ├────────────────────────────────────────────────────────────────────────────┤
 │              FREE SPACE  (heap_lower ─────► ◄───── heap_upper)             │
@@ -144,9 +147,9 @@ sequenceDiagram
 
 `Transaction::pax_cursor` and `OwnedTransaction::pax_cursor` borrow the transaction snapshot. `PaxRangeCursor` snapshots a bounded chunk of leaf buffers while holding the table structure read lock. The lock is released before filtering, detaching, quiet hint stamping and delivery to the consumer. Each chunk advances to the last half-open upper fence. An unchanged structure epoch permits cached sibling continuation. After a split or compaction, the cursor resolves the same fence from the root and trims any overlap.
 
-Only selected slots are used to read overflow chains. Active transaction snapshots prevent reclamation of versions visible to the reader. Historical snapshots and DBSP differences temporarily register their read timestamp with that same horizon. History that was reclaimed before a scan started remains unavailable. Arrow output owns its fixed-width data and any string or binary payloads it retains.
+Only selected slots are used to read overflow chains. Active transaction snapshots prevent reclamation of versions visible to the reader. View seeding reads a historical `read_ts` via `TxnManager::snapshot_at`, which registers nothing with that horizon. History that was reclaimed before a scan started remains unavailable. Arrow output owns its fixed-width data and any string or binary payloads it retains.
 
-`DbConfig::exec` holds the execution config. Its `cursor_chunk_leaves` defaults to 64 and `target_batch_size` defaults to 4,096 rows. The leaf chunk starts at up to four pages, then grows to the configured cap. Use `next_batch` for coalesced output or `next_leaf_batch` for per-leaf delivery. Eligible small SQL limits use per-leaf delivery to stop after filtering. DBSP differences share the configured chunk bound and emit per-leaf signed batches.
+`DbConfig::exec` holds the execution config. Its `cursor_chunk_leaves` defaults to 64 and `target_batch_size` defaults to 4,096 rows. The leaf chunk starts at up to four pages, then grows to the configured cap. Use `next_batch` for coalesced output or `next_leaf_batch` for per-leaf delivery. Eligible small SQL limits use per-leaf delivery to stop after filtering. View seeding shares the configured chunk bound and turns each visible per-leaf batch into an `ArrowZSetBatch` whose weights are all `+1` (`ArrowZSetBatch::from_unweighted`).
 
 `worker_threads` defaults to the available parallelism. Database open requires positive worker, batch, and chunk sizes. Execution config also defines the planned spill and Spine settings. The memory limit defaults to 512 MiB, the spill trigger ratio to 0.75, and the per-Spine budget to 32 MiB. A `spill_dir` of `None` specifies the database-local `tmp_spill` directory for future spill operators.
 
@@ -227,7 +230,8 @@ A transaction starts with `Snapshot { own_txn_id, read_ts, active_txns }`. An oc
 
 | Operation | WAL Record | Rationale |
 | :--- | :--- | :--- |
-| Standard Insert / Delete / Same-Txn Update / Weight Update | `InsertSlot`, `MarkDeleted`, `UpdateColumns`, `UpdateWeight` | Tiny physiological records (tens of bytes) keep OLTP commit latency minimal |
+| Standard Insert / Delete / Same-Txn Update | `InsertSlot`, `MarkDeleted`, `UpdateColumns` | Tiny physiological records (tens of bytes) keep OLTP commit latency minimal |
+| Logical Z-Set CDC delta / DDL event | `LogicalDeltaChunk`, `LogicalDdl` | Bounded delta chunks are appended in the same atomic frame batch as `TxnCommit`, and a DDL event immediately before its committing catalog image, so a committed change can never lose its CDC event |
 | Overflow-Containing Row Insert | `InsertSlot(txn_id, values=[])` + `PageImage(leaf)` | The full image preserves exact overflow references. Transaction status governs visibility. |
 | Compaction, overflow, and catalog | `PageImage` | Full images allow idempotent replay |
 | B+ tree split | `TreeSplit` | A single frame records the full structural change |
@@ -246,7 +250,7 @@ When `sync_on_commit` is enabled (the default), concurrent `Transaction::commit(
 
 1. **Double-Buffered Leader-Follower `WalManager`**: Separates the short-lived `append_buf` lock from disk I/O (`io_file`) and epoch coordination (`sync_coord` + `Condvar`). Threads buffer WAL frames during `fdatasync`. A write-only spill waits for the file lock if the buffer crosses its threshold. Followers can share sync epochs, and the optional linger window starts when there is already evidence of another arrival.
 2. **Three-Stage Concurrent Commit Pipeline**: `Database` uses a shared/exclusive `commit_ddl_gate` (draining in-flight commits for DDL and view registration/drop), assigns monotonic `(commit_ts, lsn)` pairs in Stage 1, syncs WAL in Stage 2, and publishes MVCC status and DBSP deltas in `commit_ts` order in Stage 3. Group commit releases the assignment lock before sync. The disabled mode holds it through publication.
-3. **Prefix-Consistent MVCC & DBSP View Headroom**: `TxnManager` anchors `begin()` snapshots and `latest_commit_ts()` to the contiguously published commit frontier (preserving hole-free `snapshot_zset`/`diff_zset` and the $O(N/64)$ hint-bit fast path), while `GroupByView` reserves checked `i64` headroom optimistically (falling back to serialized exact validation near `i64::MIN`/`i64::MAX`) so tables with live `COUNT`/`SUM(BIGINT)` views still batch `fdatasync`s cleanly.
+3. **Prefix-Consistent MVCC & DBSP View Headroom**: `TxnManager` anchors `begin()` snapshots and `latest_commit_ts()` to the contiguously published commit frontier (preserving a hole-free CDC `commit_ts` timeline and the $O(N/64)$ hint-bit fast path), while `GroupByView` reserves checked `i64` headroom optimistically (falling back to serialized exact validation near `i64::MIN`/`i64::MAX`) so tables with live `COUNT`/`SUM(BIGINT)` views still batch `fdatasync`s cleanly.
 
 The exact aggregate fallback drains prior reservations before preparing and keeps the view's
 writer reservation and registry subscription stable through publication. View readers can still
@@ -298,5 +302,5 @@ See [SQL.md](SQL.md) for the complete SQL dialect reference, planner rules, libr
 ## Related Documentation
 - [SQL.md](SQL.md) — Synchronous OLTP-first SQL engine architecture, dialect reference, OLTP fast paths, SQL ↔ DBSP views, and `fdb-sql` CLI REPL guide.
 - [STORAGE_FORMAT.md](STORAGE_FORMAT.md) — Exact byte-level binary specification of all page types and WAL frames.
-- [DBSP_ZSETS.md](DBSP_ZSETS.md) — Mathematical & systems guide to DBSP Z-sets, `diff_zset`, durable Z-set tables, and incremental views.
+- [DBSP_ZSETS.md](DBSP_ZSETS.md) — Mathematical & systems guide to DBSP Z-sets, the logical Z-set CDC log, and incremental views.
 - [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md) — Full implementation plan, architectural decision records (ADRs), and roadmap.

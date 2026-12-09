@@ -791,3 +791,170 @@ impl IncrementalGroupBy {
             .collect()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(value: i64) -> RowTuple {
+        vec![OrdValue(Value::Int64(value))]
+    }
+
+    fn avg_of(int_sum: i256, float_sum: f64, non_null_weight: i128) -> f64 {
+        let acc = AggAcc::AvgF64 {
+            col: 0,
+            int_sum,
+            float_sum,
+            non_null_weight,
+        };
+        match acc.value() {
+            Ok(AggValue::AvgF64(Some(OrdValue(Value::Float64(avg))))) => avg,
+            other => panic!("expected a float average, got {other:?}"),
+        }
+    }
+
+    /// `AggAcc::Count` accumulates in `i128` but publishes `i64`, so the guard is
+    /// only reachable with a running count outside `i64` — far beyond what +-1
+    /// Z-set weights can reach through the public write path.
+    #[test]
+    fn count_accumulator_rejects_totals_outside_i64() {
+        for acc in [
+            AggAcc::Count(i128::from(i64::MAX) + 1),
+            AggAcc::Count(i128::from(i64::MIN) - 1),
+            AggAcc::CountNonNull {
+                col: 0,
+                count: i128::from(i64::MAX) + 1,
+            },
+            AggAcc::CountNonNull {
+                col: 0,
+                count: i128::from(i64::MIN) - 1,
+            },
+        ] {
+            match acc.value() {
+                Err(Error::SqlExec(message)) => assert_eq!(message, "COUNT overflow"),
+                other => panic!("expected COUNT overflow, got {other:?}"),
+            }
+        }
+
+        // Both `i64` boundaries themselves stay representable, so the guard is not
+        // rejecting the whole top of the range.
+        assert_eq!(
+            AggAcc::Count(i128::from(i64::MAX)).value().unwrap(),
+            AggValue::Count(i64::MAX)
+        );
+        assert_eq!(
+            AggAcc::Count(i128::from(i64::MIN)).value().unwrap(),
+            AggValue::Count(i64::MIN)
+        );
+    }
+
+    #[test]
+    fn count_accumulator_overflows_only_after_crossing_i64_max() {
+        let mut acc = AggAcc::from_spec(&AggSpec::Count);
+        acc.apply(&row(1), i128::from(i64::MAX));
+        assert_eq!(acc.value().unwrap(), AggValue::Count(i64::MAX));
+        acc.apply(&row(1), 1);
+        match acc.value() {
+            Err(Error::SqlExec(message)) => assert_eq!(message, "COUNT overflow"),
+            other => panic!("expected COUNT overflow, got {other:?}"),
+        }
+        // The accumulator is retraction-safe: coming back inside the range republishes.
+        acc.apply(&row(1), -2);
+        assert_eq!(acc.value().unwrap(), AggValue::Count(i64::MAX - 1));
+    }
+
+    /// `AVG` keeps its numerator in `i256`; once that leaves `i128` the value is
+    /// routed through a decimal-string -> `f64` conversion. Assert the fallback
+    /// produces the right number, which is the whole point of having it.
+    /// The group-commit path rejects an unpublishable `COUNT` during `prepare_step`,
+    /// before any state is mutated. `SUM(INT64)` has the same guard and is covered
+    /// end to end in `group_commit_tests`; `COUNT` cannot be, because +-1 weights
+    /// would need 2^63 rows.
+    #[test]
+    fn group_by_rejects_a_count_step_that_would_overflow_i64() {
+        let mut op = IncrementalGroupBy::new(vec![], vec![AggSpec::Count]);
+        let at_ceiling = (RowTuple::new(), vec![AggValue::Count(i64::MAX)]);
+        let seeded = op
+            .try_step(&ZSet::from_pairs([(row(1), i64::MAX)]))
+            .unwrap();
+        assert_eq!(seeded.weight(&at_ceiling), 1);
+
+        match op.try_step(&ZSet::from_pairs([(row(2), 1)])) {
+            Err(Error::SqlExec(message)) => assert_eq!(message, "COUNT overflow"),
+            other => panic!("expected COUNT overflow, got {other:?}"),
+        }
+        // Nothing was published and nothing was mutated.
+        assert_eq!(
+            op.snapshot(),
+            BTreeMap::from([(RowTuple::new(), vec![AggValue::Count(i64::MAX)])])
+        );
+
+        // A retraction back under the ceiling still applies.
+        let freed = op.try_step(&ZSet::from_pairs([(row(1), -1)])).unwrap();
+        assert_eq!(freed.weight(&at_ceiling), -1);
+        assert_eq!(
+            freed.weight(&(RowTuple::new(), vec![AggValue::Count(i64::MAX - 1)])),
+            1
+        );
+    }
+
+    #[test]
+    fn avg_decimal_fallback_is_exact_for_representable_magnitudes() {
+        // 2^130 / 2^10 == 2^120, and all three are exact in f64.
+        let int_sum = i256::from_i128(1i128 << 100) * i256::from_i128(1i128 << 30);
+        assert!(
+            int_sum.to_i128().is_none(),
+            "the fallback path requires a numerator outside i128"
+        );
+        let avg = avg_of(int_sum, 0.0, 1i128 << 10);
+        assert!(avg.is_finite());
+        assert_eq!(avg, 2f64.powi(120));
+
+        // The same magnitude on the negative side, with a float term folded in:
+        // (-2^130 + -2^130) / 4 == -2^129.
+        let negated = i256::ZERO - int_sum;
+        assert!(negated.to_i128().is_none());
+        let avg = avg_of(negated, -(2f64.powi(130)), 4);
+        assert!(avg.is_finite());
+        assert_eq!(avg, -(2f64.powi(129)));
+    }
+
+    #[test]
+    fn avg_decimal_fallback_keeps_f64_relative_precision() {
+        // 3 * i128::MAX is not a power of two, so the decimal round trip has to
+        // land within one f64 rounding of the exact quotient.
+        let int_sum = i256::from_i128(i128::MAX) * i256::from_i128(3);
+        assert!(int_sum.to_i128().is_none());
+        let avg = avg_of(int_sum, 0.0, 7);
+        let expected = 3.0 * (i128::MAX as f64) / 7.0;
+        assert!(avg.is_finite());
+        assert!(
+            (avg - expected).abs() <= expected.abs() * 1e-15,
+            "{avg} is not within tolerance of {expected}"
+        );
+
+        // Reached through `apply`, not just by construction: a single Int64 row at
+        // weight i128::MAX puts ~2^129 in the numerator.
+        let mut acc = AggAcc::from_spec(&AggSpec::AvgF64 { col: 0 });
+        acc.apply(&row(4), i128::MAX);
+        let AggAcc::AvgF64 { int_sum, .. } = &acc else {
+            panic!("expected an AvgF64 accumulator");
+        };
+        assert!(int_sum.to_i128().is_none());
+        match acc.value() {
+            Ok(AggValue::AvgF64(Some(OrdValue(Value::Float64(avg))))) => {
+                assert!(avg.is_finite());
+                assert_eq!(avg, 4.0);
+            }
+            other => panic!("expected a float average, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn avg_in_i128_range_does_not_use_the_decimal_fallback() {
+        let int_sum = i256::from_i128(i128::MAX);
+        assert!(int_sum.to_i128().is_some());
+        assert_eq!(avg_of(int_sum, 0.0, 1), i128::MAX as f64);
+        assert_eq!(avg_of(i256::from_i128(10), 5.0, 3), 5.0);
+    }
+}

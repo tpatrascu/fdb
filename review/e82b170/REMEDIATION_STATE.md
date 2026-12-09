@@ -92,6 +92,41 @@ re-checked). Confirmations worth recording because the fix depends on them:
      may be buffered, and an OR admits strictly more. The live watermark is exactly the
      boundary `Database::open`'s projection loop already applies, so the set of materialised
      frames is unchanged — the fix is a pure memory reduction with **zero** behaviour change.
+4. **F-015 conditional recording (decided in B12).** The audit's suggested fix — "cache a
+   conservative `record_deltas: bool` on `TxnState` at `begin` and skip the push" — is **unsafe
+   as written and was not implemented verbatim**: it would reintroduce the exact lost-commit hole
+   that the already-VERIFIED F-004 fix (B5) closed. A transaction that began while nothing was
+   recording, dropped its deltas, and then committed after a slot/view appeared would decide
+   `record_cdc = true` at commit with *nothing to emit* — absent from the new consumer's snapshot
+   (it publishes later) and absent from its tail. A *partial* buffer (re-reading the live
+   predicate per push) would be worse still: a silently wrong Z-set. What was implemented instead:
+   - A **monotonic** `Database::delta_recording_armed: AtomicBool`, armed *before* any consumer
+     becomes visible (`create_cdc_slot`, `create_cdc_slot_with_snapshot`, all three
+     `register_*_view_with_names`, and the `open`-time init from `cdc.should_record()`). Never
+     cleared: dropping the last consumer only reverts to today's always-record behaviour.
+   - Latched **once** per transaction at `begin`; the four push sites skip and set
+     `dropped_deltas`.
+   - `TxnState::commit` closes the residual race by **failing closed** with the new
+     `Error::CdcConsumerRaced` when `dropped_deltas` is set and an un-gated live consumer check
+     (`cdc.should_record()` or `views.has_views_for_any(written_rows)`) is true. This returns
+     before `prepare_commit_deltas`/`execute_commit_stages`, so no `commit_ts` is consumed,
+     nothing is durable and nothing is published — F-004's invariant is preserved exactly
+     (a commit is now either fully recorded or not a commit at all). The window is narrow (a
+     write txn already open when the *first* consumer is created on a CDC-disabled database),
+     loud, and retryable — the retry begins with the latch armed.
+   - `create_cdc_slot_with_snapshot`'s F-004 doc comment is **extended** (not rewritten) to keep
+     that reasoning complete.
+   The cap half of F-015 is implemented as specified: `CdcConfig::max_txn_delta_rows` (8 Mi) and
+   `max_txn_delta_bytes` (1 GiB), both enforced at the mutation that breaches them (pre-commit,
+   nothing durable), `0` documented as unlimited.
+
+   **Latent break found and fixed during B12 (not a new finding — caused by this fix):**
+   `OwnedTransaction::write_statement` used `pending_deltas` row counts to detect a partially
+   applied SQL statement and set `abort_only`. With deltas skipped that detector would have
+   silently stopped working, making partial statement effects committable. It now uses a new
+   monotonic `TxnState::delta_rows` counter incremented whether or not the delta is buffered
+   (also O(1) instead of O(tables)); that same counter is the row-cap accounting.
+
 2. **F-010 header layout.** The 24-byte header with `payload_len` is kept (the
    decoder is a cursor over a multi-entry buffer and genuinely needs it); the
    plan text and `docs/STORAGE_FORMAT.md` §8.1 are corrected to match, and the
@@ -154,35 +189,36 @@ current integrated tree.)
 | F-012 | Medium | R36 | **VERIFIED** | B7 | `src/cdc/reader.rs`, `src/cdc/log.rs` | B7 gate: build 0 warn, clippy 6 kinds, `--all-targets` **501/0** (23 binaries), release `concurrency_tests` 8/0, fmt 117 | both progress guards fail loud (`CdcCorrupt`) rather than returning `Ok(None)` |
 | F-013 | Medium | R31,R34 | **VERIFIED** | B3 | `src/cdc/log.rs`, `src/cdc/segment.rs` | B3 gate (same run) | `seal_and_sync(&mut self)`; every unsealed segment sanitized at open |
 | F-014 | Medium | R34 | **VERIFIED** | B10 | `src/cdc/log.rs` | B10 gate: build 0 warn, clippy 6 kinds, `--all-targets` **512/0**, release `concurrency_tests` 8/0, fmt 117 | GC is now persist-then-commit via `GcPlan`; slot mutations staged too (§ scope extension) |
-| F-015 | Medium | R40 | PENDING | B12 | `src/db.rs`, `src/cdc/mod.rs` | — | |
+| F-015 | Medium | R40 | **VERIFIED** | B12 | `src/db.rs`, `src/cdc/mod.rs`, `src/error.rs`, `src/dbsp/view.rs`, `src/lib.rs`, `tests/cdc_tests.rs` | B12 gate: build 0 warn, clippy 6 kinds, `--all-targets` **522/0** (23 binaries), release `concurrency_tests` 8/0, fmt 117 | monotonic arming latch + fail-closed race reconciliation (**deviation §3.4**, the audit's own fix would regress F-004); new `max_txn_delta_{rows,bytes}` caps; new `Error::CdcConsumerRaced` |
 | F-016 | Medium | R14,R19 | **VERIFIED** | B3 | `src/db.rs`, `src/error.rs` | B3 gate (same run) | failed catalog install degrades CDC; DDL append reports committed-but-degraded |
-| F-017 | Medium | R18 | PENDING | B13 | `src/db.rs`, `src/cdc/log.rs` | — | |
-| F-018 | Medium | R11 | PENDING | B13 | `src/db.rs`, `src/wal/manager.rs` | — | |
+| F-017 | Medium | R18 | **VERIFIED** | B13 | `src/db.rs`, `src/cdc/log.rs` | B13 gate: build 0 warn, clippy accepted set only, `--lib` 320/0, cdc 23/0, group_commit 9/0, recovery 18/0, `--all-targets` **526/0** (23 binaries), release `concurrency_tests` 8/0, release `cdc_tests` 23/0, fmt 117 | Half A: sequencer scoped to `{arm; begin()}`, released before `create_slot_acked`'s 2 fsyncs. Half B **shipped**: new `CdcLog::prepare_append` pre-rotates off the sequencer; inline rotation kept as backstop (10 pre-rotations vs 7 inline, instrumented). Ordering-safe because the segment header's `first_commit_ts` is write-only |
+| F-018 | Medium | R11 | **VERIFIED** | B13 | `src/db.rs`, `src/wal/manager.rs` | B13 gate: build 0 warn, clippy accepted set only, `--lib` 320/0, cdc 23/0, group_commit 9/0, recovery 18/0, `--all-targets` **526/0** (23 binaries), release `concurrency_tests` 8/0, release `cdc_tests` 23/0, fmt 117 | new `buffer_batch_with_tail` encodes chunks **by reference** (no deep clone) and is I/O-free by construction; auto-spill `write(2)` + `flush_up_to` moved after `assign_guard` is dropped. F-020's all-or-nothing rollback contract preserved and re-tested in both failure positions |
 | F-019 | Medium | R2 | **VERIFIED** | B1 | `src/page/meta.rs`, `tests/recovery_tests.rs` | B1 gate (same run) | `CatalogData::read_from` now gates `hdr.schema_version` |
 | F-020 | Medium | R3,R43,R11 | **VERIFIED** | B2 | `src/wal/record.rs`, `src/wal/manager.rs`, `src/btree/mod.rs`, `src/db.rs` | B2 gate (same run) | `encode_wal_frame` → `Result`; atomic rollback of `next_lsn`/`pending`/`pending_commits` |
-| F-021 | Medium | R22 | PENDING | B14 | `src/db.rs`, `src/mvcc/txn.rs` | — | |
+| F-021 | Medium | R22 | **VERIFIED** | B14 | `src/db.rs`, `src/mvcc/txn.rs` | B14 gate: build 0 warn, clippy 11 accepted locations, `--lib` 323/0 (debug **and** release), cdc 23/0, recovery 18/0, group_commit 9/0, mvcc 5/0, `--all-targets` **529/0** (23 binaries), release `concurrency_tests` 8/0, release `cdc_tests` 23/0, **no SIGABRT / panic-in-destructor anywhere**, fmt 117 | 3 parts: `reserve_and_publish_system_commit_ts` → `Result` (checked, not `debug_assert`); poison-tolerant sequencer + condvar; `catch_unwind` extended over publish + CDC append. `debug_assert_eq!`s kept + **monotonic clamp** in release. Also fixed a latent **lock-order inversion** in `reserve_ddl_commit_ts_locked`. Residual corner — see log |
 | F-022 | Medium | R34,R38 | **VERIFIED** | B10 | `src/cdc/log.rs`, `src/cdc/mod.rs`, `tests/cdc_tests.rs` | B10 gate (same run) | unpinned ⇒ `min_pinned = flushed_commit_ts`; `min_pinned_commit_ts` is now `Option<u64>` — **policy change**, see log |
-| F-023 | Medium | R46c | PENDING | B16 | `tests/recovery_tests.rs` | — | (a) invalid, see §2 |
-| F-024 | Medium | R46a | PENDING | B16 | `tests/dbsp_tests.rs`, `tests/group_commit_tests.rs` | — | |
-| F-025 | Medium | R45 | PENDING | B17 | `docs/*.md` | — | |
+| F-023 | Medium | R46c | **VERIFIED** | B16 | `tests/recovery_tests.rs` | B16/F-023 gate: build 0 warn, recovery 22/0, cdc 23/0, clippy none in the file, fmt 115 | (a) **invalid**, see §2 — not acted on. (b)(c)(d) fixed: 5 per-case tests, production-encoded C1 payload + aborted half, pre-reopen tear pin |
+| F-024 | Medium | R46a | **VERIFIED** | B16 | `tests/dbsp_tests.rs`, `src/dbsp/view.rs`, `src/dbsp/operator.rs` | B16/F-024 gate: build 0 warn, `--lib` **335/0** (debug **and** release), dbsp 8/0, group_commit 9/0, hint_sweeper 11/0, `--all-targets` **555/0** (23 binaries), release `concurrency_tests` 8/0, fmt 115, clippy clean in all touched files | 11 new tests; all four lost coverages restored, **no defensive check deleted**; 643 insertions / **0 deletions** |
+| F-025 | Medium | R45 | **VERIFIED** | B17 | `docs/STORAGE_FORMAT.md`, `docs/ARCHITECTURE.md`, `docs/IMPLEMENTATION_PLAN.md`, `tests/docs_tests.rs` (new) | Final full gate: build 0 warn, `--all-targets` **557/0** (24 binaries), release `--lib` 335/0, release cdc 27/0, release recovery 23/0, release `concurrency_tests` 8/0, `docs_tests` 1/0, fmt 115, clippy 11 locations in the 6 accepted kinds | 4 layout/field mismatches fixed + full §8.2 manifest layout; `ARCHITECTURE.md` corrected (**6 extra wrong claims found**); `IMPLEMENTATION_PLAN.md` bannered historical; grep gate is an in-repo test (no CI exists) |
 | F-026 | Medium | R19,R30 | **VERIFIED** | B4 | `src/cdc/log.rs`, `src/cdc/segment.rs`, `tests/cdc_tests.rs` | B4 gate (same run) | missing / zero-length referenced segment reconciles as a truncated tail |
 | F-027 | Medium | R7 | **VERIFIED** | B11 | `src/cdc/codec.rs`, `tests/cdc_tests.rs` | B11 gate (same run) | plan's 3-arg signature implemented; name-and-type equality on the shared prefix |
 | F-028 | Medium | R5 | **VERIFIED** | B11 | `src/cdc/codec.rs` | B11 gate (same run) | zero-weight check mirrored into `encode_cdc_entry`; decode check kept |
-| F-029 | Medium | R46b | PENDING | B16 | `tests/cdc_tests.rs` | — | |
-| F-030 | Low | R24 | PENDING | B15 | `src/sql/opt/stats.rs`, `src/sql/ir/*` | — | |
-| F-031 | Low | R25,R46c | PENDING | B17 | `src/bin/pax-inspect.rs` | — | |
+| F-029 | Medium | R46b | **VERIFIED** | B16 | `tests/cdc_tests.rs` | B16/F-029+F-037 gate: build 0 warn, cdc **27/0** (debug x2 + release), recovery 22/0, `--all-targets` **544/0** (23 binaries), release `concurrency_tests` 8/0, fmt 115, clippy only the pre-existing `type_complexity` | direct +-1 weight assertions; `total_cmp` +-0.0 key distinctness; NaN folds to +2; two-entry ascending-`TableId` frame; sleep replaced by two barriers + non-vacuity assertions |
+| F-030 | Low | R24 | **VERIFIED** | B15 | `src/sql/opt/stats.rs`, `src/sql/ir/mod.rs` | B15 gate: build 0 warn, `--all-targets` **536/0** (23 binaries), release `concurrency_tests` 8/0, fmt 115 | over-trigger fixed (`_row_id` must be *consumed*); write-only marker **documented, not wired** -- the real gate is HIR-level in `sql::views` (see log) |
+| F-031 | Low | R25,R46c | **VERIFIED** | B17 | `src/bin/pax-inspect.rs`, `tests/recovery_tests.rs` | B17/F-031 gate: build 0 warn, recovery **23/0**, `--all-targets` **556/0** (23 binaries), release `concurrency_tests` 8/0, fmt 115 (pax-inspect still exactly 13), clippy only the 2 pre-existing `needless_range_loop` | summary prints `next_view_id` + `cdc_flushed_commit_ts`; new **read-only** `cdc/` verification step, proven to reject 3 corruption classes |
 | F-032 | Low | R28 | **VERIFIED** | B9 | `src/cdc/segment.rs` | B9 gate (same run) | all three sealed-footer bounds now `checked_*`; pre-fix: `attempt to add with overflow` |
-| F-033 | Low | R29,R44 | PENDING | B15 | `src/cdc/manifest.rs`, `src/wal/recovery.rs` | — | |
-| F-034 | Low | R9,R28,R34 | PENDING | B15 | `src/cdc/segment.rs`, `src/cdc/log.rs` | — | |
-| F-035 | Low | R39,R1 | PENDING | B15 | `src/db.rs`, `src/mvcc/txn.rs`, `src/btree/mod.rs` | — | |
-| F-036 | Low | R35 | PENDING | B14 | `src/cdc/log.rs` | — | |
-| F-037 | Low | R46b | PENDING | B16 | `tests/cdc_tests.rs` | — | |
+| F-033 | Low | R29,R44 | **VERIFIED** | B15 | `src/cdc/manifest.rs`, `src/wal/recovery.rs`, `src/wal/record.rs` | B15 gate: build 0 warn, `--all-targets` **536/0** (23 binaries), release `concurrency_tests` 8/0, fmt 115 | `corrupt(at, reason)` takes the slice live; new `WalFrame::byte_offset` carries the real WAL position |
+| F-034 | Low | R9,R28,R34 | **VERIFIED** | B15 | `src/cdc/segment.rs`, `src/cdc/log.rs` | B15 gate: build 0 warn, `--all-targets` **536/0** (23 binaries), release `concurrency_tests` 8/0, fmt 115 | real defect (`seg_+000...1`) fixed; the three cosmetic plan deviations documented in code, plan text left to the owner |
+| F-035 | Low | R39,R1 | **VERIFIED** | B15 | `src/db.rs`, `src/mvcc/txn.rs`, `src/btree/mod.rs` | B15 gate: build 0 warn, `--all-targets` **536/0** (23 binaries), release `concurrency_tests` 8/0, fmt 115 | all three stale references gone; the `row_has_live_key` proof now enumerates the three real no-exclusion paths |
+| F-036 | Low | R35 | **VERIFIED** | B14 | `src/cdc/log.rs` | B14 gate: build 0 warn, clippy 11 accepted locations, `--lib` 323/0 (debug **and** release), cdc 23/0, recovery 18/0, group_commit 9/0, mvcc 5/0, `--all-targets` **529/0** (23 binaries), release `concurrency_tests` 8/0, release `cdc_tests` 23/0, **no SIGABRT / panic-in-destructor anywhere**, fmt 117 | new private `lock_inner()` routes **29** sites (not 31 — the other 2 `.lock().unwrap()` are on `test_manifest_write_hook`); recovers poison then **fails closed** via `mark_degraded_locked` + `active_writer = None`, `retryable: false`. Pre-fix revert = SIGABRT |
+| F-037 | Low | R46b | **VERIFIED** | B16 | `tests/cdc_tests.rs` | B16/F-029+F-037 gate: build 0 warn, cdc **27/0** (debug x2 + release), recovery 22/0, `--all-targets` **544/0** (23 binaries), release `concurrency_tests` 8/0, fmt 115, clippy only the pre-existing `type_complexity` | 3 new tests (slot reopen durability, slot-name errors, all 7 `validate()` branches); dead `writers_done` removed; lost wakeup now fails in 30 s instead of hanging (**deviation**, see log) |
 | F-038 | Low | R41 | **VERIFIED** | B10 | `src/cdc/log.rs`, `src/cdc/mod.rs` | B10 gate (same run) | `min_available_commit_ts` seeded from the first frame ever recorded and at open |
 | F-039 | Low | R4 | **VERIFIED** | B11 | `src/cdc/codec.rs` | B11 gate (same run) | reserved `FLAG_HAS_KEYS` refused instead of decoding as keyless |
-| F-040 | Low | R24 | PENDING | B15 | `src/sql/binder.rs` | — | |
-| F-041 | Low | R43 | PENDING | B15 | `src/wal/manager.rs` | — | |
-| F-042 | Low | R1 | PENDING | B15 | `src/page/pax_leaf.rs` | — | |
+| F-040 | Low | R24 | **VERIFIED** | B15 | `src/sql/binder.rs`, `tests/sql_tests.rs` | B15 gate: build 0 warn, `--all-targets` **536/0** (23 binaries), release `concurrency_tests` 8/0, fmt 115 | `RESERVED_COLUMN_NAMES`; reserved at *introduction* sites only, so `SELECT _weight` stays unknown-column |
+| F-041 | Low | R43 | **VERIFIED** | B15 | `src/wal/manager.rs` | B15 gate: build 0 warn, `--all-targets` **536/0** (23 binaries), release `concurrency_tests` 8/0, fmt 115 | empty batch is `Error::Unsupported`; both call sites pass fixed 2-element arrays |
+| F-042 | Low | R1 | **VERIFIED** | B15 | `src/page/pax_leaf.rs`, `src/btree/mod.rs`, `src/wal/recovery.rs`, `tests/pax_page_tests.rs` | B15 gate: build 0 warn, `--all-targets` **536/0** (23 binaries), release `concurrency_tests` 8/0, fmt 115 | new `validate_for_schema` + `try_*` accessors; `clear_slot`/`vacuum_dead_slots` became fallible |
 | **F-043** | Low | R44 | **DEFERRED** | — | `src/wal/manager.rs` | code inspection | *Newly discovered during B6.* `WalManager::read_all_frames` does `std::fs::read` of the whole `wal.log` before recovery decodes anything, so recovery peak RSS remains proportional to total WAL size no matter what the CDC buffering floor does. Pre-existing and architectural (streaming WAL decode), outside Phase 4A's scope — see §6/B6 and the final report. |
+| **F-044** | Low | — | **DEFERRED** | — | `tests/index_tests.rs` | observed, non-reproducing | *Newly recorded during B12.* Pre-existing test-harness race, not a product defect: `index_tests` shells out to `CARGO_BIN_EXE_pax-inspect` while cargo may still be relinking that binary, so a full `--all-targets` run can fail spuriously. Did not reproduce in 3 isolated runs, 3 subsequent `--all-targets` runs, or the B12 gate. Fix would be a harness change (depend on the binary explicitly / retry on ETXTBSY), outside the audit's scope. |
 
 ## 6. Decision / integration log
 
@@ -223,6 +259,9 @@ current integrated tree.)
   still documents `file_magic = "PAXDB001"`. It is a requirements/spec document,
   so remediation deliberately did not silently rewrite it. Flagged here and in
   the final report; the owner should update that one line.
+  **Owner-applied 2026-12-09:** that line now reads `file_magic = "PAXDB002"`,
+  `wal_magic = "WAL2"`, and §3.5's MetaPage list gained a bullet stating why the
+  version number alone cannot fail closed against the historical v1.
 - **On-disk compatibility note for deployment:** this batch intentionally
   invalidates every database written by `e82b170`/`ca96a4f`-era builds. There is
   no migration; such directories must be recreated.
@@ -1008,58 +1047,908 @@ const, two comments) plus two import lines, and **zero** `assert`/`expect` lines
   `normalize_delta_to_schema` signature is now satisfied; `specs/vectorized_optimizer_dbsp_spine_spec.md:114`
   still documents `file_magic = "PAXDB001"` (from B1). Both are requirements documents, so they
   were not silently edited.
+  **Owner-applied 2026-12-09:** both documents were updated — the plan now carries the 24-byte
+  header with `payload_len` at `[16..20]` and `crc32c` at `[20..24]` over `[4..20] || payload`,
+  and the spec's §8.2 block header matches; the spec's `file_magic` line is fixed too.
 
 ---
 
-## 7. Progress marker — resume here
+### B12 — `pending_deltas` gating and cap — **VERIFIED** (F-015)
 
-The tree is clean, fully verified, and every batch attempted is complete — there is no
-half-finished item.
+**Finding re-verified at source before implementing.** All four push sites were unconditional
+(`src/db.rs` insert / update-unindexed / update-indexed / delete), `prepare_commit_deltas`
+discarded the whole buffer when `!record_cdc && !need_views`, and no cap existed at any
+configuration. `max_txn_frame_bytes` (from B2) only fires at commit — after the OOM would
+already have happened — so the pre-commit cap was genuinely missing.
 
-**Completed and VERIFIED:** B1 (F-003, F-019), B2 (F-001, F-020), B3 (F-002, F-005, F-013,
-F-016), B4 (F-006, F-026), B5 (F-004), B6 (F-009), B7 (F-012), B8 (F-007, F-008) — **ALL of
-Tier 1** — plus B9 (F-011, F-032), B10 (F-014, F-022, F-038) and B11 (F-010, F-027, F-028, F-039).
-**24 of 42 findings** closed: the single Critical and all 9
-High findings. Milestones **M1 and M2 both passed**.
+**Deviation from the audit's suggested fix: see §3.4.** The orchestrator rejected the suggested
+fix before delegating, because it would have regressed F-004.
 
-**Still PENDING:** B12–B17 (18 findings, all Tier 2 / Medium-Low, plus newly discovered F-043
-deferred). Next item is **B12 — F-015** (`pending_deltas` gating and cap; its B5 dependency is
-VERIFIED). Remaining after that: B13 (F-017, F-018), B14 (F-021, F-036), B15 (F-030, F-033,
-F-034, F-035, F-040, F-041, F-042), B16 (F-023, F-024, F-029, F-037), B17 (F-025, F-031). See §4
-for the dependency-ordered batch list and §5 for per-finding status.
+**Changes**
+- `src/db.rs` — `delta_recording_armed` latch + `arm_delta_recording()` / `records_deltas()`;
+  `TxnState::{record_deltas, dropped_deltas, delta_rows, delta_bytes}`; one private
+  `TxnState::push_delta` as the single accounting point for all four sites; private
+  `estimate_delta_row_bytes`; commit-time fail-closed reconciliation; `write_statement` switched
+  to `delta_rows`; 1 new unit test.
+- `src/error.rs` — `Error::CdcConsumerRaced { txn: TxnId }` + `Display`.
+- `src/cdc/mod.rs` — `max_txn_delta_rows` / `max_txn_delta_bytes` + `DEFAULT_CDC_MAX_TXN_DELTA_*`.
+- `src/dbsp/view.rs` — `ViewRegistry::has_any_views()`.
+- `src/lib.rs` — re-export the two new consts.
+- `tests/cdc_tests.rs` — 4 new regression tests.
 
-**Full-suite watermark:** `cargo test --locked --all-targets` **517 passed / 0 failed**
-(baseline 472 + 45 new regression tests); `cargo fmt --all -- --check` **117** `Diff in`
-locations versus the 119-location pre-existing baseline; `cargo clippy --locked --all-targets`
-exactly the 6 pre-existing lint kinds; release `concurrency_tests` **8/0**.
+**Orchestrator review notes (checked at source, not taken on trust)**
+- `written_rows` *is* populated for inserts: all four mutation paths go through
+  `TxnState::write_row`, which inserts `(table_id, row_id)` before the write closure runs. The
+  fail-closed view check over `written_rows` is therefore a conservative superset of the touched
+  tables, which can only make it stricter — not a gap.
+- Arming sites are exhaustive: `views.register_{distinct,group_by,join}` have exactly three
+  callers (the three `register_*_view_with_names` bodies, all armed); `CdcLog::{create_slot,
+  create_slot_acked}` have exactly two (both armed). `views_catalog` (`src/db.rs:478,1513`) is
+  persisted SQL metadata only — it does **not** re-register live views at `open`, so there is no
+  fourth path. `cdc.enabled` is immutable after `open`; persisted manifest slots are covered by
+  the `open`-time `cdc.should_record()` init. `CdcLog::{update,remove}_view_watermark` are dead
+  today (no caller in `src/` or `tests/`, and `Database::cdc` is private with no accessor) —
+  noted in the latch's doc comment as a future fourth arming site rather than pre-emptively
+  changed.
+- The `open`-time `views.has_any_views()` disjunct is always `false` on a freshly constructed
+  registry. Kept deliberately as a defensive invariant (documented as such) so the
+  initialisation stays correct if views ever *are* re-registered during `open`.
+- `committed_with_degraded_cdc_still_finishes_the_transaction` (the B3 test asserting
+  `pending_deltas.is_empty()` after commit) stays **non-vacuous**: it runs on
+  `DbConfig::default()`, so `cdc.enabled = true` and the buffer really is populated.
+- Cap breach sets `abort_only`, which is required: an `UPDATE` pushes a retraction *and* an
+  insertion, and `push_delta` runs *after* the row version is written, so a half-pushed pair must
+  never reach `commit`.
 
-### Session stop point (2026-12-09) — halted by the user after integrating B11
+**Red-pre-fix evidence (each hunk reverted in isolation, failure observed, then restored)**
+1. `deltas_are_not_buffered_when_nothing_can_consume_them` — skip branch disabled → FAILED.
+2. `a_durable_slot_arms_delta_recording_for_later_transactions` — arming removed from
+   `create_cdc_slot` → FAILED.
+3. `registering_a_view_arms_delta_recording_for_later_transactions` — arming removed from
+   `register_distinct_view_with_names` → FAILED.
+4. `a_consumer_registered_mid_transaction_fails_the_commit_closed` — reconciliation removed →
+   FAILED (`expected Error::CdcConsumerRaced, got Ok(2)`).
+5. `per_transaction_delta_caps_fail_cleanly_pre_commit` — both caps disabled → FAILED; byte cap
+   alone disabled → FAILED at the byte assertion, so each half is independently load-bearing.
+6. F-004's regression test `db::tests::slot_creation_drains_commits_that_already_decided_not_to_
+   record_cdc` passes **unchanged and unedited**. It stays valid because its parked writer holds
+   `commit_ddl_gate.read()`, so the racing slot cannot exist when that writer runs the new
+   reconciliation, and its post-slot `t2` begins with the latch already armed.
 
-The tree is clean and fully verified; **no batch is half-finished**. Nothing is committed — all
-work is in the working tree (17 modified files + this state document). **No
-`REMEDIATION_REPORT.md` has been written**, because 18 findings remain unaddressed and no
-production-readiness verdict could honestly be given yet.
+**B12 verification gate (read-only `haiku` agent, integrated tree)**
 
-**To resume:** re-read this document, confirm `git status`, and start Phase 3 at **B12**. Carry
-every accumulated plan deviation recorded per batch above into `REMEDIATION_REPORT.md` when
-Phase 5 is eventually reached, together with the two audit corrections (§2 F-023(a), and B11's
-F-010 premise correction), the F-022 policy change, and the owner follow-ups for `plans/` and
-`specs/`.
+| Command | Exit | Result |
+| :-- | :-- | :-- |
+| `cargo build --locked --all-targets` | 0 | PASS, **0 warnings** |
+| `cargo clippy --locked --all-targets` | 0 | PASS — exactly the 6 pre-existing kinds, no new locations |
+| `cargo test --locked --test cdc_tests` | 0 | 20 passed / 0 failed (16 before) |
+| `cargo test --locked --lib` | 0 | 319 passed / 0 failed (318 before) |
+| `cargo test --locked --test recovery_tests` | 0 | 18 / 0 |
+| `cargo test --locked --test group_commit_tests` | 0 | 9 / 0 |
+| `cargo test --locked --test dbsp_tests` | 0 | 5 / 0 |
+| `cargo test --locked --test sql_query_tests` | 0 | 11 / 0 |
+| `cargo test --locked --all-targets` | 0 | **522 passed / 0 failed**, 23/23 binaries |
+| `cargo fmt --all -- --check` | — | **117** `Diff in` = the pre-existing baseline exactly |
+| `cargo test --locked --release --test concurrency_tests` | 0 | 8 / 0 |
+| `git status --short` | 0 | exactly the 6 expected modified files, no strays |
 
-**Standing lesson for later batches (learned the hard way in B11):** never route a test's
-expected value through the function under test — it produces an assertion that passes
-pre-fix and proves nothing. Independently verify every "red pre-fix" claim by actually
-reverting the fix.
+**Note on a transient:** the remediation agent saw one `index_tests` failure during its revert
+experiments that did not reproduce in 3 isolated runs or 3 subsequent `--all-targets` runs, and
+did not appear in the gate run above. It is the known pre-existing harness race where
+`index_tests` shells out to `CARGO_BIN_EXE_pax-inspect` while cargo is relinking it — unrelated
+to this patch. **Newly recorded as F-044 (DEFERRED)** so it is not lost.
 
-**State of the tree at the stop point:** 15 modified files (no new files beyond this state
-document), `cargo test --locked --all-targets` **496 passed / 0 failed** (baseline 472 + 24 new
-regression tests), build warning-free, clippy at exactly the 8 pre-existing kinds, and
-`cargo fmt --all -- --check` at 118 `Diff in` locations versus the 119-location pre-existing
-baseline (one pre-existing mis-format disappeared inside code that had to be rewritten; no file
-gained a diff). Nothing is committed — all work is in the working tree.
+### B13 — Commit lock hold times — **VERIFIED** (F-017, F-018)
 
-**To resume:** re-read this document, confirm `git status`, and start Phase 3 at B5. The
-accumulated plan deviations recorded per batch above must be carried into
-`REMEDIATION_REPORT.md` when Phase 5 is eventually reached; **no final report has been written**,
-because the remaining 32 findings are unaddressed and no production-readiness verdict can
-honestly be given yet.
+**Both findings re-verified at source before implementing.** F-018: Stage 1 really did
+`records.extend_from_slice(wal_delta_chunks)` (a deep clone of every pre-encoded payload, since
+`WalRecord: Clone`) and then `append_batch`, which performs its auto-spill `write(2)` inline —
+all before `assign_guard` was dropped, so hold time scaled with transaction size against the
+plan's "nanosecond range" requirement (phase4a_plan.md:49). F-017: `finish_ok` held
+`commit_publish_state` across `append_committed` → `rotate_active_segment_locked` (3–4 fsyncs),
+and `create_cdc_slot_with_snapshot` held it across `create_slot_acked`'s 2 fsyncs.
+
+**Key enabling fact established by the orchestrator before delegating** (this is what made
+Half B safe rather than reckless): a rotation stamps a timestamp into exactly one place, the
+`.clog` segment header's `first_commit_ts`, and that field is **write-only** — both decoders
+discard it (`src/cdc/segment.rs:432` `let (seg_id, _first_ts) = ...`, `:659`
+`let (seg_id, _) = ...`), with no reader in `src/`, `tests/` or `src/bin/`. Real segment ordering
+lives in `manifest.segments[].min_commit_ts`/`max_commit_ts`, which `append_locked` derives from
+the frames the writer actually accepted (`src/cdc/log.rs:605-607`). A segment pre-rotated on
+behalf of a later `commit_ts` that then receives an earlier one first is therefore still
+described correctly, and readers skip `frame_count == 0` segments
+(`CdcLog::segment_for_commit_ts`). **Had a real reader of the header ts existed, Half B would
+have been reported BLOCKED instead of shipped.**
+
+**Changes**
+- `src/wal/manager.rs` — new `pub(crate) buffer_batch_with_tail(txn_id, &[WalRecord], tail)`:
+  encodes `records.iter().chain(once(&tail))` under **one** `append_buf` acquisition, borrowing
+  the payloads instead of cloning them, and is **I/O-free by construction** — it *returns* the
+  auto-spill target rather than acting on it, which is precisely what lets the caller move the
+  `write(2)` out of the guard. Rollback contract is a byte-for-byte mirror of `buffer_records`
+  (restore `next_lsn`, truncate `pending`, restore `pending_commits`; `records_appended` bumped
+  by `records.len() + 1` and only on success), preserving F-020. `flush_write_only` widened to
+  `pub(crate)`. `append_batch`/`buffer_records` untouched, so `src/db.rs:1307` is unaffected.
+- `src/db.rs` — Stage 1 buffers, drops `assign_guard` (same `!serialize_sync` placement, same
+  `Option`/`take()` + `catch_unwind` shape), then does the auto-spill and `flush_up_to`. The
+  `wal_delta_chunks.is_empty()` fast path folds into the same call with no allocation.
+  `create_cdc_slot_with_snapshot`'s sequencer scoped to `{ arm_delta_recording(); txn_mgr.begin() }`.
+  `prepare_append` called after `prepare_commit_deltas`, before `execute_commit_stages`.
+- `src/cdc/log.rs` — new `pub(crate) prepare_append(frame_payload_len)`.
+- `tests/cdc_tests.rs` — 3 new tests; `src/wal/manager.rs` — 1 new unit test. Append-only, no
+  deletions.
+
+**Design decisions**
+- **`prepare_append` failure policy: deliberately silent** (`let _ = ...` at the call site, with
+  the justification in both the call-site comment and the method's doc comment). It runs
+  pre-commit, before a `commit_ts` exists and before anything of the transaction is durable, so
+  there is nothing to degrade and no committed state to protect;
+  `rotate_active_segment_locked` already leaves a partial failure in the consistent "no active
+  writer + sealed meta" state that `append_locked` heals via `open_new_active_segment_locked`.
+  Turning a failed *optimization* into a commit failure would reject work that would otherwise
+  have succeeded. It also returns early when `appends_blocked` (a degraded log refuses the
+  append anyway).
+- **The inline rotation in `append_locked` is unchanged** and remains the correctness backstop —
+  another committer may fill the segment in between. Pre-rotation makes it rare, not absent.
+- `apply_views()` stays under the sequencer: the plan requires views applied in strict
+  `commit_ts` order.
+- `commit_ddl_gate.write()` in `create_cdc_slot_with_snapshot` is **untouched** — that is F-004's
+  fix, and releasing the *sequencer* early does not widen its window because both the Stage 1
+  `record_cdc` decision and the Stage 3 publish run under `commit_ddl_gate.read()`.
+
+**Orchestrator review notes**
+- The `frame_count() > 0` term in `prepare_append`'s predicate also prevents a **rotation storm**
+  under concurrency: when several committers call it at once, the first rotates and the rest
+  re-evaluate against a fresh zero-frame active writer and decline. Checked explicitly.
+- When `serialize_sync` is true the guard is still held through Stage 2, so both the auto-spill
+  and `flush_up_to` run under it exactly as before — semantics preserved, not just the fast path.
+- `arm_delta_recording()` (B12) moved inside the new sequencer scope but still runs strictly
+  before `create_slot_acked`, so B12's "arm before the consumer is visible" invariant holds.
+- The new tests reach `load_manifest` / `ManifestLoad` / `CdcSegmentMeta` through visibility that
+  **already existed** from B4/B10 — no API was widened for testing. `src/cdc/manifest.rs` is
+  unmodified in this batch.
+- No `sleep`/`Instant`/`elapsed`/`Duration` in any new test: all assertions are deterministic, as
+  required. The rotation test asserts exact frame count, strict `commit_ts` ordering, a
+  *contiguous* `commit_ts` run (gap-freedom), full Z-set reconstruction against the table
+  snapshot, and non-overlapping ordered manifest ranges.
+
+**Red-pre-fix evidence (reverted, failure observed, restored)**
+1. Rollback contract — the three restore lines removed from `buffer_batch_with_tail` → the new
+   unit test fails (`next_lsn` 4 vs 2, `pending` retains the partial frame).
+2. Record ordering / accounting — swapped to `once(&tail).chain(records)` and counter to
+   `records.len()` → unit test fails; the ordering mutation alone also fails
+   `multi_chunk_commit_buffers_by_reference_and_replays_identically` ("every LogicalDeltaChunk
+   must precede its TxnCommit"). **Note:** the agent's *first* version of that test did not catch
+   the swap, so an explicit LSN-ordering assertion was added — a correct application of the B11
+   standing lesson.
+3. Half B manifest assertion has teeth — relaxing the `frame_count > 0` filter made the rotation
+   test fail on the real empty pre-rotated segment, proving pre-rotation actually fires.
+4. F-004 guard intact — weakening `commit_ddl_gate.write()` to `read()` fails
+   `db::tests::slot_creation_drains_commits_that_already_decided_not_to_record_cdc`; it passes
+   with Half A applied. (The gate is untouched in the shipped patch.)
+
+**Honest limitation — performance-only, no red test is possible:** the two hold-time reductions
+(auto-spill `write(2)` out of `commit_assign_lock`; rotation fsyncs off `commit_publish_state`)
+produce *identical bytes*, so no test can be red pre-fix. This was reported plainly rather than
+papered over with a manufactured assertion; the tests assert byte-and-ordering equivalence
+instead, and a wall-clock latency assertion was deliberately **not** written (it would flake in
+CI). The claimed latency improvement is therefore **argued structurally, not measured** — carry
+this into the final report's verification-limitations section.
+
+**B13 verification gate (read-only `haiku` agent, integrated tree)**
+
+| Command | Exit | Result |
+| :-- | :-- | :-- |
+| `cargo build --locked --all-targets` | 0 | PASS, **0 warnings** |
+| `cargo clippy --locked --all-targets` | 0 | PASS — accepted pre-existing set only, no new locations |
+| `cargo test --locked --lib` | 0 | 320 / 0 |
+| `cargo test --locked --test cdc_tests` | 0 | 23 / 0 |
+| `cargo test --locked --test group_commit_tests` | 0 | 9 / 0 |
+| `cargo test --locked --test recovery_tests` | 0 | 18 / 0 |
+| `cargo test --locked --test mvcc_tests` | 0 | 5 / 0 |
+| `cargo test --locked --all-targets` | 0 | **526 passed / 0 failed**, 23/23 binaries |
+| `cargo fmt --all -- --check` | — | **117** `Diff in` = baseline exactly |
+| `cargo test --locked --release --test concurrency_tests` | 0 | 8 / 0 |
+| `cargo test --locked --release --test cdc_tests` | 0 | 23 / 0 |
+| `git status --short` | 0 | exactly the 9 expected modified files, no strays |
+
+Release-mode `concurrency_tests` and `cdc_tests` both clean, no flakiness — the runs that matter
+most for a change to the concurrent commit path.
+
+### B14 — Panic resilience — **VERIFIED** (F-021, F-036)
+
+**Both findings re-verified at source.** F-036's concrete harm confirmed: `CdcLog::close()`
+(`src/cdc/log.rs:946`) does `inner.lock().unwrap()` and is called from `impl Drop for Database`,
+so a poisoned mutex panics *inside* `Drop` — and during an unwind that is a double panic, i.e. a
+process **abort**. F-021 confirmed: `reserve_and_publish_system_commit_ts` was guarded only by a
+`debug_assert!` compiled out of release, and `finish_ok` ran `publish_commit` + the CDC append
+under `commit_publish_state` with no `catch_unwind`.
+
+**Audit count corrected:** the audit cited 31 `lock().unwrap()` sites in `src/cdc/log.rs`. There
+are 31 total but only **29** are on `inner`; the other two are on `test_manifest_write_hook`, a
+different mutex. 29 were routed through the new helper. (The orchestrator's own pre-delegation
+grep made the same 31 error; the agent caught it.)
+
+**Changes**
+- `src/cdc/log.rs` — private `lock_inner() -> MutexGuard<'_, CdcLogInner>`: recovers poison via
+  `poisoned.into_inner()`, then **fails closed** through the existing F-002/F-013 machinery —
+  `mark_degraded_locked` with a panic reason, `at_commit_ts: last_commit_ts`, `retryable: false`
+  (a panic is a permanent defect, matching `note_append_failure_locked`'s classification), plus
+  `active_writer = None` so a healed reopen starts from a sanitized segment. Idempotent, which
+  matters because poison is sticky: first-reason-only, `appends_blocked` is a latch, and the
+  writer is already `None`. `close()` keeps `closed.store(..)` before the lock. No new public API
+  (`mark_degraded` already existed), no new dependency.
+- `src/mvcc/txn.rs` — `reserve_and_publish_system_commit_ts` → `Result<u64>`, checking
+  `committing.is_empty()` **before mutating anything**; new `ensure_commit_slots_drained()` for
+  the hoisted up-front checks; shared `check_commit_slots_drained`. The hard `assert_eq!` in
+  `resolve_commit_slot` is **untouched** — it remains the last-resort invariant.
+- `src/db.rs` — `lock_commit_publish_state()` + `wait_commit_publish()` (poison-tolerant
+  sequencer *and* condvar) routed through all four sites; `reserve_ddl_commit_ts_locked` →
+  `Result` and **reordered** to take the sequencer before reserving; Stage 3 CDC append extracted
+  to `CommitSlotGuard::append_stage3_cdc_frame`; `catch_unwind` extended over
+  publish → `*finished = true` → CDC append.
+
+**Design decisions**
+- **Error variant: reused `Error::Unsupported`** with a precise message rather than adding a
+  public enum variant, because the condition is latent-only (all current DDL callers hold
+  `commit_ddl_gate.write()`), non-retryable, and an internal precondition violation — not
+  something a caller branches on. Avoids widening the library's public API.
+- **Early-return safety at the two `reserve_ddl_commit_ts_locked` call sites** (the orchestrator
+  flagged this as needing checking, not a mechanical `?` — and it did):
+  - `db.rs:1638` `log_catalog_image_with_ddl` — safe for `create_table*` (only staged pages, WAL
+    empty). **But** its third caller `alter_table_add_column` reaches it *after* `*schema =
+    candidate` and `cdc.register_table_schema(..)` have mutated live in-memory state, so
+    `ensure_commit_slots_drained()?` was **hoisted** to the top of that function.
+  - `db.rs:1379` `drop_table` — **not safe**: the reserve runs inside `free_pages_with_wal`'s
+    closure, after the catalog entry is removed and `incomplete_drop` set, with nothing yet in
+    the WAL; an early return would leave the table inaccessible until a reopen. Check **hoisted**
+    next to `drop_table`'s other preconditions. Both hoists are race-free because
+    `commit_ddl_gate.write()` is held for the whole function.
+- **Latent lock-order inversion fixed (beyond the audit's text, but required by the fix):**
+  `reserve_ddl_commit_ts_locked` took `TxnManager::state` *before* `commit_publish_state`, the
+  opposite of `finish_ok`'s `commit_publish_state → TxnManager::state`. Reordering removes the
+  inversion *and* is what makes the new drained-slot check race-free, since `committing` is
+  emptied by `resolve_commit_slot` under the sequencer.
+- **The three `debug_assert_eq!(next_publish_ts, ..)`: kept, plus a monotonic clamp**
+  (`next_publish_ts = next_publish_ts.max(ts + 1)`). The wait loops already establish `>=`, so
+  the only release-mode corruption possible is a *backwards* move, which re-opens a slot another
+  committer already resolved (double publication, or every waiter parked on the condvar). `max`
+  makes that unreachable and — unlike a checked error — **adds no new way for a correct commit to
+  fail**, which is mandatory at these points: in `finish_ok`/`finish_err` the transaction is
+  already committed, durable and published, and in `reserve_ddl_commit_ts_locked` `ddl_ts` is
+  already reserved and published. Part 1's checked predicate is the real promotion of the
+  DDL-side assert; the two state the same invariant from opposite sides.
+- **`catch_unwind` extent in Part 3:** `*finished = true` stays at *exactly* its old position
+  (immediately after `publish_commit`, before the append), so a Stage 3 CDC failure still cannot
+  let `Drop` undo already-published rows. A CDC *error* still returns via `cdc_outcome` to
+  `TxnState::commit` as `CommittedWithDegradedCdc` (F-002/F-016 unchanged). `apply_views` keeps
+  its own nested `catch_unwind` and now runs **iff `*finished`** — behaviourally identical to
+  before (pre-fix, a publish panic unwound the whole function so views never ran either), but
+  explicit: after a CDC panic the commit *is* published so views must still be applied; after a
+  publish panic it is not, so applying would publish rows no snapshot can see.
+- **Added beyond the brief, required by F-002:** a panic between publication and a *confirmed*
+  append now degrades the log **while still holding the sequencer**, before `next_publish_ts`
+  advances. Otherwise the next committer appends `commit_ts + 1` cleanly, `last_commit_ts` moves
+  past the hole, and the reopen's projection (which only projects `commit_ts > cdc_last_ts`) can
+  never refill it.
+
+**Known residual limitation (recorded, not claimed fixed)**
+If `publish_commit` *itself* panics, `resolve_commit_slot`'s hard `assert_eq!` fires **before**
+mutating, so `TxnManager::committing` retains the slot entry — while `finish_ok` sets
+`self.resolved = true` and advances the sequencer, so `Drop`/`finish_err` will not call
+`abort_committing` (which would hit the same assert and re-panic). Net effect: a stuck
+`committing` entry and a transaction left un-finalized, instead of the pre-fix **process abort**.
+Strictly better, and Part 1 makes the only known trigger unreachable, but this is
+defense-in-depth with a corner — **carry into the final report's remaining-risks section.**
+
+**Tests added** (all three run in debug *and* release)
+- `mvcc::txn::tests::system_commit_ts_is_refused_while_a_user_commit_slot_is_in_flight` — drives a
+  genuine Stage 1 `reserve_commit_ts` slot, never a `debug_assert`; also proves the refusal
+  mutated nothing (the later grant lands on `2`, so `next_commit_ts` was not consumed).
+- `db::tests::stage3_cdc_append_panic_resolves_the_slot_without_poisoning_the_sequencer` — reuses
+  the existing `test_before_cdc_append_hook` (its closure can simply panic), so **no new hook was
+  needed**.
+- `db::tests::a_panic_poisoning_the_cdc_log_degrades_it_instead_of_wedging_the_database` — needs
+  one `#[cfg(test)] pub(crate) fn CdcLog::test_poison_inner() -> !`, documented in the same style
+  as the existing `test_fail_next_manifest_write`.
+Both DB tests assert the reopen heals and the rows survive.
+
+**Red-pre-fix evidence (reverted, failure observed, restored) — strongest of any batch**
+| Reverted hunk | Observed pre-fix |
+| :-- | :-- |
+| Part 1 check → `debug_assert!`, **release build** | `reserve_and_publish_system_commit_ts` returned **`Ok(2)`** silently and set `published_commit_ts = 2` with user slot 1 still in flight; the in-flight commit's `publish_commit` then panicked `commit slots must resolve in timestamp order`. New test failed in release with `expected a checked refusal, got Ok(2)` |
+| `lock_inner` → `inner.lock().unwrap()` | F-036 test → **SIGABRT**: `panic in a destructor during cleanup / thread caused non-unwinding panic. aborting.` — `Database::drop` panicking while already unwinding, exactly F-036's described harm |
+| Part 3 `catch_unwind` removed | Part 3 test → **SIGABRT**, same signature: the Stage 3 panic poisons the sequencer as `finish_ok` unwinds, then `CommitSlotGuard::drop` → `finish_err` panics on the poisoned lock inside `Drop` |
+
+Not reverted, and **not** claimed as red: the Part 2 clamp and the condvar-wait poison tolerance
+are defense-in-depth whose trigger Parts 1 and 3 make unreachable.
+
+**Note on the clippy baseline:** `type_complexity` is ×2, not ×1 — the second is
+`tests/cdc_tests.rs:1399`, confirmed unmodified from `HEAD` by `git diff`. A pre-existing
+undercount in §1's baseline list, not a new warning. §1 is left as originally measured; the
+accepted set used by the gates now includes it.
+
+**B14 verification gate (read-only `haiku` agent, integrated tree)**
+
+| Command | Exit | Result |
+| :-- | :-- | :-- |
+| `cargo build --locked --all-targets` | 0 | PASS, **0 warnings** |
+| `cargo clippy --locked --all-targets` | 0 | 11 locations, all accepted; **none** in the 3 touched files |
+| `cargo test --locked --lib` | 0 | 323 / 0 |
+| `cargo test --locked --release --lib` | 0 | **323 / 0** |
+| `cargo test --locked --test cdc_tests` | 0 | 23 / 0 |
+| `cargo test --locked --test recovery_tests` | 0 | 18 / 0 |
+| `cargo test --locked --test group_commit_tests` | 0 | 9 / 0 |
+| `cargo test --locked --test mvcc_tests` | 0 | 5 / 0 |
+| `cargo test --locked --all-targets` | 0 | **529 passed / 0 failed**, 23/23 binaries |
+| `cargo fmt --all -- --check` | — | **117** = baseline exactly |
+| `cargo test --locked --release --test concurrency_tests` | 0 | 8 / 0 |
+| `cargo test --locked --release --test cdc_tests` | 0 | 23 / 0 |
+| 4 named panic/precondition tests × **both** profiles | 0 | 8/8 PASS |
+| `git status --short` | 0 | exactly the 10 expected modified files, no strays |
+
+**No SIGABRT, "panic in a destructor" or "non-unwinding panic" anywhere in the gate run** — the
+specific signal that matters for this batch.
+
+### B15 — Misc correctness/consistency — **VERIFIED** (F-030, F-033, F-034, F-035, F-040, F-041, F-042)
+
+**Resume note.** This batch was found **already implemented in the working tree** at the start of
+this session: a previous session had completed the implementation but was cut off before it could
+checkpoint §5/§6 or run the gate. The orchestrator therefore re-reviewed the entire scoped diff
+from scratch, found and fixed the integration defects below, and ran the gate itself.
+
+- **Changed by the batch:** `src/sql/opt/stats.rs`, `src/sql/ir/mod.rs` (F-030);
+  `src/cdc/manifest.rs`, `src/wal/recovery.rs`, `src/wal/record.rs` (F-033);
+  `src/cdc/segment.rs`, `src/cdc/log.rs` (F-034); `src/db.rs`, `src/mvcc/txn.rs`,
+  `src/btree/mod.rs` (F-035); `src/sql/binder.rs`, `tests/sql_tests.rs` (F-040);
+  `src/wal/manager.rs` (F-041); `src/page/pax_leaf.rs`, `tests/pax_page_tests.rs` (F-042).
+
+- **F-030 — over-trigger fixed, marker deliberately *not* wired.** `compute_meta` now computes a
+  `consumed_cols` set (the graph's `output_cols`, the root's output schema, and every `ColId` any
+  node mentions in an expression or structural key via the **pre-existing** `pub(crate)`
+  `lower::collect_subtree_col_refs`) and marks a scan `BatchOnly` only when a `TableColRef::RowId`
+  entry's `ColId` is actually in it. A `Scan`'s `cols` list merely *declares* readable columns,
+  which is why `lower_relation`'s unconditional `_row_id` append used to mark **every** base scan
+  `BatchOnly` with the optimizer off, after which `merge_compat` poisoned the whole tree.
+  The audit's other half ("no code reads `dbsp_compat`") was answered by **documenting** rather
+  than wiring: the gate that actually refuses an unmaintainable materialized view lives one level
+  up in `sql::views::create_dbsp_materialized_view` and works on **HIR**, which never builds a
+  `PlanGraph`. Wiring `BatchOnly` into view registration would have been a new, redundant,
+  untested rejection path in a subsystem the audit itself flagged as unaudited (§7 of the report:
+  `src/sql/views.rs` read only as a caller). `DbspCompat` and `PlanMeta::dbsp_compat` now carry
+  doc comments stating they are advisory, have no reader, gate nothing, and must not be used to
+  justify relaxing an HIR check.
+- **F-033 — real offsets.** `CdcManifest::decode`'s `corrupt` closure takes the remaining slice as
+  a **parameter** (`corrupt(at, reason)`) so `bytes.len() - at.len()` is evaluated live; the
+  convention (pass `cur` after a failed read, pass a saved slice when validating an
+  already-consumed field) is documented at the closure. Recovery's two `CorruptWal` sites needed a
+  byte position that did not exist in the data model, so `WalFrame` gained a `byte_offset` field
+  that `decode_wal_frame` already knew — a **public struct change**, and the reason `src/wal/record.rs`
+  is in this batch.
+- **F-034 — one real defect, three documented deviations.** `parse_segment_filename` now requires
+  exactly 16 ASCII digits, so `seg_+000000000000001.clog` (which `u64::from_str` accepted) can no
+  longer alias a `seg_id` the directory already owns and make the orphan sweep and GC disagree.
+  The three cosmetic deviations are **documented where the code lives, and the plan text is left
+  alone** (same precedent as B1's `specs/` decision — remediation does not silently rewrite a
+  requirements document): the 16-digit filename and 36-byte footer are already correct and
+  self-consistent in `src/cdc/segment.rs`'s module header and `docs/STORAGE_FORMAT.md` §8.1 (the
+  plan's own footer field list sums to 36, so the plan is arithmetically wrong), and `plan_gc`
+  gained a doc paragraph explaining why `min_available_commit_ts` advances to
+  `removed.max_commit_ts + 1` rather than the plan's `next_oldest.min_commit_ts`: the two agree on
+  contiguous history, but across a gap (e.g. after B4's truncated-tail reconciliation) the plan's
+  form would claim the log can serve timestamps that are gone. **Owner follow-up: three lines of
+  `phase4a_plan.md` are stale.** — **applied 2026-12-09:** the plan now documents the 16-digit
+  filename, the 36-byte footer, and the `max(min_available_commit_ts, removed.max_commit_ts + 1)`
+  floor (as a rule covering *both* GC phases, which the plan previously attached only to the
+  `max_retention_bytes` phase).
+- **F-035 — the proof obligation restored.** `row_has_live_key`'s safety argument no longer rests
+  on the deleted `add_weight`; it now enumerates the three paths that really mutate leaf slots
+  without `index_maintenance_lock` (`delete_row` → `mark_deleted`, `undo_row` →
+  `clear_slot`/`clear_xmax`, `vacuum_table` and `insert`'s inline reclamation → the same two
+  primitives) and states for each why it can only *remove* prefixes. `db.rs` now says
+  "See `Self::insert`" and `txn.rs` "time-travel reads, view Z-set seeding and index backfill".
+- **F-040 — reserved at introduction only.** `RESERVED_COLUMN_NAMES = ["_row_id", "_weight"]` is
+  consulted by `bind_column_def` (so `CREATE TABLE` and `ALTER TABLE ADD COLUMN` both refuse).
+  The sites that *resolve* an identifier against an existing schema (`CREATE INDEX`, `INSERT`
+  target list, `UPDATE`/`ON CONFLICT DO UPDATE` targets) deliberately keep testing `_row_id`
+  alone: `_weight` names nothing there, so they must keep falling through to "unknown column"
+  rather than claiming it is a system column. The regression test asserts both halves — the DDL
+  refusals **and** that `SELECT _weight` is still an unknown-column error (reserving the name must
+  not resurrect the removed virtual column).
+- **F-041 — no dishonest LSN.** `buffer_records` rejects an empty batch with `Error::Unsupported`
+  instead of `Ok((Lsn::ZERO, None))`. `Lsn::ZERO` is a real, reachable LSN, so the old return made
+  a caller's `flush_up_to` believe it had achieved durability for records never appended. Reused
+  `Error::Unsupported` (B14's precedent) rather than widening the public enum: this is a caller
+  bug, not a condition anything branches on. Both live call sites (`db.rs:1394`, `db.rs:1699`) pass
+  fixed 2-element arrays, so nothing legitimate regresses.
+- **F-042 — the schema-dependent half of page validation.** `PaxLeafRef::new` is schema-free, so
+  the strongest extent statement it can make is "aligned, strictly ascending, at least one packed
+  `Bool` array wide, ending at or before `heap_lower`" — which is why a crafted `value_offset`
+  could leave an `Int64`/`Float64`/`VarSlot` column's `slot_capacity * {8,16}` bytes running past
+  its extent and trip `aligned_slice`'s `assert!` **on the WAL redo path**, where `CorruptPage` is
+  required. Added: `col_value_extent`, `checked_col_start`, `validate_for_schema`, and
+  `try_col_slice` / `try_bool_col_bitmap` / `try_var_slots`. `read_value` uses the checked
+  accessors throughout; `to_arrow_record_batch`, `build_compacted`, `split`, `insert_row_at_slot`,
+  `update_in_place` and `clear_slot` call `validate_for_schema` once up front (they then fill
+  pages through infallible accessors, and `Buffer::slice_with_length` panics too).
+  `clear_slot` and `vacuum_dead_slots` therefore became fallible — propagated at all four callers
+  in `src/btree/mod.rs` and the `ClearSlot` redo arm in `src/wal/recovery.rs`.
+
+- **Integration defects found and fixed by the orchestrator:**
+  1. **Four mangled message strings.** `src/page/pax_leaf.rs` (`checked_col_start`),
+     `src/wal/recovery.rs` (**both** new `CorruptWal` reasons) and `tests/cdc_tests.rs:2265`
+     (a B12-era assertion) each contained a long run of literal spaces where a `\` line
+     continuation belonged — i.e. operator-facing corruption messages reading
+     `"... column directory                  extent [..]"`. All four rewritten with proper
+     continuations. (Incidentally removed 2 pre-existing `fmt` diff locations in `recovery.rs`.)
+  2. **F-034's `plan_gc` deviation was undocumented** — the batch fixed the parse defect but left
+     the `min_available_commit_ts` choice unexplained, which is the half of F-034 that is actually
+     a *requirement* deviation. Doc paragraph added (above).
+  3. **A 7-location `cargo fmt` regression.** The new `tests/pax_page_tests.rs` tests introduced
+     7 new `Diff in` locations (122 vs the 117 baseline). Fixed by running `rustfmt` on a copy and
+     applying **only** the hunks inside the newly added region (line >= 462), keeping formatting
+     changes scoped to the patch per `AGENTS.md`. `git diff --stat` confirms the file is still
+     **225 insertions / 0 deletions**, i.e. no pre-existing line was reformatted.
+
+- **Regression tests added** (7; all pass, and each targets the specific defect):
+  `sql::opt::stats::tests::only_a_genuinely_consumed_row_id_marks_a_scan_batch_only` (asserts the
+  bug's premise — `_row_id` is still *declared* on the unpruned scan — then that 3 queries that
+  do not consume it stay `Linear` and 4 that do (project / filter / group / order) are
+  `BatchOnly` at both the scan **and** the root);
+  `cdc::manifest::tests::decode_reports_the_real_byte_offset_of_the_corruption` (6 crafted
+  corruptions, every expected offset derived by hand from the documented layout and pinned by a
+  length assertion, including the two cases where `offset: 0` is *correct*);
+  `cdc::segment::tests::parse_segment_filename_accepts_only_sixteen_ascii_digits` (3 signed forms,
+  5 wrong lengths, 5 non-digit forms incl. `U+0661`, 4 wrong prefixes/suffixes);
+  `wal::manager::tests::empty_batch_append_is_rejected_and_consumes_no_lsn` (both entry points;
+  asserts `next_lsn`, `pending`, `pending_commits` and `records_appended` are all untouched and
+  that the next real append takes the LSN the rejection did not consume);
+  `tests/sql_tests.rs::weight_is_a_reserved_column_name_but_not_a_virtual_column`;
+  `tests/pax_page_tests.rs::undersized_column_extents_report_corrupt_page_instead_of_panicking`
+  (two crafted pages — an `f64` column shifted 16 bytes forward, and a varlen column pointed at
+  `page_size - bitmap_stride` with an emptied heap — each driven through **all eight**
+  schema-aware entry points and required to report `CorruptPage`, after asserting `PaxLeafRef::new`
+  still *accepts* them, which is the whole point);
+  `tests/pax_page_tests.rs::overlapping_column_arrays_are_rejected_without_a_schema` (pins the
+  schema-free ascending-offset precondition the new `end - start` capacity arithmetic rests on).
+
+- **Evidence on the integrated tree (read-only `haiku` gate, after the three orchestrator fixes):**
+
+| Command | Exit | Result |
+| :-- | :-- | :-- |
+| `cargo build --locked --all-targets` | 0 | PASS, **0 warnings** |
+| `cargo clippy --locked --all-targets` | 0 | 20 warnings at 11 locations, **exactly** the accepted pre-existing set (`manual_is_multiple_of`, `type_complexity`, `map_entry`, `let_and_return`, `manual_range_contains`, `needless_range_loop`) |
+| `cargo test --locked --lib` | 0 | 327 / 0 |
+| `cargo test --locked --test pax_page_tests` | 0 | 8 / 0 |
+| `cargo test --locked --test sql_tests` | 0 | 8 / 0 |
+| `cargo test --locked --test recovery_tests` | 0 | 18 / 0 |
+| `cargo test --locked --test cdc_tests` | 0 | 23 / 0 |
+| `cargo test --locked --all-targets` | 0 | **536 passed / 0 failed**, 23/23 binaries (529 + 7 new) |
+| `cargo test --locked --release --test concurrency_tests` | 0 | 8 / 0 |
+| `cargo fmt --all -- --check` | — | **115** `Diff in` locations — *below* the 117 baseline, and no new location in any file |
+| `git status --short` | — | exactly the 21 expected files, no strays |
+
+- **Plan deviations to record in the final report:**
+  1. `WalFrame` gains a public `byte_offset: u64` field (exhaustive external constructors break).
+  2. `PaxLeafMut::clear_slot` → `Result<()>` and `vacuum_dead_slots` → `Result<usize>`; new public
+     `PaxLeafRef::{col_value_extent, validate_for_schema, try_col_slice, try_bool_col_bitmap,
+     try_var_slots}`.
+  3. `WalManager::append_batch` / `append_batch_buffered` now **error** on an empty slice.
+  4. `_weight` is a reserved column name again — a `CREATE TABLE` that previously succeeded now
+     fails. Release-note surface.
+  5. `DbspCompat::BatchOnly` remains advisory by design; the decision and its reasoning are
+     documented in `src/sql/ir/mod.rs` so a future reader cannot mistake it for a gate.
+  6. **Owner follow-up:** `plans/vectorized_optimizer_dbsp_spine/phase4a_plan.md` has three stale
+     statements (10-digit segment filenames, 32-byte footer, `next_oldest.min_commit_ts`).
+
+### B16 — Test coverage restoration — **VERIFIED** (F-023, F-024, F-029, F-037)
+
+#### F-023 — crash-matrix test repair — **VERIFIED**
+
+- **Changed:** `tests/recovery_tests.rs` only (320 insertions / 156 deletions).
+- **(a) not acted on.** Re-confirmed INVALID per §2: the plan's own C4 (`phase4a_plan.md:356`) is
+  post-checkpoint stream continuity, which the existing test already did. That coverage is
+  preserved verbatim in the new `cdc_crash_c4_*` test. No `checkpoint()` abort hook was added —
+  inventing a stricter C4 than the plan specifies would have been a silent requirement change.
+- **(c) split.** The monolithic `cdc_crash_recovery_matrix_c1_through_c6` became five named
+  `#[test]`s, each with a doc comment naming its crash case and the property it proves:
+  `cdc_crash_c1_delta_chunk_without_commit_marker_is_discarded`,
+  `cdc_crash_c1_aborted_delta_chunk_is_discarded_and_later_commit_survives`,
+  `cdc_crash_c2_c3_c5_torn_clog_tail_and_manifest_tmp_are_repaired`,
+  `cdc_crash_c4_checkpoint_keeps_the_stream_seamless_across_wal_truncation`,
+  `cdc_crash_c6_ddl_stream_is_reconstructed_from_the_wal`. C2/C3/C5 stay in one test because they
+  share one fixture (tearing the active segment is what *forces* the WAL re-projection C3 asserts,
+  and the stray `.tmp` must be swept by that same `open`). The shared `DbConfig` is now
+  `cdc_crash_matrix_config()`. **Every original assertion is carried over unchanged** —
+  orchestrator verified this line by line against the pre-split body.
+- **(b) C1 is no longer half a test.** Two defects fixed: (i) the planted payload was
+  `vec![1, 2, 3, 4]`, so a projection attempt would have failed on *decode*, not on commit status —
+  the test could not tell the two apart. New helper `production_delta_chunk_payload` lifts the real
+  payload that `prepare_commit_deltas`/`encode_cdc_entry` wrote into `wal.log` (via
+  `WalManager::inspect_file`) and **asserts it decodes as exactly one `CdcEntry::ZSetDelta`**
+  before planting it. (ii) The explicitly-**aborted** half was missing: the new test plants a valid
+  chunk for `TxnId(999)`, appends `WalRecord::TxnAbort`, reopens, then makes a *real* later commit,
+  and asserts the exact sequence `[ts1, ts2]` plus that no surviving batch is attributed to
+  `TxnId(999)`. The no-marker half is kept as its own test.
+- **(d) the tear is now proven, not assumed.** Before `Database::open` runs, the C2/C3/C5 test
+  asserts the file shrank by exactly 5 bytes, then walks the segment with
+  `SegmentReader::open(.., torn_len)` and asserts `ts2` is **absent**, the last intact frame is
+  `ts1`, and the following read returns `Err`. Two independent layers.
+- **Meaningfulness checks (reverted after each):** replacing `TxnAbort` with a `TxnCommit` →
+  `left: [2, 3, 4] / right: [2, 4]` (the smuggled frame is caught); forcing the payload back to
+  `vec![1,2,3,4]` → both C1 tests fail inside the helper with
+  `InvalidSchema("CDC frame entry count 1 exceeds the 4 bytes available")` (the decodability
+  assertion bites); `set_len(orig_len)` instead of `orig_len - 5` → fails the byte pin, and with
+  that pin also removed, still fails the frame-level pin
+  (`ts2=3 must have been torn out of the segment, found [1, 2, 3]`).
+- **Gate (read-only `haiku`):** `cargo build --locked --all-targets` 0 / **0 warnings**;
+  `cargo test --locked --test recovery_tests` **22 / 0** (was 18 — one test became five);
+  `cargo test --locked --test cdc_tests` **23 / 0**; clippy has **no** warning pointing into
+  `tests/recovery_tests.rs`; `cargo fmt --all -- --check` **115** with the file's 6 locations all
+  pre-existing (lines 62-158, far above the rewritten block at 1288+); `git status --short` exactly
+  the 22 expected files, no strays.
+
+#### F-029 + F-037 — CDC test-assertion strength — **VERIFIED**
+
+Grouped: one shared root cause (the plan's R46b bullets were asserted indirectly or not at all) and
+one file. **No `src/` change was needed** — the brief required the implementer to stop and report
+rather than edit production code, and it did not have to.
+
+- **Changed:** `tests/cdc_tests.rs` only.
+- **F-029(a) — direct signs.** `pure_zset_semantics_...` previously leaned entirely on the global
+  `recon == snapshot` identity, which cannot localise a sign error. Now every Txn-1 INSERT is
+  asserted at exactly **+1** (all four `t1` rows and the `t2` row), the UPDATE is asserted as the
+  old tuple at **-1** *and* the new tuple at **+1** in the **same** frame, and both DELETEs at
+  exactly **-1**. Expected keys are built with the pre-existing public `types::values_to_tuple`,
+  not by re-running the consolidation path under test.
+- **F-029(b) — the real float semantics, asserted.** The implementer checked the code rather than
+  the audit's assumption: `OrdValue` orders `Float64` by IEEE-754 `total_cmp` (`src/types.rs:595`),
+  so `-0.0 < +0.0` and the two are **distinct** Z-set keys. That is now asserted explicitly (both
+  at +1, `txn1_t1.len() == 4`, and the UPDATE's `-1` landing on the `-0.0` key while the `+0.0`
+  row stays at 0) instead of being left ambiguous. New test
+  `same_transaction_nan_rows_fold_to_one_key_at_weight_two` inserts a bit-identical NaN row twice
+  in one transaction (plus a `+0.0` row so the row count cannot pass degenerately) and asserts the
+  frame emits **2** rows, the NaN key folds to weight **+2**, and the delta equals the MVCC
+  snapshot Z-set.
+- **F-029(c) — the dependency made explicit.** Both multi-table frames now assert
+  `entries.len() == 2` and `table_id`s exactly `[t1, t2]` plus `t1 < t2`, matching
+  `prepare_commit_deltas`' `table_ids.sort_unstable()`. The pre-existing `entries[0] == t1`
+  assertions silently rode on that order; they no longer do.
+- **F-029(d) — deterministic and provably non-vacuous.** The 5 ms `sleep` is gone. Two
+  `std::sync::Barrier`s: `pre_gate` releases the main thread only once **all four** writers have
+  committed their first transaction (so the snapshot is genuinely mid-flight), and the writers then
+  park on `post_gate` until the aligned slot exists, so each writer's remaining `STEPS - 1` commits
+  must arrive through the **tail**. Writers block *between* transactions, so none is in flight
+  across `create_cdc_slot_with_snapshot` (which would be a different property — F-004's, already
+  covered by `slot_creation_under_live_commits_stays_gap_free_...`). Added
+  `tailed_deltas >= WRITERS * (STEPS - 1)` (= 136; ~136 observed) and
+  `assert_ne!(snapshot_only, final_state)`, so the gap-free identity can no longer pass when the
+  tail contributed nothing.
+- **F-037(1) — slot durability actually tested.** `a_durable_slot_and_its_ack_survive_a_reopen`:
+  durable slot, 6 commits, ack at the 3rd, drop, reopen — asserts slot count, name,
+  `acked_commit_ts` and `table_filter` all survive, that `open_cdc_slot` resumes at exactly
+  `acked_commit_ts + 1` (both the `commit_ts` list and the Z-set), and that a *post-reopen* ack is
+  itself durable across a **second** reopen. The misleading "verify persistence across reopen"
+  comment in the GC test was corrected to say what that test really checks and to point here.
+- **F-037(2) — the two slot-name errors.** `CdcSlotNotFound` asserted for `open_cdc_slot`,
+  `ack_cdc_slot` and `drop_cdc_slot` on a missing name; `CdcSlotAlreadyExists` for
+  `create_cdc_slot` (twice, including a different `from_commit_ts`) and
+  `create_cdc_slot_with_snapshot`; plus that a rejected re-creation left the original slot's
+  watermark and filter untouched, and that `drop_cdc_slot` frees the name and is **not** idempotent.
+- **F-037(3) — every `validate()` branch.** All **7** `InvalidConfig` branches asserted by message
+  (orchestrator independently confirmed `src/cdc/mod.rs`'s `validate()` has exactly 7), plus
+  default-is-ok, exact boundaries accepted (no off-by-one), and `Database::open` enforcing it.
+- **F-037(4) — dead code removed.** `writers_done` was written and never loaded; removed. The
+  barrier gate carries the intent. (`AtomicBool`/`Ordering` imports stay — two other tests use them.)
+- **F-037(5) — DEVIATION from the audit's prescribed fix, and it is the right call.** The audit asked
+  for a bounded `next_batch_blocking(Some(30s))`. That is **impossible as specified**: timeout
+  expiry and `Database`-drop close both return `Ok(None)` (`src/cdc/reader.rs:124-146`), so
+  `assert!(result.is_some())` could never hold, and introducing a timeout would *destroy* the
+  drop-wakeup property the test exists to prove. The unbounded wait therefore stays inside the
+  reader — it **is** the property — and the bound moved to the test's side of the handshake: the
+  result travels over an `mpsc` channel and the main thread does
+  `recv_timeout(30s).expect("Database::drop must wake ...")`, keeping the original `is_none()`
+  assertion. A lost wakeup now fails in 30 s with a clear message instead of deadlocking `join()`
+  for the lifetime of the CI job, which is exactly the harm F-037(5) named.
+- **Meaningfulness checks: 11 local mutations, each reverted.** 10 failed immediately as intended
+  (insert `+1 -> -1`; delete `-1 -> +1`; `len() 4 -> 3` for `+-0.0` distinctness;
+  `[t1,t2] -> [t2,t1]`; tail bound raised past the real count — which incidentally measured ~136
+  genuine tailed deltas; `assert_ne! -> assert_eq!` on snapshot-vs-final; NaN weight `2 -> 1`;
+  reopened `acked_commit_ts + 1`; `CdcSlotNotFound -> CdcSlotAlreadyExists`; a `validate` needle).
+  The 11th (recv timeout `30s -> 1ns`) still passed because the wakeup had already been delivered,
+  so the implementer re-checked it properly by **simulating a lost wakeup** in the tailer thread:
+  the test then failed at 30.1 s with
+  `Database::drop must wake the unbounded next_batch_blocking(None) tailer: Timeout` instead of
+  hanging. That is the F-037(5) property, demonstrated.
+- **Gate (read-only `haiku`):** build 0 / **0 warnings**; `cargo test --locked --test cdc_tests`
+  **27 / 0** on two separate debug runs **and** in release (these tests are concurrent, so the
+  repeat runs are the flake check); `recovery_tests` **22 / 0**; `cargo test --locked
+  --all-targets` **544 passed / 0 failed** across 23 binaries (536 + 4 new cdc + 4 new recovery);
+  `cargo test --locked --release --test concurrency_tests` **8 / 0**; `cargo fmt --all -- --check`
+  **115** with **no** location in `tests/cdc_tests.rs`; clippy's only mention of the file is the
+  pre-existing `type_complexity` on the untouched `cdc_history_fixture` helper (already recorded in
+  §6/B14's clippy-baseline note); `git status --short` exactly the 22 expected files.
+
+#### F-024 — the four coverages the cutover deleted — **VERIFIED**
+
+- **Changed:** `tests/dbsp_tests.rs` (+394), `src/dbsp/operator.rs` (+167, a new `#[cfg(test)]
+  mod tests`), `src/dbsp/view.rs` (+71, likewise). **643 insertions / 0 deletions** — orchestrator
+  confirmed nothing existing was touched, and no production item was made `pub`/`pub(crate)` to
+  enable a test: both new modules reach the state they need through same-module private access,
+  following the inline-test idiom already used in `src/cdc/log.rs` and `src/wal/manager.rs`.
+- **Coverage 1 — `last_delta` on all three view types** (`tests/dbsp_tests.rs`). The repo had
+  **zero** references to `last_delta` anywhere; these were the deleted tests' only subject.
+  Restored with plain `insert`/`delete`/`update` against a real `Database` + registered view, and
+  asserted as **exact `ZSet` equality** at every step rather than membership:
+  `distinct_view_last_delta_reports_per_step_membership_transitions` (only the 0<->non-0 crossing
+  is published: `+1` on first insert, **empty** on 1->2 and 2->1, `-1` on 1->0, and
+  `{old: -1, new: +1}` for a projection-key-changing update),
+  `group_by_view_last_delta_retracts_superseded_aggregate_rows` (`(-1, old_aggs) + (+1, new_aggs)`
+  per touched group; a bare `-1` when a group empties; old-group-retracted / new-group-added on a
+  group-key update), `join_view_last_delta_retracts_joined_rows_per_step` (+-1 per joined product,
+  every product of an updated left row retracted and the new ones added in one step, and the
+  bilinear `dA |><| dB` term exercised via a two-table transaction).
+- **Coverage 2 — both adjacent join overflow guards** (`src/dbsp/view.rs`). No branch was left
+  uncovered and **nothing was deleted**. `join_checked_delta_rejects_a_step_weight_outside_i64`
+  drives `i64::MAX x 2` into the `i64::try_from` guard (`"join output delta weight overflow"`);
+  `join_checked_delta_rejects_a_materialized_weight_outside_i64` seeds a materialized weight at
+  `i64::MAX` so a perfectly representable `+1` delta trips the `checked_add` guard
+  (`"join output weight overflow"`). Each also asserts the **one-below-the-ceiling neighbour
+  succeeds**, so neither guard can be blanket-failing.
+- **Coverage 3 — the AVG `> i128` f64 fallback** (`src/dbsp/operator.rs`). Asserts the fallback
+  produces the **right number**, not merely that it does not panic: exact `assert_eq!` for
+  `2^130 / 2^10 == 2^120` and for a negative numerator with a float term folded in (`-2^129`);
+  1e-15 relative tolerance for the non-power-of-two `3 * i128::MAX / 7`; and one case reached
+  through `apply` (an `Int64` row at weight `i128::MAX`) asserting `avg == 4.0` exactly. Every case
+  first asserts `int_sum.to_i128().is_none()` so the test cannot silently drift onto the in-range
+  path, and `avg_in_i128_range_does_not_use_the_decimal_fallback` pins the other side.
+- **Coverage 4 — `"COUNT overflow"`** (`src/dbsp/operator.rs`). All four overflow variants
+  (`Count` / `CountNonNull`, both signs) return `Error::SqlExec("COUNT overflow")`, with both `i64`
+  boundaries still representable (no off-by-one). Plus
+  `group_by_rejects_a_count_step_that_would_overflow_i64`, which restores the **intent** of the
+  deleted 2-case loop: `IncrementalGroupBy::try_step` rejects during `prepare_step` **without
+  mutating published state** — the mechanism the pre-WAL rejection depends on — and a retraction
+  back under the ceiling then applies cleanly.
+- **Three places the code's real semantics differed from the brief's assumption** (found by
+  probing the implementation first, and asserted as they actually are):
+  1. `DistinctView::apply_prepared` **early-returns on an empty delta**, so a commit whose
+     projected delta cancels to zero is not a step at all: `steps()` does not advance and the
+     *previous* step's `last_delta` stays published. Asserted directly.
+  2. `JoinView` *does* apply a step with an empty delta (unmatched insert, or a left update with no
+     surviving match): `steps()` advances while `last_delta()` is empty. Also asserted.
+  3. A `GroupByView` delete that leaves the group alive emits `{old: -1, new: +1}` — the retraction
+     is of the superseded *aggregate row*, so the Z-set key is `(group_key, agg_values)`, not a key.
+  Per-step (non-cumulative) semantics are pinned explicitly: untouched keys must have weight `0` in
+  `last_delta()` while still being present in `snapshot()`, with `steps()` monotonicity checked at
+  every point.
+- **Meaningfulness checks: 12 perturbations in two rounds, all restored.** Round 1 flipped the
+  retraction sign in each of the three integration tests, swapped the join expectation to its
+  *adjacent sibling* error string, swapped `"COUNT overflow"` for `"SUM(INT64) overflow"`, and moved
+  the AVG expectation `2^120 -> 2^121` — exactly the 6 intended tests failed. The join swap is the
+  important one: it proves the two adjacent branches at `view.rs:490-500` are genuinely
+  distinguished rather than collapsing onto one message. Round 2 perturbed the assertions round 1
+  did not reach (the per-step "untouched key is 0" checks in all three integration tests, a
+  `"COUNT  overflow"` typo, the AVG divisor `7.0 -> 7.5`, and a seeded group-by weight `1 -> -1`) —
+  again exactly the 6 remaining tests failed. **Every new assertion is load-bearing.**
+- **Gate (read-only `haiku`, plus the orchestrator's own fmt-scoping check):** build 0 /
+  **0 warnings**; `cargo test --locked --lib` **335 / 0** in debug **and** release; `dbsp_tests`
+  **8 / 0**; `group_commit_tests` **9 / 0**; `hint_sweeper_tests` **11 / 0**;
+  `cargo test --locked --all-targets` **555 passed / 0 failed** across 23 binaries (544 + 11 new);
+  release `concurrency_tests` **8 / 0**; clippy has **no** warning in `src/dbsp/view.rs`,
+  `src/dbsp/operator.rs` or `tests/dbsp_tests.rs`; `cargo fmt --all -- --check` **115**, and the
+  orchestrator independently confirmed by correlating every `Diff in` location against
+  `git diff -U0`'s added-line set that **no** location falls in new code (`tests/dbsp_tests.rs`'s 8
+  locations are all at lines 65-268, far above the new tests).
+
+**B16 is complete: F-023, F-024, F-029 and F-037 are all VERIFIED.**
+
+### B17 — Docs and CLI verification — **VERIFIED** (F-025, F-031)
+
+#### F-031 — `pax-inspect` can now detect a CDC defect — **VERIFIED**
+
+- **Changed:** `src/bin/pax-inspect.rs` (+318), `tests/recovery_tests.rs` (+78, one new test).
+- **Half A (R25).** `cmd_summary` now prints `Next View Id` and `CDC Flushed TS`, in the existing
+  17-column label style, between `Next Commit TS` and `Tables`. Both come from the `MetaPageData`
+  the function already had; nothing else on disk reveals them, which is the point — an operator
+  diagnosing a stalled view or CDC consumer had no other source.
+- **Half B (R46c).** New step 6, `verify_cdc_log(db_dir)`. It decodes `cdc/manifest.current` with
+  `std::fs::read` + `CdcManifest::decode` and **deliberately does not call `CdcLog::open` or
+  `load_manifest`**: both of those *recover* (adopt a `manifest.<seq>.tmp`, truncate torn tails,
+  rewrite the manifest), and an operator inspecting a directory after a crash must be handed a
+  report, not a repair. Verified per segment: file length against `byte_len` (exact for sealed) /
+  `>= data_end_offset` for the active one; then `SegmentReader` walks and CRC-verifies **every**
+  frame, asserting strict `commit_ts` ascent, each frame inside `[min_commit_ts, max_commit_ts]`,
+  `first == min`, `last == max`, and the frame tally equal to `frame_count`. Manifest-level:
+  strictly ascending `seg_id`, non-overlapping ascending `commit_ts` ranges (frame-bearing segments
+  only, matching `CdcLog::open`), `next_seg_id` above every present `seg_id`, and
+  `min_available_commit_ts` not above the oldest retained frame.
+- **The `[WARN]`-vs-fail split is the design decision worth recording.** Five states a crash
+  legitimately leaves behind are warnings, matching how step 4 already treats a corrupt WAL tail:
+  an unreferenced `.clog`, a *missing* referenced segment (B4 drops it and its successors as a
+  truncated tail), bytes past an active segment's `data_end_offset` (appended but not yet
+  manifested, or a seal interrupted before the manifest write), a `flushed_commit_ts` above the
+  newest on-disk frame (B4 reconciles it down and refills from `wal.log`), and a slot whose history
+  retention GC has already evicted. Everything else — a failed CRC32C, a file shorter than the
+  manifest claims, a broken ordering invariant — is a defect no crash sequence produces, and fails.
+  A missing or empty `cdc/` prints `[OK] No CDC log present (...), skipped.` so
+  `run_pax_inspect_verify` keeps passing on fixtures that wiped it.
+- **Private API, visibility left alone:** `cdc::segment::verify_sealed_trailer` is private. It was
+  **not** made public. Its footer-vs-tally cross-check is reconstructed from the frame walk
+  instead, and `SegmentReader::open(.., sealed = true, ..)` still covers footer magic, footer
+  CRC32C, `index_offset` bounds and sparse-index magic/length — and because a sealed reader derives
+  its data end from the footer's `index_offset`, a matching frame tally also proves footer and
+  manifest agree on where frame data ends.
+- **Detection proven manually** (temp dirs since removed): pristine copy `exit 0` with
+  `[OK] CDC log verified (1/1 manifest segment(s) read, 4 frames, all CRC32C valid, 0 slot(s))`;
+  one flipped payload byte → `exit 1`, `frame CRC32C mismatch (expected 0x2bf841ef, got
+  0xd4f841ef)`; one flipped byte in `manifest.current` → `exit 1`, `manifest CRC32C mismatch`;
+  a segment truncated 345 → 300 bytes → `exit 101`,
+  `shorter than the manifest's data_end_offset 345: durably recorded frames are gone`. Also
+  exercised: `cdc/` deleted and `cdc/` empty (both skip and PASS), and a stray
+  `seg_0000000000000007.clog` (`[WARN]` only, still PASS).
+- **Regression test:** `pax_inspect_verify_rejects_a_cdc_segment_with_a_corrupt_frame` — asserts the
+  pristine fixture passes first (so the negative case proves something), flips the first payload
+  byte (the case *only* a CRC can catch: length, manifest and every structural offset still agree),
+  requires a non-zero exit naming `CRC32C mismatch`, and then asserts the segment bytes are
+  **byte-identical afterwards**, pinning the read-only contract.
+- **Gate (read-only `haiku`; test total re-counted by the orchestrator):** build 0 / **0 warnings**;
+  `recovery_tests` **23 / 0**; `cargo test --locked --all-targets` **556 passed / 0 failed** across
+  23 binaries (555 + 1 new); release `concurrency_tests` **8 / 0**; `cargo fmt --all -- --check`
+  **115** with `src/bin/pax-inspect.rs` still at exactly its 13 pre-existing locations; clippy's
+  only two hits in the file are the pre-existing `needless_range_loop` pair (verified by reading
+  the lint kind, not just the line numbers).
+
+#### F-025 — documentation brought back in line with the code — **VERIFIED**
+
+- **Changed:** `docs/STORAGE_FORMAT.md` (+59/-6), `docs/ARCHITECTURE.md` (+13/-9),
+  `docs/IMPLEMENTATION_PLAN.md` (+28/-8), new `tests/docs_tests.rs`. **No `src/` file touched**;
+  `plans/` and `specs/` deliberately untouched (requirements documents).
+- **Part 1 — the four mismatches, each re-verified at source:**
+  1. `ViewCatalogEntry`: the doc said `definition_sql` / `checkpoint_commit_ts`; the code
+     (`src/page/meta.rs:192-211`) has **`sql_definition`** / **`created_at_commit_ts`**, the latter
+     being the view's *creation* `commit_ts`. Both corrected, with a note that view **progress**
+     lives in `cdc/manifest.current`, not in the catalog — the misleading half of the old name.
+  2. Same entry: the real field is **`source_table_ids`** and `encode` writes a `u32` **count
+     prefix**; documented as `source_table_count: u32` + that many `table_id: u32`, plus the
+     `name_len` / `sql_definition_len` prefixes `encode_str` actually writes.
+  3. WAL record 6 `LeafCompaction`: the doc said `retired_count: u32` + overflow chain *heads*; the
+     code (`src/wal/record.rs:294`) calls `encode_drop_page_list`, i.e. a `page_encoding: u8`
+     discriminator over **whole** chains. Row 6 rewritten, row 8 normalised, and **one shared
+     paragraph** added covering records 6/8/12 with the real encoding-selection rule
+     (`4 * count <= bitmap_len`) and the decoder's three rejections (non-ascending list, empty
+     bitmap, `PageId(0)`/`PageId(1)`).
+  4. §8.2 had **no byte layout at all**, so the manifest was unparseable from the spec. Expanded in
+     §8.1's table style: the 12-byte header with the CRC's true coverage (bytes `12..EOF` only),
+     the body scalars, `segment_count`, the fixed **45-byte** `CdcSegmentMeta` field by field
+     including `sealed: u8`, `slot_count`, and `CdcSlot`'s length-prefixed name +
+     `acked_commit_ts` + `has_table_filter` tag + conditional count/ids — plus the count-bounding
+     (B9/F-011) and trailing-byte rejection, and the manifest-before-sweep / `.tmp`-adoption
+     ordering (B4/F-006). Orchestrator cross-checked every claim against `src/cdc/manifest.rs`;
+     all consistent with the B4/B9/F-033 fixes.
+- **Part 2 — the stale documents:**
+  - `ARCHITECTURE.md` **corrected** (it describes the system as it is) at lines 8, 55, 88, 230, 249
+    and 301, and a `src/cdc/` node with its two real inbound edges was added to the layered diagram
+    — CDC was absent from it entirely.
+  - `DBSP_ZSETS.md` **needed no change, and the brief's premise about it was wrong**: it contains
+    zero removed identifiers and its §2 already describes the three-layer CDC architecture
+    correctly. Its live claims were spot-verified against the code instead
+    (`ArrowZSetBatch { batch, weights }`, `filter_by_predicate`/`project`, the three slot/reader
+    entry points, `register_group_by_view`'s signature, the `AggSpec` variants, the 64 MiB / 4 GiB
+    CDC defaults) — all match.
+  - `IMPLEMENTATION_PLAN.md` **bannered as historical** rather than rewritten. The ADRs' value is
+    the recorded *why*; rewriting them would destroy the record *and* misreport what was decided.
+    The banner names the pre-Phase-4A design and what superseded it. On top of that, only what a
+    reader would take as **current API** was corrected: ADR-6 gained a `Status: Superseded` bullet
+    with its original decision preserved in substance, ADR-3 and ADR-4 gained inline superseded
+    notes, and the layer-4 blueprint row plus three verification-matrix rows lost claims about
+    tests that no longer exist.
+- **Part 3 — the grep gate.** The audit asked for a **CI** grep gate; this repository has **no CI
+  configuration** (verified: no `.github/`, no CI script), so the equivalent ships as an in-repo
+  test, `tests/docs_tests.rs::docs_do_not_mention_identifiers_removed_from_src`. It walks
+  `docs/*.md` and fails naming file, line and identifier, driven by an explicit
+  `FORBIDDEN_IDENTIFIERS` list of 5 entries (`diff_zset`, `snapshot_zset`, `insert_weighted`,
+  `add_weight`, `UpdateWeight`), **each with a one-sentence reason** and a header comment
+  explaining how to extend it. `std`-only, no new dependency, located via
+  `env!("CARGO_MANIFEST_DIR")`.
+- **Known consequence of the gate's design, accepted deliberately:** because it scans *every*
+  `docs/*.md`, even a **historical** mention of a removed name fails it. Historical references in
+  `IMPLEMENTATION_PLAN.md` are therefore prose descriptions rather than greppable identifiers, and
+  the test's header states that rule. The trade-off is intentional — a greppable name reads as a
+  live API to humans and tooling alike — but it is a constraint on future doc edits and belongs in
+  the final report.
+- **Six wrong doc claims the audit did not list, found and fixed:** `ARCHITECTURE.md:33` named a
+  `DiffSelection` type that exists nowhere in `src/`; `:88`'s ASCII leaf diagram still drew
+  `weights [i64; N]` among the typed column arrays (the audit cited only the prose at `:8`);
+  `:147` claimed historical snapshots register their read timestamp with the GC horizon, which
+  `TxnManager::snapshot_at` does not do; `:149` described a per-leaf signed difference-scan API that
+  does not exist (the real path is view seeding via `ArrowZSetBatch::from_unweighted`, all `+1`);
+  `:230`'s WAL table omitted `LogicalDeltaChunk`/`LogicalDdl` entirely; and
+  `IMPLEMENTATION_PLAN.md`'s ADR-4 named an `UpdateInPlace` record that shipped as `UpdateColumns`.
+- **Also verified and deliberately left alone** (so the final report can say the spec was checked,
+  not just patched): `STORAGE_FORMAT.md` §8.1 (32 B segment header, 28 B frame header with the CRC
+  over `commit_ts || txn_id || payload_len || payload`, 36 B footer, `CIDX`), §1's
+  CRC32C-with-bytes-`4..8`-zeroed rule, §2's meta-page offsets, and the 56-byte PAX leaf header.
+- **Meaningfulness check:** two forbidden identifiers injected into `docs/SQL.md` (a file otherwise
+  never touched) — the test failed with `2 documentation reference(s)...`, naming `docs/SQL.md:5`
+  for each with its reason. `SQL.md` restored and confirmed byte-identical via `git diff`.
+- **Gate:** the final full-suite run (below) is also F-025's gate.
+
+**B17 is complete: F-025 and F-031 are both VERIFIED. All 42 audit findings are now dispositioned.**
+
+## 7. Final status — remediation complete
+
+**All 17 batches (B1-B17) are VERIFIED. All 42 audit findings are dispositioned**, plus 2 newly
+discovered findings recorded as DEFERRED (F-043, F-044). No item is half-finished; no item is
+BLOCKED. `review/e82b170/REMEDIATION_REPORT.md` carries the Phase 5 report.
+
+**Disposition:** all **42** findings VERIFIED on the integrated tree (1 Critical, 8 High,
+20 Medium, 13 Low); one *sub-issue*, F-023(a), was judged partially invalid and deliberately not
+acted on (§2) while F-023's other three sub-issues were fixed; 0 blocked; 2 newly discovered and
+deferred with reasons (§5).
+
+### Final validation on the final tree (read-only `haiku` agent)
+
+| Command | Exit | Result |
+| :-- | :-- | :-- |
+| `cargo build --locked --all-targets` | 0 | PASS, **0 warnings** |
+| `cargo clippy --locked --all-targets` | 0 | 11 locations in exactly the **6 accepted pre-existing** lint kinds (`manual_is_multiple_of` x3, `type_complexity` x2, `map_entry`, `needless_range_loop` x2, `manual_range_contains`, `let_and_return`) |
+| `cargo test --locked --all-targets` | 0 | **557 passed / 0 failed**, 24 test binaries |
+| `cargo test --locked --release --lib` | 0 | 335 / 0 |
+| `cargo test --locked --release --test concurrency_tests` | 0 | 8 / 0 |
+| `cargo test --locked --release --test cdc_tests` | 0 | 27 / 0 |
+| `cargo test --locked --release --test recovery_tests` | 0 | 23 / 0 |
+| `cargo test --locked --test docs_tests` | 0 | 1 / 0 |
+| `cargo fmt --all -- --check` | 1 | **115** `Diff in` locations vs the **119** pre-existing baseline; no new location in any file |
+| `SIGABRT` / `panic in a destructor` / `non-unwinding panic` / `core dumped` / `leaked` / `timed out` | — | **none anywhere** in the debug or release runs |
+
+Baseline for comparison was **472** passing tests at `ca96a4f`; the final tree has **557**, i.e.
+**85 net new regression tests**. `cargo fmt` went *down* from 119 to 115 pre-existing locations.
+
+### Orchestrator's own final integration checks (not delegated)
+
+- `git diff` of `src/` + `tests/`: **no** `TODO`, `FIXME`, `XXX`, `HACK`, `todo!()` or
+  `unimplemented!()` introduced anywhere.
+- **No `#[ignore]`** on any test in the repository.
+- **No new `#[allow(...)]`** suppression introduced by any batch.
+- `git status --porcelain`: **28** modified tracked files + **2** untracked
+  (`tests/docs_tests.rs`, intended and new in B17, and `review/e82b170/REMEDIATION_REPORT.md`) —
+  no strays, no leftover scratch files.
+- Test totals reconciled by hand at every gate (two `haiku` reports mis-parsed the per-binary
+  `test result:` lines; the orchestrator re-summed them — the authoritative numbers are the ones
+  above).
+
+### Files changed (30 total)
+
+`src/bin/pax-inspect.rs`, `src/btree/mod.rs`, `src/cdc/log.rs`, `src/cdc/manifest.rs`,
+`src/cdc/mod.rs`, `src/cdc/segment.rs`, `src/cdc/codec.rs`*, `src/db.rs`, `src/dbsp/operator.rs`,
+`src/dbsp/view.rs`, `src/error.rs`, `src/lib.rs`, `src/mvcc/txn.rs`, `src/page/meta.rs`*,
+`src/page/pax_leaf.rs`, `src/sql/binder.rs`, `src/sql/ir/mod.rs`, `src/sql/opt/stats.rs`,
+`src/wal/manager.rs`, `src/wal/record.rs`, `src/wal/recovery.rs`, `docs/ARCHITECTURE.md`,
+`docs/IMPLEMENTATION_PLAN.md`, `docs/STORAGE_FORMAT.md`, `tests/cdc_tests.rs`,
+`tests/dbsp_tests.rs`, `tests/docs_tests.rs` (new), `tests/pax_page_tests.rs`,
+`tests/recovery_tests.rs`, `tests/sql_tests.rs`.
+(*already committed in `38bad2e` as part of B1-B11.)
+
+**Commit state:** B1-B11 are committed as `38bad2e`. B12-B17 are **uncommitted** in the working
+tree, as is this document and `REMEDIATION_REPORT.md`. Committing was not requested and has not
+been done; nothing has been pushed.
+
+### Standing lessons (carried from the batch log)
+
+1. *(B11)* Never route a test's expected value through the function under test. Independently
+   verify every "red pre-fix" claim by actually reverting the fix.
+2. *(B12)* Never apply an audit's suggested fix without checking it against findings already
+   closed. F-015's suggested fix would have silently reopened F-004.
+3. *(B13)* Before shipping a change that relaxes an ordering constraint, prove the field it depends
+   on is genuinely unused — grep `src/`, `tests/` **and** `src/bin/`.
+4. *(B13)* When a fix is performance-only, say so and assert equivalence. Never write wall-clock
+   latency assertions — they flake.
+5. *(B15)* A batch found already-implemented in the tree still needs the full orchestrator pass:
+   three real defects were caught only by reading the diff line by line and correlating
+   `cargo fmt --check` locations against `git diff -U0`'s added-line set.
+6. *(B15)* "Wire or document" can correctly resolve to *document* — but only after finding where
+   the real gate lives and saying so in the code.
+7. *(B16/F-037, B17/F-025)* An audit's prescribed fix can be impossible or wrong on its own terms
+   (a bounded `next_batch_blocking` cannot distinguish timeout from close; `DBSP_ZSETS.md` was not
+   actually stale). Verify the remedy at source, not just the finding, and report the divergence
+   instead of forcing the prescription.

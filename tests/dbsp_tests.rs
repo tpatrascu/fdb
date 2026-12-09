@@ -5,6 +5,8 @@
 //!    - `IncrementalDistinct` (multiplicity 0 -> 1 -> 2 -> 1 -> 0)
 //!    - Live `GroupByView` (`Count`, `SumI64`, `SumF64`, `AvgF64`, retraction-safe `Min`/`Max`)
 //!    - Live `JoinView` (bilinear equi-join across inserts/updates/deletes on both tables)
+//! 3. Per-step `last_delta()` retraction weights for live `DistinctView`, `GroupByView`,
+//!    and `JoinView`
 
 use std::collections::BTreeMap;
 
@@ -333,4 +335,396 @@ fn validate_view_before_registration_and_commit_across_added_columns() {
     drop(reader);
     drop(db);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn distinct_view_last_delta_reports_per_step_membership_transitions() {
+    let dir = test_dir("distinct_last_delta");
+    let db = Database::open(
+        &dir,
+        DbConfig {
+            sync_on_commit: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let tid = db
+        .create_table(
+            "t",
+            vec![
+                ColumnDef::new("k", DataType::VarChar, false),
+                ColumnDef::new("n", DataType::Int64, false),
+            ],
+        )
+        .unwrap();
+    // Project `n` away so two physical rows can share one distinct key.
+    let view = db
+        .register_distinct_view("k_only", tid, None, Some(vec![0]))
+        .unwrap();
+
+    let key = |k: &str| vec![OrdValue(Value::VarChar(k.into()))];
+    let insert = |k: &str, n: i64| {
+        let mut txn = db.begin_txn();
+        let rid = txn
+            .insert(tid, vec![Value::VarChar(k.into()), Value::Int64(n)])
+            .unwrap();
+        txn.commit().unwrap();
+        rid
+    };
+    let delete = |rid| {
+        let mut txn = db.begin_txn();
+        assert!(txn.delete(tid, rid).unwrap());
+        txn.commit().unwrap();
+    };
+
+    // `IncrementalDistinct` only emits the 0 <-> >0 sign transition, so the first
+    // insert of a key crosses the boundary and is published at weight +1.
+    let a_first = insert("a", 1);
+    assert_eq!(view.steps(), 1);
+    assert_eq!(view.last_delta(), ZSet::from_pairs([(key("a"), 1)]));
+
+    // Multiplicity 1 -> 2 keeps the key present: the step runs but emits nothing.
+    let a_second = insert("a", 2);
+    assert_eq!(view.steps(), 2);
+    assert!(view.last_delta().is_empty());
+
+    // `last_delta` is the *last* step, not a running total: "a" is absent from it
+    // even though it is still in the materialized snapshot.
+    let b_row = insert("b", 3);
+    assert_eq!(view.steps(), 3);
+    assert_eq!(view.last_delta(), ZSet::from_pairs([(key("b"), 1)]));
+    assert_eq!(view.last_delta().weight(&key("a")), 0);
+    assert_eq!(view.snapshot().weight(&key("a")), 1);
+
+    // Multiplicity 2 -> 1 is still present, so no retraction is published yet.
+    delete(a_first);
+    assert_eq!(view.steps(), 4);
+    assert!(view.last_delta().is_empty());
+
+    // Multiplicity 1 -> 0 retracts the key at exactly -1.
+    delete(a_second);
+    assert_eq!(view.steps(), 5);
+    assert_eq!(view.last_delta().weight(&key("a")), -1);
+    assert_eq!(view.last_delta(), ZSet::from_pairs([(key("a"), -1)]));
+    assert_eq!(view.snapshot().weight(&key("a")), 0);
+
+    // An update that moves the projected key retracts the old key and inserts the
+    // new one within the same step.
+    {
+        let mut txn = db.begin_txn();
+        txn.update(tid, b_row, &[(0, Value::VarChar("c".into()))])
+            .unwrap();
+        txn.commit().unwrap();
+    }
+    assert_eq!(view.steps(), 6);
+    assert_eq!(
+        view.last_delta(),
+        ZSet::from_pairs([(key("b"), -1), (key("c"), 1)])
+    );
+
+    // An update outside the projection cancels to the zero Z-set, so no step is
+    // applied at all and the previous step's delta stays published.
+    let previous = view.last_delta();
+    {
+        let mut txn = db.begin_txn();
+        txn.update(tid, b_row, &[(1, Value::Int64(9))]).unwrap();
+        txn.commit().unwrap();
+    }
+    assert_eq!(view.steps(), 6);
+    assert_eq!(view.last_delta(), previous);
+    assert_eq!(view.snapshot(), ZSet::from_pairs([(key("c"), 1)]));
+
+    drop(db);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn group_by_view_last_delta_retracts_superseded_aggregate_rows() {
+    let dir = test_dir("group_by_last_delta");
+    let db = Database::open(
+        &dir,
+        DbConfig {
+            sync_on_commit: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let tid = db
+        .create_table(
+            "sales",
+            vec![
+                ColumnDef::new("dept", DataType::VarChar, false),
+                ColumnDef::new("amount", DataType::Int64, false),
+            ],
+        )
+        .unwrap();
+    let view = db
+        .register_group_by_view(
+            "dept_stats",
+            tid,
+            None,
+            vec![0],
+            vec![AggSpec::Count, AggSpec::SumI64 { col: 1 }],
+        )
+        .unwrap();
+
+    let group = |dept: &str, count: i64, sum: i64| {
+        (
+            vec![OrdValue(Value::VarChar(dept.into()))],
+            vec![AggValue::Count(count), AggValue::SumI64(sum)],
+        )
+    };
+    let insert = |dept: &str, amount: i64| {
+        let mut txn = db.begin_txn();
+        let rid = txn
+            .insert(tid, vec![Value::VarChar(dept.into()), Value::Int64(amount)])
+            .unwrap();
+        txn.commit().unwrap();
+        rid
+    };
+    let delete = |rid| {
+        let mut txn = db.begin_txn();
+        assert!(txn.delete(tid, rid).unwrap());
+        txn.commit().unwrap();
+    };
+
+    // A brand new group has no previous output to retract.
+    let eng_100 = insert("eng", 100);
+    assert_eq!(view.steps(), 1);
+    assert_eq!(
+        view.last_delta(),
+        ZSet::from_pairs([(group("eng", 1, 100), 1)])
+    );
+
+    // Changing an existing group publishes `(-1, old) + (+1, new)`.
+    let eng_50 = insert("eng", 50);
+    assert_eq!(view.steps(), 2);
+    assert_eq!(
+        view.last_delta(),
+        ZSet::from_pairs([(group("eng", 1, 100), -1), (group("eng", 2, 150), 1)])
+    );
+    assert_eq!(view.last_delta().weight(&group("eng", 1, 100)), -1);
+    assert_eq!(view.last_delta().weight(&group("eng", 2, 150)), 1);
+
+    // Only touched groups appear: the delta is per step, not cumulative.
+    let ops_row = insert("ops", 7);
+    assert_eq!(view.steps(), 3);
+    assert_eq!(
+        view.last_delta(),
+        ZSet::from_pairs([(group("ops", 1, 7), 1)])
+    );
+    assert_eq!(view.last_delta().weight(&group("eng", 2, 150)), 0);
+
+    // A delete that leaves the group alive retracts the superseded aggregate row.
+    delete(eng_50);
+    assert_eq!(view.steps(), 4);
+    assert_eq!(
+        view.last_delta(),
+        ZSet::from_pairs([(group("eng", 2, 150), -1), (group("eng", 1, 100), 1)])
+    );
+
+    // A delete that empties the group retracts it with no replacement.
+    delete(eng_100);
+    assert_eq!(view.steps(), 5);
+    assert_eq!(
+        view.last_delta(),
+        ZSet::from_pairs([(group("eng", 1, 100), -1)])
+    );
+    assert_eq!(view.last_delta().len(), 1);
+
+    // An update that moves the group key retracts the old group and adds the new one.
+    {
+        let mut txn = db.begin_txn();
+        txn.update(tid, ops_row, &[(0, Value::VarChar("fin".into()))])
+            .unwrap();
+        txn.commit().unwrap();
+    }
+    assert_eq!(view.steps(), 6);
+    assert_eq!(
+        view.last_delta(),
+        ZSet::from_pairs([(group("ops", 1, 7), -1), (group("fin", 1, 7), 1)])
+    );
+    assert_eq!(view.snapshot(), BTreeMap::from([group("fin", 1, 7)]));
+
+    drop(db);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn join_view_last_delta_retracts_joined_rows_per_step() {
+    let dir = test_dir("join_last_delta");
+    let db = Database::open(
+        &dir,
+        DbConfig {
+            sync_on_commit: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let users = db
+        .create_table(
+            "users",
+            vec![
+                ColumnDef::new("user_id", DataType::Int64, false),
+                ColumnDef::new("name", DataType::VarChar, false),
+            ],
+        )
+        .unwrap();
+    let orders = db
+        .create_table(
+            "orders",
+            vec![
+                ColumnDef::new("user_id", DataType::Int64, false),
+                ColumnDef::new("total", DataType::Int64, false),
+            ],
+        )
+        .unwrap();
+    let view = db
+        .register_join_view("user_orders", users, 0, orders, 0)
+        .unwrap();
+
+    let joined = |user_id: i64, name: &str, total: i64| {
+        (
+            OrdValue(Value::Int64(user_id)),
+            vec![
+                OrdValue(Value::Int64(user_id)),
+                OrdValue(Value::VarChar(name.into())),
+            ],
+            vec![
+                OrdValue(Value::Int64(user_id)),
+                OrdValue(Value::Int64(total)),
+            ],
+        )
+    };
+
+    // A left row with no match produces an applied step with an empty delta.
+    let alice = {
+        let mut txn = db.begin_txn();
+        let rid = txn
+            .insert(users, vec![Value::Int64(1), Value::VarChar("alice".into())])
+            .unwrap();
+        txn.commit().unwrap();
+        rid
+    };
+    assert_eq!(view.steps(), 1);
+    assert!(view.last_delta().is_empty());
+
+    // `I(A)_{t-1} join dB` publishes the product at +1.
+    let order_50 = {
+        let mut txn = db.begin_txn();
+        let rid = txn
+            .insert(orders, vec![Value::Int64(1), Value::Int64(50)])
+            .unwrap();
+        txn.commit().unwrap();
+        rid
+    };
+    assert_eq!(view.steps(), 2);
+    assert_eq!(
+        view.last_delta(),
+        ZSet::from_pairs([(joined(1, "alice", 50), 1)])
+    );
+
+    // The next step carries only the newly joined row: `last_delta` is per step.
+    let order_60 = {
+        let mut txn = db.begin_txn();
+        let rid = txn
+            .insert(orders, vec![Value::Int64(1), Value::Int64(60)])
+            .unwrap();
+        txn.commit().unwrap();
+        rid
+    };
+    assert_eq!(view.steps(), 3);
+    assert_eq!(
+        view.last_delta(),
+        ZSet::from_pairs([(joined(1, "alice", 60), 1)])
+    );
+    assert_eq!(view.last_delta().weight(&joined(1, "alice", 50)), 0);
+    assert_eq!(view.snapshot().weight(&joined(1, "alice", 50)), 1);
+
+    // Deleting a right row retracts exactly the joined products it produced.
+    {
+        let mut txn = db.begin_txn();
+        assert!(txn.delete(orders, order_50).unwrap());
+        txn.commit().unwrap();
+    }
+    assert_eq!(view.steps(), 4);
+    assert_eq!(
+        view.last_delta(),
+        ZSet::from_pairs([(joined(1, "alice", 50), -1)])
+    );
+
+    // Re-keying a right row to a key with no left match retracts without adding.
+    {
+        let mut txn = db.begin_txn();
+        txn.update(orders, order_60, &[(0, Value::Int64(2))])
+            .unwrap();
+        txn.commit().unwrap();
+    }
+    assert_eq!(view.steps(), 5);
+    assert_eq!(
+        view.last_delta(),
+        ZSet::from_pairs([(joined(1, "alice", 60), -1)])
+    );
+    assert!(view.snapshot().is_empty());
+
+    // The orphaned right row joins as soon as its left partner arrives.
+    let bob = {
+        let mut txn = db.begin_txn();
+        let rid = txn
+            .insert(users, vec![Value::Int64(2), Value::VarChar("bob".into())])
+            .unwrap();
+        txn.commit().unwrap();
+        rid
+    };
+    assert_eq!(view.steps(), 6);
+    assert_eq!(
+        view.last_delta(),
+        ZSet::from_pairs([(joined(2, "bob", 60), 1)])
+    );
+
+    // Updating a joined left row retracts every product of the old row and adds
+    // the products of the new one in one step.
+    {
+        let mut txn = db.begin_txn();
+        txn.update(users, bob, &[(1, Value::VarChar("bobby".into()))])
+            .unwrap();
+        txn.commit().unwrap();
+    }
+    assert_eq!(view.steps(), 7);
+    assert_eq!(
+        view.last_delta(),
+        ZSet::from_pairs([(joined(2, "bob", 60), -1), (joined(2, "bobby", 60), 1)])
+    );
+
+    // Both sides moving in one transaction exercises the `dA join dB` term.
+    {
+        let mut txn = db.begin_txn();
+        txn.insert(users, vec![Value::Int64(3), Value::VarChar("carol".into())])
+            .unwrap();
+        txn.insert(orders, vec![Value::Int64(3), Value::Int64(10)])
+            .unwrap();
+        txn.commit().unwrap();
+    }
+    assert_eq!(view.steps(), 8);
+    assert_eq!(
+        view.last_delta(),
+        ZSet::from_pairs([(joined(3, "carol", 10), 1)])
+    );
+
+    // A left update with no surviving match applies a step with an empty delta.
+    {
+        let mut txn = db.begin_txn();
+        txn.update(users, alice, &[(1, Value::VarChar("alicia".into()))])
+            .unwrap();
+        txn.commit().unwrap();
+    }
+    assert_eq!(view.steps(), 9);
+    assert!(view.last_delta().is_empty());
+    assert_eq!(
+        view.snapshot(),
+        ZSet::from_pairs([(joined(2, "bobby", 60), 1), (joined(3, "carol", 10), 1)])
+    );
+
+    drop(db);
+    std::fs::remove_dir_all(&dir).unwrap();
 }

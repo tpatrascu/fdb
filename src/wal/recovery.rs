@@ -248,13 +248,26 @@ pub fn recover(
         let project = commit_ts > cdc_projected_through;
         let mut payloads = Vec::with_capacity(if project { chunks.len() } else { 0 });
         let mut saw_last = false;
+        // Byte offset of the most recently inspected chunk frame, so a sequencing error names a
+        // real position in `wal.log` rather than the placeholder `offset: 0` (F-033).
+        // `chunk_frames` entries are only ever created by pushing, so `chunks` is never empty
+        // and this is always overwritten before either error below can fire.
+        let mut chunk_offset = 0u64;
         for (expected_seq, (seq, is_last, frame_idx)) in chunks.into_iter().enumerate() {
+            chunk_offset = frames[frame_idx].byte_offset;
             if seq != expected_seq as u32 || saw_last {
                 return Err(Error::CorruptWal {
-                    offset: 0,
+                    offset: chunk_offset,
                     reason: format!(
-                        "non-contiguous LogicalDeltaChunk sequence for committed txn {}",
-                        txn_id.0
+                        "non-contiguous LogicalDeltaChunk sequence for committed txn {}: \
+                         the frame at this offset carries seq {seq} (is_last={is_last}), \
+                         expected seq {expected_seq}{}",
+                        txn_id.0,
+                        if saw_last {
+                            " after an is_last chunk"
+                        } else {
+                            ""
+                        }
                     ),
                 });
             }
@@ -269,9 +282,10 @@ pub fn recover(
         }
         if !saw_last {
             return Err(Error::CorruptWal {
-                offset: 0,
+                offset: chunk_offset,
                 reason: format!(
-                    "committed txn {} is missing final LogicalDeltaChunk",
+                    "committed txn {} is missing final LogicalDeltaChunk; its last chunk \
+                     frame starts at this offset",
                     txn_id.0
                 ),
             });
@@ -718,7 +732,7 @@ pub fn recover(
                     replay_columns(&mut leaf, schema, slot, frame.txn_id, &updates)?;
                 }
                 WalRecord::MarkDeleted { xmax, .. } => leaf.mark_deleted(slot, *xmax),
-                WalRecord::ClearSlot { .. } => leaf.clear_slot(schema, slot, &mut Vec::new()),
+                WalRecord::ClearSlot { .. } => leaf.clear_slot(schema, slot, &mut Vec::new())?,
                 _ => unreachable!(),
             }
             leaf.set_lsn(frame.lsn);

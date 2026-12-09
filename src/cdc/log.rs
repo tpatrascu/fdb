@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use crate::cdc::manifest::{
@@ -386,37 +386,90 @@ impl CdcLog {
         &self.config
     }
 
+    /// Acquire `inner`, recovering from mutex poisoning instead of propagating it.
+    ///
+    /// Every `CdcLog` method goes through here. Poison must **not** propagate: [`CdcLog::close`]
+    /// is called from `impl Drop for Database`, so `self.inner.lock().unwrap()` on a poisoned
+    /// mutex would panic *inside* `Drop` -- and when the `Database` is dropped while a thread is
+    /// already unwinding, that second panic aborts the whole process (F-036). Propagating poison
+    /// would equally make every later `CdcLog` call panic, wedging the database for the rest of
+    /// the session.
+    ///
+    /// Recovering the guard is not the same as ignoring the poison. The panic that poisoned the
+    /// mutex may have unwound mid-mutation and left [`CdcLogInner`] inconsistent (a half-applied
+    /// manifest candidate, a `SegmentWriter` whose in-memory offsets no longer match the file),
+    /// so the first recovery **fails closed** through exactly the degradation machinery a failed
+    /// append uses (F-002/F-013):
+    ///
+    /// * [`CdcLog::mark_degraded_locked`] records the panic as the cause and sets
+    ///   `appends_blocked`, so live commits refuse to append past the gap and the frames behind
+    ///   it stay in the unprojected `wal.log` logical tail for the next `Database::open` to
+    ///   re-project -- a reopen therefore heals the stream.
+    /// * `retryable: false`, because a panic is a permanent defect rather than a transient
+    ///   `Error::Io`, which is the same classification
+    ///   [`CdcLog::note_append_failure_locked`] applies.
+    /// * `active_writer` is dropped for the reason that function documents: the writer's
+    ///   in-memory offsets may have diverged from the file, so a later healed reopen must start
+    ///   from a freshly sanitized segment.
+    ///
+    /// Re-running this on every subsequent acquisition is idempotent, which matters because
+    /// mutex poisoning is sticky and so *every* later acquisition takes this branch:
+    /// `mark_degraded_locked` only ever records the **first** reason, `appends_blocked` is a
+    /// latch, and `active_writer = None` is already the recovered state.
+    fn lock_inner(&self) -> MutexGuard<'_, CdcLogInner> {
+        match self.inner.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                let mut guard = poisoned.into_inner();
+                let at_commit_ts = guard.last_commit_ts;
+                Self::mark_degraded_locked(
+                    &mut guard,
+                    CdcDegradation {
+                        reason: format!(
+                            "a panic poisoned CdcLog::inner at last_commit_ts {at_commit_ts}; \
+                             the log may have been left mid-mutation"
+                        ),
+                        at_commit_ts,
+                        retryable: false,
+                    },
+                );
+                guard.active_writer = None;
+                guard
+            }
+        }
+    }
+
     /// Returns `true` if logical CDC frames should be recorded on commit (either globally
     /// enabled via `CdcConfig::enabled` or pinned by at least one registered slot/view).
     pub fn should_record(&self) -> bool {
         if self.config.enabled {
             return true;
         }
-        let guard = self.inner.lock().unwrap();
+        let guard = self.lock_inner();
         !guard.manifest.slots.is_empty() || !guard.view_watermarks.is_empty()
     }
 
     /// Record or update a table's column names so `CdcReader` produces named Arrow fields.
     pub fn register_table_schema(&self, schema: &TableSchema) {
         let names: Vec<String> = schema.columns.iter().map(|c| c.name.clone()).collect();
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = self.lock_inner();
         guard.table_column_names.insert(schema.table_id, names);
     }
 
     /// Look up cached column names for `table_id` (if known).
     pub fn table_column_names(&self, table_id: TableId) -> Option<Vec<String>> {
-        let guard = self.inner.lock().unwrap();
+        let guard = self.lock_inner();
         guard.table_column_names.get(&table_id).cloned()
     }
 
     /// Highest `commit_ts` currently appended to `CdcLog`.
     pub fn last_commit_ts(&self) -> u64 {
-        self.inner.lock().unwrap().last_commit_ts
+        self.lock_inner().last_commit_ts
     }
 
     /// Lowest `commit_ts` still available on disk (`0` if nothing has been evicted).
     pub fn min_available_commit_ts(&self) -> u64 {
-        self.inner.lock().unwrap().manifest.min_available_commit_ts
+        self.lock_inner().manifest.min_available_commit_ts
     }
 
     /// Append a committed transaction or DDL frame in strict monotonic `commit_ts` order.
@@ -452,7 +505,7 @@ impl CdcLog {
     /// bookkeeping [`CdcLog::append_committed`] applies to its own failures.
     #[cfg(test)]
     pub(crate) fn record_append_failure(&self, commit_ts: u64, err: &Error) {
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = self.lock_inner();
         Self::note_append_failure_locked(&mut guard, commit_ts, err);
     }
 
@@ -462,14 +515,14 @@ impl CdcLog {
     /// produce when truncation cuts below the persisted `flushed_commit_ts`).
     #[cfg(test)]
     pub(crate) fn test_set_last_commit_ts(&self, ts: u64) {
-        self.inner.lock().unwrap().last_commit_ts = ts;
+        self.lock_inner().last_commit_ts = ts;
     }
 
     /// Overstate one segment's recorded `max_commit_ts`, simulating the manifest/file divergence
     /// a failed `seal_and_sync` leaves behind: the meta promises frames the file never received.
     #[cfg(test)]
     pub(crate) fn test_set_segment_max_commit_ts(&self, seg_id: u64, ts: u64) {
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = self.lock_inner();
         let meta = guard
             .manifest
             .segments
@@ -510,7 +563,7 @@ impl CdcLog {
         payload: &[u8],
         live_commit: bool,
     ) -> Result<()> {
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = self.lock_inner();
         if live_commit
             && guard.appends_blocked
             && let Some(d) = guard.degradation.as_ref()
@@ -558,6 +611,58 @@ impl CdcLog {
             },
         );
         guard.active_writer = None;
+    }
+
+    /// Pre-pay the segment rotation a commit of `frame_payload_len` bytes is about to force,
+    /// *outside* `Database::commit_publish_state`.
+    ///
+    /// `append_locked` runs under the commit sequencer, so when its rotation predicate fires it
+    /// performs `seal_and_sync()` + `SegmentWriter::create` + `sync_dir` + a manifest write plus
+    /// a GC pass that persists the manifest again -- three to four fsyncs -- while every
+    /// concurrent commit waits to publish (F-017). This applies exactly the same predicate from
+    /// the commit path before any `commit_ts` is reserved, so the rotation I/O happens off the
+    /// sequencer and `append_locked` typically finds a fresh segment already installed.
+    ///
+    /// It must be called with no commit lock held (`CdcLog::inner` is a leaf below
+    /// `commit_publish_state`, `commit_assign_lock` and the WAL locks); calling it under one of
+    /// those would add a new lock-order edge.
+    ///
+    /// Ordering safety: a rotation stamps a timestamp into exactly one place, the `.clog`
+    /// segment header's `first_commit_ts` field, and that field is write-only -- both decoders
+    /// discard it (`segment.rs`: `let (seg_id, _first_ts) = ...` and `let (seg_id, _) = ...`).
+    /// Real segment ordering lives in `manifest.segments[].min_commit_ts`/`max_commit_ts`, which
+    /// `append_locked` derives from the frames the writer actually accepted. A segment prepared
+    /// on behalf of a later `commit_ts` that then receives an earlier one first is therefore
+    /// still described correctly, and readers skip `frame_count == 0` segments entirely.
+    /// `last_commit_ts + 1` is used for the header purely as a plausible placeholder.
+    ///
+    /// Failure policy: deliberately silent. This runs pre-commit, before a `commit_ts` exists
+    /// and before anything of this transaction is durable, so a failure here has nothing to
+    /// degrade and no committed state to protect. `rotate_active_segment_locked` already leaves
+    /// a partial failure in the consistent "no active writer + sealed meta" state that
+    /// `append_locked` recovers from via `open_new_active_segment_locked`, so the caller simply
+    /// proceeds to the inline path -- which stays in place as the correctness backstop (another
+    /// committer may fill the segment in between, and the rotation must still happen then).
+    /// Turning a failed *optimization* into a commit failure would reject work that would
+    /// otherwise have succeeded, so the error is dropped rather than reported.
+    pub(crate) fn prepare_append(&self, frame_payload_len: usize) -> Result<()> {
+        let mut guard = self.lock_inner();
+        // A degraded log refuses live appends anyway; rotating for a commit that is about to be
+        // rejected would only move bytes around.
+        if guard.appends_blocked {
+            return Ok(());
+        }
+        let frame_bytes = (FRAME_HEADER_LEN + frame_payload_len) as u64;
+        let needs_rotate = guard.active_writer.as_ref().is_some_and(|w| {
+            w.frame_count() > 0
+                && w.write_offset().saturating_add(frame_bytes)
+                    > self.config.segment_size_bytes as u64
+        });
+        if needs_rotate {
+            let placeholder_first_ts = guard.last_commit_ts.saturating_add(1);
+            self.rotate_active_segment_locked(&mut guard, placeholder_first_ts)?;
+        }
+        Ok(())
     }
 
     fn append_locked(
@@ -699,7 +804,7 @@ impl CdcLog {
     /// Flush and `fdatasync` the active `.clog` segment and atomically persist `manifest.current`.
     /// Must be called by `Database::checkpoint()` BEFORE truncating `wal.log`.
     pub fn flush_and_sync(&self) -> Result<u64> {
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = self.lock_inner();
         if let Some(writer) = guard.active_writer.as_mut() {
             writer.sync_data()?;
         }
@@ -734,7 +839,7 @@ impl CdcLog {
                 "CDC slot name must not be empty".into(),
             ));
         }
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = self.lock_inner();
         if guard.manifest.slots.iter().any(|s| s.name == name) {
             return Err(Error::CdcSlotAlreadyExists(name.to_string()));
         }
@@ -764,7 +869,7 @@ impl CdcLog {
 
     /// Advance a slot's durable `acked_commit_ts` watermark and trigger segment GC.
     pub fn ack_slot(&self, name: &str, commit_ts: u64) -> Result<()> {
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = self.lock_inner();
         // Stage the ack on a candidate manifest alongside the GC it unblocks, so a failed
         // manifest write leaves neither visible: an in-memory-only ack would be lost on reopen
         // and re-deliver already-acked batches, and the eviction it authorises must not outlive
@@ -784,7 +889,7 @@ impl CdcLog {
 
     /// Delete a durable CDC slot and trigger segment GC.
     pub fn drop_slot(&self, name: &str) -> Result<()> {
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = self.lock_inner();
         let pos = guard
             .manifest
             .slots
@@ -798,7 +903,7 @@ impl CdcLog {
     }
 
     pub fn get_slot(&self, name: &str) -> Result<CdcSlot> {
-        let guard = self.inner.lock().unwrap();
+        let guard = self.lock_inner();
         guard
             .manifest
             .slots
@@ -809,17 +914,17 @@ impl CdcLog {
     }
 
     pub fn list_slots(&self) -> Vec<CdcSlot> {
-        self.inner.lock().unwrap().manifest.slots.clone()
+        self.lock_inner().manifest.slots.clone()
     }
 
     /// Register or advance an in-memory view checkpoint watermark (used in Phase 6).
     pub fn update_view_watermark(&self, view_id: ViewId, commit_ts: u64) {
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = self.lock_inner();
         guard.view_watermarks.insert(view_id, commit_ts);
     }
 
     pub fn remove_view_watermark(&self, view_id: ViewId) {
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = self.lock_inner();
         guard.view_watermarks.remove(&view_id);
     }
 
@@ -843,7 +948,7 @@ impl CdcLog {
     /// report `CommittedWithDegradedCdc` for the rest of the session without protecting
     /// anything, which is the very "wedged database" failure mode this remediation removed.
     pub fn mark_degraded_with_blocking(&self, d: CdcDegradation, block_appends: bool) {
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = self.lock_inner();
         if guard.degradation.is_none() {
             guard.degradation = Some(d);
         }
@@ -863,17 +968,17 @@ impl CdcLog {
 
     /// The recorded degradation cause, if any.
     pub fn degradation(&self) -> Option<CdcDegradation> {
-        self.inner.lock().unwrap().degradation.clone()
+        self.lock_inner().degradation.clone()
     }
 
     #[inline]
     pub fn is_degraded(&self) -> bool {
-        self.inner.lock().unwrap().degradation.is_some()
+        self.lock_inner().degradation.is_some()
     }
 
     /// Snapshot current operational statistics.
     pub fn stats(&self) -> CdcStats {
-        let guard = self.inner.lock().unwrap();
+        let guard = self.lock_inner();
         let bytes_retained: u64 = guard.manifest.segments.iter().map(|s| s.byte_len).sum();
         let min_pinned_commit_ts = Self::pinned_commit_ts(&guard.manifest, &guard.view_watermarks);
         CdcStats {
@@ -893,7 +998,7 @@ impl CdcLog {
     /// Mark the log closed and wake all threads blocked in `wait_for_commit_ts`.
     pub fn close(&self) {
         self.closed.store(true, Ordering::Release);
-        let _guard = self.inner.lock().unwrap();
+        let _guard = self.lock_inner();
         self.notify_cv.notify_all();
     }
 
@@ -936,6 +1041,19 @@ impl CdcLog {
         write_manifest_atomic(&self.cdc_dir, manifest)
     }
 
+    /// Poison `inner` by panicking while it is held, so [`CdcLog::lock_inner`]'s recovery path
+    /// can be driven deterministically (F-036).
+    ///
+    /// Panics by design -- callers wrap it in `std::panic::catch_unwind`. Private and
+    /// `#[cfg(test)]`, like `CdcLog::test_fail_next_manifest_write` and
+    /// `WalManager::test_write_hook`: poisoning a mutex is not something any caller should be
+    /// able to ask for, and the behaviour it exercises needs no public surface.
+    #[cfg(test)]
+    pub(crate) fn test_poison_inner(&self) -> ! {
+        let _guard = self.inner.lock().unwrap();
+        panic!("deliberate test panic while holding CdcLog::inner");
+    }
+
     /// Fail the next `manifest.current` write with `err`, once.
     #[cfg(test)]
     pub(crate) fn test_fail_next_manifest_write(&self, err: Error) {
@@ -957,6 +1075,16 @@ impl CdcLog {
     /// writer by the time they call this, so their manifest changes are carried *into* the
     /// candidate and are deliberately not rolled back here -- they have filesystem side effects
     /// a manifest restore could not undo, and `CdcLog::open` reconciles them on the next open.
+    ///
+    /// **Deviation from the plan text, deliberate (F-034).** Both phases advance
+    /// `min_available_commit_ts` to `removed.max_commit_ts + 1` rather than the plan's
+    /// `next_oldest.min_commit_ts`. The two agree whenever segments are contiguous, but when
+    /// the surviving history starts above the evicted segment's end -- a gap, e.g. after B4's
+    /// truncated-tail reconciliation -- `next_oldest.min_commit_ts` would claim the log can
+    /// serve timestamps inside that gap. `removed.max_commit_ts + 1` is the honest floor: it is
+    /// exactly "everything at or below this is gone", which is what
+    /// `create_slot` / [`CdcLog::segment_for_commit_ts`]'s `CdcSlotExpired` check needs. It is also monotonic (`max`), so a
+    /// later eviction can never lower it. The plan's text is the stale side here.
     fn plan_gc(&self, mut manifest: CdcManifest, view_watermarks: &HashMap<ViewId, u64>) -> GcPlan {
         let mut to_unlink = Vec::new();
 
@@ -1036,7 +1164,7 @@ impl CdcLog {
         target_commit_ts: u64,
         slot_name: Option<&str>,
     ) -> Result<Option<CdcSegmentMeta>> {
-        let guard = self.inner.lock().unwrap();
+        let guard = self.lock_inner();
         let min_avail = guard.manifest.min_available_commit_ts;
         if min_avail > 0 && target_commit_ts < min_avail {
             return Err(Error::CdcSlotExpired {
@@ -1058,7 +1186,7 @@ impl CdcLog {
 
     /// Refresh metadata for a specific segment `seg_id` currently open in a `CdcReader`.
     pub(crate) fn segment_meta(&self, seg_id: u64) -> Option<CdcSegmentMeta> {
-        let guard = self.inner.lock().unwrap();
+        let guard = self.lock_inner();
         guard
             .manifest
             .segments
@@ -1075,7 +1203,7 @@ impl CdcLog {
         timeout: Option<Duration>,
     ) -> bool {
         let deadline = timeout.map(|d| Instant::now() + d);
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = self.lock_inner();
         loop {
             if guard.last_commit_ts >= target_commit_ts {
                 return true;
@@ -1267,7 +1395,7 @@ mod tests {
         let log = CdcLog::open(dir.clone(), config).unwrap();
 
         {
-            let guard = log.inner.lock().unwrap();
+            let guard = log.lock_inner();
             let unsealed: Vec<u64> = guard
                 .manifest
                 .segments
@@ -1403,7 +1531,7 @@ mod tests {
         );
         assert_eq!(log.last_commit_ts(), 5);
         {
-            let guard = log.inner.lock().unwrap();
+            let guard = log.lock_inner();
             assert_eq!(guard.active_writer.as_ref().unwrap().seg_id(), 2);
         }
 
@@ -1487,7 +1615,7 @@ mod tests {
         // Pre-fix `sanitize_active_segment` made this a fatal `CdcCorrupt` out of `open`.
         let log = CdcLog::open(dir.clone(), CdcConfig::default()).unwrap();
         {
-            let guard = log.inner.lock().unwrap();
+            let guard = log.lock_inner();
             let kept: Vec<u64> = guard.manifest.segments.iter().map(|s| s.seg_id).collect();
             assert_eq!(
                 kept,

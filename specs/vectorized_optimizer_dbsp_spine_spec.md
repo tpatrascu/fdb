@@ -47,7 +47,7 @@ flowchart TB
     end
 
     subgraph CdcLayer["Layer 2: Logical Z-Set CDC Log (src/cdc/, enabled by default)"]
-        CDCLOG["Segmented CDC Log (cdc/seg_NNNNNN.clog + manifest)\nStrict commit_ts order • Committed txns only • Independent GC"]
+        CDCLOG["Segmented CDC Log (cdc/seg_NNNNNNNNNNNNNNNN.clog + manifest)\nStrict commit_ts order • Committed txns only • Independent GC"]
         CDCAPI["Public Z-Set CDC Interface\nCdcReader (poll/blocking tail) + Durable Slots\n(Base Tables & Materialized Views)"]
     end
 
@@ -111,13 +111,14 @@ flowchart TB
 - Uses Arrow `filter_record_batch` / `take_record_batch`, compacts `StringViewArray`/`BinaryViewArray` views so detached batches never pin buffer-pool frames, and coalesces PAX leaves into 4,096–8,192 row `ExecBatch`es.
 
 ### 3.5 Format v1 Storage Cleanup (Pure Relational PAX B+ Tree, Zero Legacy Compat)
-All persisted Z-set weight hacks and legacy format compatibility paths are deleted in a single clean-slate **Format v1** (`FORMAT_VERSION = 1`, `file_magic = "PAXDB001"`):
+All persisted Z-set weight hacks and legacy format compatibility paths are deleted in a single clean-slate **Format v1** (`FORMAT_VERSION = 1`, `file_magic = "PAXDB002"`, `wal_magic = "WAL2"`):
 
 1. **PAX Leaf Layout ([`src/page/pax_leaf.rs`](../src/page/pax_leaf.rs)):**
    - Remove the `weights: [i64; N]` system column array (`weights_off`, `weight_at`, `set_weight`, `include_weight` projection flags). Every live visible row in a base table has implicit multiplicity `+1`. This reclaims **8 bytes per slot** (~15–25% leaf and buffer-pool capacity on narrow OLTP rows).
    - Typed system arrays in a `PaxLeaf` are now strictly: `row_ids: [u64; N]`, `xmin: [u64; N]`, `xmax: [u64; N]`, followed by user columns `0..num_columns`.
 2. **MetaPage & CatalogPage ([`src/page/meta.rs`](../src/page/meta.rs)):**
    - Reset `FORMAT_VERSION` to `1` (exact equality check on open; no v2/v3 compatibility shims).
+   - Bump `FILE_MAGIC` to `b"PAXDB002"` (and `WAL_MAGIC` to `"WAL2"`): version `1` was itself a real historical format, so the version number alone cannot fail closed against it. The legacy `"PAXDB001"` / `"WAL1"` identities are rejected with `Error::UnsupportedFileFormat`, and that check runs *before* recovery reads or truncates `wal.log`. There is no migration — any database directory written before this bump must be recreated.
    - Add `next_view_id: u32` and `cdc_flushed_commit_ts: u64` to `MetaPageData`.
    - Extend `CatalogData` to persist `views: Vec<ViewCatalogEntry>` alongside `tables` and `indexes`.
 3. **WAL Records & Recovery ([`src/wal/record.rs`](../src/wal/record.rs), [`src/wal/recovery.rs`](../src/wal/recovery.rs)):**
@@ -284,11 +285,18 @@ pub struct MemoryManager {
 
 ```text
 Columnar Data Block (shared across .run, .spine, and .clog):
-  - Block Header: row_count: u32, flags: u32 (has_keys | has_weights | lz4),
-                  block_crc32c: u32
+  - Block Header (24 B): magic ("FDBB"), row_count: u32, col_count: u32,
+                  flags: u32 (has_weights | has_keys [reserved for .run / .spine]),
+                  payload_len: u32,
+                  crc32c: u32  (over [4..20] || payload -- the header's own fields
+                                are inside the checksum; only the magic is excluded,
+                                being compared directly before the CRC is read)
+  - Schema Tags: [DataType u8; col_count] + `nullable` / `has_nulls` column bitsets
+                 (self-describing, so blocks stay decodable after DROP TABLE)
   - [Optional] Encoded Sort Keys: packed order-preserving key bytes (src/index/key.rs)
                                   + u32 key offsets  (present in .run / .spine)
-  - Payload Columns: Arrow-aligned validity bitmaps + typed fixed buffers
+  - Payload Columns: Arrow-aligned validity bitmaps (only for columns that have nulls)
+                     + typed fixed buffers
                      (or packed Utf8View/BinaryView byte buffers)
   - [Optional] Weights: [i64; row_count]  (present iff has_weights)
 ```

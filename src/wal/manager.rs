@@ -340,7 +340,8 @@ impl WalManager {
     }
 
     /// Atomically buffer a sequence of records under one `append_buf` acquisition and return
-    /// the last assigned `Lsn` (or `Lsn::ZERO` if `records` is empty).
+    /// the last assigned `Lsn`. An empty `records` slice is an error (R43): see
+    /// [`Self::buffer_records`].
     pub(crate) fn append_batch_buffered(
         &self,
         txn_id: TxnId,
@@ -350,7 +351,8 @@ impl WalManager {
     }
 
     /// Atomically append a sequence of records under one `append_buf` acquisition (with optional
-    /// write-only auto-spill), returning the last assigned `Lsn`.
+    /// write-only auto-spill), returning the last assigned `Lsn`. An empty `records` slice is an
+    /// error (R43): see [`Self::buffer_records`].
     pub fn append_batch(&self, txn_id: TxnId, records: &[WalRecord]) -> Result<Lsn> {
         let (lsn, auto_flush_target) = self.buffer_records(txn_id, records)?;
         if let Some(target) = auto_flush_target {
@@ -385,9 +387,19 @@ impl WalManager {
     /// Buffer a record sequence atomically. As with [`Self::buffer_record`], a failure part-way
     /// through rolls `next_lsn`, `pending` and `pending_commits` back to their entry values so
     /// the whole batch is either fully buffered or not buffered at all.
+    ///
+    /// An empty batch is rejected (R43). There is no LSN that honestly describes "nothing was
+    /// appended": returning `Lsn::ZERO` is indistinguishable from a real LSN, so a caller that
+    /// fed the result to [`Self::flush_up_to`] would believe it had made durable records that
+    /// were never written. Every call site appends at least a `TxnCommit`/`LogicalDdl`, so an
+    /// empty slice is a caller bug rather than a legitimate no-op.
     fn buffer_records(&self, txn_id: TxnId, records: &[WalRecord]) -> Result<(Lsn, Option<Lsn>)> {
         if records.is_empty() {
-            return Ok((Lsn::ZERO, None));
+            return Err(Error::Unsupported(
+                "WAL batch append requires at least one record; an empty batch has no LSN to \
+                 report and cannot be made durable"
+                    .into(),
+            ));
         }
         let mut app = self.append_buf.lock().unwrap();
         let entry_next_lsn = app.next_lsn;
@@ -415,6 +427,51 @@ impl WalManager {
         Ok((last_lsn, target))
     }
 
+    /// Buffer `records` followed by `tail` under **one** `append_buf` acquisition, encoding
+    /// `records` *by reference* so a commit does not deep-clone every pre-encoded
+    /// `LogicalDeltaChunk` payload just to push a `TxnCommit` behind them (F-018).
+    ///
+    /// Buffering only: this performs no I/O at all. The returned `Option<Lsn>` is the auto-spill
+    /// target, which the caller must hand to [`Self::flush_write_only`] *after* releasing
+    /// whatever lock it buffered under, so Stage 1's `commit_assign_lock` hold time stays
+    /// independent of transaction size.
+    ///
+    /// Same all-or-nothing contract as [`Self::buffer_records`]: a failure part-way through
+    /// restores `next_lsn`, truncates `pending` to its entry length and restores
+    /// `pending_commits`, so the rejected append consumes no LSN and leaves no gap for recovery
+    /// to trip over. `records_appended` counts `records.len() + 1` and only on success.
+    pub(crate) fn buffer_batch_with_tail(
+        &self,
+        txn_id: TxnId,
+        records: &[WalRecord],
+        tail: WalRecord,
+    ) -> Result<(Lsn, Option<Lsn>)> {
+        let mut app = self.append_buf.lock().unwrap();
+        let entry_next_lsn = app.next_lsn;
+        let entry_pending_len = app.pending.len();
+        let entry_pending_commits = app.pending_commits;
+        let mut last_lsn = Lsn::ZERO;
+        for record in records.iter().chain(std::iter::once(&tail)) {
+            let lsn = Lsn(app.next_lsn);
+            app.next_lsn += 1;
+            if let Err(err) = encode_wal_frame(lsn, txn_id, record, &mut app.pending) {
+                app.next_lsn = entry_next_lsn;
+                app.pending.truncate(entry_pending_len);
+                app.pending_commits = entry_pending_commits;
+                return Err(err);
+            }
+            if matches!(record, WalRecord::TxnCommit { .. }) {
+                app.pending_commits += 1;
+            }
+            last_lsn = lsn;
+        }
+        self.records_appended
+            .fetch_add(records.len() as u64 + 1, Ordering::Relaxed);
+        let threshold = self.group_commit.auto_flush_bytes.max(4096);
+        let target = (app.pending.len() >= threshold).then_some(last_lsn);
+        Ok((last_lsn, target))
+    }
+
     /// Ensure all records up to and including `target` are written (and fsynced if enabled).
     pub fn flush_up_to(&self, target: Lsn) -> Result<()> {
         self.flush_to(target, self.sync_on_flush)
@@ -435,7 +492,7 @@ impl WalManager {
         self.sync_up_to_impl(target)
     }
 
-    fn flush_write_only(&self, target: Lsn) -> Result<()> {
+    pub(crate) fn flush_write_only(&self, target: Lsn) -> Result<()> {
         if self.flushed_lsn.load(Ordering::Acquire) >= target.0 {
             return Ok(());
         }
@@ -933,6 +990,160 @@ mod tests {
             f.record,
             WalRecord::TxnCommit { .. } | WalRecord::LogicalDeltaChunk { .. }
         )));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// F-018: the borrow-based Stage 1 entry point must keep `buffer_records`' all-or-nothing
+    /// contract exactly. A record the frame encoder rejects -- whether it is one of the borrowed
+    /// `records` or the `tail` itself -- must roll back every piece of `append_buf` state the
+    /// call touched, so the rejected append consumes no LSN (no gap for recovery to trip over),
+    /// leaves no partial frame in `pending`, does not inflate `pending_commits`, and does not
+    /// inflate `records_appended`.
+    #[test]
+    fn buffer_batch_with_tail_rolls_back_lsn_pending_and_commits_on_an_encode_failure() {
+        let dir = temp_wal_dir("tail_encode_rollback");
+        let wal = WalManager::open_or_create(dir.join("wal.log"), true).unwrap();
+        let txn_id = TxnId(11);
+        wal.append(txn_id, WalRecord::TxnAbort { txn_id }).unwrap();
+
+        let snapshot = |wal: &WalManager| {
+            let app = wal.append_buf.lock().unwrap();
+            (
+                app.next_lsn,
+                app.pending.clone(),
+                app.pending_commits,
+                wal.records_appended.load(Ordering::Relaxed),
+            )
+        };
+        let (entry_next_lsn, entry_pending, entry_commits, entry_records) = snapshot(&wal);
+
+        crate::wal::record::set_test_max_frame_payload_len(256);
+        let commit_tail = WalRecord::TxnCommit {
+            txn_id,
+            commit_ts: 77,
+        };
+
+        // Case 1: a borrowed chunk cannot be encoded. The `TxnCommit` tail behind it would have
+        // bumped `pending_commits`.
+        let chunks = [
+            WalRecord::LogicalDeltaChunk {
+                seq: 0,
+                is_last: false,
+                payload: vec![0x11; 8],
+            },
+            WalRecord::LogicalDeltaChunk {
+                seq: 1,
+                is_last: true,
+                payload: vec![0x5A; 4096],
+            },
+        ];
+        let err = wal
+            .buffer_batch_with_tail(txn_id, &chunks, commit_tail.clone())
+            .unwrap_err();
+        assert!(matches!(err, Error::Unsupported(_)), "{err:?}");
+        assert_eq!(
+            snapshot(&wal),
+            (
+                entry_next_lsn,
+                entry_pending.clone(),
+                entry_commits,
+                entry_records
+            ),
+            "a rejected chunk left append-buffer state mutated"
+        );
+
+        // Case 2: every borrowed chunk encodes but the tail does not. The already-encoded
+        // prefix must be truncated away just the same.
+        let big_tail = WalRecord::LogicalDeltaChunk {
+            seq: 2,
+            is_last: true,
+            payload: vec![0x33; 4096],
+        };
+        let small = [WalRecord::LogicalDeltaChunk {
+            seq: 0,
+            is_last: true,
+            payload: vec![0x22; 8],
+        }];
+        let err = wal
+            .buffer_batch_with_tail(txn_id, &small, big_tail)
+            .unwrap_err();
+        assert!(matches!(err, Error::Unsupported(_)), "{err:?}");
+        assert_eq!(
+            snapshot(&wal),
+            (entry_next_lsn, entry_pending, entry_commits, entry_records),
+            "a rejected tail left the encoded prefix behind"
+        );
+
+        // No LSN gap, and a successful call accounts for `records.len() + 1`.
+        crate::wal::record::set_test_max_frame_payload_len(u32::MAX as usize);
+        let (last, _spill) = wal
+            .buffer_batch_with_tail(txn_id, &small, commit_tail)
+            .unwrap();
+        assert_eq!(last, Lsn(entry_next_lsn + 1));
+        {
+            let app = wal.append_buf.lock().unwrap();
+            assert_eq!(app.next_lsn, entry_next_lsn + 2);
+            assert_eq!(app.pending_commits, entry_commits + 1);
+        }
+        assert_eq!(
+            wal.records_appended.load(Ordering::Relaxed),
+            entry_records + 2
+        );
+
+        wal.flush_sync().unwrap();
+        drop(wal);
+        let (frames, tail) = WalManager::inspect_file(dir.join("wal.log")).unwrap();
+        assert!(tail.is_none());
+        assert_eq!(frames.len(), 3);
+        assert_eq!(frames[1].lsn, Lsn(entry_next_lsn));
+        assert!(matches!(
+            frames[1].record,
+            WalRecord::LogicalDeltaChunk { seq: 0, .. }
+        ));
+        assert!(matches!(frames[2].record, WalRecord::TxnCommit { .. }));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// F-041 (R43): an empty batch must be rejected rather than reported as `Ok(Lsn::ZERO)`.
+    /// `Lsn::ZERO` is a real, reachable LSN, so a caller handing it to `flush_up_to` would
+    /// believe it had achieved durability for records that were never appended. The rejection
+    /// must also consume no LSN and leave the append buffer untouched.
+    #[test]
+    fn empty_batch_append_is_rejected_and_consumes_no_lsn() {
+        let dir = temp_wal_dir("empty_batch");
+        let wal = WalManager::open_or_create(dir.join("wal.log"), true).unwrap();
+        let txn_id = TxnId(13);
+        wal.append(txn_id, WalRecord::TxnAbort { txn_id }).unwrap();
+
+        let (entry_next_lsn, entry_pending, entry_commits) = {
+            let app = wal.append_buf.lock().unwrap();
+            (app.next_lsn, app.pending.clone(), app.pending_commits)
+        };
+        let entry_records = wal.records_appended.load(Ordering::Relaxed);
+
+        for err in [
+            wal.append_batch(txn_id, &[]).unwrap_err(),
+            wal.append_batch_buffered(txn_id, &[]).unwrap_err(),
+        ] {
+            assert!(matches!(err, Error::Unsupported(_)), "{err:?}");
+        }
+
+        {
+            let app = wal.append_buf.lock().unwrap();
+            assert_eq!(
+                app.next_lsn, entry_next_lsn,
+                "an empty batch consumed an LSN"
+            );
+            assert_eq!(app.pending, entry_pending, "pending buffer was mutated");
+            assert_eq!(app.pending_commits, entry_commits);
+        }
+        assert_eq!(wal.records_appended.load(Ordering::Relaxed), entry_records);
+
+        // The next real append still takes the LSN the rejected batches did not consume.
+        let next = wal.append(txn_id, WalRecord::TxnAbort { txn_id }).unwrap();
+        assert_eq!(next, Lsn(entry_next_lsn));
+        wal.flush_sync().unwrap();
+        drop(wal);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

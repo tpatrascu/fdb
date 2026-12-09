@@ -109,60 +109,84 @@ impl CdcManifest {
 
     pub fn decode(bytes: &[u8], path: &Path) -> Result<Self> {
         let mut cur = bytes;
-        let corrupt = |reason: String| Error::CdcCorrupt {
+        // The reported `offset` must be evaluated *live*, so `at` is a parameter rather than a
+        // capture (F-033). A closure that captured `cur` instead froze `cur.len()` at its
+        // definition under edition-2021 precise capture, so every `CdcCorrupt` raised here
+        // reported `offset: 0` no matter how far decoding had progressed. Callers pass the
+        // remaining slice as it stood at the start of the offending field: the `read_*` helpers
+        // leave `cur` untouched on failure, so passing `cur` after a failed read already names
+        // that field's first byte, while a check that *validates* an already-consumed field
+        // passes the slice saved before reading it. (`decode_str` is the one partial consumer:
+        // a failure in its payload reports the offset just past its length prefix.)
+        let corrupt = |at: &[u8], reason: String| Error::CdcCorrupt {
             path: path.to_path_buf(),
-            offset: (bytes.len() - cur.len()) as u64,
+            offset: (bytes.len() - at.len()) as u64,
             reason,
         };
         if bytes.len() < 12 {
-            return Err(corrupt("manifest shorter than 12-byte header".into()));
+            return Err(corrupt(
+                bytes,
+                "manifest shorter than 12-byte header".into(),
+            ));
         }
-        let magic = read_slice(&mut cur, 4).map_err(|e| corrupt(e.to_string()))?;
+        let magic = read_slice(&mut cur, 4).map_err(|e| corrupt(cur, e.to_string()))?;
         if magic != MANIFEST_MAGIC {
-            return Err(corrupt("invalid manifest magic".into()));
+            return Err(corrupt(bytes, "invalid manifest magic".into()));
         }
-        let format_version = read_u32(&mut cur).map_err(|e| corrupt(e.to_string()))?;
+        let format_version = read_u32(&mut cur).map_err(|e| corrupt(cur, e.to_string()))?;
         if format_version != MANIFEST_FORMAT_VERSION {
             return Err(Error::UnsupportedFormatVersion {
                 found: format_version,
                 expected: MANIFEST_FORMAT_VERSION,
             });
         }
-        let expected_crc = read_u32(&mut cur).map_err(|e| corrupt(e.to_string()))?;
+        let expected_crc = read_u32(&mut cur).map_err(|e| corrupt(cur, e.to_string()))?;
         let actual_crc = crc32c(cur);
         if actual_crc != expected_crc {
-            return Err(corrupt(format!(
-                "manifest CRC32C mismatch (expected 0x{expected_crc:08x}, got 0x{actual_crc:08x})"
-            )));
+            return Err(corrupt(
+                cur,
+                format!(
+                    "manifest CRC32C mismatch (expected 0x{expected_crc:08x}, got 0x{actual_crc:08x})"
+                ),
+            ));
         }
 
-        let seq = read_u64(&mut cur).map_err(|e| corrupt(e.to_string()))?;
-        let next_seg_id = read_u64(&mut cur).map_err(|e| corrupt(e.to_string()))?;
-        let flushed_commit_ts = read_u64(&mut cur).map_err(|e| corrupt(e.to_string()))?;
-        let min_available_commit_ts = read_u64(&mut cur).map_err(|e| corrupt(e.to_string()))?;
+        let seq = read_u64(&mut cur).map_err(|e| corrupt(cur, e.to_string()))?;
+        let next_seg_id = read_u64(&mut cur).map_err(|e| corrupt(cur, e.to_string()))?;
+        let flushed_commit_ts = read_u64(&mut cur).map_err(|e| corrupt(cur, e.to_string()))?;
+        let min_available_commit_ts =
+            read_u64(&mut cur).map_err(|e| corrupt(cur, e.to_string()))?;
 
-        let seg_count = read_u32(&mut cur).map_err(|e| corrupt(e.to_string()))? as usize;
+        let seg_count_at = cur;
+        let seg_count = read_u32(&mut cur).map_err(|e| corrupt(cur, e.to_string()))? as usize;
         // Bound the untrusted count against the bytes that remain before reserving for it: a
         // `u32::MAX` count would otherwise request ~190 GiB and abort the process instead of
         // reporting corruption. One `CdcSegmentMeta` encodes as 5 * u64 + u32 + u8 = 45 bytes,
         // a fixed size, so this is exact rather than a lower bound.
         if seg_count > cur.len() / ENCODED_SEGMENT_META_LEN {
-            return Err(corrupt(format!(
-                "segment count {seg_count} exceeds the {} bytes remaining",
-                cur.len()
-            )));
+            return Err(corrupt(
+                seg_count_at,
+                format!(
+                    "segment count {seg_count} exceeds the {} bytes remaining",
+                    cur.len()
+                ),
+            ));
         }
         let mut segments = Vec::with_capacity(seg_count);
         for _ in 0..seg_count {
-            let seg_id = read_u64(&mut cur).map_err(|e| corrupt(e.to_string()))?;
-            let min_commit_ts = read_u64(&mut cur).map_err(|e| corrupt(e.to_string()))?;
-            let max_commit_ts = read_u64(&mut cur).map_err(|e| corrupt(e.to_string()))?;
-            let data_end_offset = read_u64(&mut cur).map_err(|e| corrupt(e.to_string()))?;
-            let byte_len = read_u64(&mut cur).map_err(|e| corrupt(e.to_string()))?;
-            let frame_count = read_u32(&mut cur).map_err(|e| corrupt(e.to_string()))?;
-            let sealed_byte = read_u8(&mut cur).map_err(|e| corrupt(e.to_string()))?;
+            let seg_id = read_u64(&mut cur).map_err(|e| corrupt(cur, e.to_string()))?;
+            let min_commit_ts = read_u64(&mut cur).map_err(|e| corrupt(cur, e.to_string()))?;
+            let max_commit_ts = read_u64(&mut cur).map_err(|e| corrupt(cur, e.to_string()))?;
+            let data_end_offset = read_u64(&mut cur).map_err(|e| corrupt(cur, e.to_string()))?;
+            let byte_len = read_u64(&mut cur).map_err(|e| corrupt(cur, e.to_string()))?;
+            let frame_count = read_u32(&mut cur).map_err(|e| corrupt(cur, e.to_string()))?;
+            let sealed_at = cur;
+            let sealed_byte = read_u8(&mut cur).map_err(|e| corrupt(cur, e.to_string()))?;
             if sealed_byte > 1 {
-                return Err(corrupt(format!("invalid sealed flag {sealed_byte}")));
+                return Err(corrupt(
+                    sealed_at,
+                    format!("invalid sealed flag {sealed_byte}"),
+                ));
             }
             segments.push(CdcSegmentMeta {
                 seg_id,
@@ -175,38 +199,53 @@ impl CdcManifest {
             });
         }
 
-        let slot_count = read_u32(&mut cur).map_err(|e| corrupt(e.to_string()))? as usize;
+        let slot_count_at = cur;
+        let slot_count = read_u32(&mut cur).map_err(|e| corrupt(cur, e.to_string()))? as usize;
         if slot_count > cur.len() / MIN_ENCODED_SLOT_LEN {
-            return Err(corrupt(format!(
-                "slot count {slot_count} exceeds the {} bytes remaining",
-                cur.len()
-            )));
+            return Err(corrupt(
+                slot_count_at,
+                format!(
+                    "slot count {slot_count} exceeds the {} bytes remaining",
+                    cur.len()
+                ),
+            ));
         }
         let mut slots = Vec::with_capacity(slot_count);
         for _ in 0..slot_count {
-            let name = decode_str(&mut cur).map_err(|e| corrupt(e.to_string()))?;
-            let acked_commit_ts = read_u64(&mut cur).map_err(|e| corrupt(e.to_string()))?;
-            let has_filter = read_u8(&mut cur).map_err(|e| corrupt(e.to_string()))?;
+            let name = decode_str(&mut cur).map_err(|e| corrupt(cur, e.to_string()))?;
+            let acked_commit_ts = read_u64(&mut cur).map_err(|e| corrupt(cur, e.to_string()))?;
+            let has_filter_at = cur;
+            let has_filter = read_u8(&mut cur).map_err(|e| corrupt(cur, e.to_string()))?;
             let table_filter = match has_filter {
                 0 => None,
                 1 => {
-                    let count = read_u32(&mut cur).map_err(|e| corrupt(e.to_string()))? as usize;
+                    let count_at = cur;
+                    let count =
+                        read_u32(&mut cur).map_err(|e| corrupt(cur, e.to_string()))? as usize;
                     // Each entry is a `u32` read inside the loop below.
                     if count > cur.len() / 4 {
-                        return Err(corrupt(format!(
-                            "table filter count {count} exceeds the {} bytes remaining",
-                            cur.len()
-                        )));
+                        return Err(corrupt(
+                            count_at,
+                            format!(
+                                "table filter count {count} exceeds the {} bytes remaining",
+                                cur.len()
+                            ),
+                        ));
                     }
                     let mut tables = Vec::with_capacity(count);
                     for _ in 0..count {
                         tables.push(TableId(
-                            read_u32(&mut cur).map_err(|e| corrupt(e.to_string()))?,
+                            read_u32(&mut cur).map_err(|e| corrupt(cur, e.to_string()))?,
                         ));
                     }
                     Some(tables)
                 }
-                other => return Err(corrupt(format!("invalid table_filter tag {other}"))),
+                other => {
+                    return Err(corrupt(
+                        has_filter_at,
+                        format!("invalid table_filter tag {other}"),
+                    ));
+                }
             };
             slots.push(CdcSlot {
                 name,
@@ -216,10 +255,10 @@ impl CdcManifest {
         }
 
         if !cur.is_empty() {
-            return Err(corrupt(format!(
-                "manifest has {} trailing bytes",
-                cur.len()
-            )));
+            return Err(corrupt(
+                cur,
+                format!("manifest has {} trailing bytes", cur.len()),
+            ));
         }
 
         Ok(Self {
@@ -444,6 +483,139 @@ mod tests {
                 assert!(reason.contains("table filter count 4294967295"), "{reason}");
             }
             other => panic!("expected a bounded table filter error, got {other:?}"),
+        }
+    }
+
+    /// Regression for F-033: `decode` reported `offset: 0` for *every* corruption. The `corrupt`
+    /// closure captured `cur` and computed `bytes.len() - cur.len()` from it, but edition-2021
+    /// precise capture froze the pointee at the closure's definition, so the subtraction always
+    /// evaluated against the full slice and yielded 0 no matter how far decoding had progressed.
+    ///
+    /// Every expected offset below is derived from the documented wire layout by hand -- never
+    /// from `decode` itself -- and the layout is pinned by the length assertion first.
+    #[test]
+    fn decode_reports_the_real_byte_offset_of_the_corruption() {
+        let path = std::path::Path::new("crafted/manifest.current");
+
+        let mut m = CdcManifest::initial();
+        m.seq = 1;
+        m.next_seg_id = 2;
+        m.segments.push(CdcSegmentMeta {
+            seg_id: 1,
+            min_commit_ts: 1,
+            max_commit_ts: 9,
+            data_end_offset: 64,
+            byte_len: 100,
+            frame_count: 9,
+            sealed: true,
+        });
+        m.slots.push(CdcSlot {
+            name: "s".into(),
+            acked_commit_ts: 4,
+            table_filter: None,
+        });
+        let good = m.encode();
+
+        // Layout, by hand: 12-byte header (magic 4 + version 4 + crc 4), then the body --
+        // seq/next_seg_id/flushed_commit_ts/min_available_commit_ts (4 * 8 = 32), seg_count (4),
+        // one 45-byte segment (5 * 8 + 4 + 1), slot_count (4), then one slot: a length-prefixed
+        // one-character name (4 + 1), acked_commit_ts (8) and the has_filter tag (1).
+        const HEADER: usize = 12;
+        const SEG_COUNT_AT: usize = HEADER + 32;
+        const SEGMENT_AT: usize = SEG_COUNT_AT + 4;
+        const SEALED_AT: usize = SEGMENT_AT + 5 * 8 + 4;
+        const SLOT_COUNT_AT: usize = SEGMENT_AT + ENCODED_SEGMENT_META_LEN;
+        const SLOT_AT: usize = SLOT_COUNT_AT + 4;
+        const HAS_FILTER_AT: usize = SLOT_AT + 4 + 1 + 8;
+        assert_eq!(good.len(), HAS_FILTER_AT + 1, "wire layout moved");
+        assert_eq!((SEG_COUNT_AT, SEALED_AT, HAS_FILTER_AT), (44, 92, 110));
+        assert_eq!(good[SEALED_AT], 1, "the sealed flag is not where expected");
+        // Decoding the pristine image must succeed, so each case below isolates one corruption.
+        assert_eq!(CdcManifest::decode(&good, path).unwrap(), m);
+
+        // Re-stamp the CRC so each crafted body passes the checksum gate and reaches the
+        // structural check whose offset is under test.
+        let restamp = |body: Vec<u8>| crafted_manifest(&body);
+
+        // (1) A bad `sealed` flag inside the only segment: byte 92.
+        let mut body = good[HEADER..].to_vec();
+        body[SEALED_AT - HEADER] = 7;
+        match CdcManifest::decode(&restamp(body), path) {
+            Err(Error::CdcCorrupt { offset, reason, .. }) => {
+                assert!(reason.contains("invalid sealed flag 7"), "{reason}");
+                assert_eq!(offset, SEALED_AT as u64, "{reason}");
+            }
+            other => panic!("expected a sealed-flag error, got {other:?}"),
+        }
+
+        // (2) A bad `has_filter` tag on the only slot: byte 110.
+        let mut body = good[HEADER..].to_vec();
+        body[HAS_FILTER_AT - HEADER] = 9;
+        match CdcManifest::decode(&restamp(body), path) {
+            Err(Error::CdcCorrupt { offset, reason, .. }) => {
+                assert!(reason.contains("invalid table_filter tag 9"), "{reason}");
+                assert_eq!(offset, HAS_FILTER_AT as u64, "{reason}");
+            }
+            other => panic!("expected a table_filter tag error, got {other:?}"),
+        }
+
+        // (3) Truncated so the slot's `has_filter` tag is missing. The slot-count bound still
+        // passes (13 bytes remain and `MIN_ENCODED_SLOT_LEN` is 13), so the failing read is the
+        // tag itself, starting at byte 110.
+        let truncated = restamp(good[HEADER..HAS_FILTER_AT].to_vec());
+        assert_eq!(truncated.len(), HAS_FILTER_AT);
+        match CdcManifest::decode(&truncated, path) {
+            Err(Error::CdcCorrupt { offset, reason, .. }) => {
+                assert!(reason.contains("unexpected EOF"), "{reason}");
+                assert_eq!(offset, HAS_FILTER_AT as u64, "{reason}");
+            }
+            other => panic!("expected a truncation error, got {other:?}"),
+        }
+
+        // (4) Trailing bytes: the first unconsumed byte sits exactly at the valid length.
+        let mut body = good[HEADER..].to_vec();
+        body.extend_from_slice(&[0xAA; 3]);
+        match CdcManifest::decode(&restamp(body), path) {
+            Err(Error::CdcCorrupt { offset, reason, .. }) => {
+                assert!(reason.contains("3 trailing bytes"), "{reason}");
+                assert_eq!(offset, good.len() as u64, "{reason}");
+            }
+            other => panic!("expected a trailing-bytes error, got {other:?}"),
+        }
+
+        // (5) An over-large segment count: the offending field starts right after the fixed
+        // header fields, at byte 44.
+        let mut body = good[HEADER..].to_vec();
+        body[SEG_COUNT_AT - HEADER..SEG_COUNT_AT - HEADER + 4]
+            .copy_from_slice(&u32::MAX.to_le_bytes());
+        match CdcManifest::decode(&restamp(body), path) {
+            Err(Error::CdcCorrupt { offset, reason, .. }) => {
+                assert!(reason.contains("segment count 4294967295"), "{reason}");
+                assert_eq!(offset, SEG_COUNT_AT as u64, "{reason}");
+            }
+            other => panic!("expected a bounded segment count error, got {other:?}"),
+        }
+
+        // (6) A CRC mismatch is attributed to the start of the CRC-covered body, byte 12 -- and
+        // bad magic still (correctly) reports byte 0, which is why "non-zero" alone is not the
+        // property under test.
+        let mut bad_crc = good.clone();
+        bad_crc[SEALED_AT] = 7;
+        match CdcManifest::decode(&bad_crc, path) {
+            Err(Error::CdcCorrupt { offset, reason, .. }) => {
+                assert!(reason.contains("CRC32C mismatch"), "{reason}");
+                assert_eq!(offset, HEADER as u64, "{reason}");
+            }
+            other => panic!("expected a CRC error, got {other:?}"),
+        }
+        let mut bad_magic = good.clone();
+        bad_magic[0] ^= 0xFF;
+        match CdcManifest::decode(&bad_magic, path) {
+            Err(Error::CdcCorrupt { offset, reason, .. }) => {
+                assert!(reason.contains("invalid manifest magic"), "{reason}");
+                assert_eq!(offset, 0);
+            }
+            other => panic!("expected a magic error, got {other:?}"),
         }
     }
 

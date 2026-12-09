@@ -461,3 +461,228 @@ fn clear_aborted_xmax_slots_only_clears_matching_markers() {
         assert_eq!(leaf.clear_aborted_xmax_slots(|_| unreachable!()), 0);
     });
 }
+
+/// Build a `sample_schema` leaf page with one fully non-null row, so every column's value array
+/// is actually read (a NULL slot short-circuits in `read_value` before touching the array).
+fn one_row_leaf_page(page_size: usize) -> (PageBuf, PaxLayout) {
+    let schema = sample_schema();
+    let layout = PaxLayout::compute(page_size, &schema, 32).unwrap();
+    let mut page = PageBuf::new(page_size);
+    page.with_mut(|bytes| {
+        let mut leaf = PaxLeafMut::init(
+            bytes,
+            PageId(2),
+            &schema,
+            &layout,
+            PageId::NONE,
+            PageId::NONE,
+            RowId(0),
+            RowId(u64::MAX),
+            Lsn::ZERO,
+        );
+        leaf.insert_row(
+            &schema,
+            RowId(1),
+            TxnId(1),
+            &[
+                Value::Bool(true),
+                Value::Int32(7),
+                Value::Float64(1.5),
+                Value::VarChar("abc".into()),
+                Value::VarChar("xyz".into()),
+            ],
+            &mut NoOverflowWriter,
+        )
+        .unwrap();
+        stamp_page_checksum(bytes);
+    });
+    (page, layout)
+}
+
+/// Assert that every schema-aware operation on `page` reports `CorruptPage` rather than reading
+/// out of the column's extent (which, depending on how far past the extent the read lands,
+/// either silently returns heap bytes as column values or trips `aligned_slice`'s assertion and
+/// aborts the process).
+fn assert_every_schema_aware_op_rejects(page: &PageBuf, case: &str) {
+    use fdb::Error;
+
+    let schema = sample_schema();
+    // `PaxLeafRef::new` is *expected* to accept these pages: it is handed a bare page with no
+    // schema, so it cannot know any column's element width. That is precisely why the
+    // type-dependent check has to exist separately.
+    let leaf = PaxLeafRef::new(page).unwrap_or_else(|e| panic!("{case}: structural reject: {e}"));
+
+    let expect_corrupt = |what: &str, res: Result<(), fdb::Error>| {
+        assert!(
+            matches!(
+                res,
+                Err(Error::CorruptPage {
+                    page_id: PageId(2),
+                    ..
+                })
+            ),
+            "{case}: {what} did not report CorruptPage: {res:?}"
+        );
+    };
+
+    expect_corrupt("validate_for_schema", leaf.validate_for_schema(&schema));
+    expect_corrupt(
+        "read_row (all columns)",
+        leaf.read_row(&schema, 0, None, &NoOverflowReader)
+            .map(|_| ()),
+    );
+    expect_corrupt(
+        "to_arrow_record_batch",
+        leaf.to_arrow_record_batch(&page.arrow_buffer(), &schema, None, true, &NoOverflowReader)
+            .map(|_| ()),
+    );
+    expect_corrupt(
+        "build_compacted",
+        leaf.build_compacted(&schema, 32, false, Lsn::ZERO)
+            .map(|_| ()),
+    );
+    expect_corrupt(
+        "split",
+        leaf.split(&schema, PageId(3), 32, RowId(1), Lsn::ZERO)
+            .map(|_| ()),
+    );
+
+    let mut mut_page = PageBuf::from_bytes(page);
+    mut_page.with_mut(|bytes| {
+        let mut leaf = PaxLeafMut::open(bytes).expect("structural validation accepts the page");
+        expect_corrupt("clear_slot", leaf.clear_slot(&schema, 0, &mut Vec::new()));
+        expect_corrupt(
+            "insert_row_at_slot",
+            leaf.insert_row_at_slot(
+                &schema,
+                1,
+                RowId(2),
+                TxnId(2),
+                TxnId::NONE,
+                &[
+                    Value::Bool(false),
+                    Value::Int32(1),
+                    Value::Float64(0.5),
+                    Value::VarChar("q".into()),
+                    Value::VarChar("r".into()),
+                ],
+                &mut NoOverflowWriter,
+            ),
+        );
+        expect_corrupt(
+            "update_in_place",
+            leaf.update_in_place(&schema, 0, &[(1, Value::Int32(9))], &mut NoOverflowWriter),
+        );
+    });
+}
+
+/// F-042 (R1): `PaxLeafRef::new` validated each column's `value_offset` against
+/// `bitmap_stride` -- the size of the *smallest* possible array (a packed `Bool`). A crafted
+/// offset therefore passed validation while the typed accessors went on to read
+/// `slot_capacity * size_of::<T>()` bytes, which for an `f64`/`VarSlot` column is far larger.
+/// Depending on where the read landed that was either silent garbage (past `heap_lower`, still
+/// inside the page) or an `aligned_slice` assertion failure, i.e. a panic/abort on the WAL redo
+/// path where `Error::CorruptPage` is required.
+#[test]
+fn undersized_column_extents_report_corrupt_page_instead_of_panicking() {
+    use fdb::page::pax_leaf::PAX_COL_DIR_OFFSET;
+
+    const PAGE_SIZE: usize = 8192;
+    let (valid, layout) = one_row_leaf_page(PAGE_SIZE);
+    // Sanity: the pristine page is accepted and readable, so each case below isolates one
+    // crafted offset.
+    {
+        let leaf = PaxLeafRef::new(&valid).unwrap();
+        leaf.validate_for_schema(&sample_schema()).unwrap();
+        let row = leaf
+            .read_row(&sample_schema(), 0, None, &NoOverflowReader)
+            .unwrap();
+        assert_eq!(row[1], Value::Int32(7));
+        assert_eq!(row[2], Value::Float64(1.5));
+    }
+    let cap = layout.slot_capacity;
+    let bitmap_stride = layout.bitmap_stride;
+
+    // (a) Push the `price` (`Float64`, 8 B/slot) array 16 bytes forward. It stays 16-byte
+    // aligned and clear of its predecessor, but now only `extent - 16` bytes are reserved for
+    // it, so its `cap * 8` bytes run past the extent and into the next column / the heap.
+    // Expected values are computed from `PaxLayout`, never from the code under test.
+    let price_off = layout.col_dir[2].value_offset as usize;
+    let price_extent = layout.col_dir[3].value_offset as usize - price_off;
+    assert!(
+        price_extent >= cap * 8,
+        "layout reserves cap*8 for an f64 column"
+    );
+    assert!(
+        price_extent - 16 < cap * 8,
+        "a 16-byte shift must break the f64 array ({price_extent} vs {})",
+        cap * 8
+    );
+    let mut shifted = PageBuf::from_bytes(&valid);
+    shifted.with_mut(|bytes| {
+        let at = PAX_COL_DIR_OFFSET + 2 * 8;
+        bytes[at..at + 4].copy_from_slice(&((price_off + 16) as u32).to_le_bytes());
+        stamp_page_checksum(bytes);
+    });
+    verify_page_checksum(&shifted, Some(PageId(2))).unwrap();
+    assert_every_schema_aware_op_rejects(&shifted, "f64 column shifted past its extent");
+
+    // (b) Point the last column (`desc`, `VarChar`, 16 B/slot) at `page_size - bitmap_stride`
+    // with the heap emptied, so only `bitmap_stride` bytes remain before the end of the page.
+    // `new`'s schema-free minimum (one packed `Bool` array = `bitmap_stride`) is satisfied
+    // exactly, yet `cap * 16` bytes would read clean off the end of the buffer.
+    let last_off = PAGE_SIZE - bitmap_stride;
+    assert!(last_off > layout.col_dir[3].value_offset as usize + bitmap_stride);
+    assert!(
+        last_off + cap * 16 > PAGE_SIZE,
+        "the crafted read must leave the buffer"
+    );
+    let mut past_end = PageBuf::from_bytes(&valid);
+    past_end.with_mut(|bytes| {
+        // heap_lower = heap_upper = page_size: an empty heap, which validation accepts.
+        bytes[64..68].copy_from_slice(&(PAGE_SIZE as u32).to_le_bytes());
+        bytes[68..72].copy_from_slice(&(PAGE_SIZE as u32).to_le_bytes());
+        bytes[72..76].copy_from_slice(&0u32.to_le_bytes()); // heap_dead_bytes
+        let at = PAX_COL_DIR_OFFSET + 4 * 8;
+        bytes[at..at + 4].copy_from_slice(&(last_off as u32).to_le_bytes());
+        stamp_page_checksum(bytes);
+    });
+    verify_page_checksum(&past_end, Some(PageId(2))).unwrap();
+    assert_every_schema_aware_op_rejects(&past_end, "varlen column running past the buffer");
+}
+
+/// Pins the schema-free extent invariant `PaxLeafRef::col_value_extent` (and therefore the
+/// F-042 `try_*` accessors' `end - start` capacity) depends on: `PaxLeafRef::new` rejects a
+/// column directory whose offsets do not strictly ascend, so a column's extent can never be
+/// computed from a *lower* successor offset. This holds pre-F-042 as well -- it is the
+/// precondition the new checked accessors build on, asserted so a future change to `new`
+/// cannot silently remove it.
+#[test]
+fn overlapping_column_arrays_are_rejected_without_a_schema() {
+    use fdb::Error;
+    use fdb::page::pax_leaf::PAX_COL_DIR_OFFSET;
+
+    let (valid, layout) = one_row_leaf_page(8192);
+    // Move `code` (column 3) backwards so it starts inside `price`'s (column 2) array, leaving
+    // `price` less than one `bitmap_stride` of room.
+    let code_off = layout.col_dir[3].value_offset as usize;
+    let price_off = layout.col_dir[2].value_offset as usize;
+    assert!(code_off - price_off > layout.bitmap_stride);
+    let mut overlapped = PageBuf::from_bytes(&valid);
+    overlapped.with_mut(|bytes| {
+        let at = PAX_COL_DIR_OFFSET + 3 * 8;
+        bytes[at..at + 4].copy_from_slice(&(price_off as u32).to_le_bytes());
+        stamp_page_checksum(bytes);
+    });
+    verify_page_checksum(&overlapped, Some(PageId(2))).unwrap();
+    assert!(
+        matches!(
+            PaxLeafRef::new(&overlapped),
+            Err(Error::CorruptPage {
+                page_id: PageId(2),
+                ..
+            })
+        ),
+        "overlapping column arrays were accepted"
+    );
+}

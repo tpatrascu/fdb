@@ -64,13 +64,21 @@ pub fn segment_filename(seg_id: u64) -> String {
     format!("seg_{seg_id:016}.clog")
 }
 
+/// Inverse of [`segment_filename`]: accept `seg_<16 zero-padded decimal digits>.clog` and
+/// nothing else.
+///
+/// The digit test is explicit because `str::parse::<u64>` tolerates a leading `+`, so
+/// `seg_+000000000000001.clog` used to be accepted as segment 1 (F-034) -- a second, distinct
+/// filename for a `seg_id` the directory already owns, which the orphan sweep and GC would then
+/// disagree about. Sixteen ASCII digits cannot overflow `u64` (`u64::MAX` has 20), so the parse
+/// below cannot fail once the shape check passes.
 pub fn parse_segment_filename(name: &str) -> Option<u64> {
     let rest = name.strip_prefix("seg_")?;
-    let hex_or_dec = rest.strip_suffix(".clog")?;
-    if hex_or_dec.len() != 16 {
+    let digits = rest.strip_suffix(".clog")?;
+    if digits.len() != 16 || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    hex_or_dec.parse::<u64>().ok()
+    digits.parse::<u64>().ok()
 }
 
 /// A raw decoded frame from a `.clog` segment.
@@ -1032,5 +1040,48 @@ mod tests {
         assert_eq!(std::fs::metadata(&torn_path).unwrap().len(), torn_end);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    /// F-034: `parse_segment_filename` accepted `seg_+000000000000001.clog` as segment 1,
+    /// because `str::parse::<u64>` tolerates a leading sign. Only exactly 16 ASCII digits are
+    /// a valid segment name; every expected value here is the literal `segment_filename` round
+    /// trip or a hand-written rejection, never a second call to the parser.
+    #[test]
+    fn parse_segment_filename_accepts_only_sixteen_ascii_digits() {
+        for seg_id in [0u64, 1, 42, 9_999_999_999_999_999] {
+            let name = segment_filename(seg_id);
+            assert_eq!(name.len(), "seg_".len() + 16 + ".clog".len(), "{name}");
+            assert_eq!(parse_segment_filename(&name), Some(seg_id), "{name}");
+        }
+        assert_eq!(
+            segment_filename(1),
+            "seg_0000000000000001.clog",
+            "the canonical spelling moved"
+        );
+
+        for bad in [
+            // Signed forms: 16 characters, parseable by `u64::from_str`, but not a name this
+            // module ever writes.
+            "seg_+000000000000001.clog",
+            "seg_-000000000000001.clog",
+            "seg_+000000000000000.clog",
+            // Wrong length.
+            "seg_000000000000001.clog",
+            "seg_00000000000000001.clog",
+            "seg_.clog",
+            "seg_0000000000000001000.clog",
+            // Non-digits.
+            "seg_00000000000000_1.clog",
+            "seg_000000000000000a.clog",
+            "seg_ 000000000000001.clog",
+            "seg_000000000000001 .clog",
+            "seg_00000000000000\u{661}.clog",
+            // Wrong prefix or suffix.
+            "sef_0000000000000001.clog",
+            "seg_0000000000000001.log",
+            "0000000000000001.clog",
+            "seg_0000000000000001.clog.tmp",
+        ] {
+            assert_eq!(parse_segment_filename(bad), None, "{bad} was accepted");
+        }
     }
 }

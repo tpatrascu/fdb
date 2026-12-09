@@ -1200,9 +1200,25 @@ struct InlineColumnConstraint {
     is_primary: bool,
 }
 
+/// Identifiers fdb refuses to accept as *user-supplied* column names (R24).
+///
+/// `_row_id` is also a readable virtual column on base-table scans. `_weight` is **not** a
+/// column at all: the Phase 4A cutover removed the virtual weight column and Z-set weights now
+/// travel out of band in the CDC weights array. It stays reserved here so a `CREATE TABLE` /
+/// `ALTER TABLE ADD COLUMN` cannot mint an ordinary user column whose name a CDC consumer
+/// keying on `_weight` would mistake for the Z-set weight. Reserving the *name* deliberately
+/// does not resurrect it as something readable -- `SELECT _weight` remains an unknown column.
+///
+/// This list is only consulted where a *new* name is being introduced. The sites that resolve
+/// an identifier against an existing schema (`CREATE INDEX`, `INSERT` target list, `UPDATE` /
+/// `ON CONFLICT DO UPDATE` assignment targets) keep testing `_row_id` alone: that one really is
+/// a system column there, whereas `_weight` names nothing, so those sites correctly fall
+/// through to their "unknown column" error rather than claiming `_weight` is a system column.
+const RESERVED_COLUMN_NAMES: [&str; 2] = ["_row_id", "_weight"];
+
 fn bind_column_def(c: ast::ColumnDef) -> Result<(ColumnDef, Vec<InlineColumnConstraint>)> {
     let name = normalize_ident(&c.name);
-    if name == "_row_id" {
+    if RESERVED_COLUMN_NAMES.contains(&name.as_str()) {
         return Err(Error::SqlPlan(format!(
             "column name '{name}' is reserved for fdb system columns"
         )));

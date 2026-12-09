@@ -69,6 +69,18 @@ pub enum Error {
         commit_ts: u64,
         source: Box<Error>,
     },
+    /// A CDC consumer (a durable slot or a materialized view) was registered *after* this
+    /// transaction had already discarded its logical deltas, so it can no longer emit a correct
+    /// CDC frame for its own writes.
+    ///
+    /// The transaction is rejected rather than committed: committing it would publish a
+    /// `commit_ts` that is absent from both the new consumer's snapshot and its tail, which is
+    /// exactly the lost-commit hole that `Database::create_cdc_slot_with_snapshot` closes. The
+    /// transaction is **not** committed and nothing is durable; the caller must abort and retry,
+    /// and the retry records its deltas because the arming latch is now set.
+    CdcConsumerRaced {
+        txn: TxnId,
+    },
 }
 
 /// Render an 8-byte file magic as `0x..` hex so a non-ASCII magic is still diagnosable.
@@ -208,6 +220,14 @@ impl fmt::Display for Error {
                      re-projects this frame from wal.log and heals the stream"
                 )
             }
+            Error::CdcConsumerRaced { txn } => write!(
+                f,
+                "transaction {} is NOT committed: a CDC consumer (durable slot or materialized \
+                 view) was registered after the transaction had already discarded its logical \
+                 deltas, so it cannot emit a correct change frame -- abort and retry it; the \
+                 retry records its deltas",
+                txn.0
+            ),
         }
     }
 }

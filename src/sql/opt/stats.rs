@@ -7,6 +7,7 @@ use crate::db::Database;
 use crate::error::Result;
 use crate::sql::binder::JoinKind;
 use crate::sql::expr::BinaryOp;
+use crate::sql::ir::lower::collect_subtree_col_refs;
 use crate::sql::ir::{
     ColId, DbspCompat, MirExpr, NodeId, PlanGraph, PlanMeta, PlanStats, RelNode, TableColRef,
 };
@@ -92,6 +93,22 @@ pub fn compute_meta(graph: &PlanGraph, provider: &dyn TableStatsProvider) -> Res
     ];
     let mut dbsp_compat: Vec<DbspCompat> = vec![DbspCompat::Linear; n];
 
+    // Columns this plan actually consumes: everything handed back to the caller plus every
+    // `ColId` any node mentions in an expression or structural key (filter/join/group/order/
+    // correlated). A `Scan`'s `cols` list only *declares* which table columns are available to
+    // read, which is why it is deliberately excluded -- `collect_subtree_col_refs` contributes
+    // nothing from a `Scan` but its `pushed_filters`.
+    //
+    // F-030: the `BatchOnly` marking below needs this. `lower_relation` appends a `RowId` entry
+    // to *every* base-table scan's `cols`, and column pruning only runs inside `optimize()`, so
+    // testing `cols` alone marked every base scan `BatchOnly` (and `merge_compat` then
+    // propagated that to the whole tree) whenever the optimizer was disabled.
+    let mut consumed_cols: BTreeSet<ColId> = graph.output_cols.iter().copied().collect();
+    if (graph.root.0 as usize) < n {
+        consumed_cols.extend(output_schema[graph.root.0 as usize].iter().copied());
+    }
+    collect_subtree_col_refs(graph, graph.root, &mut BTreeSet::new(), &mut consumed_cols);
+
     for id in topo {
         let idx = id.0 as usize;
         let row_bytes = output_schema[idx]
@@ -151,9 +168,12 @@ pub fn compute_meta(graph: &PlanGraph, provider: &dyn TableStatsProvider) -> Res
                     est_rows,
                     est_row_bytes: row_bytes,
                 };
+                // Only a `_row_id` the plan actually reads is incompatible with incremental
+                // maintenance; one that is merely available on the scan and never consumed is
+                // not (F-030).
                 dbsp_compat[idx] = if cols
                     .iter()
-                    .any(|(tcr, _)| matches!(tcr, TableColRef::RowId))
+                    .any(|&(tcr, cid)| tcr == TableColRef::RowId && consumed_cols.contains(&cid))
                 {
                     DbspCompat::BatchOnly("_row_id is not supported in materialized views".into())
                 } else {
@@ -602,7 +622,7 @@ mod tests {
     use super::*;
     use crate::db::DbConfig;
     use crate::sql::SqlSession;
-    use crate::sql::binder::AggKind;
+    use crate::sql::binder::{AggKind, BoundStatement};
     use crate::sql::ir::{ApplyKind, JoinEqKey, MirAggExpr, OrderKey};
     use crate::types::{IndexId, Value};
 
@@ -620,6 +640,95 @@ mod tests {
             op,
             right: Box::new(MirExpr::Literal(Value::Int64(val))),
         }
+    }
+
+    /// Regression for F-030: a base-table scan was marked `BatchOnly` whenever a `RowId` entry
+    /// appeared in its `cols`, but `lower_relation` appends one to *every* base-table scan and
+    /// column pruning only runs inside `optimize()`. With the optimizer off, every base scan
+    /// was therefore `BatchOnly` and `merge_compat` propagated that to the whole tree, making
+    /// the marker meaningless. It must now track whether `_row_id` is actually consumed.
+    #[test]
+    fn only_a_genuinely_consumed_row_id_marks_a_scan_batch_only() {
+        let dir = std::env::temp_dir().join(format!(
+            "fdb_compat_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = Arc::new(Database::open(&dir, DbConfig::default()).unwrap());
+        {
+            let mut s = SqlSession::new(Arc::clone(&db));
+            s.execute("CREATE TABLE compat_t (id BIGINT NOT NULL, score INT)")
+                .unwrap();
+            s.execute("INSERT INTO compat_t VALUES (1, 10)").unwrap();
+        }
+
+        // Lower without the optimizer, which is exactly the configuration the over-trigger hid
+        // behind: `decorrelate_only` runs no column pruning, so the scan still carries `_row_id`.
+        let compat_of = |sql: &str| -> (DbspCompat, DbspCompat, bool) {
+            let BoundStatement::Query(q) = crate::sql::binder::parse_and_bind(&db, sql).unwrap()
+            else {
+                panic!("expected a query: {sql}");
+            };
+            let graph =
+                crate::sql::opt::decorrelate_only(crate::sql::ir::lower::lower_query(&q).unwrap())
+                    .unwrap();
+            let scan_idx = graph
+                .nodes
+                .iter()
+                .position(|nd| matches!(nd, RelNode::Scan { .. }))
+                .expect("a base-table scan");
+            // The premise of the bug: `_row_id` is present in the scan's `cols` either way.
+            let row_id_declared = match &graph.nodes[scan_idx] {
+                RelNode::Scan { cols, .. } => {
+                    cols.iter().any(|&(tcr, _)| tcr == TableColRef::RowId)
+                }
+                _ => unreachable!(),
+            };
+            let meta = compute_meta(&graph, &*db).unwrap();
+            (
+                meta.dbsp_compat[scan_idx].clone(),
+                meta.dbsp_compat[graph.root.0 as usize].clone(),
+                row_id_declared,
+            )
+        };
+
+        for sql in [
+            "SELECT id FROM compat_t",
+            "SELECT id, score FROM compat_t WHERE score > 5",
+            "SELECT * FROM compat_t",
+        ] {
+            let (scan, root, declared) = compat_of(sql);
+            assert!(declared, "the unpruned scan should still declare _row_id");
+            assert_eq!(scan, DbspCompat::Linear, "{sql} scan");
+            assert_ne!(
+                root,
+                DbspCompat::BatchOnly("_row_id is not supported in materialized views".into()),
+                "{sql} root"
+            );
+        }
+
+        // Projected, filtered on, grouped by or ordered by: each genuinely consumes `_row_id`.
+        for sql in [
+            "SELECT _row_id FROM compat_t",
+            "SELECT id FROM compat_t WHERE _row_id = 1",
+            "SELECT _row_id, COUNT(*) FROM compat_t GROUP BY _row_id",
+            "SELECT id FROM compat_t ORDER BY _row_id",
+        ] {
+            let (scan, root, declared) = compat_of(sql);
+            assert!(declared);
+            assert!(
+                matches!(scan, DbspCompat::BatchOnly(_)),
+                "{sql} scan was {scan:?}"
+            );
+            assert!(
+                matches!(root, DbspCompat::BatchOnly(_)),
+                "{sql} root was {root:?}"
+            );
+        }
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -907,6 +907,17 @@ impl ViewRegistry {
                 .any(|v| v.left_table_id == table_id || v.right_table_id == table_id)
     }
 
+    /// Whether *any* view is registered, regardless of source table.
+    ///
+    /// Used to initialise `Database::delta_recording_armed`: a transaction may only skip
+    /// buffering its logical deltas when nothing at all could consume them.
+    pub(crate) fn has_any_views(&self) -> bool {
+        let guard = self.inner.read().unwrap();
+        !guard.distinct_views.is_empty()
+            || !guard.group_by_views.is_empty()
+            || !guard.join_views.is_empty()
+    }
+
     pub(crate) fn has_views_for_any(&self, tables: impl IntoIterator<Item = TableId>) -> bool {
         let guard = self.inner.read().unwrap();
         if guard.distinct_views.is_empty()
@@ -1102,5 +1113,76 @@ impl ViewRegistry {
                 delta.apply();
             }
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::Value;
+
+    fn ord(value: i64) -> OrdValue {
+        OrdValue(Value::Int64(value))
+    }
+
+    fn join_state() -> JoinViewState {
+        JoinViewState {
+            op: IncrementalJoin::new(),
+            materialized: ZSet::new(),
+            last_delta: ZSet::new(),
+            steps: 0,
+        }
+    }
+
+    fn side(key: i64, value: i64, weight: i64) -> JoinInput {
+        let mut input = IndexedZSet::new();
+        input.insert(ord(key), vec![ord(value)], weight);
+        input
+    }
+
+    /// `checked_delta` only runs when the reservation bound says the bilinear terms
+    /// may leave `i64`, which +-1 Z-set weights from the public write path can never
+    /// do. Drive it directly so both of its adjacent guards are exercised.
+    #[test]
+    fn join_checked_delta_rejects_a_step_weight_outside_i64() {
+        let state = join_state();
+        // i64::MAX * 2 is a representable i128 but not a representable i64 weight.
+        match state.checked_delta(&[side(1, 10, i64::MAX), side(1, 20, 2)]) {
+            Err(Error::SqlExec(message)) => {
+                assert_eq!(message, "join output delta weight overflow");
+            }
+            other => panic!("expected a delta weight overflow, got {other:?}"),
+        }
+        // One less on each side and the same product is publishable.
+        let delta = state
+            .checked_delta(&[side(1, 10, i64::MAX), side(1, 20, 1)])
+            .unwrap();
+        assert_eq!(
+            delta.weight(&(ord(1), vec![ord(10)], vec![ord(20)])),
+            i64::MAX
+        );
+    }
+
+    #[test]
+    fn join_checked_delta_rejects_a_materialized_weight_outside_i64() {
+        let mut state = join_state();
+        let joined = (ord(1), vec![ord(10)], vec![ord(20)]);
+        // The right side already holds the match and the published join weight is
+        // already at the ceiling, so a perfectly representable +1 delta still
+        // pushes the materialized total out of i64.
+        state.op.apply_inputs(&IndexedZSet::new(), &side(1, 20, 1));
+        state.materialized.insert(joined.clone(), i64::MAX);
+        match state.checked_delta(&[side(1, 10, 1), IndexedZSet::new()]) {
+            Err(Error::SqlExec(message)) => assert_eq!(message, "join output weight overflow"),
+            other => panic!("expected a materialized weight overflow, got {other:?}"),
+        }
+
+        // One below the ceiling the same step is accepted, so the guard keys off
+        // the sum and not merely off the presence of a large weight.
+        state.materialized.insert(joined.clone(), -1);
+        let delta = state
+            .checked_delta(&[side(1, 10, 1), IndexedZSet::new()])
+            .unwrap();
+        assert_eq!(delta.weight(&joined), 1);
     }
 }

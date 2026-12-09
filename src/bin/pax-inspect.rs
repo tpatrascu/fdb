@@ -14,6 +14,8 @@ use std::io::Read;
 use std::path::Path;
 use std::process;
 
+use fdb::cdc::manifest::{CdcManifest, MANIFEST_CURRENT_FILE};
+use fdb::cdc::segment::{SegmentReader, parse_segment_filename, segment_filename};
 use fdb::index::key::decode_entry_row_id;
 use fdb::page::btree_internal::BTreeInternalRef;
 use fdb::page::index_page::{IndexInternalRef, IndexLeafRef, index_page_owner};
@@ -100,6 +102,10 @@ fn cmd_summary(db_dir: &Path) -> fdb::Result<()> {
     println!("Checkpoint LSN   : {}", meta.checkpoint_lsn.0);
     println!("Next TxnId       : {}", meta.next_txn_id.0);
     println!("Next Commit TS   : {}", meta.next_commit_ts);
+    // R25: both are checkpointed by `Database::checkpoint` and nothing else on disk reveals
+    // them, so an operator diagnosing a stalled view or a CDC consumer has no other source.
+    println!("Next View Id     : {}", meta.next_view_id);
+    println!("CDC Flushed TS   : {}", meta.cdc_flushed_commit_ts);
     println!("Tables           : {}", catalog.tables.len());
     println!("Indexes          : {}", catalog.indexes.len());
 
@@ -773,7 +779,319 @@ fn cmd_verify(db_dir: &Path) -> fdb::Result<()> {
         );
     }
 
+    // 6. Verify the logical CDC log in `cdc/`.
+    verify_cdc_log(db_dir)?;
+
     println!("Verification PASSED.");
+    Ok(())
+}
+
+/// Step 6 of [`cmd_verify`]: verify `<db_dir>/cdc/`, the logical CDC log.
+///
+/// Strictly read-only, which is why it decodes `manifest.current` here instead of going through
+/// `CdcLog::open` or `cdc::manifest::load_manifest`: both of those *recover* -- they adopt a
+/// `manifest.<seq>.tmp`, truncate torn segment tails and rewrite the manifest -- and an operator
+/// inspecting a directory after a crash must be given a report, not a repair.
+///
+/// States a crash legitimately leaves behind are reported as `[WARN]`, matching how a corrupt
+/// WAL tail is handled in step 4: an unreferenced `.clog` file, a referenced segment that is
+/// missing (`CdcLog::open` drops it and its successors as a truncated tail), bytes past an
+/// active segment's recorded `data_end_offset` (appended but not yet in the manifest, or a seal
+/// interrupted before the manifest write), a `flushed_commit_ts` above the newest frame still on
+/// disk, and a slot whose history retention GC has already evicted. Everything else -- a failed
+/// CRC32C, a file shorter than the manifest claims, a broken ordering invariant -- is a defect
+/// no crash sequence produces, and fails verification.
+fn verify_cdc_log(db_dir: &Path) -> fdb::Result<()> {
+    let cdc_dir = db_dir.join("cdc");
+    let manifest_path = cdc_dir.join(MANIFEST_CURRENT_FILE);
+
+    // Every `.clog` actually present, so the manifest can be cross-checked both ways.
+    let mut on_disk: Vec<u64> = Vec::new();
+    if cdc_dir.is_dir() {
+        for entry in std::fs::read_dir(&cdc_dir)? {
+            let entry = entry?;
+            if let Some(seg_id) = entry.file_name().to_str().and_then(parse_segment_filename) {
+                on_disk.push(seg_id);
+            }
+        }
+    }
+    on_disk.sort_unstable();
+
+    if !manifest_path.exists() {
+        if on_disk.is_empty() {
+            println!(
+                "  [OK] No CDC log present ({}), skipped.",
+                cdc_dir.display()
+            );
+            return Ok(());
+        }
+        println!(
+            "  [WARN] {} is absent but {} CDC segment file(s) are on disk; open the database so \
+             CdcLog::open rebuilds the manifest from them, then re-verify.",
+            manifest_path.display(),
+            on_disk.len()
+        );
+        return Ok(());
+    }
+
+    // The manifest encoding is CRC32C-checksummed over its body, so a clean decode *is*
+    // checksum verification; `decode` also rejects a foreign magic or format version.
+    let bytes = std::fs::read(&manifest_path)?;
+    let manifest = CdcManifest::decode(&bytes, &manifest_path)?;
+
+    // Manifest-level ordering. `commit_ts` ranges are compared only across segments that hold
+    // frames: a freshly rotated segment carries `min_commit_ts == max_commit_ts == 0` until its
+    // first append, and `CdcLog::open` skips those the same way.
+    let mut prev_seg_id: Option<u64> = None;
+    let mut prev_max_ts = 0u64;
+    for seg in &manifest.segments {
+        if let Some(prev) = prev_seg_id {
+            assert!(
+                seg.seg_id > prev,
+                "{}: segments are not ordered by ascending seg_id ({} follows {})",
+                manifest_path.display(),
+                seg.seg_id,
+                prev
+            );
+        }
+        prev_seg_id = Some(seg.seg_id);
+        assert!(
+            manifest.next_seg_id > seg.seg_id,
+            "{}: next_seg_id {} is not above present seg_id {}",
+            manifest_path.display(),
+            manifest.next_seg_id,
+            seg.seg_id
+        );
+        if seg.frame_count == 0 {
+            continue;
+        }
+        assert!(
+            seg.min_commit_ts <= seg.max_commit_ts,
+            "{}: segment {} has inverted commit_ts range [{}, {}]",
+            manifest_path.display(),
+            seg.seg_id,
+            seg.min_commit_ts,
+            seg.max_commit_ts
+        );
+        assert!(
+            seg.min_commit_ts > prev_max_ts,
+            "{}: segment {} commit_ts range starts at {}, overlapping the previous segment's \
+             max_commit_ts {}",
+            manifest_path.display(),
+            seg.seg_id,
+            seg.min_commit_ts,
+            prev_max_ts
+        );
+        prev_max_ts = seg.max_commit_ts;
+    }
+
+    // `min_available_commit_ts` is the oldest `commit_ts` the log claims it can still serve, so
+    // it may never sit above the oldest frame that is still here. (`0` means "nothing pruned".)
+    let oldest = manifest.segments.iter().find(|s| s.frame_count > 0);
+    if manifest.min_available_commit_ts > 0
+        && let Some(first) = oldest
+    {
+        assert!(
+            manifest.min_available_commit_ts <= first.min_commit_ts,
+            "{}: min_available_commit_ts {} is above the oldest retained frame's commit_ts {} \
+             (segment {}), so readers would be told available history is gone",
+            manifest_path.display(),
+            manifest.min_available_commit_ts,
+            first.min_commit_ts,
+            first.seg_id
+        );
+    }
+
+    // `flushed_commit_ts` above the newest frame on disk is what a truncated tail looks like
+    // after a crash: `CdcLog::open` reconciles it down and refills from the `wal.log` tail.
+    let newest_ts = manifest
+        .segments
+        .iter()
+        .rev()
+        .find(|s| s.frame_count > 0)
+        .map_or(0, |s| s.max_commit_ts);
+    if manifest.flushed_commit_ts > newest_ts {
+        println!(
+            "  [WARN] {}: flushed_commit_ts {} is above the newest frame on disk ({}); frames \
+             above {} survive only in the wal.log logical tail.",
+            manifest_path.display(),
+            manifest.flushed_commit_ts,
+            newest_ts,
+            newest_ts
+        );
+    }
+
+    // A slot's next wanted commit is `acked_commit_ts + 1`; `create_slot_acked` admits a slot
+    // exactly while that is at or above `min_available_commit_ts`. A slot below the floor is
+    // not corruption: `plan_gc` phase 2 enforces `max_retention_bytes` without consulting any
+    // slot, so retention pressure alone can legitimately expire one.
+    for slot in &manifest.slots {
+        if manifest.min_available_commit_ts > 0
+            && slot.acked_commit_ts.saturating_add(1) < manifest.min_available_commit_ts
+        {
+            println!(
+                "  [WARN] {}: slot '{}' is acked through {} but history below \
+                 min_available_commit_ts {} has been evicted; it will report CdcSlotExpired.",
+                manifest_path.display(),
+                slot.name,
+                slot.acked_commit_ts,
+                manifest.min_available_commit_ts
+            );
+        }
+    }
+
+    let mut referenced: HashSet<u64> = HashSet::new();
+    let mut read_segments = 0usize;
+    let mut total_frames = 0u64;
+    for seg in &manifest.segments {
+        referenced.insert(seg.seg_id);
+        let path = cdc_dir.join(segment_filename(seg.seg_id));
+        let file_len = match std::fs::metadata(&path) {
+            Ok(md) => md.len(),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                println!(
+                    "  [WARN] CDC segment {} is referenced by the manifest but missing; \
+                     CdcLog::open drops it and every later segment as a truncated tail.",
+                    path.display()
+                );
+                continue;
+            }
+            Err(err) => return Err(err.into()),
+        };
+
+        if seg.sealed {
+            // A sealed segment was fully written and fsynced before the manifest recorded the
+            // seal, so its length is exact. Any other length means bytes were lost or appended
+            // behind the footer.
+            assert_eq!(
+                file_len,
+                seg.byte_len,
+                "sealed CDC segment {} is {} bytes but the manifest records byte_len {}",
+                path.display(),
+                file_len,
+                seg.byte_len
+            );
+        } else {
+            assert_eq!(
+                seg.data_end_offset,
+                seg.byte_len,
+                "active CDC segment {}: manifest data_end_offset {} disagrees with byte_len {}",
+                path.display(),
+                seg.data_end_offset,
+                seg.byte_len
+            );
+            assert!(
+                file_len >= seg.data_end_offset,
+                "CDC segment {} is {} bytes, shorter than the manifest's data_end_offset {}: \
+                 durably recorded frames are gone",
+                path.display(),
+                file_len,
+                seg.data_end_offset
+            );
+            if file_len > seg.data_end_offset {
+                println!(
+                    "  [WARN] active CDC segment {} has {} byte(s) past the manifest's \
+                     data_end_offset {} (an unflushed append or an interrupted seal); \
+                     CdcLog::open reconciles them.",
+                    path.display(),
+                    file_len - seg.data_end_offset,
+                    seg.data_end_offset
+                );
+            }
+        }
+
+        // `SegmentReader` is the production decoder, so this verifies exactly what a reader
+        // would see: the 32-byte segment header's magic, version and `seg_id`; for a sealed
+        // segment the footer magic, the footer's own CRC32C and the sparse index's magic and
+        // length; and the CRC32C of every frame handed back below.
+        //
+        // The private `cdc::segment::verify_sealed_trailer` additionally cross-checks the
+        // footer's `min_commit_ts` / `max_commit_ts` / `frame_count` against the caller's
+        // tally. It is not reachable from here, so the frame walk reconstructs those three
+        // values and compares them with the manifest instead -- and because a sealed reader
+        // takes its data end from the footer's `index_offset` rather than the argument below,
+        // a frame tally matching `frame_count` also proves the footer and the manifest agree on
+        // where frame data ends.
+        let mut reader =
+            SegmentReader::open(path.clone(), seg.seg_id, seg.sealed, seg.data_end_offset)?;
+        let mut frames = 0u32;
+        let mut last_ts = 0u64;
+        while let Some(frame) = reader.next_frame()? {
+            assert!(
+                frame.commit_ts > last_ts,
+                "CDC segment {}: frame {} has commit_ts {}, not above the previous frame's {}",
+                path.display(),
+                frames,
+                frame.commit_ts,
+                last_ts
+            );
+            assert!(
+                frame.commit_ts >= seg.min_commit_ts && frame.commit_ts <= seg.max_commit_ts,
+                "CDC segment {}: frame {} has commit_ts {} outside the manifest's range [{}, {}]",
+                path.display(),
+                frames,
+                frame.commit_ts,
+                seg.min_commit_ts,
+                seg.max_commit_ts
+            );
+            if frames == 0 {
+                assert_eq!(
+                    frame.commit_ts,
+                    seg.min_commit_ts,
+                    "CDC segment {}: first frame has commit_ts {} but the manifest records \
+                     min_commit_ts {}",
+                    path.display(),
+                    frame.commit_ts,
+                    seg.min_commit_ts
+                );
+            }
+            last_ts = frame.commit_ts;
+            frames += 1;
+        }
+        assert_eq!(
+            frames,
+            seg.frame_count,
+            "CDC segment {} holds {} readable frame(s) but the manifest records {}",
+            path.display(),
+            frames,
+            seg.frame_count
+        );
+        if seg.frame_count > 0 {
+            assert_eq!(
+                last_ts,
+                seg.max_commit_ts,
+                "CDC segment {}: last frame has commit_ts {} but the manifest records \
+                 max_commit_ts {}",
+                path.display(),
+                last_ts,
+                seg.max_commit_ts
+            );
+        }
+        read_segments += 1;
+        total_frames += u64::from(frames);
+    }
+
+    // An unreferenced `.clog` is a legitimate post-crash state -- a segment created before the
+    // manifest naming it was written -- so it is a warning, not a failure. `CdcLog::open`
+    // reconciles it: it is adopted if it holds frames, swept only if provably empty.
+    for seg_id in &on_disk {
+        if !referenced.contains(seg_id) {
+            println!(
+                "  [WARN] CDC segment file {} is on disk but not referenced by the manifest; \
+                 CdcLog::open adopts or sweeps it on the next open.",
+                cdc_dir.join(segment_filename(*seg_id)).display()
+            );
+        }
+    }
+
+    println!(
+        "  [OK] CDC log verified ({}/{} manifest segment(s) read, {} frames, all CRC32C valid, \
+         {} slot(s)).",
+        read_segments,
+        manifest.segments.len(),
+        total_frames,
+        manifest.slots.len()
+    );
     Ok(())
 }
 

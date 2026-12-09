@@ -214,6 +214,19 @@ pub struct PaxLeafRef<'a> {
 }
 
 impl<'a> PaxLeafRef<'a> {
+    /// Structurally validate an untrusted page buffer and open a read view over it.
+    ///
+    /// Checks everything decidable *without a schema*: header type, 16-byte base alignment,
+    /// slot/delete counts, column-directory bounds, bitmap and system-array placement, heap
+    /// fences, and that column value offsets are aligned, strictly ascending and end at or
+    /// before `heap_lower`.
+    ///
+    /// **Not** checked here, because it cannot be: whether each column's extent is wide enough
+    /// for the element type the *schema* gives that column. A page this accepts can still have,
+    /// say, an `Int64` column whose `slot_capacity * 8` bytes do not fit. Reading it through the
+    /// infallible `col_slice` / `bool_col_bitmap` / `var_slots` accessors would then trip
+    /// `aligned_slice`'s assertions. Every schema-taking operation in this module therefore
+    /// either calls [`Self::validate_for_schema`] first or uses the `try_*` accessors (F-042).
     pub fn new(buf: &'a [u8]) -> Result<Self> {
         let hdr = PageHeader::read_from(buf, None)?;
         if hdr.page_type != PageType::PaxLeaf {
@@ -264,6 +277,19 @@ impl<'a> PaxLeafRef<'a> {
         {
             return Err(corrupt("invalid PAX system array or heap bounds"));
         }
+        // Column value arrays must be `COL_ALIGN`-aligned, strictly ascending with at least one
+        // minimum-size array between consecutive offsets, and end at or before `heap_lower`.
+        //
+        // Together those three conditions establish the extent invariant
+        // [`Self::col_value_extent`] relies on: for every column, `value_offset` < the next
+        // column's `value_offset` (or `heap_lower` for the last), and that bound is <=
+        // `heap_lower <= heap_upper <= buf.len()`. So each column's *declared* region always
+        // lies inside the page. That is the strongest statement possible here, because `new` is
+        // handed a bare page with no schema and the smallest legal array -- a packed `Bool` --
+        // is only `bitmap_stride` bytes, while an `f64` or varlen column needs
+        // `slot_capacity * {8,16}`. Whether an extent is wide enough for the column's *actual*
+        // element type is therefore checked where `T` is known, by
+        // [`Self::validate_for_schema`] and the `try_*` accessors (F-042).
         let mut values_end = system_end;
         for entry in leaf.col_dir() {
             let off = entry.value_offset as usize;
@@ -513,21 +539,138 @@ impl<'a> PaxLeafRef<'a> {
         aligned_slice(self.buf, off, self.slot_capacity())
     }
 
+    /// Byte range `[start, end)` the column directory reserves for column `col_idx`'s value
+    /// array: from its own `value_offset` up to the next column's array, or up to `heap_lower`
+    /// for the last column.
+    ///
+    /// [`Self::new`] validates that `value_offset`s are `COL_ALIGN`-aligned, ascend by at least
+    /// one minimum-size array, and end at or before `heap_lower <= heap_upper <= buf.len()`.
+    /// Those conditions make `start < end <= buf.len()` for every column, so the returned range
+    /// always lies inside the page buffer -- which is what lets [`Self::checked_col_start`] use
+    /// `end - start` as a trustworthy capacity.
+    #[inline]
+    pub fn col_value_extent(&self, col_idx: usize) -> Option<(usize, usize)> {
+        let dir = self.col_dir();
+        let start = dir.get(col_idx)?.value_offset as usize;
+        let end = match dir.get(col_idx + 1) {
+            Some(next) => next.value_offset as usize,
+            None => self.heap_lower(),
+        };
+        Some((start, end))
+    }
+
+    /// Start offset of column `col_idx`'s value array, after verifying the column directory
+    /// really reserves `need` bytes for it. `what` names the read for the error message.
+    fn checked_col_start(&self, col_idx: usize, need: usize, what: &str) -> Result<usize> {
+        let corrupt = |reason: String| Error::CorruptPage {
+            page_id: self.page_id(),
+            reason,
+        };
+        let (start, end) = self.col_value_extent(col_idx).ok_or_else(|| {
+            corrupt(format!(
+                "PAX column {col_idx} is outside the column directory ({} columns)",
+                self.num_columns()
+            ))
+        })?;
+        let avail = end.checked_sub(start).ok_or_else(|| {
+            corrupt(format!(
+                "PAX column {col_idx} has a descending directory extent [{start}..{end})"
+            ))
+        })?;
+        if need > avail {
+            return Err(corrupt(format!(
+                "PAX column {col_idx} needs {need} bytes for {what}, but its column \
+                 directory extent [{start}..{end}) reserves only {avail}"
+            )));
+        }
+        Ok(start)
+    }
+
+    /// Verify every column's value array fits the extent the column directory reserves for it,
+    /// for the element widths `schema` implies.
+    ///
+    /// This is the half of column validation [`Self::new`] cannot perform. `new` has no schema,
+    /// so the strongest it can say is that each array starts `COL_ALIGN`-aligned inside its own
+    /// extent and is at least one packed-`Bool` array wide. A crafted `value_offset` can still
+    /// leave an `Int64`/`Float64`/varlen column's `slot_capacity * {8,16}` bytes running past
+    /// that extent, which would trip `aligned_slice`'s bounds assertion mid-read -- a panic on
+    /// the WAL redo path, where [`Error::CorruptPage`] is required (F-042).
+    ///
+    /// Call this once wherever an untrusted page is first paired with a schema; afterwards the
+    /// infallible `col_slice` / `bool_col_bitmap` / `var_slots` accessors are sound for that
+    /// schema. Columns at or beyond `num_columns()` are trailing `ALTER TABLE ADD COLUMN`
+    /// additions this page does not store at all, so they are skipped -- readers synthesize
+    /// their defaults instead of touching the page.
+    pub fn validate_for_schema(&self, schema: &TableSchema) -> Result<()> {
+        let cap = self.slot_capacity();
+        for (col_idx, col) in schema.columns.iter().enumerate().take(self.num_columns()) {
+            let need = col.data_type.array_byte_len(cap);
+            self.checked_col_start(col_idx, need, &format!("{cap} x {:?}", col.data_type))?;
+        }
+        Ok(())
+    }
+
+    /// Zero-copy typed view of column `col_idx`'s value array.
+    ///
+    /// # Panics
+    /// Asserts (via `aligned_slice`) if `slot_capacity * size_of::<T>()` does not fit the
+    /// extent the column directory reserves. That is sound only once the page has been checked
+    /// against the schema that chose `T` -- see [`Self::validate_for_schema`]. Use
+    /// [`Self::try_col_slice`] on any path that has not done so.
     #[inline]
     pub fn col_slice<T: Pod>(&self, col_idx: usize) -> &'a [T] {
         let off = self.col_dir()[col_idx].value_offset as usize;
         aligned_slice(self.buf, off, self.slot_capacity())
     }
 
+    /// Checked [`Self::col_slice`]: reports [`Error::CorruptPage`] rather than asserting when
+    /// `slot_capacity * size_of::<T>()` does not fit the column's directory extent (F-042).
+    #[inline]
+    pub fn try_col_slice<T: Pod>(&self, col_idx: usize) -> Result<&'a [T]> {
+        let cap = self.slot_capacity();
+        let need = cap
+            .checked_mul(std::mem::size_of::<T>())
+            .ok_or_else(|| Error::CorruptPage {
+                page_id: self.page_id(),
+                reason: format!("PAX column {col_idx} array byte length overflows usize"),
+            })?;
+        let off = self.checked_col_start(
+            col_idx,
+            need,
+            &format!("{cap} x {}", std::any::type_name::<T>()),
+        )?;
+        Ok(aligned_slice(self.buf, off, cap))
+    }
+
+    /// 1-bit packed `Bool` column array.
+    ///
+    /// # Panics
+    /// Same contract as [`Self::col_slice`]; [`Self::try_bool_col_bitmap`] is the checked form.
     #[inline]
     pub fn bool_col_bitmap(&self, col_idx: usize) -> &'a [u64] {
         let off = self.col_dir()[col_idx].value_offset as usize;
         aligned_slice(self.buf, off, self.bitmap_words())
     }
 
+    /// Checked [`Self::bool_col_bitmap`] (F-042).
+    #[inline]
+    pub fn try_bool_col_bitmap(&self, col_idx: usize) -> Result<&'a [u64]> {
+        let words = self.bitmap_words();
+        let off = self.checked_col_start(col_idx, words * 8, &format!("{words} bitmap words"))?;
+        Ok(aligned_slice(self.buf, off, words))
+    }
+
+    /// # Panics
+    /// Same contract as [`Self::col_slice`]; [`Self::try_var_slots`] is the checked form.
     #[inline]
     pub fn var_slots(&self, col_idx: usize) -> &'a [VarSlot] {
         self.col_slice::<VarSlot>(col_idx)
+    }
+
+    /// Checked [`Self::var_slots`] (F-042).
+    #[inline]
+    pub fn try_var_slots(&self, col_idx: usize) -> Result<&'a [VarSlot]> {
+        self.try_col_slice::<VarSlot>(col_idx)
     }
 
     #[inline]
@@ -604,19 +747,22 @@ impl<'a> PaxLeafRef<'a> {
         if self.is_null(col_idx, slot) {
             return Ok(Value::Null);
         }
+        // Checked accessors throughout: this is the generic read path for untrusted pages
+        // (WAL redo, point gets, index VACUUM, scans), so an under-sized column extent has to
+        // surface as `CorruptPage` rather than an `aligned_slice` assertion failure (F-042).
         match col.data_type {
             DataType::Bool => Ok(Value::Bool(bitmap_get(
-                self.bool_col_bitmap(col_idx),
+                self.try_bool_col_bitmap(col_idx)?,
                 slot,
             ))),
-            DataType::Int32 => Ok(Value::Int32(self.col_slice::<i32>(col_idx)[slot])),
-            DataType::Int64 => Ok(Value::Int64(self.col_slice::<i64>(col_idx)[slot])),
-            DataType::UInt64 => Ok(Value::UInt64(self.col_slice::<u64>(col_idx)[slot])),
-            DataType::Float32 => Ok(Value::Float32(self.col_slice::<f32>(col_idx)[slot])),
-            DataType::Float64 => Ok(Value::Float64(self.col_slice::<f64>(col_idx)[slot])),
-            DataType::Timestamp => Ok(Value::Timestamp(self.col_slice::<i64>(col_idx)[slot])),
+            DataType::Int32 => Ok(Value::Int32(self.try_col_slice::<i32>(col_idx)?[slot])),
+            DataType::Int64 => Ok(Value::Int64(self.try_col_slice::<i64>(col_idx)?[slot])),
+            DataType::UInt64 => Ok(Value::UInt64(self.try_col_slice::<u64>(col_idx)?[slot])),
+            DataType::Float32 => Ok(Value::Float32(self.try_col_slice::<f32>(col_idx)?[slot])),
+            DataType::Float64 => Ok(Value::Float64(self.try_col_slice::<f64>(col_idx)?[slot])),
+            DataType::Timestamp => Ok(Value::Timestamp(self.try_col_slice::<i64>(col_idx)?[slot])),
             DataType::VarChar => {
-                let vs = self.var_slots(col_idx)[slot];
+                let vs = self.try_var_slots(col_idx)?[slot];
                 let bytes = self.read_varbytes(vs, overflow)?;
                 let s = String::from_utf8(bytes).map_err(|e| Error::CorruptPage {
                     page_id: self.page_id(),
@@ -625,7 +771,7 @@ impl<'a> PaxLeafRef<'a> {
                 Ok(Value::VarChar(s))
             }
             DataType::VarBytes => {
-                let vs = self.var_slots(col_idx)[slot];
+                let vs = self.try_var_slots(col_idx)?[slot];
                 let bytes = self.read_varbytes(vs, overflow)?;
                 Ok(Value::VarBytes(bytes))
             }
@@ -702,6 +848,11 @@ impl<'a> PaxLeafRef<'a> {
         if projection.is_some_and(|cols| cols.iter().any(|&col| col >= schema.columns.len())) {
             return Err(Error::InvalidSchema("projection column is out of bounds".into()));
         }
+        // The Arrow slices below are cut straight out of `page_buf` at the directory's
+        // `value_offset`s with schema-derived lengths, and `Buffer::slice_with_length` panics
+        // when they do not fit. Check the whole column directory against the schema up front so
+        // an under-sized extent is reported as `CorruptPage` instead (F-042).
+        self.validate_for_schema(schema)?;
         let cap = self.slot_capacity();
         let arrow_schema = schema.to_arrow_schema(projection, include_row_id);
         let mut arrays: Vec<ArrayRef> = Vec::with_capacity(arrow_schema.fields().len());
@@ -834,6 +985,11 @@ impl<'a> PaxLeafRef<'a> {
         lsn: Lsn,
     ) -> Result<PageBuf> {
         let r = self;
+        // Everything below reads this page's columns with `schema`'s element widths through the
+        // infallible accessors (`observed_avg_varlen_per_col`, `slot_heap_bytes`,
+        // `copy_slot_between_leaves`), so the schema-dependent extent check has to happen here,
+        // once, before any of them runs (F-042).
+        r.validate_for_schema(schema)?;
         let page_size = self.buf.len();
         let live_slots = collect_occupied_slots(r);
 
@@ -898,6 +1054,9 @@ impl<'a> PaxLeafRef<'a> {
         lsn: Lsn,
     ) -> Result<(RowId, PageBuf, PageBuf)> {
         let r = self;
+        // Same reason as `build_compacted`: the halves are filled through the infallible
+        // accessors, so validate the column extents against `schema` first (F-042).
+        r.validate_for_schema(schema)?;
         let page_size = self.buf.len();
 
         let mut by_row_id: BTreeMap<RowId, Vec<u16>> = BTreeMap::new();
@@ -1007,7 +1166,10 @@ impl<'a> PaxLeafRef<'a> {
             if !col.data_type.is_varlen() {
                 continue;
             }
-            let slots = self.var_slots(c);
+            // Checked: a direct call on a page that has not been validated against `schema`
+            // must not assert. `None` here means "no usable observation", which the only
+            // caller (`build_compacted`, which validates first) folds into its default budget.
+            let slots = self.try_var_slots(c).ok()?;
             for (word_idx, &w) in occ.iter().enumerate() {
                 let mut word = w;
                 let base = word_idx * 64;
@@ -1342,6 +1504,10 @@ impl<'a> PaxLeafMut<'a> {
     ) -> Result<()> {
         let slot_usize = slot as usize;
         let r = self.as_ref();
+        // `write_column_value` writes through the infallible `col_slice_mut::<T>` accessors, so
+        // the page's column extents must be known wide enough for `schema` first (F-042). This
+        // is the WAL-redo entry point for `InsertSlot`.
+        r.validate_for_schema(schema)?;
         if r.num_columns() < schema.columns.len() {
             return Err(Error::PageFull {
                 page_id: r.page_id(),
@@ -1397,6 +1563,9 @@ impl<'a> PaxLeafMut<'a> {
     ) -> Result<()> {
         let slot_usize = slot as usize;
         let r = self.as_ref();
+        // As in `insert_row_at_slot`: the writes below are infallible accessors (F-042). This is
+        // the WAL-redo entry point for `UpdateColumns`.
+        r.validate_for_schema(schema)?;
         if r.num_columns() < schema.columns.len() {
             return Err(Error::PageFull {
                 page_id: r.page_id(),
@@ -1590,15 +1759,21 @@ impl<'a> PaxLeafMut<'a> {
     }
 
     /// Reclaim a dead/aborted slot, resetting validity & VarSlot so Arrow arrays stay valid.
+    ///
+    /// Fallible because it rewrites varlen columns through the infallible `col_slice_mut`
+    /// accessors, so it must first check this page's column extents against `schema` -- it is
+    /// reached directly from WAL redo (`ClearSlot`) on bytes that `PaxLeafRef::new` alone cannot
+    /// fully validate (F-042).
     pub fn clear_slot(
         &mut self,
         schema: &TableSchema,
         slot: u16,
         freed_overflows: &mut Vec<PageId>,
-    ) {
+    ) -> Result<()> {
+        self.as_ref().validate_for_schema(schema)?;
         let s = slot as usize;
         if !self.as_ref().is_occupied(s) {
-            return;
+            return Ok(());
         }
         let page_cols = self.as_ref().num_columns();
         let mut newly_dead_bytes = 0usize;
@@ -1645,6 +1820,7 @@ impl<'a> PaxLeafMut<'a> {
         self.xmaxs_mut()[s] = 0;
         let cnt = self.as_ref().occupied_count().saturating_sub(1);
         self.set_occupied_count(cnt);
+        Ok(())
     }
 
     /// Vacuum all slots for which `is_dead(xmin, xmax)` returns `true`.
@@ -1653,7 +1829,7 @@ impl<'a> PaxLeafMut<'a> {
         schema: &TableSchema,
         is_dead: F,
         freed_overflows: &mut Vec<PageId>,
-    ) -> usize
+    ) -> Result<usize>
     where
         F: Fn(TxnId, TxnId) -> bool,
     {
@@ -1678,9 +1854,9 @@ impl<'a> PaxLeafMut<'a> {
         }
         let count = to_clear.len();
         for slot in to_clear {
-            self.clear_slot(schema, slot, freed_overflows);
+            self.clear_slot(schema, slot, freed_overflows)?;
         }
-        count
+        Ok(count)
     }
 
     /// Clear `xmax` on occupied slots whose `xmax` transaction aborted (e.g. after crash recovery

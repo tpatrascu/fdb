@@ -56,7 +56,9 @@ Starts immediately after the 32-byte common header (offset `32`):
 - Bytes `36..36 + payload_len`:
   1. `table_count: u32`, followed by `TableCatalogEntry` records (`TableSchema`, `root_page_id: u32`, `next_row_id: u64`, `avg_varlen_budget: u32`)
   2. `index_count: u32`, followed by `IndexCatalogEntry` records (`IndexDef`, `root_page_id: u32`)
-  3. `view_count: u32`, followed by `ViewCatalogEntry` records (`view_id: u32`, `name`, `definition_sql`, `refresh_mode: u8` [`0 = Sync`, `1 = Async`], `source_tables: Vec<TableId>`, `checkpoint_commit_ts: u64`)
+  3. `view_count: u32`, followed by `ViewCatalogEntry` records (`view_id: u32`, `name_len: u32` + `name` UTF-8 bytes, `sql_definition_len: u32` + `sql_definition` UTF-8 bytes, `refresh_mode: u8` [`0 = Sync`, `1 = Async`], `source_table_count: u32` followed by that many `table_id: u32`, `created_at_commit_ts: u64`)
+     - `created_at_commit_ts` is the `commit_ts` at which the view was **created**; it is not a refresh or checkpoint watermark. View progress is tracked in `cdc/manifest.current` (see [§8.2](#82-manifest-cdcmanifestcurrent)), not here.
+     - `source_table_count` is bounded against the bytes remaining before anything is reserved for it, so a corrupt count reports `Error::InvalidSchema` instead of attempting a huge allocation.
 
 ---
 
@@ -213,9 +215,9 @@ Sequential stream of CRC32C-checksummed frames:
 | 3 | `MarkDeleted` | `table_id: u32`, `page_id: u32`, `slot: u16`, `xmax: u64` |
 | 4 | `ClearSlot` | `table_id: u32`, `page_id: u32`, `slot: u16` |
 | 5 | `PageImage` | `page_id: u32`, `image_len: u32`, full page bytes |
-| 6 | `LeafCompaction` | `table_id: u32`, `page_id: u32`, `image_len: u32`, compacted leaf image, `retired_count: u32`, retired overflow chain heads |
+| 6 | `LeafCompaction` | `table_id: u32`, `page_id: u32`, `image_len: u32`, compacted leaf image, then a retired-page list (`page_encoding: u8`, `0` = list, `1` = bitmap) naming **every page of the overflow chains the image abandons**, not just their heads |
 | 7 | `TreeSplit` | `table_id: u32`, `new_root: u32` (`PageId::NONE` if unchanged), `page_count: u32`, then `(page_id: u32, image_len: u32, image)` |
-| 8 | `DropTable` | `table_id: u32`, `catalog_image_len: u32`, catalog image, and `page_encoding: u8` (`0` = list, `1` = bitmap) of retired table + index pages |
+| 8 | `DropTable` | `table_id: u32`, `catalog_image_len: u32`, catalog image, and a retired-page list (`page_encoding: u8`, `0` = list, `1` = bitmap) of retired table + index pages |
 | 9 | `IndexInsert` | `table_id: u32`, `index_id: u32`, `page_id: u32`, `key_len: u32`, `key` bytes |
 | 10 | `IndexDelete` | `table_id: u32`, `index_id: u32`, `page_id: u32`, `key_len: u32`, `key` bytes |
 | 11 | `IndexTreeSplit` | `table_id: u32`, `index_id: u32`, `new_root: u32`, `page_count: u32`, then `(page_id: u32, image_len: u32, image)` |
@@ -226,6 +228,13 @@ Sequential stream of CRC32C-checksummed frames:
 | 16 | `TxnCommit` | `txn_id: u64`, `commit_ts: u64` |
 | 17 | `TxnAbort` | `txn_id: u64` |
 | 18 | `Checkpoint` | `checkpoint_lsn: u64`, `next_txn_id: u64`, `next_commit_ts: u64`, `cdc_flushed_commit_ts: u64`, committed and aborted txn tables |
+
+Records 6, 8 and 12 share one **retired-page list** encoding. A leading `page_encoding: u8` selects between two shapes:
+
+- `0` = **list**: `count: u32`, then `count` strictly ascending, unique `page_id: u32` values.
+- `1` = **bitmap**: `bitmap_len = max_page_id / 8 + 1` raw bytes, where bit `i` (LSB-first) of byte `b` means `PageId(b * 8 + i)` is retired.
+
+The writer keeps the list while `4 * count <= bitmap_len` (the ids cost no more than the bitmap would) and switches to the bitmap otherwise, which bounds the frame for dense drops that a fixed-width list could not fit under the `u32` `payload_len`. The reader rejects a list whose ids are not strictly ascending, rejects an empty bitmap, and rejects either shape claiming `PageId(0)` or `PageId(1)` (the Meta and Catalog pages, which are never retired). `LeafCompaction` enumerates the **whole** overflow chains its image abandons rather than their heads, because an eager in-memory reclamation overwrites the `next` links recovery would otherwise have to walk.
 
 A `DropTable` frame atomically records catalog removal and retired tree/overflow/index pages. `IndexBuildBegin` reserves an `IndexId` and its root page before any index page image is logged so interrupted builds reclaim cleanly. Checkpoint WALs also retain a checksummed `PageImage` for page 0 so recovery can restore the meta page.
 
@@ -270,9 +279,53 @@ or `.spine` file has no outer checksum of its own.
 > invalidates such databases, so there is no migration: recreate the directory.
 
 ### 8.2 Manifest (`cdc/manifest.current`)
-- Header: `magic ("FDBM")`, `format_version = 1u32`, `payload_crc32c: u32`.
-- Body: `seq`, `next_seg_id`, `flushed_commit_ts`, `min_available_commit_ts`, `segments: Vec<CdcSegmentMeta>`, `slots: Vec<CdcSlot>`.
-- Atomically written via `manifest.<seq>.tmp` -> `sync_all` -> `rename` -> directory `fsync`.
+
+**Header (12 B):**
+
+| Range | Field |
+| :-- | :-- |
+| `[0..4]` | `magic` = `"FDBM"` |
+| `[4..8]` | `format_version` = `1u32` — checked for **exact equality**; a mismatch is `Error::UnsupportedFormatVersion` |
+| `[8..12]` | `body_crc32c: u32` — CRC32C over **every byte from offset 12 to EOF** (the header's own fields are not covered; the magic and version are validated by direct comparison) |
+
+**Body (from offset `12`):**
+
+| Size | Field |
+| --: | :-- |
+| 8 | `seq: u64` — monotonic manifest generation; also names the `manifest.<seq>.tmp` staging file |
+| 8 | `next_seg_id: u64` |
+| 8 | `flushed_commit_ts: u64` |
+| 8 | `min_available_commit_ts: u64` — oldest `commit_ts` this log can still serve (`0` = nothing pruned) |
+| 4 | `segment_count: u32` |
+| `45 * segment_count` | `CdcSegmentMeta` records, oldest first |
+| 4 | `slot_count: u32` |
+| variable | `CdcSlot` records |
+
+Each **`CdcSegmentMeta`** is a fixed **45 bytes**:
+
+| Size | Field |
+| --: | :-- |
+| 8 | `seg_id: u64` |
+| 8 | `min_commit_ts: u64` |
+| 8 | `max_commit_ts: u64` |
+| 8 | `data_end_offset: u64` — end of frame payload data (equals `byte_len` while active, equals `index_offset` once sealed) |
+| 8 | `byte_len: u64` — total file size, including the sparse index + footer once sealed |
+| 4 | `frame_count: u32` |
+| 1 | `sealed: u8` — `0` = active, `1` = sealed; any other value is rejected as corruption |
+
+Each **`CdcSlot`** is variable-length:
+
+| Size | Field |
+| --: | :-- |
+| 4 | `name_len: u32` |
+| `name_len` | `name` UTF-8 bytes |
+| 8 | `acked_commit_ts: u64` |
+| 1 | `has_table_filter: u8` — `0` = no filter (all tables), `1` = a filter follows; any other value is rejected as corruption |
+| 4 | `table_count: u32` — **present only when `has_table_filter == 1`** |
+| `4 * table_count` | one `table_id: u32` per filtered table — **present only when `has_table_filter == 1`** |
+
+- Every `u32` count (`segment_count`, `slot_count`, `name_len`, `table_count`) is bounded against the bytes that remain *before* anything is reserved for it, so a corrupt count reports `Error::CdcCorrupt` with the offending field's offset instead of attempting a huge allocation. Decoding also rejects **trailing bytes** after the last slot.
+- Atomically written via `manifest.<seq>.tmp` -> `sync_all` -> `rename` -> directory `fsync`. `manifest.current` is read and CRC-verified **before** any leftover `manifest.*.tmp` is swept; if it is missing or undecodable, a CRC-verified `manifest.<seq>.tmp` is adopted and promoted in its place. If nothing decodes, the caller rebuilds state by scanning the `.clog` files rather than assuming empty history.
 
 ### 8.3 Two-Log Crash Atomicity
 1. Stage 1 logs `[LogicalDeltaChunk..., TxnCommit]` atomically into `wal.log`; Stage 2 runs one group `fdatasync`.

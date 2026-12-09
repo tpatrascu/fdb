@@ -14,7 +14,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Barrier};
+use std::sync::{Arc, Barrier, mpsc};
 use std::thread;
 use std::time::Duration;
 
@@ -23,7 +23,8 @@ use fdb::dbsp::AbelianGroup;
 use fdb::wal::{manager::WalManager, record::WalRecord};
 use fdb::{
     ArrowZSetBatch, CdcBatch, CdcConfig, CdcDdlEvent, CdcEntry, ColumnDef, DataType, Database,
-    DbConfig, Error, GroupCommitConfig, RowTuple, TableId, Value, ZSet, values_to_tuple,
+    DbConfig, Error, GroupCommitConfig, MAX_FRAME_PAYLOAD_LEN, MIN_CDC_WAL_CHUNK_BYTES, RowTuple,
+    TableId, Value, ZSet, values_to_tuple,
 };
 
 fn test_dir(name: &str) -> PathBuf {
@@ -200,6 +201,80 @@ fn pure_zset_semantics_cancellation_folding_floats_nulls_and_overflow() {
         CdcEntry::Ddl(CdcDdlEvent::CreateTable { table_id, .. }) if *table_id == t2
     ));
 
+    // Txn 1 and Txn 2 both touch `t1` and `t2`, so each is a single multi-table frame carrying
+    // exactly two `ZSetDelta` entries ordered by ascending `TableId` (`prepare_commit_deltas`
+    // sorts the table ids). Every `entries[0] == t1` assertion below depends on that order, so
+    // assert the count and the order explicitly instead of letting them ride on it.
+    assert!(t1 < t2, "table ids are handed out in creation order");
+    for (i, b) in [(2usize, &batches[2]), (3usize, &batches[3])] {
+        let tids: Vec<TableId> = b
+            .entries
+            .iter()
+            .map(|e| match e {
+                CdcEntry::ZSetDelta { table_id, .. } => *table_id,
+                other => panic!("frame {i}: expected ZSetDelta, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            b.entries.len(),
+            2,
+            "frame {i} is a multi-table commit: one frame, two ZSetDelta entries"
+        );
+        assert_eq!(
+            tids,
+            vec![t1, t2],
+            "frame {i}: multi-table entries must be ordered by ascending TableId"
+        );
+    }
+
+    // Txn 1 is pure INSERTs: assert the +1 weights *directly*, per row, rather than inferring
+    // them from the global `recon == snapshot` identity (which cannot localise a sign error).
+    let txn1_t1 = match &batches[2].entries[0] {
+        CdcEntry::ZSetDelta { delta, .. } => delta_to_zset(delta),
+        other => panic!("expected ZSetDelta, got {other:?}"),
+    };
+    let r_neg_zero_vals = [
+        Value::Float64(-0.0),
+        Value::Null,
+        Value::VarBytes(vec![1, 2]),
+    ];
+    let r_pos_zero_vals = [
+        Value::Float64(0.0),
+        Value::Null,
+        Value::VarBytes(vec![1, 2]),
+    ];
+    let r_nan_vals = [
+        Value::Float64(f64::NAN),
+        Value::VarChar(big_str.clone()),
+        Value::VarBytes(big_bin.clone()),
+    ];
+    let r_big_vals = [
+        Value::Null,
+        Value::VarChar(big_str.clone()),
+        Value::VarBytes(big_bin.clone()),
+    ];
+    for vals in [&r_neg_zero_vals, &r_pos_zero_vals, &r_nan_vals, &r_big_vals] {
+        assert_eq!(
+            txn1_t1.weight(&values_to_tuple(vals)),
+            1,
+            "INSERT must appear with weight exactly +1: {vals:?}"
+        );
+    }
+    // `-0.0` and `+0.0` are *distinct* Z-set keys: `OrdValue` orders `Float64` by IEEE-754
+    // `total_cmp`, under which `-0.0 < +0.0`. Two rows differing only in the sign of zero
+    // therefore stay two keys at +1 each and never fold into one key at +2 -- which is exactly
+    // what the two +1 weights above plus this row count pin down.
+    assert_eq!(
+        txn1_t1.len(),
+        4,
+        "4 inserted rows must stay 4 distinct keys (-0.0 and +0.0 included): {txn1_t1:?}"
+    );
+    let txn1_t2 = match &batches[2].entries[1] {
+        CdcEntry::ZSetDelta { delta, .. } => delta_to_zset(delta),
+        other => panic!("expected ZSetDelta, got {other:?}"),
+    };
+    assert_eq!(txn1_t2.weight(&values_to_tuple(&[Value::Int64(10)])), 1);
+
     // Check Txn 2 folded delta directly: no "before", no "ghost", no zero weights!
     let txn2_t1 = match &batches[3].entries[0] {
         CdcEntry::ZSetDelta {
@@ -239,6 +314,48 @@ fn pure_zset_semantics_cancellation_folding_floats_nulls_and_overflow() {
             Value::Null,
         ])),
         0
+    );
+    // UPDATE is a retraction + an insertion in the *same* frame: the old tuple at -1 and the
+    // new tuple at +1. The -1 lands on the `-0.0` key, never on the `+0.0` row that differs
+    // only in the sign of zero.
+    assert_eq!(
+        txn2_t1.weight(&values_to_tuple(&r_neg_zero_vals)),
+        -1,
+        "UPDATE must retract the old tuple at exactly -1"
+    );
+    assert_eq!(
+        txn2_t1.weight(&values_to_tuple(&[
+            Value::Float64(42.5),
+            Value::Null,
+            Value::VarBytes(vec![1, 2]),
+        ])),
+        1,
+        "UPDATE must insert the new tuple at exactly +1 in the same frame"
+    );
+    assert_eq!(
+        txn2_t1.weight(&values_to_tuple(&r_pos_zero_vals)),
+        0,
+        "the +0.0 row was never touched by Txn 2"
+    );
+    // DELETE is a bare retraction at -1.
+    assert_eq!(
+        txn2_t1.weight(&values_to_tuple(&r_big_vals)),
+        -1,
+        "DELETE must appear with weight exactly -1"
+    );
+    let txn2_t2 = match &batches[3].entries[1] {
+        CdcEntry::ZSetDelta {
+            table_id, delta, ..
+        } => {
+            assert_eq!(*table_id, t2);
+            delta_to_zset(delta)
+        }
+        other => panic!("expected ZSetDelta, got {other:?}"),
+    };
+    assert_eq!(
+        txn2_t2.weight(&values_to_tuple(&[Value::Int64(10)])),
+        -1,
+        "DELETE must appear with weight exactly -1"
     );
 
     // Sum all CDC ZSetDeltas per table and assert exact equality with full MVCC snapshot!
@@ -624,9 +741,16 @@ fn concurrent_group_commit_writers_blocking_tailers_and_drop_wakeup() {
     let mut drop_waiter = db
         .open_cdc_reader(start_ts + EXPECTED_TXNS as u64 + 100, None)
         .unwrap();
+    // The `timeout=None` wait is the property under test, so it stays unbounded *inside* the
+    // reader (a timeout expiry and a close are both `Ok(None)` and would be indistinguishable).
+    // The bound goes on the test's side of the handshake instead: the result travels over a
+    // channel, and a missed wakeup trips `recv_timeout` with a clear message rather than
+    // deadlocking `join()` for the lifetime of the CI job.
+    let (drop_tx, drop_rx) = mpsc::channel();
     let drop_waiter_handle = thread::spawn(move || {
         // Blocks with timeout=None until Database is dropped!
-        drop_waiter.next_batch_blocking(None).unwrap()
+        let got = drop_waiter.next_batch_blocking(None).unwrap();
+        let _ = drop_tx.send(got);
     });
 
     let barrier = Arc::new(Barrier::new(WRITERS));
@@ -657,7 +781,11 @@ fn concurrent_group_commit_writers_blocking_tailers_and_drop_wakeup() {
 
     // Drop the last Arc<Database> -> Database::drop calls cdc.close() -> drop_waiter wakes and returns Ok(None)!
     drop(db);
-    assert!(drop_waiter_handle.join().unwrap().is_none());
+    let woken = drop_rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("Database::drop must wake the unbounded next_batch_blocking(None) tailer");
+    assert!(woken.is_none());
+    drop_waiter_handle.join().unwrap();
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -698,13 +826,24 @@ fn gap_free_snapshot_plus_cdc_slot_tail_under_live_writes() {
         tx.commit().unwrap();
     }
 
-    let writers_done = Arc::new(AtomicBool::new(false));
+    // Deterministic writer/consumer overlap, with no `sleep` anywhere: `pre_gate` releases the
+    // main thread only once every writer has committed its first transaction (so the snapshot is
+    // genuinely taken mid-flight), and the writers then wait on `post_gate` until the aligned
+    // slot exists (so every one of their remaining commits is guaranteed to land in the slot's
+    // tail rather than the snapshot). Writers block *between* transactions, so none is in flight
+    // across `create_cdc_slot_with_snapshot`.
+    const WRITERS: usize = 4;
+    const STEPS: i64 = 35;
+    let pre_gate = Arc::new(Barrier::new(WRITERS + 1));
+    let post_gate = Arc::new(Barrier::new(WRITERS + 1));
     let mut writers = Vec::new();
-    for w in 0..4usize {
+    for w in 0..WRITERS {
         let db = Arc::clone(&db);
+        let pre_gate = Arc::clone(&pre_gate);
+        let post_gate = Arc::clone(&post_gate);
         writers.push(thread::spawn(move || {
             let mut owned_rids = Vec::new();
-            for step in 0..35i64 {
+            for step in 0..STEPS {
                 let mut tx = db.begin_txn();
                 let rid = tx
                     .insert(
@@ -727,16 +866,23 @@ fn gap_free_snapshot_plus_cdc_slot_tail_under_live_writes() {
                     owned_rids.push(rid);
                 }
                 tx.commit().unwrap();
+                if step == 0 {
+                    pre_gate.wait();
+                    post_gate.wait();
+                }
             }
         }));
     }
 
-    // Mid-flight: atomically take snapshot + create aligned CDC slot!
-    thread::sleep(Duration::from_millis(5));
+    // Mid-flight: every writer has committed exactly once and is parked. Atomically take the
+    // snapshot + create the aligned CDC slot, then release the writers so the rest of their
+    // traffic must arrive through the tail.
+    pre_gate.wait();
     let (slot, snap_txn) = db
         .create_cdc_slot_with_snapshot("sync_consumer", Some(vec![tid]))
         .unwrap();
     assert_eq!(slot.acked_commit_ts, snap_txn.read_ts());
+    post_gate.wait();
 
     // Scan the consistent MVCC snapshot while writers keep mutating the table.
     let mut reconstructed = ZSet::new();
@@ -748,24 +894,40 @@ fn gap_free_snapshot_plus_cdc_slot_tail_under_live_writes() {
         );
     }
     snap_txn.finish_readonly().unwrap();
+    let snapshot_only = reconstructed.clone();
 
     // Wait for all live writers to complete, then drain the CDC slot from `snap.read_ts() + 1`.
     for h in writers {
         h.join().unwrap();
     }
-    writers_done.store(true, Ordering::Release);
 
     let mut reader = db.open_cdc_slot("sync_consumer").unwrap();
+    let mut tailed_deltas = 0usize;
     while let Some(batch) = reader.next_batch().unwrap() {
         assert!(batch.commit_ts > slot.acked_commit_ts);
         for entry in &batch.entries {
             if let CdcEntry::ZSetDelta { delta, .. } = entry {
+                tailed_deltas += 1;
                 reconstructed.add_assign(&delta_to_zset(delta));
             }
         }
     }
 
+    // The overlap really happened, so the identity below cannot pass vacuously: each writer
+    // still had `STEPS - 1` commits to make when the slot was created, and every one of those
+    // commits inserts a row and therefore records a `ZSetDelta` for `tid`.
+    let min_tailed = WRITERS * (STEPS as usize - 1);
+    assert!(
+        tailed_deltas >= min_tailed,
+        "the tail must carry every post-snapshot commit: {tailed_deltas} deltas < {min_tailed}"
+    );
+
     let final_state = snapshot_table_zset(&db, tid);
+    assert_ne!(
+        snapshot_only, final_state,
+        "the snapshot alone must NOT already equal the final state, else the tail contributed \
+         nothing and the gap-free identity below proves nothing"
+    );
     assert_eq!(
         reconstructed, final_state,
         "snapshot(read_ts) + sum(cdc_deltas > read_ts) must equal final table state exactly!"
@@ -801,6 +963,8 @@ fn segment_rotation_sparse_seek_vacuum_decoupling_gc_and_slot_expiration() {
             wal_chunk_rows: 4096,
             wal_chunk_bytes: fdb::DEFAULT_CDC_WAL_CHUNK_BYTES,
             max_txn_frame_bytes: fdb::MAX_FRAME_PAYLOAD_LEN,
+            max_txn_delta_rows: fdb::DEFAULT_CDC_MAX_TXN_DELTA_ROWS,
+            max_txn_delta_bytes: fdb::DEFAULT_CDC_MAX_TXN_DELTA_BYTES,
             sync_on_append: false,
         },
         ..Default::default()
@@ -959,7 +1123,8 @@ fn segment_rotation_sparse_seek_vacuum_decoupling_gc_and_slot_expiration() {
         Err(Error::CdcSlotExpired { slot, .. }) if slot == "abandoned"
     ));
 
-    // Drop slots and verify persistence across reopen.
+    // Dropping both slots leaves the manifest and the filesystem in agreement. (Slot
+    // durability across a reopen is covered by `a_durable_slot_and_its_ack_survive_a_reopen`.)
     db.drop_cdc_slot("abandoned").unwrap();
     db.drop_cdc_slot("pin").unwrap();
     assert!(db.list_cdc_slots().is_empty());
@@ -1790,5 +1955,1161 @@ fn a_slot_below_the_first_recorded_commit_is_refused_not_silently_started_late()
 
     drop(reader);
     drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Regression for F-015: a transaction that begins while nothing can consume logical deltas
+/// skips buffering them, so the monotonic arming latch must be set *before* a new consumer
+/// becomes visible. With `cdc.enabled = false` and no view, creating a durable slot arms it, and
+/// every transaction that begins afterwards records a frame the slot's reader can see.
+#[test]
+fn a_durable_slot_arms_delta_recording_for_later_transactions() {
+    let dir = test_dir("slot_arms_recording");
+    let cfg = DbConfig {
+        page_size: 8192,
+        sync_on_commit: false,
+        cdc: CdcConfig {
+            enabled: false,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let db = Database::open(&dir, cfg).unwrap();
+    let tid = db
+        .create_table("t", vec![ColumnDef::new("n", DataType::Int64, false)])
+        .unwrap();
+
+    // Committed before the slot exists: deltas were dropped, so nothing may be delivered.
+    let mut early = db.begin_txn();
+    early.insert(tid, vec![Value::Int64(1)]).unwrap();
+    early.commit().unwrap();
+
+    let from_ts = db.latest_commit_ts() + 1;
+    db.create_cdc_slot("s", from_ts, Some(vec![tid])).unwrap();
+
+    // Begins strictly after the slot was published, so its deltas must be recorded.
+    let mut late = db.begin_txn();
+    let row = late.insert(tid, vec![Value::Int64(2)]).unwrap();
+    let updated = late.insert(tid, vec![Value::Int64(3)]).unwrap();
+    let ts_late = late.commit().unwrap();
+
+    let mut mutating = db.begin_txn();
+    assert!(
+        mutating
+            .update(tid, updated, &[(0, Value::Int64(4))])
+            .unwrap()
+    );
+    assert!(mutating.delete(tid, row).unwrap());
+    let ts_mut = mutating.commit().unwrap();
+
+    let mut reader = db.open_cdc_slot("s").unwrap();
+    let first = reader
+        .next_batch()
+        .unwrap()
+        .expect("the insert-only transaction must be delivered");
+    assert_eq!(first.commit_ts, ts_late);
+    let mut inserted = ZSet::new();
+    for entry in &first.entries {
+        if let CdcEntry::ZSetDelta { delta, .. } = entry {
+            inserted.add_assign(&delta_to_zset(delta));
+        }
+    }
+    assert_eq!(inserted.weight(&values_to_tuple(&[Value::Int64(2)])), 1);
+    assert_eq!(inserted.weight(&values_to_tuple(&[Value::Int64(3)])), 1);
+
+    let second = reader
+        .next_batch()
+        .unwrap()
+        .expect("the update + delete transaction must be delivered");
+    assert_eq!(second.commit_ts, ts_mut);
+    let mut changed = ZSet::new();
+    for entry in &second.entries {
+        if let CdcEntry::ZSetDelta { delta, .. } = entry {
+            changed.add_assign(&delta_to_zset(delta));
+        }
+    }
+    assert_eq!(changed.weight(&values_to_tuple(&[Value::Int64(3)])), -1);
+    assert_eq!(changed.weight(&values_to_tuple(&[Value::Int64(4)])), 1);
+    assert_eq!(changed.weight(&values_to_tuple(&[Value::Int64(2)])), -1);
+    assert!(reader.next_batch().unwrap().is_none());
+
+    drop(reader);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Regression for F-015: registering a materialized view also arms logical-delta recording, so a
+/// view registered while `cdc.enabled = false` is still maintained incrementally by the
+/// transactions that follow it.
+#[test]
+fn registering_a_view_arms_delta_recording_for_later_transactions() {
+    let dir = test_dir("view_arms_recording");
+    let cfg = DbConfig {
+        page_size: 8192,
+        sync_on_commit: false,
+        cdc: CdcConfig {
+            enabled: false,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let db = Database::open(&dir, cfg).unwrap();
+    let tid = db
+        .create_table("t", vec![ColumnDef::new("n", DataType::Int64, false)])
+        .unwrap();
+
+    let mut seed = db.begin_txn();
+    let seeded = seed.insert(tid, vec![Value::Int64(1)]).unwrap();
+    seed.commit().unwrap();
+
+    let view = db.register_distinct_view("v", tid, None, None).unwrap();
+    assert_eq!(
+        view.snapshot().weight(&values_to_tuple(&[Value::Int64(1)])),
+        1
+    );
+
+    let mut txn = db.begin_txn();
+    let added = txn.insert(tid, vec![Value::Int64(2)]).unwrap();
+    assert!(txn.update(tid, seeded, &[(0, Value::Int64(9))]).unwrap());
+    txn.commit().unwrap();
+
+    let after_insert = view.snapshot();
+    assert_eq!(after_insert.weight(&values_to_tuple(&[Value::Int64(2)])), 1);
+    assert_eq!(after_insert.weight(&values_to_tuple(&[Value::Int64(9)])), 1);
+    assert_eq!(after_insert.weight(&values_to_tuple(&[Value::Int64(1)])), 0);
+
+    let mut txn = db.begin_txn();
+    assert!(txn.delete(tid, added).unwrap());
+    txn.commit().unwrap();
+    assert_eq!(
+        view.snapshot().weight(&values_to_tuple(&[Value::Int64(2)])),
+        0
+    );
+    assert_eq!(
+        view.snapshot().weight(&values_to_tuple(&[Value::Int64(9)])),
+        1
+    );
+
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Regression for F-015 preserving F-004: a transaction that began while nothing could consume
+/// deltas has already dropped them, so if a consumer is registered before it commits it can no
+/// longer emit a correct frame. Committing anyway would publish a `commit_ts` that is in neither
+/// the consumer's snapshot nor its tail — exactly the lost commit F-004 closed. It must fail
+/// closed with `Error::CdcConsumerRaced`, publish nothing, and the retry must be recorded.
+#[test]
+fn a_consumer_registered_mid_transaction_fails_the_commit_closed() {
+    let dir = test_dir("consumer_race_fails_closed");
+    let cfg = DbConfig {
+        page_size: 8192,
+        sync_on_commit: true,
+        cdc: CdcConfig {
+            enabled: false,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let db = Database::open(&dir, cfg.clone()).unwrap();
+    let tid = db
+        .create_table("t", vec![ColumnDef::new("n", DataType::Int64, false)])
+        .unwrap();
+    let mut seed = db.begin_txn();
+    let seeded = seed.insert(tid, vec![Value::Int64(1)]).unwrap();
+    seed.commit().unwrap();
+    let base_ts = db.latest_commit_ts();
+
+    // Latch unarmed: this transaction drops its deltas.
+    let mut racer = db.begin_txn();
+    let raced_row = racer.insert(tid, vec![Value::Int64(2)]).unwrap();
+    assert!(racer.update(tid, seeded, &[(0, Value::Int64(3))]).unwrap());
+
+    // The consumer appears while the transaction is still open.
+    db.create_cdc_slot("late", base_ts + 1, Some(vec![tid]))
+        .unwrap();
+
+    match racer.commit() {
+        Err(Error::CdcConsumerRaced { .. }) => {}
+        other => panic!("expected Error::CdcConsumerRaced, got {other:?}"),
+    }
+
+    // Nothing was published and nothing is durable: no commit_ts was consumed, the writes were
+    // undone, and the new slot has no frame to deliver for the rejected transaction.
+    assert_eq!(db.latest_commit_ts(), base_ts);
+    {
+        let snap = db.begin_txn();
+        assert!(snap.get(tid, raced_row).unwrap().is_none());
+        assert_eq!(
+            snap.get(tid, seeded).unwrap().unwrap().values,
+            vec![Value::Int64(1)],
+            "the rejected update must have been undone"
+        );
+    }
+    assert!(!db.cdc_stats().degraded);
+    {
+        let mut reader = db.open_cdc_slot("late").unwrap();
+        assert!(
+            reader.next_batch().unwrap().is_none(),
+            "the rejected transaction must not have emitted a frame"
+        );
+    }
+
+    // The retry begins with the latch armed, so it records its deltas and lands in the tail.
+    let mut retry = db.begin_txn();
+    let retried_row = retry.insert(tid, vec![Value::Int64(2)]).unwrap();
+    assert!(retry.update(tid, seeded, &[(0, Value::Int64(3))]).unwrap());
+    let ts_retry = retry.commit().unwrap();
+
+    let mut reader = db.open_cdc_slot("late").unwrap();
+    let batch = reader
+        .next_batch()
+        .unwrap()
+        .expect("the retry must be delivered by the slot tail");
+    assert_eq!(batch.commit_ts, ts_retry);
+    let mut z = ZSet::new();
+    for entry in &batch.entries {
+        if let CdcEntry::ZSetDelta { delta, .. } = entry {
+            z.add_assign(&delta_to_zset(delta));
+        }
+    }
+    assert_eq!(z.weight(&values_to_tuple(&[Value::Int64(2)])), 1);
+    assert_eq!(z.weight(&values_to_tuple(&[Value::Int64(3)])), 1);
+    assert_eq!(z.weight(&values_to_tuple(&[Value::Int64(1)])), -1);
+    assert!(reader.next_batch().unwrap().is_none());
+    drop(reader);
+
+    let snap = db.begin_txn();
+    assert!(snap.get(tid, retried_row).unwrap().is_some());
+    drop(snap);
+    drop(db);
+
+    let reopened = Database::open(&dir, cfg).unwrap();
+    assert!(!reopened.cdc_stats().degraded);
+    let snap = reopened.begin_txn();
+    assert!(snap.get(tid, raced_row).unwrap().is_none());
+    assert!(snap.get(tid, retried_row).unwrap().is_some());
+    drop(snap);
+    drop(reopened);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Regression for F-015: `pending_deltas` had no cap at any configuration, so a large enough
+/// transaction died by OOM instead of failing cleanly. Both bounds are enforced at the mutation
+/// that breaches them — pre-commit, so nothing is durable — and transactions under the cap are
+/// untouched.
+#[test]
+fn per_transaction_delta_caps_fail_cleanly_pre_commit() {
+    let dir = test_dir("txn_delta_caps");
+    const ROW_CAP: usize = 8;
+    const BYTE_CAP: usize = 64 * 1024;
+
+    let row_capped = DbConfig {
+        page_size: 8192,
+        sync_on_commit: false,
+        cdc: CdcConfig {
+            max_txn_delta_rows: ROW_CAP,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let db = Database::open(&dir, row_capped).unwrap();
+    let tid = db
+        .create_table("t", vec![ColumnDef::new("n", DataType::Int64, false)])
+        .unwrap();
+    let base_ts = db.latest_commit_ts();
+
+    // Exactly at the cap still commits.
+    let mut under = db.begin_txn();
+    let mut under_rows = Vec::new();
+    for i in 0..ROW_CAP as i64 {
+        under_rows.push(under.insert(tid, vec![Value::Int64(i)]).unwrap());
+    }
+    under.commit().unwrap();
+    let after_under = db.latest_commit_ts();
+    assert!(after_under > base_ts);
+
+    // One delta row past it fails at the mutation that breaches it.
+    let mut over = db.begin_txn();
+    let mut over_rows = Vec::new();
+    let mut breach = None;
+    for i in 0..(ROW_CAP as i64 + 4) {
+        match over.insert(tid, vec![Value::Int64(1000 + i)]) {
+            Ok(rid) => over_rows.push(rid),
+            Err(err) => {
+                breach = Some(err);
+                break;
+            }
+        }
+    }
+    match breach.expect("the row cap must reject a mutation") {
+        Error::Unsupported(msg) => {
+            assert!(msg.contains("cdc.max_txn_delta_rows"), "{msg}");
+            assert!(msg.contains(&ROW_CAP.to_string()), "{msg}");
+        }
+        other => panic!("expected Error::Unsupported, got {other:?}"),
+    }
+    // The transaction is abort-only and must not commit.
+    assert!(matches!(over.commit(), Err(Error::TxnNeedsAbort(_))));
+    assert_eq!(db.latest_commit_ts(), after_under);
+    {
+        let snap = db.begin_txn();
+        for rid in &under_rows {
+            assert!(snap.get(tid, *rid).unwrap().is_some());
+        }
+        for rid in &over_rows {
+            assert!(snap.get(tid, *rid).unwrap().is_none());
+        }
+    }
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // The byte bound catches wide rows that the row count alone never would.
+    let byte_capped = DbConfig {
+        page_size: 8192,
+        sync_on_commit: false,
+        cdc: CdcConfig {
+            max_txn_delta_bytes: BYTE_CAP,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let db = Database::open(&dir, byte_capped.clone()).unwrap();
+    let tid = wide_table(&db, "wide");
+
+    let mut under = db.begin_txn();
+    let narrow = under
+        .insert(tid, vec![Value::Int64(0), Value::VarBytes(vec![7; 1024])])
+        .unwrap();
+    under.commit().unwrap();
+    let after_under = db.latest_commit_ts();
+
+    let mut over = db.begin_txn();
+    let mut over_rows = Vec::new();
+    let mut breach = None;
+    for i in 0..64i64 {
+        match over.insert(
+            tid,
+            vec![Value::Int64(i), Value::VarBytes(vec![i as u8; 8 * 1024])],
+        ) {
+            Ok(rid) => over_rows.push(rid),
+            Err(err) => {
+                breach = Some(err);
+                break;
+            }
+        }
+    }
+    match breach.expect("the byte cap must reject a mutation") {
+        Error::Unsupported(msg) => {
+            assert!(msg.contains("cdc.max_txn_delta_bytes"), "{msg}");
+            assert!(msg.contains(&BYTE_CAP.to_string()), "{msg}");
+        }
+        other => panic!("expected Error::Unsupported, got {other:?}"),
+    }
+    assert!(
+        over_rows.len() < 64,
+        "the cap must bite before the loop ends"
+    );
+    assert!(matches!(over.commit(), Err(Error::TxnNeedsAbort(_))));
+    assert_eq!(db.latest_commit_ts(), after_under);
+    drop(db);
+
+    // Nothing the rejected transaction wrote is durable.
+    let reopened = Database::open(&dir, byte_capped).unwrap();
+    assert!(!reopened.cdc_stats().degraded);
+    let snap = reopened.begin_txn();
+    assert!(snap.get(tid, narrow).unwrap().is_some());
+    for rid in &over_rows {
+        assert!(snap.get(tid, *rid).unwrap().is_none());
+    }
+    drop(snap);
+    drop(reopened);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// F-018: Stage 1 buffers the pre-encoded `LogicalDeltaChunk`s **by reference** (no
+/// `Vec<WalRecord>` clone) and defers the auto-spill `write(2)` until after
+/// `commit_assign_lock` is released. That is a pure hold-time change, so what has to be proven
+/// is that the bytes it produces are unchanged: the same chunk count, the same per-chunk row
+/// split, and a `.clog` frame that decodes to exactly what the WAL chunks say -- checked by
+/// deleting `cdc/` and forcing the frame to be rebuilt from the `wal.log` logical tail, which
+/// must yield an identical stream.
+#[test]
+fn multi_chunk_commit_buffers_by_reference_and_replays_identically() {
+    let dir = test_dir("multi_chunk_borrowed_stage1");
+    const CHUNK_ROWS: usize = 64;
+    const ROWS_A: usize = 300; // 5 chunks: 64 * 4 + 44
+    const ROWS_B: usize = 150; // 3 chunks: 64 * 2 + 22
+    const EXPECTED_CHUNKS: usize = 8;
+    let cfg = DbConfig {
+        page_size: 16_384,
+        sync_on_commit: true,
+        cdc: CdcConfig {
+            wal_chunk_rows: CHUNK_ROWS,
+            // Pin the byte bound out of the way so the row bound is the binding one and the
+            // chunk count below is a direct assertion about `wal_chunk_rows`.
+            wal_chunk_bytes: fdb::MAX_FRAME_PAYLOAD_LEN,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let db = Database::open(&dir, cfg.clone()).unwrap();
+    let ta = db
+        .create_table(
+            "chunk_a",
+            vec![
+                ColumnDef::new("id", DataType::Int64, false),
+                ColumnDef::new("tag", DataType::VarChar, false),
+            ],
+        )
+        .unwrap();
+    let tb = db
+        .create_table(
+            "chunk_b",
+            vec![ColumnDef::new("id", DataType::Int64, false)],
+        )
+        .unwrap();
+
+    // One transaction spanning two tables, large enough to need several chunks per table.
+    let mut tx = db.begin_txn();
+    for i in 0..ROWS_A as i64 {
+        tx.insert(ta, vec![Value::Int64(i), Value::VarChar(format!("a{i}"))])
+            .unwrap();
+    }
+    for i in 0..ROWS_B as i64 {
+        tx.insert(tb, vec![Value::Int64(i)]).unwrap();
+    }
+    let commit_ts = tx.commit().unwrap();
+
+    let live = drain_frames(&db, 1);
+    let live_data: Vec<&FrameSummary> = live.iter().filter(|(ts, _)| *ts == commit_ts).collect();
+    assert_eq!(live_data.len(), 1, "exactly one frame for the commit");
+    let live_entries = live_data[0].1.clone();
+    assert_eq!(
+        live_entries.len(),
+        2,
+        "both tables' deltas must land in the one frame: {live_entries:?}"
+    );
+
+    let state_a = snapshot_table_zset(&db, ta);
+    let state_b = snapshot_table_zset(&db, tb);
+    drop(db);
+
+    // The WAL side: the borrowed records must still be the same records.
+    let (frames, tail) = WalManager::inspect_file(dir.join("wal.log")).unwrap();
+    assert!(tail.is_none(), "no torn tail: {tail:?}");
+    let chunks: Vec<(u32, bool, Vec<u8>)> = frames
+        .iter()
+        .filter_map(|frame| match &frame.record {
+            WalRecord::LogicalDeltaChunk {
+                seq,
+                is_last,
+                payload,
+            } => Some((*seq, *is_last, payload.clone())),
+            _ => None,
+        })
+        .collect();
+    // Option A atomicity: every chunk must sit *before* the `TxnCommit` that makes it
+    // recoverable. The borrow-based buffer call appends `records` then the tail, in that order.
+    let chunk_lsns: Vec<u64> = frames
+        .iter()
+        .filter(|f| matches!(f.record, WalRecord::LogicalDeltaChunk { .. }))
+        .map(|f| f.lsn.0)
+        .collect();
+    let commit_lsn = frames
+        .iter()
+        .find(|f| matches!(f.record, WalRecord::TxnCommit { commit_ts: ts, .. } if ts == commit_ts))
+        .expect("the commit marker must be in the WAL")
+        .lsn
+        .0;
+    assert!(
+        chunk_lsns.iter().all(|&l| l < commit_lsn),
+        "every LogicalDeltaChunk must precede its TxnCommit: chunks {chunk_lsns:?}, \
+         commit {commit_lsn}"
+    );
+    assert_eq!(
+        chunk_lsns,
+        (commit_lsn - chunks.len() as u64..commit_lsn).collect::<Vec<u64>>(),
+        "the chunks must be the contiguous LSN run immediately before the commit marker"
+    );
+    assert_eq!(
+        chunks.len(),
+        EXPECTED_CHUNKS,
+        "{ROWS_A} + {ROWS_B} rows at wal_chunk_rows={CHUNK_ROWS} must split into \
+         {EXPECTED_CHUNKS} LogicalDeltaChunk records"
+    );
+    let mut chunk_rows = Vec::new();
+    let mut from_wal_a = ZSet::new();
+    let mut from_wal_b = ZSet::new();
+    for (i, (seq, is_last, payload)) in chunks.iter().enumerate() {
+        assert_eq!(*seq as usize, i, "LogicalDeltaChunk seq must be contiguous");
+        assert_eq!(*is_last, i + 1 == EXPECTED_CHUNKS);
+        let mut input = payload.as_slice();
+        match decode_cdc_entry(&mut input, |_, _| None).unwrap() {
+            CdcEntry::ZSetDelta {
+                table_id, delta, ..
+            } => {
+                assert!(input.is_empty(), "chunk {seq} has trailing bytes");
+                chunk_rows.push(delta.num_rows());
+                let target = if table_id == ta {
+                    &mut from_wal_a
+                } else {
+                    &mut from_wal_b
+                };
+                target.add_assign(&delta_to_zset(&delta));
+            }
+            other => panic!("chunk {seq} must hold a ZSetDelta, got {other:?}"),
+        }
+    }
+    assert_eq!(chunk_rows, vec![64, 64, 64, 64, 44, 64, 64, 22]);
+    assert_eq!(from_wal_a, state_a);
+    assert_eq!(from_wal_b, state_b);
+
+    // Force the frame to be re-projected from the WAL logical tail and compare streams.
+    std::fs::remove_dir_all(dir.join("cdc")).unwrap();
+    let db2 = Database::open(&dir, cfg).unwrap();
+    assert!(!db2.cdc_stats().degraded, "re-projection must succeed");
+    let replayed = drain_frames(&db2, 1);
+    assert_eq!(
+        replayed, live,
+        "the WAL-reprojected stream must be identical to the directly appended one"
+    );
+    assert_eq!(snapshot_table_zset(&db2, ta), state_a);
+    assert_eq!(snapshot_table_zset(&db2, tb), state_b);
+    drop(db2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// One CDC frame reduced to `(commit_ts, [(table_id, zset)])`.
+type FrameSummary = (u64, Vec<(TableId, ZSet<RowTuple>)>);
+
+/// Every CDC frame from `from_ts` onward, with DDL frames reduced to an empty entry list so two
+/// runs of the same history compare equal.
+fn drain_frames(db: &Database, from_ts: u64) -> Vec<FrameSummary> {
+    let mut reader = db.open_cdc_reader(from_ts, None).unwrap();
+    let mut out = Vec::new();
+    while let Some(batch) = reader.next_batch().unwrap() {
+        let mut entries = Vec::new();
+        for entry in &batch.entries {
+            if let CdcEntry::ZSetDelta {
+                table_id, delta, ..
+            } = entry
+            {
+                entries.push((*table_id, delta_to_zset(delta)));
+            }
+        }
+        out.push((batch.commit_ts, entries));
+    }
+    out
+}
+
+/// F-017 Half A: `create_cdc_slot_with_snapshot` releases `commit_publish_state` before
+/// `create_slot_acked` fsyncs the manifest twice, so it no longer stalls the publish step of
+/// every concurrent commit. `commit_ddl_gate.write()` is what makes the snapshot/tail hand-off
+/// gap-free (F-004), not the sequencer, so the guarantee asserted here is unchanged: for a slot
+/// created mid-flight, `snapshot(read_ts) + sum(tail deltas > read_ts)` must equal the final
+/// table state exactly -- no commit may fall between the two.
+#[test]
+fn slot_creation_under_live_commits_stays_gap_free_without_the_sequencer_held() {
+    let dir = test_dir("slot_creation_no_sequencer");
+    let cfg = DbConfig {
+        page_size: 16_384,
+        sync_on_commit: true,
+        group_commit: GroupCommitConfig {
+            enabled: true,
+            max_delay_us: 100,
+            max_batch_size: 8,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let db = Arc::new(Database::open(&dir, cfg).unwrap());
+    let tid = db
+        .create_table(
+            "accts",
+            vec![
+                ColumnDef::new("k", DataType::Int32, false),
+                ColumnDef::new("v", DataType::Int64, false),
+            ],
+        )
+        .unwrap();
+
+    const SLOTS: usize = 4;
+    let start = Arc::new(Barrier::new(SLOTS + 1));
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut writers = Vec::new();
+    for w in 0..SLOTS {
+        let db = Arc::clone(&db);
+        let start = Arc::clone(&start);
+        let stop = Arc::clone(&stop);
+        writers.push(thread::spawn(move || {
+            start.wait();
+            let mut step = 0i64;
+            let mut owned = Vec::new();
+            while !stop.load(Ordering::Acquire) {
+                let mut tx = db.begin_txn();
+                let rid = tx
+                    .insert(tid, vec![Value::Int32(w as i32), Value::Int64(step)])
+                    .unwrap();
+                if step % 4 == 0
+                    && let Some(old) = owned.pop()
+                {
+                    let _ = tx.update(tid, old, &[(1, Value::Int64(step * 7))]);
+                } else if step % 7 == 0
+                    && let Some(del) = owned.pop()
+                {
+                    let _ = tx.delete(tid, del);
+                } else {
+                    owned.push(rid);
+                }
+                tx.commit().unwrap();
+                step += 1;
+            }
+        }));
+    }
+
+    // Create several snapshot-aligned slots while the writers keep publishing. Each creation
+    // fsyncs the manifest twice; with the sequencer released first, concurrent commits keep
+    // publishing through it.
+    start.wait();
+    let mut taken = Vec::new();
+    for i in 0..SLOTS {
+        let name = format!("consumer_{i}");
+        let (slot, snap_txn) = db
+            .create_cdc_slot_with_snapshot(&name, Some(vec![tid]))
+            .unwrap();
+        assert_eq!(slot.acked_commit_ts, snap_txn.read_ts());
+        let mut reconstructed = ZSet::new();
+        for b in snap_txn.scan_all_arrow(tid, None).unwrap() {
+            reconstructed.add_assign(
+                &ArrowZSetBatch::from_unweighted(b.into_record_batch())
+                    .to_zset()
+                    .unwrap(),
+            );
+        }
+        snap_txn.finish_readonly().unwrap();
+        taken.push((name, slot, reconstructed));
+    }
+    stop.store(true, Ordering::Release);
+    for h in writers {
+        h.join().unwrap();
+    }
+
+    let final_state = snapshot_table_zset(&db, tid);
+    for (name, slot, mut reconstructed) in taken {
+        let mut reader = db.open_cdc_slot(&name).unwrap();
+        let mut prev = slot.acked_commit_ts;
+        while let Some(batch) = reader.next_batch().unwrap() {
+            assert!(
+                batch.commit_ts > prev,
+                "{name}: tail must be strictly ordered above the slot watermark"
+            );
+            prev = batch.commit_ts;
+            for entry in &batch.entries {
+                if let CdcEntry::ZSetDelta { delta, .. } = entry {
+                    reconstructed.add_assign(&delta_to_zset(delta));
+                }
+            }
+        }
+        assert_eq!(
+            reconstructed, final_state,
+            "{name}: snapshot(read_ts) + sum(cdc_deltas > read_ts) must equal the final state"
+        );
+    }
+
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// F-017 Half B: the segment rotation a commit forces is pre-paid by `CdcLog::prepare_append`
+/// outside `commit_publish_state`, so its three-to-four fsyncs no longer stall every concurrent
+/// publish. Rotation ordering is the risk, not latency: a segment may now be created on behalf
+/// of one committer and receive an earlier committer's frame first. Assert that structurally,
+/// under many rotations driven by 8 concurrent writers --
+/// (a) the stream is complete, gap-free and strictly `commit_ts`-ordered,
+/// (b) every segment's manifest `min_commit_ts`/`max_commit_ts` is ordered and non-overlapping
+///     (the fields real readers seek on; the `.clog` header's `first_commit_ts` is write-only),
+/// (c) a reopen replays the identical stream.
+#[test]
+fn concurrent_commits_across_many_rotations_stay_ordered_and_gap_free() {
+    let dir = test_dir("pre_rotation_ordering");
+    const WRITERS: usize = 8;
+    const PER_WRITER: i64 = 40;
+    let cfg = DbConfig {
+        page_size: 16_384,
+        sync_on_commit: false,
+        group_commit: GroupCommitConfig {
+            enabled: true,
+            max_delay_us: 100,
+            max_batch_size: 8,
+            ..Default::default()
+        },
+        cdc: CdcConfig {
+            // Tiny segments: every few commits forces a rotation.
+            segment_size_bytes: 4096,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let db = Arc::new(Database::open(&dir, cfg.clone()).unwrap());
+    let tid = db
+        .create_table(
+            "rot",
+            vec![
+                ColumnDef::new("w", DataType::Int32, false),
+                ColumnDef::new("step", DataType::Int64, false),
+                ColumnDef::new("pad", DataType::VarChar, false),
+            ],
+        )
+        .unwrap();
+    // A durable slot pins the history so GC cannot reclaim the rotated segments mid-test.
+    db.create_cdc_slot("keeper", 1, None).unwrap();
+
+    let start = Arc::new(Barrier::new(WRITERS));
+    let mut writers = Vec::new();
+    for w in 0..WRITERS {
+        let db = Arc::clone(&db);
+        let start = Arc::clone(&start);
+        writers.push(thread::spawn(move || {
+            start.wait();
+            for step in 0..PER_WRITER {
+                let mut tx = db.begin_txn();
+                tx.insert(
+                    tid,
+                    vec![
+                        Value::Int32(w as i32),
+                        Value::Int64(step),
+                        Value::VarChar(format!("{w}-{step}-{}", "p".repeat(48))),
+                    ],
+                )
+                .unwrap();
+                tx.commit().unwrap();
+            }
+        }));
+    }
+    for h in writers {
+        h.join().unwrap();
+    }
+
+    let stats = db.cdc_stats();
+    assert!(!stats.degraded, "no commit may degrade the log: {stats:?}");
+    assert!(
+        stats.segments > 4,
+        "4 KiB segments must force many rotations, saw {} segments",
+        stats.segments
+    );
+
+    let expected_commits = WRITERS as u64 * PER_WRITER as u64;
+    let stream = drain_frames(&db, 1);
+    let data_frames: Vec<&FrameSummary> = stream.iter().filter(|(_, e)| !e.is_empty()).collect();
+    assert_eq!(
+        data_frames.len() as u64,
+        expected_commits,
+        "every committed transaction must contribute exactly one frame"
+    );
+    // (a) strictly ordered, and gap-free: the data frames occupy a contiguous `commit_ts` run.
+    let timestamps: Vec<u64> = data_frames.iter().map(|(ts, _)| *ts).collect();
+    assert!(
+        timestamps.windows(2).all(|p| p[1] > p[0]),
+        "frames must be strictly `commit_ts`-ordered: {timestamps:?}"
+    );
+    let first = *timestamps.first().unwrap();
+    assert_eq!(
+        timestamps,
+        (first..first + expected_commits).collect::<Vec<u64>>(),
+        "no committed `commit_ts` may be missing from the stream"
+    );
+    let mut summed = ZSet::new();
+    for (_, entries) in &data_frames {
+        for (table_id, z) in entries {
+            assert_eq!(*table_id, tid);
+            summed.add_assign(z);
+        }
+    }
+    let final_state = snapshot_table_zset(&db, tid);
+    assert_eq!(
+        summed, final_state,
+        "the replayed stream must reconstruct the table exactly"
+    );
+    drop(db);
+
+    // (b) the manifest describes each segment by the frames it actually received.
+    let manifest = match fdb::cdc::manifest::load_manifest(&dir.join("cdc")).unwrap() {
+        fdb::cdc::manifest::ManifestLoad::Verified { manifest, .. } => manifest,
+        other => panic!("manifest must verify: {other:?}"),
+    };
+    let occupied: Vec<&fdb::cdc::manifest::CdcSegmentMeta> = manifest
+        .segments
+        .iter()
+        .filter(|s| s.frame_count > 0)
+        .collect();
+    assert!(occupied.len() > 4, "expected many occupied segments");
+    let mut prev_max = 0u64;
+    for seg in &occupied {
+        assert!(
+            seg.min_commit_ts <= seg.max_commit_ts,
+            "segment {} has an inverted range: {seg:?}",
+            seg.seg_id
+        );
+        assert!(
+            seg.min_commit_ts > prev_max,
+            "segment {} overlaps the previous segment's range (prev max {prev_max}): {seg:?}",
+            seg.seg_id
+        );
+        prev_max = seg.max_commit_ts;
+    }
+
+    // (c) a reopen replays everything.
+    let db2 = Database::open(&dir, cfg).unwrap();
+    assert!(!db2.cdc_stats().degraded);
+    assert_eq!(
+        drain_frames(&db2, 1),
+        stream,
+        "the reopened log must replay the identical stream"
+    );
+    assert_eq!(snapshot_table_zset(&db2, tid), final_state);
+    drop(db2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------------------------
+// 11. Z-set key identity for NaN, durable-slot lifecycle surfaces, and `CdcConfig::validate`.
+// ---------------------------------------------------------------------------------------------
+
+/// Same-transaction NaN-identity consolidation. `consolidate_pending_deltas` folds by
+/// `RowTuple`, whose `OrdValue` compares `Float64` with IEEE-754 `total_cmp`, under which a NaN
+/// equals a bit-identical NaN. Two inserts of the same NaN-valued row in one transaction must
+/// therefore fold to a *single* Z-set key at weight +2, not two keys at +1 (and not cancel).
+#[test]
+fn same_transaction_nan_rows_fold_to_one_key_at_weight_two() {
+    let dir = test_dir("nan_identity_folding");
+    let cfg = DbConfig {
+        sync_on_commit: false,
+        ..Default::default()
+    };
+    let db = Database::open(&dir, cfg).unwrap();
+    let tid = db
+        .create_table(
+            "nans",
+            vec![
+                ColumnDef::new("f", DataType::Float64, true),
+                ColumnDef::new("tag", DataType::VarChar, true),
+            ],
+        )
+        .unwrap();
+
+    let from_ts = db.latest_commit_ts() + 1;
+    {
+        let mut tx = db.begin_txn();
+        for _ in 0..2 {
+            tx.insert(
+                tid,
+                vec![Value::Float64(f64::NAN), Value::VarChar("n".into())],
+            )
+            .unwrap();
+        }
+        // A `+0.0` row in the same transaction keeps the NaN key from being the only key, so
+        // the row count below cannot pass by the delta being empty or degenerate.
+        tx.insert(tid, vec![Value::Float64(0.0), Value::VarChar("z".into())])
+            .unwrap();
+        tx.commit().unwrap();
+    }
+
+    let mut reader = db.open_cdc_reader(from_ts, Some(vec![tid])).unwrap();
+    let batch = reader.next_batch().unwrap().expect("one data frame");
+    let delta = match &batch.entries[0] {
+        CdcEntry::ZSetDelta {
+            table_id, delta, ..
+        } => {
+            assert_eq!(*table_id, tid);
+            delta
+        }
+        other => panic!("expected ZSetDelta, got {other:?}"),
+    };
+    // Two identical NaN rows collapsed into one emitted row: 3 inserts -> 2 rows.
+    assert_eq!(
+        delta.num_rows(),
+        2,
+        "the two identical NaN rows must be emitted as one consolidated row"
+    );
+    let z = delta_to_zset(delta);
+    assert_eq!(z.len(), 2);
+    assert_eq!(
+        z.weight(&values_to_tuple(&[
+            Value::Float64(f64::NAN),
+            Value::VarChar("n".into()),
+        ])),
+        2,
+        "two inserts of a bit-identical NaN row must fold to a single key at weight +2"
+    );
+    assert_eq!(
+        z.weight(&values_to_tuple(&[
+            Value::Float64(0.0),
+            Value::VarChar("z".into()),
+        ])),
+        1
+    );
+    // The MVCC snapshot agrees: both physical rows exist and key to the same NaN tuple.
+    assert_eq!(z, snapshot_table_zset(&db, tid));
+
+    drop(reader);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A durable slot is manifest state, so it must survive a `Database` reopen with its
+/// `acked_commit_ts` and `table_filter` intact, and `open_cdc_slot` must resume at
+/// `acked_commit_ts + 1` -- never re-delivering the acked prefix.
+#[test]
+fn a_durable_slot_and_its_ack_survive_a_reopen() {
+    let dir = test_dir("slot_durability_reopen");
+    let cfg = DbConfig {
+        sync_on_commit: true,
+        ..Default::default()
+    };
+
+    let (tid, acked_ts, unacked_tss) = {
+        let db = Database::open(&dir, cfg.clone()).unwrap();
+        let tid = db
+            .create_table("t", vec![ColumnDef::new("k", DataType::Int64, false)])
+            .unwrap();
+        let from_ts = db.latest_commit_ts() + 1;
+        let slot = db
+            .create_cdc_slot("durable", from_ts, Some(vec![tid]))
+            .unwrap();
+        assert_eq!(slot.acked_commit_ts, from_ts - 1);
+
+        let mut tss = Vec::new();
+        for k in 0..6i64 {
+            let mut tx = db.begin_txn();
+            tx.insert(tid, vec![Value::Int64(k)]).unwrap();
+            tss.push(tx.commit().unwrap());
+        }
+        let acked_ts = tss[2];
+        db.ack_cdc_slot("durable", acked_ts).unwrap();
+        assert_eq!(db.list_cdc_slots()[0].acked_commit_ts, acked_ts);
+        drop(db);
+        (tid, acked_ts, tss[3..].to_vec())
+    };
+
+    let db = Database::open(&dir, cfg).unwrap();
+    let slots = db.list_cdc_slots();
+    assert_eq!(slots.len(), 1, "the slot must survive the reopen");
+    assert_eq!(slots[0].name, "durable");
+    assert_eq!(
+        slots[0].acked_commit_ts, acked_ts,
+        "the acknowledged watermark must survive the reopen, not reset"
+    );
+    assert_eq!(slots[0].table_filter.as_deref(), Some(&[tid][..]));
+    assert_eq!(db.cdc_stats().min_available_commit_ts, 1);
+
+    // Reading resumes exactly at `acked_commit_ts + 1`.
+    let mut reader = db.open_cdc_slot("durable").unwrap();
+    let mut seen = Vec::new();
+    let mut z = ZSet::new();
+    while let Some(b) = reader.next_batch().unwrap() {
+        seen.push(b.commit_ts);
+        for entry in &b.entries {
+            if let CdcEntry::ZSetDelta { delta, .. } = entry {
+                z.add_assign(&delta_to_zset(delta));
+            }
+        }
+    }
+    assert_eq!(
+        seen, unacked_tss,
+        "the reopened slot must resume at acked_commit_ts + 1 with no gaps and no replays"
+    );
+    assert_eq!(
+        z,
+        ZSet::from_pairs((3..6i64).map(|k| (values_to_tuple(&[Value::Int64(k)]), 1))),
+        "the resumed tail must carry exactly the unacked commits"
+    );
+
+    // Acking past the end still works after the reopen and stays durable.
+    let last = *unacked_tss.last().unwrap();
+    db.ack_cdc_slot("durable", last).unwrap();
+    drop(reader);
+    drop(db);
+    let db = Database::open(&dir, DbConfig::default()).unwrap();
+    assert_eq!(db.list_cdc_slots()[0].acked_commit_ts, last);
+    assert!(
+        db.open_cdc_slot("durable")
+            .unwrap()
+            .next_batch()
+            .unwrap()
+            .is_none(),
+        "a fully acked slot resumes past the end of the stream"
+    );
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The slot-name contract: every operation on a name that does not exist reports
+/// `Error::CdcSlotNotFound`, and creating a name that already exists reports
+/// `Error::CdcSlotAlreadyExists` instead of silently rebinding (and rewinding) the slot.
+#[test]
+fn missing_and_duplicate_cdc_slot_names_report_their_own_errors() {
+    let dir = test_dir("slot_name_errors");
+    let db = Arc::new(
+        Database::open(
+            &dir,
+            DbConfig {
+                sync_on_commit: false,
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
+    let tid = db
+        .create_table("t", vec![ColumnDef::new("k", DataType::Int64, false)])
+        .unwrap();
+    {
+        let mut tx = db.begin_txn();
+        tx.insert(tid, vec![Value::Int64(1)]).unwrap();
+        tx.commit().unwrap();
+    }
+
+    for err in [
+        db.open_cdc_slot("ghost").err(),
+        db.ack_cdc_slot("ghost", 1).err(),
+        db.drop_cdc_slot("ghost").err(),
+    ] {
+        assert!(
+            matches!(&err, Some(Error::CdcSlotNotFound(name)) if name == "ghost"),
+            "expected CdcSlotNotFound(\"ghost\"), got {err:?}"
+        );
+    }
+
+    let from_ts = db.latest_commit_ts() + 1;
+    let slot = db.create_cdc_slot("dup", from_ts, Some(vec![tid])).unwrap();
+    for err in [
+        db.create_cdc_slot("dup", from_ts, None).err(),
+        db.create_cdc_slot("dup", 1, Some(vec![tid])).err(),
+        db.create_cdc_slot_with_snapshot("dup", None).err(),
+    ] {
+        assert!(
+            matches!(&err, Some(Error::CdcSlotAlreadyExists(name)) if name == "dup"),
+            "expected CdcSlotAlreadyExists(\"dup\"), got {err:?}"
+        );
+    }
+    // The rejected re-creations left the original slot untouched.
+    assert_eq!(db.list_cdc_slots().len(), 1);
+    assert_eq!(db.list_cdc_slots()[0].acked_commit_ts, slot.acked_commit_ts);
+    assert_eq!(
+        db.list_cdc_slots()[0].table_filter.as_deref(),
+        Some(&[tid][..])
+    );
+
+    // Dropping frees the name (so the error was about the live binding, not a reserved word),
+    // and the drop itself is not idempotent.
+    db.drop_cdc_slot("dup").unwrap();
+    assert!(matches!(
+        db.drop_cdc_slot("dup"),
+        Err(Error::CdcSlotNotFound(name)) if name == "dup"
+    ));
+    db.create_cdc_slot("dup", from_ts, None).unwrap();
+    assert_eq!(db.list_cdc_slots().len(), 1);
+
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Every rejection branch of `CdcConfig::validate`, plus the accepting default. A config that
+/// validates is the precondition for `Database::open`, so a branch that silently stops firing
+/// turns an unopenable database into a corrupt one.
+#[test]
+fn cdc_config_validate_rejects_every_out_of_range_field() {
+    assert!(CdcConfig::default().validate().is_ok());
+
+    let check = |cfg: CdcConfig, needle: &str| match cfg.validate() {
+        Err(Error::InvalidConfig(msg)) => assert!(
+            msg.contains(needle),
+            "expected InvalidConfig mentioning {needle:?}, got {msg:?}"
+        ),
+        other => panic!("expected InvalidConfig mentioning {needle:?}, got {other:?}"),
+    };
+
+    check(
+        CdcConfig {
+            segment_size_bytes: 511,
+            ..Default::default()
+        },
+        "cdc.segment_size_bytes must be >= 512",
+    );
+    check(
+        CdcConfig {
+            segment_size_bytes: 4096,
+            max_retention_bytes: 4095,
+            ..Default::default()
+        },
+        "cdc.max_retention_bytes must be >= cdc.segment_size_bytes",
+    );
+    check(
+        CdcConfig {
+            wal_chunk_rows: 0,
+            ..Default::default()
+        },
+        "cdc.wal_chunk_rows must be > 0",
+    );
+    check(
+        CdcConfig {
+            wal_chunk_bytes: MIN_CDC_WAL_CHUNK_BYTES - 1,
+            ..Default::default()
+        },
+        "cdc.wal_chunk_bytes must be >=",
+    );
+    check(
+        CdcConfig {
+            wal_chunk_bytes: MAX_FRAME_PAYLOAD_LEN + 1,
+            ..Default::default()
+        },
+        "cdc.wal_chunk_bytes must be <=",
+    );
+    check(
+        CdcConfig {
+            max_txn_frame_bytes: 0,
+            ..Default::default()
+        },
+        "cdc.max_txn_frame_bytes must be > 0",
+    );
+    check(
+        CdcConfig {
+            max_txn_frame_bytes: MAX_FRAME_PAYLOAD_LEN + 1,
+            ..Default::default()
+        },
+        "cdc.max_txn_frame_bytes must be <=",
+    );
+
+    // The exact boundaries are accepted, so the comparisons are not off by one.
+    assert!(
+        CdcConfig {
+            segment_size_bytes: 512,
+            max_retention_bytes: 512,
+            wal_chunk_rows: 1,
+            wal_chunk_bytes: MIN_CDC_WAL_CHUNK_BYTES,
+            max_txn_frame_bytes: MAX_FRAME_PAYLOAD_LEN,
+            ..Default::default()
+        }
+        .validate()
+        .is_ok()
+    );
+    // `Database::open` enforces it.
+    let dir = test_dir("cdc_config_rejected");
+    let err = Database::open(
+        &dir,
+        DbConfig {
+            cdc: CdcConfig {
+                wal_chunk_rows: 0,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .err();
+    assert!(
+        matches!(&err, Some(Error::InvalidConfig(msg)) if msg.contains("cdc.wal_chunk_rows")),
+        "Database::open must refuse an invalid cdc config, got {err:?}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

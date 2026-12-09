@@ -628,9 +628,20 @@ pub(crate) fn check_row_unique_conflict(
 ///
 /// **Invariant this rests on:** a base-row mutation that runs *outside*
 /// [`TableHandle::index_maintenance_lock`] may only ever remove prefixes from a `RowId`, never
-/// add one. `add_weight`, `delete` and transaction undo all satisfy it — they mark, clear or
-/// re-write a slot with the values it already had — which is why they need no exclusion. Only
-/// `insert` and `update` can introduce a prefix, and both hold the lock shared. A new or
+/// add one. The three paths that mutate leaf slots without that exclusion all satisfy it,
+/// because none of them writes a *value* into a slot:
+///
+/// * `delete` ([`delete_row`]) only calls `PaxLeafMut::mark_deleted`, which stamps `xmax`. The
+///   slot stays occupied carrying exactly the values it already had, so the prefix set is
+///   unchanged (and, since this function ignores visibility, so is its answer).
+/// * transaction undo ([`undo_row`]) calls `clear_slot` for slots this txn created — which
+///   *removes* prefixes — or `clear_xmax` for slots it merely deleted, which rewrites only the
+///   visibility word and leaves the values in place.
+/// * base-table `VACUUM` ([`vacuum_table`], and the in-line reclamation on `insert`'s
+///   compaction path) uses the same two primitives: `clear_slot` on dead slots and
+///   `clear_xmax` on aborted-`xmax` slots. Both only remove prefixes or leave them alone.
+///
+/// Only `insert` and `update` can introduce a prefix, and both hold the lock shared. A new or
 /// changed mutation path that can make this function's answer flip `false -> true` must take
 /// the lock too, or `VACUUM` can prune an entry that became live again.
 pub(crate) fn row_has_live_key(
@@ -883,7 +894,7 @@ fn insert_row_under_smo_write(
                 staged.with_mut(|b| -> Result<()> {
                     let mut leaf = PaxLeafMut::open(b)?;
                     for slot in vplan.dead_slots {
-                        leaf.clear_slot(schema, slot, &mut freed_ovfs);
+                        leaf.clear_slot(schema, slot, &mut freed_ovfs)?;
                     }
                     for slot in vplan.aborted_xmax_slots {
                         leaf.clear_xmax(slot);
@@ -1302,7 +1313,7 @@ pub(crate) fn undo_row(
         let mut leaf = PaxLeafMut::open(buf)?;
         for slot in matches {
             if leaf.as_ref().xmins()[usize::from(slot)] == txn_id.0 {
-                leaf.clear_slot(&schema, slot, &mut freed_overflows);
+                leaf.clear_slot(&schema, slot, &mut freed_overflows)?;
             } else {
                 leaf.clear_xmax(slot);
             }
@@ -1369,7 +1380,7 @@ pub(crate) fn vacuum_table_with_sweeper(
             staged.with_mut(|b| -> Result<()> {
                 let mut leaf = PaxLeafMut::open(b)?;
                 for slot in vplan.dead_slots {
-                    leaf.clear_slot(&schema, slot, &mut freed_ovfs);
+                    leaf.clear_slot(&schema, slot, &mut freed_ovfs)?;
                 }
                 for slot in vplan.aborted_xmax_slots {
                     leaf.clear_xmax(slot);

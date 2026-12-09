@@ -1137,6 +1137,19 @@ pub struct PlanStats {
     pub est_row_bytes: usize,
 }
 
+/// How a plan node would behave under incremental (DBSP) maintenance.
+///
+/// **Advisory plan metadata with no consumer today.** Nothing in `src/` reads
+/// [`PlanMeta::dbsp_compat`]; it is computed by `opt::stats::compute_meta` so `EXPLAIN`-style
+/// introspection and a future incremental-view planner have it, and that is all. In particular
+/// `BatchOnly` does **not** reject anything.
+///
+/// The gate that actually refuses an unmaintainable materialized view lives one level up, in
+/// `sql::views::create_dbsp_materialized_view`, and works on **HIR** -- e.g. the
+/// "CREATE MATERIALIZED VIEW WHERE clause cannot reference system columns" check and its
+/// siblings for group keys and aggregates. That path never builds a [`PlanGraph`], so it never
+/// sees these values. Do not assume a `BatchOnly` marking blocks view registration, and do not
+/// relax an HIR check on the strength of one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DbspCompat {
     Linear,
@@ -1151,6 +1164,8 @@ pub struct PlanMeta {
     pub ref_counts: Vec<u32>,
     pub unique_keys: Vec<Vec<Vec<ColId>>>,
     pub stats: Vec<PlanStats>,
+    /// Per-node DBSP compatibility classification. See [`DbspCompat`]: this is advisory
+    /// metadata, it has no reader in `src/` today, and it gates nothing.
     pub dbsp_compat: Vec<DbspCompat>,
 }
 

@@ -16,7 +16,7 @@ No backwards compatibility will be preserved with prior on-disk formats (v1–v3
    - Implement a reusable, CRC32C-checksummed Arrow-aligned columnar block codec supporting all `fdb` `DataType`s + optional `weights: [i64; N]` (and optional encoded keys for Phase 4B/5 `.run`/`.spine` files), shared directly by `.clog` CDC segments now and by `.run`/`.spine` runs in Phases 4B–5.
 3. **Pure Z-Set Logical CDC Log (`src/cdc/`, §9 — Enabled by Default):**
    - Implement `CdcBatch` / `CdcEntry::{ZSetDelta, Ddl}` (no `row_ids`, no classical `Insert`/`Update`/`Delete` envelopes; in-transaction tuple consolidation eliminates `(v, +1) + (v, -1) = 0` before logging).
-   - Store committed frames in segmented `cdc/seg_NNNNNNNNNN.clog` files (rotating at 64 MiB default) with sparse `commit_ts` index footers for $O(\log S + \log B)$ seek and an atomic `cdc/manifest.current` (segments, `flushed_commit_ts`, durable `CdcSlotMeta`).
+   - Store committed frames in segmented `cdc/seg_NNNNNNNNNNNNNNNN.clog` files (exactly 16 zero-padded digits; rotating at 64 MiB default) with sparse `commit_ts` index footers for $O(\log S + \log B)$ seek and an atomic `cdc/manifest.current` (segments, `flushed_commit_ts`, durable `CdcSlotMeta`).
    - Provide a 100% synchronous public CDC API (`CdcReader::next_batch`, `next_batch_blocking(timeout)`, gap-free `create_cdc_slot_with_snapshot`, `open_cdc_reader`, `open_cdc_slot`, `ack_cdc_slot`, `drop_cdc_slot`).
 4. **Two-Log Atomicity & Crash-Safe Recovery (Option A, §9.3):**
    - **Stage 1 (`commit_assign_lock`):** Pre-encode consolidated Z-set deltas before taking the lock; reserve `commit_ts`, atomically append `LogicalDeltaChunk`(s) + `TxnCommit` into `wal.log`.
@@ -55,7 +55,7 @@ checkpoint_gate
 | **C1:** After `LogicalDeltaChunk`, before `TxnCommit` durable | Uncommitted chunks in `wal.log`; nothing in `cdc/` | WAL analysis marks `txn_id` aborted and discards its chunks. Zero impact on `data.pax` or `cdc/`. |
 | **C2:** After `TxnCommit` durable, before Stage 3 appends to `cdc/` | `TxnCommit(T)` durable in `wal.log`; `cdc/` ends at `T - 1` | WAL recovery collects committed chunks for `(cdc_last_ts, wal_latest_ts]` and projects them into `cdc/` in strict `commit_ts` order, then `fsync`s `cdc/`. |
 | **C3:** Mid-append to active `.clog` segment (torn frame) | Partial or CRC-invalid tail bytes in active `.clog` | `CdcLog::open` validates frames from segment start, truncates to last intact frame (`cdc_last_ts`), and WAL recovery projects any committed tail `(cdc_last_ts, wal_latest_ts]`. |
-| **C4:** Mid-`Database::checkpoint()` before `wal.log` truncation | `cdc/` already fsynced up to `latest_ts`; `wal.log` intact | `CdcLog` already has frames up to `latest_ts`; WAL recovery finds `wal_latest_ts <= cdc_last_ts` (no-op tail projection). |
+| **C4:** Mid-`Database::checkpoint()` before `wal.log` truncation | `cdc/` already fsynced up to `latest_ts`; `wal.log` intact | `CdcLog` already has frames up to `latest_ts`; WAL recovery finds `wal_latest_ts <= cdc_last_ts` (no-op tail projection). **The observable outcome is identical to a completed `checkpoint()`** — the un-truncated `wal.log` can only re-offer frames `cdc/` already holds — so the obligation this row creates is *post-checkpoint stream continuity across the truncation*, verified without a `checkpoint()`-abort injection point (see Component 6, *Crash-Recovery Matrix Tests*, C4). |
 | **C5:** Mid-`cdc/manifest.current` write | Orphaned `manifest.<seq>.tmp` alongside intact `manifest.current` | `CdcLog::open` removes `.tmp` files, loads `manifest.current`, and scans the active tail segment beyond `flushed_commit_ts` to reconcile any frames flushed after the manifest. |
 | **C6:** Mid-DDL (`create_table` / `add_column` / `drop_table`) | Either both catalog image & `LogicalDdl` are durable in `wal.log`, or neither is | `LogicalDdl` is appended in the same WAL flush as the catalog mutation; WAL recovery projects committed `LogicalDdl` events in exact `commit_ts` order alongside `LogicalDeltaChunk`s. |
 
@@ -184,15 +184,18 @@ Existing in-memory views (`DistinctView`, `GroupByView`, `JoinView` in [`src/dbs
 Implements §8.2's shared checksummed columnar block format:
 
 ```text
-ColumnarBlock Wire Format:
+ColumnarBlock Wire Format (24 B header + payload):
   [0..4]   magic: "FDBB" (0x4242_4446)
   [4..8]   row_count: u32
   [8..12]  col_count: u32
   [12..16] flags: u32  (bit 0: HAS_WEIGHTS, bit 1: HAS_KEYS [reserved for Ph 4B/5])
-  [16..20] payload_crc32c: u32  (CRC32C over bytes [20..])
-  [20..]   Schema tags: [DataType u8; col_count] + column nullability bitset
+  [16..20] payload_len: u32
+  [20..24] crc32c: u32  (CRC32C over [4..20] || payload: the header's own fields
+                         are covered too, only the magic is excluded)
+  [24..]   Schema tags: [DataType u8; col_count] + `nullable` bitset
+                        + `has_nulls` bitset ([u8; ceil(col_count / 8)] each)
            Columns 0..col_count:
-             - If nullable: validity_bitmap ([u8; ceil(row_count / 8)])
+             - If the column has nulls: validity_bitmap ([u8; ceil(row_count / 8)], LSB-first, 1 = valid)
              - Fixed types (Int32, Int64, UInt64, Float32, Float64, Timestamp):
                raw little-endian contiguous value slice (`row_count * width` bytes)
              - Bool: LSB-first bitpacked bytes (`ceil(row_count / 8)` bytes)
@@ -201,6 +204,8 @@ ColumnarBlock Wire Format:
            If HAS_WEIGHTS:
              - weights: `[i64; row_count]` raw little-endian bytes
 ```
+
+- **`payload_len` and CRC coverage are both deliberate** (see [STORAGE_FORMAT.md](file:///home/gigid/dev/fdb/docs/STORAGE_FORMAT.md) §8.1): the decoder is a cursor over a buffer holding several consecutive entries, so it must know where each block ends; and because `.run` / `.spine` files carry no outer checksum of their own, a flipped `row_count` / `col_count` / `flags` / `payload_len` bit must be caught by this CRC rather than by an enclosing `.clog` / `wal.log` frame CRC.
 
 - `encode_exec_batch(batch: &ExecBatch, out: &mut Vec<u8>) -> Result<()>`
 - `decode_exec_batch(bytes: &mut &[u8], schema: &Arc<ArrowSchema>) -> Result<ExecBatch>` (validates magic, CRC32C, column types matching `schema`, UTF-8 validity for `VarChar`, zero nulls & zero 0-weights when `HAS_WEIGHTS`).
@@ -231,7 +236,7 @@ ColumnarBlock Wire Format:
 - Binary `.clog` segment writer & reader:
   - **Segment Header (32 B):** `magic ("FDBC")`, `version = 1u32`, `seg_id: u64`, `first_commit_ts: u64`, `reserved: u32`, `header_crc32c: u32`.
   - **Frame Header (28 B):** `frame_magic ("CFRM")`, `crc32c: u32` (over `commit_ts || txn_id || payload_len || payload`), `commit_ts: u64`, `txn_id: u64`, `payload_len: u32`, followed by `payload` bytes.
-  - **Sealed Sparse Index + Footer:** When rotating/sealing a segment, writes `SparseIndex` (`[(commit_ts: u64, file_offset: u64)]` sampled every ~64 KiB) + 32B Footer (`index_offset: u64`, `min_commit_ts: u64`, `max_commit_ts: u64`, `frame_count: u32`, `magic ("FDBC")`, `footer_crc32c: u32`).
+  - **Sealed Sparse Index + Footer:** When rotating/sealing a segment, writes `SparseIndex` (`[(commit_ts: u64, file_offset: u64)]` sampled every ~64 KiB) + 36 B Footer (`index_offset: u64`, `min_commit_ts: u64`, `max_commit_ts: u64`, `frame_count: u32`, `magic ("FDBC")`, `footer_crc32c: u32`).
 - `SegmentWriter`: tracks `file`, `write_offset`, `min_commit_ts`, `max_commit_ts`, `frame_count`, `sparse_index`, `last_indexed_offset`; supports `append_frame`, `sync_data`, and `seal_and_sync`.
 - `SegmentReader`: opens a `.clog` file read-only; reads sealed footer (or linearly scans an active unsealed segment up to `valid_end_offset`), supports `seek_commit_ts(target_ts)` via binary search over `sparse_index` ($O(\log B)$) + short scan, and `next_frame()`.
 - `sanitize_active_segment(path)`: scans from offset 32, verifies each frame's magic + CRC32C + strictly increasing `commit_ts`, truncates any torn/corrupt tail bytes (`file.set_len(valid_end)` + `sync_data`), and returns `(valid_end, min_ts, max_ts, frame_count)`.
@@ -261,7 +266,8 @@ ColumnarBlock Wire Format:
   - **Segment GC (`maybe_gc_segments`):**
     - Computes `min_pinned_ts = min(slots.acked_commit_ts, view_watermarks.values())`.
     - Deletes sealed segments with `seg.max_commit_ts <= min_pinned_ts` (never deleting the active segment).
-    - Enforces `max_retention_bytes`: if retained bytes still exceed cap, evicts oldest sealed segments, advances `min_available_commit_ts = next_oldest.min_commit_ts`, persists manifest, and unlinks evicted files (expired slots subsequently receive `Error::CdcSlotExpired`).
+    - Enforces `max_retention_bytes`: if retained bytes still exceed cap, evicts oldest sealed segments, persists manifest, and unlinks evicted files (expired slots subsequently receive `Error::CdcSlotExpired`).
+    - **Both** phases advance the retention floor to `min_available_commit_ts = max(min_available_commit_ts, removed.max_commit_ts + 1)` — *not* `next_oldest.min_commit_ts`. The two agree on contiguous history, but across a gap (e.g. after a truncated-tail reconciliation at open) `next_oldest.min_commit_ts` would advertise timestamps the log cannot serve. `removed.max_commit_ts + 1` is exactly "everything at or below this is gone", which is what `create_slot` / `segment_for_commit_ts` need for their `Error::CdcSlotExpired` checks, and the `max` keeps it monotonic.
   - `close(&self)`: sets `closed = true` and `notify_cv.notify_all()` so any blocked `CdcReader::next_batch_blocking` exits cleanly on `Database` drop.
 
 #### [NEW] [reader.rs](file:///home/gigid/dev/fdb/src/cdc/reader.rs)
@@ -355,7 +361,7 @@ ColumnarBlock Wire Format:
    - **C1 (uncommitted/aborted chunks):** Write `LogicalDeltaChunk` without `TxnCommit` → reopen → verify absent from `CdcReader`.
    - **C2 (durable `TxnCommit`, crash before Stage 3 `CdcLog` append):** Use `test_before_cdc_append_hook` (or simulate missing `.clog` frames after `TxnCommit`) → reopen → verify WAL tail projection restores exact `commit_ts`-ordered frames into `cdc/`.
    - **C3 (torn `.clog` tail frame):** Append truncated/corrupt bytes to active `.clog` segment → reopen → verify clean truncation + exact WAL tail projection.
-   - **C4 (`checkpoint()` WAL truncation safety):** Commit txns → `checkpoint()` (truncating `wal.log`) → commit more txns → reopen → verify full seamless CDC stream across the checkpoint boundary.
+   - **C4 (`checkpoint()` WAL truncation safety):** Commit txns → `checkpoint()` (truncating `wal.log`) → commit more txns → reopen without a clean shutdown → verify full seamless CDC stream across the checkpoint boundary. This — **not** a crash injected inside `checkpoint()` itself — is C4's full verification obligation, because `flush_and_sync()` is durable before the truncation begins and an un-truncated `wal.log` only re-offers frames `cdc/` already holds (§2, C4). No `checkpoint()`-abort hook is required, and none is to be added under this row.
    - **C5 (torn `manifest.<seq>.tmp`):** Plant partial `.tmp` manifest alongside valid `manifest.current` → reopen → verify `.tmp` removed and all committed frames intact.
    - **C6 (DDL crash recovery):** Reopen after `CreateTable` + `AddColumn` + `DropTable` without checkpoint → verify `CdcDdlEvent`s recovered in exact `commit_ts` order.
    - **CLI verification:** `cargo run --locked --bin pax-inspect -- <db_dir> verify` passes on Format v1 databases.
