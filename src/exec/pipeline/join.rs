@@ -464,6 +464,52 @@ struct HashJoinBuildSpill {
     has_any_rows: bool,
 }
 
+#[derive(Clone, Default)]
+struct GraceBuildReaders {
+    partitions: Vec<Option<Arc<RunFileReader>>>,
+    fallback_all_rows: Option<Arc<RunFileReader>>,
+}
+
+enum GraceBuildReaderStorage {
+    Reusable(GraceBuildReaders),
+    Planned(Mutex<PlannedGraceBuildReaders>),
+}
+
+struct PlannedGraceBuildReaders {
+    pending_probes: usize,
+    readers: GraceBuildReaders,
+}
+
+impl GraceBuildReaderStorage {
+    fn new(readers: GraceBuildReaders, planned_probes: Option<usize>) -> Self {
+        match planned_probes {
+            Some(pending_probes) => Self::Planned(Mutex::new(PlannedGraceBuildReaders {
+                pending_probes,
+                readers,
+            })),
+            None => Self::Reusable(readers),
+        }
+    }
+
+    fn acquire(&self) -> Result<GraceBuildReaders> {
+        match self {
+            Self::Reusable(readers) => Ok(readers.clone()),
+            Self::Planned(build) => {
+                let mut build = lock_staged(build, "Grace build readers")?;
+                let Some(remaining) = build.pending_probes.checked_sub(1) else {
+                    return Err(Error::SqlExec("Grace build readers already claimed".into()));
+                };
+                build.pending_probes = remaining;
+                if remaining == 0 {
+                    Ok(std::mem::take(&mut build.readers))
+                } else {
+                    Ok(build.readers.clone())
+                }
+            }
+        }
+    }
+}
+
 enum HashJoinMode {
     InMemory {
         table: Box<HashJoinTable>,
@@ -471,11 +517,9 @@ enum HashJoinMode {
     },
     Spilled {
         hasher: PartitionHasher,
-        num_partitions: usize,
-        partitions: Vec<Option<Arc<RunFileReader>>>,
+        readers: GraceBuildReaderStorage,
         right_families: Vec<Option<KeyFamily>>,
         mixed_families: bool,
-        fallback_all_rows: Option<Arc<RunFileReader>>,
     },
 }
 
@@ -638,11 +682,22 @@ pub struct HashJoinBuildLocal {
 /// Build-side breaker sink for `HashJoin` with automatic spill to Grace radix partitions.
 pub struct HashJoinBuildSink {
     state: Arc<HashJoinState>,
+    planned_probes: Option<usize>,
 }
 
 impl HashJoinBuildSink {
     pub fn new(state: Arc<HashJoinState>) -> Self {
-        Self { state }
+        Self {
+            state,
+            planned_probes: None,
+        }
+    }
+
+    pub(super) fn new_for_plan(state: Arc<HashJoinState>, probe_count: usize) -> Self {
+        Self {
+            state,
+            planned_probes: Some(probe_count),
+        }
     }
 }
 
@@ -823,7 +878,6 @@ impl PipelineSink for HashJoinBuildSink {
         let sp = lock_staged(&self.state.build_spill, "HashJoinState::build_spill")?.take();
         let mode = match sp {
             Some(s) => {
-                let num_partitions = s.partitioner.num_partitions();
                 let partitions = s.partitioner.finish(ctx.stats)?;
                 let fallback_all_rows = match s.fallback_all_writer {
                     Some(w) => Some(w.finish(Some(ctx.stats))?),
@@ -831,20 +885,28 @@ impl PipelineSink for HashJoinBuildSink {
                 };
                 HashJoinMode::Spilled {
                     hasher: self.state.hasher,
-                    num_partitions,
-                    partitions,
+                    readers: GraceBuildReaderStorage::new(
+                        GraceBuildReaders {
+                            partitions,
+                            fallback_all_rows,
+                        },
+                        self.planned_probes,
+                    ),
                     right_families: s.right_families,
                     mixed_families: s.mixed_families,
-                    fallback_all_rows,
                 }
             }
             None => HashJoinMode::Spilled {
                 hasher: self.state.hasher,
-                num_partitions: 2,
-                partitions: vec![None, None],
+                readers: GraceBuildReaderStorage::new(
+                    GraceBuildReaders {
+                        partitions: vec![None, None],
+                        fallback_all_rows: None,
+                    },
+                    self.planned_probes,
+                ),
                 right_families: vec![None; self.state.right_keys.len()],
                 mixed_families: false,
-                fallback_all_rows: None,
             },
         };
         if ctx.is_cancelled() {
@@ -1017,34 +1079,33 @@ fn bit_set(bits: &mut [u8], idx: usize) {
 }
 
 struct GraceProbeState {
-    probe_schema: Option<SchemaRef>,
+    build_readers: Option<GraceBuildReaders>,
     probe_partitioner: Option<RadixPartitionWriter>,
     fallback_probe_writer: Option<RunFileWriter>,
-    flushing_started: bool,
     pending_tasks: Vec<GracePartitionTask>,
     active_task: Option<ActiveGraceTask>,
-    fallback_probe_reader: Option<Arc<RunFileReader>>,
+    fallback_task: Option<ActiveGraceTask>,
 }
 
 impl GraceProbeState {
-    fn new() -> Self {
+    fn new(build_readers: GraceBuildReaders) -> Self {
         Self {
-            probe_schema: None,
+            build_readers: Some(build_readers),
             probe_partitioner: None,
             fallback_probe_writer: None,
-            flushing_started: false,
             pending_tasks: Vec::new(),
             active_task: None,
-            fallback_probe_reader: None,
+            fallback_task: None,
         }
     }
 
     fn clear_all(&mut self) {
+        self.build_readers = None;
         self.probe_partitioner = None;
         self.fallback_probe_writer = None;
         self.pending_tasks.clear();
         self.active_task = None;
-        self.fallback_probe_reader = None;
+        self.fallback_task = None;
     }
 }
 
@@ -1631,10 +1692,10 @@ impl VectorizedOp for HashJoinProbeOp {
 
     fn init_local(&self, _ctx: &ExecContext<'_>) -> Result<Self::LocalState> {
         self.validate_keys()?;
-        if self.state.is_spilled() {
-            Ok(HashJoinProbeLocal(HashJoinProbeLocalInner::Grace(Box::new(
-                GraceProbeState::new(),
-            ))))
+        if let Some(HashJoinMode::Spilled { readers, .. }) = self.state.mode.get() {
+            Ok(HashJoinProbeLocal(HashJoinProbeLocalInner::Grace(
+                Box::new(GraceProbeState::new(readers.acquire()?)),
+            )))
         } else {
             Ok(HashJoinProbeLocal(HashJoinProbeLocalInner::InMemory))
         }
@@ -1672,22 +1733,23 @@ impl VectorizedOp for HashJoinProbeOp {
             }
             HashJoinMode::Spilled {
                 hasher,
-                num_partitions,
-                partitions,
+                readers,
                 right_families,
                 mixed_families,
-                ..
             } => {
                 checked_row_count_u32(n_left, "grace hash join probe")?;
                 if matches!(local.0, HashJoinProbeLocalInner::InMemory) {
-                    local.0 = HashJoinProbeLocalInner::Grace(Box::new(GraceProbeState::new()));
+                    local.0 = HashJoinProbeLocalInner::Grace(Box::new(GraceProbeState::new(
+                        readers.acquire()?,
+                    )));
                 }
                 let HashJoinProbeLocalInner::Grace(grace) = &mut local.0 else {
                     unreachable!()
                 };
-                if grace.probe_schema.is_none() {
-                    grace.probe_schema = Some(batch.schema());
-                }
+                let build_readers = grace.build_readers.as_ref().ok_or_else(|| {
+                    Error::SqlExec("Grace hash join cannot accept input after flushing".into())
+                })?;
+                let num_partitions = build_readers.partitions.len();
 
                 let mut probe_cols = Vec::with_capacity(self.left_keys.len());
                 for k in &self.left_keys {
@@ -1715,8 +1777,8 @@ impl VectorizedOp for HashJoinProbeOp {
                         any_cross_family = true;
                         break;
                     }
-                    let p = hasher.partition_of(&tmp_key, *num_partitions);
-                    if partitions[p].is_none() {
+                    let p = hasher.partition_of(&tmp_key, num_partitions);
+                    if build_readers.partitions[p].is_none() {
                         unmatched_indices.push(l_idx as u32);
                     } else {
                         *pid = p as u16;
@@ -1763,7 +1825,7 @@ impl VectorizedOp for HashJoinProbeOp {
                         RadixPartitionWriter::new(
                             batch.schema(),
                             false,
-                            *num_partitions,
+                            num_partitions,
                             ctx.query_id(),
                             Arc::clone(ctx.spill_manager()),
                             ctx.reserve_memory("hash_join_probe_part"),
@@ -1790,36 +1852,42 @@ impl VectorizedOp for HashJoinProbeOp {
             grace.clear_all();
             return Err(Error::Cancelled);
         }
-        let HashJoinMode::Spilled {
-            hasher,
-            partitions: build_partitions,
-            fallback_all_rows,
-            ..
-        } = self.state.mode()?
-        else {
+        let HashJoinMode::Spilled { hasher, .. } = self.state.mode()? else {
             return Ok(FlushStatus::Done);
         };
 
         // 1. One-time finalization of probe partitioner & fallback writer at EOF.
-        if !grace.flushing_started {
-            grace.flushing_started = true;
-            if let Some(pw) = grace.probe_partitioner.take() {
-                let probe_parts = pw.finish(ctx.stats)?;
-                for (b_opt, p_opt) in build_partitions.iter().zip(probe_parts).rev() {
+        if let Some(build_readers) = grace.build_readers.take() {
+            let probe_parts = grace
+                .probe_partitioner
+                .take()
+                .map(|writer| writer.finish(ctx.stats))
+                .transpose()?;
+            // Fallback may need to revisit every root regardless of partition matches.
+            if let Some(fw) = grace.fallback_probe_writer.take() {
+                let probe_reader = fw.finish(Some(ctx.stats))?;
+                if probe_reader.row_count() > 0 {
+                    let fallback_build_readers = match build_readers.fallback_all_rows {
+                        Some(all_rows) => vec![all_rows],
+                        None => build_readers.partitions.iter().flatten().cloned().collect(),
+                    };
+                    grace.fallback_task = Some(ActiveGraceTask::CrossFamilyFallback {
+                        build_readers: fallback_build_readers,
+                        probe_reader,
+                        next_probe_block: 0,
+                    });
+                }
+            }
+            if let Some(probe_parts) = probe_parts {
+                for (b_opt, p_opt) in build_readers.partitions.into_iter().zip(probe_parts).rev() {
                     if let (Some(build_reader), Some(probe_reader)) = (b_opt, p_opt) {
                         grace.pending_tasks.push(GracePartitionTask {
                             depth: 0,
                             hasher: *hasher,
-                            build_reader: Arc::clone(build_reader),
+                            build_reader,
                             probe_reader,
                         });
                     }
-                }
-            }
-            if let Some(fw) = grace.fallback_probe_writer.take() {
-                let r = fw.finish(Some(ctx.stats))?;
-                if r.row_count() > 0 {
-                    grace.fallback_probe_reader = Some(r);
                 }
             }
         }
@@ -1912,18 +1980,8 @@ impl VectorizedOp for HashJoinProbeOp {
                 }
             }
 
-            if grace.active_task.is_none()
-                && let Some(probe_reader) = grace.fallback_probe_reader.take()
-            {
-                let build_readers: Vec<Arc<RunFileReader>> = match fallback_all_rows {
-                    Some(all_r) => vec![Arc::clone(all_r)],
-                    None => build_partitions.iter().flatten().cloned().collect(),
-                };
-                grace.active_task = Some(ActiveGraceTask::CrossFamilyFallback {
-                    build_readers,
-                    probe_reader,
-                    next_probe_block: 0,
-                });
+            if grace.active_task.is_none() {
+                grace.active_task = grace.fallback_task.take();
             }
         }
 
@@ -4151,6 +4209,90 @@ mod tests {
     use crate::exec::pipeline::{Pipeline, execute_pipelines};
     use crate::exec::{AtomicExecutionStats, ExecutionConfig};
     use crate::sql::expr::{BinaryOp, BoundExpr};
+
+    #[test]
+    fn grace_build_readers_follow_planned_and_reusable_probe_ownership() {
+        let schema = arrow_schema_from_types(&[("k", DataType::Int64, false)]);
+        let output = arrow_schema_from_types(&[
+            ("left_k", DataType::Int64, false),
+            ("right_k", DataType::Int64, false),
+        ]);
+        let key = VecExpr::Column {
+            index: 0,
+            name: "k".into(),
+            data_type: DataType::Int64,
+        };
+        let right_rows: Vec<_> = (0..64).map(|k| vec![Value::Int64(k)]).collect();
+        let right = rows_to_record_batch(&schema, &right_rows).unwrap();
+        let left = ExecBatch::new(rows_to_record_batch(&schema, &right_rows[..1]).unwrap());
+        let config = ExecutionConfig {
+            memory_limit_bytes: 128 * 1024,
+            ..ExecutionConfig::default()
+        };
+        for planned_probes in [Some(1), Some(2), None] {
+            let stats = AtomicExecutionStats::default();
+            let cancelled = AtomicBool::new(false);
+            let ctx = ExecContext::for_test(&[], &config, &stats, &cancelled);
+            let mut state = HashJoinState::new(Arc::clone(&schema), vec![key.clone()], vec![false]);
+            state.hasher = PartitionHasher::from_seed(23);
+            let state = Arc::new(state);
+            state
+                .spill_build_batches(std::slice::from_ref(&right), &ctx)
+                .unwrap();
+            let build = match planned_probes {
+                Some(count) => HashJoinBuildSink::new_for_plan(Arc::clone(&state), count),
+                None => HashJoinBuildSink::new(Arc::clone(&state)),
+            };
+            build.finalize(&ctx).unwrap();
+            drop(build);
+            let retained_index_bytes = ctx.memory_manager().used_bytes();
+            assert!(retained_index_bytes > 0);
+            let roots: Vec<_> = std::fs::read_dir(ctx.spill_manager().dir())
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| path.extension().is_some_and(|ext| ext == "run"))
+                .collect();
+            assert!(roots.len() > 1, "the probe should leave unused build roots");
+
+            for acquired in 1..=planned_probes.unwrap_or(2) {
+                let retained_by_build = planned_probes != Some(acquired);
+                let mut iter = crate::exec::pipeline::PipelineBatchIter::new(
+                    crate::exec::pipeline::BoxedSource::new(SpoolSource::from_batches(vec![
+                        left.clone(),
+                    ])),
+                    vec![crate::exec::pipeline::BoxedOp::new(HashJoinProbeOp::new(
+                        Arc::clone(&state),
+                        JoinKind::Inner,
+                        vec![key.clone()],
+                        None,
+                        Arc::clone(&output),
+                        Arc::clone(&output),
+                    ))],
+                );
+                let first = iter.next_batch(&ctx).unwrap().unwrap();
+                let mut rows = Vec::new();
+                first.append_rows(&mut rows).unwrap();
+                assert_eq!(rows, [vec![Value::Int64(0), Value::Int64(0)]]);
+                assert!(
+                    roots.iter().all(|root| root.exists() == retained_by_build),
+                    "roots should live until the last planned probe loads or discards them"
+                );
+                assert!(iter.next_batch(&ctx).unwrap().is_none());
+                assert_eq!(
+                    ctx.memory_manager().used_bytes(),
+                    if retained_by_build { retained_index_bytes } else { 0 }
+                );
+                assert_eq!(
+                    ctx.spill_manager().active_file_count(),
+                    if retained_by_build { roots.len() } else { 0 }
+                );
+            }
+            drop(state);
+            assert_eq!(ctx.memory_manager().used_bytes(), 0);
+            assert_eq!(ctx.spill_manager().active_file_count(), 0);
+            assert!(roots.iter().all(|root| !root.exists()));
+        }
+    }
 
     #[test]
     fn hash_join_covers_all_join_kinds_null_safe_and_cross_numeric_keys() {

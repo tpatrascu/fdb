@@ -362,7 +362,8 @@ Each **`CdcSlot`** is variable-length:
 
 ## 8.5 Columnar Run Files (`.run` / `.spine`, `"FDBR"` Format v1)
 
-Ephemeral OLAP spills and durable Phase 5 DBSP `ColumnarSpine` runs (`.spine`) use the same format.
+Ephemeral OLAP spills use Format v1. Phase 5 DBSP `ColumnarSpine` runs (`.spine`) are intended
+to share the run layout with the descriptor protection described below.
 
 An OLAP spill is named `q_<query_id>_<seq>.run`. By default it lives under
 `<db_dir>/tmp_spill`. With `exec.spill_dir` configured, the database uses a child named
@@ -382,7 +383,16 @@ separate cleanup after the older processes have closed.
 - **Data Blocks `0..M-1`:** Verbatim `ColumnarBlock` (`"FDBB"`) frames carrying `FLAG_HAS_KEYS` iff `SORTED` and `FLAG_HAS_WEIGHTS` iff `HAS_WEIGHTS`.
 - **Sparse Block Index (at `index_offset`):** `entry_count: u32`, per-block `(file_offset: u64, block_len: u32, row_count: u32, min_key_len: u32, min_key, max_key_len: u32, max_key)`, trailing `index_crc32c: u32`. Enables $O(\log B)$ block seek.
 - **Optional Blocked Bloom Filter (at `bloom_offset`, iff `HAS_BLOOM`):** `num_blocks: u32` (64-byte cache-line blocks), `hash_seed: u64`, `data: [u8; num_blocks * 64]`, trailing `bloom_crc32c: u32`.
-- **File Footer (16 B at EOF − 16):** `index_offset: u64`, `magic ("FDBR")`, `footer_crc32c: u32` (CRC32C over `[0..12]`). Any magic/CRC/bounds violation returns `Error::SpillCorrupt`.
+- **File Footer (16 B at EOF − 16):** `index_offset: u64`, `magic ("FDBR")`, `footer_crc32c: u32` (CRC32C over `[0..12]`).
+
+Run readers return `Error::SpillCorrupt` with the file path for format and codec violations,
+including premature EOF while reading an expected section. Other filesystem I/O failures
+propagate as `Error::Io` with their original diagnostics.
+
+Format v1 validates the structure of the schema and sort descriptor, whose bytes lie
+outside all CRC32C coverage. A change that preserves the structure, such as a valid column
+name or sort flag, can pass validation. Durable adoption requires a new run format version
+that covers the full descriptor with a checksum and verifies it before using the descriptor.
 
 ---
 

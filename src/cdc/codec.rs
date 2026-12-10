@@ -144,7 +144,7 @@ impl EncodedKeys {
         self.len() == 0
     }
 
-    fn validate_for_rows(&self, row_count: usize) -> Result<()> {
+    pub(crate) fn validate_for_rows(&self, row_count: usize) -> Result<()> {
         if row_count.checked_add(1) != Some(self.offsets.len()) {
             return Err(Error::InvalidSchema(format!(
                 "EncodedKeys offset count {} must be one more than row count {row_count}",
@@ -307,6 +307,78 @@ pub fn encode_keyed_exec_batch(
     keys: Option<&EncodedKeys>,
     out: &mut Vec<u8>,
 ) -> Result<()> {
+    let start = out.len();
+    let result = append_keyed_exec_batch(batch, keys, out);
+    if result.is_err() {
+        out.truncate(start);
+    }
+    result
+}
+
+/// Exact encoded length, used by spill writers before allocating the block buffer.
+pub(crate) fn keyed_exec_batch_len(batch: &ExecBatch, keys: Option<&EncodedKeys>) -> Result<usize> {
+    let rows = batch.num_rows();
+    let cols = batch.num_columns();
+    let mut len = BLOCK_HEADER_LEN + cols + 2 * bit_bytes(cols);
+    for col in batch.batch.columns() {
+        if col.null_count() > 0 {
+            len = len.saturating_add(bit_bytes(rows));
+        }
+        let bytes = match arrow_type_to_fdb(col.data_type())? {
+            DataType::Bool => bit_bytes(rows),
+            DataType::Int32 | DataType::Float32 => rows.saturating_mul(4),
+            DataType::Int64 | DataType::UInt64 | DataType::Float64 | DataType::Timestamp => {
+                rows.saturating_mul(8)
+            }
+            DataType::VarChar => {
+                let values = col
+                    .as_any()
+                    .downcast_ref::<StringViewArray>()
+                    .ok_or_else(|| {
+                        Error::InvalidSchema("expected StringViewArray for VarChar column".into())
+                    })?;
+                values
+                    .iter()
+                    .flatten()
+                    .fold(rows.saturating_add(1).saturating_mul(4), |n, s| {
+                        n.saturating_add(s.len())
+                    })
+            }
+            DataType::VarBytes => {
+                let values = col
+                    .as_any()
+                    .downcast_ref::<BinaryViewArray>()
+                    .ok_or_else(|| {
+                        Error::InvalidSchema("expected BinaryViewArray for VarBytes column".into())
+                    })?;
+                values
+                    .iter()
+                    .flatten()
+                    .fold(rows.saturating_add(1).saturating_mul(4), |n, s| {
+                        n.saturating_add(s.len())
+                    })
+            }
+        };
+        len = len.saturating_add(bytes);
+    }
+    if let Some(keys) = keys {
+        len = len
+            .saturating_add(keys.offsets.len().saturating_mul(4))
+            .saturating_add(keys.bytes.len());
+    }
+    if batch.weights.is_some() {
+        len = len.saturating_add(rows.saturating_mul(8));
+    }
+    u32::try_from(len - BLOCK_HEADER_LEN)
+        .map_err(|_| Error::Unsupported("ColumnarBlock payload exceeds u32::MAX".into()))?;
+    Ok(len)
+}
+
+fn append_keyed_exec_batch(
+    batch: &ExecBatch,
+    keys: Option<&EncodedKeys>,
+    payload: &mut Vec<u8>,
+) -> Result<()> {
     let row_count = batch.num_rows();
     let col_count = batch.num_columns();
     let row_count_u32 = u32::try_from(row_count)
@@ -351,7 +423,8 @@ pub fn encode_keyed_exec_batch(
         }
     }
 
-    let mut payload = Vec::new();
+    let start = payload.len();
+    payload.resize(start + BLOCK_HEADER_LEN, 0);
     for dt in &col_types {
         payload.push(*dt as u8);
     }
@@ -371,14 +444,14 @@ pub fn encode_keyed_exec_batch(
             let nulls = col
                 .nulls()
                 .expect("column with null_count > 0 must have NullBuffer");
-            encode_boolean_buffer(nulls.inner(), &mut payload);
+            encode_boolean_buffer(nulls.inner(), payload);
         }
         match dt {
             DataType::Bool => {
                 let arr = col.as_any().downcast_ref::<BooleanArray>().ok_or_else(|| {
                     Error::InvalidSchema("expected BooleanArray for Bool column".into())
                 })?;
-                encode_boolean_buffer(arr.values(), &mut payload);
+                encode_boolean_buffer(arr.values(), payload);
             }
             DataType::Int32 => {
                 let arr = col.as_any().downcast_ref::<Int32Array>().ok_or_else(|| {
@@ -498,7 +571,7 @@ pub fn encode_keyed_exec_batch(
         }
     }
 
-    let payload_len = u32::try_from(payload.len())
+    let payload_len = u32::try_from(payload.len() - start - BLOCK_HEADER_LEN)
         .map_err(|_| Error::Unsupported("ColumnarBlock payload exceeds u32::MAX".into()))?;
 
     // Assemble the CRC-covered header fields first: the checksum covers them *and* the payload,
@@ -510,13 +583,11 @@ pub fn encode_keyed_exec_batch(
     covered_header[4..8].copy_from_slice(&col_count_u32.to_le_bytes());
     covered_header[8..12].copy_from_slice(&flags.to_le_bytes());
     covered_header[12..16].copy_from_slice(&payload_len.to_le_bytes());
-    let checksum = block_crc(&covered_header, &payload);
+    let checksum = block_crc(&covered_header, &payload[start + BLOCK_HEADER_LEN..]);
 
-    out.reserve(BLOCK_HEADER_LEN + payload.len());
-    out.extend_from_slice(&BLOCK_MAGIC);
-    out.extend_from_slice(&covered_header);
-    out.extend_from_slice(&checksum.to_le_bytes());
-    out.extend_from_slice(&payload);
+    payload[start..start + 4].copy_from_slice(&BLOCK_MAGIC);
+    payload[start + 4..start + 20].copy_from_slice(&covered_header);
+    payload[start + 20..start + BLOCK_HEADER_LEN].copy_from_slice(&checksum.to_le_bytes());
     Ok(())
 }
 
@@ -600,6 +671,14 @@ fn decode_exec_batch_inner(
             payload_slice.len()
         )));
     }
+    if let Some(schema) = expected_schema
+        && schema.fields().len() != col_count
+    {
+        return Err(Error::InvalidSchema(format!(
+            "ColumnarBlock col_count {col_count} != expected {}",
+            schema.fields().len()
+        )));
+    }
 
     let mut cur = payload_slice;
     let mut col_types = Vec::with_capacity(col_count);
@@ -625,12 +704,6 @@ fn decode_exec_batch_inner(
     };
 
     let schema = if let Some(exp) = expected_schema {
-        if exp.fields().len() != col_count {
-            return Err(Error::InvalidSchema(format!(
-                "ColumnarBlock col_count {col_count} != expected {}",
-                exp.fields().len()
-            )));
-        }
         for (i, field) in exp.fields().iter().enumerate() {
             let exp_dt = arrow_type_to_fdb(field.data_type())?;
             if exp_dt != col_types[i] {
@@ -757,7 +830,8 @@ fn decode_exec_batch_inner(
                 let offsets = read_offsets(&mut cur, row_count)?;
                 let total_bytes = *offsets.last().unwrap() as usize;
                 let data = read_slice(&mut cur, total_bytes)?;
-                let mut builder = StringViewBuilder::with_capacity(row_count);
+                let mut builder = StringViewBuilder::with_capacity(row_count)
+                    .with_fixed_block_size(total_bytes.max(1) as u32);
                 for r in 0..row_count {
                     if nulls.as_ref().is_some_and(|n| n.is_null(r)) {
                         builder.append_null();
@@ -769,7 +843,7 @@ fn decode_exec_batch_inner(
                                 "invalid UTF-8 in ColumnarBlock VarChar row {r}: {err}"
                             ))
                         })?;
-                        builder.append_value(text);
+                        builder.try_append_value(text)?;
                     }
                 }
                 Arc::new(builder.finish())
@@ -778,14 +852,15 @@ fn decode_exec_batch_inner(
                 let offsets = read_offsets(&mut cur, row_count)?;
                 let total_bytes = *offsets.last().unwrap() as usize;
                 let data = read_slice(&mut cur, total_bytes)?;
-                let mut builder = BinaryViewBuilder::with_capacity(row_count);
+                let mut builder = BinaryViewBuilder::with_capacity(row_count)
+                    .with_fixed_block_size(total_bytes.max(1) as u32);
                 for r in 0..row_count {
                     if nulls.as_ref().is_some_and(|n| n.is_null(r)) {
                         builder.append_null();
                     } else {
                         let s = offsets[r] as usize;
                         let e = offsets[r + 1] as usize;
-                        builder.append_value(&data[s..e]);
+                        builder.try_append_value(&data[s..e])?;
                     }
                 }
                 Arc::new(builder.finish())

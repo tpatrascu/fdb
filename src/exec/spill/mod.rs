@@ -2,6 +2,12 @@
 //! [`SpillManager`], shared Format v1 `.run`/`.spine` files, streaming k-way [`MergeCursor`],
 //! and seeded [`RadixPartitionWriter`].
 
+use std::fmt;
+use std::io;
+use std::path::Path;
+
+use crate::error::Error;
+
 pub mod hash_part;
 pub mod manager;
 pub mod memory;
@@ -20,6 +26,24 @@ pub use run_file::{
     RUN_FOOTER_LEN, RUN_HEADER_LEN, RUN_MAGIC, RUN_VERSION, RunFileReader, RunFileWriter,
     RunWriteOptions, SortKeyDir,
 };
+
+/// Report a spill format or codec violation for the given file.
+pub fn spill_corrupt(path: &Path, reason: impl Into<String>) -> Error {
+    Error::SpillCorrupt {
+        path: path.to_path_buf(),
+        reason: reason.into(),
+    }
+}
+
+/// Classify a failed read of expected spill bytes. EOF indicates truncation.
+/// Other I/O errors retain their original kind and OS diagnostics.
+pub fn map_spill_read_error(path: &Path, context: impl fmt::Display, error: io::Error) -> Error {
+    if error.kind() == io::ErrorKind::UnexpectedEof {
+        spill_corrupt(path, format!("unexpected EOF {context}: {error}"))
+    } else {
+        Error::Io(error)
+    }
+}
 
 /// Choose a power-of-2 radix partition count scaled cleanly to `budget_bytes`.
 #[inline]
@@ -40,4 +64,38 @@ pub fn choose_partition_count(budget_bytes: usize) -> usize {
 pub fn choose_merge_fanin(budget_bytes: usize, est_block_bytes: usize) -> usize {
     let blk = est_block_bytes.max(16 * 1024);
     (budget_bytes / blk).clamp(2, 64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spill_read_error_distinguishes_truncation_from_io_failure() {
+        let path = Path::new("test.run");
+        let context = "reading 16 bytes at offset 128";
+        let eof = io::Error::new(io::ErrorKind::UnexpectedEof, "short read");
+        match map_spill_read_error(path, context, eof) {
+            Error::SpillCorrupt {
+                path: actual,
+                reason,
+            } => {
+                assert_eq!(actual.as_path(), path);
+                assert_eq!(
+                    reason,
+                    "unexpected EOF reading 16 bytes at offset 128: short read"
+                );
+            }
+            other => panic!("expected a corrupt spill, got {other:?}"),
+        }
+
+        let denied = io::Error::new(io::ErrorKind::PermissionDenied, "read access denied");
+        match map_spill_read_error(path, context, denied) {
+            Error::Io(error) => {
+                assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+                assert_eq!(error.to_string(), "read access denied");
+            }
+            other => panic!("expected an I/O failure, got {other:?}"),
+        }
+    }
 }

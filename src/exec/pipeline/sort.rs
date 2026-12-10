@@ -17,7 +17,7 @@ use crate::exec::pipeline::spool::SpoolBuffer;
 use crate::exec::pipeline::{ExecContext, PipelineSink};
 use crate::exec::spill::{
     MemoryPressure, MemoryReservation, MergeMode, RunFileReader, RunFileWriter, RunWriteOptions,
-    SortKeyDir, choose_merge_fanin, exec_batch_memory_bytes, reduce_sorted_runs,
+    SortKeyDir, exec_batch_memory_bytes, reduce_sorted_runs,
 };
 use crate::exec::vec_expr::{ColumnarValue, VecExpr};
 use crate::sql::expr::sql_compare;
@@ -260,12 +260,13 @@ fn flush_sorted_run(
 
     if order_by.is_empty() {
         let opts = RunWriteOptions::unsorted(has_weights);
-        let mut writer = RunFileWriter::create_spill(
+        let mut writer = RunFileWriter::create_budgeted_spill(
             ctx.spill_manager(),
             ctx.query_id(),
             Arc::clone(schema),
             opts,
             ctx.stats,
+            ctx.reserve_memory("sort_run_index"),
         )?;
         let mut offset = 0usize;
         while offset < n {
@@ -274,7 +275,7 @@ fn flush_sorted_run(
             }
             let len = (n - offset).min(chunk);
             let slice = full.slice(offset, len).compact_sparse_views()?;
-            writer.append_block(&slice, None, Some(ctx.stats))?;
+            writer.append_bounded(&slice, None, ctx.stats)?;
             offset += len;
         }
         return Ok(Some(writer.finish(Some(ctx.stats))?));
@@ -291,12 +292,13 @@ fn flush_sorted_run(
     }
 
     let opts = RunWriteOptions::sorted(sort_key_dirs(order_by), has_weights);
-    let mut writer = RunFileWriter::create_spill(
+    let mut writer = RunFileWriter::create_budgeted_spill(
         ctx.spill_manager(),
         ctx.query_id(),
         Arc::clone(schema),
         opts,
         ctx.stats,
+        ctx.reserve_memory("sort_run_index"),
     )?;
 
     for slice in indices.chunks(chunk) {
@@ -313,7 +315,7 @@ fn flush_sorted_run(
         for &idx in slice {
             packed_keys.push_key(&row_keys[idx as usize])?;
         }
-        writer.append_block(&batch, Some(&packed_keys), Some(ctx.stats))?;
+        writer.append_bounded(&batch, Some(&packed_keys), ctx.stats)?;
     }
     Ok(Some(writer.finish(Some(ctx.stats))?))
 }
@@ -577,21 +579,13 @@ impl PipelineSink for SortSink {
                 self.output.seal_spilled_runs(shared.spilled_runs);
                 return Ok(());
             }
-            let max_blk = shared
-                .spilled_runs
-                .iter()
-                .map(|r| r.max_block_bytes())
-                .max()
-                .unwrap_or(64 * 1024);
-            let max_fanin =
-                choose_merge_fanin(ctx.memory_manager().spill_trigger_bytes(), max_blk);
             let dirs = sort_key_dirs(&self.order_by);
             let reduced = reduce_sorted_runs(
                 shared.spilled_runs,
                 &self.schema,
                 &dirs,
                 MergeMode::RawSort,
-                max_fanin,
+                64,
                 ctx.target_batch_size(),
                 ctx.query_id(),
                 ctx.memory_manager(),
@@ -1166,21 +1160,13 @@ impl PipelineSink for TopKSink {
                 self.output.seal_checked(ctx)?;
                 return Ok(());
             }
-            let max_blk = sh
-                .spilled_runs
-                .iter()
-                .map(|r| r.max_block_bytes())
-                .max()
-                .unwrap_or(64 * 1024);
-            let max_fanin =
-                choose_merge_fanin(ctx.memory_manager().spill_trigger_bytes(), max_blk);
             let dirs = sort_key_dirs(&self.order_by);
             let reduced = reduce_sorted_runs(
                 sh.spilled_runs,
                 &self.schema,
                 &dirs,
                 MergeMode::RawSort,
-                max_fanin,
+                64,
                 ctx.target_batch_size(),
                 ctx.query_id(),
                 ctx.memory_manager(),

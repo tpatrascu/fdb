@@ -10,6 +10,7 @@ use arrow_schema::SchemaRef;
 use crate::error::{Error, Result};
 use crate::exec::batch::{ExecBatch, zero_col_record_batch};
 use crate::exec::pipeline::{ExecContext, PipelineSink, PipelineSource, VectorizedOp};
+use crate::exec::spill::run_file::{DecodedRunBlock, retain_batch_reservation};
 use crate::exec::spill::{
     MemoryPressure, MemoryReservation, MergeCursor, MergeMode, MergeRunSource, RunFileReader,
     RunFileWriter, RunWriteOptions, exec_batch_memory_bytes,
@@ -111,7 +112,7 @@ impl SpoolBuffer {
         let mut st = self.staged.lock().unwrap();
 
         if let Some(writer) = &mut st.writer {
-            return writer.append_block(&batch, None, Some(ctx.stats));
+            return writer.append_bounded(&batch, None, ctx.stats);
         }
 
         let bytes = exec_batch_memory_bytes(&batch);
@@ -130,17 +131,24 @@ impl SpoolBuffer {
 
         // Spill all buffered in-memory batches plus `batch` to a sequential `.run` file.
         let opts = RunWriteOptions::unsorted(batch.weights.is_some());
-        let mut writer = RunFileWriter::create_spill(
+        let mut writer = RunFileWriter::create_budgeted_spill(
             ctx.spill_manager(),
             ctx.query_id(),
             batch.schema(),
             opts,
             ctx.stats,
+            ctx.reserve_memory("spool_run_index"),
         )?;
-        for existing in st.batches.drain(..) {
-            writer.append_block(&existing, None, Some(ctx.stats))?;
+        for existing in std::mem::take(&mut st.batches) {
+            writer.append_bounded(&existing, None, ctx.stats)?;
+            let bytes = exec_batch_memory_bytes(&existing);
+            drop(existing);
+            if let Some(res) = st.reservation.as_mut() {
+                res.shrink(bytes);
+            }
         }
-        writer.append_block(&batch, None, Some(ctx.stats))?;
+        writer.append_bounded(&batch, None, ctx.stats)?;
+        drop(batch);
         if let Some(res) = st.reservation.as_mut() {
             res.release_all();
         }
@@ -241,18 +249,6 @@ impl SpoolBuffer {
             Some(SealedSpool::InMemory { batches, .. }) => batches.as_slice(),
             _ => &[],
         }
-    }
-
-    /// Materialize all batches from this spool regardless of whether it is in-memory or spilled.
-    #[cfg(test)]
-    pub(crate) fn collect_all(self: &Arc<Self>, ctx: &ExecContext<'_>) -> Result<Vec<ExecBatch>> {
-        let src = SpoolSource::new_ordered(Arc::clone(self));
-        let mut local = src.init_local(ctx)?;
-        let mut out = Vec::new();
-        while let Some(b) = src.next_batch(&mut local, ctx)? {
-            out.push(b);
-        }
-        Ok(out)
     }
 }
 
@@ -421,13 +417,7 @@ impl PipelineSource for SpoolSource {
                 let idx = self.next_idx.fetch_add(1, Ordering::Relaxed);
                 Ok(batches.get(idx).cloned())
             }
-            (
-                Some(SealedSpool::SpilledRuns {
-                    runs,
-                    total_blocks,
-                }),
-                _,
-            ) => {
+            (Some(SealedSpool::SpilledRuns { runs, total_blocks }), _) => {
                 let mut flat = self.next_idx.fetch_add(1, Ordering::Relaxed);
                 if flat >= *total_blocks {
                     return Ok(None);
@@ -435,8 +425,14 @@ impl PipelineSource for SpoolSource {
                 for r in runs {
                     let bc = r.block_count();
                     if flat < bc {
-                        let (batch, _) = r.read_block(flat)?;
-                        return Ok(Some(batch));
+                        let DecodedRunBlock {
+                            batch,
+                            keys,
+                            mut reservation,
+                        } = r.read_block_reserved(flat, ctx.reserve_memory("spool_read_block"))?;
+                        drop(keys);
+                        reservation.resize(exec_batch_memory_bytes(&batch))?;
+                        return Ok(Some(retain_batch_reservation(batch, reservation)?));
                     }
                     flat -= bc;
                 }
@@ -511,7 +507,18 @@ impl PipelineSource for SpoolSource {
                 }
                 batches.len()
             }
-            Some(SealedSpool::SpilledRuns { total_blocks, .. }) => (*total_blocks).max(1),
+            Some(SealedSpool::SpilledRuns { runs, total_blocks }) => {
+                let per_worker = runs
+                    .iter()
+                    .map(|r| r.max_block_read_bytes())
+                    .max()
+                    .unwrap_or(1)
+                    .saturating_mul(2)
+                    .max(1);
+                (ctx.memory_manager().available_bytes() / per_worker)
+                    .min(*total_blocks)
+                    .max(1)
+            }
             Some(SealedSpool::SortedMerge { .. }) | None => 1,
         }
     }
@@ -1407,13 +1414,17 @@ mod tests {
                 BoxedSink::new(CteSpoolSink::new(Arc::clone(&spool_buf))),
             );
             execute_pipeline(&pipe, &ctx).unwrap();
-            assert!(spool_buf.is_spilled(), "expected CTE spool to spill to disk");
+            assert!(
+                spool_buf.is_spilled(),
+                "expected CTE spool to spill to disk"
+            );
             assert!(stats.snapshot().bytes_spilled > 0);
             assert!(stats.snapshot().spill_files_created >= 1);
 
-            let collected = spool_buf.collect_all(&ctx).unwrap();
+            let source = SpoolSource::new_ordered(Arc::clone(&spool_buf));
+            let mut local = source.init_local(&ctx).unwrap();
             let mut vals = Vec::new();
-            for b in collected {
+            while let Some(b) = source.next_batch(&mut local, &ctx).unwrap() {
                 let a = b
                     .batch
                     .column(0)

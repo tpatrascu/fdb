@@ -4,7 +4,7 @@
 use std::any::Any;
 use std::collections::VecDeque;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::error::{Error, Result};
 use crate::exec::batch::ExecBatch;
@@ -86,50 +86,156 @@ fn ops_require_input(ops: &[BoxedOp]) -> bool {
     ops.iter().all(|op| op.0.requires_input_dyn())
 }
 
-/// Push `batch` recursively through `ops[op_idx..]` and into `sink_fn`.
-/// Returns `Ok(false)` if any operator or sink requested early stop.
-pub(crate) fn push_through_ops(
+#[derive(Clone, Copy)]
+enum StopPosition {
+    Operator(usize),
+    Terminal,
+}
+
+impl StopPosition {
+    fn first_flush_op(self, num_ops: usize) -> usize {
+        match self {
+            Self::Operator(idx) => idx + 1,
+            Self::Terminal => num_ops,
+        }
+    }
+}
+
+#[derive(Default)]
+struct PipelineStop {
+    /// All initialized workers must drain locals downstream of the furthest stop.
+    first_flush_op: AtomicUsize,
+    /// Sink stop, worker error, or panic prevents any further flushing.
+    aborted: AtomicBool,
+}
+
+impl PipelineStop {
+    fn record(&self, stop: StopPosition) {
+        match stop {
+            StopPosition::Operator(idx) => {
+                self.first_flush_op.fetch_max(idx + 1, Ordering::Relaxed);
+            }
+            StopPosition::Terminal => self.abort(),
+        }
+    }
+
+    fn abort(&self) {
+        self.aborted.store(true, Ordering::Relaxed);
+    }
+
+    fn stop_before(&self, op_idx: usize) -> Option<StopPosition> {
+        if self.aborted.load(Ordering::Relaxed) {
+            return Some(StopPosition::Terminal);
+        }
+        let first = self.first_flush_op.load(Ordering::Relaxed);
+        (op_idx < first).then(|| StopPosition::Operator(first - 1))
+    }
+}
+
+fn stop_before(
+    op_idx: usize,
+    ctx: &ExecContext<'_>,
+    pipeline_stop: Option<&PipelineStop>,
+) -> Option<StopPosition> {
+    if ctx.is_cancelled() {
+        return Some(StopPosition::Terminal);
+    }
+    pipeline_stop.and_then(|stop| stop.stop_before(op_idx))
+}
+
+/// Push one batch through the remaining operators. A downstream stop takes priority
+/// over the current operator returning `false` in response to its rejected emission.
+fn push_through_ops(
     batch: ExecBatch,
     ops: &[BoxedOp],
     op_locals: &mut [LocalStateBox],
     op_idx: usize,
     ctx: &ExecContext<'_>,
+    pipeline_stop: Option<&PipelineStop>,
     sink_fn: &mut dyn FnMut(ExecBatch) -> Result<bool>,
-) -> Result<bool> {
+) -> Result<Option<StopPosition>> {
+    if let Some(stop) = stop_before(op_idx, ctx, pipeline_stop) {
+        return Ok(Some(stop));
+    }
     if op_idx >= ops.len() {
-        return sink_fn(batch);
+        return Ok((!sink_fn(batch)?).then_some(StopPosition::Terminal));
     }
     let Some((head_local, tail_locals)) = op_locals.split_first_mut() else {
         return Err(Error::SqlExec(
             "pipeline operator local state length mismatch".into(),
         ));
     };
-    let mut keep_going = true;
+    let mut downstream_stop = None;
     let op_keep = ops[op_idx]
         .0
         .process_dyn(batch, head_local, ctx, &mut |out_batch| {
-            if !keep_going {
+            if downstream_stop.is_some() {
                 return Ok(false);
             }
-            let downstream =
-                push_through_ops(out_batch, ops, tail_locals, op_idx + 1, ctx, sink_fn)?;
-            if !downstream {
-                keep_going = false;
-            }
-            Ok(keep_going)
+            downstream_stop = push_through_ops(
+                out_batch,
+                ops,
+                tail_locals,
+                op_idx + 1,
+                ctx,
+                pipeline_stop,
+                sink_fn,
+            )?;
+            Ok(downstream_stop.is_none())
         })?;
-    Ok(keep_going && op_keep)
+    Ok(downstream_stop.or((!op_keep).then_some(StopPosition::Operator(op_idx))))
 }
 
-/// RAII guard setting `pipeline_stop` on worker error or panic unwind so sibling workers
-/// terminate immediately rather than scanning to source exhaustion.
+enum FlushStep {
+    More,
+    Done,
+    Stopped(StopPosition),
+}
+
+fn flush_op(
+    ops: &[BoxedOp],
+    op_locals: &mut [LocalStateBox],
+    op_idx: usize,
+    ctx: &ExecContext<'_>,
+    pipeline_stop: Option<&PipelineStop>,
+    sink_fn: &mut dyn FnMut(ExecBatch) -> Result<bool>,
+) -> Result<FlushStep> {
+    if let Some(stop) = stop_before(op_idx, ctx, pipeline_stop) {
+        return Ok(FlushStep::Stopped(stop));
+    }
+    let (head, tail) = op_locals.split_at_mut(op_idx + 1);
+    let mut downstream_stop = None;
+    let status = ops[op_idx]
+        .0
+        .flush_next_dyn(&mut head[op_idx], ctx, &mut |out| {
+            downstream_stop = downstream_stop.or_else(|| stop_before(op_idx, ctx, pipeline_stop));
+            if downstream_stop.is_some() {
+                return Ok(false);
+            }
+            let Some(out) = out.into_nonzero_weights()? else {
+                return Ok(true);
+            };
+            downstream_stop =
+                push_through_ops(out, ops, tail, op_idx + 1, ctx, pipeline_stop, sink_fn)?;
+            Ok(downstream_stop.is_none())
+        })?;
+    // The emit callback knows where the stop originated, regardless of the flusher's status.
+    Ok(match (downstream_stop, status) {
+        (Some(stop), _) => FlushStep::Stopped(stop),
+        (None, FlushStatus::More) => FlushStep::More,
+        (None, FlushStatus::Done) => FlushStep::Done,
+        (None, FlushStatus::Stopped) => FlushStep::Stopped(StopPosition::Terminal),
+    })
+}
+
+/// Abort sibling workers when a worker fails or panics.
 struct StopOnDrop<'a> {
-    stop: &'a AtomicBool,
+    stop: &'a PipelineStop,
     armed: bool,
 }
 
 impl<'a> StopOnDrop<'a> {
-    fn new(stop: &'a AtomicBool) -> Self {
+    fn new(stop: &'a PipelineStop) -> Self {
         Self { stop, armed: true }
     }
 
@@ -141,7 +247,7 @@ impl<'a> StopOnDrop<'a> {
 impl Drop for StopOnDrop<'_> {
     fn drop(&mut self) {
         if self.armed {
-            self.stop.store(true, Ordering::Relaxed);
+            self.stop.abort();
         }
     }
 }
@@ -161,9 +267,10 @@ fn panic_payload_message(payload: &(dyn Any + Send)) -> &str {
 fn run_worker(
     pipeline: &Pipeline,
     ctx: &ExecContext<'_>,
-    pipeline_stop: &AtomicBool,
+    pipeline_stop: &PipelineStop,
 ) -> Result<Option<LocalStateBox>> {
-    if pipeline_stop.load(Ordering::Relaxed) || ctx.is_cancelled() {
+    let shared_stop = Some(pipeline_stop);
+    if stop_before(0, ctx, shared_stop).is_some() {
         return Ok(None);
     }
     let mut src_local = pipeline.source.0.init_local_dyn(ctx)?;
@@ -172,97 +279,58 @@ fn run_worker(
         op_locals.push(op.0.init_local_dyn(ctx)?);
     }
     let mut sink_local = pipeline.sink.0.init_local_dyn(ctx)?;
+    let mut consume = |out: ExecBatch| {
+        let Some(out) = out.into_nonzero_weights()? else {
+            return Ok(true);
+        };
+        let keep = pipeline.sink.0.consume_dyn(out, &mut sink_local, ctx)?;
+        if !keep {
+            pipeline_stop.abort();
+        }
+        Ok(keep)
+    };
 
-    while !pipeline_stop.load(Ordering::Relaxed) && !ctx.is_cancelled() {
+    while stop_before(0, ctx, shared_stop).is_none() {
         let Some(raw_batch) = pipeline.source.0.next_batch_dyn(&mut src_local, ctx)? else {
             break;
         };
-        if pipeline_stop.load(Ordering::Relaxed) || ctx.is_cancelled() {
+        if stop_before(0, ctx, shared_stop).is_some() {
             break;
         }
         ctx.stats.add_batches_processed(1);
         let Some(batch) = raw_batch.into_nonzero_weights()? else {
             continue;
         };
-        let keep_going =
-            push_through_ops(batch, &pipeline.ops, &mut op_locals, 0, ctx, &mut |out| {
-                if pipeline_stop.load(Ordering::Relaxed) || ctx.is_cancelled() {
-                    return Ok(false);
-                }
-                let Some(out) = out.into_nonzero_weights()? else {
-                    return Ok(true);
-                };
-                let keep = pipeline.sink.0.consume_dyn(out, &mut sink_local, ctx)?;
-                if !keep {
-                    pipeline_stop.store(true, Ordering::Relaxed);
-                }
-                Ok(keep)
-            })?;
-        if !keep_going {
-            pipeline_stop.store(true, Ordering::Relaxed);
+        if let Some(stop) = push_through_ops(
+            batch,
+            &pipeline.ops,
+            &mut op_locals,
+            0,
+            ctx,
+            shared_stop,
+            &mut consume,
+        )? {
+            pipeline_stop.record(stop);
             break;
         }
     }
 
-    // EOF flush phase: allow operators with buffered/spilled state (e.g., Grace HashJoinProbeOp)
-    // to drain incrementally into downstream operators and the sink in upstream-to-downstream order.
-    for op_idx in 0..pipeline.ops.len() {
-        if pipeline_stop.load(Ordering::Relaxed) || ctx.is_cancelled() {
-            break;
-        }
-        let (head, tail) = op_locals.split_at_mut(op_idx + 1);
-        let cur_local = &mut head[op_idx];
-        loop {
-            if pipeline_stop.load(Ordering::Relaxed) || ctx.is_cancelled() {
-                break;
-            }
-            let mut keep_going = true;
-            let status = pipeline.ops[op_idx].0.flush_next_dyn(cur_local, ctx, &mut |out| {
-                if !keep_going || pipeline_stop.load(Ordering::Relaxed) || ctx.is_cancelled() {
-                    return Ok(false);
-                }
-                let Some(out) = out.into_nonzero_weights()? else {
-                    return Ok(true);
-                };
-                let downstream = push_through_ops(
-                    out,
-                    &pipeline.ops,
-                    tail,
-                    op_idx + 1,
-                    ctx,
-                    &mut |final_out| {
-                        if pipeline_stop.load(Ordering::Relaxed) || ctx.is_cancelled() {
-                            return Ok(false);
-                        }
-                        let Some(final_out) = final_out.into_nonzero_weights()? else {
-                            return Ok(true);
-                        };
-                        let keep =
-                            pipeline.sink.0.consume_dyn(final_out, &mut sink_local, ctx)?;
-                        if !keep {
-                            pipeline_stop.store(true, Ordering::Relaxed);
-                        }
-                        Ok(keep)
-                    },
-                )?;
-                if !downstream {
-                    keep_going = false;
-                    pipeline_stop.store(true, Ordering::Relaxed);
-                }
-                Ok(keep_going)
-            })?;
-            match status {
-                FlushStatus::More => {
-                    if !keep_going {
-                        pipeline_stop.store(true, Ordering::Relaxed);
-                        break;
-                    }
-                }
-                FlushStatus::Done => break,
-                FlushStatus::Stopped => {
-                    pipeline_stop.store(true, Ordering::Relaxed);
-                    break;
-                }
+    // Drain in upstream-to-downstream order, starting after any stopped operator.
+    let mut op_idx = pipeline_stop.first_flush_op.load(Ordering::Relaxed);
+    while op_idx < pipeline.ops.len() {
+        match flush_op(
+            &pipeline.ops,
+            &mut op_locals,
+            op_idx,
+            ctx,
+            shared_stop,
+            &mut consume,
+        )? {
+            FlushStep::More => {}
+            FlushStep::Done => op_idx += 1,
+            FlushStep::Stopped(stop) => {
+                pipeline_stop.record(stop);
+                op_idx = stop.first_flush_op(pipeline.ops.len());
             }
         }
     }
@@ -287,7 +355,7 @@ pub fn execute_pipeline(pipeline: &Pipeline, ctx: &ExecContext<'_>) -> Result<()
     } else {
         1
     };
-    let pipeline_stop = AtomicBool::new(false);
+    let pipeline_stop = PipelineStop::default();
 
     if workers <= 1 {
         let sink_local = if needs_input {
@@ -344,7 +412,7 @@ pub fn execute_pipeline(pipeline: &Pipeline, ctx: &ExecContext<'_>) -> Result<()
             match inline_res {
                 Ok(res) => all_results.push(res),
                 Err(payload) => {
-                    pipeline_stop.store(true, Ordering::Relaxed);
+                    pipeline_stop.abort();
                     panicked = Some(payload);
                 }
             }
@@ -353,7 +421,7 @@ pub fn execute_pipeline(pipeline: &Pipeline, ctx: &ExecContext<'_>) -> Result<()
                 match handle.join() {
                     Ok(res) => all_results.push(res),
                     Err(payload) => {
-                        pipeline_stop.store(true, Ordering::Relaxed);
+                        pipeline_stop.abort();
                         if panicked.is_none() {
                             panicked = Some(payload);
                         }
@@ -402,6 +470,61 @@ pub fn execute_pipelines(pipelines: &[Pipeline], ctx: &ExecContext<'_>) -> Resul
     Ok(())
 }
 
+enum StageResources<'a> {
+    Borrowed {
+        source: &'a dyn DynPipelineSource,
+        ops: &'a [BoxedOp],
+    },
+    Owned {
+        source: &'a mut Option<BoxedSource>,
+        ops: &'a mut VecDeque<BoxedOp>,
+    },
+}
+
+impl StageResources<'_> {
+    fn source(&self) -> Result<&dyn DynPipelineSource> {
+        match self {
+            Self::Borrowed { source, .. } => Ok(*source),
+            Self::Owned { source, .. } => source
+                .as_ref()
+                .map(|source| source.0.as_ref())
+                .ok_or_else(|| Error::SqlExec("pipeline source already released".into())),
+        }
+    }
+
+    fn remaining_ops(&self, first: usize) -> &[BoxedOp] {
+        match self {
+            Self::Borrowed { ops, .. } => &ops[first..],
+            Self::Owned { ops, .. } => {
+                // The deque starts with a contiguous vector and only loses elements
+                // from the front.
+                let (remaining, wrapped) = ops.as_slices();
+                debug_assert!(wrapped.is_empty());
+                remaining
+            }
+        }
+    }
+
+    fn release_source(&mut self) {
+        if let Self::Owned { source, .. } = self {
+            **source = None;
+        }
+    }
+
+    fn release_prefix(&mut self, count: usize) {
+        if let Self::Owned { ops, .. } = self {
+            ops.drain(..count);
+        }
+    }
+
+    fn release_all(&mut self) {
+        self.release_source();
+        if let Self::Owned { ops, .. } = self {
+            ops.clear();
+        }
+    }
+}
+
 /// Shared pull-based execution state for stepping a streaming `source -> ops*` stage.
 ///
 /// Used by both [`PipelineBatchIter`] (final streaming stage) and `StageAsSource`
@@ -410,12 +533,13 @@ pub fn execute_pipelines(pipelines: &[Pipeline], ctx: &ExecContext<'_>) -> Resul
 /// for amplifying operators.
 pub(crate) struct StageStepperState {
     src_local: Option<LocalStateBox>,
-    op_locals: Vec<LocalStateBox>,
+    op_locals: VecDeque<LocalStateBox>,
     buffered: VecDeque<ExecBatch>,
     pending_input: Option<(ExecBatch, usize)>,
     input_chunk_rows: usize,
-    /// When `Some(idx)`, the source has reached EOF and operators `idx..ops.len()` are being
-    /// flushed incrementally via `VectorizedOp::flush_next`.
+    /// When `Some(idx)`, input has ended and only the operator suffix beginning at `idx`
+    /// remains to be flushed. Its locals and any owned operator handles have been
+    /// shortened to match; borrowed handles retain their original indices.
     flush_op_idx: Option<usize>,
     initialized: bool,
     done: bool,
@@ -425,7 +549,7 @@ impl StageStepperState {
     pub(crate) fn new() -> Self {
         Self {
             src_local: None,
-            op_locals: Vec::new(),
+            op_locals: VecDeque::new(),
             buffered: VecDeque::new(),
             pending_input: None,
             input_chunk_rows: usize::MAX,
@@ -454,7 +578,7 @@ impl StageStepperState {
         };
         Ok(Self {
             src_local: Some(src_local),
-            op_locals,
+            op_locals: op_locals.into(),
             buffered: VecDeque::new(),
             pending_input: None,
             input_chunk_rows,
@@ -477,10 +601,24 @@ impl StageStepperState {
         Ok((src_local, op_locals))
     }
 
-    fn fail_or_cancel(&mut self) {
-        self.buffered.clear();
+    fn advance_flush(&mut self, resources: &mut StageResources<'_>, count: usize) {
+        let first = self.flush_op_idx.unwrap_or(0);
+        if self.flush_op_idx.is_none() {
+            self.src_local = None;
+            self.pending_input = None;
+            resources.release_source();
+        }
+        self.op_locals.drain(..count);
+        resources.release_prefix(count);
+        self.flush_op_idx = Some(first + count);
+        self.done = self.op_locals.is_empty();
+    }
+
+    fn finish(&mut self, resources: &mut StageResources<'_>) {
+        self.src_local = None;
+        self.op_locals.clear();
         self.pending_input = None;
-        self.flush_op_idx = None;
+        resources.release_all();
         self.done = true;
     }
 
@@ -500,112 +638,77 @@ impl StageStepperState {
         ctx: &ExecContext<'_>,
         count_batches: bool,
     ) -> Result<Option<ExecBatch>> {
-        if ctx.is_cancelled() {
-            self.fail_or_cancel();
-            return Ok(None);
-        }
-        if let Some(batch) = self.buffered.pop_front() {
-            return Ok(Some(batch));
-        }
-        if self.done {
-            return Ok(None);
-        }
-        if !self.initialized {
-            // `pipelines_executed` is counted by whoever opens the stage (`execute_pipeline`
-            // for scheduled pipelines, `open_pipeline_plan_stream` for the streaming final
-            // stage), not lazily here: counting on first poll would make a stream that is
-            // opened and dropped unpolled report one pipeline fewer than the identical
-            // materialized execution of the same plan.
-            match Self::init_eager(source, ops, ctx) {
-                Ok(state) => *self = state,
-                Err(e) => {
-                    self.fail_or_cancel();
-                    return Err(e);
-                }
-            }
-            if self.done {
-                return Ok(None);
-            }
-        }
+        self.next_batch_with_resources(StageResources::Borrowed { source, ops }, ctx, count_batches)
+    }
 
-        let Some(src_local) = self.src_local.as_mut() else {
-            self.fail_or_cancel();
-            return Err(Error::SqlExec(
-                "pipeline source local state not initialized".into(),
-            ));
-        };
+    fn next_batch_with_resources(
+        &mut self,
+        mut resources: StageResources<'_>,
+        ctx: &ExecContext<'_>,
+        count_batches: bool,
+    ) -> Result<Option<ExecBatch>> {
+        let result = self.step(&mut resources, ctx, count_batches);
+        if result.is_err() {
+            self.buffered.clear();
+            self.finish(&mut resources);
+        }
+        result
+    }
 
+    fn step(
+        &mut self,
+        resources: &mut StageResources<'_>,
+        ctx: &ExecContext<'_>,
+        count_batches: bool,
+    ) -> Result<Option<ExecBatch>> {
         loop {
             if ctx.is_cancelled() {
-                self.fail_or_cancel();
-                return Ok(None);
+                break;
+            }
+            if let Some(batch) = self.buffered.pop_front() {
+                return Ok(Some(batch));
             }
             if self.done {
                 return Ok(None);
             }
-
-            // EOF flush phase: step operators `flush_op_idx..ops.len()` one flush unit at a time.
-            if let Some(op_idx) = self.flush_op_idx {
-                if op_idx >= ops.len() {
-                    self.flush_op_idx = None;
-                    self.done = true;
+            if !self.initialized {
+                // The caller accounts for the pipeline when opening it, including streams
+                // dropped before their first poll.
+                *self = Self::init_eager(resources.source()?, resources.remaining_ops(0), ctx)?;
+                if self.done {
+                    self.finish(resources);
                     return Ok(None);
                 }
-                let (head, tail) = self.op_locals.split_at_mut(op_idx + 1);
-                let cur_local = &mut head[op_idx];
+            }
+
+            // Flush the remaining suffix one unit at a time. Stop positions are relative
+            // to this suffix, so they also give the number of locals to release.
+            if let Some(first) = self.flush_op_idx {
+                let ops = resources.remaining_ops(first);
                 let buffered = &mut self.buffered;
-                let mut keep_going = true;
-                let flush_res = ops[op_idx].0.flush_next_dyn(cur_local, ctx, &mut |out| {
-                    if !keep_going || ctx.is_cancelled() {
-                        return Ok(false);
-                    }
-                    let Some(out) = out.into_nonzero_weights()? else {
-                        return Ok(true);
-                    };
-                    let downstream =
-                        push_through_ops(out, ops, tail, op_idx + 1, ctx, &mut |final_out| {
-                            if ctx.is_cancelled() {
-                                return Ok(false);
-                            }
-                            let Some(final_out) = final_out.into_nonzero_weights()? else {
-                                return Ok(true);
-                            };
-                            buffered.push_back(final_out);
-                            Ok(true)
-                        })?;
-                    if !downstream {
-                        keep_going = false;
-                    }
-                    Ok(keep_going)
-                });
-                let status = match flush_res {
-                    Ok(st) => st,
-                    Err(e) => {
-                        self.fail_or_cancel();
-                        return Err(e);
-                    }
-                };
+                let status = flush_op(
+                    ops,
+                    self.op_locals.make_contiguous(),
+                    0,
+                    ctx,
+                    None,
+                    &mut |out| {
+                        if let Some(out) = out.into_nonzero_weights()? {
+                            buffered.push_back(out);
+                        }
+                        Ok(true)
+                    },
+                )?;
                 if ctx.is_cancelled() {
-                    self.fail_or_cancel();
-                    return Ok(None);
+                    break;
                 }
                 match status {
-                    FlushStatus::More => {
-                        if !keep_going {
-                            self.flush_op_idx = None;
-                            self.done = true;
-                        }
+                    FlushStep::More => {}
+                    FlushStep::Done => self.advance_flush(resources, 1),
+                    FlushStep::Stopped(stop) => {
+                        let count = stop.first_flush_op(ops.len());
+                        self.advance_flush(resources, count);
                     }
-                    FlushStatus::Done => {
-                        self.flush_op_idx = Some(op_idx + 1);
-                    }
-                    FlushStatus::Stopped => {
-                        self.flush_op_idx = None;
-                        self.done = true;
-                    }
-                }
-                if let Some(out) = self.buffered.pop_front() {
-                    return Ok(Some(out));
                 }
                 continue;
             }
@@ -623,35 +726,23 @@ impl StageStepperState {
                     slice
                 }
             } else {
-                let pulled = match source.next_batch_dyn(src_local, ctx) {
-                    Ok(opt) => opt,
-                    Err(e) => {
-                        self.fail_or_cancel();
-                        return Err(e);
-                    }
+                let Some(src_local) = self.src_local.as_mut() else {
+                    return Err(Error::SqlExec(
+                        "pipeline source local state not initialized".into(),
+                    ));
                 };
+                let pulled = resources.source()?.next_batch_dyn(src_local, ctx)?;
                 let Some(raw_batch) = pulled else {
-                    if ops.is_empty() {
-                        self.done = true;
-                        return Ok(None);
-                    }
-                    self.flush_op_idx = Some(0);
+                    self.advance_flush(resources, 0);
                     continue;
                 };
                 if ctx.is_cancelled() {
-                    self.fail_or_cancel();
-                    return Ok(None);
+                    break;
                 }
                 if count_batches {
                     ctx.stats.add_batches_processed(1);
                 }
-                let Some(batch) = (match raw_batch.into_nonzero_weights() {
-                    Ok(opt) => opt,
-                    Err(e) => {
-                        self.fail_or_cancel();
-                        return Err(e);
-                    }
-                }) else {
+                let Some(batch) = raw_batch.into_nonzero_weights()? else {
                     continue;
                 };
                 let total = batch.num_rows();
@@ -669,32 +760,29 @@ impl StageStepperState {
             let mut emitted_batches = 0usize;
             let mut emitted_rows = 0usize;
             let buffered = &mut self.buffered;
-            let push_res = push_through_ops(chunk, ops, &mut self.op_locals, 0, ctx, &mut |out| {
-                if ctx.is_cancelled() {
-                    return Ok(false);
-                }
-                let Some(out) = out.into_nonzero_weights()? else {
-                    return Ok(true);
-                };
-                emitted_batches += 1;
-                emitted_rows += out.num_rows();
-                buffered.push_back(out);
-                Ok(true)
-            });
-            let keep_going = match push_res {
-                Ok(keep) => keep,
-                Err(e) => {
-                    self.fail_or_cancel();
-                    return Err(e);
-                }
-            };
+            let ops = resources.remaining_ops(0);
+            let stop = push_through_ops(
+                chunk,
+                ops,
+                self.op_locals.make_contiguous(),
+                0,
+                ctx,
+                None,
+                &mut |out| {
+                    if let Some(out) = out.into_nonzero_weights()? {
+                        emitted_batches += 1;
+                        emitted_rows += out.num_rows();
+                        buffered.push_back(out);
+                    }
+                    Ok(true)
+                },
+            )?;
             if ctx.is_cancelled() {
-                self.fail_or_cancel();
-                return Ok(None);
+                break;
             }
-            if !keep_going {
-                self.done = true;
-                self.pending_input = None;
+            if let Some(stop) = stop {
+                let count = stop.first_flush_op(ops.len());
+                self.advance_flush(resources, count);
             }
 
             let target_batch = ctx.target_batch_size();
@@ -711,35 +799,41 @@ impl StageStepperState {
             {
                 self.input_chunk_rows = self.input_chunk_rows.saturating_mul(2).min(target_batch);
             }
-
-            if let Some(out) = self.buffered.pop_front() {
-                return Ok(Some(out));
-            }
         }
+
+        self.buffered.clear();
+        self.finish(resources);
+        Ok(None)
     }
 }
 
 /// Lazy single-threaded pull iterator over a streaming pipeline (`source -> ops*`),
 /// backing `SqlSession::execute_stream` without materializing full result sets.
 pub struct PipelineBatchIter {
-    source: BoxedSource,
-    ops: Vec<BoxedOp>,
+    source: Option<BoxedSource>,
+    ops: VecDeque<BoxedOp>,
     state: StageStepperState,
 }
 
 impl PipelineBatchIter {
     pub fn new(source: BoxedSource, ops: Vec<BoxedOp>) -> Self {
         Self {
-            source,
-            ops,
+            source: Some(source),
+            ops: ops.into(),
             state: StageStepperState::new(),
         }
     }
 
     /// Pull the next output `ExecBatch`, lazily advancing the underlying source and operators.
     pub fn next_batch(&mut self, ctx: &ExecContext<'_>) -> Result<Option<ExecBatch>> {
-        self.state
-            .next_batch(self.source.0.as_ref(), &self.ops, ctx, true)
+        self.state.next_batch_with_resources(
+            StageResources::Owned {
+                source: &mut self.source,
+                ops: &mut self.ops,
+            },
+            ctx,
+            true,
+        )
     }
 
     #[cfg(test)]
@@ -760,7 +854,9 @@ mod tests {
     use super::*;
     use crate::error::Error;
     use crate::exec::batch::{arrow_schema_from_types, rows_to_record_batch};
-    use crate::exec::pipeline::spool::{CteSpoolSink, SpoolBuffer};
+    use crate::exec::pipeline::spool::{
+        CteSpoolSink, LimitOffsetOp, ResultBuffer, ResultSink, SpoolBuffer,
+    };
     use crate::exec::pipeline::{PipelineSink, PipelineSource, VectorizedOp};
     use crate::exec::{AtomicExecutionStats, ExecutionConfig};
     use crate::types::{DataType, Value};
@@ -927,6 +1023,169 @@ mod tests {
             out.push(ExecBatch::new(rows_to_record_batch(schema, &rows).unwrap()));
         }
         out
+    }
+
+    struct SpillTrackingSource {
+        input: VecMorselSource,
+        _spill: Arc<crate::exec::spill::SpillFile>,
+    }
+
+    impl PipelineSource for SpillTrackingSource {
+        type LocalState = crate::exec::MemoryReservation;
+
+        fn init_local(&self, ctx: &ExecContext<'_>) -> Result<Self::LocalState> {
+            let mut reservation = ctx.reserve_memory("spill tracking source");
+            reservation.try_grow(1)?;
+            Ok(reservation)
+        }
+
+        fn next_batch(
+            &self,
+            _local: &mut Self::LocalState,
+            ctx: &ExecContext<'_>,
+        ) -> Result<Option<ExecBatch>> {
+            self.input.next_batch(&mut (), ctx)
+        }
+    }
+
+    struct SpillTrackingOp {
+        _spill: Arc<crate::exec::spill::SpillFile>,
+        stop: bool,
+        fail_on_second_batch: bool,
+    }
+
+    impl VectorizedOp for SpillTrackingOp {
+        type LocalState = (crate::exec::MemoryReservation, usize);
+
+        fn init_local(&self, ctx: &ExecContext<'_>) -> Result<Self::LocalState> {
+            let mut reservation = ctx.reserve_memory("spill tracking operator");
+            reservation.try_grow(1)?;
+            Ok((reservation, 0))
+        }
+
+        fn process(
+            &self,
+            batch: ExecBatch,
+            local: &mut Self::LocalState,
+            _ctx: &ExecContext<'_>,
+            emit: &mut dyn FnMut(ExecBatch) -> Result<bool>,
+        ) -> Result<bool> {
+            local.1 += 1;
+            emit(batch.clone())?;
+            if self.fail_on_second_batch && local.1 == 2 {
+                return Err(Error::SqlExec("test operator failure".into()));
+            }
+            emit(batch)?;
+            Ok(!self.stop)
+        }
+    }
+
+    fn spill_tracking_iter(
+        ctx: &ExecContext<'_>,
+        stop: bool,
+        fail_on_second_batch: bool,
+    ) -> (PipelineBatchIter, std::path::PathBuf, std::path::PathBuf) {
+        let schema = arrow_schema_from_types(&[("v", DataType::Int64, false)]);
+        let (source_run, source_file) = ctx
+            .spill_manager()
+            .create_spill_file(ctx.query_id(), ctx.stats)
+            .unwrap();
+        let (operator_run, operator_file) = ctx
+            .spill_manager()
+            .create_spill_file(ctx.query_id(), ctx.stats)
+            .unwrap();
+        drop((source_file, operator_file));
+        let source_path = source_run.path().to_owned();
+        let operator_path = operator_run.path().to_owned();
+        let iter = PipelineBatchIter::new(
+            BoxedSource::new(SpillTrackingSource {
+                input: VecMorselSource::new(make_batches(&schema, 2, 1)),
+                _spill: source_run,
+            }),
+            vec![BoxedOp::new(SpillTrackingOp {
+                _spill: operator_run,
+                stop,
+                fail_on_second_batch,
+            })],
+        );
+        (iter, source_path, operator_path)
+    }
+
+    #[test]
+    fn terminal_pull_releases_resources_before_iterator_drop() {
+        let cfg = ExecutionConfig::default();
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let ctx = ExecContext::for_test(&[], &cfg, &stats, &cancelled);
+        let (mut iter, source, op) = spill_tracking_iter(&ctx, false, false);
+        for _ in 0..4 {
+            assert!(iter.next_batch(&ctx).unwrap().is_some());
+        }
+        assert_eq!(ctx.memory_manager().used_bytes(), 2);
+        assert!(source.is_file() && op.is_file());
+
+        assert!(iter.next_batch(&ctx).unwrap().is_none());
+        assert_eq!(ctx.memory_manager().used_bytes(), 0);
+        assert_eq!(ctx.spill_manager().active_file_count(), 0);
+        assert!(!source.exists() && !op.exists());
+        assert!(iter.next_batch(&ctx).unwrap().is_none());
+    }
+
+    #[test]
+    fn stopped_pull_releases_resources_and_keeps_queued_output() {
+        let cfg = ExecutionConfig::default();
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let ctx = ExecContext::for_test(&[], &cfg, &stats, &cancelled);
+        let (mut iter, source, op) = spill_tracking_iter(&ctx, true, false);
+
+        assert!(iter.next_batch(&ctx).unwrap().is_some());
+        assert_eq!(ctx.memory_manager().used_bytes(), 0);
+        assert_eq!(ctx.spill_manager().active_file_count(), 0);
+        assert!(!source.exists() && !op.exists());
+        assert!(iter.next_batch(&ctx).unwrap().is_some());
+        assert!(iter.next_batch(&ctx).unwrap().is_none());
+    }
+
+    #[test]
+    fn failed_pull_releases_resources_and_discards_queued_output() {
+        let cfg = ExecutionConfig::default();
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let ctx = ExecContext::for_test(&[], &cfg, &stats, &cancelled);
+        let (mut iter, source, op) = spill_tracking_iter(&ctx, false, true);
+        assert!(iter.next_batch(&ctx).unwrap().is_some());
+        assert!(iter.next_batch(&ctx).unwrap().is_some());
+        assert!(source.is_file() && op.is_file());
+
+        assert!(matches!(
+            iter.next_batch(&ctx),
+            Err(Error::SqlExec(message)) if message == "test operator failure"
+        ));
+        assert_eq!(ctx.memory_manager().used_bytes(), 0);
+        assert_eq!(ctx.spill_manager().active_file_count(), 0);
+        assert!(!source.exists() && !op.exists());
+        assert!(iter.next_batch(&ctx).unwrap().is_none());
+    }
+
+    #[test]
+    fn cancelled_pull_releases_resources_and_discards_queued_output() {
+        let cfg = ExecutionConfig::default();
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let ctx = ExecContext::for_test(&[], &cfg, &stats, &cancelled);
+        let (mut iter, source, op) = spill_tracking_iter(&ctx, false, false);
+        assert!(iter.next_batch(&ctx).unwrap().is_some());
+        assert_eq!(iter.buffered_len(), 1);
+        assert!(source.is_file() && op.is_file());
+
+        cancelled.store(true, Ordering::Relaxed);
+        assert!(iter.next_batch(&ctx).unwrap().is_none());
+        assert_eq!(ctx.memory_manager().used_bytes(), 0);
+        assert_eq!(ctx.spill_manager().active_file_count(), 0);
+        assert!(!source.exists() && !op.exists());
+        cancelled.store(false, Ordering::Relaxed);
+        assert!(iter.next_batch(&ctx).unwrap().is_none());
     }
 
     #[test]
@@ -2278,17 +2537,20 @@ mod tests {
     /// `flush_next` call (modeling Grace `HashJoinProbeOp` EOF flushing).
     struct BufferingFlushOp {
         tag_offset: i64,
+        stop_status: FlushStatus,
+    }
+
+    #[derive(Default)]
+    struct BufferedFlushState {
+        batches: VecDeque<ExecBatch>,
+        stopped: bool,
     }
 
     impl VectorizedOp for BufferingFlushOp {
-        type LocalState = VecDeque<ExecBatch>;
+        type LocalState = BufferedFlushState;
 
         fn init_local(&self, _ctx: &ExecContext<'_>) -> Result<Self::LocalState> {
-            Ok(VecDeque::new())
-        }
-
-        fn supports_parallel(&self) -> bool {
-            false
+            Ok(BufferedFlushState::default())
         }
 
         fn process(
@@ -2309,7 +2571,7 @@ mod tests {
                 batch.schema(),
                 vec![Arc::new(Int64Array::from(shifted))],
             )?;
-            local.push_back(ExecBatch::new(rb));
+            local.batches.push_back(ExecBatch::new(rb));
             Ok(true)
         }
 
@@ -2319,14 +2581,15 @@ mod tests {
             _ctx: &ExecContext<'_>,
             emit: &mut dyn FnMut(ExecBatch) -> Result<bool>,
         ) -> Result<FlushStatus> {
-            let Some(next) = local.pop_front() else {
+            assert!(!local.stopped, "scheduler resumed a stopped flusher");
+            let Some(next) = local.batches.pop_front() else {
                 return Ok(FlushStatus::Done);
             };
             if !emit(next)? {
-                local.clear();
-                return Ok(FlushStatus::Stopped);
+                local.stopped = true;
+                return Ok(self.stop_status);
             }
-            Ok(if local.is_empty() {
+            Ok(if local.batches.is_empty() {
                 FlushStatus::Done
             } else {
                 FlushStatus::More
@@ -2334,55 +2597,159 @@ mod tests {
         }
     }
 
-    #[test]
-    fn chained_eof_flush_ops_work_in_both_push_pipeline_and_batch_iter_with_early_stop() {
-        let schema = arrow_schema_from_types(&[("v", crate::types::DataType::Int64, false)]);
-        let b1 = ExecBatch::new(
-            rows_to_record_batch(&schema, &[vec![crate::types::Value::Int64(1)], vec![crate::types::Value::Int64(2)]]).unwrap(),
-        );
-        let b2 = ExecBatch::new(
-            rows_to_record_batch(&schema, &[vec![crate::types::Value::Int64(3)], vec![crate::types::Value::Int64(4)]]).unwrap(),
-        );
-        let cfg = ExecutionConfig::default();
+    fn assert_chained_flush_output(pull: bool, limit_idx: Option<usize>, stop_status: FlushStatus) {
+        let schema = arrow_schema_from_types(&[("v", DataType::Int64, false)]);
+        let cfg = ExecutionConfig {
+            worker_threads: 1,
+            ..ExecutionConfig::default()
+        };
         let stats = AtomicExecutionStats::default();
         let cancelled = AtomicBool::new(false);
         let ctx = ExecContext::for_test(&[], &cfg, &stats, &cancelled);
-
-        // 1. Push pipeline with TWO chained buffering flush ops (+10 then +100).
-        let out_buf = Arc::new(crate::exec::pipeline::spool::ResultBuffer::new());
-        let p = Pipeline::new(
-            "chained_flush",
-            BoxedSource::new(VecMorselSource::new(vec![b1.clone(), b2.clone()])),
-            vec![
-                BoxedOp::new(BufferingFlushOp { tag_offset: 10 }),
-                BoxedOp::new(BufferingFlushOp { tag_offset: 100 }),
-            ],
-            BoxedSink::new(crate::exec::pipeline::spool::ResultSink::new(Arc::clone(
-                &out_buf,
-            ))),
-        );
-        execute_pipeline(&p, &ctx).unwrap();
-        let mut got_push = Vec::new();
-        for b in out_buf.take_batches() {
-            let col = b.batch.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
-            got_push.extend(col.values().iter().copied());
+        let source = BoxedSource::new(VecMorselSource::new(make_batches(&schema, 3, 2)));
+        let mut ops = [10, 100]
+            .into_iter()
+            .map(|tag_offset| {
+                BoxedOp::new(BufferingFlushOp {
+                    tag_offset,
+                    stop_status,
+                })
+            })
+            .collect::<Vec<_>>();
+        if let Some(idx) = limit_idx {
+            ops.insert(idx, BoxedOp::new(LimitOffsetOp::new(Some(3), 0)));
         }
-        assert_eq!(got_push, vec![111, 112, 113, 114]);
-
-        // 2. Lazy pull iterator with TWO chained flush ops + LIMIT 3 early stop.
-        let mut iter = PipelineBatchIter::new(
-            BoxedSource::new(VecMorselSource::new(vec![b1, b2])),
-            vec![
-                BoxedOp::new(BufferingFlushOp { tag_offset: 10 }),
-                BoxedOp::new(BufferingFlushOp { tag_offset: 100 }),
-                BoxedOp::new(crate::exec::pipeline::spool::LimitOffsetOp::new(Some(3), 0)),
-            ],
-        );
-        let mut got_pull = Vec::new();
-        while let Some(b) = iter.next_batch(&ctx).unwrap() {
-            let col = b.batch.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
-            got_pull.extend(col.values().iter().copied());
+        let mut rows = Vec::new();
+        if pull {
+            let mut iter = PipelineBatchIter::new(source, ops);
+            while let Some(batch) = iter.next_batch(&ctx).unwrap() {
+                batch.append_rows(&mut rows).unwrap();
+            }
+            assert!(iter.next_batch(&ctx).unwrap().is_none());
+        } else {
+            let output = Arc::new(ResultBuffer::new());
+            let pipeline = Pipeline::new(
+                "chained_flush",
+                source,
+                ops,
+                BoxedSink::new(ResultSink::new(Arc::clone(&output))),
+            );
+            execute_pipeline(&pipeline, &ctx).unwrap();
+            for batch in output.take_batches() {
+                batch.append_rows(&mut rows).unwrap();
+            }
         }
-        assert_eq!(got_pull, vec![111, 112, 113]);
+        let expected = (0..if limit_idx.is_some() { 3 } else { 6 })
+            .map(|v| vec![Value::Int64(110 + v)])
+            .collect::<Vec<_>>();
+        assert_eq!(rows, expected, "pull={pull}, LIMIT position {limit_idx:?}");
+        assert_eq!(
+            stats.snapshot().batches_processed,
+            if limit_idx == Some(0) { 2 } else { 3 }
+        );
+    }
+
+    #[test]
+    fn chained_eof_flush_and_terminal_limit_work_in_push_and_pull() {
+        for pull in [false, true] {
+            assert_chained_flush_output(pull, None, FlushStatus::Stopped);
+            assert_chained_flush_output(pull, Some(2), FlushStatus::Stopped);
+        }
+    }
+
+    #[test]
+    fn limit_before_chained_eof_flushers_preserves_the_accepted_prefix() {
+        for pull in [false, true] {
+            assert_chained_flush_output(pull, Some(0), FlushStatus::Stopped);
+        }
+    }
+
+    #[test]
+    fn limit_during_eof_flush_preserves_rows_buffered_downstream() {
+        for pull in [false, true] {
+            for status in [FlushStatus::Stopped, FlushStatus::Done, FlushStatus::More] {
+                assert_chained_flush_output(pull, Some(1), status);
+            }
+        }
+    }
+
+    #[test]
+    fn parallel_limit_flushes_accepted_rows_from_each_worker() {
+        struct ParallelTestSource {
+            source: VecMorselSource,
+            first_batches: Mutex<usize>,
+            first_batches_ready: std::sync::Condvar,
+        }
+
+        impl PipelineSource for ParallelTestSource {
+            type LocalState = bool;
+
+            fn init_local(&self, _ctx: &ExecContext<'_>) -> Result<bool> {
+                Ok(false)
+            }
+
+            fn next_batch(
+                &self,
+                issued_first_batch: &mut bool,
+                ctx: &ExecContext<'_>,
+            ) -> Result<Option<ExecBatch>> {
+                let batch = self.source.next_batch(&mut (), ctx)?;
+                if !*issued_first_batch {
+                    *issued_first_batch = true;
+                    let mut first_batches = self.first_batches.lock().unwrap();
+                    *first_batches += 1;
+                    self.first_batches_ready.notify_all();
+                    let timeout = std::time::Duration::from_secs(10);
+                    let (first_batches, _) = self
+                        .first_batches_ready
+                        .wait_timeout_while(first_batches, timeout, |n| *n < 2)
+                        .unwrap();
+                    if *first_batches < 2 {
+                        return Err(Error::SqlExec("expected two test workers".into()));
+                    }
+                }
+                Ok(batch)
+            }
+
+            fn max_parallelism(&self, _ctx: &ExecContext<'_>) -> usize {
+                2
+            }
+        }
+
+        let schema = arrow_schema_from_types(&[("v", DataType::Int64, false)]);
+        let cfg = ExecutionConfig {
+            worker_threads: 2,
+            target_batch_size: 1,
+            ..ExecutionConfig::default()
+        };
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let ctx = ExecContext::for_test(&[], &cfg, &stats, &cancelled);
+        let output = Arc::new(ResultBuffer::new());
+        let pipeline = Pipeline::new(
+            "parallel_limit_flush",
+            BoxedSource::new(ParallelTestSource {
+                source: VecMorselSource::new(make_batches(&schema, 2, 2)),
+                first_batches: Mutex::new(0),
+                first_batches_ready: std::sync::Condvar::new(),
+            }),
+            vec![
+                BoxedOp::new(LimitOffsetOp::resolved(Some(3), 0, &ctx)),
+                BoxedOp::new(BufferingFlushOp {
+                    tag_offset: 10,
+                    stop_status: FlushStatus::Stopped,
+                }),
+            ],
+            BoxedSink::new(ResultSink::new(Arc::clone(&output))),
+        );
+        assert_eq!(pipeline.effective_workers(&ctx), 2);
+        execute_pipeline(&pipeline, &ctx).unwrap();
+        let mut batch_sizes: Vec<_> = output
+            .take_batches()
+            .iter()
+            .map(ExecBatch::num_rows)
+            .collect();
+        batch_sizes.sort_unstable();
+        assert_eq!(batch_sizes, [1, 2]);
     }
 }

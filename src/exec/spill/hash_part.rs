@@ -13,9 +13,10 @@ use crate::error::{Error, Result};
 use crate::exec::AtomicExecutionStats;
 use crate::exec::batch::ExecBatch;
 use crate::exec::spill::manager::SpillManager;
-use crate::exec::spill::memory::{MemoryPressure, MemoryReservation, exec_batch_memory_bytes};
+use crate::exec::spill::memory::{MemoryReservation, exec_batch_memory_bytes};
 use crate::exec::spill::run_file::{
-    RunFileReader, RunFileWriter, RunWriteOptions, hash_bytes_seeded, splitmix64,
+    RunFileReader, RunFileWriter, RunWriteOptions, hash_bytes_seeded, spill_gather_row_bytes,
+    splitmix64,
 };
 
 /// Deterministic seeded hash function mapping canonical key bytes to a partition in `0..P`.
@@ -102,10 +103,9 @@ impl RadixPartitionWriter {
         reservation: MemoryReservation,
         budget_bytes: usize,
     ) -> Self {
-        let num_partitions = num_partitions.max(2).next_power_of_two().min(256);
-        let total_stage_cap = budget_bytes.max(64 * 1024);
-        let part_flush_bytes =
-            (total_stage_cap / num_partitions.saturating_mul(2)).clamp(8 * 1024, 128 * 1024);
+        let num_partitions = num_partitions.clamp(2, 256).next_power_of_two();
+        let total_stage_cap = budget_bytes.min(reservation.limit_bytes() / 4).max(1);
+        let part_flush_bytes = (total_stage_cap / num_partitions).clamp(1, 128 * 1024);
         let partitions = (0..num_partitions).map(|_| PartitionBuf::new()).collect();
         Self {
             schema,
@@ -150,32 +150,100 @@ impl RadixPartitionWriter {
             ));
         }
 
-        let mut buckets: Vec<Vec<u32>> = vec![Vec::new(); self.num_partitions];
-        for (i, &pid) in part_ids.iter().enumerate() {
-            if pid == u16::MAX {
-                continue;
-            }
-            let p = pid as usize;
-            if p >= self.num_partitions {
-                return Err(Error::InvalidSchema(format!(
-                    "RadixPartitionWriter partition id {p} >= {}",
-                    self.num_partitions
-                )));
-            }
-            buckets[p].push(i as u32);
+        let n_u32 = u32::try_from(n)
+            .map_err(|_| Error::Unsupported("radix input row count exceeds u32::MAX".into()))?;
+        if let Some(&pid) = part_ids
+            .iter()
+            .find(|&&pid| pid != u16::MAX && usize::from(pid) >= self.num_partitions)
+        {
+            return Err(Error::InvalidSchema(format!(
+                "RadixPartitionWriter partition id {pid} >= {}",
+                self.num_partitions
+            )));
         }
-
-        for (p, indices) in buckets.into_iter().enumerate() {
-            if indices.is_empty() {
-                continue;
+        let mut offset = 0;
+        while offset < n_u32 {
+            let mut rows = (n_u32 - offset).min(4096);
+            let mut routing = self.reservation.sibling("radix_scatter_indices");
+            loop {
+                let bytes = self
+                    .num_partitions
+                    .saturating_mul(size_of::<Vec<u32>>() + 16)
+                    .saturating_add((rows as usize).saturating_mul(8));
+                match routing.try_grow(bytes) {
+                    Ok(_) => break,
+                    Err(error) => {
+                        if self.flush_largest_partition(stats)? {
+                            continue;
+                        }
+                        if rows == 1 {
+                            return Err(error);
+                        }
+                        rows = rows.div_ceil(2);
+                    }
+                }
             }
-            let sub = if indices.len() == n {
-                batch.clone().compact_sparse_views()?
-            } else {
-                let idx_arr = UInt32Array::from(indices);
-                batch.take(&idx_arr)?.compact_sparse_views()?
-            };
-            self.push_partition_batch(p, sub, stats)?;
+            let mut buckets: Vec<Vec<u32>> = vec![Vec::new(); self.num_partitions];
+            for idx in offset..offset + rows {
+                let pid = part_ids[idx as usize];
+                if pid != u16::MAX {
+                    buckets[pid as usize].push(idx);
+                }
+            }
+            for (p, indices) in buckets.into_iter().enumerate() {
+                self.gather_partition(batch, p, &indices, stats)?;
+            }
+            offset += rows;
+        }
+        Ok(())
+    }
+
+    fn gather_partition(
+        &mut self,
+        batch: &ExecBatch,
+        p: usize,
+        mut indices: &[u32],
+        stats: &AtomicExecutionStats,
+    ) -> Result<()> {
+        let overhead = batch.num_columns().saturating_add(1).saturating_mul(384);
+        while !indices.is_empty() {
+            let mut gathered = self.reservation.sibling("radix_scatter_batch");
+            let mut len = 0usize;
+            let mut bytes = overhead;
+            for &idx in indices {
+                let width = spill_gather_row_bytes(&batch.batch, idx as usize).saturating_add(8);
+                if len > 0 && bytes.saturating_add(width) > self.total_stage_cap {
+                    break;
+                }
+                bytes = bytes.saturating_add(width);
+                len += 1;
+            }
+            loop {
+                match gathered.try_grow(bytes) {
+                    Ok(_) => break,
+                    Err(error) => {
+                        if self.flush_largest_partition(stats)? {
+                            continue;
+                        }
+                        if len == 1 {
+                            return Err(error);
+                        }
+                        let keep = len.div_ceil(2);
+                        for &idx in &indices[keep..len] {
+                            bytes -= spill_gather_row_bytes(&batch.batch, idx as usize)
+                                .saturating_add(8);
+                        }
+                        len = keep;
+                    }
+                }
+            }
+            let idx_arr = UInt32Array::from(indices[..len].to_vec());
+            let sub = batch.take(&idx_arr)?.compact_views()?;
+            drop(idx_arr);
+            gathered.resize(exec_batch_memory_bytes(&sub))?;
+            self.reservation.absorb(&mut gathered);
+            self.stage_partition_batch(p, sub, stats)?;
+            indices = &indices[len..];
         }
         Ok(())
     }
@@ -190,27 +258,25 @@ impl RadixPartitionWriter {
         if batch.is_empty() {
             return Ok(());
         }
+        if p >= self.num_partitions {
+            return Err(Error::InvalidSchema(format!("unknown radix partition {p}")));
+        }
         let bytes = exec_batch_memory_bytes(&batch);
-
-        // If adding `bytes` would cross our staging cap or global memory limit, flush largest
-        // staged partitions first so we never OOM on staging buffers.
-        loop {
-            match self.reservation.try_grow(bytes) {
-                Ok(MemoryPressure::Ok) => break,
-                Ok(MemoryPressure::ShouldSpill) => {
-                    // Accepted under hard limit; flush largest staged partition afterwards if needed.
-                    break;
-                }
-                Err(_) => {
-                    if !self.flush_largest_partition(stats)? {
-                        // Nothing staged to free; write this single batch directly to disk.
-                        self.write_direct_to_partition(p, &batch, stats)?;
-                        return Ok(());
-                    }
-                }
+        while let Err(error) = self.reservation.try_grow(bytes) {
+            if !self.flush_largest_partition(stats)? {
+                return Err(error);
             }
         }
+        self.stage_partition_batch(p, batch, stats)
+    }
 
+    fn stage_partition_batch(
+        &mut self,
+        p: usize,
+        batch: ExecBatch,
+        stats: &AtomicExecutionStats,
+    ) -> Result<()> {
+        let bytes = exec_batch_memory_bytes(&batch);
         let part = &mut self.partitions[p];
         part.batches.push(batch);
         part.staged_bytes = part.staged_bytes.saturating_add(bytes);
@@ -230,30 +296,17 @@ impl RadixPartitionWriter {
     fn ensure_writer(&mut self, p: usize, stats: &AtomicExecutionStats) -> Result<()> {
         if self.partitions[p].writer.is_none() {
             let opts = RunWriteOptions::unsorted(self.has_weights);
-            let w = RunFileWriter::create_spill(
+            let w = RunFileWriter::create_budgeted_spill(
                 &self.spill,
                 self.query_id,
                 Arc::clone(&self.schema),
                 opts,
                 stats,
+                self.reservation.sibling("radix_run_index"),
             )?;
             self.partitions[p].writer = Some(w);
         }
         Ok(())
-    }
-
-    fn write_direct_to_partition(
-        &mut self,
-        p: usize,
-        batch: &ExecBatch,
-        stats: &AtomicExecutionStats,
-    ) -> Result<()> {
-        self.ensure_writer(p, stats)?;
-        self.partitions[p]
-            .writer
-            .as_mut()
-            .unwrap()
-            .append_block(batch, None, Some(stats))
     }
 
     fn flush_partition(&mut self, p: usize, stats: &AtomicExecutionStats) -> Result<bool> {
@@ -264,15 +317,18 @@ impl RadixPartitionWriter {
         let batches = std::mem::take(&mut self.partitions[p].batches);
         let freed = std::mem::take(&mut self.partitions[p].staged_bytes);
         let writer = self.partitions[p].writer.as_mut().unwrap();
-        // Coalesce small staged chunks of this partition into one clean block when > 1 batch.
-        if batches.len() == 1 {
-            writer.append_block(&batches[0], None, Some(stats))?;
+        let mut concat_res = self.reservation.sibling("radix_concat");
+        let result = if batches.len() > 1 && concat_res.try_grow(freed.saturating_mul(2)).is_ok() {
+            ExecBatch::concat(&self.schema, &batches)
+                .and_then(|merged| writer.append_bounded(&merged, None, stats))
         } else {
-            let merged = concat_partition_batches(&self.schema, &batches)?;
-            writer.append_block(&merged, None, Some(stats))?;
-        }
+            batches
+                .iter()
+                .try_for_each(|batch| writer.append_bounded(batch, None, stats))
+        };
         drop(batches);
         self.reservation.shrink(freed);
+        result?;
         Ok(true)
     }
 
@@ -318,33 +374,6 @@ impl RadixPartitionWriter {
     }
 }
 
-fn concat_partition_batches(schema: &SchemaRef, batches: &[ExecBatch]) -> Result<ExecBatch> {
-    if batches.len() == 1 {
-        return Ok(batches[0].clone());
-    }
-    let rbs: Vec<&arrow_array::RecordBatch> = batches.iter().map(|b| &b.batch).collect();
-    let rb = if schema.fields().is_empty() {
-        let total: usize = batches.iter().map(ExecBatch::num_rows).sum();
-        crate::exec::batch::zero_col_record_batch(Arc::clone(schema), total)?
-    } else {
-        arrow_select::concat::concat_batches(schema, rbs)?
-    };
-    if batches[0].weights.is_some() {
-        let total: usize = batches.iter().map(ExecBatch::num_rows).sum();
-        let mut ws = Vec::with_capacity(total);
-        for b in batches {
-            ws.extend_from_slice(b.weights_slice().ok_or_else(|| {
-                Error::InvalidSchema(
-                    "mixed weighted/unweighted batches in RadixPartitionWriter".into(),
-                )
-            })?);
-        }
-        ExecBatch::with_weights(rb, arrow_array::Int64Array::from(ws))
-    } else {
-        Ok(ExecBatch::new(rb))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use arrow_array::{Int64Array, RecordBatch};
@@ -385,7 +414,10 @@ mod tests {
             .unwrap();
         let parts = pw.finish(&stats).unwrap();
         assert_eq!(parts.len(), 16);
-        assert_eq!(mem.used_bytes(), 0);
+        assert!(
+            mem.used_bytes() > 0,
+            "sealed readers still own their indexes"
+        );
 
         let mut seen = Vec::new();
         for r in parts.into_iter().flatten() {
@@ -403,5 +435,42 @@ mod tests {
         seen.sort_unstable();
         assert_eq!(seen, (0..n as i64).collect::<Vec<_>>());
         assert_eq!(mgr.active_file_count(), 0);
+        assert_eq!(mem.used_bytes(), 0);
+    }
+
+    #[test]
+    fn radix_leaves_no_spill_file_when_gather_cannot_be_admitted() {
+        let spill = Arc::new(SpillManager::ephemeral());
+        let mem = Arc::new(MemoryManager::new(4096, 0.75));
+        let stats = AtomicExecutionStats::default();
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "k",
+            ArrowDataType::Int64,
+            false,
+        )]));
+        let batch = ExecBatch::new(
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(Int64Array::from(vec![1]))],
+            )
+            .unwrap(),
+        );
+        let mut competing = mem.reserve("test_competing", None);
+        competing.try_grow(4050).unwrap();
+        let mut writer = RadixPartitionWriter::new(
+            schema,
+            false,
+            2,
+            1,
+            Arc::clone(&spill),
+            mem.reserve("test_partition", None),
+            1024,
+        );
+        assert!(matches!(
+            writer.write_batch_by_partitions(&batch, &[0], &stats),
+            Err(Error::MemoryLimitExceeded { .. })
+        ));
+        assert_eq!(mem.used_bytes(), 4050);
+        assert_eq!(spill.active_file_count(), 0);
     }
 }

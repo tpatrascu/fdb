@@ -499,7 +499,7 @@ impl PipelineSource for StageAsSource {
 
 struct RequiredProducers {
     spools: Vec<bool>,
-    hash_joins: Vec<bool>,
+    hash_joins: Vec<usize>,
     nljs: Vec<bool>,
 }
 
@@ -507,7 +507,7 @@ impl RequiredProducers {
     fn new(plan: &PipelinePlan) -> Self {
         Self {
             spools: vec![false; plan.num_spools],
-            hash_joins: vec![false; plan.num_hash_joins],
+            hash_joins: vec![0; plan.num_hash_joins],
             nljs: vec![false; plan.num_nljs],
         }
     }
@@ -520,7 +520,7 @@ impl RequiredProducers {
             | SinkDesc::Sort { spool_id, .. }
             | SinkDesc::TopK { spool_id, .. }
             | SinkDesc::Window { spool_id, .. } => self.spools[*spool_id],
-            SinkDesc::HashJoinBuild { join_id, .. } => self.hash_joins[*join_id],
+            SinkDesc::HashJoinBuild { join_id, .. } => self.hash_joins[*join_id] > 0,
             SinkDesc::NestedLoopJoinBuild { nlj_id, .. } => self.nljs[*nlj_id],
         }
     }
@@ -667,7 +667,7 @@ impl RuntimeState {
         }
         for op in &desc.ops {
             match op {
-                OpDesc::HashJoinProbe { join_id, .. } => required.hash_joins[*join_id] = true,
+                OpDesc::HashJoinProbe { join_id, .. } => required.hash_joins[*join_id] += 1,
                 OpDesc::NestedLoopJoinProbe { nlj_id, .. } => required.nljs[*nlj_id] = true,
                 _ => {}
             }
@@ -891,15 +891,23 @@ impl RuntimeState {
     fn build_sink(
         &self,
         desc: &SinkDesc,
+        required: &RequiredProducers,
         ctx: &ExecContext<'_>,
     ) -> Result<(BoxedSink, Option<LimitOffsetOp>)> {
         let sink = match desc {
             SinkDesc::CteSpool { spool_id } => {
                 BoxedSink::new(CteSpoolSink::new(Arc::clone(&self.spools[*spool_id])))
             }
-            SinkDesc::HashJoinBuild { join_id, .. } => BoxedSink::new(HashJoinBuildSink::new(
-                Arc::clone(self.hash_joins[*join_id].as_ref().unwrap()),
-            )),
+            // These are execution-private states, and the requirement walk counts every
+            // live probe, including those inside Concat branches. Each spilled probe
+            // runs on one worker and acquires readers once. The last acquisition can
+            // take ownership from the build.
+            SinkDesc::HashJoinBuild { join_id, .. } => {
+                BoxedSink::new(HashJoinBuildSink::new_for_plan(
+                    Arc::clone(self.hash_joins[*join_id].as_ref().unwrap()),
+                    required.hash_joins[*join_id],
+                ))
+            }
             SinkDesc::NestedLoopJoinBuild { nlj_id, .. } => BoxedSink::new(
                 NestedLoopJoinBuildSink::new(Arc::clone(self.nljs[*nlj_id].as_ref().unwrap())),
             ),
@@ -1006,7 +1014,7 @@ impl RuntimeState {
             if ctx.is_cancelled() {
                 return Err(Error::Cancelled);
             }
-            self.run_upstream_stage(&plan.stages[i], plan.serial, ctx)?;
+            self.run_upstream_stage(&plan.stages[i], plan.serial, &required, ctx)?;
         }
         Ok(final_stage)
     }
@@ -1022,9 +1030,10 @@ impl RuntimeState {
         &self,
         st: &PipelineStageDesc,
         serial: bool,
+        required: &RequiredProducers,
         ctx: &ExecContext<'_>,
     ) -> Result<()> {
-        let (sink, zero_limit) = self.build_sink(&st.sink, ctx)?;
+        let (sink, zero_limit) = self.build_sink(&st.sink, required, ctx)?;
         let (source, ops) = match zero_limit {
             Some(limit) => empty_input(limit),
             None => self.build_stage(&st.stage, ctx)?,
@@ -1490,8 +1499,10 @@ mod tests {
         }
 
         let expected = [vec![1, 2], vec![3, 4], vec![5, 6]];
+        let required = RequiredProducers::new(&plan);
         for (i, st) in plan.stages.iter().enumerate() {
-            rt.run_upstream_stage(st, plan.serial, &ctx).unwrap();
+            rt.run_upstream_stage(st, plan.serial, &required, &ctx)
+                .unwrap();
             for (j, spool) in rt.spools.iter().enumerate() {
                 assert_eq!(
                     Arc::strong_count(spool),
@@ -1510,6 +1521,83 @@ mod tests {
                 assert!(later.batches().is_empty(), "spool #{j} ran too early");
             }
         }
+    }
+
+    #[test]
+    fn grace_hash_join_reuses_build_across_concat_branches() {
+        let schema = arrow_schema_from_types(&[("k", DataType::Int64, false)]);
+        let output = arrow_schema_from_types(&[
+            ("left_k", DataType::Int64, false),
+            ("right_k", DataType::Int64, false),
+        ]);
+        let key = VecExpr::Column {
+            index: 0,
+            name: "k".into(),
+            data_type: DataType::Int64,
+        };
+        let values = |range: std::ops::Range<i64>| SourceDesc::Values {
+            rows: range
+                .map(|k| vec![BoundExpr::Literal(Value::Int64(k))])
+                .collect(),
+            output_schema: Arc::clone(&schema),
+        };
+        let branch = |k| StreamingStageDesc {
+            source: values(k..k + 1),
+            ops: vec![OpDesc::HashJoinProbe {
+                join_id: 0,
+                kind: JoinKind::Inner,
+                left_keys: vec![key.clone()],
+                residual_on: None,
+                combined_schema: Arc::clone(&output),
+                output_schema: Arc::clone(&output),
+            }],
+        };
+        let plan = PipelinePlan {
+            num_spools: 0,
+            num_hash_joins: 1,
+            num_nljs: 0,
+            stages: vec![PipelineStageDesc {
+                name: "build".into(),
+                stage: StreamingStageDesc::from_source(values(0..2000)),
+                sink: SinkDesc::HashJoinBuild {
+                    join_id: 0,
+                    right_schema: Arc::clone(&schema),
+                    right_keys: vec![key.clone()],
+                    null_safe: vec![false],
+                },
+            }],
+            final_stage: StreamingStageDesc::from_source(SourceDesc::Concat {
+                branches: vec![branch(0), branch(1)],
+            }),
+            output_schema: output,
+            serial: false,
+        };
+        plan.validate().unwrap();
+        let cfg = ExecutionConfig {
+            memory_limit_bytes: 128 * 1024,
+            worker_threads: 2,
+            target_batch_size: 128,
+            ..ExecutionConfig::default()
+        };
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let ctx = ExecContext::for_test(&[], &cfg, &stats, &cancelled);
+        let mut iter = open_pipeline_plan_stream(&plan, &ctx).unwrap();
+        assert!(ctx.spill_manager().active_file_count() > 0);
+
+        let mut rows = Vec::new();
+        while let Some(batch) = iter.next_batch(&ctx).unwrap() {
+            batch.append_rows(&mut rows).unwrap();
+        }
+        assert_eq!(
+            rows,
+            [
+                vec![Value::Int64(0), Value::Int64(0)],
+                vec![Value::Int64(1), Value::Int64(1)],
+            ]
+        );
+        assert_eq!(ctx.memory_manager().used_bytes(), 0);
+        assert_eq!(ctx.spill_manager().active_file_count(), 0);
     }
 
     /// The descriptor-level marking pass must still discover all three breaker stages, and

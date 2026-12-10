@@ -229,6 +229,11 @@ pub struct MemoryReservation {
 }
 
 impl MemoryReservation {
+    /// Create an empty reservation for an independently owned allocation in this query.
+    pub(crate) fn sibling(&self, label: &'static str) -> Self {
+        self.mgr.reserve(label, self.query_account.clone())
+    }
+
     #[inline]
     pub fn label(&self) -> &'static str {
         self.label
@@ -269,7 +274,11 @@ impl MemoryReservation {
     /// Returns [`Error::MemoryLimitExceeded`] without modifying the reservation if adding `delta`
     /// would exceed `mgr.limit_bytes()`.
     pub fn try_grow(&mut self, delta: usize) -> Result<MemoryPressure> {
-        let pressure = self.mgr.try_alloc(delta)?;
+        let allocation = self.mgr.try_alloc(delta);
+        if allocation.is_err() && std::env::var_os("FDB_SPILL_ADMISSION_TRACE").is_some() {
+            eprintln!("spill admission {} delta={delta}: {:?}", self.label, allocation);
+        }
+        let pressure = allocation?;
         self.reserved = self.reserved.saturating_add(delta);
         if let Some(acct) = &self.query_account {
             acct.add(delta);

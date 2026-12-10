@@ -24,26 +24,32 @@
 //!        [12..16] footer_crc32c: u32 (CRC32C over [0..12])
 //! ```
 //!
-//! Used by Phase 4B ephemeral OLAP spills (`.run`) and Phase 5 durable `ColumnarSpine` runs
-//! (`.spine`). `RunFileReader` uses positional `pread` (`FileExt::read_at`) for lock-free
-//! concurrent block reads.
+//! Phase 4B ephemeral OLAP spills (`.run`) use this layout. Durable `ColumnarSpine` runs
+//! (`.spine`) need a version with checksum coverage for the schema and sort descriptor.
+//! `RunFileReader` uses positional `pread` (`FileExt::read_exact_at`) for lock-free concurrent
+//! block reads.
 
-use std::fs::File;
-use std::io::{BufWriter, Seek, SeekFrom, Write};
-use std::os::unix::fs::FileExt;
+use std::fs::{File, OpenOptions};
+use std::io::{Seek, SeekFrom, Write};
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use arrow_schema::{Field, Schema, SchemaRef};
+use arrow_array::{Array, BinaryViewArray, Int64Array, RecordBatch, StringViewArray, make_array};
+use arrow_buffer::{BooleanBuffer, Buffer, NullBuffer};
+use arrow_schema::{DataType as ArrowDataType, Field, Schema, SchemaRef};
 
 use crate::cdc::codec::{
     BLOCK_HEADER_LEN, EncodedKeys, decode_keyed_exec_batch, encode_keyed_exec_batch,
+    keyed_exec_batch_len,
 };
-use crate::checksum::crc32c;
+use crate::checksum::{crc32c, crc32c_update};
 use crate::error::{Error, Result};
 use crate::exec::AtomicExecutionStats;
 use crate::exec::batch::{ExecBatch, arrow_type_to_fdb};
 use crate::exec::spill::manager::{SpillFile, SpillManager};
+use crate::exec::spill::memory::{MemoryReservation, exec_batch_memory_bytes};
+use crate::exec::spill::{map_spill_read_error, spill_corrupt as corrupt};
 use crate::types::{DataType, read_slice, read_u8, read_u32, read_u64};
 
 pub const RUN_MAGIC: [u8; 4] = *b"FDBR";
@@ -120,15 +126,19 @@ impl BlockedBloomFilter {
     const BLOCK_BYTES: usize = 64;
     const BLOCK_BITS: u64 = 512;
 
-    pub fn new(expected_keys: usize, hash_seed: u64) -> Self {
+    fn block_count(expected_keys: usize) -> usize {
         let total_bits = expected_keys.max(64).saturating_mul(Self::BITS_PER_KEY);
-        let num_blocks = total_bits
+        total_bits
             .div_ceil(Self::BLOCK_BITS as usize)
-            .clamp(1, (1 << 22) as usize) as u32;
+            .clamp(1, (1 << 22) as usize)
+    }
+
+    pub fn new(expected_keys: usize, hash_seed: u64) -> Self {
+        let num_blocks = Self::block_count(expected_keys);
         Self {
-            num_blocks,
+            num_blocks: num_blocks as u32,
             hash_seed,
-            data: vec![0u8; (num_blocks as usize) * Self::BLOCK_BYTES],
+            data: vec![0u8; num_blocks * Self::BLOCK_BYTES],
         }
     }
 
@@ -168,13 +178,14 @@ impl BlockedBloomFilter {
         true
     }
 
-    fn encode(&self, out: &mut Vec<u8>) {
-        let start = out.len();
-        out.extend_from_slice(&self.num_blocks.to_le_bytes());
-        out.extend_from_slice(&self.hash_seed.to_le_bytes());
-        out.extend_from_slice(&self.data);
-        let checksum = crc32c(&out[start..]);
-        out.extend_from_slice(&checksum.to_le_bytes());
+    fn write_to(&self, out: &mut File) -> std::io::Result<u64> {
+        let mut header = [0; 12];
+        header[..4].copy_from_slice(&self.num_blocks.to_le_bytes());
+        header[4..].copy_from_slice(&self.hash_seed.to_le_bytes());
+        out.write_all(&header)?;
+        out.write_all(&self.data)?;
+        out.write_all(&crc32c_update(crc32c(&header), &self.data).to_le_bytes())?;
+        Ok(16 + self.data.len() as u64)
     }
 
     fn decode(bytes: &[u8], path: &Path) -> Result<Self> {
@@ -247,36 +258,55 @@ pub(crate) fn hash_bytes_seeded(bytes: &[u8], seed: u64) -> u64 {
     splitmix64(h)
 }
 
-#[inline]
-fn corrupt(path: &Path, reason: impl Into<String>) -> Error {
-    Error::SpillCorrupt {
-        path: path.to_path_buf(),
-        reason: reason.into(),
-    }
-}
-
 fn read_exact_at(file: &File, path: &Path, offset: u64, len: usize) -> Result<Vec<u8>> {
     let mut buf = vec![0u8; len];
-    let mut pos = 0usize;
-    while pos < len {
-        let n = file.read_at(&mut buf[pos..], offset + pos as u64)?;
-        if n == 0 {
-            return Err(corrupt(
-                path,
-                format!("unexpected EOF reading {len} bytes at offset {offset} (read {pos})"),
-            ));
-        }
-        pos += n;
-    }
+    file.read_exact_at(&mut buf, offset).map_err(|error| {
+        map_spill_read_error(
+            path,
+            format_args!("reading {len} bytes at offset {offset}"),
+            error,
+        )
+    })?;
     Ok(buf)
 }
 
-fn encode_schema_descriptor(schema: &SchemaRef, sort_dirs: &[SortKeyDir]) -> Result<Vec<u8>> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileIdentity {
+    device: u64,
+    inode: u64,
+}
+
+impl FileIdentity {
+    fn of(file: &File) -> std::io::Result<Self> {
+        let metadata = file.metadata()?;
+        Ok(Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        })
+    }
+
+    fn reopen(self, path: &Path, write: bool) -> std::io::Result<File> {
+        let file = OpenOptions::new().read(true).write(write).open(path)?;
+        if Self::of(&file)? != self {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("managed spill path '{}' changed", path.display()),
+            ));
+        }
+        Ok(file)
+    }
+}
+
+fn encode_schema_descriptor(
+    schema: &SchemaRef,
+    sort_dirs: &[SortKeyDir],
+    capacity: usize,
+) -> Result<Vec<u8>> {
     let col_count = u32::try_from(schema.fields().len())
         .map_err(|_| Error::Unsupported("run file schema column count exceeds u32::MAX".into()))?;
     let sort_count = u32::try_from(sort_dirs.len())
         .map_err(|_| Error::Unsupported("run file sort key count exceeds u32::MAX".into()))?;
-    let mut buf = Vec::new();
+    let mut buf = Vec::with_capacity(capacity);
     buf.extend_from_slice(&col_count.to_le_bytes());
     for field in schema.fields() {
         let dt = arrow_type_to_fdb(field.data_type())?;
@@ -442,7 +472,9 @@ pub struct RunFileWriter {
     spill_file: Option<Arc<SpillFile>>,
     spill_mgr: Option<Arc<SpillManager>>,
     path: PathBuf,
-    writer: BufWriter<File>,
+    /// Managed spill files stay closed between appends. Standalone callers supply their handle.
+    file: Option<File>,
+    identity: Option<FileIdentity>,
     schema: SchemaRef,
     options: RunWriteOptions,
     schema_len: u32,
@@ -450,7 +482,7 @@ pub struct RunFileWriter {
     row_count: u64,
     index: Vec<BlockIndexEntry>,
     bloom: Option<BlockedBloomFilter>,
-    scratch_block: Vec<u8>,
+    reservation: Option<MemoryReservation>,
 }
 
 impl RunFileWriter {
@@ -462,6 +494,35 @@ impl RunFileWriter {
         options: RunWriteOptions,
         stats: &AtomicExecutionStats,
     ) -> Result<Self> {
+        Self::create_managed(spill_mgr, query_id, schema, options, stats, None)
+    }
+
+    pub(crate) fn create_budgeted_spill(
+        spill_mgr: &Arc<SpillManager>,
+        query_id: u64,
+        schema: SchemaRef,
+        options: RunWriteOptions,
+        stats: &AtomicExecutionStats,
+        reservation: MemoryReservation,
+    ) -> Result<Self> {
+        Self::create_managed(
+            spill_mgr,
+            query_id,
+            schema,
+            options,
+            stats,
+            Some(reservation),
+        )
+    }
+
+    fn create_managed(
+        spill_mgr: &Arc<SpillManager>,
+        query_id: u64,
+        schema: SchemaRef,
+        options: RunWriteOptions,
+        stats: &AtomicExecutionStats,
+        reservation: Option<MemoryReservation>,
+    ) -> Result<Self> {
         let (spill_file, file) = spill_mgr.create_spill_file(query_id, stats)?;
         let path = spill_file.path().to_path_buf();
         Self::new_inner(
@@ -472,6 +533,7 @@ impl RunFileWriter {
             schema,
             options,
             Some(stats),
+            reservation,
         )
     }
 
@@ -494,31 +556,45 @@ impl RunFileWriter {
         // A newly sealed run must support positional reads. Check that the handle can read
         // before writing anything, without changing its position.
         file.read_at(&mut [0u8; 1], 0)?;
-        Self::new_inner(None, None, path, file, schema, options, None)
+        Self::new_inner(None, None, path, file, schema, options, None, None)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn new_inner(
         spill_file: Option<Arc<SpillFile>>,
         spill_mgr: Option<Arc<SpillManager>>,
         path: PathBuf,
-        file: File,
+        mut file: File,
         schema: SchemaRef,
         options: RunWriteOptions,
         stats: Option<&AtomicExecutionStats>,
+        mut reservation: Option<MemoryReservation>,
     ) -> Result<Self> {
-        let schema_desc = encode_schema_descriptor(&schema, &options.sort_dirs)?;
-        let schema_len = u32::try_from(schema_desc.len()).map_err(|_| {
+        let schema_bytes = schema.fields().iter().fold(
+            8usize.saturating_add(options.sort_dirs.len()),
+            |len, field| len.saturating_add(6).saturating_add(field.name().len()),
+        );
+        let schema_len = u32::try_from(schema_bytes).map_err(|_| {
             Error::Unsupported("run file schema descriptor exceeds u32::MAX".into())
         })?;
-        let mut writer = BufWriter::with_capacity(64 * 1024, file);
+        let mut schema_scratch = reservation.as_ref().map(|r| r.sibling("spill_schema"));
+        if let Some(res) = schema_scratch.as_mut() {
+            res.try_grow(schema_bytes)?;
+        }
+        let schema_desc = encode_schema_descriptor(&schema, &options.sort_dirs, schema_bytes)?;
         let placeholder_header = [0u8; RUN_HEADER_LEN];
-        writer.write_all(&placeholder_header)?;
-        writer.write_all(&schema_desc)?;
+        file.write_all(&placeholder_header)?;
+        file.write_all(&schema_desc)?;
         let write_offset = (RUN_HEADER_LEN + schema_desc.len()) as u64;
+        drop(schema_desc);
+        drop(schema_scratch);
         if let (Some(mgr), Some(st)) = (&spill_mgr, stats) {
             mgr.record_bytes_spilled(write_offset, st);
         }
         let bloom = if options.enable_bloom && options.sorted {
+            if let Some(res) = reservation.as_mut() {
+                res.try_grow(BlockedBloomFilter::block_count(options.expected_rows) * 64)?;
+            }
             Some(BlockedBloomFilter::new(
                 options.expected_rows,
                 0x517C_C1B7_2722_0A95,
@@ -526,11 +602,17 @@ impl RunFileWriter {
         } else {
             None
         };
+        let identity = spill_file
+            .as_ref()
+            .map(|_| FileIdentity::of(&file))
+            .transpose()?;
+        let file = spill_file.is_none().then_some(file);
         Ok(Self {
             spill_file,
             spill_mgr,
             path,
-            writer,
+            file,
+            identity,
             schema,
             options,
             schema_len,
@@ -538,7 +620,7 @@ impl RunFileWriter {
             row_count: 0,
             index: Vec::new(),
             bloom,
-            scratch_block: Vec::new(),
+            reservation,
         })
     }
 
@@ -555,6 +637,83 @@ impl RunFileWriter {
     #[inline]
     pub fn bytes_written(&self) -> u64 {
         self.write_offset
+    }
+
+    /// Limit query spill blocks by decoded row width so that multiple run heads, I/O scratch,
+    /// and an output batch can be admitted together during a later merge.
+    pub(crate) fn append_bounded(
+        &mut self,
+        batch: &ExecBatch,
+        keys: Option<&EncodedKeys>,
+        stats: &AtomicExecutionStats,
+    ) -> Result<()> {
+        let Some(reservation) = &self.reservation else {
+            return self.append_block(batch, keys, Some(stats));
+        };
+        let divisor = if self.options.sorted { 8 } else { 4 };
+        let block_target = reservation.limit_bytes() / divisor;
+        if let Some(keys) = keys {
+            keys.validate_for_rows(batch.num_rows())?;
+        }
+        let mut bytes = 0usize;
+        let mut offset = 0;
+        for row in 0..batch.num_rows() {
+            let row_bytes = spill_gather_row_bytes(&batch.batch, row)
+                .saturating_add(keys.map_or(0, |keys| keys.key_at(row).len().saturating_add(4)));
+            if row > offset && bytes.saturating_add(row_bytes) > block_target {
+                self.append_range(batch, keys, offset, row - offset, stats)?;
+                offset = row;
+                bytes = 0;
+            }
+            bytes = bytes.saturating_add(row_bytes);
+        }
+        self.append_range(batch, keys, offset, batch.num_rows() - offset, stats)
+    }
+
+    fn append_range(
+        &mut self,
+        batch: &ExecBatch,
+        keys: Option<&EncodedKeys>,
+        offset: usize,
+        len: usize,
+        stats: &AtomicExecutionStats,
+    ) -> Result<()> {
+        match self.try_append_range(batch, keys, offset, len, stats) {
+            Err(Error::MemoryLimitExceeded { .. }) if len > 1 => {
+                let first = len / 2;
+                self.append_range(batch, keys, offset, first, stats)?;
+                self.append_range(batch, keys, offset + first, len - first, stats)
+            }
+            result => result,
+        }
+    }
+
+    fn try_append_range(
+        &mut self,
+        batch: &ExecBatch,
+        keys: Option<&EncodedKeys>,
+        offset: usize,
+        len: usize,
+        stats: &AtomicExecutionStats,
+    ) -> Result<()> {
+        if offset == 0 && len == batch.num_rows() {
+            return self.append_block(batch, keys, Some(stats));
+        }
+        let mut range_memory = self
+            .reservation
+            .as_ref()
+            .unwrap()
+            .sibling("spill_write_slice");
+        range_memory.try_grow(batch.num_columns().saturating_mul(256))?;
+        let keys = if let Some(keys) = keys {
+            let key_bytes = (keys.offsets[offset + len] - keys.offsets[offset]) as usize;
+            range_memory
+                .try_grow(key_bytes.saturating_add(len.saturating_add(1).saturating_mul(4)))?;
+            Some(keys.slice(offset, len))
+        } else {
+            None
+        };
+        self.append_block(&batch.slice(offset, len), keys.as_ref(), Some(stats))
     }
 
     /// Append one non-empty `ExecBatch` block (with encoded keys iff `options.sorted`).
@@ -613,8 +772,14 @@ impl RunFileWriter {
             )));
         }
 
-        self.scratch_block.clear();
-        encode_keyed_exec_batch(batch, keys, &mut self.scratch_block)?;
+        let encoded_len = keyed_exec_batch_len(batch, keys)?;
+        let mut scratch_res = self.reservation.as_ref().map(|r| r.sibling("spill_encode"));
+        if let Some(res) = scratch_res.as_mut() {
+            res.try_grow(encoded_len.saturating_add(batch.num_columns().saturating_mul(3)))?;
+        }
+        let mut scratch = Vec::with_capacity(encoded_len);
+        encode_keyed_exec_batch(batch, keys, &mut scratch)?;
+        debug_assert_eq!(encoded_len, scratch.len());
         let (min_key, max_key) = if let Some(k) = keys {
             let min = k.key_at(0);
             if !keys_are_sorted(k)
@@ -627,11 +792,11 @@ impl RunFileWriter {
                     "RunFileWriter keys must be appended in non-decreasing order".into(),
                 ));
             }
-            (min.to_vec(), k.key_at(n - 1).to_vec())
+            (min, k.key_at(n - 1))
         } else {
-            (Vec::new(), Vec::new())
+            (&[][..], &[][..])
         };
-        let block_len = u32::try_from(self.scratch_block.len())
+        let block_len = u32::try_from(scratch.len())
             .map_err(|_| Error::Unsupported("ColumnarBlock exceeds u32::MAX bytes".into()))?;
         let row_count_u32 = u32::try_from(n)
             .map_err(|_| Error::Unsupported("ColumnarBlock row count exceeds u32::MAX".into()))?;
@@ -645,7 +810,35 @@ impl RunFileWriter {
             .row_count
             .checked_add(u64::from(row_count_u32))
             .ok_or_else(|| Error::Unsupported("run file row count overflow".into()))?;
-        self.writer.write_all(&self.scratch_block)?;
+        let fence_bytes = min_key.len().saturating_add(max_key.len());
+        let extra_entries = if self.index.len() == self.index.capacity() {
+            self.index.len().max(1)
+        } else {
+            0
+        };
+        if let Some(reservation) = self.reservation.as_mut() {
+            reservation.try_grow(
+                fence_bytes
+                    .saturating_add(extra_entries.saturating_mul(size_of::<BlockIndexEntry>())),
+            )?;
+        }
+        self.index.reserve_exact(extra_entries);
+        let write = match &self.file {
+            Some(file) => file.write_all_at(&scratch, file_offset),
+            None => self
+                .identity
+                .unwrap()
+                .reopen(&self.path, true)
+                .and_then(|file| file.write_all_at(&scratch, file_offset)),
+        };
+        if let Err(error) = write {
+            if let Some(reservation) = self.reservation.as_mut() {
+                reservation.shrink(fence_bytes);
+            }
+            return Err(error.into());
+        }
+        drop(scratch);
+        drop(scratch_res);
         self.write_offset = next_offset;
         self.row_count = next_row_count;
         if let (Some(bloom), Some(keys)) = (&mut self.bloom, keys) {
@@ -657,8 +850,8 @@ impl RunFileWriter {
             file_offset,
             block_len,
             row_count: row_count_u32,
-            min_key,
-            max_key,
+            min_key: min_key.to_vec(),
+            max_key: max_key.to_vec(),
         });
 
         if let (Some(mgr), Some(st)) = (&self.spill_mgr, stats) {
@@ -673,26 +866,39 @@ impl RunFileWriter {
         let block_count = u32::try_from(self.index.len())
             .map_err(|_| Error::Unsupported("run file block count exceeds u32::MAX".into()))?;
 
+        let mut file = match self.file.take() {
+            Some(file) => file,
+            None => self.identity.unwrap().reopen(&self.path, true)?,
+        };
         let index_offset = self.write_offset;
-        let mut idx_buf = Vec::new();
-        idx_buf.extend_from_slice(&block_count.to_le_bytes());
+        file.seek(SeekFrom::Start(index_offset))?;
+        let count = block_count.to_le_bytes();
+        let mut idx_crc = crc32c(&count);
+        file.write_all(&count)?;
+        self.write_offset += count.len() as u64;
         for entry in &self.index {
             let min_len = u32::try_from(entry.min_key.len())
                 .map_err(|_| Error::Unsupported("min_key exceeds u32::MAX".into()))?;
             let max_len = u32::try_from(entry.max_key.len())
                 .map_err(|_| Error::Unsupported("max_key exceeds u32::MAX".into()))?;
-            idx_buf.extend_from_slice(&entry.file_offset.to_le_bytes());
-            idx_buf.extend_from_slice(&entry.block_len.to_le_bytes());
-            idx_buf.extend_from_slice(&entry.row_count.to_le_bytes());
-            idx_buf.extend_from_slice(&min_len.to_le_bytes());
-            idx_buf.extend_from_slice(&entry.min_key);
-            idx_buf.extend_from_slice(&max_len.to_le_bytes());
-            idx_buf.extend_from_slice(&entry.max_key);
+            let mut prefix = [0; 20];
+            prefix[..8].copy_from_slice(&entry.file_offset.to_le_bytes());
+            prefix[8..12].copy_from_slice(&entry.block_len.to_le_bytes());
+            prefix[12..16].copy_from_slice(&entry.row_count.to_le_bytes());
+            prefix[16..20].copy_from_slice(&min_len.to_le_bytes());
+            for bytes in [
+                prefix.as_slice(),
+                entry.min_key.as_slice(),
+                &max_len.to_le_bytes(),
+                entry.max_key.as_slice(),
+            ] {
+                file.write_all(bytes)?;
+                idx_crc = crc32c_update(idx_crc, bytes);
+                self.write_offset += bytes.len() as u64;
+            }
         }
-        let idx_crc = crc32c(&idx_buf);
-        idx_buf.extend_from_slice(&idx_crc.to_le_bytes());
-        self.writer.write_all(&idx_buf)?;
-        self.write_offset += idx_buf.len() as u64;
+        file.write_all(&idx_crc.to_le_bytes())?;
+        self.write_offset += 4;
 
         let mut flags = 0u32;
         if self.options.sorted {
@@ -704,10 +910,7 @@ impl RunFileWriter {
         let bloom_offset = if let Some(bloom) = &self.bloom {
             flags |= RUN_FLAG_HAS_BLOOM;
             let off = self.write_offset;
-            let mut bloom_buf = Vec::new();
-            bloom.encode(&mut bloom_buf);
-            self.writer.write_all(&bloom_buf)?;
-            self.write_offset += bloom_buf.len() as u64;
+            self.write_offset += bloom.write_to(&mut file)?;
             off
         } else {
             0u64
@@ -719,7 +922,7 @@ impl RunFileWriter {
         footer[8..12].copy_from_slice(&RUN_MAGIC);
         let footer_crc = crc32c(&footer[0..12]);
         footer[12..16].copy_from_slice(&footer_crc.to_le_bytes());
-        self.writer.write_all(&footer)?;
+        file.write_all(&footer)?;
         self.write_offset += RUN_FOOTER_LEN as u64;
 
         let tail_bytes = self.write_offset - index_offset;
@@ -742,8 +945,6 @@ impl RunFileWriter {
         let header_crc = crc32c(&header[4..60]);
         header[60..64].copy_from_slice(&header_crc.to_le_bytes());
 
-        self.writer.flush()?;
-        let mut file = self.writer.into_inner().map_err(|e| e.into_error())?;
         file.seek(SeekFrom::Start(0))?;
         file.write_all(&header)?;
         file.flush()?;
@@ -754,10 +955,12 @@ impl RunFileWriter {
             ));
         }
 
+        let file = self.spill_file.is_none().then_some(file);
         Ok(Arc::new(RunFileReader {
             _spill_file: self.spill_file,
             path: self.path,
             file,
+            identity: self.identity,
             schema: self.schema,
             sort_dirs: self.options.sort_dirs,
             flags,
@@ -765,6 +968,7 @@ impl RunFileWriter {
             file_bytes: self.write_offset,
             index: self.index,
             bloom: self.bloom,
+            _reservation: self.reservation,
         }))
     }
 }
@@ -774,7 +978,8 @@ impl RunFileWriter {
 pub struct RunFileReader {
     _spill_file: Option<Arc<SpillFile>>,
     path: PathBuf,
-    file: File,
+    file: Option<File>,
+    identity: Option<FileIdentity>,
     schema: SchemaRef,
     sort_dirs: Vec<SortKeyDir>,
     flags: u32,
@@ -782,6 +987,88 @@ pub struct RunFileReader {
     file_bytes: u64,
     index: Vec<BlockIndexEntry>,
     bloom: Option<BlockedBloomFilter>,
+    _reservation: Option<MemoryReservation>,
+}
+
+pub(crate) struct DecodedRunBlock {
+    pub batch: ExecBatch,
+    pub keys: Option<EncodedKeys>,
+    pub reservation: MemoryReservation,
+}
+
+/// Keep the charge with Arrow buffers through projection, slices, and batch clones.
+pub(crate) fn retain_batch_reservation(
+    batch: ExecBatch,
+    mut reservation: MemoryReservation,
+) -> Result<ExecBatch> {
+    reservation.try_grow(batch_reservation_overhead(&batch))?;
+    retain_shared_batch_reservation(batch, Arc::new(reservation))
+}
+
+pub(crate) fn batch_reservation_overhead(batch: &ExecBatch) -> usize {
+    let columns = batch
+        .num_columns()
+        .saturating_add(usize::from(batch.weights.is_some()));
+    columns.saturating_mul(512)
+}
+
+pub(crate) fn retain_shared_batch_reservation(
+    batch: ExecBatch,
+    reservation: Arc<MemoryReservation>,
+) -> Result<ExecBatch> {
+    #[derive(Debug)]
+    struct Allocation {
+        _buffer: Buffer,
+        _reservation: Arc<MemoryReservation>,
+    }
+
+    let wrap = |buffer: &Buffer| {
+        let owner = Allocation {
+            _buffer: buffer.clone(),
+            _reservation: Arc::clone(&reservation),
+        };
+        let ptr = std::ptr::NonNull::from(buffer.as_slice()).cast();
+        // SAFETY: the owner holds the original Arrow allocation and the exact immutable
+        // slice at this address alive for the lifetime of the replacement buffer.
+        unsafe { Buffer::from_custom_allocation(ptr, buffer.len(), Arc::new(owner)) }
+    };
+    let wrap_array = |array: &dyn Array| -> Result<_> {
+        let data = array.to_data();
+        let buffers = data.buffers().iter().map(&wrap).collect();
+        let nulls = data.nulls().map(|nulls| {
+            NullBuffer::new(BooleanBuffer::new(
+                wrap(nulls.buffer()),
+                nulls.offset(),
+                nulls.len(),
+            ))
+        });
+        Ok(make_array(
+            data.into_builder().buffers(buffers).nulls(nulls).build()?,
+        ))
+    };
+    let columns = batch
+        .batch
+        .columns()
+        .iter()
+        .map(|column| wrap_array(column.as_ref()))
+        .collect::<Result<Vec<_>>>()?;
+    let weights = batch
+        .weights
+        .as_ref()
+        .map(|weights| {
+            let arr = wrap_array(weights)?;
+            Ok::<_, Error>(Int64Array::from(arr.to_data()))
+        })
+        .transpose()?;
+    let record = if columns.is_empty() {
+        batch.batch
+    } else {
+        RecordBatch::try_new(batch.schema(), columns)?
+    };
+    match weights {
+        Some(weights) => ExecBatch::with_weights(record, weights),
+        None => Ok(ExecBatch::new(record)),
+    }
 }
 
 impl RunFileReader {
@@ -1022,7 +1309,8 @@ impl RunFileReader {
         Ok(Arc::new(Self {
             _spill_file: spill_file,
             path,
-            file,
+            file: Some(file),
+            identity: None,
             schema,
             sort_dirs,
             flags,
@@ -1030,6 +1318,7 @@ impl RunFileReader {
             file_bytes,
             index,
             bloom,
+            _reservation: None,
         }))
     }
 
@@ -1088,7 +1377,7 @@ impl RunFileReader {
         self.index.last().map(|e| e.max_key.as_slice())
     }
 
-    /// Estimate the largest single block's decoded memory footprint in bytes.
+    /// Largest encoded block length in bytes.
     pub fn max_block_bytes(&self) -> usize {
         self.index
             .iter()
@@ -1097,23 +1386,98 @@ impl RunFileReader {
             .unwrap_or(0)
     }
 
+    fn decoded_block_bound(&self, entry: &BlockIndexEntry) -> usize {
+        // Fixed-width values, encoded keys, and exact-size view data total at most the encoded
+        // length. Each view also builds 16 bytes per row and a validity bitmap. Arrow rounds
+        // bitmap allocations, and each column has array and shared-buffer metadata.
+        let rows = entry.row_count as usize;
+        let view_columns = self
+            .schema
+            .fields()
+            .iter()
+            .filter(|f| {
+                matches!(
+                    f.data_type(),
+                    ArrowDataType::Utf8View | ArrowDataType::BinaryView
+                )
+            })
+            .count();
+        let views = rows
+            .saturating_mul(16)
+            .saturating_add(rows.div_ceil(8))
+            .saturating_mul(view_columns);
+        let metadata = self
+            .schema
+            .fields()
+            .len()
+            .saturating_add(usize::from(self.has_weights()))
+            .saturating_mul(384);
+        let zero_col_estimate = if self.schema.fields().is_empty() {
+            rows.saturating_mul(8).max(64)
+        } else {
+            0
+        };
+        (entry.block_len as usize)
+            .saturating_add(views)
+            .saturating_add(metadata)
+            .saturating_add(zero_col_estimate)
+    }
+
+    pub(crate) fn max_block_read_bytes(&self) -> usize {
+        self.index
+            .iter()
+            .map(|entry| {
+                self.decoded_block_bound(entry)
+                    .saturating_add(entry.block_len as usize)
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn read_block_reserved(
+        &self,
+        block_idx: usize,
+        mut reservation: MemoryReservation,
+    ) -> Result<DecodedRunBlock> {
+        let entry = self.block_entry(block_idx)?;
+        reservation.try_grow(
+            self.decoded_block_bound(entry)
+                .saturating_add(entry.block_len as usize),
+        )?;
+        let (batch, keys) = self.read_block(block_idx)?;
+        let live = exec_batch_memory_bytes(&batch)
+            .saturating_add(keys.as_ref().map_or(0, EncodedKeys::memory_bytes));
+        reservation.resize(live)?;
+        Ok(DecodedRunBlock {
+            batch,
+            keys,
+            reservation,
+        })
+    }
+
     /// Read and CRC-verify block `block_idx` via lock-free positional `pread`.
     pub fn read_block(&self, block_idx: usize) -> Result<(ExecBatch, Option<EncodedKeys>)> {
-        let entry = self.index.get(block_idx).ok_or_else(|| {
-            corrupt(
+        let entry = self.block_entry(block_idx)?;
+        let read = |file| {
+            read_exact_at(
+                file,
                 &self.path,
-                format!(
-                    "block_idx {block_idx} out of range (block_count={})",
-                    self.index.len()
-                ),
+                entry.file_offset,
+                entry.block_len as usize,
             )
-        })?;
-        let raw = read_exact_at(
-            &self.file,
-            &self.path,
-            entry.file_offset,
-            entry.block_len as usize,
-        )?;
+        };
+        let raw = match &self.file {
+            Some(file) => read(file)?,
+            None => read(&self.identity.unwrap().reopen(&self.path, false)?)?,
+        };
+        // The index was validated on open. Reject a disagreeing row count before the decoder
+        // allocates buffers sized using the block header.
+        if raw[4..8] != entry.row_count.to_le_bytes() {
+            return Err(corrupt(
+                &self.path,
+                format!("block {block_idx} row_count disagrees with index"),
+            ));
+        }
         let mut slice = raw.as_slice();
         let (batch, keys) = decode_keyed_exec_batch(&mut slice, Some(&self.schema))
             .map_err(|e| corrupt(&self.path, format!("block {block_idx} decode failed: {e}")))?;
@@ -1149,6 +1513,18 @@ impl RunFileReader {
         Ok((batch, keys))
     }
 
+    fn block_entry(&self, block_idx: usize) -> Result<&BlockIndexEntry> {
+        self.index.get(block_idx).ok_or_else(|| {
+            corrupt(
+                &self.path,
+                format!(
+                    "block_idx {block_idx} out of range (block_count={})",
+                    self.index.len()
+                ),
+            )
+        })
+    }
+
     /// Fast O(1) key-absence check using global fence keys and optional `BlockedBloomFilter`.
     pub fn may_contain_key(&self, encoded_key: &[u8]) -> bool {
         if !self.is_sorted() || self.index.is_empty() {
@@ -1177,6 +1553,23 @@ impl RunFileReader {
     }
 }
 
+/// Byte estimate for copying one row into an Arrow spill batch. Byte views need a descriptor
+/// and may copy non-inline payload. Fixed-width columns use at most eight bytes plus validity.
+pub(crate) fn spill_gather_row_bytes(batch: &RecordBatch, row: usize) -> usize {
+    batch.columns().iter().fold(8usize, |total, column| {
+        let payload = if column.is_null(row) {
+            0
+        } else if let Some(column) = column.as_any().downcast_ref::<StringViewArray>() {
+            column.value(row).len()
+        } else if let Some(column) = column.as_any().downcast_ref::<BinaryViewArray>() {
+            column.value(row).len()
+        } else {
+            0
+        };
+        total.saturating_add(32).saturating_add(payload)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs::OpenOptions;
@@ -1192,6 +1585,71 @@ mod tests {
     use super::*;
     use crate::cdc::codec::{decode_exec_batch, decode_exec_batch_with_names};
     use crate::index::key::encode_sort_key_column;
+
+    #[test]
+    fn managed_run_closes_handles_and_keeps_budget_with_weighted_view_slices() {
+        let spill = Arc::new(SpillManager::ephemeral());
+        let memory = Arc::new(crate::exec::spill::MemoryManager::new(64 * 1024, 0.75));
+        let stats = AtomicExecutionStats::default();
+        let (schema, batch, keys) = sample_all_types_batch();
+        let options = RunWriteOptions::sorted(
+            vec![SortKeyDir {
+                asc: true,
+                nulls_first: false,
+            }],
+            true,
+        );
+        let mut writer = RunFileWriter::create_budgeted_spill(
+            &spill,
+            1,
+            schema,
+            options,
+            &stats,
+            memory.reserve("test_index", None),
+        )
+        .unwrap();
+        assert!(writer.file.is_none());
+        writer
+            .append_block(&batch, Some(&keys), Some(&stats))
+            .unwrap();
+        let writer_bytes = memory.used_bytes();
+        assert!(writer_bytes >= size_of::<BlockIndexEntry>());
+        let reader = writer.finish(Some(&stats)).unwrap();
+        assert!(reader.file.is_none());
+        assert_eq!(memory.used_bytes(), writer_bytes);
+        let DecodedRunBlock {
+            batch: read,
+            keys: read_keys,
+            reservation,
+        } = reader
+            .read_block_reserved(0, memory.reserve("test_block", None))
+            .unwrap();
+        assert_eq!(read_keys.as_ref(), Some(&keys));
+        let charged = retain_batch_reservation(read, reservation).unwrap();
+        let slice = charged.slice(1, 2);
+        drop(charged);
+        let mut competing = memory.reserve("test_competing", None);
+        competing
+            .try_grow(memory.available_bytes() - reader.max_block_read_bytes() + 1)
+            .unwrap();
+        assert!(matches!(
+            reader.read_block_reserved(0, memory.reserve("test_block", None)),
+            Err(Error::MemoryLimitExceeded { .. })
+        ));
+        drop(competing);
+        drop(reader);
+        assert_eq!(spill.active_file_count(), 0);
+        assert!(memory.used_bytes() > 0);
+        assert_eq!(slice.weights_slice(), batch.slice(1, 2).weights_slice());
+        for column in [0, 7, 8] {
+            assert_eq!(
+                slice.batch.column(column),
+                batch.slice(1, 2).batch.column(column)
+            );
+        }
+        drop(slice);
+        assert_eq!(memory.used_bytes(), 0);
+    }
 
     fn sample_all_types_batch() -> (SchemaRef, ExecBatch, EncodedKeys) {
         let schema = Arc::new(Schema::new(vec![
@@ -1575,6 +2033,39 @@ mod tests {
         let (read, _) = writer.finish(Some(&stats)).unwrap().read_block(0).unwrap();
         assert_eq!(read.schema(), schema);
         assert_eq!(read.num_rows(), 1);
+    }
+
+    #[test]
+    fn truncated_block_reports_spill_path_and_read_range() {
+        let mgr = Arc::new(SpillManager::ephemeral());
+        let stats = AtomicExecutionStats::default();
+        let (schema, batch, _) = sample_all_types_batch();
+        let mut writer =
+            RunFileWriter::create_spill(&mgr, 1, schema, RunWriteOptions::unsorted(true), &stats)
+                .unwrap();
+        writer.append_block(&batch, None, Some(&stats)).unwrap();
+        let sealed = writer.finish(Some(&stats)).unwrap();
+        let reader = RunFileReader::open_path(sealed.path().to_path_buf()).unwrap();
+        let entry = &reader.index_entries()[0];
+
+        // Simulate ordinary data loss after the reader has loaded the sparse index.
+        OpenOptions::new()
+            .write(true)
+            .open(reader.path())
+            .unwrap()
+            .set_len(entry.file_offset + u64::from(entry.block_len) - 1)
+            .unwrap();
+
+        match reader.read_block(0).unwrap_err() {
+            Error::SpillCorrupt { path, reason } => {
+                assert_eq!(path.as_path(), reader.path());
+                assert!(reason.contains(&format!(
+                    "unexpected EOF reading {} bytes at offset {}",
+                    entry.block_len, entry.file_offset
+                )));
+            }
+            other => panic!("expected a corrupt spill, got {other:?}"),
+        }
     }
 
     #[test]

@@ -330,9 +330,9 @@ fn grace_hash_join_all_kinds_chained_streaming_and_nlj_match_in_memory() {
         eb.append_rows(&mut streamed_rows).unwrap();
     }
     assert!(stream.stats().bytes_spilled > 0);
-    drop(stream);
     assert_rows_exact_unordered(&streamed_rows, &expected_stream, "chained_stream");
     assert_clean_resources(&db_spill);
+    assert!(stream.next_batch().is_none());
 
     // Verify `Single` (scalar subquery) still raises multi-row error when spilled!
     let multi_err = s_spill
@@ -594,6 +594,56 @@ fn external_window_and_spilled_multi_consumer_cte_match_in_memory() {
         );
         assert_clean_resources(&db_spill);
     }
+}
+
+#[test]
+fn limited_left_subquery_drains_the_spilled_join_probe_in_push_and_pull() {
+    let dir = TestDir::new("limited_spill_probe");
+    let db = open_db(dir.path(), 512 * 1024, 1);
+    db.create_table(
+        "items",
+        vec![
+            ColumnDef::new("id", DataType::Int64, false),
+            ColumnDef::new("payload", DataType::VarChar, false),
+        ],
+    )
+    .unwrap();
+    let payload = "x".repeat(400);
+    bulk_insert(
+        &db,
+        "items",
+        (0..2_048)
+            .map(|id| vec![Value::Int64(id), Value::VarChar(payload.clone())])
+            .collect(),
+    );
+
+    let sql = "SELECT a.id, b.payload \
+               FROM (SELECT id FROM items LIMIT 12 OFFSET 4) a \
+               LEFT JOIN items b ON a.id = b.id";
+    let expected: Vec<_> = (4..16)
+        .map(|id| vec![Value::Int64(id), Value::VarChar(payload.clone())])
+        .collect();
+    let mut session = SqlSession::new(Arc::clone(&db));
+    let pushed = query_rows(&mut session, sql);
+    assert!(session.last_exec_stats().spill_files_created > 0);
+    assert_clean_resources(&db);
+
+    let mut stream = session.execute_stream(sql).unwrap();
+    let build_files = stream.stats().spill_files_created;
+    assert!(build_files > 0, "expected the hash build to spill");
+    let mut pulled = Vec::new();
+    while let Some(batch) = stream.next_batch() {
+        batch.unwrap().append_rows(&mut pulled).unwrap();
+    }
+    assert!(
+        stream.stats().spill_files_created > build_files,
+        "expected the hash probe to spill"
+    );
+    drop(stream);
+    assert_clean_resources(&db);
+
+    assert_rows_exact_unordered(&pushed, &expected, "pushed limited join");
+    assert_rows_exact_unordered(&pulled, &expected, "pulled limited join");
 }
 
 #[test]
