@@ -53,7 +53,7 @@ use arrow_buffer::{BooleanBuffer, Buffer, NullBuffer, ScalarBuffer};
 use arrow_schema::{Field, Schema, SchemaRef};
 
 use crate::cdc::{CdcDdlEvent, CdcEntry};
-use crate::checksum::crc32c;
+use crate::checksum::{crc32c, crc32c_update};
 use crate::error::{Error, Result};
 use crate::exec::batch::{ExecBatch, arrow_type_to_fdb, value_to_array, zero_col_record_batch};
 use crate::types::{
@@ -221,10 +221,7 @@ const BLOCK_CRC_HEADER_LEN: usize = 16;
 /// Encoder and decoder both go through this so the covered region can never drift between them.
 #[inline]
 fn block_crc(covered_header: &[u8], payload: &[u8]) -> u32 {
-    let mut buf = Vec::with_capacity(covered_header.len() + payload.len());
-    buf.extend_from_slice(covered_header);
-    buf.extend_from_slice(payload);
-    crc32c(&buf)
+    crc32c_update(crc32c(covered_header), payload)
 }
 
 const ENTRY_TAG_ZSET_DELTA: u8 = 1;

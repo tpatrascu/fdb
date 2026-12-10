@@ -27,6 +27,7 @@ use crate::exec::pipeline::sort::{
 };
 use crate::exec::pipeline::spool::SpoolBuffer;
 use crate::exec::pipeline::{ExecContext, PipelineSink};
+use crate::exec::spill::run_file::DecodedRunBlock;
 use crate::exec::spill::{
     MemoryPressure, MemoryReservation, MergeCursor, MergeMode, MergeRunSource, RunFileReader,
     RunFileWriter, RunWriteOptions, exec_batch_memory_bytes, reduce_sorted_runs,
@@ -360,7 +361,6 @@ impl WindowSink {
 
         // Verify all window functions in this stage are streamable over a spilled partition.
         let mut states: Vec<StreamingWinState> = Vec::with_capacity(self.funcs.len());
-        let mut need_whole_partition_pass = false;
         for wf in &self.funcs {
             let st = StreamingWinState::try_new(wf, !self.order_by.is_empty(), ctx.params)?;
             let Some(st) = st else {
@@ -369,19 +369,35 @@ impl WindowSink {
                     limit: ctx.memory_manager().limit_bytes(),
                 });
             };
-            if st.needs_prepass() {
-                need_whole_partition_pass = true;
-            }
             states.push(st);
         }
+        self.eval_and_emit_spilled_runs(&[part_reader], &mut states, ctx)
+    }
+
+    fn eval_and_emit_spilled_runs(
+        &self,
+        readers: &[Arc<RunFileReader>],
+        states: &mut [StreamingWinState],
+        ctx: &ExecContext<'_>,
+    ) -> Result<()> {
+        let blocks = || {
+            readers.iter().flat_map(|reader| {
+                (0..reader.block_count()).map(move |block_idx| (reader, block_idx))
+            })
+        };
 
         // Pass 1 (only when a function requires whole-partition reduction, e.g. UNBOUNDED FOLLOWING).
-        if need_whole_partition_pass {
-            for b_idx in 0..part_reader.block_count() {
+        if states.iter().any(StreamingWinState::needs_prepass) {
+            for (reader, b_idx) in blocks() {
                 if ctx.is_cancelled() {
                     return Err(Error::Cancelled);
                 }
-                let (eb, _) = part_reader.read_block(b_idx)?;
+                let DecodedRunBlock {
+                    batch: eb,
+                    reservation: _read_memory,
+                    ..
+                } = reader
+                    .read_block_reserved(b_idx, ctx.reserve_memory("window_partition_read"))?;
                 for (wf, st) in self.funcs.iter().zip(states.iter_mut()) {
                     st.prepass_batch(wf, &eb.batch, ctx.params)?;
                 }
@@ -474,11 +490,12 @@ impl WindowSink {
             Ok(())
         };
 
-        for b_idx in 0..part_reader.block_count() {
+        for (reader, b_idx) in blocks() {
             if ctx.is_cancelled() {
                 return Err(Error::Cancelled);
             }
-            let (eb, _) = part_reader.read_block(b_idx)?;
+            let eb =
+                reader.read_batch_retained(b_idx, ctx.reserve_memory("window_partition_read"))?;
             let bn = eb.num_rows();
             if bn == 0 {
                 continue;
@@ -500,7 +517,7 @@ impl WindowSink {
                         }
                         flush_peer_group(
                             &mut peer_buf,
-                            &mut states,
+                            states,
                             &mut global_pos,
                             &mut dense_rank,
                             &mut cur_rank,
@@ -581,7 +598,7 @@ impl WindowSink {
         if needs_peer_group_buffering {
             flush_peer_group(
                 &mut peer_buf,
-                &mut states,
+                states,
                 &mut global_pos,
                 &mut dense_rank,
                 &mut cur_rank,
@@ -602,30 +619,50 @@ impl WindowSink {
         {
             runs.push(r);
         }
+        drop(trailing);
         if runs.is_empty() {
             self.output.seal_checked(ctx)?;
             return Ok(());
         }
 
+        // The input merge and replay need headroom between batches. Keep completed window
+        // output on disk while either of those readers is still active.
+        self.output.spill_output();
+
         // If `combined_keys` is empty, all rows are a single unsorted partition.
         if self.combined_keys.is_empty() {
+            if let Some(mut states) = self
+                .funcs
+                .iter()
+                .map(|wf| StreamingWinState::whole_partition(wf, false))
+                .collect::<Option<Vec<_>>>()
+            {
+                // The original runs already support both passes of a whole-partition aggregate.
+                self.eval_and_emit_spilled_runs(&runs, &mut states, ctx)?;
+                return self.output.seal_checked(ctx);
+            }
             let mut part_batches = Vec::new();
             let mut part_res = ctx.reserve_memory("window_part");
             let mut part_writer: Option<RunFileWriter> = None;
             let trigger = ctx.memory_manager().spill_trigger_bytes();
             for r in runs {
                 for b_idx in 0..r.block_count() {
-                    if ctx.is_cancelled() {
-                        return Err(Error::Cancelled);
-                    }
-                    let (eb, _) = r.read_block(b_idx)?;
+                    spill_partition_before_read(
+                        &self.input_schema,
+                        &mut part_batches,
+                        &mut part_res,
+                        &mut part_writer,
+                        r.retained_block_read_bytes(b_idx).unwrap_or_default(),
+                        ctx,
+                    )?;
+                    let eb = r.read_batch_retained(b_idx, ctx.reserve_memory("window_run_read"))?;
                     push_partition_slice(
                         eb,
                         &self.input_schema,
                         &mut part_batches,
                         &mut part_res,
                         &mut part_writer,
-                        trigger / 2,
+                        (trigger / 2).max(64 * 1024),
                         ctx,
                     )?;
                 }
@@ -675,14 +712,25 @@ impl WindowSink {
                 nulls_first: false,
             })
             .collect();
-        let trigger = ctx.memory_manager().spill_trigger_bytes();
-
+        let memory = ctx.memory_manager();
+        let partition_cap = (memory.spill_trigger_bytes() / 2).max(64 * 1024);
         let mut cur_part_key: Option<Vec<u8>> = None;
         let mut part_batches: Vec<ExecBatch> = Vec::new();
         let mut part_res = ctx.reserve_memory("window_part");
         let mut part_writer: Option<RunFileWriter> = None;
 
-        while let Some((eb, _)) = cursor.next_batch(ctx.cancelled)? {
+        loop {
+            spill_partition_before_read(
+                &self.input_schema,
+                &mut part_batches,
+                &mut part_res,
+                &mut part_writer,
+                cursor.next_raw_batch_headroom(),
+                ctx,
+            )?;
+            let Some(eb) = cursor.next_payload_batch(ctx.cancelled)? else {
+                break;
+            };
             let n = eb.num_rows();
             if n == 0 {
                 continue;
@@ -694,7 +742,7 @@ impl WindowSink {
                     &mut part_batches,
                     &mut part_res,
                     &mut part_writer,
-                    trigger / 2,
+                    partition_cap,
                     ctx,
                 )?;
                 continue;
@@ -720,7 +768,7 @@ impl WindowSink {
                             &mut part_batches,
                             &mut part_res,
                             &mut part_writer,
-                            trigger / 2,
+                            partition_cap,
                             ctx,
                         )?;
                     }
@@ -751,11 +799,12 @@ impl WindowSink {
                     &mut part_batches,
                     &mut part_res,
                     &mut part_writer,
-                    trigger / 2,
+                    partition_cap,
                     ctx,
                 )?;
             }
         }
+        drop(cursor);
 
         if let Some(w) = part_writer.take() {
             part_res.release_all();
@@ -769,6 +818,33 @@ impl WindowSink {
         self.output.seal_checked(ctx)?;
         Ok(())
     }
+}
+
+fn spill_partition_before_read(
+    schema: &SchemaRef,
+    part_batches: &mut Vec<ExecBatch>,
+    part_res: &mut MemoryReservation,
+    part_writer: &mut Option<RunFileWriter>,
+    read_headroom: usize,
+    ctx: &ExecContext<'_>,
+) -> Result<()> {
+    if ctx.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
+    // Staged slices can pin more spill backing storage than their visible sizes.
+    // Drain them before the next read needs that space.
+    if let Some(first) = part_batches.first()
+        && part_res.available_bytes() < read_headroom
+    {
+        *part_writer = Some(spill_partition_batches(
+            schema,
+            first.weights.is_some(),
+            part_batches,
+            part_res,
+            ctx,
+        )?);
+    }
+    Ok(())
 }
 
 fn push_partition_slice(
@@ -788,8 +864,10 @@ fn push_partition_slice(
     }
     let bytes = exec_batch_memory_bytes(&slice);
     let need_spill = match part_res.try_grow(bytes) {
-        Ok(MemoryPressure::Ok) | Ok(MemoryPressure::ShouldSpill) => {
-            part_res.reserved() >= cap.max(64 * 1024)
+        Ok(_) if part_res.reserved() < cap => false,
+        Ok(_) => {
+            part_res.shrink(bytes);
+            true
         }
         Err(_) => true,
     };
@@ -797,7 +875,21 @@ fn push_partition_slice(
         part_batches.push(slice);
         return Ok(());
     }
-    let opts = RunWriteOptions::unsorted(slice.weights.is_some());
+    let mut writer =
+        spill_partition_batches(schema, slice.weights.is_some(), part_batches, part_res, ctx)?;
+    writer.append_bounded(&slice, None, ctx.stats)?;
+    *part_writer = Some(writer);
+    Ok(())
+}
+
+fn spill_partition_batches(
+    schema: &SchemaRef,
+    has_weights: bool,
+    part_batches: &mut Vec<ExecBatch>,
+    part_res: &mut MemoryReservation,
+    ctx: &ExecContext<'_>,
+) -> Result<RunFileWriter> {
+    let opts = RunWriteOptions::unsorted(has_weights);
     let mut w = RunFileWriter::create_budgeted_spill(
         ctx.spill_manager(),
         ctx.query_id(),
@@ -808,11 +900,12 @@ fn push_partition_slice(
     )?;
     for existing in part_batches.drain(..) {
         w.append_bounded(&existing, None, ctx.stats)?;
+        let bytes = exec_batch_memory_bytes(&existing);
+        drop(existing);
+        part_res.shrink(bytes);
     }
-    w.append_bounded(&slice, None, ctx.stats)?;
     part_res.release_all();
-    *part_writer = Some(w);
-    Ok(())
+    Ok(w)
 }
 
 fn compute_single_partition_peers(
@@ -1085,6 +1178,19 @@ enum StreamingWinState {
 }
 
 impl StreamingWinState {
+    fn whole_partition(wf: &VecWindowFunc, has_order_by: bool) -> Option<Self> {
+        let whole_frame = wf.frame.start == WindowFrameBoundSpec::UnboundedPreceding
+            && (wf.frame.end == WindowFrameBoundSpec::UnboundedFollowing
+                || (!has_order_by
+                    && wf.frame.units == WindowFrameUnits::Range
+                    && wf.frame.end == WindowFrameBoundSpec::CurrentRow));
+        if whole_frame {
+            StreamAggAcc::new(wf.func, wf.output_type).map(Self::WholePartition)
+        } else {
+            None
+        }
+    }
+
     fn try_new(
         wf: &VecWindowFunc,
         has_order_by: bool,
@@ -1134,13 +1240,13 @@ impl StreamingWinState {
             _ => {}
         }
 
+        if let Some(state) = Self::whole_partition(wf, has_order_by) {
+            return Ok(Some(state));
+        }
         let Some(acc) = StreamAggAcc::new(wf.func, wf.output_type) else {
             return Ok(None);
         };
         match (wf.frame.units, wf.frame.start, wf.frame.end) {
-            (_, WindowFrameBoundSpec::UnboundedPreceding, WindowFrameBoundSpec::UnboundedFollowing) => {
-                Ok(Some(Self::WholePartition(acc)))
-            }
             (
                 WindowFrameUnits::Rows,
                 WindowFrameBoundSpec::UnboundedPreceding,
@@ -1150,13 +1256,7 @@ impl StreamingWinState {
                 WindowFrameUnits::Range,
                 WindowFrameBoundSpec::UnboundedPreceding,
                 WindowFrameBoundSpec::CurrentRow,
-            ) => {
-                if !has_order_by {
-                    Ok(Some(Self::WholePartition(acc)))
-                } else {
-                    Ok(Some(Self::PrefixRange(acc)))
-                }
-            }
+            ) if has_order_by => Ok(Some(Self::PrefixRange(acc))),
             _ => Ok(None),
         }
     }
@@ -1402,21 +1502,29 @@ impl PipelineSink for WindowSink {
         let bytes = exec_batch_memory_bytes(&batch);
         let flush_thresh = sort_run_flush_threshold(ctx);
         let must_flush = match local.reservation.try_grow(bytes) {
-            Ok(MemoryPressure::Ok) => {
-                !local.batches.is_empty() && local.reservation.reserved() >= flush_thresh
-            }
+            Ok(MemoryPressure::Ok) => local.reservation.reserved() >= flush_thresh,
             Ok(MemoryPressure::ShouldSpill) | Err(_) => true,
         };
 
-        if must_flush && !local.batches.is_empty() && !local.has_dynamic {
-            let to_flush = std::mem::take(&mut local.batches);
+        if must_flush && local.batches.is_empty() && !local.has_dynamic {
             local.reservation.release_all();
             if let Some(run) = flush_window_sorted_run(
                 &self.input_schema,
                 &self.combined_keys,
-                &to_flush,
+                std::slice::from_ref(&batch),
                 ctx,
             )? {
+                local.spilled_runs.push(run);
+                return Ok(true);
+            }
+            local.has_dynamic = true;
+            local.reservation.try_grow(bytes)?;
+        } else if must_flush && !local.has_dynamic {
+            let to_flush = std::mem::take(&mut local.batches);
+            local.reservation.release_all();
+            if let Some(run) =
+                flush_window_sorted_run(&self.input_schema, &self.combined_keys, &to_flush, ctx)?
+            {
                 local.spilled_runs.push(run);
             } else {
                 local.has_dynamic = true;
@@ -1424,7 +1532,13 @@ impl PipelineSink for WindowSink {
                 local.reservation.try_grow(kept_bytes)?;
                 local.batches = to_flush;
             }
-            if local.reservation.try_grow(bytes).is_err() && !local.has_dynamic {
+            let admission = local.reservation.try_grow(bytes);
+            if !local.has_dynamic
+                && (bytes >= flush_thresh || !matches!(admission, Ok(MemoryPressure::Ok)))
+            {
+                if admission.is_ok() {
+                    local.reservation.shrink(bytes);
+                }
                 if let Some(run) = flush_window_sorted_run(
                     &self.input_schema,
                     &self.combined_keys,
@@ -1436,6 +1550,8 @@ impl PipelineSink for WindowSink {
                 }
                 local.has_dynamic = true;
                 local.reservation.try_grow(bytes)?;
+            } else {
+                admission?;
             }
         } else if local.batches.is_empty()
             && local.reservation.reserved() == 0

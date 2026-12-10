@@ -104,7 +104,10 @@ fn assert_clean_resources(db: &Database) {
 }
 
 fn query_rows(session: &mut SqlSession, sql: &str) -> Vec<Vec<Value>> {
-    match session.execute(sql).unwrap() {
+    match session
+        .execute(sql)
+        .unwrap_or_else(|error| panic!("query `{sql}` failed: {error}"))
+    {
         SqlResult::Query { rows, .. } => rows,
         other => panic!("expected Query result for `{sql}`, got {other:?}"),
     }

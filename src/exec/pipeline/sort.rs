@@ -427,13 +427,25 @@ impl PipelineSink for SortSink {
         let bytes = exec_batch_memory_bytes(&batch);
         let flush_thresh = sort_run_flush_threshold(ctx);
         let must_flush = match local.reservation.try_grow(bytes) {
-            Ok(MemoryPressure::Ok) => {
-                !local.batches.is_empty() && local.reservation.reserved() >= flush_thresh
-            }
+            Ok(MemoryPressure::Ok) => local.reservation.reserved() >= flush_thresh,
             Ok(MemoryPressure::ShouldSpill) | Err(_) => true,
         };
 
-        if must_flush && !local.batches.is_empty() && !local.has_dynamic {
+        if must_flush && local.batches.is_empty() && !local.has_dynamic {
+            // A single large batch can otherwise consume another worker's spill I/O headroom.
+            local.reservation.release_all();
+            if let Some(run) = flush_sorted_run(
+                &self.schema,
+                &self.order_by,
+                std::slice::from_ref(&batch),
+                ctx,
+            )? {
+                local.spilled_runs.push(run);
+                return Ok(true);
+            }
+            local.has_dynamic = true;
+            local.reservation.try_grow(bytes)?;
+        } else if must_flush && !local.has_dynamic {
             let to_flush = std::mem::take(&mut local.batches);
             local.reservation.release_all();
             if let Some(run) = flush_sorted_run(&self.schema, &self.order_by, &to_flush, ctx)? {
@@ -445,17 +457,26 @@ impl PipelineSink for SortSink {
                 local.reservation.try_grow(kept_bytes)?;
                 local.batches = to_flush;
             }
-            // Retry reserving the incoming batch now that prior batches were flushed.
-            if local.reservation.try_grow(bytes).is_err() && !local.has_dynamic {
-                // Single incoming batch exceeds remaining hard limit; flush it directly as a run.
-                if let Some(run) =
-                    flush_sorted_run(&self.schema, &self.order_by, std::slice::from_ref(&batch), ctx)?
-                {
+            let admission = local.reservation.try_grow(bytes);
+            if !local.has_dynamic
+                && (bytes >= flush_thresh || !matches!(admission, Ok(MemoryPressure::Ok)))
+            {
+                if admission.is_ok() {
+                    local.reservation.shrink(bytes);
+                }
+                if let Some(run) = flush_sorted_run(
+                    &self.schema,
+                    &self.order_by,
+                    std::slice::from_ref(&batch),
+                    ctx,
+                )? {
                     local.spilled_runs.push(run);
                     return Ok(true);
                 }
                 local.has_dynamic = true;
                 local.reservation.try_grow(bytes)?;
+            } else {
+                admission?;
             }
         } else if local.batches.is_empty()
             && local.reservation.reserved() == 0
@@ -940,13 +961,24 @@ impl PipelineSink for TopKSink {
             let batch = batch.compact_sparse_views()?;
             let bytes = exec_batch_memory_bytes(&batch);
             let flush_thresh = sort_run_flush_threshold(ctx);
-            let must_flush = match local.reservation.try_grow(bytes) {
-                Ok(MemoryPressure::Ok) => {
-                    !local.batches.is_empty() && local.reservation.reserved() >= flush_thresh
+            let admit = |reservation: &mut MemoryReservation| {
+                if reservation.reserved().saturating_add(bytes) >= flush_thresh {
+                    return false;
                 }
-                Ok(MemoryPressure::ShouldSpill) | Err(_) => true,
+                match reservation.try_grow(bytes) {
+                    Ok(MemoryPressure::Ok) => true,
+                    Ok(MemoryPressure::ShouldSpill) => {
+                        reservation.shrink(bytes);
+                        false
+                    }
+                    Err(_) => false,
+                }
             };
-            if must_flush && !local.batches.is_empty() {
+            if admit(&mut local.reservation) {
+                local.batches.push(batch);
+                return Ok(true);
+            }
+            if !local.batches.is_empty() {
                 let to_flush = std::mem::take(&mut local.batches);
                 local.reservation.release_all();
                 if let Some(run) = flush_sorted_run(&self.schema, &self.order_by, &to_flush, ctx)? {
@@ -958,22 +990,23 @@ impl PipelineSink for TopKSink {
                     local.batches.push(batch);
                     return Ok(true);
                 }
-                if local.reservation.try_grow(bytes).is_err() {
-                    if let Some(run) = flush_sorted_run(
-                        &self.schema,
-                        &self.order_by,
-                        std::slice::from_ref(&batch),
-                        ctx,
-                    )? {
-                        local.spilled_runs.push(run);
-                        return Ok(true);
-                    }
-                    return Err(Error::MemoryLimitExceeded {
-                        requested: bytes,
-                        limit: ctx.memory_manager().limit_bytes(),
-                    });
+                if admit(&mut local.reservation) {
+                    local.batches.push(batch);
+                    return Ok(true);
                 }
             }
+            if let Some(run) = flush_sorted_run(
+                &self.schema,
+                &self.order_by,
+                std::slice::from_ref(&batch),
+                ctx,
+            )? {
+                local.spilled_runs.push(run);
+                return Ok(true);
+            }
+            local.reservation.try_grow(bytes)?;
+            local.fallback_dynamic = true;
+            local.spilled_mode = false;
             local.batches.push(batch);
             return Ok(true);
         }

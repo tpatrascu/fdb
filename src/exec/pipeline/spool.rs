@@ -10,13 +10,13 @@ use arrow_schema::SchemaRef;
 use crate::error::{Error, Result};
 use crate::exec::batch::{ExecBatch, zero_col_record_batch};
 use crate::exec::pipeline::{ExecContext, PipelineSink, PipelineSource, VectorizedOp};
-use crate::exec::spill::run_file::{DecodedRunBlock, retain_batch_reservation};
 use crate::exec::spill::{
     MemoryPressure, MemoryReservation, MergeCursor, MergeMode, MergeRunSource, RunFileReader,
     RunFileWriter, RunWriteOptions, exec_batch_memory_bytes,
 };
 use crate::exec::vec_expr::VecExpr;
-use crate::types::DataType;
+use crate::sql::types::append_record_batch_rows;
+use crate::types::{DataType, Value};
 
 // =========================================================================
 // SpoolBuffer, CteSpoolSink & SpoolSource
@@ -26,6 +26,7 @@ struct SpoolStaging {
     batches: Vec<ExecBatch>,
     reservation: Option<MemoryReservation>,
     writer: Option<RunFileWriter>,
+    spill_output: bool,
 }
 
 impl SpoolStaging {
@@ -34,6 +35,7 @@ impl SpoolStaging {
             batches: Vec::new(),
             reservation: None,
             writer: None,
+            spill_output: false,
         }
     }
 }
@@ -102,6 +104,11 @@ impl SpoolBuffer {
         });
     }
 
+    /// Keep output staging off the memory budget of an upstream spill reader.
+    pub(crate) fn spill_output(&self) {
+        self.staged.lock().unwrap().spill_output = true;
+    }
+
     /// Push one batch under `ctx`'s memory budget, spilling staged batches to an ephemeral `.run`
     /// file if memory reaches `spill_trigger_bytes` or `limit_bytes`.
     pub fn push_batch_checked(&self, batch: ExecBatch, ctx: &ExecContext<'_>) -> Result<()> {
@@ -112,21 +119,22 @@ impl SpoolBuffer {
         let mut st = self.staged.lock().unwrap();
 
         if let Some(writer) = &mut st.writer {
-            return writer.append_bounded(&batch, None, ctx.stats);
+            return writer.append_spool_batch(&batch, ctx.stats);
         }
 
-        let bytes = exec_batch_memory_bytes(&batch);
-        let res = st
-            .reservation
-            .get_or_insert_with(|| ctx.reserve_memory("spool_buffer"));
-        let need_spill = match res.try_grow(bytes) {
-            Ok(MemoryPressure::Ok) => false,
-            Ok(MemoryPressure::ShouldSpill) | Err(_) => true,
-        };
-
-        if !need_spill {
-            st.batches.push(batch);
-            return Ok(());
+        if !st.spill_output {
+            let bytes = exec_batch_memory_bytes(&batch);
+            let res = st
+                .reservation
+                .get_or_insert_with(|| ctx.reserve_memory("spool_buffer"));
+            match res.try_grow(bytes) {
+                Ok(MemoryPressure::Ok) => {
+                    st.batches.push(batch);
+                    return Ok(());
+                }
+                Ok(MemoryPressure::ShouldSpill) => res.shrink(bytes),
+                Err(_) => {}
+            }
         }
 
         // Spill all buffered in-memory batches plus `batch` to a sequential `.run` file.
@@ -140,14 +148,14 @@ impl SpoolBuffer {
             ctx.reserve_memory("spool_run_index"),
         )?;
         for existing in std::mem::take(&mut st.batches) {
-            writer.append_bounded(&existing, None, ctx.stats)?;
+            writer.append_spool_batch(&existing, ctx.stats)?;
             let bytes = exec_batch_memory_bytes(&existing);
             drop(existing);
             if let Some(res) = st.reservation.as_mut() {
                 res.shrink(bytes);
             }
         }
-        writer.append_bounded(&batch, None, ctx.stats)?;
+        writer.append_spool_batch(&batch, ctx.stats)?;
         drop(batch);
         if let Some(res) = st.reservation.as_mut() {
             res.release_all();
@@ -425,14 +433,9 @@ impl PipelineSource for SpoolSource {
                 for r in runs {
                     let bc = r.block_count();
                     if flat < bc {
-                        let DecodedRunBlock {
-                            batch,
-                            keys,
-                            mut reservation,
-                        } = r.read_block_reserved(flat, ctx.reserve_memory("spool_read_block"))?;
-                        drop(keys);
-                        reservation.resize(exec_batch_memory_bytes(&batch))?;
-                        return Ok(Some(retain_batch_reservation(batch, reservation)?));
+                        return r
+                            .read_batch_retained(flat, ctx.reserve_memory("spool_read_block"))
+                            .map(Some);
                     }
                     flat -= bc;
                 }
@@ -454,7 +457,7 @@ impl PipelineSource for SpoolSource {
                     return Ok(None);
                 };
                 loop {
-                    let Some((mut batch, _)) = cur.next_batch(ctx.cancelled)? else {
+                    let Some(mut batch) = cur.next_payload_batch(ctx.cancelled)? else {
                         *cursor = None;
                         return Ok(None);
                     };
@@ -584,6 +587,38 @@ impl PipelineSink for ResultSink {
     fn combine(&self, local: Self::LocalState, _ctx: &ExecContext<'_>) -> Result<()> {
         if !local.is_empty() {
             self.buffer.batches.lock().unwrap().extend(local);
+        }
+        Ok(())
+    }
+
+    fn finalize(&self, _ctx: &ExecContext<'_>) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// Convert each final SQL batch to owned values so output rows do not pin spill buffers.
+pub(crate) struct RowResultSink(pub Arc<Mutex<Vec<Vec<Value>>>>);
+
+impl PipelineSink for RowResultSink {
+    type LocalState = Vec<Vec<Value>>;
+
+    fn init_local(&self, _ctx: &ExecContext<'_>) -> Result<Self::LocalState> {
+        Ok(Vec::new())
+    }
+
+    fn consume(
+        &self,
+        batch: ExecBatch,
+        local: &mut Self::LocalState,
+        _ctx: &ExecContext<'_>,
+    ) -> Result<bool> {
+        append_record_batch_rows(&batch.batch, local)?;
+        Ok(true)
+    }
+
+    fn combine(&self, mut local: Self::LocalState, _ctx: &ExecContext<'_>) -> Result<()> {
+        if !local.is_empty() {
+            self.0.lock().unwrap().append(&mut local);
         }
         Ok(())
     }

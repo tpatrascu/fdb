@@ -13,7 +13,9 @@ use crate::db::{Database, OwnedTransaction};
 use crate::dbsp::view::RegisteredView;
 use crate::error::{Error, Result};
 use crate::exec::batch::{ExecBatch, rows_to_record_batch, zero_col_record_batch};
-use crate::exec::pipeline::plan::{PipelinePlan, execute_pipeline_plan, open_pipeline_plan_stream};
+use crate::exec::pipeline::plan::{
+    PipelinePlan, execute_pipeline_plan_to_rows, open_pipeline_plan_stream,
+};
 use crate::exec::pipeline::{ExecContext, PipelineBatchIter};
 use crate::exec::{AtomicExecutionStats, ExecutionStats};
 use crate::sql::SqlResult;
@@ -22,9 +24,7 @@ use crate::sql::binder::{
 };
 use crate::sql::expr::{BoundExpr, eval_expr, eval_predicate};
 use crate::sql::planner::PhysicalPlan;
-use crate::sql::types::{
-    ColumnMeta, append_record_batch_rows, coerce_value, format_value, row_id_comparison_pivot,
-};
+use crate::sql::types::{ColumnMeta, coerce_value, format_value, row_id_comparison_pivot};
 use crate::sql::views::{create_dbsp_materialized_view, view_columns};
 use crate::types::{DataType, IndexId, RowId, TableId, TableSchema, Value};
 
@@ -812,14 +812,7 @@ fn run_pipeline_to_rows(
     let stats = AtomicExecutionStats::default();
     let cancelled = AtomicBool::new(false);
     let ctx = ExecContext::new(db, txn, params, &db.config().exec, &stats, &cancelled);
-    let mut batches = execute_pipeline_plan(plan, &ctx)?;
-    let total_rows: usize = batches.iter().map(ExecBatch::num_rows).sum();
-    let mut rows = Vec::with_capacity(total_rows);
-    // Drained, not borrowed: each batch's Arrow buffers are released as soon as its rows are
-    // converted, instead of keeping the whole result set alive alongside the `Value` rows.
-    for eb in batches.drain(..) {
-        append_record_batch_rows(&eb.batch, &mut rows)?;
-    }
+    let rows = execute_pipeline_plan_to_rows(plan, &ctx)?;
     Ok((rows, stats.snapshot()))
 }
 

@@ -6,7 +6,7 @@ use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
 use std::sync::Arc;
 
-use arrow_array::UInt32Array;
+use arrow_array::{RecordBatch, RecordBatchOptions, UInt32Array};
 use arrow_schema::SchemaRef;
 
 use crate::error::{Error, Result};
@@ -238,7 +238,7 @@ impl RadixPartitionWriter {
                 }
             }
             let idx_arr = UInt32Array::from(indices[..len].to_vec());
-            let sub = batch.take(&idx_arr)?.compact_views()?;
+            let sub = self.normalize_partition_batch(batch.take(&idx_arr)?.compact_views()?)?;
             drop(idx_arr);
             gathered.resize(exec_batch_memory_bytes(&sub))?;
             self.reservation.absorb(&mut gathered);
@@ -261,6 +261,7 @@ impl RadixPartitionWriter {
         if p >= self.num_partitions {
             return Err(Error::InvalidSchema(format!("unknown radix partition {p}")));
         }
+        let batch = self.normalize_partition_batch(batch)?;
         let bytes = exec_batch_memory_bytes(&batch);
         while let Err(error) = self.reservation.try_grow(bytes) {
             if !self.flush_largest_partition(stats)? {
@@ -268,6 +269,20 @@ impl RadixPartitionWriter {
             }
         }
         self.stage_partition_batch(p, batch, stats)
+    }
+
+    fn normalize_partition_batch(&self, mut batch: ExecBatch) -> Result<ExecBatch> {
+        // A projected input can have stricter nullability than the partition schema.
+        // Apply the target schema consistently before staging or concatenating it.
+        if batch.batch.schema_ref() != &self.schema {
+            let (_, columns, rows) = batch.batch.into_parts();
+            batch.batch = RecordBatch::try_new_with_options(
+                Arc::clone(&self.schema),
+                columns,
+                &RecordBatchOptions::new().with_row_count(Some(rows)),
+            )?;
+        }
+        Ok(batch)
     }
 
     fn stage_partition_batch(
@@ -315,19 +330,28 @@ impl RadixPartitionWriter {
         }
         self.ensure_writer(p, stats)?;
         let batches = std::mem::take(&mut self.partitions[p].batches);
-        let freed = std::mem::take(&mut self.partitions[p].staged_bytes);
+        let mut held = std::mem::take(&mut self.partitions[p].staged_bytes);
         let writer = self.partitions[p].writer.as_mut().unwrap();
         let mut concat_res = self.reservation.sibling("radix_concat");
-        let result = if batches.len() > 1 && concat_res.try_grow(freed.saturating_mul(2)).is_ok() {
-            ExecBatch::concat(&self.schema, &batches)
-                .and_then(|merged| writer.append_bounded(&merged, None, stats))
-        } else {
-            batches
-                .iter()
-                .try_for_each(|batch| writer.append_bounded(batch, None, stats))
-        };
-        drop(batches);
-        self.reservation.shrink(freed);
+        let result = (|| {
+            if batches.len() > 1 && concat_res.try_grow(held.saturating_mul(2)).is_ok() {
+                let merged = ExecBatch::concat(&self.schema, &batches)?;
+                drop(batches);
+                self.reservation.shrink(std::mem::take(&mut held));
+                concat_res.resize(exec_batch_memory_bytes(&merged))?;
+                writer.append_bounded(&merged, None, stats)
+            } else {
+                for batch in batches {
+                    writer.append_bounded(&batch, None, stats)?;
+                    let bytes = exec_batch_memory_bytes(&batch);
+                    drop(batch);
+                    self.reservation.shrink(bytes);
+                    held -= bytes;
+                }
+                Ok(())
+            }
+        })();
+        self.reservation.shrink(held);
         result?;
         Ok(true)
     }
@@ -381,6 +405,90 @@ mod tests {
 
     use super::*;
     use crate::exec::spill::memory::MemoryManager;
+
+    #[test]
+    fn radix_flush_combines_inputs_with_stricter_nullability() {
+        let spill = Arc::new(SpillManager::ephemeral());
+        let memory = Arc::new(MemoryManager::new(64 * 1024, 0.75));
+        let stats = AtomicExecutionStats::default();
+        let nullable = Arc::new(Schema::new(vec![Field::new(
+            "k",
+            ArrowDataType::Int64,
+            true,
+        )]));
+        let required = Arc::new(Schema::new(vec![Field::new(
+            "k",
+            ArrowDataType::Int64,
+            false,
+        )]));
+        let mut writer = RadixPartitionWriter::new(
+            Arc::clone(&nullable),
+            false,
+            2,
+            1,
+            Arc::clone(&spill),
+            memory.reserve("test_partition", None),
+            16 * 1024,
+        );
+        for value in [7, 9] {
+            let batch = ExecBatch::new(
+                RecordBatch::try_new(
+                    Arc::clone(&required),
+                    vec![Arc::new(Int64Array::from(vec![value]))],
+                )
+                .unwrap(),
+            );
+            writer
+                .write_batch_by_partitions(&batch, &[0], &stats)
+                .unwrap();
+        }
+        let readers = writer.finish(&stats).unwrap();
+        let run = readers[0].as_ref().unwrap();
+        assert_eq!(run.block_count(), 1);
+        let (batch, _) = run.read_block(0).unwrap();
+        assert_eq!(batch.schema(), nullable);
+        assert_eq!(
+            batch.batch.column(0).as_ref(),
+            &Int64Array::from(vec![7, 9])
+        );
+        drop(readers);
+        assert_eq!(memory.used_bytes(), 0);
+    }
+
+    #[test]
+    fn invalid_radix_schema_releases_gather_charge() {
+        let spill = Arc::new(SpillManager::ephemeral());
+        let memory = Arc::new(MemoryManager::new(64 * 1024, 0.75));
+        let stats = AtomicExecutionStats::default();
+        let schema = |nullable| {
+            Arc::new(Schema::new(vec![Field::new(
+                "k",
+                ArrowDataType::Int64,
+                nullable,
+            )]))
+        };
+        let batch = ExecBatch::new(
+            RecordBatch::try_new(schema(true), vec![Arc::new(Int64Array::from(vec![None]))])
+                .unwrap(),
+        );
+        let mut writer = RadixPartitionWriter::new(
+            schema(false),
+            false,
+            2,
+            1,
+            Arc::clone(&spill),
+            memory.reserve("test_partition", None),
+            16 * 1024,
+        );
+        assert!(
+            writer
+                .write_batch_by_partitions(&batch, &[0], &stats)
+                .is_err()
+        );
+        assert!(writer.push_partition_batch(0, batch, &stats).is_err());
+        assert_eq!(memory.used_bytes(), 0);
+        assert_eq!(spill.active_file_count(), 0);
+    }
 
     #[test]
     fn radix_partition_writer_scatters_lazily_and_stays_under_budget() {

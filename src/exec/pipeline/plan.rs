@@ -2,7 +2,7 @@
 //! `PlanGraph`, plus per-execution runtime compilation, `EXPLAIN` formatting, and streaming/batch entrypoints.
 
 use std::fmt::Write as _;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use arrow_schema::SchemaRef;
 
@@ -23,7 +23,7 @@ use crate::exec::pipeline::scheduler::{
 use crate::exec::pipeline::sort::{SortKeySpec, SortSink, TopKSink};
 use crate::exec::pipeline::spool::{
     CteSpoolSink, FilterOp, LimitOffsetOp, NegateOp, ProjectOp, ResultBuffer, ResultSink,
-    SpoolBuffer, SpoolSource,
+    RowResultSink, SpoolBuffer, SpoolSource,
 };
 use crate::exec::pipeline::window::{VecWindowFunc, WindowSink};
 use crate::exec::pipeline::{
@@ -33,7 +33,7 @@ use crate::exec::vec_expr::VecExpr;
 use crate::sql::binder::JoinKind;
 use crate::sql::expr::BoundExpr;
 use crate::sql::planner::RowIdBounds;
-use crate::types::{DataType, IndexId, TableId};
+use crate::types::{DataType, IndexId, TableId, Value};
 
 /// Reusable immutable vectorized push-pipeline DAG stored in `PreparedStatement`.
 ///
@@ -1046,18 +1046,33 @@ impl RuntimeState {
 /// Execute `plan` completely (upstream breakers + final parallel/single-thread pipeline)
 /// and collect all resulting `ExecBatch`es.
 pub fn execute_pipeline_plan(plan: &PipelinePlan, ctx: &ExecContext<'_>) -> Result<Vec<ExecBatch>> {
-    let rt = RuntimeState::new(plan);
-    let (source, ops) = rt.prepare_final_stage(plan, ctx)?;
     let out_buf = Arc::new(ResultBuffer::new());
-    let final_pipe = Pipeline::new(
-        "final",
-        source,
-        ops,
+    execute_pipeline_plan_with_sink(
+        plan,
+        ctx,
         BoxedSink::new(ResultSink::new(Arc::clone(&out_buf))),
-    )
-    .with_serial(plan.serial);
-    execute_pipeline(&final_pipe, ctx)?;
+    )?;
     Ok(out_buf.take_batches())
+}
+
+pub(crate) fn execute_pipeline_plan_to_rows(
+    plan: &PipelinePlan,
+    ctx: &ExecContext<'_>,
+) -> Result<Vec<Vec<Value>>> {
+    let rows = Arc::new(Mutex::new(Vec::new()));
+    execute_pipeline_plan_with_sink(plan, ctx, BoxedSink::new(RowResultSink(Arc::clone(&rows))))?;
+    Ok(std::mem::take(&mut *rows.lock().unwrap()))
+}
+
+fn execute_pipeline_plan_with_sink(
+    plan: &PipelinePlan,
+    ctx: &ExecContext<'_>,
+    sink: BoxedSink,
+) -> Result<()> {
+    let runtime = RuntimeState::new(plan);
+    let (source, ops) = runtime.prepare_final_stage(plan, ctx)?;
+    let final_pipe = Pipeline::new("final", source, ops, sink).with_serial(plan.serial);
+    execute_pipeline(&final_pipe, ctx)
 }
 
 /// Execute required upstream breaker pipelines of `plan` and return a lazy [`PipelineBatchIter`]

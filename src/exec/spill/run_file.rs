@@ -647,10 +647,32 @@ impl RunFileWriter {
         keys: Option<&EncodedKeys>,
         stats: &AtomicExecutionStats,
     ) -> Result<()> {
+        let divisor = if self.options.sorted { 8 } else { 4 };
+        self.append_sized_blocks(batch, keys, stats, divisor, |batch, row| {
+            spill_gather_row_bytes(&batch.batch, row)
+        })
+    }
+
+    /// Leave space for spool consumers' working sets without fragmenting narrow physical rows.
+    pub(crate) fn append_spool_batch(
+        &mut self,
+        batch: &ExecBatch,
+        stats: &AtomicExecutionStats,
+    ) -> Result<()> {
+        self.append_sized_blocks(batch, None, stats, 32, spool_block_row_bytes)
+    }
+
+    fn append_sized_blocks(
+        &mut self,
+        batch: &ExecBatch,
+        keys: Option<&EncodedKeys>,
+        stats: &AtomicExecutionStats,
+        divisor: usize,
+        row_size: impl Fn(&ExecBatch, usize) -> usize,
+    ) -> Result<()> {
         let Some(reservation) = &self.reservation else {
             return self.append_block(batch, keys, Some(stats));
         };
-        let divisor = if self.options.sorted { 8 } else { 4 };
         let block_target = reservation.limit_bytes() / divisor;
         if let Some(keys) = keys {
             keys.validate_for_rows(batch.num_rows())?;
@@ -658,7 +680,7 @@ impl RunFileWriter {
         let mut bytes = 0usize;
         let mut offset = 0;
         for row in 0..batch.num_rows() {
-            let row_bytes = spill_gather_row_bytes(&batch.batch, row)
+            let row_bytes = row_size(batch, row)
                 .saturating_add(keys.map_or(0, |keys| keys.key_at(row).len().saturating_add(4)));
             if row > offset && bytes.saturating_add(row_bytes) > block_target {
                 self.append_range(batch, keys, offset, row - offset, stats)?;
@@ -1001,15 +1023,17 @@ pub(crate) fn retain_batch_reservation(
     batch: ExecBatch,
     mut reservation: MemoryReservation,
 ) -> Result<ExecBatch> {
-    reservation.try_grow(batch_reservation_overhead(&batch))?;
+    reservation.try_grow(batch_reservation_overhead(
+        batch.num_columns(),
+        batch.weights.is_some(),
+    ))?;
     retain_shared_batch_reservation(batch, Arc::new(reservation))
 }
 
-pub(crate) fn batch_reservation_overhead(batch: &ExecBatch) -> usize {
-    let columns = batch
-        .num_columns()
-        .saturating_add(usize::from(batch.weights.is_some()));
-    columns.saturating_mul(512)
+pub(crate) fn batch_reservation_overhead(columns: usize, has_weights: bool) -> usize {
+    columns
+        .saturating_add(usize::from(has_weights))
+        .saturating_mul(512)
 }
 
 pub(crate) fn retain_shared_batch_reservation(
@@ -1426,12 +1450,23 @@ impl RunFileReader {
     pub(crate) fn max_block_read_bytes(&self) -> usize {
         self.index
             .iter()
-            .map(|entry| {
-                self.decoded_block_bound(entry)
-                    .saturating_add(entry.block_len as usize)
-            })
+            .map(|entry| self.block_read_bound(entry))
             .max()
             .unwrap_or(0)
+    }
+
+    pub(crate) fn retained_block_read_bytes(&self, block_idx: usize) -> Option<usize> {
+        let entry = self.index.get(block_idx)?;
+        let wrappers = batch_reservation_overhead(self.schema.fields().len(), self.has_weights());
+        Some(
+            self.decoded_block_bound(entry)
+                .saturating_add((entry.block_len as usize).max(wrappers)),
+        )
+    }
+
+    fn block_read_bound(&self, entry: &BlockIndexEntry) -> usize {
+        self.decoded_block_bound(entry)
+            .saturating_add(entry.block_len as usize)
     }
 
     pub(crate) fn read_block_reserved(
@@ -1440,10 +1475,7 @@ impl RunFileReader {
         mut reservation: MemoryReservation,
     ) -> Result<DecodedRunBlock> {
         let entry = self.block_entry(block_idx)?;
-        reservation.try_grow(
-            self.decoded_block_bound(entry)
-                .saturating_add(entry.block_len as usize),
-        )?;
+        reservation.try_grow(self.block_read_bound(entry))?;
         let (batch, keys) = self.read_block(block_idx)?;
         let live = exec_batch_memory_bytes(&batch)
             .saturating_add(keys.as_ref().map_or(0, EncodedKeys::memory_bytes));
@@ -1453,6 +1485,21 @@ impl RunFileReader {
             keys,
             reservation,
         })
+    }
+
+    pub(crate) fn read_batch_retained(
+        &self,
+        block_idx: usize,
+        reservation: MemoryReservation,
+    ) -> Result<ExecBatch> {
+        let DecodedRunBlock {
+            batch,
+            keys,
+            mut reservation,
+        } = self.read_block_reserved(block_idx, reservation)?;
+        drop(keys);
+        reservation.resize(exec_batch_memory_bytes(&batch))?;
+        retain_batch_reservation(batch, reservation)
     }
 
     /// Read and CRC-verify block `block_idx` via lock-free positional `pread`.
@@ -1557,17 +1604,44 @@ impl RunFileReader {
 /// and may copy non-inline payload. Fixed-width columns use at most eight bytes plus validity.
 pub(crate) fn spill_gather_row_bytes(batch: &RecordBatch, row: usize) -> usize {
     batch.columns().iter().fold(8usize, |total, column| {
-        let payload = if column.is_null(row) {
-            0
-        } else if let Some(column) = column.as_any().downcast_ref::<StringViewArray>() {
-            column.value(row).len()
-        } else if let Some(column) = column.as_any().downcast_ref::<BinaryViewArray>() {
-            column.value(row).len()
-        } else {
-            0
-        };
-        total.saturating_add(32).saturating_add(payload)
+        total
+            .saturating_add(32)
+            .saturating_add(view_row_payload_bytes(column.as_ref(), row))
     })
+}
+
+fn spool_block_row_bytes(batch: &ExecBatch, row: usize) -> usize {
+    let weights = usize::from(batch.weights.is_some()) * size_of::<i64>();
+    batch
+        .batch
+        .columns()
+        .iter()
+        .fold(weights, |total, column| {
+            let width = match column.data_type() {
+                ArrowDataType::Boolean => 1,
+                ArrowDataType::Utf8View | ArrowDataType::BinaryView => {
+                    // Allow for on-disk offsets and Arrow's decoded 16-byte views.
+                    20usize.saturating_add(view_row_payload_bytes(column.as_ref(), row))
+                }
+                data_type => data_type.primitive_width().unwrap_or(32),
+            };
+            total
+                .saturating_add(width)
+                .saturating_add(usize::from(column.null_count() > 0))
+        })
+        .max(1)
+}
+
+fn view_row_payload_bytes(column: &dyn Array, row: usize) -> usize {
+    if column.is_null(row) {
+        0
+    } else if let Some(column) = column.as_any().downcast_ref::<StringViewArray>() {
+        column.value(row).len()
+    } else if let Some(column) = column.as_any().downcast_ref::<BinaryViewArray>() {
+        column.value(row).len()
+    } else {
+        0
+    }
 }
 
 #[cfg(test)]

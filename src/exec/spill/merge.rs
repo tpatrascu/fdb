@@ -4,6 +4,7 @@
 
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
+use std::mem::size_of;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
@@ -19,8 +20,7 @@ use crate::exec::spill::manager::SpillManager;
 use crate::exec::spill::memory::{MemoryManager, MemoryReservation, exec_batch_memory_bytes};
 use crate::exec::spill::run_file::{
     DecodedRunBlock, RunFileReader, RunFileWriter, RunWriteOptions, SortKeyDir,
-    batch_reservation_overhead, retain_batch_reservation, retain_shared_batch_reservation,
-    spill_gather_row_bytes,
+    batch_reservation_overhead, retain_shared_batch_reservation, spill_gather_row_bytes,
 };
 use crate::index::key::encode_value;
 use crate::sql::types::ColumnReader;
@@ -158,7 +158,10 @@ impl RunCursor {
             path: reader.path().to_path_buf(),
             reason: format!("sorted merge block {idx} missing encoded keys"),
         })?;
-        charge.try_grow(batch_reservation_overhead(&batch))?;
+        charge.try_grow(batch_reservation_overhead(
+            batch.num_columns(),
+            batch.weights.is_some(),
+        ))?;
         let charge = Arc::new(charge);
         self.current_batch = Some(retain_shared_batch_reservation(batch, Arc::clone(&charge))?);
         self.current_keys = Some(Arc::new(keys));
@@ -273,12 +276,16 @@ pub struct MergeCursor {
 }
 
 impl MergeCursor {
+    fn run_overhead_bytes(run_count: usize) -> usize {
+        run_count.saturating_mul(size_of::<RunCursor>() + size_of::<HeapItem>())
+    }
+
     pub fn new(
         schema: SchemaRef,
         sources: Vec<MergeRunSource>,
         mode: MergeMode,
         target_batch_size: usize,
-        reservation: MemoryReservation,
+        mut reservation: MemoryReservation,
     ) -> Result<Self> {
         let target_batch_size = target_batch_size.max(1);
         let preserve_weights = mode == MergeMode::ZSetConsolidate
@@ -287,8 +294,16 @@ impl MergeCursor {
                 MergeRunSource::OnDisk(r) => r.has_weights(),
             });
 
-        let mut runs = Vec::with_capacity(sources.len());
-        let mut heap = BinaryHeap::with_capacity(sources.len());
+        let run_count = sources.len();
+        let mut source_memory = reservation.sibling("merge_sources");
+        source_memory.try_grow(
+            sources
+                .capacity()
+                .saturating_mul(size_of::<MergeRunSource>()),
+        )?;
+        reservation.try_grow(Self::run_overhead_bytes(run_count))?;
+        let mut runs = Vec::with_capacity(run_count);
+        let mut heap = BinaryHeap::with_capacity(run_count);
         for (run_idx, src) in sources.into_iter().enumerate() {
             let cur = RunCursor::from_source(src, &reservation)?;
             if let Some(item) = cur.heap_item(run_idx) {
@@ -335,12 +350,41 @@ impl MergeCursor {
         cancelled: &AtomicBool,
     ) -> Result<Option<(ExecBatch, EncodedKeys)>> {
         match self.mode {
-            MergeMode::RawSort => self.next_batch_raw(cancelled),
+            MergeMode::RawSort => {
+                let mut keys = EncodedKeys::new();
+                Ok(self
+                    .next_batch_raw(cancelled, Some(&mut keys))?
+                    .map(|batch| (batch, keys)))
+            }
             MergeMode::ZSetConsolidate => self.next_batch_consolidate(cancelled),
         }
     }
 
-    fn advance_run(&mut self, run_idx: usize, allow_defer: bool) -> Result<bool> {
+    pub(crate) fn next_raw_batch_headroom(&self) -> usize {
+        if let Some(run_idx) = self.pending_run
+            && let RunCursorSource::OnDisk {
+                reader,
+                next_block_idx,
+            } = &self.runs[run_idx].source
+            && let Some(read_bytes) = reader.retained_block_read_bytes(*next_block_idx)
+        {
+            return read_bytes.saturating_add(self.raw_gather_metadata_bytes());
+        }
+        self.heap.peek().map_or(0, |item| {
+            self.raw_gather_metadata_bytes()
+                .saturating_add(self.raw_gather_row_bytes(item, false))
+        })
+    }
+
+    pub(crate) fn next_payload_batch(
+        &mut self,
+        cancelled: &AtomicBool,
+    ) -> Result<Option<ExecBatch>> {
+        debug_assert_eq!(self.mode, MergeMode::RawSort);
+        self.next_batch_raw(cancelled, None)
+    }
+
+    fn advance_run(&mut self, run_idx: usize, defer_block_read: bool) -> Result<bool> {
         let cur = &mut self.runs[run_idx];
         cur.row_idx += 1;
         let exhausted_block = matches!(cur.source, RunCursorSource::OnDisk { .. })
@@ -349,15 +393,12 @@ impl MergeCursor {
                 .as_ref()
                 .is_none_or(|b| cur.row_idx >= b.num_rows());
         if exhausted_block {
-            match cur.load_next_block(&self.reservation) {
-                Err(Error::MemoryLimitExceeded { .. }) if allow_defer => {
-                    self.pending_run = Some(run_idx);
-                    return Ok(true);
-                }
-                result => {
-                    result?;
-                }
+            if defer_block_read {
+                cur.clear_disk_block();
+                self.pending_run = Some(run_idx);
+                return Ok(true);
             }
+            cur.load_next_block(&self.reservation)?;
         }
         if let Some(item) = cur.heap_item(run_idx) {
             self.heap.push(item);
@@ -365,10 +406,10 @@ impl MergeCursor {
         Ok(exhausted_block)
     }
 
-    fn next_batch_raw(
-        &mut self,
-        cancelled: &AtomicBool,
-    ) -> Result<Option<(ExecBatch, EncodedKeys)>> {
+    fn load_pending_run(&mut self, cancelled: &AtomicBool) -> Result<()> {
+        if cancelled.load(AtomicOrdering::Relaxed) {
+            return Err(Error::Cancelled);
+        }
         if let Some(run_idx) = self.pending_run {
             let cur = &mut self.runs[run_idx];
             cur.load_next_block(&self.reservation)?;
@@ -377,26 +418,32 @@ impl MergeCursor {
             }
             self.pending_run = None;
         }
+        Ok(())
+    }
+
+    fn next_batch_raw(
+        &mut self,
+        cancelled: &AtomicBool,
+        mut out_keys: Option<&mut EncodedKeys>,
+    ) -> Result<Option<ExecBatch>> {
+        self.load_pending_run(cancelled)?;
         if self.heap.is_empty() {
             return Ok(None);
         }
-        // Maintain a staging list of `RecordBatch`es referenced by `picks`.
-        // Slots `0..runs.len()` hold each run's current batch at the moment it was first picked;
-        // if a run crosses a block boundary mid-batch, its previous batch is parked in `extra_batches`.
+        let output_limit = if out_keys.is_some() {
+            self.output_limit
+        } else {
+            // A payload consumer can need scratch to write or stage this batch before it
+            // releases the Arrow buffers. Size the gather after loading the pending head.
+            self.reservation.available_bytes() / 2
+        };
+        // Keep the blocks referenced by picks alive until gather completes.
         let num_runs = self.runs.len();
         let mut output_memory = self.reservation.sibling("merge_output");
-        output_memory.try_grow(
-            self.schema
-                .fields()
-                .len()
-                .saturating_mul(384)
-                .saturating_add(num_runs.saturating_mul(64))
-                .saturating_add(256),
-        )?;
+        output_memory.try_grow(self.raw_gather_metadata_bytes())?;
         let mut active_slot: Vec<Option<usize>> = vec![None; num_runs];
         let mut batches: Vec<RecordBatch> = Vec::new();
         let mut picks: Vec<(usize, usize)> = Vec::new();
-        let mut out_keys = EncodedKeys::new();
         let mut out_weights: Vec<i64> = Vec::new();
 
         while picks.len() < self.target_batch_size {
@@ -413,11 +460,9 @@ impl MergeCursor {
                 .as_ref()
                 .expect("heap item references loaded run batch")
                 .batch;
-            let row_bytes = spill_gather_row_bytes(rb, row)
-                .saturating_add(64)
-                .saturating_add(item.key().len().saturating_mul(2));
+            let row_bytes = self.raw_gather_row_bytes(&item, out_keys.is_some());
             if !picks.is_empty()
-                && output_memory.reserved().saturating_add(row_bytes) > self.output_limit
+                && output_memory.reserved().saturating_add(row_bytes) > output_limit
             {
                 self.heap.push(item);
                 break;
@@ -442,15 +487,13 @@ impl MergeCursor {
                 out_weights.push(self.runs[r].current_weight());
             }
             picks.push((slot, row));
-            out_keys.push_key(item.key())?;
+            if let Some(keys) = &mut out_keys {
+                keys.push_key(item.key())?;
+            }
 
             if self.advance_run(r, true)? {
-                // Next pick from run `r` comes from a brand-new block, so clear `active_slot[r]`.
-                active_slot[r] = None;
-                // Bound number of retired batches pinned during one output batch.
-                if self.pending_run.is_some() || batches.len() >= num_runs.saturating_add(8) {
-                    break;
-                }
+                // Finish this output before loading the replacement for its exhausted block.
+                break;
             }
         }
 
@@ -466,12 +509,44 @@ impl MergeCursor {
         drop(picks);
         drop(batches);
         drop(active_slot);
-        output_memory
-            .resize(exec_batch_memory_bytes(&eb).saturating_add(out_keys.memory_bytes()))?;
-        Ok(Some((
-            retain_batch_reservation(eb, output_memory)?,
-            out_keys,
-        )))
+        let retained_bytes = exec_batch_memory_bytes(&eb)
+            .saturating_add(out_keys.as_deref().map_or(0, EncodedKeys::memory_bytes))
+            .saturating_add(self.raw_wrap_bytes());
+        output_memory.resize(retained_bytes)?;
+        Ok(Some(retain_shared_batch_reservation(
+            eb,
+            Arc::new(output_memory),
+        )?))
+    }
+
+    fn raw_gather_metadata_bytes(&self) -> usize {
+        // Admit the wrappers before advancing the cursor, even when grow stops collection early.
+        self.schema
+            .fields()
+            .len()
+            .saturating_mul(384)
+            .saturating_add(self.runs.len().saturating_mul(64))
+            .saturating_add(256)
+            .saturating_add(self.raw_wrap_bytes())
+    }
+
+    fn raw_wrap_bytes(&self) -> usize {
+        batch_reservation_overhead(self.schema.fields().len(), self.preserve_weights)
+    }
+
+    fn raw_gather_row_bytes(&self, item: &HeapItem, keyed: bool) -> usize {
+        let batch = self.runs[item.run_idx]
+            .current_batch
+            .as_ref()
+            .expect("heap item references loaded run batch");
+        let key_bytes = if keyed {
+            item.key().len().saturating_mul(2)
+        } else {
+            0
+        };
+        spill_gather_row_bytes(&batch.batch, item.row_idx)
+            .saturating_add(64)
+            .saturating_add(key_bytes)
     }
 
     fn next_batch_consolidate(
@@ -651,13 +726,18 @@ pub fn reduce_sorted_runs(
     cancelled: &AtomicBool,
 ) -> Result<Vec<Arc<RunFileReader>>> {
     let fanin = max_fanin.clamp(2, 64);
+    let read_budget = |run: &RunFileReader| {
+        run.max_block_read_bytes()
+            .saturating_add(MergeCursor::run_overhead_bytes(1))
+            .saturating_add(size_of::<MergeRunSource>())
+    };
     while runs.len() > 1 {
         if cancelled.load(AtomicOrdering::Relaxed) {
             return Err(Error::Cancelled);
         }
         let total_read: usize = runs
             .iter()
-            .map(|run| run.max_block_read_bytes())
+            .map(|run| read_budget(run))
             .fold(0, usize::saturating_add);
         if runs.len() <= fanin && total_read <= memory.available_bytes() / 2 {
             break;
@@ -667,10 +747,10 @@ pub fn reduce_sorted_runs(
         let mut iter = runs.into_iter().peekable();
         while let Some(first) = iter.next() {
             let available = memory.available_bytes();
-            let mut chunk_read = first.max_block_read_bytes();
+            let mut chunk_read = read_budget(&first);
             let mut chunk = vec![first];
             while let Some(next) = iter.peek() {
-                let with_next = chunk_read.saturating_add(next.max_block_read_bytes());
+                let with_next = chunk_read.saturating_add(read_budget(next));
                 if (chunk.len() == fanin || with_next > available / 2)
                     && (chunk.len() != 1 || with_next > available || previous_count == 2)
                 {
@@ -711,6 +791,9 @@ pub fn reduce_sorted_runs(
                 ),
             )?;
             loop {
+                // Finish reading the next head before budgeting the encoder and gather. Their
+                // scratch space cannot overlap this positional read.
+                cursor.load_pending_run(cancelled)?;
                 let available = memory.available_bytes();
                 let mut writer_headroom = memory.reserve(
                     "merge_write_headroom",
@@ -831,6 +914,114 @@ mod tests {
         ));
         assert_eq!(spill.active_file_count(), 0);
         assert_eq!(mem.used_bytes(), 6 * 1024);
+    }
+
+    #[test]
+    fn raw_merge_releases_an_exhausted_block_before_loading_its_replacement() {
+        let spill = Arc::new(SpillManager::ephemeral());
+        let memory = Arc::new(MemoryManager::new(64 * 1024, 0.75));
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", ArrowDataType::Int64, false),
+            Field::new("v", ArrowDataType::Utf8View, false),
+        ]));
+        let mut writer = RunFileWriter::create_budgeted_spill(
+            &spill,
+            1,
+            Arc::clone(&schema),
+            RunWriteOptions::sorted(
+                vec![SortKeyDir {
+                    asc: true,
+                    nulls_first: false,
+                }],
+                false,
+            ),
+            &stats,
+            memory.reserve("test_index", None),
+        )
+        .unwrap();
+        for ids in [[1, 2], [3, 4]] {
+            let (batch, keys) = make_sorted_batch(&schema, &ids, &["a", "b"], None);
+            writer
+                .append_block(&batch, Some(&keys), Some(&stats))
+                .unwrap();
+        }
+        let mut cursor = MergeCursor::new(
+            schema,
+            vec![MergeRunSource::OnDisk(writer.finish(Some(&stats)).unwrap())],
+            MergeMode::RawSort,
+            16,
+            memory.reserve("test_merge", None),
+        )
+        .unwrap();
+        for values in [[1, 2], [3, 4]] {
+            let (batch, _) = cursor.next_batch(&cancelled).unwrap().unwrap();
+            let actual = batch
+                .batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            assert_eq!(actual.values().as_ref(), values.as_slice());
+            assert!(cursor.runs[0].current_batch.is_none());
+            assert_eq!(cursor.pending_run, Some(0));
+        }
+        assert!(cursor.next_batch(&cancelled).unwrap().is_none());
+        drop(cursor);
+        assert_eq!(memory.used_bytes(), 0);
+        assert_eq!(spill.active_file_count(), 0);
+    }
+
+    #[test]
+    fn raw_merge_emits_a_batch_when_only_its_admitted_headroom_is_free() {
+        let memory = Arc::new(MemoryManager::new(32 * 1024, 0.75));
+        let cancelled = AtomicBool::new(false);
+        let schema = Arc::new(Schema::new(
+            (0..6)
+                .map(|column| Field::new(format!("c{column}"), ArrowDataType::Int64, false))
+                .collect::<Vec<_>>(),
+        ));
+        let batch = ExecBatch::new(
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                (0..6)
+                    .map(|_| Arc::new(Int64Array::from(vec![1, 2, 3])) as _)
+                    .collect(),
+            )
+            .unwrap(),
+        );
+        let keys = EncodedKeys::from_row_keys(&[vec![1], vec![2], vec![3]]).unwrap();
+        let mut reservation = memory.reserve("test_merge", None);
+        reservation
+            .try_grow(exec_batch_memory_bytes(&batch) + keys.memory_bytes())
+            .unwrap();
+        let mut cursor = MergeCursor::new(
+            schema,
+            vec![MergeRunSource::InMemory { batch, keys }],
+            MergeMode::RawSort,
+            3,
+            reservation,
+        )
+        .unwrap();
+        let mut competing = memory.reserve("test_competing", None);
+        competing
+            .try_grow(memory.available_bytes() - cursor.next_raw_batch_headroom())
+            .unwrap();
+        for expected in [1, 2, 3] {
+            let batch = cursor.next_payload_batch(&cancelled).unwrap().unwrap();
+            let values = batch
+                .batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            assert_eq!(values.values().as_ref(), &[expected]);
+        }
+        assert!(cursor.next_payload_batch(&cancelled).unwrap().is_none());
+        drop(competing);
+        drop(cursor);
+        assert_eq!(memory.used_bytes(), 0);
     }
 
     #[test]
@@ -1009,17 +1200,18 @@ mod tests {
             )
             .unwrap();
 
+            let retained_bytes = ram_bytes + MergeCursor::run_overhead_bytes(2);
             cursor.seek(&target_keys[2]).unwrap();
             assert!(cursor.next_batch(&cancelled).unwrap().is_none());
-            assert_eq!(mem.used_bytes(), ram_bytes);
+            assert_eq!(mem.used_bytes(), retained_bytes);
 
             cursor.seek(&target_keys[0]).unwrap();
             assert_eq!(drain(&mut cursor), expected);
-            assert_eq!(mem.used_bytes(), ram_bytes);
+            assert_eq!(mem.used_bytes(), retained_bytes);
 
             cursor.seek(&target_keys[1]).unwrap();
             assert_eq!(drain(&mut cursor), expected[2..]);
-            assert_eq!(mem.used_bytes(), ram_bytes);
+            assert_eq!(mem.used_bytes(), retained_bytes);
 
             drop(cursor);
             assert_eq!(mem.used_bytes(), 0);

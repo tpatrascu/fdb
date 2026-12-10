@@ -274,11 +274,7 @@ impl MemoryReservation {
     /// Returns [`Error::MemoryLimitExceeded`] without modifying the reservation if adding `delta`
     /// would exceed `mgr.limit_bytes()`.
     pub fn try_grow(&mut self, delta: usize) -> Result<MemoryPressure> {
-        let allocation = self.mgr.try_alloc(delta);
-        if allocation.is_err() && std::env::var_os("FDB_SPILL_ADMISSION_TRACE").is_some() {
-            eprintln!("spill admission {} delta={delta}: {:?}", self.label, allocation);
-        }
-        let pressure = allocation?;
+        let pressure = self.mgr.try_alloc(delta)?;
         self.reserved = self.reserved.saturating_add(delta);
         if let Some(acct) = &self.query_account {
             acct.add(delta);
