@@ -1,4 +1,9 @@
-//! Guards `docs/*.md` against identifiers that no longer exist anywhere in `src/`.
+//! Guards the repository's Markdown against identifiers that no longer exist anywhere in `src/`.
+//!
+//! Scope is `docs/*.md` plus the repo-root `README.md` and `AGENTS.md`. The root files matter as
+//! much as `docs/`: they are the first thing a reader sees, and when this gate covered `docs/`
+//! alone the README went on naming a deleted differencing API long after every other mention had
+//! been fixed, because nothing checked it.
 //!
 //! Phase 4A removed the weighted-storage API: a PAX leaf no longer carries a Z-set weight
 //! column, and Z-set weights travel out of band in the logical CDC log instead. The docs went
@@ -7,7 +12,7 @@
 //! CI configuration, so the gate has to run as part of the test suite.
 //!
 //! To extend it: add a `(identifier, why_it_is_forbidden)` pair to `FORBIDDEN_IDENTIFIERS` when
-//! a name disappears from `src/`, then fix every `docs/*.md` site the failure message names.
+//! a name disappears from `src/`, then fix every site the failure message names.
 //! Entries match as plain substrings, so use the exact spelling the code used. Remove an entry
 //! only when the identifier is genuinely reintroduced into `src/`.
 
@@ -45,9 +50,13 @@ const FORBIDDEN_IDENTIFIERS: &[(&str, &str)] = &[
     ),
 ];
 
+/// Repo-root Markdown files that are part of the gate alongside `docs/*.md`.
+const ROOT_MARKDOWN_FILES: &[&str] = &["README.md", "AGENTS.md"];
+
 #[test]
 fn docs_do_not_mention_identifiers_removed_from_src() {
-    let docs_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let docs_dir = root.join("docs");
     let entries = fs::read_dir(&docs_dir)
         .unwrap_or_else(|err| panic!("cannot read {}: {err}", docs_dir.display()));
 
@@ -69,22 +78,33 @@ fn docs_do_not_mention_identifiers_removed_from_src() {
         docs_dir.display()
     );
 
+    // Named explicitly rather than globbed, so deleting or renaming one of them fails the gate
+    // instead of silently shrinking its scope.
+    for name in ROOT_MARKDOWN_FILES {
+        let path = root.join(name);
+        assert!(
+            path.is_file(),
+            "{} is part of this gate but is missing",
+            path.display()
+        );
+        markdown_files.push(path);
+    }
+
     let mut violations = Vec::new();
     for path in &markdown_files {
-        let file_name = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("<non-utf8 name>")
-            .to_string();
+        let label = path
+            .strip_prefix(root)
+            .unwrap_or(path)
+            .to_str()
+            .unwrap_or("<non-utf8 path>")
+            .replace('\\', "/");
         let text = fs::read_to_string(path)
             .unwrap_or_else(|err| panic!("cannot read {}: {err}", path.display()));
         for (index, line) in text.lines().enumerate() {
             for (identifier, reason) in FORBIDDEN_IDENTIFIERS {
                 if line.contains(identifier) {
                     let line_number = index + 1;
-                    violations.push(format!(
-                        "docs/{file_name}:{line_number}: `{identifier}` -- {reason}"
-                    ));
+                    violations.push(format!("{label}:{line_number}: `{identifier}` -- {reason}"));
                 }
             }
         }

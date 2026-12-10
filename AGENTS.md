@@ -2,9 +2,11 @@
 
 ## Project Structure
 
-`fdb` is a Rust 2024 storage engine. `src/lib.rs` exposes the library API, and `src/db.rs` coordinates databases and transactions. `src/page/`, `src/storage/`, and `src/btree/` implement the PAX page layout, disk and buffer pool, and clustered index. Transaction visibility lives in `src/mvcc/`, logging and recovery in `src/wal/`, Arrow scans in `src/exec/`, incremental views in `src/dbsp/`, and the synchronous SQL engine in `src/sql/`.
+`fdb` is a Rust 2024 storage engine. `src/lib.rs` exposes the library API, and `src/db.rs` coordinates databases and transactions. `src/page/`, `src/storage/`, and `src/btree/` implement the PAX page layout, disk and buffer pool, and clustered index, with secondary indexes in `src/index/`. Transaction visibility lives in `src/mvcc/`, logging and recovery in `src/wal/`, and the logical Z-set CDC log in `src/cdc/`. Arrow scans are in `src/exec/`, the morsel-driven pipeline operators in `src/exec/pipeline/`, the out-of-core spill layer in `src/exec/spill/`, and incremental views in `src/dbsp/`. The synchronous SQL engine is in `src/sql/`, with its logical IR in `src/sql/ir/` and the cost-based optimizer in `src/sql/opt/`.
 
-Integration tests live in `tests/`. The `pax-inspect`, `pax-bench`, and `fdb-sql` binaries are in `src/bin/`. See `docs/ARCHITECTURE.md` for design context, `docs/SQL.md` for the SQL engine and CLI reference, and `docs/STORAGE_FORMAT.md` before changing persisted page or WAL layouts.
+Integration tests live in `tests/`. The `pax-inspect`, `pax-bench`, and `fdb-sql` binaries are in `src/bin/`. See `docs/ARCHITECTURE.md` for design context, `docs/SQL.md` for the SQL engine and CLI reference, `docs/CDC.md` for the logical Z-set CDC log, and `docs/STORAGE_FORMAT.md` before changing persisted page, WAL, or CDC layouts.
+
+`tests/docs_tests.rs` gates `README.md`, `AGENTS.md`, and `docs/*.md` against identifiers that have been deleted from `src/`. When you remove a public name, add it to `FORBIDDEN_IDENTIFIERS` there and fix the prose the failure names.
 
 ## Build and Development Commands
 

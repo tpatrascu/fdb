@@ -1,6 +1,6 @@
 # DBSP Z-Sets & Incremental View Maintenance in `fdb`
 
-`fdb` integrates **DBSP (Database Stream Processor)** Z-sets ([Budiu et al., VLDB 2023](https://www.vldb.org/pvldb/vol16/p1601-budiu.pdf)) natively into the storage format, MVCC engine, Apache Arrow execution layer, and transaction commit path.
+`fdb` integrates **DBSP (Database Stream Processor)** Z-sets ([Budiu et al., VLDB 2023](https://www.vldb.org/pvldb/vol16/p1601-budiu.pdf)) natively into the WAL, the transaction commit path, the logical Z-set CDC log, and the Apache Arrow execution layer. Base-table storage itself stays purely relational: PAX leaves carry no Z-set weight column, and multiplicities exist only in the delta stream (see [§2](#2-three-layer-architecture--logical-z-set-cdc-integration)).
 
 Instead of bolting on an external CDC pipeline, **every table in `fdb` is naturally a stream of Z-set deltas**, enabling $O(|\Delta|)$ incremental maintenance of filters, projections, distinct sets, group-by aggregations, and multi-table equi-joins directly inside the database.
 
@@ -83,11 +83,11 @@ Handles inserts, updates, and deletions on **both** tables (including within the
 
 ### Retraction-Safe Incremental Group-By (`IncrementalGroupBy`)
 Maintains per-group state `BTreeMap<RowTuple, GroupEntry>` and touches only group keys present in $\Delta$:
-- **`Count`**: Linear sum of weights ($\sum w$).
+- **`Count`**: Linear sum of weights ($\sum w$). **`CountNonNull`** does the same over non-null values only.
 - **`SumI64` / `SumF64`**: Linear weighted sum ($\sum v \cdot w$).
 - **`AvgF64`**: Linearly lifted pair $(\sum v \cdot w, \sum_{\text{non-null}} w)$.
 - **`Min` / `Max`**: Maintains a per-group ordered multiset (`BTreeMap<OrdValue, Weight>`). Deleting the current minimum or maximum cleanly exposes the next live value in $O(\log |G_k|)$ without rescanning the table!
-- **Group Vanishing**: When a group's `total_weight` drops to `0`, the group is pruned and a `-1` retraction is emitted for its old aggregate row.
+- **Group Vanishing**: A group is retained only while its `total_weight` (an `i128` accumulator, so no sequence of `i64` deltas can overflow it) stays positive. Once it is no longer positive the group is pruned and a `-1` retraction is emitted for its old aggregate row.
 
 ---
 
@@ -148,4 +148,12 @@ SELECT * FROM active_dept_stats ORDER BY total DESC;
 DROP MATERIALIZED VIEW active_dept_stats;
 ```
 
-Supported SQL materialized view forms map 1-to-1 onto `DistinctView` (`SELECT DISTINCT ...`), `GroupByView` (`SELECT <group_cols>, <agg> ... GROUP BY ...`), and `JoinView` (`SELECT * FROM t1 JOIN t2 ON t1.k = t2.k`). Any view registered either via SQL or via `Database::register_*_view` is immediately queryable via `SELECT * FROM <view_name>` and listed by `SHOW TABLES`.
+Supported SQL materialized view forms map 1-to-1 onto `DistinctView` (`SELECT DISTINCT ...`), `GroupByView` (`SELECT <group_cols>, <agg> ... GROUP BY ...`), and `JoinView` (`SELECT * FROM t1 JOIN t2 ON t1.k = t2.k`). Any view registered either via SQL or via `Database::register_*_view` is immediately queryable via `SELECT * FROM <view_name>` and listed by `SHOW TABLES`. Views are maintained in memory and are not restored by reopening the database.
+
+---
+
+## Related Documentation
+- [CDC.md](CDC.md) — The logical Z-set CDC log that carries these deltas: commit path, durable slots and readers, gap-free bootstrap, retention, and configuration.
+- [SQL.md](SQL.md) — `CREATE MATERIALIZED VIEW` syntax, supported shapes, and the SQL engine around them.
+- [STORAGE_FORMAT.md](STORAGE_FORMAT.md) — `.clog` segment, frame and manifest byte layouts (§8).
+- [ARCHITECTURE.md](ARCHITECTURE.md) — Where the CDC log and the DBSP layer sit in the layered design.

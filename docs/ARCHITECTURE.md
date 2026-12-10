@@ -1,11 +1,12 @@
 # `fdb` System Architecture
 
-`fdb` is an OLTP/HTAP storage engine written in Rust that unifies four core ideas into a single cohesive storage layer:
+`fdb` is an OLTP/HTAP storage engine written in Rust that unifies five core ideas into a single cohesive storage layer:
 
 1. **Mutable PAX (Partition Attributes Across) leaf pages** inside a **`RowId`-clustered B+ tree** (configurable 16 KB / 32 KB default / 64 KB pages).
 2. **Apache Arrow `Buffer`-backed Copy-on-Write (CoW) buffer pool**, supporting short page latches, private Arrow projections, and in-place OLTP writes.
 3. **Append-only in-page MVCC** (`xmin`/`xmax` arrays + hint bitmaps) with Snapshot Isolation, First-Updater-Wins conflict detection, and vectorized visibility mask generation.
 4. **Native DBSP Z-sets & Incremental View Maintenance (IVM)** layered over purely relational storage: PAX leaves carry **no** Z-set weight column, and instead every committed transaction consolidates its mutations per table into logical Z-set deltas (signed `i64` weights) that are logged atomically with `TxnCommit`, appended to the `<db_dir>/cdc/` log in strict `commit_ts` order, and published to live `DistinctView`/`GroupByView`/`JoinView` instances during commit Stage 3.
+5. **A synchronous, bounded-memory vectorized query engine**: a logical `PlanGraph` IR and stratified cost-based optimizer feeding morsel-driven push pipelines, with every pipeline breaker able to spill to disk under a shared memory budget — no async runtime anywhere.
 
 ---
 
@@ -14,7 +15,7 @@
 ```mermaid
 flowchart TB
     subgraph SQLInterface["Layer 7 — Synchronous OLTP-First SQL Engine & REPL"]
-        SQL["SQL Engine (src/sql/)\nsqlparser -> Binder -> Planner (OLTP Fast Paths) -> Executor, Joins, DBSP Views"]
+        SQL["SQL Engine (src/sql/)\nsqlparser -> Binder (HIR) -> PlanGraph IR (src/sql/ir/)\n-> Stratified Optimizer (src/sql/opt/) -> OLTP Fast Path or PipelinePlan -> Executor"]
         REPL["fdb-sql Interactive CLI REPL & Script Runner (src/bin/fdb-sql.rs)"]
     end
 
@@ -25,13 +26,16 @@ flowchart TB
     end
 
     subgraph Execution["Layer 4–5 — Vectorized Arrow & DBSP Engines"]
-        EXEC["Arrow Vectorized Engine (src/exec/mod.rs)\nArrowPaxBatch, PaxRangeCursor, ColumnPredicate, arrow-select/arith/ord"]
+        EXEC["Arrow Vectorized Engine (src/exec/mod.rs)\nExecBatch, ArrowPaxBatch, PaxRangeCursor, ColumnPredicate, arrow-select/arith/ord"]
+        PIPE["Morsel-Driven Push Pipelines (src/exec/pipeline/)\nSource -> Op* -> Sink; scan, join, agg, sort, window, spool, scheduler"]
+        SPILL["Bounded Memory & Spill (src/exec/spill/)\nMemoryManager, SpillManager, .run/.spine, MergeCursor, radix partitioning"]
         DBSP["DBSP Z-Sets & IVM (src/dbsp/)\nZSet, IndexedZSet, ArrowZSetBatch, Distinct, Join, GroupBy, Views"]
     end
 
     subgraph StorageCore["Layer 2–4 — Transactional PAX B+ Tree Core"]
         MVCC["MVCC TxnManager (src/mvcc/txn.rs)\nSnapshots, Conflict Check, VisibilityMask, Vacuum & Hint-Stamp Plans"]
         BTREE["Clustered B+ Tree (src/btree/mod.rs)\nOptimistic Latch Coupling, Splits, Compaction, Vacuum, Page Reclamation"]
+        INDEX["Secondary B+ Trees (src/index/)\nOrder-preserving (cols then RowId) keys, MVCC recheck, own SMO protocol"]
         PAX["Arrow-Native Page Views (src/page/)\nPaxLeafRef/Mut, BTreeInternal, VarSlot (ByteView), Overflow, Meta/Catalog"]
     end
 
@@ -151,7 +155,7 @@ Only selected slots are used to read overflow chains. Active transaction snapsho
 
 `DbConfig::exec` holds the execution config. Its `cursor_chunk_leaves` defaults to 64 and `target_batch_size` defaults to 4,096 rows. The leaf chunk starts at up to four pages, then grows to the configured cap. Use `next_batch` for coalesced output or `next_leaf_batch` for per-leaf delivery. Eligible small SQL limits use per-leaf delivery to stop after filtering. View seeding shares the configured chunk bound and turns each visible per-leaf batch into an `ArrowZSetBatch` whose weights are all `+1` (`ArrowZSetBatch::from_unweighted`).
 
-`worker_threads` defaults to the available parallelism. Database open requires positive worker, batch, and chunk sizes. Execution config also defines the planned spill and Spine settings. The memory limit defaults to 512 MiB, the spill trigger ratio to 0.75, and the per-Spine budget to 32 MiB. A `spill_dir` of `None` specifies the database-local `tmp_spill` directory for future spill operators.
+`worker_threads` defaults to the available parallelism. Database open requires positive worker, batch, and chunk sizes. Execution config also defines the memory and spill budget: the memory limit defaults to 512 MiB, the spill trigger ratio to 0.75, and the per-Spine budget to 32 MiB. A `spill_dir` of `None` specifies the database-local `tmp_spill` directory. Spilling is live for every pipeline breaker — see [§9](#9-vectorized-execution-pipeline--out-of-core-spill); the per-Spine budget is reserved for durable DBSP spines.
 
 `Database::split_table_morsels` holds the checkpoint read gate through table lookup and planning. It partitions a half-open range into disjoint morsels and estimates row and leaf counts. For trees of height two or more, planning visits internal nodes without reading leaf pages. The storage lock order places the checkpoint gate before table index maintenance and uniqueness locks, then table and index structure locks, then page latches.
 
@@ -264,6 +268,20 @@ take a snapshot during the WAL sync.
 
 A writable handle holds an exclusive `fdb.lock` file lock for the database lifetime. Checkpointing holds a database-wide write gate while it flushes the WAL and data pages, captures transaction outcomes, and installs the checkpoint. With active transactions, the checkpoint is appended. Otherwise, a synced replacement WAL is renamed into place and the directory is synced before updating the data-file meta page.
 
+Checkpointing is interlocked with the logical CDC log, because `wal.log` is the only durable
+source for logical frames that `cdc/` has not yet absorbed:
+- The checkpoint flushes and fsyncs CDC segments and the manifest **before** truncating
+  `wal.log`, and records the resulting `cdc_flushed_commit_ts` in both the `Checkpoint` WAL
+  record and the meta page.
+- `Database::open` projects the committed logical tail of `wal.log` into `cdc/` after recovery,
+  so a crash between a commit's WAL sync and its segment append loses nothing.
+- While the CDC log is *retryably* degraded (an I/O-class failure left part of that tail
+  unprojected), the checkpoint takes the non-truncating branch: truncating would convert a
+  transient failure into a permanent gap in the stream. `wal.log` grows until a reopen heals it,
+  which is observable through `CdcStats::degraded_retryable`.
+
+See [`CDC.md`](CDC.md) for the full two-log atomicity argument.
+
 ---
 
 ## 7. Page Size Trade-Offs (Empirical `pax-bench` Findings)
@@ -299,8 +317,63 @@ See [SQL.md](SQL.md) for the complete SQL dialect reference, planner rules, libr
 
 ---
 
+## 9. Vectorized Execution Pipeline & Out-of-Core Spill
+
+Everything that is not an OLTP fast path executes as a **morsel-driven push pipeline**
+([`src/exec/pipeline/`](../src/exec/pipeline/)). A `PipelinePlan` is a graph of stages, each a
+`Source -> Op* -> Sink` chain over `ExecBatch` (the universal columnar unit: Arrow arrays plus an
+optional `Int64Array` of Z-set weights).
+
+- **Sources** ([`scan.rs`](../src/exec/pipeline/scan.rs)): `PaxMorselSource` claims disjoint
+  `RowId` morsels from `Database::split_table_morsels` (which walks internal nodes only, so
+  planning reads no leaves for trees of height ≥ 2), plus `IndexScanSource`, `ValuesSource`,
+  `ViewScanSource`, `ConcatSource` and `EmptySource`.
+- **Operators**: `FilterOp`, `ProjectOp`, `LimitOffsetOp`, `NegateOp`, and the probe sides of
+  hash, nested-loop and index-nested-loop joins.
+- **Sinks** (pipeline breakers): `HashJoinBuildSink`, `HashAggregateSink`, `DistinctSink`,
+  `SortSink`, `TopKSink`, `WindowSink`, `CteSpoolSink`, `ResultSink`.
+- **Scheduling** ([`scheduler.rs`](../src/exec/pipeline/scheduler.rs)): worker fan-out via
+  `std::thread::scope`, bounded by `ExecutionConfig::worker_threads`. Operators that cannot run
+  in parallel report so and the stage runs on a single coordinator thread. Results are delivered
+  lazily through `PipelineBatchIter` / `SqlBatchStream`, which honours a `CancelToken`.
+
+Because a `SELECT` without `ORDER BY` is served by parallel workers emitting batches in claim
+order, its row order is unspecified. DML scans are pinned to scan order instead, so
+`UPDATE`/`DELETE ... RETURNING` and `INSERT INTO t SELECT ...` are deterministic.
+
+### Bounded Memory & Spilling ([`src/exec/spill/`](../src/exec/spill/))
+
+A lock-free `MemoryManager` owned by `Database` tracks `used`/`peak` bytes against
+`memory_limit_bytes`, with a soft `spill_trigger_bytes = limit * spill_trigger_ratio`. Operators
+hold RAII `MemoryReservation` guards, so bytes are released on normal completion, error,
+cancellation, an early `LIMIT` stop, or a dropped stream alike.
+
+Growing a reservation returns one of three outcomes: proceed, **should spill**, or
+`Error::MemoryLimitExceeded` when even spilling cannot make room. On "should spill" an operator
+flushes its buffered state to disk, releases its reservation, and retries:
+
+- `SortSink` / `TopKSink` / `WindowSink` write sorted `.run` files and finish with a k-way merge;
+  an oversized window partition streams rather than materializing.
+- `HashAggregateSink` and `DistinctSink` partition by hash and consolidate partition-at-a-time —
+  `DistinctSink` in Z-set mode, summing weights and eliminating zeros.
+- `HashJoin` degrades to a **Grace hash join** with recursive re-partitioning and a chunked
+  fallback for skewed keys, emitting incrementally at one-partition memory cost.
+- `CteSpoolSink` backs a sealed spool with memory, spilled runs, or a lazy sorted merge.
+
+Spill files live in `<db_dir>/tmp_spill/` (or `ExecutionConfig::spill_dir`), are written without
+`fsync`, unlink themselves when their last reader drops, and any orphans from a crash are swept
+on the next `Database::open`. The `.run` format — a checksummed header, schema and sort
+descriptor, `ColumnarBlock` data blocks, a sparse block index with per-block min/max keys, and an
+optional blocked Bloom filter — is specified in
+[`STORAGE_FORMAT.md` §8.5](STORAGE_FORMAT.md#85-columnar-run-files-run--spine-fdbr-format-v1) and
+is shared with durable DBSP spine runs. `ExecutionStats` reports `peak_memory_bytes`,
+`bytes_spilled`, and `spill_files_created` per query.
+
+---
+
 ## Related Documentation
 - [SQL.md](SQL.md) — Synchronous OLTP-first SQL engine architecture, dialect reference, OLTP fast paths, SQL ↔ DBSP views, and `fdb-sql` CLI REPL guide.
 - [STORAGE_FORMAT.md](STORAGE_FORMAT.md) — Exact byte-level binary specification of all page types and WAL frames.
-- [DBSP_ZSETS.md](DBSP_ZSETS.md) — Mathematical & systems guide to DBSP Z-sets, the logical Z-set CDC log, and incremental views.
+- [CDC.md](CDC.md) — Logical Z-set CDC log: commit path, durable slots and readers, gap-free snapshot bootstrap, retention, and crash atomicity.
+- [DBSP_ZSETS.md](DBSP_ZSETS.md) — Mathematical & systems guide to DBSP Z-sets and incremental views.
 - [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md) — Full implementation plan, architectural decision records (ADRs), and roadmap.

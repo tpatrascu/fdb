@@ -17,11 +17,18 @@ Using `sqlparser` alone adds only a tiny pure-Rust dependency footprint while re
 
 ## 2. Compilation & Execution Pipeline
 
+A statement passes through four distinct stages: a semantic **binder** producing a typed HIR, a
+**lowering** pass producing the logical `PlanGraph` IR, a **stratified optimizer** rewriting that
+graph, and a **target lowering** pass producing either an OLTP fast path or a vectorized
+`PipelinePlan` for the morsel-driven executor.
+
 ```mermaid
 flowchart TB
     SQL["SQL String + Optional Positional Params ($1, $2, ...)"] --> PARSE["sqlparser 0.64 (PostgreSqlDialect)\nsrc/sql/binder.rs"]
-    PARSE --> BIND["Semantic Binder (src/sql/binder.rs)\nCatalog & view lookup, alias/scope resolution,\ntype inference, system column handling"]
-    BIND --> PLAN["Rule-Based Planner (src/sql/planner.rs)\nOLTP fast paths, projection & predicate pushdown,\nRowId range bounds, HashJoin vs NestedLoopJoin"]
+    PARSE --> BIND["Semantic Binder -> HIR (src/sql/binder.rs)\nCatalog & view lookup, alias/scope resolution,\ntype inference, system column handling"]
+    BIND --> IR["Logical IR Lowering (src/sql/ir/lower.rs)\nlower_query -> PlanGraph; subqueries become Apply nodes;\nvalidated by src/sql/ir/validate.rs"]
+    IR --> OPT["Stratified Optimizer (src/sql/opt/)\n1. simplify + decorrelate  2. fixed-point rewrites\n3. join ordering  4. access-path extraction"]
+    OPT --> PLAN["Target Lowering (src/sql/planner.rs)\nOLTP fast-path selection, else PipelinePlan construction"]
 
     PLAN -- "PreparedStatement\n(cached PhysicalPlan + schema stamps)" --> EXEC["Synchronous Executor (src/sql/executor.rs)\nAutocommit or explicit BEGIN..COMMIT"]
 
@@ -31,35 +38,47 @@ flowchart TB
         VI["ValuesInsert\n-> OwnedTransaction::insert()"]
     end
 
-    subgraph RelExec["Vectorized Scans & Relational Operators"]
-        SCAN["PaxScan\nStreaming leaf scan + projection +\nColumnPredicate + RowId range + LIMIT stop"]
-        JOIN["HashJoin / NestedLoopJoin (src/sql/join.rs)"]
-        AGG["HashAggregate / Distinct / Sort / LimitOffset"]
-        DML["ScanUpdate / ScanDelete / InsertSelect"]
+    subgraph Pipe["Morsel-Driven Vectorized Pipeline (src/exec/pipeline/)"]
+        SRC["SourceDesc: PaxScan / IndexScan / Values / ViewScan\nStreaming leaf scan + projection +\nColumnPredicate + RowId range + LIMIT stop"]
+        OPS["OpDesc: Filter / Project / LimitOffset /\nHashJoinProbe / NestedLoopJoinProbe / IndexNestedLoopJoin"]
+        SNK["SinkDesc: HashJoinBuild / NestedLoopJoinBuild /\nHashAggregate / Distinct / Sort / TopK / Window / CteSpool"]
+        SPILL["Bounded memory + spill (src/exec/spill/)\nMemoryManager, SpillManager, .run files, MergeCursor"]
+        SRC --> OPS --> SNK
+        SNK -.-> SPILL
     end
 
     subgraph DDLViews["DDL, Transactions & Live DBSP Views"]
         TXN["BEGIN / COMMIT / ROLLBACK"]
-        DDL["CREATE / ALTER / DROP TABLE\nSHOW TABLES / DESCRIBE / VACUUM / CHECKPOINT"]
+        DDL["CREATE / ALTER / DROP TABLE, CREATE / DROP INDEX\nSHOW TABLES / SHOW INDEXES / DESCRIBE / VACUUM / CHECKPOINT"]
         MV["CREATE / DROP MATERIALIZED VIEW (src/sql/views.rs)\n-> DistinctView / GroupByView / JoinView"]
     end
 
     EXEC --> FastPaths
-    EXEC --> RelExec
+    EXEC --> Pipe
     EXEC --> DDLViews
 ```
+
+`PhysicalPlan` ([`src/sql/planner.rs`](../src/sql/planner.rs)) holds the OLTP fast paths, the DDL
+and transaction-control statements, and a single catch-all `Query { plan: Box<PipelinePlan> }`.
+Relational operators are no longer `PhysicalPlan` variants: they are `SourceDesc` / `OpDesc` /
+`SinkDesc` descriptors in [`src/exec/pipeline/plan.rs`](../src/exec/pipeline/plan.rs), scheduled
+across worker threads by [`src/exec/pipeline/scheduler.rs`](../src/exec/pipeline/scheduler.rs).
 
 ### Module Breakdown
 
 | Module | Responsibility |
 | :--- | :--- |
-| [`src/sql/mod.rs`](../src/sql/mod.rs) | Public `SqlSession`, `SqlResult`, `PreparedStatement` validation, and ASCII table formatting (`format_ascii_table`) |
+| [`src/sql/mod.rs`](../src/sql/mod.rs) | Public `SqlSession`, `SqlResult`, `SqlBatchStream`, `CancelToken`, `PreparedStatement` validation, and ASCII table formatting (`format_ascii_table`) |
 | [`src/sql/types.rs`](../src/sql/types.rs) | SQL type mapping, identifier normalization, numeric promotion, runtime coercions, pure-Rust ISO-8601 `TIMESTAMP` parsing/formatting, and batch-level Arrow `RecordBatch` extraction |
-| [`src/sql/expr.rs`](../src/sql/expr.rs) | Typed `BoundExpr`, strict SQL 3-valued NULL evaluator, scalar functions, linear-time `LIKE`/`ILIKE` matcher, and `ColumnPredicate` pushdown translator |
-| [`src/sql/binder.rs`](../src/sql/binder.rs) | `sqlparser` front-end, semicolon splitter (`parse_sql_statements`), multi-table `Scope` resolution, aggregate/`HAVING`/`ORDER BY`/`RETURNING` binding |
-| [`src/sql/planner.rs`](../src/sql/planner.rs) | OLTP fast-path selection, minimal projection, `RowId` range extraction, join predicate pushdown, and tree-formatted `EXPLAIN` |
-| [`src/sql/executor.rs`](../src/sql/executor.rs) | Synchronous execution over `OwnedTransaction`, Halloween-safe `UPDATE`/`DELETE`, `HashAggregate`, `Distinct`, `Sort`, `LimitOffset` |
-| [`src/sql/join.rs`](../src/sql/join.rs) | Build-right `HashJoin` (with numeric key promotion and NULL-key exclusion) and `NestedLoopJoin` (`INNER`, `LEFT`, `CROSS`) |
+| [`src/sql/expr.rs`](../src/sql/expr.rs), [`src/sql/expr/like.rs`](../src/sql/expr/like.rs) | Typed `BoundExpr`, strict SQL 3-valued NULL evaluator, scalar functions, linear-time `LIKE`/`ILIKE` matcher, and `ColumnPredicate` pushdown translator |
+| [`src/sql/binder.rs`](../src/sql/binder.rs) | `sqlparser` front-end, semicolon splitter (`parse_sql_statements`), multi-table `Scope` resolution, aggregate/window/`HAVING`/`ORDER BY`/`RETURNING` binding, CTE and subquery binding |
+| [`src/sql/ir/`](../src/sql/ir/) | Logical `PlanGraph` IR (`mod.rs`), HIR -> IR lowering including `Apply` construction for correlated subqueries (`lower.rs`), and structural/type validation (`validate.rs`) |
+| [`src/sql/opt/`](../src/sql/opt/) | Stratified optimizer: `decorrelate.rs`, `rewrite.rs`, `join_order.rs`, `access_path.rs`, and `stats.rs` (`TableStatsProvider`) — see [§4](#4-optimizer-oltp-fast-paths-pushdown--prepared-statements) |
+| [`src/sql/planner.rs`](../src/sql/planner.rs) | OLTP fast-path selection, `PipelinePlan` construction, minimal projection, `RowId` range extraction, and tree-formatted `EXPLAIN` / `EXPLAIN LOGICAL` |
+| [`src/sql/executor.rs`](../src/sql/executor.rs) | Synchronous execution over `OwnedTransaction`, Halloween-safe `UPDATE`/`DELETE`, streaming and cancellable result delivery |
+| [`src/exec/pipeline/`](../src/exec/pipeline/) | Push-based `Source -> Op* -> Sink` operators (`scan.rs`, `join.rs`, `agg.rs`, `sort.rs`, `window.rs`, `spool.rs`) and the worker scheduler (`scheduler.rs`) |
+| [`src/exec/vec_expr.rs`](../src/exec/vec_expr.rs) | Vectorized expression evaluation over `ExecBatch` columns |
+| [`src/exec/spill/`](../src/exec/spill/) | `MemoryManager` reservations, `SpillManager`, `.run`/`.spine` sorted runs, k-way `MergeCursor`, radix hash partitioning |
 | [`src/sql/views.rs`](../src/sql/views.rs) | Compiles `CREATE MATERIALIZED VIEW` into live DBSP views and exposes registered views as queryable SQL relations |
 | [`src/bin/fdb-sql.rs`](../src/bin/fdb-sql.rs) | Interactive CLI REPL and `-c` / stdin script runner |
 
@@ -102,7 +121,12 @@ flowchart TB
 - `SHOW TABLES` — lists all base tables and live DBSP materialized views.
 - `SHOW INDEXES [ON <table>]` — lists secondary, `UNIQUE`, and `PRIMARY KEY` indexes.
 - `DESCRIBE <table_or_view>` — lists column names, data types, nullability, and defaults.
-- `EXPLAIN <statement>` — prints the physical execution plan tree.
+- `EXPLAIN <statement>` — prints the physical execution plan tree (OLTP fast path, or the vectorized pipeline shape).
+- `EXPLAIN LOGICAL <statement>` — prints the optimized logical `PlanGraph` IR instead, i.e. the
+  plan after decorrelation, rewrites, join ordering and access-path selection but before target
+  lowering. `EXPLAIN` modifiers that `fdb` cannot honour (`ANALYZE`, `VERBOSE`, `QUERY PLAN`,
+  `ESTIMATE`, `FORMAT ...`, and the parenthesized option list) are rejected at bind time rather
+  than accepted and ignored.
 - `VACUUM [table]` — reclaims dead MVCC versions below `oldest_active_read_ts()`, compacts fragmented PAX leaves, and prunes dead secondary index entries.
 - `CHECKPOINT` — flushes dirty frames, writes a durable WAL checkpoint, and truncates the WAL when idle.
 
@@ -118,7 +142,12 @@ flowchart TB
 - **Row order:** a `SELECT` without `ORDER BY` has unspecified row order, since parallel morsel workers emit batches in claim order. DML scans are pinned to scan order, so `UPDATE`/`DELETE ... RETURNING` rows follow `RowId` order and `INSERT INTO t SELECT ...` assigns `RowId`s in source-query order, identically on every run.
 
 ### 3.5 Queries, Expressions, Joins & Aggregates
-- **Clauses:** `SELECT [DISTINCT]`, `FROM`, `INNER JOIN`, `LEFT [OUTER] JOIN`, `CROSS JOIN` (and comma joins), `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY ... [ASC | DESC] [NULLS FIRST | NULLS LAST]` (supporting output aliases and 1-based ordinals; PostgreSQL defaults `ASC → NULLS LAST`, `DESC → NULLS FIRST`), `LIMIT`, `OFFSET`.
+- **Clauses:** `WITH` (non-recursive CTEs), `SELECT [DISTINCT]`, `FROM`, `INNER JOIN`, `LEFT [OUTER] JOIN`, `CROSS JOIN` (and comma joins), `WHERE`, `GROUP BY`, `HAVING`, `WINDOW` functions via `OVER`, `ORDER BY ... [ASC | DESC] [NULLS FIRST | NULLS LAST]` (supporting output aliases and 1-based ordinals; PostgreSQL defaults `ASC → NULLS LAST`, `DESC → NULLS FIRST`), `LIMIT`, `OFFSET`.
+- **Common table expressions:** `WITH name [(cols)] AS (SELECT ...) [, ...] SELECT ...`. A CTE referenced more than once is materialized once into a spool and replayed. `WITH RECURSIVE` is **not** supported and is rejected at bind time rather than silently treated as non-recursive.
+- **Derived tables:** `FROM (SELECT ...) [AS] alias [(cols)]`.
+- **Subqueries:** scalar subqueries (`SELECT (SELECT ...)`, including correlated ones), `[NOT] EXISTS (SELECT ...)`, and `expr [NOT] IN (SELECT ...)`. Correlated subqueries are lowered to `Apply` nodes and then **decorrelated** into semi / anti / mark / single joins by the optimizer, so they execute as set-oriented joins rather than per-row re-execution.
+- **Set operations:** `UNION`, `UNION ALL`, `INTERSECT`, `EXCEPT` (and the `MINUS` alias), with column-count and type compatibility checked at bind time.
+- **Window functions:** `RANK()`, `DENSE_RANK()`, `ROW_NUMBER()`, `LAG(expr[, offset[, default]])`, `LEAD(...)`, `FIRST_VALUE`, `LAST_VALUE`, and the aggregate windows `COUNT(*)`, `COUNT`, `SUM`, `AVG`, `MIN`, `MAX` — each as `f(...) OVER ([PARTITION BY ...] [ORDER BY ...] [ROWS | RANGE BETWEEN ... AND ...])`. Windows may be computed over post-aggregate expressions (e.g. `RANK() OVER (ORDER BY SUM(amount) DESC)`).
 - **Aggregates:** `COUNT(*)`, `COUNT(expr)`, `COUNT(DISTINCT expr)`, `SUM`, `AVG`, `MIN`, `MAX`, plus compound expressions over aggregates and group keys (e.g., `SUM(amount) * 2`, `HAVING COUNT(*) >= 2`). Ungrouped aggregates over an empty table return 1 row (`COUNT(*) = 0`, others `NULL`); grouped aggregates over an empty table return 0 rows.
 - **Expressions & 3-Valued NULL Logic:**
   - Arithmetic (`+`, `-`, `*`, `/`, `%`, unary `-`/`+`) with checked integer overflow and division-by-zero errors.
@@ -129,9 +158,27 @@ flowchart TB
 
 ---
 
-## 4. OLTP Fast Paths, Pushdown & Prepared Statements
+## 4. Optimizer, OLTP Fast Paths, Pushdown & Prepared Statements
 
-The physical planner ([`src/sql/planner.rs`](../src/sql/planner.rs)) automatically applies OLTP and PAX optimizations visible via `EXPLAIN`:
+### Stratified Optimizer ([`src/sql/opt/`](../src/sql/opt/))
+
+The optimizer rewrites the logical `PlanGraph` in four ordered phases, each a fixed point or a
+single pass over the graph, with no phase re-entering an earlier one:
+
+| Phase | Module | What it does |
+| :--- | :--- | :--- |
+| 1. Simplify & decorrelate | [`decorrelate.rs`](../src/sql/opt/decorrelate.rs) | Constant folding and expression simplification, then Neumann/Kemper-style `Apply` removal: correlated subqueries become semi / anti / mark / single joins. Available on its own via `decorrelate_only` for `EXPLAIN LOGICAL` and tests. |
+| 2. Fixed-point rewrites | [`rewrite.rs`](../src/sql/opt/rewrite.rs) | CNF-normalized predicate pushdown, column (`ColId`) pruning, and redundant-operator elimination, iterated to a fixed point. |
+| 3. Join ordering | [`join_order.rs`](../src/sql/opt/join_order.rs) | Exact **DPccp** enumeration over connected subgraph bitmasks for up to 10 relations, greedy fallback beyond that, plus build-side orientation for hash joins. |
+| 4. Access-path extraction | [`access_path.rs`](../src/sql/opt/access_path.rs) | Turns residual predicates into `_row_id` range bounds and secondary-index access paths. |
+
+Cardinality and selectivity estimates come from [`stats.rs`](../src/sql/opt/stats.rs)
+(`TableStatsProvider`); `OptimizeConfig` gates the individual phases.
+
+### Target Lowering & Fast Paths
+
+Target lowering ([`src/sql/planner.rs`](../src/sql/planner.rs)) then picks an OLTP fast path or
+builds a `PipelinePlan`. The resulting access paths are visible via `EXPLAIN`:
 
 | Pattern | Physical Operator | Execution Behavior |
 | :--- | :--- | :--- |
@@ -144,6 +191,17 @@ The physical planner ([`src/sql/planner.rs`](../src/sql/planner.rs)) automatical
 | Indexed equi-joins | `IndexNestedLoopJoin` | Probes right-side secondary B+ tree index per outer row (selected for full `PRIMARY KEY`/`UNIQUE` key lookups or selective outer inputs), fetching minimal projected right columns + MVCC recheck |
 | Equi-joins (`ON a.k = b.k`) | `HashJoin` | Build-right hash join with numeric type promotion across mismatched integer key types (e.g., `INT64` = `UINT64` `_row_id`) and single-table `WHERE` pushdown to children |
 | Non-equi / `CROSS` joins | `NestedLoopJoin` | Full 3-valued `ON` evaluation with `LEFT JOIN` NULL-padding |
+
+### Bounded Memory & Spilling
+
+Every pipeline breaker (sort, top-k, hash aggregate, distinct, window, hash join build, CTE
+spool) runs under a memory reservation from the shared `MemoryManager`. `ExecutionConfig`
+governs the budget: `memory_limit_bytes` (default 512 MiB) is the hard ceiling,
+`spill_trigger_ratio` (default `0.75`) is the fraction at which an operator starts flushing
+buffered state to disk, and `spill_dir` (default `<db_dir>/tmp_spill`) is where `.run` files
+land. Exceeding the hard limit with nothing left to spill raises `Error::MemoryLimitExceeded`
+rather than growing without bound. See [`docs/ARCHITECTURE.md`](ARCHITECTURE.md) for the spill
+file format and merge strategy.
 
 ### Prepared Statements (`SqlSession::prepare`)
 `prepare()` parses, binds, and plans once, storing a `(TableId, schema_version)` stamp for every referenced base table, `(IndexId, TableId)` stamps for every referenced secondary index (`IndexScan`, `IndexNestedLoopJoin`, `ON CONFLICT`), and a registration identity for every referenced materialized view.
@@ -191,7 +249,16 @@ Each `SqlSession` holds an `Arc<Database>` and `active_txn: Option<OwnedTransact
    SELECT * FROM emp JOIN dept_info ON emp.dept = dept_info.dept;
    ```
 
-Subsequent committed SQL `INSERT`, `UPDATE`, and `DELETE` statements automatically dispatch `ArrowZSetBatch` deltas to all dependent views in commit-timestamp order (rolled-back transactions never mutate views). Views can be queried directly like read-only tables (`SELECT * FROM dept_stats ORDER BY payroll DESC`), inspected with `SHOW TABLES` / `DESCRIBE`, and removed with `DROP MATERIALIZED VIEW [IF EXISTS] name`.
+Subsequent committed SQL `INSERT`, `UPDATE`, and `DELETE` statements automatically dispatch `ArrowZSetBatch` deltas to all dependent views in commit-timestamp order (rolled-back transactions never mutate views). Those deltas are exactly the consolidated Z-set deltas that commit publishes to the logical CDC log — see [`docs/CDC.md`](CDC.md) — so a view and an external consumer observe the same stream in the same order. Views can be queried directly like read-only tables (`SELECT * FROM dept_stats ORDER BY payroll DESC`), inspected with `SHOW TABLES` / `DESCRIBE`, and removed with `DROP MATERIALIZED VIEW [IF EXISTS] name`.
+
+**Views are in-memory, not durable.** Registering a view seeds it by scanning the source table
+at the current `commit_ts`, and every subsequent commit maintains it inline during Stage 3
+publication — so a view is always read-your-writes consistent, but it does not survive a reopen
+and must be recreated. The catalog format reserves a `ViewCatalogEntry` record (`view_id`, name,
+`sql_definition`, `refresh_mode`, `source_table_ids`, `created_at_commit_ts`) and the
+`refresh_mode` field already encodes `Sync` and `Async`, but nothing writes those entries yet and
+no code acts on `Async`: there is no background refresh worker and no `REFRESH` statement. Treat
+both as on-disk format headroom, not usable features.
 
 The view's output columns are fixed at creation. Adding columns to a source table keeps existing view bindings and applies subsequent changes using the view's original columns.
 
@@ -248,11 +315,11 @@ cargo run --locked --bin fdb-sql -- /tmp/my_fdb < schema_and_seed.sql
 ### REPL Prompts & Dot-Commands
 - **Prompts:** `fdb> ` (autocommit), `fdb*> ` (inside `BEGIN` transaction), `...> ` (multi-line SQL continuation until `;`).
 - **Dot-commands:**
-  - `.help` — display help and supported SQL summary
+  - `.help` / `.h` — display help and supported SQL summary
   - `.tables` — list tables and live DBSP materialized views
   - `.indexes [table]` — list secondary, `UNIQUE`, and `PRIMARY KEY` indexes
   - `.schema [name]` — describe a specific table/view or all tables/views
   - `.stats` — show page size, allocated pages, commit timestamp, LSN, and buffer pool metrics (`hits`, `misses`, `inplace_mutations`, `cow_clones`, `evictions`)
   - `.timing` — toggle per-statement execution timing (`µs` / `ms`)
   - `.checkpoint` — run `CHECKPOINT`
-  - `.quit` / `.exit` — exit cleanly (automatically aborting any uncommitted transaction)
+  - `.quit` / `.exit` / `.q` — exit cleanly (automatically aborting any uncommitted transaction)

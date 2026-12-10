@@ -1,6 +1,13 @@
 //! `fdb`: OLTP/HTAP storage engine with Arrow-native mutable PAX pages inside a
 //! `RowId`-clustered B+ tree, CoW Apache Arrow buffer pool, append-only in-page MVCC,
-//! WAL + checkpoint recovery, and native DBSP Z-sets & incremental materialized views.
+//! secondary B+ tree indexes, group-commit WAL + checkpoint recovery, a logical Z-set CDC
+//! log feeding DBSP incremental materialized views, and a synchronous SQL engine with a
+//! cost-based optimizer and a bounded-memory vectorized executor.
+//!
+//! Base-table storage is purely relational: PAX leaves carry no Z-set weight column. Each
+//! commit consolidates its mutations into logical Z-set deltas that are logged with
+//! `TxnCommit` and appended to `<db_dir>/cdc/`, where DBSP views and external consumers
+//! read them through [`CdcReader`] and durable slots.
 
 pub mod btree;
 pub mod cdc;

@@ -6,6 +6,25 @@ Every page is located at byte offset `page_id * page_size`.
 
 ---
 
+## 0. Database Directory Layout
+
+A database is a directory. `Database::open` creates or opens `fdb.lock`, `data.pax`,
+`wal.log` and (when CDC is enabled) `cdc/`; `tmp_spill/` is created lazily, the first time a
+query spills. Nothing else belongs in the directory:
+
+| Entry | Purpose | Spec |
+| :-- | :-- | :-- |
+| `fdb.lock` | Advisory exclusive open lock. Acquired first; a second process opening the same directory fails rather than corrupting it. Holds no payload. | — |
+| `data.pax` | The paged heap: meta page, catalog page, PAX leaves, B+ tree internals, overflow pages, and secondary index pages. | [§1](#1-common-page-header-32-bytes-offset-032)–[§6](#6-secondary-index-b-tree-pages-pagetypeindexinternal--6-pagetypeindexleaf--7) |
+| `wal.log` | Write-ahead log; the source of truth for both page state and logical deltas. Truncated by checkpoints. | [§7](#7-write-ahead-log-wallog-framing) |
+| `cdc/` | Logical Z-set CDC log: `seg_*.clog` segments plus `manifest.current`. Present whenever `cdc.enabled` (the default). | [§8](#8-logical-z-set-cdc-log-db_dircdc) |
+| `tmp_spill/` | Ephemeral query spill files (`q_<query_id>_<seq>.run`), unlinked on drop and swept on open. Never needed for recovery; safe to delete while the database is closed. Relocatable via `exec.spill_dir`. | [§8.5](#85-columnar-run-files-run--spine-fdbr-format-v1) |
+
+Only `data.pax`, `wal.log` and `cdc/` carry durable state. See
+[`docs/CDC.md`](CDC.md) for how `wal.log` and `cdc/` stay mutually consistent.
+
+---
+
 ## 1. Common Page Header (32 bytes, offset `0..32`)
 
 | Offset | Size | Field            | Description |
@@ -57,7 +76,8 @@ Starts immediately after the 32-byte common header (offset `32`):
   1. `table_count: u32`, followed by `TableCatalogEntry` records (`TableSchema`, `root_page_id: u32`, `next_row_id: u64`, `avg_varlen_budget: u32`)
   2. `index_count: u32`, followed by `IndexCatalogEntry` records (`IndexDef`, `root_page_id: u32`)
   3. `view_count: u32`, followed by `ViewCatalogEntry` records (`view_id: u32`, `name_len: u32` + `name` UTF-8 bytes, `sql_definition_len: u32` + `sql_definition` UTF-8 bytes, `refresh_mode: u8` [`0 = Sync`, `1 = Async`], `source_table_count: u32` followed by that many `table_id: u32`, `created_at_commit_ts: u64`)
-     - `created_at_commit_ts` is the `commit_ts` at which the view was **created**; it is not a refresh or checkpoint watermark. View progress is tracked in `cdc/manifest.current` (see [§8.2](#82-manifest-cdcmanifestcurrent)), not here.
+     - `created_at_commit_ts` is the `commit_ts` at which the view was **created**; it is not a refresh or checkpoint watermark.
+     - This record is **reserved format headroom**: materialized views are currently maintained in memory only, nothing writes a `ViewCatalogEntry`, and `refresh_mode = Async` has no behaviour attached. A Format v1 catalog therefore encodes `view_count = 0` in practice, and a reader must still handle a non-zero count.
      - `source_table_count` is bounded against the bytes remaining before anything is reserved for it, so a corrupt count reports `Error::InvalidSchema` instead of attempting a huge allocation.
 
 ---
