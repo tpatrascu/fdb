@@ -2,11 +2,13 @@
 
 `fdb` is an OLTP/HTAP storage engine written in Rust that unifies five core ideas into a single cohesive storage layer:
 
-1. **Mutable PAX (Partition Attributes Across) leaf pages** inside a **`RowId`-clustered B+ tree** (configurable 16 KB / 32 KB default / 64 KB pages).
+1. **Mutable PAX (Partition Attributes Across) leaf pages** inside a **`RowId`-clustered B+ tree** (configurable 8 KB / 16 KB / 32 KB default / 64 KB pages).
 2. **Apache Arrow `Buffer`-backed Copy-on-Write (CoW) buffer pool**, supporting short page latches, private Arrow projections, and in-place OLTP writes.
 3. **Append-only in-page MVCC** (`xmin`/`xmax` arrays + hint bitmaps) with Snapshot Isolation, First-Updater-Wins conflict detection, and vectorized visibility mask generation.
 4. **Native DBSP Z-sets & Incremental View Maintenance (IVM)** layered over purely relational storage: PAX leaves carry **no** Z-set weight column, and instead every committed transaction consolidates its mutations per table into logical Z-set deltas (signed `i64` weights) that are logged atomically with `TxnCommit`, appended to the `<db_dir>/cdc/` log in strict `commit_ts` order, and published to live `DistinctView`/`GroupByView`/`JoinView` instances during commit Stage 3.
 5. **A synchronous, bounded-memory vectorized query engine**: a logical `PlanGraph` IR and stratified cost-based optimizer feeding morsel-driven push pipelines, with every pipeline breaker able to spill to disk under a shared memory budget — no async runtime anywhere.
+
+This document is the high-level architectural map across all seven layers. For subsystem deep dives, see [TRANSACTIONS.md](TRANSACTIONS.md), [INDEXES.md](INDEXES.md), [SQL_INTERNALS.md](SQL_INTERNALS.md), [EXECUTION.md](EXECUTION.md), [CDC.md](CDC.md), [DBSP_ZSETS.md](DBSP_ZSETS.md), and [STORAGE_FORMAT.md](STORAGE_FORMAT.md).
 
 ---
 
@@ -28,7 +30,7 @@ flowchart TB
     subgraph Execution["Layer 4–5 — Vectorized Arrow & DBSP Engines"]
         EXEC["Arrow Vectorized Engine (src/exec/mod.rs)\nExecBatch, ArrowPaxBatch, PaxRangeCursor, ColumnPredicate, arrow-select/arith/ord"]
         PIPE["Morsel-Driven Push Pipelines (src/exec/pipeline/)\nSource -> Op* -> Sink; scan, join, agg, sort, window, spool, scheduler"]
-        SPILL["Bounded Memory & Spill (src/exec/spill/)\nMemoryManager, SpillManager, .run/.spine, MergeCursor, radix partitioning"]
+        SPILL["Bounded Memory & Spill (src/exec/spill/)\nMemoryManager, SpillManager, .run files, MergeCursor, radix partitioning"]
         DBSP["DBSP Z-Sets & IVM (src/dbsp/)\nZSet, IndexedZSet, ArrowZSetBatch, Distinct, Join, GroupBy, Views"]
     end
 
@@ -40,8 +42,8 @@ flowchart TB
     end
 
     subgraph Durability["Layer 3 — Arrow CoW Buffer Pool & Durability"]
-        BP["Arrow CoW Buffer Pool (src/storage/buffer_pool.rs)\n64B-aligned arrow_buffer::Buffer Frames, RwLock, Clock-Sweep"]
-        WAL["WAL & Recovery (src/wal/)\nCRC32C Framing, Analysis -> Redo -> Undo, Checkpointing"]
+        BP["Arrow CoW Buffer Pool (src/storage/buffer_pool.rs)\n64B-aligned arrow_buffer::Buffer Frames, RwLock, Clock-Sweep + Bulk Ring"]
+        WAL["WAL & Recovery (src/wal/)\nCRC32C Framing, Analysis -> Redo -> Undo, Group Commit, Checkpointing"]
         CDC["Logical Z-Set CDC Log (src/cdc/)\n.clog Segments, manifest.current, Durable Slots, CdcReader"]
         DISK["DiskManager (src/storage/disk.rs)\nPositional pread/pwrite, Free Page List, fsync"]
     end
@@ -54,15 +56,19 @@ flowchart TB
     DB --> DBSP
     TXN --> MVCC
     TXN --> BTREE
-    TXN -- "Commit ArrowZSetBatch Δ" --> DBSP
-    TXN -- "Committed Z-Set Δ (commit_ts order)" --> CDC
+    TXN --> INDEX
+    TXN -- "Commit ArrowZSetBatch delta" --> DBSP
+    TXN -- "Committed Z-Set delta (commit_ts order)" --> CDC
     WAL -- "Tail Projection on open()" --> CDC
     EXEC --> BTREE
+    EXEC --> INDEX
     EXEC --> MVCC
     EXEC -- "View Seeding Scans (ArrowZSetBatch)" --> DBSP
     BTREE --> PAX
+    INDEX --> PAX
     PAX --> BP
     BTREE --> WAL
+    INDEX --> WAL
     TXN --> WAL
     BP -- "WAL-before-data" --> WAL
     BP --> DISK
@@ -106,7 +112,7 @@ Traditional row stores (`NSM`) suffer on analytical scans because every cache li
 3. **1-bit packed `Bool` columns**: Stored as LSB-first `[u64; ceil(N/64)]`, reducing boolean storage 8× relative to byte arrays and wrapping zero-copy into `arrow_array::BooleanArray`.
 4. **Zero-copy Arrow projection (`PaxLeafRef::to_arrow_record_batch`)**:
    - Slices `page_buf` by byte offset (`Buffer::slice_with_length`) for each requested column only (**column projection** skips untouched columns entirely).
-   - When `overflow_ref_count == 0` (the common OLTP case), `StringViewArray` / `BinaryViewArray` passes `Arc::from([page_buf.clone()])` as `buffers` and slices the raw `views` array directly — **0 heap allocations, 0 byte copies, 0 deserialization**.
+   - When `overflow_ref_count == 0` (the common OLTP case), `StringViewArray` / `BinaryViewArray` passes `Arc::from([page_buf.clone()])` as `buffers` and slices the raw `views` array directly — **0 heap allocations, 0 byte copies, 0 deserialization** while the scan filters the page.
 
 ### 3-Tier 16-Byte Arrow `ByteView` Variable-Length Storage ([`src/page/varlen.rs`](../src/page/varlen.rs))
 
@@ -116,7 +122,9 @@ Variable-length columns (`VarChar` / `VarBytes`) use Apache Arrow's exact 16-byt
 | :--- | :--- | :--- | :--- | :--- |
 | **Inline** | `len ≤ 12 B` | Inside the 16-byte `VarSlot` (`bytes 4..16`, zero-padded) | N/A (inline) | 0 heap bytes, 0 pointer chasing, 0 fragmentation |
 | **In-Page Heap** | `12 B < len ≤ page_size / 8` | Downward-growing heap at bottom of PAX leaf | `buf_idx = 0`, `offset = heap_offset` + 4-byte inline `prefix` | Zero-copy Arrow `StringViewArray` (`buffers[0] = page_buf`); fast 4-byte prefix reject; lazy compaction |
-| **Overflow Chain** | `len > page_size / 8` | Singly-linked chain of `OverflowPage`s | On disk: `buf_idx = u32::MAX`, `offset = first_overflow_page_id` | Supports arbitrarily large values (up to 1 GB); materialized into `buffers[1..]` on Arrow scan |
+| **Overflow Chain** | `len > page_size / 8` | Singly-linked chain of `OverflowPage`s | On disk: `buf_idx = u32::MAX`, `offset = first_overflow_page_id` | Supports large values; materialized into `buffers[1..]` on Arrow scan |
+
+For exact byte offsets, bitmasks, and annotated hex dumps of every page type, see [STORAGE_FORMAT.md](STORAGE_FORMAT.md).
 
 ---
 
@@ -124,7 +132,7 @@ Variable-length columns (`VarChar` / `VarBytes`) use Apache Arrow's exact 16-byt
 
 A classic conflict in HTAP engines is that Apache Arrow `Buffer`s / `RecordBatch`es are **immutable and reference-counted**, whereas OLTP buffer pools must **mutate pages in place** at microsecond latency.
 
-`fdb` resolves this cleanly using **`arrow_buffer::Buffer::into_mutable()`** inside [`PageBuf`](../src/page/mod.rs) and [`BufferPool`](../src/storage/buffer_pool.rs):
+`fdb` resolves this using **`arrow_buffer::Buffer::into_mutable()`** inside [`PageBuf`](../src/page/mod.rs) and [`BufferPool`](../src/storage/buffer_pool.rs):
 
 ```mermaid
 sequenceDiagram
@@ -135,7 +143,7 @@ sequenceDiagram
     Scanner->>BP: fetch_arrow_snapshot(page_id)
     BP->>BP: Shared latch -> Buffer::clone() (O(1) refcount++)
     BP-->>Scanner: Owned arrow_buffer::Buffer (latch RELEASED!)
-    Note over Scanner: Copies visible values into a dense Arrow batch
+    Note over Scanner: Filters visible slots and detaches retained values
 
     Writer->>BP: fetch_write(page_id) -> with_mut()
     alt strong_count == 1 (no active scan on this page)
@@ -143,150 +151,113 @@ sequenceDiagram
         Note over BP: Mutates 64B-aligned page IN-PLACE (0 copies!)
     else strong_count > 1 (Scanner holds snapshot)
         BP->>BP: Buffer::into_mutable() -> Err(shared)
-        Note over BP: Single CoW clone of 16/32 KB page — Scanner stays isolated
+        Note over BP: Single CoW clone of page into new MutableBuffer
     end
 ```
 
-### Chunked Arrow Scans
+### Copy-on-Write Mechanics ([`src/page/mod.rs`](../src/page/mod.rs))
 
-`Transaction::pax_cursor` and `OwnedTransaction::pax_cursor` borrow the transaction snapshot. `PaxRangeCursor` snapshots a bounded chunk of leaf buffers while holding the table structure read lock. The lock is released before filtering, detaching, quiet hint stamping and delivery to the consumer. Each chunk advances to the last half-open upper fence. An unchanged structure epoch permits cached sibling continuation. After a split or compaction, the cursor resolves the same fence from the root and trims any overlap.
+Each frame stores a `RwLock<PageBuf>` whose `inner` field is an `arrow_buffer::Buffer` backed by a 64-byte-aligned allocation:
 
-Only selected slots are used to read overflow chains. Active transaction snapshots prevent reclamation of versions visible to the reader. View seeding reads a historical `read_ts` via `TxnManager::snapshot_at`, which registers nothing with that horizon. History that was reclaimed before a scan started remains unavailable. Arrow output owns its fixed-width data and any string or binary payloads it retains.
+- **`PageBuf::with_mut_tracked` (used by `PageWriteGuard::with_mut`)**: Temporarily moves `self.inner` out behind an RAII `RestorePageBuffer` guard and calls `Buffer::into_mutable()`.
+  - If the frame is the sole owner (`Ok(mutable)`), mutation happens in place with zero allocation and increments `BufferPoolStats::inplace_mutations`.
+  - If an Arrow scan holds a cloned `Buffer` (`Err(shared)`), `PageBuf` allocates a new `MutableBuffer` of `shared.len()`, copies the page bytes once, mutates the private copy, and increments `BufferPoolStats::cow_clones`.
+  - When `RestorePageBuffer` drops (including on unwind), `MutableBuffer::into()` converts the buffer back into an immutable `Buffer` with zero copies.
+- **`PageBuf::try_with_mut_inplace`**: Attempts `Buffer::into_mutable()` and returns `None` without copying when shared. Quiet read-path hint stamping uses this together with `BufferPool::try_fetch_write_if_quiet` so stamping visibility hints never triggers a CoW clone or blocks a writer.
+- **Empirical CoW efficiency**: Under concurrent HTAP load (2 OLTP writers + 2 continuous full Arrow scanners in `pax-bench`), **99.63%** of mutations on 32 KB pages execute **in place with zero copies** (`0.37%` CoW clone rate).
 
-`DbConfig::exec` holds the execution config. Its `cursor_chunk_leaves` defaults to 64 and `target_batch_size` defaults to 4,096 rows. The leaf chunk starts at up to four pages, then grows to the configured cap. Use `next_batch` for coalesced output or `next_leaf_batch` for per-leaf delivery. Eligible small SQL limits use per-leaf delivery to stop after filtering. View seeding shares the configured chunk bound and turns each visible per-leaf batch into an `ArrowZSetBatch` whose weights are all `+1` (`ArrowZSetBatch::from_unweighted`).
+### Frame Lifecycle & Eviction Policy ([`src/storage/buffer_pool.rs`](../src/storage/buffer_pool.rs))
 
-`worker_threads` defaults to the available parallelism. Database open requires positive worker, batch, and chunk sizes. Execution config also defines the memory and spill budget: the memory limit defaults to 512 MiB, the spill trigger ratio to 0.75, and the per-Spine budget to 32 MiB. A `spill_dir` of `None` specifies the database-local `tmp_spill` directory. Spilling is live for every pipeline breaker — see [§9](#9-vectorized-execution-pipeline--out-of-core-spill); the per-Spine budget is reserved for durable DBSP spines.
+`BufferPool::new` clamps capacity to at least `16` frames (`cap = capacity_pages.max(16)`). A single `Mutex<PoolState>` coordinates the `page_table` (`HashMap<PageId, usize>`), `free_frames`, per-frame `FrameState`, and eviction hands, while a `Condvar` (`io_cv`) parks waiters without holding the mutex across disk I/O:
 
-`Database::split_table_morsels` holds the checkpoint read gate through table lookup and planning. It partitions a half-open range into disjoint morsels and estimates row and leaf counts. For trees of height two or more, planning visits internal nodes without reading leaf pages. The storage lock order places the checkpoint gate before table index maintenance and uniqueness locks, then table and index structure locks, then page latches.
-
-### Buffer Pool Mechanics
-
-- **Frame metadata.** Each frame holds its page buffer, pin count, reference bit, dirty bit and WAL watermark.
-- **Concurrent I/O.** Frame states distinguish free, ready, evicting and loading frames. Page reads and dirty writeback happen outside the pool-state mutex. Requests for the same in-flight page wait on a condition variable. Dirty victims remain mapped through writeback so readers cannot fetch an older disk image.
-- **Eviction policy.** Point and internal-node reads use `FetchHint::Oltp` and the Clock-Sweep policy. `FetchHint::BulkScan` reads leaf snapshots without setting the hot reference bit and reuses a bounded ring of `max(capacity / 8, 2)` frames when free frames run out. Pinned frames are excluded from eviction.
-- **WAL-Before-Data Rule**: Before evicting or flushing any dirty frame, `BufferPool` syncs the WAL through the page’s LSN before writing it to `data.pax`. This applies even when commits themselves use asynchronous WAL flushing.
-- **Empirical CoW Efficiency**: Under concurrent HTAP load (2 OLTP writers + 2 continuous full Arrow scanners in `pax-bench`), **99.63%** of mutations on 32 KB pages execute **in-place with zero copies** (`0.37%` CoW clone rate).
-
----
-
-## 4. Clustered B+ Tree, Splits, Free Space & Stable Row IDs
-
-### Stable Row Identifiers
-Every table is organized as a **clustered B+ tree keyed directly by monotonic `RowId(u64)`** (`TableHandle::allocate_row_id`). Leaf pages carry half-open fence keys `[min_key, max_key)`.
-- Moving a row to another slot during compaction or across pages during a split **never changes its `RowId`** and requires **zero external indirection tables**.
-- After crash recovery, `Database::open` descends to each table's rightmost leaf (`RowId(u64::MAX)`) to restore `next_row_id = max(catalog_next_row_id, max_existing + 1)`, eliminating per-insert catalog writes while guaranteeing non-colliding `RowId`s.
-
-### Unsorted Slots Within PAX Leaves
-Keeping `K + 3` column arrays sorted by `RowId` on every insert would require `K + 3` `memmove`s per insert. Instead:
-- Slots inside a PAX leaf are **unsorted**; free slots are allocated in $O(1)$ via `(!occupancy_bitmap[w]).trailing_zeros()`.
-- Point lookup scans the contiguous `[u64; N]` `row_ids` array (e.g., 288 `u64`s = 2.3 KB = 36 cache lines on a 32 KB page — ~30 ns), collecting all MVCC version slots matching `target_row_id` in one pass.
-
-### Free Space, Adaptive Capacity `N`, and Leaf Splits
-When an insert or cross-txn update encounters `Error::PageFull` (either no free slot or insufficient local heap space):
-1. **Upgrade to `smo_lock.write()`** (normal reads and non-splitting writes hold `smo_lock.read()` + per-page latches, making B+ tree latching 100% deadlock-free).
-2. **Step 1 — In-Page Vacuum & Adaptive Compaction**: Reclaim dead MVCC versions below `oldest_active_read_ts()`, free their overflow chains, and rebuild the page via `build_compacted`. Because each PAX page is self-describing (`slot_capacity` + `ColumnDirEntry` offsets stored in the page header), compaction computes an **adaptive `slot_capacity` `N'`** from the page's actual observed average heap bytes per varlen column — preventing stranded slots or stranded heap on skewed workloads!
-3. **Step 2 — Version-Co-Located Leaf Split**: If the row still does not fit:
-   - Group all occupied slots by `RowId` in a `BTreeMap<RowId, Vec<u16>>` so **all MVCC versions of a `RowId` stay together on the same side of the split**.
-   - **80/20 right-biased split** when inserting at the right edge (`insert_hint >= last_key` and `groups.len() >= 4`), achieving **~89.8% fill factor** on sequential OLTP workloads (vs ~50% for naive midpoint splits).
-   - **Byte-weight balanced 50/50 split** for random/interior inserts so skewed varlen rows split evenly by byte volume.
-   - Stage the leaf, sibling, and internal page changes. Log their full images and any new root together in one `WalRecord::TreeSplit` frame before installing the pages.
-
-### Lazy Schema Evolution (`ALTER TABLE ADD COLUMN`)
-- `alter_table_add_column` appends the new `ColumnDef` (with default value or `NULL`), increments `schema.version`, and persists `CatalogPage`.
-- Existing PAX leaf pages retain their older `num_columns` and `schema_version` without an expensive full-table rewrite:
-  - **Reads & Arrow scans** serve columns `0..page.num_columns` directly from the page and synthesize the default/`NULL` for trailing columns.
-  - **Writes & vacuum** detect `page.num_columns < schema.columns.len()` and lazily compact/upgrade that page to the latest schema version.
-
----
-
-## 5. Append-Only In-Page MVCC
-
-Every PAX leaf page stores contiguous `xmin: [u64; N]` and `xmax: [u64; N]` arrays alongside `xmin_committed_hint` and `xmax_committed_hint` bitmaps.
-
-### Snapshot Isolation Rules ([`src/mvcc/txn.rs`](../src/mvcc/txn.rs))
-A transaction starts with `Snapshot { own_txn_id, read_ts, active_txns }`. An occupied slot `s` is visible iff:
-- **Created visibly**: `xmin == own_txn_id`, OR (`xmin ∉ active_txns` AND `status(xmin) == Committed(ts)` with `ts <= read_ts`).
-- **Not deleted visibly**: `xmax == 0`, OR `status(xmax) == Aborted`, OR (`xmax != own_txn_id` AND (`xmax ∈ active_txns` OR `status(xmax) == Active` OR `status(xmax) == Committed(ts)` with `ts > read_ts`)).
-
-### Updates, Deletes & Conflicts
-- **First-Updater-Wins conflict detection**: Before modifying a visible slot, `check_modifiable` verifies `xmax` is `0` or `Aborted`. If another `Active` transaction or a `Committed(ts > snap.read_ts)` transaction already wrote `xmax`, the operation immediately returns `Err(Error::WriteConflict)` (deadlock-free Snapshot Isolation).
-- **Same-transaction in-place update**: If `xmin[slot] == own_txn_id && xmax[slot] == 0` and the new values fit locally, `update_row` mutates the slot **in-place** (logging `WalRecord::UpdateColumns` with the changed column indices and values), avoiding slot churn within a single transaction.
-- **Cross-transaction MVCC update**: Marks the old slot's `xmax = own_txn_id` (`WalRecord::MarkDeleted`) and appends a new slot with `xmin = own_txn_id` on the same leaf (or splits if full). An operational failure during this sequence requires transaction abort.
-- **Deletes**: Set `xmax[slot] = own_txn_id` without moving column data.
-- **Explicit abort**: Mark the transaction aborted and resolve each touched row by table and `RowId` to clear its inserts and deletion marks on their current page.
-- **Garbage Collection Horizon**: `TxnManager::oldest_active_read_ts()` computes the minimum `read_ts` across all active transactions. Vacuum only reclaims slots where `xmin` is `Aborted` or `xmax` committed strictly before `oldest_active_read_ts()`.
-
-### Vectorized Visibility Generation & Background Hint-Bit Sweeper
-`TxnManager::build_visibility(leaf, snap)` acquires the `TxnManager` read lock **once per page** (not per row!) and outputs:
-- `arrow_mask: BooleanArray` (backed by a packed `u64` bitmap) directly consumable by `arrow_select::filter::filter_record_batch`.
-- `selection: Vec<u16>` compact selection vector of visible slot indices.
-- **All-visible fast path ($O(N/64)$)**: Each `Snapshot` records `all_visible_ts = min(read_ts, min_committing_ts - 1)`, guaranteeing no transaction in `snap.active_txns` can ever commit at `<= all_visible_ts`. If `active_delete_count == 0`, `max_commit_ts > 0 && max_commit_ts <= snap.all_visible_ts`, and every occupied slot has `xmin_committed_hint` set, `build_visibility` skips the `TxnManager` lock and per-row `HashMap` lookups completely—copying `occupancy_bitmap` directly in $O(N/64)$ word ops even during concurrent HTAP scans.
-- **Lazy & Background Hint-Bit Sweeper ([`src/mvcc/hint_sweeper.rs`](../src/mvcc/hint_sweeper.rs))**:
-  - **Vacuum & compaction** stamp committed `xmin_committed_hint` / `max_commit_ts` (and clear crash-aborted `xmax` marks) while already holding the exclusive leaf latch.
-  - **Quiet reads** (`scan_arrow_batches` / `scan_arrow_batches_streaming`) attempt a non-blocking, zero-CoW in-place stamp (`try_fetch_write_if_quiet` + `try_with_mut_inplace`) after dropping their `arrow_buffer::Buffer` snapshot, falling back to the background candidate queue if the page is busy.
-  - **Background sweeper thread** drains committed/read-queued candidate leaves and periodically sweeps resident buffer-pool frames via clock hand without loading evicted pages from disk or writing WAL records. WAL-before-data durability is preserved even when `sync_on_commit == false` by advancing only the in-memory `Frame::lsn` watermark (`bump_wal_lsn`) to the highest stamped `commit_lsn` without mutating `PageHeader::lsn`.
-
----
-
-## 6. WAL, Checkpointing & Crash Recovery
-
-`fdb` uses a **hybrid physiological + full-page-image (FPI)** WAL protocol ([`src/wal/`](../src/wal/)):
-
-| Operation | WAL Record | Rationale |
+| `FrameState` | Meaning | Behaviour for concurrent requests |
 | :--- | :--- | :--- |
-| Standard Insert / Delete / Same-Txn Update | `InsertSlot`, `MarkDeleted`, `UpdateColumns` | Tiny physiological records (tens of bytes) keep OLTP commit latency minimal |
-| Logical Z-Set CDC delta / DDL event | `LogicalDeltaChunk`, `LogicalDdl` | Bounded delta chunks are appended in the same atomic frame batch as `TxnCommit`, and a DDL event immediately before its committing catalog image, so a committed change can never lose its CDC event |
-| Overflow-Containing Row Insert | `InsertSlot(txn_id, values=[])` + `PageImage(leaf)` | The full image preserves exact overflow references. Transaction status governs visibility. |
-| Compaction, overflow, and catalog | `PageImage` | Full images allow idempotent replay |
-| B+ tree split | `TreeSplit` | A single frame records the full structural change |
-| Transaction Outcome | `TxnCommit { txn_id, commit_ts }`, `TxnAbort { txn_id }` | Defines exact MVCC commit visibility and recovery undo set |
-| Checkpoint | `Checkpoint` and meta `PageImage` | Persist transaction outcomes and a backup of the meta page |
+| `Free` | Unmapped frame on `free_frames` | Claimed immediately before any eviction |
+| `Ready` | Mapped to `page_id` with valid bytes | Shared/exclusive latch via `Frame::data`; evictable only when `pin_count == 0` |
+| `Evicting { seq }` | Dirty victim flushing to disk | Victim stays mapped in `page_table` so concurrent fetches wait on `io_cv` instead of reading a stale disk image |
+| `Loading` | Allocated to incoming `page_id` | Other threads requesting the same `page_id` wait on `io_cv` and share the single disk read |
 
-### Group Commit WAL & Pipelined Commits ([`src/wal/manager.rs`](../src/wal/manager.rs), [`src/db.rs`](../src/db.rs))
+Two eviction strategies prevent sequential scans from thrashing the OLTP working set:
 
-If commit I/O fails after the commit marker is buffered, FDB syncs an abort marker before
-returning a definite failure and undoing the transaction's row versions. A second I/O failure
-returns `CommitOutcomeUnknown` and leaves the affected versions for reopen and WAL replay.
-The abort marker can reach storage after the error, so callers should determine the outcome
-after recovery before retrying the transaction.
+- **`FetchHint::Oltp`** (point reads, internal B+ tree nodes, writes): Marks `ref_bit = true` on hit or load. Eviction runs a **2-pass Clock-Sweep** (`acquire_victim_frame`): the first pass clears `ref_bit` on unpinned `Ready` frames, and the second pass evicts the first frame with `ref_bit == false`. If every frame is pinned or in flight, returns `Err(Error::BufferPoolFull)`.
+- **`FetchHint::BulkScan`** (sequential leaf scans): Loads frames with `ref_bit = false` and prefers a bounded reuse ring (`bulk_ring_cap = (cap / 8).max(2)`). It consumes genuinely free frames first, then recycles unpinned cold frames in `bulk_ring` without advancing `clock_hand` across hot OLTP pages. If an OLTP access promotes a ring frame (`ref_bit == true`), that frame graduates out of `bulk_ring`. Only when the ring is below `bulk_ring_cap` or every ring frame is pinned does `BulkScan` fall back to Clock-Sweep.
+- **WAL-Before-Data**: Before `flush_victim` or `flush_all` writes any dirty page to `data.pax`, it calls `wal.sync_up_to(Lsn(frame.lsn))` under the frame latch. This holds even when `DbConfig::sync_on_commit` is `false` and even for unlogged hint-bit stamps (which advance `Frame::lsn` via `bump_wal_lsn` without mutating `PageHeader::lsn`).
 
-When `sync_on_commit` is enabled (the default), concurrent `Transaction::commit()` and `OwnedTransaction::commit()` calls batch their `fdatasync` syscalls into a single disk sync per epoch:
+### Chunked Arrow Scans ([`src/exec/mod.rs`](../src/exec/mod.rs))
 
-1. **Double-Buffered Leader-Follower `WalManager`**: Separates the short-lived `append_buf` lock from disk I/O (`io_file`) and epoch coordination (`sync_coord` + `Condvar`). Threads buffer WAL frames during `fdatasync`. A write-only spill waits for the file lock if the buffer crosses its threshold. Followers can share sync epochs, and the optional linger window starts when there is already evidence of another arrival.
-2. **Three-Stage Concurrent Commit Pipeline**: `Database` uses a shared/exclusive `commit_ddl_gate` (draining in-flight commits for DDL and view registration/drop), assigns monotonic `(commit_ts, lsn)` pairs in Stage 1, syncs WAL in Stage 2, and publishes MVCC status and DBSP deltas in `commit_ts` order in Stage 3. Group commit releases the assignment lock before sync. The disabled mode holds it through publication.
-3. **Prefix-Consistent MVCC & DBSP View Headroom**: `TxnManager` anchors `begin()` snapshots and `latest_commit_ts()` to the contiguously published commit frontier (preserving a hole-free CDC `commit_ts` timeline and the $O(N/64)$ hint-bit fast path), while `GroupByView` reserves checked `i64` headroom optimistically (falling back to serialized exact validation near `i64::MIN`/`i64::MAX`) so tables with live `COUNT`/`SUM(BIGINT)` views still batch `fdatasync`s cleanly.
+`Transaction::pax_cursor` and `OwnedTransaction::pax_cursor` create a `PaxRangeCursor` that snapshots a bounded chunk of leaf buffers (`FetchHint::BulkScan`) while holding the table's `smo_lock.read()`, then drops the lock before MVCC filtering, ByteView detachment, quiet hint stamping, and delivery:
 
-The exact aggregate fallback drains prior reservations before preparing and keeps the view's
-writer reservation and registry subscription stable through publication. View readers can still
-take a snapshot during the WAL sync.
+- **Adaptive chunk growth**: Starts at up to 4 leaves and grows up to `ExecutionConfig::cursor_chunk_leaves` (default `64`), coalescing visible rows toward `target_batch_size` (default `4,096`) in `next_batch()` or returning per-leaf batches in `next_leaf_batch()` for small `LIMIT` early exit.
+- **SMO resilience**: Each chunk advances to the last leaf's half-open `max_key` fence. An unchanged structure epoch lets the cursor follow cached sibling pointers; after a split or compaction, it re-descends to the fence from the root and trims overlap.
+- **Snapshot history pinning**: Active transactions hold the GC horizon through `TxnManager`. Standalone historical snapshots (`TxnManager::snapshot_at`) do not register a horizon by themselves, but opening a `PaxRangeCursor` on one (`PaxRangeCursor::with_sweeper`, used by `scan_arrow_batches_with_sweeper` and view seeding) calls `txn_mgr.retain_history(snap.read_ts)` under `smo_lock.read()` so versions and overflow chains are not reclaimed mid-scan.
+- **Morsel planning**: `Database::split_table_morsels` holds `checkpoint_gate.read()` and walks internal B+ tree nodes only (reading zero leaves for trees of height ≥ 2) to split a `RowId` range into disjoint morsels.
 
-### Crash Recovery and Checkpointing
+---
 
-1. **Analysis** reconstructs transaction outcomes from valid WAL frames and classifies incomplete transactions as aborted.
-2. **Redo** restores page images and tree roots, then applies slot records newer than each page’s LSN. A page’s LSN advances after successful replay.
-3. **Undo** uses MVCC ownership. Aborted inserts are invisible, aborted deletes have no effect, and vacuum reclaims the aborted versions.
+## 4. Clustered B+ Tree, Secondary Indexes & Schema Evolution
 
-A writable handle holds an exclusive `fdb.lock` file lock for the database lifetime. Checkpointing holds a database-wide write gate while it flushes the WAL and data pages, captures transaction outcomes, and installs the checkpoint. With active transactions, the checkpoint is appended. Otherwise, a synced replacement WAL is renamed into place and the directory is synced before updating the data-file meta page.
+### Clustered B+ Tree ([`src/btree/mod.rs`](../src/btree/mod.rs))
 
-Checkpointing is interlocked with the logical CDC log, because `wal.log` is the only durable
-source for logical frames that `cdc/` has not yet absorbed:
-- The checkpoint flushes and fsyncs CDC segments and the manifest **before** truncating
-  `wal.log`, and records the resulting `cdc_flushed_commit_ts` in both the `Checkpoint` WAL
-  record and the meta page.
-- `Database::open` projects the committed logical tail of `wal.log` into `cdc/` after recovery,
-  so a crash between a commit's WAL sync and its segment append loses nothing.
-- While the CDC log is *retryably* degraded (an I/O-class failure left part of that tail
-  unprojected), the checkpoint takes the non-truncating branch: truncating would convert a
-  transient failure into a permanent gap in the stream. `wal.log` grows until a reopen heals it,
-  which is observable through `CdcStats::degraded_retryable`.
+Every table is a **clustered B+ tree keyed by monotonic `RowId(u64)`** (`TableHandle::allocate_row_id`), with half-open leaf fences `[min_key, max_key)`:
 
-See [`CDC.md`](CDC.md) for the full two-log atomicity argument.
+- **Stable `RowId`s**: Compactions and leaf splits never change a row's `RowId` and need no indirection table. On reopen after recovery, `Database::open` descends to each table's rightmost leaf to restore `next_row_id = max(catalog_next_row_id, max_existing + 1)`.
+- **Unsorted slots inside leaves**: Free slots are found in $O(1)$ via `(!occupancy_bitmap[w]).trailing_zeros()`. Point lookup scans the contiguous `[u64; N]` `row_ids` array (e.g., ~2.3 KB on a 32 KB page) to collect all MVCC versions of `target_row_id` in one pass.
+- **Adaptive compaction & version-co-located splits**: On `Error::PageFull`, the writer upgrades to `smo_lock.write()`, vacuums dead versions below `oldest_active_read_ts()`, and rebuilds the page with an adaptive `slot_capacity` `N'` fitted to observed varlen heap density (`build_compacted`). If the row still does not fit, all versions of each `RowId` stay grouped together across the split: **80/20 right-biased** on sequential right-edge appends (~89.8% fill factor) and **byte-weight-balanced 50/50** on interior inserts, logged atomically in one `WalRecord::TreeSplit` frame.
+- **Lazy schema evolution (`ALTER TABLE ADD COLUMN`)**: Appends the `ColumnDef` and increments `schema.version` in `CatalogPage` without rewriting existing leaves. Reads synthesize trailing defaults/`NULL`, while writes and vacuum lazily upgrade touched leaves.
+
+### Secondary B+ Tree Indexes ([`src/index/`](../src/index/))
+
+Tables support primary-key, `UNIQUE`, and non-unique secondary B+ tree indexes (`IndexInternal` / `IndexLeaf` slotted pages) mapping order-preserving `(indexed_cols || RowId)` keys to stable `RowId`s:
+
+- **Zero maintenance on physical movement**: Secondary indexes need no updates during PAX leaf splits, compactions, lazy schema upgrades, or updates to non-indexed columns. Readers deduplicate candidate `RowId`s and recheck predicates against the MVCC-visible PAX version.
+- **Concurrency & durability**: `TableHandle::index_maintenance_lock` coordinates indexed writers (shared) against `Database::vacuum` pruning (exclusive) so a revived `(key, RowId)` entry can never be pruned concurrently. `IndexId`s are durably reserved via `WalRecord::IndexBuildBegin` before page allocation and never reused, letting crash recovery reclaim incomplete builds cleanly.
+- **Storage lock hierarchy**: `checkpoint_gate -> index_maintenance_lock -> unique_lock -> table smo_lock -> index smo_lock -> page latches`.
+
+See [INDEXES.md](INDEXES.md) for key encoding per type, unique enforcement under MVCC, vacuum pruning, and optimizer selection rules.
+
+---
+
+## 5. Append-Only In-Page MVCC & Visibility
+
+Every PAX leaf page stores contiguous `xmin: [u64; N]` and `xmax: [u64; N]` arrays alongside `xmin_committed_hint` and `xmax_hint` bitmaps. (`xmax_hint_bitmap` is allocated and cleared on mutations, while current visibility fast paths use `active_delete_count == 0` plus `xmin_committed_hint`.)
+
+- **Snapshot Isolation & First-Updater-Wins ([`src/mvcc/txn.rs`](../src/mvcc/txn.rs))**: Each transaction reads against `Snapshot { own_txn_id, read_ts, active_txns, all_visible_ts }`. Modifying a row checks `xmax`; an `Active` or `Committed(ts > read_ts)` holder immediately returns `Err(Error::WriteConflict)` with no lock waits. Same-transaction updates mutate in place when space permits (`WalRecord::UpdateColumns`); cross-transaction updates append a new slot and mark the old slot's `xmax` (`WalRecord::MarkDeleted`).
+- **Vectorized visibility & all-visible fast path**: `TxnManager::build_visibility(leaf, snap)` produces an Arrow `BooleanArray` mask and compact `Vec<u16>` selection vector with at most one read lock per page. When `active_delete_count == 0`, `0 < max_commit_ts <= snap.all_visible_ts`, and every occupied slot has `xmin_committed_hint` set, it skips `TxnManager` completely and copies `occupancy_bitmap` in $O(N/64)$ word ops.
+- **Hint-bit sweeper ([`src/mvcc/hint_sweeper.rs`](../src/mvcc/hint_sweeper.rs))**: Stamps committed `xmin_committed_hint` and `max_commit_ts` via three non-intrusive paths — vacuum/compaction, quiet post-scan in-place stamps, and a background thread sweeping candidate queues and resident frames without loading evicted pages or writing WAL records.
+- **GC horizon**: `TxnManager::oldest_active_read_ts()` tracks the minimum `read_ts` across active transactions and pinned historical scan cursors; `VACUUM` only reclaims dead versions strictly older than this horizon.
+
+See [TRANSACTIONS.md](TRANSACTIONS.md) for worked snapshot timelines, version chains, `TxnNeedsAbort`, hint-sweeper mechanics, and the full lock ordering specification.
+
+---
+
+## 6. WAL, Group Commit, CDC & Crash Recovery
+
+`fdb` uses a **hybrid physiological + full-page-image (FPI)** WAL ([`src/wal/`](../src/wal/)) paired with a commit-ordered logical Z-set CDC log ([`src/cdc/`](../src/cdc/)):
+
+```mermaid
+flowchart LR
+    T["TxnState::commit()\nConsolidate per-table Z-set deltas\nValidate DBSP view headroom"]
+    G["commit_ddl_gate.read()"]
+    S1["Stage 1: Serialize assignment\nAssign monotonic (commit_ts, lsn)\nBuffer LogicalDeltaChunk + TxnCommit"]
+    S2["Stage 2: WAL durability\nLeader-follower group commit\nSingle fdatasync per sync epoch"]
+    S3["Stage 3: Commit-order publication\nPublish MVCC status -> Append CDC .clog\n-> Apply live DBSP views"]
+    R["Return Ok / CommittedWithDegradedCdc\n(or abort & Undo / CommitOutcomeUnknown on I/O fail)"]
+
+    T --> G --> S1 --> S2 --> S3 --> R
+```
+
+- **Hybrid WAL records**: Small physiological frames (`InsertSlot`, `MarkDeleted`, `UpdateColumns`) keep OLTP writes compact; structural changes, overflow inserts, compactions, and checkpoints emit idempotent `PageImage` / `TreeSplit` / `Checkpoint` frames; logical changes travel as `LogicalDeltaChunk` and `LogicalDdl` frames atomic with `TxnCommit` or the committing catalog image.
+- **Group commit & prefix-consistent visibility ([`src/wal/manager.rs`](../src/wal/manager.rs), [`src/db.rs`](../src/db.rs))**: Double-buffered leader-follower batching shares a single `fdatasync` across concurrent commits when `sync_on_commit` is enabled. Stage 3 publishes MVCC status, CDC frames, and DBSP view updates strictly in `commit_ts` order, while `TxnManager` anchors new snapshots to the contiguously published frontier.
+- **Crash recovery (Analysis → Redo → logical Undo)**: `wal::recovery::recover` reconstructs transaction outcomes, replays `PageImage`/`TreeSplit` and physiological slot records newer than each page's LSN, reclaims uncommitted index builds, and relies on MVCC ownership so uncommitted inserts/deletes remain invisible until vacuumed. `Database::open` then projects any committed logical WAL tail not yet durable in `<db_dir>/cdc/`.
+- **Checkpointing & two-log atomicity**: Under an exclusive `checkpoint_gate`, `Database::checkpoint()` flushes dirty pages and syncs CDC segments + manifest *before* replacing `wal.log`, recording `cdc_flushed_commit_ts` in both the `Checkpoint` record and `MetaPage`. Active snapshots or retryable CDC degradation keep the non-truncating branch so no unprojected WAL frames are lost.
+
+See [TRANSACTIONS.md](TRANSACTIONS.md) for the step-by-step commit protocol, ambiguous commit outcomes, and recovery phases, and [CDC.md](CDC.md) for slot retention and two-log crash atomicity.
 
 ---
 
 ## 7. Page Size Trade-Offs (Empirical `pax-bench` Findings)
 
-Benchmarking 20,000 rows (6 columns: `i64`, `i32`, `f64`, `bool`, inline `VarChar`, heap `VarChar`) across 16 KB, 32 KB, and 64 KB pages demonstrates why page size is runtime-configurable:
+Benchmarking 20,000 rows (6 columns: `i64`, `i32`, `f64`, `bool`, inline `VarChar`, heap `VarChar`) across 16 KB, 32 KB, and 64 KB pages demonstrates why page size is configurable at database creation:
 
 | Workload Characteristic | 16 KB | 32 KB (Default) | 64 KB |
 | :--- | :---: | :---: | :---: |
@@ -296,85 +267,77 @@ Benchmarking 20,000 rows (6 columns: `i64`, `i32`, `f64`, `bool`, inline `VarCha
 | **HTAP Concurrent CoW Clone Rate** | 0.81% | **0.37%** | **0.34%** |
 | **Checkpoint / WAL Recovery** | 25.0 ms / **7.9 ms** | **17.9 ms** / 12.5 ms | 22.6 ms / 23.5 ms |
 
-- **Choose 16 KB** for pure point-lookup / high-update OLTP workloads with small rows.
+- **Choose 16 KB** (or 8 KB) for point-lookup / high-update OLTP workloads with small rows and tight cache budgets.
 - **Choose 32 KB (default)** for balanced HTAP workloads: minimizes per-page Arrow batch overhead for 30M+ rows/sec vectorized scans while maintaining ~300K updates/sec and 0.37% CoW overhead.
-- **Choose 64 KB** for wide schemas or scan-dominant analytical workloads wanting maximum rows per Arrow `RecordBatch`.
+- **Choose 64 KB** for wide schemas, large catalog/index keys, or scan-dominant analytical workloads wanting maximum rows per Arrow `RecordBatch`.
 
 ---
 
 ## 8. Synchronous OLTP-First SQL Layer & `fdb-sql` CLI
 
-Layer 7 ([`src/sql/`](../src/sql/) and [`src/bin/fdb-sql.rs`](../src/bin/fdb-sql.rs)) provides a 100% synchronous SQL front-end and execution engine built on `sqlparser` (`PostgreSqlDialect`) with zero async runtime overhead:
-- **Secondary B+ Tree Indexes ([`src/index/`](../src/index/))**: Every table supports primary-key, unique, and non-unique secondary B+ tree indexes (`IndexInternal`/`IndexLeaf` slotted pages) mapping order-preserving `(indexed_cols || RowId)` keys directly to stable `RowId`s. Secondary indexes require zero updates during PAX leaf compactions, lazy schema upgrades, leaf splits, or updates to non-indexed columns; reads deduplicate candidate `RowId`s and recheck predicates against the MVCC-visible PAX version.
-  - **Index maintenance protocol**: MVCC recheck can discard a surplus candidate but cannot reconstruct a missing one, so secondary completeness is an invariant spanning *three* operations — the base-row write, the secondary insert, and vacuum's prune — that each take different latches. `TableHandle::index_maintenance_lock` spans all three: indexed writers hold it **shared** across uniqueness validation, the base write and the secondary inserts, and `Database::vacuum` holds it **exclusively** across its liveness decision and the prune that acts on it. Without that exclusion a writer can revive a `(key, RowId)` pair in between, take the idempotent no-op path on the still-present stale entry, and have the prune delete an entry that is live again. Lock order is `checkpoint_gate -> index_maintenance_lock -> unique_lock -> table smo_lock -> index smo_lock -> page latches`.
-  - **Index DDL lifecycle**: `IndexId`s are reserved (and durably recorded with an `IndexBuildBegin` WAL frame) *before* a build allocates its first page, and never reused — so a failed build, or an index dropped together with its table, can never hand its identity to a later index whose root would then be replaced by the older incarnation's split records during recovery. Recovery reclaims the pages of any build that never reached the durable catalog, and index DDL validates the prospective serialized catalog *before* publishing anything into the live catalog maps.
-- **OLTP Fast Paths, Index Scans & Prepared Statements**: Single-row `_row_id` predicates (`PointGet`, `PointUpdate`, `PointDelete`), secondary-index `IndexScan` / `IndexNestedLoopJoin`, and `ValuesInsert` (with `ON CONFLICT DO NOTHING / DO UPDATE` upserts) execute directly against `OwnedTransaction` without unnecessary full-table scans. `SqlSession::prepare()` caches planned `PhysicalPlan`s with per-table `(TableId, schema_version)` and per-index `(IndexId, TableId)` invalidation stamps.
-- **Vectorized PAX Scan Pushdown**: Table scans push minimal column projections, B+ tree `RowId` range bounds, vectorized `ColumnPredicate` filters, and early `LIMIT` termination into `scan_arrow_batches_streaming`.
-- **Zero-WAL Autocommit Reads & MVCC Sessions**: Explicit `BEGIN`/`COMMIT`/`ROLLBACK` blocks share a single `OwnedTransaction` Snapshot Isolation view (with First-Updater-Wins conflict detection and Halloween-safe bulk `UPDATE`/`DELETE`), while autocommit `SELECT`s pin the GC horizon and release via `TxnManager::finish_readonly()` without writing WAL frames.
-- **Live DBSP Views**: `CREATE MATERIALIZED VIEW` compiles `SELECT DISTINCT`, `GROUP BY` aggregations, and two-table `INNER JOIN`s directly into live `DistinctView`, `GroupByView`, and `JoinView` instances queryable as normal SQL tables.
+Layer 7 ([`src/sql/`](../src/sql/) and [`src/bin/fdb-sql.rs`](../src/bin/fdb-sql.rs)) is a 100% synchronous SQL engine built on `sqlparser` (`PostgreSqlDialect`) with zero async runtime:
 
-See [SQL.md](SQL.md) for the complete SQL dialect reference, planner rules, library examples, and `fdb-sql` REPL documentation.
+```mermaid
+flowchart LR
+    SQL["SQL text"] --> P["sqlparser\nAST"]
+    P --> B["Binder (binder.rs)\nTyped HIR"]
+    B --> L["Lower & Validate\nPlanGraph IR (src/sql/ir/)"]
+    L --> O["Stratified Optimizer (src/sql/opt/)\n1. Simplify & Decorrelate\n2. Fixed-point Rewrites\n3. DPccp / Greedy Join Order\n4. Access Path Selection"]
+    O --> PL["Physical Planner (planner.rs)"]
+    PL -- "Single-row _row_id / VALUES" --> FP["OLTP Fast Paths\nPointGet / PointUpdate / PointDelete / ValuesInsert"]
+    PL -- "General queries & bulk DML" --> PP["PipelinePlan (src/exec/pipeline/)\nMorsel-driven push stages + spill"]
+    FP --> EX["Executor & SqlBatchStream"]
+    PP --> EX
+```
+
+- **OLTP fast paths & prepared statements**: Single-row `_row_id` predicates (`PointGet`, `PointUpdate`, `PointDelete`) and `ValuesInsert` (with `ON CONFLICT DO NOTHING / DO UPDATE`) run directly against `OwnedTransaction`. `SqlSession::prepare()` caches planned `PhysicalPlan`s with per-table `(TableId, schema_version)` and per-index `(IndexId, TableId)` invalidation stamps.
+- **Zero-WAL autocommit reads & MVCC sessions**: Explicit `BEGIN`/`COMMIT`/`ROLLBACK` blocks share one `OwnedTransaction` (with Halloween-safe bulk `UPDATE`/`DELETE`), while autocommit `SELECT`s release via `OwnedTransaction::finish_readonly()` without writing WAL frames.
+- **Live DBSP materialized views**: `CREATE MATERIALIZED VIEW` compiles eligible `SELECT DISTINCT`, `GROUP BY`, and two-table `INNER JOIN` queries directly into live `DistinctView`, `GroupByView`, and `JoinView` instances queryable as normal SQL tables.
+
+See [SQL.md](SQL.md) for the full SQL dialect, function/operator reference, and `fdb-sql` CLI; see [SQL_INTERNALS.md](SQL_INTERNALS.md) for the rewrite catalog, decorrelation patterns, DPccp join enumeration, cost model, and a worked multi-stage query trace.
 
 ---
 
 ## 9. Vectorized Execution Pipeline & Out-of-Core Spill
 
-Everything that is not an OLTP fast path executes as a **morsel-driven push pipeline**
-([`src/exec/pipeline/`](../src/exec/pipeline/)). A `PipelinePlan` is a graph of stages, each a
-`Source -> Op* -> Sink` chain over `ExecBatch` (the universal columnar unit: Arrow arrays plus an
-optional `Int64Array` of Z-set weights).
+Everything outside the OLTP fast paths runs as a **morsel-driven push pipeline** ([`src/exec/pipeline/`](../src/exec/pipeline/)) over `ExecBatch` (Arrow column arrays plus an optional `Int64Array` of Z-set weights):
 
-- **Sources** ([`scan.rs`](../src/exec/pipeline/scan.rs)): `PaxMorselSource` claims disjoint
-  `RowId` morsels from `Database::split_table_morsels` (which walks internal nodes only, so
-  planning reads no leaves for trees of height ≥ 2), plus `IndexScanSource`, `ValuesSource`,
-  `ViewScanSource`, `ConcatSource` and `EmptySource`.
-- **Operators**: `FilterOp`, `ProjectOp`, `LimitOffsetOp`, `NegateOp`, and the probe sides of
-  hash, nested-loop and index-nested-loop joins.
-- **Sinks** (pipeline breakers): `HashJoinBuildSink`, `HashAggregateSink`, `DistinctSink`,
-  `SortSink`, `TopKSink`, `WindowSink`, `CteSpoolSink`, `ResultSink`.
-- **Scheduling** ([`scheduler.rs`](../src/exec/pipeline/scheduler.rs)): worker fan-out via
-  `std::thread::scope`, bounded by `ExecutionConfig::worker_threads`. Operators that cannot run
-  in parallel report so and the stage runs on a single coordinator thread. Results are delivered
-  lazily through `PipelineBatchIter` / `SqlBatchStream`, which honours a `CancelToken`.
+- **Stages (`Source -> Op* -> Sink`)**: Sources (`PaxMorselSource`, `IndexScanSource`, `ViewScanSource`, `ValuesSource`, `SpoolSource`, `ConcatSource`, `EmptySource`) feed streaming operators (`FilterOp`, `ProjectOp`, `LimitOffsetOp`, `NegateOp`, and join probe operators) into pipeline-breaking sinks (`HashJoinBuildSink`, `HashAggregateSink`, `DistinctSink`, `SortSink`, `TopKSink`, `WindowSink`, `CteSpoolSink`, `ResultSink`).
+- **Scheduling & streaming ([`scheduler.rs`](../src/exec/pipeline/scheduler.rs))**: Parallel-safe stages fan out via `std::thread::scope` bounded by `ExecutionConfig::worker_threads`; serial stages run on the coordinator thread. Results stream lazily through `PipelineBatchIter` / `SqlBatchStream` with cooperative `CancelToken` checks. Unordered `SELECT` row order is unspecified; DML scans run serially so `RETURNING` and `INSERT ... SELECT` are deterministic.
+- **Bounded memory & spilling ([`src/exec/spill/`](../src/exec/spill/))**: A lock-free `MemoryManager` enforces `memory_limit_bytes` with a soft `spill_trigger_ratio` via RAII `MemoryReservation` guards. Under pressure, `SortSink`/`TopKSink`/`WindowSink` spill sorted `.run` files and k-way merge (with streaming for oversized window partitions); `HashAggregateSink` and `DistinctSink` radix-partition to disk; `HashJoin` degrades to Grace hash join with recursive re-partitioning and a chunked skew fallback; and `CteSpoolSink` spills sealed spools.
+- **Run files & spill isolation**: Ephemeral `.run` files live under `<db_dir>/tmp_spill/` (or a database-specific child of `ExecutionConfig::spill_dir`), protected by a namespace lock with orphan cleanup on `Database::open`. Format v1 `.run` files (see [STORAGE_FORMAT.md §8.5](STORAGE_FORMAT.md#85-columnar-run-files-run--spine-fdbr-format-v1)) are written without `fsync` and unlinked on drop; durable DBSP spine runs are planned for a future run-file format version.
 
-Because a `SELECT` without `ORDER BY` is served by parallel workers emitting batches in claim
-order, its row order is unspecified. DML scans are pinned to scan order instead, so
-`UPDATE`/`DELETE ... RETURNING` and `INSERT INTO t SELECT ...` are deterministic.
+See [EXECUTION.md](EXECUTION.md) for every operator, Grace/skew join mechanics, memory reservation transitions, and `ExecutionStats`.
 
-### Bounded Memory & Spilling ([`src/exec/spill/`](../src/exec/spill/))
+---
 
-A lock-free `MemoryManager` owned by `Database` tracks `used`/`peak` bytes against
-`memory_limit_bytes`, with a soft `spill_trigger_bytes = limit * spill_trigger_ratio`. Operators
-hold RAII `MemoryReservation` guards, so bytes are released on normal completion, error,
-cancellation, an early `LIMIT` stop, or a dropped stream alike.
+## 10. Follow a Write or Query Through the Source
 
-Growing a reservation returns one of three outcomes: proceed, **should spill**, or
-`Error::MemoryLimitExceeded` when even spilling cannot make room. On "should spill" an operator
-flushes its buffered state to disk, releases its reservation, and retries:
+### Indexed insert through commit
 
-- `SortSink` / `TopKSink` / `WindowSink` write sorted `.run` files and finish with a k-way merge;
-  an oversized window partition streams rather than materializing.
-- `HashAggregateSink` and `DistinctSink` partition by hash and consolidate partition-at-a-time —
-  `DistinctSink` in Z-set mode, summing weights and eliminating zeros.
-- `HashJoin` degrades to a **Grace hash join** with recursive re-partitioning and a chunked
-  fallback for skewed keys, emitting incrementally at one-partition memory cost.
-- `CteSpoolSink` backs a sealed spool with memory, spilled runs, or a lazy sorted merge.
+1. A SQL `INSERT ... VALUES` can lower to `ValuesInsert`. The executor evaluates those values and calls `OwnedTransaction::insert`. Embedded callers use `Transaction::insert` or `OwnedTransaction::insert` on the same storage path. ([`src/sql/executor.rs`](../src/sql/executor.rs), [`src/db.rs`](../src/db.rs))
+2. The transaction validates the row, allocates a `RowId`, and encodes secondary keys before mutating storage. Under `TableHandle::index_maintenance_lock` (shared) it checks uniqueness constraints, writes the PAX version with `xmin = own_txn_id`, and inserts secondary index entries. It records the write for rollback and buffers a `+1` logical delta when delta recording is armed. ([`src/db.rs`](../src/db.rs), [`src/btree/mod.rs`](../src/btree/mod.rs), [`src/index/mod.rs`](../src/index/mod.rs))
+3. `TxnState::commit` consolidates buffered deltas and validates subscribed view headroom. Stage 1 assigns `(commit_ts, lsn)` and buffers `LogicalDeltaChunk` + `TxnCommit` in the WAL; Stage 2 shares a WAL `fdatasync` epoch via group commit. ([`src/db.rs`](../src/db.rs), [`src/wal/manager.rs`](../src/wal/manager.rs))
+4. Stage 3 publishes the MVCC status, appends the committed CDC frame (omitted if all deltas self-cancelled), and applies subscribed DBSP views in strict `commit_ts` order. WAL recovery supplies committed frames that were not yet durable in `cdc/`. ([`src/mvcc/txn.rs`](../src/mvcc/txn.rs), [`src/cdc/log.rs`](../src/cdc/log.rs), [`src/dbsp/view.rs`](../src/dbsp/view.rs), [`src/wal/recovery.rs`](../src/wal/recovery.rs))
 
-Spill files live in `<db_dir>/tmp_spill/` by default or in a database-specific child of
-`ExecutionConfig::spill_dir`. The namespace lock protects live spills and scopes orphan cleanup
-on `Database::open`. Files are written without `fsync` and unlinked when their last file handle
-drops. The `.run` format — a checksummed header, schema and sort
-descriptor, `ColumnarBlock` data blocks, a sparse block index with per-block min/max keys, and an
-optional blocked Bloom filter — is specified in
-[`STORAGE_FORMAT.md` §8.5](STORAGE_FORMAT.md#85-columnar-run-files-run--spine-fdbr-format-v1) and
-is shared with durable DBSP spine runs. `ExecutionStats` reports `peak_memory_bytes`,
-`bytes_spilled`, and `spill_files_created` per query.
+### Ordered query through scan, sort, and spill
+
+1. The binder resolves names into typed HIR, lowering builds a logical `PlanGraph`, and the stratified optimizer simplifies expressions, decorrelates subqueries, pushes filters, prunes columns, orders joins, and selects secondary access paths. `EXPLAIN LOGICAL` prints the optimized graph. ([`src/sql/binder.rs`](../src/sql/binder.rs), [`src/sql/ir/lower.rs`](../src/sql/ir/lower.rs), [`src/sql/opt/mod.rs`](../src/sql/opt/mod.rs))
+2. The physical planner builds a `PipelinePlan` choosing `PaxMorselSource` or `IndexScanSource` feeding a `SortSink` (or `TopKSink` when `LIMIT` is present). Index scans fetch candidate `RowId`s and recheck MVCC visibility and residual predicates; both emit columnar `ExecBatch`es. ([`src/sql/planner.rs`](../src/sql/planner.rs), [`src/exec/pipeline/scan.rs`](../src/exec/pipeline/scan.rs))
+3. The scheduler drives batches into `SortSink`. Under memory pressure, `SortSink` writes sorted `.run` files, drops in-memory reservations, and finishes via k-way `MergeCursor` into the output stream (`SqlBatchStream` or collected `SqlResult`). ([`src/exec/pipeline/scheduler.rs`](../src/exec/pipeline/scheduler.rs), [`src/exec/pipeline/sort.rs`](../src/exec/pipeline/sort.rs), [`src/exec/spill/merge.rs`](../src/exec/spill/merge.rs), [`src/sql/executor.rs`](../src/sql/executor.rs))
 
 ---
 
 ## Related Documentation
-- [SQL.md](SQL.md) — Synchronous OLTP-first SQL engine architecture, dialect reference, OLTP fast paths, SQL ↔ DBSP views, and `fdb-sql` CLI REPL guide.
-- [STORAGE_FORMAT.md](STORAGE_FORMAT.md) — Exact byte-level binary specification of all page types and WAL frames.
-- [CDC.md](CDC.md) — Logical Z-set CDC log: commit path, durable slots and readers, gap-free snapshot bootstrap, retention, and crash atomicity.
-- [DBSP_ZSETS.md](DBSP_ZSETS.md) — Mathematical & systems guide to DBSP Z-sets and incremental views.
-- [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md) — Full implementation plan, architectural decision records (ADRs), and roadmap.
+
+- [Documentation index](README.md) — Task-oriented map of every guide and reference.
+- [TRANSACTIONS.md](TRANSACTIONS.md) — Snapshot isolation, MVCC version chains, hint sweeper, commit protocol, recovery, and lock ordering.
+- [INDEXES.md](INDEXES.md) — Order-preserving key encoding, unique enforcement under MVCC, vacuum pruning, and index scans.
+- [SQL.md](SQL.md) — Complete SQL dialect, function/operator reference, type rules, and `fdb-sql` REPL guide.
+- [SQL_INTERNALS.md](SQL_INTERNALS.md) — Binder, `PlanGraph` IR, rewrite catalog, decorrelation, DPccp join ordering, cost model, and lowering.
+- [EXECUTION.md](EXECUTION.md) — `ExecBatch`, `VecExpr`, pipeline operators, Grace hash join, spilling, threading, and `ExecutionStats`.
+- [STORAGE_FORMAT.md](STORAGE_FORMAT.md) — Exact byte-level specification and annotated hex dumps of pages, WAL frames, CDC segments, and `.run` files.
+- [CDC.md](CDC.md) — Logical Z-set CDC log, slots, snapshot bootstrap, retention, and two-log crash atomicity.
+- [DBSP_ZSETS.md](DBSP_ZSETS.md) — Algebraic Z-sets, incremental operators, and materialized view lifecycle.
+- [CONFIGURATION.md](CONFIGURATION.md) & [ERRORS.md](ERRORS.md) — Exhaustive config and error-handling references.
+- [GLOSSARY.md](GLOSSARY.md) — Engine terminology defined and cross-linked.

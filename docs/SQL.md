@@ -2,239 +2,714 @@
 
 `fdb` includes a **100% synchronous, OLTP-first SQL engine** ([`src/sql/`](../src/sql/)) built on [`sqlparser`](https://crates.io/crates/sqlparser) (`0.64`, `PostgreSqlDialect`) with zero async runtime overhead (`no tokio`), microsecond OLTP fast paths, prepared statement plan caching, vectorized Apache Arrow PAX scan pushdown, MVCC transactions, and native SQL compilation into live DBSP materialized views.
 
+This document is the user-facing SQL language, operator/function, type-system, and `fdb-sql` CLI reference. For compiler IR, decorrelation, and cost-based optimizer internals, see [SQL_INTERNALS.md](SQL_INTERNALS.md). For the morsel-driven vectorized pipeline, spilling, and memory limits, see [EXECUTION.md](EXECUTION.md).
+
 ---
 
 ## 1. Design Rationale: Why a Custom Synchronous Engine on `sqlparser`?
 
-Because `fdb` is an **OLTP-first HTAP storage engine** (~1.4 µs point reads, ~3.5 µs MVCC updates on 32 KiB pages, synchronous `std::sync` buffer pool and WAL), routing every query through an OLAP-oriented async engine like Apache DataFusion introduces significant OLTP downsides:
-- **Planning & batching overhead:** 200 µs–1+ ms per query (100×–1,000× slower than `fdb`'s point primitives) plus pointless `VALUES -> Arrow RecordBatch -> Vec<Value>` round-trips on single-row inserts.
-- **Async/blocking impedance mismatch:** Running synchronous `pread`/`pwrite`/`fdatasync` inside a Tokio executor risks stalling worker threads, while `spawn_blocking` adds thread-hop latency to microsecond operations.
-- **OLTP semantics & future indexes:** Prepared physical plan caching, `RETURNING`, `BEGIN`/`COMMIT`/`ROLLBACK` MVCC snapshot management, and future B+ tree secondary index scans / index nested-loop joins fit naturally into a synchronous planner tailored directly to `fdb`.
+Because `fdb` is an **OLTP-first HTAP storage engine** (~1.4 µs point reads, ~3.5 µs MVCC updates on 32 KiB pages, synchronous `std::sync` buffer pool and WAL), routing every query through an OLAP-oriented async engine introduces significant OLTP downsides:
 
-Using `sqlparser` alone adds only a tiny pure-Rust dependency footprint while retaining full control over OLTP fast paths, Arrow PAX scan pushdown, and DBSP view compilation.
+- **Planning & batching overhead:** 200 µs–1+ ms per query (100×–1,000× slower than `fdb`'s point primitives) plus unnecessary `VALUES -> Arrow RecordBatch -> Vec<Value>` round-trips on single-row inserts.
+- **Async/blocking impedance mismatch:** Running synchronous `pread`/`pwrite`/`fdatasync` inside an async executor risks stalling worker threads, while blocking-pool hops add latency to microsecond operations.
+- **OLTP semantics & index integration:** Prepared physical plan caching, `RETURNING`, `BEGIN`/`COMMIT`/`ROLLBACK` MVCC snapshot management, and B+ tree secondary index scans / index nested-loop joins fit naturally into a synchronous planner tailored directly to `fdb`.
+
+Using `sqlparser` alone keeps the dependency footprint small while retaining full control over OLTP fast paths, Arrow PAX scan pushdown, and DBSP view compilation.
 
 ---
 
 ## 2. Compilation & Execution Pipeline
 
-A statement passes through four distinct stages: a semantic **binder** producing a typed HIR, a
-**lowering** pass producing the logical `PlanGraph` IR, a **stratified optimizer** rewriting that
-graph, and a **target lowering** pass producing either an OLTP fast path or a vectorized
-`PipelinePlan` for the morsel-driven executor.
+A SQL statement passes through four stages: **parsing & binding** ([`binder.rs`](../src/sql/binder.rs)) to a typed HIR, **logical IR lowering** ([`lower.rs`](../src/sql/ir/lower.rs)) to a `PlanGraph`, **stratified optimization** ([`src/sql/opt/`](../src/sql/opt/)), and **target lowering** ([`planner.rs`](../src/sql/planner.rs)) into either an OLTP fast path or a vectorized `PipelinePlan` executed by [`executor.rs`](../src/sql/executor.rs) and [`src/exec/pipeline/`](../src/exec/pipeline/).
 
 ```mermaid
 flowchart TB
-    SQL["SQL String + Optional Positional Params ($1, $2, ...)"] --> PARSE["sqlparser 0.64 (PostgreSqlDialect)\nsrc/sql/binder.rs"]
-    PARSE --> BIND["Semantic Binder -> HIR (src/sql/binder.rs)\nCatalog & view lookup, alias/scope resolution,\ntype inference, system column handling"]
-    BIND --> IR["Logical IR Lowering (src/sql/ir/lower.rs)\nlower_query -> PlanGraph; subqueries become Apply nodes;\nvalidated by src/sql/ir/validate.rs"]
-    IR --> OPT["Stratified Optimizer (src/sql/opt/)\n1. simplify + decorrelate  2. fixed-point rewrites\n3. join ordering  4. access-path extraction"]
-    OPT --> PLAN["Target Lowering (src/sql/planner.rs)\nOLTP fast-path selection, else PipelinePlan construction"]
+    SQL["SQL String + Optional Positional Params ($1, $2, ...)"] --> PARSE["Parse & Bind (src/sql/binder.rs)\nsqlparser 0.64 PostgreSqlDialect -> HIR"]
+    PARSE --> IR["Logical IR Lowering (src/sql/ir/lower.rs)\nPlanGraph + Apply nodes + validation"]
+    IR --> OPT["Stratified Optimizer (src/sql/opt/)\nDecorrelate -> Rewrites -> Join Order -> Access Paths"]
+    OPT --> PLAN["Target Lowering (src/sql/planner.rs)\nOLTP fast path or PipelinePlan"]
 
-    PLAN -- "PreparedStatement\n(cached PhysicalPlan + schema stamps)" --> EXEC["Synchronous Executor (src/sql/executor.rs)\nAutocommit or explicit BEGIN..COMMIT"]
+    PLAN -- "PreparedStatement\n(cached PhysicalPlan + catalog stamps)" --> EXEC["Synchronous Executor (src/sql/executor.rs)\nAutocommit or explicit BEGIN..COMMIT"]
 
-    subgraph FastPaths["OLTP Fast Paths (Zero Arrow Overhead)"]
-        PG["PointGet (_row_id = expr)\n-> OwnedTransaction::get_projected()"]
-        PU["PointUpdate / PointDelete\n-> OwnedTransaction::update() / delete()"]
-        VI["ValuesInsert\n-> OwnedTransaction::insert()"]
-    end
-
-    subgraph Pipe["Morsel-Driven Vectorized Pipeline (src/exec/pipeline/)"]
-        SRC["SourceDesc: PaxScan / IndexScan / Values / ViewScan\nStreaming leaf scan + projection +\nColumnPredicate + RowId range + LIMIT stop"]
-        OPS["OpDesc: Filter / Project / LimitOffset /\nHashJoinProbe / NestedLoopJoinProbe / IndexNestedLoopJoin"]
-        SNK["SinkDesc: HashJoinBuild / NestedLoopJoinBuild /\nHashAggregate / Distinct / Sort / TopK / Window / CteSpool"]
-        SPILL["Bounded memory + spill (src/exec/spill/)\nMemoryManager, SpillManager, .run files, MergeCursor"]
-        SRC --> OPS --> SNK
-        SNK -.-> SPILL
-    end
-
-    subgraph DDLViews["DDL, Transactions & Live DBSP Views"]
-        TXN["BEGIN / COMMIT / ROLLBACK"]
-        DDL["CREATE / ALTER / DROP TABLE, CREATE / DROP INDEX\nSHOW TABLES / SHOW INDEXES / DESCRIBE / VACUUM / CHECKPOINT"]
-        MV["CREATE / DROP MATERIALIZED VIEW (src/sql/views.rs)\n-> DistinctView / GroupByView / JoinView"]
-    end
-
-    EXEC --> FastPaths
-    EXEC --> Pipe
-    EXEC --> DDLViews
+    EXEC --> FastPaths["OLTP Fast Paths\nPointGet / PointUpdate / PointDelete / ValuesInsert"]
+    EXEC --> Pipe["Vectorized Pipeline (src/exec/pipeline/)\nPaxScan / IndexScan / Joins / Agg / Sort / Window"]
+    EXEC --> DDLViews["DDL, Transactions & DBSP Views\nCatalog DDL, BEGIN/COMMIT/ROLLBACK, Materialized Views"]
 ```
 
-`PhysicalPlan` ([`src/sql/planner.rs`](../src/sql/planner.rs)) holds the OLTP fast paths, the DDL
-and transaction-control statements, and a single catch-all `Query { plan: Box<PipelinePlan> }`.
-Relational operators are no longer `PhysicalPlan` variants: they are `SourceDesc` / `OpDesc` /
-`SinkDesc` descriptors in [`src/exec/pipeline/plan.rs`](../src/exec/pipeline/plan.rs), scheduled
-across worker threads by [`src/exec/pipeline/scheduler.rs`](../src/exec/pipeline/scheduler.rs).
-
-### Module Breakdown
-
-| Module | Responsibility |
-| :--- | :--- |
-| [`src/sql/mod.rs`](../src/sql/mod.rs) | Public `SqlSession`, `SqlResult`, `SqlBatchStream`, `CancelToken`, `PreparedStatement` validation, and ASCII table formatting (`format_ascii_table`) |
-| [`src/sql/types.rs`](../src/sql/types.rs) | SQL type mapping, identifier normalization, numeric promotion, runtime coercions, pure-Rust ISO-8601 `TIMESTAMP` parsing/formatting, and batch-level Arrow `RecordBatch` extraction |
-| [`src/sql/expr.rs`](../src/sql/expr.rs), [`src/sql/expr/like.rs`](../src/sql/expr/like.rs) | Typed `BoundExpr`, strict SQL 3-valued NULL evaluator, scalar functions, linear-time `LIKE`/`ILIKE` matcher, and `ColumnPredicate` pushdown translator |
-| [`src/sql/binder.rs`](../src/sql/binder.rs) | `sqlparser` front-end, semicolon splitter (`parse_sql_statements`), multi-table `Scope` resolution, aggregate/window/`HAVING`/`ORDER BY`/`RETURNING` binding, CTE and subquery binding |
-| [`src/sql/ir/`](../src/sql/ir/) | Logical `PlanGraph` IR (`mod.rs`), HIR -> IR lowering including `Apply` construction for correlated subqueries (`lower.rs`), and structural/type validation (`validate.rs`) |
-| [`src/sql/opt/`](../src/sql/opt/) | Stratified optimizer: `decorrelate.rs`, `rewrite.rs`, `join_order.rs`, `access_path.rs`, and `stats.rs` (`TableStatsProvider`) — see [§4](#4-optimizer-oltp-fast-paths-pushdown--prepared-statements) |
-| [`src/sql/planner.rs`](../src/sql/planner.rs) | OLTP fast-path selection, `PipelinePlan` construction, minimal projection, `RowId` range extraction, and tree-formatted `EXPLAIN` / `EXPLAIN LOGICAL` |
-| [`src/sql/executor.rs`](../src/sql/executor.rs) | Synchronous execution over `OwnedTransaction`, Halloween-safe `UPDATE`/`DELETE`, streaming and cancellable result delivery |
-| [`src/exec/pipeline/`](../src/exec/pipeline/) | Push-based `Source -> Op* -> Sink` operators (`scan.rs`, `join.rs`, `agg.rs`, `sort.rs`, `window.rs`, `spool.rs`) and the worker scheduler (`scheduler.rs`) |
-| [`src/exec/vec_expr.rs`](../src/exec/vec_expr.rs) | Vectorized expression evaluation over `ExecBatch` columns |
-| [`src/exec/spill/`](../src/exec/spill/) | `MemoryManager` reservations, `SpillManager`, `.run`/`.spine` sorted runs, k-way `MergeCursor`, radix hash partitioning |
-| [`src/sql/views.rs`](../src/sql/views.rs) | Compiles `CREATE MATERIALIZED VIEW` into live DBSP views and exposes registered views as queryable SQL relations |
-| [`src/bin/fdb-sql.rs`](../src/bin/fdb-sql.rs) | Interactive CLI REPL and `-c` / stdin script runner |
+For the full IR specification, rewrite rules, DPccp join enumeration, and access-path extraction, see [SQL_INTERNALS.md](SQL_INTERNALS.md). For pipeline scheduling, vectorized expression evaluation, and bounded-memory spilling, see [EXECUTION.md](EXECUTION.md).
 
 ---
 
-## 3. Supported SQL Surface
+## 3. Data Types, Literals & Identifiers
 
-### 3.1 Data Types & Aliases
+### 3.1 Data Types & SQL Aliases
 
-| `fdb::DataType` | Accepted SQL Type Names | Notes |
+Type mapping is implemented in `sql_data_type_to_fdb` ([`src/sql/types.rs`](../src/sql/types.rs)) over the nine storage types defined by `DataType` ([`src/types.rs`](../src/types.rs)).
+
+| `fdb::DataType` | Accepted SQL Type Names | Arrow Representation | PAX Slot Width | Notes |
+| :--- | :--- | :--- | :--- | :--- |
+| `Bool` | `BOOL`, `BOOLEAN` | `Boolean` | 1 bit (packed) | `ceil(N / 64) * 8` bytes per column array |
+| `Int32` | `INT`, `INTEGER`, `INT4`, `INT32`, `SMALLINT`, `INT2`, `INT16`, `TINYINT` | `Int32` | 4 bytes | Checked overflow in arithmetic; length modifiers like `INT(11)` are ignored |
+| `Int64` | `BIGINT`, `INT8`, `INT64` | `Int64` | 8 bytes | Default type for integer literals fitting in `i64` |
+| `UInt64` | `UINT64`, `UBIGINT`, `U64`, `BIGINT UNSIGNED`, `INT8 UNSIGNED` | `UInt64` | 8 bytes | Matches `_row_id` type |
+| `Float32` | `FLOAT`, `REAL`, `FLOAT4`, `FLOAT32` | `Float32` | 4 bytes | IEEE-754 `total_cmp` ordering everywhere (see [§4.2](#42-exact-numeric-comparisons--ieee-754-total-ordering)) |
+| `Float64` | `DOUBLE`, `DOUBLE PRECISION`, `FLOAT8`, `FLOAT64` | `Float64` | 8 bytes | Default type for decimal/scientific literals |
+| `Timestamp` | `TIMESTAMP`, `DATETIME` | `Timestamp(Microsecond, None)` | 8 bytes (`i64` µs) | Microseconds since Unix epoch (`1970-01-01 00:00:00 UTC`); precision/timezone modifiers are ignored |
+| `VarChar` | `VARCHAR`, `TEXT`, `STRING`, `CHAR`, `CHARACTER`, `CHARACTER VARYING`, `CHAR VARYING`, `NVARCHAR` | `Utf8View` | 16 bytes (`ByteView`) | Unbounded UTF-8; length modifiers like `VARCHAR(64)` are parsed and ignored |
+| `VarBytes` | `VARBINARY`, `BINARY`, `BYTEA`, `BLOB`, `BYTES`, `VARBYTES` | `BinaryView` | 16 bytes (`ByteView`) | Arbitrary byte slices; supports hex literals `X'deadbeef'` |
+
+> **SQL types not supported:** `DECIMAL` / `NUMERIC`, `DATE`, `TIME`, `INTERVAL`, `UUID`, `JSON` / `JSONB`, arrays, enums, and composite types are rejected at bind time with `Error::SqlPlan`.
+
+### 3.2 Literals & Positional Parameters
+
+Literal binding is implemented in `bind_literal_value_hir` and `bind_hir_expr_inner` ([`src/sql/binder.rs`](../src/sql/binder.rs)):
+
+| Syntax | Bound `fdb::Value` / `DataType` | Notes |
 | :--- | :--- | :--- |
-| `Bool` | `BOOL`, `BOOLEAN` | 1-bit packed on PAX leaf |
-| `Int32` | `INT`, `INTEGER`, `INT4`, `INT32`, `SMALLINT`, `INT2`, `TINYINT` | Checked overflow in arithmetic |
-| `Int64` | `BIGINT`, `INT8`, `INT64` | Default type for integer literals |
-| `UInt64` | `UINT64`, `UBIGINT`, `U64`, `BIGINT UNSIGNED`, `INT8 UNSIGNED` | Matches `_row_id` type |
-| `Float32` | `FLOAT`, `REAL`, `FLOAT4`, `FLOAT32` | IEEE-754 `total_cmp` everywhere: comparisons, sort/group, DBSP keys, scan pushdown and index keys. `-0.0 < +0.0`, and NaN orders after `+inf` by bit pattern, so `-0.0 = +0.0` is **false** and a `UNIQUE` index accepts both zeros |
-| `Float64` | `DOUBLE`, `DOUBLE PRECISION`, `FLOAT8`, `FLOAT64` | Default type for float literals |
-| `Timestamp` | `TIMESTAMP`, `DATETIME` | Microseconds since Unix epoch; parses ISO-8601 strings (`'2026-05-01 12:30:00[.ffffff][Z]'`) or raw `i64` µs |
-| `VarChar` | `VARCHAR`, `TEXT`, `STRING`, `CHAR`, `CHARACTER VARYING`, `NVARCHAR` | 16-byte Arrow `Utf8View` storage |
-| `VarBytes` | `VARBINARY`, `BINARY`, `BYTEA`, `BLOB`, `BYTES`, `VARBYTES` | 16-byte Arrow `BinaryView` storage; supports hex literals `X'deadbeef'` |
+| `NULL` | `Value::Null` (untyped) | Takes its type from surrounding context or defaults to `VARCHAR` in `SELECT NULL` |
+| `TRUE`, `FALSE` | `Value::Bool` (`BOOL`) | Case-insensitive keywords |
+| `42`, `9223372036854775807` | `Value::Int64` (`INT64`) | Parsed as `i64` first |
+| `9223372036854775808` .. `18446744073709551615` | `Value::UInt64` (`UINT64`) | Positive integers exceeding `i64::MAX` fall back to `u64` |
+| `3.14`, `1e20`, `18446744073709551616` | `Value::Float64` (`FLOAT64`) | Any numeric token not fitting in `i64`/`u64` falls back to `f64` |
+| `'hello'` | `Value::VarChar` (`VARCHAR`) | Single-quoted string; escape a single quote with `''` |
+| `X'deadbeef'`, `x'0102'` | `Value::VarBytes` (`VARBYTES`) | Hex string literal; must contain an even number of ASCII hex digits (optional `0x`/`0X` prefix also accepted by `decode_hex_bytes`) |
+| `TIMESTAMP '2026-05-01 12:30:00'`, `INT '42'` | Coerced via `coerce_value` | Any supported SQL type name followed by a string literal (`AstExpr::TypedString`) |
+| `$1`, `$2`, ... | `BoundExpr::Param { index }` | 1-based PostgreSQL positional parameters for `execute_params` / `execute_prepared`. `?`, `$0`, and named parameters (`:name`) are rejected with `Error::SqlParse`. |
 
-### 3.2 Identifiers & Virtual System Columns
-- **Case folding (PostgreSQL rules):** Unquoted identifiers fold to ASCII lowercase (`SELECT Name` → `name`); double-quoted identifiers preserve exact case (`"MixedCase"`).
-- **System column (`_row_id`):** Every base table exposes a read-only virtual column:
-  - `_row_id: UINT64` — the stable clustered B+ tree `RowId`.
-- `_row_id` is **excluded from `SELECT *`** and rejected as a `CREATE TABLE` / `INSERT` / `UPDATE` target column (as well as in `CREATE MATERIALIZED VIEW`), but can be explicitly projected, filtered (`WHERE _row_id = 42`), joined (`ON o.user_id = u._row_id`), or returned (`RETURNING _row_id, *`).
+### 3.3 Identifiers, Case Folding & System Columns
 
-### 3.3 DDL & Maintenance
-- `CREATE TABLE [IF NOT EXISTS] name (col type [NOT NULL | NULL] [DEFAULT literal] [PRIMARY KEY | UNIQUE], ... [, PRIMARY KEY (...)] [, [CONSTRAINT name] UNIQUE (...)])`
-  - `PRIMARY KEY` forces `NOT NULL` on all key columns and creates a unique primary-key B+ tree index (`<table>_pkey`).
-  - `UNIQUE` creates a unique secondary B+ tree index with standard SQL `NULL` distinctness (multiple `NULL`s allowed).
-  - `PRIMARY KEY` and `UNIQUE` are validated **immediately on every write**. Deferred
-    characteristics (`DEFERRABLE`, `INITIALLY DEFERRED`) and `NOT ENFORCED` are rejected at bind
-    time rather than accepted and ignored; `NOT DEFERRABLE` and `INITIALLY IMMEDIATE` describe the
-    actual behaviour and are accepted.
-- `CREATE [UNIQUE] INDEX [IF NOT EXISTS] [name] ON table [USING BTREE] (col1, col2, ...)` — builds a secondary B+ tree index mapping `(indexed_cols -> RowId)` and backfills existing visible rows. Every `fdb` index is a B+ tree, so any other access method (`USING HASH`, `GIN`, ...) is rejected rather than silently built as a B+ tree.
-- `DROP INDEX [IF EXISTS] name` — removes a secondary index and reclaims its pages (primary-key indexes are dropped with their table).
-- `ALTER TABLE name ADD COLUMN col type [NOT NULL DEFAULT literal | NULL [DEFAULT literal]]` — leverages `fdb`'s lazy schema evolution without rewriting existing PAX leaf pages.
-- `DROP TABLE [IF EXISTS] name` — persists the updated catalog and reclaims all internal, leaf, overflow, and secondary index pages to `DiskManager`'s free list. Blocked while transactions are active or materialized views depend on the table.
-- `SHOW TABLES` — lists all base tables and live DBSP materialized views.
-- `SHOW INDEXES [ON <table>]` — lists secondary, `UNIQUE`, and `PRIMARY KEY` indexes.
-- `DESCRIBE <table_or_view>` — lists column names, data types, nullability, and defaults.
-- `EXPLAIN <statement>` — prints the physical execution plan tree (OLTP fast path, or the vectorized pipeline shape).
-- `EXPLAIN LOGICAL <statement>` — prints the optimized logical `PlanGraph` IR instead, i.e. the
-  plan after decorrelation, rewrites, join ordering and access-path selection but before target
-  lowering. `EXPLAIN` modifiers that `fdb` cannot honour (`ANALYZE`, `VERBOSE`, `QUERY PLAN`,
-  `ESTIMATE`, `FORMAT ...`, and the parenthesized option list) are rejected at bind time rather
-  than accepted and ignored.
-- `VACUUM [table]` — reclaims dead MVCC versions below `oldest_active_read_ts()`, compacts fragmented PAX leaves, and prunes dead secondary index entries.
-- `CHECKPOINT` — flushes dirty frames, writes a durable WAL checkpoint, and truncates the WAL when idle.
-
-> **DDL inside transactions:** Because `CatalogPage` writes commit immediately, DDL (`CREATE`/`ALTER`/`DROP`), `VACUUM`, and `CHECKPOINT` are rejected inside an explicit `BEGIN ... COMMIT` block.
-
-### 3.4 DML (`INSERT`, `ON CONFLICT`, `UPDATE`, `DELETE`) & `RETURNING`
-- `INSERT INTO t [(c1, c2, ...)] VALUES (...), (...) [ON CONFLICT [(cols) | ON CONSTRAINT name] DO NOTHING | DO UPDATE SET ... [WHERE cond]] [RETURNING ...]`
-- `INSERT INTO t [(c1, c2, ...)] SELECT ... [ON CONFLICT ...] [RETURNING ...]` — materializes the `SELECT` input before inserting so self-inserts (`INSERT INTO t SELECT * FROM t`) terminate safely.
-  - Inside `ON CONFLICT ... DO UPDATE`, unqualified columns (and `table.col`) reference the existing conflicting row, while `EXCLUDED.col` references the proposed inserted row. Upserts maintain all secondary indexes and dispatch exact retraction/insertion deltas to live DBSP materialized views.
-- `UPDATE t SET c1 = expr1, c2 = expr2 [WHERE pred] [RETURNING ...]` — collects matching `(RowId, updates)` before mutating (protecting against the Halloween problem such as `UPDATE t SET x = x + 1`), uses `IndexScan` when `WHERE` matches a secondary index, and skips secondary index writes when indexed columns do not change.
-- `DELETE FROM t [WHERE pred] [RETURNING ...]` — uses `IndexScan` when `WHERE` matches a secondary index.
-- Omitted columns on `INSERT` receive their `DEFAULT` value (or `NULL` if nullable); `NOT NULL`, `PRIMARY KEY`, `UNIQUE`, and type constraints are enforced with automatic literal coercion.
-- **Row order:** a `SELECT` without `ORDER BY` has unspecified row order, since parallel morsel workers emit batches in claim order. DML scans are pinned to scan order, so `UPDATE`/`DELETE ... RETURNING` rows follow `RowId` order and `INSERT INTO t SELECT ...` assigns `RowId`s in source-query order, identically on every run.
-
-### 3.5 Queries, Expressions, Joins & Aggregates
-- **Clauses:** `WITH` (non-recursive CTEs), `SELECT [DISTINCT]`, `FROM`, `INNER JOIN`, `LEFT [OUTER] JOIN`, `CROSS JOIN` (and comma joins), `WHERE`, `GROUP BY`, `HAVING`, `WINDOW` functions via `OVER`, `ORDER BY ... [ASC | DESC] [NULLS FIRST | NULLS LAST]` (supporting output aliases and 1-based ordinals; PostgreSQL defaults `ASC → NULLS LAST`, `DESC → NULLS FIRST`), `LIMIT`, `OFFSET`.
-- **Common table expressions:** `WITH name [(cols)] AS (SELECT ...) [, ...] SELECT ...`. A CTE referenced more than once is materialized once into a spool and replayed. `WITH RECURSIVE` is **not** supported and is rejected at bind time rather than silently treated as non-recursive.
-- **Derived tables:** `FROM (SELECT ...) [AS] alias [(cols)]`.
-- **Subqueries:** scalar subqueries (`SELECT (SELECT ...)`, including correlated ones), `[NOT] EXISTS (SELECT ...)`, and `expr [NOT] IN (SELECT ...)`. Correlated subqueries are lowered to `Apply` nodes and then **decorrelated** into semi / anti / mark / single joins by the optimizer, so they execute as set-oriented joins rather than per-row re-execution.
-- **Set operations:** `UNION`, `UNION ALL`, `INTERSECT`, `EXCEPT` (and the `MINUS` alias), with column-count and type compatibility checked at bind time.
-- **Window functions:** `RANK()`, `DENSE_RANK()`, `ROW_NUMBER()`, `LAG(expr[, offset[, default]])`, `LEAD(...)`, `FIRST_VALUE`, `LAST_VALUE`, and the aggregate windows `COUNT(*)`, `COUNT`, `SUM`, `AVG`, `MIN`, `MAX` — each as `f(...) OVER ([PARTITION BY ...] [ORDER BY ...] [ROWS | RANGE BETWEEN ... AND ...])`. Windows may be computed over post-aggregate expressions (e.g. `RANK() OVER (ORDER BY SUM(amount) DESC)`).
-- **Aggregates:** `COUNT(*)`, `COUNT(expr)`, `COUNT(DISTINCT expr)`, `SUM`, `AVG`, `MIN`, `MAX`, plus compound expressions over aggregates and group keys (e.g., `SUM(amount) * 2`, `HAVING COUNT(*) >= 2`). Ungrouped aggregates over an empty table return 1 row (`COUNT(*) = 0`, others `NULL`); grouped aggregates over an empty table return 0 rows.
-- **Expressions & 3-Valued NULL Logic:**
-  - Arithmetic (`+`, `-`, `*`, `/`, `%`, unary `-`/`+`) with checked integer overflow and division-by-zero errors.
-  - Comparisons (`=`, `!=`/`<>`, `<`, `<=`, `>`, `>=`), `IS [NOT] NULL`, `BETWEEN`, `IN (...)` / `NOT IN (...)` (with SQL NULL semantics where `x NOT IN (1, NULL)` is `NULL`/falsy), `LIKE` / `ILIKE` (`%`, `_`, `\` escape), `CASE WHEN ... THEN ... ELSE ... END`, `CAST(expr AS type)`, `||` string concatenation.
-  - Boolean `AND` / `OR` / `NOT` following strict SQL 3-valued truth tables (`TRUE OR NULL → TRUE`, `FALSE AND NULL → FALSE`, `NULL = NULL → NULL`, `NOT NULL → NULL`).
-  - Scalar functions: `LOWER`, `UPPER`, `LENGTH` / `CHAR_LENGTH`, `SUBSTRING` / `SUBSTR`, `TRIM`, `CONCAT`, `COALESCE`, `NULLIF`, `ABS`.
-  - Positional parameters: `$1`, `$2`, ... for prepared statements.
+- **Case folding (`normalize_ident`, [`src/sql/types.rs`](../src/sql/types.rs)):** Follows PostgreSQL rules. Unquoted identifiers fold to ASCII lowercase (`SELECT Name` → `name`); double-quoted identifiers preserve exact case (`"MixedCase"`).
+- **Table aliases (`BoundRelation::matches_qualifier`, [`src/sql/binder.rs`](../src/sql/binder.rs)):** An explicit table alias hides the underlying table/CTE/view name within that query block (`FROM items AS i` requires `i.price`, not `items.price`). Unaliased derived tables (`FROM (SELECT 1 AS x)`) have no qualifier.
+- **Virtual system column (`_row_id`):** Every base table exposes a read-only virtual column `_row_id: UINT64` holding the stable clustered B+ tree `RowId`.
+  - Excluded from `SELECT *`, `SELECT t.*`, and `RETURNING *`.
+  - Rejected as a column name in `CREATE TABLE`, `ALTER TABLE ADD COLUMN`, `CREATE INDEX`, `INSERT`, `UPDATE`, `ON CONFLICT DO UPDATE`, and `CREATE MATERIALIZED VIEW` (`WHERE`, `GROUP BY`, `SELECT`, or `JOIN ON`).
+  - Readable everywhere else: `SELECT _row_id`, `WHERE _row_id = 42`, `JOIN ... ON o.user_id = u._row_id`, `ORDER BY _row_id`, and `RETURNING _row_id, *`.
+- **Reserved column name (`_weight`):** `RESERVED_COLUMN_NAMES` ([`src/sql/binder.rs`](../src/sql/binder.rs)) reserves both `_row_id` and `_weight` against being created as user columns in `CREATE TABLE` or `ALTER TABLE ADD COLUMN`. Unlike `_row_id`, `_weight` is not a readable column (`SELECT _weight` fails with `unknown column '_weight'`); Z-set weights travel out-of-band in the CDC log (see [CDC.md](CDC.md)).
 
 ---
 
-## 4. Optimizer, OLTP Fast Paths, Pushdown & Prepared Statements
+## 4. Type Coercion, Numeric Rules & Three-Valued Logic
 
-### Stratified Optimizer ([`src/sql/opt/`](../src/sql/opt/))
+### 4.1 Numeric Arithmetic Promotion & Overflow
 
-The optimizer rewrites the logical `PlanGraph` in four ordered phases, each a fixed point or a
-single pass over the graph, with no phase re-entering an earlier one:
+Binary arithmetic operators (`+`, `-`, `*`, `/`, `%`) promote their operands using `promote_numeric_type` ([`src/sql/types.rs`](../src/sql/types.rs)), then coerce both operands to the common type via `coerce_value` and evaluate in `eval_arith_scalar` ([`src/sql/expr.rs`](../src/sql/expr.rs)) or `eval_binary_arith` ([`src/exec/vec_expr.rs`](../src/exec/vec_expr.rs)).
 
-| Phase | Module | What it does |
+| Left \ Right | `INT32` | `INT64` | `UINT64` | `FLOAT32` | `FLOAT64` |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **`INT32`** | `INT32` | `INT64` | `INT64` | `FLOAT64` | `FLOAT64` |
+| **`INT64`** | `INT64` | `INT64` | `INT64` | `FLOAT64` | `FLOAT64` |
+| **`UINT64`** | `INT64` | `INT64` | `UINT64` | `FLOAT64` | `FLOAT64` |
+| **`FLOAT32`** | `FLOAT64` | `FLOAT64` | `FLOAT64` | `FLOAT32` | `FLOAT64` |
+| **`FLOAT64`** | `FLOAT64` | `FLOAT64` | `FLOAT64` | `FLOAT64` | `FLOAT64` |
+
+Key arithmetic rules:
+
+- **Mixed signed/unsigned integers:** Combining `UINT64` with `INT32` or `INT64` promotes to `INT64`; any `UINT64` operand exceeding `i64::MAX` raises `Error::SqlExec("integer ... out of range for INT64")`.
+- **Checked integer arithmetic:** `INT32`, `INT64`, and `UINT64` operations (`+`, `-`, `*`, `/`, `%`, unary `-`, and `ABS`) use checked Rust arithmetic and raise `Error::SqlExec` on overflow (including `i32::MIN / -1`, `i32::MIN % -1`, `i64::MIN / -1`, `i64::MIN % -1`, `0u64 - 1u64`, and `ABS(i64::MIN)`).
+- **Division and modulo by zero:** Always raises `Error::SqlExec` — for integers (`"division by zero"` / `"modulo by zero"`) **and** for floats (`0.0` or `-0.0` raises `"division by zero"` rather than producing `Infinity` or `NaN`).
+- **Integer division:** Truncates toward zero (standard Rust `/` and `%`).
+- **Float arithmetic overflow:** Follows IEEE-754 (e.g., `1e308 * 10.0` yields `inf`; `inf - inf` yields `NaN`).
+- **Non-numeric types:** Arithmetic on `BOOL`, `TIMESTAMP`, `VARCHAR`, or `VARBYTES` raises `Error::SqlExec`.
+
+### 4.2 Exact Numeric Comparisons & IEEE-754 Total Ordering
+
+Comparison semantics (`sql_compare` in [`src/sql/expr.rs`](../src/sql/expr.rs), `SqlNumber` in [`src/sql/types.rs`](../src/sql/types.rs), and `OrdValue` in [`src/types.rs`](../src/types.rs)) are shared consistently across scalar evaluation, vectorized filters, PAX scan pushdown (`numeric_comparison_pivot`), secondary index probes, `_row_id` point fast paths (`row_id_comparison_pivot`), hash joins, `ORDER BY`, `GROUP BY`, `DISTINCT`, and DBSP views:
+
+1. **Exact cross-type numeric comparisons (`SqlNumber`):**
+   - `INT32`, `INT64`, and `UINT64` are compared exactly in `i128` (`u64::MAX > -1` is `true`, never wraps).
+   - Comparing an integer against `FLOAT32` or `FLOAT64` compares the exact `i128` value against the float without rounding large 64-bit integers to `f64` (`9007199254740993 > 9007199254740992.0` is `true`; `3 = 3.5` is `false`; `3 < 3.5` is `true`).
+   - An integral float in `[i64::MIN, 2^64)` (other than `-0.0`) shares the exact same comparison and hash-join key as the equal integer (`3 = 3.0` is `true`).
+2. **IEEE-754 `total_cmp` for floats:**
+   - Every float comparison uses Rust's `f32::total_cmp` / `f64::total_cmp` total order:
+     $$-\text{NaN} < -\infty < \dots < -0.0 < +0.0 < \dots < +\infty < +\text{NaN}$$
+   - Consequently:
+     - **`-0.0 = +0.0` is `false`**, **`-0.0 = 0` is `false`**, and **`-0.0 < +0.0` is `true`**.
+     - **`NaN = NaN` is `true`** (for identical bit patterns), **`+NaN > +Infinity` is `true`**, and **`-NaN < -Infinity` is `true`**.
+     - A `UNIQUE` index accepts both `-0.0` and `+0.0` as distinct keys.
+     - Widening `FLOAT32` NaNs to `FLOAT64` preserves the sign bit and payload (`widen_float` in [`src/sql/types.rs`](../src/sql/types.rs)), and CLI/`CAST(... AS VARCHAR)` renders negative NaN explicitly as `-NaN`.
+3. **Timestamp vs. string comparisons:** Comparing `TIMESTAMP` with `VARCHAR` parses the string with `parse_timestamp_micros` and compares microsecond values (`TIMESTAMP '2026-05-01 12:30:00' = '2026-05-01T12:30:00Z'` is `true`). Comparing `TIMESTAMP` with an integer requires an explicit `CAST`.
+4. **Incompatible types:** Comparing unrelated non-NULL types (such as `INT64` and `VARCHAR`, or `BOOL` and `INT32`) raises `Error::SqlExec("cannot compare <T1> and <T2>")`.
+
+```sql
+SELECT
+    9007199254740993 > 9007199254740992.0 AS exact_i64_vs_f64,
+    -0.0 = 0.0 AS neg_zero_eq,
+    -0.0 < 0.0 AS neg_zero_lt,
+    CAST('NaN' AS DOUBLE) > CAST('Infinity' AS DOUBLE) AS nan_gt_inf,
+    CAST('-NaN' AS DOUBLE) < CAST('-Infinity' AS DOUBLE) AS neg_nan_lt_neg_inf;
+-- Result: true | false | true | true | true
+```
+
+### 4.3 Explicit Casting & Coercion Matrix
+
+`CAST(expr AS type)`, PostgreSQL shorthand `expr::type`, typed string literals (`TYPE '...'`), `INSERT`/`UPDATE` column assignment, and `DEFAULT` values all use `coerce_value` ([`src/sql/types.rs`](../src/sql/types.rs)) (and its vectorized mirror `eval_cast` in [`src/exec/vec_expr.rs`](../src/exec/vec_expr.rs)). `NULL` casts to `NULL` for every target type.
+
+| Source \ Target | `BOOL` | `INT32` | `INT64` | `UINT64` | `FLOAT32` | `FLOAT64` | `TIMESTAMP` | `VARCHAR` | `VARBYTES` |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **`BOOL`** | identity | error | error | error | error | error | error | `'true'` / `'false'` | error |
+| **`INT32`** | error | identity | widen | checked `>= 0` | `as f32` | exact `f64` | raw µs (`i64`) | decimal string | error |
+| **`INT64`** | error | checked range | identity | checked `>= 0` | `as f32` | `as f64` | raw µs (`i64`) | decimal string | error |
+| **`UINT64`** | error | checked range | checked range | identity | `as f32` | `as f64` | checked `i64` µs | decimal string | error |
+| **`FLOAT32`** | error | trunc + bounds | trunc + bounds | trunc + bounds | identity | exact `f64` | error | display (`-NaN` kept) | error |
+| **`FLOAT64`** | error | trunc + bounds | trunc + bounds | trunc + bounds | `as f32` | identity | error | display (`-NaN` kept) | error |
+| **`TIMESTAMP`** | error | error | raw µs (`i64`) | error | error | error | identity | ISO-8601 UTC | error |
+| **`VARCHAR`** | parse bool | parse `i32` | parse `i64` | parse `u64` | parse `f32` | parse `f64` | parse ISO-8601 or `i64` | identity | UTF-8 bytes |
+| **`VARBYTES`** | error | error | error | error | error | error | error | UTF-8 decode (checked) | identity |
+
+Specific conversion rules:
+
+- **Float to integer (`float_to_integer`, [`src/sql/types.rs`](../src/sql/types.rs)):** Truncates toward zero (`2147483647.9 → 2147483647`, `-1.9 → -1`). Rejects `NaN`, `±Infinity`, and out-of-range values with `Error::SqlExec`. For `UINT64`, any negative float (even `-0.5`) is rejected (`0.0 <= value < 2^64`).
+- **String to `BOOL`:** Trims whitespace and matches ASCII case-insensitively: `'true'`, `'t'`, `'1'`, `'yes'` → `true`; `'false'`, `'f'`, `'0'`, `'no'` → `false`; anything else fails with `Error::SqlExec`.
+- **String to `TIMESTAMP` (`parse_timestamp_micros`, [`src/sql/types.rs`](../src/sql/types.rs)):**
+  - Trims whitespace. If the whole string parses as a signed 64-bit integer, interprets it as raw microseconds since Unix epoch.
+  - Otherwise parses proleptic Gregorian ISO-8601: `YYYY-MM-DD[ (T|t| ) HH:MM[:SS][.ffffff] ][Z|z]`.
+  - Validates calendar leap years and days in month (e.g., rejects `2025-02-29`, `1900-02-29`, `2026-04-31`; accepts `2000-02-29`), hours `0..24`, minutes/seconds `0..60`, and `i64` microsecond overflow.
+  - Fractional seconds with fewer than 6 digits are right-padded with zeros (`.5` → `.500000`); more than 6 digits are truncated to microseconds.
+  - Numeric timezone offsets (such as `+02:00`) are not supported; only an optional trailing `Z`/`z` is accepted.
+- **`TIMESTAMP` to `VARCHAR` (`format_timestamp_micros`):** Formats as `YYYY-MM-DD HH:MM:SS` when sub-second microseconds are `0`, or `YYYY-MM-DD HH:MM:SS.ffffff` otherwise.
+- **`VARBYTES` to `VARCHAR`:** `CAST(bytes AS VARCHAR)` validates and decodes UTF-8 (`CAST(X'6869' AS VARCHAR)` → `'hi'`; invalid UTF-8 raises `Error::SqlExec`). In contrast, CLI display, `||`, and `CONCAT` format `VARBYTES` using `format_value` as lowercase hex `\xdeadbeef`.
+
+```sql
+SELECT
+    CAST(2147483647.9 AS INT32) AS trunc_i32,
+    CAST(-1.9 AS INT64) AS trunc_i64,
+    CAST('2026-05-01T12:30:00Z' AS TIMESTAMP) AS ts,
+    CAST(TIMESTAMP '1970-01-01 00:00:01' AS INT64) AS ts_us,
+    CAST(X'6869' AS VARCHAR) AS bytes_to_str,
+    CAST('hi' AS VARBYTES) AS str_to_bytes;
+-- Result: 2147483647 | -1 | 2026-05-01 12:30:00 | 1000000 | hi | \x6869
+```
+
+### 4.4 Set Operation, `VALUES`, `CASE` & `COALESCE` Type Unification
+
+- **`UNION` / `INTERSECT` / `EXCEPT` and `VALUES` (`unify_column_types`, [`src/sql/binder.rs`](../src/sql/binder.rs)):**
+  - Untyped `NULL` or parameter positions adopt the other branch's type.
+  - Equal types stay as-is; distinct numeric types promote via `promote_numeric_type`; `TIMESTAMP` + `VARCHAR` unifies to `TIMESTAMP`.
+  - Any other pair fails at bind time with `Error::SqlPlan`. If all rows in a `VALUES` column are untyped `NULL`, its column type defaults to `VARCHAR`.
+- **`CASE` and `COALESCE`:**
+  - At bind time (`inferred_type`), the static type is the first branch/argument with a known type.
+  - At vectorized runtime (`assemble_segments` / `lossless_common_type`, [`src/exec/vec_expr.rs`](../src/exec/vec_expr.rs)), mixed branch types unify into a single Arrow array only when lossless (`INT32`+`INT64` → `INT64`, `FLOAT32`+`FLOAT64` → `FLOAT64`, `INT32`+`FLOAT64` → `FLOAT64`); otherwise values are carried as `ColumnarValue::Dynamic` without precision loss until output/coercion.
+
+### 4.5 NULL Semantics & Three-Valued Logic (3VL)
+
+`fdb` implements strict SQL three-valued logic (`TRUE`, `FALSE`, `NULL` / unknown) in both the scalar evaluator ([`src/sql/expr.rs`](../src/sql/expr.rs)) and the vectorized evaluator ([`src/exec/vec_expr.rs`](../src/exec/vec_expr.rs)):
+
+#### Boolean Truth Tables (`AND`, `OR`, `NOT`)
+
+| `A` | `B` | `A AND B` | `A OR B` | `NOT A` |
+| :--- | :--- | :--- | :--- | :--- |
+| `TRUE` | `TRUE` | `TRUE` | `TRUE` | `FALSE` |
+| `TRUE` | `FALSE` | `FALSE` | `TRUE` | `FALSE` |
+| `TRUE` | `NULL` | `NULL` | `TRUE` | `FALSE` |
+| `FALSE` | `TRUE` | `FALSE` | `TRUE` | `TRUE` |
+| `FALSE` | `FALSE` | `FALSE` | `FALSE` | `TRUE` |
+| `FALSE` | `NULL` | `FALSE` | `NULL` | `TRUE` |
+| `NULL` | `TRUE` | `NULL` | `TRUE` | `NULL` |
+| `NULL` | `FALSE` | `FALSE` | `NULL` | `NULL` |
+| `NULL` | `NULL` | `NULL` | `NULL` | `NULL` |
+
+- **Short-circuiting:** Both `eval_expr` and `eval_bool_chain` short-circuit left-to-right for `FALSE AND <fallible>` and `TRUE OR <fallible>` (e.g., `x != 0 AND 10 / x > 1` skips division when `x = 0`). Rows where the left side is `NULL` still evaluate the right side because `NULL AND FALSE` is `FALSE` and `NULL OR TRUE` is `TRUE`.
+- **Predicate positions (`WHERE`, `HAVING`, `JOIN ON`, searched `CASE WHEN`):** Only `TRUE` passes; both `FALSE` and `NULL` are treated as falsy (`eval_predicate`). Non-boolean expressions in boolean positions raise `Error::SqlExec`.
+- **Standard comparisons vs. `IS [NOT] DISTINCT FROM`:** `=`, `!=`/`<>`, `<`, `<=`, `>`, `>=` return `NULL` whenever either side is `NULL` (`NULL = NULL` → `NULL`). `IS DISTINCT FROM` and `IS NOT DISTINCT FROM` always return a non-null `BOOL` (`NULL IS NOT DISTINCT FROM NULL` → `true`).
+- **`BETWEEN`:** `x BETWEEN lo AND hi` evaluates `(x >= lo) AND (x <= hi)` under 3VL: `5 BETWEEN NULL AND 10` → `NULL`, while `15 BETWEEN NULL AND 10` → `false` (because `15 <= 10` is `false`). `NOT BETWEEN` negates that 3VL result.
+- **`IN (...)` / `NOT IN (...)`:**
+  - If the left-hand side is `NULL`, the result is `NULL` (even for an empty-match check).
+  - `1 IN (1, NULL)` → `true`; `2 IN (1, NULL)` → `NULL`.
+  - `1 NOT IN (1, NULL)` → `false`; `2 NOT IN (1, NULL)` → `NULL` (falsy in `WHERE`).
+- **Grouping, `DISTINCT`, sorting, and `UNIQUE`:**
+  - `GROUP BY` and `SELECT DISTINCT` treat all `NULL`s in a column as equal (one group / one distinct row).
+  - `ORDER BY` defaults to PostgreSQL order: `ASC` implies `NULLS LAST`, `DESC` implies `NULLS FIRST` (overridable with explicit `NULLS FIRST` / `NULLS LAST`).
+  - `UNIQUE` indexes use SQL `NULLS DISTINCT` semantics: multiple rows with `NULL` in an indexed column are permitted.
+- **String concatenation:** `a || b` returns `NULL` if either operand is `NULL`; `CONCAT(a, b, ...)` ignores `NULL` arguments and never returns `NULL`.
+
+---
+
+## 5. SQL Statement Reference
+
+Multiple statements in one script (via `SqlSession::execute_batch` or `fdb-sql`) are split on `;` by `parse_sql_statements` ([`src/sql/binder.rs`](../src/sql/binder.rs)). `SqlSession::execute` and `SqlSession::prepare` accept a single statement.
+
+### 5.1 DDL & Maintenance
+
+> **Transaction restriction:** Because catalog writes commit immediately, every DDL statement (`CREATE`/`ALTER`/`DROP`), `VACUUM`, and `CHECKPOINT` is rejected inside an explicit `BEGIN ... COMMIT` block (`Error::SqlExec`).
+
+#### `CREATE TABLE`
+
+```sql
+CREATE TABLE [IF NOT EXISTS] table_name (
+    col_name data_type [NOT NULL | NULL] [DEFAULT const_expr]
+        [[CONSTRAINT cname] PRIMARY KEY [NOT DEFERRABLE] [INITIALLY IMMEDIATE] [USING BTREE]]
+        [[CONSTRAINT cname] UNIQUE [NULLS DISTINCT] [NOT DEFERRABLE] [INITIALLY IMMEDIATE] [USING BTREE]]
+    [, ...]
+    [, [CONSTRAINT cname] PRIMARY KEY (col_name [, ...])]
+    [, [CONSTRAINT cname] UNIQUE [NULLS DISTINCT] (col_name [, ...])]
+);
+```
+
+- Columns are nullable by default unless `NOT NULL` or `PRIMARY KEY` is specified.
+- `DEFAULT` accepts any constant expression (no column references or parameters), evaluated once at `CREATE TABLE` time and coerced to the column type.
+- `PRIMARY KEY` forces `NOT NULL` on every key column and creates a unique primary-key B+ tree index (default name `<table>_pkey`). Only one `PRIMARY KEY` per table is allowed.
+- `UNIQUE` creates a unique secondary B+ tree index (default name `<table>_<col1>_<col2>_key`) with `NULLS DISTINCT` semantics.
+- Constraint enforcement is **immediate on every write**. `NOT DEFERRABLE` and `INITIALLY IMMEDIATE` are accepted; `DEFERRABLE`, `INITIALLY DEFERRED`, `NOT ENFORCED`, `NULLS NOT DISTINCT`, `INCLUDE (...)`, and non-`BTREE` `USING` methods are rejected at bind time.
+- Fails if a materialized view with the same name already exists.
+
+#### `ALTER TABLE`
+
+```sql
+ALTER TABLE table_name
+    ADD [COLUMN] col_name data_type [NOT NULL | NULL] [DEFAULT const_expr];
+```
+
+- Uses `fdb`'s lazy schema evolution without rewriting existing PAX leaf pages (existing rows read the new column's `DEFAULT`, or `NULL` if nullable).
+- Only one `ALTER TABLE` operation per statement is supported. Adding `PRIMARY KEY` or `UNIQUE` inline is rejected (use `CREATE UNIQUE INDEX` instead).
+
+#### `DROP TABLE`
+
+```sql
+DROP TABLE [IF EXISTS] table_name;
+```
+
+- Reclaims all table internal, leaf, overflow, and secondary index pages to the free list.
+- Blocked while any transaction (including an active `SqlBatchStream`) is open or while any materialized view depends on the table.
+
+#### `CREATE INDEX` & `DROP INDEX`
+
+```sql
+CREATE [UNIQUE] INDEX [IF NOT EXISTS] [index_name]
+    ON table_name [USING BTREE] (col_name [ASC] [NULLS LAST] [, ...]);
+
+DROP INDEX [IF EXISTS] index_name;
+```
+
+- Builds a secondary B+ tree index mapping `(indexed_cols -> RowId)` and backfills all visible rows. If `index_name` is omitted, defaults to `<table>_<col1>_<col2>_idx`.
+- Every index in `fdb` is an ascending `NULLS LAST` B+ tree. `USING` methods other than `BTREE`, `DESC`, `NULLS FIRST`, expression keys, operator classes, partial `WHERE` predicates, `INCLUDE (...)`, `NULLS NOT DISTINCT`, `CONCURRENTLY`, and indexing `_row_id` are all rejected at bind time.
+- Primary-key indexes cannot be dropped independently via `DROP INDEX`; they are removed with `DROP TABLE`.
+- See [INDEXES.md](INDEXES.md) for index layout, leftmost-prefix lookup rules, and maintenance details.
+
+#### `CREATE MATERIALIZED VIEW` & `DROP MATERIALIZED VIEW`
+
+```sql
+CREATE MATERIALIZED VIEW [IF NOT EXISTS] view_name AS
+    select_query;
+
+DROP [MATERIALIZED] VIEW [IF EXISTS] view_name;
+```
+
+- Compiles supported `SELECT` shapes directly into live in-memory DBSP views (`DistinctView`, `GroupByView`, `JoinView`). See [§9](#9-sql--live-dbsp-materialized-views) for the exact supported query shapes and limitations.
+- `DROP VIEW` is accepted as an alias for `DROP MATERIALIZED VIEW`.
+
+#### Introspection & Maintenance
+
+```sql
+SHOW TABLES;
+SHOW INDEXES [{ON | FROM} table_name];
+{DESCRIBE | DESC} table_or_view_name;
+EXPLAIN [LOGICAL] statement;
+VACUUM [table_name];
+CHECKPOINT;
+```
+
+- **`SHOW TABLES`:** Returns `(name VARCHAR, type VARCHAR)` with `type` in `{'TABLE', 'MATERIALIZED VIEW'}`.
+- **`SHOW INDEXES [ON | FROM table]`:** Returns `(index_name VARCHAR, table_name VARCHAR, columns VARCHAR, unique BOOL, primary BOOL)`.
+- **`DESCRIBE` / `DESC`:** Returns `(column_name VARCHAR, data_type VARCHAR, nullable BOOL, default VARCHAR)` for either a base table or a materialized view (excludes `_row_id`).
+- **`EXPLAIN` / `EXPLAIN LOGICAL`:** Returns `(QUERY PLAN VARCHAR)`. `EXPLAIN` prints the physical execution plan (OLTP fast path or `PipelinePlan`); `EXPLAIN LOGICAL` prints the optimized logical `PlanGraph` IR. Unsupported modifiers (`ANALYZE`, `VERBOSE`, `QUERY PLAN`, `ESTIMATE`, `FORMAT`, `EXPLAIN (...)`, and nested `EXPLAIN`) are rejected at bind time.
+- **`VACUUM [table]`:** Reclaims dead MVCC versions below `oldest_active_read_ts()`, compacts fragmented PAX leaves, and prunes dead secondary index entries. Without a table name, vacuums all tables.
+- **`CHECKPOINT`:** Flushes dirty buffer-pool frames, writes a durable WAL checkpoint, and truncates the WAL when idle. See [OPERATIONS.md](OPERATIONS.md).
+
+### 5.2 DML & `RETURNING`
+
+#### `INSERT`
+
+```sql
+INSERT INTO table_name [AS alias] [(col_name [, ...])]
+    { VALUES (expr [, ...]) [, ...] | query }
+    [ON CONFLICT [ (col_name [, ...]) | ON CONSTRAINT constraint_name ]
+        { DO NOTHING
+        | DO UPDATE SET col_name = expr [, ...] [WHERE predicate] }]
+    [RETURNING { * | expr [[AS] alias] } [, ...]];
+```
+
+- Omitted columns receive their `DEFAULT` value if defined, or `NULL` if nullable; omitting a `NOT NULL` column with no default raises `Error::NotNullViolation`.
+- `INSERT ... SELECT` materializes the source query before mutating so self-inserts (`INSERT INTO t SELECT * FROM t`) terminate safely.
+- **`ON CONFLICT` rules (`bind_on_conflict`, [`src/sql/binder.rs`](../src/sql/binder.rs)):**
+  - `DO NOTHING` may omit the conflict target (matches any unique or primary-key index) or name specific columns / `ON CONSTRAINT name`.
+  - `DO UPDATE` **requires** a conflict target matching an existing `UNIQUE` or `PRIMARY KEY` index (column order in `(c1, c2)` may differ from the index definition as long as the column set matches).
+  - Inside `DO UPDATE SET` and its optional `WHERE` clause, unqualified column names and `table.col` (or `alias.col`) refer to the existing conflicting row; `EXCLUDED.col` refers to the proposed inserted row.
+  - Upserts maintain all secondary indexes and emit exact retraction/insertion deltas to CDC and live DBSP views.
+
+```sql
+INSERT INTO items (id, category, price, sku) VALUES (2, 'book', 25, 'SKU-2')
+ON CONFLICT (id) DO UPDATE
+    SET price = EXCLUDED.price
+    WHERE items.price < EXCLUDED.price
+RETURNING _row_id, id, price;
+```
+
+#### `UPDATE`
+
+```sql
+UPDATE table_name [[AS] alias]
+    SET col_name = expr [, ...]
+    [WHERE predicate]
+    [RETURNING { * | expr [[AS] alias] } [, ...]];
+```
+
+- Collects matching `(RowId, updates)` before applying mutations, preventing the Halloween problem (e.g., `UPDATE items SET price = price + 1`).
+- Uses `PointUpdate` for `_row_id = <expr>` and `IndexScan` when `WHERE` matches a secondary index. Skips secondary index writes when no indexed column changed.
+- Each target column may appear at most once in `SET`.
+
+#### `DELETE`
+
+```sql
+DELETE FROM table_name [[AS] alias]
+    [WHERE predicate]
+    [RETURNING { * | expr [[AS] alias] } [, ...]];
+```
+
+- Uses `PointDelete` for `_row_id = <expr>` and `IndexScan` when `WHERE` matches a secondary index.
+- `RETURNING` projects expressions over the deleted row values (including `_row_id`).
+
+> **Row ordering:** A `SELECT` without `ORDER BY` has unspecified row order because parallel morsel workers emit batches in claim order. DML scans are pinned to serial scan order, so `UPDATE`/`DELETE ... RETURNING` yields rows deterministically (`_row_id` order for a table scan, or index key order when `WHERE` uses a secondary `IndexScan`), and `INSERT INTO t SELECT ...` assigns `_row_id`s in source-query order deterministically.
+
+### 5.3 Queries
+
+```sql
+[WITH cte_name [(col_alias [, ...])] AS (query) [, ...]]
+query_body
+[ORDER BY expr [ASC | DESC] [NULLS FIRST | NULLS LAST] [, ...]]
+[LIMIT count_expr [OFFSET offset_expr] | OFFSET offset_expr [LIMIT count_expr] | LIMIT offset_expr, count_expr]
+```
+
+Where `query_body` is one of:
+
+```sql
+-- SELECT block
+SELECT [DISTINCT] select_item [, ...]
+[FROM table_factor [join_clause ...] [, ...]]
+[WHERE predicate]
+[GROUP BY expr [, ...]]
+[HAVING predicate]
+
+-- Set operations (left-associative)
+query_body { UNION [ALL | DISTINCT] | INTERSECT [DISTINCT] | {EXCEPT | MINUS} [DISTINCT] } query_body
+
+-- Standalone VALUES
+VALUES (expr [, ...]) [, ...]
+
+-- Parenthesized query
+(query)
+```
+
+Where `table_factor` and `join_clause` are:
+
+```sql
+table_factor :=
+    table_or_view_or_cte [[AS] alias [(col_alias [, ...])]]
+  | (query) [[AS] alias [(col_alias [, ...])]]
+
+join_clause :=
+    [INNER] JOIN table_factor [ON predicate]
+  | LEFT [OUTER] JOIN table_factor [ON predicate]
+  | CROSS JOIN table_factor
+```
+
+Key query semantics:
+
+- **CTEs (`WITH`):** Non-recursive CTEs only; a later CTE may reference earlier CTEs in the same `WITH` list. A CTE referenced multiple times is materialized once into a spool (`CteSpool`) and replayed.
+- **Joins:** Supports `INNER JOIN`, `LEFT [OUTER] JOIN`, `CROSS JOIN`, and comma-separated `FROM a, b` (desugared to `CROSS JOIN`). Mixing comma-joins with explicit `JOIN` in the same `FROM` clause is rejected.
+- **Subqueries:** Supported in `WHERE`, `HAVING`, `SELECT`, `INNER JOIN ON`, `LEFT JOIN ON`, and `ORDER BY`:
+  - Scalar subqueries `(SELECT ...)` (must return 1 column; returning >1 row at runtime raises `Error::SqlExec`; 0 rows yields `NULL`).
+  - `[NOT] EXISTS (SELECT ...)`.
+  - `expr [NOT] IN (SELECT ...)` (subquery must return 1 column; follows SQL 3VL `NULL` semantics).
+  - Correlated subqueries (including correlated `LIMIT`/`OFFSET` and window subqueries) are decorrelated into set-oriented semi / anti / mark / single joins by [`src/sql/opt/decorrelate.rs`](../src/sql/opt/decorrelate.rs).
+- **`ORDER BY`:** Supports 1-based select-list ordinals (`ORDER BY 1`), output aliases (`ORDER BY total DESC`), and arbitrary expressions (appended as hidden sort keys unless `SELECT DISTINCT`, where every `ORDER BY` expression must appear in the `SELECT` list). Defaults: `ASC` → `NULLS LAST`, `DESC` → `NULLS FIRST`.
+- **`LIMIT` and `OFFSET`:** Accept constant expressions or positional parameters (`$1`). Values are coerced to `INT64`; negative values and `NULL` raise `Error::SqlExec` (`eval_usize_limit`, [`src/exec/pipeline/scan.rs`](../src/exec/pipeline/scan.rs)).
+- **Query and expression safety budgets ([`src/sql/binder.rs`](../src/sql/binder.rs)):** To prevent stack overflow on pathological queries, the binder enforces upfront limits returning `Error::SqlPlan`:
+  - `MAX_EXPR_DEPTH = 128` (flat chains of the same `AND` or `OR` operator are unwound iteratively and do not count toward depth).
+  - `MAX_EXPR_NODES = 8192` per expression.
+  - `MAX_RELATION_NESTING_DEPTH = 16` (CTEs, derived tables, parenthesized queries along one path).
+  - `MAX_SET_OP_BRANCHES = 32` along one set-operation chain.
+
+### 5.4 Transaction Control
+
+```sql
+BEGIN [TRANSACTION | WORK];
+START TRANSACTION;
+COMMIT [TRANSACTION | WORK];
+ROLLBACK [TRANSACTION | WORK];
+```
+
+- Nested transactions are not supported (`BEGIN` while already in a transaction raises `Error::SqlExec`).
+- `COMMIT` and `ROLLBACK` outside an explicit transaction raise `Error::SqlExec`.
+- See [§8](#8-transactions--mvcc-semantics) and [TRANSACTIONS.md](TRANSACTIONS.md) for Snapshot Isolation and conflict semantics.
+
+---
+
+## 6. Function & Operator Reference
+
+All scalar expressions are bound in [`src/sql/binder.rs`](../src/sql/binder.rs) and evaluated identically by the row evaluator ([`src/sql/expr.rs`](../src/sql/expr.rs)) and the vectorized evaluator ([`src/exec/vec_expr.rs`](../src/exec/vec_expr.rs)).
+
+### 6.1 Arithmetic, Logical, Comparison & Pattern Operators
+
+| Operator | Syntax | Input Types | Return Type | NULL Behavior | Notes |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| Addition | `a + b` | Numeric | `promote_numeric_type(a, b)` | Propagates `NULL` | Checked integer overflow |
+| Subtraction | `a - b` | Numeric | `promote_numeric_type(a, b)` | Propagates `NULL` | Checked integer overflow |
+| Multiplication | `a * b` | Numeric | `promote_numeric_type(a, b)` | Propagates `NULL` | Checked integer overflow |
+| Division | `a / b` | Numeric | `promote_numeric_type(a, b)` | Propagates `NULL` | Integer truncates toward 0; error on `/ 0` (int & float) and `MIN / -1` |
+| Modulo | `a % b` | Numeric | `promote_numeric_type(a, b)` | Propagates `NULL` | Error on `% 0` (int & float) and `MIN % -1` |
+| Unary plus | `+a` | Numeric | Same as `a` | `NULL` → `NULL` | Identity on numeric types |
+| Unary minus | `-a` | Numeric | Same as `a` (`INT64` at runtime for `UINT64`) | `NULL` → `NULL` | Checked overflow (`-i32::MIN`, `-i64::MIN`, `UINT64 > i64::MAX`) |
+| Logical AND | `a AND b` | `BOOL` | `BOOL` | 3VL (`FALSE AND NULL` → `FALSE`) | Left-to-right short-circuit |
+| Logical OR | `a OR b` | `BOOL` | `BOOL` | 3VL (`TRUE OR NULL` → `TRUE`) | Left-to-right short-circuit |
+| Logical NOT | `NOT a` | `BOOL` | `BOOL` | `NOT NULL` → `NULL` | |
+| Comparisons | `=`, `!=` / `<>`, `<`, `<=`, `>`, `>=` | Same type, any numeric pair, or `TIMESTAMP` ↔ `VARCHAR` | `BOOL` | `NULL` if either side is `NULL` | Exact `SqlNumber` & IEEE `total_cmp` (see [§4.2](#42-exact-numeric-comparisons--ieee-754-total-ordering)) |
+| Null-safe distinctness | `a IS [NOT] DISTINCT FROM b` | Comparable types | `BOOL` | Never `NULL` (`NULL IS NOT DISTINCT FROM NULL` → `true`) | Uses `sql_compare` when both non-NULL |
+| Null tests | `a IS [NOT] NULL` | Any | `BOOL` | Never `NULL` | |
+| Range check | `x [NOT] BETWEEN lo AND hi` | Comparable types | `BOOL` | 3VL (`(x >= lo) AND (x <= hi)`) | Inclusive endpoints |
+| Membership list | `x [NOT] IN (v1, v2, ...)` | Comparable types | `BOOL` | 3VL (see [§4.5](#45-null-semantics--three-valued-logic-3vl)) | Vectorized `ConstInSet` hash/set probe for constant lists |
+| Pattern match | `s [NOT] LIKE pat`, `s [NOT] ILIKE pat` | `VARCHAR`, `VARCHAR` | `BOOL` | `NULL` if either side is `NULL` | `%` = 0+ chars, `_` = 1 Unicode scalar value, `\` escapes next char (trailing `\` is literal). `ILIKE` uses full Unicode lowercasing for non-ASCII strings. Precompiled linear/KMP matcher in [`src/sql/expr/like.rs`](../src/sql/expr/like.rs). |
+| String concat | `a \|\| b` | Any (formatted via `format_value`) | `VARCHAR` | `NULL` if either side is `NULL` | Formats non-`VARCHAR` operands as text (`\x...` for `VARBYTES`) |
+
+### 6.2 String & Math Scalar Functions
+
+| Function | Signature / Aliases | Input Types | Return Type | NULL Behavior | Notes |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `LOWER` | `LOWER(s)` | `VARCHAR` | `VARCHAR` | `NULL` → `NULL` | Full Unicode `str::to_lowercase` |
+| `UPPER` | `UPPER(s)` | `VARCHAR` | `VARCHAR` | `NULL` → `NULL` | Full Unicode `str::to_uppercase` |
+| `LENGTH` | `LENGTH(x)`, `CHAR_LENGTH(x)`, `CHARACTER_LENGTH(x)` | `VARCHAR` or `VARBYTES` | `INT64` | `NULL` → `NULL` | Unicode scalar value count (`chars().count()`) for `VARCHAR`; byte length (`len()`) for `VARBYTES` |
+| `SUBSTRING` | `SUBSTRING(s, start [, len])`, `SUBSTR(s, start [, len])`, `SUBSTRING(s [FROM start] [FOR len])` | `VARCHAR`, integer-coercible `start` [, integer-coercible `len`] | `VARCHAR` | `NULL` if any evaluated arg is `NULL` (short-circuits: if `s` is `NULL`, `start`/`len` are skipped) | 1-based character (Unicode scalar value) indexing. Non-positive `start` intersects `[start, start + len)` with `[1, ∞)` (PostgreSQL behavior: `SUBSTRING('héllo', 0, 3)` → `'hé'`, `SUBSTRING('héllo', -1, 3)` → `'h'`). Omitting `FROM` in `SUBSTRING(s FOR len)` defaults `start` to `1`. Negative `len` raises `Error::SqlExec`. |
+| `TRIM` | `TRIM(s)` | `VARCHAR` | `VARCHAR` | `NULL` → `NULL` | Trims leading and trailing Unicode whitespace (`str::trim`). |
+| `CONCAT` | `CONCAT(e1 [, e2, ...])` (≥ 1 arg) | Any (formatted via `format_value`) | `VARCHAR` | Skips `NULL` arguments (returns `''` if all args are `NULL`) | Never returns `NULL` |
+| `ABS` | `ABS(x)` | Numeric | Same as `x` | `NULL` → `NULL` | Checked overflow on `INT32::MIN` and `INT64::MIN`; identity on `UINT64`; clears sign bit on floats |
+
+### 6.3 Conditional Functions & Expressions
+
+| Construct | Syntax | Return Type | NULL Behavior | Notes |
+| :--- | :--- | :--- | :--- | :--- |
+| Searched `CASE` | `CASE WHEN cond1 THEN r1 [WHEN ...] [ELSE r_else] END` | First non-untyped branch type (see [§4.4](#44-set-operation-values-case--coalesce-type-unification)) | `NULL` conditions do not match; omitted `ELSE` returns `NULL` | Short-circuits: `THEN` and later `WHEN` branches evaluate only for active unmatched rows |
+| Simple `CASE` | `CASE op WHEN v1 THEN r1 [WHEN ...] [ELSE r_else] END` | Same as searched `CASE` | Compares `op = v_i` with `sql_compare` (`NULL = NULL` does **not** match) | Short-circuits matching rows |
+| `COALESCE` | `COALESCE(e1 [, e2, ...])` (≥ 1 arg) | First non-untyped argument type | Returns first non-`NULL` argument, or `NULL` if all are `NULL` | Short-circuits: remaining args are evaluated only for still-`NULL` rows |
+| `NULLIF` | `NULLIF(a, b)` | Type of `a` | Returns `NULL` if `a = b` (`sql_compare` returns `Equal`); otherwise returns `a` (if `a` is `NULL` returns `NULL`; if `b` is `NULL` returns `a`) | Cross-numeric comparison works (`NULLIF(1, 1.0)` → `NULL`) |
+
+### 6.4 Date & Time Support
+
+`fdb` provides the `TIMESTAMP` data type (microseconds since `1970-01-01 00:00:00 UTC`), ISO-8601 parsing/formatting via `CAST` and `TIMESTAMP '...'` typed literals (see [§4.3](#43-explicit-casting--coercion-matrix)), and implicit `TIMESTAMP` ↔ ISO-8601 `VARCHAR` comparisons (see [§4.2](#42-exact-numeric-comparisons--ieee-754-total-ordering)).
+
+**Built-in date/time functions** (such as `NOW()`, `CURRENT_TIMESTAMP`, `EXTRACT()`, `DATE_PART()`, `DATE_TRUNC()`, `DATE_ADD()`, and `INTERVAL` arithmetic) are **not implemented**. To perform timestamp offset arithmetic, cast to `INT64` microseconds, add or subtract the offset, and cast back to `TIMESTAMP`:
+
+```sql
+SELECT CAST(CAST(TIMESTAMP '2026-05-01 12:30:00' AS INT64) + 3600000000 AS TIMESTAMP) AS plus_1h;
+-- Result: 2026-05-01 13:30:00
+```
+
+### 6.5 Aggregate Functions
+
+Aggregate binding is implemented in `try_bind_aggregate` ([`src/sql/binder.rs`](../src/sql/binder.rs)) and executed by `HashAggregateSink` / `ColAggAcc` ([`src/exec/pipeline/agg.rs`](../src/exec/pipeline/agg.rs)). All five aggregate families accept an optional `DISTINCT` modifier (except `COUNT(*)`).
+
+| Function | Signature | Return Type | NULL Input Handling | Empty Input / All-NULL Group | Overflow & Notes |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `COUNT(*)` | `COUNT(*)` | `INT64` | Counts all rows including `NULL`s | `0` (non-null) | `COUNT(DISTINCT *)` is rejected |
+| `COUNT` | `COUNT([DISTINCT] expr)` | `INT64` | Ignores `NULL` values | `0` (non-null) | `DISTINCT` uses `OrdValue` equality (`-0.0` ≠ `+0.0`) |
+| `SUM` | `SUM([DISTINCT] expr)` | `INT32`/`INT64` → `INT64`; `UINT64` → `UINT64`; `FLOAT32`/`FLOAT64` → `FLOAT64` | Ignores `NULL` values | `NULL` | `INT32`/`INT64` accumulate in `i128` and check `i64` range on finalization (`Error::SqlExec` on overflow). `UINT64` uses checked `u64` addition. `SUM(DISTINCT float)` deduplicates by bit pattern and sums in `total_cmp` order. |
+| `AVG` | `AVG([DISTINCT] expr)` | `FLOAT64` | Ignores `NULL` values | `NULL` | Integer inputs accumulate exactly in `i128` before dividing by `count as f64`. |
+| `MIN` | `MIN([DISTINCT] expr)` | Same as `expr` (or `VARCHAR` if untyped) | Ignores `NULL` values | `NULL` | Works on all 9 data types; floats use IEEE `total_cmp` (`-NaN` is smallest). |
+| `MAX` | `MAX([DISTINCT] expr)` | Same as `expr` (or `VARCHAR` if untyped) | Ignores `NULL` values | `NULL` | Works on all 9 data types; floats use IEEE `total_cmp` (`+NaN` is largest). |
+
+Additional aggregate rules:
+
+- **Empty input table:** An ungrouped aggregate query (`SELECT COUNT(*), SUM(v) FROM empty_t`) returns **1 row** (`0`, `NULL`). A grouped query (`SELECT k, COUNT(*) FROM empty_t GROUP BY k`) returns **0 rows**.
+- **Compound expressions:** Arbitrary arithmetic, `CASE`, scalar functions, subqueries, and window functions may wrap aggregates and group keys in `SELECT`, `HAVING`, and `ORDER BY` (e.g., `HAVING COUNT(*) >= 2`, `RANK() OVER (ORDER BY SUM(price) DESC)`).
+
+```sql
+SELECT
+    category,
+    COUNT(*) AS cnt,
+    SUM(price) AS total,
+    AVG(price) AS avg_price,
+    RANK() OVER (ORDER BY SUM(price) DESC) AS spend_rank
+FROM items
+GROUP BY category
+HAVING COUNT(*) >= 1
+ORDER BY spend_rank;
+```
+
+### 6.6 Window Functions & Frames
+
+Window functions are bound by `bind_window_function` / `resolve_window_kind_and_type` ([`src/sql/binder.rs`](../src/sql/binder.rs)) and executed by `WindowSink` ([`src/exec/pipeline/window.rs`](../src/exec/pipeline/window.rs)).
+
+```sql
+window_func(...) OVER (
+    [PARTITION BY expr [, ...]]
+    [ORDER BY expr [ASC | DESC] [NULLS FIRST | NULLS LAST] [, ...]]
+    [{ROWS | RANGE} { frame_start | BETWEEN frame_start AND frame_end }]
+)
+```
+
+| Function | Signature | Return Type | Nullable | Frame-Dependent? | Behavior & NULL Semantics |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `ROW_NUMBER` | `ROW_NUMBER()` | `INT64` | No | No | Sequential `1, 2, ...` per partition |
+| `RANK` | `RANK()` | `INT64` | No | No | 1-based rank with gaps on ties (`1, 1, 3`); without `ORDER BY`, all rows in a partition are peers (`1`) |
+| `DENSE_RANK` | `DENSE_RANK()` | `INT64` | No | No | 1-based rank without gaps (`1, 1, 2`); without `ORDER BY`, returns `1` |
+| `LAG` | `LAG(expr [, offset [, default]])` | Type of `expr` | Yes | No | Looks `offset` rows backward in partition (default `offset = 1`, `default = NULL`). `offset` must be a non-negative integer (`< 0` raises `Error::SqlExec`). **If `offset` is `NULL`, returns `NULL` even when `default` is supplied.** |
+| `LEAD` | `LEAD(expr [, offset [, default]])` | Type of `expr` | Yes | No | Looks `offset` rows forward in partition; same `offset` and `default` rules as `LAG` |
+| `FIRST_VALUE` | `FIRST_VALUE(expr)` | Type of `expr` | Yes | Yes | Value of `expr` at the first row of the current frame (`NULL` if frame is empty or that row's value is `NULL`) |
+| `LAST_VALUE` | `LAST_VALUE(expr)` | Type of `expr` | Yes | Yes | Value of `expr` at the last row of the current frame (remember default `ORDER BY` frame ends at `CURRENT ROW`) |
+| `COUNT(*)` | `COUNT(*)` | `INT64` | No | Yes | Count of rows in the current frame (`0` if frame is empty) |
+| `COUNT` | `COUNT(expr)` | `INT64` | No | Yes | Count of non-`NULL` `expr` values in the current frame (`0` if empty/all-`NULL`) |
+| `SUM` | `SUM(expr)` | `INT32`/`INT64` → `INT64`; `UINT64` → `UINT64`; floats → `FLOAT64` | Yes | Yes | Sum of non-`NULL` values in frame (`NULL` if empty/all-`NULL`); checked integer overflow |
+| `AVG` | `AVG(expr)` | `FLOAT64` | Yes | Yes | Average of non-`NULL` values in frame (`NULL` if empty/all-`NULL`); `i128` exact integer accumulation |
+| `MIN` / `MAX` | `MIN(expr)`, `MAX(expr)` | Type of `expr` | Yes | Yes | Extremum of non-`NULL` values in frame (`NULL` if empty/all-`NULL`); `total_cmp` for floats |
+
+**Window frame rules (`bind_window_frame`, [`src/sql/binder.rs`](../src/sql/binder.rs)):**
+
+- **Default frame with `ORDER BY`:** `RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW` (peer group includes all rows with equal `ORDER BY` keys).
+- **Default frame without `ORDER BY`:** `ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING` (entire partition).
+- **Short form (`ROWS frame_start` / `RANGE frame_start`):** Sets `frame_end` to `CURRENT ROW`.
+- **Allowed bounds for `ROWS`:** `UNBOUNDED PRECEDING`, `<n> PRECEDING`, `CURRENT ROW`, `<n> FOLLOWING`, `UNBOUNDED FOLLOWING`, where `<n>` is a constant non-negative integer expression.
+- **Allowed bounds for `RANGE`:** `UNBOUNDED PRECEDING`, `CURRENT ROW`, `UNBOUNDED FOLLOWING` only (numeric/interval `RANGE` offsets are rejected at bind time).
+- **Invalid bound combinations** (such as `UNBOUNDED FOLLOWING` as start, `UNBOUNDED PRECEDING` as end, or `CURRENT ROW` to `<n> PRECEDING`) are rejected at bind time.
+- **Allowed clauses:** Window functions are allowed in `SELECT` and `ORDER BY` (including over post-aggregate expressions in grouped queries), and rejected in `WHERE`, `GROUP BY`, `HAVING`, `JOIN ON`, and nested inside another window function.
+
+```sql
+WITH book_items AS (
+    SELECT id, category, price FROM items WHERE category = 'book'
+)
+SELECT
+    id,
+    price,
+    ROW_NUMBER() OVER (ORDER BY price) AS rn,
+    SUM(price) OVER (ORDER BY price ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS running_total,
+    LAG(price, 1, 0) OVER (ORDER BY price) AS prev_price
+FROM book_items
+ORDER BY price;
+```
+
+---
+
+## 7. Query Planning, `EXPLAIN` & Prepared Statements
+
+The stratified optimizer ([`src/sql/opt/`](../src/sql/opt/)) decorrelates subqueries, pushes predicates and prunes columns to a fixed point, chooses join orders (DPccp up to 10 relations, greedy beyond), and extracts `_row_id` range bounds and secondary-index access paths. Target lowering ([`src/sql/planner.rs`](../src/sql/planner.rs)) then selects either an OLTP fast path or a vectorized `PipelinePlan`:
+
+| Query Pattern | Physical Operator | Execution Behavior |
 | :--- | :--- | :--- |
-| 1. Simplify & decorrelate | [`decorrelate.rs`](../src/sql/opt/decorrelate.rs) | Constant folding and expression simplification, then Neumann/Kemper-style `Apply` removal: correlated subqueries become semi / anti / mark / single joins. Available on its own via `decorrelate_only` for `EXPLAIN LOGICAL` and tests. |
-| 2. Fixed-point rewrites | [`rewrite.rs`](../src/sql/opt/rewrite.rs) | CNF-normalized predicate pushdown, column (`ColId`) pruning, and redundant-operator elimination, iterated to a fixed point. |
-| 3. Join ordering | [`join_order.rs`](../src/sql/opt/join_order.rs) | Exact **DPccp** enumeration over connected subgraph bitmasks for up to 10 relations, greedy fallback beyond that, plus build-side orientation for hash joins. |
-| 4. Access-path extraction | [`access_path.rs`](../src/sql/opt/access_path.rs) | Turns residual predicates into `_row_id` range bounds and secondary-index access paths. |
-
-Cardinality and selectivity estimates come from [`stats.rs`](../src/sql/opt/stats.rs)
-(`TableStatsProvider`); `OptimizeConfig` gates the individual phases.
-
-### Target Lowering & Fast Paths
-
-Target lowering ([`src/sql/planner.rs`](../src/sql/planner.rs)) then picks an OLTP fast path or
-builds a `PipelinePlan`. The resulting access paths are visible via `EXPLAIN`:
-
-| Pattern | Physical Operator | Execution Behavior |
-| :--- | :--- | :--- |
-| `SELECT ... WHERE _row_id = <expr>` | `PointGet` | Calls `OwnedTransaction::get_projected()` directly with only referenced columns; zero Arrow scan overhead |
-| `UPDATE t SET ... WHERE _row_id = <expr>` | `PointUpdate` | Single-row lookup + `OwnedTransaction::update()` (hits `fdb`'s same-txn in-place fast path when applicable) |
-| `DELETE FROM t WHERE _row_id = <expr>` | `PointDelete` | Calls `OwnedTransaction::delete()` directly (fetches row only if residual predicate or `RETURNING` requires it) |
-| `INSERT INTO t VALUES (...)` | `ValuesInsert` | Evaluates scalar expressions directly into `Vec<Value>` and calls `OwnedTransaction::insert()` (or MVCC conflict-checked upsert for `ON CONFLICT`) |
-| Indexed equality / prefix / range predicates | `IndexScan` | Leftmost-prefix secondary B+ tree lookup (`=`, `<`, `<=`, `>`, `>=`, `BETWEEN`) + projected PAX `get_projected()` + MVCC recheck (also used by `UPDATE`/`DELETE`) |
-| Range / filtered table scans | `PaxScan` | Minimal column projection, B+ tree `RowId` range bounds (`_row_id >= a AND _row_id < b`), and vectorized `ArrowPaxBatch::filter_with_predicate` pushdown. When the planner pushes down a `LIMIT` smaller than the configured batch target, SQL consumes per-leaf Arrow batches and stops once enough rows pass the filters. Storage fetches leaf snapshots in bounded chunks. |
-| Indexed equi-joins | `IndexNestedLoopJoin` | Probes right-side secondary B+ tree index per outer row (selected for full `PRIMARY KEY`/`UNIQUE` key lookups or selective outer inputs), fetching minimal projected right columns + MVCC recheck |
-| Equi-joins (`ON a.k = b.k`) | `HashJoin` | Build-right hash join with numeric type promotion across mismatched integer key types (e.g., `INT64` = `UINT64` `_row_id`) and single-table `WHERE` pushdown to children |
+| `SELECT ... WHERE _row_id = <expr>` | `PointGet` | Direct `OwnedTransaction::get_projected()` with only referenced columns; zero Arrow scan overhead |
+| `UPDATE t SET ... WHERE _row_id = <expr>` | `PointUpdate` | Single-row lookup + `OwnedTransaction::update()` |
+| `DELETE FROM t WHERE _row_id = <expr>` | `PointDelete` | Direct `OwnedTransaction::delete()` (reads row only if residual filter or `RETURNING` needs it) |
+| `INSERT INTO t VALUES (...)` | `ValuesInsert` | Evaluates scalar expressions directly into `Vec<Value>` and calls `OwnedTransaction::insert()` (or conflict-checked upsert) |
+| Indexed equality / prefix / range predicates | `IndexScan` | Leftmost-prefix secondary B+ tree lookup (`=`, `<`, `<=`, `>`, `>=`, `BETWEEN`) + projected PAX fetch + MVCC recheck |
+| Filtered or bounded table scans | `PaxScan` (`EXPLAIN`: `PaxMorselSource`) | Minimal projection, `_row_id` range bounds, vectorized `ColumnPredicate` pushdown, and early `LIMIT` stop |
+| Indexed equi-joins | `IndexNestedLoopJoin` | Probes right-side secondary B+ tree per outer row for full unique/PK lookups or selective outer inputs |
+| Equi-joins (`ON a.k = b.k`) | `HashJoin` | Build-right hash join with exact `SqlNumber` key matching across mixed numeric types |
 | Non-equi / `CROSS` joins | `NestedLoopJoin` | Full 3-valued `ON` evaluation with `LEFT JOIN` NULL-padding |
 
-### Bounded Memory & Spilling
+All pipeline breakers (sort, top-k, hash aggregate, distinct, window, hash join build, CTE spool) run under the shared `MemoryManager` configured by `ExecutionConfig` (`memory_limit_bytes` default 512 MiB, `spill_trigger_ratio` default `0.75`) and spill to disk rather than growing unboundedly. See [SQL_INTERNALS.md](SQL_INTERNALS.md), [EXECUTION.md](EXECUTION.md), and [CONFIGURATION.md](CONFIGURATION.md) for details.
 
-Every pipeline breaker (sort, top-k, hash aggregate, distinct, window, hash join build, CTE
-spool) runs under a memory reservation from the shared `MemoryManager`. `ExecutionConfig`
-governs the budget: `memory_limit_bytes` (default 512 MiB) is the hard ceiling,
-`spill_trigger_ratio` (default `0.75`) is the fraction at which an operator starts flushing
-buffered state to disk. By default, `.run` files go under `<db_dir>/tmp_spill`. A configured
-`spill_dir` is a root containing a private namespace for each database. Exceeding the hard
-limit with nothing left to spill raises `Error::MemoryLimitExceeded`
-rather than growing without bound. See [`docs/ARCHITECTURE.md`](ARCHITECTURE.md) for the spill
-file format and merge strategy.
+### Reading `EXPLAIN` output
+
+Run these statements on the `items` table with `idx_cat_price ON items (category, price)` (matching the [tutorial](GETTING_STARTED.md)):
+
+```sql
+EXPLAIN SELECT id, price FROM items
+WHERE category = 'book' AND price >= 15 AND price < 35
+ORDER BY id;
+
+EXPLAIN LOGICAL SELECT id, price FROM items
+WHERE category = 'book' AND price >= 15 AND price < 35
+ORDER BY id;
+```
+
+Physical plan (`EXPLAIN`):
+
+```text
+Pipeline #0 [sort_0]:
+  IndexScan [table=items, index=idx_cat_price, unique=false, eq_prefix=['book'], range=[15,35), projection=[0, 1, 2], row_id=false, filters=[(category = 'book') AND (price >= 15) AND (price < 35)]]
+  -> Project [cols=2]
+  => Sort [spool=#0, keys=1]
+FinalPipeline:
+  SpoolSource [spool=#0, ordered=true]
+```
+
+Logical plan (`EXPLAIN LOGICAL`):
+
+```text
+Output: [c0(id), c2(price)]
+n2: TopK [order=[c0(id) ASC], est_rows=1.0]
+  n1: Project [exprs=[c0:=c0(id), c2:=c2(price)], est_rows=1.0]
+    n0: Scan [table=items, cols=[u0->c0(id), u1->c1(category), u2->c2(price)], index=idx_cat_price(eq=1, range=(true,true)), filters=[(c1(category) = 'book') AND (c2(price) >= 15) AND (c2(price) < 35)], est_rows=1.0]
+```
+
+In the physical plan, follow `Pipeline #0` from `IndexScan` through `Project` to `Sort`. `eq_prefix=['book']` fixes the first index column and `range=[15,35)` bounds the second. `projection=[0, 1, 2]` includes `category` for the residual filter; `Project [cols=2]` leaves only `id` and `price`. `FinalPipeline` streams the ordered result from `SpoolSource`.
+
+In the logical plan, `index=idx_cat_price(eq=1, range=(true,true))` shows 1 equality prefix column and both lower and upper range bounds. `est_rows` is the optimizer's cardinality estimate; confirm the actual operators chosen in the physical `EXPLAIN`.
 
 ### Prepared Statements (`SqlSession::prepare`)
-`prepare()` parses, binds, and plans once, storing a `(TableId, schema_version)` stamp for every referenced base table, `(IndexId, TableId)` stamps for every referenced secondary index (`IndexScan`, `IndexNestedLoopJoin`, `ON CONFLICT`), and a registration identity for every referenced materialized view.
-- `execute_prepared(&stmt, params)` validates the referenced relations and indexes and executes directly with zero re-parsing or re-planning.
-- If a referenced table is altered (`ALTER TABLE`) or dropped (`DROP TABLE`), or a referenced index is dropped (`DROP INDEX`) after `prepare()`, `execute_prepared` returns `Error::SqlExec` instead of reading stale metadata.
-- Dropping or replacing a referenced materialized view also invalidates the plan. Incremental changes to its rows preserve the binding.
+
+`prepare()` parses, binds, optimizes, and plans once, recording catalog stamps on the `PreparedStatement` ([`src/sql/mod.rs`](../src/sql/mod.rs), [`src/sql/planner.rs`](../src/sql/planner.rs)):
+
+- `(TableId, schema_version)` for every referenced base table,
+- `(IndexId, TableId)` for every referenced secondary index (`IndexScan`, `IndexNestedLoopJoin`, `ON CONFLICT`),
+- registration identity for every referenced materialized view, and
+- a weak pointer to the `Database` handle.
+
+`execute_prepared(&stmt, params)` validates these stamps in place and executes with zero re-parsing or re-planning. If a referenced table is altered (`ALTER TABLE`) or dropped (`DROP TABLE`), a referenced index is dropped (`DROP INDEX`), or a referenced materialized view is dropped or recreated, `execute_prepared` returns `Error::SqlExec` instead of reading stale metadata. Incremental row changes to tables or views preserve the binding.
+
+### Diagnosing prepared statement invalidation
+
+When `execute_prepared` returns `Error::SqlExec`, check whether the message begins with `prepared statement invalidated:` (stale table, index, or view binding) or `prepared statement belongs to a different database handle` (including a database reopened at the same path). Re-prepare the SQL against the current catalog and adjust the query if the schema changed.
+
+```rust
+use fdb::{Error, SqlSession, Value};
+
+fn refresh_after_schema_change(session: &mut SqlSession) -> fdb::Result<()> {
+    session.execute("CREATE TABLE readings (value BIGINT)")?;
+    session.execute("INSERT INTO readings VALUES (24)")?;
+    let query = "SELECT value FROM readings WHERE value >= $1";
+    let params = [Value::Int64(20)];
+    let prepared = session.prepare(query)?;
+
+    session.execute("ALTER TABLE readings ADD COLUMN label VARCHAR")?;
+    assert!(matches!(
+        session.execute_prepared(&prepared, &params),
+        Err(Error::SqlExec(message)) if message.starts_with("prepared statement invalidated:")
+    ));
+
+    let refreshed = session.prepare(query)?;
+    let result = session.execute_prepared(&refreshed, &params)?;
+    assert!(matches!(result, fdb::SqlResult::Query { rows, .. }
+        if rows == vec![vec![Value::Int64(24)]]));
+    Ok(())
+}
+```
 
 ---
 
-## 5. Transactions & MVCC Semantics
+## 8. Transactions & MVCC Semantics
 
-Each `SqlSession` holds an `Arc<Database>` and `active_txn: Option<OwnedTransaction>`:
+Each `SqlSession` holds an `Arc<Database>` and `active_txn: Option<OwnedTransaction>` ([`src/sql/mod.rs`](../src/sql/mod.rs), [`src/sql/executor.rs`](../src/sql/executor.rs)):
+
 - **Autocommit mode (no `BEGIN`):**
-  - Read queries (`SELECT`) open an `OwnedTransaction` to pin the MVCC GC horizon and end it via `OwnedTransaction::finish_readonly()` — **zero WAL frames written**.
-  - Write DML (`INSERT`, `UPDATE`, `DELETE`) opens an `OwnedTransaction`, applies all mutations, and commits (or aborts automatically on any error, guaranteeing statement-level atomicity).
+  - Read queries (`SELECT`) open an `OwnedTransaction` wrapped in a `ReadOnlyGuard` to pin the MVCC GC horizon and end it via `OwnedTransaction::finish_readonly()` — **zero WAL frames written**.
+  - Write DML (`INSERT`, `UPDATE`, `DELETE`) opens an `OwnedTransaction`, applies all mutations, and commits (or aborts automatically on error, giving statement-level atomicity).
 - **Explicit transactions (`BEGIN` ... `COMMIT` / `ROLLBACK`):**
-  - All statements inside the block share the same Snapshot Isolation transaction (no dirty reads, repeatable reads across concurrent commits).
+  - All statements inside the block share one Snapshot Isolation transaction (no dirty reads, repeatable reads across concurrent commits).
   - Concurrent updates to the same row surface `Error::WriteConflict` (First-Updater-Wins).
-  - If a write statement fails after changing rows, the explicit transaction requires `ROLLBACK`. Reads, writes, and `COMMIT` fail with `Error::TxnNeedsAbort` until rollback. A recoverable error before the statement changes any rows leaves the transaction usable.
-  - `ROLLBACK` (or dropping `SqlSession` while in a transaction) immediately undoes all uncommitted row versions and discards pending DBSP deltas.
+  - If a write statement fails after mutating rows, the explicit transaction enters a needs-abort state: subsequent reads, writes, and `COMMIT` fail with `Error::TxnNeedsAbort` until `ROLLBACK`. A recoverable error before any row changes leaves the transaction usable.
+  - `ROLLBACK` (or dropping `SqlSession` while in a transaction) immediately undoes uncommitted versions and discards pending CDC/DBSP deltas.
+
+See [TRANSACTIONS.md](TRANSACTIONS.md) and [ERRORS.md](ERRORS.md) for isolation guarantees and error recovery patterns.
 
 ---
 
-## 6. SQL ↔ Live DBSP Materialized Views
+## 9. SQL ↔ Live DBSP Materialized Views
 
-`CREATE MATERIALIZED VIEW <name> AS <SELECT ...>` compiles supported SQL queries directly into `fdb`'s $O(|\Delta|)$ incremental DBSP views ([`src/sql/views.rs`](../src/sql/views.rs)):
+`CREATE MATERIALIZED VIEW <name> AS <SELECT ...>` compiles supported SQL shapes directly into `fdb`'s $O(|\Delta|)$ incremental DBSP views ([`src/sql/views.rs`](../src/sql/views.rs)):
 
 1. **Incremental Distinct (`DistinctView`):**
    ```sql
    CREATE MATERIALIZED VIEW active_depts AS
    SELECT DISTINCT dept FROM emp WHERE salary >= 100;
    ```
+   *(Single base table, plain base-table columns in `SELECT DISTINCT`, optional pushable `WHERE` predicate.)*
 2. **Incremental Group-By Aggregation (`GroupByView`):**
    ```sql
    CREATE MATERIALIZED VIEW dept_stats AS
@@ -243,29 +718,43 @@ Each `SqlSession` holds an `Arc<Database>` and `active_txn: Option<OwnedTransact
    WHERE salary >= 50
    GROUP BY dept;
    ```
-   *(Requires `GROUP BY` columns listed first in `SELECT`, followed by `COUNT`/`SUM`/`AVG`/`MIN`/`MAX` over plain columns, with an optional pushable `WHERE` predicate.)*
+   *(Single base table; `GROUP BY` columns must be plain base-table columns listed first in `SELECT` in exact order, followed by non-`DISTINCT` `COUNT(*)`/`COUNT`/`SUM`/`AVG`/`MIN`/`MAX` over plain columns; `SUM` supports `INT32`, `INT64`, `FLOAT32`, `FLOAT64` — not `UINT64`; optional pushable `WHERE` predicate.)*
 3. **Incremental Bilinear Equi-Join (`JoinView`):**
    ```sql
    CREATE MATERIALIZED VIEW emp_with_floor AS
    SELECT * FROM emp JOIN dept_info ON emp.dept = dept_info.dept;
    ```
+   *(Single `INNER JOIN` between two base tables on a single `t1.col = t2.col` equality predicate over compatible numeric or `TIMESTAMP`/`VARCHAR` columns, selecting all source columns in order, with no `WHERE`, `GROUP BY`, or `DISTINCT`.)*
 
-Subsequent committed SQL `INSERT`, `UPDATE`, and `DELETE` statements automatically dispatch `ArrowZSetBatch` deltas to all dependent views in commit-timestamp order (rolled-back transactions never mutate views). Those deltas are exactly the consolidated Z-set deltas that commit publishes to the logical CDC log — see [`docs/CDC.md`](CDC.md) — so a view and an external consumer observe the same stream in the same order. Views can be queried directly like read-only tables (`SELECT * FROM dept_stats ORDER BY payroll DESC`), inspected with `SHOW TABLES` / `DESCRIBE`, and removed with `DROP MATERIALIZED VIEW [IF EXISTS] name`.
+Pushable `WHERE` predicates for `DistinctView` and `GroupByView` (`try_to_view_predicate`, [`src/sql/expr.rs`](../src/sql/expr.rs)) support simple column-to-constant comparisons (`=`, `!=`, `<`, `<=`, `>`, `>=`, `IS [NOT] NULL`, `AND`, `OR`) over user columns (no `_row_id`, no parameters, no functions/expressions).
 
-**Views are in-memory, not durable.** Registering a view seeds it by scanning the source table
-at the current `commit_ts`, and every subsequent commit maintains it inline during Stage 3
-publication — so a view is always read-your-writes consistent, but it does not survive a reopen
-and must be recreated. The catalog format reserves a `ViewCatalogEntry` record (`view_id`, name,
-`sql_definition`, `refresh_mode`, `source_table_ids`, `created_at_commit_ts`) and the
-`refresh_mode` field already encodes `Sync` and `Async`, but nothing writes those entries yet and
-no code acts on `Async`: there is no background refresh worker and no `REFRESH` statement. Treat
-both as on-disk format headroom, not usable features.
+Subsequent committed SQL `INSERT`, `UPDATE`, and `DELETE` statements automatically dispatch consolidated `ArrowZSetBatch` deltas to dependent views in commit-timestamp order (rolled-back transactions never mutate views). Those deltas match the logical CDC log — see [CDC.md](CDC.md) and [DBSP_ZSETS.md](DBSP_ZSETS.md). Views can be queried like read-only tables, inspected with `SHOW TABLES` / `DESCRIBE`, and removed with `DROP [MATERIALIZED] VIEW [IF EXISTS] name`.
 
-The view's output columns are fixed at creation. Adding columns to a source table keeps existing view bindings and applies subsequent changes using the view's original columns.
+**Views are in-memory, not durable.** Registering a view seeds it from a snapshot at the current `commit_ts` and maintains it inline during Stage 3 commit publication (read-your-writes consistent), but views do not survive a database reopen and must be recreated. The catalog format reserves a `ViewCatalogEntry` record and `ViewRefreshMode` (`Sync`/`Async`), but nothing writes those entries yet and there is no background refresh worker or `REFRESH` statement.
+
+A view's output columns are fixed at creation: `ALTER TABLE ADD COLUMN` on a source table preserves existing view bindings and continues maintaining them using the original columns.
 
 ---
 
-## 7. Rust Library API Example
+## 10. Not Supported
+
+The SQL binder ([`src/sql/binder.rs`](../src/sql/binder.rs)), IR lowering ([`src/sql/ir/lower.rs`](../src/sql/ir/lower.rs)), materialized view compiler ([`src/sql/views.rs`](../src/sql/views.rs)), and executor ([`src/sql/executor.rs`](../src/sql/executor.rs)) explicitly reject the following features (returning `Error::SqlPlan` or `Error::SqlExec`):
+
+| Category | Unsupported Features |
+| :--- | :--- |
+| **DDL & Constraints** | `CREATE VIEW` (non-materialized views); `CREATE TABLE` with table-level `CHECK` or `FOREIGN KEY` constraints; `UNIQUE NULLS NOT DISTINCT`; `DEFERRABLE` / `INITIALLY DEFERRED` / `NOT ENFORCED` constraints; `PRIMARY KEY` / `UNIQUE` / `CREATE INDEX` `INCLUDE (...)`; `ALTER TABLE` operations other than a single `ADD COLUMN` (no `DROP COLUMN`, `RENAME`, `ALTER COLUMN`, or adding constraints via `ALTER TABLE`); `DROP` of multiple objects in one statement; `CREATE INDEX` with non-`BTREE` `USING` methods, `DESC`, `NULLS FIRST`, expressions, operator classes, partial `WHERE` predicates, or `CONCURRENTLY`; `TRUNCATE TABLE`; `CREATE SCHEMA` / multi-schema namespaces; `CREATE SEQUENCE`; triggers; stored procedures. |
+| **DML** | `UPDATE ... FROM` / `UPDATE` with `JOIN`; `DELETE ... USING` / multi-table `DELETE`; tuple assignments (`SET (a, b) = (1, 2)`); `MERGE`; `COPY`; partial index predicates in `ON CONFLICT (...) WHERE ...`; `ON DUPLICATE KEY UPDATE` (use `ON CONFLICT`); `INSERT` / `UPDATE` / `DELETE` targeting a materialized view. |
+| **Queries & Joins** | `WITH RECURSIVE`; `RIGHT [OUTER] JOIN`; `FULL [OUTER] JOIN`; `NATURAL JOIN`; `JOIN ... USING (...)`; `LATERAL` derived tables; mixing comma-joins with explicit `JOIN`s; `DISTINCT ON (...)`; `INTERSECT ALL` and `EXCEPT ALL`; `GROUP BY ALL` / `ROLLUP` / `CUBE` / `GROUPING SETS`; `ORDER BY ALL`; table-valued functions, `WITH ORDINALITY`, `TABLESAMPLE`, time-travel / `VERSION`, `PARTITION`, `JSON` paths, `WITH` hints, index directives, and `ONLY`/`*` inheritance modifiers in `FROM`; `SELECT *` / `t.*` in grouped queries; subqueries inside `CROSS JOIN` or non-`INNER`/`LEFT` `JOIN ON`; `FOR UPDATE` / `FOR SHARE` row locking. |
+| **Aggregates & Windows** | Aggregate `FILTER (WHERE ...)` and window `FILTER (WHERE ...)`; `IGNORE NULLS` / `RESPECT NULLS`; named `WINDOW w AS (...)` clauses; `DISTINCT` inside window functions; `GROUPS` window frames; `RANGE` window frames with numeric or interval offsets; `NTILE`, `PERCENT_RANK`, `CUME_DIST`, `NTH_VALUE`, `STRING_AGG`, `ARRAY_AGG`, `STDDEV`, `VARIANCE`. |
+| **Expressions & Functions** | Date/time functions (`NOW`, `EXTRACT`, `DATE_TRUNC`, `INTERVAL`); math functions beyond `ABS` (`ROUND`, `FLOOR`, `CEIL`, `POWER`, `SQRT`, `MOD` function — use `%` operator); string functions beyond `LOWER`/`UPPER`/`LENGTH`/`SUBSTRING`/`TRIM`/`CONCAT` (no `REPLACE`, `SPLIT_PART`, `POSITION`, `LPAD`/`RPAD`, regex `~`/`SIMILAR TO`); bitwise operators (`&`, `\|`, `^`, `<<`, `>>`); `?` / `:name` parameter placeholders (use `$1`, `$2`, ...); 3+ part compound identifiers (`schema.table.col`). |
+| **Transactions & `EXPLAIN`** | Nested transactions / `SAVEPOINT` / `RELEASE SAVEPOINT` / `ROLLBACK TO`; DDL, `VACUUM`, or `CHECKPOINT` inside an open transaction; `EXPLAIN ANALYZE`, `EXPLAIN VERBOSE`, `EXPLAIN QUERY PLAN`, `EXPLAIN ESTIMATE`, `EXPLAIN FORMAT ...`, `EXPLAIN (...)` options, and nested `EXPLAIN`. |
+| **Materialized Views** | Views over other views, CTEs, or derived tables; `WITH`, `HAVING`, `ORDER BY`, `LIMIT`, `OFFSET`, set operations, window functions, `DISTINCT` inside aggregates, `SUM(UINT64)`, non-column expressions in `SELECT`/`GROUP BY`, `LEFT`/`CROSS` joins, multi-way joins, `WHERE` on join views, and `REFRESH MATERIALIZED VIEW`. |
+
+---
+
+## 11. Rust Library API Example
+
+Every type used below is re-exported at the crate root ([`src/lib.rs`](../src/lib.rs)). For streaming `SqlBatchStream` queries, `CancelToken`, and low-level `Transaction` / Arrow PAX APIs, see [RUST_API.md](RUST_API.md).
 
 ```rust
 use std::sync::Arc;
@@ -297,7 +786,9 @@ if let SqlResult::Query { rows, .. } = res {
 
 ---
 
-## 8. Interactive CLI REPL (`fdb-sql`)
+## 12. Interactive CLI REPL (`fdb-sql`)
+
+Implemented in [`src/bin/fdb-sql.rs`](../src/bin/fdb-sql.rs).
 
 ```bash
 # Interactive REPL (opens or creates a database directory)
@@ -313,14 +804,40 @@ cargo run --locked --bin fdb-sql -- /tmp/my_fdb -c "SHOW TABLES; SELECT COUNT(*)
 cargo run --locked --bin fdb-sql -- /tmp/my_fdb < schema_and_seed.sql
 ```
 
-### REPL Prompts & Dot-Commands
-- **Prompts:** `fdb> ` (autocommit), `fdb*> ` (inside `BEGIN` transaction), `...> ` (multi-line SQL continuation until `;`).
-- **Dot-commands:**
-  - `.help` / `.h` — display help and supported SQL summary
-  - `.tables` — list tables and live DBSP materialized views
-  - `.indexes [table]` — list secondary, `UNIQUE`, and `PRIMARY KEY` indexes
-  - `.schema [name]` — describe a specific table/view or all tables/views
-  - `.stats` — show page size, allocated pages, commit timestamp, LSN, and buffer pool metrics (`hits`, `misses`, `inplace_mutations`, `cow_clones`, `evictions`)
-  - `.timing` — toggle per-statement execution timing (`µs` / `ms`)
-  - `.checkpoint` — run `CHECKPOINT`
-  - `.quit` / `.exit` / `.q` — exit cleanly (automatically aborting any uncommitted transaction)
+### Command-Line Arguments & Flags
+
+| Argument / Flag | Required | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `<db_dir>` | Yes | — | Path to an existing or new `fdb` database directory (exactly one positional argument) |
+| `--page-size <bytes>` | No | `DEFAULT_PAGE_SIZE` (`32768`) | Page size in bytes when creating a new database (`8192`, `16384`, `32768`, `65536`) |
+| `-c "<sql>"`, `--command "<sql>"` | No | — | Execute one or more semicolon-separated SQL statements non-interactively and exit (dot-commands are not interpreted in `-c` mode) |
+| `-h`, `--help` | No | — | Print usage information to `stderr` and exit with status `0` |
+
+**Exit codes:**
+
+| Exit Code | Meaning |
+| :--- | :--- |
+| `0` | Success (including `-h` / `--help`) |
+| `1` | Failed to open database, I/O error, or SQL error in `-c` or non-interactive piped `stdin` mode |
+| `2` | Invalid CLI usage (missing `<db_dir>`, unknown flag, missing flag value, invalid `--page-size`, or extra positional argument) |
+
+### Prompts & Multi-Line Buffering
+
+- **Prompts (TTY only):** `fdb> ` (autocommit), `fdb*> ` (inside an explicit `BEGIN` transaction), `...> ` (multi-line SQL continuation until a terminating `;` is lexed by `statement_buffer_complete`).
+- **EOF behavior:** On EOF (`Ctrl-D` or end of piped script), any trailing buffered SQL without a final `;` is still executed before exiting.
+- **Error handling:** In interactive TTY mode, SQL errors print to `stderr` and the REPL continues; in `-c` and piped `stdin` mode, execution stops immediately with exit code `1`.
+
+### Dot-Commands
+
+Dot-commands are recognized on any line starting with `.` when the multi-line SQL buffer is empty (both interactively and in piped `stdin` scripts):
+
+| Command | Aliases | Arguments | Action |
+| :--- | :--- | :--- | :--- |
+| `.help` | `.h` | None | Print dot-command list and supported SQL summary |
+| `.tables` | — | None | Run `SHOW TABLES` (lists base tables and live DBSP materialized views) |
+| `.indexes` | — | `[table]` | Run `SHOW INDEXES` or `SHOW INDEXES ON <table>` |
+| `.schema` | — | `[name]` | Run `DESCRIBE <name>`, or describe every base table and materialized view in the database if `<name>` is omitted |
+| `.stats` | — | None | Print `page_size`, `pages_allocated`, `tables`, `commit_ts`, `lsn`, and buffer pool metrics (`resident`/`capacity`, `hits`, `misses`, `inplace_mutations`, `cow_clones`, `evictions`) |
+| `.timing` | — | None | Toggle per-statement execution timing display (`µs` below 1 ms, `ms` otherwise); defaults to off |
+| `.checkpoint` | — | None | Run `CHECKPOINT` |
+| `.quit` | `.exit`, `.q` | None | Exit the REPL cleanly (dropping `SqlSession` aborts any uncommitted transaction) |

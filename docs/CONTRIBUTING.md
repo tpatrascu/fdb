@@ -1,0 +1,454 @@
+# Contributing to `fdb`
+
+This guide covers setting up a development environment, navigating the codebase and test suites, adding regression, durability, and concurrency tests, maintaining the documentation gate, running benchmarks, and making safe on-disk format changes.
+
+---
+
+## Development environment
+
+`fdb` is a synchronous Rust 2024 storage engine (`edition = "2024"` in [Cargo.toml](../Cargo.toml), requiring Rust 1.85 or newer). There is no `rust-toolchain.toml`, no custom `rustfmt.toml`, no `clippy.toml`, and no external CI workflow configuration: all checks run locally through Cargo, including the documentation gate in [docs_tests.rs](../tests/docs_tests.rs).
+
+Direct runtime dependencies in [Cargo.toml](../Cargo.toml) are intentionally small:
+
+- Apache Arrow 60 (`arrow-array`, `arrow-arith`, `arrow-buffer`, `arrow-ord`, `arrow-schema`, `arrow-select`)
+- `sqlparser = "0.64"`
+- No async runtime (`tokio`, `async-std`, etc.) anywhere in the engine; concurrency uses `std::thread`, `std::thread::scope`, and `std::sync` primitives.
+
+### Repository map
+
+| Path | Responsibility | Related docs |
+| --- | --- | --- |
+| [src/lib.rs](../src/lib.rs) | Crate root and public library re-exports | [RUST_API.md](RUST_API.md) |
+| [src/db.rs](../src/db.rs) | `Database`, `DbConfig`, catalog lifecycle, `Transaction`, `OwnedTransaction`, commit/checkpoint coordination | [ARCHITECTURE.md](ARCHITECTURE.md), [CONFIGURATION.md](CONFIGURATION.md), [TRANSACTIONS.md](TRANSACTIONS.md) |
+| [src/types.rs](../src/types.rs), [src/error.rs](../src/error.rs), [src/checksum.rs](../src/checksum.rs) | Core IDs (`PageId`, `Lsn`, `TxnId`, `RowId`, `TableId`, `IndexId`, `ViewId`), `Value`/`OrdValue`, `Error`, CRC32C | [ERRORS.md](ERRORS.md), [GLOSSARY.md](GLOSSARY.md) |
+| [src/page/](../src/page/) | 64B-aligned `PageBuf`, `MetaPage`, `CatalogPage`, `PaxLeafRef`/`PaxLeafMut`, `BTreeInternal`, `IndexLeaf`/`IndexInternal`, 16B `VarSlot` (`ByteView`), `OverflowPage` | [STORAGE_FORMAT.md](STORAGE_FORMAT.md) |
+| [src/storage/](../src/storage/) | `DiskManager` positional I/O + free-page list, Arrow CoW `BufferPool` with clock-sweep + bulk reuse ring | [ARCHITECTURE.md](ARCHITECTURE.md), [CONFIGURATION.md](CONFIGURATION.md) |
+| [src/btree/](../src/btree/) | `RowId`-clustered B+ tree, optimistic latch coupling, splits, compaction, `VACUUM`, `TableMorselPlan` | [ARCHITECTURE.md](ARCHITECTURE.md), [OPERATIONS.md](OPERATIONS.md) |
+| [src/index/](../src/index/) | Order-preserving secondary B+ tree indexes (`(indexed_cols \|\| RowId)`), unique checks, own SMO protocol | [INDEXES.md](INDEXES.md) |
+| [src/mvcc/](../src/mvcc/) | `TxnManager`, `Snapshot`, `VisibilityMask`, First-Updater-Wins conflict checks, background & quiet-read `HintSweeper` | [TRANSACTIONS.md](TRANSACTIONS.md) |
+| [src/wal/](../src/wal/) | `WalManager` group-commit `fdatasync`, `WalRecord` framing, ARIES-inspired Analysis/Redo/Undo recovery | [STORAGE_FORMAT.md](STORAGE_FORMAT.md), [TRANSACTIONS.md](TRANSACTIONS.md) |
+| [src/cdc/](../src/cdc/) | Layer 2 logical Z-set CDC log (`.clog` segments, `manifest.current`, durable `CdcSlot`s, `CdcReader`, `ColumnarBlock` codec) | [CDC.md](CDC.md), [STORAGE_FORMAT.md](STORAGE_FORMAT.md) |
+| [src/dbsp/](../src/dbsp/) | `AbelianGroup`, `ZSet`, `IndexedZSet`, `ArrowZSetBatch`, incremental operators, live `DistinctView`/`GroupByView`/`JoinView` | [DBSP_ZSETS.md](DBSP_ZSETS.md) |
+| [src/exec/](../src/exec/) | `ExecBatch`, `ArrowPaxBatch`, `PaxRangeCursor`, `VecExpr`, morsel-driven push pipelines (`pipeline/`), bounded-memory spill layer (`spill/`) | [EXECUTION.md](EXECUTION.md), [CONFIGURATION.md](CONFIGURATION.md) |
+| [src/sql/](../src/sql/) | SQL binder/HIR, `PlanGraph` logical IR (`ir/`), 4-phase stratified optimizer (`opt/`), physical planner, `SqlSession`, `SqlBatchStream`, SQL views | [SQL.md](SQL.md), [SQL_INTERNALS.md](SQL_INTERNALS.md) |
+| [src/bin/](../src/bin/) | `fdb-sql` REPL/script CLI, `pax-inspect` on-disk verifier/inspector, `pax-bench` benchmark suite | [SQL.md](SQL.md), [OPERATIONS.md](OPERATIONS.md) |
+| [tests/](../tests/) | End-to-end integration, recovery, concurrency, optimizer, spill, CDC, and docs-gate test suites | See [Integration test suites](#integration-test-suites) |
+
+---
+
+## Build, test, lint, and format commands
+
+Always pass `--locked` so Cargo builds against the pinned [Cargo.lock](../Cargo.lock).
+
+| Task | Command | Notes |
+| --- | --- | --- |
+| Build library and all binaries | `cargo build --locked` | Builds `fdb`, `fdb-sql`, `pax-inspect`, and `pax-bench`. |
+| Run all unit and integration tests | `cargo test --locked --all-targets` | Runs all 47 unit-test modules under `src/` and all 21 integration suites under `tests/`. |
+| Run unit tests only | `cargo test --locked --lib` | Add a path filter such as `cargo test --locked --lib wal::manager` to scope to one module. |
+| Run one integration suite | `cargo test --locked --test recovery_tests` | Replace `recovery_tests` with any file stem under `tests/`. |
+| Run concurrency stress in release mode | `cargo test --locked --release --test concurrency_tests` | Required for concurrency, latch, buffer-pool, or MVCC changes. |
+| Run the documentation identifier gate | `cargo test --locked --test docs_tests` | Checks `docs/*.md`, `README.md`, and `AGENTS.md` against removed identifiers. |
+| Lint everything with Clippy | `cargo clippy --locked --all-targets` | Lints the library, all three binaries, and every test target. |
+| Check formatting | `cargo fmt --all -- --check` | Standard `rustfmt` (4-space indentation); keep formatting diffs scoped to your patch. |
+| Open interactive SQL REPL or run SQL | `cargo run --locked --bin fdb-sql -- /path/to/db` | Supports `--page-size <8192\|16384\|32768\|65536>` and `-c "<sql>"`. |
+| Verify on-disk database integrity | `cargo run --bin pax-inspect -- /path/to/db verify` | Subcommands: `summary`, `verify`, `tree <table>`, `page <id>`, `wal`. |
+| Run the benchmark suite | `cargo run --release --bin pax-bench` | Compares 16, 32, and 64 KiB pages plus group commit. Replaces `/tmp/fdb_bench_*`. |
+
+### Coding style and `unsafe` invariants
+
+- Follow standard `rustfmt` formatting with four-space indentation, and keep formatting edits strictly scoped to lines touched by your change.
+- Use `snake_case` for modules and functions, `UpperCamelCase` for types and traits, and `SCREAMING_SNAKE_CASE` for constants.
+- Every `unsafe` block or `unsafe impl` must carry an explicit `// SAFETY:` comment explaining the invariants that make it sound (see `unsafe impl Pod` and `aligned_slice` in [src/page/mod.rs](../src/page/mod.rs), `Buffer::from_custom_allocation` in [src/exec/spill/run_file.rs](../src/exec/spill/run_file.rs), and `GenericByteViewArray::new_unchecked` in [src/exec/mod.rs](../src/exec/mod.rs)).
+
+---
+
+## Integration test suites
+
+Every file in [tests/](../tests/) compiles as its own Cargo integration test target. Put end-to-end tests in the suite that matches the subsystem you changed and name each `#[test]` function for the exact behavior it verifies.
+
+| Suite | Tests | What it covers |
+| --- | --: | --- |
+| [cdc_tests.rs](../tests/cdc_tests.rs) | 27 | Layer 2 logical Z-set CDC semantics (folding, self-cancellation, `total_cmp` floats, `NULL`s, overflow varlen), WAL chunk byte/row budgets, DDL stream ordering, schema-evolution normalization, blocking tailers, gap-free `create_cdc_slot_with_snapshot`, segment rotation, sparse index seek, retention GC, `CdcSlotExpired`, manifest recovery/rebuild, retryable degradation, and config validation. |
+| [concurrency_tests.rs](../tests/concurrency_tests.rs) | 8 | Multi-threaded HTAP stress: 4 OLTP writers + 2 wait-free Arrow OLAP scanners + periodic vacuum/checkpoint + DBSP view equivalence; snapshot stability across leaf splits; concurrent unique-index contention; checkpoint + concurrent commits surviving reopen; active reader blocking `DROP TABLE`; concurrent indexed updates + vacuum; chunked/morsel scans under splits; bulk-scan buffer-pool hit-rate preservation. |
+| [dbsp_tests.rs](../tests/dbsp_tests.rs) | 8 | `AbelianGroup` laws and zero-weight elimination for `ZSet`, `IndexedZSet`, and `ArrowZSetBatch`; `Delay`/`Integrate`/`Differentiate` inverses; `IncrementalDistinct` multiplicity transitions; `GroupByView` and bilinear `JoinView` equivalence against full recomputation across retractions and `ALTER TABLE ADD COLUMN`; `last_delta()` step outputs. |
+| [docs_tests.rs](../tests/docs_tests.rs) | 1 | Documentation gate checking `docs/*.md`, `README.md`, and `AGENTS.md` against `FORBIDDEN_IDENTIFIERS`. See [Maintaining the documentation gate](#maintaining-the-documentation-gate). |
+| [group_commit_tests.rs](../tests/group_commit_tests.rs) | 9 | Concurrent durable `Transaction::commit()` surviving reopen without checkpoint; serial (`group_commit.enabled = false`) vs grouped syncs; prefix-consistent MVCC snapshots under group commit; live DBSP views and pre-commit `SUM` overflow rejection; checkpoint WAL replacement between commit waves; DDL + view registration + checkpoint concurrency; durable concurrent `SqlSession`s. |
+| [hint_sweeper_tests.rs](../tests/hint_sweeper_tests.rs) | 11 | Background and quiet-read MVCC hint-bit stamping and `TxnManager::build_visibility` $O(N/64)$ all-visible fast path: zero-CoW quiet stamping, `all_visible_ts` under concurrent writers, deletes disabling and vacuum restoring the fast path, hint persistence across checkpoint/reopen, `DROP TABLE` during active background sweeping, aborted `xmax` cleanup, explicit vs background stats, and view-seeding isolation. |
+| [index_tests.rs](../tests/index_tests.rs) | 11 | Secondary B+ tree indexes: multi-level splits, composite keys, `pax-inspect verify`, immunity to PAX compaction/splits/`ALTER TABLE`, MVCC snapshot recheck/abort/vacuum, crash recovery without checkpoint, drop page reclamation, unique `NULL`s and cross-txn conflicts, failed/dropped index identity retention, and full-catalog atomic failure handling. |
+| [mvcc_tests.rs](../tests/mvcc_tests.rs) | 5 | Append-only in-page MVCC: Snapshot Isolation, dirty-read and non-repeatable-read prevention, First-Updater-Wins `WriteConflict`, same-txn in-place updates, abort cleanup across leaf splits, failed version append safety, and GC horizon vacuuming including missing txn statuses. |
+| [pax_page_tests.rs](../tests/pax_page_tests.rs) | 8 | Arrow-native `PaxLeaf` layout, 16B alignment, 1-bit `Bool`, Arrow validity bitmaps, 3-tier 16B `ByteView` `VarSlot`s, zero-copy `RecordBatch` projection, CoW `PageBuf` in-place vs clone behavior, overflow values, compaction, leaf splits, and structural corruption validation (overlapping columns, undersized extents, malformed headers). |
+| [recovery_tests.rs](../tests/recovery_tests.rs) | 23 | ARIES-style crash recovery and checkpointing: redo committed / undo uncommitted (via `std::mem::forget`) across splits, torn WAL tail truncation, exclusive directory locking (`fdb.lock`), MetaPage restoration from checkpoint WAL, split/free-list/drop/index-build crash points, foreign format version & legacy magic fail-closed checks (leaving `wal.log` untouched), `pax-inspect verify` CDC corruption detection, and CDC crash scenarios C1–C6. |
+| [spill_tests.rs](../tests/spill_tests.rs) | 11 | Out-of-core spill differential & low-memory stress (`256 KiB`–`2 MiB` limits vs `512 MiB` in-memory parity): external merge sort & large `TopK`, Grace hash join across all join kinds and extreme single-key skew, partitioned `HashAggregate`/`Distinct`/`EXCEPT`, external window & spilled multi-consumer CTEs, 50 MiB dataset under 2 MiB budget, early-drop/cancel/orphan sweep hygiene, and isolated spill namespaces. |
+| [sql_index_tests.rs](../tests/sql_index_tests.rs) | 11 | SQL `PRIMARY KEY`, `UNIQUE`, `CREATE INDEX`/`DROP INDEX`, `IndexScan` planning & `EXPLAIN`, cross-numeric index bounds, float index agreement with unindexed scans, `IndexNestedLoopJoin` (INLJ) selection & residual predicates, `INSERT ... ON CONFLICT DO NOTHING / DO UPDATE` with DBSP views and composite nullable keys, unsupported constraint/method rejection, and prepared-plan index invalidation. |
+| [sql_numeric_tests.rs](../tests/sql_numeric_tests.rs) | 9 | Float text formatting (`f32`/`f64`, `-NaN`), mixed numeric predicate semantics, `_row_id` fast-path and incompatible-bound checks, fractional/NULL view filter pushdown, timestamp calendar/epoch validation, float-to-int range checks, prepared hash join numeric key matching, and `SUBSTRING` signed bounds. |
+| [sql_optimizer_tests.rs](../tests/sql_optimizer_tests.rs) | 21 | Golden `EXPLAIN LOGICAL` plans; differential equivalence (`optimize` vs `decorrelate_only` and oracle checks) for CTEs, derived tables, set operations (`UNION`/`INTERSECT`/`EXCEPT` with `NULL`s and `total_cmp` floats), subquery decorrelation (depth 2–3, correlated CTEs/derived tables/GROUP BY), window functions, multiway join reordering, predicate pushdown, column pruning, dead `ORDER BY` elimination, and stack-safe long `AND`/`OR` chains. |
+| [sql_query_tests.rs](../tests/sql_query_tests.rs) | 11 | Zero-column `COUNT(*)` batches, small `LIMIT` early stop on PAX scans, `LEFT JOIN` nullability metadata, integer-accumulated `AVG` and incremental `AVG` retractions, `ORDER BY` on unprojected aggregates, SQL script splitting across comments and quoted semicolons, and materialized view `COUNT(col)` / `SUM` overflow & cancellation checks. |
+| [sql_tests.rs](../tests/sql_tests.rs) | 8 | Broad SQL end-to-end coverage: DDL for all data types + `ALTER TABLE` + `DROP TABLE` + reopen, OLTP fast paths and prepared statements, expressions and three-valued `NULL` logic, aggregates/`GROUP BY`/`HAVING`/`DISTINCT`/`ORDER BY`/`LIMIT`, SQL MVCC transactions and Halloween protection, inner/left/cross/multiway joins, live DBSP `CREATE MATERIALIZED VIEW`, and reserved `_weight` column handling. |
+| [sql_transaction_tests.rs](../tests/sql_transaction_tests.rs) | 7 | Explicit SQL transaction error handling (`TxnNeedsAbort` after mutating DML failure vs clean preservation on pre-mutation error), prepared view query pinning and replacement invalidation, materialized view survival across `ALTER TABLE`, cross-session prepared statements, materialized equi-join numeric/NULL semantics, and prepared `ALTER TABLE` validation. |
+| [vectorized_exec_tests.rs](../tests/vectorized_exec_tests.rs) | 30 | Vectorized push-pipeline runtime: 4-worker parallel vs 1-worker equivalence across all SQL operators, `LIMIT 0` short-circuiting and `OFFSET` validation, lazy `SqlBatchStream` early drop / error / `CancelToken` (stream & eager breaker phase) / `ReadOnlyGuard` snapshot release, `PipelinePlan` ID invariants, multi-CTE sequential breaker execution and shared spool reuse, `EXPLAIN` pipeline tags, concurrent DDL/view drop stream invalidation, and `last_exec_stats` semantics. |
+| [vectorized_scan_tests.rs](../tests/vectorized_scan_tests.rs) | 5 | Low-level Arrow scan layer: `scan_all_arrow` / `scan_arrow` projection, `NULL`s, `ColumnPredicate`s, `aggregate_i64_batches`/`aggregate_f64_batches`, `ALTER TABLE ADD COLUMN` mixed-version PAX reads, selective row materialization, `PaxRangeCursor` chunked streaming, and `TableMorselPlan` range partitioning. |
+| [zz_ir_probe.rs](../tests/zz_ir_probe.rs) | 2 | Manual IR/optimizer inspection probe (see below). |
+| [zz_recursion.rs](../tests/zz_recursion.rs) | 7 | Env-var stack-depth probe plus 6 relational-nesting and set-operation recursion budget regression tests (`F-030`; see below). |
+
+### Understanding `zz_ir_probe.rs` and `zz_recursion.rs`
+
+Two integration test files carry the `zz_` prefix so they sort last in directory listings and `cargo test` output:
+
+- **[tests/zz_ir_probe.rs](../tests/zz_ir_probe.rs)** is a lightweight diagnostic probe for inspecting raw lowered `PlanGraph` IR and optimizer output on tricky SQL shapes (`UNION`/`UNION ALL`/`INTERSECT`/`EXCEPT` and correlated scalar/`IN` subqueries). `raw_lowered_plans` prints `PlanGraph::explain_logical(None)` and `validate(&g, true)` results; `release_mode_no_validate` runs `optimize_with_config` with `validate_each_pass: false` and prints the resulting logical plan. Neither test asserts on validation or optimization errors—run it with stdout visible when debugging IR lowering or optimizer passes:
+
+  ```bash
+  cargo test --locked --test zz_ir_probe -- --nocapture
+  ```
+
+- **[tests/zz_recursion.rs](../tests/zz_recursion.rs)** combines a configurable one-shot recursion probe with six automated stack-overflow regression tests (tracking audit finding `F-030`):
+  - `stage_recursion_one_shot` builds a synthetic query and runs it on a spawned thread with a configurable stack size. Override defaults with environment variables: `STAGE=bind|lower|validate|optimize|execute` (default `lower`), `N=<terms>` (default `100`), `OP=AND|OR|PLUS|UNION|MIXED|SUBQ|DERIVED` (default `AND`), `STACK=<bytes>` (default `1 MiB`), and for `OP=MIXED`, `LEVELS` and `BRANCHES`.
+  - The remaining six tests run on threads capped at `MIN_SUPPORTED_STACK = 2 MiB` (Rust's default stack for spawned threads) and pin the two independent path budgets enforced in [src/sql/binder.rs](../src/sql/binder.rs): `MAX_RELATION_NESTING_DEPTH = 16` (nested derived tables/subqueries) and `MAX_SET_OP_BRANCHES = 32` (flat `UNION ALL` chains that `sqlparser` parses iteratively without tripping its own recursion limit). They assert that queries within both budgets—including the combined frontier—execute cleanly, while queries exceeding either budget return a structured error rather than aborting the process with a stack overflow.
+
+---
+
+## Unit test locations under `src/`
+
+`src/` currently contains 376 unit `#[test]` functions across 47 source files, plus `#[cfg(test)]` fault-injection hooks in [src/storage/disk.rs](../src/storage/disk.rs) (and similar hooks in [src/storage/buffer_pool.rs](../src/storage/buffer_pool.rs), [src/wal/manager.rs](../src/wal/manager.rs), and [src/btree/mod.rs](../src/btree/mod.rs)). Unit tests live in inline `#[cfg(test)] mod tests` blocks at the bottom of each module, except [src/exec/vec_expr/tests/differential.rs](../src/exec/vec_expr/tests/differential.rs), which is included as a dedicated test submodule of [src/exec/vec_expr.rs](../src/exec/vec_expr.rs).
+
+| Subsystem | Files with unit tests (`#[test]` count) |
+| --- | --- |
+| **Core & database** | [src/checksum.rs](../src/checksum.rs) (1), [src/db.rs](../src/db.rs) (29) |
+| **Pages & storage** | [src/page/mod.rs](../src/page/mod.rs) (2), [src/page/meta.rs](../src/page/meta.rs) (3), [src/page/index_page.rs](../src/page/index_page.rs) (2), [src/storage/buffer_pool.rs](../src/storage/buffer_pool.rs) (10), [src/storage/disk.rs](../src/storage/disk.rs) (`#[cfg(test)]` I/O hooks `test_write_hook`/`test_sync_hook`, 0 standalone tests) |
+| **B+ tree & indexes** | [src/btree/mod.rs](../src/btree/mod.rs) (3), [src/index/key.rs](../src/index/key.rs) (9) |
+| **MVCC & WAL** | [src/mvcc/txn.rs](../src/mvcc/txn.rs) (5), [src/mvcc/hint_sweeper.rs](../src/mvcc/hint_sweeper.rs) (5), [src/wal/manager.rs](../src/wal/manager.rs) (13), [src/wal/record.rs](../src/wal/record.rs) (6) |
+| **CDC & DBSP** | [src/cdc/mod.rs](../src/cdc/mod.rs) (1), [src/cdc/codec.rs](../src/cdc/codec.rs) (10), [src/cdc/log.rs](../src/cdc/log.rs) (7), [src/cdc/manifest.rs](../src/cdc/manifest.rs) (6), [src/cdc/segment.rs](../src/cdc/segment.rs) (4), [src/dbsp/operator.rs](../src/dbsp/operator.rs) (6), [src/dbsp/view.rs](../src/dbsp/view.rs) (2) |
+| **Vectorized execution & expressions** | [src/exec/mod.rs](../src/exec/mod.rs) (5), [src/exec/batch.rs](../src/exec/batch.rs) (18), [src/exec/vec_expr.rs](../src/exec/vec_expr.rs) (30), [src/exec/vec_expr/tests/differential.rs](../src/exec/vec_expr/tests/differential.rs) (9) |
+| **Push pipelines** | [src/exec/pipeline/mod.rs](../src/exec/pipeline/mod.rs) (2), [src/exec/pipeline/plan.rs](../src/exec/pipeline/plan.rs) (17), [src/exec/pipeline/scan.rs](../src/exec/pipeline/scan.rs) (13), [src/exec/pipeline/join.rs](../src/exec/pipeline/join.rs) (19), [src/exec/pipeline/agg.rs](../src/exec/pipeline/agg.rs) (13), [src/exec/pipeline/sort.rs](../src/exec/pipeline/sort.rs) (13), [src/exec/pipeline/window.rs](../src/exec/pipeline/window.rs) (13), [src/exec/pipeline/spool.rs](../src/exec/pipeline/spool.rs) (8), [src/exec/pipeline/scheduler.rs](../src/exec/pipeline/scheduler.rs) (20) |
+| **Out-of-core spill** | [src/exec/spill/mod.rs](../src/exec/spill/mod.rs) (1), [src/exec/spill/memory.rs](../src/exec/spill/memory.rs) (5), [src/exec/spill/manager.rs](../src/exec/spill/manager.rs) (1), [src/exec/spill/run_file.rs](../src/exec/spill/run_file.rs) (11), [src/exec/spill/merge.rs](../src/exec/spill/merge.rs) (7), [src/exec/spill/hash_part.rs](../src/exec/spill/hash_part.rs) (4) |
+| **SQL IR, optimizer & executor** | [src/sql/executor.rs](../src/sql/executor.rs) (2), [src/sql/expr/like.rs](../src/sql/expr/like.rs) (1), [src/sql/ir/validate.rs](../src/sql/ir/validate.rs) (4), [src/sql/opt/mod.rs](../src/sql/opt/mod.rs) (1), [src/sql/opt/decorrelate.rs](../src/sql/opt/decorrelate.rs) (10), [src/sql/opt/rewrite.rs](../src/sql/opt/rewrite.rs) (11), [src/sql/opt/join_order.rs](../src/sql/opt/join_order.rs) (5), [src/sql/opt/access_path.rs](../src/sql/opt/access_path.rs) (4), [src/sql/opt/stats.rs](../src/sql/opt/stats.rs) (5) |
+
+---
+
+## Writing tests
+
+Choose the test layer and verification commands based on what your change touches:
+
+```mermaid
+flowchart TD
+    CHG["Your change"] --> KIND{"What kind of behavior?"}
+    KIND -- "Internal invariant or codec" --> UNIT["Add unit test in the src/ module"]
+    KIND -- "Public behavior / SQL / MVCC / CDC" --> REG["Add regression test in matching tests/*_tests.rs"]
+    KIND -- "Durability, WAL, or format change" --> REOPEN["Add drop-and-reopen test in tests/recovery_tests.rs or cdc_tests.rs"]
+    KIND -- "Latches, CoW pool, group commit, or MT execution" --> CONC["Add threaded test in tests/concurrency_tests.rs or group_commit_tests.rs"]
+    UNIT --> CHECK1["cargo test --locked --all-targets"]
+    REG --> CHECK1
+    REOPEN --> CHECK1
+    CONC --> CHECK2["cargo test --locked --release --test concurrency_tests"]
+    CHECK1 --> LINT["cargo fmt --all -- --check && cargo clippy --locked --all-targets"]
+    CHECK2 --> LINT
+```
+
+All integration tests allocate unique temporary database directories under `std::env::temp_dir()` keyed by test name and `std::process::id()`, removing any leftover directory before opening and cleaning up when done:
+
+```rust
+fn test_dir(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("fdb_test_{name}_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir
+}
+```
+
+### Behavioral regression test
+
+Patterned on [tests/mvcc_tests.rs](../tests/mvcc_tests.rs): isolate the exact scenario that regressed, assert both the error/state transition and post-condition, and clean up the directory.
+
+```rust
+use fdb::{ColumnDef, DataType, Database, DbConfig, Error, Value};
+
+#[test]
+fn concurrent_update_returns_write_conflict() {
+    let dir = test_dir("mvcc_conflict_regression");
+    let db = Database::open(
+        &dir,
+        DbConfig {
+            sync_on_commit: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let tid = db
+        .create_table("items", vec![ColumnDef::new("qty", DataType::Int64, false)])
+        .unwrap();
+
+    let mut seed = db.begin_txn();
+    let rid = seed.insert(tid, vec![Value::Int64(10)]).unwrap();
+    seed.commit().unwrap();
+
+    let mut t1 = db.begin_txn();
+    let mut t2 = db.begin_txn();
+    assert!(t1.update(tid, rid, &[(0, Value::Int64(20))]).unwrap());
+    assert!(matches!(
+        t2.update(tid, rid, &[(0, Value::Int64(30))]),
+        Err(Error::WriteConflict { .. })
+    ));
+    t2.abort().unwrap();
+    t1.commit().unwrap();
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+```
+
+### Durability-after-reopen test
+
+Patterned on [tests/recovery_tests.rs](../tests/recovery_tests.rs): for any crash-recovery, WAL, checkpoint, or persistence fix, drop the `Database` handle (without checkpointing if testing WAL redo/undo), optionally simulate an uncommitted crash with `std::mem::forget(txn)` or append torn bytes to `wal.log`, reopen the same directory, and assert both `Database::last_recovery()` metadata and visible data.
+
+```rust
+use fdb::{ColumnDef, DataType, Database, DbConfig, Value};
+
+#[test]
+fn committed_writes_survive_uncheckpointed_reopen_while_leaked_txn_undoes() {
+    let dir = test_dir("reopen_durability");
+    let cfg = DbConfig {
+        page_size: 16_384,
+        buffer_pool_pages: 32,
+        sync_on_commit: true,
+        ..Default::default()
+    };
+
+    let (tid, committed_rid, ghost_rid) = {
+        let db = Database::open(&dir, cfg.clone()).unwrap();
+        let tid = db
+            .create_table("ledger", vec![ColumnDef::new("seq", DataType::Int64, false)])
+            .unwrap();
+
+        let mut committed = db.begin_txn();
+        let committed_rid = committed.insert(tid, vec![Value::Int64(42)]).unwrap();
+        committed.commit().unwrap();
+
+        // Leak an uncommitted transaction so its Drop does not write TxnAbort,
+        // then flush WAL via a second commit before dropping `db` without checkpoint().
+        let mut crashed = db.begin_txn();
+        let ghost_rid = crashed.insert(tid, vec![Value::Int64(-1)]).unwrap();
+        std::mem::forget(crashed);
+
+        let mut flusher = db.begin_txn();
+        flusher.insert(tid, vec![Value::Int64(43)]).unwrap();
+        flusher.commit().unwrap();
+        (tid, committed_rid, ghost_rid)
+    };
+
+    let reopened = Database::open(&dir, cfg).unwrap();
+    let rec = reopened.last_recovery().expect("WAL recovery must have run");
+    assert_eq!(rec.undone_txns, 1);
+
+    let read = reopened.begin_txn();
+    assert_eq!(
+        read.get(tid, committed_rid).unwrap().unwrap().values[0],
+        Value::Int64(42)
+    );
+    assert!(read.get(tid, ghost_rid).unwrap().is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+```
+
+### Release-mode concurrency test
+
+Patterned on [tests/concurrency_tests.rs](../tests/concurrency_tests.rs): share an `Arc<Database>` across writer and wait-free Arrow reader threads, signal readers to stop with an `AtomicBool` after writers join, verify end-state invariants (such as DBSP view parity or reopen survival), and run the suite under `--release` (`opt-level = 3`, thin LTO) so timing races are not masked by debug overhead.
+
+```rust
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::thread;
+
+use fdb::{ColumnDef, DataType, Database, DbConfig, Value};
+
+#[test]
+fn concurrent_writers_and_wait_free_arrow_readers() {
+    let dir = test_dir("concurrent_htap_example");
+    let db = Arc::new(
+        Database::open(
+            &dir,
+            DbConfig {
+                page_size: 16_384,
+                buffer_pool_pages: 64,
+                sync_on_commit: false,
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
+    let tid = db
+        .create_table("events", vec![ColumnDef::new("v", DataType::Int64, false)])
+        .unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let scans = Arc::new(AtomicUsize::new(0));
+
+    let reader = {
+        let db = Arc::clone(&db);
+        let stop = Arc::clone(&stop);
+        let scans = Arc::clone(&scans);
+        thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                let txn = db.begin_txn();
+                let _ = txn.scan_all_arrow(tid, Some(&[0])).unwrap();
+                scans.fetch_add(1, Ordering::Relaxed);
+            }
+        })
+    };
+
+    let mut writers = Vec::new();
+    for w in 0..4i64 {
+        let db = Arc::clone(&db);
+        writers.push(thread::spawn(move || {
+            for i in 0..100i64 {
+                let mut txn = db.begin_txn();
+                txn.insert(tid, vec![Value::Int64(w * 1000 + i)]).unwrap();
+                txn.commit().unwrap();
+            }
+        }));
+    }
+
+    for h in writers {
+        h.join().unwrap();
+    }
+    stop.store(true, Ordering::Relaxed);
+    reader.join().unwrap();
+
+    let txn = db.begin_txn();
+    let total_rows: usize = txn
+        .scan_all_arrow(tid, Some(&[0]))
+        .unwrap()
+        .iter()
+        .map(|b| b.visible_count())
+        .sum();
+    assert_eq!(total_rows, 400);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+```
+
+Run concurrency suites in release mode before opening a PR:
+
+```bash
+cargo test --locked --release --test concurrency_tests
+```
+
+---
+
+## Maintaining the documentation gate
+
+[tests/docs_tests.rs](../tests/docs_tests.rs) (`docs_do_not_mention_identifiers_removed_from_src`) guards all Markdown files in `docs/*.md` plus the repo-root `ROOT_MARKDOWN_FILES` (`README.md` and `AGENTS.md`) against mentioning identifiers that have been deleted from `src/`.
+
+Because this repository has no CI workflow file, this test acts as the in-repo grep gate during `cargo test --locked --all-targets`:
+
+- Each entry in `FORBIDDEN_IDENTIFIERS` is a `(&str, &str)` pair `(identifier, reason)`.
+- Matching is a plain line-by-line substring check (`line.contains(identifier)`), so **never** write a forbidden identifier anywhere in `docs/*.md`, `README.md`, or `AGENTS.md`—not even as a historical aside. Describe removed designs in prose instead.
+- `docs_tests.rs` also asserts that `docs/*.md` is non-empty and that every file in `ROOT_MARKDOWN_FILES` exists, preventing the gate from passing vacuously if a file is moved or renamed.
+
+### When you remove a public identifier from `src/`
+
+1. Add a new `(exact_spelling, why_it_is_forbidden)` tuple to `FORBIDDEN_IDENTIFIERS` in [tests/docs_tests.rs](../tests/docs_tests.rs):
+
+   ```rust
+   const FORBIDDEN_IDENTIFIERS: &[(&str, &str)] = &[
+       // ... existing entries ...
+       (
+           "old_removed_symbol",
+           "removed in <change>: replaced by <new API> in src/<module>",
+       ),
+   ];
+   ```
+
+2. Run the gate:
+
+   ```bash
+   cargo test --locked --test docs_tests
+   ```
+
+3. Update every `file:line` site reported in the failure message until the gate passes.
+4. Remove an entry from `FORBIDDEN_IDENTIFIERS` only if an identifier with that exact spelling is genuinely reintroduced into `src/`.
+
+---
+
+## Benchmarks (`pax-bench`)
+
+[src/bin/pax-bench.rs](../src/bin/pax-bench.rs) is a self-contained HTAP and durability benchmark harness. Run it in release mode (`Cargo.toml` configures `opt-level = 3`, `lto = "thin"`, `codegen-units = 1`):
+
+```bash
+cargo run --release --bin pax-bench
+```
+
+### Flags and temporary directories
+
+- `--keep-sample`: preserves `/tmp/fdb_bench_32768` at the end of the run so you can inspect it with `pax-inspect` (`summary`, `tree orders`, `page <id>`, `wal`, `verify`). Without this flag, all benchmark directories are deleted when their sub-run finishes.
+- **Directory warning**: `pax-bench` unconditionally deletes and recreates its fixed directories under `/tmp`: `/tmp/fdb_bench_16384`, `/tmp/fdb_bench_32768`, `/tmp/fdb_bench_65536`, `/tmp/fdb_bench_group_commit_serial`, and `/tmp/fdb_bench_group_commit_grouped`.
+
+### What `pax-bench` measures
+
+First, `run_suite_for_page_size` runs a 7-stage workload for each of **16 KiB**, **32 KiB**, and **64 KiB** pages (`num_rows = 20_000`, `buffer_pool_pages = 512`, `avg_varlen_budget = 24`, `sync_on_commit = false` to isolate engine throughput from SSD `fdatasync` latency) on a 6-column `orders` table containing fixed-width columns, an inline `<= 12 B` `VarChar` (`sku`), and an in-page heap `> 12 B` `VarChar` (`note`):
+
+| Stage | Workload | Metrics printed |
+| --- | --- | --- |
+| 1. Batched OLTP inserts | 20,000 rows in transactions of 100 rows (triggers B+ tree splits) | Wall time (ms), rows/sec |
+| 2. Projected point reads | 5,000 random-stride `get_projected` lookups on 1 column (`amount`) | Wall time (ms), ops/sec |
+| 3. Single-column MVCC updates | 2,000 updates in transactions of 50 rows | Wall time (ms), ops/sec |
+| 4. Zero-copy Arrow scans | 2-column projected filtered `aggregate_f64_batches` vs full 6-column scan | Wall time (ms) for each, PAX projection speedup |
+| 5. DBSP incremental view | Registers a `GroupByView` (`sum_by_region`) and times a 10-row update commit | IVM step latency (ms) vs full projected scan |
+| 6. Concurrent HTAP (200 ms) | 2 OLTP update threads + 2 wait-free Arrow OLAP scan threads | Commits, scans, buffer-pool CoW clone rate (`cow_clones` vs `inplace_mutations`), MVCC hint-bit fast-path hit rate and sweeper counters |
+| 7. Checkpoint & WAL recovery | `checkpoint()`, 100 post-checkpoint inserts without another checkpoint, drop, reopen | Checkpoint time (ms), recovery time (ms), replayed WAL record count |
+
+Second, `run_group_commit_benchmark` runs 8 concurrent writer threads × 40 single-row commits (320 durable commits total, 32 KiB pages, `buffer_pool_pages = 256`, `sync_on_commit = true`) comparing `GroupCommitConfig { enabled: false, .. }` (serial `fdatasync`) against `GroupCommitConfig::default()` (grouped epochs), reporting commits/sec, sync epochs, average and max commits per sync, and speedup.
+
+---
+
+## On-disk format change checklist
+
+Before changing any persisted page, catalog, WAL, CDC, or spill run layout, read [docs/STORAGE_FORMAT.md](STORAGE_FORMAT.md) (especially §9, *Format versions and compatibility*).
+
+### Authoritative magic numbers and versions in `src/`
+
+`fdb` checks file identity and format versions for **exact equality** on open in both directions—there is **no in-place migration and no downgrade**, and `checkpoint()` never converts between versions.
+
+| Artifact | Magic / Identity | Version constant | Source |
+| --- | --- | --- | --- |
+| `data.pax` `MetaPage` | `FILE_MAGIC = b"PAXDB002"` (`LEGACY_FILE_MAGICS = &[b"PAXDB001"]`) | `FORMAT_VERSION = 1` | [src/page/meta.rs](../src/page/meta.rs) |
+| `data.pax` `PageHeader` | `PAGE_MAGIC_BYTE = 0x50` (`'P'`), `PageType` `0..=7` | `CatalogPage` checks `schema_version == FORMAT_VERSION` | [src/page/mod.rs](../src/page/mod.rs), [src/page/meta.rs](../src/page/meta.rs) |
+| `wal.log` frames | `WAL_MAGIC = 0x5741_4C32` (`"WAL2"`) | `WalRecordType` tags `1..=18` | [src/wal/record.rs](../src/wal/record.rs) |
+| `cdc/seg_*.clog` | `SEGMENT_MAGIC = b"FDBC"`, `FRAME_MAGIC = b"CFRM"`, `INDEX_MAGIC = b"CIDX"` | `SEGMENT_VERSION = 1` | [src/cdc/segment.rs](../src/cdc/segment.rs) |
+| `cdc/manifest.current` | `MANIFEST_MAGIC = b"FDBM"` | `MANIFEST_FORMAT_VERSION = 1` | [src/cdc/manifest.rs](../src/cdc/manifest.rs) |
+| `ColumnarBlock` (CDC & `.run`) | `BLOCK_MAGIC = b"FDBB"` | Flags bit 0 `FLAG_HAS_WEIGHTS`, bit 1 `FLAG_HAS_KEYS` | [src/cdc/codec.rs](../src/cdc/codec.rs) |
+| Ephemeral spill `.run` files | `RUN_MAGIC = b"FDBR"` | `RUN_VERSION = 1` | [src/exec/spill/run_file.rs](../src/exec/spill/run_file.rs) |
+
+### Checklist for any persisted layout change
+
+- [ ] **Bump the version (and file magic if reusing version numbers or breaking pre-version framing)**:
+  - Update `FORMAT_VERSION` (and `FILE_MAGIC` / `LEGACY_FILE_MAGICS` if changing file identity) in [src/page/meta.rs](../src/page/meta.rs), `WAL_MAGIC` / `WalRecordType` in [src/wal/record.rs](../src/wal/record.rs), `SEGMENT_VERSION` in [src/cdc/segment.rs](../src/cdc/segment.rs), `MANIFEST_FORMAT_VERSION` in [src/cdc/manifest.rs](../src/cdc/manifest.rs), or `RUN_VERSION` in [src/exec/spill/run_file.rs](../src/exec/spill/run_file.rs) as applicable.
+- [ ] **Fail closed before mutating anything on disk**:
+  - Verify that `Database::open` rejects unknown magics (`Error::UnsupportedFileFormat`) and foreign versions (`Error::UnsupportedFormatVersion`) *before* recovery reads or truncates `wal.log`, leaving `data.pax` and `wal.log` byte-identical.
+- [ ] **Bound all untrusted lengths and counts before allocation**:
+  - Follow the pattern in [src/page/meta.rs](../src/page/meta.rs) and [src/cdc/manifest.rs](../src/cdc/manifest.rs): validate every decoded `u32` count against the remaining buffer bytes before calling `Vec::with_capacity`, reject trailing bytes where applicable, and cover header metadata in CRC32C checksums.
+  - Note that `RUN_VERSION = 1` in [src/exec/spill/run_file.rs](../src/exec/spill/run_file.rs) does not checksum the schema/sort descriptor; adopting `.run`/`.spine` files for durable storage requires a new `RUN_VERSION` that checksums the full descriptor.
+- [ ] **Update `pax-inspect` verification**:
+  - Update decoding and structural checks in [src/bin/pax-inspect.rs](../src/bin/pax-inspect.rs) (`summary`, `verify`, `tree`, `page`, `wal`) so `pax-inspect verify` validates the new layout.
+- [ ] **Update documentation**:
+  - Update byte offsets, field tables, and §9 in [docs/STORAGE_FORMAT.md](STORAGE_FORMAT.md).
+- [ ] **Add recovery and rejection regression tests**:
+  - Add reopen-without-checkpoint, checkpoint-and-reopen, torn-tail, and foreign-version/legacy-magic rejection tests in [tests/recovery_tests.rs](../tests/recovery_tests.rs) (and [tests/cdc_tests.rs](../tests/cdc_tests.rs) or [tests/spill_tests.rs](../tests/spill_tests.rs) as appropriate).
+- [ ] **Call out compatibility impact in the PR**:
+  - Explicitly state whether existing databases can be opened or must be recreated/exported.
+
+---
+
+## Commit and pull request checklist
+
+There is no mandatory commit-prefix convention in this repository; write a concise, imperative subject describing the change (for example, `Fix WAL replay after a page split`).
+
+Before opening a pull request:
+
+- [ ] `cargo fmt --all -- --check` passes with formatting changes scoped to your patch.
+- [ ] `cargo clippy --locked --all-targets` passes with no new warnings.
+- [ ] `cargo test --locked --all-targets` passes (including `tests/docs_tests.rs`).
+- [ ] If you touched locking, MVCC, the buffer pool, group commit, hint sweeping, or parallel pipelines, `cargo test --locked --release --test concurrency_tests` passes.
+- [ ] Every behavior change has a regression test; durability fixes verify state after dropping and reopening the database.
+- [ ] Any new `unsafe` block has a `// SAFETY:` comment documenting its invariants.
+- [ ] Any removed public identifier is added to `FORBIDDEN_IDENTIFIERS` in [tests/docs_tests.rs](../tests/docs_tests.rs) and stale doc mentions are cleaned up.
+- [ ] Any on-disk format or compatibility change follows the [On-disk format change checklist](#on-disk-format-change-checklist) and is called out clearly in the PR description.
+- [ ] The PR description summarizes the behavior change, lists the exact commands you ran, and links any relevant issue.
+- [ ] If remediating a security finding, independently verify the defect, patch defensively without breaking intended functionality, add safe local regression tests, and document any remaining risks.

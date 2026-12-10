@@ -1,0 +1,650 @@
+# Operating an `fdb` database
+
+This guide covers day-to-day operation of an `fdb` database: monitoring runtime telemetry, running
+maintenance (`CHECKPOINT`, `VACUUM`, hint sweeps), planning disk space, performing safe backups and
+restores, inspecting on-disk files with `pax-inspect`, diagnosing errors and metric anomalies, and
+tuning configuration for your workload.
+
+For related topics, see:
+- [Configuration reference](CONFIGURATION.md) — full field-by-field `DbConfig` reference.
+- [Error reference](ERRORS.md) — complete `Error` enum semantics and recovery contracts.
+- [Transactions and MVCC](TRANSACTIONS.md) — Snapshot Isolation, visibility fast paths, and GC horizons.
+- [Change data capture](CDC.md) — durable slots, gap-free bootstrap, and segment retention.
+- [On-disk storage format](STORAGE_FORMAT.md) — byte-level page, WAL, CDC, and spill specifications.
+- [System architecture](ARCHITECTURE.md) — internal layering, group commit, and `pax-bench` findings.
+
+---
+
+## Configure a database
+
+The SQL CLI (`fdb-sql`) accepts `--page-size <8192|16384|32768|65536>` when creating a database
+([`fdb-sql.rs`](../src/bin/fdb-sql.rs)). Embedded Rust applications configure
+[`DbConfig`](../src/db.rs) before calling `Database::open`.
+
+| Setting | Default | Validation / Constraint | What it controls |
+| --- | --- | --- | --- |
+| `page_size` | `32768` (32 KiB) | Power of 2 in `8192..=65536` (`validate_page_size` in [`page/mod.rs`](../src/page/mod.rs)) | Fixed on-disk property chosen at creation. Reopening an existing database reads and uses the stored size from `MetaPage` (or checkpoint WAL backup) and ignores `config.page_size`. |
+| `buffer_pool_pages` | `512` | Clamped to `>= 16` (`BufferPool::new` in [`buffer_pool.rs`](../src/storage/buffer_pool.rs)) | Count of 64-byte aligned Arrow buffer frames (~16 MiB of page data at 32 KiB). Also sets the scan-resistance bulk ring capacity to `max(cap / 8, 2)`. |
+| `avg_varlen_budget` | `32` bytes | Stored per table in `TableCatalogEntry` | Initial in-page heap bytes reserved per variable-length column per slot when sizing new PAX leaves. Compaction adapts `slot_capacity` later to observed string sizes. |
+| `sync_on_commit` | `true` | Boolean | Calls `fdatasync` on `wal.log` before publishing a commit. Setting `false` writes to the OS page cache only and weakens crash durability. |
+| `group_commit` | Enabled, `max_delay_us = 0`, `max_batch_size = 64`, `auto_flush_bytes = 1 MiB` | [`GroupCommitConfig`](../src/wal/manager.rs) | Shares one `fdatasync` epoch among concurrent durable commits. `max_delay_us = 0` adds zero wait for a single writer while still batching concurrent arrivals during an active sync. |
+| `hint_sweeper` | Background + quiet-read enabled, `sweep_interval_ms = 100`, `max_queue_len = 4096`, `batch_pages_per_tick = 32` | [`HintSweeperConfig`](../src/mvcc/hint_sweeper.rs) | Stamps `xmin_committed_hint` and `max_commit_ts` onto resident PAX leaves with zero WAL writes and zero CoW clones. |
+| `exec` | `memory_limit_bytes = 512 MiB`, `spill_trigger_ratio = 0.75`, `spill_dir = None`, `worker_threads = available_parallelism` (1..=256), `target_batch_size = 4096`, `cursor_chunk_leaves = 64`, `spine_mem_budget_bytes = 32 MiB` | Validated by `ExecutionConfig::validate` in [`exec/mod.rs`](../src/exec/mod.rs) | Tracked execution memory budget, spill location (`<db_dir>/tmp_spill` by default), morsel parallelism, and batch sizing. |
+| `cdc` | Enabled, `segment_size_bytes = 64 MiB`, `max_retention_bytes = 4 GiB`, `wal_chunk_rows = 4096`, `wal_chunk_bytes = 8 MiB`, `max_txn_frame_bytes = 256 MiB`, `max_txn_delta_rows = 8 Mi`, `max_txn_delta_bytes = 1 GiB`, `sync_on_append = false` | Validated by `CdcConfig::validate` in [`cdc/mod.rs`](../src/cdc/mod.rs) | Logical Z-set CDC log under `<db_dir>/cdc/`. See [CDC configuration](CDC.md). |
+
+---
+
+## Monitor runtime metrics
+
+### Reading stats from `fdb-sql` and Rust
+
+In `fdb-sql`, `.stats` prints a compact snapshot of database and buffer-pool counters
+([`fdb-sql.rs`](../src/bin/fdb-sql.rs)):
+
+```text
+page_size: 8192 B | pages_allocated: 5 | tables: 1 | commit_ts: 3 | lsn: 30
+buffer_pool: resident=1/512 hits=0 misses=1 inplace_mutations=0 cow_clones=0 evictions=0
+```
+
+Embedded Rust applications inspect the full telemetry surface through [`Database`](../src/db.rs),
+[`SqlSession`](../src/sql/mod.rs), and [`SpillManager`](../src/exec/spill/manager.rs):
+
+| Entry point | Return type | Scope |
+| --- | --- | --- |
+| `Database::stats()` | [`DatabaseStats`](../src/db.rs) | Database high-water marks, `BufferPoolStats`, MVCC visibility fast/slow counts, `HintSweeperStats`, `WalStats`, and `CdcStats`. |
+| `Database::wal_stats()` | [`WalStats`](../src/wal/manager.rs) | WAL append volume, write flushes, group-commit sync epochs, piggybacking, and sync errors. |
+| `Database::cdc_stats()` | [`CdcStats`](../src/cdc/mod.rs) | Retained `.clog` segments/bytes, watermark floors, GC deletions/unlink failures, and degradation flags. |
+| `Database::cdc_degradation()` | `Option<CdcDegradation>` ([`cdc/mod.rs`](../src/cdc/mod.rs)) | First degradation reason, `at_commit_ts`, and whether it is `retryable`. |
+| `Database::hint_sweeper_stats()` | [`HintSweeperStats`](../src/mvcc/hint_sweeper.rs) | Pages inspected/hinted by source (quiet read, vacuum, background, explicit) and skipped busy pages. |
+| `Database::last_recovery()` | `Option<&RecoveryResult>` ([`recovery.rs`](../src/wal/recovery.rs)) | Crash-recovery summary from `Database::open` (`replayed_records`, `undone_txns`, `truncated_corrupt_tail`, recovered watermarks). `None` for a newly created database. |
+| `Database::spill_manager()` | `&Arc<SpillManager>` ([`manager.rs`](../src/exec/spill/manager.rs)) | Process-lifetime spill telemetry: `active_file_count()`, `total_files_created()`, `total_bytes_spilled()`, and `dir()`. |
+| `SqlSession::last_exec_stats()` | `Option<ExecutionStats>` ([`exec/mod.rs`](../src/exec/mod.rs)) | Per-query `rows_scanned`, `batches_processed`, `pipelines_executed`, `peak_memory_bytes`, `bytes_spilled`, and `spill_files_created`. |
+
+### Interpreting key operational signals
+
+| Subsystem | Signal(s) | How to read it |
+| --- | --- | --- |
+| **Buffer pool** (`BufferPoolStats`) | `resident_pages` / `capacity_pages`, `hits`, `misses`, `evictions` | Compare deltas across fixed intervals. Rising `misses` and `evictions` while `resident_pages == capacity_pages` indicates working-set thrashing. Sequential OLAP scans use the `BulkScan` reuse ring (`max(capacity_pages / 8, 2)` frames) to avoid evicting hot OLTP pages. |
+| **Buffer pool CoW** (`BufferPoolStats`) | `inplace_mutations`, `cow_clones`, `arrow_snapshots` | `inplace_mutations` are zero-copy writes on uniquely held frames; `cow_clones` occur when a writer mutates a frame currently pinned by an active Arrow scan snapshot. Compare the ratio `cow_clones / (inplace_mutations + cow_clones)` during HTAP overlap. |
+| **MVCC visibility** (`DatabaseStats`) | `visibility_fast_path_hits`, `visibility_slow_path_scans` | Fast-path hits take the $O(N/64)$ bitmap shortcut when all occupied slots have `xmin_committed_hint` set, `active_delete_cnt == 0`, and `max_commit_ts <= snapshot.read_ts`. Persistently high slow-path scans mean pages either have unhinted writes or unvacuumed `active_delete_cnt > 0`. |
+| **Hint sweeper** (`HintSweeperStats`) | `pages_hinted`, `slots_hinted`, `bg_pages_hinted`, `quiet_read_pages_hinted`, `vacuum_pages_hinted`, `skipped_busy_pages` | Rising `skipped_busy_pages` means pages are under active write contention or shared with Arrow snapshots (the sweeper skips them rather than forcing a CoW clone). |
+| **WAL & group commit** (`WalStats`) | `records_appended`, `bytes_written`, `sync_epochs`, `synced_commits`, `max_commits_per_sync`, `piggybacked_waiters`, `fast_path_syncs`, `sync_epoch_errors` | `synced_commits / sync_epochs` measures group-commit batching efficiency. Any increment in `sync_epoch_errors` indicates disk/filesystem durability failures during `write_all` or `fdatasync`. |
+| **CDC log** (`CdcStats`) | `segments`, `bytes_retained`, `min_available_commit_ts`, `min_pinned_commit_ts`, `segments_gc_unlink_failures`, `degraded`, `degraded_retryable` | `min_pinned_commit_ts == None` means nothing pins history (sealed segments are GC-eligible immediately after flush). `segments_gc_unlink_failures > 0` means files were dropped from the manifest but could not be unlinked on disk. `degraded_retryable == true` keeps `wal.log` un-truncated across checkpoints until reopen heals the stream. |
+| **Query execution** (`ExecutionStats`) | `peak_memory_bytes`, `bytes_spilled`, `spill_files_created` | Non-zero `bytes_spilled` means a sort, hash aggregation, hash join, or window operator crossed `memory_limit_bytes * spill_trigger_ratio` and wrote temporary `.run` files. Inspect the physical plan with `EXPLAIN`. |
+
+---
+
+## Run maintenance: checkpoint, vacuum, and hint sweeps
+
+### Checkpoint (`CHECKPOINT;` / `Database::checkpoint()`)
+
+`fdb` does **not** run automatic background checkpoints, and dropping `Database` does **not**
+trigger a checkpoint ([`db.rs`](../src/db.rs)). Operators and embedded applications must schedule
+checkpoints explicitly via:
+- SQL: `CHECKPOINT;` (must run outside an explicit `BEGIN ... COMMIT` transaction)
+- REPL: `.checkpoint`
+- Rust: `Database::checkpoint()` (returns the `Checkpoint` record's `Lsn`)
+
+`Database::checkpoint()` acquires `checkpoint_gate.write()`, which drains active mutations and
+pauses new transactions, DDL, vacuums, and hint sweeps for the duration of the flush:
+
+```mermaid
+flowchart TD
+    START["Database::checkpoint()"] --> GATE["Acquire checkpoint_gate.write()\nCheck no incomplete_drop / broken tree"]
+    GATE --> CDC["cdc.flush_and_sync()\n(fdatasync active .clog + atomic manifest.current)"]
+    CDC --> CAT["persist_catalog() + wal.flush_sync()"]
+    CAT --> FLUSH["bp.flush_all()\n(write & fsync all dirty pages to data.pax)"]
+    FLUSH --> CHECK{"no_active_txns AND\n!cdc_retryably_degraded?"}
+    CHECK -- "Yes" --> RESET["wal.reset_with_checkpoint()\nwrite temp checkpoint WAL with\nCheckpoint + PageImage(META), fsync, atomic rename"]
+    CHECK -- "No" --> APPEND["Append Checkpoint + PageImage(META)\nto existing wal.log and wal.flush_sync()\n(WAL is NOT truncated)"]
+    RESET --> META["Write PageId(0) MetaPage to data.pax\nand disk.sync()"]
+    APPEND --> META
+```
+
+Key operational properties verified in [`Database::checkpoint`](../src/db.rs) and
+[`WalManager::reset_with_checkpoint`](../src/wal/manager.rs):
+- **CDC is synced before WAL truncation.** `cdc.flush_and_sync()` completes before `wal.log` can be
+  replaced, and the resulting `cdc_flushed_commit_ts` is stamped into both the `Checkpoint` WAL
+  record and `MetaPage`.
+- **When WAL truncation is skipped.** If any transaction snapshot is active
+  (`oldest_active_read_ts() < next_commit_ts`) or CDC is retryably degraded
+  (`cdc.degradation().is_some_and(|d| d.retryable)`), checkpoint still flushes dirty pages and
+  records a durable `Checkpoint` + `PageImage(META)` in `wal.log`, **without** replacing or
+  shrinking `wal.log`.
+- **Backup meta page inside WAL.** Even a truncated checkpoint WAL retains two frames:
+  `Checkpoint` followed by a full checksummed `PageImage` for `PageId(0)` (`MetaPage`), so recovery
+  can restore a torn meta page write.
+
+### Vacuum (`VACUUM;` / `Database::vacuum(table_id)`)
+
+Run `VACUUM <table>;` (one table), `VACUUM;` (all tables), or `Database::vacuum(table_id)` (returns
+[`VacuumStats`](../src/btree/mod.rs)).
+
+```text
+$ fdb-sql "$db_dir" -c "VACUUM items; CHECKPOINT;"
+VACUUM (pages=1, reclaimed=1, compacted=1)
+CHECKPOINT (lsn=34)
+```
+
+What `Database::vacuum` actually does ([`db.rs`](../src/db.rs), [`btree/mod.rs`](../src/btree/mod.rs)):
+1. Computes `gc_horizon = txn_mgr.oldest_active_read_ts()`. Any long-lived read transaction or
+   unconsumed `SqlBatchStream` holds `gc_horizon` back; dead versions deleted at `commit_ts >=
+   gc_horizon` are not yet reclaimable.
+2. Walks every `PaxLeaf` under `table.smo_lock.write()`. A leaf is compacted and logged as a single
+   `WalRecord::LeafCompaction` if **any** of the following holds:
+   - At least one dead slot is reclaimable (`reclaimed > 0`),
+   - At least one aborted `xmax` can be cleared (`aborted_xmax_cleared > 0`),
+   - Reclaimable varlen heap bytes reach `page_size / 8` (`heap_dead_bytes >= page_size / 8`), or
+   - The leaf has an older schema (`leaf.num_columns() < schema.columns.len()` after `ALTER TABLE ADD COLUMN`).
+3. Compaction frees abandoned overflow chains (enumerating every page of each chain in the
+   `LeafCompaction` WAL record and pushing them onto the `data.pax` free list), adaptively resizes
+   `slot_capacity` (`N`) to observed average varlen size, and stamps exact `xmin_committed_hint`
+   bits and `max_commit_ts`. Leaves that do not need compaction still receive in-place hint stamps.
+4. For each secondary index on the table, vacuum surveys index leaf entries without holding an
+   exclusive lock, then re-verifies and prunes dead entries in batches of `256` (`PRUNE_BATCH`)
+   under `table.index_maintenance_lock.write()`, yielding between batches so indexed OLTP writers
+   are not starved.
+5. **What `VACUUM` does not do:**
+   - It does **not** unlink or merge empty `PaxLeaf` pages or shrink `data.pax` on disk. Empty leaves
+     remain in the B+ tree and reuse their slots for future inserts in their `RowId` fence range.
+   - It does **not** compact dead bytes inside `IndexLeaf` pages immediately (pruned index keys add
+     to `IndexLeaf::dead_bytes`, which is reclaimed when that index leaf next compacts or splits).
+   - It is **completely decoupled from CDC retention**: lagging CDC slots never block `VACUUM`, and
+     `VACUUM` never truncates `<db_dir>/cdc/`.
+
+### Explicit hint sweeping
+
+The background hint sweeper (`HintSweeper` in [`hint_sweeper.rs`](../src/mvcc/hint_sweeper.rs)) and
+quiet-read stamping warm `xmin_committed_hint` automatically. After a large bulk load (or if the
+background sweeper is disabled), you can synchronously warm hints across one table or all tables
+with `Database::sweep_hints(table_id)` or `Database::sweep_all_hints()` without writing WAL records.
+
+---
+
+## Plan disk space
+
+An `fdb` database directory contains four storage areas with distinct growth and reclamation rules.
+
+| Path | Durable? | Growth driver | Reclamation / Shrink behavior |
+| --- | --- | --- | --- |
+| `data.pax` | Yes | Allocated pages (`MetaPage`, `CatalogPage`, `PaxLeaf`, `BTreeInternal`, `IndexLeaf`, `IndexInternal`, `Overflow`). File size is `next_page_id * page_size`. | **Never shrinks on disk.** [`DiskManager`](../src/storage/disk.rs) never truncates `data.pax`. Freed pages (`DROP TABLE`, `DROP INDEX`, and abandoned `Overflow` chains freed by `LeafCompaction` / `VACUUM`) are linked onto `free_list_head` (`PageType::Free`) and reused by future `allocate_page()` calls. |
+| `wal.log` | Yes | Every write mutation, full `PageImage` on splits/compactions/catalog updates, `LogicalDeltaChunk`s when CDC recording is armed, and `TxnCommit`/`TxnAbort`/`Checkpoint` frames. | Replaced (shrunk to 2 frames: `Checkpoint` + `PageImage(META)`) **only** when `Database::checkpoint()` runs with no active transactions and `!cdc_retryably_degraded`. While replacing, `wal.checkpoint.<pid>.<id>` briefly exists alongside `wal.log` before atomic rename. |
+| `cdc/` (`seg_*.clog`, `manifest.current`) | Yes | Committed logical Z-set deltas + DDL events whenever `cdc.enabled == true` (the default) or any slot/view exists. Segments rotate at `cdc.segment_size_bytes` (default 64 MiB). | **Unpinned log:** sealed segments are deleted immediately on rotation or `checkpoint()`/`flush_and_sync()`, keeping steady-state size near ~1 active segment (`<= 64 MiB`). **Pinned by slot/view:** retained until all slots/views ack past `max_commit_ts`, capped at `cdc.max_retention_bytes` (default 4 GiB) via oldest-first eviction of sealed segments (active segment is never evicted). |
+| `tmp_spill/` (or `<exec.spill_dir>/fdb-spill-<hash>/`) | No | Queries whose sort, hash join, hash aggregate, or window operator exceeds `memory_limit_bytes * spill_trigger_ratio`. Files named `q_<query_id>_<seq>.run`. | Created lazily on first spill (Unix mode `0700` dir, `0600` files, locked via `.fdb-spill.lock`). Unlinked immediately when the last `Arc<SpillFile>` drops (including on early `LIMIT`, cancel, error, or panic). Crash orphans are swept on next `Database::open`. Never `fsync`ed. |
+| `fdb.lock` | No | 0-byte advisory exclusive lock file. | Remains on disk (0 bytes) after clean close. Never delete it while a process may hold it. |
+
+### Sizing notes to watch
+
+- **Variable-length overflow threshold:** Any `VarChar`/`VarBytes` value longer than `page_size / 8`
+  (1024 B on 8 KiB pages, 4096 B on 32 KiB pages, 8192 B on 64 KiB pages) is stored in chained
+  `Overflow` pages (`page_size - 40` payload bytes per page; [`varlen.rs`](../src/page/varlen.rs)).
+  Values `<= 12` bytes live inline inside the 16-byte Arrow `ByteView` slot (`VarSlot`) with zero
+  heap usage.
+- **Unbounded WAL growth without checkpoints:** Because there is no background checkpointer, a
+  write-heavy workload that never calls `checkpoint()` — or always holds an open read snapshot /
+  unconsumed `SqlBatchStream` during checkpoints — will grow `wal.log` without bound and lengthen
+  crash recovery time.
+- **CDC unlink failures:** If `CdcStats::segments_gc_unlink_failures > 0`, GC removed segments from
+  `manifest.current` but `remove_file` failed (e.g., filesystem permissions or read-only remount).
+  Those `.clog` files remain on disk until cleaned up or reopened.
+- **Relocating a database with custom `exec.spill_dir`:** When `exec.spill_dir` is set, the child
+  namespace name `fdb-spill-<16-hex-fnv1a>` is derived from the **canonical path** of `<db_dir>`
+  ([`manager.rs`](../src/exec/spill/manager.rs)). Moving `<db_dir>` creates a new namespace under
+  `exec.spill_dir` on the next spill and leaves the old `fdb-spill-<hash>` directory behind.
+
+---
+
+## Backup, copy, and restore safely
+
+`fdb` does **not** provide a built-in online hot-backup API. Only the procedures below are
+guaranteed safe by the current implementation in [`db.rs`](../src/db.rs),
+[`disk.rs`](../src/storage/disk.rs), [`wal/manager.rs`](../src/wal/manager.rs), and
+[`cdc/log.rs`](../src/cdc/log.rs).
+
+### Safe backup procedure (quiescent cold copy)
+
+```mermaid
+flowchart LR
+    A["1. Drain active txns\nand SQL streams"] --> B["2. Run CHECKPOINT;\nverify !cdc.degraded_retryable"]
+    B --> C["3. Drop all Database handles\n(close process / sessions)"]
+    C --> D["4. Copy data.pax, wal.log,\nand cdc/ to backup target"]
+    D --> E["5. Run pax-inspect verify\non the backup copy"]
+```
+
+1. Finish all active transactions, `OwnedTransaction`s, and `SqlBatchStream`s so `checkpoint()` can
+   replace `wal.log` cleanly.
+2. Run `CHECKPOINT;` (or `Database::checkpoint()`). Confirm `cdc_stats().degraded_retryable` is
+   `false`.
+3. Close the database completely: exit `fdb-sql`, or drop every `Arc<Database>` (including all
+   `SqlSession`s and `OwnedTransaction`s). Dropping the last `Database` stops the `HintSweeper`
+   thread, signals `CdcLog::close()`, and releases the advisory lock on `fdb.lock`.
+4. Copy `data.pax`, `wal.log`, and `cdc/` (if present) into the backup destination. Exclude
+   `tmp_spill/` (ephemeral) and `fdb.lock` (optional; copying a 0-byte `fdb.lock` is harmless once
+   the source process is closed).
+5. Verify the backup copy with `pax-inspect <backup_dir> verify`.
+
+### Atomic filesystem snapshots (crash-consistent backup)
+
+If your storage layer supports **atomic, single-instant snapshots** across the entire `<db_dir>`
+volume (for example, ZFS/Btrfs/LVM snapshots) and `sync_on_commit = true`:
+- A snapshot captures a crash-consistent point in time equivalent to sudden power loss.
+- **Before serving or inspecting** a restored snapshot, open it once with `Database::open` (or
+  `fdb-sql`) so WAL recovery replays committed frames, rolls back in-flight transactions, truncates
+  any torn WAL or `.clog` tail, and projects any unprojected WAL logical tail into `cdc/`.
+- Then run `CHECKPOINT;`, close the handle, and run `pax-inspect <restored_dir> verify`.
+- Note: if `sync_on_commit = false`, commits still sitting only in the OS page cache at snapshot
+  time may be missing.
+
+### What is NOT safe
+
+| Unsafe action | Why it fails or corrupts |
+| --- | --- |
+| Running `cp`, `rsync`, or `tar` on `<db_dir>` while a writable `Database` handle is open | Multi-file copy is non-atomic: pages in `data.pax`, frames in `wal.log`, and segments/manifest in `cdc/` can be read at mismatched instants, or a page write in `data.pax` can be torn mid-page. |
+| Backing up `data.pax` without `wal.log` (unless cleanly checkpointed and closed) | Dirty pages in the buffer pool and recent commits may exist only in `wal.log`. Even after a crash during a checkpoint write, the backup `MetaPage` image lives in `wal.log`. |
+| Backing up `data.pax` + `wal.log` without `cdc/` when durable CDC slots exist | Slot watermarks (`acked_commit_ts`) and retained `.clog` segments live in `cdc/manifest.current` and `cdc/seg_*.clog`. Omitting `cdc/` loses all slot definitions and historical deltas prior to the WAL tail. |
+| Deleting `fdb.lock` while a process has the database open | Removing the file unlinks the locked inode; a second `Database::open` creates a brand-new `fdb.lock`, acquires its own lock on the new inode, and opens the same `data.pax`/`wal.log` concurrently, causing corruption. |
+| Editing or copying `tmp_spill/` as durable state | Spill files are never `fsync`ed, are unlinked on drop, and are swept by `Database::open`. |
+
+---
+
+## Inspect on-disk files with `pax-inspect`
+
+`pax-inspect` ([`src/bin/pax-inspect.rs`](../src/bin/pax-inspect.rs)) is a strictly **read-only**
+on-disk inspection and integrity verification CLI.
+
+Important operational notes:
+- `pax-inspect` opens `data.pax`, `wal.log`, and `cdc/` read-only and **does not acquire
+  `fdb.lock`**. Always inspect a quiescent, checkpointed directory when checking steady-state
+  integrity; inspecting an open writable database may observe unflushed buffer-pool state or
+  in-progress writes.
+- Exit status is `0` on success and non-zero (`1` on usage/CLI/returned `fdb::Error`, or panic exit
+  status on structural invariant assertions in `verify`).
+- Usage:
+  ```text
+  pax-inspect <db_dir> summary
+  pax-inspect <db_dir> verify
+  pax-inspect <db_dir> tree <table_or_index_name>
+  pax-inspect <db_dir> page <page_id>
+  pax-inspect <db_dir> wal
+  ```
+
+All sample outputs below were captured against a real 8 KiB-page scratch database populated with:
+
+```sql
+CREATE TABLE items (
+    id INT NOT NULL PRIMARY KEY,
+    category VARCHAR NOT NULL,
+    price INT,
+    note VARCHAR
+);
+CREATE INDEX idx_cat_price ON items (category, price);
+INSERT INTO items VALUES
+    (1, 'book', 10, 'short'),
+    (2, 'book', 20, 'hardcover-edition-2026'),
+    (3, 'game', 45, NULL),
+    (4, 'tool', 30, 'precision-screwdriver-set');
+UPDATE items SET price = 25 WHERE id = 2;
+CHECKPOINT;
+```
+
+### `pax-inspect <db_dir> summary`
+
+Reads `MetaPage` (`PageId(0)`) and `CatalogPage` (`PageId(1)`), then walks every table and
+secondary index B+ tree to report format version, page size, allocation/free-list state, checkpoint
+and CDC watermarks, schemas, tree heights, and leaf fill factors.
+
+```text
+=== fdb Database Summary: /path/to/demo_db ===
+Format Version   : 1
+Page Size        : 8192 bytes
+Pages on Disk    : 5 (next_page_id=5)
+Free List Head   : 0
+Checkpoint LSN   : 29
+Next TxnId       : 3
+Next Commit TS   : 4
+Next View Id     : 1
+CDC Flushed TS   : 3
+Tables           : 1
+Indexes          : 2
+
+  Table 'items' (id=1, schema_v=1, root=Page 2, height=1)
+    Nodes: 0 internal, 1 PAX leaves | Occupied slots: 5/62 (8.1% fill)
+    col[0]: id INT32 NOT NULL
+    col[1]: category VARCHAR NOT NULL
+    col[2]: price INT32 NULL
+    col[3]: note VARCHAR NULL
+    index 'items_pkey' (PRIMARY KEY, id=1, cols=(id), root=Page 3, height=1, internal=0, leaves=1, entries=4)
+    index 'idx_cat_price' (INDEX, id=2, cols=(category, price), root=Page 4, height=1, internal=0, leaves=1, entries=5)
+```
+
+Notice how the unvacuumed `UPDATE` on `id = 2` produces `5` occupied PAX slots (4 live + 1
+superseded version) and `5` entries in `idx_cat_price` (old price `20` + new price `25`), while
+`items_pkey` stays at `4` entries because `id` did not change.
+
+### `pax-inspect <db_dir> tree <name>`
+
+Accepts **either a table name or a secondary index name** (tables are searched first, then indexes;
+an unknown name returns `Error::TableNotFound`). Recursively prints every internal and leaf node
+with its page ID, occupancy, heap/free/dead bytes, fence keys / `high_key`, and sibling links.
+
+Clustered table tree (`pax-inspect <db_dir> tree items`):
+
+```text
+=== B+ Tree for table 'items' (root=Page 2) ===
+[PaxLeaf Page 2 | slots=5/62 | heap_used=69B free=3931B dead=0B | fence=[0, 18446744073709551615) | prev=0 next=0]
+```
+
+Secondary index tree (`pax-inspect <db_dir> tree idx_cat_price`):
+
+```text
+=== Secondary Index B+ Tree for 'idx_cat_price' (root=Page 4) ===
+[IndexLeaf Page 4 | index_id=2 | entries=5 | free=8008B dead=0B | prev=0 next=0 | high_key=+inf]
+```
+
+### `pax-inspect <db_dir> page <page_id>`
+
+Reads raw page bytes (`DiskManager::read_page_raw`), checks CRC32C without aborting on mismatch
+(printing `OK` or `INVALID CRC32C`), prints the common `PageHeader`, and decodes type-specific
+details. If `<page_id>` is omitted or non-numeric, it defaults to `0` (`PageId::META`).
+
+| `PageType` | Output printed by `page <page_id>` |
+| --- | --- |
+| `Meta`, `Catalog` | Common header + CRC status only (`LSN`, `table_id`, `schema_version`, `flags`). |
+| `PaxLeaf` | Full box summary (slot capacity `N`, occupied count, column count, fences, sibling links, heap lower/upper/free/used/dead, overflow refs, MVCC `active_deletes`, `max_commit_ts`, `xmin_hinted`), 16-byte aligned Column Directory, Arrow `ByteView` tier breakdown (`inline`, `heap(buf0)`, `overflow`), and up to 10 sample occupied slots. |
+| `BTreeInternal` | `level`, `keys`, `leftmost`, `fence`, and up to 16 `(key -> child)` entries. |
+| `IndexInternal` | `index_id`, `level`, `keys`, `leftmost`, `free`, `high_key`, and up to 16 `(key_len -> child)` entries. |
+| `IndexLeaf` | `index_id`, `entries`, `prev`, `next`, `free`, `dead`, `high_key`, and up to 16 `(key_len, row_id)` entries. |
+| `Overflow` | `next_page` and `data_len`. |
+| `Free` | `next_free` page pointer. |
+
+Sample output for `Meta` (`page 0`):
+
+```text
+=== Page 0 (Meta) | CRC32C: OK ===
+LSN=30 | table_id=0 | schema_version=1 | flags=0x0000
+```
+
+Sample output for `PaxLeaf` (`page 2`, before `VACUUM`):
+
+```text
+=== Page 2 (PaxLeaf) | CRC32C: OK ===
+LSN=24 | table_id=1 | schema_version=1 | flags=0x0000
+┌──────────────────────────────────────────────────────────┐
+│ PAX Leaf: N=62    occupied=5     cols=4                    │
+│ Fence: [0, 18446744073709551615) | prev=0 next=0  │
+│ Heap: lower=4192 upper=8123 free=3931B used=69B dead=0B ovf_refs=0 │
+│ MVCC: active_deletes=1 max_commit_ts=0 xmin_hinted=0/5 │
+├──────────────────────────────────────────────────────────┤
+│ Column Directory (16-byte Arrow aligned):                │
+│   [0] id (INT32)               val_off=1696   valid_bm_off=0      │
+│   [1] category (VARCHAR)       val_off=1952   valid_bm_off=0      │
+│   [2] price (INT32)            val_off=2944   valid_bm_off=176    │
+│   [3] note (VARCHAR)           val_off=3200   valid_bm_off=192    │
+└──────────────────────────────────────────────────────────┘
+Arrow ByteView Breakdown: inline(<=12B)=6, heap(buf0)=3, overflow=0
+Sample occupied slots (up to 10):
+  slot[0]: row_id=1 xmin=1 xmax=0 => [Int32(1), VarChar("book"), Int32(10), VarChar("short")]
+  slot[1]: row_id=2 xmin=1 xmax=2 => [Int32(2), VarChar("book"), Int32(20), VarChar("hardcover-edition-2026")]
+  slot[2]: row_id=3 xmin=1 xmax=0 => [Int32(3), VarChar("game"), Int32(45), Null]
+  slot[3]: row_id=4 xmin=1 xmax=0 => [Int32(4), VarChar("tool"), Int32(30), VarChar("precision-screwdriver-set")]
+  slot[4]: row_id=2 xmin=2 xmax=0 => [Int32(2), VarChar("book"), Int32(25), VarChar("hardcover-edition-2026")]
+```
+
+After running `VACUUM items; CHECKPOINT;`, inspecting the same `page 2` shows adaptive capacity
+resizing (`N=62` -> `N=107`), dead slot reclamation (`occupied=4`, `active_deletes=0`), and exact
+hint stamping (`max_commit_ts=3`, `xmin_hinted=4/4`):
+
+```text
+=== Page 2 (PaxLeaf) | CRC32C: OK ===
+LSN=31 | table_id=1 | schema_version=1 | flags=0x0000
+┌──────────────────────────────────────────────────────────┐
+│ PAX Leaf: N=107   occupied=4     cols=4                    │
+│ Fence: [0, 18446744073709551615) | prev=0 next=0  │
+│ Heap: lower=7088 upper=8145 free=1057B used=47B dead=0B ovf_refs=0 │
+│ MVCC: active_deletes=0 max_commit_ts=3 xmin_hinted=4/4 │
+├──────────────────────────────────────────────────────────┤
+│ Column Directory (16-byte Arrow aligned):                │
+│   [0] id (INT32)               val_off=2800   valid_bm_off=0      │
+│   [1] category (VARCHAR)       val_off=3232   valid_bm_off=0      │
+│   [2] price (INT32)            val_off=4944   valid_bm_off=176    │
+│   [3] note (VARCHAR)           val_off=5376   valid_bm_off=192    │
+└──────────────────────────────────────────────────────────┘
+Arrow ByteView Breakdown: inline(<=12B)=5, heap(buf0)=2, overflow=0
+Sample occupied slots (up to 10):
+  slot[0]: row_id=1 xmin=1 xmax=0 => [Int32(1), VarChar("book"), Int32(10), VarChar("short")]
+  slot[1]: row_id=3 xmin=1 xmax=0 => [Int32(3), VarChar("game"), Int32(45), Null]
+  slot[2]: row_id=4 xmin=1 xmax=0 => [Int32(4), VarChar("tool"), Int32(30), VarChar("precision-screwdriver-set")]
+  slot[3]: row_id=2 xmin=2 xmax=0 => [Int32(2), VarChar("book"), Int32(25), VarChar("hardcover-edition-2026")]
+```
+
+Sample output for `IndexLeaf` (`page 4`, before `VACUUM`):
+
+```text
+=== Page 4 (IndexLeaf) | CRC32C: OK ===
+LSN=25 | table_id=1 | schema_version=0 | flags=0x0000
+IndexLeaf: index_id=2 entries=5 prev=0 next=0 free=8008B dead=0B high_key=+inf
+  entry[0]: key_len=20B row_id=1
+  entry[1]: key_len=20B row_id=2
+  entry[2]: key_len=20B row_id=2
+  entry[3]: key_len=20B row_id=3
+  entry[4]: key_len=20B row_id=4
+```
+
+### `pax-inspect <db_dir> wal`
+
+Decodes `wal.log` sequentially via `WalManager::inspect_file` without modifying it, printing each
+valid frame's `LSN`, `txn`, and `type`, plus `[TAIL WARNING] offset <off>: <msg>` if a torn or
+corrupt tail exists.
+
+Before `CHECKPOINT;`:
+
+```text
+=== WAL Dump: /path/to/demo_db/wal.log (27 valid frames) ===
+  LSN=1      txn=0     type=PageImage
+  LSN=2      txn=0     type=IndexBuildBegin
+  LSN=3      txn=0     type=PageImage
+  LSN=4      txn=0     type=LogicalDdl
+  LSN=5      txn=0     type=PageImage
+  LSN=6      txn=0     type=IndexBuildBegin
+  LSN=7      txn=0     type=PageImage
+  LSN=8      txn=0     type=PageImage
+  LSN=9      txn=1     type=InsertSlot
+  LSN=10     txn=0     type=IndexInsert
+  LSN=11     txn=0     type=IndexInsert
+  LSN=12     txn=1     type=InsertSlot
+  LSN=13     txn=0     type=IndexInsert
+  LSN=14     txn=0     type=IndexInsert
+  LSN=15     txn=1     type=InsertSlot
+  LSN=16     txn=0     type=IndexInsert
+  LSN=17     txn=0     type=IndexInsert
+  LSN=18     txn=1     type=InsertSlot
+  LSN=19     txn=0     type=IndexInsert
+  LSN=20     txn=0     type=IndexInsert
+  LSN=21     txn=1     type=LogicalDeltaChunk
+  LSN=22     txn=1     type=TxnCommit
+  LSN=23     txn=2     type=MarkDeleted
+  LSN=24     txn=2     type=InsertSlot
+  LSN=25     txn=0     type=IndexInsert
+  LSN=26     txn=2     type=LogicalDeltaChunk
+  LSN=27     txn=2     type=TxnCommit
+```
+
+After `CHECKPOINT;` (with no active transactions, WAL is atomically replaced by 2 frames):
+
+```text
+=== WAL Dump: /path/to/demo_db/wal.log (2 valid frames) ===
+  LSN=29     txn=0     type=Checkpoint
+  LSN=30     txn=0     type=PageImage
+```
+
+### `pax-inspect <db_dir> verify`
+
+Runs six read-only verification passes across `data.pax`, `wal.log`, and `cdc/`. Legitimate
+post-crash states that `Database::open` can heal are reported as `[WARN]`; structural defects and
+checksum failures fail with a non-zero exit code.
+
+| Pass | What is checked | `[WARN]` vs Hard Failure |
+| --- | --- | --- |
+| 1. Page CRC32C | Reads every page `0..num_pages` in `data.pax` via `DiskManager::read_page` (verifies magic `0x50`, `page_id`, and CRC32C). | Any mismatch fails immediately (`Error::CorruptPage`). |
+| 2. Clustered B+ trees | For every cataloged table: sorted `BTreeInternal` separators, `PaxLeaf` fences `[min_key, max_key)`, all occupied `row_id`s inside fence, and doubly-linked `prev_leaf`/`next_leaf` chain continuity up to `u64::MAX`. | Any violation fails. |
+| 2b. Secondary index B+ trees | For every cataloged index: cycle detection (`visited` set), `table_id` and `index_id` ownership, disjoint page ownership across indexes, sorted keys/separators, exact `high_key` match against parent bounds, and leaf sibling chain. | Any violation fails. |
+| 3. Free list | Follows `meta.free_list_head` to `0`, checking for cycles (`free_count <= num_pages`) and verifying every linked page has `PageType::Free`. | Any violation fails (`Error::CorruptPage`). |
+| 4. WAL frames | Calls `WalManager::inspect_file` on `wal.log` if present; verifies magic, payload bounds, CRC32C, and counts unreplayed frames (`frame.lsn > meta.lsn`). | Corrupt/torn WAL tail prints `[WARN]` (recoverable on open); I/O failure fails. |
+| 5. Orphan index pages | Scans every page in `data.pax` whose `index_page_owner` is `Some((table_id, index_id))` and ensures it belongs to a cataloged index. | `[WARN]` if `unreplayed_frames > 0` (catalog may not yet be flushed after crash); **hard error** (`Error::CorruptPage`) if `unreplayed_frames == 0`. |
+| 6. Logical CDC log | Strictly read-only check of `cdc/manifest.current` (CRC32C, segment `seg_id` & `commit_ts` ordering, `min_available_commit_ts`), every `.clog` segment header, every frame CRC32C & strict `commit_ts` monotonicity, sealed segment exact `byte_len` & footer CRC32C, and cross-check against directory entries. | `[WARN]` for crash-recoverable states: missing `manifest.current` with `.clog` files on disk, `flushed_commit_ts > newest_ts`, expired slots, missing referenced segment, bytes past active `data_end_offset`, or unreferenced `.clog` files. **Hard failure** for bad CRC32C, truncated active segment below `data_end_offset`, wrong sealed `byte_len`, or ordering/count mismatch. |
+
+Sample output (`pax-inspect <db_dir> verify`):
+
+```text
+Verifying 5 pages in /path/to/demo_db...
+  [OK] All 5 pages passed CRC32C verification.
+  [OK] Table 'items' B+ tree verified (1 leaves, fence keys & sibling links intact).
+  [OK] Index 'items_pkey' B+ tree verified (1 leaves, key bounds & sibling links intact).
+  [OK] Index 'idx_cat_price' B+ tree verified (1 leaves, key bounds & sibling links intact).
+  [OK] Free list verified (0 free pages).
+  [OK] WAL verified (2 frames, all CRC32C valid).
+  [OK] Index page ownership verified (2 pages across 2 indexes, no orphans).
+  [OK] CDC log verified (1/1 manifest segment(s) read, 3 frames, all CRC32C valid, 0 slot(s)).
+Verification PASSED.
+```
+
+---
+
+## Recover after an unclean shutdown
+
+After a process crash or power loss, let `Database::open` run recovery first — do not manually
+edit or delete `wal.log` or `cdc/manifest.current`.
+
+```mermaid
+flowchart TD
+    OPEN["Database::open(dir, config)"] --> LOCK["Acquire fdb.lock\nOpen & sweep tmp_spill/"]
+    LOCK --> PSIZE["Read stored page_size from MetaPage\n(fallback: checkpoint backup in wal.log)"]
+    PSIZE --> CDCOPEN["CdcLog::open(cdc/)\nAdopt manifest.*.tmp or rebuild from .clog;\ntruncate torn active .clog tail"]
+    CDCOPEN --> RECOV["wal::recovery::recover()\nReject foreign magic/version before touching WAL;\ntruncate torn WAL tail; Analysis -> Redo -> Undo"]
+    RECOV --> PROJ["Project committed WAL logical tail\n(commit_ts > cdc.last_commit_ts) into cdc/\nand cdc.flush_and_sync()"]
+    PROJ --> READY["Database online\n(inspect Database::last_recovery() & cdc_degradation())"]
+```
+
+Recommended operator workflow after a crash:
+1. Open the database with `fdb-sql` (or your application calling `Database::open`).
+2. Check application-level consistency and, in Rust, inspect `db.last_recovery()` and
+   `db.cdc_degradation()`. If `truncated_corrupt_tail` is `true`, a partial tail frame was cleanly
+   discarded.
+3. Run `CHECKPOINT;` to flush recovered pages and replace `wal.log`.
+4. Close the handle / exit `fdb-sql`.
+5. Run `pax-inspect <db_dir> verify` and confirm `Verification PASSED.` with no `[WARN]` lines.
+
+---
+
+## Troubleshooting playbook
+
+### Opening and lock errors
+
+| Symptom / Error | Root cause (verified in `src/`) | Resolution |
+| --- | --- | --- |
+| `Error::Io` (`WouldBlock`) on `Database::open` | Another process or an un-dropped `Arc<Database>` (including a `SqlSession`, `OwnedTransaction`, or `SqlBatchStream`) holds `fdb.lock`, or another `SpillManager`/`SpillFile` holds `.fdb-spill.lock`. Note: `acquire_directory_lock` ([`db.rs`](../src/db.rs)) already retries 50 × 10 ms (500 ms) to ride out unrelated `fork`/`exec` fd inheritance. | Identify and stop the holding process or release all `Arc<Database>` / `SpillFile` handles, then retry. Do **not** delete `fdb.lock` while a holder is alive. |
+| `Error::UnsupportedFileFormat { found, expected }` | `MetaPage` carries a legacy magic (e.g., `"PAXDB001"` instead of `"PAXDB002"`). Checked before `wal.log` is touched, so files remain untouched ([`recovery.rs`](../src/wal/recovery.rs)). | There is no in-place migration. Export data with a build supporting the legacy format and reload into a fresh directory. See [STORAGE_FORMAT.md](STORAGE_FORMAT.md). |
+| `Error::UnsupportedFormatVersion { found, expected }` | `MetaPage::format_version`, `CatalogPage::schema_version`, `cdc/manifest.current` version, or `.clog` segment version differs from `1`. | Use a build matching the stored format version. Check `pax-inspect <db_dir> summary` to inspect the version. |
+| `Error::InvalidConfig` on `Database::open` | Invalid `page_size`, `exec.*` (`memory_limit_bytes == 0`, `spill_trigger_ratio` outside `(0.0, 1.0]`, `worker_threads` outside `1..=256`, zero batch/chunk/spine sizes), or `cdc.*` (`segment_size_bytes < 512`, `max_retention_bytes < segment_size_bytes`, `wal_chunk_bytes < 64 KiB` or `> 256 MiB`, `max_txn_frame_bytes == 0` or `> 256 MiB`). | Fix the offending `DbConfig` field per the validation message and retry. |
+
+### Durability, WAL, and CDC errors
+
+| Symptom / Error | Root cause (verified in `src/`) | Resolution |
+| --- | --- | --- |
+| `Error::CommitOutcomeUnknown { txn_id, commit_error, abort_error }` and/or rising `wal.sync_epoch_errors` | Stage 2 WAL durability failed (e.g., `ENOSPC`, `EIO`, or leader panic) **and** logging `TxnAbort` also failed, so whether the commit reached disk is unknown ([`db.rs`](../src/db.rs)). | Check disk space and OS I/O logs (`dmesg`). Drop the `Database` handle, reopen to run WAL recovery, and verify application state before deciding whether to retry (use an application-level idempotency key). |
+| `Error::CommittedWithDegradedCdc { txn_id, commit_ts, source }` | The transaction **is durably committed** in `wal.log` and published at `commit_ts`, but Stage 3 failed to append its frame to `cdc/seg_*.clog` (e.g., `ENOSPC` or poisoned `SegmentWriter`). The CDC log marks itself degraded and refuses further live frames to prevent silent mid-stream gaps ([`db.rs`](../src/db.rs), [`cdc/log.rs`](../src/cdc/log.rs)). | **Do NOT retry the transaction.** Fix the underlying disk/filesystem issue, then close and reopen the database: `Database::open` re-projects the unprojected WAL tail into `cdc/` and clears a retryable degradation. |
+| `wal.log` keeps growing even after `CHECKPOINT;` | Either (a) an active transaction or unconsumed `SqlBatchStream` keeps `oldest_active_read_ts() < next_commit_ts`, or (b) `cdc_stats().degraded_retryable == true`, both of which force `Database::checkpoint()` onto the non-truncating branch ([`db.rs`](../src/db.rs)). | Check `db.cdc_degradation()`. If retryably degraded, resolve the I/O issue and reopen to heal CDC projection. Otherwise locate and finish/drop long-lived transactions and `SqlBatchStream`s, then rerun `CHECKPOINT;`. |
+| `Error::CdcConsumerRaced { txn }` | A durable CDC slot or materialized view was registered after `txn` began while `cdc.enabled == false` and had already skipped buffering deltas ([`db.rs`](../src/db.rs)). | Nothing was committed or made durable. Abort and retry the transaction; the retry will record deltas because `delta_recording_armed` is now monotonically set. |
+| `Error::CdcSlotExpired { slot, requested_ts, min_available_ts }` | Retention GC evicted sealed segments past the slot's `acked_commit_ts` because `max_retention_bytes` was exceeded. | Re-bootstrap the consumer using `Database::create_cdc_slot_with_snapshot`, drop the expired slot, and ensure consumers call `ack_cdc_slot` promptly or increase `cdc.max_retention_bytes`. |
+| `cdc.segments_gc_unlink_failures > 0` | GC removed obsolete segments from `manifest.current`, but `std::fs::remove_file` failed ([`cdc/log.rs`](../src/cdc/log.rs)). Disk space is leaking. | Check filesystem mount status and permissions on `<db_dir>/cdc/`. Once writable, reopen the database (or manually remove unreferenced `.clog` files reported by `pax-inspect verify` while the DB is closed). |
+| `Error::Unsupported` during bulk write or commit mentioning CDC frame / delta limits | A single transaction exceeded `cdc.max_txn_delta_rows` (default 8 Mi), `cdc.max_txn_delta_bytes` (default 1 GiB), or `cdc.max_txn_frame_bytes` (default 256 MiB, hard max `MAX_FRAME_PAYLOAD_LEN`). | Split the bulk write into smaller committed batches. Raising `max_txn_delta_*` helps only if consolidation cancels rows below `max_txn_frame_bytes`. |
+
+### Page, buffer pool, and transaction errors
+
+| Symptom / Error | Root cause (verified in `src/`) | Resolution |
+| --- | --- | --- |
+| `Error::BufferPoolFull` | Every frame in the buffer pool is currently pinned and cannot be evicted ([`buffer_pool.rs`](../src/storage/buffer_pool.rs)). | Increase `DbConfig::buffer_pool_pages` (default 512, min 16) and reduce concurrent pinned operations. |
+| High `buffer_pool.misses` & `evictions` while `resident_pages == capacity_pages` | Hot working set exceeds `buffer_pool_pages * page_size`. | Increase `buffer_pool_pages` (or choose a smaller `page_size` on a new DB if point lookups dominate and rows are narrow). |
+| High `buffer_pool.cow_clones` relative to `inplace_mutations` | Heavy OLTP writes hitting the exact same leaf pages held by long-running Arrow scans. | Drain streaming Arrow scans (`PaxRangeCursor`, `SqlBatchStream`) promptly so shared `arrow_buffer::Buffer` refcounts drop back to 1. Consider smaller `exec.cursor_chunk_leaves` if scans hold too many leaf snapshots at once. |
+| `Error::PagePinned(page_id)` on `DROP TABLE` / `DROP INDEX` | A page being retired is still pinned by a concurrent reader or operation ([`buffer_pool.rs`](../src/storage/buffer_pool.rs)). | Drain active scans/transactions on that table or index and retry the drop. |
+| `Error::RecoveryRequired(table_id)` | An earlier structural modification (split/drop) left an in-memory tree or drop state requiring recovery ([`db.rs`](../src/db.rs), [`btree/mod.rs`](../src/btree/mod.rs), [`index/mod.rs`](../src/index/mod.rs)). | Stop writing, close all `Arc<Database>` handles, and reopen the database so WAL recovery restores consistent structure. |
+| `Error::PageVersionChainFull { page_id, row_id }` | All slots on a `PaxLeaf` belong to a single `row_id`'s MVCC version chain, so the leaf cannot split into two distinct `RowId` ranges ([`pax_leaf.rs`](../src/page/pax_leaf.rs)). | End any long-lived snapshot holding back `gc_horizon` and run `VACUUM <table>;` to reclaim superseded versions of that row. |
+| `Error::IndexKeyTooLarge { len, max }` | Encoded secondary index entry `(col_0 || ... || row_id)` exceeded `(page_size - 128) / 4` (2016 B on 8 KiB pages, 8160 B on 32 KiB pages; [`index/key.rs`](../src/index/key.rs)). | Shorten the indexed column value, avoid indexing very long `VarChar`/`VarBytes` columns, or recreate the database with a larger `page_size` (up to 64 KiB -> max key 16,352 B). |
+| `Error::WriteConflict { row_id, holder }` / `Error::TxnNeedsAbort(txn)` | First-Updater-Wins MVCC conflict on `row_id`, or a previous failed write marked the transaction abort-only. | Issue `ROLLBACK` / `txn.abort()`, start a fresh snapshot, and retry if application logic permits. |
+| `Error::ScanCursorFailed` | Caller polled a `PaxRangeCursor` or scan pipeline again after it already returned an error ([`exec/mod.rs`](../src/exec/mod.rs)). | Treat the cursor as terminated; drop it and open a new scan if needed. |
+
+### Query execution, spill, and visibility signals
+
+| Symptom / Error | Root cause (verified in `src/`) | Resolution |
+| --- | --- | --- |
+| `Error::MemoryLimitExceeded { requested, limit }` | A query's memory reservation exceeded `exec.memory_limit_bytes` even after spilling (e.g., single-row width or merge fan-in cannot fit under the budget). | Raise `exec.memory_limit_bytes`, reduce concurrent heavy analytical queries, or lower `exec.worker_threads` / `exec.target_batch_size` to reduce per-worker buffering. |
+| High `bytes_spilled` / `spill_files_created` in `SqlSession::last_exec_stats()` | Buffering operators (sort, hash join, hash aggregate, window) exceeded `memory_limit_bytes * spill_trigger_ratio`. | Inspect `EXPLAIN` for avoidable full sorts/hash builds (adding a matching index can replace a sort or full scan). Otherwise raise `exec.memory_limit_bytes` or point `exec.spill_dir` at fast local SSD storage. |
+| High `visibility_slow_path_scans` vs `visibility_fast_path_hits` | Scans cannot take the all-visible bitmap fast path because pages have `active_delete_cnt > 0` or unstamped `xmin_committed_hint` bits. | Run `VACUUM` to clear dead deletes (`active_delete_cnt -> 0`), ensure `hint_sweeper.enabled` and `quiet_read_stamping` are `true`, or call `Database::sweep_all_hints()` after bulk loads. |
+| `Error::CorruptPage` / `Error::CorruptWal` / `Error::CdcCorrupt` / `Error::SpillCorrupt` | Checksum (CRC32C) failure or structural violation on disk. | Preserve a copy of `<db_dir>` before taking action. Run `pax-inspect <db_dir> verify` and `pax-inspect <db_dir> page <id>` / `wal` to isolate the damaged file/page. For `SpillCorrupt`, check disk health on `tmp_spill/` / `exec.spill_dir` and retry the query. For durable files, restore from a verified backup. |
+
+---
+
+## Tune for your workload
+
+### 1. Choose `page_size` at database creation
+
+`page_size` is immutable once `data.pax` is created. Valid values are `8192`, `16384`, `32768`
+(default), and `65536`. See [System architecture](ARCHITECTURE.md) for the `pax-bench` empirical
+comparison across 16, 32, and 64 KiB pages.
+
+| Workload profile | Suggested `page_size` | Why |
+| --- | --- | --- |
+| Point-lookup / high-update OLTP with narrow rows | `16384` (16 KiB) or `8192` (8 KiB) | Smaller `row_ids` scan per leaf, more buffer-pool frames for the same RAM, smaller CoW copies and faster WAL recovery. Note: smaller pages reduce `overflow_threshold` (`page_size / 8`) and `max_index_key_len` (`(page_size - 128) / 4`). |
+| Balanced HTAP (concurrent OLTP + Arrow scans) | `32768` (32 KiB, default) | Strong Arrow scan throughput with low CoW clone rate and 4 KiB local varlen threshold. |
+| Wide schemas, large indexed keys, or scan-heavy OLAP | `65536` (64 KiB) | Fits wider schemas (higher `slot_capacity` and 8 KiB local varlen threshold) and more rows per Arrow `RecordBatch`. |
+
+### 2. Size the buffer pool and execution memory together
+
+`DbConfig::buffer_pool_pages * page_size` and `ExecutionConfig::memory_limit_bytes` are **separate**
+budgets:
+- **Buffer pool RAM** ≈ `buffer_pool_pages * page_size` (plus temporary CoW clones during concurrent
+  scans). Default: `512 * 32 KiB = 16 MiB`. Size this to hold your hot B+ tree internal nodes,
+  active index leaves, and hot PAX leaves.
+- **Execution RAM** = `exec.memory_limit_bytes` (default `512 MiB`), shared across concurrent OLAP
+  queries via [`MemoryManager`](../src/exec/spill/memory.rs). Spilling begins at
+  `memory_limit_bytes * spill_trigger_ratio` (default `0.75`, i.e., `384 MiB`).
+- **Spill storage:** If queries spill regularly, set `exec.spill_dir` to a fast local SSD directory
+  on a trusted filesystem supporting advisory locks (`flock`).
+
+### 3. Tune WAL group commit (`GroupCommitConfig`)
+
+- **Default (`enabled = true`, `max_delay_us = 0`):** Zero extra latency for single-threaded
+  writers; concurrent writers arriving while an `fdatasync` is in flight automatically piggyback on
+  the next epoch (`WalStats::piggybacked_waiters`).
+- **High-concurrency OLTP on high-latency storage (e.g., network-attached SSD):** Setting a small
+  coalescing delay (such as `max_delay_us = 100..=500`, `max_batch_size = 64`) lets an epoch leader
+  linger briefly when another waiter or newer append is already present, trading sub-millisecond
+  per-commit latency for much higher commits per `fdatasync`.
+- **Bulk load / ephemeral staging:** Setting `sync_on_commit = false` removes per-commit
+  `fdatasync` overhead (durability is restored once you call `Database::checkpoint()`).
+- **Large transactions:** `auto_flush_bytes` (default `1 MiB`) spills pending WAL bytes to the OS
+  page cache outside the commit-assign lock so large transactions do not hold excessive RAM before
+  `fdatasync`.
+
+### 4. Tune `avg_varlen_budget` and `hint_sweeper`
+
+- **`avg_varlen_budget` (default `32` B):** Controls how much in-page heap space `PaxLayout::compute`
+  reserves per `VarChar`/`VarBytes` column per slot on newly formatted leaves.
+  - If your variable-length strings are mostly `<= 12` bytes (inline in `VarSlot`), lowering
+    `avg_varlen_budget` (e.g., to `0`–`8`) lets new leaves pack more slots right away without
+    waiting for compaction.
+  - If your strings average 100–500 bytes, raising `avg_varlen_budget` avoids early `PageFull`
+    compactions on freshly split leaves.
+- **`HintSweeperConfig`:** Keep both `enabled = true` and `quiet_read_stamping = true` for HTAP
+  workloads. If background wakeups are undesirable on an idle embedded device, increase
+  `sweep_interval_ms` (default `100` ms) or set `enabled = false` while keeping
+  `quiet_read_stamping = true` (or call `sweep_all_hints()` after batch loads).
+
+### 5. Tune CDC overhead (`CdcConfig`)
+
+- **No CDC consumers or materialized views:** Setting `cdc.enabled = false` skips buffering
+  `pending_deltas`, writing `LogicalDeltaChunk` WAL records, and writing `.clog` segments (while
+  still allowing a slot or view to be created later, which arms recording monotonically).
+- **Active CDC consumers:** Keep `sync_on_append = false` (default) — `wal.log` already guarantees
+  crash durability and `Database::open` projects the tail into `cdc/`. Only raise
+  `max_retention_bytes` if consumers may remain offline longer than 4 GiB of delta traffic.

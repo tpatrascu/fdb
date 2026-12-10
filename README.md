@@ -19,12 +19,13 @@ An OLTP/HTAP database storage engine in Rust combining **mutable PAX (Partition 
 - **Durability & Schema Evolution**: CRC32C-checksummed pages and a hybrid physiological + full-page-image WAL with Analysis -> Redo -> logical Undo crash recovery, epoch-batched group commit, checkpoints that flush and fsync the CDC log *before* truncating `wal.log`, lazy `ALTER TABLE ADD COLUMN`, and `DROP TABLE`/`DROP INDEX` page reclamation.
 
 ## Documentation
-- **[Architecture Deep Dive](docs/ARCHITECTURE.md)** — Layered design, Arrow CoW buffer pool mechanics, PAX page internals, B+ tree concurrency, MVCC, WAL recovery, vectorized execution, SQL layer, and page-size trade-offs.
-- **[SQL Engine & CLI Reference](docs/SQL.md)** — Synchronous `sqlparser`-based SQL pipeline, supported SQL dialect, OLTP fast paths, optimizer, prepared statements, MVCC semantics, SQL ↔ DBSP materialized views, and `fdb-sql` REPL guide.
-- **[On-Disk Storage Format Specification](docs/STORAGE_FORMAT.md)** — Database directory layout, exact byte offsets, alignment, `ByteView` encoding, page headers, WAL binary framing, and CDC segment/manifest formats.
-- **[Logical Z-Set CDC Log](docs/CDC.md)** — Commit-time delta consolidation, slots and readers, gap-free snapshot bootstrap, retention and GC, configuration, and crash atomicity.
-- **[DBSP Z-Sets & Incremental Views](docs/DBSP_ZSETS.md)** — Algebraic Z-sets, the three-layer design, incremental operators, and materialized view APIs.
-- **[Implementation Plan & ADRs](docs/IMPLEMENTATION_PLAN.md)** — Design decisions, module map, verification matrix, and roadmap.
+
+Browse the full task-oriented map in **[docs/README.md](docs/README.md)**, or jump straight to a guide:
+
+- **Users & Embedders**: [Getting Started](docs/GETTING_STARTED.md) · [SQL Reference & `fdb-sql` CLI](docs/SQL.md) · [Rust API Guide](docs/RUST_API.md) · [Configuration Reference](docs/CONFIGURATION.md) · [Error Reference](docs/ERRORS.md) · [Operations & `pax-inspect`](docs/OPERATIONS.md)
+- **Streaming & IVM**: [Logical Z-Set CDC Log](docs/CDC.md) · [DBSP Z-Sets & Incremental Views](docs/DBSP_ZSETS.md)
+- **Engine Internals**: [System Architecture](docs/ARCHITECTURE.md) · [Transactions, MVCC & Durability](docs/TRANSACTIONS.md) · [Secondary Indexes](docs/INDEXES.md) · [SQL Compiler Internals](docs/SQL_INTERNALS.md) · [Vectorized Execution & Spill](docs/EXECUTION.md) · [On-Disk Storage Format](docs/STORAGE_FORMAT.md)
+- **Contributors**: [Contributing & Test Suites](docs/CONTRIBUTING.md) · [Glossary](docs/GLOSSARY.md)
 
 ## Quick Start
 

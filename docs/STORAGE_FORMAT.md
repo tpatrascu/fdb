@@ -1,41 +1,102 @@
 # `fdb` On-Disk Storage Format Specification (Format v1 — Arrow-Native PAX + Secondary B+ Trees + Logical Z-Set CDC Log)
 
-All multi-byte integers and IEEE-754 floats are encoded in **little-endian** byte order.
-All pages in `data.pax` have a fixed runtime-configured `page_size` (power of 2 in `8192..=65536`; default `32768`), stored in 64-byte aligned `arrow_buffer::Buffer` frames in the Copy-on-Write buffer pool.
-Every page is located at byte offset `page_id * page_size`.
+All multi-byte integers and IEEE-754 floats are encoded in **little-endian** byte order unless a
+section explicitly specifies big-endian (notably secondary index and sort keys in [§6](#6-secondary-index-b-tree-pages-pagetypeindexinternal--6-pagetypeindexleaf--7)).
+All pages in `data.pax` have a fixed runtime-configured `page_size` (power of 2 in `8192..=65536`;
+default `32768`, validated by `validate_page_size` in [`page/mod.rs`](../src/page/mod.rs)), stored
+in 64-byte aligned `arrow_buffer::Buffer` frames in the Copy-on-Write buffer pool. Every page is
+located at byte offset `page_id * page_size`.
+
+For operational procedures (inspecting files with `pax-inspect`, backups, and recovery), see
+[OPERATIONS.md](OPERATIONS.md). For CDC consumer workflows, see [CDC.md](CDC.md).
 
 ---
 
 ## 0. Database Directory Layout
 
-A database is a directory. `Database::open` creates or opens `fdb.lock`, `data.pax`,
-`wal.log` and (when CDC is enabled) `cdc/`; `tmp_spill/` is created lazily, the first time a
-query spills. Nothing else belongs in the directory:
+A database is a directory. `Database::open` ([`db.rs`](../src/db.rs)) creates or opens `fdb.lock`,
+`data.pax`, `wal.log`, and (when CDC is enabled) `cdc/`; `tmp_spill/` is created lazily on the
+first query spill. Nothing else belongs in the directory:
 
 | Entry | Purpose | Spec |
 | :-- | :-- | :-- |
-| `fdb.lock` | Advisory exclusive open lock. Acquired first; a second process opening the same directory fails rather than corrupting it. Holds no payload. | — |
-| `data.pax` | The paged heap: meta page, catalog page, PAX leaves, B+ tree internals, overflow pages, and secondary index pages. | [§1](#1-common-page-header-32-bytes-offset-032)–[§6](#6-secondary-index-b-tree-pages-pagetypeindexinternal--6-pagetypeindexleaf--7) |
-| `wal.log` | Write-ahead log; the source of truth for both page state and logical deltas. Truncated by checkpoints. | [§7](#7-write-ahead-log-wallog-framing) |
-| `cdc/` | Logical Z-set CDC log: `seg_*.clog` segments plus `manifest.current`. Present whenever `cdc.enabled` (the default). | [§8](#8-logical-z-set-cdc-log-db_dircdc) |
-| `tmp_spill/` | Default namespace for ephemeral query spill files and their advisory lock. `exec.spill_dir` selects a configured root instead. | [§8.5](#85-columnar-run-files-run--spine-fdbr-format-v1) |
+| `fdb.lock` | Advisory exclusive open lock (`File::try_lock`). Acquired first; a second process opening the same directory fails with `WouldBlock` rather than corrupting it. Holds no payload (0 bytes). | — |
+| `data.pax` | The paged heap: meta page, catalog page, PAX leaves, B+ tree internals, overflow pages, free pages, and secondary index pages. | [§1](#1-common-page-header-32-bytes-offset-032)–[§6](#6-secondary-index-b-tree-pages-pagetypeindexinternal--6-pagetypeindexleaf--7) |
+| `wal.log` | Write-ahead log; the source of truth for both page state and logical deltas. Replaced atomically via transient `wal.checkpoint.<pid>.<id>` during truncating checkpoints ([`wal/manager.rs`](../src/wal/manager.rs)). | [§7](#7-write-ahead-log-wallog-framing) |
+| `cdc/` | Logical Z-set CDC log: `seg_<16-digit-id>.clog` segments plus `manifest.current` (atomically staged via `manifest.<seq>.tmp`). Present whenever `cdc.enabled` (the default). | [§8](#8-logical-z-set-cdc-log-db_dircdc) |
+| `tmp_spill/` | Default namespace for ephemeral query spill files (`q_<query_id>_<seq>.run`) and their advisory lock (`.fdb-spill.lock`). `exec.spill_dir` selects a configured root instead. | [§8.5](#85-columnar-run-files-run--spine-fdbr-format-v1) |
 
-Only `data.pax`, `wal.log` and `cdc/` carry durable state. See
-[`docs/CDC.md`](CDC.md) for how `wal.log` and `cdc/` stay mutually consistent.
+Only `data.pax`, `wal.log`, and `cdc/` carry durable state. See [`docs/CDC.md`](CDC.md) for how
+`wal.log` and `cdc/` stay mutually consistent.
+
+### Annotated Hex Dump Reference Database
+
+All annotated hex dumps in this document were captured verbatim with `xxd` from a real 8 KiB-page
+database created with `fdb-sql <db_dir> --page-size 8192` using the following SQL:
+
+```sql
+CREATE TABLE items (
+    id INT NOT NULL PRIMARY KEY,
+    category VARCHAR NOT NULL,
+    price INT,
+    note VARCHAR
+);
+CREATE INDEX idx_cat_price ON items (category, price);
+INSERT INTO items VALUES
+    (1, 'book', 10, 'short'),
+    (2, 'book', 20, 'hardcover-edition-2026'),
+    (3, 'game', 45, NULL),
+    (4, 'tool', 30, 'precision-screwdriver-set');
+UPDATE items SET price = 25 WHERE id = 2;
+CHECKPOINT;
+```
+
+---
+
+## 0.5 Checksum Algorithm and Coverage
+
+Every checksum in `fdb` uses **CRC32C (Castagnoli)** implemented in pure Rust in
+[`checksum.rs`](../src/checksum.rs) (`crc32c` and `crc32c_update`):
+
+- **Polynomial (reflected / bit-reversed):** `0x82F6_3B78` (standard Castagnoli polynomial `0x1EDC6F41` reflected).
+- **Initialization & finalization:** initial accumulator `0xFFFF_FFFF` (`!prev` with `prev = 0`), final XOR `0xFFFF_FFFF` (`!crc`).
+- **Incremental chaining:** `crc32c_update(prev, chunk)` continues an existing CRC32C value across discontiguous slices (used for page headers with zeroed checksum bytes and `ColumnarBlock` header+payload).
+- **Standard test vector (RFC 3720 / iSCSI):** `crc32c(b"123456789") == 0xE306_9283`.
+- **On-disk encoding:** 4-byte little-endian `u32`.
+
+### Checksum Coverage Matrix
+
+| Structure | File | Stored at | Covered byte range | Excluded from CRC | Source |
+| --- | --- | --- | --- | --- | --- |
+| Every page (`PageHeader`) | `data.pax` | `[4..8]` | `[0..4] \|\| [0,0,0,0] \|\| [8..page_size]` | Only the stored checksum field itself (zeroed in the CRC input) | `compute_page_checksum` in [`page/mod.rs`](../src/page/mod.rs) |
+| WAL frame | `wal.log` | `[4..8]` | `[8..32 + payload_len]` (`lsn \|\| txn_id \|\| record_type \|\| reserved \|\| payload_len \|\| payload`) | `magic` (`[0..4]`) and `crc32c` (`[4..8]`) | `encode_wal_frame` / `decode_wal_frame` in [`wal/record.rs`](../src/wal/record.rs) |
+| CDC `.clog` segment header | `cdc/seg_*.clog` | `[28..32]` | `[0..28]` (`magic \|\| version \|\| seg_id \|\| first_commit_ts \|\| reserved`) | `header_crc32c` (`[28..32]`) | `encode_segment_header` in [`cdc/segment.rs`](../src/cdc/segment.rs) |
+| CDC `.clog` frame | `cdc/seg_*.clog` | `[4..8]` | `[8..28 + payload_len]` (`commit_ts \|\| txn_id \|\| payload_len \|\| payload`) | `frame_magic` (`[0..4]`) and `frame_crc32c` (`[4..8]`) | `SegmentWriter::append_frame` in [`cdc/segment.rs`](../src/cdc/segment.rs) |
+| CDC `.clog` sparse index | `cdc/seg_*.clog` | — | **Not checksummed** (magic `"CIDX"` and bounds checked on read) | Entire sparse index section | `SegmentWriter::seal_and_sync` in [`cdc/segment.rs`](../src/cdc/segment.rs) |
+| CDC `.clog` sealed footer | `cdc/seg_*.clog` | `[32..36]` (EOF − 4) | `[0..32]` (`index_offset \|\| min_commit_ts \|\| max_commit_ts \|\| frame_count \|\| magic`) | `footer_crc32c` (`[32..36]`) | `SegmentWriter::seal_and_sync` in [`cdc/segment.rs`](../src/cdc/segment.rs) |
+| `ColumnarBlock` | `.clog`, `wal.log`, `.run`, `.spine` | `[20..24]` | `[4..20] \|\| [24..24 + payload_len]` (`row_count \|\| col_count \|\| flags \|\| payload_len \|\| payload`) | `magic` (`[0..4]`) and `crc32c` (`[20..24]`) | `block_crc` in [`cdc/codec.rs`](../src/cdc/codec.rs) |
+| CDC manifest | `cdc/manifest.current` | `[8..12]` | `[12..EOF]` (entire manifest body) | `magic` (`[0..4]`), `format_version` (`[4..8]`), and `body_crc32c` (`[8..12]`) | `CdcManifest::encode` / `decode` in [`cdc/manifest.rs`](../src/cdc/manifest.rs) |
+| Run file header | `*.run` / `*.spine` | `[60..64]` | `[4..60]` (`version..reserved`) | `magic` (`[0..4]`) and `header_crc32c` (`[60..64]`) | `RunFileWriter::finish` in [`run_file.rs`](../src/exec/spill/run_file.rs) |
+| Run file schema descriptor | `*.run` / `*.spine` | — | **Not checksummed in Format v1** (structural validation only) | Entire schema & sort descriptor `[64..64 + schema_len]` | `encode_schema_descriptor` in [`run_file.rs`](../src/exec/spill/run_file.rs) |
+| Run file sparse block index | `*.run` / `*.spine` | Trailing 4 B | `entry_count \|\| entries...` up to trailing CRC | Trailing `index_crc32c` | `RunFileWriter::finish` in [`run_file.rs`](../src/exec/spill/run_file.rs) |
+| Run file Bloom filter | `*.run` / `*.spine` | Trailing 4 B | `num_blocks \|\| hash_seed \|\| data` | Trailing `bloom_crc32c` | `BlockedBloomFilter::write_to` in [`run_file.rs`](../src/exec/spill/run_file.rs) |
+| Run file footer | `*.run` / `*.spine` | `[12..16]` (EOF − 4) | `[0..12]` (`index_offset \|\| magic`) | `footer_crc32c` (`[12..16]`) | `RunFileWriter::finish` in [`run_file.rs`](../src/exec/spill/run_file.rs) |
 
 ---
 
 ## 1. Common Page Header (32 bytes, offset `0..32`)
 
+Implemented by `PageHeader` in [`page/mod.rs`](../src/page/mod.rs):
+
 | Offset | Size | Field            | Description |
 |-------:|-----:|------------------|-------------|
-| 0      | 2    | `page_magic_type`| Low byte = `0x50` (`'P'`), high byte = `PageType` enum |
+| 0      | 2    | `page_magic_type`| Low byte (`0`) = `0x50` (`'P'`), high byte (`1`) = `PageType` enum |
 | 2      | 2    | `flags`          | Reserved page-type bitflags (`0`) |
 | 4      | 4    | `checksum`       | CRC32C of entire page with bytes `4..8` zeroed |
 | 8      | 4    | `page_id`        | Logical `PageId` (`u32`) |
-| 12     | 4    | `table_id`       | Owning `TableId` (`0` for Meta/Catalog/Free) |
+| 12     | 4    | `table_id`       | Owning `TableId` (`0` for `Meta`, `Catalog`, `Free`) |
 | 16     | 8    | `lsn`            | Log Sequence Number of last WAL record applied to this page |
-| 24     | 4    | `schema_version` | Table schema version when this page was formatted |
+| 24     | 4    | `schema_version` | Table schema version on `PaxLeaf`; `FORMAT_VERSION` (`1`) on `Meta` and `Catalog`; `0` on `BTreeInternal`, `Overflow`, `Free`, `IndexInternal`, and `IndexLeaf` |
 | 28     | 4    | `reserved`       | Reserved (zero) |
 
 ### `PageType` Enum
@@ -44,7 +105,7 @@ Only `data.pax`, `wal.log` and `cdc/` carry durable state. See
 - `2`: `PaxLeaf`
 - `3`: `Overflow`
 - `4`: `Catalog` (always `PageId(1)`)
-- `5`: `Free` (linked list of reusable pages)
+- `5`: `Free` (linked list of reusable pages; bytes `32..36` store `next_free: PageId (u32)`, `0` = end of free list, rest of page zeroed; see `init_free_page` / `read_free_page_next` in [`page/mod.rs`](../src/page/mod.rs))
 - `6`: `IndexInternal` (secondary B+ tree internal node)
 - `7`: `IndexLeaf` (secondary B+ tree leaf node)
 
@@ -52,13 +113,14 @@ Only `data.pax`, `wal.log` and `cdc/` carry durable state. See
 
 ## 2. Meta Page (`PageId(0)`, `PageType::Meta`)
 
-Starts immediately after the 32-byte common header (offset `32`):
+Implemented by `MetaPageData` in [`page/meta.rs`](../src/page/meta.rs). Starts immediately after the
+32-byte common header (offset `32`):
 
-| Offset | Size | Field              | Description |
-|-------:|-----:|--------------------|-------------|
-| 32     | 8    | `file_magic`            | ASCII `"PAXDB002"` |
+| Offset | Size | Field                   | Description |
+|-------:|-----:|-------------------------|-------------|
+| 32     | 8    | `file_magic`            | ASCII `"PAXDB002"` (`50 41 58 44 42 30 30 32`) |
 | 40     | 4    | `format_version`        | `1` (see [§9 Format versions](#9-format-versions-and-compatibility)) |
-| 44     | 4    | `page_size`             | Page size in bytes (e.g. `16384`, `32768`, `65536`) |
+| 44     | 4    | `page_size`             | Page size in bytes (`8192`, `16384`, `32768`, or `65536`) |
 | 48     | 4    | `next_page_id`          | Total allocated page count (high-water mark) |
 | 52     | 4    | `free_list_head`        | Head `PageId` of free list (`0` = empty) |
 | 56     | 4    | `catalog_page_id`       | Root `PageId` of catalog (`1`) |
@@ -70,21 +132,80 @@ Starts immediately after the 32-byte common header (offset `32`):
 | 92     | 4    | `next_view_id`          | Next `ViewId` to allocate |
 | 96     | 8    | `cdc_flushed_commit_ts` | Highest `commit_ts` durably flushed in `<db_dir>/cdc/` at checkpoint |
 
+Bytes `104..page_size` are zero-filled.
+
+### Annotated Hex Dump: Meta Page (`data.pax`, offset `0x0000..0x0070`)
+
+Captured with `xxd -l 112 data.pax` from the reference database after `CHECKPOINT;`:
+
+```text
+00000000: 5000 0000 19a8 a403 0000 0000 0000 0000  P...............
+00000010: 1e00 0000 0000 0000 0100 0000 0000 0000  ................
+00000020: 5041 5844 4230 3032 0100 0000 0020 0000  PAXDB002..... ..
+00000030: 0500 0000 0000 0000 0100 0000 0200 0000  ................
+00000040: 1d00 0000 0000 0000 0300 0000 0000 0000  ................
+00000050: 0400 0000 0000 0000 0300 0000 0100 0000  ................
+00000060: 0300 0000 0000 0000 0000 0000 0000 0000  ................
+```
+
+| Offset | Hex bytes (LE) | Field | Decoded value |
+| ---: | --- | --- | --- |
+| `0..2` | `50 00` | `page_magic_type` | `0x50` (`'P'`), `PageType::Meta` (`0`) |
+| `2..4` | `00 00` | `flags` | `0` |
+| `4..8` | `19 a8 a4 03` | `checksum` | `0x03a4a819` (verified CRC32C of 8192 B page with `4..8` zeroed) |
+| `8..12` | `00 00 00 00` | `page_id` | `PageId(0)` |
+| `12..16` | `00 00 00 00` | `table_id` | `TableId(0)` |
+| `16..24` | `1e 00 00 00 00 00 00 00` | `lsn` | `Lsn(30)` (LSN of checkpoint's `PageImage(META)` frame) |
+| `24..28` | `01 00 00 00` | `schema_version` | `1` (`FORMAT_VERSION`) |
+| `28..32` | `00 00 00 00` | `reserved` | `0` |
+| `32..40` | `50 41 58 44 42 30 30 32` | `file_magic` | `"PAXDB002"` |
+| `40..44` | `01 00 00 00` | `format_version` | `1` |
+| `44..48` | `00 20 00 00` | `page_size` | `8192` (`0x2000`) |
+| `48..52` | `05 00 00 00` | `next_page_id` | `5` (pages `0..=4` allocated) |
+| `52..56` | `00 00 00 00` | `free_list_head` | `PageId(0)` (empty free list) |
+| `56..60` | `01 00 00 00` | `catalog_page_id` | `PageId(1)` |
+| `60..64` | `02 00 00 00` | `next_table_id` | `2` (`items` took `TableId(1)`) |
+| `64..72` | `1d 00 00 00 00 00 00 00` | `checkpoint_lsn` | `Lsn(29)` |
+| `72..80` | `03 00 00 00 00 00 00 00` | `next_txn_id` | `TxnId(3)` |
+| `80..88` | `04 00 00 00 00 00 00 00` | `next_commit_ts` | `4` |
+| `88..92` | `03 00 00 00` | `next_index_id` | `3` (`items_pkey` = 1, `idx_cat_price` = 2) |
+| `92..96` | `01 00 00 00` | `next_view_id` | `1` |
+| `96..104` | `03 00 00 00 00 00 00 00` | `cdc_flushed_commit_ts` | `3` |
+| `104..112` | `00 00 00 00 00 00 00 00` | (unused) | Zero-filled through byte `8191` |
+
 ### Catalog Page (`PageId(1)`, `PageType::Catalog`)
+
+Implemented by `CatalogData` in [`page/meta.rs`](../src/page/meta.rs) using `TableSchema::encode`
+and `IndexDef::encode` in [`types.rs`](../src/types.rs):
 - Bytes `32..36`: `payload_len: u32`
 - Bytes `36..36 + payload_len`:
   1. `table_count: u32`, followed by `TableCatalogEntry` records (`TableSchema`, `root_page_id: u32`, `next_row_id: u64`, `avg_varlen_budget: u32`)
+     - `TableSchema`: `table_id: u32`, `version: u32`, `name` (`u32` len + UTF-8), `col_count: u16`, per-column `ColumnDef` (`name`, `data_type: u8`, `nullable: u8`, `has_default: u8`, optional encoded `Value`).
   2. `index_count: u32`, followed by `IndexCatalogEntry` records (`IndexDef`, `root_page_id: u32`)
+     - `IndexDef`: `index_id: u32`, `table_id: u32`, `name` (`u32` len + UTF-8), `col_count: u16`, `[col_idx: u16; col_count]`, `unique: u8`, `is_primary: u8`.
   3. `view_count: u32`, followed by `ViewCatalogEntry` records (`view_id: u32`, `name_len: u32` + `name` UTF-8 bytes, `sql_definition_len: u32` + `sql_definition` UTF-8 bytes, `refresh_mode: u8` [`0 = Sync`, `1 = Async`], `source_table_count: u32` followed by that many `table_id: u32`, `created_at_commit_ts: u64`)
      - `created_at_commit_ts` is the `commit_ts` at which the view was **created**; it is not a refresh or checkpoint watermark.
      - This record is **reserved format headroom**: materialized views are currently maintained in memory only, nothing writes a `ViewCatalogEntry`, and `refresh_mode = Async` has no behaviour attached. A Format v1 catalog therefore encodes `view_count = 0` in practice, and a reader must still handle a non-zero count.
-     - `source_table_count` is bounded against the bytes remaining before anything is reserved for it, so a corrupt count reports `Error::InvalidSchema` instead of attempting a huge allocation.
+     - `table_count`, `index_count`, `view_count`, and `source_table_count` are all bounded against the bytes remaining before anything is reserved for them, so a corrupt count reports `Error::CorruptPage` (top-level counts) or `Error::InvalidSchema` (`source_table_count`) instead of attempting a huge allocation.
 
 ---
 
 ## 3. Arrow-Native Mutable PAX Leaf Page (`PageType::PaxLeaf`)
 
-Every bitmap and column array inside a `PaxLeaf` page is **16-byte aligned**, matching Apache Arrow `ScalarBuffer` / `BooleanBuffer` / `StringViewArray` alignment directly inside the 64-byte aligned `arrow_buffer::Buffer` frame.
+Implemented in [`page/pax_leaf.rs`](../src/page/pax_leaf.rs). Every bitmap and column array inside a
+`PaxLeaf` page is **16-byte aligned**, matching Apache Arrow `ScalarBuffer` / `BooleanBuffer` /
+`StringViewArray` alignment directly inside the 64-byte aligned `arrow_buffer::Buffer` frame.
+
+```mermaid
+flowchart LR
+    HDR["0..32\nCommon Header\n(32 B)"] --> PHDR["32..88\nPAX Leaf Header\n(56 B)"]
+    PHDR --> DIR["88..88+8C\nColumn Directory\n+ pad to 16 B"]
+    DIR --> BM["Bitmaps (16 B aligned)\noccupancy, xmin_hint,\nxmax_hint, nullable validities"]
+    BM --> SYS["System Arrays (16 B aligned)\nrow_ids[N], xmin[N], xmax[N]"]
+    SYS --> COLS["User Column Arrays\n(16 B aligned)\nends at heap_lower"]
+    COLS --> FREE["Free Space\nheap_lower..heap_upper"]
+    FREE --> HEAP["Varlen Heap\nheap_upper..page_size\n(grows downward)"]
+```
 
 ### 3.1 PAX Leaf Header (56 bytes, offset `32..88`)
 
@@ -106,15 +227,67 @@ Every bitmap and column array inside a `PaxLeaf` page is **16-byte aligned**, ma
 
 ### 3.2 Column Directory (offset `88`, `8 * num_columns` bytes)
 
-Each `ColumnDirEntry` (8 bytes):
+Each `ColumnDirEntry` (8 bytes, `#[repr(C)]`):
 - `value_offset: u32` — 16-byte aligned byte offset from page start to column value array.
 - `validity_bitmap_offset: u32` — 16-byte aligned offset to Arrow validity bitmap (`1 = valid`, `0 = null`), or `0` if `NOT NULL`.
+
+### Annotated Hex Dump: PAX Leaf Header + Column Directory (`data.pax`, Page 2, file offset `0x4000..0x4080`)
+
+Captured with `xxd -s 16384 -l 128 data.pax` from the reference database (`items` table root leaf,
+before `VACUUM`):
+
+```text
+00004000: 5002 0000 9656 7b3c 0200 0000 0100 0000  P....V{<........
+00004010: 1800 0000 0000 0000 0100 0000 0000 0000  ................
+00004020: 0000 0000 0000 0000 0000 0000 0000 0000  ................
+00004030: ffff ffff ffff ffff 3e00 0500 0400 0000  ........>.......
+00004040: 6010 0000 bb1f 0000 0000 0000 0100 0000  `...............
+00004050: 0000 0000 0000 0000 a006 0000 0000 0000  ................
+00004060: a007 0000 0000 0000 800b 0000 b000 0000  ................
+00004070: 800c 0000 c000 0000 0000 0000 0000 0000  ................
+```
+
+| Page offset | Hex bytes (LE) | Field | Decoded value |
+| ---: | --- | --- | --- |
+| `0..2` | `50 02` | `page_magic_type` | `0x50` (`'P'`), `PageType::PaxLeaf` (`2`) |
+| `2..4` | `00 00` | `flags` | `0` |
+| `4..8` | `96 56 7b 3c` | `checksum` | `0x3c7b5696` (verified CRC32C of 8192 B page with `4..8` zeroed) |
+| `8..12` | `02 00 00 00` | `page_id` | `PageId(2)` |
+| `12..16` | `01 00 00 00` | `table_id` | `TableId(1)` (`items`) |
+| `16..24` | `18 00 00 00 00 00 00 00` | `lsn` | `Lsn(24)` (last WAL mutation: `UPDATE`'s `InsertSlot`) |
+| `24..28` | `01 00 00 00` | `schema_version` | `1` |
+| `28..32` | `00 00 00 00` | `reserved` | `0` |
+| `32..36` | `00 00 00 00` | `prev_leaf` | `PageId(0)` (none) |
+| `36..40` | `00 00 00 00` | `next_leaf` | `PageId(0)` (none) |
+| `40..48` | `00 00 00 00 00 00 00 00` | `min_key` | `RowId(0)` |
+| `48..56` | `ff ff ff ff ff ff ff ff` | `max_key` | `RowId(u64::MAX)` (+∞) |
+| `56..58` | `3e 00` | `slot_capacity` | `N = 62` (`0x003e`) |
+| `58..60` | `05 00` | `occupied_count` | `5` (4 live rows + 1 superseded MVCC version) |
+| `60..62` | `04 00` | `num_columns` | `4` |
+| `62..64` | `00 00` | `overflow_ref_count` | `0` |
+| `64..68` | `60 10 00 00` | `heap_lower` | `4192` (`0x1060`) |
+| `68..72` | `bb 1f 00 00` | `heap_upper` | `8123` (`0x1fbb`; `8192 - 8123 = 69 B` used in heap) |
+| `72..76` | `00 00 00 00` | `heap_dead_bytes` | `0` |
+| `76..80` | `01 00 00 00` | `active_delete_cnt` | `1` (superseded slot from `UPDATE`) |
+| `80..88` | `00 00 00 00 00 00 00 00` | `max_commit_ts` | `0` (not yet hint-swept) |
+| `88..96` | `a0 06 00 00 00 00 00 00` | `col_dir[0]` (`id INT32 NOT NULL`) | `value_offset = 1696` (`0x06a0`), `validity_bitmap_offset = 0` |
+| `96..104` | `a0 07 00 00 00 00 00 00` | `col_dir[1]` (`category VARCHAR NOT NULL`) | `value_offset = 1952` (`0x07a0`), `validity_bitmap_offset = 0` |
+| `104..112` | `80 0b 00 00 b0 00 00 00` | `col_dir[2]` (`price INT32 NULL`) | `value_offset = 2944` (`0x0b80`), `validity_bitmap_offset = 176` (`0x00b0`) |
+| `112..120` | `80 0c 00 00 c0 00 00 00` | `col_dir[3]` (`note VARCHAR NULL`) | `value_offset = 3200` (`0x0c80`), `validity_bitmap_offset = 192` (`0x00c0`) |
+| `120..128` | `00 00 00 00 00 00 00 00` | alignment pad | 8 zero bytes aligning `occupancy_bitmap` to `128` (`0x0080`) |
+
+Note how the remaining layout offsets follow directly from `N = 62` (`W = ceil(62 / 64) = 1`,
+`bitmap_stride = align_up(8, 16) = 16`, `sys_stride = align_up(62 * 8, 16) = 496`):
+- `occupancy_bitmap`: `128..144`, `xmin_committed_hint`: `144..160`, `xmax_committed_hint`: `160..176`
+- `price` validity: `176..192`, `note` validity: `192..208`
+- `row_ids`: `208..704`, `xmin`: `704..1200`, `xmax`: `1200..1696`
+- `id`: `1696..1944` (padded to `1952`), `category`: `1952..2944`, `price`: `2944..3192` (padded to `3200`), `note`: `3200..4192` (`heap_lower = 4192`).
 
 ### 3.3 Bitmaps Section (each 16-byte aligned, `W = ceil(N / 64)` `u64` words; stride = `align_up(W * 8, 16)`)
 
 1. `occupancy_bitmap: [u64; W]` — bit `i` is `1` iff slot `i` holds a row version.
 2. `xmin_committed_hint: [u64; W]` — hint bit: `xmin[i]` is known committed.
-3. `xmax_committed_hint: [u64; W]` — hint bit: `xmax[i]` is known committed.
+3. `xmax_committed_hint: [u64; W]` — reserved hint bit: `xmax[i]` is known committed (allocated, cleared on mutations, and preserved across compaction/splits; not currently set or read by visibility checks, which use `active_delete_count == 0`).
 4. Per-column Arrow `validity_bitmap: [u64; W]` for every nullable column (`1 = non-null / valid`, `0 = NULL` or unoccupied slot).
 
 ### 3.4 Typed Column Arrays (each 16-byte aligned, length `N`)
@@ -122,15 +295,15 @@ Each `ColumnDirEntry` (8 bytes):
 1. `row_ids: [u64; N]` -> zero-copy Arrow `UInt64Array`
 2. `xmin: [u64; N]` (creating `TxnId`)
 3. `xmax: [u64; N]` (deleting/updating `TxnId`, or `0` if live)
-4. User columns `0..num_columns`:
-   - `Bool`: `[u64; W]` LSB-first 1-bit packed -> zero-copy Arrow `BooleanArray`
-   - `Int32`: `[i32; N]` -> zero-copy Arrow `Int32Array`
-   - `Int64`: `[i64; N]` -> zero-copy Arrow `Int64Array`
-   - `UInt64`: `[u64; N]` -> zero-copy Arrow `UInt64Array`
-   - `Float32`: `[f32; N]` -> zero-copy Arrow `Float32Array`
-   - `Float64`: `[f64; N]` -> zero-copy Arrow `Float64Array`
-   - `Timestamp`: `[i64; N]` -> zero-copy Arrow `TimestampMicrosecondArray`
-   - `VarChar` / `VarBytes`: `[VarSlot(16 B); N]` (`u128` Arrow `ByteView`) -> zero-copy Arrow `StringViewArray` / `BinaryViewArray`
+4. User columns `0..num_columns` (each `DataType` discriminant `1..=9` in [`types.rs`](../src/types.rs)):
+   - `Bool` (`1`): `[u64; W]` LSB-first 1-bit packed -> zero-copy Arrow `BooleanArray`
+   - `Int32` (`2`): `[i32; N]` -> zero-copy Arrow `Int32Array`
+   - `Int64` (`3`): `[i64; N]` -> zero-copy Arrow `Int64Array`
+   - `UInt64` (`4`): `[u64; N]` -> zero-copy Arrow `UInt64Array`
+   - `Float32` (`5`): `[f32; N]` -> zero-copy Arrow `Float32Array`
+   - `Float64` (`6`): `[f64; N]` -> zero-copy Arrow `Float64Array`
+   - `Timestamp` (`7`): `[i64; N]` -> zero-copy Arrow `TimestampMicrosecondArray`
+   - `VarChar` (`8`) / `VarBytes` (`9`): `[VarSlot(16 B); N]` (`u128` Arrow `ByteView`) -> zero-copy Arrow `StringViewArray` / `BinaryViewArray`
 
 ### 3.5 Free Space & Variable-Length Heap
 
@@ -140,7 +313,8 @@ Each `ColumnDirEntry` (8 bytes):
 
 ### 3.6 16-Byte Arrow `ByteView` (`VarSlot`) Descriptor
 
-Matches Apache Arrow's 16-byte `ByteView` (`u128`) specification bit-for-bit:
+Implemented by `VarSlot` in [`page/varlen.rs`](../src/page/varlen.rs). Matches Apache Arrow's
+16-byte `ByteView` (`u128`) specification bit-for-bit:
 
 ```text
 If len <= 12 (Inline):
@@ -166,15 +340,19 @@ Unoccupied slots always hold `0u128` (valid 0-length inline view).
 
 ## 4. Overflow Page (`PageType::Overflow`)
 
+Implemented in [`page/varlen.rs`](../src/page/varlen.rs) (`write_overflow_page`, `read_overflow_page`):
+
 | Offset | Size | Field        | Description |
 |-------:|-----:|--------------|-------------|
 | 32     | 4    | `next_page`  | Next `OverflowPage` in chain (`0` = end) |
-| 36     | 4    | `data_len`   | Payload byte length stored on this page |
+| 36     | 4    | `data_len`   | Payload byte length stored on this page (max `page_size - 40`) |
 | 40     | `data_len` | `data` | Raw payload slice |
 
 ---
 
 ## 5. B+ Tree Internal Page (`PageType::BTreeInternal`)
+
+Implemented by `BTreeInternalRef` / `BTreeInternalMut` in [`page/btree_internal.rs`](../src/page/btree_internal.rs):
 
 | Offset | Size | Field            | Description |
 |-------:|-----:|------------------|-------------|
@@ -189,7 +367,10 @@ Unoccupied slots always hold `0u128` (valid 0-length inline view).
 
 ## 6. Secondary Index B+ Tree Pages (`PageType::IndexInternal = 6`, `PageType::IndexLeaf = 7`)
 
-Both secondary index page types share a 32-byte index header at offset `32..64` (with `PageHeader::table_id` set to the owning table's `TableId`), a sorted slot directory starting at offset `64`, and a downward-growing variable-length key heap from `page_size`:
+Implemented in [`page/index_page.rs`](../src/page/index_page.rs) and [`index/key.rs`](../src/index/key.rs).
+Both secondary index page types share a 32-byte index header at offset `32..64` (with
+`PageHeader::table_id` set to the owning table's `TableId`), a sorted slot directory starting at
+offset `64`, and a downward-growing variable-length key heap from `page_size`:
 
 | Offset | Size | Field              | Description |
 |-------:|-----:|--------------------|-------------|
@@ -206,31 +387,36 @@ Both secondary index page types share a 32-byte index header at offset `32..64` 
 | 62     | 2    | `reserved`         | Zero |
 
 - **`IndexLeaf` slots (4 bytes each)**: `{ offset: u16, len: u16 }` referencing order-preserving encoded `(col_0 || ... || col_{k-1} || row_id_u64_be)` entries (`0x01` non-null tag, `0x02` NULL tag for `NULLS LAST`, sign-flipped big-endian ints, IEEE-754 **total-order** floats with no canonicalization, `0x00 -> 0x00 0xFF` escaped bytes terminated by `0x00 0x00`).
-- **Float key contract**: byte order equals `f32::total_cmp` / `f64::total_cmp`, which is the single comparator the whole engine uses — SQL `=`/`<`/`>`, `ORDER BY`, DBSP keys and Arrow scan pushdown. So `-0.0` sorts strictly before `+0.0`, negative NaNs sort before `-inf` and positive NaNs after `+inf`, ordered by their bit patterns, and `UNIQUE` treats values as duplicates exactly when the SQL `=` operator reports them equal. Format version 2 canonicalized `-0.0` to `+0.0` here, which made an exclusive index bound exclude *both* zeros and made `UNIQUE` reject values SQL calls different; see §8.
+- **Float key contract**: byte order equals `f32::total_cmp` / `f64::total_cmp`, which is the single comparator the whole engine uses — SQL `=`/`<`/`>`, `ORDER BY`, DBSP keys and Arrow scan pushdown. So `-0.0` sorts strictly before `+0.0`, negative NaNs sort before `-inf` and positive NaNs after `+inf`, ordered by their bit patterns, and `UNIQUE` treats values as duplicates exactly when the SQL `=` operator reports them equal. Historical format version 2 canonicalized `-0.0` to `+0.0` here, which made an exclusive index bound exclude *both* zeros and made `UNIQUE` reject values SQL calls different; see [§9](#9-format-versions-and-compatibility).
 - **`IndexInternal` slots (8 bytes each)**: `{ offset: u16, len: u16, child: u32 }` referencing separator keys and right-child `PageId`s.
-- **Max encoded key length**: `(page_size - 128) / 4` (8,160 B on 32 KiB pages), guaranteeing every internal and leaf node fits at least 3 max-sized entries + `high_key` for non-degenerate splits.
+- **Max encoded key length**: `(page_size - 128) / 4` (2,016 B on 8 KiB pages; 8,160 B on 32 KiB pages; 16,352 B on 64 KiB pages), guaranteeing every internal and leaf node fits at least 3 max-sized entries + `high_key` for non-degenerate splits.
 
 ---
 
 ## 7. Write-Ahead Log (`wal.log`) Framing
 
+Implemented in [`wal/record.rs`](../src/wal/record.rs) (`encode_wal_frame`, `decode_wal_frame`).
 Sequential stream of CRC32C-checksummed frames:
 
 | Offset | Size | Field         | Description |
 |-------:|-----:|---------------|-------------|
-| 0      | 4    | `magic`       | `0x57414C32` (`"WAL2"`) |
+| 0      | 4    | `magic`       | `WAL_MAGIC = 0x5741_4C32u32` encoded **little-endian**, so raw bytes on disk are `32 4C 41 57` (ASCII `"2LAW"`, the byte-reversal of `"WAL2"`) |
 | 4      | 4    | `crc32c`      | CRC32C of bytes `8..32 + payload_len` |
 | 8      | 8    | `lsn`         | Monotonic Log Sequence Number |
-| 16     | 8    | `txn_id`      | Originating `TxnId` (`0` for system/checkpoint/SMO) |
-| 24     | 1    | `record_type` | `WalRecordType` discriminator |
+| 16     | 8    | `txn_id`      | Originating `TxnId` (`0` for system/checkpoint/SMO/DDL) |
+| 24     | 1    | `record_type` | `WalRecordType` discriminator (`1..=18`) |
 | 25     | 3    | `reserved`    | Zero |
 | 28     | 4    | `payload_len` | Length of serialized record payload |
 | 32     | `payload_len` | `payload` | Record-specific binary payload |
 
+> **Byte-order note on `WAL_MAGIC`:** Unlike `FILE_MAGIC` (`b"PAXDB002"`) and the CDC/Run byte-array
+> magics (`b"FDBC"`, `b"CFRM"`, `b"FDBB"`, `b"FDBM"`, `b"FDBR"`), `WAL_MAGIC` is defined as the
+> `u32` constant `0x5741_4C32` and written with `.to_le_bytes()`. In a hex dump, every WAL frame
+> therefore starts with `32 4c 41 57` (`"2LAW"`).
 
 | Type | Record | Payload |
 | ---: | --- | --- |
-| 1 | `InsertSlot` | `table_id: u32`, `page_id: u32`, `slot: u16`, `row_id: u64`, `encoded Values` (empty values act as an undo anchor when followed by `PageImage` for overflow rows) |
+| 1 | `InsertSlot` | `table_id: u32`, `page_id: u32`, `slot: u16`, `row_id: u64`, `encoded Values` (`count: u16`, then tagged `Value` records; empty values act as an undo anchor when followed by `PageImage` for overflow rows) |
 | 2 | `UpdateColumns` | `table_id: u32`, `page_id: u32`, `slot: u16`, `update_count: u32`, then `(column_index: u16, encoded Value)` in write order |
 | 3 | `MarkDeleted` | `table_id: u32`, `page_id: u32`, `slot: u16`, `xmax: u64` |
 | 4 | `ClearSlot` | `table_id: u32`, `page_id: u32`, `slot: u16` |
@@ -247,32 +433,87 @@ Sequential stream of CRC32C-checksummed frames:
 | 15 | `LogicalDdl` | `commit_ts: u64`, `payload_len: u32`, encoded `CdcEntry::Ddl` bytes (appended atomically immediately before its committing `PageImage(CATALOG)` or `DropTable` record) |
 | 16 | `TxnCommit` | `txn_id: u64`, `commit_ts: u64` |
 | 17 | `TxnAbort` | `txn_id: u64` |
-| 18 | `Checkpoint` | `checkpoint_lsn: u64`, `next_txn_id: u64`, `next_commit_ts: u64`, `cdc_flushed_commit_ts: u64`, committed and aborted txn tables |
+| 18 | `Checkpoint` | `checkpoint_lsn: u64`, `next_txn_id: u64`, `next_commit_ts: u64`, `cdc_flushed_commit_ts: u64`, `committed_count: u32`, `[(txn_id: u64, commit_ts: u64); committed_count]`, `aborted_count: u32`, `[txn_id: u64; aborted_count]` |
 
-Records 6, 8 and 12 share one **retired-page list** encoding. A leading `page_encoding: u8` selects between two shapes:
+Records 6, 8 and 12 share one **retired-page list** encoding (`encode_drop_page_list` /
+`decode_drop_page_list` in [`wal/record.rs`](../src/wal/record.rs)). A leading `page_encoding: u8`
+selects between two shapes:
 
 - `0` = **list**: `count: u32`, then `count` strictly ascending, unique `page_id: u32` values.
 - `1` = **bitmap**: `bitmap_len = max_page_id / 8 + 1` raw bytes, where bit `i` (LSB-first) of byte `b` means `PageId(b * 8 + i)` is retired.
 
-The writer keeps the list while `4 * count <= bitmap_len` (the ids cost no more than the bitmap would) and switches to the bitmap otherwise, which bounds the frame for dense drops that a fixed-width list could not fit under the `u32` `payload_len`. The reader rejects a list whose ids are not strictly ascending, rejects an empty bitmap, and rejects either shape claiming `PageId(0)` or `PageId(1)` (the Meta and Catalog pages, which are never retired). `LeafCompaction` enumerates the **whole** overflow chains its image abandons rather than their heads, because an eager in-memory reclamation overwrites the `next` links recovery would otherwise have to walk.
+The writer keeps the list while `4 * count <= bitmap_len` (equivalently `count <= bitmap_len / 4`,
+so the ids cost no more than the bitmap would) and switches to the bitmap otherwise, which bounds
+the frame for dense drops that a fixed-width list could not fit under the `u32` `payload_len`. The
+reader rejects a list whose ids are not strictly ascending, rejects an empty bitmap, and rejects
+either shape claiming `PageId(0)` or `PageId(1)` (the Meta and Catalog pages, which are never
+retired). `LeafCompaction` enumerates the **whole** overflow chains its image abandons rather than
+their heads, because an eager in-memory reclamation overwrites the `next` links recovery would
+otherwise have to walk.
 
-A `DropTable` frame atomically records catalog removal and retired tree/overflow/index pages. `IndexBuildBegin` reserves an `IndexId` and its root page before any index page image is logged so interrupted builds reclaim cleanly. Checkpoint WALs also retain a checksummed `PageImage` for page 0 so recovery can restore the meta page.
+A `DropTable` frame atomically records catalog removal and retired tree/overflow/index pages.
+`IndexBuildBegin` reserves an `IndexId` and its root page before any index page image is logged so
+interrupted builds reclaim cleanly. Checkpoint WALs also retain a checksummed `PageImage` for
+`PageId(0)` so recovery can restore the meta page.
+
+### Annotated Hex Dump: WAL Frame (`wal.log`, offset `0x0000..0x0068`)
+
+Captured with `xxd -l 104 wal.log` from the reference database after `CHECKPOINT;` (Frame 0:
+`WalRecord::Checkpoint`, 32-byte header + 72-byte payload = 104 bytes total; immediately followed
+at `0x0068` by Frame 1, the `PageImage` backup of `PageId(0)`):
+
+```text
+00000000: 324c 4157 7a95 560f 1d00 0000 0000 0000  2LAWz.V.........
+00000010: 0000 0000 0000 0000 1200 0000 4800 0000  ............H...
+00000020: 1d00 0000 0000 0000 0300 0000 0000 0000  ................
+00000030: 0400 0000 0000 0000 0300 0000 0000 0000  ................
+00000040: 0200 0000 0200 0000 0000 0000 0300 0000  ................
+00000050: 0000 0000 0100 0000 0000 0000 0200 0000  ................
+00000060: 0000 0000 0000 0000                      ........
+```
+
+| Offset | Hex bytes (LE) | Field | Decoded value |
+| ---: | --- | --- | --- |
+| `0..4` | `32 4c 41 57` | `magic` | `0x57414C32` (`"WAL2"` stored LE -> raw ASCII `"2LAW"`) |
+| `4..8` | `7a 95 56 0f` | `crc32c` | `0x0f56957a` (verified CRC32C over bytes `8..104`) |
+| `8..16` | `1d 00 00 00 00 00 00 00` | `lsn` | `Lsn(29)` |
+| `16..24` | `00 00 00 00 00 00 00 00` | `txn_id` | `TxnId(0)` (`TxnId::NONE`) |
+| `24` | `12` | `record_type` | `18` (`WalRecordType::Checkpoint`) |
+| `25..28` | `00 00 00` | `reserved` | `0` |
+| `28..32` | `48 00 00 00` | `payload_len` | `72` (`0x48`) |
+| `32..40` | `1d 00 00 00 00 00 00 00` | `checkpoint_lsn` | `Lsn(29)` |
+| `40..48` | `03 00 00 00 00 00 00 00` | `next_txn_id` | `TxnId(3)` |
+| `48..56` | `04 00 00 00 00 00 00 00` | `next_commit_ts` | `4` |
+| `56..64` | `03 00 00 00 00 00 00 00` | `cdc_flushed_commit_ts` | `3` |
+| `64..68` | `02 00 00 00` | `committed_count` | `2` |
+| `68..84` | `02 00 00 00 00 00 00 00 03 00 00 00 00 00 00 00` | `committed_txns[0]` | `(TxnId(2), commit_ts = 3)` |
+| `84..100` | `01 00 00 00 00 00 00 00 02 00 00 00 00 00 00 00` | `committed_txns[1]` | `(TxnId(1), commit_ts = 2)` |
+| `100..104` | `00 00 00 00` | `aborted_count` | `0` |
 
 ---
 
 ## 8. Logical Z-Set CDC Log (`<db_dir>/cdc/`)
 
-Persisted in `<db_dir>/cdc/` as append-only CRC32C-checksummed `.clog` segment files (`seg_0000000000000001.clog`, ...) plus an atomically replaced `manifest.current`.
+Persisted in `<db_dir>/cdc/` as append-only CRC32C-checksummed `.clog` segment files
+(`seg_0000000000000001.clog`, ...) plus an atomically replaced `manifest.current`. Implemented in
+[`cdc/segment.rs`](../src/cdc/segment.rs), [`cdc/codec.rs`](../src/cdc/codec.rs),
+[`cdc/manifest.rs`](../src/cdc/manifest.rs), and [`cdc/log.rs`](../src/cdc/log.rs).
 
 ### 8.1 Segment File (`.clog`)
-- **Header (32 B):** `magic ("FDBC")`, `version = 1u32`, `seg_id: u64`, `first_commit_ts: u64`, `reserved: u32`, `header_crc32c: u32`.
-- **Frames (28 B header + payload):** `frame_magic ("CFRM")`, `crc32c: u32` (over `commit_ts || txn_id || payload_len || payload`), `commit_ts: u64`, `txn_id: u64`, `payload_len: u32`, followed by `[entry_count: u32, CdcEntry...]` where each `ZSetDelta` carries a self-describing `ColumnarBlock` (see below).
-- **Sealed Trailer (written on segment rotation):** Sparse timestamp index (`magic "CIDX"`, `entry_count: u32`, `[(commit_ts: u64, file_offset: u64)]`) + 36 B footer (`index_offset`, `min_commit_ts`, `max_commit_ts`, `frame_count`, `magic "FDBC"`, `footer_crc32c`).
+
+- **Header (32 B):** `magic ("FDBC")`, `version = 1u32`, `seg_id: u64`, `first_commit_ts: u64`, `reserved: u32`, `header_crc32c: u32` (CRC32C over `[0..28]`, including `magic`).
+- **Frames (28 B header + payload):** `frame_magic ("CFRM")`, `crc32c: u32` (over `[8..28 + payload_len]`, i.e., `commit_ts || txn_id || payload_len || payload`), `commit_ts: u64`, `txn_id: u64`, `payload_len: u32`, followed by `[entry_count: u32, CdcEntry...]`:
+  - `CdcEntry::ZSetDelta`: `entry_tag = 1u8`, `table_id: u32`, `schema_version: u32`, followed by one self-describing `ColumnarBlock` (see below).
+  - `CdcEntry::Ddl`: `entry_tag = 2u8`, `ddl_tag: u8` (`1 = CreateTable` -> `table_id: u32`, `TableSchema`; `2 = AddColumn` -> `table_id: u32`, `schema_version: u32`, `ColumnDef`; `3 = DropTable` -> `table_id: u32`).
+- **Sealed Trailer (written on segment rotation):**
+  - Sparse timestamp index at `index_offset` (not checksummed): `magic ("CIDX")`, `entry_count: u32`, `[(commit_ts: u64, file_offset: u64); entry_count]`.
+  - Footer (36 B at EOF − 36): `index_offset: u64`, `min_commit_ts: u64`, `max_commit_ts: u64`, `frame_count: u32`, `magic ("FDBC")`, `footer_crc32c: u32` (CRC32C over `[0..32]`, including `magic`).
 
 #### `ColumnarBlock` (24 B header + payload)
 
-The shared self-describing columnar encoding, reused by the Phase 4B-5 spill `.run` and
-`ColumnarSpine` `.spine` files:
+The shared self-describing columnar encoding (`append_keyed_exec_batch` / `decode_exec_batch_inner`
+in [`cdc/codec.rs`](../src/cdc/codec.rs)), reused by the Phase 4B-5 spill `.run` and `ColumnarSpine`
+`.spine` files:
 
 | Range | Field |
 | :-- | :-- |
@@ -281,8 +522,8 @@ The shared self-describing columnar encoding, reused by the Phase 4B-5 spill `.r
 | `[8..12]` | `col_count: u32` |
 | `[12..16]` | `flags: u32` — bit 0 `HAS_WEIGHTS`, bit 1 `HAS_KEYS` (present in sorted `.run`/`.spine` blocks; rejected by keyless CDC decoders) |
 | `[16..20]` | `payload_len: u32` |
-| `[20..24]` | `crc32c: u32` — **over `[4..20] || payload`** |
-| `[24..]` | payload: `DataType` tags, `nullable`/`has_nulls` bitsets, optional packed encoded keys (`[u32; row_count + 1]` offsets + key bytes iff `HAS_KEYS`), Arrow validity bitmaps, column arrays, then `i64` Z-set weights if `HAS_WEIGHTS` |
+| `[20..24]` | `crc32c: u32` — **over `[4..20] \|\| payload`** |
+| `[24..]` | payload: `col_types: [DataType u8; col_count]`, `nullable_bits: [u8; ceil(col_count / 8)]`, `has_nulls_bits: [u8; ceil(col_count / 8)]`, optional packed encoded keys (`[u32; row_count + 1]` offsets + key bytes iff `HAS_KEYS`), then per-column `(optional Arrow validity bitmap [u8; ceil(row_count / 8)] if has_nulls_bits[col], column data)`, then `[i64; row_count]` Z-set weights if `HAS_WEIGHTS` |
 
 `payload_len` is part of the header because the decoder is a cursor over a buffer holding
 several consecutive entries and must know where each block ends.
@@ -297,6 +538,42 @@ or `.spine` file has no outer checksum of its own.
 > `ColumnarBlock` encoding, and therefore the `.clog` format. Blocks written by earlier builds
 > fail the checksum. Phase 4A is pre-release and the `FILE_MAGIC`/`WAL_MAGIC` bump already
 > invalidates such databases, so there is no migration: recreate the directory.
+
+#### Annotated Hex Dump: CDC Frame + `ColumnarBlock` Header (`cdc/seg_0000000000000001.clog`, offset `0x0088..0x00d0`)
+
+Captured with `xxd -s 0x88 -l 72 cdc/seg_0000000000000001.clog` from the reference database
+(Frame 1: `commit_ts = 2`, `txn_id = 1`, 4-row `INSERT` into `items`, with `NULL` in `note` on row
+3). The 24-byte `ColumnarBlock` header begins at file offset `0x00b1` (`"FDBB"`):
+
+```text
+00000088: 4346 524d ce35 ea2a 0200 0000 0000 0000  CFRM.5.*........
+00000098: 0100 0000 0000 0000 d800 0000 0100 0000  ................
+000000a8: 0101 0000 0001 0000 0046 4442 4204 0000  .........FDBB...
+000000b8: 0004 0000 0001 0000 00b3 0000 0027 9537  .............'.7
+000000c8: 6602 0802 080c 0801                      f.......
+```
+
+| File offset | Block offset | Hex bytes (LE) | Field | Decoded value |
+| ---: | ---: | --- | --- | --- |
+| `0x0088..0x008c` | — | `43 46 52 4d` | `frame_magic` | `"CFRM"` |
+| `0x008c..0x0090` | — | `ce 35 ea 2a` | `frame_crc32c` | `0x2aea35ce` (verified CRC32C over `0x0090..0x017c`) |
+| `0x0090..0x0098` | — | `02 00 00 00 00 00 00 00` | `commit_ts` | `2` |
+| `0x0098..0x00a0` | — | `01 00 00 00 00 00 00 00` | `txn_id` | `TxnId(1)` |
+| `0x00a0..0x00a4` | — | `d8 00 00 00` | `payload_len` | `216` (`0xd8`; frame ends at `0x017c`) |
+| `0x00a4..0x00a8` | — | `01 00 00 00` | `entry_count` | `1` |
+| `0x00a8` | — | `01` | `entry_tag` | `1` (`CdcEntry::ZSetDelta`) |
+| `0x00a9..0x00ad` | — | `01 00 00 00` | `table_id` | `TableId(1)` (`items`) |
+| `0x00ad..0x00b1` | — | `01 00 00 00` | `schema_version` | `1` |
+| `0x00b1..0x00b5` | `0..4` | `46 44 42 42` | `ColumnarBlock::magic` | `"FDBB"` |
+| `0x00b5..0x00b9` | `4..8` | `04 00 00 00` | `row_count` | `4` |
+| `0x00b9..0x00bd` | `8..12` | `04 00 00 00` | `col_count` | `4` |
+| `0x00bd..0x00c1` | `12..16` | `01 00 00 00` | `flags` | `0x00000001` (`FLAG_HAS_WEIGHTS`) |
+| `0x00c1..0x00c5` | `16..20` | `b3 00 00 00` | `payload_len` | `179` (`0xb3`; block ends at `0x017c`) |
+| `0x00c5..0x00c9` | `20..24` | `27 95 37 66` | `crc32c` | `0x66379527` (verified CRC32C over `[4..20] \|\| [24..203]`) |
+| `0x00c9..0x00cd` | `24..28` | `02 08 02 08` | `col_types` | `[Int32(2), VarChar(8), Int32(2), VarChar(8)]` |
+| `0x00cd` | `28` | `0c` | `nullable_bits` | `0b0000_1100` (columns 2 `price` and 3 `note` nullable) |
+| `0x00ce` | `29` | `08` | `has_nulls_bits` | `0b0000_1000` (column 3 `note` carries a validity bitmap) |
+| `0x00cf` | `30` | `01` | start of `col[0]` data | First byte of `id[0] = Int32(1)` (`01 00 00 00`) |
 
 ### 8.2 Manifest (`cdc/manifest.current`)
 
@@ -362,14 +639,16 @@ Each **`CdcSlot`** is variable-length:
 
 ## 8.5 Columnar Run Files (`.run` / `.spine`, `"FDBR"` Format v1)
 
-Ephemeral OLAP spills use Format v1. Phase 5 DBSP `ColumnarSpine` runs (`.spine`) are intended
-to share the run layout with the descriptor protection described below.
+Implemented in [`exec/spill/run_file.rs`](../src/exec/spill/run_file.rs) and
+[`exec/spill/manager.rs`](../src/exec/spill/manager.rs). Ephemeral OLAP spills use Format v1.
+Phase 5 DBSP `ColumnarSpine` runs (`.spine`) are intended to share the run layout with the
+descriptor protection described below.
 
 An OLAP spill is named `q_<query_id>_<seq>.run`. By default it lives under
 `<db_dir>/tmp_spill`. With `exec.spill_dir` configured, the database uses a child named
-`fdb-spill-<hash>` under that root, derived from the canonical database path. The namespace
-is created on first spill. On Unix, new namespace directories use mode `0700` and new runs
-and lock files use mode `0600`, subject to the process umask.
+`fdb-spill-<hash>` (16-hex-digit FNV-1a hash of the canonical database path) under that root. The
+namespace is created on first spill. On Unix, new namespace directories use mode `0700` and new
+runs and lock files use mode `0600`, subject to the process umask.
 
 The `.fdb-spill.lock` file provides exclusive namespace ownership for the spill manager and
 its live file handles. Open sweeps orphaned runs only after acquiring that lock. The last
@@ -377,6 +656,15 @@ file handle unlinks its run, and spill files are written without `fsync`. The fi
 support advisory locking, and the namespace needs a trusted parent path. A database move
 can leave the previous namespace behind. Legacy runs stored directly in a shared root need
 separate cleanup after the older processes have closed.
+
+```mermaid
+flowchart LR
+    FH["File Header\n(64 B, CRC over 4..60)"] --> SD["Schema & Sort Descriptor\n(at 64, len schema_len,\nUNCHECKSUMMED in v1)"]
+    SD --> BLKS["Data Blocks 0..M-1\n(ColumnarBlock FDBB,\nper-block CRC)"]
+    BLKS --> IDX["Sparse Block Index\n(at index_offset,\ntrailing index_crc32c)"]
+    IDX --> BLM["Optional Bloom Filter\n(at bloom_offset,\ntrailing bloom_crc32c)"]
+    BLM --> FT["File Footer\n(16 B at EOF-16,\nCRC over 0..12)"]
+```
 
 - **File Header (64 B):** `magic ("FDBR")`, `version = 1u32`, `flags: u32` (`bit 0 = SORTED`, `bit 1 = HAS_WEIGHTS`, `bit 2 = HAS_BLOOM`), `block_count: u32`, `row_count: u64`, `index_offset: u64`, `bloom_offset: u64` (`0` if absent), `schema_offset: u64` (`64`), `schema_len: u32`, `reserved: [u8; 8]` (zero), `header_crc32c: u32` (CRC32C over `[4..60]`).
 - **Schema & Sort Descriptor (at byte 64):** `col_count: u32`, per-column `(data_type: u8, nullable: u8, name_len: u32, name_utf8)`, `sort_key_count: u32`, per-key `flags: u8` (`bit 0 = asc`, `bit 1 = nulls_first`).
@@ -398,20 +686,27 @@ that covers the full descriptor with a checksum and verifies it before using the
 
 ## 9. Format versions and compatibility
 
-`format_version` in the MetaPage is checked for **exact equality** (`1`) on every open, in both directions. There is **no in-place migration and no downgrade**, and a checkpoint does **not** convert a database between versions.
+`format_version` in the MetaPage (offset `40..44`) is checked for **exact equality** (`1`) on every
+open, in both directions (`MetaPageData::read_from` in [`page/meta.rs`](../src/page/meta.rs)).
+There is **no in-place migration and no downgrade**, and a checkpoint does **not** convert a
+database between versions.
 
 | Version | Scope |
 |--------:|-------|
 | 1 | Clean-slate Format v1: relational Arrow-native PAX leaves (no per-slot `weights[]`), secondary B+ trees with IEEE-754 `total_cmp` float keys, `CatalogData` tables + indexes + views, WAL records `1..=18` with `LogicalDeltaChunk` and `LogicalDdl`, and the `<db_dir>/cdc/` Z-set CDC log. |
 
-Opening a database whose version differs from `1` fails immediately with
-`Error::UnsupportedFormatVersion { found, expected }` without modifying on-disk files. The same
-check applies to the CatalogPage's `schema_version`.
+Opening a database whose `MetaPage::format_version` differs from `1` fails immediately with
+`Error::UnsupportedFormatVersion { found, expected }` without modifying `data.pax` or `wal.log`
+(`recover()` in [`wal/recovery.rs`](../src/wal/recovery.rs) checks `MetaPage` identity and version
+*before* reading or truncating `wal.log`). `CatalogData::read_from` also enforces exact equality of
+`CatalogPage`'s `PageHeader::schema_version` against `FORMAT_VERSION` (`1`) when loading the
+catalog page; `CdcManifest::decode` and `.clog` segment header decoding similarly reject any
+version other than `1` with `Error::UnsupportedFormatVersion`.
 
 Because `format_version` numbers have been reused across mutually incompatible layouts, file
 identity -- not the version number -- is what separates this format from its predecessors. The
 historical MetaPage magic `"PAXDB001"` is rejected with
 `Error::UnsupportedFileFormat { found, expected }` instead of being reinterpreted, and the
 historical WAL frame magic `"WAL1"` no longer decodes. There is no migration path: the data must
-be exported with a build that reads that format. The identity rejection happens before recovery
-reads or truncates `wal.log`, so a failed open leaves both files byte-identical.
+be exported with a build that reads that format. Because `MetaPage` identity rejection happens
+before recovery reads or truncates `wal.log`, a failed open leaves both files byte-identical.
