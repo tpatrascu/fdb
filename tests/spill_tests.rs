@@ -15,13 +15,14 @@
 //!   after completion, early `LIMIT` stop, cancellation, runtime errors, and dropped `SqlBatchStream`,
 //!   plus crash-orphan sweep on `Database::open()`.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use fdb::{
-    CancelToken, ColumnDef, DataType, Database, DbConfig, Error, ExecutionConfig, SqlResult,
-    SqlSession, Value,
+    AtomicExecutionStats, CancelToken, ColumnDef, DataType, Database, DbConfig, Error,
+    ExecutionConfig, SqlResult, SqlSession, Value,
 };
 
 fn unique_test_dir(tag: &str) -> PathBuf {
@@ -595,6 +596,72 @@ fn external_window_and_spilled_multi_consumer_cte_match_in_memory() {
     }
 }
 
+#[test]
+fn spill_query_id_is_stable_across_stream_build_and_probe() {
+    let dir = TestDir::new("stream_query_id");
+    let db = open_db(dir.path(), 512 * 1024, 1);
+    db.create_table(
+        "items",
+        vec![
+            ColumnDef::new("id", DataType::Int64, false),
+            ColumnDef::new("payload", DataType::VarChar, false),
+        ],
+    )
+    .unwrap();
+    let payload = "x".repeat(400);
+    let row_count = 2_048;
+    bulk_insert(
+        &db,
+        "items",
+        (0..row_count)
+            .map(|id| vec![Value::Int64(id), Value::VarChar(payload.clone())])
+            .collect(),
+    );
+
+    let active_runs = || -> BTreeSet<String> {
+        std::fs::read_dir(db.spill_manager().dir())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.starts_with("q_") && name.ends_with(".run"))
+            .collect()
+    };
+    let session = SqlSession::new(Arc::clone(&db));
+    let prepared = session
+        .prepare("SELECT a.payload, b.payload FROM items a INNER JOIN items b ON a.id = b.id")
+        .unwrap();
+    let mut query_ids = BTreeSet::new();
+
+    for _ in 0..2 {
+        let mut stream = session.execute_prepared_stream(&prepared, &[]).unwrap();
+        let build_runs = active_runs();
+        let query_id = build_runs
+            .first()
+            .expect("the eager hash build must spill")
+            .rsplit_once('_')
+            .unwrap()
+            .0;
+        assert!(query_ids.insert(query_id.to_owned()), "query ID was reused");
+
+        let mut joined_rows = 0;
+        let mut saw_probe_spill = false;
+        while let Some(batch) = stream.next_batch() {
+            joined_rows += batch.unwrap().num_rows();
+            let runs = active_runs();
+            saw_probe_spill |= runs.difference(&build_runs).next().is_some();
+            for name in runs {
+                assert_eq!(
+                    name.rsplit_once('_').unwrap().0,
+                    query_id,
+                    "spill file {name} has a different query ID than the build files"
+                );
+            }
+        }
+        assert!(saw_probe_spill, "the lazy hash probe must spill");
+        assert_eq!(joined_rows, row_count as usize);
+        assert_clean_resources(&db);
+    }
+}
+
 /// 6. 50+ MiB under `memory_limit_bytes = 2 MiB` stress test verifying bounded RAM and clean spill.
 #[test]
 fn fifty_mib_dataset_under_two_mib_memory_limit_sort_agg_and_join() {
@@ -772,4 +839,130 @@ fn spill_hygiene_early_drop_cancellation_orphan_sweep_and_memory_limit_error() {
     drop(r);
     assert_eq!(tiny_mgr.used_bytes(), 0);
     assert_eq!(mem.used_bytes(), 0);
+}
+
+#[test]
+fn configured_spill_namespaces_isolate_live_files_and_sweep_on_reopen() {
+    let dir = TestDir::new("shared_spill_root");
+    std::fs::create_dir(dir.path()).unwrap();
+    let spill_root = dir.path().canonicalize().unwrap().join("spill-root");
+    let first_db_dir = dir.path().join("first");
+    let config = DbConfig {
+        exec: ExecutionConfig {
+            spill_dir: Some(spill_root.clone()),
+            ..ExecutionConfig::default()
+        },
+        ..DbConfig::default()
+    };
+    let first = Database::open(&first_db_dir, config.clone()).unwrap();
+    let first_manager = Arc::clone(first.spill_manager());
+    let first_namespace = first_manager.dir().to_path_buf();
+    assert_eq!(first_namespace.parent(), Some(spill_root.as_path()));
+    assert!(!spill_root.exists());
+
+    let stats = AtomicExecutionStats::default();
+    let (first_run, file) = first_manager
+        .create_spill_file(first_manager.alloc_query_id(), &stats)
+        .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        assert_eq!(
+            std::fs::metadata(&first_namespace)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    drop(file);
+    let first_run_path = first_run.path().to_path_buf();
+    let root_file = spill_root.join("q_999_0.run");
+    std::fs::write(&root_file, b"legacy flat root file").unwrap();
+
+    let second = Database::open(dir.path().join("second"), config.clone()).unwrap();
+    let second_manager = second.spill_manager();
+    assert_ne!(second_manager.dir(), first_namespace.as_path());
+    assert!(!second_manager.dir().exists());
+    let (second_run, file) = second_manager
+        .create_spill_file(second_manager.alloc_query_id(), &stats)
+        .unwrap();
+    drop(file);
+    assert_eq!(first_run.path().file_name(), second_run.path().file_name());
+    assert!(first_run_path.is_file());
+    assert!(second_run.path().is_file());
+    assert!(root_file.is_file());
+
+    let orphan = first_namespace.join("q_999_0.run");
+    std::fs::write(&orphan, b"crash leftover").unwrap();
+    drop(first);
+    drop(first_run);
+    assert!(!first_run_path.exists());
+    assert!(matches!(
+        Database::open(&first_db_dir, config.clone()),
+        Err(Error::Io(err)) if err.kind() == std::io::ErrorKind::WouldBlock
+    ));
+
+    let (held_run, file) = first_manager
+        .create_spill_file(first_manager.alloc_query_id(), &stats)
+        .unwrap();
+    drop(file);
+    let held_run_path = held_run.path().to_path_buf();
+    drop(first_manager);
+    assert!(matches!(
+        fdb::exec::spill::sweep_orphan_spill_files(&first_namespace),
+        Err(Error::Io(err)) if err.kind() == std::io::ErrorKind::WouldBlock
+    ));
+    assert!(matches!(
+        Database::open(&first_db_dir, config.clone()),
+        Err(Error::Io(err)) if err.kind() == std::io::ErrorKind::WouldBlock
+    ));
+    assert!(held_run_path.is_file());
+    assert!(orphan.is_file());
+    drop(held_run);
+    assert!(!held_run_path.exists());
+
+    #[cfg(unix)]
+    let config = {
+        let link = dir.path().join("spill-root-link");
+        std::os::unix::fs::symlink(&spill_root, &link).unwrap();
+        let mut config = config;
+        config.exec.spill_dir = Some(link);
+        config
+    };
+    let reopened = Database::open(&first_db_dir, config).unwrap();
+    assert_eq!(reopened.spill_manager().dir(), first_namespace.as_path());
+    assert!(!orphan.exists());
+    assert!(second_run.path().is_file());
+    assert!(root_file.is_file());
+}
+
+#[cfg(unix)]
+#[test]
+fn default_spill_namespace_restricts_legacy_permissions_and_preserves_unrelated_entries() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TestDir::new("legacy_spill_namespace");
+    let namespace = dir.path().join("tmp_spill");
+    std::fs::create_dir_all(&namespace).unwrap();
+    std::fs::set_permissions(&namespace, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let orphan = namespace.join("q_3_9.run");
+    let unrelated_file = namespace.join("q_notes.run");
+    let unrelated_dir = namespace.join("q_3_10.run");
+    std::fs::write(&orphan, b"old spill").unwrap();
+    std::fs::write(&unrelated_file, b"notes").unwrap();
+    std::fs::create_dir(&unrelated_dir).unwrap();
+
+    let db = Database::open(dir.path(), DbConfig::default()).unwrap();
+    assert_eq!(db.spill_manager().dir(), namespace.canonicalize().unwrap());
+    assert_eq!(
+        std::fs::metadata(&namespace).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert!(!orphan.exists());
+    assert_eq!(std::fs::read(unrelated_file).unwrap(), b"notes");
+    assert!(unrelated_dir.is_dir());
 }

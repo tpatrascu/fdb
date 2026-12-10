@@ -18,7 +18,7 @@ query spills. Nothing else belongs in the directory:
 | `data.pax` | The paged heap: meta page, catalog page, PAX leaves, B+ tree internals, overflow pages, and secondary index pages. | [§1](#1-common-page-header-32-bytes-offset-032)–[§6](#6-secondary-index-b-tree-pages-pagetypeindexinternal--6-pagetypeindexleaf--7) |
 | `wal.log` | Write-ahead log; the source of truth for both page state and logical deltas. Truncated by checkpoints. | [§7](#7-write-ahead-log-wallog-framing) |
 | `cdc/` | Logical Z-set CDC log: `seg_*.clog` segments plus `manifest.current`. Present whenever `cdc.enabled` (the default). | [§8](#8-logical-z-set-cdc-log-db_dircdc) |
-| `tmp_spill/` | Ephemeral query spill files (`q_<query_id>_<seq>.run`), unlinked on drop and swept on open. Never needed for recovery; safe to delete while the database is closed. Relocatable via `exec.spill_dir`. | [§8.5](#85-columnar-run-files-run--spine-fdbr-format-v1) |
+| `tmp_spill/` | Default namespace for ephemeral query spill files and their advisory lock. `exec.spill_dir` selects a configured root instead. | [§8.5](#85-columnar-run-files-run--spine-fdbr-format-v1) |
 
 Only `data.pax`, `wal.log` and `cdc/` carry durable state. See
 [`docs/CDC.md`](CDC.md) for how `wal.log` and `cdc/` stay mutually consistent.
@@ -362,7 +362,20 @@ Each **`CdcSlot`** is variable-length:
 
 ## 8.5 Columnar Run Files (`.run` / `.spine`, `"FDBR"` Format v1)
 
-Shared by ephemeral OLAP spills (`<db_dir>/tmp_spill/q_<query_id>_<seq>.run`, unlinked on drop and swept on `Database::open()`) and durable Phase 5 DBSP `ColumnarSpine` runs (`.spine`):
+Ephemeral OLAP spills and durable Phase 5 DBSP `ColumnarSpine` runs (`.spine`) use the same format.
+
+An OLAP spill is named `q_<query_id>_<seq>.run`. By default it lives under
+`<db_dir>/tmp_spill`. With `exec.spill_dir` configured, the database uses a child named
+`fdb-spill-<hash>` under that root, derived from the canonical database path. The namespace
+is created on first spill. On Unix, new namespace directories use mode `0700` and new runs
+and lock files use mode `0600`, subject to the process umask.
+
+The `.fdb-spill.lock` file provides exclusive namespace ownership for the spill manager and
+its live file handles. Open sweeps orphaned runs only after acquiring that lock. The last
+file handle unlinks its run, and spill files are written without `fsync`. The filesystem must
+support advisory locking, and the namespace needs a trusted parent path. A database move
+can leave the previous namespace behind. Legacy runs stored directly in a shared root need
+separate cleanup after the older processes have closed.
 
 - **File Header (64 B):** `magic ("FDBR")`, `version = 1u32`, `flags: u32` (`bit 0 = SORTED`, `bit 1 = HAS_WEIGHTS`, `bit 2 = HAS_BLOOM`), `block_count: u32`, `row_count: u64`, `index_offset: u64`, `bloom_offset: u64` (`0` if absent), `schema_offset: u64` (`64`), `schema_len: u32`, `reserved: [u8; 8]` (zero), `header_crc32c: u32` (CRC32C over `[4..60]`).
 - **Schema & Sort Descriptor (at byte 64):** `col_count: u32`, per-column `(data_type: u8, nullable: u8, name_len: u32, name_utf8)`, `sort_key_count: u32`, per-key `flags: u8` (`bit 0 = asc`, `bit 1 = nulls_first`).

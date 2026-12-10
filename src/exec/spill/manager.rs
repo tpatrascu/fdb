@@ -1,17 +1,25 @@
 //! Ephemeral OLAP spill file manager (`SpillManager`) and RAII unlink-on-drop `SpillFile`.
 //!
-//! Temporary spill files live at `<db_dir>/tmp_spill/q_<query_id>_<seq>.run` (or in
-//! `ExecutionConfig::spill_dir` when configured). Because OLAP spill files are ephemeral,
-//! they are never `fsync`ed, unlink automatically when their last `Arc<SpillFile>` drops,
-//! and any orphans left by a hard crash are swept on `Database::open()`.
+//! Temporary spill files live in `<db_dir>/tmp_spill` or a database-specific child of
+//! `ExecutionConfig::spill_dir`. Their namespace is locked until the last manager or file
+//! handle drops. Spill files are never `fsync`ed, unlink on drop, and are swept on reopen.
 
-use std::fs::{File, OpenOptions};
+use std::fs::{self, DirBuilder, File, Metadata, OpenOptions};
+use std::io::{self, ErrorKind};
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+#[cfg(windows)]
+use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex};
 
 use crate::error::Result;
 use crate::exec::AtomicExecutionStats;
+
+const LOCK_NAME: &str = ".fdb-spill.lock";
 
 /// RAII handle for one ephemeral spill file on disk.
 ///
@@ -21,7 +29,7 @@ use crate::exec::AtomicExecutionStats;
 #[derive(Debug)]
 pub struct SpillFile {
     path: PathBuf,
-    active_files: Arc<AtomicUsize>,
+    directory: Arc<SpillDirectory>,
 }
 
 impl SpillFile {
@@ -33,70 +41,148 @@ impl SpillFile {
 
 impl Drop for SpillFile {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-        self.active_files.fetch_sub(1, Ordering::Relaxed);
+        let _ = fs::remove_file(&self.path);
+        self.directory.active_files.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+#[derive(Debug)]
+struct SpillDirectory {
+    path: PathBuf,
+    configured_root: Option<PathBuf>,
+    sweep_orphans: bool,
+    repair_legacy_permissions: bool,
+    lock: Mutex<Option<File>>,
+    active_files: AtomicUsize,
+    #[cfg(test)]
+    ephemeral: bool,
+}
+
+impl SpillDirectory {
+    fn new(path: PathBuf, sweep_orphans: bool) -> Self {
+        Self {
+            path,
+            configured_root: None,
+            sweep_orphans,
+            repair_legacy_permissions: false,
+            lock: Mutex::new(None),
+            active_files: AtomicUsize::new(0),
+            #[cfg(test)]
+            ephemeral: false,
+        }
+    }
+
+    fn acquire(&self, create: bool) -> io::Result<()> {
+        let mut lock = self.lock.lock().expect("spill directory mutex poisoned");
+        if lock.is_some() {
+            return Ok(());
+        }
+        if let Some(root) = &self.configured_root {
+            directory_metadata(root)?;
+        }
+        let metadata = match directory_metadata(&self.path)? {
+            Some(metadata) => metadata,
+            None if create => {
+                let mut builder = DirBuilder::new();
+                builder.recursive(true);
+                #[cfg(unix)]
+                builder.mode(0o700);
+                builder.create(&self.path)?;
+                directory_metadata(&self.path)?.ok_or(ErrorKind::NotFound)?
+            }
+            None => return Ok(()),
+        };
+        if self.repair_legacy_permissions {
+            restrict_directory_permissions(&self.path, &metadata)?;
+        }
+        let file = lock_directory(&self.path)?;
+        if self.sweep_orphans {
+            sweep_locked_directory(&self.path)?;
+        }
+        *lock = Some(file);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+impl Drop for SpillDirectory {
+    fn drop(&mut self) {
+        if self.ephemeral && self.lock.get_mut().is_ok_and(|lock| lock.take().is_some()) {
+            let _ = fs::remove_file(self.path.join(LOCK_NAME));
+            let _ = fs::remove_dir(&self.path);
+        }
     }
 }
 
 /// Manages ephemeral spill file creation, unique naming, telemetry, and crash-orphan cleanup.
 #[derive(Debug)]
 pub struct SpillManager {
-    dir: PathBuf,
-    dir_ready: OnceLock<()>,
+    directory: Arc<SpillDirectory>,
     next_query_id: AtomicU64,
     next_file_seq: AtomicU64,
-    active_files: Arc<AtomicUsize>,
     total_files_created: AtomicU64,
     total_bytes_spilled: AtomicU64,
-    /// When `true`, removes `self.dir` on drop (used only by test-only ephemeral managers).
-    ephemeral_dir: bool,
 }
 
 impl SpillManager {
     /// Open a spill manager rooted at `dir`.
     ///
-    /// When `sweep_orphans` is `true` and `dir` already exists, removes any stale `q_*.run`
-    /// files left behind by a prior crash while leaving unrelated files untouched.
+    /// With `sweep_orphans`, lock an existing directory and remove regular files named
+    /// `q_<query_id>_<seq>.run`. A missing directory is created and locked on first use.
+    /// Use a directory whose ancestors can be trusted to keep its path in place.
+    /// Lock contention returns an I/O error with kind `WouldBlock`.
     pub fn open(dir: PathBuf, sweep_orphans: bool) -> Result<Self> {
-        if sweep_orphans && dir.exists() {
-            sweep_orphan_spill_files(&dir)?;
+        Self::open_namespace(SpillDirectory::new(absolute_path(&dir)?, sweep_orphans))
+    }
+
+    pub(crate) fn open_for_database(db_dir: &Path, configured_root: Option<&Path>) -> Result<Self> {
+        let db_dir = db_dir.canonicalize()?;
+        let (dir, root) = if let Some(root) = configured_root {
+            let root = resolve_spill_root(root)?;
+            (root.join(namespace_name(&db_dir)), Some(root))
+        } else {
+            (db_dir.join("tmp_spill"), None)
+        };
+        let mut directory = SpillDirectory::new(dir, true);
+        directory.configured_root = root;
+        directory.repair_legacy_permissions = true;
+        Self::open_namespace(directory)
+    }
+
+    fn open_namespace(directory: SpillDirectory) -> Result<Self> {
+        if directory.sweep_orphans {
+            directory.acquire(false)?;
         }
-        Ok(Self {
-            dir,
-            dir_ready: OnceLock::new(),
+        Ok(Self::new(directory))
+    }
+
+    fn new(directory: SpillDirectory) -> Self {
+        Self {
+            directory: Arc::new(directory),
             next_query_id: AtomicU64::new(1),
             next_file_seq: AtomicU64::new(1),
-            active_files: Arc::new(AtomicUsize::new(0)),
             total_files_created: AtomicU64::new(0),
             total_bytes_spilled: AtomicU64::new(0),
-            ephemeral_dir: false,
-        })
+        }
     }
 
     /// Create a lazy ephemeral spill manager rooted in a unique temp directory (for unit tests
     /// running without a `Database` handle). The directory is only created if a spill occurs,
-    /// and removed on drop.
+    /// and removed when the last manager or spill file handle drops.
     #[cfg(test)]
     pub(crate) fn ephemeral() -> Self {
         static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
         let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
         let dir =
             std::env::temp_dir().join(format!("fdb_test_spill_{}_{}", std::process::id(), seq));
-        Self {
-            dir,
-            dir_ready: OnceLock::new(),
-            next_query_id: AtomicU64::new(1),
-            next_file_seq: AtomicU64::new(1),
-            active_files: Arc::new(AtomicUsize::new(0)),
-            total_files_created: AtomicU64::new(0),
-            total_bytes_spilled: AtomicU64::new(0),
-            ephemeral_dir: true,
-        }
+        let mut directory = SpillDirectory::new(dir, false);
+        directory.ephemeral = true;
+        Self::new(directory)
     }
 
     #[inline]
     pub fn dir(&self) -> &Path {
-        &self.dir
+        &self.directory.path
     }
 
     #[inline]
@@ -107,7 +193,7 @@ impl SpillManager {
     /// Number of currently live (un-dropped) spill files created by this manager.
     #[inline]
     pub fn active_file_count(&self) -> usize {
-        self.active_files.load(Ordering::Relaxed)
+        self.directory.active_files.load(Ordering::Relaxed)
     }
 
     #[inline]
@@ -120,34 +206,22 @@ impl SpillManager {
         self.total_bytes_spilled.load(Ordering::Relaxed)
     }
 
-    fn ensure_dir(&self) -> Result<()> {
-        if self.dir_ready.get().is_none() {
-            std::fs::create_dir_all(&self.dir)?;
-            let _ = self.dir_ready.set(());
-        }
-        Ok(())
-    }
-
     /// Create a new unique spill file `<dir>/q_<query_id>_<seq>.run` opened read+write.
     pub fn create_spill_file(
         &self,
         query_id: u64,
         stats: &AtomicExecutionStats,
     ) -> Result<(Arc<SpillFile>, File)> {
-        self.ensure_dir()?;
+        self.directory.acquire(true)?;
         let seq = self.next_file_seq.fetch_add(1, Ordering::Relaxed);
-        let path = self.dir.join(format!("q_{query_id}_{seq}.run"));
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(&path)?;
-        self.active_files.fetch_add(1, Ordering::Relaxed);
+        let path = self.dir().join(format!("q_{query_id}_{seq}.run"));
+        let file = private_file_options().create_new(true).open(&path)?;
+        self.directory.active_files.fetch_add(1, Ordering::Relaxed);
         self.total_files_created.fetch_add(1, Ordering::Relaxed);
         stats.inc_spill_files_created();
         let handle = Arc::new(SpillFile {
             path,
-            active_files: Arc::clone(&self.active_files),
+            directory: Arc::clone(&self.directory),
         });
         Ok((handle, file))
     }
@@ -162,40 +236,156 @@ impl SpillManager {
     }
 }
 
-impl Drop for SpillManager {
-    fn drop(&mut self) {
-        if self.ephemeral_dir && self.dir.exists() {
-            let _ = std::fs::remove_dir_all(&self.dir);
+fn absolute_path(path: &Path) -> io::Result<PathBuf> {
+    // Drop trailing separators so symlink_metadata can inspect the final leaf itself.
+    Ok(std::path::absolute(path)?.components().collect())
+}
+
+fn resolve_spill_root(root: &Path) -> io::Result<PathBuf> {
+    let root = absolute_path(root)?;
+    // Resolve existing ancestors too, so lazily creating the root does not change its
+    // spelling on the next open, including when a configured ancestor is a symlink.
+    for ancestor in root.ancestors() {
+        match ancestor.canonicalize() {
+            Ok(path) if ancestor == root => return Ok(path),
+            Ok(path) => return Ok(path.join(root.strip_prefix(ancestor).unwrap())),
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
         }
+    }
+    Err(ErrorKind::NotFound.into())
+}
+
+fn namespace_name(db_dir: &Path) -> String {
+    let path = db_dir.as_os_str();
+    #[cfg(unix)]
+    let bytes = path.as_bytes().iter().copied();
+    #[cfg(windows)]
+    let bytes = path.encode_wide().flat_map(u16::to_le_bytes);
+    #[cfg(not(any(unix, windows)))]
+    let bytes = path.as_encoded_bytes().iter().copied();
+    // FNV-1a gives the canonical path a fixed-size name across restarts. The namespace
+    // lock also serializes use if two paths hash to the same name.
+    let key = bytes.fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    });
+    format!("fdb-spill-{key:016x}")
+}
+
+fn directory_metadata(dir: &Path) -> io::Result<Option<Metadata>> {
+    match fs::symlink_metadata(dir) {
+        Ok(metadata) if metadata.is_dir() => Ok(Some(metadata)),
+        Ok(_) => Err(io::Error::new(
+            ErrorKind::NotADirectory,
+            format!("spill directory '{}' must be a directory", dir.display()),
+        )),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
     }
 }
 
-/// Remove orphaned `q_*.run` files left behind in `dir` by a previous process crash.
-pub fn sweep_orphan_spill_files(dir: &Path) -> Result<usize> {
-    let mut removed = 0usize;
-    let entries = match std::fs::read_dir(dir) {
-        Ok(it) => it,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-        Err(e) => return Err(e.into()),
-    };
-    for entry in entries {
-        let entry = entry?;
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if name.starts_with("q_") && name.ends_with(".run") {
-            match std::fs::remove_file(&path) {
-                Ok(()) => removed += 1,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e.into()),
-            }
+fn private_file_options() -> OpenOptions {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    options
+}
+
+fn restrict_directory_permissions(dir: &Path, metadata: &Metadata) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        let mode = metadata.mode() & 0o7777;
+        let owner_mode = mode & 0o700;
+        if mode != owner_mode {
+            let directory = File::open(dir)?;
+            verify_file_identity(dir, metadata, &directory)?;
+            directory.set_permissions(fs::Permissions::from_mode(owner_mode))?;
         }
     }
+    #[cfg(not(unix))]
+    let _ = (dir, metadata);
+    Ok(())
+}
+
+fn lock_directory(dir: &Path) -> io::Result<File> {
+    let path = dir.join(LOCK_NAME);
+    let options = private_file_options();
+    let file = match options.clone().create_new(true).open(&path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+            // Check the existing leaf before opening it without truncation.
+            let metadata = fs::symlink_metadata(&path)?;
+            if !metadata.is_file() {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidInput,
+                    format!("spill lock '{}' must be a regular file", path.display()),
+                ));
+            }
+            let file = options.open(&path)?;
+            #[cfg(unix)]
+            verify_file_identity(&path, &metadata, &file)?;
+            file
+        }
+        Err(err) => return Err(err),
+    };
+    file.try_lock()?;
+    Ok(file)
+}
+
+#[cfg(unix)]
+fn verify_file_identity(path: &Path, expected: &Metadata, file: &File) -> io::Result<()> {
+    let actual = file.metadata()?;
+    if (expected.dev(), expected.ino()) != (actual.dev(), actual.ino()) {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            format!("spill path '{}' changed during open", path.display()),
+        ));
+    }
+    Ok(())
+}
+
+/// Remove orphaned regular `q_<query_id>_<seq>.run` files from `dir`.
+///
+/// An existing directory is locked during cleanup. If a spill manager or file handle
+/// owns the lock, returns an I/O error with kind `WouldBlock`.
+pub fn sweep_orphan_spill_files(dir: &Path) -> Result<usize> {
+    let dir = absolute_path(dir)?;
+    if directory_metadata(&dir)?.is_none() {
+        return Ok(0);
+    }
+    let _lock = lock_directory(&dir)?;
+    Ok(sweep_locked_directory(&dir)?)
+}
+
+fn sweep_locked_directory(dir: &Path) -> io::Result<usize> {
+    let mut removed = 0usize;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if !name.to_str().is_some_and(is_spill_file_name) || !entry.file_type()?.is_file() {
+            continue;
+        }
+        match fs::remove_file(entry.path()) {
+            Ok(()) => removed += 1,
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        };
+    }
     Ok(removed)
+}
+
+fn is_spill_file_name(name: &str) -> bool {
+    name.strip_prefix("q_")
+        .and_then(|name| name.strip_suffix(".run"))
+        .and_then(|name| name.split_once('_'))
+        .is_some_and(|(query, seq)| [query, seq].into_iter().all(is_spill_number))
+}
+
+fn is_spill_number(number: &str) -> bool {
+    (number == "0" || !number.starts_with('0'))
+        && number.bytes().all(|byte| byte.is_ascii_digit())
+        && number.parse::<u64>().is_ok()
 }
 
 #[cfg(test)]
@@ -235,6 +425,7 @@ mod tests {
         assert!(!created_path.exists(), "SpillFile must unlink on drop");
         assert_eq!(mgr.active_file_count(), 0);
 
+        drop(mgr);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

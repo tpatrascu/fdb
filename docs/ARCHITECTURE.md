@@ -360,9 +360,10 @@ flushes its buffered state to disk, releases its reservation, and retries:
   fallback for skewed keys, emitting incrementally at one-partition memory cost.
 - `CteSpoolSink` backs a sealed spool with memory, spilled runs, or a lazy sorted merge.
 
-Spill files live in `<db_dir>/tmp_spill/` (or `ExecutionConfig::spill_dir`), are written without
-`fsync`, unlink themselves when their last reader drops, and any orphans from a crash are swept
-on the next `Database::open`. The `.run` format — a checksummed header, schema and sort
+Spill files live in `<db_dir>/tmp_spill/` by default or in a database-specific child of
+`ExecutionConfig::spill_dir`. The namespace lock protects live spills and scopes orphan cleanup
+on `Database::open`. Files are written without `fsync` and unlinked when their last file handle
+drops. The `.run` format — a checksummed header, schema and sort
 descriptor, `ColumnarBlock` data blocks, a sparse block index with per-block min/max keys, and an
 optional blocked Bloom filter — is specified in
 [`STORAGE_FORMAT.md` §8.5](STORAGE_FORMAT.md#85-columnar-run-files-run--spine-fdbr-format-v1) and

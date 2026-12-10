@@ -144,6 +144,22 @@ impl EncodedKeys {
         self.len() == 0
     }
 
+    fn validate_for_rows(&self, row_count: usize) -> Result<()> {
+        if row_count.checked_add(1) != Some(self.offsets.len()) {
+            return Err(Error::InvalidSchema(format!(
+                "EncodedKeys offset count {} must be one more than row count {row_count}",
+                self.offsets.len()
+            )));
+        }
+        validate_offsets(&self.offsets)?;
+        if self.offsets.last().copied() != u32::try_from(self.bytes.len()).ok() {
+            return Err(Error::InvalidSchema(
+                "EncodedKeys offsets do not match packed byte buffer".into(),
+            ));
+        }
+        Ok(())
+    }
+
     #[inline]
     pub fn key_at(&self, row: usize) -> &[u8] {
         let start = self.offsets[row] as usize;
@@ -314,19 +330,7 @@ pub fn encode_keyed_exec_batch(
         flags |= FLAG_HAS_WEIGHTS;
     }
     if let Some(k) = keys {
-        if k.len() != row_count {
-            return Err(Error::InvalidSchema(format!(
-                "EncodedKeys length {} != row_count {row_count}",
-                k.len()
-            )));
-        }
-        if k.offsets.first().copied() != Some(0)
-            || k.offsets.last().copied() as Option<u32> != u32::try_from(k.bytes.len()).ok()
-        {
-            return Err(Error::InvalidSchema(
-                "EncodedKeys offsets do not match packed byte buffer".into(),
-            ));
-        }
+        k.validate_for_rows(row_count)?;
         flags |= FLAG_HAS_KEYS;
     }
 
@@ -840,23 +844,26 @@ fn read_offsets(input: &mut &[u8], row_count: usize) -> Result<Vec<u32>> {
         )));
     }
     let mut offsets = Vec::with_capacity(count);
-    let mut prev = 0u32;
-    for i in 0..count {
-        let off = read_u32(input)?;
-        if i == 0 && off != 0 {
-            return Err(Error::InvalidSchema(format!(
-                "ColumnarBlock first offset must be 0, got {off}"
-            )));
-        }
-        if off < prev {
-            return Err(Error::InvalidSchema(format!(
-                "ColumnarBlock offsets not monotonic: {off} < {prev}"
-            )));
-        }
-        prev = off;
-        offsets.push(off);
+    for _ in 0..count {
+        offsets.push(read_u32(input)?);
     }
+    validate_offsets(&offsets)?;
     Ok(offsets)
+}
+
+fn validate_offsets(offsets: &[u32]) -> Result<()> {
+    if offsets.first() != Some(&0) {
+        return Err(Error::InvalidSchema(
+            "ColumnarBlock first offset must be 0".into(),
+        ));
+    }
+    if let Some(pair) = offsets.windows(2).find(|pair| pair[0] > pair[1]) {
+        return Err(Error::InvalidSchema(format!(
+            "ColumnarBlock offsets not monotonic: {} < {}",
+            pair[1], pair[0]
+        )));
+    }
+    Ok(())
 }
 
 /// Encode a single [`CdcEntry`] (`ZSetDelta` or `Ddl`) into `out`.

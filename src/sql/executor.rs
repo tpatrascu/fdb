@@ -151,7 +151,11 @@ impl<'a> StreamTxn<'a> {
 }
 
 enum StreamInner {
-    Pipeline(Box<PipelineBatchIter>),
+    Pipeline {
+        iter: Box<PipelineBatchIter>,
+        /// Shared by the eager breakers and every poll of the final stage.
+        query_id: u64,
+    },
     Static(std::vec::IntoIter<ExecBatch>),
     Done,
 }
@@ -192,7 +196,7 @@ impl<'a> SqlBatchStream<'a> {
         // `StreamInner::Static` is exempt by construction: `PointGet`, `EXPLAIN`, `SHOW` and
         // `DESCRIBE` are fully materialized at open, so their batches already exist and nothing
         // downstream still consults the catalog.
-        if matches!(self.inner, StreamInner::Pipeline(_))
+        if matches!(self.inner, StreamInner::Pipeline { .. })
             && let Err(e) = self.stamps.validate(&self.db)
         {
             return self.finish(Some(e));
@@ -203,18 +207,19 @@ impl<'a> SqlBatchStream<'a> {
                 Some(b) => Some(Ok(b)),
                 None => self.finish(None),
             },
-            StreamInner::Pipeline(iter) => {
+            StreamInner::Pipeline { iter, query_id } => {
                 let txn = match self.txn.require_txn() {
                     Ok(txn) => txn,
                     Err(e) => return self.finish(Some(e)),
                 };
-                let ctx = ExecContext::new(
+                let ctx = ExecContext::new_with_query_id(
                     &self.db,
                     txn,
                     &self.params,
                     &self.db.config().exec,
                     &self.stats,
                     self.cancelled.flag(),
+                    *query_id,
                 );
                 match iter.next_batch(&ctx) {
                     Ok(Some(batch)) => match align_batch_schema(batch, &self.schema) {
@@ -695,7 +700,7 @@ pub fn execute_plan_stream<'a>(
                 None => StreamTxn::Owned(Box::new(ReadOnlyGuard::new(db.begin_owned_txn()))),
             };
             let stats = AtomicExecutionStats::default();
-            let iter = {
+            let inner = {
                 let ctx = ExecContext::new(
                     db,
                     txn.require_txn()?,
@@ -704,7 +709,10 @@ pub fn execute_plan_stream<'a>(
                     &stats,
                     cancel.flag(),
                 );
-                open_pipeline_plan_stream(pipe_plan, &ctx)?
+                StreamInner::Pipeline {
+                    iter: Box::new(open_pipeline_plan_stream(pipe_plan, &ctx)?),
+                    query_id: ctx.query_id(),
+                }
             };
             Ok(SqlBatchStream {
                 db: Arc::clone(db),
@@ -715,7 +723,7 @@ pub fn execute_plan_stream<'a>(
                 schema: Arc::clone(&pipe_plan.output_schema),
                 stats,
                 cancelled: cancel,
-                inner: StreamInner::Pipeline(Box::new(iter)),
+                inner,
             })
         }
         PhysicalPlan::PointGet { .. } => {

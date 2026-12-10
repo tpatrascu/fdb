@@ -284,10 +284,11 @@ impl MemoryReservation {
             return;
         }
         self.reserved -= actual;
-        self.mgr.free(actual);
+        // Retire the query charge before another reservation can reuse this capacity.
         if let Some(acct) = &self.query_account {
             acct.sub(actual);
         }
+        self.mgr.free(actual);
     }
 
     /// Adjust this reservation to exactly `new_bytes` (growing or shrinking as needed).
@@ -312,11 +313,18 @@ impl MemoryReservation {
     }
 
     /// Transfer all reserved bytes out of `other` into `self` with zero global churn.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `other` has reserved bytes against a different manager.
     pub fn absorb(&mut self, other: &mut MemoryReservation) {
         if other.reserved == 0 {
             return;
         }
-        debug_assert!(Arc::ptr_eq(&self.mgr, &other.mgr));
+        assert!(
+            Arc::ptr_eq(&self.mgr, &other.mgr),
+            "cannot absorb a reservation from a different memory manager"
+        );
         let transferred = other.reserved;
         other.reserved = 0;
         self.reserved = self.reserved.saturating_add(transferred);
@@ -366,7 +374,9 @@ pub fn exec_batch_memory_bytes(batch: &ExecBatch) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::{Arc, Barrier};
+    use std::thread;
 
     use arrow_array::builder::StringViewBuilder;
     use arrow_array::{Int64Array, RecordBatch};
@@ -435,6 +445,64 @@ mod tests {
         assert_eq!(mgr.used_bytes(), 0);
         assert_eq!(q1.used_bytes(), 0);
         assert_eq!(q2.used_bytes(), 0);
+    }
+
+    #[test]
+    fn concurrent_same_query_handoffs_keep_peak_within_budget() {
+        let mgr = Arc::new(MemoryManager::new(1, 1.0));
+        let acct = Arc::new(QueryMemoryAccount::new());
+        let handoff = Barrier::new(2);
+        let mut releasing = mgr.reserve("releasing", Some(Arc::clone(&acct)));
+        let mut acquiring = mgr.reserve("acquiring", Some(Arc::clone(&acct)));
+
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 0..1024 {
+                    releasing.try_grow(1).unwrap();
+                    handoff.wait();
+                    releasing.release_all();
+                    handoff.wait();
+                }
+            });
+            for _ in 0..1024 {
+                handoff.wait();
+                while acquiring.try_grow(1).is_err() {
+                    std::hint::spin_loop();
+                }
+                acquiring.release_all();
+                handoff.wait();
+            }
+        });
+
+        assert_eq!(mgr.used_bytes(), 0);
+        assert_eq!(acct.used_bytes(), 0);
+        assert_eq!(mgr.peak_bytes(), 1);
+        assert_eq!(acct.peak_bytes(), 1);
+    }
+
+    #[test]
+    fn absorb_rejects_cross_manager_transfer_without_changing_charges() {
+        let dst_mgr = Arc::new(MemoryManager::new(100, 1.0));
+        let src_mgr = Arc::new(MemoryManager::new(100, 1.0));
+        let dst_acct = Arc::new(QueryMemoryAccount::new());
+        let src_acct = Arc::new(QueryMemoryAccount::new());
+        let mut dst = dst_mgr.reserve("dst", Some(Arc::clone(&dst_acct)));
+        let mut src = src_mgr.reserve("src", Some(Arc::clone(&src_acct)));
+        dst.try_grow(11).unwrap();
+        src.try_grow(13).unwrap();
+
+        assert!(catch_unwind(AssertUnwindSafe(|| dst.absorb(&mut src))).is_err());
+        assert_eq!(dst.reserved(), 11);
+        assert_eq!(src.reserved(), 13);
+        assert_eq!(dst_mgr.used_bytes(), 11);
+        assert_eq!(src_mgr.used_bytes(), 13);
+        assert_eq!(dst_acct.used_bytes(), 11);
+        assert_eq!(src_acct.used_bytes(), 13);
+        drop((dst, src));
+        assert_eq!(dst_mgr.used_bytes(), 0);
+        assert_eq!(src_mgr.used_bytes(), 0);
+        assert_eq!(dst_acct.used_bytes(), 0);
+        assert_eq!(src_acct.used_bytes(), 0);
     }
 
     #[test]

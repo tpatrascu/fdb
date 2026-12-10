@@ -72,9 +72,22 @@ impl<'a> ExecContext<'a> {
         stats: &'a AtomicExecutionStats,
         cancelled: &'a AtomicBool,
     ) -> Self {
+        let query_id = db.spill_manager().alloc_query_id();
+        Self::new_with_query_id(db, txn, params, config, stats, cancelled, query_id)
+    }
+
+    /// Rebuild the context for a query whose ID was allocated by an earlier execution phase.
+    pub(crate) fn new_with_query_id(
+        db: &'a Database,
+        txn: &'a OwnedTransaction,
+        params: &'a [Value],
+        config: &'a ExecutionConfig,
+        stats: &'a AtomicExecutionStats,
+        cancelled: &'a AtomicBool,
+        query_id: u64,
+    ) -> Self {
         let memory = Arc::clone(db.memory_manager());
         let spill = Arc::clone(db.spill_manager());
-        let query_id = spill.alloc_query_id();
         Self {
             #[cfg(not(test))]
             db,

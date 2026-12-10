@@ -72,8 +72,9 @@ pub struct ExecutionConfig {
     pub memory_limit_bytes: usize,
     /// Spill trigger ratio of `memory_limit_bytes` (default: 0.75).
     pub spill_trigger_ratio: f64,
-    /// Directory for temporary OLAP spill files. Defaults to `None`, meaning that
-    /// a spill uses `<db_dir>/tmp_spill` when no directory is configured.
+    /// Root for temporary OLAP spill files. Each database uses a private child of a
+    /// configured root. The default uses the database-local `<db_dir>/tmp_spill`.
+    /// The root and its ancestors must be trusted to keep the spill directory in place.
     pub spill_dir: Option<PathBuf>,
     /// Worker threads for morsel-driven parallel pipelines (default: available parallelism, min 1).
     pub worker_threads: usize,

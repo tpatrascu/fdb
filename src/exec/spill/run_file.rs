@@ -36,7 +36,9 @@ use std::sync::Arc;
 
 use arrow_schema::{Field, Schema, SchemaRef};
 
-use crate::cdc::codec::{EncodedKeys, decode_keyed_exec_batch, encode_keyed_exec_batch};
+use crate::cdc::codec::{
+    BLOCK_HEADER_LEN, EncodedKeys, decode_keyed_exec_batch, encode_keyed_exec_batch,
+};
 use crate::checksum::crc32c;
 use crate::error::{Error, Result};
 use crate::exec::AtomicExecutionStats;
@@ -355,6 +357,86 @@ fn decode_schema_descriptor(bytes: &[u8], path: &Path) -> Result<(SchemaRef, Vec
     Ok((Arc::new(Schema::new(fields)), sort_dirs))
 }
 
+// Callers have validated packed offsets through the block codec before inspecting rows.
+fn keys_are_sorted(keys: &EncodedKeys) -> bool {
+    (1..keys.len()).all(|i| keys.key_at(i - 1) <= keys.key_at(i))
+}
+
+fn validate_index_entry(
+    entry: &BlockIndexEntry,
+    next_offset: u64,
+    index_offset: u64,
+    previous_max: Option<&[u8]>,
+    sorted: bool,
+    path: &Path,
+) -> Result<u64> {
+    let end_offset = entry
+        .file_offset
+        .checked_add(u64::from(entry.block_len))
+        .ok_or_else(|| corrupt(path, "block end offset overflow"))?;
+    if entry.file_offset != next_offset
+        || end_offset > index_offset
+        || (entry.block_len as usize) < BLOCK_HEADER_LEN
+        || entry.row_count == 0
+    {
+        return Err(corrupt(
+            path,
+            format!(
+                "invalid block range [{}..{end_offset}), expected a nonempty block at {next_offset} ending by {index_offset}",
+                entry.file_offset
+            ),
+        ));
+    }
+    if sorted {
+        if entry.min_key > entry.max_key
+            || previous_max.is_some_and(|max| max > entry.min_key.as_slice())
+        {
+            return Err(corrupt(
+                path,
+                "sparse block index key fences are out of order",
+            ));
+        }
+    } else if !entry.min_key.is_empty() || !entry.max_key.is_empty() {
+        return Err(corrupt(
+            path,
+            "unsorted run has sparse block index key fences",
+        ));
+    }
+    Ok(end_offset)
+}
+
+fn validate_block_keys(
+    keys: Option<&EncodedKeys>,
+    entry: &BlockIndexEntry,
+    sorted: bool,
+    path: &Path,
+    block_idx: usize,
+) -> Result<()> {
+    if sorted != keys.is_some() {
+        return Err(corrupt(
+            path,
+            format!("block {block_idx} FLAG_HAS_KEYS disagrees with run header"),
+        ));
+    }
+    if let Some(keys) = keys {
+        if keys.is_empty() || !keys_are_sorted(keys) {
+            return Err(corrupt(
+                path,
+                format!("block {block_idx} keys are empty or out of order"),
+            ));
+        }
+        if keys.key_at(0) != entry.min_key.as_slice()
+            || keys.key_at(keys.len() - 1) != entry.max_key.as_slice()
+        {
+            return Err(corrupt(
+                path,
+                format!("block {block_idx} keys disagree with sparse block index fences"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Sequential writer producing a checksummed Format v1 `.run` or `.spine` file.
 pub struct RunFileWriter {
     spill_file: Option<Arc<SpillFile>>,
@@ -393,13 +475,25 @@ impl RunFileWriter {
         )
     }
 
-    /// Create a durable `.spine` / `.run` writer over an arbitrary `File` (used in Phase 5 and tests).
+    /// Create a `.spine` / `.run` writer over an empty, read-write file positioned at offset zero.
+    ///
+    /// The caller must open the file without append mode and grant this writer exclusive access
+    /// until sealing completes. To replace a file, truncate it when opening it.
     pub fn create_file(
         path: PathBuf,
-        file: File,
+        mut file: File,
         schema: SchemaRef,
         options: RunWriteOptions,
     ) -> Result<Self> {
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.len() != 0 || file.stream_position()? != 0 {
+            return Err(Error::InvalidSchema(
+                "RunFileWriter requires an empty regular file positioned at offset zero".into(),
+            ));
+        }
+        // A newly sealed run must support positional reads. Check that the handle can read
+        // before writing anything, without changing its position.
+        file.read_at(&mut [0u8; 1], 0)?;
         Self::new_inner(None, None, path, file, schema, options, None)
     }
 
@@ -474,6 +568,33 @@ impl RunFileWriter {
         if n == 0 {
             return Ok(());
         }
+        if self.schema.fields().len() != batch.num_columns() {
+            return Err(Error::InvalidSchema(format!(
+                "RunFileWriter expected {} columns, got {}",
+                self.schema.fields().len(),
+                batch.num_columns()
+            )));
+        }
+        for (i, (field, col)) in self
+            .schema
+            .fields()
+            .iter()
+            .zip(batch.batch.columns())
+            .enumerate()
+        {
+            if field.data_type() != col.data_type() {
+                return Err(Error::InvalidSchema(format!(
+                    "RunFileWriter column {i} type {:?} != expected {:?}",
+                    col.data_type(),
+                    field.data_type()
+                )));
+            }
+            if !field.is_nullable() && col.null_count() != 0 {
+                return Err(Error::InvalidSchema(format!(
+                    "RunFileWriter non-nullable column {i} contains NULL"
+                )));
+            }
+        }
         if self.options.sorted && keys.is_none() {
             return Err(Error::InvalidSchema(
                 "sorted RunFileWriter requires EncodedKeys for every block".into(),
@@ -492,46 +613,46 @@ impl RunFileWriter {
             )));
         }
 
+        self.scratch_block.clear();
+        encode_keyed_exec_batch(batch, keys, &mut self.scratch_block)?;
         let (min_key, max_key) = if let Some(k) = keys {
-            if k.len() != n {
-                return Err(Error::InvalidSchema(format!(
-                    "EncodedKeys len {} != batch row count {n}",
-                    k.len()
-                )));
+            let min = k.key_at(0);
+            if !keys_are_sorted(k)
+                || self
+                    .index
+                    .last()
+                    .is_some_and(|prev| prev.max_key.as_slice() > min)
+            {
+                return Err(Error::InvalidSchema(
+                    "RunFileWriter keys must be appended in non-decreasing order".into(),
+                ));
             }
-            if let Some(prev) = self.index.last() {
-                debug_assert!(
-                    prev.max_key.as_slice() <= k.key_at(0),
-                    "RunFileWriter blocks must be appended in non-decreasing key order"
-                );
-            }
-            if let Some(bloom) = &mut self.bloom {
-                for r in 0..n {
-                    bloom.insert(k.key_at(r));
-                }
-            }
-            (k.key_at(0).to_vec(), k.key_at(n - 1).to_vec())
+            (min.to_vec(), k.key_at(n - 1).to_vec())
         } else {
             (Vec::new(), Vec::new())
         };
-
-        self.scratch_block.clear();
-        encode_keyed_exec_batch(batch, keys, &mut self.scratch_block)?;
         let block_len = u32::try_from(self.scratch_block.len())
             .map_err(|_| Error::Unsupported("ColumnarBlock exceeds u32::MAX bytes".into()))?;
         let row_count_u32 = u32::try_from(n)
             .map_err(|_| Error::Unsupported("ColumnarBlock row count exceeds u32::MAX".into()))?;
 
         let file_offset = self.write_offset;
-        self.writer.write_all(&self.scratch_block)?;
-        self.write_offset = self
+        let next_offset = self
             .write_offset
             .checked_add(u64::from(block_len))
             .ok_or_else(|| Error::Unsupported("run file offset overflow".into()))?;
-        self.row_count = self
+        let next_row_count = self
             .row_count
-            .checked_add(n as u64)
+            .checked_add(u64::from(row_count_u32))
             .ok_or_else(|| Error::Unsupported("run file row count overflow".into()))?;
+        self.writer.write_all(&self.scratch_block)?;
+        self.write_offset = next_offset;
+        self.row_count = next_row_count;
+        if let (Some(bloom), Some(keys)) = (&mut self.bloom, keys) {
+            for row in 0..n {
+                bloom.insert(keys.key_at(row));
+            }
+        }
         self.index.push(BlockIndexEntry {
             file_offset,
             block_len,
@@ -626,6 +747,12 @@ impl RunFileWriter {
         file.seek(SeekFrom::Start(0))?;
         file.write_all(&header)?;
         file.flush()?;
+        if self.spill_file.is_none() && file.metadata()?.len() != self.write_offset {
+            return Err(Error::InvalidSchema(
+                "RunFileWriter file length changed while sealing; use an exclusive non-append handle"
+                    .into(),
+            ));
+        }
 
         Ok(Arc::new(RunFileReader {
             _spill_file: self.spill_file,
@@ -827,8 +954,10 @@ impl RunFileReader {
                 format!("index entry_count {idx_count} exceeds section bounds"),
             ));
         }
-        let mut index = Vec::with_capacity(idx_count);
+        let mut index: Vec<BlockIndexEntry> = Vec::with_capacity(idx_count);
         let mut total_rows_check = 0u64;
+        let mut next_offset = data_start;
+        let sorted = (flags & RUN_FLAG_SORTED) != 0;
         for _ in 0..idx_count {
             let file_offset = read_u64(&mut cur).map_err(|e| corrupt(&path, e.to_string()))?;
             let block_len = read_u32(&mut cur).map_err(|e| corrupt(&path, e.to_string()))?;
@@ -841,27 +970,25 @@ impl RunFileReader {
             let max_key = read_slice(&mut cur, max_len)
                 .map_err(|e| corrupt(&path, e.to_string()))?
                 .to_vec();
-            let end_off = file_offset
-                .checked_add(u64::from(block_len))
-                .ok_or_else(|| corrupt(&path, "block end offset overflow"))?;
-            if file_offset < data_start || end_off > index_offset {
-                return Err(corrupt(
-                    &path,
-                    format!(
-                        "block range [{file_offset}..{end_off}) outside data region [{data_start}..{index_offset})"
-                    ),
-                ));
-            }
-            total_rows_check = total_rows_check
-                .checked_add(u64::from(b_rows))
-                .ok_or_else(|| corrupt(&path, "row count sum overflow"))?;
-            index.push(BlockIndexEntry {
+            let entry = BlockIndexEntry {
                 file_offset,
                 block_len,
                 row_count: b_rows,
                 min_key,
                 max_key,
-            });
+            };
+            next_offset = validate_index_entry(
+                &entry,
+                next_offset,
+                index_offset,
+                index.last().map(|previous| previous.max_key.as_slice()),
+                sorted,
+                &path,
+            )?;
+            total_rows_check = total_rows_check
+                .checked_add(u64::from(b_rows))
+                .ok_or_else(|| corrupt(&path, "row count sum overflow"))?;
+            index.push(entry);
         }
         if !cur.is_empty() {
             return Err(corrupt(
@@ -873,6 +1000,12 @@ impl RunFileReader {
             return Err(corrupt(
                 &path,
                 format!("header row_count ({row_count}) != index sum ({total_rows_check})"),
+            ));
+        }
+        if next_offset != index_offset {
+            return Err(corrupt(
+                &path,
+                "indexed blocks do not fill the run data section",
             ));
         }
 
@@ -1000,12 +1133,13 @@ impl RunFileReader {
                 ),
             ));
         }
-        if self.is_sorted() && keys.is_none() {
-            return Err(corrupt(
-                &self.path,
-                format!("sorted run block {block_idx} missing FLAG_HAS_KEYS"),
-            ));
-        }
+        validate_block_keys(
+            keys.as_ref(),
+            entry,
+            self.is_sorted(),
+            &self.path,
+            block_idx,
+        )?;
         if self.has_weights() != batch.weights.is_some() {
             return Err(corrupt(
                 &self.path,
@@ -1056,7 +1190,7 @@ mod tests {
     use arrow_schema::{DataType as ArrowDataType, TimeUnit};
 
     use super::*;
-    use crate::cdc::codec::decode_exec_batch;
+    use crate::cdc::codec::{decode_exec_batch, decode_exec_batch_with_names};
     use crate::index::key::encode_sort_key_column;
 
     fn sample_all_types_batch() -> (SchemaRef, ExecBatch, EncodedKeys) {
@@ -1126,6 +1260,8 @@ mod tests {
         // Keyless CDC decoder must reject FLAG_HAS_KEYS.
         let mut s_cdc = buf.as_slice();
         assert!(decode_exec_batch(&mut s_cdc, Some(&schema)).is_err());
+        let mut s_cdc = buf.as_slice();
+        assert!(decode_exec_batch_with_names(&mut s_cdc, None).is_err());
 
         // Keyed run decoder must round-trip losslessly (including -0.0 / +0.0 / NaN bits).
         let mut s_run = buf.as_slice();
@@ -1148,6 +1284,297 @@ mod tests {
         for i in 0..3 {
             assert_eq!(f64_orig.value(i).to_bits(), f64_dec.value(i).to_bits());
         }
+    }
+
+    #[test]
+    fn encoder_and_writer_reject_invalid_packed_offsets() {
+        let mgr = Arc::new(SpillManager::ephemeral());
+        let stats = AtomicExecutionStats::default();
+        let (schema, batch, valid_keys) = sample_all_types_batch();
+        let mut writer = RunFileWriter::create_spill(
+            &mgr,
+            1,
+            schema,
+            RunWriteOptions::sorted(vec![], true),
+            &stats,
+        )
+        .unwrap();
+        let initial_offset = writer.bytes_written();
+        for offsets in [
+            vec![0, 1, 2],
+            vec![1, 1, 2, 3],
+            vec![0, 2, 1, 3],
+            vec![0, 1, 2, 2],
+        ] {
+            let keys = EncodedKeys {
+                offsets,
+                bytes: b"abc".to_vec(),
+            };
+            let mut out = Vec::new();
+            assert!(matches!(
+                encode_keyed_exec_batch(&batch, Some(&keys), &mut out),
+                Err(Error::InvalidSchema(_))
+            ));
+            assert!(out.is_empty());
+            assert!(matches!(
+                writer.append_block(&batch, Some(&keys), Some(&stats)),
+                Err(Error::InvalidSchema(_))
+            ));
+            assert_eq!(writer.bytes_written(), initial_offset);
+        }
+        writer
+            .append_block(&batch, Some(&valid_keys), Some(&stats))
+            .unwrap();
+        assert_eq!(writer.finish(Some(&stats)).unwrap().block_count(), 1);
+    }
+
+    #[test]
+    fn writer_rejects_unordered_keys_within_and_across_blocks() {
+        let mgr = Arc::new(SpillManager::ephemeral());
+        let stats = AtomicExecutionStats::default();
+        let (schema, batch, valid_keys) = sample_all_types_batch();
+        let mut writer = RunFileWriter::create_spill(
+            &mgr,
+            1,
+            schema,
+            RunWriteOptions::sorted(vec![], true),
+            &stats,
+        )
+        .unwrap();
+        let unordered = valid_keys.take(&[1, 0, 2]).unwrap();
+        assert!(matches!(
+            writer.append_block(&batch, Some(&unordered), Some(&stats)),
+            Err(Error::InvalidSchema(_))
+        ));
+        writer
+            .append_block(&batch, Some(&valid_keys), Some(&stats))
+            .unwrap();
+        assert!(matches!(
+            writer.append_block(&batch, Some(&valid_keys), Some(&stats)),
+            Err(Error::InvalidSchema(_))
+        ));
+        let reader = writer.finish(Some(&stats)).unwrap();
+        assert_eq!(reader.block_count(), 1);
+        assert_eq!(reader.row_count(), 3);
+    }
+
+    #[test]
+    fn index_and_block_validators_check_ranges_and_fences() {
+        let path = Path::new("test.run");
+        let entry = BlockIndexEntry {
+            file_offset: 100,
+            block_len: 32,
+            row_count: 2,
+            min_key: b"b".to_vec(),
+            max_key: b"c".to_vec(),
+        };
+        assert_eq!(
+            validate_index_entry(&entry, 100, 132, Some(b"b"), true, path).unwrap(),
+            132
+        );
+        for (next_offset, section_end, previous_max, sorted) in [
+            (99, 132, None, true),
+            (101, 132, None, true),
+            (100, 131, None, true),
+            (100, 132, Some(&b"c"[..]), true),
+            (100, 132, None, false),
+        ] {
+            assert!(matches!(
+                validate_index_entry(&entry, next_offset, section_end, previous_max, sorted, path),
+                Err(Error::SpillCorrupt { .. })
+            ));
+        }
+        for invalid in [
+            BlockIndexEntry {
+                row_count: 0,
+                ..entry.clone()
+            },
+            BlockIndexEntry {
+                block_len: 0,
+                ..entry.clone()
+            },
+            BlockIndexEntry {
+                min_key: b"d".to_vec(),
+                ..entry.clone()
+            },
+        ] {
+            assert!(matches!(
+                validate_index_entry(&invalid, 100, 132, None, true, path),
+                Err(Error::SpillCorrupt { .. })
+            ));
+        }
+
+        let keys = EncodedKeys::from_row_keys(&[b"b".to_vec(), b"c".to_vec()]).unwrap();
+        let reversed = keys.take(&[1, 0]).unwrap();
+        let wrong_fence = BlockIndexEntry {
+            min_key: b"a".to_vec(),
+            ..entry.clone()
+        };
+        validate_block_keys(Some(&keys), &entry, true, path, 0).unwrap();
+        for (block_keys, index_entry, sorted) in [
+            (None, &entry, true),
+            (Some(&keys), &entry, false),
+            (Some(&reversed), &entry, true),
+            (Some(&keys), &wrong_fence, true),
+        ] {
+            assert!(matches!(
+                validate_block_keys(block_keys, index_entry, sorted, path, 0),
+                Err(Error::SpillCorrupt { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn standalone_weighted_sorted_run_reopens_across_equal_boundary_keys() {
+        let mgr = SpillManager::ephemeral();
+        let stats = AtomicExecutionStats::default();
+        let (handle, file) = mgr.create_spill_file(1, &stats).unwrap();
+        let path = handle.path().to_path_buf();
+        let (schema, batch, keys) = sample_all_types_batch();
+        let dirs = vec![SortKeyDir {
+            asc: true,
+            nulls_first: false,
+        }];
+        let mut options = RunWriteOptions::sorted(dirs.clone(), true);
+        options.enable_bloom = true;
+        options.expected_rows = 4;
+        let mut writer =
+            RunFileWriter::create_file(path.clone(), file, Arc::clone(&schema), options).unwrap();
+        for offset in 0..2 {
+            writer
+                .append_block(&batch.slice(offset, 2), Some(&keys.slice(offset, 2)), None)
+                .unwrap();
+        }
+        drop(writer.finish(None).unwrap());
+
+        let reader = RunFileReader::open_path(path).unwrap();
+        assert_eq!(reader.schema(), &schema);
+        assert_eq!(reader.sort_dirs(), dirs.as_slice());
+        assert_eq!(reader.block_count(), 2);
+        assert_eq!(reader.row_count(), 4);
+        assert!(reader.may_contain_key(keys.key_at(1)));
+        assert_eq!(reader.seek_block(keys.key_at(1)), Some(0));
+        assert_eq!(reader.seek_block(keys.key_at(2)), Some(1));
+        for offset in 0..2 {
+            let (decoded, decoded_keys) = reader.read_block(offset).unwrap();
+            let expected_keys = keys.slice(offset, 2);
+            assert_eq!(decoded_keys.as_ref(), Some(&expected_keys));
+            let mut expected = Vec::new();
+            encode_keyed_exec_batch(&batch.slice(offset, 2), Some(&expected_keys), &mut expected)
+                .unwrap();
+            let mut actual = Vec::new();
+            encode_keyed_exec_batch(&decoded, decoded_keys.as_ref(), &mut actual).unwrap();
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn standalone_writer_checks_position_and_preserves_existing_run() {
+        let mgr = SpillManager::ephemeral();
+        let stats = AtomicExecutionStats::default();
+        let (handle, mut file) = mgr.create_spill_file(1, &stats).unwrap();
+        let path = handle.path().to_path_buf();
+        let (schema, batch, _) = sample_all_types_batch();
+        let options = RunWriteOptions::unsorted(true);
+        file.seek(SeekFrom::Start(1)).unwrap();
+        assert!(matches!(
+            RunFileWriter::create_file(path.clone(), file, Arc::clone(&schema), options.clone()),
+            Err(Error::InvalidSchema(_))
+        ));
+        let read_write = || {
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)
+                .unwrap()
+        };
+        let file = read_write();
+        assert_eq!(file.metadata().unwrap().len(), 0);
+        let mut writer =
+            RunFileWriter::create_file(path.clone(), file, Arc::clone(&schema), options.clone())
+                .unwrap();
+        writer.append_block(&batch, None, None).unwrap();
+        drop(writer.finish(None).unwrap());
+        let bytes = std::fs::read(&path).unwrap();
+
+        assert!(matches!(
+            RunFileWriter::create_file(path.clone(), read_write(), schema, options),
+            Err(Error::InvalidSchema(_))
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert_eq!(RunFileReader::open_path(path).unwrap().row_count(), 3);
+    }
+
+    #[test]
+    fn standalone_writer_cannot_seal_with_an_append_handle() {
+        let mgr = SpillManager::ephemeral();
+        let stats = AtomicExecutionStats::default();
+        let (handle, file) = mgr.create_spill_file(1, &stats).unwrap();
+        drop(file);
+        let path = handle.path().to_path_buf();
+        let append = OpenOptions::new()
+            .read(true)
+            .append(true)
+            .open(&path)
+            .unwrap();
+        let schema = Arc::new(Schema::empty());
+        let writer =
+            RunFileWriter::create_file(path, append, schema, RunWriteOptions::unsorted(false))
+                .unwrap();
+        assert!(matches!(writer.finish(None), Err(Error::InvalidSchema(_))));
+    }
+
+    #[test]
+    fn writer_checks_column_types_and_nullable_values_before_append() {
+        let mgr = Arc::new(SpillManager::ephemeral());
+        let stats = AtomicExecutionStats::default();
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "id",
+            ArrowDataType::Int64,
+            false,
+        )]));
+        let mut writer = RunFileWriter::create_spill(
+            &mgr,
+            1,
+            Arc::clone(&schema),
+            RunWriteOptions::unsorted(false),
+            &stats,
+        )
+        .unwrap();
+        let batch = |col: arrow_array::ArrayRef| {
+            let field = Field::new("source", col.data_type().clone(), true);
+            ExecBatch::new(
+                RecordBatch::try_new(Arc::new(Schema::new(vec![field])), vec![col]).unwrap(),
+            )
+        };
+        let initial_offset = writer.bytes_written();
+        assert!(matches!(
+            writer.append_block(
+                &batch(Arc::new(Int32Array::from(vec![1]))),
+                None,
+                Some(&stats)
+            ),
+            Err(Error::InvalidSchema(_))
+        ));
+        assert!(matches!(
+            writer.append_block(
+                &batch(Arc::new(Int64Array::from(vec![None]))),
+                None,
+                Some(&stats)
+            ),
+            Err(Error::InvalidSchema(_))
+        ));
+        assert_eq!(writer.bytes_written(), initial_offset);
+        writer
+            .append_block(
+                &batch(Arc::new(Int64Array::from(vec![1]))),
+                None,
+                Some(&stats),
+            )
+            .unwrap();
+        let (read, _) = writer.finish(Some(&stats)).unwrap().read_block(0).unwrap();
+        assert_eq!(read.schema(), schema);
+        assert_eq!(read.num_rows(), 1);
     }
 
     #[test]

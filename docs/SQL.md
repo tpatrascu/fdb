@@ -198,8 +198,9 @@ Every pipeline breaker (sort, top-k, hash aggregate, distinct, window, hash join
 spool) runs under a memory reservation from the shared `MemoryManager`. `ExecutionConfig`
 governs the budget: `memory_limit_bytes` (default 512 MiB) is the hard ceiling,
 `spill_trigger_ratio` (default `0.75`) is the fraction at which an operator starts flushing
-buffered state to disk, and `spill_dir` (default `<db_dir>/tmp_spill`) is where `.run` files
-land. Exceeding the hard limit with nothing left to spill raises `Error::MemoryLimitExceeded`
+buffered state to disk. By default, `.run` files go under `<db_dir>/tmp_spill`. A configured
+`spill_dir` is a root containing a private namespace for each database. Exceeding the hard
+limit with nothing left to spill raises `Error::MemoryLimitExceeded`
 rather than growing without bound. See [`docs/ARCHITECTURE.md`](ARCHITECTURE.md) for the spill
 file format and merge strategy.
 

@@ -258,12 +258,10 @@ impl Database {
         acquire_directory_lock(&directory_lock)?;
 
         let memory_mgr = Arc::new(MemoryManager::from_config(&config.exec));
-        let spill_dir = config
-            .exec
-            .spill_dir
-            .clone()
-            .unwrap_or_else(|| dir.join("tmp_spill"));
-        let spill_mgr = Arc::new(SpillManager::open(spill_dir, true)?);
+        let spill_mgr = Arc::new(SpillManager::open_for_database(
+            &dir,
+            config.exec.spill_dir.as_deref(),
+        )?);
 
         let data_path = dir.join("data.pax");
         let wal_path = dir.join("wal.log");
