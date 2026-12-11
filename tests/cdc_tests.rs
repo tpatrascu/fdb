@@ -52,9 +52,54 @@ fn snapshot_table_zset(db: &Database, tid: TableId) -> ZSet<RowTuple> {
 }
 
 #[test]
+fn default_config_skips_cdc_recording_and_preserves_rows_after_reopen() {
+    let dir = test_dir("default_cdc_disabled");
+    let cfg = DbConfig::default();
+    assert!(!cfg.cdc.enabled);
+
+    let db = Database::open(&dir, cfg.clone()).unwrap();
+    let tid = db
+        .create_table("t", vec![ColumnDef::new("n", DataType::Int64, false)])
+        .unwrap();
+    let mut tx = db.begin_txn();
+    let row_id = tx.insert(tid, vec![Value::Int64(42)]).unwrap();
+    tx.commit().unwrap();
+    assert_eq!(db.cdc_stats().total_batches_appended, 0);
+    assert!(
+        db.open_cdc_reader(1, None)
+            .unwrap()
+            .next_batch()
+            .unwrap()
+            .is_none()
+    );
+
+    drop(db);
+    let (wal_frames, tail) = WalManager::inspect_file(dir.join("wal.log")).unwrap();
+    assert!(tail.is_none());
+    assert!(wal_frames.iter().all(|frame| !matches!(
+        &frame.record,
+        WalRecord::LogicalDeltaChunk { .. } | WalRecord::LogicalDdl { .. }
+    )));
+    let reopened = Database::open(&dir, cfg).unwrap();
+    let reader = reopened.begin_txn();
+    assert_eq!(
+        reader.get(tid, row_id).unwrap().unwrap().values,
+        vec![Value::Int64(42)]
+    );
+    assert_eq!(reopened.cdc_stats().total_batches_appended, 0);
+    drop(reader);
+    drop(reopened);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn pure_zset_semantics_cancellation_folding_floats_nulls_and_overflow() {
     let dir = test_dir("pure_zset_semantics");
     let cfg = DbConfig {
+        cdc: CdcConfig {
+            enabled: true,
+            ..Default::default()
+        },
         page_size: 8192,
         sync_on_commit: false,
         ..Default::default()
@@ -394,6 +439,7 @@ fn chunked_large_transaction_coalesces_and_survives_crash_recovery() {
         page_size: 16_384,
         sync_on_commit: true,
         cdc: CdcConfig {
+            enabled: true,
             wal_chunk_rows: CHUNK_ROWS,
             // Pinned high on purpose: `wal_chunk_bytes` is enforced alongside `wal_chunk_rows`
             // and would halve chunks further if it bound first, making the exact chunk count
@@ -541,6 +587,10 @@ fn chunked_large_transaction_coalesces_and_survives_crash_recovery() {
 fn ddl_events_schema_evolution_normalization_and_post_drop_history() {
     let dir = test_dir("ddl_and_drop_history");
     let cfg = DbConfig {
+        cdc: CdcConfig {
+            enabled: true,
+            ..Default::default()
+        },
         sync_on_commit: true,
         ..Default::default()
     };
@@ -684,6 +734,10 @@ fn ddl_events_schema_evolution_normalization_and_post_drop_history() {
 fn concurrent_group_commit_writers_blocking_tailers_and_drop_wakeup() {
     let dir = test_dir("blocking_tailers");
     let cfg = DbConfig {
+        cdc: CdcConfig {
+            enabled: true,
+            ..Default::default()
+        },
         page_size: 16_384,
         sync_on_commit: true,
         group_commit: GroupCommitConfig {
@@ -794,6 +848,10 @@ fn concurrent_group_commit_writers_blocking_tailers_and_drop_wakeup() {
 fn gap_free_snapshot_plus_cdc_slot_tail_under_live_writes() {
     let dir = test_dir("snapshot_plus_tail");
     let cfg = DbConfig {
+        cdc: CdcConfig {
+            enabled: true,
+            ..Default::default()
+        },
         page_size: 16_384,
         sync_on_commit: true,
         group_commit: GroupCommitConfig {
@@ -1170,6 +1228,7 @@ fn oversized_transaction_fails_cleanly_pre_commit_and_the_database_reopens() {
         page_size: 8192,
         sync_on_commit: true,
         cdc: CdcConfig {
+            enabled: true,
             wal_chunk_bytes: fdb::MIN_CDC_WAL_CHUNK_BYTES,
             max_txn_frame_bytes: FRAME_LIMIT,
             ..Default::default()
@@ -1240,6 +1299,10 @@ fn oversized_transaction_fails_cleanly_pre_commit_and_the_database_reopens() {
 fn durably_committed_oversized_frame_no_longer_wedges_open() {
     let dir = test_dir("oversized_frame_reopen");
     let generous = DbConfig {
+        cdc: CdcConfig {
+            enabled: true,
+            ..Default::default()
+        },
         page_size: 8192,
         sync_on_commit: true,
         ..Default::default()
@@ -1278,6 +1341,7 @@ fn durably_committed_oversized_frame_no_longer_wedges_open() {
         page_size: 8192,
         sync_on_commit: true,
         cdc: CdcConfig {
+            enabled: true,
             max_txn_frame_bytes: FRAME_LIMIT,
             ..Default::default()
         },
@@ -1342,6 +1406,7 @@ fn wal_chunk_byte_budget_bounds_every_logical_delta_chunk() {
         page_size: 8192,
         sync_on_commit: true,
         cdc: CdcConfig {
+            enabled: true,
             wal_chunk_rows: 4096, // never binds: the byte budget must
             wal_chunk_bytes: CHUNK_BYTES,
             ..Default::default()
@@ -1436,6 +1501,10 @@ fn wal_chunk_byte_budget_bounds_every_logical_delta_chunk() {
 fn checkpoint_does_not_truncate_the_wal_while_retryably_degraded() {
     let dir = test_dir("retryable_degradation_checkpoint");
     let cfg = DbConfig {
+        cdc: CdcConfig {
+            enabled: true,
+            ..Default::default()
+        },
         page_size: 8192,
         sync_on_commit: true,
         ..Default::default()
@@ -1564,6 +1633,7 @@ fn cdc_history_fixture(
         page_size: 8192,
         sync_on_commit: true,
         cdc: CdcConfig {
+            enabled: true,
             segment_size_bytes: 512,
             ..Default::default()
         },
@@ -1652,6 +1722,7 @@ fn missing_manifest_current_rebuilds_from_the_segments_instead_of_deleting_the_h
             page_size: 8192,
             sync_on_commit: true,
             cdc: CdcConfig {
+                enabled: true,
                 segment_size_bytes: 512,
                 ..Default::default()
             },
@@ -1764,6 +1835,10 @@ fn corrupt_manifest_current_without_a_tmp_opens_via_the_segment_rebuild() {
 fn active_segment_loss_is_a_truncated_tail(name: &str, wipe: impl Fn(&Path)) {
     let dir = test_dir(name);
     let cfg = DbConfig {
+        cdc: CdcConfig {
+            enabled: true,
+            ..Default::default()
+        },
         page_size: 8192,
         sync_on_commit: true,
         ..Default::default()
@@ -1904,6 +1979,10 @@ fn a_slot_below_the_first_recorded_commit_is_refused_not_silently_started_late()
 
     // Phase 2: reopen with CDC on and keep committing. The stream starts here, not at commit 1.
     let enabled = DbConfig {
+        cdc: CdcConfig {
+            enabled: true,
+            ..Default::default()
+        },
         sync_on_commit: true,
         ..Default::default()
     };
@@ -2208,6 +2287,7 @@ fn per_transaction_delta_caps_fail_cleanly_pre_commit() {
         page_size: 8192,
         sync_on_commit: false,
         cdc: CdcConfig {
+            enabled: true,
             max_txn_delta_rows: ROW_CAP,
             ..Default::default()
         },
@@ -2269,6 +2349,7 @@ fn per_transaction_delta_caps_fail_cleanly_pre_commit() {
         page_size: 8192,
         sync_on_commit: false,
         cdc: CdcConfig {
+            enabled: true,
             max_txn_delta_bytes: BYTE_CAP,
             ..Default::default()
         },
@@ -2345,6 +2426,7 @@ fn multi_chunk_commit_buffers_by_reference_and_replays_identically() {
         page_size: 16_384,
         sync_on_commit: true,
         cdc: CdcConfig {
+            enabled: true,
             wal_chunk_rows: CHUNK_ROWS,
             // Pin the byte bound out of the way so the row bound is the binding one and the
             // chunk count below is a direct assertion about `wal_chunk_rows`.
@@ -2514,6 +2596,10 @@ fn drain_frames(db: &Database, from_ts: u64) -> Vec<FrameSummary> {
 fn slot_creation_under_live_commits_stays_gap_free_without_the_sequencer_held() {
     let dir = test_dir("slot_creation_no_sequencer");
     let cfg = DbConfig {
+        cdc: CdcConfig {
+            enabled: true,
+            ..Default::default()
+        },
         page_size: 16_384,
         sync_on_commit: true,
         group_commit: GroupCommitConfig {
@@ -2646,6 +2732,7 @@ fn concurrent_commits_across_many_rotations_stay_ordered_and_gap_free() {
             ..Default::default()
         },
         cdc: CdcConfig {
+            enabled: true,
             // Tiny segments: every few commits forces a rotation.
             segment_size_bytes: 4096,
             ..Default::default()
@@ -2785,6 +2872,10 @@ fn concurrent_commits_across_many_rotations_stay_ordered_and_gap_free() {
 fn same_transaction_nan_rows_fold_to_one_key_at_weight_two() {
     let dir = test_dir("nan_identity_folding");
     let cfg = DbConfig {
+        cdc: CdcConfig {
+            enabled: true,
+            ..Default::default()
+        },
         sync_on_commit: false,
         ..Default::default()
     };
@@ -2865,6 +2956,10 @@ fn same_transaction_nan_rows_fold_to_one_key_at_weight_two() {
 fn a_durable_slot_and_its_ack_survive_a_reopen() {
     let dir = test_dir("slot_durability_reopen");
     let cfg = DbConfig {
+        cdc: CdcConfig {
+            enabled: true,
+            ..Default::default()
+        },
         sync_on_commit: true,
         ..Default::default()
     };
@@ -2955,6 +3050,10 @@ fn missing_and_duplicate_cdc_slot_names_report_their_own_errors() {
         Database::open(
             &dir,
             DbConfig {
+                cdc: CdcConfig {
+                    enabled: true,
+                    ..Default::default()
+                },
                 sync_on_commit: false,
                 ..Default::default()
             },
@@ -3100,6 +3199,7 @@ fn cdc_config_validate_rejects_every_out_of_range_field() {
         &dir,
         DbConfig {
             cdc: CdcConfig {
+                enabled: true,
                 wal_chunk_rows: 0,
                 ..Default::default()
             },

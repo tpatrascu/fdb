@@ -156,7 +156,7 @@ Defined in [`cdc/mod.rs`](../src/cdc/mod.rs) and re-exported as `fdb::CdcConfig`
 
 | Field | Type | Default (Constant) | Exact Validation (`CdcConfig::validate`) & Limits | Scope |
 | --- | --- | --- | --- | --- |
-| `enabled` | `bool` | `true` | Any `bool`. No validation error. | Per-open (overridden to active recording if persisted durable slots or registered views exist; see below) |
+| `enabled` | `bool` | `false` | Any `bool`. No validation error. | Per-open (persisted durable slots or subscribed view watermarks still enable recording; see below) |
 | `segment_size_bytes` | `usize` | `67_108_864` (`DEFAULT_CDC_SEGMENT_SIZE_BYTES`, 64 MiB) | Must be `>= 512`. Otherwise `Error::InvalidConfig("cdc.segment_size_bytes must be >= 512")`. | Per-open |
 | `max_retention_bytes` | `usize` | `4_294_967_296` (`DEFAULT_CDC_MAX_RETENTION_BYTES`, 4 GiB) | Must be `>= segment_size_bytes`. Otherwise `Error::InvalidConfig("cdc.max_retention_bytes must be >= cdc.segment_size_bytes")`. | Per-open |
 | `wal_chunk_rows` | `usize` | `4096` (`DEFAULT_CDC_WAL_CHUNK_ROWS`) | Must be `> 0`. Otherwise `Error::InvalidConfig("cdc.wal_chunk_rows must be > 0")`. | Per-open |
@@ -170,7 +170,7 @@ Defined in [`cdc/mod.rs`](../src/cdc/mod.rs) and re-exported as `fdb::CdcConfig`
 
 - **`enabled` vs. durable slots and materialized views**:
   - `CdcLog::should_record()` ([`cdc/log.rs`](../src/cdc/log.rs)) returns `true` when `cdc.enabled` is `true` **or** when any durable slot (persisted in `cdc/manifest.current`) or subscribed view watermark exists.
-  - When `cdc.enabled = false` and no slots or materialized views exist at open, `Database::delta_recording_armed` starts `false`, so transactions skip buffering `pending_deltas` entirely—eliminating the per-mutation copy during bulk loads.
+  - By default, `cdc.enabled = false`; with no slots or materialized views, `Database::delta_recording_armed` starts `false`, so transactions skip buffering `pending_deltas` entirely—eliminating the per-mutation copy during bulk loads.
   - Arming `delta_recording_armed` is monotonic for the lifetime of the `Database` handle: creating a durable slot or registering a materialized view arms it permanently until reopen, and any in-flight transaction that had already dropped its deltas fails closed at commit with `Error::CdcConsumerRaced`.
   - Even with `cdc.enabled = true`, sealed `.clog` segments with no pinning slot or view are reclaimed immediately on flush/GC, so steady-state disk usage stays near one active segment (`segment_size_bytes`), not `max_retention_bytes`.
 - **`segment_size_bytes` and `max_retention_bytes`**:

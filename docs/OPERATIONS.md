@@ -169,7 +169,7 @@ An `fdb` database directory contains four storage areas with distinct growth and
 | --- | --- | --- | --- |
 | `data.pax` | Yes | Allocated pages (`MetaPage`, `CatalogPage`, `PaxLeaf`, `BTreeInternal`, `IndexLeaf`, `IndexInternal`, `Overflow`). File size is `next_page_id * page_size`. | **Never shrinks on disk.** [`DiskManager`](../src/storage/disk.rs) never truncates `data.pax`. Freed pages (`DROP TABLE`, `DROP INDEX`, and abandoned `Overflow` chains freed by `LeafCompaction` / `VACUUM`) are linked onto `free_list_head` (`PageType::Free`) and reused by future `allocate_page()` calls. |
 | `wal.log` | Yes | Every write mutation, full `PageImage` on splits/compactions/catalog updates, `LogicalDeltaChunk`s when CDC recording is armed, and `TxnCommit`/`TxnAbort`/`Checkpoint` frames. | Replaced (shrunk to 2 frames: `Checkpoint` + `PageImage(META)`) **only** when `Database::checkpoint()` runs with no active transactions and `!cdc_retryably_degraded`. While replacing, `wal.checkpoint.<pid>.<id>` briefly exists alongside `wal.log` before atomic rename. |
-| `cdc/` (`seg_*.clog`, `manifest.current`) | Yes | Committed logical Z-set deltas + DDL events whenever `cdc.enabled == true` (the default) or any slot/view exists. Segments rotate at `cdc.segment_size_bytes` (default 64 MiB). | **Unpinned log:** sealed segments are deleted immediately on rotation or `checkpoint()`/`flush_and_sync()`, keeping steady-state size near ~1 active segment (`<= 64 MiB`). **Pinned by slot/view:** retained until all slots/views ack past `max_commit_ts`, capped at `cdc.max_retention_bytes` (default 4 GiB) via oldest-first eviction of sealed segments (active segment is never evicted). |
+| `cdc/` (`seg_*.clog`, `manifest.current`) | Yes | Committed logical Z-set deltas + DDL events when `cdc.enabled == true` (disabled by default) or a durable slot or subscribed view watermark exists. Segments rotate at `cdc.segment_size_bytes` (default 64 MiB). | **Unpinned log:** sealed segments are deleted immediately on rotation or `checkpoint()`/`flush_and_sync()`, keeping steady-state size near ~1 active segment (`<= 64 MiB`). **Pinned by slot/view:** retained until all slots/views ack past `max_commit_ts`, capped at `cdc.max_retention_bytes` (default 4 GiB) via oldest-first eviction of sealed segments (active segment is never evicted). |
 | `tmp_spill/` (or `<exec.spill_dir>/fdb-spill-<hash>/`) | No | Queries whose sort, hash join, hash aggregate, or window operator exceeds `memory_limit_bytes * spill_trigger_ratio`. Files named `q_<query_id>_<seq>.run`. | Created lazily on first spill (Unix mode `0700` dir, `0600` files, locked via `.fdb-spill.lock`). Unlinked immediately when the last `Arc<SpillFile>` drops (including on early `LIMIT`, cancel, error, or panic). Crash orphans are swept on next `Database::open`. Never `fsync`ed. |
 | `fdb.lock` | No | 0-byte advisory exclusive lock file. | Remains on disk (0 bytes) after clean close. Never delete it while a process may hold it. |
 
@@ -642,7 +642,7 @@ budgets:
 
 ### 5. Tune CDC overhead (`CdcConfig`)
 
-- **No CDC consumers or materialized views:** Setting `cdc.enabled = false` skips buffering
+- **No CDC consumers or materialized views:** The default `cdc.enabled = false` skips buffering
   `pending_deltas`, writing `LogicalDeltaChunk` WAL records, and writing `.clog` segments (while
   still allowing a slot or view to be created later, which arms recording monotonically).
 - **Active CDC consumers:** Keep `sync_on_append = false` (default) — `wal.log` already guarantees

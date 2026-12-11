@@ -24,7 +24,7 @@ flowchart LR
 
 ## Follow a write through the commit and CDC pipeline
 
-Every read/write transaction latches `record_deltas` once when it begins (`TxnState::new` in [`db.rs`](../src/db.rs)) from the database-wide monotonic atomic latch `Database::delta_recording_armed`. That latch starts `true` if `CdcConfig::enabled` is `true` (the default), if any durable slot exists in `cdc/manifest.current`, if any view watermark is registered, or if any live materialized view is registered; creating a slot or view arms the latch permanently for the lifetime of the `Database` handle.
+Every read/write transaction latches `record_deltas` once when it begins (`TxnState::new` in [`db.rs`](../src/db.rs)) from the database-wide monotonic atomic latch `Database::delta_recording_armed`. With the default `CdcConfig::enabled = false`, that latch starts `false` unless a durable slot exists in `cdc/manifest.current`, a view watermark is registered, or a live materialized view is registered; creating a slot or view arms the latch permanently for the lifetime of the `Database` handle.
 
 While a transaction runs:
 
@@ -436,7 +436,7 @@ stateDiagram-v2
 `CdcLog::plan_gc` runs on segment rotation (`rotate_active_segment_locked`), `flush_and_sync` (during `checkpoint()` and post-recovery projection), `ack_cdc_slot`, and `drop_cdc_slot`:
 
 1. **Phase 1 — Consumer-acked reclamation:** Computes `min_pinned = CdcLog::pinned_commit_ts()` across all durable `CdcSlot::acked_commit_ts` values and any in-memory `view_watermarks`.
-   - **When nothing pins the log (`min_pinned_commit_ts == None`)**, Phase 1 falls back to `manifest.flushed_commit_ts`. Every sealed segment whose `max_commit_ts <= flushed_commit_ts` is immediately eligible for reclamation. Therefore, the steady-state disk footprint with default settings (`enabled = true`, no slots) is roughly **one active segment** (`segment_size_bytes`, 64 MiB), not `max_retention_bytes` (4 GiB).
+   - **When nothing pins the log (`min_pinned_commit_ts == None`)**, Phase 1 falls back to `manifest.flushed_commit_ts`. Every sealed segment whose `max_commit_ts <= flushed_commit_ts` is immediately eligible for reclamation. When recording is explicitly enabled without slots, the steady-state disk footprint is roughly **one active segment** (`segment_size_bytes`, 64 MiB), not `max_retention_bytes` (4 GiB).
    - **When one or more slots pin the log**, sealed segments from the front of `manifest.segments` are removed while `first.sealed && first.max_commit_ts <= min_pinned`.
 2. **Phase 2 — Hard retention cap (`max_retention_bytes`):** While total `byte_len` across all manifest segments exceeds `max_retention_bytes`, evicts oldest **sealed** segments from the front. Phase 2 never evicts an unsealed segment (and `CdcLog::open` proactively seals any non-final unsealed segment left by an earlier failed rotation so Phase 2 can never stall permanently).
 3. **Monotonic availability floor:** Whenever either phase drops a segment with `max_commit_ts > 0`, `manifest.min_available_commit_ts` advances to `max(min_available_commit_ts, removed.max_commit_ts + 1)`. On first append (or open of an existing log), `min_available_commit_ts` is initialized from the oldest present frame so consumers requesting history from before `cdc.enabled` was turned on receive `CdcSlotExpired` instead of silently starting late.
@@ -453,7 +453,7 @@ stateDiagram-v2
 
 | Field | Default | Validation constraint | Purpose |
 | --- | --- | --- | --- |
-| `enabled` | `true` | — | Emit logical Z-set deltas and DDL events on every commit. Even when `false`, creating a durable slot or registering a materialized view arms delta recording. |
+| `enabled` | `false` | — | When `true`, emit logical Z-set deltas and DDL events on commits. With the default `false`, a durable slot still enables CDC logging, while registering a materialized view arms delta buffering for direct view updates. |
 | `segment_size_bytes` | `64 MiB` (`DEFAULT_CDC_SEGMENT_SIZE_BYTES`) | `>= 512` | Target size before rotating and sealing the active `.clog` segment (with a sparse timestamp index sampled every `64 KiB`, `SPARSE_INDEX_STRIDE_BYTES`). |
 | `max_retention_bytes` | `4 GiB` (`DEFAULT_CDC_MAX_RETENTION_BYTES`) | `>= segment_size_bytes` | Hard ceiling across all retained `.clog` segments before Phase 2 evicts oldest sealed segments. Backstop for lagging or abandoned slots. |
 | `wal_chunk_rows` | `4096` (`DEFAULT_CDC_WAL_CHUNK_ROWS`) | `> 0` | Maximum consolidated rows per `WalRecord::LogicalDeltaChunk`. Enforced alongside `wal_chunk_bytes`; whichever binds first wins. |

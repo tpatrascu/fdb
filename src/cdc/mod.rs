@@ -44,14 +44,13 @@ pub const DEFAULT_CDC_MAX_TXN_DELTA_BYTES: usize = 1024 * 1024 * 1024;
 /// Configuration for the logical Z-set CDC log (`<db_dir>/cdc/`).
 #[derive(Debug, Clone)]
 pub struct CdcConfig {
-    /// Emit logical Z-set deltas into `<db_dir>/cdc/` on every commit (default: `true`).
+    /// Emit logical Z-set deltas into `<db_dir>/cdc/` on every commit (default: `false`).
     ///
-    /// Because this defaults to on, every database writes `.clog` segments. Sealed segments are
-    /// retained only while a **durable slot** or a **subscribed view** pins them; with neither,
-    /// GC reclaims each sealed segment as soon as it is flushed, so the steady-state cost of the
-    /// default is roughly one active segment ([`CdcConfig::segment_size_bytes`], 64 MiB) rather
-    /// than the [`CdcConfig::max_retention_bytes`] cap. A consumer that needs history must
-    /// create a durable slot -- an ad-hoc `Database::open_cdc_reader` pins nothing.
+    /// When disabled, a durable slot or subscribed view watermark still enables CDC recording.
+    /// Live materialized views receive deltas directly and do not require the CDC log. When
+    /// recording is enabled, sealed segments are retained only while a durable slot or view
+    /// watermark pins them; otherwise GC reclaims them after flushing. A consumer that needs
+    /// history must create a durable slot -- an ad-hoc `Database::open_cdc_reader` pins nothing.
     pub enabled: bool,
     /// Target byte size before rotating and sealing a `.clog` segment (default: 64 MiB).
     pub segment_size_bytes: usize,
@@ -126,7 +125,7 @@ pub struct CdcConfig {
 impl Default for CdcConfig {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             segment_size_bytes: DEFAULT_CDC_SEGMENT_SIZE_BYTES,
             max_retention_bytes: DEFAULT_CDC_MAX_RETENTION_BYTES,
             wal_chunk_rows: DEFAULT_CDC_WAL_CHUNK_ROWS,

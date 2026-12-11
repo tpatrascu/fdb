@@ -253,7 +253,7 @@ fn group_commit_disabled_runs_serial_sync_per_commit() {
 #[test]
 fn group_commit_preserves_mvcc_prefix_visibility_and_snapshot_isolation() {
     let dir = test_dir("mvcc_prefix_si");
-    let cfg = DbConfig {
+    let mut cfg = DbConfig {
         page_size: 16_384,
         buffer_pool_pages: 128,
         sync_on_commit: true,
@@ -265,6 +265,7 @@ fn group_commit_preserves_mvcc_prefix_visibility_and_snapshot_isolation() {
         },
         ..Default::default()
     };
+    cfg.cdc.enabled = true;
 
     let db = Arc::new(Database::open(&dir, cfg).unwrap());
     let tid = db
@@ -641,7 +642,7 @@ fn checkpoint_replaces_wal_between_concurrent_commit_waves_and_replays_both() {
 #[test]
 fn group_commit_concurrent_with_ddl_view_registration_and_checkpoint() {
     let dir = test_dir("ddl_view_checkpoint");
-    let cfg = DbConfig {
+    let mut cfg = DbConfig {
         page_size: 16_384,
         buffer_pool_pages: 128,
         sync_on_commit: true,
@@ -653,6 +654,7 @@ fn group_commit_concurrent_with_ddl_view_registration_and_checkpoint() {
         },
         ..Default::default()
     };
+    cfg.cdc.enabled = true;
 
     let db = Arc::new(Database::open(&dir, cfg.clone()).unwrap());
     let tid = db

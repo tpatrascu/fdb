@@ -88,7 +88,7 @@ Key behaviors of `Database::open`:
 | `hint_sweeper` | `HintSweeperConfig` | `enabled: true`, `quiet_read_stamping: true`, `sweep_interval_ms: 100`, `max_queue_len: 4096`, `batch_pages_per_tick: 32` | Controls lazy inline quiet-read hint stamping and the background hint-sweeper thread. |
 | `group_commit` | `GroupCommitConfig` | `enabled: true`, `max_delay_us: 0`, `max_batch_size: 64`, `auto_flush_bytes: 1 MiB` | Epoch-based WAL `fdatasync` coalescing when `sync_on_commit` is `true`. |
 | `exec` | `ExecutionConfig` | `memory_limit_bytes: 512 MiB`, `spill_trigger_ratio: 0.75`, `spill_dir: None`, `worker_threads: available_parallelism`, `target_batch_size: 4096`, `cursor_chunk_leaves: 64`, `spine_mem_budget_bytes: 32 MiB` | Parallel pipeline workers, scan batching, memory limits, and spill configuration. |
-| `cdc` | `CdcConfig` | `enabled: true`, `segment_size_bytes: 64 MiB`, `max_retention_bytes: 4 GiB`, `wal_chunk_rows: 4096`, `wal_chunk_bytes: 8 MiB`, `max_txn_frame_bytes: 256 MiB`, `max_txn_delta_rows: 8 Mi`, `max_txn_delta_bytes: 1 GiB`, `sync_on_append: false` | Logical Z-set CDC segment sizing, retention backstop, WAL chunking, and per-transaction delta limits. |
+| `cdc` | `CdcConfig` | `enabled: false`, `segment_size_bytes: 64 MiB`, `max_retention_bytes: 4 GiB`, `wal_chunk_rows: 4096`, `wal_chunk_bytes: 8 MiB`, `max_txn_frame_bytes: 256 MiB`, `max_txn_delta_rows: 8 Mi`, `max_txn_delta_bytes: 1 GiB`, `sync_on_append: false` | Logical Z-set CDC segment sizing, retention backstop, WAL chunking, and per-transaction delta limits. |
 
 See [CONFIGURATION.md](CONFIGURATION.md) for validation rules and workload tuning guidance.
 

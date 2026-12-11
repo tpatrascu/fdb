@@ -190,7 +190,7 @@ Verifying 4 pages in <db_dir>...
   [OK] Free list verified (0 free pages).
   [OK] WAL verified (2 frames, all CRC32C valid).
   [OK] Index page ownership verified (1 pages across 1 indexes, no orphans).
-  [OK] CDC log verified (1/1 manifest segment(s) read, 2 frames, all CRC32C valid, 0 slot(s)).
+  [OK] No CDC log present (<db_dir>/cdc), skipped.
 Verification PASSED.
 ```
 
@@ -632,9 +632,9 @@ Look closely at what happened to `category_summary` without any `REFRESH` comman
 ```mermaid
 flowchart LR
     DML["Committed INSERT / UPDATE / DELETE"] --> CONS["Consolidate Z-set deltas (+1 / -1)"]
-    CONS --> WAL["wal.log (LogicalDeltaChunk + TxnCommit)"]
+    CONS --> WAL["wal.log (TxnCommit)"]
     WAL --> PUB["Stage 3 publish (commit_ts order)"]
-    PUB --> CDC["cdc/seg_*.clog"]
+    PUB -. "if CDC recording is active" .-> CDC["cdc/seg_*.clog"]
     PUB --> MV["Live DBSP view (category_summary)"]
     Q["SELECT * FROM category_summary"] --> MV
 ```
@@ -657,10 +657,10 @@ process holds the database open so you read a consistent on-disk state.
 cargo run --locked --bin fdb-sql -- "$db_dir" -c "CHECKPOINT;"
 ```
 
-Captured output:
+Representative output (`<checkpoint_lsn>` depends on the earlier writes):
 
 ```text
-CHECKPOINT (lsn=71)
+CHECKPOINT (lsn=<checkpoint_lsn>)
 ```
 
 Inside `$db_dir`, `fdb` maintains a small, self-contained set of files:
@@ -669,8 +669,8 @@ Inside `$db_dir`, `fdb` maintains a small, self-contained set of files:
 | --- | --- |
 | `data.pax` | Fixed-size pages: meta page (`Page 0`), catalog page (`Page 1`), PAX leaves, B+ tree internals, secondary index pages, overflow pages, and free list ([page/mod.rs](../src/page/mod.rs)) |
 | `wal.log` | Write-ahead log frames protected by CRC32C checksums ([wal/manager.rs](../src/wal/manager.rs)) |
-| `cdc/manifest.current` | Atomic manifest listing sealed/active `.clog` segments and durable CDC slots ([cdc/manifest.rs](../src/cdc/manifest.rs)) |
-| `cdc/seg_*.clog` | Commit-ordered logical Z-set delta segments ([cdc/segment.rs](../src/cdc/segment.rs)) |
+| `cdc/manifest.current` | Present once CDC recording is active: atomic manifest listing sealed/active `.clog` segments and durable CDC slots ([cdc/manifest.rs](../src/cdc/manifest.rs)) |
+| `cdc/seg_*.clog` | Present once CDC frames are written: commit-ordered logical Z-set delta segments ([cdc/segment.rs](../src/cdc/segment.rs)) |
 | `fdb.lock` | Exclusive advisory lock file preventing concurrent writable opens (may remain on disk after close; [db.rs](../src/db.rs)) |
 | `tmp_spill/` | Created on demand for bounded-memory spill runs when a query exceeds its spill threshold ([exec/spill/mod.rs](../src/exec/spill/mod.rs)) |
 
@@ -680,7 +680,7 @@ Inside `$db_dir`, `fdb` maintains a small, self-contained set of files:
 cargo run --locked --bin pax-inspect -- "$db_dir" summary
 ```
 
-Captured output:
+Representative output (`<...>` values depend on the earlier writes):
 
 ```text
 === fdb Database Summary: <db_dir> ===
@@ -688,11 +688,11 @@ Format Version   : 1
 Page Size        : 32768 bytes
 Pages on Disk    : 7 (next_page_id=7)
 Free List Head   : 0
-Checkpoint LSN   : 71
-Next TxnId       : 10
-Next Commit TS   : 9
+Checkpoint LSN   : <checkpoint_lsn>
+Next TxnId       : <next_txn_id>
+Next Commit TS   : <next_commit_ts>
 Next View Id     : 1
-CDC Flushed TS   : 8
+CDC Flushed TS   : 0
 Tables           : 2
 Indexes          : 3
 
@@ -715,8 +715,8 @@ Indexes          : 3
 
 Notice `Pages on Disk: 7` (`Page 0` meta, `Page 1` catalog, `Page 2` `items` leaf, `Page 3`
 `idx_cat_price` leaf, `Page 4` `orders` leaf, `Page 5` `orders_pkey` leaf, `Page 6`
-`idx_orders_customer` leaf) and `CDC Flushed TS: 8` matching the `8` committed timestamps
-(`Next Commit TS: 9`).
+`idx_orders_customer` leaf). `CDC Flushed TS: 0` reflects the disabled-by-default CDC log;
+`Next Commit TS` advances for committed transactions.
 
 ### B+ tree structure and individual PAX leaf pages
 
@@ -728,7 +728,7 @@ cargo run --locked --bin pax-inspect -- "$db_dir" tree idx_cat_price
 cargo run --locked --bin pax-inspect -- "$db_dir" page 2
 ```
 
-Captured output:
+Representative output (`<...>` values depend on the earlier writes):
 
 ```text
 === B+ Tree for table 'items' (root=Page 2) ===
@@ -769,9 +769,9 @@ Sample occupied slots (up to 10):
   `inline(<=12B)=7`).
 - **Append-only in-page MVCC:** `items` currently has 5 live rows, yet `occupied=7` with
   `active_deletes=2`:
-  - `slot[3]` (`row_id=4`, `price=45`) has `xmax=8`, superseded by `slot[6]` (`row_id=4`,
-    `xmin=8`, `xmax=0`, `price=50`) from our `UPDATE`.
-  - `slot[4]` (`row_id=5`, `price=60`) has `xmax=9` from our `DELETE`.
+  - `slot[3]` (`row_id=4`, `price=45`) has an `xmax`, superseded by `slot[6]` (`row_id=4`,
+    `xmax=0`, `price=50`) from our `UPDATE`.
+  - `slot[4]` (`row_id=5`, `price=60`) has an `xmax` from our `DELETE`.
   - Running `VACUUM items;` outside a transaction reclaims those dead versions and prunes the
     corresponding stale entries from `idx_cat_price` (notice `entries=8` on `Page 3` before
     vacuum). See [OPERATIONS.md](OPERATIONS.md) and [STORAGE_FORMAT.md](STORAGE_FORMAT.md).
@@ -783,12 +783,12 @@ cargo run --locked --bin pax-inspect -- "$db_dir" wal
 cargo run --locked --bin pax-inspect -- "$db_dir" verify
 ```
 
-Captured output:
+Representative output (`<...>` values depend on the earlier writes):
 
 ```text
 === WAL Dump: <db_dir>/wal.log (2 valid frames) ===
-  LSN=71     txn=0     type=Checkpoint
-  LSN=72     txn=0     type=PageImage
+  LSN=<checkpoint_lsn>     txn=0     type=Checkpoint
+  LSN=<next_lsn>           txn=0     type=PageImage
 Verifying 7 pages in <db_dir>...
   [OK] All 7 pages passed CRC32C verification.
   [OK] Table 'items' B+ tree verified (1 leaves, fence keys & sibling links intact).
@@ -799,13 +799,13 @@ Verifying 7 pages in <db_dir>...
   [OK] Free list verified (0 free pages).
   [OK] WAL verified (2 frames, all CRC32C valid).
   [OK] Index page ownership verified (3 pages across 3 indexes, no orphans).
-  [OK] CDC log verified (1/1 manifest segment(s) read, 8 frames, all CRC32C valid, 0 slot(s)).
+  [OK] No CDC log present (<db_dir>/cdc), skipped.
 Verification PASSED.
 ```
 
 Because no transactions were active during `CHECKPOINT`, `Database::checkpoint`
-([db.rs](../src/db.rs)) replaced the older WAL frames with a fresh `Checkpoint` record (`LSN=71`)
-plus a `PageImage` of `Page 0` (`MetaPage`, `LSN=72`).
+([db.rs](../src/db.rs)) replaced the older WAL frames with a fresh `Checkpoint` record
+plus a `PageImage` of `Page 0` (`MetaPage`).
 
 ---
 
@@ -869,8 +869,8 @@ See [RUST_API.md](RUST_API.md) for direct `Transaction` / `OwnedTransaction` CRU
 
 ### Consume commit-ordered Z-set changes with CDC
 
-Logical CDC is enabled by default (`CdcConfig::enabled = true` in [cdc/mod.rs](../src/cdc/mod.rs)),
-which is why `pax-inspect verify` above already reported `8 frames` in `<db_dir>/cdc/`. Use
+Logical CDC is disabled by default (`CdcConfig::enabled = false` in [cdc/mod.rs](../src/cdc/mod.rs)),
+which is why `pax-inspect verify` above reported no CDC log. Use
 `Database::create_cdc_slot_with_snapshot` ([db.rs](../src/db.rs)) to align an initial MVCC
 snapshot with a durable slot (`snap.read_ts() == slot.acked_commit_ts`), then tail every
 subsequent commit without gaps or duplicates using `CdcReader` ([reader.rs](../src/cdc/reader.rs)):

@@ -290,7 +290,10 @@ fn live_bilinear_join_view_matches_full_recompute() {
 #[test]
 fn validate_view_before_registration_and_commit_across_added_columns() {
     let dir = test_dir("view_preflight");
-    let db = Database::open(&dir, DbConfig::default()).unwrap();
+    // Keep deltas available to the transaction that begins before the view is registered.
+    let mut config = DbConfig::default();
+    config.cdc.enabled = true;
+    let db = Database::open(&dir, config).unwrap();
     let tid = db
         .create_table("items", vec![ColumnDef::new("v", DataType::Int64, false)])
         .unwrap();

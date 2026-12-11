@@ -23,7 +23,7 @@ first query spill. Nothing else belongs in the directory:
 | `fdb.lock` | Advisory exclusive open lock (`File::try_lock`). Acquired first; a second process opening the same directory fails with `WouldBlock` rather than corrupting it. Holds no payload (0 bytes). | — |
 | `data.pax` | The paged heap: meta page, catalog page, PAX leaves, B+ tree internals, overflow pages, free pages, and secondary index pages. | [§1](#1-common-page-header-32-bytes-offset-032)–[§6](#6-secondary-index-b-tree-pages-pagetypeindexinternal--6-pagetypeindexleaf--7) |
 | `wal.log` | Write-ahead log; the source of truth for both page state and logical deltas. Replaced atomically via transient `wal.checkpoint.<pid>.<id>` during truncating checkpoints ([`wal/manager.rs`](../src/wal/manager.rs)). | [§7](#7-write-ahead-log-wallog-framing) |
-| `cdc/` | Logical Z-set CDC log: `seg_<16-digit-id>.clog` segments plus `manifest.current` (atomically staged via `manifest.<seq>.tmp`). Present whenever `cdc.enabled` (the default). | [§8](#8-logical-z-set-cdc-log-db_dircdc) |
+| `cdc/` | Logical Z-set CDC log: `seg_<16-digit-id>.clog` segments plus `manifest.current` (atomically staged via `manifest.<seq>.tmp`). Frames are recorded when `cdc.enabled` is set or a durable slot or subscribed view watermark exists. | [§8](#8-logical-z-set-cdc-log-db_dircdc) |
 | `tmp_spill/` | Default namespace for ephemeral query spill files (`q_<query_id>_<seq>.run`) and their advisory lock (`.fdb-spill.lock`). `exec.spill_dir` selects a configured root instead. | [§8.5](#85-columnar-run-files-run--spine-fdbr-format-v1) |
 
 Only `data.pax`, `wal.log`, and `cdc/` carry durable state. See [`docs/CDC.md`](CDC.md) for how

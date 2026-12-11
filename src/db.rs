@@ -94,7 +94,7 @@ pub struct DbConfig {
     pub group_commit: GroupCommitConfig,
     /// Unified execution configuration (vectorized batch sizing, scan chunking, parallel workers, memory & spill budgets).
     pub exec: ExecutionConfig,
-    /// Logical Z-set CDC log configuration (`<db_dir>/cdc/`). Enabled by default.
+    /// Logical Z-set CDC log configuration (`<db_dir>/cdc/`). Disabled by default.
     pub cdc: CdcConfig,
 }
 
@@ -5356,6 +5356,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("fdb_cdc_c2_hook_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let cfg = DbConfig {
+            cdc: CdcConfig {
+                enabled: true,
+                ..CdcConfig::default()
+            },
             sync_on_commit: true,
             ..Default::default()
         };
@@ -5404,6 +5408,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("fdb_cdc_stage3_fail_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let cfg = DbConfig {
+            cdc: CdcConfig {
+                enabled: true,
+                ..CdcConfig::default()
+            },
             sync_on_commit: true,
             ..Default::default()
         };
@@ -5511,6 +5519,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("fdb_cdc_tail_floor_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let cfg = DbConfig {
+            cdc: CdcConfig {
+                enabled: true,
+                ..CdcConfig::default()
+            },
             sync_on_commit: true,
             ..DbConfig::default()
         };
@@ -5720,6 +5732,10 @@ mod tests {
         let db = Database::open(
             &dir,
             DbConfig {
+                cdc: CdcConfig {
+                    enabled: true,
+                    ..CdcConfig::default()
+                },
                 sync_on_commit: true,
                 ..Default::default()
             },
@@ -5797,6 +5813,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("fdb_cdc_panic_seq_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let cfg = DbConfig {
+            cdc: CdcConfig {
+                enabled: true,
+                ..CdcConfig::default()
+            },
             sync_on_commit: true,
             ..Default::default()
         };
@@ -5908,6 +5928,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("fdb_cdc_poison_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let cfg = DbConfig {
+            cdc: CdcConfig {
+                enabled: true,
+                ..CdcConfig::default()
+            },
             sync_on_commit: true,
             ..Default::default()
         };
@@ -6005,6 +6029,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("fdb_cdc_ddl_install_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let cfg = DbConfig {
+            cdc: CdcConfig {
+                enabled: true,
+                ..CdcConfig::default()
+            },
             sync_on_commit: true,
             ..Default::default()
         };

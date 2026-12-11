@@ -1769,10 +1769,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
 
-    /// Regression for F-022: `CdcConfig::enabled` defaults to `true`, and phase-1 GC used to be
-    /// skipped entirely when nothing pinned the log, so every database retained sealed segments
-    /// up to the 4 GiB `max_retention_bytes` cap even with no consumer. `stats()` simultaneously
-    /// reported `min_pinned_commit_ts = 0`, which reads as "pinned at commit 0".
+    /// Regression for F-022: when CDC recording is enabled, phase-1 GC must reclaim sealed
+    /// segments that have no pinning consumer. `stats()` must report no pinned timestamp.
     #[test]
     fn with_no_consumer_sealed_segments_are_reclaimed_instead_of_retained_to_the_cap() {
         let dir = std::env::temp_dir()
@@ -1780,6 +1778,7 @@ mod tests {
             .join("cdc");
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
         let cfg = CdcConfig {
+            enabled: true,
             // Small enough that every append rotates, and a 4 GiB retention cap that this test
             // can never reach -- so phase 1 is provably what reclaims the segments.
             segment_size_bytes: 512,

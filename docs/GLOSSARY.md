@@ -201,7 +201,7 @@ Tree-concurrency protocol used by both clustered (`src/btree/mod.rs`) and second
 - **Docs:** [ARCHITECTURE.md](ARCHITECTURE.md), [INDEXES.md](INDEXES.md)
 
 ### `LogicalDeltaChunk` / `LogicalDdl`
-WAL record variants (`WalRecordType::LogicalDeltaChunk = 14`, `WalRecordType::LogicalDdl = 15`) that make the logical Z-set CDC log crash-atomic with `wal.log`. During commit Stage 1, consolidated per-table Z-set deltas are chunked by both `CdcConfig::wal_chunk_rows` (default 4096) and `CdcConfig::wal_chunk_bytes` (default 8 MiB, minimum 64 KiB) and logged atomically ahead of `TxnCommit`; DDL events (`CreateTable`, `AddColumn`, `DropTable`) are logged as `LogicalDdl` on the same `commit_ts` timeline so crash recovery can project any missing tail into `<db_dir>/cdc/`.
+WAL record variants (`WalRecordType::LogicalDeltaChunk = 14`, `WalRecordType::LogicalDdl = 15`) that make the optional logical Z-set CDC log crash-atomic with `wal.log`. When CDC recording is active, per-table Z-set deltas are chunked by both `CdcConfig::wal_chunk_rows` (default 4096) and `CdcConfig::wal_chunk_bytes` (default 8 MiB, minimum 64 KiB) and logged atomically ahead of `TxnCommit`; DDL events (`CreateTable`, `AddColumn`, `DropTable`) are logged as `LogicalDdl` on the same `commit_ts` timeline so crash recovery can project any missing tail into `<db_dir>/cdc/`.
 - **Code:** [src/wal/record.rs](../src/wal/record.rs) (`WalRecord`, `WalRecordType`), [src/cdc/mod.rs](../src/cdc/mod.rs) (`CdcConfig`)
 - **Docs:** [CDC.md](CDC.md), [STORAGE_FORMAT.md](STORAGE_FORMAT.md)
 

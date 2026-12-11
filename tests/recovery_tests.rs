@@ -1372,11 +1372,13 @@ fn catalog_full_alter_table_add_column_leaves_the_database_openable() {
 /// simulated crash, so the on-disk state every case inspects is fully determined by the writes
 /// that precede it.
 fn cdc_crash_matrix_config() -> DbConfig {
-    DbConfig {
+    let mut config = DbConfig {
         page_size: 8192,
         sync_on_commit: true,
         ..Default::default()
-    }
+    };
+    config.cdc.enabled = true;
+    config
 }
 
 /// Lift a real, production-encoded `LogicalDeltaChunk` payload out of `wal.log`.
@@ -1713,10 +1715,11 @@ fn cdc_crash_c6_ddl_stream_is_reconstructed_from_the_wal() {
 #[test]
 fn recovery_does_not_materialise_cdc_chunks_already_in_the_cdc_log() {
     let dir = test_dir("recovery_cdc_tail_floor");
-    let cfg = DbConfig {
+    let mut cfg = DbConfig {
         sync_on_commit: true,
         ..Default::default()
     };
+    cfg.cdc.enabled = true;
 
     let (tid, last_ts) = {
         let db = Database::open(&dir, cfg.clone()).unwrap();
