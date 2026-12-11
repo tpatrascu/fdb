@@ -16,25 +16,23 @@ use arrow_buffer::{BooleanBufferBuilder, NullBuffer, ScalarBuffer};
 use arrow_schema::{DataType as ArrowDataType, SchemaRef};
 use arrow_select::take;
 
-use crate::cdc::codec::EncodedKeys;
 use crate::error::{Error, Result};
 use crate::exec::batch::{ExecBatch, value_to_array, zero_col_record_batch};
 use crate::exec::pipeline::agg::encode_columnar_sort_key;
 use crate::exec::pipeline::join::{checked_row_count_u32, concat_exec_batches};
 use crate::exec::pipeline::sort::{
-    SortKeySpec, compare_sort_values, external_sort_run_flush_threshold, sort_key_dirs,
-    sort_workspace_exceeds_headroom, try_encode_sort_keys, try_sort_by,
+    SortKeySpec, SortLocal, SortRunKeys, SortShared, SpillKeyFamilies, compare_sort_values,
+    encode_order_keys, encode_partition_keys, try_sort_by,
 };
-use crate::exec::pipeline::spool::SpoolBuffer;
+use crate::exec::pipeline::spool::{SequentialSpillRuns, SpoolBuffer};
 use crate::exec::pipeline::{ExecContext, PipelineSink};
 use crate::exec::spill::run_file::DecodedRunBlock;
 use crate::exec::spill::{
-    MemoryPressure, MemoryReservation, MergeCursor, MergeMode, MergeRunSource, RunFileReader,
-    RunFileWriter, RunWriteOptions, exec_batch_memory_bytes, reduce_sorted_runs,
+    MemoryReservation, MergeCursor, MergeMode, MergeRunSource, RunFileReader,
+    exec_batch_memory_bytes, reduce_sorted_runs,
 };
 use crate::exec::vec_expr::{ColumnarValue, VecExpr};
 use crate::sql::binder::{WindowFrameBoundSpec, WindowFrameSpec, WindowFrameUnits, WindowFuncKind};
-use crate::sql::expr::sql_compare;
 use crate::sql::types::{ColumnReader, coerce_value};
 use crate::types::{DataType, OrdValue, Value};
 
@@ -47,132 +45,7 @@ pub struct VecWindowFunc {
     pub output_type: DataType,
 }
 
-fn build_window_sort_keys(partition_by: &[VecExpr], order_by: &[SortKeySpec]) -> Vec<SortKeySpec> {
-    let mut keys = Vec::with_capacity(partition_by.len() + order_by.len());
-    for pe in partition_by {
-        keys.push(SortKeySpec {
-            expr: pe.clone(),
-            asc: true,
-            nulls_first: false,
-        });
-    }
-    keys.extend(order_by.iter().cloned());
-    keys
-}
-
-fn flush_window_sorted_run(
-    input_schema: &SchemaRef,
-    combined_keys: &[SortKeySpec],
-    batches: &[ExecBatch],
-    ctx: &ExecContext<'_>,
-) -> Result<Option<Arc<RunFileReader>>> {
-    if batches.is_empty() {
-        return Ok(None);
-    }
-    let full = concat_exec_batches(input_schema, batches)?;
-    let n = full.num_rows();
-    if n == 0 {
-        return Ok(None);
-    }
-    if ctx.is_cancelled() {
-        return Err(Error::Cancelled);
-    }
-    let chunk = ctx.target_batch_size();
-    let has_weights = full.weights.is_some();
-
-    if combined_keys.is_empty() {
-        let opts = RunWriteOptions::unsorted(has_weights);
-        let mut writer = RunFileWriter::create_budgeted_spill(
-            ctx.spill_manager(),
-            ctx.query_id(),
-            Arc::clone(input_schema),
-            opts,
-            ctx.stats,
-            ctx.reserve_memory("window_run_index"),
-        )?;
-        let mut offset = 0usize;
-        while offset < n {
-            if ctx.is_cancelled() {
-                return Err(Error::Cancelled);
-            }
-            let len = (n - offset).min(chunk);
-            let slice = full.slice(offset, len).compact_sparse_views()?;
-            writer.append_bounded(&slice, None, ctx.stats)?;
-            offset += len;
-        }
-        return Ok(Some(writer.finish(Some(ctx.stats))?));
-    }
-
-    let Some(row_keys) = try_encode_sort_keys(&full.batch, combined_keys, ctx.params)? else {
-        return Ok(None);
-    };
-    let n_u32 = checked_row_count_u32(n, "window external sort flush")?;
-    let mut indices: Vec<u32> = (0..n_u32).collect();
-    indices.sort_by(|&a, &b| row_keys[a as usize].cmp(&row_keys[b as usize]));
-    if ctx.is_cancelled() {
-        return Err(Error::Cancelled);
-    }
-
-    let opts = RunWriteOptions::sorted(sort_key_dirs(combined_keys), has_weights);
-    let mut writer = RunFileWriter::create_budgeted_spill(
-        ctx.spill_manager(),
-        ctx.query_id(),
-        Arc::clone(input_schema),
-        opts,
-        ctx.stats,
-        ctx.reserve_memory("window_run_index"),
-    )?;
-    for slice in indices.chunks(chunk) {
-        if ctx.is_cancelled() {
-            return Err(Error::Cancelled);
-        }
-        let batch = if input_schema.fields().is_empty() && !has_weights {
-            ExecBatch::new(zero_col_record_batch(Arc::clone(input_schema), slice.len())?)
-        } else {
-            let idx_arr = UInt32Array::from(slice.to_vec());
-            full.take(&idx_arr)?.compact_sparse_views()?
-        };
-        let mut packed_keys = EncodedKeys::with_capacity(slice.len(), slice.len().saturating_mul(12));
-        for &idx in slice {
-            packed_keys.push_key(&row_keys[idx as usize])?;
-        }
-        writer.append_bounded(&batch, Some(&packed_keys), ctx.stats)?;
-    }
-    Ok(Some(writer.finish(Some(ctx.stats))?))
-}
-
-pub struct WindowLocal {
-    batches: Vec<ExecBatch>,
-    reservation: MemoryReservation,
-    spilled_runs: Vec<Arc<RunFileReader>>,
-    has_dynamic: bool,
-}
-
-struct WindowShared {
-    staged: Vec<ExecBatch>,
-    reservation: Option<MemoryReservation>,
-    spilled_runs: Vec<Arc<RunFileReader>>,
-    has_dynamic: bool,
-}
-
-impl WindowShared {
-    fn new() -> Self {
-        Self {
-            staged: Vec::new(),
-            reservation: None,
-            spilled_runs: Vec::new(),
-            has_dynamic: false,
-        }
-    }
-
-    fn clear(&mut self) {
-        self.staged.clear();
-        self.spilled_runs.clear();
-        if let Some(r) = self.reservation.as_mut() {
-            r.release_all();
-        }
-    }
-}
+pub type WindowLocal = SortLocal;
 
 /// Vectorized `Window` pipeline breaker with external sort + partition-at-a-time streaming spill,
 /// writing `[input_cols..., window_cols...]` into a [`SpoolBuffer`].
@@ -181,9 +54,9 @@ pub struct WindowSink {
     output_schema: SchemaRef,
     partition_by: Vec<VecExpr>,
     order_by: Vec<SortKeySpec>,
-    combined_keys: Vec<SortKeySpec>,
+    order_families: Mutex<SpillKeyFamilies>,
     funcs: Vec<VecWindowFunc>,
-    shared: Mutex<WindowShared>,
+    shared: Mutex<SortShared>,
     output: Arc<SpoolBuffer>,
 }
 
@@ -196,16 +69,23 @@ impl WindowSink {
         funcs: Vec<VecWindowFunc>,
         output: Arc<SpoolBuffer>,
     ) -> Self {
-        let combined_keys = build_window_sort_keys(&partition_by, &order_by);
         Self {
             input_schema,
             output_schema,
             partition_by,
+            order_families: Mutex::new(SpillKeyFamilies::new(order_by.len())),
             order_by,
-            combined_keys,
             funcs,
-            shared: Mutex::new(WindowShared::new()),
+            shared: Mutex::new(SortShared::new()),
             output,
+        }
+    }
+
+    fn keys(&self) -> SortRunKeys<'_> {
+        SortRunKeys {
+            partition_by: &self.partition_by,
+            order_by: &self.order_by,
+            order_families: &self.order_families,
         }
     }
 
@@ -347,15 +227,14 @@ impl WindowSink {
         Ok(())
     }
 
-    /// Streaming evaluator for a single oversized sorted partition spilled to `part_reader`
+    /// Streaming evaluator for a single oversized partition spilled to sequential runs
     /// (e.g., unpartitioned `OVER (ORDER BY x)` over 50+ MiB under a 2 MiB budget).
     fn eval_and_emit_spilled_partition(
         &self,
-        part_reader: Arc<RunFileReader>,
+        readers: &[Arc<RunFileReader>],
         ctx: &ExecContext<'_>,
     ) -> Result<()> {
-        let total_rows = part_reader.row_count();
-        if total_rows == 0 {
+        if readers.is_empty() {
             return Ok(());
         }
 
@@ -365,13 +244,15 @@ impl WindowSink {
             let st = StreamingWinState::try_new(wf, !self.order_by.is_empty(), ctx.params)?;
             let Some(st) = st else {
                 return Err(Error::MemoryLimitExceeded {
-                    requested: part_reader.file_bytes() as usize,
+                    requested: readers.iter().fold(0usize, |total, reader| {
+                        total.saturating_add(reader.file_bytes() as usize)
+                    }),
                     limit: ctx.memory_manager().limit_bytes(),
                 });
             };
             states.push(st);
         }
-        self.eval_and_emit_spilled_runs(&[part_reader], &mut states, ctx)
+        self.eval_and_emit_spilled_runs(readers, &mut states, ctx)
     }
 
     fn eval_and_emit_spilled_runs(
@@ -501,13 +382,7 @@ impl WindowSink {
                 continue;
             }
             if needs_peer_group_buffering {
-                let ord_keys = try_encode_sort_keys(&eb.batch, &self.order_by, ctx.params)?
-                    .ok_or_else(|| {
-                        Error::Unsupported(
-                            "spilled oversized window partition does not support Dynamic ORDER BY"
-                                .into(),
-                        )
-                    })?;
+                let ord_keys = encode_order_keys(&eb.batch, &self.order_by, ctx.params)?;
                 let mut start = 0usize;
                 for (i, ord_key) in ord_keys.iter().enumerate().take(bn) {
                     let changed = peer_key.as_deref().is_some_and(|pk| pk != ord_key.as_slice());
@@ -534,7 +409,7 @@ impl WindowSink {
             } else {
                 // Direct streaming per block (compute per-row ranks if ORDER BY present).
                 let ord_keys_opt = if !self.order_by.is_empty() {
-                    try_encode_sort_keys(&eb.batch, &self.order_by, ctx.params)?
+                    Some(encode_order_keys(&eb.batch, &self.order_by, ctx.params)?)
                 } else {
                     None
                 };
@@ -607,30 +482,14 @@ impl WindowSink {
         Ok(())
     }
 
-    fn finalize_spilled(
-        &self,
-        mut runs: Vec<Arc<RunFileReader>>,
-        trailing: Vec<ExecBatch>,
-        ctx: &ExecContext<'_>,
-    ) -> Result<()> {
-        if !trailing.is_empty()
-            && let Some(r) =
-                flush_window_sorted_run(&self.input_schema, &self.combined_keys, &trailing, ctx)?
-        {
-            runs.push(r);
-        }
-        drop(trailing);
-        if runs.is_empty() {
-            self.output.seal_checked(ctx)?;
-            return Ok(());
-        }
-
+    fn finalize_spilled(&self, runs: Vec<Arc<RunFileReader>>, ctx: &ExecContext<'_>) -> Result<()> {
+        let keys = self.keys();
         // The input merge and replay need headroom between batches. Keep completed window
         // output on disk while either of those readers is still active.
         self.output.spill_output();
 
-        // If `combined_keys` is empty, all rows are a single unsorted partition.
-        if self.combined_keys.is_empty() {
+        // With no sort keys, all rows are a single unsorted partition.
+        if keys.is_empty() {
             if let Some(mut states) = self
                 .funcs
                 .iter()
@@ -641,45 +500,23 @@ impl WindowSink {
                 self.eval_and_emit_spilled_runs(&runs, &mut states, ctx)?;
                 return self.output.seal_checked(ctx);
             }
-            let mut part_batches = Vec::new();
-            let mut part_res = ctx.reserve_memory("window_part");
-            let mut part_writer: Option<RunFileWriter> = None;
-            let trigger = ctx.memory_manager().spill_trigger_bytes();
+            let mut partition = WindowPartition::new(ctx);
             for r in runs {
                 for b_idx in 0..r.block_count() {
-                    spill_partition_before_read(
-                        &self.input_schema,
-                        &mut part_batches,
-                        &mut part_res,
-                        &mut part_writer,
+                    partition.spill_before_read(
                         r.retained_block_read_bytes(b_idx).unwrap_or_default(),
                         ctx,
                     )?;
                     let eb = r.read_batch_retained(b_idx, ctx.reserve_memory("window_run_read"))?;
-                    push_partition_slice(
-                        eb,
-                        &self.input_schema,
-                        &mut part_batches,
-                        &mut part_res,
-                        &mut part_writer,
-                        (trigger / 2).max(64 * 1024),
-                        ctx,
-                    )?;
+                    partition.push(eb, ctx)?;
                 }
             }
-            if let Some(w) = part_writer {
-                part_res.release_all();
-                let pr = w.finish(Some(ctx.stats))?;
-                self.eval_and_emit_spilled_partition(pr, ctx)?;
-            } else {
-                self.eval_and_emit_single_partition(part_batches, ctx)?;
-                part_res.release_all();
-            }
+            partition.emit(self, ctx)?;
             self.output.seal_checked(ctx)?;
             return Ok(());
         }
 
-        let dirs = sort_key_dirs(&self.combined_keys);
+        let dirs = keys.dirs();
         let reduced = reduce_sorted_runs(
             runs,
             &self.input_schema,
@@ -703,31 +540,12 @@ impl WindowSink {
             ctx.reserve_memory("window_merge"),
         )?;
 
-        let part_specs: Vec<SortKeySpec> = self
-            .partition_by
-            .iter()
-            .map(|e| SortKeySpec {
-                expr: e.clone(),
-                asc: true,
-                nulls_first: false,
-            })
-            .collect();
-        let memory = ctx.memory_manager();
-        let partition_cap = (memory.spill_trigger_bytes() / 2).max(64 * 1024);
+        let mut key_validator = keys.validator(ctx)?;
         let mut cur_part_key: Option<Vec<u8>> = None;
-        let mut part_batches: Vec<ExecBatch> = Vec::new();
-        let mut part_res = ctx.reserve_memory("window_part");
-        let mut part_writer: Option<RunFileWriter> = None;
+        let mut partition = WindowPartition::new(ctx);
 
         loop {
-            spill_partition_before_read(
-                &self.input_schema,
-                &mut part_batches,
-                &mut part_res,
-                &mut part_writer,
-                cursor.next_raw_batch_headroom(),
-                ctx,
-            )?;
+            partition.spill_before_read(cursor.next_raw_batch_headroom(), ctx)?;
             let Some(eb) = cursor.next_payload_batch(ctx.cancelled)? else {
                 break;
             };
@@ -735,24 +553,22 @@ impl WindowSink {
             if n == 0 {
                 continue;
             }
-            if part_specs.is_empty() {
-                push_partition_slice(
-                    eb,
-                    &self.input_schema,
-                    &mut part_batches,
-                    &mut part_res,
-                    &mut part_writer,
-                    partition_cap,
-                    ctx,
-                )?;
-                continue;
+            let part_keys = if self.partition_by.is_empty() {
+                None
+            } else {
+                Some(encode_partition_keys(
+                    &eb.batch,
+                    &self.partition_by,
+                    ctx.params,
+                )?)
+            };
+            if let Some(validator) = key_validator.as_mut() {
+                validator.validate(&eb.batch, &self.order_by, part_keys.as_deref(), ctx)?;
             }
-            let part_keys = try_encode_sort_keys(&eb.batch, &part_specs, ctx.params)?
-                .ok_or_else(|| {
-                    Error::Unsupported(
-                        "spilled window does not support Dynamic PARTITION BY keys".into(),
-                    )
-                })?;
+            let Some(part_keys) = part_keys else {
+                partition.push(eb, ctx)?;
+                continue;
+            };
 
             let mut start = 0usize;
             for (i, part_key) in part_keys.iter().enumerate().take(n) {
@@ -762,25 +578,9 @@ impl WindowSink {
                 if changed {
                     if i > start {
                         let sl = eb.slice(start, i - start).compact_sparse_views()?;
-                        push_partition_slice(
-                            sl,
-                            &self.input_schema,
-                            &mut part_batches,
-                            &mut part_res,
-                            &mut part_writer,
-                            partition_cap,
-                            ctx,
-                        )?;
+                        partition.push(sl, ctx)?;
                     }
-                    if let Some(w) = part_writer.take() {
-                        part_res.release_all();
-                        let pr = w.finish(Some(ctx.stats))?;
-                        self.eval_and_emit_spilled_partition(pr, ctx)?;
-                    } else {
-                        let pb = std::mem::take(&mut part_batches);
-                        part_res.release_all();
-                        self.eval_and_emit_single_partition(pb, ctx)?;
-                    }
+                    partition.emit(self, ctx)?;
                     start = i;
                     cur_part_key = Some(part_key.clone());
                 } else if cur_part_key.is_none() {
@@ -793,119 +593,91 @@ impl WindowSink {
                 } else {
                     eb.slice(start, n - start).compact_sparse_views()?
                 };
-                push_partition_slice(
-                    sl,
-                    &self.input_schema,
-                    &mut part_batches,
-                    &mut part_res,
-                    &mut part_writer,
-                    partition_cap,
-                    ctx,
-                )?;
+                partition.push(sl, ctx)?;
             }
         }
         drop(cursor);
+        drop(key_validator);
 
-        if let Some(w) = part_writer.take() {
-            part_res.release_all();
-            let pr = w.finish(Some(ctx.stats))?;
-            self.eval_and_emit_spilled_partition(pr, ctx)?;
-        } else if !part_batches.is_empty() {
-            part_res.release_all();
-            self.eval_and_emit_single_partition(part_batches, ctx)?;
-        }
-
+        partition.emit(self, ctx)?;
         self.output.seal_checked(ctx)?;
         Ok(())
     }
 }
 
-fn spill_partition_before_read(
-    schema: &SchemaRef,
-    part_batches: &mut Vec<ExecBatch>,
-    part_res: &mut MemoryReservation,
-    part_writer: &mut Option<RunFileWriter>,
-    read_headroom: usize,
-    ctx: &ExecContext<'_>,
-) -> Result<()> {
-    if ctx.is_cancelled() {
-        return Err(Error::Cancelled);
-    }
-    // Staged slices can pin more spill backing storage than their visible sizes.
-    // Drain them before the next read needs that space.
-    if let Some(first) = part_batches.first()
-        && part_res.available_bytes() < read_headroom
-    {
-        *part_writer = Some(spill_partition_batches(
-            schema,
-            first.weights.is_some(),
-            part_batches,
-            part_res,
-            ctx,
-        )?);
-    }
-    Ok(())
-}
-
-fn push_partition_slice(
-    slice: ExecBatch,
-    schema: &SchemaRef,
-    part_batches: &mut Vec<ExecBatch>,
-    part_res: &mut MemoryReservation,
-    part_writer: &mut Option<RunFileWriter>,
+struct WindowPartition {
+    batches: Vec<ExecBatch>,
+    reservation: MemoryReservation,
+    spill: Option<SequentialSpillRuns>,
     cap: usize,
-    ctx: &ExecContext<'_>,
-) -> Result<()> {
-    if slice.is_empty() {
-        return Ok(());
-    }
-    if let Some(w) = part_writer.as_mut() {
-        return w.append_bounded(&slice, None, ctx.stats);
-    }
-    let bytes = exec_batch_memory_bytes(&slice);
-    let need_spill = match part_res.try_grow(bytes) {
-        Ok(_) if part_res.reserved() < cap => false,
-        Ok(_) => {
-            part_res.shrink(bytes);
-            true
-        }
-        Err(_) => true,
-    };
-    if !need_spill {
-        part_batches.push(slice);
-        return Ok(());
-    }
-    let mut writer =
-        spill_partition_batches(schema, slice.weights.is_some(), part_batches, part_res, ctx)?;
-    writer.append_bounded(&slice, None, ctx.stats)?;
-    *part_writer = Some(writer);
-    Ok(())
 }
 
-fn spill_partition_batches(
-    schema: &SchemaRef,
-    has_weights: bool,
-    part_batches: &mut Vec<ExecBatch>,
-    part_res: &mut MemoryReservation,
-    ctx: &ExecContext<'_>,
-) -> Result<RunFileWriter> {
-    let opts = RunWriteOptions::unsorted(has_weights);
-    let mut w = RunFileWriter::create_budgeted_spill(
-        ctx.spill_manager(),
-        ctx.query_id(),
-        Arc::clone(schema),
-        opts,
-        ctx.stats,
-        ctx.reserve_memory("window_run_index"),
-    )?;
-    for existing in part_batches.drain(..) {
-        w.append_bounded(&existing, None, ctx.stats)?;
-        let bytes = exec_batch_memory_bytes(&existing);
-        drop(existing);
-        part_res.shrink(bytes);
+impl WindowPartition {
+    fn new(ctx: &ExecContext<'_>) -> Self {
+        Self {
+            batches: Vec::new(),
+            reservation: ctx.reserve_memory("window_part"),
+            spill: None,
+            cap: (ctx.memory_manager().spill_trigger_bytes() / 2).max(64 * 1024),
+        }
     }
-    part_res.release_all();
-    Ok(w)
+
+    fn spill_before_read(&mut self, read_headroom: usize, ctx: &ExecContext<'_>) -> Result<()> {
+        if ctx.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        // Staged slices can pin more spill backing storage than their visible sizes.
+        if !self.batches.is_empty() && self.reservation.available_bytes() < read_headroom {
+            self.spill_staged(ctx)?;
+        }
+        Ok(())
+    }
+
+    fn push(&mut self, slice: ExecBatch, ctx: &ExecContext<'_>) -> Result<()> {
+        if slice.is_empty() {
+            return Ok(());
+        }
+        if self.spill.is_none() {
+            let bytes = exec_batch_memory_bytes(&slice);
+            if self.reservation.try_grow(bytes).is_ok() {
+                if self.reservation.reserved() < self.cap {
+                    self.batches.push(slice);
+                    return Ok(());
+                }
+                self.reservation.shrink(bytes);
+            }
+        }
+        self.spill_staged(ctx)?
+            .writer_for_batch(&slice, "window_run_index", ctx)?
+            .append_bounded(&slice, None, ctx.stats)
+    }
+
+    fn spill_staged(&mut self, ctx: &ExecContext<'_>) -> Result<&mut SequentialSpillRuns> {
+        let spill = self.spill.get_or_insert_with(SequentialSpillRuns::default);
+        for existing in self.batches.drain(..) {
+            spill
+                .writer_for_batch(&existing, "window_run_index", ctx)?
+                .append_bounded(&existing, None, ctx.stats)?;
+            let bytes = exec_batch_memory_bytes(&existing);
+            drop(existing);
+            self.reservation.shrink(bytes);
+        }
+        self.reservation.release_all();
+        Ok(spill)
+    }
+
+    fn emit(&mut self, sink: &WindowSink, ctx: &ExecContext<'_>) -> Result<()> {
+        if let Some(spill) = self.spill.take() {
+            self.reservation.release_all();
+            let readers = spill.finish(ctx)?;
+            sink.eval_and_emit_spilled_partition(&readers, ctx)
+        } else {
+            let result =
+                sink.eval_and_emit_single_partition(std::mem::take(&mut self.batches), ctx);
+            self.reservation.release_all();
+            result
+        }
+    }
 }
 
 fn compute_single_partition_peers(
@@ -920,48 +692,19 @@ fn compute_single_partition_peers(
     let mut peer_start = vec![0usize; n];
     let mut peer_end = vec![0usize; n];
     let mut dense_ranks = vec![1i64; n];
-    if let Some(ord_keys) = try_encode_sort_keys(sorted_batch, order_by, params)? {
-        let mut g_start = 0usize;
-        let mut d_rank = 1i64;
-        for pos in 0..n {
-            if pos > 0 && ord_keys[pos - 1] != ord_keys[pos] {
-                peer_end[g_start..pos].fill(pos - 1);
-                g_start = pos;
-                d_rank += 1;
-            }
-            peer_start[pos] = g_start;
-            dense_ranks[pos] = d_rank;
+    let ord_keys = encode_order_keys(sorted_batch, order_by, params)?;
+    let mut g_start = 0usize;
+    let mut d_rank = 1i64;
+    for pos in 0..n {
+        if pos > 0 && ord_keys[pos - 1] != ord_keys[pos] {
+            peer_end[g_start..pos].fill(pos - 1);
+            g_start = pos;
+            d_rank += 1;
         }
-        peer_end[g_start..n].fill(n - 1);
-    } else {
-        let mut evals = Vec::with_capacity(order_by.len());
-        for oe in order_by {
-            evals.push(oe.expr.eval(sorted_batch, params)?);
-        }
-        let mut g_start = 0usize;
-        let mut d_rank = 1i64;
-        for pos in 0..n {
-            if pos > 0 {
-                let mut eq = true;
-                for (cv, oe) in evals.iter().zip(order_by.iter()) {
-                    let va = cv.value_at(pos - 1)?;
-                    let vb = cv.value_at(pos)?;
-                    if compare_sort_values(&va, &vb, oe.asc, oe.nulls_first)? != Ordering::Equal {
-                        eq = false;
-                        break;
-                    }
-                }
-                if !eq {
-                    peer_end[g_start..pos].fill(pos - 1);
-                    g_start = pos;
-                    d_rank += 1;
-                }
-            }
-            peer_start[pos] = g_start;
-            dense_ranks[pos] = d_rank;
-        }
-        peer_end[g_start..n].fill(n - 1);
+        peer_start[pos] = g_start;
+        dense_ranks[pos] = d_rank;
     }
+    peer_end[g_start..n].fill(n.saturating_sub(1));
     Ok((peer_start, peer_end, dense_ranks))
 }
 
@@ -1477,12 +1220,7 @@ impl PipelineSink for WindowSink {
 
     fn init_local(&self, ctx: &ExecContext<'_>) -> Result<Self::LocalState> {
         self.validate_config()?;
-        Ok(WindowLocal {
-            batches: Vec::new(),
-            reservation: ctx.reserve_memory("window_local"),
-            spilled_runs: Vec::new(),
-            has_dynamic: false,
-        })
+        Ok(WindowLocal::new(ctx.reserve_memory("window_local")))
     }
 
     fn consume(
@@ -1494,132 +1232,27 @@ impl PipelineSink for WindowSink {
         if ctx.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        if batch.is_empty() {
-            return Ok(true);
+        if !batch.is_empty() {
+            checked_row_count_u32(batch.num_rows(), "window")?;
+            local.consume(batch, &self.input_schema, &self.keys(), ctx)?;
         }
-        checked_row_count_u32(batch.num_rows(), "window")?;
-        let batch = batch.compact_sparse_views()?;
-        let bytes = exec_batch_memory_bytes(&batch);
-        let admission = local.reservation.try_grow(bytes);
-        let staged_bytes = local.reservation.reserved();
-        let must_flush = !matches!(admission, Ok(MemoryPressure::Ok))
-            || sort_workspace_exceeds_headroom(ctx, staged_bytes)
-            || (!local.spilled_runs.is_empty()
-                && staged_bytes >= external_sort_run_flush_threshold(ctx));
-
-        if must_flush && local.batches.is_empty() && !local.has_dynamic {
-            local.reservation.release_all();
-            if let Some(run) = flush_window_sorted_run(
-                &self.input_schema,
-                &self.combined_keys,
-                std::slice::from_ref(&batch),
-                ctx,
-            )? {
-                local.spilled_runs.push(run);
-                return Ok(true);
-            }
-            local.has_dynamic = true;
-            local.reservation.try_grow(bytes)?;
-        } else if must_flush && !local.has_dynamic {
-            let to_flush = std::mem::take(&mut local.batches);
-            local.reservation.release_all();
-            if let Some(run) =
-                flush_window_sorted_run(&self.input_schema, &self.combined_keys, &to_flush, ctx)?
-            {
-                local.spilled_runs.push(run);
-            } else {
-                local.has_dynamic = true;
-                let kept_bytes: usize = to_flush.iter().map(exec_batch_memory_bytes).sum();
-                local.reservation.try_grow(kept_bytes)?;
-                local.batches = to_flush;
-            }
-            let admission = local.reservation.try_grow(bytes);
-            if !local.has_dynamic
-                && (bytes >= external_sort_run_flush_threshold(ctx)
-                    || sort_workspace_exceeds_headroom(ctx, bytes)
-                    || !matches!(admission, Ok(MemoryPressure::Ok)))
-            {
-                if admission.is_ok() {
-                    local.reservation.shrink(bytes);
-                }
-                if let Some(run) = flush_window_sorted_run(
-                    &self.input_schema,
-                    &self.combined_keys,
-                    std::slice::from_ref(&batch),
-                    ctx,
-                )? {
-                    local.spilled_runs.push(run);
-                    return Ok(true);
-                }
-                local.has_dynamic = true;
-                local.reservation.try_grow(bytes)?;
-            } else {
-                admission?;
-            }
-        } else {
-            admission?;
-        }
-
-        local.batches.push(batch);
         Ok(true)
     }
 
-    fn combine(&self, mut local: Self::LocalState, ctx: &ExecContext<'_>) -> Result<()> {
+    fn combine(&self, local: Self::LocalState, ctx: &ExecContext<'_>) -> Result<()> {
+        let mut shared = self.shared.lock().unwrap();
         if ctx.is_cancelled() {
-            self.shared.lock().unwrap().clear();
+            shared.clear();
             return Err(Error::Cancelled);
         }
-        let mut shared = self.shared.lock().unwrap();
-        shared.spilled_runs.extend(local.spilled_runs);
-        if local.has_dynamic {
-            shared.has_dynamic = true;
-        }
-        if local.batches.is_empty() {
-            local.reservation.release_all();
-            return Ok(());
-        }
-
-        let already_spilled = !shared.spilled_runs.is_empty();
-        let combined_bytes = shared
-            .reservation
-            .as_ref()
-            .map_or(0, MemoryReservation::reserved)
-            .saturating_add(local.reservation.reserved());
-        let need_spill = !shared.has_dynamic
-            && (already_spilled
-                || sort_workspace_exceeds_headroom(ctx, combined_bytes)
-                || ctx.memory_manager().should_spill());
-        if need_spill {
-            let local_batches = std::mem::take(&mut local.batches);
-            let local_bytes = local.reservation.reserved();
-            local.reservation.release_all();
-            if let Some(run) = flush_window_sorted_run(
-                &self.input_schema,
-                &self.combined_keys,
-                &local_batches,
-                ctx,
-            )? {
-                shared.spilled_runs.push(run);
-                return Ok(());
-            }
-            shared.has_dynamic = true;
-            local.reservation.try_grow(local_bytes)?;
-            local.batches = local_batches;
-        }
-
-        let res = shared
-            .reservation
-            .get_or_insert_with(|| ctx.reserve_memory("window_shared"));
-        res.absorb(&mut local.reservation);
-        shared.staged.extend(local.batches);
-        Ok(())
+        shared.combine(local, &self.input_schema, &self.keys(), ctx)
     }
 
     fn finalize(&self, ctx: &ExecContext<'_>) -> Result<()> {
         self.validate_config()?;
         let mut shared = {
             let mut guard = self.shared.lock().unwrap();
-            std::mem::replace(&mut *guard, WindowShared::new())
+            std::mem::replace(&mut *guard, SortShared::new())
         };
         if ctx.is_cancelled() {
             shared.clear();
@@ -1630,38 +1263,9 @@ impl PipelineSink for WindowSink {
             return Ok(());
         }
 
-        let staged_bytes = shared
-            .reservation
-            .as_ref()
-            .map_or(0, MemoryReservation::reserved);
-        if shared.spilled_runs.is_empty()
-            && !shared.has_dynamic
-            && (ctx.memory_manager().should_spill()
-                || sort_workspace_exceeds_headroom(ctx, staged_bytes))
-        {
-            if let Some(res) = shared.reservation.as_mut() {
-                res.release_all();
-            }
-            if let Some(run) = flush_window_sorted_run(
-                &self.input_schema,
-                &self.combined_keys,
-                &shared.staged,
-                ctx,
-            )? {
-                shared.staged.clear();
-                shared.spilled_runs.push(run);
-            } else if let Some(res) = shared.reservation.as_mut() {
-                res.try_grow(staged_bytes)?;
-            }
-        }
-
+        shared.flush_if_needed(&self.input_schema, &self.keys(), ctx)?;
         if !shared.spilled_runs.is_empty() {
-            let runs = std::mem::take(&mut shared.spilled_runs);
-            let trailing = std::mem::take(&mut shared.staged);
-            if let Some(r) = shared.reservation.as_mut() {
-                r.release_all();
-            }
-            return self.finalize_spilled(runs, trailing, ctx);
+            return self.finalize_spilled(shared.spilled_runs, ctx);
         }
 
         // Pure in-memory fast path.
@@ -1775,156 +1379,62 @@ fn partition_and_sort(
         ));
     }
 
-    let mut part_evals = Vec::with_capacity(partition_by.len());
-    let mut ord_evals = Vec::with_capacity(order_by.len());
-    let mut has_dynamic = false;
-    for pe in partition_by {
-        let cv = pe.eval(&input_batch.batch, params)?;
-        if matches!(cv, ColumnarValue::Dynamic(_)) {
-            has_dynamic = true;
-        }
-        part_evals.push(cv);
-    }
-    for oe in order_by {
-        let cv = oe.expr.eval(&input_batch.batch, params)?;
-        if matches!(cv, ColumnarValue::Dynamic(_)) {
-            has_dynamic = true;
-        }
-        ord_evals.push(cv);
-    }
-
+    let part_keys = encode_partition_keys(&input_batch.batch, partition_by, params)?;
+    let ord_evals = order_by
+        .iter()
+        .map(|spec| spec.expr.eval_non_empty(&input_batch.batch, params))
+        .collect::<Result<Vec<_>>>()?;
+    let has_dynamic = ord_evals
+        .iter()
+        .any(|cv| matches!(cv, ColumnarValue::Dynamic(_)));
     let mut perm: Vec<u32> = (0..n_u32).collect();
-
+    let mut ord_keys = Vec::new();
     if !has_dynamic {
-        let mut part_keys = vec![Vec::with_capacity(partition_by.len().saturating_mul(10)); n];
-        for cv in &part_evals {
-            encode_columnar_sort_key(cv, true, true, &mut part_keys)?;
+        ord_keys = (0..n)
+            .map(|_| Vec::with_capacity(order_by.len().saturating_mul(10)))
+            .collect();
+        for (cv, spec) in ord_evals.iter().zip(order_by) {
+            encode_columnar_sort_key(cv, spec.asc, spec.nulls_first, &mut ord_keys)?;
         }
-        let mut ord_keys = vec![Vec::with_capacity(order_by.len().saturating_mul(10)); n];
-        for (cv, ob) in ord_evals.iter().zip(order_by.iter()) {
-            encode_columnar_sort_key(cv, ob.asc, ob.nulls_first, &mut ord_keys)?;
-        }
-
-        perm.sort_by(|&a, &b| {
-            part_keys[a as usize]
-                .cmp(&part_keys[b as usize])
-                .then_with(|| ord_keys[a as usize].cmp(&ord_keys[b as usize]))
-        });
-
-        let sorted_batch = reorder_batch(input_batch, &perm)?;
-
-        // Identify partition boundaries.
-        let mut partitions = Vec::new();
-        let mut p_start = 0usize;
-        for i in 1..n {
-            if !partition_by.is_empty()
-                && part_keys[perm[i - 1] as usize] != part_keys[perm[i] as usize]
-            {
-                partitions.push(PartitionSpan {
-                    start: p_start,
-                    end: i,
-                });
-                p_start = i;
-            }
-        }
-        partitions.push(PartitionSpan {
-            start: p_start,
-            end: n,
-        });
-
-        // Compute peer groups and dense_ranks per partition (in local 0..part_len indices).
-        let mut peer_start = vec![0usize; n];
-        let mut peer_end = vec![0usize; n];
-        let mut dense_ranks = vec![1i64; n];
-        for span in &partitions {
-            let part_len = span.end - span.start;
-            if order_by.is_empty() {
-                for pos in 0..part_len {
-                    let g = span.start + pos;
-                    peer_start[g] = 0;
-                    peer_end[g] = part_len - 1;
-                    dense_ranks[g] = 1;
-                }
-            } else {
-                let mut g_start = 0usize;
-                let mut d_rank = 1i64;
-                for pos in 0..part_len {
-                    let g = span.start + pos;
-                    if pos > 0 && ord_keys[perm[g - 1] as usize] != ord_keys[perm[g] as usize] {
-                        for fill in g_start..pos {
-                            peer_end[span.start + fill] = pos - 1;
-                        }
-                        g_start = pos;
-                        d_rank += 1;
-                    }
-                    peer_start[g] = g_start;
-                    dense_ranks[g] = d_rank;
-                }
-                for fill in g_start..part_len {
-                    peer_end[span.start + fill] = part_len - 1;
-                }
-            }
-        }
-
-        return Ok((sorted_batch, partitions, peer_start, peer_end, dense_ranks));
     }
 
-    // Dynamic fallback for mixed-type PARTITION BY / ORDER BY keys.
-    // PARTITION BY groups mixed types infallibly via `OrdValue` total order; ORDER BY uses
-    // fallible `compare_sort_values` propagated cleanly by `try_sort_by`.
-    try_sort_by(&mut perm, |a, b| {
-        for cv in &part_evals {
-            let va = cv.value_at(a as usize)?;
-            let vb = cv.value_at(b as usize)?;
-            let ord = OrdValue(va).cmp(&OrdValue(vb));
-            if ord != Ordering::Equal {
-                return Ok(ord);
-            }
+    let compare_order = |a: usize, b: usize| -> Result<Ordering> {
+        if !has_dynamic {
+            return Ok(ord_keys[a].cmp(&ord_keys[b]));
         }
-        for (cv, ob) in ord_evals.iter().zip(order_by.iter()) {
-            let va = cv.value_at(a as usize)?;
-            let vb = cv.value_at(b as usize)?;
-            let ord = compare_sort_values(&va, &vb, ob.asc, ob.nulls_first)?;
+        for (cv, spec) in ord_evals.iter().zip(order_by) {
+            let lhs = cv.value_at(a)?;
+            let rhs = cv.value_at(b)?;
+            let ord = compare_sort_values(&lhs, &rhs, spec.asc, spec.nulls_first)?;
             if ord != Ordering::Equal {
                 return Ok(ord);
             }
         }
         Ok(Ordering::Equal)
-    })?;
+    };
+
+    let compare_part = |a: u32, b: u32| part_keys[a as usize].cmp(&part_keys[b as usize]);
+    if has_dynamic {
+        try_sort_by(&mut perm, |a, b| {
+            let part_order = compare_part(a, b);
+            if part_order == Ordering::Equal {
+                compare_order(a as usize, b as usize)
+            } else {
+                Ok(part_order)
+            }
+        })?;
+    } else {
+        perm.sort_by(|&a, &b| {
+            compare_part(a, b).then_with(|| ord_keys[a as usize].cmp(&ord_keys[b as usize]))
+        });
+    }
 
     let sorted_batch = reorder_batch(input_batch, &perm)?;
-
-    let part_cols_equal = |a: usize, b: usize| -> Result<bool> {
-        for cv in &part_evals {
-            let va = cv.value_at(a)?;
-            let vb = cv.value_at(b)?;
-            if OrdValue(va) != OrdValue(vb) {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    };
-
-    let ord_cols_equal = |a: usize, b: usize| -> Result<bool> {
-        for cv in &ord_evals {
-            let va = cv.value_at(a)?;
-            let vb = cv.value_at(b)?;
-            let eq = match (&va, &vb) {
-                (Value::Null, Value::Null) => true,
-                (Value::Null, _) | (_, Value::Null) => false,
-                _ => matches!(sql_compare(&va, &vb)?, Some(Ordering::Equal)),
-            };
-            if !eq {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    };
 
     let mut partitions = Vec::new();
     let mut p_start = 0usize;
     for i in 1..n {
-        if !partition_by.is_empty() && !part_cols_equal(perm[i - 1] as usize, perm[i] as usize)? {
+        if !partition_by.is_empty() && compare_part(perm[i - 1], perm[i]) != Ordering::Equal {
             partitions.push(PartitionSpan {
                 start: p_start,
                 end: i,
@@ -1954,7 +1464,9 @@ fn partition_and_sort(
             let mut d_rank = 1i64;
             for pos in 0..part_len {
                 let g = span.start + pos;
-                if pos > 0 && !ord_cols_equal(perm[g - 1] as usize, perm[g] as usize)? {
+                if pos > 0
+                    && compare_order(perm[g - 1] as usize, perm[g] as usize)? != Ordering::Equal
+                {
                     for fill in g_start..pos {
                         peer_end[span.start + fill] = pos - 1;
                     }
@@ -3093,7 +2605,7 @@ mod tests {
     use super::*;
     use crate::exec::batch::{arrow_schema_from_types, rows_to_record_batch};
     use crate::exec::pipeline::spool::SpoolSource;
-    use crate::exec::pipeline::{Pipeline, execute_pipeline};
+    use crate::exec::pipeline::{Pipeline, PipelineSource, execute_pipeline};
     use crate::exec::{AtomicExecutionStats, ExecutionConfig};
     use crate::sql::expr::BoundExpr;
 
@@ -4462,6 +3974,132 @@ mod tests {
             Err(Error::Cancelled)
         ));
         assert!(mid_out.batches().is_empty());
+    }
+
+    #[test]
+    fn oversized_raw_window_preserves_weights_across_spill_runs() {
+        const BATCH_ROWS: i64 = 2_500;
+        const BATCH_COUNT: i64 = 4;
+        let input_schema = arrow_schema_from_types(&[
+            ("id", DataType::Int64, false),
+            ("value", DataType::Int64, true),
+        ]);
+        let output_schema = arrow_schema_from_types(&[
+            ("id", DataType::Int64, false),
+            ("value", DataType::Int64, true),
+            ("row_number", DataType::Int64, false),
+            ("count", DataType::Int64, false),
+        ]);
+        let frame = WindowFrameSpec {
+            units: WindowFrameUnits::Rows,
+            start: WindowFrameBoundSpec::UnboundedPreceding,
+            end: WindowFrameBoundSpec::UnboundedFollowing,
+        };
+        let funcs: Vec<_> = [WindowFuncKind::RowNumber, WindowFuncKind::CountStar]
+            .into_iter()
+            .map(|func| VecWindowFunc {
+                func,
+                args: vec![],
+                frame,
+                output_type: DataType::Int64,
+            })
+            .collect();
+        let cfg = ExecutionConfig {
+            memory_limit_bytes: 512 * 1024,
+            spill_trigger_ratio: 0.05,
+            worker_threads: 1,
+            target_batch_size: 512,
+            ..ExecutionConfig::default()
+        };
+
+        for starts_weighted in [Some(false), Some(true), None] {
+            let weight = |id: i64| {
+                let even_batch = (id / BATCH_ROWS) % 2 == 0;
+                starts_weighted
+                    .filter(|&first| first == even_batch)
+                    .map(|_| if id % 2 == 0 { -3 } else { 2 })
+            };
+            let value = |id: i64| {
+                if (id / BATCH_ROWS) % 2 == 1 && id % 3 == 0 {
+                    Value::Null
+                } else {
+                    Value::Int64(-id)
+                }
+            };
+            let batches = (0..BATCH_COUNT)
+                .map(|i| {
+                    let schema = arrow_schema_from_types(&[
+                        ("id", DataType::Int64, false),
+                        ("value", DataType::Int64, i % 2 == 1),
+                    ]);
+                    let ids = (i * BATCH_ROWS)..((i + 1) * BATCH_ROWS);
+                    let rows: Vec<_> = ids
+                        .clone()
+                        .map(|id| vec![Value::Int64(id), value(id)])
+                        .collect();
+                    let batch = rows_to_record_batch(&schema, &rows).unwrap();
+                    if weight(ids.start).is_some() {
+                        let weights =
+                            Int64Array::from_iter_values(ids.map(|id| weight(id).unwrap()));
+                        ExecBatch::with_weights(batch, weights).unwrap()
+                    } else {
+                        ExecBatch::new(batch)
+                    }
+                })
+                .collect();
+            let stats = AtomicExecutionStats::default();
+            let cancelled = AtomicBool::new(false);
+            let ctx = ExecContext::for_test(&[], &cfg, &stats, &cancelled);
+            let out = Arc::new(SpoolBuffer::new());
+            let pipeline = Pipeline::new(
+                "window_oversized_raw",
+                crate::exec::pipeline::BoxedSource::new(SpoolSource::from_batches(batches)),
+                vec![],
+                crate::exec::pipeline::BoxedSink::new(WindowSink::new(
+                    Arc::clone(&input_schema),
+                    Arc::clone(&output_schema),
+                    vec![],
+                    vec![],
+                    funcs.clone(),
+                    Arc::clone(&out),
+                )),
+            );
+            execute_pipeline(&pipeline, &ctx).unwrap();
+            assert!(out.is_spilled());
+            // Each input batch makes one run. The oversized partition and output spill too.
+            assert!(stats.snapshot().spill_files_created >= BATCH_COUNT as u64 + 2);
+
+            let source = SpoolSource::new_ordered(Arc::clone(&out));
+            let mut local = source.init_local(&ctx).unwrap();
+            let mut id = 0;
+            let total = BATCH_ROWS * BATCH_COUNT;
+            while let Some(batch) = source.next_batch(&mut local, &ctx).unwrap() {
+                let mut rows = Vec::new();
+                batch.append_rows(&mut rows).unwrap();
+                for (idx, row) in rows.into_iter().enumerate() {
+                    assert_eq!(
+                        row,
+                        vec![
+                            Value::Int64(id),
+                            value(id),
+                            Value::Int64(id + 1),
+                            Value::Int64(total)
+                        ],
+                    );
+                    assert_eq!(
+                        batch.weights_slice().map(|weights| weights[idx]),
+                        weight(id)
+                    );
+                    id += 1;
+                }
+            }
+            assert_eq!(id, total);
+            drop(source);
+            drop(pipeline);
+            drop(out);
+            assert_eq!(ctx.memory_manager().used_bytes(), 0);
+            assert_eq!(ctx.spill_manager().active_file_count(), 0);
+        }
     }
 
     #[test]

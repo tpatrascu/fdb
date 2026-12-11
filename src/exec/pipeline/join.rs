@@ -1346,6 +1346,41 @@ struct GraceSkewChunk {
     probe: GraceTableProbe,
 }
 
+struct GraceSkewSingle {
+    build_reader: Arc<RunFileReader>,
+    probe_reader: Arc<RunFileReader>,
+    input: GraceProbeInput,
+    tile: Option<Box<GraceSkewSingleTile>>,
+}
+
+struct GraceSkewSingleTile {
+    left: RecordBatch,
+    rows: GraceProbeRows,
+    matches: SpilledSingleMatches,
+    next_build_block: usize,
+    chunk: Option<GraceSkewSingleChunk>,
+}
+
+struct GraceSkewSingleChunk {
+    table: HashJoinTable,
+    _table_res: MemoryReservation,
+    first_block: usize,
+}
+
+impl GraceSkewSingleChunk {
+    fn locate(&self, mut row: u32, reader: &RunFileReader, end: usize) -> SpilledSingleMatch {
+        // The hash table preserves run order. Only first qualifying matches need a lookup.
+        for block in self.first_block..end {
+            let rows = reader.index_entries()[block].row_count;
+            if row < rows {
+                return SpilledSingleMatch { block, row };
+            }
+            row -= rows;
+        }
+        unreachable!("hash row index must refer to a block in its build chunk");
+    }
+}
+
 enum ActiveGraceTask {
     /// Build partition fits in memory: probe its table incrementally.
     InMemoryBuild {
@@ -1355,7 +1390,7 @@ enum ActiveGraceTask {
         probe: GraceTableProbe,
     },
     /// Extreme key skew: chunk `build_reader` into memory-bounded hash tables and track compact
-    /// per-probe-row bitsets across chunks so all 7 `JoinKind`s stay exact and memory-bounded.
+    /// per-probe-row bitsets across chunks.
     ChunkedSkew {
         build_reader: Arc<RunFileReader>,
         probe_reader: Arc<RunFileReader>,
@@ -1367,6 +1402,7 @@ enum ActiveGraceTask {
         _bits_res: MemoryReservation,
         phase: SkewPhase,
     },
+    SkewSingle(GraceSkewSingle),
     Repartition(GraceRepartition),
     CrossFamilyFallback(GraceFallback),
 }
@@ -1640,6 +1676,97 @@ impl HashJoinProbeOp {
         })
     }
 
+    fn step_skew_single(
+        &self,
+        task: &mut GraceSkewSingle,
+        part_budget: usize,
+        ctx: &ExecContext<'_>,
+        emit: &mut dyn FnMut(ExecBatch) -> Result<bool>,
+    ) -> Result<FlushStatus> {
+        let chunk_size = ctx.target_batch_size().max(1);
+        if task.tile.is_none() {
+            let Some((left, _)) =
+                task.input
+                    .next_with(&task.probe_reader, chunk_size, |index| {
+                        Ok(task
+                            .probe_reader
+                            .read_batch_retained(
+                                index,
+                                ctx.reserve_memory("grace_skew_single_probe_block"),
+                            )?
+                            .batch)
+                    })?
+            else {
+                return Ok(FlushStatus::Done);
+            };
+            let n_left = checked_row_count_u32(left.num_rows(), "Grace skew Single probe tile")?;
+            let rows = GraceProbeRows::new(self.eval_grace_probe_keys(&left, ctx)?, n_left);
+            task.tile = Some(Box::new(GraceSkewSingleTile {
+                left,
+                rows,
+                matches: SpilledSingleMatches::new(n_left as usize, ctx)?,
+                next_build_block: 0,
+                chunk: None,
+            }));
+        }
+        let tile = task.tile.as_mut().expect("skew Single probe tile loaded");
+        let reader = &task.build_reader;
+        let Some(chunk) = &tile.chunk else {
+            let first_block = tile.next_build_block;
+            if first_block == reader.block_count() {
+                let keep =
+                    tile.matches
+                        .emit_next(&tile.left, reader, &self.output_schema, ctx, emit)?;
+                if tile.matches.done() {
+                    task.tile = None;
+                }
+                return Ok(if keep {
+                    FlushStatus::More
+                } else {
+                    FlushStatus::Stopped
+                });
+            }
+            let (table, table_res) =
+                self.load_skew_chunk(reader, &mut tile.next_build_block, part_budget, ctx)?;
+            tile.chunk = Some(GraceSkewSingleChunk {
+                table,
+                _table_res: table_res,
+                first_block,
+            });
+            return Ok(FlushStatus::More);
+        };
+
+        let flush = |matches: &mut SpilledSingleMatches| {
+            matches.flush(
+                &tile.left,
+                &chunk.table.right_batch,
+                self.residual_on.as_ref(),
+                &self.combined_schema,
+                ctx,
+                |row| chunk.locate(row, reader, tile.next_build_block),
+            )
+        };
+        if tile.rows.done() {
+            flush(&mut tile.matches)?;
+            tile.chunk = None;
+            tile.rows.row = 0;
+        } else {
+            tile.rows.step(
+                &chunk.table,
+                &self.state.null_safe,
+                GraceLookup::Exact,
+                chunk_size,
+                |event| {
+                    if let GraceProbeEvent::Match(l, r) = event {
+                        tile.matches.push(l, r, chunk_size, flush)?;
+                    }
+                    Ok(ProbeAction::Continue)
+                },
+            )?;
+        }
+        Ok(FlushStatus::More)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn step_skew_tile(
         &self,
@@ -1800,61 +1927,7 @@ impl HashJoinProbeOp {
                 }
                 Ok(true)
             }
-            JoinKind::Single => {
-                let combined = build_combined_batch(
-                    left_batch,
-                    &tbl.right_batch,
-                    cand_l,
-                    cand_r,
-                    &self.output_schema,
-                )?;
-                let mut keep_l = Vec::new();
-                let mut keep_r = Vec::new();
-                match self.residual_on.as_ref() {
-                    Some(pred) => {
-                        let mask = pred.eval_bool_mask(&combined, ctx.params)?;
-                        for (pos, (&l, &r)) in cand_l.iter().zip(cand_r.iter()).enumerate() {
-                            if mask.value(pos) {
-                                let g = global_row_offset + l as usize;
-                                if bit_get(matched_bits, g) {
-                                    return Err(Error::SqlExec(
-                                        "scalar subquery produced more than one row".into(),
-                                    ));
-                                }
-                                bit_set(matched_bits, g);
-                                keep_l.push(l);
-                                keep_r.push(r);
-                            }
-                        }
-                    }
-                    None => {
-                        for (&l, &r) in cand_l.iter().zip(cand_r.iter()) {
-                            let g = global_row_offset + l as usize;
-                            if bit_get(matched_bits, g) {
-                                return Err(Error::SqlExec(
-                                    "scalar subquery produced more than one row".into(),
-                                ));
-                            }
-                            bit_set(matched_bits, g);
-                            keep_l.push(l);
-                            keep_r.push(r);
-                        }
-                    }
-                }
-                if keep_l.is_empty() {
-                    Ok(true)
-                } else {
-                    let out = build_combined_batch(
-                        left_batch,
-                        &tbl.right_batch,
-                        &keep_l,
-                        &keep_r,
-                        &self.output_schema,
-                    )?;
-                    emit(ExecBatch::new(out))
-                }
-            }
-            JoinKind::Inner | JoinKind::Cross => unreachable!(),
+            JoinKind::Inner | JoinKind::Cross | JoinKind::Single => unreachable!(),
         };
         cand_l.clear();
         cand_r.clear();
@@ -1878,7 +1951,8 @@ impl HashJoinProbeOp {
         let chunk_size = ctx.target_batch_size().max(1);
         match self.kind {
             JoinKind::Inner | JoinKind::Cross => Ok(true),
-            JoinKind::Left | JoinKind::Single => {
+            JoinKind::Single => unreachable!(),
+            JoinKind::Left => {
                 let mut unmatched = Vec::new();
                 for i in 0..n_left_u32 {
                     if !bit_get(matched_bits, global_row_offset + i as usize) {
@@ -2557,6 +2631,48 @@ impl VectorizedOp for HashJoinProbeOp {
 }
 
 impl HashJoinProbeOp {
+    fn load_skew_chunk(
+        &self,
+        build_reader: &RunFileReader,
+        next_build_block: &mut usize,
+        part_budget: usize,
+        ctx: &ExecContext<'_>,
+    ) -> Result<(HashJoinTable, MemoryReservation)> {
+        let mut chunk_batches = Vec::new();
+        let mut chunk_bytes = 0usize;
+        let mut chunk_rows = 0usize;
+        let mut table_res = ctx.reserve_memory("grace_skew_chunk");
+        while *next_build_block < build_reader.block_count() {
+            if ctx.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            let entry = &build_reader.index_entries()[*next_build_block];
+            let next_est = estimate_hash_table_bytes(
+                chunk_bytes.saturating_add(entry.block_len as usize),
+                chunk_rows.saturating_add(entry.row_count as usize),
+                self.state.right_keys.len(),
+            );
+            if !chunk_batches.is_empty() && next_est > part_budget {
+                break;
+            }
+            let (eb, _) = build_reader.read_block(*next_build_block)?;
+            *next_build_block += 1;
+            chunk_bytes = chunk_bytes.saturating_add(record_batch_memory_bytes(&eb.batch));
+            chunk_rows = chunk_rows.saturating_add(eb.num_rows());
+            chunk_batches.push(eb.batch);
+        }
+        let est = estimate_hash_table_bytes(chunk_bytes, chunk_rows, self.state.right_keys.len());
+        let _ = table_res.try_grow(est.min(table_res.available_bytes()));
+        let table = HashJoinTable::build(
+            &self.state.right_schema,
+            chunk_batches,
+            &self.state.right_keys,
+            &self.state.null_safe,
+            ctx,
+        )?;
+        Ok((table, table_res))
+    }
+
     fn step_grace(
         &self,
         grace: &mut GraceProbeState,
@@ -2658,6 +2774,15 @@ impl HashJoinProbeOp {
                                 self.start_grace_repartition(&task, part_budget, ctx)?
                         {
                             ActiveGraceTask::Repartition(repartition)
+                        } else if self.kind == JoinKind::Single {
+                            // Validate one probe tile across all build chunks before exposing
+                            // its rows to a downstream early stop.
+                            ActiveGraceTask::SkewSingle(GraceSkewSingle {
+                                build_reader: task.build_reader,
+                                probe_reader: task.probe_reader,
+                                input: GraceProbeInput::default(),
+                                tile: None,
+                            })
                         } else {
                             // Pure key skew: retain compact per-probe-row state across build chunks.
                             let probe_rows = task.probe_reader.row_count() as usize;
@@ -2749,46 +2874,8 @@ impl HashJoinProbeOp {
                         }
                         return Ok(FlushStatus::More);
                     }
-                    let mut chunk_batches = Vec::new();
-                    let mut chunk_bytes = 0usize;
-                    let mut chunk_rows = 0usize;
-                    let mut table_res = ctx.reserve_memory("grace_skew_chunk");
-                    while *next_build_block < build_reader.block_count() {
-                        if ctx.is_cancelled() {
-                            return Err(Error::Cancelled);
-                        }
-                        let blk_est =
-                            build_reader.index_entries()[*next_build_block].block_len as usize;
-                        let blk_rows =
-                            build_reader.index_entries()[*next_build_block].row_count as usize;
-                        let next_est = estimate_hash_table_bytes(
-                            chunk_bytes.saturating_add(blk_est),
-                            chunk_rows.saturating_add(blk_rows),
-                            self.state.right_keys.len(),
-                        );
-                        if !chunk_batches.is_empty() && next_est > part_budget {
-                            break;
-                        }
-                        let (eb, _) = build_reader.read_block(*next_build_block)?;
-                        *next_build_block += 1;
-                        chunk_bytes =
-                            chunk_bytes.saturating_add(record_batch_memory_bytes(&eb.batch));
-                        chunk_rows = chunk_rows.saturating_add(eb.num_rows());
-                        chunk_batches.push(eb.batch);
-                    }
-                    let est = estimate_hash_table_bytes(
-                        chunk_bytes,
-                        chunk_rows,
-                        self.state.right_keys.len(),
-                    );
-                    let _ = table_res.try_grow(est.min(table_res.available_bytes()));
-                    let table = HashJoinTable::build(
-                        &self.state.right_schema,
-                        chunk_batches,
-                        &self.state.right_keys,
-                        &self.state.null_safe,
-                        ctx,
-                    )?;
+                    let (table, table_res) =
+                        self.load_skew_chunk(build_reader, next_build_block, part_budget, ctx)?;
                     *phase = SkewPhase::ProbingChunk(Box::new(GraceSkewChunk {
                         table,
                         _table_res: table_res,
@@ -2851,6 +2938,14 @@ impl HashJoinProbeOp {
                     Ok(FlushStatus::More)
                 }
             },
+            ActiveGraceTask::SkewSingle(task) => {
+                match self.step_skew_single(task, part_budget, ctx, emit)? {
+                    FlushStatus::Stopped => return Ok(FlushStatus::Stopped),
+                    FlushStatus::Done => grace.active_task = None,
+                    FlushStatus::More => {}
+                }
+                Ok(FlushStatus::More)
+            }
             ActiveGraceTask::Repartition(task) => {
                 match self.step_grace_repartition(task, ctx, emit)? {
                     FlushStatus::Stopped => return Ok(FlushStatus::Stopped),
@@ -3149,6 +3244,54 @@ impl NestedLoopJoinProbeOp {
             output_schema,
         }
     }
+
+    fn probe_spilled_single(
+        &self,
+        left: &RecordBatch,
+        reader: &RunFileReader,
+        ctx: &ExecContext<'_>,
+        emit: &mut dyn FnMut(ExecBatch) -> Result<bool>,
+    ) -> Result<bool> {
+        let chunk_size = ctx.target_batch_size().max(1);
+        for offset in (0..left.num_rows()).step_by(chunk_size) {
+            if ctx.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            let n_left = (left.num_rows() - offset).min(chunk_size);
+            let n_left_u32 = checked_row_count_u32(n_left, "spilled nlj probe tile")?;
+            let sub_left = left.slice(offset, n_left);
+            let mut matches = SpilledSingleMatches::new(n_left, ctx)?;
+            for block in 0..reader.block_count() {
+                if ctx.is_cancelled() {
+                    return Err(Error::Cancelled);
+                }
+                let right = read_spilled_single_build(reader, block, ctx)?;
+                let n_right = checked_row_count_u32(right.num_rows(), "spilled nlj right block")?;
+                let flush = |matches: &mut SpilledSingleMatches| {
+                    matches.flush(
+                        &sub_left,
+                        &right,
+                        self.on.as_ref(),
+                        &self.combined_schema,
+                        ctx,
+                        |row| SpilledSingleMatch { block, row },
+                    )
+                };
+                for l in 0..n_left_u32 {
+                    for r in 0..n_right {
+                        matches.push(l, r, chunk_size, flush)?;
+                    }
+                }
+                flush(&mut matches)?;
+            }
+            while !matches.done() {
+                if !matches.emit_next(&sub_left, reader, &self.output_schema, ctx, emit)? {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
 }
 
 impl VectorizedOp for NestedLoopJoinProbeOp {
@@ -3222,6 +3365,9 @@ impl VectorizedOp for NestedLoopJoinProbeOp {
                     }
                 }
                 Ok(true)
+            }
+            NestedLoopJoinMode::Spilled(right_reader) if self.kind == JoinKind::Single => {
+                self.probe_spilled_single(&batch.batch, right_reader, ctx, emit)
             }
             NestedLoopJoinMode::Spilled(right_reader) => {
                 let mut offset = 0usize;
@@ -3360,62 +3506,7 @@ impl VectorizedOp for NestedLoopJoinProbeOp {
                                     }
                                     Ok(true)
                                 }
-                                JoinKind::Single => {
-                                    let combined = build_combined_batch(
-                                        &sub_left,
-                                        right_batch,
-                                        cand_l,
-                                        cand_r,
-                                        &self.output_schema,
-                                    )?;
-                                    let mut keep_l = Vec::new();
-                                    let mut keep_r = Vec::new();
-                                    match self.on.as_ref() {
-                                        Some(pred) => {
-                                            let mask = pred.eval_bool_mask(&combined, ctx.params)?;
-                                            for (pos, (&l, &r)) in
-                                                cand_l.iter().zip(cand_r.iter()).enumerate()
-                                            {
-                                                if mask.value(pos) {
-                                                    if matched[l as usize] {
-                                                        return Err(Error::SqlExec(
-                                                            "scalar subquery produced more than one row"
-                                                                .into(),
-                                                        ));
-                                                    }
-                                                    matched[l as usize] = true;
-                                                    keep_l.push(l);
-                                                    keep_r.push(r);
-                                                }
-                                            }
-                                        }
-                                        None => {
-                                            for (&l, &r) in cand_l.iter().zip(cand_r.iter()) {
-                                                if matched[l as usize] {
-                                                    return Err(Error::SqlExec(
-                                                        "scalar subquery produced more than one row"
-                                                            .into(),
-                                                    ));
-                                                }
-                                                matched[l as usize] = true;
-                                                keep_l.push(l);
-                                                keep_r.push(r);
-                                            }
-                                        }
-                                    }
-                                    if keep_l.is_empty() {
-                                        Ok(true)
-                                    } else {
-                                        let out = build_combined_batch(
-                                            &sub_left,
-                                            right_batch,
-                                            &keep_l,
-                                            &keep_r,
-                                            &self.output_schema,
-                                        )?;
-                                        emit(ExecBatch::new(out))
-                                    }
-                                }
+                                JoinKind::Single => unreachable!(),
                             };
                             cand_l.clear();
                             cand_r.clear();
@@ -3467,7 +3558,8 @@ impl VectorizedOp for NestedLoopJoinProbeOp {
                     // Finalize unmatched/mark rows for this left tile.
                     match self.kind {
                         JoinKind::Inner | JoinKind::Cross => {}
-                        JoinKind::Left | JoinKind::Single => {
+                        JoinKind::Single => unreachable!(),
+                        JoinKind::Left => {
                             if !emit_left_unmatched_chunks(
                                 &sub_left,
                                 take_l_u32,
@@ -3543,6 +3635,169 @@ enum ProbeAction {
     SkipLeftRow,
     /// Downstream `emit` returned `Ok(false)`; stop the probe pipeline immediately.
     StopPipeline,
+}
+
+#[derive(Clone, Copy)]
+struct SpilledSingleMatch {
+    block: usize,
+    row: u32,
+}
+
+/// Candidate indices and first qualifying matches for one bounded probe tile.
+/// Only run coordinates survive a build chunk, so output cannot retain earlier chunks.
+struct SpilledSingleMatches {
+    cand_l: Vec<u32>,
+    cand_r: Vec<u32>,
+    matches: Vec<Option<SpilledSingleMatch>>,
+    next_output: usize,
+    reservation: MemoryReservation,
+}
+
+impl SpilledSingleMatches {
+    const CANDIDATE_BYTES: usize = 2 * size_of::<u32>();
+
+    fn new(rows: usize, ctx: &ExecContext<'_>) -> Result<Self> {
+        let mut reservation = ctx.reserve_memory("spilled_single_matches");
+        // Keep room for at least one pair before a build block or table reserves memory.
+        reservation.try_grow(Self::match_bytes(rows).saturating_add(Self::CANDIDATE_BYTES))?;
+        Ok(Self {
+            cand_l: Vec::with_capacity(1),
+            cand_r: Vec::with_capacity(1),
+            matches: vec![None; rows],
+            next_output: 0,
+            reservation,
+        })
+    }
+
+    fn match_bytes(rows: usize) -> usize {
+        rows.saturating_mul(size_of::<Option<SpilledSingleMatch>>())
+    }
+
+    fn push(
+        &mut self,
+        l: u32,
+        r: u32,
+        chunk_size: usize,
+        flush: impl Fn(&mut Self) -> Result<()>,
+    ) -> Result<()> {
+        let len = self.cand_l.len();
+        if len == self.cand_l.capacity() {
+            let available = self.reservation.available_bytes() / Self::CANDIDATE_BYTES;
+            let extra = len.min(chunk_size - len).min(available);
+            let growth =
+                (extra != 0).then(|| self.reservation.try_grow(extra * Self::CANDIDATE_BYTES));
+            match growth {
+                Some(Ok(_)) => {
+                    self.cand_l.reserve_exact(extra);
+                    self.cand_r.reserve_exact(extra);
+                }
+                // Another worker can claim the headroom before try_grow. The existing
+                // reservation can still process a smaller residual batch.
+                None | Some(Err(Error::MemoryLimitExceeded { .. })) => flush(self)?,
+                Some(Err(error)) => return Err(error),
+            }
+        }
+        self.cand_l.push(l);
+        self.cand_r.push(r);
+        if self.cand_l.len() == chunk_size {
+            flush(self)?;
+        }
+        Ok(())
+    }
+
+    fn flush(
+        &mut self,
+        left: &RecordBatch,
+        right: &RecordBatch,
+        on: Option<&VecExpr>,
+        combined_schema: &SchemaRef,
+        ctx: &ExecContext<'_>,
+        locate: impl Fn(u32) -> SpilledSingleMatch,
+    ) -> Result<()> {
+        if self.cand_l.is_empty() {
+            return Ok(());
+        }
+        if ctx.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let mask = if let Some(pred) = on {
+            let combined =
+                build_combined_batch(left, right, &self.cand_l, &self.cand_r, combined_schema)?;
+            Some(pred.eval_bool_mask(&combined, ctx.params)?)
+        } else {
+            None
+        };
+        for (i, (&l, &r)) in self.cand_l.iter().zip(&self.cand_r).enumerate() {
+            if mask.as_ref().is_none_or(|mask| mask.value(i)) {
+                let slot = &mut self.matches[l as usize];
+                if slot.is_some() {
+                    return Err(Error::SqlExec(
+                        "scalar subquery produced more than one row".into(),
+                    ));
+                }
+                *slot = Some(locate(r));
+            }
+        }
+        self.cand_l.clear();
+        self.cand_r.clear();
+        Ok(())
+    }
+
+    fn done(&self) -> bool {
+        self.next_output == self.matches.len()
+    }
+
+    fn emit_next(
+        &mut self,
+        left: &RecordBatch,
+        reader: &RunFileReader,
+        output_schema: &SchemaRef,
+        ctx: &ExecContext<'_>,
+        emit: &mut dyn FnMut(ExecBatch) -> Result<bool>,
+    ) -> Result<bool> {
+        if ctx.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        if self.next_output == 0 {
+            self.cand_l = Vec::new();
+            self.cand_r = Vec::new();
+            self.reservation
+                .resize(Self::match_bytes(self.matches.len()))?;
+        }
+        let remaining = &self.matches[self.next_output..];
+        let Some(first) = remaining.first() else {
+            return Ok(true);
+        };
+        // Keep probe order and load at most one right block for each output batch.
+        let block = first.map(|hit| hit.block);
+        let rows: Vec<_> = remaining
+            .iter()
+            .take_while(|hit| hit.map(|hit| hit.block) == block)
+            .map(|hit| hit.map(|hit| hit.row))
+            .collect();
+        let right = match block {
+            Some(block) => read_spilled_single_build(reader, block, ctx)?,
+            None => RecordBatch::new_empty(Arc::clone(reader.schema())),
+        };
+        let out = build_single_join_batch(
+            &left.slice(self.next_output, rows.len()),
+            &right,
+            &rows,
+            output_schema,
+        )?;
+        self.next_output += rows.len();
+        emit(ExecBatch::new(out))
+    }
+}
+
+fn read_spilled_single_build(
+    reader: &RunFileReader,
+    block: usize,
+    ctx: &ExecContext<'_>,
+) -> Result<RecordBatch> {
+    Ok(reader
+        .read_batch_retained(block, ctx.reserve_memory("spilled_single_build_block"))?
+        .batch)
 }
 
 enum JoinAccState {
@@ -6008,6 +6263,196 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn assert_single_join_before_early_stop(hash: bool) {
+        let left_schema = arrow_schema_from_types(&[
+            ("left_key", DataType::Int64, false),
+            ("minimum", DataType::Int64, false),
+        ]);
+        let right_schema = arrow_schema_from_types(&[
+            ("right_key", DataType::Int64, false),
+            ("score", DataType::Int64, true),
+        ]);
+        let output = arrow_schema_from_types(&[
+            ("left_key", DataType::Int64, false),
+            ("minimum", DataType::Int64, false),
+            ("right_key", DataType::Int64, true),
+            ("score", DataType::Int64, true),
+        ]);
+        let on = VecExpr::Binary {
+            left: Box::new(VecExpr::Column {
+                index: 3,
+                name: "score".into(),
+                data_type: DataType::Int64,
+            }),
+            op: BinaryOp::Gt,
+            right: Box::new(VecExpr::Column {
+                index: 1,
+                name: "minimum".into(),
+                data_type: DataType::Int64,
+            }),
+        };
+        let mut build_rows = vec![vec![Value::Int64(1), Value::Null]; 3000];
+        build_rows[0][1] = Value::Int64(1);
+        build_rows[2999][1] = Value::Int64(2);
+        let build: Vec<_> = build_rows
+            .chunks(1500)
+            .map(|rows| rows_to_record_batch(&right_schema, rows).unwrap())
+            .collect();
+        for (spill, target_batch_size) in [(false, 1), (true, 1), (false, 2), (true, 2)] {
+            let config = ExecutionConfig {
+                target_batch_size,
+                memory_limit_bytes: if spill { 128 * 1024 } else { 1024 * 1024 },
+                ..ExecutionConfig::default()
+            };
+            let stats = AtomicExecutionStats::default();
+            let cancelled = AtomicBool::new(false);
+            let ctx = ExecContext::for_test(&[], &config, &stats, &cancelled);
+            let op = if hash {
+                let state = Arc::new(HashJoinState::new(
+                    Arc::clone(&right_schema),
+                    vec![grace_test_key(DataType::Int64)],
+                    vec![false],
+                ));
+                let sink = HashJoinBuildSink::new(Arc::clone(&state));
+                if spill {
+                    sink.spill_build_batches(&build, &ctx).unwrap();
+                } else {
+                    let mut local = sink.init_local(&ctx).unwrap();
+                    for batch in &build {
+                        sink.consume(ExecBatch::new(batch.clone()), &mut local, &ctx)
+                            .unwrap();
+                    }
+                    sink.combine(local, &ctx).unwrap();
+                }
+                sink.finalize(&ctx).unwrap();
+                assert_eq!(state.is_spilled(), spill);
+                if let HashJoinMode::Spilled { readers, .. } = state.mode().unwrap() {
+                    let readers = readers.acquire().unwrap();
+                    let reader = readers.partitions.iter().flatten().next().unwrap();
+                    assert_eq!(reader.row_count(), 3000);
+                    assert!(reader.block_count() > 1);
+                    let budget =
+                        (ctx.memory_manager().spill_trigger_bytes() * 3 / 4).max(64 * 1024);
+                    // Even without payload bytes, one skew chunk cannot contain both ends.
+                    assert!(estimate_hash_table_bytes(0, 3000, 1) > budget);
+                }
+                crate::exec::pipeline::BoxedOp::new(HashJoinProbeOp::new(
+                    state,
+                    JoinKind::Single,
+                    vec![grace_test_key(DataType::Int64)],
+                    Some(on.clone()),
+                    Arc::clone(&output),
+                    Arc::clone(&output),
+                ))
+            } else {
+                let state = Arc::new(NestedLoopJoinState::new(Arc::clone(&right_schema)));
+                let sink = NestedLoopJoinBuildSink::new(Arc::clone(&state));
+                if spill {
+                    state.spill_batches(&build, &ctx).unwrap();
+                } else {
+                    let mut local = sink.init_local(&ctx).unwrap();
+                    for batch in &build {
+                        sink.consume(ExecBatch::new(batch.clone()), &mut local, &ctx)
+                            .unwrap();
+                    }
+                    sink.combine(local, &ctx).unwrap();
+                }
+                sink.finalize(&ctx).unwrap();
+                match state.mode().unwrap() {
+                    NestedLoopJoinMode::Spilled(reader) => {
+                        assert!(spill);
+                        assert_eq!(reader.block_count(), 2);
+                    }
+                    NestedLoopJoinMode::InMemory { .. } => assert!(!spill),
+                }
+                crate::exec::pipeline::BoxedOp::new(NestedLoopJoinProbeOp::new(
+                    state,
+                    JoinKind::Single,
+                    Some(on.clone()),
+                    Arc::clone(&output),
+                    Arc::clone(&output),
+                ))
+            };
+            let retained_files = ctx.spill_manager().active_file_count();
+            let retained_bytes = ctx.memory_manager().used_bytes();
+            let run = |minimums: &[i64], stop_after_output: bool| {
+                let probe_rows: Vec<_> = minimums
+                    .iter()
+                    .map(|&minimum| vec![Value::Int64(1), Value::Int64(minimum)])
+                    .collect();
+                let probe = rows_to_record_batch(&left_schema, &probe_rows).unwrap();
+                let mut local = op.0.init_local_dyn(&ctx).unwrap();
+                let mut rows = Vec::new();
+                let emitted_batches = std::cell::Cell::new(0);
+                let mut emit = |batch: ExecBatch| {
+                    assert!(batch.num_rows() <= target_batch_size);
+                    emitted_batches.set(emitted_batches.get() + 1);
+                    batch.append_rows(&mut rows)?;
+                    Ok(!stop_after_output)
+                };
+                let result = (|| {
+                    if op
+                        .0
+                        .process_dyn(ExecBatch::new(probe), &mut local, &ctx, &mut emit)?
+                    {
+                        loop {
+                            let before = emitted_batches.get();
+                            let status = op.0.flush_next_dyn(&mut local, &ctx, &mut emit);
+                            assert!(emitted_batches.get() - before <= 1);
+                            if status? != FlushStatus::More {
+                                break;
+                            }
+                        }
+                    }
+                    Ok(())
+                })();
+                assert_eq!(ctx.memory_manager().used_bytes(), retained_bytes);
+                assert_eq!(ctx.spill_manager().active_file_count(), retained_files);
+                (result, rows)
+            };
+
+            let assert_duplicate = |(result, rows): (Result<()>, Vec<Vec<Value>>)| {
+                assert!(
+                    matches!(result, Err(Error::SqlExec(ref msg))
+                    if msg == "scalar subquery produced more than one row"),
+                    "{result:?}"
+                );
+                assert!(rows.is_empty());
+            };
+            for stop_after_output in [true, false] {
+                assert_duplicate(run(&[0], stop_after_output));
+            }
+            let unique = vec![
+                Value::Int64(1),
+                Value::Int64(1),
+                Value::Int64(1),
+                Value::Int64(2),
+            ];
+            let unmatched = vec![Value::Int64(1), Value::Int64(2), Value::Null, Value::Null];
+            let (result, rows) = run(&[1, 2], false);
+            result.unwrap();
+            assert_eq!(rows, vec![unique.clone(), unmatched]);
+
+            if target_batch_size == 1 {
+                let (result, rows) = run(&[1, 0], true);
+                result.unwrap();
+                assert_eq!(rows, vec![unique]);
+            } else {
+                assert_duplicate(run(&[1, 0], true));
+            }
+        }
+    }
+
+    #[test]
+    fn grace_skew_single_checks_later_chunks_before_output() {
+        assert_single_join_before_early_stop(true);
+    }
+
+    #[test]
+    fn spilled_nested_loop_single_checks_later_blocks_before_output() {
+        assert_single_join_before_early_stop(false);
     }
 
     #[test]

@@ -376,6 +376,36 @@ enum RuntimeType {
     Unknown,
 }
 
+/// Possible key types across input batches, including the lossless widening
+/// available to a CASE or COALESCE result.
+#[derive(Clone, Copy)]
+pub(crate) enum SortKeyType {
+    Null,
+    Fixed(DataType),
+    LosslessNumeric(DataType),
+    Numeric,
+    Unknown,
+}
+
+impl SortKeyType {
+    fn with_branch(self, other: Self) -> Self {
+        use SortKeyType::*;
+
+        match (self, other) {
+            (Null, ty) | (ty, Null) => ty,
+            (Fixed(a), Fixed(b)) if a == b => Fixed(a),
+            (Fixed(a) | LosslessNumeric(a), Fixed(b) | LosslessNumeric(b))
+                if is_numeric(a) && is_numeric(b) =>
+            {
+                lossless_common_type(a, b).map_or(Numeric, LosslessNumeric)
+            }
+            (Numeric, Numeric | LosslessNumeric(_)) | (LosslessNumeric(_), Numeric) => Numeric,
+            (Numeric, Fixed(dt)) | (Fixed(dt), Numeric) if is_numeric(dt) => Numeric,
+            _ => Unknown,
+        }
+    }
+}
+
 impl RuntimeType {
     fn accepts(self, predicate: impl FnOnce(DataType) -> bool) -> bool {
         match self {
@@ -690,6 +720,63 @@ impl VecExpr {
     /// Infer the static `DataType` of this expression if known.
     pub fn inferred_type(&self) -> Option<DataType> {
         self.properties().inferred_type
+    }
+
+    pub(crate) fn sort_key_type(&self, params: &[Value]) -> SortKeyType {
+        use SortKeyType::*;
+
+        match self.properties().runtime_type {
+            RuntimeType::Null => return Null,
+            RuntimeType::Fixed(dt) => return Fixed(dt),
+            RuntimeType::Unknown => {}
+        }
+        match self {
+            Self::Compiled(compiled) => compiled.expr.sort_key_type(params),
+            Self::Param { index } => params
+                .get(*index)
+                .map_or(Unknown, |v| value_data_type(v).map_or(Null, Fixed)),
+            Self::Case {
+                when_then,
+                else_expr,
+                ..
+            } => when_then
+                .iter()
+                .map(|(_, expr)| expr)
+                .chain(else_expr.as_deref())
+                .map(|expr| expr.sort_key_type(params))
+                .fold(Null, SortKeyType::with_branch),
+            Self::ScalarFunc {
+                func: ScalarFunc::Coalesce,
+                args,
+            } => args
+                .iter()
+                .map(|expr| expr.sort_key_type(params))
+                .fold(Null, SortKeyType::with_branch),
+            Self::Binary {
+                op: BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod,
+                ..
+            } => Numeric,
+            Self::Unary {
+                op: UnaryOp::Pos | UnaryOp::Neg,
+                ..
+            }
+            | Self::ScalarFunc {
+                func: ScalarFunc::Abs,
+                ..
+            } => Numeric,
+            Self::ScalarFunc {
+                func: ScalarFunc::NullIf,
+                args,
+            } => match args
+                .first()
+                .map_or(Unknown, |arg| arg.sort_key_type(params))
+            {
+                // The NULLIF evaluator preserves the original type of each retained row.
+                LosslessNumeric(_) => Numeric,
+                ty => ty,
+            },
+            _ => Unknown,
+        }
     }
 
     /// True when both successful evaluations have fixed, comparable key families.
@@ -1013,7 +1100,11 @@ impl VecExpr {
         self.eval_non_empty(batch, params)?.into_bool_3vl(len)
     }
 
-    fn eval_non_empty(&self, batch: &RecordBatch, params: &[Value]) -> Result<ColumnarValue> {
+    pub(crate) fn eval_non_empty(
+        &self,
+        batch: &RecordBatch,
+        params: &[Value],
+    ) -> Result<ColumnarValue> {
         self.eval_with_branch_types(batch, params, BranchTypes::Exact)
     }
 
