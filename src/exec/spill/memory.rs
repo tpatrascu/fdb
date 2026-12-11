@@ -13,9 +13,9 @@ use crate::exec::batch::ExecBatch;
 /// Outcome of growing a [`MemoryReservation`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemoryPressure {
-    /// Global tracked usage is below `spill_trigger_bytes`.
+    /// Global tracked usage is at or below `spill_trigger_bytes`.
     Ok,
-    /// Global tracked usage reached or exceeded `spill_trigger_bytes` (still `<= limit_bytes`).
+    /// Global tracked usage exceeded `spill_trigger_bytes` (still `<= limit_bytes`).
     ShouldSpill,
 }
 
@@ -94,7 +94,7 @@ impl MemoryManager {
     pub fn new(limit_bytes: usize, spill_trigger_ratio: f64) -> Self {
         let limit_bytes = limit_bytes.max(1);
         let ratio = if spill_trigger_ratio.is_finite() {
-            spill_trigger_ratio.clamp(0.01, 1.0)
+            spill_trigger_ratio.clamp(0.0, 1.0)
         } else {
             0.75
         };
@@ -141,7 +141,7 @@ impl MemoryManager {
 
     #[inline]
     pub fn should_spill(&self) -> bool {
-        self.used_bytes() >= self.spill_trigger_bytes
+        self.used_bytes() > self.spill_trigger_bytes
     }
 
     /// Create an empty RAII [`MemoryReservation`] attached to this manager and optional query account.
@@ -185,7 +185,7 @@ impl MemoryManager {
             ) {
                 Ok(_) => {
                     self.peak_bytes.fetch_max(next, Ordering::Relaxed);
-                    return Ok(if next >= self.spill_trigger_bytes {
+                    return Ok(if next > self.spill_trigger_bytes {
                         MemoryPressure::ShouldSpill
                     } else {
                         MemoryPressure::Ok
@@ -388,6 +388,21 @@ mod tests {
     use arrow_schema::{DataType as ArrowDataType, Field, Schema};
 
     use super::*;
+
+    #[test]
+    fn spill_pressure_starts_above_the_configured_trigger() {
+        let mgr = Arc::new(MemoryManager::new(1_000_000, 0.001));
+        assert_eq!(mgr.spill_trigger_bytes(), 1000);
+        let mut res = mgr.reserve("trigger boundary", None);
+
+        assert_eq!(res.try_grow(999).unwrap(), MemoryPressure::Ok);
+        assert_eq!(res.try_grow(1).unwrap(), MemoryPressure::Ok);
+        assert_eq!(res.try_grow(0).unwrap(), MemoryPressure::Ok);
+        assert!(!mgr.should_spill());
+        assert_eq!(res.try_grow(1).unwrap(), MemoryPressure::ShouldSpill);
+        assert!(mgr.should_spill());
+        assert_eq!(res.resize(1000).unwrap(), MemoryPressure::Ok);
+    }
 
     #[test]
     fn memory_manager_enforces_limit_trigger_and_drop_cleanup() {

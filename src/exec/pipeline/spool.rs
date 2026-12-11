@@ -110,7 +110,7 @@ impl SpoolBuffer {
     }
 
     /// Push one batch under `ctx`'s memory budget, spilling staged batches to an ephemeral `.run`
-    /// file if memory reaches `spill_trigger_bytes` or `limit_bytes`.
+    /// file if the reservation would take usage above `spill_trigger_bytes` or `limit_bytes`.
     pub fn push_batch_checked(&self, batch: ExecBatch, ctx: &ExecContext<'_>) -> Result<()> {
         if batch.is_empty() {
             return Ok(());

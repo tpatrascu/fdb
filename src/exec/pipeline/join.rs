@@ -179,6 +179,7 @@ impl HashJoinTable {
             )));
         }
         let right_batch = concat_record_batches(right_schema, &staged)?;
+        drop(staged);
         if ctx.is_cancelled() {
             return Err(Error::Cancelled);
         }
@@ -378,25 +379,7 @@ impl HashJoinTable {
             if r_idx & 1023 == 0 && ctx.is_cancelled() {
                 return Err(Error::Cancelled);
             }
-            let mut eq_all = true;
-            for (k, pv) in p_vals.iter().enumerate() {
-                let rv = self.right_key_cols[k].value_at(r_idx)?;
-                let ns = null_safe.get(k).copied().unwrap_or(false);
-                match (pv, &rv) {
-                    (Value::Null, Value::Null) if ns => continue,
-                    (Value::Null, _) | (_, Value::Null) => {
-                        eq_all = false;
-                        break;
-                    }
-                    (l, r) => {
-                        if sql_compare(l, r)? != Some(Ordering::Equal) {
-                            eq_all = false;
-                            break;
-                        }
-                    }
-                }
-            }
-            if eq_all {
+            if fallback_keys_equal(&p_vals, &self.right_key_cols, r_idx, null_safe)? {
                 match on_match(r_idx_u32)? {
                     ProbeAction::Continue => {}
                     action @ (ProbeAction::SkipLeftRow | ProbeAction::StopPipeline) => {
@@ -407,6 +390,24 @@ impl HashJoinTable {
         }
         Ok(ProbeAction::Continue)
     }
+}
+
+fn fallback_keys_equal(
+    probe: &[Value],
+    build: &[ColumnarValue],
+    row: usize,
+    null_safe: &[bool],
+) -> Result<bool> {
+    for (k, pv) in probe.iter().enumerate() {
+        let rv = build[k].value_at(row)?;
+        match (pv, &rv) {
+            (Value::Null, Value::Null) if null_safe[k] => {}
+            (Value::Null, _) | (_, Value::Null) => return Ok(false),
+            (l, r) if sql_compare(l, r)? != Some(Ordering::Equal) => return Ok(false),
+            _ => {}
+        }
+    }
+    Ok(true)
 }
 
 struct HashJoinMatchIter<'a> {
@@ -457,11 +458,10 @@ fn families_compatible(
 }
 
 struct HashJoinBuildSpill {
-    partitioner: RadixPartitionWriter,
+    partitioner: Option<RadixPartitionWriter>,
     right_families: Vec<Option<KeyFamily>>,
     mixed_families: bool,
     fallback_all_writer: Option<RunFileWriter>,
-    has_any_rows: bool,
 }
 
 #[derive(Clone, Default)]
@@ -586,7 +586,33 @@ impl HashJoinState {
         }
     }
 
-    fn spill_build_batches(&self, batches: &[RecordBatch], ctx: &ExecContext<'_>) -> Result<()> {
+    pub(super) fn has_fixed_compatible_keys(&self, left_keys: &[VecExpr]) -> bool {
+        left_keys.len() == self.right_keys.len()
+            && left_keys
+                .iter()
+                .zip(&self.right_keys)
+                .all(|(left, right)| left.has_same_fixed_family(right))
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_ordered_build_run(&self) -> bool {
+        match self.mode().unwrap() {
+            HashJoinMode::Spilled { readers, .. } => match readers {
+                GraceBuildReaderStorage::Reusable(build) => build.fallback_all_rows.is_some(),
+                GraceBuildReaderStorage::Planned(build) => {
+                    build.lock().unwrap().readers.fallback_all_rows.is_some()
+                }
+            },
+            HashJoinMode::InMemory { .. } => false,
+        }
+    }
+
+    fn spill_build_batches(
+        &self,
+        batches: &[RecordBatch],
+        keep_build_order: bool,
+        ctx: &ExecContext<'_>,
+    ) -> Result<()> {
         if batches.is_empty() {
             return Ok(());
         }
@@ -594,7 +620,7 @@ impl HashJoinState {
         let budget = ctx.memory_manager().spill_trigger_bytes();
         let num_parts = choose_partition_count(budget);
         let sp = guard.get_or_insert_with(|| HashJoinBuildSpill {
-            partitioner: RadixPartitionWriter::new(
+            partitioner: Some(RadixPartitionWriter::new(
                 Arc::clone(&self.right_schema),
                 false,
                 num_parts,
@@ -602,13 +628,11 @@ impl HashJoinState {
                 Arc::clone(ctx.spill_manager()),
                 ctx.reserve_memory("hash_join_build_part"),
                 budget / 2,
-            ),
+            )),
             right_families: vec![None; self.right_keys.len()],
             mixed_families: false,
             fallback_all_writer: None,
-            has_any_rows: false,
         });
-        let p_count = sp.partitioner.num_partitions();
         let mut key_cols = Vec::with_capacity(self.right_keys.len());
         let mut tmp_key = Vec::with_capacity(self.right_keys.len().saturating_mul(10));
         let mut row_fams = Vec::with_capacity(self.right_keys.len());
@@ -621,12 +645,15 @@ impl HashJoinState {
             if n == 0 {
                 continue;
             }
-            sp.has_any_rows = true;
             key_cols.clear();
             for k in &self.right_keys {
                 key_cols.push(k.eval(rb, ctx.params)?);
             }
-            let mut part_ids = vec![u16::MAX; n];
+            let mut part_ids = if sp.mixed_families {
+                Vec::new()
+            } else {
+                vec![u16::MAX; n]
+            };
             for (r_idx, pid) in part_ids.iter_mut().enumerate().take(n) {
                 row_fams.clear();
                 if !encode_join_row_key(
@@ -647,25 +674,38 @@ impl HashJoinState {
                         }
                     }
                 }
-                *pid = self.hasher.partition_of(&tmp_key, p_count) as u16;
+                if sp.mixed_families {
+                    break;
+                }
+                *pid = self.hasher.partition_of(&tmp_key, num_parts) as u16;
             }
             let eb = ExecBatch::new(rb.clone());
-            sp.partitioner
-                .write_batch_by_partitions(&eb, &part_ids, ctx.stats)?;
             if sp.mixed_families {
+                // Every eligible probe row now uses comparison in build input order.
+                sp.partitioner = None;
+            }
+            if keep_build_order {
                 if sp.fallback_all_writer.is_none() {
-                    sp.fallback_all_writer = Some(RunFileWriter::create_spill(
+                    sp.fallback_all_writer = Some(RunFileWriter::create_budgeted_spill(
                         ctx.spill_manager(),
                         ctx.query_id(),
                         Arc::clone(&self.right_schema),
                         RunWriteOptions::unsorted(false),
                         ctx.stats,
+                        ctx.reserve_memory("hash_join_build_fallback_run"),
                     )?);
                 }
                 sp.fallback_all_writer
                     .as_mut()
                     .unwrap()
-                    .append_block(&eb, None, Some(ctx.stats))?;
+                    .append_spool_batch(&eb, ctx.stats)?;
+            } else if sp.mixed_families {
+                return Err(Error::InvalidSchema(
+                    "hash join build key evaluated outside its fixed family".into(),
+                ));
+            }
+            if let Some(partitioner) = &mut sp.partitioner {
+                partitioner.write_batch_by_partitions(&eb, &part_ids, ctx.stats)?;
             }
         }
         self.spilled_flag.store(true, AtomicOrdering::Release);
@@ -683,6 +723,7 @@ pub struct HashJoinBuildLocal {
 pub struct HashJoinBuildSink {
     state: Arc<HashJoinState>,
     planned_probes: Option<usize>,
+    keep_build_order: bool,
 }
 
 impl HashJoinBuildSink {
@@ -690,14 +731,25 @@ impl HashJoinBuildSink {
         Self {
             state,
             planned_probes: None,
+            keep_build_order: true,
         }
     }
 
-    pub(super) fn new_for_plan(state: Arc<HashJoinState>, probe_count: usize) -> Self {
+    pub(super) fn new_for_plan(
+        state: Arc<HashJoinState>,
+        probe_count: usize,
+        keep_build_order: bool,
+    ) -> Self {
         Self {
             state,
             planned_probes: Some(probe_count),
+            keep_build_order,
         }
+    }
+
+    fn spill_build_batches(&self, batches: &[RecordBatch], ctx: &ExecContext<'_>) -> Result<()> {
+        self.state
+            .spill_build_batches(batches, self.keep_build_order, ctx)
     }
 }
 
@@ -736,24 +788,21 @@ impl PipelineSink for HashJoinBuildSink {
                 let old = std::mem::take(&mut local.staged);
                 local.staged_rows = 0;
                 local.reservation.release_all();
-                self.state.spill_build_batches(&old, ctx)?;
+                self.spill_build_batches(&old, ctx)?;
             }
-            self.state
-                .spill_build_batches(std::slice::from_ref(&rb), ctx)?;
+            self.spill_build_batches(std::slice::from_ref(&rb), ctx)?;
             return Ok(true);
         }
 
         let bytes = record_batch_memory_bytes(&rb);
         let new_rows = local.staged_rows.saturating_add(rb.num_rows());
-        let trigger = ctx.memory_manager().spill_trigger_bytes();
-        let workers = ctx.worker_threads().max(1);
-        let est_ht = estimate_hash_table_bytes(
-            local.reservation.reserved().saturating_add(bytes),
-            new_rows,
-            self.state.right_keys.len(),
-        );
         let need_spill = match local.reservation.try_grow(bytes) {
-            Ok(MemoryPressure::Ok) => est_ht >= (trigger / workers).max(64 * 1024),
+            Ok(MemoryPressure::Ok) => {
+                let staged_bytes = local.reservation.reserved();
+                let est_ht =
+                    estimate_hash_table_bytes(staged_bytes, new_rows, self.state.right_keys.len());
+                est_ht.saturating_sub(staged_bytes) > local.reservation.available_bytes()
+            }
             Ok(MemoryPressure::ShouldSpill) | Err(_) => true,
         };
 
@@ -762,7 +811,7 @@ impl PipelineSink for HashJoinBuildSink {
             to_spill.push(rb);
             local.staged_rows = 0;
             local.reservation.release_all();
-            self.state.spill_build_batches(&to_spill, ctx)?;
+            self.spill_build_batches(&to_spill, ctx)?;
             return Ok(true);
         }
 
@@ -786,7 +835,7 @@ impl PipelineSink for HashJoinBuildSink {
         if self.state.spilled_flag.load(AtomicOrdering::Acquire) {
             let to_spill = std::mem::take(&mut local.staged);
             local.reservation.release_all();
-            self.state.spill_build_batches(&to_spill, ctx)?;
+            self.spill_build_batches(&to_spill, ctx)?;
             return Ok(());
         }
 
@@ -802,14 +851,14 @@ impl PipelineSink for HashJoinBuildSink {
             total_rows,
             self.state.right_keys.len(),
         );
-        if est_ht >= ctx.memory_manager().spill_trigger_bytes()
+        if est_ht.saturating_sub(res.reserved()) > res.available_bytes()
             || ctx.memory_manager().should_spill()
         {
             let to_spill = std::mem::take(&mut *staged);
             res.release_all();
             drop(res_guard);
             drop(staged);
-            self.state.spill_build_batches(&to_spill, ctx)?;
+            self.spill_build_batches(&to_spill, ctx)?;
         }
         Ok(())
     }
@@ -838,51 +887,52 @@ impl PipelineSink for HashJoinBuildSink {
         let est_ht =
             estimate_hash_table_bytes(raw_bytes, total_rows, self.state.right_keys.len());
         let already_spilled = self.state.spilled_flag.load(AtomicOrdering::Acquire);
-        let fits_in_mem = !already_spilled
+        let mut ht_res = staged_res.unwrap_or_else(|| ctx.reserve_memory("hash_join_table"));
+        // Multiple input batches may coexist with their concatenation until the build drops them.
+        let has_concat_headroom = staged.len() <= 1 || raw_bytes <= ht_res.available_bytes();
+        if !already_spilled
             && total_rows < EMPTY_SLOT as usize
-            && (total_rows == 0 || est_ht < ctx.memory_manager().spill_trigger_bytes());
-
-        if fits_in_mem {
-            // Try to reserve the full hash table budget; if contention pushes us over, fall back to Grace spill.
-            let mut ht_res = ctx.reserve_memory("hash_join_table");
-            drop(staged_res);
-            if total_rows == 0 || ht_res.try_grow(est_ht).is_ok() {
-                let tbl = HashJoinTable::build(
-                    &self.state.right_schema,
-                    staged,
-                    &self.state.right_keys,
-                    &self.state.null_safe,
-                    ctx,
-                )?;
-                if ctx.is_cancelled() {
-                    return Err(Error::Cancelled);
-                }
-                self.state
-                    .mode
-                    .set(HashJoinMode::InMemory {
-                        table: Box::new(tbl),
-                        _reservation: ht_res,
-                    })
-                    .map_err(|_| Error::SqlExec("HashJoinState already finalized".into()))?;
-                return Ok(());
+            && (total_rows == 0
+                || (has_concat_headroom && matches!(ht_res.resize(est_ht), Ok(MemoryPressure::Ok))))
+        {
+            let tbl = HashJoinTable::build(
+                &self.state.right_schema,
+                staged,
+                &self.state.right_keys,
+                &self.state.null_safe,
+                ctx,
+            )?;
+            if ctx.is_cancelled() {
+                return Err(Error::Cancelled);
             }
-        } else {
-            drop(staged_res);
+            self.state
+                .mode
+                .set(HashJoinMode::InMemory {
+                    table: Box::new(tbl),
+                    _reservation: ht_res,
+                })
+                .map_err(|_| Error::SqlExec("HashJoinState already finalized".into()))?;
+            return Ok(());
         }
 
         // Grace Hash Join spilled build path.
+        drop(ht_res);
         if !staged.is_empty() {
-            self.state.spill_build_batches(&staged, ctx)?;
+            self.spill_build_batches(&staged, ctx)?;
         }
         drop(staged);
         let sp = lock_staged(&self.state.build_spill, "HashJoinState::build_spill")?.take();
         let mode = match sp {
             Some(s) => {
-                let partitions = s.partitioner.finish(ctx.stats)?;
                 let fallback_all_rows = match s.fallback_all_writer {
                     Some(w) => Some(w.finish(Some(ctx.stats))?),
                     None => None,
                 };
+                let partitions = s
+                    .partitioner
+                    .map(|writer| writer.finish(ctx.stats))
+                    .transpose()?
+                    .unwrap_or_default();
                 HashJoinMode::Spilled {
                     hasher: self.state.hasher,
                     readers: GraceBuildReaderStorage::new(
@@ -1022,30 +1072,287 @@ struct GracePartitionTask {
     probe_reader: Arc<RunFileReader>,
 }
 
-enum SkewPhase {
-    /// Probing current build chunk (starting at `cur_build_table`) against `probe_reader` block `probe_block_idx`.
-    ProbingChunk {
-        table: Box<HashJoinTable>,
-        _table_res: MemoryReservation,
-        probe_block_idx: usize,
-        probe_row_offset: usize,
-    },
-    /// Loading next memory-bounded chunk of `build_reader` starting at `next_build_block`.
-    LoadNextBuildChunk,
-    /// Emitting finalized per-probe-row outputs after all build chunks finished.
-    EmitFinal {
-        probe_block_idx: usize,
-        probe_row_offset: usize,
+/// Reads at most one slice at a time, retaining a partially consumed physical block.
+#[derive(Default)]
+struct GraceProbeInput {
+    next_block: usize,
+    current: Option<(RecordBatch, usize)>,
+    row_offset: usize,
+}
+
+impl GraceProbeInput {
+    fn next(
+        &mut self,
+        reader: &RunFileReader,
+        max_rows: usize,
+    ) -> Result<Option<(RecordBatch, usize)>> {
+        self.next_with(reader, max_rows, |index| Ok(reader.read_block(index)?.0.batch))
+    }
+
+    fn next_with(
+        &mut self,
+        reader: &RunFileReader,
+        max_rows: usize,
+        read: impl FnOnce(usize) -> Result<RecordBatch>,
+    ) -> Result<Option<(RecordBatch, usize)>> {
+        if self.current.is_none() {
+            if self.next_block == reader.block_count() {
+                return Ok(None);
+            }
+            let batch = read(self.next_block)?;
+            self.next_block += 1;
+            self.current = Some((batch, 0));
+        }
+        let (batch, offset) = self.current.take().expect("probe block loaded");
+        let rows = (batch.num_rows() - offset).min(max_rows);
+        let global_offset = self.row_offset;
+        self.row_offset += rows;
+        if offset == 0 && rows == batch.num_rows() {
+            return Ok(Some((batch, global_offset)));
+        }
+        let tile = batch.slice(offset, rows);
+        if offset + rows < batch.num_rows() {
+            self.current = Some((batch, offset + rows));
+        }
+        Ok(Some((tile, global_offset)))
+    }
+}
+
+#[derive(Clone, Copy)]
+enum GraceLookup {
+    DetectFamily,
+    Exact,
+}
+
+enum GraceMatchCursor {
+    Chain(u32),
+    Compare {
+        next_row: u32,
+        probe_keys: Vec<Value>,
     },
 }
 
+/// One probe tile against one build table. Retains the exact next candidate and the
+/// residual/row state, so a flush can yield even in the middle of one duplicate chain.
+struct GraceProbeTile {
+    batch: RecordBatch,
+    row_offset: usize,
+    rows: GraceProbeRows,
+    acc: JoinAccumulator,
+}
+
+struct GraceProbeRows {
+    keys: Arc<[ColumnarValue]>,
+    row: u32,
+    num_rows: u32,
+    matches: Option<GraceMatchCursor>,
+    key_bytes: Vec<u8>,
+    key_families: Vec<Option<KeyFamily>>,
+}
+
+enum GraceProbeEvent {
+    StartRow(u32),
+    Match(u32, u32),
+}
+
+impl GraceProbeRows {
+    fn new(keys: Arc<[ColumnarValue]>, num_rows: u32) -> Self {
+        let num_keys = keys.len();
+        Self {
+            keys,
+            row: 0,
+            num_rows,
+            matches: None,
+            key_bytes: Vec::with_capacity(num_keys.saturating_mul(10)),
+            key_families: Vec::with_capacity(num_keys),
+        }
+    }
+
+    fn step(
+        &mut self,
+        table: &HashJoinTable,
+        null_safe: &[bool],
+        lookup: GraceLookup,
+        steps: usize,
+        mut visit: impl FnMut(GraceProbeEvent) -> Result<ProbeAction>,
+    ) -> Result<bool> {
+        for _ in 0..steps {
+            if self.row == self.num_rows {
+                break;
+            }
+            let row = self.row as usize;
+            let matched = match &mut self.matches {
+                None => {
+                    if matches!(
+                        visit(GraceProbeEvent::StartRow(self.row))?,
+                        ProbeAction::SkipLeftRow
+                    ) {
+                        self.row += 1;
+                        continue;
+                    }
+                    self.key_families.clear();
+                    if !encode_join_row_key(
+                        &self.keys,
+                        null_safe,
+                        row,
+                        &mut self.key_bytes,
+                        Some(&mut self.key_families),
+                    )? {
+                        self.row += 1;
+                        continue;
+                    }
+                    self.matches = Some(match lookup {
+                        GraceLookup::DetectFamily
+                            if table.mixed_families
+                                || !table.has_compatible_families(&self.key_families) =>
+                        {
+                            self.compare_cursor(row)?
+                        }
+                        _ => GraceMatchCursor::Chain(table.probe_exact_head(&self.key_bytes)),
+                    });
+                    continue;
+                }
+                Some(GraceMatchCursor::Chain(next)) if *next != EMPTY_SLOT => {
+                    let r = *next;
+                    *next = table.next[r as usize];
+                    Some(r)
+                }
+                Some(GraceMatchCursor::Compare {
+                    next_row,
+                    probe_keys,
+                }) if (*next_row as usize) < table.right_batch.num_rows() => {
+                    let r = *next_row;
+                    *next_row += 1;
+                    fallback_keys_equal(probe_keys, &table.right_key_cols, r as usize, null_safe)?
+                        .then_some(r)
+                }
+                _ => {
+                    self.next_row();
+                    continue;
+                }
+            };
+            if let Some(r) = matched {
+                match visit(GraceProbeEvent::Match(self.row, r))? {
+                    ProbeAction::Continue => {}
+                    ProbeAction::SkipLeftRow => self.next_row(),
+                    ProbeAction::StopPipeline => return Ok(false),
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    fn compare_cursor(&self, row: usize) -> Result<GraceMatchCursor> {
+        let probe_keys = self
+            .keys
+            .iter()
+            .map(|col| col.value_at(row))
+            .collect::<Result<_>>()?;
+        Ok(GraceMatchCursor::Compare {
+            next_row: 0,
+            probe_keys,
+        })
+    }
+
+    fn next_row(&mut self) {
+        self.row += 1;
+        self.matches = None;
+    }
+
+    fn done(&self) -> bool {
+        self.row == self.num_rows
+    }
+}
+
+#[derive(Default)]
+struct GraceTableProbe {
+    input: GraceProbeInput,
+    tile: Option<GraceProbeTile>,
+}
+
+struct GraceRepartition {
+    depth: u32,
+    hasher: PartitionHasher,
+    child_builds: Vec<Option<Arc<RunFileReader>>>,
+    probe_reader: Arc<RunFileReader>,
+    probe_writer: RadixPartitionWriter,
+    next_probe_block: usize,
+    block: Option<GraceRepartitionBlock>,
+}
+
+struct GraceRepartitionBlock {
+    batch: ExecBatch,
+    partitions: Vec<u16>,
+    unmatched: Vec<u32>,
+    next_unmatched: usize,
+}
+
+struct GraceFallback {
+    build_reader: Arc<RunFileReader>,
+    probe_reader: Arc<RunFileReader>,
+    input: GraceProbeInput,
+    tile: Option<Box<GraceFallbackTile>>,
+}
+
+#[derive(Clone, Copy)]
+struct GraceFallbackMatch {
+    block: usize,
+    row: u32,
+}
+
+struct GraceFallbackTile {
+    left: RecordBatch,
+    left_keys: Arc<[ColumnarValue]>,
+    left_row: u32,
+    probe_values: Vec<Value>,
+    build_block: usize,
+    build_row: u32,
+    build: Option<GraceFallbackBuildBlock>,
+    candidates: Vec<(u32, GraceFallbackMatch)>,
+    acc: JoinAccumulator,
+    /// For Single, the physical block corresponding to each matched accumulator row.
+    single_match_blocks: Vec<Option<usize>>,
+    final_row: usize,
+    _reservation: MemoryReservation,
+}
+
+struct GraceFallbackBuildBlock {
+    index: usize,
+    batch: RecordBatch,
+    keys: Vec<ColumnarValue>,
+}
+
+impl GraceFallbackTile {
+    fn advance_left(&mut self) {
+        self.left_row += 1;
+        self.probe_values.clear();
+        self.build_block = 0;
+        self.build_row = 0;
+    }
+}
+
+enum SkewPhase {
+    /// Probing the current build chunk against the probe run.
+    ProbingChunk(Box<GraceSkewChunk>),
+    /// Loading next memory-bounded chunk of `build_reader` starting at `next_build_block`.
+    LoadNextBuildChunk,
+    /// Emitting finalized per-probe-row outputs after all build chunks finished.
+    EmitFinal(GraceProbeInput),
+}
+
+struct GraceSkewChunk {
+    table: HashJoinTable,
+    _table_res: MemoryReservation,
+    probe: GraceTableProbe,
+}
+
 enum ActiveGraceTask {
-    /// Build partition fits in memory: probe one block of `probe_reader` per `flush_next`.
+    /// Build partition fits in memory: probe its table incrementally.
     InMemoryBuild {
         table: HashJoinTable,
         _table_res: MemoryReservation,
         probe_reader: Arc<RunFileReader>,
-        next_probe_block: usize,
+        probe: GraceTableProbe,
     },
     /// Extreme key skew: chunk `build_reader` into memory-bounded hash tables and track compact
     /// per-probe-row bitsets across chunks so all 7 `JoinKind`s stay exact and memory-bounded.
@@ -1060,12 +1367,8 @@ enum ActiveGraceTask {
         _bits_res: MemoryReservation,
         phase: SkewPhase,
     },
-    /// Cross-family fallback: stream `probe_reader` blocks against all build rows using `probe_fallback_each`.
-    CrossFamilyFallback {
-        build_readers: Vec<Arc<RunFileReader>>,
-        probe_reader: Arc<RunFileReader>,
-        next_probe_block: usize,
-    },
+    Repartition(GraceRepartition),
+    CrossFamilyFallback(GraceFallback),
 }
 
 #[inline]
@@ -1170,8 +1473,7 @@ impl HashJoinProbeOp {
         Ok(())
     }
 
-    /// Probe one `left_batch` against an in-memory `HashJoinTable` (shared by fast path and
-    /// Grace in-memory partitions).
+    /// Probe one `left_batch` against the in-memory join table.
     fn probe_batch_against_table(
         &self,
         left_batch: &RecordBatch,
@@ -1257,141 +1559,262 @@ impl HashJoinProbeOp {
         Ok(true)
     }
 
-    /// Probe one probe batch against one chunk of a skewed build partition, updating compact
-    /// per-probe-row bitsets across build chunks for `Left`/`Semi`/`Anti`/`Single`/`Mark`.
+    fn new_grace_tile(
+        &self,
+        batch: RecordBatch,
+        row_offset: usize,
+        kind: JoinKind,
+        ctx: &ExecContext<'_>,
+    ) -> Result<GraceProbeTile> {
+        let num_rows = checked_row_count_u32(batch.num_rows(), "Grace hash join probe")?;
+        let keys = self.eval_grace_probe_keys(&batch, ctx)?;
+        Ok(GraceProbeTile {
+            batch,
+            row_offset,
+            rows: GraceProbeRows::new(keys, num_rows),
+            acc: JoinAccumulator::new(kind, num_rows as usize),
+        })
+    }
+
+    fn eval_grace_probe_keys(
+        &self,
+        batch: &RecordBatch,
+        ctx: &ExecContext<'_>,
+    ) -> Result<Arc<[ColumnarValue]>> {
+        self.left_keys
+            .iter()
+            .map(|key| key.eval(batch, ctx.params))
+            .collect()
+    }
+
+    /// The candidate loop and final output are separate steps. Each loop step
+    /// advances at most one batch worth of candidates, so at most one candidate
+    /// batch can be emitted even if a single key matches an entire build table.
+    fn step_grace_tile(
+        &self,
+        tile: &mut GraceProbeTile,
+        table: &HashJoinTable,
+        lookup: GraceLookup,
+        kind: JoinKind,
+        ctx: &ExecContext<'_>,
+        emit: &mut dyn FnMut(ExecBatch) -> Result<bool>,
+    ) -> Result<FlushStatus> {
+        let mut eval = JoinStreamEvaluator {
+            left_batch: &tile.batch,
+            right_batch: &table.right_batch,
+            kind,
+            residual_on: self.residual_on.as_ref(),
+            combined_schema: &self.combined_schema,
+            output_schema: &self.output_schema,
+            ctx,
+            chunk_size: ctx.target_batch_size().max(1),
+            n_left_u32: tile.rows.num_rows,
+            acc: std::mem::take(&mut tile.acc),
+        };
+        let keep = if !tile.rows.done() {
+            tile.rows.step(
+                table,
+                &self.state.null_safe,
+                lookup,
+                eval.chunk_size,
+                |event| match event {
+                    GraceProbeEvent::Match(l, r) => eval.push_candidate(l, r, emit),
+                    GraceProbeEvent::StartRow(_) => Ok(ProbeAction::Continue),
+                },
+            )?
+        } else if !eval.acc.cand_l.is_empty() {
+            eval.flush_candidates(emit)?
+        } else {
+            // Normal and inner-skew tiles are at most one output batch wide.
+            return Ok(if eval.finish(emit)? {
+                FlushStatus::Done
+            } else {
+                FlushStatus::Stopped
+            });
+        };
+        tile.acc = eval.acc;
+        Ok(if keep {
+            FlushStatus::More
+        } else {
+            FlushStatus::Stopped
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
-    fn probe_skew_batch_against_chunk(
+    fn step_skew_tile(
+        &self,
+        tile: &mut GraceProbeTile,
+        table: &HashJoinTable,
+        matched_bits: &mut [u8],
+        saw_null_bits: &mut [u8],
+        ctx: &ExecContext<'_>,
+        emit: &mut dyn FnMut(ExecBatch) -> Result<bool>,
+    ) -> Result<FlushStatus> {
+        let chunk_size = ctx.target_batch_size().max(1);
+        let row_offset = tile.row_offset;
+        let left_batch = &tile.batch;
+        let cand_l = &mut tile.acc.cand_l;
+        let cand_r = &mut tile.acc.cand_r;
+        let tracks_existence = matches!(
+            self.kind,
+            JoinKind::Semi | JoinKind::Anti | JoinKind::Mark { .. }
+        );
+        let mut flush = |cand_l: &mut Vec<u32>, cand_r: &mut Vec<u32>, matched_bits: &mut [u8]| {
+            self.flush_skew_candidates(
+                left_batch,
+                row_offset,
+                table,
+                cand_l,
+                cand_r,
+                matched_bits,
+                saw_null_bits,
+                ctx,
+                emit,
+            )
+        };
+        if tile.rows.done() {
+            return Ok(if flush(cand_l, cand_r, matched_bits)? {
+                FlushStatus::Done
+            } else {
+                FlushStatus::Stopped
+            });
+        }
+        let keep = tile.rows.step(
+            table,
+            &self.state.null_safe,
+            GraceLookup::Exact,
+            chunk_size,
+            |event| {
+                match event {
+                    GraceProbeEvent::StartRow(l) => {
+                        if tracks_existence && bit_get(matched_bits, row_offset + l as usize) {
+                            return Ok(ProbeAction::SkipLeftRow);
+                        }
+                    }
+                    GraceProbeEvent::Match(l, r) => {
+                        let global = row_offset + l as usize;
+                        if tracks_existence && self.residual_on.is_none() {
+                            bit_set(matched_bits, global);
+                            return Ok(ProbeAction::SkipLeftRow);
+                        }
+                        cand_l.push(l);
+                        cand_r.push(r);
+                        if cand_l.len() == chunk_size {
+                            if !flush(cand_l, cand_r, matched_bits)? {
+                                return Ok(ProbeAction::StopPipeline);
+                            }
+                            if tracks_existence && bit_get(matched_bits, global) {
+                                return Ok(ProbeAction::SkipLeftRow);
+                            }
+                        }
+                    }
+                }
+                Ok(ProbeAction::Continue)
+            },
+        )?;
+        Ok(if keep {
+            FlushStatus::More
+        } else {
+            FlushStatus::Stopped
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn flush_skew_candidates(
         &self,
         left_batch: &RecordBatch,
         global_row_offset: usize,
         tbl: &HashJoinTable,
+        cand_l: &mut Vec<u32>,
+        cand_r: &mut Vec<u32>,
         matched_bits: &mut [u8],
         saw_null_bits: &mut [u8],
         ctx: &ExecContext<'_>,
         emit: &mut dyn FnMut(ExecBatch) -> Result<bool>,
     ) -> Result<bool> {
-        let n_left = left_batch.num_rows();
-        if n_left == 0 {
+        if cand_l.is_empty() {
             return Ok(true);
         }
-        if matches!(self.kind, JoinKind::Inner | JoinKind::Cross) {
-            return self.probe_batch_against_table(left_batch, tbl, ctx, emit);
-        }
-
-        let n_left_u32 = checked_row_count_u32(n_left, "skew probe")?;
-        let chunk_size = ctx.target_batch_size().max(1);
-        let mut probe_cols = Vec::with_capacity(self.left_keys.len());
-        for k in &self.left_keys {
-            probe_cols.push(k.eval(left_batch, ctx.params)?);
-        }
-        let mut tmp_key = Vec::with_capacity(self.left_keys.len().saturating_mul(10));
-        let mut probe_fams = Vec::with_capacity(self.left_keys.len());
-        let mut cand_l: Vec<u32> = Vec::new();
-        let mut cand_r: Vec<u32> = Vec::new();
-
-        let flush_cands = |cand_l: &mut Vec<u32>,
-                           cand_r: &mut Vec<u32>,
-                           matched_bits: &mut [u8],
-                           saw_null_bits: &mut [u8],
-                           emit: &mut dyn FnMut(ExecBatch) -> Result<bool>|
-         -> Result<bool> {
-            if cand_l.is_empty() {
-                return Ok(true);
-            }
-            let res = match self.kind {
-                JoinKind::Left => {
-                    let combined = build_combined_batch(
-                        left_batch,
-                        &tbl.right_batch,
-                        cand_l,
-                        cand_r,
-                        &self.output_schema,
-                    )?;
-                    let out = match self.residual_on.as_ref() {
-                        Some(pred) => {
-                            let mask = pred.eval_bool_mask(&combined, ctx.params)?;
-                            for (pos, &l) in cand_l.iter().enumerate() {
-                                if mask.value(pos) {
-                                    bit_set(matched_bits, global_row_offset + l as usize);
-                                }
-                            }
-                            ExecBatch::new(combined).filter(&mask)?
-                        }
-                        None => {
-                            for &l in cand_l.iter() {
+        let res = match self.kind {
+            JoinKind::Left => {
+                let combined = build_combined_batch(
+                    left_batch,
+                    &tbl.right_batch,
+                    cand_l,
+                    cand_r,
+                    &self.output_schema,
+                )?;
+                let out = match self.residual_on.as_ref() {
+                    Some(pred) => {
+                        let mask = pred.eval_bool_mask(&combined, ctx.params)?;
+                        for (pos, &l) in cand_l.iter().enumerate() {
+                            if mask.value(pos) {
                                 bit_set(matched_bits, global_row_offset + l as usize);
                             }
-                            ExecBatch::new(combined)
                         }
-                    };
-                    if !out.is_empty() { emit(out) } else { Ok(true) }
-                }
-                JoinKind::Semi | JoinKind::Anti | JoinKind::Mark { is_in: false } => {
-                    let pred = self.residual_on.as_ref().expect("residual_on required");
-                    let combined = build_combined_batch(
-                        left_batch,
-                        &tbl.right_batch,
-                        cand_l,
-                        cand_r,
-                        &self.combined_schema,
-                    )?;
-                    let mask = pred.eval_bool_mask(&combined, ctx.params)?;
-                    for (pos, &l) in cand_l.iter().enumerate() {
-                        if mask.value(pos) {
+                        ExecBatch::new(combined).filter(&mask)?
+                    }
+                    None => {
+                        for &l in cand_l.iter() {
                             bit_set(matched_bits, global_row_offset + l as usize);
                         }
+                        ExecBatch::new(combined)
                     }
-                    Ok(true)
-                }
-                JoinKind::Mark { is_in: true } => {
-                    let pred = self.residual_on.as_ref().expect("residual_on required");
-                    let combined = build_combined_batch(
-                        left_batch,
-                        &tbl.right_batch,
-                        cand_l,
-                        cand_r,
-                        &self.combined_schema,
-                    )?;
-                    let b3 = pred.eval_bool_3vl(&combined, ctx.params)?;
-                    for (pos, &l) in cand_l.iter().enumerate() {
-                        let g = global_row_offset + l as usize;
-                        if b3.is_null(pos) {
-                            bit_set(saw_null_bits, g);
-                        } else if b3.value(pos) {
-                            bit_set(matched_bits, g);
-                        }
+                };
+                if !out.is_empty() { emit(out) } else { Ok(true) }
+            }
+            JoinKind::Semi | JoinKind::Anti | JoinKind::Mark { is_in: false } => {
+                let pred = self.residual_on.as_ref().expect("residual_on required");
+                let combined = build_combined_batch(
+                    left_batch,
+                    &tbl.right_batch,
+                    cand_l,
+                    cand_r,
+                    &self.combined_schema,
+                )?;
+                let mask = pred.eval_bool_mask(&combined, ctx.params)?;
+                for (pos, &l) in cand_l.iter().enumerate() {
+                    if mask.value(pos) {
+                        bit_set(matched_bits, global_row_offset + l as usize);
                     }
-                    Ok(true)
                 }
-                JoinKind::Single => {
-                    let combined = build_combined_batch(
-                        left_batch,
-                        &tbl.right_batch,
-                        cand_l,
-                        cand_r,
-                        &self.output_schema,
-                    )?;
-                    let mut keep_l = Vec::new();
-                    let mut keep_r = Vec::new();
-                    match self.residual_on.as_ref() {
-                        Some(pred) => {
-                            let mask = pred.eval_bool_mask(&combined, ctx.params)?;
-                            for (pos, (&l, &r)) in cand_l.iter().zip(cand_r.iter()).enumerate() {
-                                if mask.value(pos) {
-                                    let g = global_row_offset + l as usize;
-                                    if bit_get(matched_bits, g) {
-                                        return Err(Error::SqlExec(
-                                            "scalar subquery produced more than one row".into(),
-                                        ));
-                                    }
-                                    bit_set(matched_bits, g);
-                                    keep_l.push(l);
-                                    keep_r.push(r);
-                                }
-                            }
-                        }
-                        None => {
-                            for (&l, &r) in cand_l.iter().zip(cand_r.iter()) {
+                Ok(true)
+            }
+            JoinKind::Mark { is_in: true } => {
+                let pred = self.residual_on.as_ref().expect("residual_on required");
+                let combined = build_combined_batch(
+                    left_batch,
+                    &tbl.right_batch,
+                    cand_l,
+                    cand_r,
+                    &self.combined_schema,
+                )?;
+                let b3 = pred.eval_bool_3vl(&combined, ctx.params)?;
+                for (pos, &l) in cand_l.iter().enumerate() {
+                    let g = global_row_offset + l as usize;
+                    if b3.is_null(pos) {
+                        bit_set(saw_null_bits, g);
+                    } else if b3.value(pos) {
+                        bit_set(matched_bits, g);
+                    }
+                }
+                Ok(true)
+            }
+            JoinKind::Single => {
+                let combined = build_combined_batch(
+                    left_batch,
+                    &tbl.right_batch,
+                    cand_l,
+                    cand_r,
+                    &self.output_schema,
+                )?;
+                let mut keep_l = Vec::new();
+                let mut keep_r = Vec::new();
+                match self.residual_on.as_ref() {
+                    Some(pred) => {
+                        let mask = pred.eval_bool_mask(&combined, ctx.params)?;
+                        for (pos, (&l, &r)) in cand_l.iter().zip(cand_r.iter()).enumerate() {
+                            if mask.value(pos) {
                                 let g = global_row_offset + l as usize;
                                 if bit_get(matched_bits, g) {
                                     return Err(Error::SqlExec(
@@ -1404,73 +1827,38 @@ impl HashJoinProbeOp {
                             }
                         }
                     }
-                    if keep_l.is_empty() {
-                        Ok(true)
-                    } else {
-                        let out = build_combined_batch(
-                            left_batch,
-                            &tbl.right_batch,
-                            &keep_l,
-                            &keep_r,
-                            &self.output_schema,
-                        )?;
-                        emit(ExecBatch::new(out))
+                    None => {
+                        for (&l, &r) in cand_l.iter().zip(cand_r.iter()) {
+                            let g = global_row_offset + l as usize;
+                            if bit_get(matched_bits, g) {
+                                return Err(Error::SqlExec(
+                                    "scalar subquery produced more than one row".into(),
+                                ));
+                            }
+                            bit_set(matched_bits, g);
+                            keep_l.push(l);
+                            keep_r.push(r);
+                        }
                     }
                 }
-                JoinKind::Inner | JoinKind::Cross => unreachable!(),
-            };
-            cand_l.clear();
-            cand_r.clear();
-            res
+                if keep_l.is_empty() {
+                    Ok(true)
+                } else {
+                    let out = build_combined_batch(
+                        left_batch,
+                        &tbl.right_batch,
+                        &keep_l,
+                        &keep_r,
+                        &self.output_schema,
+                    )?;
+                    emit(ExecBatch::new(out))
+                }
+            }
+            JoinKind::Inner | JoinKind::Cross => unreachable!(),
         };
-
-        for l_idx_u32 in 0..n_left_u32 {
-            let l_idx = l_idx_u32 as usize;
-            let g_idx = global_row_offset + l_idx;
-            if matches!(
-                self.kind,
-                JoinKind::Semi | JoinKind::Anti | JoinKind::Mark { .. }
-            ) && bit_get(matched_bits, g_idx)
-            {
-                continue;
-            }
-            probe_fams.clear();
-            if !encode_join_row_key(
-                &probe_cols,
-                &self.state.null_safe,
-                l_idx,
-                &mut tmp_key,
-                Some(&mut probe_fams),
-            )? {
-                continue;
-            }
-            for r_idx in tbl.probe_exact_iter(&tmp_key) {
-                if self.residual_on.is_none()
-                    && matches!(
-                        self.kind,
-                        JoinKind::Semi | JoinKind::Anti | JoinKind::Mark { .. }
-                    )
-                {
-                    bit_set(matched_bits, g_idx);
-                    break;
-                }
-                cand_l.push(l_idx_u32);
-                cand_r.push(r_idx);
-                if cand_l.len() >= chunk_size {
-                    if !flush_cands(&mut cand_l, &mut cand_r, matched_bits, saw_null_bits, emit)? {
-                        return Ok(false);
-                    }
-                    if matches!(
-                        self.kind,
-                        JoinKind::Semi | JoinKind::Anti | JoinKind::Mark { .. }
-                    ) && bit_get(matched_bits, g_idx)
-                    {
-                        break;
-                    }
-                }
-            }
-        }
-        flush_cands(&mut cand_l, &mut cand_r, matched_bits, saw_null_bits, emit)
+        cand_l.clear();
+        cand_r.clear();
+        res
     }
 
     fn emit_skew_final_block(
@@ -1555,16 +1943,13 @@ impl HashJoinProbeOp {
         }
     }
 
-    /// Recursively re-partition an oversized `(build_reader, probe_reader)` pair.
-    /// Returns `Ok(Some(children))` if re-partitioning made real spread progress, or `Ok(None)`
-    /// if the partition is dominated by key skew and should switch to chunked skew mode.
-    fn try_repartition_grace_pair(
+    /// Repartition the build side first. Skewed build partitions skip probe repartitioning.
+    fn start_grace_repartition(
         &self,
         task: &GracePartitionTask,
         part_budget: usize,
         ctx: &ExecContext<'_>,
-        emit: &mut dyn FnMut(ExecBatch) -> Result<bool>,
-    ) -> Result<Option<(Vec<GracePartitionTask>, bool)>> {
+    ) -> Result<Option<GraceRepartition>> {
         let sub_hasher = task.hasher.next_depth(task.depth + 1);
         let sub_p = choose_partition_count(part_budget);
         let mut build_pw = RadixPartitionWriter::new(
@@ -1610,10 +1995,9 @@ impl HashJoinProbeOp {
             return Ok(None);
         }
 
-        // Partition probe side with the exact same `(sub_hasher, p_count)`.
-        let probe_schema = Arc::clone(task.probe_reader.schema());
-        let mut probe_pw = RadixPartitionWriter::new(
-            probe_schema,
+        // Partition probe side with the exact same hasher and partition count.
+        let probe_writer = RadixPartitionWriter::new(
+            Arc::clone(task.probe_reader.schema()),
             false,
             p_count,
             ctx.query_id(),
@@ -1621,69 +2005,369 @@ impl HashJoinProbeOp {
             ctx.reserve_memory("grace_repart_probe"),
             part_budget / 2,
         );
-        let chunk_size = ctx.target_batch_size().max(1);
-        let right_num_cols = self.state.right_schema.fields().len();
-        let mut left_key_cols = Vec::with_capacity(self.left_keys.len());
+        Ok(Some(GraceRepartition {
+            depth: task.depth + 1,
+            hasher: sub_hasher,
+            child_builds,
+            probe_reader: Arc::clone(&task.probe_reader),
+            probe_writer,
+            next_probe_block: 0,
+            block: None,
+        }))
+    }
 
-        for b_idx in 0..task.probe_reader.block_count() {
-            if ctx.is_cancelled() {
-                return Err(Error::Cancelled);
-            }
-            let (eb, _) = task.probe_reader.read_block(b_idx)?;
-            let n = eb.num_rows();
-            left_key_cols.clear();
-            for k in &self.left_keys {
-                left_key_cols.push(k.eval(&eb.batch, ctx.params)?);
-            }
-            let mut pids = vec![u16::MAX; n];
-            let mut unmatched = Vec::new();
-            for (l, pid) in pids.iter_mut().enumerate().take(n) {
-                if !encode_join_row_key(
-                    &left_key_cols,
-                    &self.state.null_safe,
-                    l,
-                    &mut tmp_key,
-                    None,
-                )? {
-                    unmatched.push(l as u32);
+    fn repartition_probe_block(
+        &self,
+        task: &GraceRepartition,
+        batch: ExecBatch,
+        ctx: &ExecContext<'_>,
+    ) -> Result<GraceRepartitionBlock> {
+        checked_row_count_u32(batch.num_rows(), "Grace repartition probe")?;
+        let key_cols = self
+            .left_keys
+            .iter()
+            .map(|key| key.eval(&batch.batch, ctx.params))
+            .collect::<Result<Vec<_>>>()?;
+        let mut partitions = vec![u16::MAX; batch.num_rows()];
+        let mut unmatched = Vec::new();
+        let mut tmp_key = Vec::with_capacity(self.left_keys.len().saturating_mul(10));
+        for (row, pid) in partitions.iter_mut().enumerate() {
+            if encode_join_row_key(&key_cols, &self.state.null_safe, row, &mut tmp_key, None)? {
+                let p = task.hasher.partition_of(&tmp_key, task.child_builds.len());
+                if task.child_builds[p].is_some() {
+                    *pid = p as u16;
                     continue;
                 }
-                let p = sub_hasher.partition_of(&tmp_key, p_count);
-                if child_builds[p].is_none() {
-                    unmatched.push(l as u32);
-                } else {
-                    *pid = p as u16;
+            }
+            if !matches!(
+                self.kind,
+                JoinKind::Inner | JoinKind::Cross | JoinKind::Semi
+            ) {
+                unmatched.push(row as u32);
+            }
+        }
+        Ok(GraceRepartitionBlock {
+            batch,
+            partitions,
+            unmatched,
+            next_unmatched: 0,
+        })
+    }
+
+    fn step_grace_repartition(
+        &self,
+        task: &mut GraceRepartition,
+        ctx: &ExecContext<'_>,
+        emit: &mut dyn FnMut(ExecBatch) -> Result<bool>,
+    ) -> Result<FlushStatus> {
+        if task.block.is_none() {
+            if task.next_probe_block == task.probe_reader.block_count() {
+                return Ok(FlushStatus::Done);
+            }
+            let (batch, _) = task.probe_reader.read_block(task.next_probe_block)?;
+            task.next_probe_block += 1;
+            task.block = Some(self.repartition_probe_block(task, batch, ctx)?);
+        }
+        let block = task.block.as_mut().expect("repartition probe block loaded");
+        let chunk_size = ctx.target_batch_size().max(1);
+        let end = block
+            .next_unmatched
+            .saturating_add(chunk_size)
+            .min(block.unmatched.len());
+        if !emit_unmatched_left_rows(
+            &block.batch.batch,
+            &block.unmatched[block.next_unmatched..end],
+            self.kind,
+            self.state.right_schema.fields().len(),
+            &self.output_schema,
+            chunk_size,
+            ctx,
+            emit,
+        )? {
+            return Ok(FlushStatus::Stopped);
+        }
+        block.next_unmatched = end;
+        if end == block.unmatched.len() {
+            let block = task.block.take().expect("repartition probe block loaded");
+            task.probe_writer.write_batch_by_partitions(
+                &block.batch,
+                &block.partitions,
+                ctx.stats,
+            )?;
+        }
+        Ok(FlushStatus::More)
+    }
+
+    fn step_grace_fallback(
+        &self,
+        task: &mut GraceFallback,
+        ctx: &ExecContext<'_>,
+        emit: &mut dyn FnMut(ExecBatch) -> Result<bool>,
+    ) -> Result<FlushStatus> {
+        let chunk_size = ctx.target_batch_size().max(1);
+        if task.tile.is_none() {
+            let Some((left, _)) = task.input.next_with(&task.probe_reader, chunk_size, |index| {
+                Ok(task.probe_reader
+                    .read_batch_retained(index, ctx.reserve_memory("hash_join_fallback_probe_block"))?
+                    .batch)
+            })? else {
+                return Ok(FlushStatus::Done);
+            };
+            checked_row_count_u32(left.num_rows(), "Grace fallback probe tile")?;
+            let n_left = left.num_rows();
+            let mut reservation = ctx.reserve_memory("hash_join_fallback_tile");
+            let row_state_bytes = match self.kind {
+                JoinKind::Inner | JoinKind::Cross => 0,
+                JoinKind::Single => size_of::<Option<u32>>() + size_of::<Option<usize>>(),
+                JoinKind::Mark { is_in: true } => 2 * size_of::<bool>(),
+                _ => size_of::<bool>(),
+            };
+            reservation.try_grow(n_left.saturating_mul(row_state_bytes))?;
+            let single_match_blocks =
+                if self.kind == JoinKind::Single { vec![None; n_left] } else { Vec::new() };
+            task.tile = Some(Box::new(GraceFallbackTile {
+                left_keys: self.eval_grace_probe_keys(&left, ctx)?,
+                left,
+                left_row: 0,
+                probe_values: Vec::new(),
+                build_block: 0,
+                build_row: 0,
+                build: None,
+                candidates: Vec::new(),
+                acc: JoinAccumulator::new(self.kind, n_left),
+                single_match_blocks,
+                final_row: 0,
+                _reservation: reservation,
+            }));
+        }
+        let tile = task.tile.as_mut().expect("fallback probe tile loaded");
+        let reader = &task.build_reader;
+        if tile.left_row as usize == tile.left.num_rows() {
+            if !tile.candidates.is_empty() {
+                return self.flush_fallback_candidates(tile, reader, ctx, emit);
+            }
+            if self.kind == JoinKind::Single {
+                let keep = self.emit_fallback_single(tile, reader, ctx, emit)?;
+                if tile.final_row == tile.left.num_rows() {
+                    task.tile = None;
+                }
+                return Ok(if keep { FlushStatus::More } else { FlushStatus::Stopped });
+            }
+            let right = RecordBatch::new_empty(Arc::clone(&self.state.right_schema));
+            let keep = self
+                .fallback_evaluator(&tile.left, &right, std::mem::take(&mut tile.acc), ctx)
+                .finish(emit)?;
+            task.tile = None;
+            return Ok(if keep { FlushStatus::More } else { FlushStatus::Stopped });
+        }
+
+        // The build cursor advances inside each probe row. Keep partial candidate
+        // batches across build blocks so key comparison errors and residual evaluation
+        // reach the same early-stop points as the in-memory evaluator.
+        for _ in 0..chunk_size {
+            let l = tile.left_row;
+            if l as usize == tile.left.num_rows() {
+                break;
+            }
+            if tile.acc.is_left_row_decided(l as usize) || tile.build_block == reader.block_count() {
+                tile.advance_left();
+                continue;
+            }
+            if tile.probe_values.is_empty() {
+                tile.probe_values = tile
+                    .left_keys
+                    .iter()
+                    .map(|column| column.value_at(l as usize))
+                    .collect::<Result<_>>()?;
+            }
+            let index = tile.build_block;
+            if tile.build.as_ref().is_none_or(|build| build.index != index) {
+                tile.build = None;
+                let batch = Self::read_fallback_build(reader, index, ctx)?;
+                checked_row_count_u32(batch.num_rows(), "Grace fallback build block")?;
+                let keys = self
+                    .state
+                    .right_keys
+                    .iter()
+                    .map(|key| key.eval(&batch, ctx.params))
+                    .collect::<Result<_>>()?;
+                tile.build = Some(GraceFallbackBuildBlock { index, batch, keys });
+                return Ok(FlushStatus::More);
+            }
+            let build = tile.build.as_ref().unwrap();
+            let r = tile.build_row;
+            if r as usize == build.batch.num_rows() {
+                tile.build_block += 1;
+                tile.build_row = 0;
+                continue;
+            }
+            tile.build_row += 1;
+            if !fallback_keys_equal(
+                &tile.probe_values,
+                &build.keys,
+                r as usize,
+                &self.state.null_safe,
+            )? {
+                continue;
+            }
+
+            if self.residual_on.is_none()
+                && matches!(
+                    self.kind,
+                    JoinKind::Semi | JoinKind::Anti | JoinKind::Mark { .. } | JoinKind::Single
+                )
+            {
+                let mut eval = self.fallback_evaluator(
+                    &tile.left,
+                    &build.batch,
+                    std::mem::take(&mut tile.acc),
+                    ctx,
+                );
+                let action = eval.push_candidate(l, r, emit)?;
+                tile.acc = eval.acc;
+                if self.kind == JoinKind::Single {
+                    tile.single_match_blocks[l as usize] = Some(index);
+                }
+                if action == ProbeAction::SkipLeftRow {
+                    tile.advance_left();
+                }
+                continue;
+            }
+
+            if tile.candidates.len() == tile.candidates.capacity() {
+                let extra = tile.candidates.len().max(1).min(chunk_size - tile.candidates.len());
+                tile._reservation.try_grow(extra.saturating_mul(
+                    size_of::<(u32, GraceFallbackMatch)>() + 2 * size_of::<u32>(),
+                ))?;
+                tile.candidates.reserve_exact(extra);
+            }
+            tile.candidates.push((l, GraceFallbackMatch { block: index, row: r }));
+            if tile.candidates.len() == chunk_size {
+                return self.flush_fallback_candidates(tile, reader, ctx, emit);
+            }
+        }
+        Ok(FlushStatus::More)
+    }
+
+    fn read_fallback_build(
+        reader: &RunFileReader,
+        index: usize,
+        ctx: &ExecContext<'_>,
+    ) -> Result<RecordBatch> {
+        Ok(reader
+            .read_batch_retained(index, ctx.reserve_memory("hash_join_fallback_build_block"))?
+            .batch)
+    }
+
+    fn fallback_evaluator<'a, 'c>(
+        &'a self,
+        left: &'a RecordBatch,
+        right: &'a RecordBatch,
+        acc: JoinAccumulator,
+        ctx: &'a ExecContext<'c>,
+    ) -> JoinStreamEvaluator<'a, 'c> {
+        JoinStreamEvaluator {
+            left_batch: left,
+            right_batch: right,
+            kind: self.kind,
+            residual_on: self.residual_on.as_ref(),
+            combined_schema: &self.combined_schema,
+            output_schema: &self.output_schema,
+            ctx,
+            chunk_size: ctx.target_batch_size().max(1),
+            n_left_u32: left.num_rows() as u32,
+            acc,
+        }
+    }
+
+    fn flush_fallback_candidates(
+        &self,
+        tile: &mut GraceFallbackTile,
+        reader: &RunFileReader,
+        ctx: &ExecContext<'_>,
+        emit: &mut dyn FnMut(ExecBatch) -> Result<bool>,
+    ) -> Result<FlushStatus> {
+        let candidates = &tile.candidates;
+        let load = |index| match tile.build.as_ref() {
+            Some(build) if build.index == index => Ok(build.batch.clone()),
+            _ => Self::read_fallback_build(reader, index, ctx),
+        };
+        let first = candidates[0].1.block;
+        let same_block = candidates.iter().all(|(_, hit)| hit.block == first);
+        let mut gathered_memory = ctx.reserve_memory("hash_join_fallback_candidates");
+        let right = if same_block {
+            load(first)?
+        } else {
+            let mut gathered = Vec::new();
+            for group in candidates.chunk_by(|a, b| a.1.block == b.1.block) {
+                if ctx.is_cancelled() {
+                    return Err(Error::Cancelled);
+                }
+                let indices = UInt32Array::from_iter_values(group.iter().map(|(_, hit)| hit.row));
+                let right = ExecBatch::new(load(group[0].1.block)?)
+                    .take(&indices)?
+                    .compact_views()?;
+                gathered_memory.try_grow(record_batch_memory_bytes(&right.batch))?;
+                gathered.push(right.batch);
+            }
+            let right = concat_record_batches(&self.state.right_schema, &gathered)?;
+            drop(gathered);
+            gathered_memory.resize(record_batch_memory_bytes(&right))?;
+            right
+        };
+        let mut eval =
+            self.fallback_evaluator(&tile.left, &right, std::mem::take(&mut tile.acc), ctx);
+        for (index, &(left, hit)) in candidates.iter().enumerate() {
+            eval.acc.cand_l.push(left);
+            eval.acc.cand_r.push(if same_block { hit.row } else { index as u32 });
+        }
+        let keep = eval.flush_candidates(emit)?;
+        if let JoinAccState::Single { first_match } = &mut eval.acc.state {
+            for (index, &(left, hit)) in candidates.iter().enumerate() {
+                let slot = &mut first_match[left as usize];
+                let block_slot = &mut tile.single_match_blocks[left as usize];
+                let candidate_row = if same_block { hit.row } else { index as u32 };
+                if block_slot.is_none() && *slot == Some(candidate_row) {
+                    *block_slot = Some(hit.block);
+                    *slot = Some(hit.row);
                 }
             }
-            if !unmatched.is_empty()
-                && !emit_unmatched_left_rows(
-                    &eb.batch,
-                    &unmatched,
-                    self.kind,
-                    right_num_cols,
-                    &self.output_schema,
-                    chunk_size,
-                    ctx,
-                    emit,
-                )?
-            {
-                return Ok(Some((Vec::new(), false)));
-            }
-            probe_pw.write_batch_by_partitions(&eb, &pids, ctx.stats)?;
         }
-        let child_probes = probe_pw.finish(ctx.stats)?;
-        let mut children = Vec::new();
-        for (cb, cp) in child_builds.into_iter().zip(child_probes).rev() {
-            if let (Some(build_reader), Some(probe_reader)) = (cb, cp) {
-                children.push(GracePartitionTask {
-                    depth: task.depth + 1,
-                    hasher: sub_hasher,
-                    build_reader,
-                    probe_reader,
-                });
-            }
-        }
-        Ok(Some((children, true)))
+        tile.acc = eval.acc;
+        tile.candidates.clear();
+        Ok(if keep { FlushStatus::More } else { FlushStatus::Stopped })
+    }
+
+    fn emit_fallback_single(
+        &self,
+        tile: &mut GraceFallbackTile,
+        reader: &RunFileReader,
+        ctx: &ExecContext<'_>,
+        emit: &mut dyn FnMut(ExecBatch) -> Result<bool>,
+    ) -> Result<bool> {
+        let JoinAccState::Single { first_match } = &tile.acc.state else {
+            unreachable!()
+        };
+        let start = tile.final_row;
+        let blocks = &tile.single_match_blocks[start..];
+        let index = blocks[0];
+        let rows = blocks.iter().take_while(|block| **block == index).count();
+        let right = match index {
+            Some(index) => match tile.build.as_ref() {
+                Some(build) if build.index == index => build.batch.clone(),
+                _ => Self::read_fallback_build(reader, index, ctx)?,
+            },
+            None => RecordBatch::new_empty(Arc::clone(&self.state.right_schema)),
+        };
+        let left = tile.left.slice(start, rows);
+        let out = build_single_join_batch(
+            &left,
+            &right,
+            &first_match[start..start + rows],
+            &self.output_schema,
+        )?;
+        tile.final_row += rows;
+        emit(ExecBatch::new(out))
     }
 }
 
@@ -1759,7 +2443,7 @@ impl VectorizedOp for HashJoinProbeOp {
                 let mut probe_fams = Vec::with_capacity(self.left_keys.len());
                 let mut part_ids = vec![u16::MAX; n_left];
                 let mut unmatched_indices: Vec<u32> = Vec::new();
-                let mut any_cross_family = *mixed_families;
+                let mut fallback_indices: Vec<u32> = Vec::new();
 
                 for (l_idx, pid) in part_ids.iter_mut().enumerate().take(n_left) {
                     probe_fams.clear();
@@ -1773,9 +2457,9 @@ impl VectorizedOp for HashJoinProbeOp {
                         unmatched_indices.push(l_idx as u32);
                         continue;
                     }
-                    if !families_compatible(&probe_fams, right_families) {
-                        any_cross_family = true;
-                        break;
+                    if *mixed_families || !families_compatible(&probe_fams, right_families) {
+                        fallback_indices.push(l_idx as u32);
+                        continue;
                     }
                     let p = hasher.partition_of(&tmp_key, num_partitions);
                     if build_readers.partitions[p].is_none() {
@@ -1783,24 +2467,6 @@ impl VectorizedOp for HashJoinProbeOp {
                     } else {
                         *pid = p as u16;
                     }
-                }
-
-                if any_cross_family {
-                    if grace.fallback_probe_writer.is_none() {
-                        grace.fallback_probe_writer = Some(RunFileWriter::create_spill(
-                            ctx.spill_manager(),
-                            ctx.query_id(),
-                            batch.schema(),
-                            RunWriteOptions::unsorted(false),
-                            ctx.stats,
-                        )?);
-                    }
-                    grace
-                        .fallback_probe_writer
-                        .as_mut()
-                        .unwrap()
-                        .append_block(&batch, None, Some(ctx.stats))?;
-                    return Ok(true);
                 }
 
                 if !unmatched_indices.is_empty()
@@ -1817,6 +2483,36 @@ impl VectorizedOp for HashJoinProbeOp {
                 {
                     grace.clear_all();
                     return Ok(false);
+                }
+
+                if !fallback_indices.is_empty() {
+                    if build_readers.fallback_all_rows.is_none() {
+                        return Err(Error::InvalidSchema(
+                            "hash join probe key evaluated outside its fixed family".into(),
+                        ));
+                    }
+                    if grace.fallback_probe_writer.is_none() {
+                        grace.fallback_probe_writer = Some(RunFileWriter::create_budgeted_spill(
+                            ctx.spill_manager(),
+                            ctx.query_id(),
+                            batch.schema(),
+                            RunWriteOptions::unsorted(false),
+                            ctx.stats,
+                            ctx.reserve_memory("hash_join_probe_fallback_run"),
+                        )?);
+                    }
+                    let writer = grace.fallback_probe_writer.as_mut().unwrap();
+                    if fallback_indices.len() == n_left {
+                        writer.append_spool_batch(&batch, ctx.stats)?;
+                    } else {
+                        for indices in fallback_indices.chunks(ctx.target_batch_size().max(1)) {
+                            if ctx.is_cancelled() {
+                                return Err(Error::Cancelled);
+                            }
+                            let indices = UInt32Array::from_iter_values(indices.iter().copied());
+                            writer.append_spool_batch(&batch.take(&indices)?, ctx.stats)?;
+                        }
+                    }
                 }
 
                 if part_ids.iter().any(|&pid| pid != u16::MAX) {
@@ -1848,8 +2544,26 @@ impl VectorizedOp for HashJoinProbeOp {
         let HashJoinProbeLocalInner::Grace(grace) = &mut local.0 else {
             return Ok(FlushStatus::Done);
         };
-        if ctx.is_cancelled() {
+        let result = self.step_grace(grace, ctx, emit);
+        if matches!(result, Err(_) | Ok(FlushStatus::Stopped)) {
             grace.clear_all();
+        }
+        result
+    }
+
+    fn can_amplify(&self) -> bool {
+        true
+    }
+}
+
+impl HashJoinProbeOp {
+    fn step_grace(
+        &self,
+        grace: &mut GraceProbeState,
+        ctx: &ExecContext<'_>,
+        emit: &mut dyn FnMut(ExecBatch) -> Result<bool>,
+    ) -> Result<FlushStatus> {
+        if ctx.is_cancelled() {
             return Err(Error::Cancelled);
         }
         let HashJoinMode::Spilled { hasher, .. } = self.state.mode()? else {
@@ -1863,19 +2577,19 @@ impl VectorizedOp for HashJoinProbeOp {
                 .take()
                 .map(|writer| writer.finish(ctx.stats))
                 .transpose()?;
-            // Fallback may need to revisit every root regardless of partition matches.
             if let Some(fw) = grace.fallback_probe_writer.take() {
                 let probe_reader = fw.finish(Some(ctx.stats))?;
                 if probe_reader.row_count() > 0 {
-                    let fallback_build_readers = match build_readers.fallback_all_rows {
-                        Some(all_rows) => vec![all_rows],
-                        None => build_readers.partitions.iter().flatten().cloned().collect(),
-                    };
-                    grace.fallback_task = Some(ActiveGraceTask::CrossFamilyFallback {
-                        build_readers: fallback_build_readers,
-                        probe_reader,
-                        next_probe_block: 0,
-                    });
+                    let build_reader = build_readers
+                        .fallback_all_rows
+                        .expect("fallback routes require an ordered build run");
+                    grace.fallback_task =
+                        Some(ActiveGraceTask::CrossFamilyFallback(GraceFallback {
+                            build_reader,
+                            probe_reader,
+                            input: GraceProbeInput::default(),
+                            tile: None,
+                        }));
                 }
             }
             if let Some(probe_parts) = probe_parts {
@@ -1898,7 +2612,6 @@ impl VectorizedOp for HashJoinProbeOp {
         if grace.active_task.is_none() {
             if let Some(task) = grace.pending_tasks.pop() {
                 if ctx.is_cancelled() {
-                    grace.clear_all();
                     return Err(Error::Cancelled);
                 }
                 let b_rows = task.build_reader.row_count() as usize;
@@ -1916,7 +2629,6 @@ impl VectorizedOp for HashJoinProbeOp {
                         let mut build_batches = Vec::with_capacity(task.build_reader.block_count());
                         for b_idx in 0..task.build_reader.block_count() {
                             if ctx.is_cancelled() {
-                                grace.clear_all();
                                 return Err(Error::Cancelled);
                             }
                             let (eb, _) = task.build_reader.read_block(b_idx)?;
@@ -1933,50 +2645,48 @@ impl VectorizedOp for HashJoinProbeOp {
                             table,
                             _table_res: table_res,
                             probe_reader: Arc::clone(&task.probe_reader),
-                            next_probe_block: 0,
+                            probe: GraceTableProbe::default(),
                         });
                         loaded_in_mem = true;
                     }
                 }
 
                 if !loaded_in_mem {
-                    // Case B: oversized partition -> attempt recursive re-partitioning.
-                    if task.depth < MAX_GRACE_DEPTH
-                        && let Some((children, keep_going)) =
-                            self.try_repartition_grace_pair(&task, part_budget, ctx, emit)?
-                    {
-                        if !keep_going {
-                            grace.clear_all();
-                            return Ok(FlushStatus::Stopped);
-                        }
-                        grace.pending_tasks.extend(children);
-                        return Ok(FlushStatus::More);
-                    }
-
-                    // Case C: pure key skew -> chunked build probing with compact per-probe-row bitsets.
-                    let probe_rows = task.probe_reader.row_count() as usize;
-                    let needs_bits = !matches!(self.kind, JoinKind::Inner | JoinKind::Cross);
-                    let bit_len = if needs_bits {
-                        probe_rows.div_ceil(8)
-                    } else {
-                        0
-                    };
-                    let saw_null_len = if matches!(self.kind, JoinKind::Mark { is_in: true }) {
-                        bit_len
-                    } else {
-                        0
-                    };
-                    let mut bits_res = ctx.reserve_memory("grace_skew_bits");
-                    bits_res.try_grow(bit_len.saturating_add(saw_null_len))?;
-                    grace.active_task = Some(ActiveGraceTask::ChunkedSkew {
-                        build_reader: task.build_reader,
-                        probe_reader: task.probe_reader,
-                        next_build_block: 0,
-                        matched_bits: vec![0u8; bit_len],
-                        saw_null_bits: vec![0u8; saw_null_len],
-                        _bits_res: bits_res,
-                        phase: SkewPhase::LoadNextBuildChunk,
-                    });
+                    grace.active_task = Some(
+                        if task.depth < MAX_GRACE_DEPTH
+                            && let Some(repartition) =
+                                self.start_grace_repartition(&task, part_budget, ctx)?
+                        {
+                            ActiveGraceTask::Repartition(repartition)
+                        } else {
+                            // Pure key skew: retain compact per-probe-row state across build chunks.
+                            let probe_rows = task.probe_reader.row_count() as usize;
+                            let needs_bits =
+                                !matches!(self.kind, JoinKind::Inner | JoinKind::Cross);
+                            let bit_len = if needs_bits {
+                                probe_rows.div_ceil(8)
+                            } else {
+                                0
+                            };
+                            let saw_null_len =
+                                if matches!(self.kind, JoinKind::Mark { is_in: true }) {
+                                    bit_len
+                                } else {
+                                    0
+                                };
+                            let mut bits_res = ctx.reserve_memory("grace_skew_bits");
+                            bits_res.try_grow(bit_len.saturating_add(saw_null_len))?;
+                            ActiveGraceTask::ChunkedSkew {
+                                build_reader: task.build_reader,
+                                probe_reader: task.probe_reader,
+                                next_build_block: 0,
+                                matched_bits: vec![0u8; bit_len],
+                                saw_null_bits: vec![0u8; saw_null_len],
+                                _bits_res: bits_res,
+                                phase: SkewPhase::LoadNextBuildChunk,
+                            }
+                        },
+                    );
                 }
             }
 
@@ -1985,7 +2695,9 @@ impl VectorizedOp for HashJoinProbeOp {
             }
         }
 
-        // 3. Step the active task by one bounded probe block.
+        // Each task advances one output quantum. More also covers steps that do
+        // work without emitting a batch, such as loading a build chunk.
+        let chunk_size = ctx.target_batch_size().max(1);
         let Some(active) = grace.active_task.as_mut() else {
             return Ok(FlushStatus::Done);
         };
@@ -1994,23 +2706,28 @@ impl VectorizedOp for HashJoinProbeOp {
             ActiveGraceTask::InMemoryBuild {
                 table,
                 probe_reader,
-                next_probe_block,
+                probe,
                 ..
             } => {
-                if *next_probe_block >= probe_reader.block_count() {
-                    grace.active_task = None;
-                    return Ok(FlushStatus::More);
+                if probe.tile.is_none() {
+                    let Some((batch, offset)) = probe.input.next(probe_reader, chunk_size)? else {
+                        grace.active_task = None;
+                        return Ok(FlushStatus::More);
+                    };
+                    probe.tile = Some(self.new_grace_tile(batch, offset, self.kind, ctx)?);
                 }
-                let b_idx = *next_probe_block;
-                *next_probe_block += 1;
-                let (eb, _) = probe_reader.read_block(b_idx)?;
-                let keep = self.probe_batch_against_table(&eb.batch, table, ctx, emit)?;
-                if !keep {
-                    grace.clear_all();
-                    return Ok(FlushStatus::Stopped);
-                }
-                if *next_probe_block >= probe_reader.block_count() {
-                    grace.active_task = None;
+                let tile = probe.tile.as_mut().expect("probe tile loaded");
+                match self.step_grace_tile(
+                    tile,
+                    table,
+                    GraceLookup::DetectFamily,
+                    self.kind,
+                    ctx,
+                    emit,
+                )? {
+                    FlushStatus::Stopped => return Ok(FlushStatus::Stopped),
+                    FlushStatus::Done => probe.tile = None,
+                    FlushStatus::More => {}
                 }
                 Ok(FlushStatus::More)
             }
@@ -2028,10 +2745,7 @@ impl VectorizedOp for HashJoinProbeOp {
                         if matches!(self.kind, JoinKind::Inner | JoinKind::Cross) {
                             grace.active_task = None;
                         } else {
-                            *phase = SkewPhase::EmitFinal {
-                                probe_block_idx: 0,
-                                probe_row_offset: 0,
-                            };
+                            *phase = SkewPhase::EmitFinal(GraceProbeInput::default());
                         }
                         return Ok(FlushStatus::More);
                     }
@@ -2041,11 +2755,12 @@ impl VectorizedOp for HashJoinProbeOp {
                     let mut table_res = ctx.reserve_memory("grace_skew_chunk");
                     while *next_build_block < build_reader.block_count() {
                         if ctx.is_cancelled() {
-                            grace.clear_all();
                             return Err(Error::Cancelled);
                         }
-                        let blk_est = build_reader.index_entries()[*next_build_block].block_len as usize;
-                        let blk_rows = build_reader.index_entries()[*next_build_block].row_count as usize;
+                        let blk_est =
+                            build_reader.index_entries()[*next_build_block].block_len as usize;
+                        let blk_rows =
+                            build_reader.index_entries()[*next_build_block].row_count as usize;
                         let next_est = estimate_hash_table_bytes(
                             chunk_bytes.saturating_add(blk_est),
                             chunk_rows.saturating_add(blk_rows),
@@ -2056,7 +2771,8 @@ impl VectorizedOp for HashJoinProbeOp {
                         }
                         let (eb, _) = build_reader.read_block(*next_build_block)?;
                         *next_build_block += 1;
-                        chunk_bytes = chunk_bytes.saturating_add(record_batch_memory_bytes(&eb.batch));
+                        chunk_bytes =
+                            chunk_bytes.saturating_add(record_batch_memory_bytes(&eb.batch));
                         chunk_rows = chunk_rows.saturating_add(eb.num_rows());
                         chunk_batches.push(eb.batch);
                     }
@@ -2073,172 +2789,99 @@ impl VectorizedOp for HashJoinProbeOp {
                         &self.state.null_safe,
                         ctx,
                     )?;
-                    *phase = SkewPhase::ProbingChunk {
-                        table: Box::new(table),
-                        _table_res: table_res,
-                        probe_block_idx: 0,
-                        probe_row_offset: 0,
-                    };
-                    Ok(FlushStatus::More)
-                }
-                SkewPhase::ProbingChunk {
-                    table,
-                    probe_block_idx,
-                    probe_row_offset,
-                    ..
-                } => {
-                    if *probe_block_idx >= probe_reader.block_count() {
-                        *phase = SkewPhase::LoadNextBuildChunk;
-                        return Ok(FlushStatus::More);
-                    }
-                    let (eb, _) = probe_reader.read_block(*probe_block_idx)?;
-                    let row_off = *probe_row_offset;
-                    *probe_block_idx += 1;
-                    *probe_row_offset += eb.num_rows();
-                    let keep = self.probe_skew_batch_against_chunk(
-                        &eb.batch,
-                        row_off,
+                    *phase = SkewPhase::ProbingChunk(Box::new(GraceSkewChunk {
                         table,
-                        matched_bits,
-                        saw_null_bits,
-                        ctx,
-                        emit,
-                    )?;
-                    if !keep {
-                        grace.clear_all();
-                        return Ok(FlushStatus::Stopped);
+                        _table_res: table_res,
+                        probe: GraceTableProbe::default(),
+                    }));
+                    Ok(FlushStatus::More)
+                }
+                SkewPhase::ProbingChunk(chunk) => {
+                    let GraceSkewChunk { table, probe, .. } = chunk.as_mut();
+                    let emits_only_matches = matches!(self.kind, JoinKind::Inner | JoinKind::Cross);
+                    if probe.tile.is_none() {
+                        let max_rows = if emits_only_matches {
+                            chunk_size
+                        } else {
+                            usize::MAX
+                        };
+                        let Some((batch, offset)) = probe.input.next(probe_reader, max_rows)?
+                        else {
+                            *phase = SkewPhase::LoadNextBuildChunk;
+                            return Ok(FlushStatus::More);
+                        };
+                        probe.tile =
+                            Some(self.new_grace_tile(batch, offset, JoinKind::Inner, ctx)?);
                     }
-                    if *probe_block_idx >= probe_reader.block_count() {
-                        *phase = SkewPhase::LoadNextBuildChunk;
+                    let tile = probe.tile.as_mut().expect("skew probe tile loaded");
+                    let status = if emits_only_matches {
+                        self.step_grace_tile(
+                            tile,
+                            table,
+                            GraceLookup::DetectFamily,
+                            self.kind,
+                            ctx,
+                            emit,
+                        )?
+                    } else {
+                        self.step_skew_tile(tile, table, matched_bits, saw_null_bits, ctx, emit)?
+                    };
+                    match status {
+                        FlushStatus::Stopped => return Ok(FlushStatus::Stopped),
+                        FlushStatus::Done => probe.tile = None,
+                        FlushStatus::More => {}
                     }
                     Ok(FlushStatus::More)
                 }
-                SkewPhase::EmitFinal {
-                    probe_block_idx,
-                    probe_row_offset,
-                } => {
-                    if *probe_block_idx >= probe_reader.block_count() {
+                SkewPhase::EmitFinal(input) => {
+                    let Some((batch, offset)) = input.next(probe_reader, chunk_size)? else {
                         grace.active_task = None;
                         return Ok(FlushStatus::More);
-                    }
-                    let (eb, _) = probe_reader.read_block(*probe_block_idx)?;
-                    let row_off = *probe_row_offset;
-                    *probe_block_idx += 1;
-                    *probe_row_offset += eb.num_rows();
-                    let keep = self.emit_skew_final_block(
-                        &eb.batch,
-                        row_off,
+                    };
+                    if !self.emit_skew_final_block(
+                        &batch,
+                        offset,
                         matched_bits,
                         saw_null_bits,
                         ctx,
                         emit,
-                    )?;
-                    if !keep {
-                        grace.clear_all();
+                    )? {
                         return Ok(FlushStatus::Stopped);
-                    }
-                    if *probe_block_idx >= probe_reader.block_count() {
-                        grace.active_task = None;
                     }
                     Ok(FlushStatus::More)
                 }
             },
-            ActiveGraceTask::CrossFamilyFallback {
-                build_readers,
-                probe_reader,
-                next_probe_block,
-            } => {
-                if *next_probe_block >= probe_reader.block_count() {
-                    grace.active_task = None;
-                    return Ok(FlushStatus::More);
+            ActiveGraceTask::Repartition(task) => {
+                match self.step_grace_repartition(task, ctx, emit)? {
+                    FlushStatus::Stopped => return Ok(FlushStatus::Stopped),
+                    FlushStatus::More => return Ok(FlushStatus::More),
+                    FlushStatus::Done => {}
                 }
-                let (eb, _) = probe_reader.read_block(*next_probe_block)?;
-                *next_probe_block += 1;
-                let n_left = eb.num_rows();
-                let n_left_u32 = checked_row_count_u32(n_left, "grace fallback")?;
-                let mut probe_cols = Vec::with_capacity(self.left_keys.len());
-                for k in &self.left_keys {
-                    probe_cols.push(k.eval(&eb.batch, ctx.params)?);
-                }
-                // Stream against every build block using exact `probe_fallback_each`.
-                let mut matched_bits = vec![0u8; n_left.div_ceil(8)];
-                let mut saw_null_bits = vec![0u8; n_left.div_ceil(8)];
-                for br in build_readers.iter() {
-                    for b_idx in 0..br.block_count() {
-                        let (r_eb, _) = br.read_block(b_idx)?;
-                        let tbl = HashJoinTable::build(
-                            &self.state.right_schema,
-                            vec![r_eb.batch],
-                            &self.state.right_keys,
-                            &self.state.null_safe,
-                            ctx,
-                        )?;
-                        let mut eval = JoinStreamEvaluator::new(
-                            &eb.batch,
-                            &tbl.right_batch,
-                            if matches!(self.kind, JoinKind::Inner | JoinKind::Cross) {
-                                self.kind
-                            } else {
-                                JoinKind::Inner
-                            },
-                            self.residual_on.as_ref(),
-                            &self.combined_schema,
-                            &self.output_schema,
-                            ctx,
-                        )?;
-                        for l_idx_u32 in 0..n_left_u32 {
-                            let l_idx = l_idx_u32 as usize;
-                            match tbl.probe_fallback_each(
-                                &probe_cols,
-                                l_idx,
-                                &self.state.null_safe,
-                                ctx,
-                                |r_idx| {
-                                    bit_set(&mut matched_bits, l_idx);
-                                    if matches!(self.kind, JoinKind::Inner | JoinKind::Cross | JoinKind::Left | JoinKind::Single) {
-                                        eval.push_candidate(l_idx_u32, r_idx, emit)
-                                    } else {
-                                        Ok(ProbeAction::Continue)
-                                    }
-                                },
-                            )? {
-                                ProbeAction::Continue | ProbeAction::SkipLeftRow => {}
-                                ProbeAction::StopPipeline => {
-                                    grace.clear_all();
-                                    return Ok(FlushStatus::Stopped);
-                                }
-                            }
-                        }
-                        if !eval.finish(emit)? {
-                            grace.clear_all();
-                            return Ok(FlushStatus::Stopped);
-                        }
+                let Some(ActiveGraceTask::Repartition(task)) = grace.active_task.take() else {
+                    unreachable!("active repartition task");
+                };
+                let child_probes = task.probe_writer.finish(ctx.stats)?;
+                for (build, probe) in task.child_builds.into_iter().zip(child_probes).rev() {
+                    if let (Some(build_reader), Some(probe_reader)) = (build, probe) {
+                        grace.pending_tasks.push(GracePartitionTask {
+                            depth: task.depth,
+                            hasher: task.hasher,
+                            build_reader,
+                            probe_reader,
+                        });
                     }
                 }
-                if !matches!(self.kind, JoinKind::Inner | JoinKind::Cross)
-                    && !self.emit_skew_final_block(
-                        &eb.batch,
-                        0,
-                        &matched_bits,
-                        &saw_null_bits,
-                        ctx,
-                        emit,
-                    )?
-                {
-                    grace.clear_all();
-                    return Ok(FlushStatus::Stopped);
-                }
-                let _ = &mut saw_null_bits;
-                if *next_probe_block >= probe_reader.block_count() {
-                    grace.active_task = None;
+                Ok(FlushStatus::More)
+            }
+            ActiveGraceTask::CrossFamilyFallback(task) => {
+                match self.step_grace_fallback(task, ctx, emit)? {
+                    FlushStatus::Stopped => return Ok(FlushStatus::Stopped),
+                    FlushStatus::Done => grace.active_task = None,
+                    FlushStatus::More => {}
                 }
                 Ok(FlushStatus::More)
             }
         }
-    }
-
-    fn can_amplify(&self) -> bool {
-        true
     }
 }
 
@@ -2922,41 +3565,20 @@ enum JoinAccState {
     },
 }
 
-/// Incremental bounded-chunk join evaluator shared by `HashJoinProbeOp` and
-/// `NestedLoopJoinProbeOp`. Buffers at most `chunk_size` candidate `(l_idx, r_idx)` pairs before
-/// evaluating `residual_on` and emitting, keeping working memory strictly `O(chunk_size + n_left)`
-/// and honoring downstream early-stop immediately.
-struct JoinStreamEvaluator<'a, 'c> {
-    left_batch: &'a RecordBatch,
-    right_batch: &'a RecordBatch,
-    kind: JoinKind,
-    residual_on: Option<&'a VecExpr>,
-    combined_schema: &'a SchemaRef,
-    output_schema: &'a SchemaRef,
-    ctx: &'a ExecContext<'c>,
-    chunk_size: usize,
-    n_left_u32: u32,
+struct JoinAccumulator {
     cand_l: Vec<u32>,
     cand_r: Vec<u32>,
     state: JoinAccState,
 }
 
-impl<'a, 'c> JoinStreamEvaluator<'a, 'c> {
-    #[allow(clippy::too_many_arguments)]
-    fn new(
-        left_batch: &'a RecordBatch,
-        right_batch: &'a RecordBatch,
-        kind: JoinKind,
-        residual_on: Option<&'a VecExpr>,
-        combined_schema: &'a SchemaRef,
-        output_schema: &'a SchemaRef,
-        ctx: &'a ExecContext<'c>,
-    ) -> Result<Self> {
-        let n_left = left_batch.num_rows();
-        let n_left_u32 = checked_row_count_u32(n_left, "join output left")?;
-        checked_row_count_u32(right_batch.num_rows(), "join output right")?;
-        let chunk_size = ctx.target_batch_size().max(1);
+impl Default for JoinAccumulator {
+    fn default() -> Self {
+        Self::new(JoinKind::Inner, 0)
+    }
+}
 
+impl JoinAccumulator {
+    fn new(kind: JoinKind, n_left: usize) -> Self {
         let state = match kind {
             JoinKind::Inner | JoinKind::Cross => JoinAccState::InnerOrCross,
             JoinKind::Left => JoinAccState::Left {
@@ -2977,6 +3599,59 @@ impl<'a, 'c> JoinStreamEvaluator<'a, 'c> {
             },
         };
 
+        Self {
+            cand_l: Vec::new(),
+            cand_r: Vec::new(),
+            state,
+        }
+    }
+
+    fn is_left_row_decided(&self, l_idx: usize) -> bool {
+        match &self.state {
+            JoinAccState::SemiOrAnti { matched } | JoinAccState::MarkExists { matched } => {
+                matched[l_idx]
+            }
+            JoinAccState::MarkIn { saw_true, .. } => saw_true[l_idx],
+            _ => false,
+        }
+    }
+}
+
+/// Incremental bounded-chunk join evaluator shared by `HashJoinProbeOp` and
+/// `NestedLoopJoinProbeOp`. Buffers at most `chunk_size` candidate `(l_idx, r_idx)` pairs before
+/// evaluating `residual_on` and emitting, keeping working memory strictly `O(chunk_size + n_left)`
+/// and honoring downstream early-stop immediately.
+struct JoinStreamEvaluator<'a, 'c> {
+    left_batch: &'a RecordBatch,
+    right_batch: &'a RecordBatch,
+    kind: JoinKind,
+    residual_on: Option<&'a VecExpr>,
+    combined_schema: &'a SchemaRef,
+    output_schema: &'a SchemaRef,
+    ctx: &'a ExecContext<'c>,
+    chunk_size: usize,
+    n_left_u32: u32,
+    acc: JoinAccumulator,
+}
+
+impl<'a, 'c> JoinStreamEvaluator<'a, 'c> {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        left_batch: &'a RecordBatch,
+        right_batch: &'a RecordBatch,
+        kind: JoinKind,
+        residual_on: Option<&'a VecExpr>,
+        combined_schema: &'a SchemaRef,
+        output_schema: &'a SchemaRef,
+        ctx: &'a ExecContext<'c>,
+    ) -> Result<Self> {
+        let n_left = left_batch.num_rows();
+        let n_left_u32 = checked_row_count_u32(n_left, "join output left")?;
+        checked_row_count_u32(right_batch.num_rows(), "join output right")?;
+        let chunk_size = ctx.target_batch_size().max(1);
+
+        let acc = JoinAccumulator::new(kind, n_left);
+
         Ok(Self {
             left_batch,
             right_batch,
@@ -2987,21 +3662,8 @@ impl<'a, 'c> JoinStreamEvaluator<'a, 'c> {
             ctx,
             chunk_size,
             n_left_u32,
-            cand_l: Vec::new(),
-            cand_r: Vec::new(),
-            state,
+            acc,
         })
-    }
-
-    #[inline]
-    fn is_left_row_decided(&self, l_idx: usize) -> bool {
-        match &self.state {
-            JoinAccState::SemiOrAnti { matched } | JoinAccState::MarkExists { matched } => {
-                matched[l_idx]
-            }
-            JoinAccState::MarkIn { saw_true, .. } => saw_true[l_idx],
-            _ => false,
-        }
     }
 
     fn push_candidate(
@@ -3010,11 +3672,11 @@ impl<'a, 'c> JoinStreamEvaluator<'a, 'c> {
         r_idx: u32,
         emit: &mut dyn FnMut(ExecBatch) -> Result<bool>,
     ) -> Result<ProbeAction> {
-        match &mut self.state {
+        match &mut self.acc.state {
             JoinAccState::InnerOrCross | JoinAccState::Left { .. } => {
-                self.cand_l.push(l_idx);
-                self.cand_r.push(r_idx);
-                if self.cand_l.len() >= self.chunk_size && !self.flush_candidates(emit)? {
+                self.acc.cand_l.push(l_idx);
+                self.acc.cand_r.push(r_idx);
+                if self.acc.cand_l.len() >= self.chunk_size && !self.flush_candidates(emit)? {
                     return Ok(ProbeAction::StopPipeline);
                 }
                 Ok(ProbeAction::Continue)
@@ -3027,11 +3689,11 @@ impl<'a, 'c> JoinStreamEvaluator<'a, 'c> {
                     matched[l_idx as usize] = true;
                     return Ok(ProbeAction::SkipLeftRow);
                 }
-                self.cand_l.push(l_idx);
-                self.cand_r.push(r_idx);
-                if self.cand_l.len() >= self.chunk_size {
+                self.acc.cand_l.push(l_idx);
+                self.acc.cand_r.push(r_idx);
+                if self.acc.cand_l.len() >= self.chunk_size {
                     self.flush_candidates(emit)?;
-                    if self.is_left_row_decided(l_idx as usize) {
+                    if self.acc.is_left_row_decided(l_idx as usize) {
                         return Ok(ProbeAction::SkipLeftRow);
                     }
                 }
@@ -3045,11 +3707,11 @@ impl<'a, 'c> JoinStreamEvaluator<'a, 'c> {
                     saw_true[l_idx as usize] = true;
                     return Ok(ProbeAction::SkipLeftRow);
                 }
-                self.cand_l.push(l_idx);
-                self.cand_r.push(r_idx);
-                if self.cand_l.len() >= self.chunk_size {
+                self.acc.cand_l.push(l_idx);
+                self.acc.cand_r.push(r_idx);
+                if self.acc.cand_l.len() >= self.chunk_size {
                     self.flush_candidates(emit)?;
-                    if self.is_left_row_decided(l_idx as usize) {
+                    if self.acc.is_left_row_decided(l_idx as usize) {
                         return Ok(ProbeAction::SkipLeftRow);
                     }
                 }
@@ -3066,9 +3728,9 @@ impl<'a, 'c> JoinStreamEvaluator<'a, 'c> {
                     *slot = Some(r_idx);
                     return Ok(ProbeAction::Continue);
                 }
-                self.cand_l.push(l_idx);
-                self.cand_r.push(r_idx);
-                if self.cand_l.len() >= self.chunk_size {
+                self.acc.cand_l.push(l_idx);
+                self.acc.cand_r.push(r_idx);
+                if self.acc.cand_l.len() >= self.chunk_size {
                     self.flush_candidates(emit)?;
                 }
                 Ok(ProbeAction::Continue)
@@ -3080,20 +3742,20 @@ impl<'a, 'c> JoinStreamEvaluator<'a, 'c> {
         &mut self,
         emit: &mut dyn FnMut(ExecBatch) -> Result<bool>,
     ) -> Result<bool> {
-        if self.cand_l.is_empty() {
+        if self.acc.cand_l.is_empty() {
             return Ok(true);
         }
         if self.ctx.is_cancelled() {
             return Err(Error::Cancelled);
         }
 
-        let res = match &mut self.state {
+        let res = match &mut self.acc.state {
             JoinAccState::InnerOrCross => {
                 let combined = build_combined_batch(
                     self.left_batch,
                     self.right_batch,
-                    &self.cand_l,
-                    &self.cand_r,
+                    &self.acc.cand_l,
+                    &self.acc.cand_r,
                     self.output_schema,
                 )?;
                 let out = match self.residual_on {
@@ -3109,14 +3771,14 @@ impl<'a, 'c> JoinStreamEvaluator<'a, 'c> {
                 let combined = build_combined_batch(
                     self.left_batch,
                     self.right_batch,
-                    &self.cand_l,
-                    &self.cand_r,
+                    &self.acc.cand_l,
+                    &self.acc.cand_r,
                     self.output_schema,
                 )?;
                 let out = match self.residual_on {
                     Some(pred) => {
                         let mask = pred.eval_bool_mask(&combined, self.ctx.params)?;
-                        for (pos, &l_idx) in self.cand_l.iter().enumerate() {
+                        for (pos, &l_idx) in self.acc.cand_l.iter().enumerate() {
                             if mask.value(pos) {
                                 matched[l_idx as usize] = true;
                             }
@@ -3124,7 +3786,7 @@ impl<'a, 'c> JoinStreamEvaluator<'a, 'c> {
                         ExecBatch::new(combined).filter(&mask)?
                     }
                     None => {
-                        for &l_idx in &self.cand_l {
+                        for &l_idx in &self.acc.cand_l {
                             matched[l_idx as usize] = true;
                         }
                         ExecBatch::new(combined)
@@ -3139,12 +3801,12 @@ impl<'a, 'c> JoinStreamEvaluator<'a, 'c> {
                 let combined = build_combined_batch(
                     self.left_batch,
                     self.right_batch,
-                    &self.cand_l,
-                    &self.cand_r,
+                    &self.acc.cand_l,
+                    &self.acc.cand_r,
                     self.combined_schema,
                 )?;
                 let mask = pred.eval_bool_mask(&combined, self.ctx.params)?;
-                for (pos, &l_idx) in self.cand_l.iter().enumerate() {
+                for (pos, &l_idx) in self.acc.cand_l.iter().enumerate() {
                     if mask.value(pos) {
                         matched[l_idx as usize] = true;
                     }
@@ -3158,12 +3820,12 @@ impl<'a, 'c> JoinStreamEvaluator<'a, 'c> {
                 let combined = build_combined_batch(
                     self.left_batch,
                     self.right_batch,
-                    &self.cand_l,
-                    &self.cand_r,
+                    &self.acc.cand_l,
+                    &self.acc.cand_r,
                     self.combined_schema,
                 )?;
                 let b3 = pred.eval_bool_3vl(&combined, self.ctx.params)?;
-                for (pos, &l_idx) in self.cand_l.iter().enumerate() {
+                for (pos, &l_idx) in self.acc.cand_l.iter().enumerate() {
                     if b3.is_null(pos) {
                         saw_null[l_idx as usize] = true;
                     } else if b3.value(pos) {
@@ -3179,17 +3841,23 @@ impl<'a, 'c> JoinStreamEvaluator<'a, 'c> {
                 let combined = build_combined_batch(
                     self.left_batch,
                     self.right_batch,
-                    &self.cand_l,
-                    &self.cand_r,
+                    &self.acc.cand_l,
+                    &self.acc.cand_r,
                     self.combined_schema,
                 )?;
                 let mask = pred.eval_bool_mask(&combined, self.ctx.params)?;
-                for (pos, (&l, &r)) in self.cand_l.iter().zip(self.cand_r.iter()).enumerate() {
+                for (pos, (&l, &r)) in self
+                    .acc
+                    .cand_l
+                    .iter()
+                    .zip(self.acc.cand_r.iter())
+                    .enumerate()
+                {
                     if mask.value(pos) {
                         let slot = &mut first_match[l as usize];
                         if slot.is_some() {
-                            self.cand_l.clear();
-                            self.cand_r.clear();
+                            self.acc.cand_l.clear();
+                            self.acc.cand_r.clear();
                             return Err(Error::SqlExec(
                                 "scalar subquery produced more than one row".into(),
                             ));
@@ -3201,8 +3869,8 @@ impl<'a, 'c> JoinStreamEvaluator<'a, 'c> {
             }
         };
 
-        self.cand_l.clear();
-        self.cand_r.clear();
+        self.acc.cand_l.clear();
+        self.acc.cand_r.clear();
         res
     }
 
@@ -3210,7 +3878,7 @@ impl<'a, 'c> JoinStreamEvaluator<'a, 'c> {
         if !self.flush_candidates(emit)? {
             return Ok(false);
         }
-        match self.state {
+        match self.acc.state {
             JoinAccState::InnerOrCross => Ok(true),
             JoinAccState::Left { matched } => emit_left_unmatched_chunks(
                 self.left_batch,
@@ -4211,6 +4879,52 @@ mod tests {
     use crate::sql::expr::{BinaryOp, BoundExpr};
 
     #[test]
+    fn hash_join_build_admission_honors_competing_reservation() {
+        let schema = arrow_schema_from_types(&[("k", DataType::Int64, false)]);
+        let key = VecExpr::Column {
+            index: 0,
+            name: "k".into(),
+            data_type: DataType::Int64,
+        };
+        let rows: Vec<_> = (0..64).map(|k| vec![Value::Int64(k)]).collect();
+        let batch = rows_to_record_batch(&schema, &rows).unwrap();
+        let table_bytes = estimate_hash_table_bytes(record_batch_memory_bytes(&batch), 64, 1);
+        let config = ExecutionConfig {
+            memory_limit_bytes: 128 * 1024,
+            ..ExecutionConfig::default()
+        };
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        for over_trigger in [false, true] {
+            let ctx = ExecContext::for_test(&[], &config, &stats, &cancelled);
+            let state = Arc::new(HashJoinState::new(
+                Arc::clone(&schema),
+                vec![key.clone()],
+                vec![false],
+            ));
+            let sink = HashJoinBuildSink::new(Arc::clone(&state));
+            let mut local = sink.init_local(&ctx).unwrap();
+            sink.consume(ExecBatch::new(batch.clone()), &mut local, &ctx)
+                .unwrap();
+            sink.combine(local, &ctx).unwrap();
+
+            let mut competing = ctx.memory_manager().reserve("competing query", None);
+            let competing_bytes = ctx.memory_manager().spill_trigger_bytes() - table_bytes
+                + usize::from(over_trigger);
+            assert_eq!(
+                competing.try_grow(competing_bytes).unwrap(),
+                MemoryPressure::Ok
+            );
+            sink.finalize(&ctx).unwrap();
+            assert_eq!(state.is_spilled(), over_trigger);
+
+            drop((sink, state));
+            assert_eq!(ctx.memory_manager().used_bytes(), competing_bytes);
+            assert_eq!(ctx.spill_manager().active_file_count(), 0);
+        }
+    }
+
+    #[test]
     fn grace_build_readers_follow_planned_and_reusable_probe_ownership() {
         let schema = arrow_schema_from_types(&[("k", DataType::Int64, false)]);
         let output = arrow_schema_from_types(&[
@@ -4237,10 +4951,10 @@ mod tests {
             state.hasher = PartitionHasher::from_seed(23);
             let state = Arc::new(state);
             state
-                .spill_build_batches(std::slice::from_ref(&right), &ctx)
+                .spill_build_batches(std::slice::from_ref(&right), false, &ctx)
                 .unwrap();
             let build = match planned_probes {
-                Some(count) => HashJoinBuildSink::new_for_plan(Arc::clone(&state), count),
+                Some(count) => HashJoinBuildSink::new_for_plan(Arc::clone(&state), count, false),
                 None => HashJoinBuildSink::new(Arc::clone(&state)),
             };
             build.finalize(&ctx).unwrap();
@@ -5025,6 +5739,691 @@ mod tests {
                 .max_rows
                 .fetch_max(batch.num_rows(), std::sync::atomic::Ordering::Relaxed);
             emit(batch)
+        }
+    }
+
+    fn assert_grace_output(
+        op: impl Fn() -> HashJoinProbeOp,
+        probe: &RecordBatch,
+        expected: &[Vec<Value>],
+        ctx: &ExecContext<'_>,
+    ) {
+        use crate::exec::pipeline::{
+            BoxedOp, BoxedSink, BoxedSource, LimitOffsetOp, PipelineBatchIter,
+        };
+
+        let source = || {
+            BoxedSource::new(SpoolSource::from_batches(vec![ExecBatch::new(
+                probe.clone(),
+            )]))
+        };
+        let retained_files = ctx.spill_manager().active_file_count();
+
+        let mut iter = PipelineBatchIter::new(source(), vec![BoxedOp::new(op())]);
+        let mut rows = Vec::new();
+        let first = iter
+            .next_batch(ctx)
+            .unwrap()
+            .expect("first Grace output batch");
+        assert!(first.num_rows() <= ctx.target_batch_size());
+        assert_eq!(iter.buffered_len(), 0, "queued output after first pull");
+        first.append_rows(&mut rows).unwrap();
+        while let Some(batch) = iter.next_batch(ctx).unwrap() {
+            assert!(batch.num_rows() <= ctx.target_batch_size());
+            assert_eq!(iter.buffered_len(), 0);
+            batch.append_rows(&mut rows).unwrap();
+        }
+        assert_eq!(rows, expected);
+        assert_eq!(ctx.spill_manager().active_file_count(), retained_files);
+
+        let pushed = Arc::new(ResultBuffer::new());
+        let pipeline = Pipeline::new(
+            "grace output test",
+            source(),
+            vec![BoxedOp::new(op())],
+            BoxedSink::new(ResultSink::new(Arc::clone(&pushed))),
+        );
+        execute_pipelines(&[pipeline], ctx).unwrap();
+        let mut rows = Vec::new();
+        for batch in pushed.take_batches() {
+            batch.append_rows(&mut rows).unwrap();
+        }
+        assert_eq!(rows, expected);
+
+        let mut limited = PipelineBatchIter::new(
+            source(),
+            vec![
+                BoxedOp::new(op()),
+                BoxedOp::new(LimitOffsetOp::new(Some(1), 0)),
+            ],
+        );
+        let mut rows = Vec::new();
+        limited
+            .next_batch(ctx)
+            .unwrap()
+            .unwrap()
+            .append_rows(&mut rows)
+            .unwrap();
+        assert_eq!(rows, expected[..1]);
+        assert_eq!(ctx.spill_manager().active_file_count(), retained_files);
+        assert!(limited.next_batch(ctx).unwrap().is_none());
+    }
+
+    fn grace_test_key(data_type: DataType) -> VecExpr {
+        VecExpr::Column {
+            index: 0,
+            name: "k".into(),
+            data_type,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_hash_join(
+        build: &[RecordBatch],
+        probe: &RecordBatch,
+        build_keys: Vec<VecExpr>,
+        probe_keys: Vec<VecExpr>,
+        kind: JoinKind,
+        residual: Option<VecExpr>,
+        combined: &SchemaRef,
+        output: &SchemaRef,
+        spill: bool,
+        stop_after_first_output: bool,
+        target_batch_size: usize,
+    ) -> Result<Vec<Vec<Value>>> {
+        let config = ExecutionConfig {
+            target_batch_size,
+            ..ExecutionConfig::default()
+        };
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let ctx = ExecContext::for_test(&[], &config, &stats, &cancelled);
+        let null_safe = vec![false; build_keys.len()];
+        let state = Arc::new(HashJoinState::new(build[0].schema(), build_keys, null_safe));
+        let sink = HashJoinBuildSink::new(Arc::clone(&state));
+        if spill {
+            for batch in build {
+                sink.spill_build_batches(std::slice::from_ref(batch), &ctx)?;
+            }
+        } else {
+            let mut local = sink.init_local(&ctx)?;
+            for batch in build {
+                sink.consume(ExecBatch::new(batch.clone()), &mut local, &ctx)?;
+            }
+            sink.combine(local, &ctx)?;
+        }
+        sink.finalize(&ctx)?;
+        assert_eq!(state.is_spilled(), spill);
+
+        let op = HashJoinProbeOp::new(
+            state,
+            kind,
+            probe_keys,
+            residual,
+            Arc::clone(combined),
+            Arc::clone(output),
+        );
+        let mut local = op.init_local(&ctx)?;
+        let mut rows = Vec::new();
+        let mut emit = |batch: ExecBatch| {
+            assert!(batch.num_rows() <= target_batch_size);
+            batch.append_rows(&mut rows)?;
+            Ok(!stop_after_first_output)
+        };
+        if op.process(ExecBatch::new(probe.clone()), &mut local, &ctx, &mut emit)? {
+            while op.flush_next(&mut local, &ctx, &mut emit)? == FlushStatus::More {}
+        }
+        drop((op, local, sink));
+        assert_eq!(ctx.memory_manager().used_bytes(), 0);
+        assert_eq!(ctx.spill_manager().active_file_count(), 0);
+        Ok(rows)
+    }
+
+    #[test]
+    fn grace_cross_family_join_qualifies_matches_before_finalizing_rows() {
+        let left_schema = arrow_schema_from_types(&[("text", DataType::VarChar, false)]);
+        let right_schema = arrow_schema_from_types(&[
+            ("ts", DataType::Timestamp, false),
+            ("qualifies", DataType::Bool, true),
+        ]);
+        let combined = arrow_schema_from_types(&[
+            ("text", DataType::VarChar, false),
+            ("ts", DataType::Timestamp, true),
+            ("qualifies", DataType::Bool, true),
+        ]);
+        let marked = arrow_schema_from_types(&[
+            ("text", DataType::VarChar, false),
+            ("mark", DataType::Bool, true),
+        ]);
+        let left = Value::VarChar("1970-01-01 00:00:00".into());
+        let probe = rows_to_record_batch(&left_schema, &[vec![left.clone()]]).unwrap();
+        let residual = VecExpr::Column {
+            index: 2,
+            name: "qualifies".into(),
+            data_type: DataType::Bool,
+        };
+
+        for (qualifies, include_hit) in [
+            (Value::Bool(false), false),
+            (Value::Null, false),
+            (Value::Null, true),
+        ] {
+            // Separate consume calls preserve separate fallback build blocks.
+            let build: Vec<_> = [qualifies.clone(), Value::Bool(include_hit)]
+                .into_iter()
+                .map(|value| {
+                    rows_to_record_batch(&right_schema, &[vec![Value::Timestamp(0), value]])
+                        .unwrap()
+                })
+                .collect();
+            let joined = vec![vec![left.clone(), Value::Timestamp(0), Value::Bool(true)]];
+            let unmatched = vec![vec![left.clone(), Value::Null, Value::Null]];
+            let left_only = vec![vec![left.clone()]];
+            for kind in [
+                JoinKind::Inner,
+                JoinKind::Cross,
+                JoinKind::Left,
+                JoinKind::Single,
+                JoinKind::Semi,
+                JoinKind::Anti,
+                JoinKind::Mark { is_in: false },
+                JoinKind::Mark { is_in: true },
+            ] {
+                let (output, expected) = match kind {
+                    JoinKind::Inner | JoinKind::Cross if !include_hit => (&combined, vec![]),
+                    JoinKind::Left | JoinKind::Single if !include_hit => {
+                        (&combined, unmatched.clone())
+                    }
+                    JoinKind::Inner | JoinKind::Cross | JoinKind::Left | JoinKind::Single => {
+                        (&combined, joined.clone())
+                    }
+                    JoinKind::Semi if include_hit => (&left_schema, left_only.clone()),
+                    JoinKind::Anti if !include_hit => (&left_schema, left_only.clone()),
+                    JoinKind::Semi | JoinKind::Anti => (&left_schema, vec![]),
+                    JoinKind::Mark { is_in } => {
+                        let mark = if is_in && !include_hit && qualifies == Value::Null {
+                            Value::Null
+                        } else {
+                            Value::Bool(include_hit)
+                        };
+                        (&marked, vec![vec![left.clone(), mark]])
+                    }
+                };
+                for spill in [false, true] {
+                    let got = run_hash_join(
+                        &build,
+                        &probe,
+                        vec![grace_test_key(DataType::Timestamp)],
+                        vec![grace_test_key(DataType::VarChar)],
+                        kind,
+                        Some(residual.clone()),
+                        &combined,
+                        output,
+                        spill,
+                        false,
+                        3,
+                    )
+                    .unwrap();
+                    assert_eq!(got, expected, "{kind:?}, {qualifies:?}, spilled={spill}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn grace_cross_family_single_checks_later_blocks_before_output() {
+        let left_schema = arrow_schema_from_types(&[("text", DataType::VarChar, false)]);
+        let right_schema = arrow_schema_from_types(&[("ts", DataType::Timestamp, false)]);
+        let combined = arrow_schema_from_types(&[
+            ("text", DataType::VarChar, false),
+            ("ts", DataType::Timestamp, true),
+        ]);
+        let probe = rows_to_record_batch(
+            &left_schema,
+            &[vec![Value::VarChar("1970-01-01 00:00:00".into())]],
+        )
+        .unwrap();
+        let right =
+            rows_to_record_batch(&right_schema, &[vec![Value::Timestamp(0)]]).unwrap();
+        for residual in [None, Some(VecExpr::Literal(Value::Bool(true)))] {
+            for spill in [false, true] {
+                for stop_after_first_output in [false, true] {
+                    let err = run_hash_join(
+                        &[right.clone(), right.clone()],
+                        &probe,
+                        vec![grace_test_key(DataType::Timestamp)],
+                        vec![grace_test_key(DataType::VarChar)],
+                        JoinKind::Single,
+                        residual.clone(),
+                        &combined,
+                        &combined,
+                        spill,
+                        stop_after_first_output,
+                        3,
+                    )
+                    .unwrap_err();
+                    assert!(
+                        matches!(err, Error::SqlExec(ref msg) if msg.contains("more than one row"))
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn grace_cross_family_join_retains_rows_before_dynamic_family_change() {
+        let left_schema = arrow_schema_from_types(&[("ts", DataType::Timestamp, false)]);
+        let right_schema = arrow_schema_from_types(&[("timestamp_key", DataType::Bool, false)]);
+        let combined = arrow_schema_from_types(&[
+            ("ts", DataType::Timestamp, false),
+            ("timestamp_key", DataType::Bool, false),
+        ]);
+        let build: Vec<_> = [true, false]
+            .into_iter()
+            .map(|value| rows_to_record_batch(&right_schema, &[vec![Value::Bool(value)]]).unwrap())
+            .collect();
+        let probe = rows_to_record_batch(&left_schema, &[vec![Value::Timestamp(0)]]).unwrap();
+        let dynamic_key = VecExpr::Case {
+            operand: None,
+            when_then: vec![(
+                grace_test_key(DataType::Bool),
+                VecExpr::Literal(Value::Timestamp(0)),
+            )],
+            else_expr: Some(Box::new(VecExpr::Literal(Value::VarChar(
+                "1970-01-02 00:00:00".into(),
+            )))),
+        };
+        for spill in [false, true] {
+            let got = run_hash_join(
+                &build,
+                &probe,
+                vec![dynamic_key.clone()],
+                vec![grace_test_key(DataType::Timestamp)],
+                JoinKind::Inner,
+                None,
+                &combined,
+                &combined,
+                spill,
+                false,
+                1,
+            )
+            .unwrap();
+            assert_eq!(got, vec![vec![Value::Timestamp(0), Value::Bool(true)]]);
+        }
+    }
+
+    #[test]
+    fn grace_cross_family_join_orders_composite_comparison_and_probe_null_gate() {
+        let left_schema = arrow_schema_from_types(&[
+            ("ts", DataType::Timestamp, false),
+            ("left_id", DataType::Int64, true),
+        ]);
+        let right_schema = arrow_schema_from_types(&[
+            ("text", DataType::VarChar, false),
+            ("right_id", DataType::Int64, true),
+        ]);
+        let combined = arrow_schema_from_types(&[
+            ("ts", DataType::Timestamp, false),
+            ("left_id", DataType::Int64, true),
+            ("text", DataType::VarChar, true),
+            ("right_id", DataType::Int64, true),
+        ]);
+        let id_key = VecExpr::Column {
+            index: 1,
+            name: "id".into(),
+            data_type: DataType::Int64,
+        };
+        let valid = Value::VarChar("1970-01-01 00:00:00".into());
+        let invalid = Value::VarChar("not a timestamp".into());
+
+        // For an eligible probe, comparing the first key can fail before the
+        // second key's NULL rules out a build row.
+        let build: Vec<_> = [
+            vec![invalid.clone(), Value::Null],
+            vec![valid.clone(), Value::Int64(1)],
+        ]
+        .into_iter()
+        .map(|row| rows_to_record_batch(&right_schema, &[row]).unwrap())
+        .collect();
+        let probe = rows_to_record_batch(
+            &left_schema,
+            &[vec![Value::Timestamp(0), Value::Int64(1)]],
+        )
+        .unwrap();
+        let run = |spill| {
+            run_hash_join(
+                &build,
+                &probe,
+                vec![grace_test_key(DataType::VarChar), id_key.clone()],
+                vec![grace_test_key(DataType::Timestamp), id_key.clone()],
+                JoinKind::Inner,
+                None,
+                &combined,
+                &combined,
+                spill,
+                false,
+                1,
+            )
+        };
+        let ram_error = run(false).unwrap_err();
+        assert_eq!(run(true).unwrap_err().to_string(), ram_error.to_string());
+
+        // A probe that fails the NULL gate is excluded even when another
+        // probe row in its batch needs the cross-family comparison.
+        let reversed_combined = arrow_schema_from_types(&[
+            ("text", DataType::VarChar, false),
+            ("left_id", DataType::Int64, true),
+            ("ts", DataType::Timestamp, true),
+            ("right_id", DataType::Int64, true),
+        ]);
+        let probe = rows_to_record_batch(
+            &right_schema,
+            &[
+                vec![valid.clone(), Value::Int64(1)],
+                vec![invalid.clone(), Value::Null],
+            ],
+        )
+        .unwrap();
+        let build = [rows_to_record_batch(
+            &left_schema,
+            &[vec![Value::Timestamp(0), Value::Int64(1)]],
+        )
+        .unwrap()];
+        for spill in [false, true] {
+            let mut got = run_hash_join(
+                &build,
+                &probe,
+                vec![grace_test_key(DataType::Timestamp), id_key.clone()],
+                vec![grace_test_key(DataType::VarChar), id_key.clone()],
+                JoinKind::Left,
+                None,
+                &reversed_combined,
+                &reversed_combined,
+                spill,
+                false,
+                1,
+            )
+            .unwrap();
+            got.sort_by_key(|row| row[1] == Value::Null);
+            assert_eq!(
+                got,
+                vec![
+                    vec![valid.clone(), Value::Int64(1), Value::Timestamp(0), Value::Int64(1)],
+                    vec![invalid.clone(), Value::Null, Value::Null, Value::Null],
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn grace_cross_family_exists_checks_build_rows_in_order() {
+        let left_schema = arrow_schema_from_types(&[("ts", DataType::Timestamp, false)]);
+        let right_schema = arrow_schema_from_types(&[("text", DataType::VarChar, false)]);
+        let combined = arrow_schema_from_types(&[
+            ("ts", DataType::Timestamp, false),
+            ("text", DataType::VarChar, false),
+        ]);
+        let probe_rows = vec![vec![Value::Timestamp(0)]];
+        let probe = rows_to_record_batch(&left_schema, &probe_rows).unwrap();
+        let build: Vec<_> = ["1970-01-01 00:00:00", "not a timestamp"]
+            .into_iter()
+            .map(|s| rows_to_record_batch(&right_schema, &[vec![Value::VarChar(s.into())]]).unwrap())
+            .collect();
+        for (residual, target, fails) in [
+            (None, 2, false),
+            (Some(VecExpr::Literal(Value::Bool(true))), 1, false),
+            (Some(VecExpr::Literal(Value::Bool(true))), 2, true),
+        ] {
+            let run = |spill| {
+                run_hash_join(
+                    &build,
+                    &probe,
+                    vec![grace_test_key(DataType::VarChar)],
+                    vec![grace_test_key(DataType::Timestamp)],
+                    JoinKind::Semi,
+                    residual.clone(),
+                    &combined,
+                    &left_schema,
+                    spill,
+                    false,
+                    target,
+                )
+            };
+            if fails {
+                assert_eq!(
+                    run(true).unwrap_err().to_string(),
+                    run(false).unwrap_err().to_string()
+                );
+            } else {
+                assert_eq!(run(false).unwrap(), probe_rows);
+                assert_eq!(run(true).unwrap(), probe_rows);
+            }
+        }
+    }
+
+    #[test]
+    fn grace_duplicate_fanout_is_bounded_across_probe_paths() {
+        for target in [3, 17] {
+            for (right_count, kind, cross_family) in [
+                (37, JoinKind::Inner, false),
+                (1500, JoinKind::Left, false),
+                (49, JoinKind::Inner, true),
+            ] {
+                let stats = AtomicExecutionStats::default();
+                let cancelled = AtomicBool::new(false);
+                let config = ExecutionConfig {
+                    target_batch_size: target,
+                    memory_limit_bytes: 128 * 1024,
+                    ..ExecutionConfig::default()
+                };
+                let ctx = ExecContext::for_test(&[], &config, &stats, &cancelled);
+                let (left_type, right_type, left_key, right_key) = if cross_family {
+                    (
+                        DataType::VarChar,
+                        DataType::Timestamp,
+                        Value::VarChar("1970-01-01 00:00:00".into()),
+                        Value::Timestamp(0),
+                    )
+                } else {
+                    (
+                        DataType::Int64,
+                        DataType::Int64,
+                        Value::Int64(1),
+                        Value::Int64(1),
+                    )
+                };
+                let left_schema = arrow_schema_from_types(&[
+                    ("left_k", left_type, false),
+                    ("qualifies", DataType::Bool, true),
+                ]);
+                let right_schema = arrow_schema_from_types(&[
+                    ("right_k", right_type, false),
+                    ("right_id", DataType::Int64, false),
+                ]);
+                let output_schema = arrow_schema_from_types(&[
+                    ("left_k", left_type, false),
+                    ("qualifies", DataType::Bool, true),
+                    ("right_k", right_type, kind == JoinKind::Left),
+                    ("right_id", DataType::Int64, kind == JoinKind::Left),
+                ]);
+                let mut probe_rows = vec![vec![left_key.clone(), Value::Bool(true)]];
+                if kind == JoinKind::Left {
+                    probe_rows.push(vec![left_key.clone(), Value::Null]);
+                }
+                let probe = rows_to_record_batch(&left_schema, &probe_rows).unwrap();
+                let right_rows: Vec<_> = (0..right_count)
+                    .map(|id| vec![right_key.clone(), Value::Int64(id)])
+                    .collect();
+                let right_batches: Vec<_> = right_rows
+                    .chunks(128)
+                    .map(|rows| rows_to_record_batch(&right_schema, rows).unwrap())
+                    .collect();
+                let state = Arc::new(HashJoinState::new(
+                    right_schema,
+                    vec![grace_test_key(right_type)],
+                    vec![false],
+                ));
+                state
+                    .spill_build_batches(&right_batches, cross_family, &ctx)
+                    .unwrap();
+                HashJoinBuildSink::new(Arc::clone(&state))
+                    .finalize(&ctx)
+                    .unwrap();
+
+                let HashJoinMode::Spilled { readers, .. } = state.mode().unwrap() else {
+                    panic!("expected Grace build");
+                };
+                let readers = readers.acquire().unwrap();
+                let reader = readers.partitions.iter().flatten().next().unwrap();
+                let estimate = estimate_hash_table_bytes(
+                    reader.file_bytes() as usize,
+                    reader.row_count() as usize,
+                    1,
+                );
+                let budget = (ctx.memory_manager().spill_trigger_bytes() * 3 / 4).max(64 * 1024);
+                assert_eq!(estimate > budget, kind == JoinKind::Left);
+                if kind == JoinKind::Left {
+                    assert!(
+                        reader.block_count() > 1,
+                        "skew fixture should span build blocks"
+                    );
+                }
+                drop(readers);
+
+                let mut expected: Vec<_> = right_rows
+                    .into_iter()
+                    .map(|right_row| [probe_rows[0].clone(), right_row].concat())
+                    .collect();
+                if kind == JoinKind::Left {
+                    expected.push(vec![left_key, Value::Null, Value::Null, Value::Null]);
+                }
+                assert_grace_output(
+                    || {
+                        HashJoinProbeOp::new(
+                            Arc::clone(&state),
+                            kind,
+                            vec![grace_test_key(left_type)],
+                            (kind == JoinKind::Left).then(|| VecExpr::Column {
+                                index: 1,
+                                name: "qualifies".into(),
+                                data_type: DataType::Bool,
+                            }),
+                            Arc::clone(&output_schema),
+                            Arc::clone(&output_schema),
+                        )
+                    },
+                    &probe,
+                    &expected,
+                    &ctx,
+                );
+                drop(state);
+                assert_eq!(ctx.spill_manager().active_file_count(), 0);
+                assert_eq!(ctx.memory_manager().used_bytes(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn grace_repartition_empty_child_output_is_bounded() {
+        let schema = arrow_schema_from_types(&[
+            ("k", DataType::Int64, false),
+            ("id", DataType::Int64, false),
+        ]);
+        let output = arrow_schema_from_types(&[
+            ("left_k", DataType::Int64, false),
+            ("left_id", DataType::Int64, false),
+            ("right_k", DataType::Int64, true),
+            ("right_id", DataType::Int64, true),
+        ]);
+        for target in [3, 17] {
+            let stats = AtomicExecutionStats::default();
+            let cancelled = AtomicBool::new(false);
+            let config = ExecutionConfig {
+                target_batch_size: target,
+                memory_limit_bytes: 128 * 1024,
+                ..ExecutionConfig::default()
+            };
+            let ctx = ExecContext::for_test(&[], &config, &stats, &cancelled);
+            let mut state = HashJoinState::new(
+                Arc::clone(&schema),
+                vec![grace_test_key(DataType::Int64)],
+                vec![false],
+            );
+            state.hasher = PartitionHasher::from_seed(23);
+            let sub_hasher = state.hasher.next_depth(1);
+            let part_count = choose_partition_count(ctx.memory_manager().spill_trigger_bytes());
+            let part_budget = (ctx.memory_manager().spill_trigger_bytes() * 3 / 4).max(64 * 1024);
+            let child_count = choose_partition_count(part_budget);
+            let mut keys = [None; 3];
+            let mut encoded = Vec::new();
+            for key in 0..10_000 {
+                encoded.clear();
+                encode_join_key_value(&Value::Int64(key), false, &mut encoded);
+                if state.hasher.partition_of(&encoded, part_count) == 0 {
+                    let child = sub_hasher.partition_of(&encoded, child_count);
+                    if let Some(slot) = keys.get_mut(child) {
+                        slot.get_or_insert(key);
+                    }
+                }
+                if keys.iter().all(Option::is_some) {
+                    break;
+                }
+            }
+            let [first, second, empty] = keys.map(Option::unwrap);
+            let state = Arc::new(state);
+            let build_rows: Vec<_> = [first, second]
+                .into_iter()
+                .flat_map(|key| (0..620).map(move |id| vec![Value::Int64(key), Value::Int64(id)]))
+                .collect();
+            let build = rows_to_record_batch(&schema, &build_rows).unwrap();
+            state.spill_build_batches(&[build], false, &ctx).unwrap();
+            HashJoinBuildSink::new(Arc::clone(&state))
+                .finalize(&ctx)
+                .unwrap();
+
+            let HashJoinMode::Spilled { readers, .. } = state.mode().unwrap() else {
+                panic!("expected Grace build");
+            };
+            let roots = readers.acquire().unwrap();
+            let reader = roots.partitions[0].as_ref().unwrap();
+            assert!(
+                estimate_hash_table_bytes(reader.file_bytes() as usize, build_rows.len(), 1)
+                    > part_budget
+            );
+            drop(roots);
+
+            let mut probe_rows: Vec<_> = (0..90)
+                .map(|id| vec![Value::Int64(empty), Value::Int64(id)])
+                .collect();
+            let mut expected: Vec<_> = probe_rows
+                .iter()
+                .map(|row| [row.clone(), vec![Value::Null, Value::Null]].concat())
+                .collect();
+            probe_rows.push(vec![Value::Int64(first), Value::Int64(90)]);
+            expected.extend(
+                build_rows[..620]
+                    .iter()
+                    .map(|row| [probe_rows[90].clone(), row.clone()].concat()),
+            );
+            let probe = rows_to_record_batch(&schema, &probe_rows).unwrap();
+            assert_grace_output(
+                || {
+                    HashJoinProbeOp::new(
+                        Arc::clone(&state),
+                        JoinKind::Left,
+                        vec![grace_test_key(DataType::Int64)],
+                        None,
+                        Arc::clone(&output),
+                        Arc::clone(&output),
+                    )
+                },
+                &probe,
+                &expected,
+                &ctx,
+            );
+            drop(state);
+            assert_eq!(ctx.spill_manager().active_file_count(), 0);
+            assert_eq!(ctx.memory_manager().used_bytes(), 0);
         }
     }
 

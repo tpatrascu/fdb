@@ -22,8 +22,8 @@ use crate::exec::batch::{ExecBatch, value_to_array, zero_col_record_batch};
 use crate::exec::pipeline::agg::encode_columnar_sort_key;
 use crate::exec::pipeline::join::{checked_row_count_u32, concat_exec_batches};
 use crate::exec::pipeline::sort::{
-    SortKeySpec, compare_sort_values, sort_key_dirs, sort_run_flush_threshold, try_encode_sort_keys,
-    try_sort_by,
+    SortKeySpec, compare_sort_values, external_sort_run_flush_threshold, sort_key_dirs,
+    sort_workspace_exceeds_headroom, try_encode_sort_keys, try_sort_by,
 };
 use crate::exec::pipeline::spool::SpoolBuffer;
 use crate::exec::pipeline::{ExecContext, PipelineSink};
@@ -1500,11 +1500,12 @@ impl PipelineSink for WindowSink {
         checked_row_count_u32(batch.num_rows(), "window")?;
         let batch = batch.compact_sparse_views()?;
         let bytes = exec_batch_memory_bytes(&batch);
-        let flush_thresh = sort_run_flush_threshold(ctx);
-        let must_flush = match local.reservation.try_grow(bytes) {
-            Ok(MemoryPressure::Ok) => local.reservation.reserved() >= flush_thresh,
-            Ok(MemoryPressure::ShouldSpill) | Err(_) => true,
-        };
+        let admission = local.reservation.try_grow(bytes);
+        let staged_bytes = local.reservation.reserved();
+        let must_flush = !matches!(admission, Ok(MemoryPressure::Ok))
+            || sort_workspace_exceeds_headroom(ctx, staged_bytes)
+            || (!local.spilled_runs.is_empty()
+                && staged_bytes >= external_sort_run_flush_threshold(ctx));
 
         if must_flush && local.batches.is_empty() && !local.has_dynamic {
             local.reservation.release_all();
@@ -1534,7 +1535,9 @@ impl PipelineSink for WindowSink {
             }
             let admission = local.reservation.try_grow(bytes);
             if !local.has_dynamic
-                && (bytes >= flush_thresh || !matches!(admission, Ok(MemoryPressure::Ok)))
+                && (bytes >= external_sort_run_flush_threshold(ctx)
+                    || sort_workspace_exceeds_headroom(ctx, bytes)
+                    || !matches!(admission, Ok(MemoryPressure::Ok)))
             {
                 if admission.is_ok() {
                     local.reservation.shrink(bytes);
@@ -1553,25 +1556,8 @@ impl PipelineSink for WindowSink {
             } else {
                 admission?;
             }
-        } else if local.batches.is_empty()
-            && local.reservation.reserved() == 0
-            && local.reservation.try_grow(bytes).is_err()
-        {
-            if !local.has_dynamic
-                && let Some(run) = flush_window_sorted_run(
-                    &self.input_schema,
-                    &self.combined_keys,
-                    std::slice::from_ref(&batch),
-                    ctx,
-                )?
-            {
-                local.spilled_runs.push(run);
-                return Ok(true);
-            }
-            return Err(Error::MemoryLimitExceeded {
-                requested: bytes,
-                limit: ctx.memory_manager().limit_bytes(),
-            });
+        } else {
+            admission?;
         }
 
         local.batches.push(batch);
@@ -1599,13 +1585,13 @@ impl PipelineSink for WindowSink {
             .as_ref()
             .map_or(0, MemoryReservation::reserved)
             .saturating_add(local.reservation.reserved());
-        let trigger = ctx.memory_manager().spill_trigger_bytes();
         let need_spill = !shared.has_dynamic
             && (already_spilled
-                || combined_bytes.saturating_mul(2) >= trigger
+                || sort_workspace_exceeds_headroom(ctx, combined_bytes)
                 || ctx.memory_manager().should_spill());
         if need_spill {
             let local_batches = std::mem::take(&mut local.batches);
+            let local_bytes = local.reservation.reserved();
             local.reservation.release_all();
             if let Some(run) = flush_window_sorted_run(
                 &self.input_schema,
@@ -1617,6 +1603,7 @@ impl PipelineSink for WindowSink {
                 return Ok(());
             }
             shared.has_dynamic = true;
+            local.reservation.try_grow(local_bytes)?;
             local.batches = local_batches;
         }
 
@@ -1643,22 +1630,29 @@ impl PipelineSink for WindowSink {
             return Ok(());
         }
 
-        let staged_bytes: usize = shared.staged.iter().map(exec_batch_memory_bytes).sum();
+        let staged_bytes = shared
+            .reservation
+            .as_ref()
+            .map_or(0, MemoryReservation::reserved);
         if shared.spilled_runs.is_empty()
             && !shared.has_dynamic
-            && staged_bytes.saturating_mul(2) >= ctx.memory_manager().spill_trigger_bytes()
-            && let Some(run) = flush_window_sorted_run(
+            && (ctx.memory_manager().should_spill()
+                || sort_workspace_exceeds_headroom(ctx, staged_bytes))
+        {
+            if let Some(res) = shared.reservation.as_mut() {
+                res.release_all();
+            }
+            if let Some(run) = flush_window_sorted_run(
                 &self.input_schema,
                 &self.combined_keys,
                 &shared.staged,
                 ctx,
-            )?
-        {
-            shared.staged.clear();
-            if let Some(r) = shared.reservation.as_mut() {
-                r.release_all();
+            )? {
+                shared.staged.clear();
+                shared.spilled_runs.push(run);
+            } else if let Some(res) = shared.reservation.as_mut() {
+                res.try_grow(staged_bytes)?;
             }
-            shared.spilled_runs.push(run);
         }
 
         if !shared.spilled_runs.is_empty() {

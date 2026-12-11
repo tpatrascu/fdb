@@ -1456,12 +1456,36 @@ impl RunFileReader {
     }
 
     pub(crate) fn retained_block_read_bytes(&self, block_idx: usize) -> Option<usize> {
-        let entry = self.index.get(block_idx)?;
+        self.index
+            .get(block_idx)
+            .map(|entry| self.retained_block_headroom(entry, 0))
+    }
+
+    pub(crate) fn retained_block_headroom(
+        &self,
+        entry: &BlockIndexEntry,
+        after_read: usize,
+    ) -> usize {
         let wrappers = batch_reservation_overhead(self.schema.fields().len(), self.has_weights());
-        Some(
-            self.decoded_block_bound(entry)
-                .saturating_add((entry.block_len as usize).max(wrappers)),
-        )
+        // The serialized buffer is released before wrapping the decoded arrays or gathering
+        // output. Both phases need room for the decoded block.
+        self.decoded_block_bound(entry)
+            .saturating_add((entry.block_len as usize).max(wrappers.saturating_add(after_read)))
+    }
+
+    pub(crate) fn block_gather_row_bound(&self, entry: &BlockIndexEntry) -> usize {
+        let payload = if self.schema.fields().iter().any(|field| {
+            matches!(
+                field.data_type(),
+                ArrowDataType::Utf8View | ArrowDataType::BinaryView
+            )
+        }) {
+            // A row's byte-view payload is at most the encoded size of the whole block.
+            entry.block_len as usize
+        } else {
+            0
+        };
+        spill_gather_row_base_bytes(self.schema.fields().len()).saturating_add(payload)
     }
 
     fn block_read_bound(&self, entry: &BlockIndexEntry) -> usize {
@@ -1603,11 +1627,14 @@ impl RunFileReader {
 /// Byte estimate for copying one row into an Arrow spill batch. Byte views need a descriptor
 /// and may copy non-inline payload. Fixed-width columns use at most eight bytes plus validity.
 pub(crate) fn spill_gather_row_bytes(batch: &RecordBatch, row: usize) -> usize {
-    batch.columns().iter().fold(8usize, |total, column| {
-        total
-            .saturating_add(32)
-            .saturating_add(view_row_payload_bytes(column.as_ref(), row))
-    })
+    batch.columns().iter().fold(
+        spill_gather_row_base_bytes(batch.num_columns()),
+        |total, column| total.saturating_add(view_row_payload_bytes(column.as_ref(), row)),
+    )
+}
+
+fn spill_gather_row_base_bytes(columns: usize) -> usize {
+    columns.saturating_mul(32).saturating_add(8)
 }
 
 fn spool_block_row_bytes(batch: &ExecBatch, row: usize) -> usize {

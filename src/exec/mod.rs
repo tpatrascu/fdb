@@ -70,7 +70,8 @@ pub const MAX_WORKER_THREADS: usize = 256;
 pub struct ExecutionConfig {
     /// Total RAM budget across active OLAP spills and in-memory DBSP Spine levels (default: 512 MiB).
     pub memory_limit_bytes: usize,
-    /// Spill trigger ratio of `memory_limit_bytes` (default: 0.75).
+    /// Fraction of `memory_limit_bytes` above which global reservation pressure signals spill
+    /// (default: 0.75).
     pub spill_trigger_ratio: f64,
     /// Root for temporary OLAP spill files. Each database uses a private child of a
     /// configured root. The default uses the database-local `<db_dir>/tmp_spill`.

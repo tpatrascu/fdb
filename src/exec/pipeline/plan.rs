@@ -500,6 +500,7 @@ impl PipelineSource for StageAsSource {
 struct RequiredProducers {
     spools: Vec<bool>,
     hash_joins: Vec<usize>,
+    hash_join_fallbacks: Vec<bool>,
     nljs: Vec<bool>,
 }
 
@@ -508,6 +509,7 @@ impl RequiredProducers {
         Self {
             spools: vec![false; plan.num_spools],
             hash_joins: vec![0; plan.num_hash_joins],
+            hash_join_fallbacks: vec![false; plan.num_hash_joins],
             nljs: vec![false; plan.num_nljs],
         }
     }
@@ -667,7 +669,14 @@ impl RuntimeState {
         }
         for op in &desc.ops {
             match op {
-                OpDesc::HashJoinProbe { join_id, .. } => required.hash_joins[*join_id] += 1,
+                OpDesc::HashJoinProbe {
+                    join_id, left_keys, ..
+                } => {
+                    required.hash_joins[*join_id] += 1;
+                    let build = self.hash_joins[*join_id].as_ref().unwrap();
+                    required.hash_join_fallbacks[*join_id] |=
+                        !build.has_fixed_compatible_keys(left_keys);
+                }
                 OpDesc::NestedLoopJoinProbe { nlj_id, .. } => required.nljs[*nlj_id] = true,
                 _ => {}
             }
@@ -906,6 +915,7 @@ impl RuntimeState {
                 BoxedSink::new(HashJoinBuildSink::new_for_plan(
                     Arc::clone(self.hash_joins[*join_id].as_ref().unwrap()),
                     required.hash_joins[*join_id],
+                    required.hash_join_fallbacks[*join_id],
                 ))
             }
             SinkDesc::NestedLoopJoinBuild { nlj_id, .. } => BoxedSink::new(
@@ -1597,6 +1607,23 @@ mod tests {
         let stats = AtomicExecutionStats::default();
         let cancelled = AtomicBool::new(false);
         let ctx = ExecContext::for_test(&[], &cfg, &stats, &cancelled);
+        for uncertain in [false, true] {
+            let mut plan = plan.clone();
+            if uncertain {
+                let SourceDesc::Concat { branches } = &mut plan.final_stage.source else {
+                    unreachable!()
+                };
+                let OpDesc::HashJoinProbe { left_keys, .. } = &mut branches[1].ops[0] else {
+                    unreachable!()
+                };
+                left_keys[0] = VecExpr::Param { index: 0 };
+            }
+            let rt = RuntimeState::new(&plan);
+            let (_source, _ops) = rt.prepare_final_stage(&plan, &ctx).unwrap();
+            let build = rt.hash_joins[0].as_ref().unwrap();
+            assert!(build.is_spilled());
+            assert_eq!(build.has_ordered_build_run(), uncertain);
+        }
         let mut iter = open_pipeline_plan_stream(&plan, &ctx).unwrap();
         assert!(ctx.spill_manager().active_file_count() > 0);
 

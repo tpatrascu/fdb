@@ -25,6 +25,8 @@ use crate::exec::spill::run_file::{
 use crate::index::key::encode_value;
 use crate::sql::types::ColumnReader;
 
+const RAW_GATHER_ROW_OVERHEAD: usize = 64;
+
 /// Merging semantics of [`MergeCursor`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MergeMode {
@@ -361,18 +363,29 @@ impl MergeCursor {
     }
 
     pub(crate) fn next_raw_batch_headroom(&self) -> usize {
+        let loaded_row = self
+            .heap
+            .peek()
+            .map(|item| self.raw_gather_row_bytes(item, false));
         if let Some(run_idx) = self.pending_run
             && let RunCursorSource::OnDisk {
                 reader,
                 next_block_idx,
             } = &self.runs[run_idx].source
-            && let Some(read_bytes) = reader.retained_block_read_bytes(*next_block_idx)
+            && let Some(entry) = reader.index_entries().get(*next_block_idx)
         {
-            return read_bytes.saturating_add(self.raw_gather_metadata_bytes());
+            // Either the replacement block or the smallest already loaded head can supply
+            // the first output row after the refill.
+            let pending_row = reader
+                .block_gather_row_bound(entry)
+                .saturating_add(RAW_GATHER_ROW_OVERHEAD);
+            let gather = self
+                .raw_gather_metadata_bytes()
+                .saturating_add(pending_row.max(loaded_row.unwrap_or_default()));
+            return reader.retained_block_headroom(entry, gather);
         }
-        self.heap.peek().map_or(0, |item| {
-            self.raw_gather_metadata_bytes()
-                .saturating_add(self.raw_gather_row_bytes(item, false))
+        loaded_row.map_or(0, |row| {
+            self.raw_gather_metadata_bytes().saturating_add(row)
         })
     }
 
@@ -545,7 +558,7 @@ impl MergeCursor {
             0
         };
         spill_gather_row_bytes(&batch.batch, item.row_idx)
-            .saturating_add(64)
+            .saturating_add(RAW_GATHER_ROW_OVERHEAD)
             .saturating_add(key_bytes)
     }
 
@@ -1022,6 +1035,90 @@ mod tests {
         drop(competing);
         drop(cursor);
         assert_eq!(memory.used_bytes(), 0);
+    }
+
+    #[test]
+    fn raw_merge_admits_a_pending_block_and_its_first_output_row() {
+        let spill = Arc::new(SpillManager::ephemeral());
+        let memory = Arc::new(MemoryManager::new(64 * 1024, 0.75));
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", ArrowDataType::Int64, false),
+            Field::new("v", ArrowDataType::Utf8View, false),
+        ]));
+        let payload = "x".repeat(4096);
+        for loaded_run_wins in [false, true] {
+            let mut writer = RunFileWriter::create_spill(
+                &spill,
+                1,
+                Arc::clone(&schema),
+                RunWriteOptions::sorted(
+                    vec![SortKeyDir {
+                        asc: true,
+                        nulls_first: false,
+                    }],
+                    false,
+                ),
+                &stats,
+            )
+            .unwrap();
+            let replacement = if loaded_run_wins {
+                (3, "third")
+            } else {
+                (2, payload.as_str())
+            };
+            for (id, value) in [(1, "first"), replacement] {
+                let (batch, keys) = make_sorted_batch(&schema, &[id], &[value], None);
+                writer
+                    .append_block(&batch, Some(&keys), Some(&stats))
+                    .unwrap();
+            }
+            let mut sources = vec![MergeRunSource::OnDisk(writer.finish(Some(&stats)).unwrap())];
+            if loaded_run_wins {
+                sources.push(MergeRunSource::OnDisk(make_sorted_run(
+                    &spill,
+                    &stats,
+                    &schema,
+                    &[2],
+                    &[&payload],
+                    None,
+                )));
+            }
+            let mut cursor = MergeCursor::new(
+                Arc::clone(&schema),
+                sources,
+                MergeMode::RawSort,
+                16,
+                memory.reserve("test_merge", None),
+            )
+            .unwrap();
+            let first = cursor.next_payload_batch(&cancelled).unwrap().unwrap();
+            assert_eq!(first.num_rows(), 1);
+            assert_eq!(cursor.pending_run, Some(0));
+
+            let mut competing = memory.reserve("test_competing", None);
+            competing
+                .try_grow(memory.available_bytes() - cursor.next_raw_batch_headroom())
+                .unwrap();
+            let second = cursor.next_payload_batch(&cancelled).unwrap().unwrap();
+            let values = second
+                .batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<StringViewArray>()
+                .unwrap();
+            assert_eq!(values.len(), 1);
+            assert_eq!(values.value(0), payload);
+            drop(competing);
+            if loaded_run_wins {
+                let third = cursor.next_payload_batch(&cancelled).unwrap().unwrap();
+                assert_eq!(third.num_rows(), 1);
+            }
+            assert!(cursor.next_payload_batch(&cancelled).unwrap().is_none());
+        }
+        assert_eq!(memory.used_bytes(), 0);
+        assert_eq!(spill.active_file_count(), 0);
     }
 
     #[test]

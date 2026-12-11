@@ -369,7 +369,7 @@ Each key column also records its `KeyFamily` (`Numeric` or `Other(DataType)`). I
 
 ### In-Memory Hash Join (`HashJoinBuildSink`, `HashJoinTable`, `HashJoinProbeOp`)
 
-- **Build (`HashJoinBuildSink`)**: Workers compact sparse byte views and buffer right-side batches locally under `hash_join_build_local` reservations. If local estimated hash-table size (`estimate_hash_table_bytes`) reaches `(spill_trigger_bytes / workers).max(64 KiB)` or memory pressure triggers, the build transitions atomically (`spilled_flag`) to Grace spill mode. In `combine` and `finalize`, if the combined table still fits below `spill_trigger_bytes` and has fewer than `u32::MAX` (`EMPTY_SLOT`) rows, `HashJoinTable::build` constructs a single immutable flat-chain hash table:
+- **Build (`HashJoinBuildSink`)**: Workers compact sparse byte views and buffer right-side batches under `hash_join_build_local` reservations. Global spill pressure or insufficient hard-limit headroom for the estimated working set can transition the build to Grace spill mode. Finalization extends the staging reservation to cover the estimated table. If global usage remains at or below `spill_trigger_bytes` and the build has fewer than `u32::MAX` (`EMPTY_SLOT`) rows, `HashJoinTable::build` constructs a single immutable flat-chain hash table:
   - Open-addressed `buckets: Vec<u32>` (size `next_power_of_two(max(2 * n, 16))`) using a per-table randomized `RandomState` hasher (HashDoS defense).
   - Contiguous `key_bytes` storage with deduplicated `(start, len)` spans and forward singly-linked `next: Vec<u32>` chains appended at bucket tails so duplicate-key matches stream in build order with O(1) memory (`HashJoinMatchIter`).
 - **Probe (`HashJoinProbeOp`)**: In `HashJoinMode::InMemory`, `supports_parallel()` is `true` and all probe workers concurrently read the immutable `HashJoinTable` lock-free.
@@ -380,7 +380,7 @@ When the build side spills, `HashJoinBuildSink` partitions right-side rows into 
 
 ```mermaid
 flowchart TD
-    BUILD["HashJoinBuildSink"] -->|"est_ht < spill_trigger_bytes"| INMEM["HashJoinMode::InMemory\nLock-free parallel probe"]
+    BUILD["HashJoinBuildSink"] -->|"Table reservation returns Ok pressure"| INMEM["HashJoinMode::InMemory\nLock-free parallel probe"]
     BUILD -->|"ShouldSpill or overflow"| GRACE["HashJoinMode::Spilled\nGrace probe partitioning (1 worker)"]
 
     GRACE -->|"NULL keys or empty build partition"| UNMATCH["emit_unmatched_left_rows\n(Left / Anti / Single / Mark)"]
@@ -465,7 +465,7 @@ Every breaker sink implements `PipelineSink` ([pipeline/mod.rs](../src/exec/pipe
 
 - **Empty input semantics**: Ungrouped aggregates (`group_by.is_empty()`) ensure slot `0` exists in `finalize()`, producing 1 row (`COUNT(*) = 0`, others `NULL`). Grouped aggregates on empty input produce 0 rows.
 - **Parallel pre-aggregation and partial-aggregate spilling**:
-  - Workers pre-aggregate locally in `consume()` until local memory reaches `agg_local_flush_threshold(ctx) = (spill_trigger_bytes / (workers * 2)).max(32 KiB)` or `MemoryPressure::ShouldSpill`.
+  - Workers pre-aggregate locally in `consume()` until resizing the reservation signals global spill pressure or exceeds the hard limit. During `combine()`, the merged table also needs hard-limit headroom for materializing output.
   - When a grouped aggregate spills, `into_partial_batch` serializes each accumulator into `partial_schema` (splitting `i128` into `(hi: Int64, lo: UInt64)` and `DISTINCT` sets into length-prefixed `BinaryView` payloads) and writes it via `RadixPartitionWriter`.
   - In `finalize()`, spilled partitions are popped from a stack and merged one partition at a time; if a single partition exceeds `spill_trigger_bytes / 2` with `num_groups > 1` and `depth < MAX_AGG_SPILL_DEPTH` (`4`), it recursively re-partitions with `hasher.next_depth(depth + 1)`.
   - **Ungrouped single-`DISTINCT` spill**: When `group_by.is_empty() && aggs.len() == 1 && aggs[0].distinct` (e.g., `SELECT COUNT(DISTINCT x)` over millions of unique values), draining the single group's hash set spills encoded items into `ungrouped_distinct_part` and deduplicates partition-by-partition (re-partitioning up to `MAX_AGG_SPILL_DEPTH = 4`). Other ungrouped queries that still exceed `limit_bytes` fail with `Error::MemoryLimitExceeded`.
@@ -477,7 +477,7 @@ Every breaker sink implements `PipelineSink` ([pipeline/mod.rs](../src/exec/pipe
 - Every row's full-row key is encoded via `encode_row_key_columns(&batch.batch)`.
 - Each row adds `i128::from(weight)` (or `+1` when `weights` is `None`) to `map[key] = (net_weight, stored_row_index)`. Only the first occurrence of a key is retained in `kept_batches`.
 - In `finalize()`, every unique key with `net_weight > 0` is emitted **once** (unweighted) into `output`. Keys whose net weight reaches `<= 0` (including zero-cancelled rows from `A EXCEPT B`) are dropped.
-- **Spill path**: When memory exceeds `agg_local_flush_threshold` (in `consume`) or `spill_trigger_bytes / 2` (in `combine`), `drain_to_weighted_batches` emits non-zero entries as weighted `ExecBatch`es (splitting rare `|net_w| > i64::MAX` values into exact `i64` pieces) into a weighted `RadixPartitionWriter`. `finalize()` consolidates one partition at a time, recursively re-partitioning up to `MAX_AGG_SPILL_DEPTH = 4` if a partition overflows.
+- **Spill path**: When the reservation signals global spill pressure or the hard limit leaves too little room to gather rows, `drain_to_weighted_batches` emits non-zero entries as weighted `ExecBatch`es (splitting rare `|net_w| > i64::MAX` values into exact `i64` pieces) into a weighted `RadixPartitionWriter`. `finalize()` consolidates one partition at a time, recursively re-partitioning up to `MAX_AGG_SPILL_DEPTH = 4` if a partition overflows.
 
 Real `EXPLAIN` output from `fdb-sql` for `SELECT region FROM customers EXCEPT SELECT region FROM customers WHERE name = 'Bob';` illustrates how `ConcatSource` + `NegateOp` feed `DistinctSink`:
 
@@ -504,8 +504,7 @@ FinalPipeline:
 Both sinks sort using order-preserving byte keys (`encode_columnar_sort_key`, respecting each `SortKeySpec { expr, asc, nulls_first }`) and fall back to a stable, fallible merge sort (`try_sort_by` + `compare_sort_values` / `sql_compare`) if any sort key evaluates to `ColumnarValue::Dynamic`.
 
 - **`SortSink` (full `ORDER BY`)**:
-  - Stages batches per worker up to `sort_run_flush_threshold(ctx) = (spill_trigger_bytes / (workers * 3)).max(32 KiB)`.
-  - On memory pressure (or in `combine`/`finalize` when `2 * staged_bytes >= spill_trigger_bytes`), sorts the staged batches and writes a sorted `.run` file (`flush_sorted_run`) carrying `EncodedKeys` for every block. (Dynamic sort keys cannot be byte-encoded across runs, so they remain in memory or fail with `MemoryLimitExceeded` if they exceed `limit_bytes`.)
+  - Global spill pressure or insufficient hard-limit headroom for the estimated sort workspace triggers writing a sorted `.run` file (`flush_sorted_run`) carrying `EncodedKeys` for every block. Once external sorting starts, a per-run staging cap limits subsequent run sizes. Dynamic sort keys use the in-memory fallback.
   - When runs were spilled, `finalize()` calls `reduce_sorted_runs` (`MergeMode::RawSort`, `max_fanin = 64`) and seals the output spool as `SealedSpool::SortedMerge` (offset `0`, limit `None`), so downstream `SpoolSource` merges lazily without materializing the sorted output a second time.
   - When everything stayed in RAM, concatenates, sorts indices, gathers `target_batch_size` chunks, and pushes them into `output`.
 - **`TopKSink` (fused `ORDER BY ... LIMIT k [OFFSET o]`)**:
@@ -513,7 +512,7 @@ Both sinks sort using order-preserving byte keys (`encode_columnar_sort_key`, re
   - Each worker maintains a `BinaryHeap<TopKEntry>` max-heap of size `<= heap_cap`, ordered by `(key, batch_idx, row_idx)` so `heap.peek()` gives the worst surviving key in O(1) for instant rejection of incoming rows.
   - **Dead-row compaction**: Retained batches are compacted (`local.compact`) whenever `retained_rows > max(heap_cap * 4, 4096)` or memory pressure triggers, keeping live memory O(`k + offset`).
   - **Automatic downgrade**:
-    - If compacted surviving rows *still* exceed `sort_run_flush_threshold` (e.g. a huge `LIMIT`/`OFFSET`), `switch_to_spilled_mode` flushes the heap as a sorted `.run` file and switches the worker to external merge sort; `finalize()` calls `reduce_sorted_runs` and seals `SealedSpool::SortedMerge` with `(offset, Some(limit))`.
+    - If the compacted heap still faces global spill pressure or needs more hard-limit headroom, `switch_to_spilled_mode` flushes it as a sorted `.run` file and switches the worker to external merge sort. `finalize()` calls `reduce_sorted_runs` and seals `SealedSpool::SortedMerge` with `(offset, Some(limit))`.
     - If a key yields `ColumnarValue::Dynamic` or changes concrete non-null `DataType` across batches, `switch_to_fallback` compacts prior heap survivors and falls back to full sort in `finalize()`.
 
 ### `WindowSink` ([window.rs](../src/exec/pipeline/window.rs))
@@ -529,7 +528,7 @@ Both sinks sort using order-preserving byte keys (`encode_columnar_sort_key`, re
   - `SUM`, `AVG`, `MIN`, and `MAX` use a monotonic forward cursor for `UNBOUNDED PRECEDING` frames (`O(N)` per partition).
   - `FIRST_VALUE`, `LAST_VALUE`, `MIN`, `MAX`, and default-less `LAG`/`LEAD` gather outputs in a single Arrow `take::take`.
 - **External sort & partition-at-a-time streaming (`finalize_spilled`)**:
-  - Spills sorted `.run` files keyed by `(partition_by [ASC, NULLS LAST], order_by)` (same `sort_run_flush_threshold` as `SortSink`).
+  - Uses the same global pressure and hard-limit headroom checks as `SortSink` and spills sorted `.run` files keyed by `(partition_by [ASC, NULLS LAST], order_by)`.
   - Reduces runs via `reduce_sorted_runs` (`max_fanin = 64`), streams through `MergeCursor`, and splits partition boundaries. Marks `output.spill_output()` so completed output batches go straight to disk while the merge reader is active.
   - Partitions that fit under `partition_cap = (spill_trigger_bytes / 2).max(64 KiB)` are evaluated via `eval_and_emit_single_partition`.
   - **Oversized spilled partitions (`eval_and_emit_spilled_partition` / `StreamingWinState`)**: When a single partition exceeds `partition_cap` (such as an unpartitioned `OVER (ORDER BY x)` over a huge table), it spills to a temporary partition `.run` file and streams block-by-block if every window function in the stage is streamable:
@@ -654,7 +653,7 @@ All bounded-memory primitives live in [src/exec/spill/](../src/exec/spill/mod.rs
 `Database` owns a single `Arc<MemoryManager>` configured from `ExecutionConfig`:
 
 - `limit_bytes = memory_limit_bytes.max(1)` (default `512 MiB`)
-- `spill_trigger_bytes = floor(limit_bytes * spill_trigger_ratio.clamp(0.01, 1.0))` (default `0.75 * 512 MiB = 384 MiB`)
+- `spill_trigger_bytes = floor(limit_bytes * spill_trigger_ratio)`, clamped to `1..=limit_bytes` (default `0.75 * 512 MiB = 384 MiB`)
 - Atomic counters `used_bytes` and `peak_bytes` updated via lock-free CAS loops.
 
 Each query also owns a `QueryMemoryAccount` inside `AtomicExecutionStats` so `ExecutionStats::peak_memory_bytes` tracks *that query's* exact peak memory even when multiple queries share the database's `MemoryManager`.
@@ -663,7 +662,7 @@ Operators request capacity through RAII `MemoryReservation` guards (`ctx.reserve
 
 | Method | Behaviour |
 | :--- | :--- |
-| `try_grow(delta)` | Atomically adds `delta` if `used + delta <= limit_bytes`. Returns `Ok(MemoryPressure::Ok)` (`< spill_trigger_bytes`), `Ok(MemoryPressure::ShouldSpill)` (`>= spill_trigger_bytes`), or `Err(Error::MemoryLimitExceeded { requested, limit })` without mutating state. |
+| `try_grow(delta)` | Atomically adds `delta` if `used + delta <= limit_bytes`. Returns `Ok(MemoryPressure::Ok)` (`<= spill_trigger_bytes`) or `Ok(MemoryPressure::ShouldSpill)` (`> spill_trigger_bytes`). Exceeding the hard cap returns `Err(Error::MemoryLimitExceeded { requested, limit })` and leaves the reservation unchanged. |
 | `shrink(delta)` / `release_all()` | Releases bytes from both `QueryMemoryAccount` and `MemoryManager`. |
 | `resize(new_bytes)` | Grows or shrinks to exactly `new_bytes`. |
 | `absorb(&mut other)` | Moves reserved bytes between two guards on the same `MemoryManager` with zero global CAS churn. |

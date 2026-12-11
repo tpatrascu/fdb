@@ -1824,12 +1824,6 @@ impl HashAggTable {
     }
 }
 
-fn agg_local_flush_threshold(ctx: &ExecContext<'_>) -> usize {
-    let trigger = ctx.memory_manager().spill_trigger_bytes();
-    let workers = ctx.worker_threads().max(1);
-    (trigger / workers.saturating_mul(2)).max(32 * 1024)
-}
-
 fn ungrouped_distinct_schema() -> SchemaRef {
     Arc::new(Schema::new(vec![Field::new(
         "val",
@@ -2321,11 +2315,7 @@ impl PipelineSink for HashAggregateSink {
 
         // Check memory pressure and flush partial aggregates to radix partitions if needed.
         let est = local.table.estimated_memory_bytes();
-        let flush_thresh = agg_local_flush_threshold(ctx);
-        let over_budget = match local.reservation.resize(est) {
-            Ok(MemoryPressure::Ok) => est >= flush_thresh,
-            Ok(MemoryPressure::ShouldSpill) | Err(_) => true,
-        };
+        let over_budget = !matches!(local.reservation.resize(est), Ok(MemoryPressure::Ok));
         if over_budget {
             if !self.group_by.is_empty() && local.table.num_groups > 0 {
                 let drained = std::mem::replace(
@@ -2387,7 +2377,8 @@ impl PipelineSink for HashAggregateSink {
             .1
             .get_or_insert_with(|| ctx.reserve_memory("hash_agg_global"));
         let over_budget = match res.resize(est) {
-            Ok(MemoryPressure::Ok) => est >= ctx.memory_manager().spill_trigger_bytes() / 2,
+            // Leave room under the hard cap to materialize the output alongside this table.
+            Ok(MemoryPressure::Ok) => est > res.available_bytes(),
             Ok(MemoryPressure::ShouldSpill) | Err(_) => true,
         };
         if over_budget {
@@ -2846,14 +2837,10 @@ impl PipelineSink for DistinctSink {
         local.consume_batch(&self.schema, batch)?;
 
         let est = local.estimated_memory_bytes();
-        let flush_thresh = agg_local_flush_threshold(ctx);
-        let over_budget = match local.reservation.as_mut() {
-            Some(res) => match res.resize(est) {
-                Ok(MemoryPressure::Ok) => est >= flush_thresh,
-                Ok(MemoryPressure::ShouldSpill) | Err(_) => true,
-            },
-            None => false,
-        };
+        let over_budget = local
+            .reservation
+            .as_mut()
+            .is_some_and(|res| !matches!(res.resize(est), Ok(MemoryPressure::Ok)));
         if over_budget && !local.order.is_empty() {
             let drained = std::mem::replace(
                 local,
@@ -2942,11 +2929,13 @@ impl PipelineSink for DistinctSink {
         }
 
         let est = global.estimated_memory_bytes();
+        let kept_bytes = global.kept_bytes;
         let res = global
             .reservation
             .get_or_insert_with(|| ctx.reserve_memory("distinct_global"));
         let over_budget = match res.resize(est) {
-            Ok(MemoryPressure::Ok) => est >= ctx.memory_manager().spill_trigger_bytes() / 2,
+            // Leave room under the hard cap to gather the surviving rows.
+            Ok(MemoryPressure::Ok) => kept_bytes > res.available_bytes(),
             Ok(MemoryPressure::ShouldSpill) | Err(_) => true,
         };
         if over_budget && !global.order.is_empty() {

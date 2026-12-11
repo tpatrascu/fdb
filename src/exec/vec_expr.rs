@@ -692,6 +692,14 @@ impl VecExpr {
         self.properties().inferred_type
     }
 
+    /// True when both successful evaluations have fixed, comparable key families.
+    pub(crate) fn has_same_fixed_family(&self, other: &Self) -> bool {
+        let left = self.properties().runtime_type;
+        let right = other.properties().runtime_type;
+        matches!((left, right), (RuntimeType::Fixed(_), RuntimeType::Fixed(_)))
+            && left.comparison_is_infallible(right)
+    }
+
     /// Conservative check for SQL evaluation errors on a non-empty, schema-compatible batch.
     pub fn is_fallible(&self) -> bool {
         self.properties().fallible

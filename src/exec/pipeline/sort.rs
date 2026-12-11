@@ -320,12 +320,18 @@ fn flush_sorted_run(
     Ok(Some(writer.finish(Some(ctx.stats))?))
 }
 
-/// Target per-run in-memory staging cap leaving comfortable headroom for `concat + sort + gather`.
+/// Bound the size of new runs once the operator has already switched to external sort.
 #[inline]
-pub(crate) fn sort_run_flush_threshold(ctx: &ExecContext<'_>) -> usize {
+pub(crate) fn external_sort_run_flush_threshold(ctx: &ExecContext<'_>) -> usize {
     let trigger = ctx.memory_manager().spill_trigger_bytes();
     let workers = ctx.worker_threads().max(1);
     (trigger / workers.saturating_mul(3)).max(32 * 1024)
+}
+
+/// Estimate hard-limit headroom for concatenating, sorting and gathering staged batches.
+#[inline]
+pub(crate) fn sort_workspace_exceeds_headroom(ctx: &ExecContext<'_>, staged_bytes: usize) -> bool {
+    staged_bytes.saturating_mul(2) > ctx.memory_manager().available_bytes()
 }
 
 // =========================================================================
@@ -425,11 +431,12 @@ impl PipelineSink for SortSink {
             }
         }
         let bytes = exec_batch_memory_bytes(&batch);
-        let flush_thresh = sort_run_flush_threshold(ctx);
-        let must_flush = match local.reservation.try_grow(bytes) {
-            Ok(MemoryPressure::Ok) => local.reservation.reserved() >= flush_thresh,
-            Ok(MemoryPressure::ShouldSpill) | Err(_) => true,
-        };
+        let admission = local.reservation.try_grow(bytes);
+        let staged_bytes = local.reservation.reserved();
+        let must_flush = !matches!(admission, Ok(MemoryPressure::Ok))
+            || sort_workspace_exceeds_headroom(ctx, staged_bytes)
+            || (!local.spilled_runs.is_empty()
+                && staged_bytes >= external_sort_run_flush_threshold(ctx));
 
         if must_flush && local.batches.is_empty() && !local.has_dynamic {
             // A single large batch can otherwise consume another worker's spill I/O headroom.
@@ -459,7 +466,9 @@ impl PipelineSink for SortSink {
             }
             let admission = local.reservation.try_grow(bytes);
             if !local.has_dynamic
-                && (bytes >= flush_thresh || !matches!(admission, Ok(MemoryPressure::Ok)))
+                && (bytes >= external_sort_run_flush_threshold(ctx)
+                    || sort_workspace_exceeds_headroom(ctx, bytes)
+                    || !matches!(admission, Ok(MemoryPressure::Ok)))
             {
                 if admission.is_ok() {
                     local.reservation.shrink(bytes);
@@ -478,25 +487,8 @@ impl PipelineSink for SortSink {
             } else {
                 admission?;
             }
-        } else if local.batches.is_empty()
-            && local.reservation.reserved() == 0
-            && local.reservation.try_grow(bytes).is_err()
-        {
-            if !local.has_dynamic
-                && let Some(run) = flush_sorted_run(
-                    &self.schema,
-                    &self.order_by,
-                    std::slice::from_ref(&batch),
-                    ctx,
-                )?
-            {
-                local.spilled_runs.push(run);
-                return Ok(true);
-            }
-            return Err(Error::MemoryLimitExceeded {
-                requested: bytes,
-                limit: ctx.memory_manager().limit_bytes(),
-            });
+        } else {
+            admission?;
         }
 
         local.batches.push(batch);
@@ -524,14 +516,14 @@ impl PipelineSink for SortSink {
             .as_ref()
             .map_or(0, MemoryReservation::reserved)
             .saturating_add(local.reservation.reserved());
-        let trigger = ctx.memory_manager().spill_trigger_bytes();
         let need_spill = !shared.has_dynamic
             && (already_spilled
-                || combined_bytes.saturating_mul(2) >= trigger
+                || sort_workspace_exceeds_headroom(ctx, combined_bytes)
                 || ctx.memory_manager().should_spill());
 
         if need_spill {
             let local_batches = std::mem::take(&mut local.batches);
+            let local_bytes = local.reservation.reserved();
             local.reservation.release_all();
             if let Some(run) =
                 flush_sorted_run(&self.schema, &self.order_by, &local_batches, ctx)?
@@ -540,6 +532,7 @@ impl PipelineSink for SortSink {
                 return Ok(());
             }
             shared.has_dynamic = true;
+            local.reservation.try_grow(local_bytes)?;
             local.batches = local_batches;
         }
 
@@ -566,18 +559,25 @@ impl PipelineSink for SortSink {
         }
 
         // Check if in-memory sort needs to spill before allocating `concat + keys + gather`.
-        let staged_bytes: usize = shared.staged.iter().map(exec_batch_memory_bytes).sum();
+        let staged_bytes = shared
+            .reservation
+            .as_ref()
+            .map_or(0, MemoryReservation::reserved);
         if shared.spilled_runs.is_empty()
             && !shared.has_dynamic
-            && staged_bytes.saturating_mul(2) >= ctx.memory_manager().spill_trigger_bytes()
-            && let Some(run) =
-                flush_sorted_run(&self.schema, &self.order_by, &shared.staged, ctx)?
+            && (ctx.memory_manager().should_spill()
+                || sort_workspace_exceeds_headroom(ctx, staged_bytes))
         {
-            shared.staged.clear();
-            if let Some(r) = shared.reservation.as_mut() {
-                r.release_all();
+            if let Some(res) = shared.reservation.as_mut() {
+                res.release_all();
             }
-            shared.spilled_runs.push(run);
+            if let Some(run) = flush_sorted_run(&self.schema, &self.order_by, &shared.staged, ctx)?
+            {
+                shared.staged.clear();
+                shared.spilled_runs.push(run);
+            } else if let Some(res) = shared.reservation.as_mut() {
+                res.try_grow(staged_bytes)?;
+            }
         }
 
         if !shared.spilled_runs.is_empty() {
@@ -587,9 +587,7 @@ impl PipelineSink for SortSink {
                 if let Some(r) = shared.reservation.as_mut() {
                     r.release_all();
                 }
-                if let Some(run) =
-                    flush_sorted_run(&self.schema, &self.order_by, &trailing, ctx)?
-                {
+                if let Some(run) = flush_sorted_run(&self.schema, &self.order_by, &trailing, ctx)? {
                     shared.spilled_runs.push(run);
                 }
             }
@@ -960,7 +958,7 @@ impl PipelineSink for TopKSink {
         if local.spilled_mode {
             let batch = batch.compact_sparse_views()?;
             let bytes = exec_batch_memory_bytes(&batch);
-            let flush_thresh = sort_run_flush_threshold(ctx);
+            let flush_thresh = external_sort_run_flush_threshold(ctx);
             let admit = |reservation: &mut MemoryReservation| {
                 if reservation.reserved().saturating_add(bytes) >= flush_thresh {
                     return false;
@@ -1078,18 +1076,18 @@ impl PipelineSink for TopKSink {
             local.batches.push(batch.compact_sparse_views()?);
             local.retained_rows = local.retained_rows.saturating_add(n);
             let est = local.estimated_bytes();
-            let flush_thresh = sort_run_flush_threshold(ctx);
             let compact_threshold = self.heap_cap.saturating_mul(4).max(4096);
             let mem_pressure = match local.reservation.resize(est) {
-                Ok(MemoryPressure::Ok) => est >= flush_thresh,
+                Ok(MemoryPressure::Ok) => sort_workspace_exceeds_headroom(ctx, est),
                 Ok(MemoryPressure::ShouldSpill) | Err(_) => true,
             };
             if local.retained_rows > compact_threshold || mem_pressure {
                 local.compact(&self.schema)?;
-                // If after compacting dead rows, the surviving heap itself still exceeds our
-                // spill threshold, switch to external sort spilling.
+                // Recheck the surviving heap against global pressure and hard-limit headroom.
                 let after = local.estimated_bytes();
-                if after >= flush_thresh || local.reservation.resize(after).is_err() {
+                if !matches!(local.reservation.resize(after), Ok(MemoryPressure::Ok))
+                    || sort_workspace_exceeds_headroom(ctx, after)
+                {
                     local.switch_to_spilled_mode(&self.schema, &self.order_by, ctx)?;
                 }
             }
@@ -1252,6 +1250,70 @@ mod tests {
     use crate::exec::{AtomicExecutionStats, ExecutionConfig};
     use crate::sql::expr::BoundExpr;
     use crate::types::DataType;
+
+    #[test]
+    fn serial_sort_and_topk_stay_in_memory_with_many_configured_workers() {
+        let schema = arrow_schema_from_types(&[("k", DataType::Int64, false)]);
+        let rows: Vec<_> = (0..10_000).rev().map(|k| vec![Value::Int64(k)]).collect();
+        let batch = ExecBatch::new(rows_to_record_batch(&schema, &rows).unwrap());
+        let order_by = vec![SortKeySpec {
+            expr: VecExpr::Column {
+                index: 0,
+                name: "k".into(),
+                data_type: DataType::Int64,
+            },
+            asc: true,
+            nulls_first: false,
+        }];
+        let config = ExecutionConfig {
+            worker_threads: crate::exec::MAX_WORKER_THREADS,
+            memory_limit_bytes: 2 * 1024 * 1024,
+            ..ExecutionConfig::default()
+        };
+        let cancelled = AtomicBool::new(false);
+        for topk in [false, true] {
+            let stats = AtomicExecutionStats::default();
+            let ctx = ExecContext::for_test(&[], &config, &stats, &cancelled);
+            let output = Arc::new(SpoolBuffer::new());
+            let sink = if topk {
+                crate::exec::pipeline::BoxedSink::new(TopKSink::new(
+                    Arc::clone(&schema),
+                    order_by.clone(),
+                    5_000,
+                    10,
+                    Arc::clone(&output),
+                ))
+            } else {
+                crate::exec::pipeline::BoxedSink::new(SortSink::new(
+                    Arc::clone(&schema),
+                    order_by.clone(),
+                    Arc::clone(&output),
+                ))
+            };
+            let plan = Pipeline::new(
+                "serial sort",
+                crate::exec::pipeline::BoxedSource::new(SpoolSource::from_batches(vec![
+                    batch.clone(),
+                ])),
+                vec![],
+                sink,
+            )
+            .with_serial(true);
+            assert_eq!(plan.effective_workers(&ctx), 1);
+            execute_pipeline(&plan, &ctx).unwrap();
+            assert_eq!(stats.snapshot().spill_files_created, 0, "topk={topk}");
+
+            let mut actual = Vec::new();
+            for batch in output.batches() {
+                batch.append_rows(&mut actual).unwrap();
+            }
+            let expected = if topk { 10..5_010 } else { 0..10_000 };
+            assert_eq!(
+                actual,
+                expected.map(|k| vec![Value::Int64(k)]).collect::<Vec<_>>()
+            );
+        }
+    }
 
     #[test]
     fn sort_and_topk_parallel_handle_desc_nulls_first_and_total_cmp_floats() {

@@ -293,7 +293,7 @@ pub trait VectorizedOp: Send + Sync {
     /// Incrementally flush any buffered or spilled output after upstream reaches EOF.
     ///
     /// Stateless operators use the default no-op returning [`FlushStatus::Done`].
-    /// Spilled Grace `HashJoinProbeOp` emits at most one probe batch per call so both push
+    /// Spilled Grace `HashJoinProbeOp` emits at most one bounded output batch per call so both push
     /// pipelines and lazy `SqlBatchStream` iterators keep buffered output bounded.
     fn flush_next(
         &self,
