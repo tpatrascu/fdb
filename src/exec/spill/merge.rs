@@ -740,7 +740,7 @@ pub fn reduce_sorted_runs(
 ) -> Result<Vec<Arc<RunFileReader>>> {
     let fanin = max_fanin.clamp(2, 64);
     let read_budget = |run: &RunFileReader| {
-        run.max_block_read_bytes()
+        run.max_retained_block_read_bytes()
             .saturating_add(MergeCursor::run_overhead_bytes(1))
             .saturating_add(size_of::<MergeRunSource>())
     };

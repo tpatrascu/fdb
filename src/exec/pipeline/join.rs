@@ -25,10 +25,13 @@ use crate::exec::batch::{
 use crate::exec::pipeline::scan::coerce_index_eq_value;
 use crate::exec::pipeline::sort::{cloned_value_heap_bytes, owned_column_bytes};
 use crate::exec::pipeline::{ExecContext, FlushStatus, PipelineSink, VectorizedOp};
-use crate::exec::spill::run_file::{spill_gather_row_bytes, spill_write_row_headroom};
+use crate::exec::spill::run_file::{
+    spill_gather_row_bytes, spill_schema_bytes, spill_write_row_headroom,
+};
 use crate::exec::spill::{
-    MemoryPressure, MemoryReservation, PartitionHasher, RadixPartitionWriter, RunFileReader,
-    RunFileWriter, RunWriteOptions, choose_partition_count, record_batch_memory_bytes,
+    BlockIndexEntry, MemoryPressure, MemoryReservation, PartitionHasher, RadixPartitionWriter,
+    RunFileReader, RunFileWriter, RunWriteOptions, choose_partition_count,
+    record_batch_memory_bytes,
 };
 use crate::exec::vec_expr::{ColumnarValue, VecExpr};
 use crate::index::key::{encode_scan_bounds, encode_value};
@@ -1182,27 +1185,40 @@ fn grace_probe_headroom(
         .len()
         .saturating_add(build.num_columns());
     // A downstream radix writer may need one gathered row while this table, the
-    // probe block, and the join's Arrow output descriptors are all still live.
+    // probe block, and the join's Arrow output descriptors are all still live,
+    // plus sparse block index entries appended across the probe of this table.
     let array_metadata = columns.saturating_add(1).saturating_mul(384);
-    let routing = choose_partition_count(ctx.memory_manager().spill_trigger_bytes())
-        .saturating_mul(size_of::<Vec<u32>>() + 16);
+    let num_partitions = choose_partition_count(ctx.memory_manager().spill_trigger_bytes());
+    let routing = num_partitions
+        .saturating_mul(size_of::<Vec<u32>>() + 16)
+        .saturating_add(8);
+    let schema_bytes =
+        spill_schema_bytes(reader.schema()).saturating_add(spill_schema_bytes(&build.schema()));
+    let index_growth = reader
+        .block_count()
+        .max(1)
+        .saturating_mul(num_partitions)
+        .saturating_mul(size_of::<BlockIndexEntry>())
+        .min(ctx.memory_manager().limit_bytes() / 8);
     let build_row = (0..build.num_rows())
         .map(|row| spill_gather_row_bytes(build, row))
         .max()
         .unwrap_or_default();
-    reader
+    let per_block = reader
         .index_entries()
         .iter()
         .map(|entry| {
             let joined_row = build_row.saturating_add(reader.block_gather_row_bound(entry));
+            let write_row = spill_write_row_headroom(columns, joined_row).max(schema_bytes);
             let scatter = routing
                 .saturating_add(array_metadata.saturating_mul(2))
                 .saturating_add(joined_row)
-                .saturating_add(spill_write_row_headroom(columns, joined_row));
+                .saturating_add(write_row);
             reader.retained_block_headroom(entry, scatter)
         })
         .max()
-        .unwrap_or_default()
+        .unwrap_or_default();
+    per_block.saturating_add(index_growth)
 }
 
 /// Reads at most one slice at a time, retaining a partially consumed physical block.
@@ -2166,11 +2182,11 @@ impl HashJoinProbeOp {
     fn start_grace_repartition(
         &self,
         task: &GracePartitionTask,
-        part_budget: usize,
+        repart_budget: usize,
         ctx: &ExecContext<'_>,
     ) -> Result<Option<GraceRepartition>> {
         let sub_hasher = task.hasher.next_depth(task.depth + 1);
-        let sub_p = choose_partition_count(part_budget);
+        let sub_p = choose_partition_count(repart_budget);
         let mut build_pw = RadixPartitionWriter::new(
             Arc::clone(&self.state.right_schema),
             false,
@@ -2178,7 +2194,7 @@ impl HashJoinProbeOp {
             ctx.query_id(),
             Arc::clone(ctx.spill_manager()),
             ctx.reserve_memory("grace_repart_build"),
-            part_budget / 2,
+            repart_budget / 2,
         );
         let p_count = build_pw.num_partitions();
         let mut key_cols = Vec::with_capacity(self.state.right_keys.len());
@@ -2188,9 +2204,21 @@ impl HashJoinProbeOp {
             if ctx.is_cancelled() {
                 return Err(Error::Cancelled);
             }
-            let eb = task
+            let eb = match task
                 .build_reader
-                .read_batch_retained(b_idx, ctx.reserve_memory("grace_repartition_build_read"))?;
+                .read_batch_retained(b_idx, ctx.reserve_memory("grace_repartition_build_read"))
+            {
+                Ok(eb) => eb,
+                Err(Error::MemoryLimitExceeded { .. })
+                    if build_pw.flush_all_staged(ctx.stats)? =>
+                {
+                    task.build_reader.read_batch_retained(
+                        b_idx,
+                        ctx.reserve_memory("grace_repartition_build_read"),
+                    )?
+                }
+                Err(error) => return Err(error),
+            };
             let n = eb.num_rows();
             key_cols.clear();
             for k in &self.state.right_keys {
@@ -2224,7 +2252,7 @@ impl HashJoinProbeOp {
             ctx.query_id(),
             Arc::clone(ctx.spill_manager()),
             ctx.reserve_memory("grace_repart_probe"),
-            part_budget / 2,
+            repart_budget / 2,
         );
         Ok(Some(GraceRepartition {
             depth: task.depth + 1,
@@ -2285,10 +2313,21 @@ impl HashJoinProbeOp {
             if task.next_probe_block == task.probe_reader.block_count() {
                 return Ok(FlushStatus::Done);
             }
-            let batch = task.probe_reader.read_batch_retained(
+            let batch = match task.probe_reader.read_batch_retained(
                 task.next_probe_block,
                 ctx.reserve_memory("grace_repartition_probe_read"),
-            )?;
+            ) {
+                Ok(batch) => batch,
+                Err(Error::MemoryLimitExceeded { .. })
+                    if task.probe_writer.flush_all_staged(ctx.stats)? =>
+                {
+                    task.probe_reader.read_batch_retained(
+                        task.next_probe_block,
+                        ctx.reserve_memory("grace_repartition_probe_read"),
+                    )?
+                }
+                Err(error) => return Err(error),
+            };
             task.next_probe_block += 1;
             task.block = Some(self.repartition_probe_block(task, batch, ctx)?);
         }
@@ -2781,11 +2820,13 @@ impl VectorizedOp for HashJoinProbeOp {
 }
 
 impl HashJoinProbeOp {
+    #[allow(clippy::too_many_arguments)]
     fn load_grace_table(
         &self,
         reader: &RunFileReader,
         first: usize,
         count: usize,
+        max_table_bytes: Option<usize>,
         probe: Option<&RunFileReader>,
         ctx: &ExecContext<'_>,
     ) -> Result<(HashJoinTable, MemoryReservation)> {
@@ -2817,6 +2858,19 @@ impl HashJoinProbeOp {
             Some(&mut table_res),
         )?;
         table_res.shrink(count.saturating_mul(size_of::<RecordBatch>()));
+        if let Some(max_bytes) = max_table_bytes {
+            let live_table_bytes = if count == 1 {
+                table_res.reserved().saturating_add(raw_bytes)
+            } else {
+                table_res.reserved()
+            };
+            if live_table_bytes > max_bytes {
+                return Err(Error::MemoryLimitExceeded {
+                    requested: live_table_bytes,
+                    limit: max_bytes,
+                });
+            }
+        }
         if let Some(probe) = probe {
             table_res
                 .sibling("grace_probe_headroom")
@@ -2829,6 +2883,7 @@ impl HashJoinProbeOp {
         &self,
         reader: &RunFileReader,
         position: &mut GraceBuildPosition,
+        max_table_bytes: Option<usize>,
         probe: Option<&RunFileReader>,
         ctx: &ExecContext<'_>,
     ) -> Result<(HashJoinTable, MemoryReservation)> {
@@ -2866,6 +2921,15 @@ impl HashJoinProbeOp {
                     ctx,
                     Some(&mut memory),
                 )?;
+                if len > 1
+                    && let Some(max_bytes) = max_table_bytes
+                    && memory.reserved() > max_bytes
+                {
+                    return Err(Error::MemoryLimitExceeded {
+                        requested: memory.reserved(),
+                        limit: max_bytes,
+                    });
+                }
                 if let Some(probe) = probe {
                     memory
                         .sibling("grace_probe_headroom")
@@ -2897,7 +2961,13 @@ impl HashJoinProbeOp {
         ctx: &ExecContext<'_>,
     ) -> Result<(HashJoinTable, MemoryReservation)> {
         if position.row != 0 {
-            return self.load_grace_block_slice(build_reader, position, probe, ctx);
+            return self.load_grace_block_slice(
+                build_reader,
+                position,
+                Some(part_budget),
+                probe,
+                ctx,
+            );
         }
         let mut chunk_bytes = 0usize;
         let mut chunk_rows = 0usize;
@@ -2926,14 +2996,27 @@ impl HashJoinProbeOp {
             count += 1;
         }
         loop {
-            match self.load_grace_table(build_reader, position.block, count, probe, ctx) {
+            match self.load_grace_table(
+                build_reader,
+                position.block,
+                count,
+                Some(part_budget),
+                probe,
+                ctx,
+            ) {
                 Ok(loaded) => {
                     position.block += count;
                     return Ok(loaded);
                 }
                 Err(Error::MemoryLimitExceeded { .. }) if count > 1 => count = count.div_ceil(2),
                 Err(Error::MemoryLimitExceeded { .. }) => {
-                    return self.load_grace_block_slice(build_reader, position, probe, ctx);
+                    return self.load_grace_block_slice(
+                        build_reader,
+                        position,
+                        Some(part_budget),
+                        probe,
+                        ctx,
+                    );
                 }
                 Err(error) => return Err(error),
             }
@@ -2989,7 +3072,9 @@ impl HashJoinProbeOp {
             }
         }
 
-        let part_budget = (ctx.memory_manager().spill_trigger_bytes() * 3 / 4).max(64 * 1024);
+        let repart_budget = ctx.memory_manager().spill_trigger_bytes();
+        let part_budget =
+            (ctx.memory_manager().available_bytes() / 3).min(repart_budget / 2);
 
         // 2. If no active task, pop the next partition task or cross-family fallback.
         if grace.active_task.is_none() {
@@ -3011,6 +3096,7 @@ impl HashJoinProbeOp {
                         &task.build_reader,
                         0,
                         task.build_reader.block_count(),
+                        Some(part_budget),
                         Some(&task.probe_reader),
                         ctx,
                     ) {
@@ -3032,7 +3118,7 @@ impl HashJoinProbeOp {
                     grace.active_task = Some(
                         if task.depth < MAX_GRACE_DEPTH
                             && let Some(repartition) =
-                                self.start_grace_repartition(&task, part_budget, ctx)?
+                                self.start_grace_repartition(&task, repart_budget, ctx)?
                         {
                             ActiveGraceTask::Repartition(repartition)
                         } else if self.kind == JoinKind::Single {
@@ -9919,5 +10005,160 @@ mod tests {
         txn.finish_readonly().unwrap();
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chained_grace_hash_join_respects_downstream_radix_headroom() {
+        let schema_a = arrow_schema_from_types(&[
+            ("a_id", DataType::Int64, false),
+            ("a_k", DataType::Int64, false),
+        ]);
+        let schema_b = arrow_schema_from_types(&[
+            ("b_id", DataType::Int64, false),
+            ("b_k", DataType::Int64, false),
+            ("b_pad", DataType::VarChar, false),
+        ]);
+        let schema_c = arrow_schema_from_types(&[
+            ("c_k", DataType::Int64, false),
+            ("c_label", DataType::VarChar, false),
+        ]);
+        let ab_schema = arrow_schema_from_types(&[
+            ("a_id", DataType::Int64, false),
+            ("a_k", DataType::Int64, false),
+            ("b_id", DataType::Int64, false),
+            ("b_k", DataType::Int64, false),
+            ("b_pad", DataType::VarChar, false),
+        ]);
+        let abc_schema = arrow_schema_from_types(&[
+            ("a_id", DataType::Int64, false),
+            ("a_k", DataType::Int64, false),
+            ("b_id", DataType::Int64, false),
+            ("b_k", DataType::Int64, false),
+            ("b_pad", DataType::VarChar, false),
+            ("c_k", DataType::Int64, false),
+            ("c_label", DataType::VarChar, false),
+        ]);
+
+        // Deterministic dataset sized so a single depth-0 build partition of `b` sits right
+        // under the legacy 72 KiB part_budget (~60 KiB) while emitting many rows into join 2's
+        // downstream RadixPartitionWriter under a strict 128 KiB hard limit.
+        let rows_a: Vec<_> = (0..640i64)
+            .map(|i| vec![Value::Int64(i), Value::Int64(i % 320)])
+            .collect();
+        let pad_b = "B".repeat(500);
+        let rows_b: Vec<_> = (0..640i64)
+            .map(|i| {
+                vec![
+                    Value::Int64(i),
+                    Value::Int64(i % 320),
+                    Value::VarChar(format!("b{i:04}_{pad_b}")),
+                ]
+            })
+            .collect();
+        let pad_c = "C".repeat(600);
+        let rows_c: Vec<_> = (0..320i64)
+            .map(|i| {
+                vec![
+                    Value::Int64(i),
+                    Value::VarChar(format!("c{i:04}_{pad_c}")),
+                ]
+            })
+            .collect();
+
+        let batch_a = ExecBatch::new(rows_to_record_batch(&schema_a, &rows_a).unwrap());
+        let batch_b = ExecBatch::new(rows_to_record_batch(&schema_b, &rows_b).unwrap());
+        let batch_c = ExecBatch::new(rows_to_record_batch(&schema_c, &rows_c).unwrap());
+
+        let config = ExecutionConfig {
+            memory_limit_bytes: 128 * 1024,
+            spill_trigger_ratio: 0.75,
+            worker_threads: 1,
+            target_batch_size: 256,
+            ..ExecutionConfig::default()
+        };
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let ctx = ExecContext::for_test(&[], &config, &stats, &cancelled);
+
+        let key_col = |index: usize, name: &str| VecExpr::Column {
+            index,
+            name: name.into(),
+            data_type: DataType::Int64,
+        };
+
+        let mut state_ab =
+            HashJoinState::new(Arc::clone(&schema_b), vec![key_col(1, "b_k")], vec![false]);
+        state_ab.hasher = PartitionHasher::from_seed(0x1234_5678_9ABC_DEF0);
+        let state_ab = Arc::new(state_ab);
+
+        let mut state_abc =
+            HashJoinState::new(Arc::clone(&schema_c), vec![key_col(0, "c_k")], vec![false]);
+        state_abc.hasher = PartitionHasher::from_seed(0x0FED_CBA9_8765_4321);
+        let state_abc = Arc::new(state_abc);
+
+        let build_pipelines = vec![
+            Pipeline::new(
+                "build_b",
+                crate::exec::pipeline::BoxedSource::new(SpoolSource::from_batches(vec![batch_b])),
+                vec![],
+                crate::exec::pipeline::BoxedSink::new(HashJoinBuildSink::new_for_plan(
+                    Arc::clone(&state_ab),
+                    1,
+                    false,
+                )),
+            ),
+            Pipeline::new(
+                "build_c",
+                crate::exec::pipeline::BoxedSource::new(SpoolSource::from_batches(vec![batch_c])),
+                vec![],
+                crate::exec::pipeline::BoxedSink::new(HashJoinBuildSink::new_for_plan(
+                    Arc::clone(&state_abc),
+                    1,
+                    false,
+                )),
+            ),
+        ];
+
+        // Add competing pressure during lazy streaming probe to force the tight chained headroom path.
+        execute_pipelines(&build_pipelines, &ctx).unwrap();
+        assert!(state_ab.is_spilled());
+        assert!(state_abc.is_spilled());
+        let mut competing = ctx.memory_manager().reserve("chained_competing", None);
+        competing.try_grow(32 * 1024).unwrap();
+        let mut stream = crate::exec::pipeline::PipelineBatchIter::new(
+            crate::exec::pipeline::BoxedSource::new(SpoolSource::from_batches(vec![batch_a])),
+            vec![
+                crate::exec::pipeline::BoxedOp::new(HashJoinProbeOp::new(
+                    Arc::clone(&state_ab),
+                    JoinKind::Inner,
+                    vec![key_col(1, "a_k")],
+                    None,
+                    Arc::clone(&ab_schema),
+                    Arc::clone(&ab_schema),
+                )),
+                crate::exec::pipeline::BoxedOp::new(HashJoinProbeOp::new(
+                    Arc::clone(&state_abc),
+                    JoinKind::Inner,
+                    vec![key_col(3, "b_k")],
+                    None,
+                    Arc::clone(&abc_schema),
+                    Arc::clone(&abc_schema),
+                )),
+            ],
+        );
+        let mut total_rows = 0usize;
+        while let Some(batch) = stream.next_batch(&ctx).unwrap() {
+            total_rows += batch.num_rows();
+        }
+        drop(stream);
+        drop(competing);
+        // Each of 320 keys appears twice in `a`, twice in `b`, and once in `c` => 320 * 4 = 1280.
+        assert_eq!(total_rows, 1_280);
+        drop(build_pipelines);
+        drop(state_ab);
+        drop(state_abc);
+        assert!(ctx.memory_manager().peak_bytes() <= config.memory_limit_bytes);
+        assert_eq!(ctx.memory_manager().used_bytes(), 0);
+        assert_eq!(ctx.spill_manager().active_file_count(), 0);
     }
 }

@@ -5,7 +5,7 @@
 
 use std::cmp::Ordering;
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use arrow_array::builder::{BinaryViewBuilder, StringViewBuilder};
 use arrow_array::{
@@ -29,7 +29,7 @@ use crate::exec::pipeline::spool::{SequentialSpillRuns, SpoolBuffer};
 use crate::exec::pipeline::{ExecContext, PipelineSink};
 use crate::exec::spill::run_file::DecodedRunBlock;
 use crate::exec::spill::{
-    MemoryReservation, MergeCursor, MergeMode, MergeRunSource, RunFileReader,
+    MemoryPressure, MemoryReservation, MergeCursor, MergeMode, MergeRunSource, RunFileReader,
     exec_batch_memory_bytes, reduce_sorted_runs,
 };
 use crate::exec::vec_expr::{ColumnarValue, VecExpr};
@@ -57,6 +57,7 @@ pub struct WindowSink {
     order_by: Vec<SortKeySpec>,
     order_families: Mutex<SpillKeyFamilies>,
     funcs: Vec<VecWindowFunc>,
+    spill_gate: RwLock<()>,
     shared: Mutex<SortShared>,
     output: Arc<SpoolBuffer>,
 }
@@ -77,6 +78,7 @@ impl WindowSink {
             order_families: Mutex::new(SpillKeyFamilies::new(order_by.len())),
             order_by,
             funcs,
+            spill_gate: RwLock::new(()),
             shared: Mutex::new(SortShared::new()),
             output,
         }
@@ -759,12 +761,13 @@ impl WindowPartition {
         }
         if self.spill.is_none() {
             let bytes = exec_batch_memory_bytes(&slice);
-            if self.reservation.try_grow(bytes).is_ok() {
-                if self.reservation.reserved() < self.cap {
+            match self.reservation.try_grow(bytes) {
+                Ok(MemoryPressure::Ok) if self.reservation.reserved() < self.cap => {
                     self.batches.push(slice);
                     return Ok(());
                 }
-                self.reservation.shrink(bytes);
+                Ok(_) => self.reservation.shrink(bytes),
+                Err(_) => {}
             }
         }
         self.spill_staged(ctx)?
@@ -1762,7 +1765,13 @@ impl PipelineSink for WindowSink {
         }
         if !batch.is_empty() {
             checked_row_count_u32(batch.num_rows(), "window")?;
-            local.consume(batch, &self.input_schema, &self.keys(), ctx)?;
+            local.consume(
+                batch,
+                &self.input_schema,
+                &self.keys(),
+                &self.spill_gate,
+                ctx,
+            )?;
         }
         Ok(true)
     }
@@ -1773,7 +1782,13 @@ impl PipelineSink for WindowSink {
             shared.clear();
             return Err(Error::Cancelled);
         }
-        shared.combine(local, &self.input_schema, &self.keys(), ctx)
+        shared.combine(
+            local,
+            &self.input_schema,
+            &self.keys(),
+            &self.spill_gate,
+            ctx,
+        )
     }
 
     fn finalize(&self, ctx: &ExecContext<'_>) -> Result<()> {

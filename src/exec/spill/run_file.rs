@@ -673,7 +673,7 @@ impl RunFileWriter {
         keys: Option<&EncodedKeys>,
         stats: &AtomicExecutionStats,
     ) -> Result<()> {
-        let divisor = if self.options.sorted { 8 } else { 4 };
+        let divisor = if self.options.sorted { 8 } else { 16 };
         self.append_sized_blocks(batch, keys, stats, divisor, |batch, row| {
             spill_gather_row_bytes(&batch.batch, row)
         })
@@ -814,11 +814,7 @@ impl RunFileWriter {
                 .saturating_add(len.saturating_add(1).saturating_mul(4));
         }
         let mut range_memory = self.reserve_write_scratch("spill_write_slice", slice_bytes)?;
-        let keys = if let Some(keys) = keys {
-            Some(keys.slice(offset, len))
-        } else {
-            None
-        };
+        let keys = keys.map(|keys| keys.slice(offset, len));
         let result = self.append_block(&batch.slice(offset, len), keys.as_ref(), Some(stats));
         drop(keys);
         self.restore_write_scratch(&mut range_memory);
@@ -1566,6 +1562,14 @@ impl RunFileReader {
         self.index
             .iter()
             .map(|entry| self.block_read_bound(entry))
+            .max()
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn max_retained_block_read_bytes(&self) -> usize {
+        self.index
+            .iter()
+            .map(|entry| self.retained_block_headroom(entry, 0))
             .max()
             .unwrap_or(0)
     }

@@ -4,7 +4,7 @@
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::mem::size_of;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use arrow_array::{BinaryViewArray, RecordBatch, StringViewArray, UInt32Array};
 use arrow_schema::SchemaRef;
@@ -16,7 +16,7 @@ use crate::exec::pipeline::agg::encode_columnar_sort_key;
 use crate::exec::pipeline::join::{checked_row_count_u32, concat_exec_batches};
 use crate::exec::pipeline::spool::SpoolBuffer;
 use crate::exec::pipeline::{ExecContext, PipelineSink};
-use crate::exec::spill::run_file::spill_gather_row_bytes;
+use crate::exec::spill::run_file::{spill_gather_row_bytes, spill_schema_bytes};
 use crate::exec::spill::{
     MemoryPressure, MemoryReservation, MergeCursor, MergeMode, MergeRunSource, RunFileReader,
     RunFileWriter, RunWriteOptions, SortKeyDir, exec_batch_memory_bytes, reduce_sorted_runs,
@@ -816,7 +816,9 @@ fn flush_sorted_run(
         if ctx.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        let block_target = workspace.limit_bytes() / 8;
+        let block_target = (workspace.limit_bytes() / 8)
+            .min(workspace.available_bytes() / 3)
+            .max(1);
         let mut len = 0;
         let mut block_bytes = 0usize;
         for &idx in indices[offset..].iter().take(chunk) {
@@ -885,6 +887,69 @@ pub(crate) fn batch_bytes(batches: &[ExecBatch]) -> usize {
     batches.iter().fold(0usize, |total, batch| {
         total.saturating_add(exec_batch_memory_bytes(batch))
     })
+}
+
+fn sort_single_row_flush_headroom(schema: &SchemaRef, batch: &ExecBatch) -> usize {
+    let max_row = (0..batch.num_rows())
+        .map(|row| spill_gather_row_bytes(&batch.batch, row))
+        .max()
+        .unwrap_or_default();
+    max_row
+        .saturating_mul(12)
+        .saturating_add(batch.num_columns().saturating_add(1).saturating_mul(1024))
+        .saturating_add(spill_schema_bytes(schema))
+        .saturating_add(1024)
+}
+
+fn flush_owned_runs_or_split(
+    schema: &SchemaRef,
+    keys: &SortRunKeys<'_>,
+    mut batches: Vec<ExecBatch>,
+    reservation: &mut MemoryReservation,
+    runs: &mut Vec<Arc<RunFileReader>>,
+    ctx: &ExecContext<'_>,
+) -> Result<()> {
+    if batches.is_empty() {
+        return Ok(());
+    }
+    match flush_sorted_run(schema, keys, &batches, ctx) {
+        Ok(run) => {
+            runs.extend(run);
+            let bytes = batch_bytes(&batches);
+            drop(batches);
+            reservation.shrink(bytes);
+            Ok(())
+        }
+        Err(Error::MemoryLimitExceeded { .. }) if batches.len() > 1 => {
+            let right = batches.split_off(batches.len() / 2);
+            flush_owned_runs_or_split(schema, keys, batches, reservation, runs, ctx)?;
+            flush_owned_runs_or_split(schema, keys, right, reservation, runs, ctx)
+        }
+        Err(Error::MemoryLimitExceeded { .. }) if batches[0].num_rows() > 1 => {
+            let batch = batches.pop().unwrap();
+            let bytes = exec_batch_memory_bytes(&batch);
+            let half = batch.num_rows() / 2;
+            let result = flush_run_or_split(schema, keys, &[batch.slice(0, half)], runs, ctx)
+                .and_then(|()| {
+                    flush_run_or_split(
+                        schema,
+                        keys,
+                        &[batch.slice(half, batch.num_rows() - half)],
+                        runs,
+                        ctx,
+                    )
+                });
+            drop(batch);
+            reservation.shrink(bytes);
+            result
+        }
+        Err(error) => {
+            let bytes = batch_bytes(&batches);
+            drop(batches);
+            reservation.shrink(bytes);
+            Err(error)
+        }
+    }
 }
 
 fn flush_run_or_split(
@@ -956,42 +1021,78 @@ impl SortLocal {
         batch: ExecBatch,
         schema: &SchemaRef,
         keys: &SortRunKeys<'_>,
+        spill_gate: &RwLock<()>,
         ctx: &ExecContext<'_>,
     ) -> Result<()> {
         let bytes = exec_batch_memory_bytes(&batch);
-        let admission = self.reservation.try_grow(bytes);
-        let staged_bytes = self.reservation.reserved();
         let threshold = external_sort_run_flush_threshold(ctx);
-        let must_flush = !matches!(admission, Ok(MemoryPressure::Ok))
-            || sort_workspace_exceeds_headroom(ctx, staged_bytes)
-            || (!self.spilled_runs.is_empty() && staged_bytes >= threshold);
-
-        if must_flush {
+        let skip_stage = !self.spilled_runs.is_empty()
+            && self.reservation.reserved().saturating_add(bytes) >= threshold;
+        if !skip_stage {
+            let _stage = spill_gate.read().unwrap();
+            let admission = self.reservation.try_grow(bytes);
+            let staged_bytes = self.reservation.reserved();
+            let must_flush = !matches!(admission, Ok(MemoryPressure::Ok))
+                || sort_workspace_exceeds_headroom(ctx, staged_bytes)
+                || (!self.spilled_runs.is_empty() && staged_bytes >= threshold);
+            if !must_flush {
+                self.batches.push(batch);
+                return Ok(());
+            }
             if admission.is_ok() {
                 self.reservation.shrink(bytes);
             }
-            let staged = std::mem::take(&mut self.batches);
-            flush_run_or_split(schema, keys, &staged, &mut self.spilled_runs, ctx)?;
-            drop(staged);
-            self.reservation.release_all();
+        }
 
+        let _flush = spill_gate.write().unwrap();
+        if !self.batches.is_empty() {
+            let staged = std::mem::take(&mut self.batches);
+            let result = flush_owned_runs_or_split(
+                schema,
+                keys,
+                staged,
+                &mut self.reservation,
+                &mut self.spilled_runs,
+                ctx,
+            );
+            self.reservation.release_all();
+            result?;
+        }
+
+        if bytes < threshold {
             let admission = self.reservation.try_grow(bytes);
-            if bytes >= threshold
-                || sort_workspace_exceeds_headroom(ctx, bytes)
-                || !matches!(admission, Ok(MemoryPressure::Ok))
+            if matches!(admission, Ok(MemoryPressure::Ok))
+                && !sort_workspace_exceeds_headroom(ctx, bytes)
             {
-                // An incoming batch is borrowed from the upstream operator during this
-                // call. Process it in bounded slices when retaining the whole batch fails.
-                let result =
-                    flush_run_or_split(schema, keys, &[batch], &mut self.spilled_runs, ctx);
-                self.reservation.release_all();
-                result?;
+                self.batches.push(batch);
                 return Ok(());
+            }
+            if admission.is_ok() {
+                self.reservation.shrink(bytes);
             }
         }
 
-        self.batches.push(batch);
-        Ok(())
+        // An incoming batch is borrowed from the upstream operator during this
+        // call. Hold its full charge while flushing when single-row flush headroom
+        // still fits; otherwise process it in bounded slices.
+        let headroom = sort_single_row_flush_headroom(schema, &batch);
+        if self
+            .reservation
+            .try_grow(bytes.saturating_add(headroom))
+            .is_ok()
+        {
+            self.reservation.shrink(headroom);
+        }
+        let result = flush_run_or_split(
+            schema,
+            keys,
+            std::slice::from_ref(&batch),
+            &mut self.spilled_runs,
+            ctx,
+        );
+        drop(batch);
+        self.reservation.release_all();
+        result
     }
 }
 
@@ -1019,6 +1120,7 @@ impl SortShared {
         mut local: SortLocal,
         schema: &SchemaRef,
         keys: &SortRunKeys<'_>,
+        spill_gate: &RwLock<()>,
         ctx: &ExecContext<'_>,
     ) -> Result<()> {
         self.spilled_runs.extend(local.spilled_runs);
@@ -1033,7 +1135,23 @@ impl SortShared {
             || sort_workspace_exceeds_headroom(ctx, combined_bytes)
             || ctx.memory_manager().should_spill()
         {
-            flush_run_or_split(schema, keys, &local.batches, &mut self.spilled_runs, ctx)?;
+            let _flush = spill_gate.write().unwrap();
+            if !self.staged.is_empty() && self.staged_bytes() >= local.reservation.reserved() {
+                self.flush(schema, keys, ctx)?;
+            }
+            let result = flush_owned_runs_or_split(
+                schema,
+                keys,
+                local.batches,
+                &mut local.reservation,
+                &mut self.spilled_runs,
+                ctx,
+            );
+            local.reservation.release_all();
+            result?;
+            if !self.staged.is_empty() {
+                self.flush(schema, keys, ctx)?;
+            }
             return Ok(());
         }
 
@@ -1073,10 +1191,20 @@ impl SortShared {
         ctx: &ExecContext<'_>,
     ) -> Result<()> {
         let staged = std::mem::take(&mut self.staged);
-        flush_run_or_split(schema, keys, &staged, &mut self.spilled_runs, ctx)?;
-        drop(staged);
-        self.reservation.take();
-        Ok(())
+        let mut reservation = self
+            .reservation
+            .take()
+            .unwrap_or_else(|| ctx.reserve_memory("sort_shared"));
+        let result = flush_owned_runs_or_split(
+            schema,
+            keys,
+            staged,
+            &mut reservation,
+            &mut self.spilled_runs,
+            ctx,
+        );
+        drop(reservation);
+        result
     }
 }
 
@@ -1086,6 +1214,7 @@ pub struct SortSink {
     schema: SchemaRef,
     order_by: Vec<SortKeySpec>,
     order_families: Mutex<SpillKeyFamilies>,
+    spill_gate: RwLock<()>,
     shared: Mutex<SortShared>,
     output: Arc<SpoolBuffer>,
 }
@@ -1096,6 +1225,7 @@ impl SortSink {
             schema,
             order_families: Mutex::new(SpillKeyFamilies::new(order_by.len())),
             order_by,
+            spill_gate: RwLock::new(()),
             shared: Mutex::new(SortShared::new()),
             output,
         }
@@ -1128,7 +1258,7 @@ impl PipelineSink for SortSink {
         }
         if !batch.is_empty() {
             checked_row_count_u32(batch.num_rows(), "sort")?;
-            local.consume(batch, &self.schema, &self.keys(), ctx)?;
+            local.consume(batch, &self.schema, &self.keys(), &self.spill_gate, ctx)?;
         }
         Ok(true)
     }
@@ -1139,7 +1269,7 @@ impl PipelineSink for SortSink {
             shared.clear();
             return Err(Error::Cancelled);
         }
-        shared.combine(local, &self.schema, &self.keys(), ctx)
+        shared.combine(local, &self.schema, &self.keys(), &self.spill_gate, ctx)
     }
 
     fn finalize(&self, ctx: &ExecContext<'_>) -> Result<()> {
@@ -1341,16 +1471,25 @@ impl TopKLocal {
         &mut self,
         schema: &SchemaRef,
         keys: &SortRunKeys<'_>,
+        spill_gate: &RwLock<()>,
         ctx: &ExecContext<'_>,
     ) -> Result<()> {
+        let _flush = spill_gate.write().unwrap();
         // Previously discarded rows already had at least K better rows. Dead rows
         // still present in retained batches can safely re-enter the external sort.
         self.heap = BinaryHeap::new();
         let staged = std::mem::take(&mut self.sort.batches);
         self.sort.reservation.resize(batch_bytes(&staged))?;
-        flush_run_or_split(schema, keys, &staged, &mut self.sort.spilled_runs, ctx)?;
-        drop(staged);
+        let result = flush_owned_runs_or_split(
+            schema,
+            keys,
+            staged,
+            &mut self.sort.reservation,
+            &mut self.sort.spilled_runs,
+            ctx,
+        );
         self.sort.reservation.release_all();
+        result?;
         self.retained_rows = 0;
         self.full_sort = true;
         Ok(())
@@ -1425,6 +1564,7 @@ pub struct TopKSink {
     offset: usize,
     heap_cap: usize,
     order_families: Mutex<SpillKeyFamilies>,
+    spill_gate: RwLock<()>,
     shared: Mutex<SortShared>,
     output: Arc<SpoolBuffer>,
 }
@@ -1449,6 +1589,7 @@ impl TopKSink {
             limit,
             offset,
             heap_cap,
+            spill_gate: RwLock::new(()),
             shared: Mutex::new(SortShared::new()),
             output,
         }
@@ -1493,10 +1634,13 @@ impl PipelineSink for TopKSink {
         let n_u32 = checked_row_count_u32(n, "top-k consume")?;
 
         if local.full_sort {
-            local.sort.consume(batch, &self.schema, &self.keys(), ctx)?;
+            local
+                .sort
+                .consume(batch, &self.schema, &self.keys(), &self.spill_gate, ctx)?;
             return Ok(true);
         }
 
+        let stage = self.spill_gate.read().unwrap();
         let batch_idx = u32::try_from(local.sort.batches.len()).map_err(|_| {
             Error::SqlExec("top-k consume: staged batch count exceeds u32::MAX".into())
         })?;
@@ -1510,8 +1654,11 @@ impl PipelineSink for TopKSink {
             Ok(keys) => keys,
             Err(Error::MemoryLimitExceeded { .. }) => {
                 drop(key_memory);
-                local.switch_to_spilled_mode(&self.schema, &self.keys(), ctx)?;
-                local.sort.consume(batch, &self.schema, &self.keys(), ctx)?;
+                drop(stage);
+                local.switch_to_spilled_mode(&self.schema, &self.keys(), &self.spill_gate, ctx)?;
+                local
+                    .sort
+                    .consume(batch, &self.schema, &self.keys(), &self.spill_gate, ctx)?;
                 return Ok(true);
             }
             Err(error) => return Err(error),
@@ -1536,8 +1683,11 @@ impl PipelineSink for TopKSink {
             Err(Error::MemoryLimitExceeded { .. }) => {
                 drop(row_keys);
                 drop(key_memory);
-                local.switch_to_spilled_mode(&self.schema, &self.keys(), ctx)?;
-                local.sort.consume(batch, &self.schema, &self.keys(), ctx)?;
+                drop(stage);
+                local.switch_to_spilled_mode(&self.schema, &self.keys(), &self.spill_gate, ctx)?;
+                local
+                    .sort
+                    .consume(batch, &self.schema, &self.keys(), &self.spill_gate, ctx)?;
                 return Ok(true);
             }
             Err(error) => return Err(error),
@@ -1574,19 +1724,26 @@ impl PipelineSink for TopKSink {
         let est = local.estimated_bytes();
         local.sort.reservation.resize(est)?;
         let compact_threshold = self.heap_cap.saturating_mul(4).max(4096);
-        if local.retained_rows > compact_threshold
+        let needs_spill = if local.retained_rows > compact_threshold
             || pressure == MemoryPressure::ShouldSpill
             || sort_workspace_exceeds_headroom(ctx, est)
         {
             match local.compact(&self.schema, ctx) {
                 Ok(())
                     if !ctx.memory_manager().should_spill()
-                        && !sort_workspace_exceeds_headroom(ctx, local.estimated_bytes()) => {}
-                Ok(()) | Err(Error::MemoryLimitExceeded { .. }) => {
-                    local.switch_to_spilled_mode(&self.schema, &self.keys(), ctx)?;
+                        && !sort_workspace_exceeds_headroom(ctx, local.estimated_bytes()) =>
+                {
+                    false
                 }
+                Ok(()) | Err(Error::MemoryLimitExceeded { .. }) => true,
                 Err(error) => return Err(error),
             }
+        } else {
+            false
+        };
+        drop(stage);
+        if needs_spill {
+            local.switch_to_spilled_mode(&self.schema, &self.keys(), &self.spill_gate, ctx)?;
         }
 
         Ok(true)
@@ -1600,7 +1757,7 @@ impl PipelineSink for TopKSink {
         match local.gather_survivors(&self.schema, ctx) {
             Ok(()) => {}
             Err(Error::MemoryLimitExceeded { .. }) => {
-                local.switch_to_spilled_mode(&self.schema, &self.keys(), ctx)?;
+                local.switch_to_spilled_mode(&self.schema, &self.keys(), &self.spill_gate, ctx)?;
             }
             Err(error) => return Err(error),
         }
@@ -1609,7 +1766,13 @@ impl PipelineSink for TopKSink {
             shared.clear();
             return Err(Error::Cancelled);
         }
-        shared.combine(local.sort, &self.schema, &self.keys(), ctx)
+        shared.combine(
+            local.sort,
+            &self.schema,
+            &self.keys(),
+            &self.spill_gate,
+            ctx,
+        )
     }
 
     fn finalize(&self, ctx: &ExecContext<'_>) -> Result<()> {
@@ -3586,5 +3749,157 @@ mod tests {
         assert!(ctx.memory_manager().used_bytes() >= retained_bytes + key_bytes);
         drop(local);
         assert_eq!(ctx.memory_manager().used_bytes(), 0);
+    }
+
+    #[test]
+    fn sort_parallel_workers_flush_large_batches_under_tight_budget() {
+        let schema = arrow_schema_from_types(&[
+            ("id", DataType::Int64, false),
+            ("pad", DataType::VarChar, false),
+        ]);
+        let pad = "P".repeat(3_000);
+        let batch_rows = 64usize;
+        let num_batches = 12usize;
+        let total_rows = batch_rows * num_batches;
+        let mut batches = Vec::with_capacity(num_batches);
+        for b in 0..num_batches {
+            let mut rows = Vec::with_capacity(batch_rows);
+            for i in 0..batch_rows {
+                let idx = b * batch_rows + i;
+                let id = ((idx * 37) % total_rows) as i64;
+                rows.push(vec![
+                    Value::Int64(id),
+                    Value::VarChar(format!("{id:04}_{pad}")),
+                ]);
+            }
+            batches.push(ExecBatch::new(
+                rows_to_record_batch(&schema, &rows).unwrap(),
+            ));
+        }
+        // Each batch is ~194 KiB (~76% of the 256 KiB cap), forcing concurrent worker spills.
+        assert!(exec_batch_memory_bytes(&batches[0]) > 180 * 1024);
+
+        let config = ExecutionConfig {
+            memory_limit_bytes: 256 * 1024,
+            spill_trigger_ratio: 0.75,
+            worker_threads: 4,
+            target_batch_size: batch_rows,
+            ..ExecutionConfig::default()
+        };
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let ctx = ExecContext::for_test(&[], &config, &stats, &cancelled);
+        let out = Arc::new(SpoolBuffer::new());
+        let pipeline = Pipeline::new(
+            "parallel_tight_sort",
+            crate::exec::pipeline::BoxedSource::new(SpoolSource::from_batches(batches)),
+            vec![],
+            crate::exec::pipeline::BoxedSink::new(SortSink::new(
+                Arc::clone(&schema),
+                vec![SortKeySpec {
+                    expr: VecExpr::Column {
+                        index: 0,
+                        name: "id".into(),
+                        data_type: DataType::Int64,
+                    },
+                    asc: true,
+                    nulls_first: false,
+                }],
+                Arc::clone(&out),
+            )),
+        );
+        assert!(pipeline.effective_workers(&ctx) >= 2);
+        execute_pipeline(&pipeline, &ctx).unwrap();
+
+        let source = SpoolSource::new_ordered(Arc::clone(&out));
+        let mut src_local = source.init_local(&ctx).unwrap();
+        let mut ids = Vec::with_capacity(total_rows);
+        while let Some(batch) = source.next_batch(&mut src_local, &ctx).unwrap() {
+            let col = batch
+                .batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<arrow_array::Int64Array>()
+                .unwrap();
+            ids.extend(col.values().iter().copied());
+        }
+        drop(src_local);
+        drop(source);
+        drop(out);
+        drop(pipeline);
+
+        assert_eq!(ids, (0..total_rows as i64).collect::<Vec<_>>());
+        assert!(ctx.memory_manager().peak_bytes() <= config.memory_limit_bytes);
+        assert_eq!(ctx.memory_manager().used_bytes(), 0);
+        assert_eq!(ctx.spill_manager().active_file_count(), 0);
+    }
+
+    #[test]
+    fn sort_flush_retires_split_batches_before_flushing_remainder() {
+        let schema = arrow_schema_from_types(&[
+            ("id", DataType::Int64, false),
+            ("pad", DataType::VarChar, false),
+        ]);
+        let pad = "Q".repeat(2_000);
+        let make_batch = |base: i64, rows: usize| {
+            let data: Vec<_> = (0..rows)
+                .map(|i| {
+                    let id = base + (rows - 1 - i) as i64;
+                    vec![Value::Int64(id), Value::VarChar(format!("{id:04}_{pad}"))]
+                })
+                .collect();
+            ExecBatch::new(rows_to_record_batch(&schema, &data).unwrap())
+        };
+
+        let config = ExecutionConfig {
+            memory_limit_bytes: 256 * 1024,
+            spill_trigger_ratio: 0.75,
+            worker_threads: 1,
+            target_batch_size: 32,
+            ..ExecutionConfig::default()
+        };
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let ctx = ExecContext::for_test(&[], &config, &stats, &cancelled);
+        let order_by = vec![SortKeySpec {
+            expr: VecExpr::Column {
+                index: 0,
+                name: "id".into(),
+                data_type: DataType::Int64,
+            },
+            asc: true,
+            nulls_first: false,
+        }];
+        let families = Mutex::new(SpillKeyFamilies::new(1));
+        let keys = SortRunKeys {
+            partition_by: &[],
+            order_by: &order_by,
+            order_families: &families,
+        };
+
+        let batches: Vec<_> = (0..4).map(|i| make_batch(i * 16, 16)).collect();
+        let staged_bytes = batch_bytes(&batches);
+        let mut reservation = ctx.reserve_memory("test_staged");
+        reservation.try_grow(staged_bytes).unwrap();
+        // Leave enough room to flush a single batch, but not enough to concatenate two.
+        let one_batch = exec_batch_memory_bytes(&batches[0]);
+        let mut competing = ctx.reserve_memory("test_competing");
+        let leave = one_batch.saturating_add(16 * 1024);
+        let hold = ctx.memory_manager().available_bytes().saturating_sub(leave);
+        competing.try_grow(hold).unwrap();
+
+        let mut runs = Vec::new();
+        flush_owned_runs_or_split(&schema, &keys, batches, &mut reservation, &mut runs, &ctx)
+            .unwrap();
+        assert_eq!(reservation.reserved(), 0);
+        assert!(runs.len() >= 2);
+        let total_rows: u64 = runs.iter().map(|r| r.row_count()).sum();
+        assert_eq!(total_rows, 64);
+
+        drop(runs);
+        drop(competing);
+        drop(reservation);
+        assert_eq!(ctx.memory_manager().used_bytes(), 0);
+        assert_eq!(ctx.spill_manager().active_file_count(), 0);
     }
 }
