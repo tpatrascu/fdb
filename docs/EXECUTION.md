@@ -535,12 +535,12 @@ Both sinks sort using order-preserving byte keys (`encode_columnar_sort_key`, re
 
 | Streamable over oversized spilled partition | Strategy |
 | :--- | :--- |
-| `ROW_NUMBER()`, `RANK()`, `DENSE_RANK()` | 1-pass streaming (peer-key comparison across block boundaries) |
+| `ROW_NUMBER()`, `RANK()`, `DENSE_RANK()` | 1-pass streaming with peer comparisons across blocks. Without `ORDER BY`, the partition is one peer group. |
 | `COUNT(*)`, `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `FIRST_VALUE`, `LAST_VALUE` with `UNBOUNDED PRECEDING .. UNBOUNDED FOLLOWING` (or `RANGE .. CURRENT ROW` with no `ORDER BY`) | 2-pass streaming (`needs_prepass()` reduces the whole partition on pass 1, broadcasts constant on pass 2) |
 | Same aggregates / `FIRST_VALUE` / `LAST_VALUE` with `ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW` | 1-pass per-row streaming (`PrefixRows`) |
-| Same aggregates / `FIRST_VALUE` / `LAST_VALUE` with `RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW` (with `ORDER BY`) | 1-pass peer-group-buffered streaming (`PrefixRange`, buffering only equal-`ORDER BY` peers) |
-| `LAG(expr[, const_offset <= 4096[, literal_or_param_default]])` | 1-pass streaming with a bounded `VecDeque` ring buffer |
-| `LEAD(...)`, `LAG` with offset `> 4096` or non-constant offset/default, sliding frames (`N PRECEDING .. M FOLLOWING`) | Not streamable: returns `Error::MemoryLimitExceeded` if the single partition exceeds memory |
+| Same aggregates / `FIRST_VALUE` / `LAST_VALUE` with `RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW` (with `ORDER BY`) | Compare peers across block boundaries and reduce each peer group before emitting its results. `FIRST_VALUE` uses the partition's first row. |
+| `LAG` and `LEAD`, including row-dependent offsets and defaults | Read the selected rows through a retained spill-block cache. Evaluate the default on rows that need it. A NULL offset yields NULL. |
+| Bounded `ROWS` frames such as `BETWEEN N PRECEDING AND M FOLLOWING` | Retain active aggregate inputs under a memory reservation and release them as the frame advances. `FIRST_VALUE` and `LAST_VALUE` read only the selected endpoint. |
 
 ### `CteSpoolSink`, `SpoolBuffer`, and Recursive CTE Status ([spool.rs](../src/exec/pipeline/spool.rs))
 

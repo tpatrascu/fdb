@@ -16,7 +16,7 @@ use crate::exec::spill::manager::SpillManager;
 use crate::exec::spill::memory::{MemoryReservation, exec_batch_memory_bytes};
 use crate::exec::spill::run_file::{
     RunFileReader, RunFileWriter, RunWriteOptions, hash_bytes_seeded, spill_gather_row_bytes,
-    splitmix64,
+    spill_schema_bytes, spill_write_row_headroom, splitmix64,
 };
 
 /// Deterministic seeded hash function mapping canonical key bytes to a partition in `0..P`.
@@ -65,6 +65,7 @@ impl PartitionHasher {
 struct PartitionBuf {
     batches: Vec<ExecBatch>,
     staged_bytes: usize,
+    write_headroom: usize,
     writer: Option<RunFileWriter>,
 }
 
@@ -73,6 +74,7 @@ impl PartitionBuf {
         Self {
             batches: Vec::new(),
             staged_bytes: 0,
+            write_headroom: 0,
             writer: None,
         }
     }
@@ -86,6 +88,7 @@ pub struct RadixPartitionWriter {
     query_id: u64,
     spill: Arc<SpillManager>,
     reservation: MemoryReservation,
+    write_memory: MemoryReservation,
     /// Per-partition staging flush threshold before writing a block to disk.
     part_flush_bytes: usize,
     /// Soft cap on total staged bytes across all partitions inside this writer.
@@ -107,6 +110,7 @@ impl RadixPartitionWriter {
         let total_stage_cap = budget_bytes.min(reservation.limit_bytes() / 4).max(1);
         let part_flush_bytes = (total_stage_cap / num_partitions).clamp(1, 128 * 1024);
         let partitions = (0..num_partitions).map(|_| PartitionBuf::new()).collect();
+        let write_memory = reservation.sibling("radix_write_workspace");
         Self {
             schema,
             has_weights,
@@ -114,6 +118,7 @@ impl RadixPartitionWriter {
             query_id,
             spill,
             reservation,
+            write_memory,
             part_flush_bytes,
             total_stage_cap,
             partitions,
@@ -190,8 +195,18 @@ impl RadixPartitionWriter {
                     buckets[pid as usize].push(idx);
                 }
             }
+            let bucket_bytes = buckets.iter().fold(
+                buckets.capacity().saturating_mul(size_of::<Vec<u32>>()),
+                |bytes, indices| {
+                    bytes.saturating_add(indices.capacity().saturating_mul(size_of::<u32>()))
+                },
+            );
+            routing.resize(bucket_bytes)?;
             for (p, indices) in buckets.into_iter().enumerate() {
                 self.gather_partition(batch, p, &indices, stats)?;
+                let bytes = indices.capacity().saturating_mul(size_of::<u32>());
+                drop(indices);
+                routing.shrink(bytes);
             }
             offset += rows;
         }
@@ -218,15 +233,39 @@ impl RadixPartitionWriter {
                 bytes = bytes.saturating_add(width);
                 len += 1;
             }
-            loop {
-                match gathered.try_grow(bytes) {
-                    Ok(_) => break,
-                    Err(error) => {
+            let write_headroom = loop {
+                let row_bound = indices[..len]
+                    .iter()
+                    .map(|&row| {
+                        spill_gather_row_bytes(&batch.batch, row as usize).saturating_add(8)
+                    })
+                    .max()
+                    .unwrap_or_default();
+                let write_headroom = self.write_headroom(p, batch.num_columns(), row_bound);
+                let additional = write_headroom.saturating_sub(self.write_memory.reserved());
+                // Staging can immediately flush at the spill trigger. Ensure adding
+                // a copy still lets the writer encode at least one indivisible row.
+                match gathered.try_grow(bytes.saturating_add(additional)) {
+                    Ok(_) => break Some((write_headroom, additional)),
+                    Err(Error::MemoryLimitExceeded { .. }) => {
                         if self.flush_largest_partition(stats)? {
                             continue;
                         }
                         if len == 1 {
-                            return Err(error);
+                            self.ensure_writer(p, stats)?;
+                            let result = self.partitions[p]
+                                .writer
+                                .as_mut()
+                                .unwrap()
+                                .append_borrowed_row(
+                                    batch,
+                                    indices[0] as usize,
+                                    stats,
+                                    &mut self.write_memory,
+                                );
+                            self.trim_write_memory();
+                            result?;
+                            break None;
                         }
                         let keep = len.div_ceil(2);
                         for &idx in &indices[keep..len] {
@@ -235,14 +274,19 @@ impl RadixPartitionWriter {
                         }
                         len = keep;
                     }
+                    Err(error) => return Err(error),
                 }
+            };
+            if let Some((write_headroom, additional)) = write_headroom {
+                let idx_arr = UInt32Array::from(indices[..len].to_vec());
+                let sub = self.normalize_partition_batch(batch.take(&idx_arr)?.compact_views()?)?;
+                drop(idx_arr);
+                gathered.resize(exec_batch_memory_bytes(&sub).saturating_add(additional))?;
+                self.write_memory
+                    .absorb(&mut gathered.split_off(additional));
+                self.reservation.absorb(&mut gathered);
+                self.stage_partition_batch(p, sub, write_headroom, stats)?;
             }
-            let idx_arr = UInt32Array::from(indices[..len].to_vec());
-            let sub = self.normalize_partition_batch(batch.take(&idx_arr)?.compact_views()?)?;
-            drop(idx_arr);
-            gathered.resize(exec_batch_memory_bytes(&sub))?;
-            self.reservation.absorb(&mut gathered);
-            self.stage_partition_batch(p, sub, stats)?;
             indices = &indices[len..];
         }
         Ok(())
@@ -263,12 +307,27 @@ impl RadixPartitionWriter {
         }
         let batch = self.normalize_partition_batch(batch)?;
         let bytes = exec_batch_memory_bytes(&batch);
-        while let Err(error) = self.reservation.try_grow(bytes) {
-            if !self.flush_largest_partition(stats)? {
-                return Err(error);
+        let row_bound = (0..batch.num_rows())
+            .map(|row| spill_gather_row_bytes(&batch.batch, row).saturating_add(8))
+            .max()
+            .unwrap_or_default();
+        let write_headroom = self.write_headroom(p, batch.num_columns(), row_bound);
+        loop {
+            let additional = write_headroom.saturating_sub(self.write_memory.reserved());
+            match self.reservation.try_grow(bytes.saturating_add(additional)) {
+                Ok(_) => {
+                    self.write_memory
+                        .absorb(&mut self.reservation.split_off(additional));
+                    break;
+                }
+                Err(error) => {
+                    if !self.flush_largest_partition(stats)? {
+                        return Err(error);
+                    }
+                }
             }
         }
-        self.stage_partition_batch(p, batch, stats)
+        self.stage_partition_batch(p, batch, write_headroom, stats)
     }
 
     fn normalize_partition_batch(&self, mut batch: ExecBatch) -> Result<ExecBatch> {
@@ -289,12 +348,14 @@ impl RadixPartitionWriter {
         &mut self,
         p: usize,
         batch: ExecBatch,
+        write_headroom: usize,
         stats: &AtomicExecutionStats,
     ) -> Result<()> {
         let bytes = exec_batch_memory_bytes(&batch);
         let part = &mut self.partitions[p];
         part.batches.push(batch);
         part.staged_bytes = part.staged_bytes.saturating_add(bytes);
+        part.write_headroom = part.write_headroom.max(write_headroom);
 
         if part.staged_bytes >= self.part_flush_bytes {
             self.flush_partition(p, stats)?;
@@ -311,17 +372,27 @@ impl RadixPartitionWriter {
     fn ensure_writer(&mut self, p: usize, stats: &AtomicExecutionStats) -> Result<()> {
         if self.partitions[p].writer.is_none() {
             let opts = RunWriteOptions::unsorted(self.has_weights);
-            let w = RunFileWriter::create_budgeted_spill(
+            let w = RunFileWriter::create_budgeted_spill_with_workspace(
                 &self.spill,
                 self.query_id,
                 Arc::clone(&self.schema),
                 opts,
                 stats,
                 self.reservation.sibling("radix_run_index"),
+                &mut self.write_memory,
             )?;
             self.partitions[p].writer = Some(w);
         }
         Ok(())
+    }
+
+    fn write_headroom(&self, p: usize, columns: usize, row_bound: usize) -> usize {
+        let write = spill_write_row_headroom(columns, row_bound);
+        if self.partitions[p].writer.is_none() {
+            write.max(spill_schema_bytes(&self.schema))
+        } else {
+            write
+        }
     }
 
     fn flush_partition(&mut self, p: usize, stats: &AtomicExecutionStats) -> Result<bool> {
@@ -329,31 +400,59 @@ impl RadixPartitionWriter {
             return Ok(false);
         }
         self.ensure_writer(p, stats)?;
+        let write_headroom = self.write_memory.reserved();
         let batches = std::mem::take(&mut self.partitions[p].batches);
         let mut held = std::mem::take(&mut self.partitions[p].staged_bytes);
+        self.partitions[p].write_headroom = 0;
         let writer = self.partitions[p].writer.as_mut().unwrap();
         let mut concat_res = self.reservation.sibling("radix_concat");
-        let result = (|| {
+        let result: Result<()> = (|| {
             if batches.len() > 1 && concat_res.try_grow(held.saturating_mul(2)).is_ok() {
                 let merged = ExecBatch::concat(&self.schema, &batches)?;
                 drop(batches);
                 self.reservation.shrink(std::mem::take(&mut held));
                 concat_res.resize(exec_batch_memory_bytes(&merged))?;
-                writer.append_bounded(&merged, None, stats)
+                writer.append_bounded_with_workspace(&merged, stats, &mut self.write_memory)?;
+                drop(merged);
+                let bytes = concat_res.reserved();
+                retire_write_input(
+                    &mut concat_res,
+                    &mut self.write_memory,
+                    write_headroom,
+                    bytes,
+                );
+                Ok(())
             } else {
                 for batch in batches {
-                    writer.append_bounded(&batch, None, stats)?;
+                    writer.append_bounded_with_workspace(&batch, stats, &mut self.write_memory)?;
                     let bytes = exec_batch_memory_bytes(&batch);
                     drop(batch);
-                    self.reservation.shrink(bytes);
+                    retire_write_input(
+                        &mut self.reservation,
+                        &mut self.write_memory,
+                        write_headroom,
+                        bytes,
+                    );
                     held -= bytes;
                 }
                 Ok(())
             }
         })();
         self.reservation.shrink(held);
+        self.trim_write_memory();
         result?;
         Ok(true)
+    }
+
+    fn trim_write_memory(&mut self) {
+        let needed = self
+            .partitions
+            .iter()
+            .map(|partition| partition.write_headroom)
+            .max()
+            .unwrap_or_default();
+        self.write_memory
+            .shrink(self.write_memory.reserved().saturating_sub(needed));
     }
 
     fn flush_largest_partition(&mut self, stats: &AtomicExecutionStats) -> Result<bool> {
@@ -398,13 +497,140 @@ impl RadixPartitionWriter {
     }
 }
 
+fn retire_write_input(
+    input: &mut MemoryReservation,
+    workspace: &mut MemoryReservation,
+    target: usize,
+    bytes: usize,
+) {
+    let refill = bytes.min(target.saturating_sub(workspace.reserved()));
+    workspace.absorb(&mut input.split_off(refill));
+    input.shrink(bytes - refill);
+}
+
 #[cfg(test)]
 mod tests {
-    use arrow_array::{Int64Array, RecordBatch};
+    use arrow_array::{Int64Array, RecordBatch, StringViewArray};
     use arrow_schema::{DataType as ArrowDataType, Field, Schema};
 
     use super::*;
     use crate::exec::spill::memory::MemoryManager;
+
+    #[test]
+    fn radix_writes_borrowed_rows_when_gather_does_not_fit() {
+        let spill = Arc::new(SpillManager::ephemeral());
+        let memory = Arc::new(MemoryManager::new(64 * 1024, 0.75));
+        let stats = AtomicExecutionStats::default();
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "k",
+            ArrowDataType::Utf8View,
+            false,
+        )]));
+        let values = ["a".repeat(1024), "b".repeat(1024), "c".repeat(1024)];
+        let batch = ExecBatch::with_weights(
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(StringViewArray::from(
+                    values.iter().map(String::as_str).collect::<Vec<_>>(),
+                ))],
+            )
+            .unwrap(),
+            Int64Array::from(vec![-3, 5, 7]),
+        )
+        .unwrap();
+        let mut input_memory = memory.reserve("test_input", None);
+        input_memory
+            .try_grow(exec_batch_memory_bytes(&batch))
+            .unwrap();
+        let mut competing = memory.reserve("test_competing", None);
+        competing.try_grow(memory.available_bytes() - 1700).unwrap();
+        let mut gather = memory.reserve("test_gather", None);
+        let one_row_gather = 2 * 384 + spill_gather_row_bytes(&batch.batch, 0) + 8;
+        assert!(matches!(
+            gather.try_grow(one_row_gather),
+            Err(Error::MemoryLimitExceeded { .. })
+        ));
+        let mut writer = RadixPartitionWriter::new(
+            schema,
+            true,
+            2,
+            1,
+            Arc::clone(&spill),
+            memory.reserve("test_partition", None),
+            16 * 1024,
+        );
+        writer
+            .write_batch_by_partitions(&batch, &[0, u16::MAX, 0], &stats)
+            .unwrap();
+        drop(batch);
+        drop(input_memory);
+        drop(competing);
+        let readers = writer.finish(&stats).unwrap();
+        assert!(readers[1].is_none());
+        let reader = readers[0].as_ref().unwrap();
+        assert_eq!(reader.block_count(), 2);
+        for (index, (row, weight)) in [(0, -3), (2, 7)].into_iter().enumerate() {
+            let batch = reader
+                .read_batch_retained(index, memory.reserve("test_read", None))
+                .unwrap();
+            let column = batch
+                .batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<StringViewArray>()
+                .unwrap();
+            assert_eq!(column.value(0), values[row]);
+            assert_eq!(batch.weights_slice(), Some([weight].as_slice()));
+        }
+        drop(readers);
+        assert_eq!(memory.used_bytes(), 0);
+        assert_eq!(spill.active_file_count(), 0);
+    }
+
+    #[test]
+    fn radix_flush_uses_workspace_held_before_competing_admission() {
+        let spill = Arc::new(SpillManager::ephemeral());
+        let memory = Arc::new(MemoryManager::new(64 * 1024, 0.75));
+        let stats = AtomicExecutionStats::default();
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "k",
+            ArrowDataType::Int64,
+            false,
+        )]));
+        let batch = ExecBatch::new(
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(Int64Array::from(vec![7]))],
+            )
+            .unwrap(),
+        );
+        let mut writer = RadixPartitionWriter::new(
+            schema,
+            false,
+            2,
+            1,
+            Arc::clone(&spill),
+            memory.reserve("test_partition", None),
+            16 * 1024,
+        );
+        writer
+            .write_batch_by_partitions(&batch, &[0], &stats)
+            .unwrap();
+        assert_eq!(writer.partitions[0].batches.len(), 1);
+        let mut competing = memory.reserve("test_competing", None);
+        competing.try_grow(memory.available_bytes()).unwrap();
+        let readers = writer.finish(&stats).unwrap();
+        drop(competing);
+        let reader = readers[0].as_ref().unwrap();
+        let result = reader
+            .read_batch_retained(0, memory.reserve("test_read", None))
+            .unwrap();
+        assert_eq!(result.batch.column(0), batch.batch.column(0));
+        drop(result);
+        drop(readers);
+        assert_eq!(memory.used_bytes(), 0);
+        assert_eq!(spill.active_file_count(), 0);
+    }
 
     #[test]
     fn radix_flush_combines_inputs_with_stricter_nullability() {

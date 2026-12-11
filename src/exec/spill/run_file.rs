@@ -483,6 +483,7 @@ pub struct RunFileWriter {
     index: Vec<BlockIndexEntry>,
     bloom: Option<BlockedBloomFilter>,
     reservation: Option<MemoryReservation>,
+    workspace: Option<MemoryReservation>,
 }
 
 impl RunFileWriter {
@@ -494,7 +495,7 @@ impl RunFileWriter {
         options: RunWriteOptions,
         stats: &AtomicExecutionStats,
     ) -> Result<Self> {
-        Self::create_managed(spill_mgr, query_id, schema, options, stats, None)
+        Self::create_managed(spill_mgr, query_id, schema, options, stats, None, None)
     }
 
     pub(crate) fn create_budgeted_spill(
@@ -512,6 +513,21 @@ impl RunFileWriter {
             options,
             stats,
             Some(reservation),
+            None,
+        )
+    }
+
+    pub(crate) fn create_budgeted_spill_with_workspace(
+        spill_mgr: &Arc<SpillManager>,
+        query_id: u64,
+        schema: SchemaRef,
+        options: RunWriteOptions,
+        stats: &AtomicExecutionStats,
+        reservation: MemoryReservation,
+        workspace: &mut MemoryReservation,
+    ) -> Result<Self> {
+        Self::create_managed(
+            spill_mgr, query_id, schema, options, stats, Some(reservation), Some(workspace),
         )
     }
 
@@ -522,6 +538,7 @@ impl RunFileWriter {
         options: RunWriteOptions,
         stats: &AtomicExecutionStats,
         reservation: Option<MemoryReservation>,
+        workspace: Option<&mut MemoryReservation>,
     ) -> Result<Self> {
         let (spill_file, file) = spill_mgr.create_spill_file(query_id, stats)?;
         let path = spill_file.path().to_path_buf();
@@ -534,6 +551,7 @@ impl RunFileWriter {
             options,
             Some(stats),
             reservation,
+            workspace,
         )
     }
 
@@ -556,7 +574,7 @@ impl RunFileWriter {
         // A newly sealed run must support positional reads. Check that the handle can read
         // before writing anything, without changing its position.
         file.read_at(&mut [0u8; 1], 0)?;
-        Self::new_inner(None, None, path, file, schema, options, None, None)
+        Self::new_inner(None, None, path, file, schema, options, None, None, None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -569,25 +587,32 @@ impl RunFileWriter {
         options: RunWriteOptions,
         stats: Option<&AtomicExecutionStats>,
         mut reservation: Option<MemoryReservation>,
+        mut workspace: Option<&mut MemoryReservation>,
     ) -> Result<Self> {
-        let schema_bytes = schema.fields().iter().fold(
-            8usize.saturating_add(options.sort_dirs.len()),
-            |len, field| len.saturating_add(6).saturating_add(field.name().len()),
-        );
+        let schema_bytes = spill_schema_bytes(&schema).saturating_add(options.sort_dirs.len());
         let schema_len = u32::try_from(schema_bytes).map_err(|_| {
             Error::Unsupported("run file schema descriptor exceeds u32::MAX".into())
         })?;
-        let mut schema_scratch = reservation.as_ref().map(|r| r.sibling("spill_schema"));
-        if let Some(res) = schema_scratch.as_mut() {
-            res.try_grow(schema_bytes)?;
+        let mut schema_scratch = if let Some(workspace) = workspace.as_deref_mut() {
+            workspace.try_grow(schema_bytes.saturating_sub(workspace.reserved()))?;
+            Some(workspace.split_off(schema_bytes))
+        } else if let Some(reservation) = &reservation {
+            let mut scratch = reservation.sibling("spill_schema");
+            scratch.try_grow(schema_bytes)?;
+            Some(scratch)
+        } else {
+            None
+        };
+        let write_offset = (|| -> Result<u64> {
+            let schema_desc = encode_schema_descriptor(&schema, &options.sort_dirs, schema_bytes)?;
+            file.write_all(&[0u8; RUN_HEADER_LEN])?;
+            file.write_all(&schema_desc)?;
+            Ok((RUN_HEADER_LEN + schema_desc.len()) as u64)
+        })();
+        if let (Some(workspace), Some(schema_scratch)) = (workspace, schema_scratch.as_mut()) {
+            workspace.absorb(schema_scratch);
         }
-        let schema_desc = encode_schema_descriptor(&schema, &options.sort_dirs, schema_bytes)?;
-        let placeholder_header = [0u8; RUN_HEADER_LEN];
-        file.write_all(&placeholder_header)?;
-        file.write_all(&schema_desc)?;
-        let write_offset = (RUN_HEADER_LEN + schema_desc.len()) as u64;
-        drop(schema_desc);
-        drop(schema_scratch);
+        let write_offset = write_offset?;
         if let (Some(mgr), Some(st)) = (&spill_mgr, stats) {
             mgr.record_bytes_spilled(write_offset, st);
         }
@@ -621,6 +646,7 @@ impl RunFileWriter {
             index: Vec::new(),
             bloom,
             reservation,
+            workspace: None,
         })
     }
 
@@ -653,6 +679,52 @@ impl RunFileWriter {
         })
     }
 
+    pub(crate) fn append_bounded_with_workspace(
+        &mut self,
+        batch: &ExecBatch,
+        stats: &AtomicExecutionStats,
+        workspace: &mut MemoryReservation,
+    ) -> Result<()> {
+        self.with_workspace(workspace, |writer| {
+            writer.append_bounded(batch, None, stats)
+        })
+    }
+
+    fn with_workspace<T>(
+        &mut self,
+        workspace: &mut MemoryReservation,
+        write: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        debug_assert!(self.workspace.is_none());
+        self.workspace = Some(workspace.split_off(workspace.reserved()));
+        let result = write(self);
+        workspace.absorb(&mut self.workspace.take().unwrap());
+        result
+    }
+
+    fn reserve_write_scratch(
+        &mut self,
+        label: &'static str,
+        bytes: usize,
+    ) -> Result<Option<MemoryReservation>> {
+        if let Some(workspace) = self.workspace.as_mut() {
+            workspace.try_grow(bytes.saturating_sub(workspace.reserved()))?;
+            Ok(Some(workspace.split_off(bytes)))
+        } else if let Some(index) = &self.reservation {
+            let mut reservation = index.sibling(label);
+            reservation.try_grow(bytes)?;
+            Ok(Some(reservation))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn restore_write_scratch(&mut self, reservation: &mut Option<MemoryReservation>) {
+        if let (Some(workspace), Some(reservation)) = (self.workspace.as_mut(), reservation) {
+            workspace.absorb(reservation);
+        }
+    }
+
     /// Leave space for spool consumers' working sets without fragmenting narrow physical rows.
     pub(crate) fn append_spool_batch(
         &mut self,
@@ -660,6 +732,19 @@ impl RunFileWriter {
         stats: &AtomicExecutionStats,
     ) -> Result<()> {
         self.append_sized_blocks(batch, None, stats, 32, spool_block_row_bytes)
+    }
+
+    /// Encode a borrowed row without making a gathered Arrow copy first.
+    pub(crate) fn append_borrowed_row(
+        &mut self,
+        batch: &ExecBatch,
+        row: usize,
+        stats: &AtomicExecutionStats,
+        workspace: &mut MemoryReservation,
+    ) -> Result<()> {
+        self.with_workspace(workspace, |writer| {
+            writer.append_range(batch, None, row, 1, stats)
+        })
     }
 
     fn append_sized_blocks(
@@ -721,21 +806,23 @@ impl RunFileWriter {
         if offset == 0 && len == batch.num_rows() {
             return self.append_block(batch, keys, Some(stats));
         }
-        let mut range_memory = self
-            .reservation
-            .as_ref()
-            .unwrap()
-            .sibling("spill_write_slice");
-        range_memory.try_grow(batch.num_columns().saturating_mul(256))?;
-        let keys = if let Some(keys) = keys {
+        let mut slice_bytes = batch.num_columns().saturating_mul(256);
+        if let Some(keys) = keys {
             let key_bytes = (keys.offsets[offset + len] - keys.offsets[offset]) as usize;
-            range_memory
-                .try_grow(key_bytes.saturating_add(len.saturating_add(1).saturating_mul(4)))?;
+            slice_bytes = slice_bytes
+                .saturating_add(key_bytes)
+                .saturating_add(len.saturating_add(1).saturating_mul(4));
+        }
+        let mut range_memory = self.reserve_write_scratch("spill_write_slice", slice_bytes)?;
+        let keys = if let Some(keys) = keys {
             Some(keys.slice(offset, len))
         } else {
             None
         };
-        self.append_block(&batch.slice(offset, len), keys.as_ref(), Some(stats))
+        let result = self.append_block(&batch.slice(offset, len), keys.as_ref(), Some(stats));
+        drop(keys);
+        self.restore_write_scratch(&mut range_memory);
+        result
     }
 
     /// Append one non-empty `ExecBatch` block (with encoded keys iff `options.sorted`).
@@ -795,13 +882,25 @@ impl RunFileWriter {
         }
 
         let encoded_len = keyed_exec_batch_len(batch, keys)?;
-        let mut scratch_res = self.reservation.as_ref().map(|r| r.sibling("spill_encode"));
-        if let Some(res) = scratch_res.as_mut() {
-            res.try_grow(encoded_len.saturating_add(batch.num_columns().saturating_mul(3)))?;
-        }
-        let mut scratch = Vec::with_capacity(encoded_len);
-        encode_keyed_exec_batch(batch, keys, &mut scratch)?;
-        debug_assert_eq!(encoded_len, scratch.len());
+        let bytes = encoded_len.saturating_add(batch.num_columns().saturating_mul(3));
+        let mut scratch_memory = self.reserve_write_scratch("spill_encode", bytes)?;
+        let result = (|| {
+            let mut scratch = Vec::with_capacity(encoded_len);
+            encode_keyed_exec_batch(batch, keys, &mut scratch)?;
+            debug_assert_eq!(encoded_len, scratch.len());
+            self.write_encoded_block(scratch, keys, n, stats)
+        })();
+        self.restore_write_scratch(&mut scratch_memory);
+        result
+    }
+
+    fn write_encoded_block(
+        &mut self,
+        scratch: Vec<u8>,
+        keys: Option<&EncodedKeys>,
+        n: usize,
+        stats: Option<&AtomicExecutionStats>,
+    ) -> Result<()> {
         let (min_key, max_key) = if let Some(k) = keys {
             let min = k.key_at(0);
             if !keys_are_sorted(k)
@@ -833,16 +932,33 @@ impl RunFileWriter {
             .checked_add(u64::from(row_count_u32))
             .ok_or_else(|| Error::Unsupported("run file row count overflow".into()))?;
         let fence_bytes = min_key.len().saturating_add(max_key.len());
-        let extra_entries = if self.index.len() == self.index.capacity() {
+        let mut extra_entries = if self.index.len() == self.index.capacity() {
             self.index.len().max(1)
         } else {
             0
         };
-        if let Some(reservation) = self.reservation.as_mut() {
-            reservation.try_grow(
-                fence_bytes
-                    .saturating_add(extra_entries.saturating_mul(size_of::<BlockIndexEntry>())),
-            )?;
+        if self.reservation.is_some() {
+            let mut admit = |entries: usize| {
+                let bytes = fence_bytes
+                    .saturating_add(entries.saturating_mul(size_of::<BlockIndexEntry>()));
+                let mut index_bytes = self
+                    .reserve_write_scratch("spill_index_entry", bytes)?
+                    .unwrap();
+                self.reservation.as_mut().unwrap().absorb(&mut index_bytes);
+                Ok::<_, Error>(())
+            };
+            let admission = admit(extra_entries);
+            match admission {
+                Err(Error::MemoryLimitExceeded { .. }) if extra_entries > 1 => {
+                    // Encoding already holds its scratch reservation. Only one more
+                    // index entry is required to publish this block.
+                    admit(1)?;
+                    extra_entries = 1;
+                }
+                result => {
+                    result?;
+                }
+            }
         }
         self.index.reserve_exact(extra_entries);
         let write = match &self.file {
@@ -860,7 +976,6 @@ impl RunFileWriter {
             return Err(error.into());
         }
         drop(scratch);
-        drop(scratch_res);
         self.write_offset = next_offset;
         self.row_count = next_row_count;
         if let (Some(bloom), Some(keys)) = (&mut self.bloom, keys) {
@@ -1633,6 +1748,21 @@ pub(crate) fn spill_gather_row_bytes(batch: &RecordBatch, row: usize) -> usize {
     )
 }
 
+/// Scratch and the mandatory index entry for writing one unsorted row. The row bound
+/// includes the payload and per-column bytes. A slice and the codec may coexist.
+pub(crate) fn spill_write_row_headroom(columns: usize, row_bound: usize) -> usize {
+    row_bound
+        .saturating_add(crate::cdc::codec::BLOCK_HEADER_LEN)
+        .saturating_add(columns.saturating_mul(256))
+        .saturating_add(size_of::<BlockIndexEntry>())
+}
+
+pub(crate) fn spill_schema_bytes(schema: &SchemaRef) -> usize {
+    schema.fields().iter().fold(8usize, |len, field| {
+        len.saturating_add(6).saturating_add(field.name().len())
+    })
+}
+
 fn spill_gather_row_base_bytes(columns: usize) -> usize {
     columns.saturating_mul(32).saturating_add(8)
 }
@@ -1750,6 +1880,56 @@ mod tests {
         }
         drop(slice);
         assert_eq!(memory.used_bytes(), 0);
+    }
+
+    #[test]
+    fn budgeted_spill_admits_one_index_entry_when_geometric_growth_will_not_fit() {
+        let spill = Arc::new(SpillManager::ephemeral());
+        let memory = Arc::new(crate::exec::spill::MemoryManager::new(64 * 1024, 0.75));
+        let stats = AtomicExecutionStats::default();
+        let (schema, batch, keys) = sample_all_types_batch();
+        let batch = batch.slice(0, 1);
+        let keys = keys.slice(0, 1);
+        let mut writer = RunFileWriter::create_budgeted_spill(
+            &spill,
+            1,
+            schema,
+            RunWriteOptions::sorted(
+                vec![SortKeyDir {
+                    asc: true,
+                    nulls_first: false,
+                }],
+                true,
+            ),
+            &stats,
+            memory.reserve("test_index", None),
+        )
+        .unwrap();
+        for _ in 0..8 {
+            writer
+                .append_block(&batch, Some(&keys), Some(&stats))
+                .unwrap();
+        }
+        assert_eq!(writer.index.capacity(), 8);
+        let one_block = keyed_exec_batch_len(&batch, Some(&keys)).unwrap()
+            + batch.num_columns() * 3
+            + 2 * keys.key_at(0).len()
+            + size_of::<BlockIndexEntry>();
+        let mut competing = memory.reserve("test_competing", None);
+        competing
+            .try_grow(memory.available_bytes() - one_block)
+            .unwrap();
+        writer
+            .append_block(&batch, Some(&keys), Some(&stats))
+            .unwrap();
+        assert_eq!(writer.index.capacity(), 9);
+        drop(competing);
+        let reader = writer.finish(Some(&stats)).unwrap();
+        assert_eq!(reader.row_count(), 9);
+        assert_eq!(reader.max_key(), Some(keys.key_at(0)));
+        drop(reader);
+        assert_eq!(memory.used_bytes(), 0);
+        assert_eq!(spill.active_file_count(), 0);
     }
 
     fn sample_all_types_batch() -> (SchemaRef, ExecBatch, EncodedKeys) {

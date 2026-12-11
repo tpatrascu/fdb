@@ -310,6 +310,15 @@ impl MemoryReservation {
         }
     }
 
+    /// Move already-admitted bytes to an independent allocation in the same query.
+    pub(crate) fn split_off(&mut self, bytes: usize) -> Self {
+        assert!(bytes <= self.reserved);
+        let mut part = self.sibling(self.label);
+        self.reserved -= bytes;
+        part.reserved = bytes;
+        part
+    }
+
     /// Release all bytes currently held by this reservation.
     #[inline]
     pub fn release_all(&mut self) {
@@ -498,6 +507,25 @@ mod tests {
         assert_eq!(acct.used_bytes(), 0);
         assert_eq!(mgr.peak_bytes(), 1);
         assert_eq!(acct.peak_bytes(), 1);
+    }
+
+    #[test]
+    fn split_reservation_preserves_global_and_query_charges() {
+        let memory = Arc::new(MemoryManager::new(100, 1.0));
+        let query = Arc::new(QueryMemoryAccount::new());
+        let mut original = memory.reserve("test_split", Some(Arc::clone(&query)));
+        original.try_grow(100).unwrap();
+        let part = original.split_off(60);
+        assert_eq!(original.reserved(), 40);
+        assert_eq!(part.reserved(), 60);
+        assert_eq!(memory.used_bytes(), 100);
+        assert_eq!(query.used_bytes(), 100);
+        drop(original);
+        assert_eq!(memory.used_bytes(), 60);
+        assert_eq!(query.used_bytes(), 60);
+        drop(part);
+        assert_eq!(memory.used_bytes(), 0);
+        assert_eq!(query.used_bytes(), 0);
     }
 
     #[test]

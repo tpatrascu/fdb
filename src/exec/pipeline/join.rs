@@ -23,7 +23,9 @@ use crate::exec::batch::{
     ExecBatch, compact_sparse_byte_view_record_batch, rows_to_record_batch, zero_col_record_batch,
 };
 use crate::exec::pipeline::scan::coerce_index_eq_value;
+use crate::exec::pipeline::sort::{cloned_value_heap_bytes, owned_column_bytes};
 use crate::exec::pipeline::{ExecContext, FlushStatus, PipelineSink, VectorizedOp};
+use crate::exec::spill::run_file::{spill_gather_row_bytes, spill_write_row_headroom};
 use crate::exec::spill::{
     MemoryPressure, MemoryReservation, PartitionHasher, RadixPartitionWriter, RunFileReader,
     RunFileWriter, RunWriteOptions, choose_partition_count, record_batch_memory_bytes,
@@ -168,6 +170,17 @@ impl HashJoinTable {
         null_safe: &[bool],
         ctx: &ExecContext<'_>,
     ) -> Result<Self> {
+        Self::build_with_workspace(right_schema, staged, right_keys, null_safe, ctx, None)
+    }
+
+    fn build_with_workspace(
+        right_schema: &SchemaRef,
+        staged: Vec<RecordBatch>,
+        right_keys: &[VecExpr],
+        null_safe: &[bool],
+        ctx: &ExecContext<'_>,
+        mut workspace: Option<&mut MemoryReservation>,
+    ) -> Result<Self> {
         if ctx.is_cancelled() {
             return Err(Error::Cancelled);
         }
@@ -200,29 +213,50 @@ impl HashJoinTable {
                 Error::SqlExec(format!("hash join bucket capacity overflow for {n} rows"))
             })?;
 
+        let right_columns_bytes = right_keys
+            .len()
+            .saturating_mul(size_of::<ColumnarValue>() + 2 * size_of::<Option<KeyFamily>>());
+        if let Some(memory) = workspace.as_deref_mut() {
+            memory.try_grow(right_columns_bytes)?;
+        }
         let mut right_key_cols = Vec::with_capacity(right_keys.len());
         if n > 0 {
             for k in right_keys {
                 if ctx.is_cancelled() {
                     return Err(Error::Cancelled);
                 }
-                right_key_cols.push(k.eval(&right_batch, ctx.params)?);
+                let column = k.eval(&right_batch, ctx.params)?;
+                if let Some(memory) = workspace.as_deref_mut() {
+                    memory.try_grow(owned_column_bytes(&column, &right_batch))?;
+                }
+                right_key_cols.push(column);
             }
         }
 
         let hash_builder = RandomState::new();
         let mask = bucket_cap - 1;
+        let bucket_bytes = bucket_cap.saturating_mul(size_of::<u32>());
+        let key_bytes_cap = n.min(1 << 20).saturating_mul(16);
+        if let Some(memory) = workspace.as_deref_mut() {
+            memory.try_grow(
+                bucket_bytes
+                    .saturating_mul(2)
+                    .saturating_add(n.saturating_mul(
+                        size_of::<u32>() + size_of::<(usize, usize)>() + size_of::<u64>(),
+                    ))
+                    .saturating_add(key_bytes_cap),
+            )?;
+        }
         let mut buckets = vec![EMPTY_SLOT; bucket_cap];
         let mut tails = vec![EMPTY_SLOT; bucket_cap];
         let mut next = vec![EMPTY_SLOT; n];
-        let key_bytes_cap = n.min(1 << 20).saturating_mul(16);
         let mut key_bytes = Vec::with_capacity(key_bytes_cap);
         let mut key_spans = vec![(usize::MAX, 0usize); n];
         let mut key_hashes = vec![0u64; n];
         let mut right_families: Vec<Option<KeyFamily>> = vec![None; right_keys.len()];
         let mut mixed_families = false;
 
-        let mut tmp_key = Vec::with_capacity(right_keys.len().saturating_mul(10));
+        let mut tmp_key = Vec::new();
         let mut row_fams = Vec::with_capacity(right_keys.len());
 
         for r_idx_u32 in 0..n_u32 {
@@ -231,7 +265,22 @@ impl HashJoinTable {
                 return Err(Error::Cancelled);
             }
             row_fams.clear();
-            if !encode_join_row_key(
+            if let Some(memory) = workspace.as_deref_mut() {
+                let (bound, clone_bytes) = join_key_row_bound(&right_key_cols, r_idx);
+                grow_join_key_buffer(&mut tmp_key, bound, memory)?;
+                memory.try_grow(clone_bytes)?;
+                let encoded = encode_join_row_key(
+                    &right_key_cols,
+                    null_safe,
+                    r_idx,
+                    &mut tmp_key,
+                    Some(&mut row_fams),
+                )?;
+                memory.shrink(clone_bytes);
+                if !encoded {
+                    continue;
+                }
+            } else if !encode_join_row_key(
                 &right_key_cols,
                 null_safe,
                 r_idx,
@@ -260,6 +309,9 @@ impl HashJoinTable {
                 if head == EMPTY_SLOT {
                     let start = key_bytes.len();
                     let len = tmp_key.len();
+                    if let Some(memory) = workspace.as_deref_mut() {
+                        grow_join_key_buffer(&mut key_bytes, start.saturating_add(len), memory)?;
+                    }
                     key_bytes.extend_from_slice(&tmp_key);
                     key_spans[r_idx] = (start, len);
                     buckets[slot] = r_idx_u32;
@@ -284,6 +336,19 @@ impl HashJoinTable {
             }
         }
 
+        if let Some(memory) = workspace {
+            let scratch = bucket_bytes
+                .saturating_add(tmp_key.capacity())
+                .saturating_add(
+                    row_fams
+                        .capacity()
+                        .saturating_mul(size_of::<Option<KeyFamily>>()),
+                );
+            drop(tails);
+            drop(tmp_key);
+            drop(row_fams);
+            memory.shrink(scratch);
+        }
         Ok(Self {
             right_batch,
             hash_builder,
@@ -390,6 +455,40 @@ impl HashJoinTable {
         }
         Ok(ProbeAction::Continue)
     }
+}
+
+fn join_key_row_bound(columns: &[ColumnarValue], row: usize) -> (usize, usize) {
+    columns
+        .iter()
+        .fold((0usize, 0usize), |(encoded, clone), column| {
+            let payload = cloned_value_heap_bytes(column, row);
+            (
+                encoded.saturating_add(payload.saturating_mul(2).saturating_add(10)),
+                clone.max(payload),
+            )
+        })
+}
+
+fn grow_join_key_buffer(
+    buffer: &mut Vec<u8>,
+    needed: usize,
+    memory: &mut MemoryReservation,
+) -> Result<()> {
+    let old_cap = buffer.capacity();
+    if needed > old_cap {
+        let geometric = needed.max(old_cap.saturating_mul(2));
+        let capacity = match memory.try_grow(geometric) {
+            Ok(_) => geometric,
+            Err(Error::MemoryLimitExceeded { .. }) if geometric > needed => {
+                memory.try_grow(needed)?;
+                needed
+            }
+            Err(error) => return Err(error),
+        };
+        buffer.reserve_exact(capacity - buffer.len());
+        memory.shrink(old_cap);
+    }
+    Ok(())
 }
 
 fn fallback_keys_equal(
@@ -1072,6 +1171,40 @@ struct GracePartitionTask {
     probe_reader: Arc<RunFileReader>,
 }
 
+fn grace_probe_headroom(
+    reader: &RunFileReader,
+    build: &RecordBatch,
+    ctx: &ExecContext<'_>,
+) -> usize {
+    let columns = reader
+        .schema()
+        .fields()
+        .len()
+        .saturating_add(build.num_columns());
+    // A downstream radix writer may need one gathered row while this table, the
+    // probe block, and the join's Arrow output descriptors are all still live.
+    let array_metadata = columns.saturating_add(1).saturating_mul(384);
+    let routing = choose_partition_count(ctx.memory_manager().spill_trigger_bytes())
+        .saturating_mul(size_of::<Vec<u32>>() + 16);
+    let build_row = (0..build.num_rows())
+        .map(|row| spill_gather_row_bytes(build, row))
+        .max()
+        .unwrap_or_default();
+    reader
+        .index_entries()
+        .iter()
+        .map(|entry| {
+            let joined_row = build_row.saturating_add(reader.block_gather_row_bound(entry));
+            let scatter = routing
+                .saturating_add(array_metadata.saturating_mul(2))
+                .saturating_add(joined_row)
+                .saturating_add(spill_write_row_headroom(columns, joined_row));
+            reader.retained_block_headroom(entry, scatter)
+        })
+        .max()
+        .unwrap_or_default()
+}
+
 /// Reads at most one slice at a time, retaining a partially consumed physical block.
 #[derive(Default)]
 struct GraceProbeInput {
@@ -1085,8 +1218,13 @@ impl GraceProbeInput {
         &mut self,
         reader: &RunFileReader,
         max_rows: usize,
+        ctx: &ExecContext<'_>,
     ) -> Result<Option<(RecordBatch, usize)>> {
-        self.next_with(reader, max_rows, |index| Ok(reader.read_block(index)?.0.batch))
+        self.next_with(reader, max_rows, |index| {
+            Ok(reader
+                .read_batch_retained(index, ctx.reserve_memory("grace_probe_read"))?
+                .batch)
+        })
     }
 
     fn next_with(
@@ -1357,20 +1495,27 @@ struct GraceSkewSingleTile {
     left: RecordBatch,
     rows: GraceProbeRows,
     matches: SpilledSingleMatches,
-    next_build_block: usize,
+    next_build: GraceBuildPosition,
     chunk: Option<GraceSkewSingleChunk>,
 }
 
 struct GraceSkewSingleChunk {
     table: HashJoinTable,
     _table_res: MemoryReservation,
-    first_block: usize,
+    first: GraceBuildPosition,
+}
+
+#[derive(Clone, Copy, Default)]
+struct GraceBuildPosition {
+    block: usize,
+    row: usize,
 }
 
 impl GraceSkewSingleChunk {
-    fn locate(&self, mut row: u32, reader: &RunFileReader, end: usize) -> SpilledSingleMatch {
+    fn locate(&self, row: u32, reader: &RunFileReader) -> SpilledSingleMatch {
         // The hash table preserves run order. Only first qualifying matches need a lookup.
-        for block in self.first_block..end {
+        let mut row = row + self.first.row as u32;
+        for block in self.first.block..reader.block_count() {
             let rows = reader.index_entries()[block].row_count;
             if row < rows {
                 return SpilledSingleMatch { block, row };
@@ -1394,7 +1539,7 @@ enum ActiveGraceTask {
     ChunkedSkew {
         build_reader: Arc<RunFileReader>,
         probe_reader: Arc<RunFileReader>,
-        next_build_block: usize,
+        next_build: GraceBuildPosition,
         /// 1 bit per probe row (`ceil(probe_rows / 8)` bytes).
         matched_bits: Vec<u8>,
         /// For `Mark { is_in: true }`: 1 bit per probe row recording NULL residual evaluation.
@@ -1705,15 +1850,15 @@ impl HashJoinProbeOp {
                 left,
                 rows,
                 matches: SpilledSingleMatches::new(n_left as usize, ctx)?,
-                next_build_block: 0,
+                next_build: GraceBuildPosition::default(),
                 chunk: None,
             }));
         }
         let tile = task.tile.as_mut().expect("skew Single probe tile loaded");
         let reader = &task.build_reader;
         let Some(chunk) = &tile.chunk else {
-            let first_block = tile.next_build_block;
-            if first_block == reader.block_count() {
+            let first = tile.next_build;
+            if first.block == reader.block_count() {
                 let keep =
                     tile.matches
                         .emit_next(&tile.left, reader, &self.output_schema, ctx, emit)?;
@@ -1727,11 +1872,11 @@ impl HashJoinProbeOp {
                 });
             }
             let (table, table_res) =
-                self.load_skew_chunk(reader, &mut tile.next_build_block, part_budget, ctx)?;
+                self.load_skew_chunk(reader, &mut tile.next_build, part_budget, None, ctx)?;
             tile.chunk = Some(GraceSkewSingleChunk {
                 table,
                 _table_res: table_res,
-                first_block,
+                first,
             });
             return Ok(FlushStatus::More);
         };
@@ -1743,7 +1888,7 @@ impl HashJoinProbeOp {
                 self.residual_on.as_ref(),
                 &self.combined_schema,
                 ctx,
-                |row| chunk.locate(row, reader, tile.next_build_block),
+                |row| chunk.locate(row, reader),
             )
         };
         if tile.rows.done() {
@@ -2043,7 +2188,9 @@ impl HashJoinProbeOp {
             if ctx.is_cancelled() {
                 return Err(Error::Cancelled);
             }
-            let (eb, _) = task.build_reader.read_block(b_idx)?;
+            let eb = task
+                .build_reader
+                .read_batch_retained(b_idx, ctx.reserve_memory("grace_repartition_build_read"))?;
             let n = eb.num_rows();
             key_cols.clear();
             for k in &self.state.right_keys {
@@ -2138,7 +2285,10 @@ impl HashJoinProbeOp {
             if task.next_probe_block == task.probe_reader.block_count() {
                 return Ok(FlushStatus::Done);
             }
-            let (batch, _) = task.probe_reader.read_block(task.next_probe_block)?;
+            let batch = task.probe_reader.read_batch_retained(
+                task.next_probe_block,
+                ctx.reserve_memory("grace_repartition_probe_read"),
+            )?;
             task.next_probe_block += 1;
             task.block = Some(self.repartition_probe_block(task, batch, ctx)?);
         }
@@ -2631,46 +2781,163 @@ impl VectorizedOp for HashJoinProbeOp {
 }
 
 impl HashJoinProbeOp {
-    fn load_skew_chunk(
+    fn load_grace_table(
         &self,
-        build_reader: &RunFileReader,
-        next_build_block: &mut usize,
-        part_budget: usize,
+        reader: &RunFileReader,
+        first: usize,
+        count: usize,
+        probe: Option<&RunFileReader>,
         ctx: &ExecContext<'_>,
     ) -> Result<(HashJoinTable, MemoryReservation)> {
-        let mut chunk_batches = Vec::new();
-        let mut chunk_bytes = 0usize;
-        let mut chunk_rows = 0usize;
-        let mut table_res = ctx.reserve_memory("grace_skew_chunk");
-        while *next_build_block < build_reader.block_count() {
+        let mut table_res = ctx.reserve_memory("grace_build_table");
+        table_res.try_grow(count.saturating_mul(size_of::<RecordBatch>()))?;
+        let mut batches = Vec::with_capacity(count);
+        let mut raw_bytes = 0usize;
+        for index in first..first + count {
             if ctx.is_cancelled() {
                 return Err(Error::Cancelled);
             }
-            let entry = &build_reader.index_entries()[*next_build_block];
-            let next_est = estimate_hash_table_bytes(
-                chunk_bytes.saturating_add(entry.block_len as usize),
-                chunk_rows.saturating_add(entry.row_count as usize),
-                self.state.right_keys.len(),
-            );
-            if !chunk_batches.is_empty() && next_est > part_budget {
-                break;
-            }
-            let (eb, _) = build_reader.read_block(*next_build_block)?;
-            *next_build_block += 1;
-            chunk_bytes = chunk_bytes.saturating_add(record_batch_memory_bytes(&eb.batch));
-            chunk_rows = chunk_rows.saturating_add(eb.num_rows());
-            chunk_batches.push(eb.batch);
+            let batch = reader
+                .read_batch_retained(index, ctx.reserve_memory("grace_build_read"))?
+                .batch;
+            raw_bytes = raw_bytes.saturating_add(record_batch_memory_bytes(&batch));
+            batches.push(batch);
         }
-        let est = estimate_hash_table_bytes(chunk_bytes, chunk_rows, self.state.right_keys.len());
-        let _ = table_res.try_grow(est.min(table_res.available_bytes()));
-        let table = HashJoinTable::build(
+        // A single batch is shared with the table. Concatenation copies multiple batches
+        // while their retained read reservations are still live.
+        if count > 1 {
+            table_res.try_grow(raw_bytes)?;
+        }
+        let table = HashJoinTable::build_with_workspace(
             &self.state.right_schema,
-            chunk_batches,
+            batches,
             &self.state.right_keys,
             &self.state.null_safe,
             ctx,
+            Some(&mut table_res),
         )?;
+        table_res.shrink(count.saturating_mul(size_of::<RecordBatch>()));
+        if let Some(probe) = probe {
+            table_res
+                .sibling("grace_probe_headroom")
+                .try_grow(grace_probe_headroom(probe, &table.right_batch, ctx))?;
+        }
         Ok((table, table_res))
+    }
+
+    fn load_grace_block_slice(
+        &self,
+        reader: &RunFileReader,
+        position: &mut GraceBuildPosition,
+        probe: Option<&RunFileReader>,
+        ctx: &ExecContext<'_>,
+    ) -> Result<(HashJoinTable, MemoryReservation)> {
+        let rows = reader.index_entries()[position.block].row_count as usize;
+        let mut len = rows - position.row;
+        loop {
+            if ctx.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            let result = (|| {
+                let decoded = reader.read_block_reserved(
+                    position.block,
+                    ctx.reserve_memory("grace_build_slice_read"),
+                )?;
+                let start = position.row;
+                let mut memory = ctx.reserve_memory("grace_build_slice");
+                let estimated = (start..start + len).fold(
+                    decoded.batch.num_columns().saturating_mul(384),
+                    |total, row| {
+                        total.saturating_add(spill_gather_row_bytes(&decoded.batch.batch, row))
+                    },
+                );
+                memory.try_grow(estimated.saturating_add(len.saturating_mul(size_of::<u32>())))?;
+                let indices =
+                    UInt32Array::from((start as u32..(start + len) as u32).collect::<Vec<_>>());
+                let batch = decoded.batch.take(&indices)?.compact_views()?.batch;
+                drop(indices);
+                drop(decoded);
+                memory.resize(record_batch_memory_bytes(&batch))?;
+                let table = HashJoinTable::build_with_workspace(
+                    &self.state.right_schema,
+                    vec![batch],
+                    &self.state.right_keys,
+                    &self.state.null_safe,
+                    ctx,
+                    Some(&mut memory),
+                )?;
+                if let Some(probe) = probe {
+                    memory
+                        .sibling("grace_probe_headroom")
+                        .try_grow(grace_probe_headroom(probe, &table.right_batch, ctx))?;
+                }
+                Ok((table, memory))
+            })();
+            match result {
+                Ok(loaded) => {
+                    position.row += len;
+                    if position.row == rows {
+                        position.block += 1;
+                        position.row = 0;
+                    }
+                    return Ok(loaded);
+                }
+                Err(Error::MemoryLimitExceeded { .. }) if len > 1 => len = len.div_ceil(2),
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    fn load_skew_chunk(
+        &self,
+        build_reader: &RunFileReader,
+        position: &mut GraceBuildPosition,
+        part_budget: usize,
+        probe: Option<&RunFileReader>,
+        ctx: &ExecContext<'_>,
+    ) -> Result<(HashJoinTable, MemoryReservation)> {
+        if position.row != 0 {
+            return self.load_grace_block_slice(build_reader, position, probe, ctx);
+        }
+        let mut chunk_bytes = 0usize;
+        let mut chunk_rows = 0usize;
+        let mut count = 0;
+        for (index, entry) in build_reader
+            .index_entries()
+            .iter()
+            .enumerate()
+            .skip(position.block)
+        {
+            if ctx.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            chunk_bytes = chunk_bytes.saturating_add(
+                build_reader
+                    .retained_block_read_bytes(index)
+                    .unwrap_or_default(),
+            );
+            chunk_rows = chunk_rows.saturating_add(entry.row_count as usize);
+            if count > 0
+                && estimate_hash_table_bytes(chunk_bytes, chunk_rows, self.state.right_keys.len())
+                    > part_budget
+            {
+                break;
+            }
+            count += 1;
+        }
+        loop {
+            match self.load_grace_table(build_reader, position.block, count, probe, ctx) {
+                Ok(loaded) => {
+                    position.block += count;
+                    return Ok(loaded);
+                }
+                Err(Error::MemoryLimitExceeded { .. }) if count > 1 => count = count.div_ceil(2),
+                Err(Error::MemoryLimitExceeded { .. }) => {
+                    return self.load_grace_block_slice(build_reader, position, probe, ctx);
+                }
+                Err(error) => return Err(error),
+            }
+        }
     }
 
     fn step_grace(
@@ -2740,30 +3007,24 @@ impl HashJoinProbeOp {
                 // Case A: partition build table fits comfortably in RAM.
                 let mut loaded_in_mem = false;
                 if est_mem <= part_budget && b_rows < EMPTY_SLOT as usize {
-                    let mut table_res = ctx.reserve_memory("grace_part_ht");
-                    if table_res.try_grow(est_mem).is_ok() {
-                        let mut build_batches = Vec::with_capacity(task.build_reader.block_count());
-                        for b_idx in 0..task.build_reader.block_count() {
-                            if ctx.is_cancelled() {
-                                return Err(Error::Cancelled);
-                            }
-                            let (eb, _) = task.build_reader.read_block(b_idx)?;
-                            build_batches.push(eb.batch);
+                    match self.load_grace_table(
+                        &task.build_reader,
+                        0,
+                        task.build_reader.block_count(),
+                        Some(&task.probe_reader),
+                        ctx,
+                    ) {
+                        Ok((table, table_res)) => {
+                            grace.active_task = Some(ActiveGraceTask::InMemoryBuild {
+                                table,
+                                _table_res: table_res,
+                                probe_reader: Arc::clone(&task.probe_reader),
+                                probe: GraceTableProbe::default(),
+                            });
+                            loaded_in_mem = true;
                         }
-                        let table = HashJoinTable::build(
-                            &self.state.right_schema,
-                            build_batches,
-                            &self.state.right_keys,
-                            &self.state.null_safe,
-                            ctx,
-                        )?;
-                        grace.active_task = Some(ActiveGraceTask::InMemoryBuild {
-                            table,
-                            _table_res: table_res,
-                            probe_reader: Arc::clone(&task.probe_reader),
-                            probe: GraceTableProbe::default(),
-                        });
-                        loaded_in_mem = true;
+                        Err(Error::MemoryLimitExceeded { .. }) => {}
+                        Err(error) => return Err(error),
                     }
                 }
 
@@ -2804,7 +3065,7 @@ impl HashJoinProbeOp {
                             ActiveGraceTask::ChunkedSkew {
                                 build_reader: task.build_reader,
                                 probe_reader: task.probe_reader,
-                                next_build_block: 0,
+                                next_build: GraceBuildPosition::default(),
                                 matched_bits: vec![0u8; bit_len],
                                 saw_null_bits: vec![0u8; saw_null_len],
                                 _bits_res: bits_res,
@@ -2835,7 +3096,8 @@ impl HashJoinProbeOp {
                 ..
             } => {
                 if probe.tile.is_none() {
-                    let Some((batch, offset)) = probe.input.next(probe_reader, chunk_size)? else {
+                    let Some((batch, offset)) = probe.input.next(probe_reader, chunk_size, ctx)?
+                    else {
                         grace.active_task = None;
                         return Ok(FlushStatus::More);
                     };
@@ -2859,14 +3121,14 @@ impl HashJoinProbeOp {
             ActiveGraceTask::ChunkedSkew {
                 build_reader,
                 probe_reader,
-                next_build_block,
+                next_build,
                 matched_bits,
                 saw_null_bits,
                 phase,
                 ..
             } => match phase {
                 SkewPhase::LoadNextBuildChunk => {
-                    if *next_build_block >= build_reader.block_count() {
+                    if next_build.block == build_reader.block_count() {
                         if matches!(self.kind, JoinKind::Inner | JoinKind::Cross) {
                             grace.active_task = None;
                         } else {
@@ -2874,8 +3136,13 @@ impl HashJoinProbeOp {
                         }
                         return Ok(FlushStatus::More);
                     }
-                    let (table, table_res) =
-                        self.load_skew_chunk(build_reader, next_build_block, part_budget, ctx)?;
+                    let (table, table_res) = self.load_skew_chunk(
+                        build_reader,
+                        next_build,
+                        part_budget,
+                        Some(probe_reader),
+                        ctx,
+                    )?;
                     *phase = SkewPhase::ProbingChunk(Box::new(GraceSkewChunk {
                         table,
                         _table_res: table_res,
@@ -2892,7 +3159,8 @@ impl HashJoinProbeOp {
                         } else {
                             usize::MAX
                         };
-                        let Some((batch, offset)) = probe.input.next(probe_reader, max_rows)?
+                        let Some((batch, offset)) =
+                            probe.input.next(probe_reader, max_rows, ctx)?
                         else {
                             *phase = SkewPhase::LoadNextBuildChunk;
                             return Ok(FlushStatus::More);
@@ -2921,7 +3189,7 @@ impl HashJoinProbeOp {
                     Ok(FlushStatus::More)
                 }
                 SkewPhase::EmitFinal(input) => {
-                    let Some((batch, offset)) = input.next(probe_reader, chunk_size)? else {
+                    let Some((batch, offset)) = input.next(probe_reader, chunk_size, ctx)? else {
                         grace.active_task = None;
                         return Ok(FlushStatus::More);
                     };
@@ -3029,18 +3297,19 @@ impl NestedLoopJoinState {
         }
         let mut guard = lock_staged(&self.spill_writer, "NestedLoopJoinState::spill_writer")?;
         if guard.is_none() {
-            *guard = Some(RunFileWriter::create_spill(
+            *guard = Some(RunFileWriter::create_budgeted_spill(
                 ctx.spill_manager(),
                 ctx.query_id(),
                 Arc::clone(&self.right_schema),
                 RunWriteOptions::unsorted(false),
                 ctx.stats,
+                ctx.reserve_memory("nlj_build_index"),
             )?);
         }
         let w = guard.as_mut().unwrap();
         for rb in batches {
             if rb.num_rows() > 0 {
-                w.append_block(&ExecBatch::new(rb.clone()), None, Some(ctx.stats))?;
+                w.append_bounded(&ExecBatch::new(rb.clone()), None, ctx.stats)?;
             }
         }
         self.spilled_flag.store(true, AtomicOrdering::Release);
@@ -3387,7 +3656,8 @@ impl VectorizedOp for NestedLoopJoinProbeOp {
                         if ctx.is_cancelled() {
                             return Err(Error::Cancelled);
                         }
-                        let (r_eb, _) = right_reader.read_block(b_idx)?;
+                        let r_eb = right_reader
+                            .read_batch_retained(b_idx, ctx.reserve_memory("nlj_build_block"))?;
                         let right_batch = &r_eb.batch;
                         let n_right_u32 = checked_row_count_u32(
                             right_batch.num_rows(),
@@ -5134,6 +5404,79 @@ mod tests {
     use crate::sql::expr::{BinaryOp, BoundExpr};
 
     #[test]
+    fn grace_skew_splits_decoded_block_under_competing_memory() {
+        let schema = arrow_schema_from_types(&[("k", DataType::Int64, false)]);
+        let key = VecExpr::Column {
+            index: 0,
+            name: "k".into(),
+            data_type: DataType::Int64,
+        };
+        let config = ExecutionConfig {
+            memory_limit_bytes: 128 * 1024,
+            ..ExecutionConfig::default()
+        };
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let ctx = ExecContext::for_test(&[], &config, &stats, &cancelled);
+        let rows: Vec<_> = (0..256).map(|k| vec![Value::Int64(k)]).collect();
+        let batch = ExecBatch::new(rows_to_record_batch(&schema, &rows).unwrap());
+        let mut writer = RunFileWriter::create_budgeted_spill(
+            ctx.spill_manager(),
+            ctx.query_id(),
+            Arc::clone(&schema),
+            RunWriteOptions::unsorted(false),
+            &stats,
+            ctx.reserve_memory("test_grace_index"),
+        )
+        .unwrap();
+        writer.append_block(&batch, None, Some(&stats)).unwrap();
+        let reader = writer.finish(Some(&stats)).unwrap();
+        let state = Arc::new(HashJoinState::new(
+            Arc::clone(&schema),
+            vec![key.clone()],
+            vec![false],
+        ));
+        let probe = HashJoinProbeOp::new(
+            state,
+            JoinKind::Inner,
+            vec![key],
+            None,
+            Arc::clone(&schema),
+            schema,
+        );
+        let mut competing = ctx.memory_manager().reserve("competing query", None);
+        competing
+            .try_grow(ctx.memory_manager().available_bytes() - 12 * 1024)
+            .unwrap();
+        let baseline = ctx.memory_manager().used_bytes();
+        let mut cursor = GraceBuildPosition::default();
+        let mut seen = 0;
+        while cursor.block == 0 {
+            let (table, reservation) = probe
+                .load_skew_chunk(&reader, &mut cursor, 64 * 1024, None, &ctx)
+                .unwrap();
+            let count = table.right_batch.num_rows();
+            assert!(count < rows.len());
+            assert!(
+                ctx.memory_manager().used_bytes()
+                    >= baseline
+                        + record_batch_memory_bytes(&table.right_batch)
+                        + table.key_bytes.capacity()
+            );
+            let mut actual = Vec::new();
+            ExecBatch::new(table.right_batch.clone())
+                .append_rows(&mut actual)
+                .unwrap();
+            assert_eq!(actual, rows[seen..seen + count]);
+            seen += count;
+            drop((table, reservation));
+            assert_eq!(ctx.memory_manager().used_bytes(), baseline);
+        }
+        assert_eq!(seen, rows.len());
+        assert!(ctx.memory_manager().peak_bytes() <= ctx.memory_manager().limit_bytes());
+    }
+
+    #[test]
     fn hash_join_build_admission_honors_competing_reservation() {
         let schema = arrow_schema_from_types(&[("k", DataType::Int64, false)]);
         let key = VecExpr::Column {
@@ -6363,7 +6706,16 @@ mod tests {
                 match state.mode().unwrap() {
                     NestedLoopJoinMode::Spilled(reader) => {
                         assert!(spill);
-                        assert_eq!(reader.block_count(), 2);
+                        assert_eq!(reader.row_count(), build_rows.len() as u64);
+                        // Bounded writes split the input batches. The two matching rows
+                        // still land in the first and last blocks of the run.
+                        assert!(reader.block_count() > build.len());
+                        for block in 0..reader.block_count() {
+                            assert!(
+                                reader.retained_block_read_bytes(block).unwrap()
+                                    <= ctx.memory_manager().limit_bytes()
+                            );
+                        }
                     }
                     NestedLoopJoinMode::InMemory { .. } => assert!(!spill),
                 }
