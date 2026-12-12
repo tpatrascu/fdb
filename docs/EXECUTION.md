@@ -440,7 +440,7 @@ Every breaker sink implements `PipelineSink` ([pipeline/mod.rs](../src/exec/pipe
 | :--- | :--- | :--- | :--- |
 | `HashJoinBuild` | `HashJoinBuildSink` | Rejected | `RadixPartitionWriter` -> Grace Hash Join |
 | `NestedLoopJoinBuild` | `NestedLoopJoinBuildSink` | Rejected | Unsorted `.run` file read block-by-block |
-| `HashAggregate` | `HashAggregateSink` | Rejected | Radix-partitioned partial aggregates (`MAX_AGG_SPILL_DEPTH = 4`) + dedicated ungrouped single-`DISTINCT` spill |
+| `HashAggregate` | `HashAggregateSink` | Rejected | Radix-partitioned partial aggregates and DISTINCT argument keys |
 | `Distinct` | `DistinctSink` | **Supported (Z-set mode)** | Radix-partitioned weighted `.run` files (`MAX_AGG_SPILL_DEPTH = 4`) |
 | `Sort` | `SortSink` | Preserved | Sorted `.run` files -> `reduce_sorted_runs` (fan-in `<= 64`) -> lazy `SealedSpool::SortedMerge` |
 | `TopK` | `TopKSink` | Preserved | Per-worker O(k + o) max-heap with compaction; downgrades to external merge sort if `k + o` exceeds budget |
@@ -456,19 +456,19 @@ Every breaker sink implements `PipelineSink` ([pipeline/mod.rs](../src/exec/pipe
 | `AggKind` | `distinct: false` State | `distinct: true` State | Output Type & Overflow / Precision Rules |
 | :--- | :--- | :--- | :--- |
 | `CountStar` | `Vec<i64>` | N/A | `Int64`; `0` on empty ungrouped input |
-| `Count` | `Vec<i64>` (skips `NULL`) | `Vec<HashSet<OrdValue>>` | `Int64`; `0` on empty / all-null |
-| `Sum` (`Int64`) | `sums: Vec<i128>`, `seen: Vec<bool>` | `Vec<HashSet<i64>>` | `Int64`; accumulates in `i128` and checks final `i64::try_from` (`SUM(INT64) overflow`); `NULL` if no non-null input |
-| `Sum` (`UInt64`) | `sums: Vec<u64>`, `seen: Vec<bool>` | `Vec<HashSet<u64>>` | `UInt64`; checked `u64::checked_add` (`SUM(UINT64) overflow`); `NULL` if unseen |
-| `Sum` (`Float64`) | `sums: Vec<f64>`, `seen: Vec<bool>` | `Vec<HashSet<u64>>` (bit patterns) | `Float64`; distinct sums sort bit patterns by `f64::total_cmp` before summing for determinism |
-| `Avg` | `int_sums: Vec<i128>`, `float_sums: Vec<f64>`, `counts: Vec<u64>` | `Vec<HashSet<OrdValue>>` | `Float64`; exact `i128` sum for integer inputs + `f64` sum for floats divided by `count`; `NULL` if `count == 0` |
+| `Count` | `Vec<i64>` (skips `NULL`) | Deduplicates typed arguments | `Int64`; `0` on empty / all-null |
+| `Sum` (`Int64`) | `sums: Vec<i128>`, `seen: Vec<bool>` | Deduplicates coerced `Int64` arguments | `Int64`; accumulates in `i128` and checks final `i64::try_from` (`SUM(INT64) overflow`); `NULL` if no non-null input |
+| `Sum` (`UInt64`) | `sums: Vec<u64>`, `seen: Vec<bool>` | Deduplicates coerced `UInt64` arguments | `UInt64`; checked `u64::checked_add` (`SUM(UINT64) overflow`); `NULL` if unseen |
+| `Sum` (`Float64`) | Optional exact floating subtotal per group | Deduplicates coerced `Float64` bit patterns | `Float64`; rounds the exact subtotal to nearest with ties to even |
+| `Avg` | `int_sums: Vec<i128>`, optional exact floating subtotal per group, `counts: Vec<u64>` | Deduplicates typed arguments | `Float64`; converts each subtotal to `f64`, adds them, then divides by the count as `f64`; `NULL` if `count == 0` |
 | `Min` / `Max` | `ExtremeCol` (typed per `DataType`) | Same as non-distinct | Same as input; floats compared via `f32::total_cmp` / `f64::total_cmp` |
 
-- **Empty input semantics**: Ungrouped aggregates (`group_by.is_empty()`) ensure slot `0` exists in `finalize()`, producing 1 row (`COUNT(*) = 0`, others `NULL`). Grouped aggregates on empty input produce 0 rows.
+- Ungrouped aggregation produces one row on empty input. Counts return zero and the remaining aggregates return `NULL`. Grouped aggregation produces zero rows.
 - **Parallel pre-aggregation and partial-aggregate spilling**:
-  - Workers pre-aggregate locally in `consume()` until resizing the reservation signals global spill pressure or exceeds the hard limit. During `combine()`, the merged table also needs hard-limit headroom for materializing output.
-  - When a grouped aggregate spills, `into_partial_batch` serializes each accumulator into `partial_schema` (splitting `i128` into `(hi: Int64, lo: UInt64)` and `DISTINCT` sets into length-prefixed `BinaryView` payloads) and writes it via `RadixPartitionWriter`.
-  - In `finalize()`, spilled partitions are popped from a stack and merged one partition at a time; if a single partition exceeds `spill_trigger_bytes / 2` with `num_groups > 1` and `depth < MAX_AGG_SPILL_DEPTH` (`4`), it recursively re-partitions with `hasher.next_depth(depth + 1)`.
-  - **Ungrouped single-`DISTINCT` spill**: When `group_by.is_empty() && aggs.len() == 1 && aggs[0].distinct` (e.g., `SELECT COUNT(DISTINCT x)` over millions of unique values), draining the single group's hash set spills encoded items into `ungrouped_distinct_part` and deduplicates partition-by-partition (re-partitioning up to `MAX_AGG_SPILL_DEPTH = 4`). Other ungrouped queries that still exceed `limit_bytes` fail with `Error::MemoryLimitExceeded`.
+  - Workers pre-aggregate locally and spill under memory pressure. For queries with DISTINCT argument sets, worker state can also spill when the combined table cannot admit its growth.
+  - Ordinary aggregate partials partition by group. The partial schema stores an `i128` subtotal as `(hi: Int64, lo: UInt64)` and an exact floating subtotal as a compact `BinaryView`. Group-presence partials preserve groups whose DISTINCT arguments are all `NULL`.
+  - DISTINCT COUNT, SUM, and AVG keep one key per group, aggregate position, and non-NULL normalized argument. Spill partitions by that full key, so a hot group can span several partitions. Replay deduplicates each partition, reduces the unique arguments to ordinary partials, then merges all partials by group. Grouped and ungrouped queries can mix these DISTINCT aggregates with ordinary aggregates.
+  - Oversized replay partitions use up to `MAX_AGG_SPILL_DEPTH` (4) radix splits, then isolate keys if needed to fit the budget.
 
 ### `DistinctSink` in Z-Set Mode ([agg.rs](../src/exec/pipeline/agg.rs))
 

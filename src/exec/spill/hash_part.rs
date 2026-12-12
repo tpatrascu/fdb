@@ -89,6 +89,8 @@ pub struct RadixPartitionWriter {
     spill: Arc<SpillManager>,
     reservation: MemoryReservation,
     write_memory: MemoryReservation,
+    /// Scratch already admitted by the caller for the current scatter operation.
+    write_memory_floor: usize,
     /// Per-partition staging flush threshold before writing a block to disk.
     part_flush_bytes: usize,
     /// Soft cap on total staged bytes across all partitions inside this writer.
@@ -119,6 +121,7 @@ impl RadixPartitionWriter {
             spill,
             reservation,
             write_memory,
+            write_memory_floor: 0,
             part_flush_bytes,
             total_stage_cap,
             partitions,
@@ -128,6 +131,21 @@ impl RadixPartitionWriter {
     #[inline]
     pub fn num_partitions(&self) -> usize {
         self.num_partitions
+    }
+
+    pub(crate) fn write_batch_by_partitions_with_workspace(
+        &mut self,
+        batch: &ExecBatch,
+        part_ids: &[u16],
+        stats: &AtomicExecutionStats,
+        mut workspace: MemoryReservation,
+    ) -> Result<()> {
+        self.write_memory_floor = workspace.reserved();
+        self.write_memory.absorb(&mut workspace);
+        let result = self.write_batch_by_partitions(batch, part_ids, stats);
+        self.write_memory_floor = 0;
+        self.trim_write_memory();
+        result
     }
 
     /// Scatter `batch` rows into partitions according to `part_ids` (`part_ids.len() == batch.num_rows()`).
@@ -483,7 +501,8 @@ impl RadixPartitionWriter {
             .iter()
             .map(|partition| partition.write_headroom)
             .max()
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .max(self.write_memory_floor);
         self.write_memory
             .shrink(self.write_memory.reserved().saturating_sub(needed));
     }

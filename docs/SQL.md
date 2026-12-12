@@ -510,14 +510,16 @@ Aggregate binding is implemented in `try_bind_aggregate` ([`src/sql/binder.rs`](
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `COUNT(*)` | `COUNT(*)` | `INT64` | Counts all rows including `NULL`s | `0` (non-null) | `COUNT(DISTINCT *)` is rejected |
 | `COUNT` | `COUNT([DISTINCT] expr)` | `INT64` | Ignores `NULL` values | `0` (non-null) | `DISTINCT` uses `OrdValue` equality (`-0.0` ≠ `+0.0`) |
-| `SUM` | `SUM([DISTINCT] expr)` | `INT32`/`INT64` → `INT64`; `UINT64` → `UINT64`; `FLOAT32`/`FLOAT64` → `FLOAT64` | Ignores `NULL` values | `NULL` | `INT32`/`INT64` accumulate in `i128` and check `i64` range on finalization (`Error::SqlExec` on overflow). `UINT64` uses checked `u64` addition. `SUM(DISTINCT float)` deduplicates by bit pattern and sums in `total_cmp` order. |
-| `AVG` | `AVG([DISTINCT] expr)` | `FLOAT64` | Ignores `NULL` values | `NULL` | Integer inputs accumulate exactly in `i128` before dividing by `count as f64`. |
+| `SUM` | `SUM([DISTINCT] expr)` | `INT32`/`INT64` → `INT64`; `UINT64` → `UINT64`; `FLOAT32`/`FLOAT64` → `FLOAT64` | Ignores `NULL` values | `NULL` | `INT32`/`INT64` accumulate in `i128` and check `i64` range on finalization (`Error::SqlExec` on overflow). `UINT64` uses checked `u64` addition. Floating-point inputs are summed exactly before rounding to `FLOAT64`. `SUM(DISTINCT float)` deduplicates by the coerced `FLOAT64` bit pattern. |
+| `AVG` | `AVG([DISTINCT] expr)` | `FLOAT64` | Ignores `NULL` values | `NULL` | Integer inputs accumulate in `i128` and floating-point inputs accumulate in a separate exact subtotal. The two subtotals are converted to and added in `FLOAT64`, then divided by the count converted to `FLOAT64`. |
 | `MIN` | `MIN([DISTINCT] expr)` | Same as `expr` (or `VARCHAR` if untyped) | Ignores `NULL` values | `NULL` | Works on all 9 data types; floats use IEEE `total_cmp` (`-NaN` is smallest). |
 | `MAX` | `MAX([DISTINCT] expr)` | Same as `expr` (or `VARCHAR` if untyped) | Ignores `NULL` values | `NULL` | Works on all 9 data types; floats use IEEE `total_cmp` (`+NaN` is largest). |
 
 Additional aggregate rules:
 
 - **Empty input table:** An ungrouped aggregate query (`SELECT COUNT(*), SUM(v) FROM empty_t`) returns **1 row** (`0`, `NULL`). A grouped query (`SELECT k, COUNT(*) FROM empty_t GROUP BY k`) returns **0 rows**.
+- **Floating-point results:** Grouped and ungrouped `SUM` and `AVG` use the same rounding in memory and on spill, including with `DISTINCT`. Each exact floating subtotal rounds to nearest `FLOAT64` with ties to even. An exact zero subtotal becomes positive zero, including after cancellation or input of only negative zeros. `AVG` division can underflow to a signed zero or yield infinity if the rounded floating subtotal overflowed before division.
+- **Non-finite inputs:** Any NaN, or the presence of both signs of infinity, yields the canonical quiet NaN (bits `0x7ff8000000000000`). Otherwise an infinity retains its sign. Deduplication happens before accumulation and retains the existing value identity, including distinct positive and negative zeros.
 - **Compound expressions:** Arbitrary arithmetic, `CASE`, scalar functions, subqueries, and window functions may wrap aggregates and group keys in `SELECT`, `HAVING`, and `ORDER BY` (e.g., `HAVING COUNT(*) >= 2`, `RANK() OVER (ORDER BY SUM(price) DESC)`).
 
 ```sql

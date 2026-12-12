@@ -2,6 +2,9 @@
 //! thread-local pre-aggregation + `combine`) and unified Z-set `DistinctSink` (covering both
 //! `SELECT DISTINCT` and `EXCEPT` via `ExecBatch.weights`).
 
+mod distinct_keys;
+mod exact_float_sum;
+
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
@@ -15,21 +18,31 @@ use arrow_array::{
 use arrow_buffer::{BooleanBufferBuilder, NullBuffer, ScalarBuffer};
 use arrow_schema::{Field, Schema, SchemaRef};
 use arrow_select::take;
+use distinct_keys::{
+    DistinctAggregateKeys, columnar_is_valid, columnar_payload_bytes, encode_distinct_key,
+};
+use exact_float_sum::ExactFloatSum;
 
 use crate::error::{Error, Result};
-use crate::exec::batch::{ExecBatch, compact_sparse_byte_view_record_batch, zero_col_record_batch};
+use crate::exec::batch::{
+    ExecBatch, compact_owned_byte_view_record_batch, compact_sparse_byte_view_record_batch,
+    zero_col_record_batch,
+};
 use crate::exec::pipeline::join::{checked_row_count_u32, concat_record_batches};
 use crate::exec::pipeline::spool::SpoolBuffer;
 use crate::exec::pipeline::{ExecContext, PipelineSink};
+use crate::exec::spill::run_file::{
+    DecodedRunBlock, spill_gather_row_bytes, spill_schema_bytes, spill_write_row_headroom,
+};
 use crate::exec::spill::{
     MemoryPressure, MemoryReservation, PartitionHasher, RadixPartitionWriter, RunFileReader,
-    choose_partition_count, record_batch_memory_bytes,
+    choose_partition_count, exec_batch_memory_bytes, record_batch_memory_bytes,
 };
 use crate::exec::vec_expr::{ColumnarValue, VecExpr};
 use crate::index::key::{encode_row_key_columns, encode_sort_key_column, encode_value_ordered};
 use crate::sql::binder::AggKind;
 use crate::sql::types::{ColumnReader, coerce_value};
-use crate::types::{DataType, OrdValue, Value, read_i64, read_slice, read_u8, read_u32, read_u64};
+use crate::types::{DataType, Value, read_slice, read_u32};
 
 /// Vectorized aggregate specification for `HashAggregateSink`.
 #[derive(Debug, Clone)]
@@ -38,6 +51,21 @@ pub struct VecAggSpec {
     pub arg: Option<VecExpr>,
     pub distinct: bool,
     pub output_type: DataType,
+}
+
+impl VecAggSpec {
+    fn needs_distinct_set(&self) -> bool {
+        self.distinct && matches!(self.kind, AggKind::Count | AggKind::Sum | AggKind::Avg)
+    }
+}
+
+// Keep byte-view builder slack proportional to the payload when a replay partition
+// holds only a few values. A single value can still occupy a larger buffer.
+fn aggregate_view_block_size(lengths: impl Iterator<Item = usize>) -> u32 {
+    lengths
+        .filter(|&len| len > 12)
+        .fold(0usize, usize::saturating_add)
+        .clamp(1, 8192) as u32
 }
 
 /// Columnar SoA group-key storage for one `GROUP BY` column.
@@ -136,7 +164,9 @@ impl GroupKeyCol {
             Self::Float64(v) => Arc::new(Float64Array::from(v)),
             Self::Timestamp(v) => Arc::new(TimestampMicrosecondArray::from(v)),
             Self::VarChar(v) => {
-                let mut b = StringViewBuilder::with_capacity(v.len());
+                let block_size = aggregate_view_block_size(v.iter().flatten().map(String::len));
+                let mut b =
+                    StringViewBuilder::with_capacity(v.len()).with_fixed_block_size(block_size);
                 for opt in v {
                     match opt {
                         Some(s) => b.append_value(s),
@@ -146,7 +176,9 @@ impl GroupKeyCol {
                 Arc::new(b.finish())
             }
             Self::VarBytes(v) => {
-                let mut b = BinaryViewBuilder::with_capacity(v.len());
+                let block_size = aggregate_view_block_size(v.iter().flatten().map(Vec::len));
+                let mut b =
+                    BinaryViewBuilder::with_capacity(v.len()).with_fixed_block_size(block_size);
                 for opt in v {
                     match opt {
                         Some(bytes) => b.append_value(bytes),
@@ -400,7 +432,9 @@ impl ExtremeCol {
             Self::Float64(v) => Arc::new(Float64Array::from(v)),
             Self::Timestamp(v) => Arc::new(TimestampMicrosecondArray::from(v)),
             Self::VarChar(v) => {
-                let mut b = StringViewBuilder::with_capacity(v.len());
+                let block_size = aggregate_view_block_size(v.iter().flatten().map(String::len));
+                let mut b =
+                    StringViewBuilder::with_capacity(v.len()).with_fixed_block_size(block_size);
                 for opt in v {
                     match opt {
                         Some(s) => b.append_value(s),
@@ -410,7 +444,9 @@ impl ExtremeCol {
                 Arc::new(b.finish())
             }
             Self::VarBytes(v) => {
-                let mut b = BinaryViewBuilder::with_capacity(v.len());
+                let block_size = aggregate_view_block_size(v.iter().flatten().map(Vec::len));
+                let mut b =
+                    BinaryViewBuilder::with_capacity(v.len()).with_fixed_block_size(block_size);
                 for opt in v {
                     match opt {
                         Some(bytes) => b.append_value(bytes),
@@ -427,78 +463,104 @@ impl ExtremeCol {
 enum ColAggAcc {
     CountStar(Vec<i64>),
     Count(Vec<i64>),
-    CountDistinct(Vec<HashSet<OrdValue>>),
     SumI64 {
         sums: Vec<i128>,
         seen: Vec<bool>,
     },
-    SumI64Distinct(Vec<HashSet<i64>>),
     SumU64 {
         sums: Vec<u64>,
         seen: Vec<bool>,
     },
-    SumU64Distinct(Vec<HashSet<u64>>),
-    SumF64 {
-        sums: Vec<f64>,
-        seen: Vec<bool>,
-    },
-    SumF64Distinct(Vec<HashSet<u64>>),
+    SumF64(Vec<Option<Box<ExactFloatSum>>>),
     Avg {
         int_sums: Vec<i128>,
-        float_sums: Vec<f64>,
+        float_sums: Vec<Option<Box<ExactFloatSum>>>,
         counts: Vec<u64>,
     },
-    AvgDistinct(Vec<HashSet<OrdValue>>),
     Min(ExtremeCol),
     Max(ExtremeCol),
 }
 
-fn merge_hash_set<T: Eq + std::hash::Hash>(dst: &mut HashSet<T>, src: &mut HashSet<T>) {
-    if src.len() > dst.len() {
-        std::mem::swap(dst, src);
+fn merge_float_sum(dst: &mut Option<Box<ExactFloatSum>>, src: &mut Option<Box<ExactFloatSum>>) {
+    if let Some(dst) = dst {
+        if let Some(src) = src {
+            dst.merge(src);
+        }
+    } else {
+        *dst = src.take();
     }
-    dst.extend(src.drain());
+}
+
+fn accumulate_avg_value(
+    value: Value,
+    int_sum: &mut i128,
+    mut add_float: impl FnMut(f64),
+) -> Result<bool> {
+    match value {
+        Value::Null => return Ok(false),
+        Value::Int32(x) => *int_sum += i128::from(x),
+        Value::Int64(x) => *int_sum += i128::from(x),
+        Value::UInt64(x) => *int_sum += i128::from(x),
+        other => {
+            let Value::Float64(x) = coerce_value(other, DataType::Float64)? else {
+                unreachable!()
+            };
+            add_float(x);
+        }
+    }
+    Ok(true)
+}
+
+fn finish_avg(int_sum: i128, float_sum: f64, count: u64) -> f64 {
+    // Keep the canonical NaN bits from ExactFloatSum instead of passing them
+    // through floating arithmetic, where the NaN encoding is unspecified.
+    if float_sum.is_nan() {
+        return float_sum;
+    }
+    (int_sum as f64 + float_sum) / count as f64
+}
+
+fn distinct_ordered_key_bytes(group_bytes: usize, columns: usize) -> usize {
+    group_bytes.saturating_mul(2).saturating_add(columns.saturating_mul(10))
+}
+
+fn ordered_view_bytes(value: &[u8]) -> usize {
+    value.len().saturating_add(value.iter().filter(|&&byte| byte == 0).count()).saturating_add(3)
+}
+
+fn partial_materialization_bytes(
+    columns: usize,
+    rows: usize,
+    payload: usize,
+    include_column_overhead: bool,
+) -> usize {
+    let columns_bytes = if include_column_overhead { 384 } else { 0 };
+    columns
+        .saturating_mul(rows.saturating_mul(40).saturating_add(columns_bytes))
+        .saturating_add(payload.saturating_mul(2))
 }
 
 impl ColAggAcc {
     fn new(spec: &VecAggSpec) -> Self {
         match spec.kind {
             AggKind::CountStar => Self::CountStar(Vec::new()),
-            AggKind::Count => {
-                if spec.distinct {
-                    Self::CountDistinct(Vec::new())
-                } else {
-                    Self::Count(Vec::new())
-                }
-            }
-            AggKind::Sum => match (spec.distinct, spec.output_type) {
-                (true, DataType::Float64 | DataType::Float32) => Self::SumF64Distinct(Vec::new()),
-                (true, DataType::UInt64) => Self::SumU64Distinct(Vec::new()),
-                (true, _) => Self::SumI64Distinct(Vec::new()),
-                (false, DataType::Float64 | DataType::Float32) => Self::SumF64 {
+            AggKind::Count => Self::Count(Vec::new()),
+            AggKind::Sum => match spec.output_type {
+                DataType::Float64 | DataType::Float32 => Self::SumF64(Vec::new()),
+                DataType::UInt64 => Self::SumU64 {
                     sums: Vec::new(),
                     seen: Vec::new(),
                 },
-                (false, DataType::UInt64) => Self::SumU64 {
-                    sums: Vec::new(),
-                    seen: Vec::new(),
-                },
-                (false, _) => Self::SumI64 {
+                _ => Self::SumI64 {
                     sums: Vec::new(),
                     seen: Vec::new(),
                 },
             },
-            AggKind::Avg => {
-                if spec.distinct {
-                    Self::AvgDistinct(Vec::new())
-                } else {
-                    Self::Avg {
-                        int_sums: Vec::new(),
-                        float_sums: Vec::new(),
-                        counts: Vec::new(),
-                    }
-                }
-            }
+            AggKind::Avg => Self::Avg {
+                int_sums: Vec::new(),
+                float_sums: Vec::new(),
+                counts: Vec::new(),
+            },
             AggKind::Min => Self::Min(ExtremeCol::new(spec.output_type)),
             AggKind::Max => Self::Max(ExtremeCol::new(spec.output_type)),
         }
@@ -507,9 +569,6 @@ impl ColAggAcc {
     fn push_empty_group(&mut self) {
         match self {
             Self::CountStar(v) | Self::Count(v) => v.push(0),
-            Self::CountDistinct(v) | Self::AvgDistinct(v) => v.push(HashSet::new()),
-            Self::SumI64Distinct(v) => v.push(HashSet::new()),
-            Self::SumU64Distinct(v) | Self::SumF64Distinct(v) => v.push(HashSet::new()),
             Self::SumI64 { sums, seen } => {
                 sums.push(0);
                 seen.push(false);
@@ -518,21 +577,51 @@ impl ColAggAcc {
                 sums.push(0);
                 seen.push(false);
             }
-            Self::SumF64 { sums, seen } => {
-                sums.push(0.0);
-                seen.push(false);
-            }
+            Self::SumF64(sums) => sums.push(None),
             Self::Avg {
                 int_sums,
                 float_sums,
                 counts,
             } => {
                 int_sums.push(0);
-                float_sums.push(0.0);
+                float_sums.push(None);
                 counts.push(0);
             }
             Self::Min(e) | Self::Max(e) => e.push_empty(),
         }
+    }
+
+    fn add_distinct_argument(&mut self, gid: usize, value: Value) -> Result<()> {
+        match (self, value) {
+            (Self::Count(counts), _) => {
+                counts[gid] = counts[gid]
+                    .checked_add(1)
+                    .ok_or_else(|| Error::SqlExec("COUNT(DISTINCT) overflow".into()))?;
+            }
+            (Self::SumI64 { sums, seen }, Value::Int64(value)) => {
+                sums[gid] = sums[gid]
+                    .checked_add(i128::from(value))
+                    .ok_or_else(|| Error::SqlExec("SUM(INT64) overflow".into()))?;
+                seen[gid] = true;
+            }
+            (Self::SumU64 { sums, seen }, Value::UInt64(value)) => {
+                sums[gid] = sums[gid]
+                    .checked_add(value)
+                    .ok_or_else(|| Error::SqlExec("SUM(UINT64) overflow".into()))?;
+                seen[gid] = true;
+            }
+            (Self::SumF64(sums), Value::Float64(value)) => {
+                sums[gid].get_or_insert_with(Box::default).add(value);
+            }
+            (Self::Avg { int_sums, float_sums, counts }, value) => {
+                accumulate_avg_value(value, &mut int_sums[gid], |value| {
+                    float_sums[gid].get_or_insert_with(Box::default).add(value);
+                })?;
+                counts[gid] += 1;
+            }
+            _ => return Err(Error::InvalidSchema("invalid DISTINCT aggregate value type".into())),
+        }
+        Ok(())
     }
 
     fn update_batch(
@@ -579,17 +668,6 @@ impl ColAggAcc {
                     }
                 }
             }
-            Self::CountDistinct(sets) => {
-                let cv = arg_val.ok_or_else(|| {
-                    Error::InvalidSchema("COUNT(DISTINCT) requires an argument".into())
-                })?;
-                for (i, &gid) in gids.iter().enumerate() {
-                    let v = cv.value_at(i)?;
-                    if !matches!(v, Value::Null) {
-                        sets[gid].insert(OrdValue(v));
-                    }
-                }
-            }
             Self::SumI64 { sums, seen } => {
                 let arr = arg_val
                     .ok_or_else(|| Error::InvalidSchema("SUM requires an argument".into()))?
@@ -604,20 +682,6 @@ impl ColAggAcc {
                         .checked_add(i128::from(vals[i]))
                         .ok_or_else(|| Error::SqlExec("SUM(INT64) overflow".into()))?;
                     seen[gid] = true;
-                }
-            }
-            Self::SumI64Distinct(sets) => {
-                let arr = arg_val
-                    .ok_or_else(|| {
-                        Error::InvalidSchema("SUM(DISTINCT) requires an argument".into())
-                    })?
-                    .into_array(n_rows, DataType::Int64)?;
-                let a = arr.as_any().downcast_ref::<Int64Array>().unwrap();
-                let vals = a.values();
-                for (i, &gid) in gids.iter().enumerate() {
-                    if !a.is_null(i) {
-                        sets[gid].insert(vals[i]);
-                    }
                 }
             }
             Self::SumU64 { sums, seen } => {
@@ -636,21 +700,7 @@ impl ColAggAcc {
                     seen[gid] = true;
                 }
             }
-            Self::SumU64Distinct(sets) => {
-                let arr = arg_val
-                    .ok_or_else(|| {
-                        Error::InvalidSchema("SUM(DISTINCT) requires an argument".into())
-                    })?
-                    .into_array(n_rows, DataType::UInt64)?;
-                let a = arr.as_any().downcast_ref::<UInt64Array>().unwrap();
-                let vals = a.values();
-                for (i, &gid) in gids.iter().enumerate() {
-                    if !a.is_null(i) {
-                        sets[gid].insert(vals[i]);
-                    }
-                }
-            }
-            Self::SumF64 { sums, seen } => {
+            Self::SumF64(sums) => {
                 let arr = arg_val
                     .ok_or_else(|| Error::InvalidSchema("SUM requires an argument".into()))?
                     .into_array(n_rows, DataType::Float64)?;
@@ -660,22 +710,7 @@ impl ColAggAcc {
                     if a.is_null(i) {
                         continue;
                     }
-                    sums[gid] += vals[i];
-                    seen[gid] = true;
-                }
-            }
-            Self::SumF64Distinct(sets) => {
-                let arr = arg_val
-                    .ok_or_else(|| {
-                        Error::InvalidSchema("SUM(DISTINCT) requires an argument".into())
-                    })?
-                    .into_array(n_rows, DataType::Float64)?;
-                let a = arr.as_any().downcast_ref::<Float64Array>().unwrap();
-                let vals = a.values();
-                for (i, &gid) in gids.iter().enumerate() {
-                    if !a.is_null(i) {
-                        sets[gid].insert(vals[i].to_bits());
-                    }
+                    sums[gid].get_or_insert_with(Box::default).add(vals[i]);
                 }
             }
             Self::Avg {
@@ -722,7 +757,9 @@ impl ColAggAcc {
                             let vals = a.values();
                             for (i, &gid) in gids.iter().enumerate() {
                                 if !a.is_null(i) {
-                                    float_sums[gid] += f64::from(vals[i]);
+                                    float_sums[gid]
+                                        .get_or_insert_with(Box::default)
+                                        .add(f64::from(vals[i]));
                                     counts[gid] += 1;
                                 }
                             }
@@ -732,7 +769,9 @@ impl ColAggAcc {
                             let vals = a.values();
                             for (i, &gid) in gids.iter().enumerate() {
                                 if !a.is_null(i) {
-                                    float_sums[gid] += vals[i];
+                                    float_sums[gid]
+                                        .get_or_insert_with(Box::default)
+                                        .add(vals[i]);
                                     counts[gid] += 1;
                                 }
                             }
@@ -744,7 +783,9 @@ impl ColAggAcc {
                             let a = f64_arr.as_any().downcast_ref::<Float64Array>().unwrap();
                             for (i, &gid) in gids.iter().enumerate() {
                                 if !a.is_null(i) {
-                                    float_sums[gid] += a.value(i);
+                                    float_sums[gid]
+                                        .get_or_insert_with(Box::default)
+                                        .add(a.value(i));
                                     counts[gid] += 1;
                                 }
                             }
@@ -752,32 +793,17 @@ impl ColAggAcc {
                     },
                     other => {
                         for (i, &gid) in gids.iter().enumerate() {
-                            match other.value_at(i)? {
-                                Value::Null => continue,
-                                Value::Int32(x) => int_sums[gid] += i128::from(x),
-                                Value::Int64(x) => int_sums[gid] += i128::from(x),
-                                Value::UInt64(x) => int_sums[gid] += i128::from(x),
-                                v => {
-                                    let Value::Float64(x) = coerce_value(v, DataType::Float64)?
-                                    else {
-                                        unreachable!()
-                                    };
-                                    float_sums[gid] += x;
-                                }
+                            let present = accumulate_avg_value(
+                                other.value_at(i)?,
+                                &mut int_sums[gid],
+                                |x| {
+                                    float_sums[gid].get_or_insert_with(Box::default).add(x);
+                                },
+                            )?;
+                            if present {
+                                counts[gid] += 1;
                             }
-                            counts[gid] += 1;
                         }
-                    }
-                }
-            }
-            Self::AvgDistinct(sets) => {
-                let cv = arg_val.ok_or_else(|| {
-                    Error::InvalidSchema("AVG(DISTINCT) requires an argument".into())
-                })?;
-                for (i, &gid) in gids.iter().enumerate() {
-                    let v = cv.value_at(i)?;
-                    if !matches!(v, Value::Null) {
-                        sets[gid].insert(OrdValue(v));
                     }
                 }
             }
@@ -803,17 +829,6 @@ impl ColAggAcc {
         match (self, src) {
             (Self::CountStar(d), Self::CountStar(s)) | (Self::Count(d), Self::Count(s)) => {
                 d[dst_gid] += s[src_gid];
-            }
-            (Self::CountDistinct(d), Self::CountDistinct(s))
-            | (Self::AvgDistinct(d), Self::AvgDistinct(s)) => {
-                merge_hash_set(&mut d[dst_gid], &mut s[src_gid]);
-            }
-            (Self::SumI64Distinct(d), Self::SumI64Distinct(s)) => {
-                merge_hash_set(&mut d[dst_gid], &mut s[src_gid]);
-            }
-            (Self::SumU64Distinct(d), Self::SumU64Distinct(s))
-            | (Self::SumF64Distinct(d), Self::SumF64Distinct(s)) => {
-                merge_hash_set(&mut d[dst_gid], &mut s[src_gid]);
             }
             (
                 Self::SumI64 {
@@ -849,20 +864,8 @@ impl ColAggAcc {
                     dseen[dst_gid] = true;
                 }
             }
-            (
-                Self::SumF64 {
-                    sums: ds,
-                    seen: dseen,
-                },
-                Self::SumF64 {
-                    sums: ss,
-                    seen: sseen,
-                },
-            ) => {
-                if sseen[src_gid] {
-                    ds[dst_gid] += ss[src_gid];
-                    dseen[dst_gid] = true;
-                }
+            (Self::SumF64(d), Self::SumF64(s)) => {
+                merge_float_sum(&mut d[dst_gid], &mut s[src_gid]);
             }
             (
                 Self::Avg {
@@ -877,7 +880,7 @@ impl ColAggAcc {
                 },
             ) => {
                 di[dst_gid] += si[src_gid];
-                df[dst_gid] += sf[src_gid];
+                merge_float_sum(&mut df[dst_gid], &mut sf[src_gid]);
                 dc[dst_gid] += sc[src_gid];
             }
             (Self::Min(d), Self::Min(s)) => d.merge_slot(dst_gid, s, src_gid, true),
@@ -891,10 +894,6 @@ impl ColAggAcc {
         match self {
             Self::CountStar(v) | Self::Count(v) => {
                 Ok(Arc::new(Int64Array::new(ScalarBuffer::from(v), None)))
-            }
-            Self::CountDistinct(sets) => {
-                let vals: Vec<i64> = sets.into_iter().map(|s| s.len() as i64).collect();
-                Ok(Arc::new(Int64Array::new(ScalarBuffer::from(vals), None)))
             }
             Self::SumI64 { sums, seen } => {
                 let mut out = Vec::with_capacity(sums.len());
@@ -911,148 +910,27 @@ impl ColAggAcc {
                 let nulls = build_seen_nulls(&seen);
                 Ok(Arc::new(Int64Array::new(ScalarBuffer::from(out), nulls)))
             }
-            Self::SumI64Distinct(sets) => {
-                let n = sets.len();
-                let mut out = Vec::with_capacity(n);
-                let mut valid = BooleanBufferBuilder::new(n);
-                let mut has_null = false;
-                for set in sets {
-                    if set.is_empty() {
-                        out.push(0);
-                        valid.append(false);
-                        has_null = true;
-                        continue;
-                    }
-                    let mut sum: i128 = 0;
-                    for v in set {
-                        sum = sum
-                            .checked_add(i128::from(v))
-                            .ok_or_else(|| Error::SqlExec("SUM(INT64) overflow".into()))?;
-                    }
-                    out.push(
-                        i64::try_from(sum)
-                            .map_err(|_| Error::SqlExec("SUM(INT64) overflow".into()))?,
-                    );
-                    valid.append(true);
-                }
-                let nulls = has_null.then(|| NullBuffer::new(valid.finish()));
-                Ok(Arc::new(Int64Array::new(ScalarBuffer::from(out), nulls)))
-            }
             Self::SumU64 { sums, seen } => {
                 let nulls = build_seen_nulls(&seen);
                 Ok(Arc::new(UInt64Array::new(ScalarBuffer::from(sums), nulls)))
             }
-            Self::SumU64Distinct(sets) => {
-                let n = sets.len();
-                let mut out = Vec::with_capacity(n);
-                let mut valid = BooleanBufferBuilder::new(n);
-                let mut has_null = false;
-                for set in sets {
-                    if set.is_empty() {
-                        out.push(0);
-                        valid.append(false);
-                        has_null = true;
-                        continue;
-                    }
-                    let mut sum: u64 = 0;
-                    for v in set {
-                        sum = sum
-                            .checked_add(v)
-                            .ok_or_else(|| Error::SqlExec("SUM(UINT64) overflow".into()))?;
-                    }
-                    out.push(sum);
-                    valid.append(true);
-                }
-                let nulls = has_null.then(|| NullBuffer::new(valid.finish()));
-                Ok(Arc::new(UInt64Array::new(ScalarBuffer::from(out), nulls)))
-            }
-            Self::SumF64 { sums, seen } => {
-                let nulls = build_seen_nulls(&seen);
-                Ok(Arc::new(Float64Array::new(ScalarBuffer::from(sums), nulls)))
-            }
-            Self::SumF64Distinct(sets) => {
-                let n = sets.len();
-                let mut out = Vec::with_capacity(n);
-                let mut valid = BooleanBufferBuilder::new(n);
-                let mut has_null = false;
-                for set in sets {
-                    if set.is_empty() {
-                        out.push(0.0);
-                        valid.append(false);
-                        has_null = true;
-                        continue;
-                    }
-                    let mut vals: Vec<f64> = set.into_iter().map(f64::from_bits).collect();
-                    vals.sort_by(f64::total_cmp);
-                    let sum: f64 = vals.into_iter().sum();
-                    out.push(sum);
-                    valid.append(true);
-                }
-                let nulls = has_null.then(|| NullBuffer::new(valid.finish()));
-                Ok(Arc::new(Float64Array::new(ScalarBuffer::from(out), nulls)))
+            Self::SumF64(sums) => {
+                let values = sums.into_iter().map(|sum| sum.map(|sum| sum.round()));
+                Ok(Arc::new(Float64Array::from_iter(values)))
             }
             Self::Avg {
                 int_sums,
-                mut float_sums,
+                float_sums,
                 counts,
             } => {
-                let n = counts.len();
-                let mut valid = BooleanBufferBuilder::new(n);
-                let mut has_null = false;
-                for i in 0..n {
-                    if counts[i] == 0 {
-                        float_sums[i] = 0.0;
-                        valid.append(false);
-                        has_null = true;
-                    } else {
-                        float_sums[i] = (int_sums[i] as f64 + float_sums[i]) / counts[i] as f64;
-                        valid.append(true);
-                    }
-                }
-                let nulls = has_null.then(|| NullBuffer::new(valid.finish()));
-                Ok(Arc::new(Float64Array::new(
-                    ScalarBuffer::from(float_sums),
-                    nulls,
-                )))
-            }
-            Self::AvgDistinct(sets) => {
-                let n = sets.len();
-                let mut out = Vec::with_capacity(n);
-                let mut valid = BooleanBufferBuilder::new(n);
-                let mut has_null = false;
-                for set in sets {
-                    if set.is_empty() {
-                        out.push(0.0);
-                        valid.append(false);
-                        has_null = true;
-                        continue;
-                    }
-                    let count = set.len() as f64;
-                    let mut int_sum: i128 = 0;
-                    let mut float_vals: Vec<f64> = Vec::new();
-                    for OrdValue(v) in set {
-                        match v {
-                            Value::Int32(x) => int_sum += i128::from(x),
-                            Value::Int64(x) => int_sum += i128::from(x),
-                            Value::UInt64(x) => int_sum += i128::from(x),
-                            Value::Float32(x) => float_vals.push(f64::from(x)),
-                            Value::Float64(x) => float_vals.push(x),
-                            other => {
-                                let Value::Float64(x) = coerce_value(other, DataType::Float64)?
-                                else {
-                                    unreachable!()
-                                };
-                                float_vals.push(x);
-                            }
-                        }
-                    }
-                    float_vals.sort_by(f64::total_cmp);
-                    let float_sum: f64 = float_vals.into_iter().sum();
-                    out.push((int_sum as f64 + float_sum) / count);
-                    valid.append(true);
-                }
-                let nulls = has_null.then(|| NullBuffer::new(valid.finish()));
-                Ok(Arc::new(Float64Array::new(ScalarBuffer::from(out), nulls)))
+                let values = counts.into_iter().zip(int_sums).zip(float_sums).map(
+                    |((count, int_sum), float_sum)| {
+                        (count != 0).then(|| {
+                            finish_avg(int_sum, float_sum.map_or(0.0, |sum| sum.round()), count)
+                        })
+                    },
+                );
+                Ok(Arc::new(Float64Array::from_iter(values)))
             }
             Self::Min(e) | Self::Max(e) => Ok(e.into_arrow_array()),
         }
@@ -1071,79 +949,287 @@ fn build_seen_nulls(seen: &[bool]) -> Option<NullBuffer> {
 }
 
 const MAX_AGG_SPILL_DEPTH: u32 = 4;
+const AGG_SPILL_CANCEL_ROWS: usize = 1024;
+const AGG_REPLAY_ROWS: usize = 64;
 
-fn encode_tagged_value(v: &Value, out: &mut Vec<u8>) {
-    match v {
-        Value::Null => out.push(0),
-        Value::Bool(b) => {
-            out.push(1);
-            out.push(u8::from(*b));
-        }
-        Value::Int32(x) => {
-            out.push(2);
-            out.extend_from_slice(&x.to_le_bytes());
-        }
-        Value::Int64(x) => {
-            out.push(3);
-            out.extend_from_slice(&x.to_le_bytes());
-        }
-        Value::UInt64(x) => {
-            out.push(4);
-            out.extend_from_slice(&x.to_le_bytes());
-        }
-        Value::Float32(x) => {
-            out.push(5);
-            out.extend_from_slice(&x.to_bits().to_le_bytes());
-        }
-        Value::Float64(x) => {
-            out.push(6);
-            out.extend_from_slice(&x.to_bits().to_le_bytes());
-        }
-        Value::Timestamp(x) => {
-            out.push(7);
-            out.extend_from_slice(&x.to_le_bytes());
-        }
-        Value::VarChar(s) => {
-            out.push(8);
-            out.extend_from_slice(&(s.len() as u32).to_le_bytes());
-            out.extend_from_slice(s.as_bytes());
-        }
-        Value::VarBytes(b) => {
-            out.push(9);
-            out.extend_from_slice(&(b.len() as u32).to_le_bytes());
-            out.extend_from_slice(b);
-        }
+fn check_aggregate_spill_cancellation(ctx: &ExecContext<'_>) -> Result<()> {
+    if ctx.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
+    Ok(())
+}
+
+fn aggregate_spill_blocks<'a>(
+    reader: &'a RunFileReader,
+    start: usize,
+    ctx: &'a ExecContext<'_>,
+) -> impl Iterator<Item = Result<DecodedRunBlock>> + 'a {
+    (start..reader.block_count()).map(move |block| {
+        check_aggregate_spill_cancellation(ctx)?;
+        reader.read_block_reserved(block, ctx.reserve_memory("aggregate_spill_read"))
+    })
+}
+
+fn write_aggregate_spill_batch(
+    writer: &mut RadixPartitionWriter,
+    batch: &ExecBatch,
+    partition_ids: &[u16],
+    ctx: &ExecContext<'_>,
+) -> Result<()> {
+    check_aggregate_spill_cancellation(ctx)?;
+    writer.write_batch_by_partitions(batch, partition_ids, ctx.stats)
+}
+
+fn spill_view_value(column: &dyn Array, row: usize) -> &[u8] {
+    if column.is_null(row) {
+        &[]
+    } else if let Some(column) = column.as_any().downcast_ref::<StringViewArray>() {
+        column.value(row).as_bytes()
+    } else if let Some(column) = column.as_any().downcast_ref::<BinaryViewArray>() {
+        column.value(row)
+    } else {
+        &[]
     }
 }
 
-fn decode_tagged_value(input: &mut &[u8]) -> Result<Value> {
-    let tag = read_u8(input)?;
-    Ok(match tag {
-        0 => Value::Null,
-        1 => Value::Bool(read_u8(input)? != 0),
-        2 => Value::Int32(read_u32(input)? as i32),
-        3 => Value::Int64(read_i64(input)?),
-        4 => Value::UInt64(read_u64(input)?),
-        5 => Value::Float32(f32::from_bits(read_u32(input)?)),
-        6 => Value::Float64(f64::from_bits(read_u64(input)?)),
-        7 => Value::Timestamp(read_i64(input)?),
-        8 => {
-            let len = read_u32(input)? as usize;
-            let bytes = read_slice(input, len)?;
-            let s = std::str::from_utf8(bytes)
-                .map_err(|e| Error::InvalidSchema(format!("invalid UTF-8 in partial agg: {e}")))?;
-            Value::VarChar(s.to_string())
+fn replay_row_keys(
+    batch: &RecordBatch,
+    key_columns: usize,
+    ctx: &ExecContext<'_>,
+) -> Result<(Vec<Vec<u8>>, MemoryReservation)> {
+    let columns = &batch.columns()[..key_columns];
+    // Include the row-key headers and per-row planning indices/set entries.
+    let mut workspace = ctx.reserve_memory("aggregate_replay_keys");
+    workspace.try_grow(batch.num_rows().saturating_mul(96))?;
+    let mut keys = Vec::with_capacity(batch.num_rows());
+    for row in 0..batch.num_rows() {
+        let capacity = columns
+            .iter()
+            .fold(key_columns.saturating_mul(10), |total, col| {
+                let value = spill_view_value(col.as_ref(), row);
+                total
+                    .saturating_add(value.len())
+                    .saturating_add(value.iter().filter(|&&byte| byte == 0).count())
+            });
+        workspace.try_grow(capacity)?;
+        keys.push(Vec::with_capacity(capacity));
+    }
+    for column in columns {
+        check_aggregate_spill_cancellation(ctx)?;
+        encode_sort_key_column(column.as_ref(), true, false, &mut keys)?;
+    }
+    Ok((keys, workspace))
+}
+
+fn aggregate_replay_chunks(
+    batch: &ExecBatch,
+    ctx: &ExecContext<'_>,
+    mut apply: impl FnMut(ExecBatch) -> Result<()>,
+) -> Result<()> {
+    let mut start = 0;
+    let mut chunk = AGG_REPLAY_ROWS;
+    while start < batch.num_rows() {
+        check_aggregate_spill_cancellation(ctx)?;
+        let rows = chunk.min(batch.num_rows() - start);
+        match apply(batch.slice(start, rows)) {
+            Ok(()) => start += rows,
+            Err(Error::MemoryLimitExceeded { .. }) if rows > 1 => chunk = rows.div_ceil(2),
+            Err(err) => return Err(err),
         }
-        9 => {
-            let len = read_u32(input)? as usize;
-            Value::VarBytes(read_slice(input, len)?.to_vec())
-        }
-        other => {
-            return Err(Error::InvalidSchema(format!(
-                "unknown tagged value tag {other} in partial aggregate"
-            )));
-        }
+    }
+    Ok(())
+}
+
+// Replay builds these collections from empty. The next power of two bounds Vec capacity
+// and half the bucket count of a hash table, including their initial allocations.
+fn replay_slots(rows: usize) -> usize {
+    if rows == 0 {
+        0
+    } else {
+        rows.max(4)
+            .checked_next_power_of_two()
+            .unwrap_or(usize::MAX)
+    }
+}
+
+fn replay_new_keys(
+    keys: &[Vec<u8>],
+    present: impl Fn(&[u8]) -> bool,
+    contributes: impl Fn(usize) -> bool,
+) -> impl Iterator<Item = (usize, &Vec<u8>)> {
+    let mut new = HashSet::with_capacity(keys.len());
+    keys.iter().enumerate().filter(move |(row, key)| {
+        contributes(*row) && !present(key.as_slice()) && new.insert(key.as_slice())
     })
+}
+
+fn reserve_replay_growth(
+    res: &mut MemoryReservation,
+    grow: usize,
+    key_bytes: usize,
+    key_workspace: &mut MemoryReservation,
+) -> Result<()> {
+    res.try_grow(grow.saturating_sub(key_bytes))?;
+    // The ordered key moves out of scratch and into the replay table.
+    res.absorb(&mut key_workspace.split_off(key_bytes));
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum AggregateSpillKey {
+    Columns(usize),
+    EncodedValue,
+}
+
+#[derive(Clone, Copy)]
+enum AggregateSpillDepth {
+    Radix(u32),
+    SingleKey,
+}
+
+impl AggregateSpillDepth {
+    fn can_split_radix(self) -> bool {
+        matches!(self, Self::Radix(depth) if depth < MAX_AGG_SPILL_DEPTH)
+    }
+}
+
+type AggregateSpillPartition = (AggregateSpillDepth, Arc<RunFileReader>);
+
+enum AggregateReplay {
+    Complete,
+    Split(Option<Error>),
+}
+
+fn replay_aggregate_partition(
+    reader: &RunFileReader,
+    depth: AggregateSpillDepth,
+    ctx: &ExecContext<'_>,
+    mut apply: impl FnMut(&ExecBatch) -> Result<(usize, usize)>,
+) -> Result<AggregateReplay> {
+    let target = ctx.memory_manager().spill_trigger_bytes() / 2;
+    for (block, decoded) in aggregate_spill_blocks(reader, 0, ctx).enumerate() {
+        let result = decoded.and_then(|decoded| apply(&decoded.batch));
+        match result {
+            Ok((entries, reserved)) => {
+                if depth.can_split_radix()
+                    && entries > 1
+                    && block + 1 < reader.block_count()
+                    && (reserved >= target || ctx.memory_manager().should_spill())
+                {
+                    return Ok(AggregateReplay::Split(None));
+                }
+            }
+            Err(error @ Error::MemoryLimitExceeded { .. }) => {
+                return Ok(AggregateReplay::Split(Some(error)));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(AggregateReplay::Complete)
+}
+
+fn aggregate_spill_children(
+    reader: &RunFileReader,
+    schema: &SchemaRef,
+    key_kind: AggregateSpillKey,
+    hasher: PartitionHasher,
+    depth: AggregateSpillDepth,
+    admission_error: Option<Error>,
+    ctx: &ExecContext<'_>,
+) -> Result<Vec<AggregateSpillPartition>> {
+    let trigger = ctx.memory_manager().spill_trigger_bytes();
+    let (radix, partitions, next_depth) = match depth {
+        AggregateSpillDepth::Radix(d) if depth.can_split_radix() => (
+            Some(hasher.next_depth(d + 1)),
+            choose_partition_count(trigger),
+            AggregateSpillDepth::Radix(d + 1),
+        ),
+        AggregateSpillDepth::Radix(_) => (None, 2, depth),
+        AggregateSpillDepth::SingleKey => {
+            return Err(admission_error.expect("single-key replay failed admission"));
+        }
+    };
+    let mut pivot = None::<Vec<u8>>;
+    let mut pivot_memory = ctx.reserve_memory("aggregate_replay_pivot");
+    let mut saw_other_key = false;
+    let mut writer = RadixPartitionWriter::new(
+        Arc::clone(schema),
+        reader.has_weights(),
+        partitions,
+        ctx.query_id(),
+        Arc::clone(ctx.spill_manager()),
+        ctx.reserve_memory("aggregate_subpartition"),
+        trigger / 2,
+    );
+    // Restart at block zero. The discarded table may contain only part of the block that
+    // failed admission, and every original contribution must reach exactly one child.
+    for decoded in aggregate_spill_blocks(reader, 0, ctx) {
+        let decoded = decoded?;
+        let mut ids = ctx.reserve_memory("aggregate_replay_partition_ids");
+        ids.try_grow(decoded.batch.num_rows().saturating_mul(size_of::<u16>()))?;
+        let mut pids = Vec::with_capacity(decoded.batch.num_rows());
+        aggregate_replay_chunks(&decoded.batch, ctx, |chunk| {
+            let mut route = |key: &[u8]| -> Result<u16> {
+                if let Some(radix) = radix {
+                    return Ok(radix.partition_of(key, partitions) as u16);
+                }
+                // At the radix cap, isolate the first key. A remaining partition has
+                // strictly fewer keys, and an isolated key is never repartitioned again.
+                if let Some(pivot) = &pivot {
+                    let other_key = pivot.as_slice() != key;
+                    saw_other_key |= other_key;
+                    Ok(u16::from(other_key))
+                } else {
+                    pivot_memory.try_grow(key.len())?;
+                    pivot = Some(key.to_vec());
+                    Ok(0)
+                }
+            };
+            match key_kind {
+                AggregateSpillKey::Columns(columns) => {
+                    let (keys, _workspace) = replay_row_keys(&chunk.batch, columns, ctx)?;
+                    for key in &keys {
+                        pids.push(route(key)?);
+                    }
+                }
+                AggregateSpillKey::EncodedValue => {
+                    let values = chunk
+                        .batch
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<BinaryViewArray>()
+                        .unwrap();
+                    for row in 0..chunk.num_rows() {
+                        pids.push(route(values.value(row))?);
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        write_aggregate_spill_batch(&mut writer, &decoded.batch, &pids, ctx)?;
+    }
+    if radix.is_none() && !saw_other_key {
+        return Err(admission_error.expect("depth-cap replay failed admission"));
+    }
+    drop(pivot);
+    drop(pivot_memory);
+    check_aggregate_spill_cancellation(ctx)?;
+    let children = writer.finish(ctx.stats)?;
+    Ok(children
+        .into_iter()
+        .enumerate()
+        .rev()
+        .filter_map(|(id, child)| {
+            child.map(|reader| {
+                let depth = if radix.is_none() && id == 0 {
+                    AggregateSpillDepth::SingleKey
+                } else {
+                    next_depth
+                };
+                (depth, reader)
+            })
+        })
+        .collect())
 }
 
 fn build_partial_agg_schema(group_types: &[DataType], aggs: &[VecAggSpec]) -> SchemaRef {
@@ -1152,22 +1238,15 @@ fn build_partial_agg_schema(group_types: &[DataType], aggs: &[VecAggSpec]) -> Sc
         fields.push(Field::new(format!("g{i}"), dt.to_arrow_type(), true));
     }
     for (i, spec) in aggs.iter().enumerate() {
-        match (spec.kind, spec.distinct) {
-            (AggKind::CountStar, _) | (AggKind::Count, false) => {
+        match spec.kind {
+            AggKind::CountStar | AggKind::Count => {
                 fields.push(Field::new(
                     format!("a{i}_cnt"),
                     DataType::Int64.to_arrow_type(),
                     false,
                 ));
             }
-            (AggKind::Count, true) | (AggKind::Avg, true) | (AggKind::Sum, true) => {
-                fields.push(Field::new(
-                    format!("a{i}_dset"),
-                    DataType::VarBytes.to_arrow_type(),
-                    false,
-                ));
-            }
-            (AggKind::Sum, false) => match spec.output_type {
+            AggKind::Sum => match spec.output_type {
                 DataType::Int64 => {
                     fields.push(Field::new(
                         format!("a{i}_shi"),
@@ -1190,7 +1269,7 @@ fn build_partial_agg_schema(group_types: &[DataType], aggs: &[VecAggSpec]) -> Sc
                 DataType::Float64 => {
                     fields.push(Field::new(
                         format!("a{i}_sf64"),
-                        DataType::Float64.to_arrow_type(),
+                        DataType::VarBytes.to_arrow_type(),
                         true,
                     ));
                 }
@@ -1202,7 +1281,7 @@ fn build_partial_agg_schema(group_types: &[DataType], aggs: &[VecAggSpec]) -> Sc
                     ));
                 }
             },
-            (AggKind::Avg, false) => {
+            AggKind::Avg => {
                 fields.push(Field::new(
                     format!("a{i}_ihi"),
                     DataType::Int64.to_arrow_type(),
@@ -1215,8 +1294,8 @@ fn build_partial_agg_schema(group_types: &[DataType], aggs: &[VecAggSpec]) -> Sc
                 ));
                 fields.push(Field::new(
                     format!("a{i}_f"),
-                    DataType::Float64.to_arrow_type(),
-                    false,
+                    DataType::VarBytes.to_arrow_type(),
+                    true,
                 ));
                 fields.push(Field::new(
                     format!("a{i}_cnt"),
@@ -1224,7 +1303,7 @@ fn build_partial_agg_schema(group_types: &[DataType], aggs: &[VecAggSpec]) -> Sc
                     false,
                 ));
             }
-            (AggKind::Min | AggKind::Max, _) => {
+            AggKind::Min | AggKind::Max => {
                 fields.push(Field::new(
                     format!("a{i}_ext"),
                     spec.output_type.to_arrow_type(),
@@ -1274,43 +1353,123 @@ impl ExtremeCol {
     }
 }
 
-fn ord_value_heap_bytes(ov: &OrdValue) -> usize {
-    match &ov.0 {
-        Value::VarChar(s) => 48usize.saturating_add(s.capacity()),
-        Value::VarBytes(b) => 48usize.saturating_add(b.capacity()),
-        _ => 48,
+fn float_sum_partials(sums: Vec<Option<Box<ExactFloatSum>>>) -> ArrayRef {
+    let block_size =
+        aggregate_view_block_size(sums.iter().flatten().map(|_| size_of::<ExactFloatSum>()));
+    let mut builder =
+        BinaryViewBuilder::with_capacity(sums.len()).with_fixed_block_size(block_size);
+    let mut buf = Vec::new();
+    for sum in sums {
+        if let Some(sum) = sum {
+            sum.encode(&mut buf);
+            builder.append_value(&buf);
+        } else {
+            builder.append_null();
+        }
     }
+    Arc::new(builder.finish())
+}
+
+fn merge_float_sum_partials(
+    sums: &mut [Option<Box<ExactFloatSum>>],
+    array: &dyn Array,
+    gids: &[usize],
+) -> Result<()> {
+    let array = array.as_any().downcast_ref::<BinaryViewArray>().unwrap();
+    for (row, &gid) in gids.iter().enumerate() {
+        if array.is_valid(row) {
+            let incoming = ExactFloatSum::decode(array.value(row))?;
+            if let Some(sum) = &mut sums[gid] {
+                sum.merge(&incoming);
+            } else {
+                sums[gid] = Some(Box::new(incoming));
+            }
+        }
+    }
+    Ok(())
 }
 
 impl ColAggAcc {
+    fn replay_payload_bytes(&self) -> usize {
+        match self {
+            Self::SumF64(sums)
+            | Self::Avg {
+                float_sums: sums, ..
+            } => sums
+                .iter()
+                .flatten()
+                .count()
+                .saturating_mul(size_of::<ExactFloatSum>()),
+            Self::Min(ExtremeCol::VarChar(values)) | Self::Max(ExtremeCol::VarChar(values)) => {
+                values.iter().flatten().fold(0usize, |total, value| {
+                    total.saturating_add(value.capacity())
+                })
+            }
+            Self::Min(ExtremeCol::VarBytes(values)) | Self::Max(ExtremeCol::VarBytes(values)) => {
+                values.iter().flatten().fold(0usize, |total, value| {
+                    total.saturating_add(value.capacity())
+                })
+            }
+            _ => 0,
+        }
+    }
+
+    fn incoming_partial_payload_bytes(
+        &self,
+        batch: &RecordBatch,
+        col: &mut usize,
+        row_keys: &[Vec<u8>],
+        key_map: &HashMap<Vec<u8>, usize>,
+    ) -> Result<usize> {
+        let start = *col;
+        *col += match self {
+            Self::SumI64 { .. } => 2,
+            Self::Avg { .. } => 4,
+            _ => 1,
+        };
+        match self {
+            Self::SumF64(sums)
+            | Self::Avg {
+                float_sums: sums, ..
+            } => {
+                let offset = if matches!(self, Self::Avg { .. }) {
+                    2
+                } else {
+                    0
+                };
+                let partials = batch.column(start + offset);
+                if partials.null_count() == partials.len() {
+                    return Ok(0);
+                }
+                let needs_payload = replay_new_keys(
+                    row_keys,
+                    |key| key_map.get(key).is_some_and(|&gid| sums[gid].is_some()),
+                    |row| partials.is_valid(row),
+                );
+                Ok(needs_payload
+                    .count()
+                    .saturating_mul(size_of::<ExactFloatSum>()))
+            }
+            Self::Min(_) | Self::Max(_) => Ok((0..batch.num_rows()).fold(0usize, |total, row| {
+                total.saturating_add(spill_view_value(batch.column(start).as_ref(), row).len())
+            })),
+            _ => Ok(0),
+        }
+    }
+
     fn estimated_memory_bytes(&self) -> usize {
         match self {
             Self::CountStar(v) | Self::Count(v) => v.capacity().saturating_mul(8),
-            Self::CountDistinct(sets) | Self::AvgDistinct(sets) => sets
-                .capacity()
-                .saturating_mul(std::mem::size_of::<HashSet<OrdValue>>())
-                .saturating_add(
-                    sets.iter()
-                        .map(|s| s.iter().map(ord_value_heap_bytes).sum::<usize>())
-                        .sum::<usize>(),
-                ),
             Self::SumI64 { sums, seen } => {
                 sums.capacity().saturating_mul(16).saturating_add(seen.capacity())
             }
-            Self::SumI64Distinct(sets) => sets
-                .capacity()
-                .saturating_mul(std::mem::size_of::<HashSet<i64>>())
-                .saturating_add(sets.iter().map(|s| s.len().saturating_mul(16)).sum::<usize>()),
             Self::SumU64 { sums, seen } => {
                 sums.capacity().saturating_mul(8).saturating_add(seen.capacity())
             }
-            Self::SumF64 { sums, seen } => {
-                sums.capacity().saturating_mul(8).saturating_add(seen.capacity())
-            }
-            Self::SumU64Distinct(sets) | Self::SumF64Distinct(sets) => sets
+            Self::SumF64(sums) => sums
                 .capacity()
-                .saturating_mul(std::mem::size_of::<HashSet<u64>>())
-                .saturating_add(sets.iter().map(|s| s.len().saturating_mul(16)).sum::<usize>()),
+                .saturating_mul(size_of::<Option<Box<ExactFloatSum>>>())
+                .saturating_add(self.replay_payload_bytes()),
             Self::Avg {
                 int_sums,
                 float_sums,
@@ -1318,8 +1477,13 @@ impl ColAggAcc {
             } => int_sums
                 .capacity()
                 .saturating_mul(16)
-                .saturating_add(float_sums.capacity().saturating_mul(8))
-                .saturating_add(counts.capacity().saturating_mul(8)),
+                .saturating_add(
+                    float_sums
+                        .capacity()
+                        .saturating_mul(size_of::<Option<Box<ExactFloatSum>>>()),
+                )
+                .saturating_add(counts.capacity().saturating_mul(8))
+                .saturating_add(self.replay_payload_bytes()),
             Self::Min(e) | Self::Max(e) => e.estimated_memory_bytes(),
         }
     }
@@ -1328,19 +1492,6 @@ impl ColAggAcc {
         match self {
             Self::CountStar(v) | Self::Count(v) => {
                 out.push(Arc::new(Int64Array::new(ScalarBuffer::from(v), None)));
-            }
-            Self::CountDistinct(sets) | Self::AvgDistinct(sets) => {
-                let mut b = BinaryViewBuilder::with_capacity(sets.len());
-                let mut buf = Vec::new();
-                for set in sets {
-                    buf.clear();
-                    buf.extend_from_slice(&(set.len() as u32).to_le_bytes());
-                    for OrdValue(v) in set {
-                        encode_tagged_value(&v, &mut buf);
-                    }
-                    b.append_value(&buf);
-                }
-                out.push(Arc::new(b.finish()));
             }
             Self::SumI64 { sums, seen } => {
                 let n = sums.len();
@@ -1359,40 +1510,11 @@ impl ColAggAcc {
                 out.push(Arc::new(Int64Array::new(ScalarBuffer::from(his), nulls)));
                 out.push(Arc::new(UInt64Array::new(ScalarBuffer::from(los), None)));
             }
-            Self::SumI64Distinct(sets) => {
-                let mut b = BinaryViewBuilder::with_capacity(sets.len());
-                let mut buf = Vec::new();
-                for set in sets {
-                    buf.clear();
-                    buf.extend_from_slice(&(set.len() as u32).to_le_bytes());
-                    for v in set {
-                        buf.extend_from_slice(&v.to_le_bytes());
-                    }
-                    b.append_value(&buf);
-                }
-                out.push(Arc::new(b.finish()));
-            }
             Self::SumU64 { sums, seen } => {
                 let nulls = build_seen_nulls(&seen);
                 out.push(Arc::new(UInt64Array::new(ScalarBuffer::from(sums), nulls)));
             }
-            Self::SumU64Distinct(sets) | Self::SumF64Distinct(sets) => {
-                let mut b = BinaryViewBuilder::with_capacity(sets.len());
-                let mut buf = Vec::new();
-                for set in sets {
-                    buf.clear();
-                    buf.extend_from_slice(&(set.len() as u32).to_le_bytes());
-                    for v in set {
-                        buf.extend_from_slice(&v.to_le_bytes());
-                    }
-                    b.append_value(&buf);
-                }
-                out.push(Arc::new(b.finish()));
-            }
-            Self::SumF64 { sums, seen } => {
-                let nulls = build_seen_nulls(&seen);
-                out.push(Arc::new(Float64Array::new(ScalarBuffer::from(sums), nulls)));
-            }
+            Self::SumF64(sums) => out.push(float_sum_partials(sums)),
             Self::Avg {
                 int_sums,
                 float_sums,
@@ -1406,10 +1528,7 @@ impl ColAggAcc {
                 }
                 out.push(Arc::new(Int64Array::new(ScalarBuffer::from(his), None)));
                 out.push(Arc::new(UInt64Array::new(ScalarBuffer::from(los), None)));
-                out.push(Arc::new(Float64Array::new(
-                    ScalarBuffer::from(float_sums),
-                    None,
-                )));
+                out.push(float_sum_partials(float_sums));
                 out.push(Arc::new(UInt64Array::new(ScalarBuffer::from(counts), None)));
             }
             Self::Min(e) | Self::Max(e) => {
@@ -1437,22 +1556,6 @@ impl ColAggAcc {
                     v[gid] += vals[i];
                 }
             }
-            Self::CountDistinct(sets) | Self::AvgDistinct(sets) => {
-                let a = batch
-                    .column(*col_cursor)
-                    .as_any()
-                    .downcast_ref::<BinaryViewArray>()
-                    .unwrap();
-                *col_cursor += 1;
-                for (i, &gid) in gids.iter().enumerate() {
-                    let mut cur = a.value(i);
-                    let cnt = read_u32(&mut cur)? as usize;
-                    for _ in 0..cnt {
-                        let v = decode_tagged_value(&mut cur)?;
-                        sets[gid].insert(OrdValue(v));
-                    }
-                }
-            }
             Self::SumI64 { sums, seen } => {
                 let hi = batch
                     .column(*col_cursor)
@@ -1478,21 +1581,6 @@ impl ColAggAcc {
                     seen[gid] = true;
                 }
             }
-            Self::SumI64Distinct(sets) => {
-                let a = batch
-                    .column(*col_cursor)
-                    .as_any()
-                    .downcast_ref::<BinaryViewArray>()
-                    .unwrap();
-                *col_cursor += 1;
-                for (i, &gid) in gids.iter().enumerate() {
-                    let mut cur = a.value(i);
-                    let cnt = read_u32(&mut cur)? as usize;
-                    for _ in 0..cnt {
-                        sets[gid].insert(read_i64(&mut cur)?);
-                    }
-                }
-            }
             Self::SumU64 { sums, seen } => {
                 let a = batch
                     .column(*col_cursor)
@@ -1511,36 +1599,9 @@ impl ColAggAcc {
                     seen[gid] = true;
                 }
             }
-            Self::SumU64Distinct(sets) | Self::SumF64Distinct(sets) => {
-                let a = batch
-                    .column(*col_cursor)
-                    .as_any()
-                    .downcast_ref::<BinaryViewArray>()
-                    .unwrap();
+            Self::SumF64(sums) => {
+                merge_float_sum_partials(sums, batch.column(*col_cursor).as_ref(), gids)?;
                 *col_cursor += 1;
-                for (i, &gid) in gids.iter().enumerate() {
-                    let mut cur = a.value(i);
-                    let cnt = read_u32(&mut cur)? as usize;
-                    for _ in 0..cnt {
-                        sets[gid].insert(read_u64(&mut cur)?);
-                    }
-                }
-            }
-            Self::SumF64 { sums, seen } => {
-                let a = batch
-                    .column(*col_cursor)
-                    .as_any()
-                    .downcast_ref::<Float64Array>()
-                    .unwrap();
-                *col_cursor += 1;
-                let vals = a.values();
-                for (i, &gid) in gids.iter().enumerate() {
-                    if a.is_null(i) {
-                        continue;
-                    }
-                    sums[gid] += vals[i];
-                    seen[gid] = true;
-                }
             }
             Self::Avg {
                 int_sums,
@@ -1557,11 +1618,7 @@ impl ColAggAcc {
                     .as_any()
                     .downcast_ref::<UInt64Array>()
                     .unwrap();
-                let f = batch
-                    .column(*col_cursor + 2)
-                    .as_any()
-                    .downcast_ref::<Float64Array>()
-                    .unwrap();
+                let f = batch.column(*col_cursor + 2);
                 let c = batch
                     .column(*col_cursor + 3)
                     .as_any()
@@ -1570,12 +1627,11 @@ impl ColAggAcc {
                 *col_cursor += 4;
                 let hi_v = hi.values();
                 let lo_v = lo.values();
-                let f_v = f.values();
                 let c_v = c.values();
+                merge_float_sum_partials(float_sums, f.as_ref(), gids)?;
                 for (i, &gid) in gids.iter().enumerate() {
                     let isum = ((hi_v[i] as i128) << 64) | (lo_v[i] as i128);
                     int_sums[gid] += isum;
-                    float_sums[gid] += f_v[i];
                     counts[gid] += c_v[i];
                 }
             }
@@ -1601,6 +1657,14 @@ pub struct HashAggTable {
     group_cols: Vec<GroupKeyCol>,
     accs: Vec<ColAggAcc>,
     num_groups: usize,
+    distinct: DistinctAggregateKeys,
+    needs_distinct_group_presence: bool,
+}
+
+struct DistinctReductionMemory<'a> {
+    table: &'a mut MemoryReservation,
+    key: &'a mut MemoryReservation,
+    partial_columns: usize,
 }
 
 impl HashAggTable {
@@ -1611,6 +1675,8 @@ impl HashAggTable {
             group_cols: group_types.iter().map(|&dt| GroupKeyCol::new(dt)).collect(),
             accs: aggs.iter().map(ColAggAcc::new).collect(),
             num_groups: 0,
+            distinct: DistinctAggregateKeys::default(),
+            needs_distinct_group_presence: false,
         }
     }
 
@@ -1618,7 +1684,7 @@ impl HashAggTable {
         let key_bytes: usize = self
             .key_bytes_order
             .iter()
-            .map(|k| k.capacity().saturating_add(48))
+            .map(|k| k.capacity().saturating_add(k.len()).saturating_add(48))
             .sum();
         let map_bytes = self.key_map.capacity().saturating_mul(48);
         let group_bytes: usize = self
@@ -1655,7 +1721,10 @@ impl HashAggTable {
             group_cols,
             accs,
             num_groups,
+            distinct,
+            ..
         } = self;
+        debug_assert!(distinct.is_empty());
         drop(key_map);
         let rb = if partial_schema.fields().is_empty() {
             zero_col_record_batch(Arc::clone(partial_schema), num_groups)?
@@ -1675,26 +1744,261 @@ impl HashAggTable {
     fn merge_partial_batch(
         &mut self,
         batch: &RecordBatch,
-        group_types: &[DataType],
+        res: &mut MemoryReservation,
         ctx: &ExecContext<'_>,
     ) -> Result<()> {
         let n = batch.num_rows();
         if n == 0 {
             return Ok(());
         }
-        let g = group_types.len();
-        let gids: Vec<usize> = if g == 0 {
-            self.ensure_ungrouped_slot();
-            vec![0usize; n]
-        } else {
-            let mut row_keys = vec![Vec::with_capacity(g * 10); n];
-            let mut readers = Vec::with_capacity(g);
-            for col_idx in 0..g {
-                let col = batch.column(col_idx);
-                encode_sort_key_column(col.as_ref(), true, false, &mut row_keys)?;
-                readers.push(ColumnReader::from_array(col.as_ref())?);
+        let g = self.group_cols.len();
+        let (row_keys, mut workspace) = replay_row_keys(batch, g, ctx)?;
+        let mut col = g;
+        let payload = self.accs.iter().try_fold(0usize, |total, acc| {
+            Ok::<_, Error>(total.saturating_add(acc.incoming_partial_payload_bytes(
+                batch,
+                &mut col,
+                &row_keys,
+                &self.key_map,
+            )?))
+        })?;
+        self.admit_groups(&batch.columns()[..g], &row_keys, payload, res, &mut workspace)?;
+        let gids = self.assign_groups(&batch.columns()[..g], row_keys, ctx)?;
+        let mut col_cursor = g;
+        for acc in &mut self.accs {
+            acc.merge_partial_columns(batch, &mut col_cursor, &gids)?;
+        }
+        let live = self.replay_live_bytes();
+        debug_assert!(live <= res.reserved());
+        res.shrink(res.reserved().saturating_sub(live));
+        Ok(())
+    }
+
+    fn update_distinct_query(
+        &mut self,
+        groups: &RecordBatch,
+        args: &mut [Option<ColumnarValue>],
+        aggs: &[VecAggSpec],
+        res: &mut MemoryReservation,
+        ctx: &ExecContext<'_>,
+    ) -> Result<()> {
+        let n = groups.num_rows();
+        let (keys, mut scratch) = replay_row_keys(groups, groups.num_columns(), ctx)?;
+        let mut payload = 0usize;
+        for ((acc, spec), arg) in self.accs.iter().zip(aggs).zip(args.iter()) {
+            if spec.needs_distinct_set() {
+                continue;
             }
-            let mut gids = Vec::with_capacity(n);
+            match (acc, arg) {
+                (ColAggAcc::SumF64(sums) | ColAggAcc::Avg { float_sums: sums, .. }, Some(arg)) => {
+                    if spec.kind == AggKind::Avg
+                        && matches!(arg.data_type(), Some(DataType::Int32 | DataType::Int64 | DataType::UInt64))
+                    {
+                        continue;
+                    }
+                    let new = replay_new_keys(
+                        &keys,
+                        |key| self.key_map.get(key).is_some_and(|&gid| sums[gid].is_some()),
+                        |row| columnar_is_valid(arg, row),
+                    ).count();
+                    payload = payload.saturating_add(new.saturating_mul(size_of::<ExactFloatSum>()));
+                }
+                (ColAggAcc::Min(_) | ColAggAcc::Max(_), Some(arg)) => {
+                    for row in 0..n {
+                        payload = payload.saturating_add(columnar_payload_bytes(arg, row));
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.admit_groups(groups.columns(), &keys, payload, res, &mut scratch)?;
+        let gids = self.assign_groups(groups.columns(), keys, ctx)?;
+        if !self.needs_distinct_group_presence && aggs.iter().all(VecAggSpec::needs_distinct_set) {
+            self.needs_distinct_group_presence =
+                (0..n).any(|row| args.iter().flatten().all(|arg| !columnar_is_valid(arg, row)));
+        }
+        for ((acc, spec), arg) in self.accs.iter_mut().zip(aggs).zip(args) {
+            if !spec.needs_distinct_set() {
+                acc.update_batch(arg.take(), &gids, n)?;
+            }
+        }
+        let live = self.replay_live_bytes();
+        debug_assert!(live <= res.reserved());
+        res.shrink(res.reserved().saturating_sub(live));
+        Ok(())
+    }
+
+    fn reduce_distinct_key(
+        &mut self,
+        key: &[u8],
+        admission: Option<DistinctReductionMemory<'_>>,
+    ) -> Result<()> {
+        let mut data = key;
+        let group_bytes = read_u32(&mut data)? as usize;
+        let mut encoded_group = read_slice(&mut data, group_bytes)?;
+        let mut group = Vec::with_capacity(self.group_cols.len());
+        for _ in &self.group_cols {
+            group.push(Value::decode(&mut encoded_group)?);
+        }
+        if !encoded_group.is_empty() {
+            return Err(Error::InvalidSchema("invalid DISTINCT aggregate group key".into()));
+        }
+        let ordered_bytes = group.iter().fold(0usize, |bytes, value| {
+            let width = match value {
+                Value::VarChar(value) => ordered_view_bytes(value.as_bytes()),
+                Value::VarBytes(value) => ordered_view_bytes(value),
+                _ => 9,
+            };
+            bytes.saturating_add(width)
+        });
+        let mut ordered = Vec::with_capacity(ordered_bytes);
+        for value in &group {
+            encode_value_ordered(value, true, false, &mut ordered);
+        }
+        let index = read_u32(&mut data)? as usize;
+        let Some(acc) = self.accs.get(index) else {
+            return Err(Error::InvalidSchema("DISTINCT aggregate index is out of bounds".into()));
+        };
+        // COUNT only needs the identity of the value. In particular, a wide
+        // byte-view argument need not be decoded into another owned buffer.
+        let value = if matches!(acc, ColAggAcc::Count(_)) {
+            Value::Null
+        } else {
+            let value = Value::decode(&mut data)?;
+            if !data.is_empty() || matches!(value, Value::Null) {
+                return Err(Error::InvalidSchema("invalid DISTINCT aggregate argument".into()));
+            }
+            value
+        };
+        let gid = self.key_map.get(ordered.as_slice()).copied();
+        let needs_float = match acc {
+            ColAggAcc::SumF64(sums) => gid.is_none_or(|gid| sums[gid].is_none()),
+            ColAggAcc::Avg { float_sums, .. } => {
+                !matches!(value, Value::Int32(_) | Value::Int64(_) | Value::UInt64(_))
+                    && gid.is_none_or(|gid| float_sums[gid].is_none())
+            }
+            _ => false,
+        };
+        if let Some(DistinctReductionMemory {
+            table: res,
+            key: scratch,
+            partial_columns,
+        }) = admission {
+            let float_bytes = if needs_float { size_of::<ExactFloatSum>() } else { 0 };
+            let mut growth = float_bytes;
+            let mut retire = 0;
+            let mut moved = 0;
+            let mut group_payload = 0usize;
+            if gid.is_none() {
+                let fixed = self.replay_fixed_bytes(self.num_groups);
+                let next = self.replay_fixed_bytes(self.num_groups + 1);
+                if next > fixed || self.num_groups == self.key_map.capacity() {
+                    growth = growth.saturating_add(next);
+                    retire = fixed;
+                }
+                // The decoded group and its ordered key become owned table data.
+                group_payload = group.iter().fold(
+                    0usize,
+                    |bytes, value| bytes.saturating_add(distinct_keys::value_payload_bytes(value)),
+                );
+                moved = group_payload.saturating_add(ordered.capacity());
+                growth = growth.saturating_add(ordered.len());
+            }
+            // Leave enough memory to materialize the reduced table even if
+            // the next unique key is rejected at the hard limit.
+            growth = growth.saturating_add(partial_materialization_bytes(
+                partial_columns,
+                usize::from(gid.is_none()),
+                group_payload.saturating_add(float_bytes),
+                self.num_groups == 0,
+            ));
+            res.try_grow(growth)?;
+            res.absorb(&mut scratch.split_off(moved));
+            let gid = self.insert_distinct_group(gid, ordered, group)?;
+            self.accs[index].add_distinct_argument(gid, value)?;
+            res.shrink(retire);
+            return Ok(());
+        }
+        let gid = gid.ok_or_else(|| Error::InvalidSchema("DISTINCT aggregate group is missing".into()))?;
+        self.accs[index].add_distinct_argument(gid, value)
+    }
+
+    fn insert_distinct_group(
+        &mut self,
+        existing: Option<usize>,
+        ordered: Vec<u8>,
+        values: Vec<Value>,
+    ) -> Result<usize> {
+        if let Some(gid) = existing {
+            return Ok(gid);
+        }
+        let gid = self.num_groups;
+        self.num_groups += 1;
+        self.key_map.insert(ordered.clone(), gid);
+        self.key_bytes_order.push(ordered);
+        for (column, value) in self.group_cols.iter_mut().zip(values) {
+            column.push_value(value)?;
+        }
+        for acc in &mut self.accs {
+            acc.push_empty_group();
+        }
+        Ok(gid)
+    }
+
+    fn admit_groups(
+        &self,
+        columns: &[ArrayRef],
+        row_keys: &[Vec<u8>],
+        payload: usize,
+        res: &mut MemoryReservation,
+        workspace: &mut MemoryReservation,
+    ) -> Result<()> {
+        let mut new_groups = 0;
+        let mut moved_key_bytes = 0usize;
+        let mut live_key_bytes = 0usize;
+        for (row, key) in replay_new_keys(row_keys, |key| self.key_map.contains_key(key), |_| true)
+        {
+            new_groups += 1;
+            moved_key_bytes = moved_key_bytes.saturating_add(key.capacity());
+            live_key_bytes = columns
+                .iter()
+                .fold(live_key_bytes.saturating_add(key.len()), |total, col| {
+                    total.saturating_add(spill_view_value(col.as_ref(), row).len())
+                });
+        }
+        let fixed = self.replay_fixed_bytes(self.num_groups);
+        let next_groups = self.num_groups.saturating_add(new_groups);
+        let next_fixed = self.replay_fixed_bytes(next_groups);
+        // Keep room for the previous allocation during a geometric resize.
+        let resizing = next_groups > self.key_map.capacity() || next_fixed > fixed;
+        let fixed_growth = next_fixed.saturating_sub(if resizing { 0 } else { fixed });
+        reserve_replay_growth(
+            res,
+            fixed_growth
+                .saturating_add(live_key_bytes)
+                .saturating_add(moved_key_bytes)
+                .saturating_add(payload),
+            moved_key_bytes,
+            workspace,
+        )?;
+        Ok(())
+    }
+
+    fn assign_groups(
+        &mut self,
+        columns: &[ArrayRef],
+        row_keys: Vec<Vec<u8>>,
+        ctx: &ExecContext<'_>,
+    ) -> Result<Vec<usize>> {
+        let gids = if columns.is_empty() {
+            self.ensure_ungrouped_slot();
+            vec![0usize; row_keys.len()]
+        } else {
+            let readers = columns
+                .iter()
+                .map(|column| ColumnReader::from_array(column.as_ref()))
+                .collect::<Result<Vec<_>>>()?;
+            let mut gids = Vec::with_capacity(row_keys.len());
             for (row_idx, key) in row_keys.into_iter().enumerate() {
                 if row_idx & 1023 == 0 && ctx.is_cancelled() {
                     return Err(Error::Cancelled);
@@ -1718,17 +2022,81 @@ impl HashAggTable {
             }
             gids
         };
-        let mut col_cursor = g;
-        for acc in &mut self.accs {
-            acc.merge_partial_columns(batch, &mut col_cursor, &gids)?;
+        Ok(gids)
+    }
+
+    fn replay_fixed_bytes(&self, groups: usize) -> usize {
+        // Two hash buckets per group slot, one ordered key, and one slot in each
+        // group/aggregate column. 48 bytes covers each aggregate's fixed slot,
+        // including the optional float-sum pointer and the integer/count columns
+        // of AVG. The float-sum allocation is charged as replay payload.
+        let hash_slot = 2 * (size_of::<(Vec<u8>, usize)>() + 1) + 4;
+        let per_group = (hash_slot + size_of::<Vec<u8>>())
+            .saturating_add(self.group_cols.len().saturating_mul(24))
+            .saturating_add(self.accs.len().saturating_mul(48));
+        replay_slots(groups).saturating_mul(per_group)
+    }
+
+    fn replay_key_payload_bytes(&self) -> usize {
+        self.key_bytes_order.iter().fold(0usize, |total, key| {
+            total
+                .saturating_add(key.capacity())
+                .saturating_add(key.len())
+        })
+    }
+
+    fn replay_group_payload_bytes(&self) -> usize {
+        self.group_cols.iter().fold(0usize, |total, col| {
+            let bytes = match col {
+                GroupKeyCol::VarChar(values) => values.iter().flatten().map(String::capacity).sum(),
+                GroupKeyCol::VarBytes(values) => values.iter().flatten().map(Vec::capacity).sum(),
+                _ => 0,
+            };
+            total.saturating_add(bytes)
+        })
+    }
+
+    fn replay_live_bytes(&self) -> usize {
+        self.accs.iter().fold(
+            self.replay_fixed_bytes(self.num_groups)
+                .saturating_add(self.replay_key_payload_bytes())
+                .saturating_add(self.replay_group_payload_bytes()),
+            |total, acc| total.saturating_add(acc.replay_payload_bytes()),
+        )
+    }
+
+    fn admit_replay_output(&self, res: &mut MemoryReservation) -> Result<usize> {
+        let columns = self.group_cols.len().saturating_add(self.accs.len()).max(1);
+        let mut payload = self.replay_group_payload_bytes();
+        let mut float_scratch = 0;
+        for acc in &self.accs {
+            match acc {
+                ColAggAcc::Min(_) | ColAggAcc::Max(_) => {
+                    payload = payload.saturating_add(acc.replay_payload_bytes());
+                }
+                ColAggAcc::SumF64(sums)
+                | ColAggAcc::Avg {
+                    float_sums: sums, ..
+                } if sums.iter().any(Option::is_some) => {
+                    float_scratch = float_scratch.max(size_of::<ExactFloatSum>());
+                }
+                _ => {}
+            }
         }
-        Ok(())
+        let output = columns
+            .saturating_mul(384usize.saturating_add(self.num_groups.saturating_mul(64)))
+            .saturating_add(payload.saturating_mul(3))
+            .saturating_add(float_scratch);
+        // Conversion discards both canonical keys before allocating Arrow arrays.
+        res.try_grow(output.saturating_sub(self.replay_key_payload_bytes()))?;
+        Ok(output)
     }
 
     fn finalize_to_spool(
         self,
         output_schema: &SchemaRef,
         output: &SpoolBuffer,
+        mut replay_memory: Option<(&mut MemoryReservation, usize)>,
         ctx: &ExecContext<'_>,
     ) -> Result<()> {
         if self.num_groups == 0 {
@@ -1740,9 +2108,15 @@ impl HashAggTable {
             group_cols,
             accs,
             num_groups,
+            distinct,
+            ..
         } = self;
+        debug_assert!(distinct.is_empty());
         drop(key_map);
         drop(key_bytes_order);
+        let mut output_memory = replay_memory
+            .as_mut()
+            .map(|(res, bytes)| res.split_off(*bytes));
 
         let full_batch = if output_schema.fields().is_empty() {
             zero_col_record_batch(Arc::clone(output_schema), num_groups)?
@@ -1756,6 +2130,15 @@ impl HashAggTable {
             }
             RecordBatch::try_new(Arc::clone(output_schema), cols)?
         };
+
+        if let Some((res, _)) = replay_memory {
+            res.release_all();
+        }
+        if let Some(res) = &mut output_memory {
+            let live = record_batch_memory_bytes(&full_batch);
+            debug_assert!(live <= res.reserved());
+            res.shrink(res.reserved().saturating_sub(live));
+        }
 
         let chunk = ctx.target_batch_size();
         let mut offset = 0usize;
@@ -1787,7 +2170,11 @@ impl HashAggTable {
             mut group_cols,
             mut accs,
             num_groups,
+            distinct,
+            needs_distinct_group_presence,
         } = other;
+        self.needs_distinct_group_presence |= needs_distinct_group_presence;
+        self.distinct.merge_admitted(distinct, ctx)?;
         drop(key_map);
         if self.group_cols.is_empty() {
             self.ensure_ungrouped_slot();
@@ -1824,7 +2211,7 @@ impl HashAggTable {
     }
 }
 
-fn ungrouped_distinct_schema() -> SchemaRef {
+fn aggregate_distinct_schema() -> SchemaRef {
     Arc::new(Schema::new(vec![Field::new(
         "val",
         DataType::VarBytes.to_arrow_type(),
@@ -1844,13 +2231,13 @@ pub struct HashAggregateSink {
     group_types: Vec<DataType>,
     aggs: Vec<VecAggSpec>,
     output_schema: SchemaRef,
+    group_schema: SchemaRef,
     partial_schema: SchemaRef,
     hasher: PartitionHasher,
     spilled: AtomicBool,
     partitioner: Mutex<Option<RadixPartitionWriter>>,
-    /// Dedicated spill path for ungrouped single-`DISTINCT` aggregates (e.g. `COUNT(DISTINCT x)`).
-    ungrouped_distinct_spilled: AtomicBool,
-    ungrouped_distinct_part: Mutex<Option<RadixPartitionWriter>>,
+    distinct_schema: SchemaRef,
+    distinct_part: Mutex<Option<RadixPartitionWriter>>,
     global: Mutex<(HashAggTable, Option<MemoryReservation>)>,
     output: Arc<SpoolBuffer>,
 }
@@ -1865,24 +2252,22 @@ impl HashAggregateSink {
     ) -> Self {
         let global = HashAggTable::new(&group_types, &aggs);
         let partial_schema = build_partial_agg_schema(&group_types, &aggs);
+        let group_schema = Arc::new(Schema::new(partial_schema.fields()[..group_types.len()].to_vec()));
         Self {
             group_by,
             group_types,
             aggs,
             output_schema,
+            group_schema,
             partial_schema,
             hasher: PartitionHasher::random(),
             spilled: AtomicBool::new(false),
             partitioner: Mutex::new(None),
-            ungrouped_distinct_spilled: AtomicBool::new(false),
-            ungrouped_distinct_part: Mutex::new(None),
+            distinct_schema: aggregate_distinct_schema(),
+            distinct_part: Mutex::new(None),
             global: Mutex::new((global, None)),
             output,
         }
-    }
-
-    fn is_ungrouped_single_distinct(&self) -> bool {
-        self.group_by.is_empty() && self.aggs.len() == 1 && self.aggs[0].distinct
     }
 
     fn spill_table_to_partitioner(
@@ -1890,10 +2275,19 @@ impl HashAggregateSink {
         table: HashAggTable,
         ctx: &ExecContext<'_>,
     ) -> Result<()> {
+        self.write_ordinary_partials(table, None, ctx)
+    }
+
+    fn write_ordinary_partials(
+        &self,
+        table: HashAggTable,
+        mut memory: Option<MemoryReservation>,
+        ctx: &ExecContext<'_>,
+    ) -> Result<()> {
         if table.num_groups == 0 {
             return Ok(());
         }
-        let (partial_batch, keys) = table.into_partial_batch(&self.partial_schema)?;
+        check_aggregate_spill_cancellation(ctx)?;
         let mut guard = self.partitioner.lock().unwrap();
         let budget = ctx.memory_manager().spill_trigger_bytes();
         let num_parts = choose_partition_count(budget);
@@ -1908,288 +2302,344 @@ impl HashAggregateSink {
                 budget / 2,
             )
         });
+        if let Some(res) = &mut memory {
+            // Count retained table data and the Arrow buffers used to build the
+            // partials. The moved key allocation is shared with the scatter.
+            let payload = table.accs.iter().fold(table.replay_group_payload_bytes(), |total, acc| {
+                total.saturating_add(acc.replay_payload_bytes())
+            });
+            let required = table.estimated_memory_bytes().saturating_add(
+                partial_materialization_bytes(self.partial_schema.fields().len(), table.num_groups, payload, true)
+            );
+            if res.resize(required).is_err() {
+                pw.flush_all_staged(ctx.stats)?;
+                if res.resize(required).is_err() {
+                    // This is the only nested spill lock. The DISTINCT write
+                    // path releases its lock before writing ordinary partials.
+                    if let Some(writer) = self.distinct_part.lock().unwrap().as_mut() {
+                        writer.flush_all_staged(ctx.stats)?;
+                    }
+                    res.resize(required)?;
+                }
+            }
+        }
+        let (partial_batch, keys) = table.into_partial_batch(&self.partial_schema)?;
         let p_count = pw.num_partitions();
         let part_ids: Vec<u16> = keys
             .iter()
             .map(|k| self.hasher.partition_of(k, p_count) as u16)
             .collect();
-        pw.write_batch_by_partitions(&partial_batch, &part_ids, ctx.stats)?;
+        drop(keys);
+        check_aggregate_spill_cancellation(ctx)?;
+        if let Some(res) = &mut memory {
+            let live = exec_batch_memory_bytes(&partial_batch)
+                .saturating_add(part_ids.capacity().saturating_mul(size_of::<u16>()));
+            debug_assert!(live <= res.reserved());
+            let workspace = res.split_off(res.reserved().saturating_sub(live));
+            pw.write_batch_by_partitions_with_workspace(&partial_batch, &part_ids, ctx.stats, workspace)?;
+        } else {
+            pw.write_batch_by_partitions(&partial_batch, &part_ids, ctx.stats)?;
+        }
         self.spilled.store(true, AtomicOrdering::Release);
         Ok(())
     }
 
-    fn spill_ungrouped_distinct_table(
+    fn has_distinct_keys(&self) -> bool {
+        self.aggs.iter().any(VecAggSpec::needs_distinct_set)
+    }
+
+    fn spill_distinct_keys(
         &self,
-        table: &mut HashAggTable,
+        keys: DistinctAggregateKeys,
         ctx: &ExecContext<'_>,
     ) -> Result<()> {
-        if table.num_groups == 0 || table.accs.is_empty() {
+        if keys.is_empty() {
             return Ok(());
         }
-        let mut encoded_items: Vec<Vec<u8>> = Vec::new();
-        match &mut table.accs[0] {
-            ColAggAcc::CountDistinct(sets) | ColAggAcc::AvgDistinct(sets) => {
-                if let Some(set) = sets.get_mut(0) {
-                    encoded_items.reserve(set.len());
-                    for OrdValue(v) in set.drain() {
-                        let mut b = Vec::new();
-                        encode_tagged_value(&v, &mut b);
-                        encoded_items.push(b);
-                    }
-                }
-            }
-            ColAggAcc::SumI64Distinct(sets) => {
-                if let Some(set) = sets.get_mut(0) {
-                    encoded_items.reserve(set.len());
-                    for v in set.drain() {
-                        encoded_items.push(v.to_le_bytes().to_vec());
-                    }
-                }
-            }
-            ColAggAcc::SumU64Distinct(sets) | ColAggAcc::SumF64Distinct(sets) => {
-                if let Some(set) = sets.get_mut(0) {
-                    encoded_items.reserve(set.len());
-                    for v in set.drain() {
-                        encoded_items.push(v.to_le_bytes().to_vec());
-                    }
-                }
-            }
-            _ => return Ok(()),
-        }
-        if encoded_items.is_empty() {
-            return Ok(());
-        }
-        let schema = ungrouped_distinct_schema();
-        let mut bb = BinaryViewBuilder::with_capacity(encoded_items.len());
-        for item in &encoded_items {
-            bb.append_value(item);
-        }
-        let rb = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(bb.finish())])?;
-        let eb = ExecBatch::new(rb);
-        let mut guard = self.ungrouped_distinct_part.lock().unwrap();
+        let mut guard = self.distinct_part.lock().unwrap();
         let budget = ctx.memory_manager().spill_trigger_bytes();
-        let num_parts = choose_partition_count(budget);
-        let pw = guard.get_or_insert_with(|| {
-            RadixPartitionWriter::new(
-                Arc::clone(&schema),
-                false,
-                num_parts,
-                ctx.query_id(),
-                Arc::clone(ctx.spill_manager()),
-                ctx.reserve_memory("hash_agg_udist_part"),
-                budget / 2,
-            )
-        });
-        let p_count = pw.num_partitions();
-        let part_ids: Vec<u16> = encoded_items
-            .iter()
-            .map(|k| self.hasher.partition_of(k, p_count) as u16)
-            .collect();
-        pw.write_batch_by_partitions(&eb, &part_ids, ctx.stats)?;
-        self.ungrouped_distinct_spilled
-            .store(true, AtomicOrdering::Release);
+        let writer = guard.get_or_insert_with(|| RadixPartitionWriter::new(
+            Arc::clone(&self.distinct_schema),
+            false,
+            choose_partition_count(budget),
+            ctx.query_id(),
+            Arc::clone(ctx.spill_manager()),
+            ctx.reserve_memory("hash_agg_distinct_part"),
+            budget / 2,
+        ));
+        keys.spill(writer, &self.distinct_schema, self.hasher, ctx).inspect_err(|error| {
+            if std::env::var_os("FDB_F006_TRACE").is_some() {
+                eprintln!("f006 DISTINCT write aborted: {error}");
+            }
+        })?;
+        self.spilled.store(true, AtomicOrdering::Release);
         Ok(())
     }
 
-    fn finalize_ungrouped_distinct_spilled(
+    fn spill_distinct_local(
         &self,
-        mut global: HashAggTable,
+        mut table: HashAggTable,
+        memory: MemoryReservation,
         ctx: &ExecContext<'_>,
     ) -> Result<()> {
-        self.spill_ungrouped_distinct_table(&mut global, ctx)?;
-        drop(global);
-        let pw = self.ungrouped_distinct_part.lock().unwrap().take();
-        let parts = match pw {
-            Some(w) => w.finish(ctx.stats)?,
-            None => Vec::new(),
-        };
-
-        let mut total_count: i64 = 0;
-        let mut total_sum_i128: i128 = 0;
-        let mut total_sum_u64: u64 = 0;
-        let mut total_sum_f64: f64 = 0.0;
-        let mut any_seen = false;
-        let mut avg_int_sum: i128 = 0;
-        let mut avg_float_sum: f64 = 0.0;
-        let mut avg_count: u64 = 0;
-
-        let mut stack: Vec<(u32, Arc<RunFileReader>)> = parts
-            .into_iter()
-            .flatten()
-            .rev()
-            .map(|r| (0, r))
-            .collect();
-        let schema = ungrouped_distinct_schema();
-        let trigger = ctx.memory_manager().spill_trigger_bytes();
-
-        while let Some((depth, reader)) = stack.pop() {
-            if ctx.is_cancelled() {
-                return Err(Error::Cancelled);
+        let keys = std::mem::take(&mut table.distinct);
+        if !table.needs_distinct_group_presence && self.aggs.iter().all(VecAggSpec::needs_distinct_set) {
+            // These groups are established by their distinct contributions.
+            // Retire the neutral table before the argument stream allocates.
+            drop(table);
+            drop(memory);
+            return self.spill_distinct_keys(keys, ctx);
+        }
+        self.spill_distinct_keys(keys, ctx)?;
+        self.write_ordinary_partials(table, Some(memory), ctx).inspect_err(|error| {
+            if std::env::var_os("FDB_F006_TRACE").is_some() {
+                eprintln!("f006 ordinary partial write aborted: {error}");
             }
-            let mut seen: HashSet<Vec<u8>> = HashSet::new();
-            let mut res = ctx.reserve_memory("hash_agg_udist_read");
-            let mut overflowed = false;
-            let mut next_block = 0usize;
+        })
+    }
 
-            while next_block < reader.block_count() {
-                let (eb, _) = reader.read_block(next_block)?;
-                next_block += 1;
-                let arr = eb
-                    .batch
-                    .column(0)
-                    .as_any()
-                    .downcast_ref::<BinaryViewArray>()
-                    .unwrap();
-                for i in 0..eb.num_rows() {
-                    let item = arr.value(i);
-                    if !seen.contains(item) {
-                        let delta = item.len().saturating_add(48);
-                        seen.insert(item.to_vec());
-                        if (res.try_grow(delta).is_err() || res.reserved() >= trigger / 2)
-                            && depth < MAX_AGG_SPILL_DEPTH
-                            && seen.len() > 1
-                        {
-                            overflowed = true;
-                            break;
-                        }
-                    }
-                }
-                if overflowed {
-                    break;
-                }
-            }
+    fn drain_distinct_local(&self, local: &mut HashAggLocal, ctx: &ExecContext<'_>) -> Result<()> {
+        let table = std::mem::replace(&mut local.table, HashAggTable::new(&self.group_types, &self.aggs));
+        let memory = std::mem::replace(&mut local.reservation, ctx.reserve_memory("hash_agg_local"));
+        self.spill_distinct_local(table, memory, ctx)
+    }
 
-            if overflowed {
-                let sub_hasher = self.hasher.next_depth(depth + 1);
-                let sub_p = choose_partition_count(trigger);
-                let mut sub_pw = RadixPartitionWriter::new(
-                    Arc::clone(&schema),
-                    false,
-                    sub_p,
-                    ctx.query_id(),
-                    Arc::clone(ctx.spill_manager()),
-                    ctx.reserve_memory("hash_agg_udist_sub"),
-                    trigger / 2,
-                );
-                // Re-partition already deduplicated items plus all unread blocks (starting at
-                // `next_block - 1` so items after the break point are included without loss).
-                let items: Vec<Vec<u8>> = seen.drain().collect();
-                drop(seen);
-                res.release_all();
-                let mut bb = BinaryViewBuilder::with_capacity(items.len());
-                let mut pids = Vec::with_capacity(items.len());
-                for it in &items {
-                    bb.append_value(it);
-                    pids.push(sub_hasher.partition_of(it, sub_pw.num_partitions()) as u16);
+    fn consume_distinct_batch(
+        &self,
+        batch: &ExecBatch,
+        local: &mut HashAggLocal,
+        ctx: &ExecContext<'_>,
+    ) -> Result<()> {
+        let mut start = 0;
+        let mut chunk = AGG_REPLAY_ROWS;
+        while start < batch.num_rows() {
+            check_aggregate_spill_cancellation(ctx)?;
+            let rows = chunk.min(batch.num_rows() - start);
+            let input = batch.batch.slice(start, rows);
+            let group_columns = self.group_by.iter().zip(&self.group_types)
+                .map(|(expr, &ty)| expr.eval(&input, ctx.params)?.into_array(rows, ty))
+                .collect::<Result<Vec<_>>>()?;
+            let groups = if group_columns.is_empty() {
+                zero_col_record_batch(Arc::clone(&self.group_schema), rows)?
+            } else {
+                RecordBatch::try_new(Arc::clone(&self.group_schema), group_columns)?
+            };
+            let mut args = self.aggs.iter().map(|spec| -> Result<_> {
+                let Some(expr) = &spec.arg else { return Ok(None); };
+                let arg = expr.eval(&input, ctx.params)?;
+                let arg = if (spec.distinct && spec.kind == AggKind::Sum)
+                    || matches!(spec.kind, AggKind::Min | AggKind::Max)
+                {
+                    ColumnarValue::Array(arg.into_array(rows, spec.output_type)?)
+                } else {
+                    arg
+                };
+                Ok(Some(arg))
+            }).collect::<Result<Vec<_>>>()?;
+            if let Err(error) = local.table.update_distinct_query(
+                &groups, &mut args, &self.aggs, &mut local.reservation, ctx
+            ) {
+                if !matches!(error, Error::MemoryLimitExceeded { .. }) {
+                    return Err(error);
                 }
-                let rb = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(bb.finish())])?;
-                sub_pw.write_batch_by_partitions(&ExecBatch::new(rb), &pids, ctx.stats)?;
-                drop(items);
-                for b_idx in (next_block - 1)..reader.block_count() {
-                    let (eb, _) = reader.read_block(b_idx)?;
-                    let arr = eb
-                        .batch
-                        .column(0)
-                        .as_any()
-                        .downcast_ref::<BinaryViewArray>()
-                        .unwrap();
-                    let pids: Vec<u16> = (0..eb.num_rows())
-                        .map(|i| sub_hasher.partition_of(arr.value(i), sub_pw.num_partitions()) as u16)
-                        .collect();
-                    sub_pw.write_batch_by_partitions(&eb, &pids, ctx.stats)?;
-                }
-                drop(reader);
-                let children = sub_pw.finish(ctx.stats)?;
-                for ch in children.into_iter().flatten().rev() {
-                    stack.push((depth + 1, ch));
+                if local.table.num_groups != 0 {
+                    self.drain_distinct_local(local, ctx)?;
+                } else if rows > 1 {
+                    chunk = rows.div_ceil(2);
+                } else {
+                    return Err(error);
                 }
                 continue;
             }
-
-            // Reduce this partition's unique values.
-            match (self.aggs[0].kind, self.aggs[0].output_type) {
-                (AggKind::Count, _) => {
-                    total_count = total_count
-                        .checked_add(seen.len() as i64)
-                        .ok_or_else(|| Error::SqlExec("COUNT(DISTINCT) overflow".into()))?;
-                }
-                (AggKind::Sum, DataType::Int64) => {
-                    for b in &seen {
-                        let v = i64::from_le_bytes(b.as_slice().try_into().unwrap());
-                        total_sum_i128 = total_sum_i128
-                            .checked_add(i128::from(v))
-                            .ok_or_else(|| Error::SqlExec("SUM(INT64) overflow".into()))?;
-                        any_seen = true;
+            for (index, arg) in args.iter().enumerate() {
+                let Some(arg) = arg else { continue; };
+                debug_assert!(self.aggs[index].needs_distinct_set());
+                let index = u32::try_from(index)
+                    .map_err(|_| Error::Unsupported("too many DISTINCT aggregates".into()))?;
+                for row in 0..rows {
+                    if !columnar_is_valid(arg, row) {
+                        continue;
                     }
-                }
-                (AggKind::Sum, DataType::UInt64) => {
-                    for b in &seen {
-                        let v = u64::from_le_bytes(b.as_slice().try_into().unwrap());
-                        total_sum_u64 = total_sum_u64
-                            .checked_add(v)
-                            .ok_or_else(|| Error::SqlExec("SUM(UINT64) overflow".into()))?;
-                        any_seen = true;
-                    }
-                }
-                (AggKind::Sum, DataType::Float64) => {
-                    for b in &seen {
-                        let bits = u64::from_le_bytes(b.as_slice().try_into().unwrap());
-                        total_sum_f64 += f64::from_bits(bits);
-                        any_seen = true;
-                    }
-                }
-                (AggKind::Avg, _) => {
-                    for b in &seen {
-                        let mut cur = b.as_slice();
-                        match decode_tagged_value(&mut cur)? {
-                            Value::Int32(x) => avg_int_sum += i128::from(x),
-                            Value::Int64(x) => avg_int_sum += i128::from(x),
-                            Value::UInt64(x) => avg_int_sum += i128::from(x),
-                            v => {
-                                let Value::Float64(f) = coerce_value(v, DataType::Float64)? else {
-                                    unreachable!()
-                                };
-                                avg_float_sum += f;
-                            }
+                    let insert = |local: &mut HashAggLocal| {
+                        let (key, memory) = encode_distinct_key(groups.columns(), arg, index, row, ctx)?;
+                        local.table.distinct.insert_owned(key, memory, ctx)
+                    };
+                    match insert(local) {
+                        Ok(true) => {}
+                        Ok(false) | Err(Error::MemoryLimitExceeded { .. }) => {
+                            self.drain_distinct_local(local, ctx)?;
+                            let inserted = insert(local)?;
+                            debug_assert!(inserted, "an empty DISTINCT set accepts the first key");
                         }
-                        avg_count += 1;
+                        Err(error) => return Err(error),
                     }
                 }
-                _ => {}
             }
-            drop(seen);
-            drop(res);
-            drop(reader);
+            start += rows;
+            let manager = ctx.memory_manager();
+            if manager.should_spill() {
+                self.drain_distinct_local(local, ctx)?;
+            }
         }
-
-        let col: ArrayRef = match (self.aggs[0].kind, self.aggs[0].output_type) {
-            (AggKind::Count, _) => Arc::new(Int64Array::from(vec![total_count])),
-            (AggKind::Sum, DataType::Int64) => {
-                if any_seen {
-                    let v = i64::try_from(total_sum_i128)
-                        .map_err(|_| Error::SqlExec("SUM(INT64) overflow".into()))?;
-                    Arc::new(Int64Array::from(vec![Some(v)]))
-                } else {
-                    Arc::new(Int64Array::from(vec![None]))
-                }
-            }
-            (AggKind::Sum, DataType::UInt64) => {
-                Arc::new(UInt64Array::from(vec![any_seen.then_some(total_sum_u64)]))
-            }
-            (AggKind::Sum, DataType::Float64) => {
-                Arc::new(Float64Array::from(vec![any_seen.then_some(total_sum_f64)]))
-            }
-            (AggKind::Avg, _) => {
-                let v = (avg_count > 0)
-                    .then(|| (avg_int_sum as f64 + avg_float_sum) / (avg_count as f64));
-                Arc::new(Float64Array::from(vec![v]))
-            }
-            _ => unreachable!(),
-        };
-        let rb = RecordBatch::try_new(Arc::clone(&self.output_schema), vec![col])?;
-        self.output.push_batch_checked(ExecBatch::new(rb), ctx)?;
-        self.output.seal_checked(ctx)?;
         Ok(())
+    }
+
+    fn combine_distinct_local(&self, mut local: HashAggLocal, ctx: &ExecContext<'_>) -> Result<()> {
+        if self.spilled.load(AtomicOrdering::Acquire) {
+            return self.spill_distinct_local(local.table, local.reservation, ctx);
+        }
+        let mut guard = self.global.lock().unwrap();
+        let (table, global_memory) = &mut *guard;
+        if ctx.is_cancelled() {
+            *table = HashAggTable::new(&self.group_types, &self.aggs);
+            global_memory.take();
+            return Err(Error::Cancelled);
+        }
+        let memory = global_memory.get_or_insert_with(|| ctx.reserve_memory("hash_agg_global"));
+        let scratch = if table.num_groups == 0 || local.table.num_groups == 0 {
+            0
+        } else {
+            // Both inputs remain alive through a potential vector/hash resize.
+            table.replay_fixed_bytes(table.num_groups.saturating_add(local.table.num_groups))
+        };
+        let already_reserved = memory.reserved();
+        let admitted = !ctx.memory_manager().should_spill()
+            && memory.try_grow(scratch).is_ok()
+            && table.distinct.admit_merge(&local.table.distinct).is_ok();
+        if !admitted {
+            memory.resize(already_reserved)?;
+            let drained = std::mem::replace(table, HashAggTable::new(&self.group_types, &self.aggs));
+            let memory = global_memory.take().unwrap();
+            drop(guard);
+            self.spill_distinct_local(drained, memory, ctx)?;
+            return self.spill_distinct_local(local.table, local.reservation, ctx);
+        }
+        let result = table.merge_from(local.table, ctx);
+        if result.is_err() {
+            *table = HashAggTable::new(&self.group_types, &self.aggs);
+            global_memory.take();
+            return result;
+        }
+        memory.absorb(&mut local.reservation);
+        let live = table.replay_live_bytes();
+        debug_assert!(live <= memory.reserved());
+        memory.shrink(memory.reserved().saturating_sub(live));
+        Ok(())
+    }
+
+    fn distinct_reduction_scratch(&self, key: &[u8]) -> Result<usize> {
+        let mut data = key;
+        let group_bytes = read_u32(&mut data)? as usize;
+        read_slice(&mut data, group_bytes)?;
+        let index = read_u32(&mut data)? as usize;
+        let spec = self.aggs.get(index).filter(|spec| spec.needs_distinct_set()).ok_or_else(|| {
+            Error::InvalidSchema("invalid DISTINCT aggregate index".into())
+        })?;
+        Ok(distinct_ordered_key_bytes(group_bytes, self.group_types.len())
+            .saturating_add(group_bytes)
+            .saturating_add(self.group_types.len().saturating_mul(size_of::<Value>()))
+            .saturating_add(if spec.kind == AggKind::Count { 0 } else { data.len() }))
+    }
+
+    fn admit_in_memory_distinct_reduction(
+        &self,
+        table: &HashAggTable,
+        ctx: &ExecContext<'_>,
+    ) -> Result<MemoryReservation> {
+        let mut scratch = 0;
+        for (i, key) in table.distinct.iter().enumerate() {
+            if i.is_multiple_of(AGG_SPILL_CANCEL_ROWS) {
+                check_aggregate_spill_cancellation(ctx)?;
+            }
+            scratch = scratch.max(self.distinct_reduction_scratch(key)?);
+        }
+        let float_specs = self.aggs.iter().filter(|spec| {
+            spec.needs_distinct_set() && spec.output_type == DataType::Float64
+        }).count();
+        let float_bytes = float_specs.saturating_mul(table.num_groups).saturating_mul(size_of::<ExactFloatSum>());
+        let mut memory = ctx.reserve_memory("hash_agg_distinct_reduce");
+        memory.try_grow(scratch.saturating_add(float_bytes))?;
+        Ok(memory)
+    }
+
+    fn replay_distinct_keys(&self, ctx: &ExecContext<'_>) -> Result<()> {
+        let writer = self.distinct_part.lock().unwrap().take();
+        let Some(writer) = writer else { return Ok(()); };
+        check_aggregate_spill_cancellation(ctx)?;
+        let mut stack: Vec<_> = writer.finish(ctx.stats)?.into_iter().flatten().rev()
+            .map(|reader| (AggregateSpillDepth::Radix(0), reader))
+            .collect();
+        while let Some((depth, reader)) = stack.pop() {
+            check_aggregate_spill_cancellation(ctx)?;
+            let mut keys = DistinctAggregateKeys::default();
+            let replay = replay_aggregate_partition(&reader, depth, ctx, |batch| {
+                let values = batch.batch.column(0).as_any().downcast_ref::<BinaryViewArray>().unwrap();
+                for row in 0..values.len() {
+                    if row.is_multiple_of(AGG_SPILL_CANCEL_ROWS) {
+                        check_aggregate_spill_cancellation(ctx)?;
+                    }
+                    keys.insert(values.value(row), ctx)?;
+                }
+                Ok((keys.len(), keys.reserved()))
+            })?;
+            if let AggregateReplay::Split(error) = replay {
+                drop(keys);
+                stack.extend(aggregate_spill_children(
+                    &reader, &self.distinct_schema, AggregateSpillKey::EncodedValue,
+                    self.hasher, depth, error, ctx,
+                )?);
+                continue;
+            }
+            drop(reader);
+            self.reduce_spilled_distinct_keys(keys, ctx)?;
+        }
+        Ok(())
+    }
+
+    fn reduce_spilled_distinct_keys(&self, keys: DistinctAggregateKeys, ctx: &ExecContext<'_>) -> Result<()> {
+        let (keys, mut key_memory) = keys.into_keys(ctx);
+        let mut table = HashAggTable::new(&self.group_types, &self.aggs);
+        let mut memory = ctx.reserve_memory("hash_agg_distinct_reduce");
+        let partial_columns = self.partial_schema.fields().len();
+        for (index, key) in keys.enumerate() {
+            if index.is_multiple_of(AGG_SPILL_CANCEL_ROWS) {
+                check_aggregate_spill_cancellation(ctx)?;
+            }
+            let bytes = self.distinct_reduction_scratch(&key)?;
+            let mut scratch = ctx.reserve_memory("hash_agg_distinct_reduce_key");
+            let apply = |table: &mut HashAggTable,
+                         memory: &mut MemoryReservation,
+                         scratch: &mut MemoryReservation| {
+                scratch.resize(bytes)?;
+                table.reduce_distinct_key(&key, Some(DistinctReductionMemory {
+                    table: memory,
+                    key: scratch,
+                    partial_columns,
+                }))
+            };
+            if let Err(error) = apply(&mut table, &mut memory, &mut scratch) {
+                if !matches!(error, Error::MemoryLimitExceeded { .. }) || table.num_groups == 0 {
+                    return Err(error);
+                }
+                scratch.release_all();
+                self.write_ordinary_partials(table, Some(memory), ctx)?;
+                table = HashAggTable::new(&self.group_types, &self.aggs);
+                memory = ctx.reserve_memory("hash_agg_distinct_reduce");
+                apply(&mut table, &mut memory, &mut scratch)?;
+            }
+            let bytes = key.capacity();
+            drop(key);
+            key_memory.shrink(bytes);
+            drop(scratch);
+            let manager = ctx.memory_manager();
+            if memory.reserved() >= manager.spill_trigger_bytes() / 4 {
+                self.write_ordinary_partials(table, Some(memory), ctx)?;
+                table = HashAggTable::new(&self.group_types, &self.aggs);
+                memory = ctx.reserve_memory("hash_agg_distinct_reduce");
+            }
+        }
+        drop(key_memory);
+        self.write_ordinary_partials(table, Some(memory), ctx)
     }
 
     fn validate_config(&self) -> Result<()> {
@@ -2267,6 +2717,11 @@ impl PipelineSink for HashAggregateSink {
             return Ok(true);
         }
 
+        if self.has_distinct_keys() {
+            self.consume_distinct_batch(&batch, local, ctx)?;
+            return Ok(true);
+        }
+
         let gids: Vec<usize> = if self.group_by.is_empty() {
             local.table.ensure_ungrouped_slot();
             vec![0usize; n]
@@ -2324,9 +2779,6 @@ impl PipelineSink for HashAggregateSink {
                 );
                 local.reservation.release_all();
                 self.spill_table_to_partitioner(drained, ctx)?;
-            } else if self.is_ungrouped_single_distinct() {
-                local.reservation.release_all();
-                self.spill_ungrouped_distinct_table(&mut local.table, ctx)?;
             } else if local.reservation.resize(est).is_err() {
                 return Err(Error::MemoryLimitExceeded {
                     requested: est,
@@ -2346,10 +2798,8 @@ impl PipelineSink for HashAggregateSink {
             g.1.take();
             return Err(Error::Cancelled);
         }
-        if self.ungrouped_distinct_spilled.load(AtomicOrdering::Acquire) {
-            local.reservation.release_all();
-            self.spill_ungrouped_distinct_table(&mut local.table, ctx)?;
-            return Ok(());
+        if self.has_distinct_keys() {
+            return self.combine_distinct_local(local, ctx);
         }
         if !self.group_by.is_empty() && self.spilled.load(AtomicOrdering::Acquire) {
             local.reservation.release_all();
@@ -2392,16 +2842,6 @@ impl PipelineSink for HashAggregateSink {
                 }
                 drop(global_guard);
                 self.spill_table_to_partitioner(drained, ctx)?;
-            } else if self.is_ungrouped_single_distinct() {
-                if let Some(r) = global_guard.1.as_mut() {
-                    r.release_all();
-                }
-                let mut tbl = std::mem::replace(
-                    &mut global_guard.0,
-                    HashAggTable::new(&self.group_types, &self.aggs),
-                );
-                drop(global_guard);
-                self.spill_ungrouped_distinct_table(&mut tbl, ctx)?;
             }
         }
         Ok(())
@@ -2409,7 +2849,7 @@ impl PipelineSink for HashAggregateSink {
 
     fn finalize(&self, ctx: &ExecContext<'_>) -> Result<()> {
         self.validate_config()?;
-        let (mut global, global_res) = {
+        let (mut global, mut global_res) = {
             let mut guard = self.global.lock().unwrap();
             std::mem::replace(
                 &mut *guard,
@@ -2420,14 +2860,66 @@ impl PipelineSink for HashAggregateSink {
             return Err(Error::Cancelled);
         }
 
-        if self.ungrouped_distinct_spilled.load(AtomicOrdering::Acquire) {
-            drop(global_res);
-            return self.finalize_ungrouped_distinct_spilled(global, ctx);
+        if self.has_distinct_keys() && !self.spilled.load(AtomicOrdering::Acquire) {
+            match self.admit_in_memory_distinct_reduction(&global, ctx) {
+                Ok(mut reduction_memory) => {
+                    let keys = std::mem::take(&mut global.distinct);
+                    let (keys, mut key_memory) = keys.into_keys(ctx);
+                    for (index, key) in keys.enumerate() {
+                        if index.is_multiple_of(AGG_SPILL_CANCEL_ROWS) {
+                            check_aggregate_spill_cancellation(ctx)?;
+                        }
+                        global.reduce_distinct_key(&key, None)?;
+                        let bytes = key.capacity();
+                        drop(key);
+                        key_memory.shrink(bytes);
+                    }
+                    drop(key_memory);
+                    if global.num_groups != 0 {
+                        let memory = global_res.get_or_insert_with(|| ctx.reserve_memory("hash_agg_global"));
+                        memory.absorb(&mut reduction_memory);
+                        memory.resize(global.replay_live_bytes())?;
+                        match global.admit_replay_output(memory) {
+                            Ok(bytes) => {
+                                global.finalize_to_spool(
+                                    &self.output_schema, &self.output, Some((memory, bytes)), ctx,
+                                )?;
+                                return self.output.seal_checked(ctx);
+                            }
+                            Err(Error::MemoryLimitExceeded { .. }) => {
+                                // Keys have been deduplicated across all workers. The
+                                // populated subtotal columns can now spill together.
+                                self.write_ordinary_partials(
+                                    std::mem::replace(&mut global, HashAggTable::new(&self.group_types, &self.aggs)),
+                                    global_res.take(),
+                                    ctx,
+                                )?;
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    }
+                }
+                Err(Error::MemoryLimitExceeded { .. }) => {
+                    self.spill_distinct_local(
+                        std::mem::replace(&mut global, HashAggTable::new(&self.group_types, &self.aggs)),
+                        global_res.take().unwrap_or_else(|| ctx.reserve_memory("hash_agg_global")),
+                        ctx,
+                    )?;
+                }
+                Err(error) => return Err(error),
+            }
         }
 
         if self.spilled.load(AtomicOrdering::Acquire) {
-            drop(global_res);
-            if global.num_groups > 0 {
+            if self.has_distinct_keys() {
+                let memory = global_res.take().unwrap_or_else(|| ctx.reserve_memory("hash_agg_global"));
+                self.spill_distinct_local(global, memory, ctx)?;
+                self.replay_distinct_keys(ctx)?;
+                if !self.group_by.is_empty() {
+                    self.output.spill_output();
+                }
+            } else {
+                drop(global_res);
                 self.spill_table_to_partitioner(global, ctx)?;
             }
             let pw = self.partitioner.lock().unwrap().take();
@@ -2435,101 +2927,53 @@ impl PipelineSink for HashAggregateSink {
                 Some(w) => w.finish(ctx.stats)?,
                 None => Vec::new(),
             };
-            let trigger = ctx.memory_manager().spill_trigger_bytes();
-            let mut stack: Vec<(u32, Arc<RunFileReader>)> = parts
+            let mut stack: Vec<_> = parts
                 .into_iter()
                 .flatten()
                 .rev()
-                .map(|r| (0, r))
+                .map(|r| (AggregateSpillDepth::Radix(0), r))
                 .collect();
 
             while let Some((depth, reader)) = stack.pop() {
-                if ctx.is_cancelled() {
-                    return Err(Error::Cancelled);
-                }
+                check_aggregate_spill_cancellation(ctx)?;
                 let mut table = HashAggTable::new(&self.group_types, &self.aggs);
                 let mut res = ctx.reserve_memory("hash_agg_part_merge");
-                let mut overflowed = false;
-                let mut next_block = 0usize;
-
-                while next_block < reader.block_count() {
-                    if ctx.is_cancelled() {
-                        return Err(Error::Cancelled);
-                    }
-                    let (eb, _) = reader.read_block(next_block)?;
-                    next_block += 1;
-                    table.merge_partial_batch(&eb.batch, &self.group_types, ctx)?;
-                    let est = table.estimated_memory_bytes();
-                    let need_split = match res.resize(est) {
-                        Ok(MemoryPressure::Ok) => est >= trigger / 2,
-                        Ok(MemoryPressure::ShouldSpill) | Err(_) => true,
-                    };
-                    if need_split
-                        && depth < MAX_AGG_SPILL_DEPTH
-                        && table.num_groups > 1
-                        && next_block < reader.block_count()
-                    {
-                        overflowed = true;
-                        break;
-                    }
-                }
-
-                if overflowed {
-                    let sub_hasher = self.hasher.next_depth(depth + 1);
-                    let sub_p = choose_partition_count(trigger);
-                    let mut sub_pw = RadixPartitionWriter::new(
-                        Arc::clone(&self.partial_schema),
-                        false,
-                        sub_p,
-                        ctx.query_id(),
-                        Arc::clone(ctx.spill_manager()),
-                        ctx.reserve_memory("hash_agg_sub_part"),
-                        trigger / 2,
-                    );
-                    let p_count = sub_pw.num_partitions();
-                    // Re-partition accumulated groups.
-                    let (partial_batch, keys) = table.into_partial_batch(&self.partial_schema)?;
-                    res.release_all();
-                    let pids: Vec<u16> = keys
-                        .iter()
-                        .map(|k| sub_hasher.partition_of(k, p_count) as u16)
-                        .collect();
-                    sub_pw.write_batch_by_partitions(&partial_batch, &pids, ctx.stats)?;
-                    drop(partial_batch);
-                    drop(keys);
-
-                    // Re-partition unread blocks from `reader`.
-                    let g = self.group_types.len();
-                    for b_idx in next_block..reader.block_count() {
-                        let (eb, _) = reader.read_block(b_idx)?;
-                        let mut row_keys = vec![Vec::with_capacity(g * 10); eb.num_rows()];
-                        for col_idx in 0..g {
-                            encode_sort_key_column(
-                                eb.batch.column(col_idx).as_ref(),
-                                true,
-                                false,
-                                &mut row_keys,
+                let replay = replay_aggregate_partition(&reader, depth, ctx, |batch| {
+                    aggregate_replay_chunks(batch, ctx, |chunk| {
+                        table.merge_partial_batch(&chunk.batch, &mut res, ctx)
+                    })?;
+                    Ok((table.num_groups, res.reserved()))
+                })?;
+                let error = match replay {
+                    AggregateReplay::Split(error) => error,
+                    AggregateReplay::Complete => match table.admit_replay_output(&mut res) {
+                        Ok(bytes) => {
+                            drop(reader);
+                            table.finalize_to_spool(
+                                &self.output_schema,
+                                &self.output,
+                                Some((&mut res, bytes)),
+                                ctx,
                             )?;
+                            continue;
                         }
-                        let pids: Vec<u16> = row_keys
-                            .iter()
-                            .map(|k| sub_hasher.partition_of(k, p_count) as u16)
-                            .collect();
-                        sub_pw.write_batch_by_partitions(&eb, &pids, ctx.stats)?;
-                    }
-                    drop(reader);
-                    let children = sub_pw.finish(ctx.stats)?;
-                    for ch in children.into_iter().flatten().rev() {
-                        stack.push((depth + 1, ch));
-                    }
-                    continue;
-                }
-
-                drop(reader);
-                table.finalize_to_spool(&self.output_schema, &self.output, ctx)?;
+                        Err(error) => Some(error),
+                    },
+                };
+                drop(table);
                 drop(res);
+                stack.extend(aggregate_spill_children(
+                    &reader,
+                    &self.partial_schema,
+                    AggregateSpillKey::Columns(self.group_types.len()),
+                    self.hasher,
+                    depth,
+                    error,
+                    ctx,
+                )?);
             }
 
+            check_aggregate_spill_cancellation(ctx)?;
             self.output.seal_checked(ctx)?;
             return Ok(());
         }
@@ -2544,7 +2988,7 @@ impl PipelineSink for HashAggregateSink {
             self.output.seal_checked(ctx)?;
             return Ok(());
         }
-        global.finalize_to_spool(&self.output_schema, &self.output, ctx)?;
+        global.finalize_to_spool(&self.output_schema, &self.output, None, ctx)?;
         drop(global_res);
         self.output.seal_checked(ctx)?;
         Ok(())
@@ -2588,7 +3032,7 @@ impl DistinctLocal {
         let key_bytes: usize = self
             .order
             .iter()
-            .map(|k| k.capacity().saturating_add(32))
+            .map(|k| k.capacity().saturating_add(k.len()).saturating_add(32))
             .sum();
         self.kept_bytes
             .saturating_add(map_bytes)
@@ -2602,6 +3046,107 @@ impl DistinctLocal {
         }
         checked_row_count_u32(n, "distinct consume")?;
         let row_keys = encode_row_key_columns(&batch.batch)?;
+        let new_indices = self.update_weights(&batch, row_keys)?;
+        if !new_indices.is_empty() {
+            let unique_rb = if schema.fields().is_empty() {
+                zero_col_record_batch(Arc::clone(schema), new_indices.len())?
+            } else if new_indices.len() == n {
+                compact_sparse_byte_view_record_batch(batch.batch)?
+            } else {
+                let idx_arr = UInt32Array::from(new_indices);
+                compact_sparse_byte_view_record_batch(take::take_record_batch(
+                    &batch.batch,
+                    &idx_arr,
+                )?)?
+            };
+            self.keep_batch(unique_rb);
+        }
+        Ok(())
+    }
+
+    fn replay_batch(&mut self, batch: &ExecBatch, ctx: &ExecContext<'_>) -> Result<()> {
+        let (keys, mut workspace) = replay_row_keys(&batch.batch, batch.num_columns(), ctx)?;
+        let weights = batch.weights_slice();
+        let mut count = 0usize;
+        let mut moved_keys = 0usize;
+        let mut cloned_keys = 0usize;
+        let mut gather_bytes = 0usize;
+        for (row, key) in replay_new_keys(
+            &keys,
+            |key| self.map.contains_key(key),
+            |row| weights.is_none_or(|weights| weights[row] != 0),
+        ) {
+            count += 1;
+            moved_keys = moved_keys.saturating_add(key.capacity());
+            cloned_keys = cloned_keys.saturating_add(key.len());
+            gather_bytes = gather_bytes.saturating_add(spill_gather_row_bytes(&batch.batch, row));
+        }
+        if count > 0 {
+            // take() allocates descriptors and validity, then view compaction copies payload.
+            gather_bytes = gather_bytes
+                .saturating_mul(2)
+                .saturating_add(batch.num_columns().saturating_add(1).saturating_mul(384));
+        }
+        let per_slot = 2 * (size_of::<(Vec<u8>, (i128, usize))>() + 1)
+            + 4
+            + size_of::<Vec<u8>>()
+            + size_of::<RecordBatch>();
+        let slots = replay_slots(self.stored_rows);
+        let next_rows = self.stored_rows.saturating_add(count);
+        let next_slots = replay_slots(next_rows);
+        let fixed_growth = next_slots.saturating_sub(slots).saturating_mul(per_slot);
+        let resizing = next_rows > self.map.capacity() || next_slots > slots;
+        let old_allocations = if resizing {
+            slots.saturating_mul(per_slot)
+        } else {
+            0
+        };
+        let res = self
+            .reservation
+            .as_mut()
+            .expect("DISTINCT replay reservation");
+        reserve_replay_growth(
+            res,
+            fixed_growth
+                .saturating_add(old_allocations)
+                .saturating_add(moved_keys)
+                .saturating_add(cloned_keys)
+                .saturating_add(gather_bytes),
+            moved_keys,
+            &mut workspace,
+        )?;
+
+        let rows = self.update_weights(batch, keys)?;
+        debug_assert_eq!(rows.len(), count);
+        if !rows.is_empty() {
+            let kept = if batch.num_columns() == 0 {
+                zero_col_record_batch(batch.schema(), rows.len())?
+            } else {
+                let indices = UInt32Array::from(rows);
+                compact_owned_byte_view_record_batch(take::take_record_batch(
+                    &batch.batch,
+                    &indices,
+                )?)?
+            };
+            let live = record_batch_memory_bytes(&kept);
+            debug_assert!(live <= gather_bytes);
+            self.keep_batch(kept);
+            self.reservation
+                .as_mut()
+                .unwrap()
+                .shrink(old_allocations.saturating_add(gather_bytes.saturating_sub(live)));
+        }
+        Ok(())
+    }
+
+    fn keep_batch(&mut self, batch: RecordBatch) {
+        self.kept_bytes = self
+            .kept_bytes
+            .saturating_add(record_batch_memory_bytes(&batch));
+        self.kept_batches.push(batch);
+    }
+
+    fn update_weights(&mut self, batch: &ExecBatch, row_keys: Vec<Vec<u8>>) -> Result<Vec<u32>> {
         let weights = batch.weights_slice();
         let mut new_indices: Vec<u32> = Vec::new();
 
@@ -2628,78 +3173,66 @@ impl DistinctLocal {
             }
         }
 
-        if !new_indices.is_empty() {
-            let unique_rb = if schema.fields().is_empty() {
-                zero_col_record_batch(Arc::clone(schema), new_indices.len())?
-            } else if new_indices.len() == n {
-                compact_sparse_byte_view_record_batch(batch.batch)?
-            } else {
-                let idx_arr = UInt32Array::from(new_indices);
-                compact_sparse_byte_view_record_batch(take::take_record_batch(
-                    &batch.batch,
-                    &idx_arr,
-                )?)?
-            };
-            self.kept_bytes = self
-                .kept_bytes
-                .saturating_add(record_batch_memory_bytes(&unique_rb));
-            self.kept_batches.push(unique_rb);
-        }
-        Ok(())
+        Ok(new_indices)
     }
 
-    fn drain_to_weighted_batches(
+    fn spill_weights(
         self,
-        schema: &SchemaRef,
-    ) -> Result<Option<(ExecBatch, Vec<Vec<u8>>)>> {
+        writer: &mut RadixPartitionWriter,
+        hasher: PartitionHasher,
+        ctx: &ExecContext<'_>,
+    ) -> Result<bool> {
         let DistinctLocal {
-            map,
+            mut map,
             order,
             kept_batches,
+            mut reservation,
             ..
         } = self;
-        if order.is_empty() {
-            return Ok(None);
-        }
-        let full_rb = concat_record_batches(schema, &kept_batches)?;
-        drop(kept_batches);
-        let mut row_indices: Vec<u32> = Vec::new();
-        let mut out_weights: Vec<i64> = Vec::new();
-        let mut out_keys: Vec<Vec<u8>> = Vec::new();
-        for key in order {
-            let Some(&(mut net_w, stored_idx)) = map.get(&key) else {
-                continue;
-            };
-            if net_w == 0 {
-                continue;
+        let mut keys = order.into_iter();
+        let partitions = writer.num_partitions();
+        let mut wrote = false;
+        for batch in kept_batches {
+            let mut chunk = DistinctWeightChunk::new(ctx);
+            for row in 0..batch.num_rows() {
+                if row.is_multiple_of(AGG_SPILL_CANCEL_ROWS) {
+                    check_aggregate_spill_cancellation(ctx)?;
+                }
+                let key = keys.next().expect("DISTINCT keys follow the stored rows");
+                let (mut weight, _) = map.remove(&key).expect("stored DISTINCT key");
+                let pid = hasher.partition_of(&key, partitions) as u16;
+                retire_distinct_key(key, reservation.as_mut());
+                let width = distinct_row_workspace(&batch, row);
+                while weight != 0 {
+                    if chunk.rows.should_flush(width, ctx) {
+                        chunk.write(&batch, writer, ctx)?;
+                        wrote = true;
+                    }
+                    if chunk.rows.reserve(&batch, width).is_err() {
+                        if !chunk.rows.is_empty() {
+                            chunk.write(&batch, writer, ctx)?;
+                            wrote = true;
+                        }
+                        // Other workers may have used free memory since the last scatter.
+                        // Retire this writer's staged inputs before rejecting a spill row.
+                        check_aggregate_spill_cancellation(ctx)?;
+                        writer.flush_all_staged(ctx.stats)?;
+                        chunk.rows.reserve(&batch, width)?;
+                    }
+                    let piece = weight.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
+                    weight -= i128::from(piece);
+                    chunk.rows.push(row)?;
+                    chunk.weights.push(piece);
+                    chunk.partitions.push(pid);
+                }
             }
-            let idx_u32 = checked_row_count_u32(stored_idx, "distinct spill row")?;
-            // Split rare `|net_w| > i64::MAX` into exact `i64` chunks so i128 never truncates.
-            while net_w != 0 {
-                let piece: i64 = if net_w > i128::from(i64::MAX) {
-                    i64::MAX
-                } else if net_w < i128::from(i64::MIN) {
-                    i64::MIN
-                } else {
-                    net_w as i64
-                };
-                net_w -= i128::from(piece);
-                row_indices.push(idx_u32);
-                out_weights.push(piece);
-                out_keys.push(key.clone());
+            if !chunk.rows.is_empty() {
+                chunk.write(&batch, writer, ctx)?;
+                wrote = true;
             }
+            retire_distinct_batch(batch, reservation.as_mut());
         }
-        if row_indices.is_empty() {
-            return Ok(None);
-        }
-        let rb = if schema.fields().is_empty() {
-            zero_col_record_batch(Arc::clone(schema), row_indices.len())?
-        } else {
-            let idx_arr = UInt32Array::from(row_indices);
-            compact_sparse_byte_view_record_batch(take::take_record_batch(&full_rb, &idx_arr)?)?
-        };
-        let eb = ExecBatch::with_weights(rb, Int64Array::from(out_weights))?;
-        Ok(Some((eb, out_keys)))
+        Ok(wrote)
     }
 
     fn emit_positive_to_spool(
@@ -2709,48 +3242,188 @@ impl DistinctLocal {
         ctx: &ExecContext<'_>,
     ) -> Result<()> {
         let DistinctLocal {
-            map,
+            mut map,
             order,
             kept_batches,
+            mut reservation,
             ..
         } = self;
-        let mut surviving: Vec<u32> = Vec::new();
-        for (idx, key) in order.iter().enumerate() {
-            if idx & 1023 == 0 && ctx.is_cancelled() {
-                return Err(Error::Cancelled);
+        let mut keys = order.into_iter();
+        for batch in kept_batches {
+            let mut chunk = DistinctRowChunk::new(ctx);
+            for row in 0..batch.num_rows() {
+                if row.is_multiple_of(AGG_SPILL_CANCEL_ROWS) {
+                    check_aggregate_spill_cancellation(ctx)?;
+                }
+                let key = keys.next().expect("DISTINCT keys follow the stored rows");
+                let (weight, _) = map.remove(&key).expect("stored DISTINCT key");
+                retire_distinct_key(key, reservation.as_mut());
+                if weight > 0 {
+                    let width = distinct_row_workspace(&batch, row);
+                    if chunk.should_flush(width, ctx) {
+                        chunk.emit(&batch, schema, output, ctx)?;
+                    }
+                    if let Err(error) = chunk.reserve(&batch, width) {
+                        if chunk.rows.is_empty() {
+                            return Err(error);
+                        }
+                        chunk.emit(&batch, schema, output, ctx)?;
+                        chunk.reserve(&batch, width)?;
+                    }
+                    chunk.push(row)?;
+                }
             }
-            if let Some(&(net_w, stored_idx)) = map.get(key)
-                && net_w > 0
-            {
-                surviving.push(checked_row_count_u32(
-                    stored_idx,
-                    "distinct finalize stored row",
-                )?);
+            if !chunk.rows.is_empty() {
+                chunk.emit(&batch, schema, output, ctx)?;
             }
+            retire_distinct_batch(batch, reservation.as_mut());
         }
-        drop(order);
-        drop(map);
-        if surviving.is_empty() {
-            return Ok(());
+        Ok(())
+    }
+}
+
+fn retire_distinct_key(key: Vec<u8>, reservation: Option<&mut MemoryReservation>) {
+    let bytes = key.capacity().saturating_add(key.len());
+    drop(key);
+    if let Some(res) = reservation {
+        res.shrink(bytes);
+    }
+}
+
+fn retire_distinct_batch(batch: RecordBatch, reservation: Option<&mut MemoryReservation>) {
+    let bytes = record_batch_memory_bytes(&batch);
+    drop(batch);
+    if let Some(res) = reservation {
+        res.shrink(bytes);
+    }
+}
+
+fn distinct_row_workspace(batch: &RecordBatch, row: usize) -> usize {
+    spill_gather_row_bytes(batch, row)
+        .saturating_mul(2)
+        .saturating_add(32)
+}
+
+struct DistinctRowChunk {
+    rows: Vec<u32>,
+    memory: MemoryReservation,
+}
+
+impl DistinctRowChunk {
+    fn new(ctx: &ExecContext<'_>) -> Self {
+        Self {
+            rows: Vec::new(),
+            memory: ctx.reserve_memory("distinct_gather"),
         }
-        let full_rb = concat_record_batches(schema, &kept_batches)?;
-        drop(kept_batches);
-        if ctx.is_cancelled() {
-            return Err(Error::Cancelled);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    fn push(&mut self, row: usize) -> Result<()> {
+        self.rows
+            .push(checked_row_count_u32(row, "DISTINCT stored row")?);
+        Ok(())
+    }
+
+    fn should_flush(&self, width: usize, ctx: &ExecContext<'_>) -> bool {
+        !self.rows.is_empty()
+            && (self.rows.len() == ctx.target_batch_size().min(AGG_REPLAY_ROWS)
+                || self.memory.reserved().saturating_add(width) > self.memory.limit_bytes() / 32)
+    }
+
+    fn reserve(&mut self, batch: &RecordBatch, width: usize) -> Result<()> {
+        let overhead = if self.rows.is_empty() {
+            batch.num_columns().saturating_add(1).saturating_mul(384)
+        } else {
+            0
+        };
+        self.memory.try_grow(width.saturating_add(overhead))?;
+        Ok(())
+    }
+
+    fn take(&mut self, source: &RecordBatch) -> Result<RecordBatch> {
+        let rows = UInt32Array::from(std::mem::take(&mut self.rows));
+        if source.num_columns() == 0 {
+            zero_col_record_batch(source.schema(), rows.len())
+        } else {
+            compact_owned_byte_view_record_batch(take::take_record_batch(source, &rows)?)
         }
-        let chunk = ctx.target_batch_size();
-        for slice in surviving.chunks(chunk) {
-            if ctx.is_cancelled() {
-                return Err(Error::Cancelled);
-            }
-            let rb = if schema.fields().is_empty() {
-                zero_col_record_batch(Arc::clone(schema), slice.len())?
-            } else {
-                let idx_arr = UInt32Array::from(slice.to_vec());
-                compact_sparse_byte_view_record_batch(take::take_record_batch(&full_rb, &idx_arr)?)?
-            };
-            output.push_batch_checked(ExecBatch::new(rb), ctx)?;
+    }
+
+    fn emit(
+        &mut self,
+        source: &RecordBatch,
+        schema: &SchemaRef,
+        output: &SpoolBuffer,
+        ctx: &ExecContext<'_>,
+    ) -> Result<()> {
+        check_aggregate_spill_cancellation(ctx)?;
+        let batch = self.take(source)?;
+        let batch = if batch.schema_ref() == schema {
+            batch
+        } else if schema.fields().is_empty() {
+            zero_col_record_batch(Arc::clone(schema), batch.num_rows())?
+        } else {
+            let (_, columns, _) = batch.into_parts();
+            RecordBatch::try_new(Arc::clone(schema), columns)?
+        };
+        let live = record_batch_memory_bytes(&batch);
+        self.memory
+            .shrink(self.memory.reserved().saturating_sub(live));
+        output.push_batch_checked(ExecBatch::new(batch), ctx)?;
+        self.memory.release_all();
+        Ok(())
+    }
+}
+
+struct DistinctWeightChunk {
+    rows: DistinctRowChunk,
+    weights: Vec<i64>,
+    partitions: Vec<u16>,
+}
+
+impl DistinctWeightChunk {
+    fn new(ctx: &ExecContext<'_>) -> Self {
+        Self {
+            rows: DistinctRowChunk::new(ctx),
+            weights: Vec::new(),
+            partitions: Vec::new(),
         }
+    }
+
+    fn write(
+        &mut self,
+        source: &RecordBatch,
+        writer: &mut RadixPartitionWriter,
+        ctx: &ExecContext<'_>,
+    ) -> Result<()> {
+        check_aggregate_spill_cancellation(ctx)?;
+        let weights = Int64Array::from(std::mem::take(&mut self.weights));
+        let batch = ExecBatch::with_weights(self.rows.take(source)?, weights)?;
+        let partitions = std::mem::take(&mut self.partitions);
+        let live = exec_batch_memory_bytes(&batch)
+            .saturating_add(partitions.capacity().saturating_mul(size_of::<u16>()));
+        let spare = self.rows.memory.reserved().saturating_sub(live);
+        let max_row = (0..batch.num_rows())
+            .map(|row| spill_gather_row_bytes(&batch.batch, row).saturating_add(8))
+            .max()
+            .unwrap_or(0);
+        let headroom = spill_write_row_headroom(batch.num_columns(), max_row)
+            .max(spill_schema_bytes(batch.batch.schema_ref()));
+        // The gather's temporary indexes and buffers are gone. Reuse their charge
+        // for the writer's indivisible-row workspace and release the rest.
+        let workspace = self.rows.memory.split_off(spare.min(headroom));
+        self.rows.memory.shrink(spare - workspace.reserved());
+        writer.write_batch_by_partitions_with_workspace(
+            &batch,
+            &partitions,
+            ctx.stats,
+            workspace,
+        )?;
+        drop((batch, partitions));
+        self.rows.memory.release_all();
         Ok(())
     }
 }
@@ -2785,9 +3458,6 @@ impl DistinctSink {
         local: DistinctLocal,
         ctx: &ExecContext<'_>,
     ) -> Result<()> {
-        let Some((weighted_batch, keys)) = local.drain_to_weighted_batches(&self.schema)? else {
-            return Ok(());
-        };
         let mut guard = self.partitioner.lock().unwrap();
         let budget = ctx.memory_manager().spill_trigger_bytes();
         let num_parts = choose_partition_count(budget);
@@ -2802,13 +3472,9 @@ impl DistinctSink {
                 budget / 2,
             )
         });
-        let p_count = pw.num_partitions();
-        let part_ids: Vec<u16> = keys
-            .iter()
-            .map(|k| self.hasher.partition_of(k, p_count) as u16)
-            .collect();
-        pw.write_batch_by_partitions(&weighted_batch, &part_ids, ctx.stats)?;
-        self.spilled.store(true, AtomicOrdering::Release);
+        if local.spill_weights(pw, self.hasher, ctx)? {
+            self.spilled.store(true, AtomicOrdering::Release);
+        }
         Ok(())
     }
 }
@@ -2956,6 +3622,9 @@ impl PipelineSink for DistinctSink {
         }
 
         if self.spilled.load(AtomicOrdering::Acquire) {
+            // Keep completed spill output off the memory budget of downstream set
+            // breakers, whose replay reads and radix indexes can still need that space.
+            self.output.spill_output();
             if !global.order.is_empty() {
                 self.spill_local_to_partitioner(global, ctx)?;
             } else {
@@ -2966,82 +3635,37 @@ impl PipelineSink for DistinctSink {
                 Some(w) => w.finish(ctx.stats)?,
                 None => Vec::new(),
             };
-            let trigger = ctx.memory_manager().spill_trigger_bytes();
-            let mut stack: Vec<(u32, Arc<RunFileReader>)> = parts
+            let mut stack: Vec<_> = parts
                 .into_iter()
                 .flatten()
                 .rev()
-                .map(|r| (0, r))
+                .map(|r| (AggregateSpillDepth::Radix(0), r))
                 .collect();
 
             while let Some((depth, reader)) = stack.pop() {
-                if ctx.is_cancelled() {
-                    return Err(Error::Cancelled);
-                }
+                check_aggregate_spill_cancellation(ctx)?;
                 let mut part_tbl =
                     DistinctLocal::new(Some(ctx.reserve_memory("distinct_part_merge")));
-                let mut overflowed = false;
-                let mut next_block = 0usize;
-
-                while next_block < reader.block_count() {
-                    if ctx.is_cancelled() {
-                        return Err(Error::Cancelled);
-                    }
-                    let (eb, _) = reader.read_block(next_block)?;
-                    next_block += 1;
-                    part_tbl.consume_batch(&self.schema, eb)?;
-                    let est = part_tbl.estimated_memory_bytes();
-                    let need_split = match part_tbl.reservation.as_mut() {
-                        Some(res) => match res.resize(est) {
-                            Ok(MemoryPressure::Ok) => est >= trigger / 2,
-                            Ok(MemoryPressure::ShouldSpill) | Err(_) => true,
-                        },
-                        None => false,
-                    };
-                    if need_split
-                        && depth < MAX_AGG_SPILL_DEPTH
-                        && part_tbl.order.len() > 1
-                        && next_block < reader.block_count()
-                    {
-                        overflowed = true;
-                        break;
-                    }
-                }
-
-                if overflowed {
-                    let sub_hasher = self.hasher.next_depth(depth + 1);
-                    let sub_p = choose_partition_count(trigger);
-                    let mut sub_pw = RadixPartitionWriter::new(
-                        Arc::clone(&self.schema),
-                        true,
-                        sub_p,
-                        ctx.query_id(),
-                        Arc::clone(ctx.spill_manager()),
-                        ctx.reserve_memory("distinct_sub_part"),
-                        trigger / 2,
-                    );
-                    let p_count = sub_pw.num_partitions();
-                    if let Some((wb, keys)) = part_tbl.drain_to_weighted_batches(&self.schema)? {
-                        let pids: Vec<u16> = keys
-                            .iter()
-                            .map(|k| sub_hasher.partition_of(k, p_count) as u16)
-                            .collect();
-                        sub_pw.write_batch_by_partitions(&wb, &pids, ctx.stats)?;
-                    }
-                    for b_idx in next_block..reader.block_count() {
-                        let (eb, _) = reader.read_block(b_idx)?;
-                        let row_keys = encode_row_key_columns(&eb.batch)?;
-                        let pids: Vec<u16> = row_keys
-                            .iter()
-                            .map(|k| sub_hasher.partition_of(k, p_count) as u16)
-                            .collect();
-                        sub_pw.write_batch_by_partitions(&eb, &pids, ctx.stats)?;
-                    }
-                    drop(reader);
-                    let children = sub_pw.finish(ctx.stats)?;
-                    for ch in children.into_iter().flatten().rev() {
-                        stack.push((depth + 1, ch));
-                    }
+                let replay = replay_aggregate_partition(&reader, depth, ctx, |batch| {
+                    aggregate_replay_chunks(batch, ctx, |chunk| {
+                        part_tbl.replay_batch(&chunk, ctx)
+                    })?;
+                    Ok((
+                        part_tbl.order.len(),
+                        part_tbl.reservation.as_ref().unwrap().reserved(),
+                    ))
+                })?;
+                if let AggregateReplay::Split(error) = replay {
+                    drop(part_tbl);
+                    stack.extend(aggregate_spill_children(
+                        &reader,
+                        &self.schema,
+                        AggregateSpillKey::Columns(self.schema.fields().len()),
+                        self.hasher,
+                        depth,
+                        error,
+                        ctx,
+                    )?);
                     continue;
                 }
 
@@ -3049,6 +3673,7 @@ impl PipelineSink for DistinctSink {
                 part_tbl.emit_positive_to_spool(&self.schema, &self.output, ctx)?;
             }
 
+            check_aggregate_spill_cancellation(ctx)?;
             self.output.seal_checked(ctx)?;
             return Ok(());
         }
@@ -3092,10 +3717,1131 @@ mod tests {
 
     use super::*;
     use crate::exec::batch::{arrow_schema_from_types, rows_to_record_batch};
+    use crate::types::OrdValue;
+
+    #[test]
+    fn distinct_aggregates_spill_when_worker_merge_cannot_admit_growth() {
+        let cfg = ExecutionConfig {
+            memory_limit_bytes: 256 * 1024,
+            spill_trigger_ratio: 1.0,
+            ..ExecutionConfig::default()
+        };
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let ctx = ExecContext::for_test(&[], &cfg, &stats, &cancelled);
+        let output = Arc::new(SpoolBuffer::new());
+        let input_schema = arrow_schema_from_types(&[("v", DataType::Int64, false)]);
+        let arg = VecExpr::from_bound(&BoundExpr::ColumnRef {
+            index: 0,
+            name: "v".into(),
+            data_type: DataType::Int64,
+        });
+        let mut sink = HashAggregateSink::new(
+            vec![],
+            vec![],
+            vec![
+                VecAggSpec {
+                    kind: AggKind::Count,
+                    arg: Some(arg),
+                    distinct: true,
+                    output_type: DataType::Int64,
+                },
+                VecAggSpec {
+                    kind: AggKind::CountStar,
+                    arg: None,
+                    distinct: false,
+                    output_type: DataType::Int64,
+                },
+            ],
+            arrow_schema_from_types(&[
+                ("n", DataType::Int64, false),
+                ("total", DataType::Int64, false),
+            ]),
+            Arc::clone(&output),
+        );
+        sink.hasher = PartitionHasher::from_seed(23);
+        let worker = |start: i64| {
+            let mut local = sink.init_local(&ctx).unwrap();
+            let batch = RecordBatch::try_new(
+                Arc::clone(&input_schema),
+                vec![Arc::new(Int64Array::from_iter_values(start..start + 850))],
+            ).unwrap();
+            sink.consume(ExecBatch::new(batch), &mut local, &ctx).unwrap();
+            assert_eq!(local.table.distinct.len(), 850);
+            assert!(!sink.spilled.load(AtomicOrdering::Acquire));
+            local
+        };
+        sink.combine(worker(0), &ctx).unwrap();
+        let local = worker(425);
+        let mut pressure = ctx.reserve_memory("test_distinct_combine_pressure");
+        pressure.try_grow(32 * 1024).unwrap();
+        assert!(!ctx.memory_manager().should_spill());
+        sink.combine(local, &ctx).unwrap();
+        assert!(sink.spilled.load(AtomicOrdering::Acquire));
+        drop(pressure);
+        sink.finalize(&ctx).unwrap();
+        assert!(stats.snapshot().bytes_spilled > 0);
+        assert!(stats.snapshot().peak_memory_bytes <= cfg.memory_limit_bytes as u64);
+        let source = SpoolSource::new(output);
+        let mut input = source.init_local(&ctx).unwrap();
+        let batch = source.next_batch(&mut input, &ctx).unwrap().unwrap();
+        let mut rows = Vec::new();
+        batch.append_rows(&mut rows).unwrap();
+        assert_eq!(rows, vec![vec![Value::Int64(1275), Value::Int64(1700)]]);
+        assert!(source.next_batch(&mut input, &ctx).unwrap().is_none());
+        drop(input);
+        drop(source);
+        drop(sink);
+        assert_eq!(ctx.memory_manager().used_bytes(), 0);
+        assert_eq!(ctx.spill_manager().active_file_count(), 0);
+    }
     use crate::exec::pipeline::spool::{NegateOp, SpoolSource};
-    use crate::exec::pipeline::{Pipeline, execute_pipeline};
+    use crate::exec::pipeline::{Pipeline, PipelineSource, execute_pipeline};
     use crate::exec::{AtomicExecutionStats, ExecutionConfig};
     use crate::sql::expr::BoundExpr;
+
+    #[test]
+    fn distinct_aggregates_spill_hot_groups_and_mixed_ungrouped_specs() {
+        let input_schema = arrow_schema_from_types(&[
+            ("g", DataType::Int64, true),
+            ("v", DataType::Int64, true),
+        ]);
+        let group = VecExpr::from_bound(&BoundExpr::ColumnRef {
+            index: 0,
+            name: "g".into(),
+            data_type: DataType::Int64,
+        });
+        let arg = VecExpr::from_bound(&BoundExpr::ColumnRef {
+            index: 1,
+            name: "v".into(),
+            data_type: DataType::Int64,
+        });
+        for grouped in [false, true] {
+            let cfg = ExecutionConfig {
+                memory_limit_bytes: 256 * 1024,
+                ..ExecutionConfig::default()
+            };
+            let stats = AtomicExecutionStats::default();
+            let cancelled = AtomicBool::new(false);
+            let ctx = ExecContext::for_test(&[], &cfg, &stats, &cancelled);
+            let output = Arc::new(SpoolBuffer::new());
+            let mut fields = Vec::new();
+            if grouped {
+                fields.push(("g", DataType::Int64, true));
+            }
+            fields.extend([
+                ("n", DataType::Int64, false),
+                ("s", DataType::Int64, true),
+                ("a", DataType::Float64, true),
+                ("total", DataType::Int64, false),
+                ("ordinary_sum", DataType::Int64, true),
+            ]);
+            let mut sink = HashAggregateSink::new(
+                if grouped { vec![group.clone()] } else { vec![] },
+                if grouped { vec![DataType::Int64] } else { vec![] },
+                [
+                    (AggKind::Count, DataType::Int64, true),
+                    (AggKind::Sum, DataType::Int64, true),
+                    (AggKind::Avg, DataType::Float64, true),
+                    (AggKind::CountStar, DataType::Int64, false),
+                    (AggKind::Sum, DataType::Int64, false),
+                ]
+                .into_iter()
+                .map(|(kind, output_type, distinct)| VecAggSpec {
+                    kind,
+                    arg: (kind != AggKind::CountStar).then(|| arg.clone()),
+                    distinct,
+                    output_type,
+                })
+                .collect(),
+                arrow_schema_from_types(&fields),
+                Arc::clone(&output),
+            );
+            sink.hasher = PartitionHasher::from_seed(23);
+            if !grouped {
+                let empty_output = Arc::new(SpoolBuffer::new());
+                let empty_sink = HashAggregateSink::new(
+                    vec![],
+                    vec![],
+                    sink.aggs.clone(),
+                    Arc::clone(&sink.output_schema),
+                    Arc::clone(&empty_output),
+                );
+                empty_sink.finalize(&ctx).unwrap();
+                let source = SpoolSource::new(empty_output);
+                let mut input = source.init_local(&ctx).unwrap();
+                let mut rows = Vec::new();
+                source
+                    .next_batch(&mut input, &ctx)
+                    .unwrap()
+                    .unwrap()
+                    .append_rows(&mut rows)
+                    .unwrap();
+                assert_eq!(
+                    rows,
+                    vec![vec![Value::Int64(0), Value::Null, Value::Null, Value::Int64(0), Value::Null]],
+                );
+                assert!(source.next_batch(&mut input, &ctx).unwrap().is_none());
+            }
+            const N: i64 = 6_000;
+            let null_row = ExecBatch::new(
+                rows_to_record_batch(&input_schema, &[vec![Value::Null, Value::Null]]).unwrap(),
+            );
+            for worker in 0..2 {
+                let mut local = sink.init_local(&ctx).unwrap();
+                if worker == 0 {
+                    sink.consume(null_row.clone(), &mut local, &ctx).unwrap();
+                }
+                for start in (0..N).step_by(128) {
+                    let rows = (start..(start + 128).min(N))
+                        .map(|v| vec![Value::Int64(7), Value::Int64(v)])
+                        .collect::<Vec<_>>();
+                    let batch = ExecBatch::new(rows_to_record_batch(&input_schema, &rows).unwrap());
+                    sink.consume(batch, &mut local, &ctx).unwrap();
+                }
+                sink.combine(local, &ctx).unwrap();
+            }
+            sink.finalize(&ctx).unwrap();
+            assert!(stats.snapshot().bytes_spilled > 0);
+            assert!(stats.snapshot().peak_memory_bytes <= cfg.memory_limit_bytes as u64);
+            let source = SpoolSource::new(output);
+            let mut input = source.init_local(&ctx).unwrap();
+            let mut actual = Vec::new();
+            while let Some(batch) = source.next_batch(&mut input, &ctx).unwrap() {
+                batch.append_rows(&mut actual).unwrap();
+            }
+            let mut hot = vec![
+                Value::Int64(N),
+                Value::Int64(N * (N - 1) / 2),
+                Value::Float64((N - 1) as f64 / 2.0),
+                Value::Int64(2 * N + i64::from(!grouped)),
+                Value::Int64(N * (N - 1)),
+            ];
+            let expected = if grouped {
+                hot.insert(0, Value::Int64(7));
+                actual.sort_by_key(|row| row[0].as_ord());
+                vec![
+                    vec![
+                        Value::Null,
+                        Value::Int64(0),
+                        Value::Null,
+                        Value::Null,
+                        Value::Int64(1),
+                        Value::Null,
+                    ],
+                    hot,
+                ]
+            } else {
+                vec![hot]
+            };
+            assert_eq!(actual, expected);
+            drop(input);
+            drop(source);
+            drop(sink);
+            assert_eq!(ctx.memory_manager().used_bytes(), 0);
+            assert_eq!(ctx.spill_manager().active_file_count(), 0);
+        }
+    }
+
+    #[test]
+    fn grouped_float_aggregates_match_across_spill_partials() {
+        let schema = arrow_schema_from_types(&[
+            ("g", DataType::Int64, false),
+            ("v", DataType::Float64, true),
+        ]);
+        let batch = |values: &[(i64, Option<f64>)]| {
+            ExecBatch::new(
+                RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![
+                        Arc::new(Int64Array::from_iter_values(values.iter().map(|(g, _)| *g))),
+                        Arc::new(Float64Array::from_iter(values.iter().map(|(_, v)| *v))),
+                    ],
+                )
+                .unwrap(),
+            )
+        };
+        let tiny = f64::from_bits(1);
+        let canonical_nan = f64::from_bits(0x7ff8_0000_0000_0000);
+        let batches = [
+            batch(&[
+                (0, Some(1e20)),
+                (1, Some(-1e20)),
+                (2, Some(-0.0)),
+                (3, Some(f64::INFINITY)),
+                (4, Some(f64::from_bits(0xfff8_0000_0000_0001))),
+                (5, None),
+                (6, Some(f64::INFINITY)),
+                (7, Some(f64::NEG_INFINITY)),
+                (8, Some(-tiny)),
+                (9, Some(f64::MAX)),
+            ]),
+            batch(&[
+                (0, Some(-1e20)),
+                (0, Some(1.0)),
+                (1, Some(1e20)),
+                (1, Some(tiny)),
+                (2, Some(0.0)),
+                (3, Some(f64::NEG_INFINITY)),
+                (4, Some(2.0)),
+                (5, None),
+                (6, Some(-4.0)),
+                (7, Some(4.0)),
+                (8, Some(0.0)),
+                (8, Some(0.0)),
+                (9, Some(f64::MAX)),
+            ]),
+            batch(&[(0, Some(1.0))]),
+        ];
+        let group = VecExpr::from_bound(&BoundExpr::ColumnRef {
+            index: 0,
+            name: "g".into(),
+            data_type: DataType::Int64,
+        });
+        let arg = VecExpr::from_bound(&BoundExpr::ColumnRef {
+            index: 1,
+            name: "v".into(),
+            data_type: DataType::Float64,
+        });
+        let output_schema = arrow_schema_from_types(&[
+            ("g", DataType::Int64, false),
+            ("s", DataType::Float64, true),
+            ("a", DataType::Float64, true),
+        ]);
+
+        for distinct in [false, true] {
+            for spill in [true, false] {
+                let cfg = ExecutionConfig {
+                    memory_limit_bytes: 256 * 1024,
+                    ..ExecutionConfig::default()
+                };
+                let stats = AtomicExecutionStats::default();
+                let cancelled = AtomicBool::new(false);
+                let ctx = ExecContext::for_test(&[], &cfg, &stats, &cancelled);
+                let output = Arc::new(SpoolBuffer::new());
+                let mut sink = HashAggregateSink::new(
+                    vec![group.clone()],
+                    vec![DataType::Int64],
+                    [AggKind::Sum, AggKind::Avg]
+                        .into_iter()
+                        .map(|kind| VecAggSpec {
+                            kind,
+                            arg: Some(arg.clone()),
+                            distinct,
+                            output_type: DataType::Float64,
+                        })
+                        .collect(),
+                    Arc::clone(&output_schema),
+                    Arc::clone(&output),
+                );
+                sink.hasher = PartitionHasher::from_seed(23);
+                let mut held = ctx.reserve_memory("test_grouped_float_spill_pressure");
+                if spill {
+                    held.try_grow(ctx.memory_manager().spill_trigger_bytes())
+                        .unwrap();
+                }
+                let mut local = sink.init_local(&ctx).unwrap();
+                for input in &batches {
+                    sink.consume(input.clone(), &mut local, &ctx).unwrap();
+                }
+                drop(held);
+                sink.combine(local, &ctx).unwrap();
+                assert_eq!(sink.spilled.load(AtomicOrdering::Acquire), spill);
+                sink.finalize(&ctx).unwrap();
+                assert_eq!(stats.snapshot().bytes_spilled > 0, spill);
+
+                let source = SpoolSource::new(output);
+                let mut local = source.init_local(&ctx).unwrap();
+                let mut actual = Vec::new();
+                while let Some(batch) = source.next_batch(&mut local, &ctx).unwrap() {
+                    let g = batch
+                        .batch
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .unwrap();
+                    let s = batch
+                        .batch
+                        .column(1)
+                        .as_any()
+                        .downcast_ref::<Float64Array>()
+                        .unwrap();
+                    let a = batch
+                        .batch
+                        .column(2)
+                        .as_any()
+                        .downcast_ref::<Float64Array>()
+                        .unwrap();
+                    for row in 0..batch.num_rows() {
+                        let bits = |col: &Float64Array| {
+                            col.is_valid(row).then(|| col.value(row).to_bits())
+                        };
+                        actual.push((g.value(row), bits(s), bits(a)));
+                    }
+                }
+                actual.sort_unstable_by_key(|row| row.0);
+                let (sum, avg) = if distinct {
+                    (1.0, 1.0 / 3.0)
+                } else {
+                    (2.0, 0.5)
+                };
+                let max_terms = if distinct { f64::MAX } else { f64::INFINITY };
+                let expected = [
+                    (0, Some(sum), Some(avg)),
+                    (1, Some(tiny), Some(0.0)),
+                    (2, Some(0.0), Some(0.0)),
+                    (3, Some(canonical_nan), Some(canonical_nan)),
+                    (4, Some(canonical_nan), Some(canonical_nan)),
+                    (5, None, None),
+                    (6, Some(f64::INFINITY), Some(f64::INFINITY)),
+                    (7, Some(f64::NEG_INFINITY), Some(f64::NEG_INFINITY)),
+                    (8, Some(-tiny), Some(-0.0)),
+                    (9, Some(max_terms), Some(max_terms)),
+                ]
+                .map(|(g, s, a)| (g, s.map(f64::to_bits), a.map(f64::to_bits)));
+                assert_eq!(actual, expected, "distinct={distinct}, spill={spill}");
+            }
+        }
+    }
+
+    #[test]
+    fn ungrouped_float_aggregates_match_across_local_and_distinct_spill_routes() {
+        for data_type in [DataType::Float32, DataType::Float64] {
+            let schema = arrow_schema_from_types(&[("v", data_type, true)]);
+            let batch = |values: Vec<Option<f64>>| {
+                let array: ArrayRef = match data_type {
+                    DataType::Float32 => Arc::new(Float32Array::from_iter(
+                        values.into_iter().map(|v| v.map(|v| v as f32)),
+                    )),
+                    _ => Arc::new(Float64Array::from(values)),
+                };
+                ExecBatch::new(RecordBatch::try_new(Arc::clone(&schema), vec![array]).unwrap())
+            };
+            let batches = [
+                batch(vec![Some(1e20)]),
+                batch(vec![Some(-1e20), Some(1.0), Some(1.0), None]),
+                batch(vec![Some(-0.0), Some(0.0)]),
+            ];
+            let arg = VecExpr::from_bound(&BoundExpr::ColumnRef {
+                index: 0,
+                name: "v".into(),
+                data_type,
+            });
+            let output_schema = arrow_schema_from_types(&[("out", DataType::Float64, true)]);
+
+            for (distinct, split, seed) in [
+                (false, false, None),
+                (false, true, None),
+                (true, false, None),
+                (true, true, Some(23)),
+                (true, true, Some(113)),
+            ] {
+                let spill = seed.is_some();
+                for kind in [AggKind::Sum, AggKind::Avg] {
+                    let cfg = ExecutionConfig {
+                        memory_limit_bytes: 256 * 1024,
+                        ..ExecutionConfig::default()
+                    };
+                    let stats = AtomicExecutionStats::default();
+                    let cancelled = AtomicBool::new(false);
+                    let ctx = ExecContext::for_test(&[], &cfg, &stats, &cancelled);
+                    let output = Arc::new(SpoolBuffer::new());
+                    let mut sink = HashAggregateSink::new(
+                        vec![],
+                        vec![],
+                        vec![VecAggSpec {
+                            kind,
+                            arg: Some(arg.clone()),
+                            distinct,
+                            output_type: DataType::Float64,
+                        }],
+                        Arc::clone(&output_schema),
+                        Arc::clone(&output),
+                    );
+                    let mut held = ctx.reserve_memory("test_ungrouped_float_spill_pressure");
+                    if let Some(seed) = seed {
+                        sink.hasher = PartitionHasher::from_seed(seed);
+                        held.try_grow(ctx.memory_manager().spill_trigger_bytes())
+                            .unwrap();
+                    }
+                    let mut local = sink.init_local(&ctx).unwrap();
+                    for input in &batches {
+                        sink.consume(input.clone(), &mut local, &ctx).unwrap();
+                        if split {
+                            sink.combine(local, &ctx).unwrap();
+                            local = sink.init_local(&ctx).unwrap();
+                        }
+                    }
+                    drop(held);
+                    sink.combine(local, &ctx).unwrap();
+                    assert_eq!(
+                        sink.spilled.load(AtomicOrdering::Acquire),
+                        spill
+                    );
+                    sink.finalize(&ctx).unwrap();
+                    assert_eq!(stats.snapshot().bytes_spilled > 0, spill);
+
+                    let source = SpoolSource::new(output);
+                    let mut local = source.init_local(&ctx).unwrap();
+                    let batch = source.next_batch(&mut local, &ctx).unwrap().unwrap();
+                    let out = batch
+                        .batch
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<Float64Array>()
+                        .unwrap();
+                    let (sum, count) = if distinct { (1.0_f64, 5.0) } else { (2.0, 6.0) };
+                    let expected = if kind == AggKind::Sum {
+                        sum
+                    } else {
+                        sum / count
+                    };
+                    assert_eq!(out.len(), 1);
+                    assert!(out.is_valid(0));
+                    assert_eq!(
+                        out.value(0).to_bits(),
+                        expected.to_bits(),
+                        "{data_type:?} {kind:?}, distinct={distinct}, split={split}, seed={seed:?}",
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn avg_keeps_integer_only_groups_compact_and_rounds_mixed_subtotals_separately() {
+        let spec = VecAggSpec {
+            kind: AggKind::Avg,
+            arg: None,
+            distinct: false,
+            output_type: DataType::Float64,
+        };
+        let mut acc = ColAggAcc::new(&spec);
+        acc.push_empty_group();
+        acc.push_empty_group();
+        let integers = ColumnarValue::Dynamic(vec![
+            Value::Int64(i64::MAX),
+            Value::Int64(1 - i64::MAX),
+            Value::Null,
+            Value::UInt64((1 << 53) + 1),
+        ]);
+        acc.update_batch(Some(integers), &[0, 0, 0, 1], 4).unwrap();
+        assert_eq!(acc.replay_payload_bytes(), 0);
+        acc.update_batch(
+            Some(ColumnarValue::Scalar(Value::Float64(
+                -((1_u64 << 53) as f64),
+            ))),
+            &[1],
+            1,
+        )
+        .unwrap();
+        assert_eq!(acc.replay_payload_bytes(), size_of::<ExactFloatSum>());
+        let mut partials = Vec::new();
+        acc.append_partial_arrays(&mut partials);
+        let schema = build_partial_agg_schema(&[], std::slice::from_ref(&spec));
+        let batch = RecordBatch::try_new(schema, partials).unwrap();
+        let mut merged = ColAggAcc::new(&spec);
+        merged.push_empty_group();
+        merged.push_empty_group();
+        let mut col = 0;
+        merged
+            .merge_partial_columns(&batch, &mut col, &[0, 1])
+            .unwrap();
+        assert_eq!(col, batch.num_columns());
+        let output = merged.into_arrow_array().unwrap();
+        let values = output.as_any().downcast_ref::<Float64Array>().unwrap();
+        assert_eq!(values.values().as_ref(), &[0.5, 0.0]);
+        assert_eq!(values.value(1).to_bits(), 0.0_f64.to_bits());
+    }
+
+    fn test_aggregate_spill_writer(
+        schema: &SchemaRef,
+        weighted: bool,
+        ctx: &ExecContext<'_>,
+    ) -> RadixPartitionWriter {
+        RadixPartitionWriter::new(
+            Arc::clone(schema),
+            weighted,
+            2,
+            ctx.query_id(),
+            Arc::clone(ctx.spill_manager()),
+            ctx.reserve_memory("test_aggregate_spill"),
+            1,
+        )
+    }
+
+    #[test]
+    fn grouped_replay_repartitions_the_rejected_final_block_once() {
+        let cfg = ExecutionConfig {
+            memory_limit_bytes: 27 * 1024,
+            ..ExecutionConfig::default()
+        };
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let ctx = ExecContext::for_test(&[], &cfg, &stats, &cancelled);
+        let types = [DataType::VarChar];
+        let aggs = [VecAggSpec {
+            kind: AggKind::CountStar,
+            arg: None,
+            distinct: false,
+            output_type: DataType::Int64,
+        }];
+        let schema = build_partial_agg_schema(&types, &aggs);
+        let hasher = PartitionHasher::from_seed(23);
+        let child_hasher = hasher.next_depth(1);
+        let partitions = choose_partition_count(ctx.memory_manager().spill_trigger_bytes());
+        let child_partition = |key: &str| {
+            let mut encoded = Vec::new();
+            encode_value_ordered(&Value::VarChar(key.into()), true, false, &mut encoded);
+            child_hasher.partition_of(&encoded, partitions)
+        };
+        let suffix = "x".repeat(4_500);
+        let first = format!("first-{suffix}");
+        let second = (0..64)
+            .map(|n| format!("{n}-{suffix}"))
+            .find(|key| child_partition(key) != child_partition(&first))
+            .unwrap();
+        let partial = |keys: &[&str], counts: Vec<i64>| {
+            ExecBatch::new(
+                RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![
+                        Arc::new(StringViewArray::from_iter_values(keys.iter().copied())),
+                        Arc::new(Int64Array::from(counts)),
+                    ],
+                )
+                .unwrap(),
+            )
+        };
+        let mut writer = test_aggregate_spill_writer(&schema, false, &ctx);
+        writer
+            .push_partition_batch(0, partial(&[&first], vec![3]), &stats)
+            .unwrap();
+        writer
+            .push_partition_batch(0, partial(&[&first, &second], vec![5, 7]), &stats)
+            .unwrap();
+        let reader = writer
+            .finish(&stats)
+            .unwrap()
+            .into_iter()
+            .flatten()
+            .next()
+            .unwrap();
+        assert_eq!(reader.block_count(), 3);
+
+        let depth = AggregateSpillDepth::Radix(0);
+        let mut partial_table = HashAggTable::new(&types, &aggs);
+        let mut res = ctx.reserve_memory("test_partial_groups");
+        let replay = replay_aggregate_partition(&reader, depth, &ctx, |batch| {
+            aggregate_replay_chunks(batch, &ctx, |chunk| {
+                partial_table.merge_partial_batch(&chunk.batch, &mut res, &ctx)
+            })?;
+            Ok((partial_table.num_groups, res.reserved()))
+        })
+        .unwrap();
+        let AggregateReplay::Split(Some(error @ Error::MemoryLimitExceeded { .. })) = replay else {
+            panic!("the final block must require hard-cap repartitioning");
+        };
+        assert_eq!(partial_table.num_groups, 1);
+        assert!(matches!(&partial_table.accs[0], ColAggAcc::CountStar(counts) if counts == &[8]));
+        assert!(res.reserved() >= 3 * first.len());
+        drop(partial_table);
+        drop(res);
+
+        let children = aggregate_spill_children(
+            &reader,
+            &schema,
+            AggregateSpillKey::Columns(1),
+            hasher,
+            depth,
+            Some(error),
+            &ctx,
+        )
+        .unwrap();
+        drop(reader);
+        assert_eq!(children.len(), 2);
+        let mut results = HashMap::new();
+        for (depth, reader) in children {
+            let mut table = HashAggTable::new(&types, &aggs);
+            let mut res = ctx.reserve_memory("test_repartition_groups");
+            let replay = replay_aggregate_partition(&reader, depth, &ctx, |batch| {
+                aggregate_replay_chunks(batch, &ctx, |chunk| {
+                    table.merge_partial_batch(&chunk.batch, &mut res, &ctx)
+                })?;
+                Ok((table.num_groups, res.reserved()))
+            })
+            .unwrap();
+            assert!(matches!(replay, AggregateReplay::Complete));
+            let GroupKeyCol::VarChar(keys) = table.group_cols.pop().unwrap() else {
+                unreachable!()
+            };
+            let ColAggAcc::CountStar(counts) = table.accs.pop().unwrap() else {
+                unreachable!()
+            };
+            for (key, count) in keys.into_iter().zip(counts) {
+                assert!(results.insert(key.unwrap(), count).is_none());
+            }
+        }
+        assert_eq!(results, HashMap::from([(first, 8), (second, 7)]));
+        assert_eq!(ctx.memory_manager().used_bytes(), 0);
+        assert_eq!(ctx.spill_manager().active_file_count(), 0);
+    }
+
+    #[test]
+    fn distinct_replay_rejects_wide_keys_before_changing_existing_weights() {
+        let cfg = ExecutionConfig {
+            memory_limit_bytes: 16 * 1024,
+            ..ExecutionConfig::default()
+        };
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let ctx = ExecContext::for_test(&[], &cfg, &stats, &cancelled);
+        let schema = arrow_schema_from_types(&[("key", DataType::VarChar, false)]);
+        let old = "a".repeat(2_000);
+        let new = "b".repeat(2_000);
+        let batch = |keys: &[&str], weights| {
+            ExecBatch::with_weights(
+                RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![Arc::new(StringViewArray::from_iter_values(
+                        keys.iter().copied(),
+                    ))],
+                )
+                .unwrap(),
+                Int64Array::from(weights),
+            )
+            .unwrap()
+        };
+        let mut table = DistinctLocal::new(Some(ctx.reserve_memory("test_distinct_replay")));
+        table
+            .replay_batch(&batch(&[&old], vec![1_i64]), &ctx)
+            .unwrap();
+        assert!(table.reservation.as_ref().unwrap().reserved() >= 3 * old.len());
+        let mut held = ctx.reserve_memory("test_replay_budget");
+        held.try_grow(3_000).unwrap();
+        assert!(matches!(
+            table.replay_batch(&batch(&[&old, &new], vec![-1, 1]), &ctx),
+            Err(Error::MemoryLimitExceeded { .. })
+        ));
+        assert_eq!(table.map.len(), 1);
+        assert_eq!(table.map[&table.order[0]].0, 1);
+        drop(table);
+        drop(held);
+        assert_eq!(ctx.memory_manager().used_bytes(), 0);
+    }
+
+    #[test]
+    fn aggregate_depth_cap_isolates_a_key_and_stops_on_an_indivisible_partition() {
+        let cfg = ExecutionConfig::default();
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let ctx = ExecContext::for_test(&[], &cfg, &stats, &cancelled);
+        let schema = aggregate_distinct_schema();
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(BinaryViewArray::from_iter_values([
+                b"a", b"b", b"a",
+            ]))],
+        )
+        .unwrap();
+        let mut writer = test_aggregate_spill_writer(&schema, false, &ctx);
+        writer
+            .push_partition_batch(0, ExecBatch::new(batch), &stats)
+            .unwrap();
+        let reader = writer
+            .finish(&stats)
+            .unwrap()
+            .into_iter()
+            .flatten()
+            .next()
+            .unwrap();
+        let cap = AggregateSpillDepth::Radix(MAX_AGG_SPILL_DEPTH);
+        let error = || {
+            Some(Error::MemoryLimitExceeded {
+                requested: 2,
+                limit: 1,
+            })
+        };
+        let hasher = PartitionHasher::from_seed(23);
+        let children = aggregate_spill_children(
+            &reader,
+            &schema,
+            AggregateSpillKey::EncodedValue,
+            hasher,
+            cap,
+            error(),
+            &ctx,
+        )
+        .unwrap();
+        drop(reader);
+        assert_eq!(children.len(), 2);
+        assert!(matches!(children[1].0, AggregateSpillDepth::SingleKey));
+        assert_eq!(children[1].1.row_count(), 2);
+        assert!(matches!(
+            children[0].0,
+            AggregateSpillDepth::Radix(MAX_AGG_SPILL_DEPTH)
+        ));
+        assert_eq!(children[0].1.row_count(), 1);
+        for (depth, child) in children {
+            assert!(matches!(
+                aggregate_spill_children(
+                    &child,
+                    &schema,
+                    AggregateSpillKey::EncodedValue,
+                    hasher,
+                    depth,
+                    error(),
+                    &ctx
+                ),
+                Err(Error::MemoryLimitExceeded {
+                    requested: 2,
+                    limit: 1
+                })
+            ));
+        }
+        assert_eq!(ctx.memory_manager().used_bytes(), 0);
+        assert_eq!(ctx.spill_manager().active_file_count(), 0);
+    }
+
+    #[test]
+    fn distinct_spill_streams_exact_signed_weight_pieces() {
+        let cfg = ExecutionConfig {
+            memory_limit_bytes: 128 * 1024,
+            target_batch_size: 16,
+            ..ExecutionConfig::default()
+        };
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let ctx = ExecContext::for_test(&[], &cfg, &stats, &cancelled);
+        let schema = arrow_schema_from_types(&[("key", DataType::Int64, false)]);
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from(vec![1, 2, 3]))],
+        )
+        .unwrap();
+        let mut table = DistinctLocal::new(None);
+        table.consume_batch(&schema, ExecBatch::new(batch)).unwrap();
+        let positive = i128::from(i64::MAX) * 70 + 11;
+        let negative = i128::from(i64::MIN) * 72 - 13;
+        for (key, weight) in table.order.iter().zip([positive, negative, 0]) {
+            table.map.get_mut(key).unwrap().0 = weight;
+        }
+
+        let mut writer = test_aggregate_spill_writer(&schema, true, &ctx);
+        assert!(
+            table
+                .spill_weights(&mut writer, PartitionHasher::from_seed(23), &ctx)
+                .unwrap()
+        );
+        let mut pieces: HashMap<i64, Vec<i64>> = HashMap::new();
+        for reader in writer.finish(&stats).unwrap().into_iter().flatten() {
+            assert!(reader.block_count() > 1);
+            for decoded in aggregate_spill_blocks(&reader, 0, &ctx) {
+                let decoded = decoded.unwrap();
+                let batch = &decoded.batch;
+                assert!(batch.num_rows() <= cfg.target_batch_size);
+                let keys = batch
+                    .batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap();
+                for (&key, &weight) in keys.values().iter().zip(batch.weights_slice().unwrap()) {
+                    pieces.entry(key).or_default().push(weight);
+                }
+            }
+        }
+        let mut expected_positive = vec![i64::MAX; 70];
+        expected_positive.push(11);
+        let mut expected_negative = vec![i64::MIN; 72];
+        expected_negative.push(-13);
+        assert_eq!(
+            pieces,
+            HashMap::from([(1, expected_positive), (2, expected_negative)])
+        );
+        assert_eq!(ctx.memory_manager().used_bytes(), 0);
+        assert_eq!(ctx.spill_manager().active_file_count(), 0);
+    }
+
+    #[test]
+    fn distinct_spill_reuses_gather_workspace_at_the_memory_limit() {
+        let cfg = ExecutionConfig {
+            memory_limit_bytes: 16 * 1024,
+            ..ExecutionConfig::default()
+        };
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let ctx = ExecContext::for_test(&[], &cfg, &stats, &cancelled);
+        let schema = arrow_schema_from_types(&[("key", DataType::VarChar, false)]);
+        let key = "x".repeat(128);
+        let source = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(StringViewArray::from_iter_values([key.as_str()]))],
+        )
+        .unwrap();
+        let mut chunk = DistinctWeightChunk::new(&ctx);
+        chunk
+            .rows
+            .reserve(&source, distinct_row_workspace(&source, 0))
+            .unwrap();
+        chunk.rows.push(0).unwrap();
+        chunk.weights.push(-5);
+        chunk.partitions.push(0);
+        let mut held = ctx.reserve_memory("test_distinct_spill_competing_reservation");
+        held.try_grow(held.available_bytes() - 64).unwrap();
+        let mut writer = test_aggregate_spill_writer(&schema, true, &ctx);
+
+        chunk.write(&source, &mut writer, &ctx).unwrap();
+        drop(held);
+        let reader = writer
+            .finish(&stats)
+            .unwrap()
+            .into_iter()
+            .flatten()
+            .next()
+            .unwrap();
+        let decoded = aggregate_spill_blocks(&reader, 0, &ctx)
+            .next()
+            .unwrap()
+            .unwrap();
+        assert_eq!(decoded.batch.weights_slice(), Some(&[-5][..]));
+        let keys = decoded
+            .batch
+            .batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringViewArray>()
+            .unwrap();
+        assert_eq!(keys.value(0), key);
+        drop((decoded, reader));
+        assert_eq!(ctx.memory_manager().used_bytes(), 0);
+        assert_eq!(ctx.spill_manager().active_file_count(), 0);
+    }
+
+    #[test]
+    fn distinct_spill_flushes_staged_rows_to_admit_the_next_gather() {
+        let cfg = ExecutionConfig {
+            memory_limit_bytes: 32 * 1024,
+            ..ExecutionConfig::default()
+        };
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let ctx = ExecContext::for_test(&[], &cfg, &stats, &cancelled);
+        let schema = arrow_schema_from_types(&[("key", DataType::VarChar, false)]);
+        let rows = |key: &str, count: usize| {
+            let mut keys = StringViewBuilder::with_capacity(count).with_fixed_block_size(2048);
+            for _ in 0..count {
+                keys.append_value(key);
+            }
+            RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(keys.finish())]).unwrap()
+        };
+        let mut writer = RadixPartitionWriter::new(
+            Arc::clone(&schema),
+            true,
+            2,
+            ctx.query_id(),
+            Arc::clone(ctx.spill_manager()),
+            ctx.reserve_memory("test_distinct_staged_rows"),
+            8 * 1024,
+        );
+        let staged =
+            ExecBatch::with_weights(rows(&"a".repeat(128), 16), Int64Array::from(vec![3; 16]))
+                .unwrap();
+        writer.push_partition_batch(0, staged, &stats).unwrap();
+        assert_eq!(ctx.spill_manager().active_file_count(), 0);
+
+        let mut table = DistinctLocal::new(Some(ctx.reserve_memory("test_distinct_spill_table")));
+        let next =
+            ExecBatch::with_weights(rows(&"b".repeat(128), 1), Int64Array::from(vec![-5])).unwrap();
+        table.consume_batch(&schema, next).unwrap();
+        let size = table.estimated_memory_bytes();
+        table.reservation.as_mut().unwrap().resize(size).unwrap();
+        let next = &table.kept_batches[0];
+        let gather = distinct_row_workspace(next, 0) + (next.num_columns() + 1) * 384;
+        // The old batch may need several physical blocks and their index entries.
+        // Leave that room while keeping the next gather above capacity.
+        let available = 640;
+        let retired_key = table.order[0].capacity() + table.order[0].len();
+        assert!(available + retired_key < gather);
+        let mut held = ctx.reserve_memory("test_distinct_spill_competing_reservation");
+        held.try_grow(held.available_bytes() - available).unwrap();
+
+        assert!(
+            table
+                .spill_weights(&mut writer, PartitionHasher::from_seed(23), &ctx)
+                .unwrap()
+        );
+        drop(held);
+        let mut weights = Vec::new();
+        for reader in writer.finish(&stats).unwrap().into_iter().flatten() {
+            for decoded in aggregate_spill_blocks(&reader, 0, &ctx) {
+                weights.extend_from_slice(decoded.unwrap().batch.weights_slice().unwrap());
+            }
+        }
+        weights.sort_unstable();
+        let mut expected = vec![3; 17];
+        expected[0] = -5;
+        assert_eq!(weights, expected);
+        assert_eq!(ctx.memory_manager().used_bytes(), 0);
+        assert_eq!(ctx.spill_manager().active_file_count(), 0);
+    }
+
+    #[test]
+    fn distinct_spill_keeps_replayed_output_on_disk() {
+        let cfg = ExecutionConfig::default();
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let ctx = ExecContext::for_test(&[], &cfg, &stats, &cancelled);
+        let schema = arrow_schema_from_types(&[("key", DataType::Int64, false)]);
+        for (weight, expected) in [(2_i64, vec![vec![Value::Int64(8)]]), (0, vec![])] {
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(Int64Array::from(vec![7, 7, 8]))],
+            )
+            .unwrap();
+            let batch =
+                ExecBatch::with_weights(batch, Int64Array::from(vec![1, -1, weight])).unwrap();
+            let mut writer = test_aggregate_spill_writer(&schema, true, &ctx);
+            writer.push_partition_batch(0, batch, &stats).unwrap();
+            let output = Arc::new(SpoolBuffer::new());
+            let sink = DistinctSink::new(Arc::clone(&schema), Arc::clone(&output));
+            *sink.partitioner.lock().unwrap() = Some(writer);
+            sink.spilled.store(true, AtomicOrdering::Release);
+
+            sink.finalize(&ctx).unwrap();
+            assert_eq!(output.is_spilled(), !expected.is_empty());
+            let source = SpoolSource::new(output);
+            let mut local = source.init_local(&ctx).unwrap();
+            let mut rows = Vec::new();
+            while let Some(batch) = source.next_batch(&mut local, &ctx).unwrap() {
+                assert!(batch.weights.is_none());
+                batch.append_rows(&mut rows).unwrap();
+            }
+            assert_eq!(rows, expected);
+        }
+        assert_eq!(ctx.memory_manager().used_bytes(), 0);
+        assert_eq!(ctx.spill_manager().active_file_count(), 0);
+    }
+
+    fn assert_aggregate_spill_copy_cancels(cancel_before_read: bool) {
+        let cfg = ExecutionConfig::default();
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let ctx = ExecContext::for_test(&[], &cfg, &stats, &cancelled);
+        let schema = arrow_schema_from_types(&[("v", DataType::Int64, false)]);
+        let spill = ctx.spill_manager();
+        let mut blocks_read = 0;
+        let mut bytes_after_first_copy = 0;
+        let copy = || -> Result<()> {
+            // A one-byte staging cap flushes each batch before the write returns.
+            let mut source = RadixPartitionWriter::new(
+                Arc::clone(&schema),
+                false,
+                2,
+                ctx.query_id(),
+                Arc::clone(spill),
+                ctx.reserve_memory("test_aggregate_spill_source"),
+                1,
+            );
+            for value in 0i64..3 {
+                let batch = RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![Arc::new(Int64Array::from(vec![value]))],
+                )?;
+                source.push_partition_batch(0, ExecBatch::new(batch), &stats)?;
+            }
+            let reader = source.finish(&stats)?.into_iter().flatten().next().unwrap();
+            assert_eq!(reader.block_count(), 3);
+            assert_eq!(spill.active_file_count(), 1);
+
+            let mut dest = RadixPartitionWriter::new(
+                schema,
+                false,
+                2,
+                ctx.query_id(),
+                Arc::clone(spill),
+                ctx.reserve_memory("test_aggregate_spill_destination"),
+                1,
+            );
+            for block in aggregate_spill_blocks(&reader, 1, &ctx) {
+                let batch = block?;
+                blocks_read += 1;
+                if blocks_read == 2 && !cancel_before_read {
+                    ctx.cancel();
+                }
+                write_aggregate_spill_batch(&mut dest, &batch.batch, &[0], &ctx)?;
+                if blocks_read == 1 {
+                    bytes_after_first_copy = spill.total_bytes_spilled();
+                    assert_eq!(spill.active_file_count(), 2);
+                    assert!(ctx.memory_manager().used_bytes() > 0);
+                    if cancel_before_read {
+                        ctx.cancel();
+                    }
+                }
+            }
+            Ok(())
+        };
+        assert!(matches!(copy(), Err(Error::Cancelled)));
+        assert_eq!(blocks_read, if cancel_before_read { 1 } else { 2 });
+        assert_eq!(spill.total_bytes_spilled(), bytes_after_first_copy);
+        assert_eq!(spill.active_file_count(), 0);
+        assert_eq!(ctx.memory_manager().used_bytes(), 0);
+    }
+
+    #[test]
+    fn aggregate_spill_copy_checks_cancellation_before_next_read() {
+        assert_aggregate_spill_copy_cancels(true);
+    }
+
+    #[test]
+    fn aggregate_spill_copy_checks_cancellation_before_next_write() {
+        assert_aggregate_spill_copy_cancels(false);
+    }
+
+    #[test]
+    fn aggregate_spill_partition_ids_match_canonical_keys_across_row_chunks() {
+        let cfg = ExecutionConfig::default();
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let ctx = ExecContext::for_test(&[], &cfg, &stats, &cancelled);
+        let schema = arrow_schema_from_types(&[
+            ("group", DataType::VarBytes, true),
+            ("value", DataType::Int64, false),
+        ]);
+        let rows = AGG_SPILL_CANCEL_ROWS + 3;
+        let mut bytes = BinaryViewBuilder::with_capacity(rows + 1);
+        for i in 0..=rows {
+            if i % 3 == 0 {
+                bytes.append_null();
+            } else {
+                bytes.append_value(i.to_le_bytes());
+            }
+        }
+        let values = Int64Array::from_iter_values(0..=rows as i64);
+        let batch = RecordBatch::try_new(schema, vec![Arc::new(bytes.finish()), Arc::new(values)])
+            .unwrap()
+            .slice(1, rows);
+        let hasher = PartitionHasher::from_seed(23);
+        let num_partitions = 16;
+        for columns in [&[0][..], &[0, 1][..]] {
+            let keys = encode_row_key_columns(&batch.project(columns).unwrap()).unwrap();
+            let expected: Vec<u16> = keys
+                .iter()
+                .map(|key| hasher.partition_of(key, num_partitions) as u16)
+                .collect();
+            let mut actual = Vec::new();
+            aggregate_replay_chunks(&ExecBatch::new(batch.clone()), &ctx, |chunk| {
+                let (keys, _workspace) = replay_row_keys(&chunk.batch, columns.len(), &ctx)?;
+                actual.extend(
+                    keys.iter()
+                        .map(|key| hasher.partition_of(key, num_partitions) as u16),
+                );
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(actual, expected);
+        }
+    }
 
     #[test]
     fn hash_aggregate_parallel_groups_and_empty_ungrouped_and_overflow() {
@@ -4122,7 +5868,7 @@ mod tests {
         let cancelled = AtomicBool::new(false);
         let ctx = ExecContext::for_test(&[], &cfg, &stats, &cancelled);
 
-        // 1. HashAggregateSink: multi-local combine (exercising CountDistinct drain,
+        // 1. HashAggregateSink: multi-local combine (exercising DISTINCT key merge,
         //    ExtremeCol VarChar move, GroupKeyCol VarChar move) + finalize empties global.
         {
             let in_schema = arrow_schema_from_types(&[
@@ -4515,7 +6261,7 @@ mod tests {
             },
         ];
 
-        let expected_c_sum_f = -1e16_f64 + 1.0 + 1e16_f64;
+        let expected_c_sum_f = 1.0;
         let expected_c_avg_i = (i128::from(i64::MAX) - 9) as f64 / 3.0;
         let expected_c_avg_f = expected_c_sum_f / 3.0;
 

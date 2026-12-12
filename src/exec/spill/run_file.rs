@@ -937,9 +937,15 @@ impl RunFileWriter {
             let mut admit = |entries: usize| {
                 let bytes = fence_bytes
                     .saturating_add(entries.saturating_mul(size_of::<BlockIndexEntry>()));
-                let mut index_bytes = self
-                    .reserve_write_scratch("spill_index_entry", bytes)?
-                    .unwrap();
+                let mut index_bytes = if entries > 1 {
+                    // A borrowed write workspace covers the required next index entry.
+                    // Optional capacity for future blocks must come from free headroom.
+                    let mut extra = self.reservation.as_ref().unwrap().sibling("spill_index_entry");
+                    extra.try_grow(bytes)?;
+                    extra
+                } else {
+                    self.reserve_write_scratch("spill_index_entry", bytes)?.unwrap()
+                };
                 self.reservation.as_mut().unwrap().absorb(&mut index_bytes);
                 Ok::<_, Error>(())
             };
@@ -1932,6 +1938,61 @@ mod tests {
         assert_eq!(reader.row_count(), 9);
         assert_eq!(reader.max_key(), Some(keys.key_at(0)));
         drop(reader);
+        assert_eq!(memory.used_bytes(), 0);
+        assert_eq!(spill.active_file_count(), 0);
+    }
+
+    #[test]
+    fn borrowed_write_workspace_preserves_required_indexes_for_later_blocks() {
+        let spill = Arc::new(SpillManager::ephemeral());
+        let memory = Arc::new(crate::exec::spill::MemoryManager::new(64 * 1024, 0.75));
+        let stats = AtomicExecutionStats::default();
+        let (schema, batch, _) = sample_all_types_batch();
+        let batch = batch.slice(0, 1);
+        let new_writer = || {
+            RunFileWriter::create_budgeted_spill(
+                &spill,
+                1,
+                Arc::clone(&schema),
+                RunWriteOptions::unsorted(batch.weights.is_some()),
+                &stats,
+                memory.reserve("test_index", None),
+            )
+            .unwrap()
+        };
+        let mut writer = new_writer();
+        let mut other = new_writer();
+        for _ in 0..2 {
+            writer.append_block(&batch, None, Some(&stats)).unwrap();
+        }
+        other.append_block(&batch, None, Some(&stats)).unwrap();
+        assert_eq!(writer.index.capacity(), 2);
+        assert_eq!(other.index.capacity(), 1);
+
+        let codec = keyed_exec_batch_len(&batch, None).unwrap() + batch.num_columns() * 3;
+        let mut workspace = memory.reserve("test_write", None);
+        workspace
+            .try_grow(codec + 2 * size_of::<BlockIndexEntry>())
+            .unwrap();
+        let mut competing = memory.reserve("test_competing", None);
+        competing.try_grow(memory.available_bytes()).unwrap();
+
+        for writer in [&mut writer, &mut other] {
+            writer
+                .append_borrowed_row(&batch, 0, &stats, &mut workspace)
+                .unwrap();
+        }
+        assert_eq!(workspace.reserved(), codec);
+        assert_eq!(writer.index.len(), 3);
+        assert_eq!(other.index.len(), 2);
+        drop(workspace);
+        drop(competing);
+        let reader = writer.finish(Some(&stats)).unwrap();
+        let other_reader = other.finish(Some(&stats)).unwrap();
+        assert_eq!(reader.row_count(), 3);
+        assert_eq!(other_reader.row_count(), 2);
+        drop(reader);
+        drop(other_reader);
         assert_eq!(memory.used_bytes(), 0);
         assert_eq!(spill.active_file_count(), 0);
     }
