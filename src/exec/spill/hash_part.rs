@@ -15,8 +15,9 @@ use crate::exec::batch::ExecBatch;
 use crate::exec::spill::manager::SpillManager;
 use crate::exec::spill::memory::{MemoryReservation, exec_batch_memory_bytes};
 use crate::exec::spill::run_file::{
-    BlockIndexEntry, RunFileReader, RunFileWriter, RunWriteOptions, hash_bytes_seeded,
-    spill_gather_row_bytes, spill_schema_bytes, spill_write_row_headroom, splitmix64,
+    AggregateRun, BlockIndexEntry, RunFileReader, RunFileWriter, RunWriteOptions,
+    hash_bytes_seeded, spill_gather_row_bytes, spill_schema_bytes, spill_write_row_headroom,
+    splitmix64,
 };
 
 /// Deterministic seeded hash function mapping canonical key bytes to a partition in `0..P`.
@@ -95,6 +96,8 @@ pub struct RadixPartitionWriter {
     part_flush_bytes: usize,
     /// Soft cap on total staged bytes across all partitions inside this writer.
     total_stage_cap: usize,
+    flush_on_global_pressure: bool,
+    compact_index: bool,
     partitions: Vec<PartitionBuf>,
 }
 
@@ -124,8 +127,22 @@ impl RadixPartitionWriter {
             write_memory_floor: 0,
             part_flush_bytes,
             total_stage_cap,
+            flush_on_global_pressure: true,
+            compact_index: false,
             partitions,
         }
+    }
+
+    /// Coalesce inputs to an already-spilled aggregate stream. The local staging
+    /// cap and the hard-limit retry still flush staging when space is needed.
+    pub(crate) fn with_coalesced_blocks(mut self) -> Self {
+        self.flush_on_global_pressure = false;
+        self
+    }
+
+    pub(crate) fn with_compact_index(mut self) -> Self {
+        self.compact_index = true;
+        self
     }
 
     #[inline]
@@ -410,8 +427,9 @@ impl RadixPartitionWriter {
             self.flush_partition(p, stats)?;
         }
         while self.reservation.reserved() >= self.total_stage_cap
-            || self.reservation.should_spill()
-            || self.reservation.available_bytes() < self.reservation.limit_bytes() / 4
+            || (self.flush_on_global_pressure
+                && (self.reservation.should_spill()
+                    || self.reservation.available_bytes() < self.reservation.limit_bytes() / 4))
         {
             if !self.flush_largest_partition(stats)? {
                 break;
@@ -423,7 +441,7 @@ impl RadixPartitionWriter {
     fn ensure_writer(&mut self, p: usize, stats: &AtomicExecutionStats) -> Result<()> {
         if self.partitions[p].writer.is_none() {
             let opts = RunWriteOptions::unsorted(self.has_weights);
-            let w = RunFileWriter::create_budgeted_spill_with_workspace(
+            let mut w = RunFileWriter::create_budgeted_spill_with_workspace(
                 &self.spill,
                 self.query_id,
                 Arc::clone(&self.schema),
@@ -432,6 +450,9 @@ impl RadixPartitionWriter {
                 self.reservation.sibling("radix_run_index"),
                 &mut self.write_memory,
             )?;
+            if self.compact_index {
+                w.use_compact_index();
+            }
             self.partitions[p].writer = Some(w);
         }
         Ok(())
@@ -532,10 +553,22 @@ impl RadixPartitionWriter {
 
     /// Flush all non-empty partitions, finalize their `.run` files, release staging memory,
     /// and return `P` optional partition readers (`None` for empty partitions).
-    pub fn finish(
+    pub fn finish(self, stats: &AtomicExecutionStats) -> Result<Vec<Option<Arc<RunFileReader>>>> {
+        self.finish_readers(stats, |writer| writer.finish(Some(stats)))
+    }
+
+    pub(crate) fn finish_aggregate(
+        self,
+        stats: &AtomicExecutionStats,
+    ) -> Result<Vec<Option<AggregateRun>>> {
+        self.finish_readers(stats, |writer| writer.finish_aggregate(stats))
+    }
+
+    fn finish_readers<R>(
         mut self,
         stats: &AtomicExecutionStats,
-    ) -> Result<Vec<Option<Arc<RunFileReader>>>> {
+        mut seal: impl FnMut(RunFileWriter) -> Result<R>,
+    ) -> Result<Vec<Option<R>>> {
         for p in 0..self.num_partitions {
             self.flush_partition(p, stats)?;
         }
@@ -544,8 +577,9 @@ impl RadixPartitionWriter {
         for part in self.partitions {
             match part.writer {
                 Some(w) => {
-                    let reader = w.finish(Some(stats))?;
-                    if reader.row_count() > 0 {
+                    let rows = w.row_count();
+                    let reader = seal(w)?;
+                    if rows > 0 {
                         out.push(Some(reader));
                     } else {
                         out.push(None);
@@ -644,6 +678,59 @@ mod tests {
             assert_eq!(batch.weights_slice(), Some([weight].as_slice()));
         }
         drop(readers);
+        assert_eq!(memory.used_bytes(), 0);
+        assert_eq!(spill.active_file_count(), 0);
+    }
+
+    #[test]
+    fn coalesced_radix_keeps_small_batches_together_under_global_pressure() {
+        let spill = Arc::new(SpillManager::ephemeral());
+        let memory = Arc::new(MemoryManager::new(64 * 1024, 0.75));
+        let stats = AtomicExecutionStats::default();
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "k",
+            ArrowDataType::Int64,
+            false,
+        )]));
+        let mut competing = memory.reserve("test_competing", None);
+        competing
+            .try_grow(memory.spill_trigger_bytes() + 1)
+            .unwrap();
+        let mut writer = RadixPartitionWriter::new(
+            Arc::clone(&schema),
+            false,
+            2,
+            1,
+            Arc::clone(&spill),
+            memory.reserve("test_partition", None),
+            16 * 1024,
+        )
+        .with_coalesced_blocks();
+        for value in 0i64..4 {
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(Int64Array::from(vec![value]))],
+            )
+            .unwrap();
+            writer
+                .push_partition_batch(0, ExecBatch::new(batch), &stats)
+                .unwrap();
+        }
+        assert_eq!(spill.active_file_count(), 0);
+        let readers = writer.finish(&stats).unwrap();
+        let reader = readers[0].as_ref().unwrap();
+        assert_eq!(reader.block_count(), 1);
+        let (batch, _) = reader.read_block(0).unwrap();
+        let values = batch
+            .batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        assert_eq!(values.values().as_ref(), &[0, 1, 2, 3]);
+        assert!(readers[1].is_none());
+        drop(readers);
+        drop(competing);
         assert_eq!(memory.used_bytes(), 0);
         assert_eq!(spill.active_file_count(), 0);
     }

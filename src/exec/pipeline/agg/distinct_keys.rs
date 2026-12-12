@@ -56,18 +56,28 @@ impl DistinctAggregateKeys {
         if owned_memory.is_some() {
             // An admitted table must retain enough scratch to begin draining if
             // the next allocation is rejected by the database-wide hard cap.
-            let spill = self.spill_memory.get_or_insert_with(|| ctx.reserve_memory("hash_agg_distinct_drain"));
+            let spill = self
+                .spill_memory
+                .get_or_insert_with(|| ctx.reserve_memory("hash_agg_distinct_drain"));
             let bytes = distinct_chunk_workspace(1, key.len());
             spill.try_grow(bytes.saturating_sub(spill.reserved()))?;
         }
-        let memory = self.memory.get_or_insert_with(|| ctx.reserve_memory("hash_agg_distinct_keys"));
+        let memory = self
+            .memory
+            .get_or_insert_with(|| ctx.reserve_memory("hash_agg_distinct_keys"));
         let reallocating = self.keys.len() == self.keys.capacity();
         let next = replay_slots(self.keys.len() + 1).saturating_mul(KEY_BUCKET_BYTES);
-        let growth = if reallocating { next } else { next.saturating_sub(self.bucket_bytes) };
+        let growth = if reallocating {
+            next
+        } else {
+            next.saturating_sub(self.bucket_bytes)
+        };
         let payload = if owned_memory.is_some() { 0 } else { key.len() };
         let extra = payload.saturating_add(growth);
         let pressure = memory.try_grow(extra)?;
-        if owned_memory.is_some() && !self.keys.is_empty() && growth != 0
+        if owned_memory.is_some()
+            && !self.keys.is_empty()
+            && growth != 0
             && pressure == MemoryPressure::ShouldSpill
         {
             // Keep the old bucket allocation for the drain. A geometric
@@ -114,8 +124,15 @@ impl DistinctAggregateKeys {
         }
         let dst = self.memory.as_mut().unwrap();
         let total = self.keys.len() + src.keys.len();
-        self.bucket_bytes = self.bucket_bytes.max(replay_slots(total) * KEY_BUCKET_BYTES);
-        let Self { keys, mut memory, spill_memory, .. } = src;
+        self.bucket_bytes = self
+            .bucket_bytes
+            .max(replay_slots(total) * KEY_BUCKET_BYTES);
+        let Self {
+            keys,
+            mut memory,
+            spill_memory,
+            ..
+        } = src;
         dst.absorb(memory.as_mut().unwrap());
         // Retain the charge for the larger bucket array even if the input overlaps.
         self.keys.reserve(keys.len());
@@ -130,7 +147,10 @@ impl DistinctAggregateKeys {
         });
         dst.shrink(dst.reserved().saturating_sub(live));
         if spill_memory.as_ref().map_or(0, MemoryReservation::reserved)
-            > self.spill_memory.as_ref().map_or(0, MemoryReservation::reserved)
+            > self
+                .spill_memory
+                .as_ref()
+                .map_or(0, MemoryReservation::reserved)
         {
             self.spill_memory = spill_memory;
         }
@@ -140,10 +160,14 @@ impl DistinctAggregateKeys {
     pub(super) fn into_keys(
         self,
         ctx: &ExecContext<'_>,
-    ) -> (std::collections::hash_set::IntoIter<Vec<u8>>, MemoryReservation) {
+    ) -> (
+        std::collections::hash_set::IntoIter<Vec<u8>>,
+        MemoryReservation,
+    ) {
         (
             self.keys.into_iter(),
-            self.memory.unwrap_or_else(|| ctx.reserve_memory("hash_agg_distinct_keys")),
+            self.memory
+                .unwrap_or_else(|| ctx.reserve_memory("hash_agg_distinct_keys")),
         )
     }
 
@@ -159,7 +183,10 @@ impl DistinctAggregateKeys {
         ctx: &ExecContext<'_>,
     ) -> Result<()> {
         let max_key = self.keys.iter().map(Vec::len).max().unwrap_or_default();
-        let mut workspace = self.spill_memory.take().unwrap_or_else(|| ctx.reserve_memory("hash_agg_distinct_drain"));
+        let mut workspace = self
+            .spill_memory
+            .take()
+            .unwrap_or_else(|| ctx.reserve_memory("hash_agg_distinct_drain"));
         let (mut keys, mut key_memory) = self.into_keys(ctx);
         while keys.len() != 0 {
             check_aggregate_spill_cancellation(ctx)?;
@@ -172,9 +199,13 @@ impl DistinctAggregateKeys {
                 // routing. Leave it enough room to route and gather a chunk.
                 let routing = writer.num_partitions() * (size_of::<Vec<u32>>() + 16) + rows * 8;
                 let gather = 2 * 384 + max_key.saturating_add(48);
-                let slack = routing.saturating_mul(4).max(routing.saturating_add(gather));
+                let slack = routing
+                    .saturating_mul(4)
+                    .max(routing.saturating_add(gather));
                 if rows > 1
-                    && bytes.saturating_sub(workspace.reserved()).saturating_add(slack)
+                    && bytes
+                        .saturating_sub(workspace.reserved())
+                        .saturating_add(slack)
                         > workspace.available_bytes()
                 {
                     rows = rows.div_ceil(2);
@@ -212,7 +243,12 @@ impl DistinctAggregateKeys {
             debug_assert!(live.saturating_add(write_bytes) <= workspace.reserved());
             let write_memory = workspace.split_off(write_bytes);
             check_aggregate_spill_cancellation(ctx)?;
-            writer.write_batch_by_partitions_with_workspace(&batch, &pids, ctx.stats, write_memory)?;
+            writer.write_batch_by_partitions_with_workspace(
+                &batch,
+                &pids,
+                ctx.stats,
+                write_memory,
+            )?;
         }
         Ok(())
     }
@@ -292,7 +328,9 @@ pub(super) fn encode_distinct_key(
         },
     );
     if bytes > u32::MAX as usize {
-        return Err(Error::Unsupported("DISTINCT aggregate key exceeds the spill row size".into()));
+        return Err(Error::Unsupported(
+            "DISTINCT aggregate key exceeds the spill row size".into(),
+        ));
     }
     let mut memory = ctx.reserve_memory("hash_agg_distinct_key");
     memory.try_grow(bytes)?;

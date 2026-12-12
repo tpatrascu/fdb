@@ -468,6 +468,7 @@ Every breaker sink implements `PipelineSink` ([pipeline/mod.rs](../src/exec/pipe
   - Workers pre-aggregate locally and spill under memory pressure. For queries with DISTINCT argument sets, worker state can also spill when the combined table cannot admit its growth.
   - Ordinary aggregate partials partition by group. The partial schema stores an `i128` subtotal as `(hi: Int64, lo: UInt64)` and an exact floating subtotal as a compact `BinaryView`. Group-presence partials preserve groups whose DISTINCT arguments are all `NULL`.
   - DISTINCT COUNT, SUM, and AVG keep one key per group, aggregate position, and non-NULL normalized argument. Spill partitions by that full key, so a hot group can span several partitions. Replay deduplicates each partition, reduces the unique arguments to ordinary partials, then merges all partials by group. Grouped and ungrouped queries can mix these DISTINCT aggregates with ordinary aggregates.
+  - Unsorted aggregate spill streams retain a 16-byte location per block in memory. Their files use the same Format v1 index layout as other runs.
   - Oversized replay partitions use up to `MAX_AGG_SPILL_DEPTH` (4) radix splits, then isolate keys if needed to fit the budget.
 
 ### `DistinctSink` in Z-Set Mode ([agg.rs](../src/exec/pipeline/agg.rs))

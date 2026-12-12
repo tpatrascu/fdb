@@ -3,12 +3,12 @@
 //! (DBSP / `Distinct`) modes plus `O(log B)` `seek` and multi-pass fan-in reduction.
 
 use std::cmp::Ordering;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashMap};
 use std::mem::size_of;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
-use arrow_array::{Array, Int64Array, RecordBatch};
+use arrow_array::{Array, BinaryViewArray, Int64Array, RecordBatch, StringViewArray};
 use arrow_schema::SchemaRef;
 use arrow_select::interleave::interleave;
 
@@ -17,7 +17,9 @@ use crate::error::{Error, Result};
 use crate::exec::AtomicExecutionStats;
 use crate::exec::batch::{ExecBatch, compact_owned_byte_view_record_batch, zero_col_record_batch};
 use crate::exec::spill::manager::SpillManager;
-use crate::exec::spill::memory::{MemoryManager, MemoryReservation, exec_batch_memory_bytes};
+use crate::exec::spill::memory::{
+    MemoryManager, MemoryReservation, exec_batch_memory_bytes, record_batch_memory_bytes,
+};
 use crate::exec::spill::run_file::{
     DecodedRunBlock, RunFileReader, RunFileWriter, RunWriteOptions, SortKeyDir,
     batch_reservation_overhead, retain_shared_batch_reservation, spill_gather_row_bytes,
@@ -32,8 +34,9 @@ const RAW_GATHER_ROW_OVERHEAD: usize = 64;
 pub enum MergeMode {
     /// Emit every row in sorted encoded-key order (OLAP external sort, window, SMJ).
     RawSort,
-    /// Sum `i64` weights of adjacent equal `(key, payload)` rows (`checked_add`), dropping
-    /// entries whose net weight reaches `0` (DBSP compaction/reads and Z-set `Distinct`).
+    /// Sum `i64` weights of equal payloads within each encoded key (`checked_add`), dropping
+    /// entries whose net weight is zero. Emit survivors in first-seen order within each key.
+    /// Replay oversized prefix groups in bounded windows.
     ZSetConsolidate,
 }
 
@@ -263,6 +266,45 @@ impl PartialOrd for HeapItem {
     }
 }
 
+struct ZSetGroup {
+    key: Box<[u8]>,
+    _key_memory: MemoryReservation,
+    next_window_start: Option<usize>,
+    window: Option<ZSetWindow>,
+    rewind: bool,
+}
+
+struct ZSetWindow {
+    /// Reversed after reduction so rows can be popped in first-seen order.
+    rows: Vec<ZSetRow>,
+    memory: MemoryReservation,
+}
+
+struct ZSetRow {
+    batch: RecordBatch,
+    weight: i64,
+    /// Compact representative and its share of future output gathering.
+    bytes: usize,
+}
+
+struct ZSetCandidates {
+    index: HashMap<Box<[u8]>, usize>,
+    window: ZSetWindow,
+}
+
+impl ZSetCandidates {
+    fn finish(self) -> Result<ZSetWindow> {
+        let Self { index, mut window } = self;
+        drop(index);
+        window.memory.resize(window.rows.iter().fold(
+            window.rows.capacity().saturating_mul(size_of::<ZSetRow>()),
+            |bytes, row| bytes.saturating_add(row.bytes),
+        ))?;
+        window.rows.reverse();
+        Ok(window)
+    }
+}
+
 /// Streaming k-way merge cursor over in-memory and on-disk sorted runs.
 pub struct MergeCursor {
     schema: SchemaRef,
@@ -275,6 +317,7 @@ pub struct MergeCursor {
     output_limit: usize,
     /// Whether any input run carries explicit Z-set weights (`weights = Some`).
     preserve_weights: bool,
+    zset_group: Option<Box<ZSetGroup>>,
 }
 
 impl MergeCursor {
@@ -324,11 +367,17 @@ impl MergeCursor {
             pending_run: None,
             output_limit: usize::MAX,
             preserve_weights,
+            zset_group: None,
         })
     }
 
     /// Reposition all input runs to the first entry with `encoded_key >= target_key`.
     pub fn seek(&mut self, target_key: &[u8]) -> Result<()> {
+        self.zset_group = None;
+        self.seek_runs(target_key, &mut || Ok(()))
+    }
+
+    fn clear_position(&mut self) {
         self.heap.clear();
         self.pending_run = None;
         for cur in &mut self.runs {
@@ -336,7 +385,16 @@ impl MergeCursor {
                 cur.clear_disk_block();
             }
         }
+    }
+
+    fn seek_runs(
+        &mut self,
+        target_key: &[u8],
+        check_cancelled: &mut impl FnMut() -> Result<()>,
+    ) -> Result<()> {
+        self.clear_position();
         for (run_idx, cur) in self.runs.iter_mut().enumerate() {
+            check_cancelled()?;
             cur.seek(target_key, &self.reservation)?;
             if let Some(item) = cur.heap_item(run_idx) {
                 self.heap.push(item);
@@ -358,7 +416,12 @@ impl MergeCursor {
                     .next_batch_raw(cancelled, Some(&mut keys))?
                     .map(|batch| (batch, keys)))
             }
-            MergeMode::ZSetConsolidate => self.next_batch_consolidate(cancelled),
+            MergeMode::ZSetConsolidate => self.next_batch_consolidate(|| {
+                if cancelled.load(AtomicOrdering::Relaxed) {
+                    return Err(Error::Cancelled);
+                }
+                Ok(())
+            }),
         }
     }
 
@@ -397,7 +460,7 @@ impl MergeCursor {
         self.next_batch_raw(cancelled, None)
     }
 
-    fn advance_run(&mut self, run_idx: usize, defer_block_read: bool) -> Result<bool> {
+    fn advance_run(&mut self, run_idx: usize) -> bool {
         let cur = &mut self.runs[run_idx];
         cur.row_idx += 1;
         let exhausted_block = matches!(cur.source, RunCursorSource::OnDisk { .. })
@@ -406,23 +469,24 @@ impl MergeCursor {
                 .as_ref()
                 .is_none_or(|b| cur.row_idx >= b.num_rows());
         if exhausted_block {
-            if defer_block_read {
-                cur.clear_disk_block();
-                self.pending_run = Some(run_idx);
-                return Ok(true);
-            }
-            cur.load_next_block(&self.reservation)?;
+            cur.clear_disk_block();
+            self.pending_run = Some(run_idx);
+            return true;
         }
         if let Some(item) = cur.heap_item(run_idx) {
             self.heap.push(item);
         }
-        Ok(exhausted_block)
+        false
     }
 
     fn load_pending_run(&mut self, cancelled: &AtomicBool) -> Result<()> {
         if cancelled.load(AtomicOrdering::Relaxed) {
             return Err(Error::Cancelled);
         }
+        self.refill_pending_run()
+    }
+
+    fn refill_pending_run(&mut self) -> Result<()> {
         if let Some(run_idx) = self.pending_run {
             let cur = &mut self.runs[run_idx];
             cur.load_next_block(&self.reservation)?;
@@ -504,7 +568,7 @@ impl MergeCursor {
                 keys.push_key(item.key())?;
             }
 
-            if self.advance_run(r, true)? {
+            if self.advance_run(r) {
                 // Finish this output before loading the replacement for its exhausted block.
                 break;
             }
@@ -564,129 +628,375 @@ impl MergeCursor {
 
     fn next_batch_consolidate(
         &mut self,
-        cancelled: &AtomicBool,
+        mut check_cancelled: impl FnMut() -> Result<()>,
     ) -> Result<Option<(ExecBatch, EncodedKeys)>> {
-        let num_runs = self.runs.len();
-        let mut active_slot: Vec<Option<usize>> = vec![None; num_runs];
-        let mut batches: Vec<RecordBatch> = Vec::new();
-        let mut picks: Vec<(usize, usize)> = Vec::with_capacity(self.target_batch_size.min(4096));
-        let mut out_keys = EncodedKeys::with_capacity(self.target_batch_size.min(4096), 0);
-        let mut out_weights: Vec<i64> = Vec::with_capacity(self.target_batch_size.min(4096));
-
-        let mut iter_count = 0usize;
-        while picks.len() < self.target_batch_size {
-            if iter_count & 1023 == 0 && cancelled.load(AtomicOrdering::Relaxed) {
-                return Err(Error::Cancelled);
-            }
-            iter_count += 1;
-
-            let Some(first) = self.heap.pop() else {
-                break;
-            };
-            let group_key = first.key();
-            // Collect all entries sharing `group_key`.
-            let mut group: Vec<(usize, usize, i64)> = Vec::new();
-            let push_entry = |cursor: &mut Self,
-                              item_run: usize,
-                              item_row: usize,
-                              active_slot: &mut [Option<usize>],
-                              batches: &mut Vec<RecordBatch>,
-                              group: &mut Vec<(usize, usize, i64)>|
-             -> Result<()> {
-                let slot = match active_slot[item_run] {
-                    Some(s) => s,
-                    None => {
-                        let rb = cursor.runs[item_run]
-                            .current_batch
-                            .as_ref()
-                            .expect("heap item references loaded run batch")
-                            .batch
-                            .clone();
-                        let s = batches.len();
-                        batches.push(rb);
-                        active_slot[item_run] = Some(s);
-                        s
-                    }
-                };
-                let w = cursor.runs[item_run].current_weight();
-                group.push((slot, item_row, w));
-                if cursor.advance_run(item_run, false)? {
-                    active_slot[item_run] = None;
-                }
-                Ok(())
-            };
-
-            push_entry(
-                self,
-                first.run_idx,
-                first.row_idx,
-                &mut active_slot,
-                &mut batches,
-                &mut group,
-            )?;
-
-            while let Some(next_peek) = self.heap.peek() {
-                if next_peek.key() != group_key {
-                    break;
-                }
-                let next_item = self.heap.pop().unwrap();
-                push_entry(
-                    self,
-                    next_item.run_idx,
-                    next_item.row_idx,
-                    &mut active_slot,
-                    &mut batches,
-                    &mut group,
-                )?;
-            }
-
-            if group.len() == 1 {
-                let (slot, row, w) = group[0];
-                if w != 0 {
-                    picks.push((slot, row));
-                    out_keys.push_key(group_key)?;
-                    out_weights.push(w);
-                }
-            } else {
-                // Consolidate equal full-row payloads sharing `group_key`.
-                // Fast path for identical rows (common when key == full row); exact subgrouping
-                // when `group_key` is a prefix key with differing payload columns (Phase 5 Spines).
-                let mut consolidated: Vec<(Vec<u8>, usize, usize, i64)> = Vec::new();
-                let mut row_buf = Vec::new();
-                for (slot, row, w) in group {
-                    row_buf.clear();
-                    encode_row_payload(&batches[slot], row, &mut row_buf)?;
-                    if let Some(existing) = consolidated.iter_mut().find(|e| e.0 == row_buf) {
-                        existing.3 = existing.3.checked_add(w).ok_or_else(|| {
-                            Error::SqlExec(
-                                "Z-set weight overflow during MergeCursor consolidation".into(),
-                            )
-                        })?;
-                    } else {
-                        consolidated.push((row_buf.clone(), slot, row, w));
-                    }
-                }
-                for (_, slot, row, net_w) in consolidated {
-                    if net_w != 0 {
-                        picks.push((slot, row));
-                        out_keys.push_key(group_key)?;
-                        out_weights.push(net_w);
-                    }
-                }
-            }
-
-            if !picks.is_empty() && batches.len() >= num_runs.saturating_add(8) {
-                break;
-            }
+        let result = self.assemble_zset_batch(&mut check_cancelled);
+        if result.is_err() {
+            self.zset_group = None;
+            self.clear_position();
         }
+        result
+    }
 
-        if picks.is_empty() {
+    fn assemble_zset_batch(
+        &mut self,
+        check_cancelled: &mut impl FnMut() -> Result<()>,
+    ) -> Result<Option<(ExecBatch, EncodedKeys)>> {
+        check_cancelled()?;
+        self.refill_pending_run()?;
+        if self.zset_group.is_none() && self.heap.is_empty() {
             return Ok(None);
         }
+        let mut output_memory = self.reservation.sibling("merge_zset_output");
+        output_memory.try_grow(self.raw_gather_metadata_bytes())?;
+        let mut batches = Vec::new();
+        let mut picks = Vec::new();
+        let mut weights = Vec::new();
+        let mut keys = EncodedKeys::new();
+
+        while batches.len() < self.target_batch_size {
+            check_cancelled()?;
+            let mut group = match self.zset_group.take() {
+                Some(group) => group,
+                None => {
+                    let Some(item) = self.heap.peek() else { break };
+                    let mut key_memory = self.reservation.sibling("merge_zset_key");
+                    let group_bytes = size_of::<ZSetGroup>().saturating_add(item.key().len());
+                    if let Err(error) = key_memory.try_grow(group_bytes) {
+                        if batches.is_empty() {
+                            return Err(error);
+                        }
+                        break;
+                    }
+                    Box::new(ZSetGroup {
+                        key: item.key().into(),
+                        _key_memory: key_memory,
+                        next_window_start: Some(0),
+                        window: None,
+                        rewind: false,
+                    })
+                }
+            };
+            if group.window.is_none()
+                && let Err(error) = self.prepare_zset_window(&mut group, check_cancelled)
+            {
+                if matches!(error, Error::MemoryLimitExceeded { .. }) && !batches.is_empty() {
+                    // Finish the admitted output. Revisit this key without the previous batch's
+                    // allocations when the consumer asks for more rows.
+                    self.clear_position();
+                    self.zset_group = Some(group);
+                    break;
+                }
+                return Err(error);
+            }
+            let window = group.window.as_mut().expect("prepared Z-set window");
+            if let Some(row) = window.rows.last() {
+                if row.weight != 0
+                    && !batches.is_empty()
+                    && (output_memory.reserved().saturating_add(row.bytes) > self.output_limit
+                        || keys.bytes.len().saturating_add(group.key.len()) > u32::MAX as usize)
+                {
+                    self.zset_group = Some(group);
+                    break;
+                }
+                let row = window.rows.pop().unwrap();
+                if row.weight == 0 {
+                    drop(row.batch);
+                    window.memory.shrink(row.bytes);
+                } else {
+                    output_memory.absorb(&mut window.memory.split_off(row.bytes));
+                    keys.push_key(&group.key)?;
+                    picks.push((batches.len(), 0));
+                    batches.push(row.batch);
+                    weights.push(row.weight);
+                }
+            }
+            if window.rows.is_empty() {
+                group.window = None;
+            }
+            if group.next_window_start.is_some() || group.window.is_some() {
+                self.zset_group = Some(group);
+            }
+        }
+        if batches.is_empty() {
+            return Ok(None);
+        }
+        check_cancelled()?;
         let rb = gather_interleaved(&self.schema, &batches, &picks)?;
-        let eb = ExecBatch::with_weights(rb, Int64Array::from(out_weights))?;
-        Ok(Some((eb, out_keys)))
+        let batch = ExecBatch::with_weights(rb, Int64Array::from(weights))?;
+        drop(picks);
+        drop(batches);
+        output_memory.resize(
+            exec_batch_memory_bytes(&batch)
+                .saturating_add(keys.memory_bytes())
+                .saturating_add(self.raw_wrap_bytes()),
+        )?;
+        Ok(Some((
+            retain_shared_batch_reservation(batch, Arc::new(output_memory))?,
+            keys,
+        )))
     }
+
+    fn prepare_zset_window(
+        &mut self,
+        group: &mut ZSetGroup,
+        check_cancelled: &mut impl FnMut() -> Result<()>,
+    ) -> Result<()> {
+        let mut candidate_limit = usize::MAX;
+        loop {
+            if group.rewind {
+                self.seek_runs(&group.key, check_cancelled)?;
+            }
+            group.rewind = true;
+            let mut candidates = ZSetCandidates {
+                index: HashMap::new(),
+                window: ZSetWindow {
+                    rows: Vec::new(),
+                    memory: self.reservation.sibling("merge_zset_window"),
+                },
+            };
+            match self.scan_zset_window(group, &mut candidates, candidate_limit, check_cancelled) {
+                Ok(next) => {
+                    group.window = Some(candidates.finish()?);
+                    group.next_window_start = next;
+                    return Ok(());
+                }
+                // A later block or payload can need more scratch than the heads used to choose
+                // this window. Release all candidates before replaying a smaller window.
+                Err(Error::MemoryLimitExceeded { .. }) if candidates.window.rows.len() > 1 => {
+                    candidate_limit = candidates.window.rows.len() / 2;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    fn scan_zset_window(
+        &mut self,
+        group: &ZSetGroup,
+        candidates: &mut ZSetCandidates,
+        candidate_limit: usize,
+        check_cancelled: &mut impl FnMut() -> Result<()>,
+    ) -> Result<Option<usize>> {
+        let start = group.next_window_start.expect("unfinished Z-set group");
+        let mut singleton_error = None;
+        let boundary =
+            self.scan_zset_group(&group.key, 0, check_cancelled, |cursor, item, pos| {
+                if pos < start {
+                    return Ok(true);
+                }
+                if let Some(error) = singleton_error.take() {
+                    return Err(error);
+                }
+                let mut scratch = cursor.reservation.sibling("merge_zset_identity");
+                let identity = match cursor.zset_identity(item, &mut scratch) {
+                    Ok(identity) => identity,
+                    Err(error @ Error::Unsupported(_)) if pos == 0 => {
+                        // An isolated key can pass through any Arrow payload supported by
+                        // gathering. Require identity encoding only if another row shares it.
+                        singleton_error = Some(error);
+                        if cursor.runs[item.run_idx].current_weight() == 0 {
+                            return Ok(true);
+                        }
+                        return cursor.admit_zset_candidate(candidates, None, item, true);
+                    }
+                    Err(error) => return Err(error),
+                };
+                if let Some(&idx) = candidates.index.get(identity.as_slice()) {
+                    if start == 0 {
+                        let weight = cursor.runs[item.run_idx].current_weight();
+                        add_zset_weight(&mut candidates.window.rows[idx].weight, weight)?;
+                    }
+                    return Ok(true);
+                }
+                if candidates.window.rows.len() == candidate_limit {
+                    return Ok(false);
+                }
+                cursor.admit_zset_candidate(candidates, Some(identity), item, start == 0)
+            })?;
+
+        // The normal case reduces each group in one pass. A group that exceeds the budget
+        // uses contiguous windows of input ordinals. Replay skips identities already seen
+        // before the current window and sums selected identities through the end of the key.
+        // This takes extra passes only for hot keys and preserves first-seen order and the
+        // original order of every payload's checked additions.
+        let reduction_start = if start == 0 {
+            boundary
+        } else {
+            self.seek_runs(&group.key, check_cancelled)?;
+            Some(0)
+        };
+        if let Some(reduction_start) = reduction_start {
+            self.scan_zset_group(
+                &group.key,
+                reduction_start,
+                check_cancelled,
+                |cursor, item, pos| {
+                    if !candidates.index.is_empty() {
+                        let mut scratch = cursor.reservation.sibling("merge_zset_identity");
+                        let identity = cursor.zset_identity(item, &mut scratch)?;
+                        if pos < start {
+                            candidates.index.remove(identity.as_slice());
+                        } else if let Some(&idx) = candidates.index.get(identity.as_slice()) {
+                            let weight = cursor.runs[item.run_idx].current_weight();
+                            add_zset_weight(&mut candidates.window.rows[idx].weight, weight)?;
+                        }
+                    }
+                    Ok(true)
+                },
+            )?;
+        }
+        Ok(boundary)
+    }
+
+    fn scan_zset_group(
+        &mut self,
+        key: &[u8],
+        mut ordinal: usize,
+        check_cancelled: &mut impl FnMut() -> Result<()>,
+        mut visit: impl FnMut(&Self, &HeapItem, usize) -> Result<bool>,
+    ) -> Result<Option<usize>> {
+        loop {
+            check_cancelled()?;
+            self.refill_pending_run()?;
+            let Some(item) = self.heap.peek().filter(|item| item.key() == key) else {
+                return Ok(None);
+            };
+            if !visit(self, item, ordinal)? {
+                return Ok(Some(ordinal));
+            }
+            // Drop this item's Arc before advancing, so a refill can use the retired block's
+            // reservation. Candidate representatives own independent Arrow buffers.
+            let run_idx = self.heap.pop().unwrap().run_idx;
+            self.advance_run(run_idx);
+            ordinal += 1;
+        }
+    }
+
+    fn zset_identity(&self, item: &HeapItem, scratch: &mut MemoryReservation) -> Result<Vec<u8>> {
+        let batch = &self.runs[item.run_idx]
+            .current_batch
+            .as_ref()
+            .unwrap()
+            .batch;
+        let row_bytes = spill_gather_row_bytes(batch, item.row_idx);
+        // Byte escaping can double the encoded width. ColumnReader temporarily owns at most
+        // one additional variable-width value while encoding it.
+        scratch.try_grow(row_bytes.saturating_mul(3))?;
+        let mut identity = Vec::with_capacity(row_bytes.saturating_mul(2));
+        encode_row_payload(batch, item.row_idx, &mut identity)?;
+        Ok(identity)
+    }
+
+    fn admit_zset_candidate(
+        &self,
+        candidates: &mut ZSetCandidates,
+        identity: Option<Vec<u8>>,
+        item: &HeapItem,
+        accumulate: bool,
+    ) -> Result<bool> {
+        let batch = &self.runs[item.run_idx]
+            .current_batch
+            .as_ref()
+            .unwrap()
+            .batch;
+        // Cover table and row-vector growth, including the old allocations during a resize.
+        let entry_bytes = 4 * (size_of::<(Box<[u8]>, usize)>() + size_of::<ZSetRow>() + 1);
+        let entry_bytes = entry_bytes.saturating_add(identity.as_ref().map_or(0, Vec::len));
+        // For a passthrough column that can exceed the standard per-row bound, use its
+        // whole-array size as a conservative bound before asking Arrow to gather the row.
+        let passthrough_bytes = if identity.is_none() {
+            batch.columns().iter().fold(0usize, |bytes, column| {
+                if column
+                    .data_type()
+                    .primitive_width()
+                    .is_none_or(|width| width > 32)
+                    && ColumnReader::from_array(column.as_ref()).is_err()
+                {
+                    bytes.saturating_add(column.get_array_memory_size())
+                } else {
+                    bytes
+                }
+            })
+        } else {
+            0
+        };
+        let output_bytes = self
+            .raw_gather_row_bytes(item, true)
+            .saturating_add(256)
+            .saturating_add(passthrough_bytes);
+        let gather_bytes = self
+            .raw_gather_metadata_bytes()
+            .saturating_add(output_bytes)
+            .saturating_add(view_selection_scratch(batch));
+        let memory = &mut candidates.window.memory;
+        let before = memory.reserved();
+        if let Err(error) = memory.try_grow(
+            entry_bytes
+                .saturating_add(output_bytes)
+                .saturating_add(gather_bytes),
+        ) {
+            if candidates.window.rows.is_empty() {
+                return Err(error);
+            }
+            return Ok(false);
+        }
+        let compact = gather_interleaved(
+            &self.schema,
+            std::slice::from_ref(batch),
+            &[(0, item.row_idx)],
+        )?;
+        let bytes = record_batch_memory_bytes(&compact)
+            .saturating_add(
+                compact
+                    .num_columns()
+                    .saturating_mul(size_of::<Arc<dyn Array>>()),
+            )
+            .saturating_add(output_bytes);
+        memory.resize(before.saturating_add(entry_bytes).saturating_add(bytes))?;
+        let weight = if accumulate {
+            self.runs[item.run_idx].current_weight()
+        } else {
+            0
+        };
+        if let Some(identity) = identity {
+            candidates
+                .index
+                .insert(identity.into_boxed_slice(), candidates.window.rows.len());
+        }
+        candidates.window.rows.push(ZSetRow {
+            batch: compact,
+            weight,
+            bytes,
+        });
+        Ok(true)
+    }
+}
+
+fn add_zset_weight(total: &mut i64, weight: i64) -> Result<()> {
+    *total = total.checked_add(weight).ok_or_else(|| {
+        Error::SqlExec("Z-set weight overflow during MergeCursor consolidation".into())
+    })?;
+    Ok(())
+}
+
+fn view_selection_scratch(batch: &RecordBatch) -> usize {
+    // Arrow interleave creates an index slot for every source view buffer, even for one pick.
+    batch
+        .columns()
+        .iter()
+        .map(|column| {
+            if let Some(array) = column.as_any().downcast_ref::<StringViewArray>() {
+                array.data_buffers().len()
+            } else if let Some(array) = column.as_any().downcast_ref::<BinaryViewArray>() {
+                array.data_buffers().len()
+            } else {
+                0
+            }
+        })
+        .max()
+        .unwrap_or(0)
+        .saturating_mul(size_of::<u32>())
 }
 
 fn encode_row_payload(batch: &RecordBatch, row: usize, out: &mut Vec<u8>) -> Result<()> {
@@ -845,7 +1155,7 @@ pub fn reduce_sorted_runs(
 
 #[cfg(test)]
 mod tests {
-    use arrow_array::{Int64Array, StringViewArray};
+    use arrow_array::{Int64Array, StringViewArray, UInt32Array};
     use arrow_schema::{DataType as ArrowDataType, Field, Schema};
 
     use super::*;
@@ -1376,6 +1686,375 @@ mod tests {
             got,
             vec![(2, "b".into(), 5), (3, "c".into(), 1), (3, "x".into(), -1),]
         );
+    }
+
+    #[test]
+    fn zset_merge_bounds_batches_with_distinct_payloads_under_one_key() {
+        let memory = Arc::new(MemoryManager::new(64 * 1024, 0.75));
+        let cancelled = AtomicBool::new(false);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", ArrowDataType::Int64, false),
+            Field::new("v", ArrowDataType::Utf8View, false),
+        ]));
+        let (batch, keys) = make_sorted_batch(
+            &schema,
+            &[0; 7],
+            &[
+                "third", "second", "cancel", "first", "second", "cancel", "fourth",
+            ],
+            Some(&[3, -2, 1, 2, -3, -1, 4]),
+        );
+        let mut reservation = memory.reserve("test_zset", None);
+        reservation
+            .try_grow(exec_batch_memory_bytes(&batch) + keys.memory_bytes())
+            .unwrap();
+        let mut cursor = MergeCursor::new(
+            schema,
+            vec![MergeRunSource::InMemory { batch, keys }],
+            MergeMode::ZSetConsolidate,
+            2,
+            reservation,
+        )
+        .unwrap();
+
+        let read = |cursor: &mut MergeCursor| {
+            let (batch, keys) = cursor.next_batch(&cancelled).unwrap().unwrap();
+            assert_eq!(batch.num_rows(), 2);
+            assert_eq!(keys.len(), 2);
+            assert_eq!(keys.key_at(0), keys.key_at(1));
+            let values = batch
+                .batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<StringViewArray>()
+                .unwrap();
+            let weights = batch.weights_slice().unwrap();
+            [0, 1].map(|i| (values.value(i).to_owned(), weights[i]))
+        };
+
+        assert_eq!(
+            read(&mut cursor),
+            [("third".into(), 3), ("second".into(), -5)]
+        );
+        cursor.seek(&[]).unwrap();
+        assert_eq!(
+            read(&mut cursor),
+            [("third".into(), 3), ("second".into(), -5)]
+        );
+        assert_eq!(
+            read(&mut cursor),
+            [("first".into(), 2), ("fourth".into(), 4)]
+        );
+        assert!(cursor.next_batch(&cancelled).unwrap().is_none());
+        drop(cursor);
+        assert_eq!(memory.used_bytes(), 0);
+    }
+
+    #[test]
+    fn zset_merge_releases_disk_blocks_from_canceled_groups() {
+        let spill = Arc::new(SpillManager::ephemeral());
+        let memory = Arc::new(MemoryManager::new(96 * 1024, 0.75));
+        let stats = AtomicExecutionStats::default();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", ArrowDataType::Int64, false),
+            Field::new("v", ArrowDataType::Utf8View, false),
+        ]));
+        let mut writer = RunFileWriter::create_budgeted_spill(
+            &spill,
+            1,
+            Arc::clone(&schema),
+            RunWriteOptions::sorted(
+                vec![SortKeyDir {
+                    asc: true,
+                    nulls_first: false,
+                }],
+                true,
+            ),
+            &stats,
+            memory.reserve("test_index", None),
+        )
+        .unwrap();
+        let value = "x".repeat(2048);
+        for key in 0..96 {
+            let (batch, keys) =
+                make_sorted_batch(&schema, &[key; 2], &[value.as_str(); 2], Some(&[1, -1]));
+            writer
+                .append_block(&batch, Some(&keys), Some(&stats))
+                .unwrap();
+        }
+        let reader = writer.finish(Some(&stats)).unwrap();
+        let index_bytes = memory.used_bytes();
+        let mut cursor = MergeCursor::new(
+            schema,
+            vec![MergeRunSource::OnDisk(reader)],
+            MergeMode::ZSetConsolidate,
+            8,
+            memory.reserve("test_zset", None),
+        )
+        .unwrap();
+        assert!(
+            cursor
+                .next_batch(&AtomicBool::new(false))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            memory.used_bytes(),
+            index_bytes + MergeCursor::run_overhead_bytes(1)
+        );
+        drop(cursor);
+        assert_eq!(memory.used_bytes(), 0);
+        assert_eq!(spill.active_file_count(), 0);
+    }
+
+    #[test]
+    fn zset_merge_replays_a_hot_disk_key_under_the_cap_in_first_seen_order() {
+        let spill = Arc::new(SpillManager::ephemeral());
+        let memory = Arc::new(MemoryManager::new(96 * 1024, 0.75));
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", ArrowDataType::Int64, false),
+            Field::new("v", ArrowDataType::Utf8View, false),
+        ]));
+        let mut writer = RunFileWriter::create_budgeted_spill(
+            &spill,
+            1,
+            Arc::clone(&schema),
+            RunWriteOptions::sorted(
+                vec![SortKeyDir {
+                    asc: true,
+                    nulls_first: false,
+                }],
+                true,
+            ),
+            &stats,
+            memory.reserve("test_index", None),
+        )
+        .unwrap();
+        let values: Vec<String> = (0..128)
+            .rev()
+            .map(|i| format!("{i:03}-{}", "x".repeat(512)))
+            .collect();
+        for repeat in [false, true] {
+            for block in (0..values.len()).step_by(8) {
+                let rows = std::array::from_fn::<_, 8, _>(|i| {
+                    let idx = block + i;
+                    if repeat { values.len() - 1 - idx } else { idx }
+                });
+                let payloads = rows.map(|idx| values[idx].as_str());
+                let weights = rows.map(|idx| if repeat { [-2, -5, 1][idx % 3] } else { 2 });
+                let (batch, keys) = make_sorted_batch(&schema, &[0; 8], &payloads, Some(&weights));
+                writer
+                    .append_block(&batch, Some(&keys), Some(&stats))
+                    .unwrap();
+            }
+        }
+        let (after, after_key) = make_sorted_batch(&schema, &[1], &["after"], Some(&[7]));
+        writer
+            .append_block(&after, Some(&after_key), Some(&stats))
+            .unwrap();
+        let mut cursor = MergeCursor::new(
+            schema,
+            vec![MergeRunSource::OnDisk(writer.finish(Some(&stats)).unwrap())],
+            MergeMode::ZSetConsolidate,
+            3,
+            memory.reserve("test_zset", None),
+        )
+        .unwrap();
+        let hot_key = cursor.heap.peek().unwrap().key().to_vec();
+        let mut actual = Vec::new();
+        let mut saw_replay = false;
+        while let Some((batch, keys)) = cursor.next_batch(&cancelled).unwrap() {
+            assert!(batch.num_rows() <= 3);
+            assert_eq!(batch.num_rows(), keys.len());
+            saw_replay |= cursor
+                .zset_group
+                .as_ref()
+                .is_some_and(|group| group.next_window_start.is_some());
+            let values = batch
+                .batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<StringViewArray>()
+                .unwrap();
+            let weights = batch.weights_slice().unwrap();
+            for (i, &weight) in weights.iter().enumerate() {
+                let value = values.value(i);
+                let expected_key = if value == "after" {
+                    after_key.key_at(0)
+                } else {
+                    hot_key.as_slice()
+                };
+                assert_eq!(keys.key_at(i), expected_key);
+                actual.push((value.to_owned(), weight));
+            }
+        }
+        let mut expected: Vec<_> = values
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, value)| {
+                let weight = [0, -3, 3][i % 3];
+                (weight != 0).then_some((value, weight))
+            })
+            .collect();
+        expected.push(("after".to_owned(), 7));
+        assert!(saw_replay);
+        assert_eq!(actual, expected);
+        assert!(cursor.zset_group.is_none());
+
+        cursor.seek(&hot_key).unwrap();
+        assert!(cursor.next_batch(&cancelled).unwrap().is_some());
+        assert!(
+            cursor
+                .zset_group
+                .as_ref()
+                .unwrap()
+                .next_window_start
+                .is_some()
+        );
+        cursor.seek(after_key.key_at(0)).unwrap();
+        let (batch, keys) = cursor.next_batch(&cancelled).unwrap().unwrap();
+        assert_eq!(batch.weights_slice().unwrap(), &[7]);
+        assert_eq!(keys, after_key);
+        drop(batch);
+        assert!(cursor.next_batch(&cancelled).unwrap().is_none());
+
+        cursor.seek(&[]).unwrap();
+        let (output, _) = cursor.next_batch(&cancelled).unwrap().unwrap();
+        assert!(cursor.zset_group.is_some());
+        // An early drop retires the disk source and pending window, while the returned
+        // batch remains charged for as long as its buffers are owned by the consumer.
+        drop(cursor);
+        assert_eq!(spill.active_file_count(), 0);
+        assert!(memory.used_bytes() > 0);
+        drop(output);
+        assert_eq!(memory.used_bytes(), 0);
+    }
+
+    #[test]
+    fn zset_merge_checks_cancellation_while_consuming_one_key() {
+        let memory = Arc::new(MemoryManager::new(128 * 1024, 0.75));
+        let spill = Arc::new(SpillManager::ephemeral());
+        let stats = AtomicExecutionStats::default();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", ArrowDataType::Int64, false),
+            Field::new("v", ArrowDataType::Utf8View, false),
+        ]));
+        let reader = make_sorted_run(&spill, &stats, &schema, &[0; 256], &["same"; 256], None);
+        let mut cursor = MergeCursor::new(
+            schema,
+            vec![MergeRunSource::OnDisk(reader)],
+            MergeMode::ZSetConsolidate,
+            3,
+            memory.reserve("test_zset", None),
+        )
+        .unwrap();
+        // Inject cancellation at a poll after scanning started, without a timing race.
+        let mut polls = 0;
+        assert!(matches!(
+            cursor.next_batch_consolidate(|| {
+                polls += 1;
+                if polls == 64 {
+                    Err(Error::Cancelled)
+                } else {
+                    Ok(())
+                }
+            }),
+            Err(Error::Cancelled)
+        ));
+        assert!(cursor.zset_group.is_none());
+        assert!(cursor.heap.is_empty());
+        assert!(cursor.pending_run.is_none());
+        assert_eq!(memory.used_bytes(), MergeCursor::run_overhead_bytes(1));
+        cursor.seek(&[]).unwrap();
+        let (batch, _) = cursor.next_batch(&AtomicBool::new(false)).unwrap().unwrap();
+        assert_eq!(batch.weights_slice().unwrap(), &[256]);
+    }
+
+    #[test]
+    fn zset_merge_checks_intermediate_weights_in_run_order() {
+        let memory = Arc::new(MemoryManager::new(64 * 1024, 0.75));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", ArrowDataType::Int64, false),
+            Field::new("v", ArrowDataType::Utf8View, false),
+        ]));
+        let mut reservation = memory.reserve("test_zset", None);
+        let runs = [&[i64::MAX][..], &[1, -1]]
+            .into_iter()
+            .map(|weights| {
+                let (batch, keys) = make_sorted_batch(
+                    &schema,
+                    &[0; 2][..weights.len()],
+                    &["same"; 2][..weights.len()],
+                    Some(weights),
+                );
+                reservation
+                    .try_grow(exec_batch_memory_bytes(&batch) + keys.memory_bytes())
+                    .unwrap();
+                MergeRunSource::InMemory { batch, keys }
+            })
+            .collect();
+        let mut cursor =
+            MergeCursor::new(schema, runs, MergeMode::ZSetConsolidate, 1, reservation).unwrap();
+        assert!(
+            matches!(cursor.next_batch(&AtomicBool::new(false)), Err(Error::SqlExec(message)) if message.contains("Z-set weight overflow"))
+        );
+        assert!(cursor.zset_group.is_none());
+    }
+
+    #[test]
+    fn zset_merge_passes_through_singletons_without_payload_encoding() {
+        let memory = Arc::new(MemoryManager::new(64 * 1024, 0.75));
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "v",
+            ArrowDataType::UInt32,
+            false,
+        )]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(UInt32Array::from(vec![10, 20, 30]))],
+        )
+        .unwrap();
+        let batch = ExecBatch::with_weights(batch, Int64Array::from(vec![1, 0, -2])).unwrap();
+        let cursor_for = |bytes: [Vec<u8>; 3]| {
+            let keys = EncodedKeys::from_row_keys(&bytes).unwrap();
+            let mut reservation = memory.reserve("test_zset", None);
+            reservation
+                .try_grow(exec_batch_memory_bytes(&batch) + keys.memory_bytes())
+                .unwrap();
+            MergeCursor::new(
+                Arc::clone(&schema),
+                vec![MergeRunSource::InMemory {
+                    batch: batch.clone(),
+                    keys,
+                }],
+                MergeMode::ZSetConsolidate,
+                16,
+                reservation,
+            )
+            .unwrap()
+        };
+
+        let cancelled = AtomicBool::new(false);
+        let mut singletons = cursor_for([vec![1], vec![2], vec![3]]);
+        let (output, keys) = singletons.next_batch(&cancelled).unwrap().unwrap();
+        assert_eq!(keys.bytes, [1, 3]);
+        assert_eq!(output.weights_slice().unwrap(), &[1, -2]);
+        let values = output
+            .batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<UInt32Array>()
+            .unwrap();
+        assert_eq!(values.values().as_ref(), &[10, 30]);
+        assert!(singletons.next_batch(&cancelled).unwrap().is_none());
+
+        let mut repeated_key = cursor_for([vec![1], vec![1], vec![3]]);
+        assert!(matches!(
+            repeated_key.next_batch(&cancelled),
+            Err(Error::Unsupported(message)) if message.contains("UInt32")
+        ));
     }
 
     #[test]

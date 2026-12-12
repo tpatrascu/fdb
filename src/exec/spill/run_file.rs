@@ -481,6 +481,7 @@ pub struct RunFileWriter {
     write_offset: u64,
     row_count: u64,
     index: Vec<BlockIndexEntry>,
+    compact_index: Option<Vec<BlockLocation>>,
     bloom: Option<BlockedBloomFilter>,
     reservation: Option<MemoryReservation>,
     workspace: Option<MemoryReservation>,
@@ -644,10 +645,16 @@ impl RunFileWriter {
             write_offset,
             row_count: 0,
             index: Vec::new(),
+            compact_index: None,
             bloom,
             reservation,
             workspace: None,
         })
+    }
+
+    pub(crate) fn use_compact_index(&mut self) {
+        assert!(!self.options.sorted && self.row_count == 0);
+        self.compact_index = Some(Vec::new());
     }
 
     #[inline]
@@ -928,23 +935,37 @@ impl RunFileWriter {
             .checked_add(u64::from(row_count_u32))
             .ok_or_else(|| Error::Unsupported("run file row count overflow".into()))?;
         let fence_bytes = min_key.len().saturating_add(max_key.len());
-        let mut extra_entries = if self.index.len() == self.index.capacity() {
-            self.index.len().max(1)
+        let (index_len, index_capacity, entry_bytes) = self.compact_index.as_ref().map_or_else(
+            || {
+                (
+                    self.index.len(),
+                    self.index.capacity(),
+                    size_of::<BlockIndexEntry>(),
+                )
+            },
+            |index| (index.len(), index.capacity(), size_of::<BlockLocation>()),
+        );
+        let mut extra_entries = if index_len == index_capacity {
+            index_len.max(1)
         } else {
             0
         };
         if self.reservation.is_some() {
             let mut admit = |entries: usize| {
-                let bytes = fence_bytes
-                    .saturating_add(entries.saturating_mul(size_of::<BlockIndexEntry>()));
+                let bytes = fence_bytes.saturating_add(entries.saturating_mul(entry_bytes));
                 let mut index_bytes = if entries > 1 {
                     // A borrowed write workspace covers the required next index entry.
                     // Optional capacity for future blocks must come from free headroom.
-                    let mut extra = self.reservation.as_ref().unwrap().sibling("spill_index_entry");
+                    let mut extra = self
+                        .reservation
+                        .as_ref()
+                        .unwrap()
+                        .sibling("spill_index_entry");
                     extra.try_grow(bytes)?;
                     extra
                 } else {
-                    self.reserve_write_scratch("spill_index_entry", bytes)?.unwrap()
+                    self.reserve_write_scratch("spill_index_entry", bytes)?
+                        .unwrap()
                 };
                 self.reservation.as_mut().unwrap().absorb(&mut index_bytes);
                 Ok::<_, Error>(())
@@ -962,7 +983,11 @@ impl RunFileWriter {
                 }
             }
         }
-        self.index.reserve_exact(extra_entries);
+        if let Some(index) = &mut self.compact_index {
+            index.reserve_exact(extra_entries);
+        } else {
+            self.index.reserve_exact(extra_entries);
+        }
         let write = match &self.file {
             Some(file) => file.write_all_at(&scratch, file_offset),
             None => self
@@ -985,13 +1010,21 @@ impl RunFileWriter {
                 bloom.insert(keys.key_at(row));
             }
         }
-        self.index.push(BlockIndexEntry {
-            file_offset,
-            block_len,
-            row_count: row_count_u32,
-            min_key: min_key.to_vec(),
-            max_key: max_key.to_vec(),
-        });
+        if let Some(index) = &mut self.compact_index {
+            index.push(BlockLocation {
+                file_offset,
+                block_len,
+                row_count: row_count_u32,
+            });
+        } else {
+            self.index.push(BlockIndexEntry {
+                file_offset,
+                block_len,
+                row_count: row_count_u32,
+                min_key: min_key.to_vec(),
+                max_key: max_key.to_vec(),
+            });
+        }
 
         if let (Some(mgr), Some(st)) = (&self.spill_mgr, stats) {
             mgr.record_bytes_spilled(u64::from(block_len), st);
@@ -1001,8 +1034,25 @@ impl RunFileWriter {
 
     /// Finalize the run file (Sparse Block Index, optional Bloom Filter, Footer, patched Header)
     /// and return an immutable, `pread`-based [`RunFileReader`].
-    pub fn finish(mut self, stats: Option<&AtomicExecutionStats>) -> Result<Arc<RunFileReader>> {
-        let block_count = u32::try_from(self.index.len())
+    pub fn finish(self, stats: Option<&AtomicExecutionStats>) -> Result<Arc<RunFileReader>> {
+        if self.compact_index.is_some() {
+            return Err(Error::InvalidSchema(
+                "aggregate runs require an aggregate reader".into(),
+            ));
+        }
+        self.seal(stats).map(|run| run.reader)
+    }
+
+    pub(crate) fn finish_aggregate(self, stats: &AtomicExecutionStats) -> Result<AggregateRun> {
+        self.seal(Some(stats))
+    }
+
+    fn seal(mut self, stats: Option<&AtomicExecutionStats>) -> Result<AggregateRun> {
+        let entries = self
+            .compact_index
+            .as_ref()
+            .map_or(self.index.len(), Vec::len);
+        let block_count = u32::try_from(entries)
             .map_err(|_| Error::Unsupported("run file block count exceeds u32::MAX".into()))?;
 
         let mut file = match self.file.take() {
@@ -1015,22 +1065,38 @@ impl RunFileWriter {
         let mut idx_crc = crc32c(&count);
         file.write_all(&count)?;
         self.write_offset += count.len() as u64;
-        for entry in &self.index {
-            let min_len = u32::try_from(entry.min_key.len())
+        let index = self
+            .index
+            .iter()
+            .map(|entry| {
+                (
+                    entry.file_offset,
+                    entry.block_len,
+                    entry.row_count,
+                    entry.min_key.as_slice(),
+                    entry.max_key.as_slice(),
+                )
+            })
+            .chain(self.compact_index.iter().flatten().map(|entry| {
+                (
+                    entry.file_offset,
+                    entry.block_len,
+                    entry.row_count,
+                    &[][..],
+                    &[][..],
+                )
+            }));
+        for (file_offset, block_len, row_count, min_key, max_key) in index {
+            let min_len = u32::try_from(min_key.len())
                 .map_err(|_| Error::Unsupported("min_key exceeds u32::MAX".into()))?;
-            let max_len = u32::try_from(entry.max_key.len())
+            let max_len = u32::try_from(max_key.len())
                 .map_err(|_| Error::Unsupported("max_key exceeds u32::MAX".into()))?;
             let mut prefix = [0; 20];
-            prefix[..8].copy_from_slice(&entry.file_offset.to_le_bytes());
-            prefix[8..12].copy_from_slice(&entry.block_len.to_le_bytes());
-            prefix[12..16].copy_from_slice(&entry.row_count.to_le_bytes());
+            prefix[..8].copy_from_slice(&file_offset.to_le_bytes());
+            prefix[8..12].copy_from_slice(&block_len.to_le_bytes());
+            prefix[12..16].copy_from_slice(&row_count.to_le_bytes());
             prefix[16..20].copy_from_slice(&min_len.to_le_bytes());
-            for bytes in [
-                prefix.as_slice(),
-                entry.min_key.as_slice(),
-                &max_len.to_le_bytes(),
-                entry.max_key.as_slice(),
-            ] {
+            for bytes in [prefix.as_slice(), min_key, &max_len.to_le_bytes(), max_key] {
                 file.write_all(bytes)?;
                 idx_crc = crc32c_update(idx_crc, bytes);
                 self.write_offset += bytes.len() as u64;
@@ -1095,20 +1161,23 @@ impl RunFileWriter {
         }
 
         let file = self.spill_file.is_none().then_some(file);
-        Ok(Arc::new(RunFileReader {
-            _spill_file: self.spill_file,
-            path: self.path,
-            file,
-            identity: self.identity,
-            schema: self.schema,
-            sort_dirs: self.options.sort_dirs,
-            flags,
-            row_count: self.row_count,
-            file_bytes: self.write_offset,
-            index: self.index,
-            bloom: self.bloom,
-            _reservation: self.reservation,
-        }))
+        Ok(AggregateRun {
+            compact: self.compact_index,
+            reader: Arc::new(RunFileReader {
+                _spill_file: self.spill_file,
+                path: self.path,
+                file,
+                identity: self.identity,
+                schema: self.schema,
+                sort_dirs: self.options.sort_dirs,
+                flags,
+                row_count: self.row_count,
+                file_bytes: self.write_offset,
+                index: self.index,
+                bloom: self.bloom,
+                _reservation: self.reservation,
+            }),
+        })
     }
 }
 
@@ -1127,6 +1196,69 @@ pub struct RunFileReader {
     index: Vec<BlockIndexEntry>,
     bloom: Option<BlockedBloomFilter>,
     _reservation: Option<MemoryReservation>,
+}
+
+/// Private aggregate replay reader. Unsorted runs have no fence keys, so a
+/// replay stack need only retain the physical locations of their blocks.
+pub(crate) struct AggregateRun {
+    compact: Option<Vec<BlockLocation>>,
+    reader: Arc<RunFileReader>,
+}
+
+struct BlockLocation {
+    file_offset: u64,
+    block_len: u32,
+    row_count: u32,
+}
+
+impl AggregateRun {
+    #[cfg(test)]
+    pub(crate) fn from_reader(reader: Arc<RunFileReader>) -> Self {
+        Self {
+            reader,
+            compact: None,
+        }
+    }
+
+    pub(crate) fn block_count(&self) -> usize {
+        self.compact
+            .as_ref()
+            .map_or_else(|| self.reader.block_count(), Vec::len)
+    }
+
+    pub(crate) fn has_weights(&self) -> bool {
+        self.reader.has_weights()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn row_count(&self) -> u64 {
+        self.reader.row_count()
+    }
+
+    pub(crate) fn read_block_reserved(
+        &self,
+        block_idx: usize,
+        reservation: MemoryReservation,
+    ) -> Result<DecodedRunBlock> {
+        let Some(index) = &self.compact else {
+            return self.reader.read_block_reserved(block_idx, reservation);
+        };
+        let location = index.get(block_idx).ok_or_else(|| {
+            corrupt(
+                &self.reader.path,
+                format!("block_idx {block_idx} out of range"),
+            )
+        })?;
+        let entry = BlockIndexEntry {
+            file_offset: location.file_offset,
+            block_len: location.block_len,
+            row_count: location.row_count,
+            min_key: Vec::new(),
+            max_key: Vec::new(),
+        };
+        self.reader
+            .read_block_reserved_entry(block_idx, &entry, reservation)
+    }
 }
 
 pub(crate) struct DecodedRunBlock {
@@ -1621,11 +1753,20 @@ impl RunFileReader {
     pub(crate) fn read_block_reserved(
         &self,
         block_idx: usize,
-        mut reservation: MemoryReservation,
+        reservation: MemoryReservation,
     ) -> Result<DecodedRunBlock> {
         let entry = self.block_entry(block_idx)?;
+        self.read_block_reserved_entry(block_idx, entry, reservation)
+    }
+
+    fn read_block_reserved_entry(
+        &self,
+        block_idx: usize,
+        entry: &BlockIndexEntry,
+        mut reservation: MemoryReservation,
+    ) -> Result<DecodedRunBlock> {
         reservation.try_grow(self.block_read_bound(entry))?;
-        let (batch, keys) = self.read_block(block_idx)?;
+        let (batch, keys) = self.read_block_entry(block_idx, entry)?;
         let live = exec_batch_memory_bytes(&batch)
             .saturating_add(keys.as_ref().map_or(0, EncodedKeys::memory_bytes));
         reservation.resize(live)?;
@@ -1654,6 +1795,14 @@ impl RunFileReader {
     /// Read and CRC-verify block `block_idx` via lock-free positional `pread`.
     pub fn read_block(&self, block_idx: usize) -> Result<(ExecBatch, Option<EncodedKeys>)> {
         let entry = self.block_entry(block_idx)?;
+        self.read_block_entry(block_idx, entry)
+    }
+
+    fn read_block_entry(
+        &self,
+        block_idx: usize,
+        entry: &BlockIndexEntry,
+    ) -> Result<(ExecBatch, Option<EncodedKeys>)> {
         let read = |file| {
             read_exact_at(
                 file,
@@ -1938,6 +2087,48 @@ mod tests {
         assert_eq!(reader.row_count(), 9);
         assert_eq!(reader.max_key(), Some(keys.key_at(0)));
         drop(reader);
+        assert_eq!(memory.used_bytes(), 0);
+        assert_eq!(spill.active_file_count(), 0);
+    }
+
+    #[test]
+    fn aggregate_run_charges_compact_locations_and_reopens_as_format_v1() {
+        let spill = Arc::new(SpillManager::ephemeral());
+        let memory = Arc::new(crate::exec::spill::MemoryManager::new(64 * 1024, 0.75));
+        let stats = AtomicExecutionStats::default();
+        let (schema, batch, _) = sample_all_types_batch();
+        let mut writer = RunFileWriter::create_budgeted_spill(
+            &spill,
+            1,
+            schema,
+            RunWriteOptions::unsorted(batch.weights.is_some()),
+            &stats,
+            memory.reserve("test_index", None),
+        )
+        .unwrap();
+        writer.use_compact_index();
+        let before = memory.used_bytes();
+        for _ in 0..8 {
+            writer.append_block(&batch, None, Some(&stats)).unwrap();
+        }
+        assert_eq!(memory.used_bytes() - before, 8 * size_of::<BlockLocation>());
+        let run = writer.finish_aggregate(&stats).unwrap();
+        assert_eq!(run.block_count(), 8);
+        assert_eq!(run.row_count(), 8 * batch.num_rows() as u64);
+        let reopened = RunFileReader::open_path(run.reader.path.clone()).unwrap();
+        assert_eq!(reopened.block_count(), run.block_count());
+        for block in 0..run.block_count() {
+            let decoded = run
+                .read_block_reserved(block, memory.reserve("test_read", None))
+                .unwrap();
+            assert_eq!(decoded.batch.batch, batch.batch);
+            assert_eq!(decoded.batch.weights_slice(), batch.weights_slice());
+            let (on_disk, _) = reopened.read_block(block).unwrap();
+            assert_eq!(on_disk.batch, batch.batch);
+            assert_eq!(on_disk.weights_slice(), batch.weights_slice());
+        }
+        drop(reopened);
+        drop(run);
         assert_eq!(memory.used_bytes(), 0);
         assert_eq!(spill.active_file_count(), 0);
     }

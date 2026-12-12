@@ -32,10 +32,11 @@ use crate::exec::pipeline::join::{checked_row_count_u32, concat_record_batches};
 use crate::exec::pipeline::spool::SpoolBuffer;
 use crate::exec::pipeline::{ExecContext, PipelineSink};
 use crate::exec::spill::run_file::{
-    DecodedRunBlock, spill_gather_row_bytes, spill_schema_bytes, spill_write_row_headroom,
+    AggregateRun, BlockIndexEntry, DecodedRunBlock, spill_gather_row_bytes, spill_schema_bytes,
+    spill_write_row_headroom,
 };
 use crate::exec::spill::{
-    MemoryPressure, MemoryReservation, PartitionHasher, RadixPartitionWriter, RunFileReader,
+    MemoryPressure, MemoryReservation, PartitionHasher, RadixPartitionWriter,
     choose_partition_count, exec_batch_memory_bytes, record_batch_memory_bytes,
 };
 use crate::exec::vec_expr::{ColumnarValue, VecExpr};
@@ -521,11 +522,16 @@ fn finish_avg(int_sum: i128, float_sum: f64, count: u64) -> f64 {
 }
 
 fn distinct_ordered_key_bytes(group_bytes: usize, columns: usize) -> usize {
-    group_bytes.saturating_mul(2).saturating_add(columns.saturating_mul(10))
+    group_bytes
+        .saturating_mul(2)
+        .saturating_add(columns.saturating_mul(10))
 }
 
 fn ordered_view_bytes(value: &[u8]) -> usize {
-    value.len().saturating_add(value.iter().filter(|&&byte| byte == 0).count()).saturating_add(3)
+    value
+        .len()
+        .saturating_add(value.iter().filter(|&&byte| byte == 0).count())
+        .saturating_add(3)
 }
 
 fn partial_materialization_bytes(
@@ -613,13 +619,24 @@ impl ColAggAcc {
             (Self::SumF64(sums), Value::Float64(value)) => {
                 sums[gid].get_or_insert_with(Box::default).add(value);
             }
-            (Self::Avg { int_sums, float_sums, counts }, value) => {
+            (
+                Self::Avg {
+                    int_sums,
+                    float_sums,
+                    counts,
+                },
+                value,
+            ) => {
                 accumulate_avg_value(value, &mut int_sums[gid], |value| {
                     float_sums[gid].get_or_insert_with(Box::default).add(value);
                 })?;
                 counts[gid] += 1;
             }
-            _ => return Err(Error::InvalidSchema("invalid DISTINCT aggregate value type".into())),
+            _ => {
+                return Err(Error::InvalidSchema(
+                    "invalid DISTINCT aggregate value type".into(),
+                ));
+            }
         }
         Ok(())
     }
@@ -959,8 +976,13 @@ fn check_aggregate_spill_cancellation(ctx: &ExecContext<'_>) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+fn aggregate_run(reader: Arc<crate::exec::spill::RunFileReader>) -> AggregateRun {
+    AggregateRun::from_reader(reader)
+}
+
 fn aggregate_spill_blocks<'a>(
-    reader: &'a RunFileReader,
+    reader: &'a AggregateRun,
     start: usize,
     ctx: &'a ExecContext<'_>,
 ) -> impl Iterator<Item = Result<DecodedRunBlock>> + 'a {
@@ -1093,7 +1115,7 @@ impl AggregateSpillDepth {
     }
 }
 
-type AggregateSpillPartition = (AggregateSpillDepth, Arc<RunFileReader>);
+type AggregateSpillPartition = (AggregateSpillDepth, AggregateRun);
 
 enum AggregateReplay {
     Complete,
@@ -1101,7 +1123,7 @@ enum AggregateReplay {
 }
 
 fn replay_aggregate_partition(
-    reader: &RunFileReader,
+    reader: &AggregateRun,
     depth: AggregateSpillDepth,
     ctx: &ExecContext<'_>,
     mut apply: impl FnMut(&ExecBatch) -> Result<(usize, usize)>,
@@ -1129,7 +1151,7 @@ fn replay_aggregate_partition(
 }
 
 fn aggregate_spill_children(
-    reader: &RunFileReader,
+    reader: &AggregateRun,
     schema: &SchemaRef,
     key_kind: AggregateSpillKey,
     hasher: PartitionHasher,
@@ -1160,7 +1182,8 @@ fn aggregate_spill_children(
         Arc::clone(ctx.spill_manager()),
         ctx.reserve_memory("aggregate_subpartition"),
         trigger / 2,
-    );
+    )
+    .with_compact_index();
     // Restart at block zero. The discarded table may contain only part of the block that
     // failed admission, and every original contribution must reach exactly one child.
     for decoded in aggregate_spill_blocks(reader, 0, ctx) {
@@ -1214,7 +1237,7 @@ fn aggregate_spill_children(
     drop(pivot);
     drop(pivot_memory);
     check_aggregate_spill_cancellation(ctx)?;
-    let children = writer.finish(ctx.stats)?;
+    let children = writer.finish_aggregate(ctx.stats)?;
     Ok(children
         .into_iter()
         .enumerate()
@@ -1460,12 +1483,14 @@ impl ColAggAcc {
     fn estimated_memory_bytes(&self) -> usize {
         match self {
             Self::CountStar(v) | Self::Count(v) => v.capacity().saturating_mul(8),
-            Self::SumI64 { sums, seen } => {
-                sums.capacity().saturating_mul(16).saturating_add(seen.capacity())
-            }
-            Self::SumU64 { sums, seen } => {
-                sums.capacity().saturating_mul(8).saturating_add(seen.capacity())
-            }
+            Self::SumI64 { sums, seen } => sums
+                .capacity()
+                .saturating_mul(16)
+                .saturating_add(seen.capacity()),
+            Self::SumU64 { sums, seen } => sums
+                .capacity()
+                .saturating_mul(8)
+                .saturating_add(seen.capacity()),
             Self::SumF64(sums) => sums
                 .capacity()
                 .saturating_mul(size_of::<Option<Box<ExactFloatSum>>>())
@@ -1762,7 +1787,13 @@ impl HashAggTable {
                 &self.key_map,
             )?))
         })?;
-        self.admit_groups(&batch.columns()[..g], &row_keys, payload, res, &mut workspace)?;
+        self.admit_groups(
+            &batch.columns()[..g],
+            &row_keys,
+            payload,
+            res,
+            &mut workspace,
+        )?;
         let gids = self.assign_groups(&batch.columns()[..g], row_keys, ctx)?;
         let mut col_cursor = g;
         for acc in &mut self.accs {
@@ -1790,18 +1821,33 @@ impl HashAggTable {
                 continue;
             }
             match (acc, arg) {
-                (ColAggAcc::SumF64(sums) | ColAggAcc::Avg { float_sums: sums, .. }, Some(arg)) => {
+                (
+                    ColAggAcc::SumF64(sums)
+                    | ColAggAcc::Avg {
+                        float_sums: sums, ..
+                    },
+                    Some(arg),
+                ) => {
                     if spec.kind == AggKind::Avg
-                        && matches!(arg.data_type(), Some(DataType::Int32 | DataType::Int64 | DataType::UInt64))
+                        && matches!(
+                            arg.data_type(),
+                            Some(DataType::Int32 | DataType::Int64 | DataType::UInt64)
+                        )
                     {
                         continue;
                     }
                     let new = replay_new_keys(
                         &keys,
-                        |key| self.key_map.get(key).is_some_and(|&gid| sums[gid].is_some()),
+                        |key| {
+                            self.key_map
+                                .get(key)
+                                .is_some_and(|&gid| sums[gid].is_some())
+                        },
                         |row| columnar_is_valid(arg, row),
-                    ).count();
-                    payload = payload.saturating_add(new.saturating_mul(size_of::<ExactFloatSum>()));
+                    )
+                    .count();
+                    payload =
+                        payload.saturating_add(new.saturating_mul(size_of::<ExactFloatSum>()));
                 }
                 (ColAggAcc::Min(_) | ColAggAcc::Max(_), Some(arg)) => {
                     for row in 0..n {
@@ -1814,8 +1860,11 @@ impl HashAggTable {
         self.admit_groups(groups.columns(), &keys, payload, res, &mut scratch)?;
         let gids = self.assign_groups(groups.columns(), keys, ctx)?;
         if !self.needs_distinct_group_presence && aggs.iter().all(VecAggSpec::needs_distinct_set) {
-            self.needs_distinct_group_presence =
-                (0..n).any(|row| args.iter().flatten().all(|arg| !columnar_is_valid(arg, row)));
+            self.needs_distinct_group_presence = (0..n).any(|row| {
+                args.iter()
+                    .flatten()
+                    .all(|arg| !columnar_is_valid(arg, row))
+            });
         }
         for ((acc, spec), arg) in self.accs.iter_mut().zip(aggs).zip(args) {
             if !spec.needs_distinct_set() {
@@ -1841,7 +1890,9 @@ impl HashAggTable {
             group.push(Value::decode(&mut encoded_group)?);
         }
         if !encoded_group.is_empty() {
-            return Err(Error::InvalidSchema("invalid DISTINCT aggregate group key".into()));
+            return Err(Error::InvalidSchema(
+                "invalid DISTINCT aggregate group key".into(),
+            ));
         }
         let ordered_bytes = group.iter().fold(0usize, |bytes, value| {
             let width = match value {
@@ -1857,7 +1908,9 @@ impl HashAggTable {
         }
         let index = read_u32(&mut data)? as usize;
         let Some(acc) = self.accs.get(index) else {
-            return Err(Error::InvalidSchema("DISTINCT aggregate index is out of bounds".into()));
+            return Err(Error::InvalidSchema(
+                "DISTINCT aggregate index is out of bounds".into(),
+            ));
         };
         // COUNT only needs the identity of the value. In particular, a wide
         // byte-view argument need not be decoded into another owned buffer.
@@ -1866,7 +1919,9 @@ impl HashAggTable {
         } else {
             let value = Value::decode(&mut data)?;
             if !data.is_empty() || matches!(value, Value::Null) {
-                return Err(Error::InvalidSchema("invalid DISTINCT aggregate argument".into()));
+                return Err(Error::InvalidSchema(
+                    "invalid DISTINCT aggregate argument".into(),
+                ));
             }
             value
         };
@@ -1883,8 +1938,13 @@ impl HashAggTable {
             table: res,
             key: scratch,
             partial_columns,
-        }) = admission {
-            let float_bytes = if needs_float { size_of::<ExactFloatSum>() } else { 0 };
+        }) = admission
+        {
+            let float_bytes = if needs_float {
+                size_of::<ExactFloatSum>()
+            } else {
+                0
+            };
             let mut growth = float_bytes;
             let mut retire = 0;
             let mut moved = 0;
@@ -1897,10 +1957,9 @@ impl HashAggTable {
                     retire = fixed;
                 }
                 // The decoded group and its ordered key become owned table data.
-                group_payload = group.iter().fold(
-                    0usize,
-                    |bytes, value| bytes.saturating_add(distinct_keys::value_payload_bytes(value)),
-                );
+                group_payload = group.iter().fold(0usize, |bytes, value| {
+                    bytes.saturating_add(distinct_keys::value_payload_bytes(value))
+                });
                 moved = group_payload.saturating_add(ordered.capacity());
                 growth = growth.saturating_add(ordered.len());
             }
@@ -1919,7 +1978,8 @@ impl HashAggTable {
             res.shrink(retire);
             return Ok(());
         }
-        let gid = gid.ok_or_else(|| Error::InvalidSchema("DISTINCT aggregate group is missing".into()))?;
+        let gid =
+            gid.ok_or_else(|| Error::InvalidSchema("DISTINCT aggregate group is missing".into()))?;
         self.accs[index].add_distinct_argument(gid, value)
     }
 
@@ -2252,7 +2312,9 @@ impl HashAggregateSink {
     ) -> Self {
         let global = HashAggTable::new(&group_types, &aggs);
         let partial_schema = build_partial_agg_schema(&group_types, &aggs);
-        let group_schema = Arc::new(Schema::new(partial_schema.fields()[..group_types.len()].to_vec()));
+        let group_schema = Arc::new(Schema::new(
+            partial_schema.fields()[..group_types.len()].to_vec(),
+        ));
         Self {
             group_by,
             group_types,
@@ -2292,7 +2354,7 @@ impl HashAggregateSink {
         let budget = ctx.memory_manager().spill_trigger_bytes();
         let num_parts = choose_partition_count(budget);
         let pw = guard.get_or_insert_with(|| {
-            RadixPartitionWriter::new(
+            let writer = RadixPartitionWriter::new(
                 Arc::clone(&self.partial_schema),
                 false,
                 num_parts,
@@ -2300,23 +2362,39 @@ impl HashAggregateSink {
                 Arc::clone(ctx.spill_manager()),
                 ctx.reserve_memory("hash_agg_part"),
                 budget / 2,
-            )
+            );
+            if memory.is_some() {
+                writer.with_coalesced_blocks().with_compact_index()
+            } else {
+                writer
+            }
         });
         if let Some(res) = &mut memory {
             // Count retained table data and the Arrow buffers used to build the
             // partials. The moved key allocation is shared with the scatter.
-            let payload = table.accs.iter().fold(table.replay_group_payload_bytes(), |total, acc| {
-                total.saturating_add(acc.replay_payload_bytes())
-            });
-            let required = table.estimated_memory_bytes().saturating_add(
-                partial_materialization_bytes(self.partial_schema.fields().len(), table.num_groups, payload, true)
-            );
+            let payload = table
+                .accs
+                .iter()
+                .fold(table.replay_group_payload_bytes(), |total, acc| {
+                    total.saturating_add(acc.replay_payload_bytes())
+                });
+            let required =
+                table
+                    .estimated_memory_bytes()
+                    .saturating_add(partial_materialization_bytes(
+                        self.partial_schema.fields().len(),
+                        table.num_groups,
+                        payload,
+                        true,
+                    ));
             if res.resize(required).is_err() {
+                check_aggregate_spill_cancellation(ctx)?;
                 pw.flush_all_staged(ctx.stats)?;
                 if res.resize(required).is_err() {
                     // This is the only nested spill lock. The DISTINCT write
                     // path releases its lock before writing ordinary partials.
                     if let Some(writer) = self.distinct_part.lock().unwrap().as_mut() {
+                        check_aggregate_spill_cancellation(ctx)?;
                         writer.flush_all_staged(ctx.stats)?;
                     }
                     res.resize(required)?;
@@ -2335,8 +2413,28 @@ impl HashAggregateSink {
             let live = exec_batch_memory_bytes(&partial_batch)
                 .saturating_add(part_ids.capacity().saturating_mul(size_of::<u16>()));
             debug_assert!(live <= res.reserved());
-            let workspace = res.split_off(res.reserved().saturating_sub(live));
-            pw.write_batch_by_partitions_with_workspace(&partial_batch, &part_ids, ctx.stats, workspace)?;
+            let max_row = (0..partial_batch.num_rows())
+                .map(|row| spill_gather_row_bytes(&partial_batch.batch, row).saturating_add(8))
+                .max()
+                .unwrap_or_default();
+            let write_bytes = spill_write_row_headroom(partial_batch.num_columns(), max_row)
+                .max(spill_schema_bytes(&self.partial_schema))
+                .saturating_add(
+                    partial_batch
+                        .num_rows()
+                        .saturating_mul(size_of::<BlockIndexEntry>()),
+                );
+            let spare = res.reserved().saturating_sub(live);
+            let workspace = res.split_off(spare.min(write_bytes));
+            // Return retired table capacity to the manager so radix scatter can
+            // gather multiple rows instead of resorting to individual blocks.
+            res.shrink(spare - workspace.reserved());
+            pw.write_batch_by_partitions_with_workspace(
+                &partial_batch,
+                &part_ids,
+                ctx.stats,
+                workspace,
+            )?;
         } else {
             pw.write_batch_by_partitions(&partial_batch, &part_ids, ctx.stats)?;
         }
@@ -2358,20 +2456,20 @@ impl HashAggregateSink {
         }
         let mut guard = self.distinct_part.lock().unwrap();
         let budget = ctx.memory_manager().spill_trigger_bytes();
-        let writer = guard.get_or_insert_with(|| RadixPartitionWriter::new(
-            Arc::clone(&self.distinct_schema),
-            false,
-            choose_partition_count(budget),
-            ctx.query_id(),
-            Arc::clone(ctx.spill_manager()),
-            ctx.reserve_memory("hash_agg_distinct_part"),
-            budget / 2,
-        ));
-        keys.spill(writer, &self.distinct_schema, self.hasher, ctx).inspect_err(|error| {
-            if std::env::var_os("FDB_F006_TRACE").is_some() {
-                eprintln!("f006 DISTINCT write aborted: {error}");
-            }
-        })?;
+        let writer = guard.get_or_insert_with(|| {
+            RadixPartitionWriter::new(
+                Arc::clone(&self.distinct_schema),
+                false,
+                choose_partition_count(budget),
+                ctx.query_id(),
+                Arc::clone(ctx.spill_manager()),
+                ctx.reserve_memory("hash_agg_distinct_part"),
+                budget / 2,
+            )
+            .with_coalesced_blocks()
+            .with_compact_index()
+        });
+        keys.spill(writer, &self.distinct_schema, self.hasher, ctx)?;
         self.spilled.store(true, AtomicOrdering::Release);
         Ok(())
     }
@@ -2383,7 +2481,9 @@ impl HashAggregateSink {
         ctx: &ExecContext<'_>,
     ) -> Result<()> {
         let keys = std::mem::take(&mut table.distinct);
-        if !table.needs_distinct_group_presence && self.aggs.iter().all(VecAggSpec::needs_distinct_set) {
+        if !table.needs_distinct_group_presence
+            && self.aggs.iter().all(VecAggSpec::needs_distinct_set)
+        {
             // These groups are established by their distinct contributions.
             // Retire the neutral table before the argument stream allocates.
             drop(table);
@@ -2391,16 +2491,16 @@ impl HashAggregateSink {
             return self.spill_distinct_keys(keys, ctx);
         }
         self.spill_distinct_keys(keys, ctx)?;
-        self.write_ordinary_partials(table, Some(memory), ctx).inspect_err(|error| {
-            if std::env::var_os("FDB_F006_TRACE").is_some() {
-                eprintln!("f006 ordinary partial write aborted: {error}");
-            }
-        })
+        self.write_ordinary_partials(table, Some(memory), ctx)
     }
 
     fn drain_distinct_local(&self, local: &mut HashAggLocal, ctx: &ExecContext<'_>) -> Result<()> {
-        let table = std::mem::replace(&mut local.table, HashAggTable::new(&self.group_types, &self.aggs));
-        let memory = std::mem::replace(&mut local.reservation, ctx.reserve_memory("hash_agg_local"));
+        let table = std::mem::replace(
+            &mut local.table,
+            HashAggTable::new(&self.group_types, &self.aggs),
+        );
+        let memory =
+            std::mem::replace(&mut local.reservation, ctx.reserve_memory("hash_agg_local"));
         self.spill_distinct_local(table, memory, ctx)
     }
 
@@ -2416,7 +2516,10 @@ impl HashAggregateSink {
             check_aggregate_spill_cancellation(ctx)?;
             let rows = chunk.min(batch.num_rows() - start);
             let input = batch.batch.slice(start, rows);
-            let group_columns = self.group_by.iter().zip(&self.group_types)
+            let group_columns = self
+                .group_by
+                .iter()
+                .zip(&self.group_types)
                 .map(|(expr, &ty)| expr.eval(&input, ctx.params)?.into_array(rows, ty))
                 .collect::<Result<Vec<_>>>()?;
             let groups = if group_columns.is_empty() {
@@ -2424,20 +2527,30 @@ impl HashAggregateSink {
             } else {
                 RecordBatch::try_new(Arc::clone(&self.group_schema), group_columns)?
             };
-            let mut args = self.aggs.iter().map(|spec| -> Result<_> {
-                let Some(expr) = &spec.arg else { return Ok(None); };
-                let arg = expr.eval(&input, ctx.params)?;
-                let arg = if (spec.distinct && spec.kind == AggKind::Sum)
-                    || matches!(spec.kind, AggKind::Min | AggKind::Max)
-                {
-                    ColumnarValue::Array(arg.into_array(rows, spec.output_type)?)
-                } else {
-                    arg
-                };
-                Ok(Some(arg))
-            }).collect::<Result<Vec<_>>>()?;
+            let mut args = self
+                .aggs
+                .iter()
+                .map(|spec| -> Result<_> {
+                    let Some(expr) = &spec.arg else {
+                        return Ok(None);
+                    };
+                    let arg = expr.eval(&input, ctx.params)?;
+                    let arg = if (spec.distinct && spec.kind == AggKind::Sum)
+                        || matches!(spec.kind, AggKind::Min | AggKind::Max)
+                    {
+                        ColumnarValue::Array(arg.into_array(rows, spec.output_type)?)
+                    } else {
+                        arg
+                    };
+                    Ok(Some(arg))
+                })
+                .collect::<Result<Vec<_>>>()?;
             if let Err(error) = local.table.update_distinct_query(
-                &groups, &mut args, &self.aggs, &mut local.reservation, ctx
+                &groups,
+                &mut args,
+                &self.aggs,
+                &mut local.reservation,
+                ctx,
             ) {
                 if !matches!(error, Error::MemoryLimitExceeded { .. }) {
                     return Err(error);
@@ -2452,7 +2565,9 @@ impl HashAggregateSink {
                 continue;
             }
             for (index, arg) in args.iter().enumerate() {
-                let Some(arg) = arg else { continue; };
+                let Some(arg) = arg else {
+                    continue;
+                };
                 debug_assert!(self.aggs[index].needs_distinct_set());
                 let index = u32::try_from(index)
                     .map_err(|_| Error::Unsupported("too many DISTINCT aggregates".into()))?;
@@ -2461,7 +2576,8 @@ impl HashAggregateSink {
                         continue;
                     }
                     let insert = |local: &mut HashAggLocal| {
-                        let (key, memory) = encode_distinct_key(groups.columns(), arg, index, row, ctx)?;
+                        let (key, memory) =
+                            encode_distinct_key(groups.columns(), arg, index, row, ctx)?;
                         local.table.distinct.insert_owned(key, memory, ctx)
                     };
                     match insert(local) {
@@ -2508,7 +2624,8 @@ impl HashAggregateSink {
             && table.distinct.admit_merge(&local.table.distinct).is_ok();
         if !admitted {
             memory.resize(already_reserved)?;
-            let drained = std::mem::replace(table, HashAggTable::new(&self.group_types, &self.aggs));
+            let drained =
+                std::mem::replace(table, HashAggTable::new(&self.group_types, &self.aggs));
             let memory = global_memory.take().unwrap();
             drop(guard);
             self.spill_distinct_local(drained, memory, ctx)?;
@@ -2532,13 +2649,21 @@ impl HashAggregateSink {
         let group_bytes = read_u32(&mut data)? as usize;
         read_slice(&mut data, group_bytes)?;
         let index = read_u32(&mut data)? as usize;
-        let spec = self.aggs.get(index).filter(|spec| spec.needs_distinct_set()).ok_or_else(|| {
-            Error::InvalidSchema("invalid DISTINCT aggregate index".into())
-        })?;
-        Ok(distinct_ordered_key_bytes(group_bytes, self.group_types.len())
-            .saturating_add(group_bytes)
-            .saturating_add(self.group_types.len().saturating_mul(size_of::<Value>()))
-            .saturating_add(if spec.kind == AggKind::Count { 0 } else { data.len() }))
+        let spec = self
+            .aggs
+            .get(index)
+            .filter(|spec| spec.needs_distinct_set())
+            .ok_or_else(|| Error::InvalidSchema("invalid DISTINCT aggregate index".into()))?;
+        Ok(
+            distinct_ordered_key_bytes(group_bytes, self.group_types.len())
+                .saturating_add(group_bytes)
+                .saturating_add(self.group_types.len().saturating_mul(size_of::<Value>()))
+                .saturating_add(if spec.kind == AggKind::Count {
+                    0
+                } else {
+                    data.len()
+                }),
+        )
     }
 
     fn admit_in_memory_distinct_reduction(
@@ -2553,10 +2678,14 @@ impl HashAggregateSink {
             }
             scratch = scratch.max(self.distinct_reduction_scratch(key)?);
         }
-        let float_specs = self.aggs.iter().filter(|spec| {
-            spec.needs_distinct_set() && spec.output_type == DataType::Float64
-        }).count();
-        let float_bytes = float_specs.saturating_mul(table.num_groups).saturating_mul(size_of::<ExactFloatSum>());
+        let float_specs = self
+            .aggs
+            .iter()
+            .filter(|spec| spec.needs_distinct_set() && spec.output_type == DataType::Float64)
+            .count();
+        let float_bytes = float_specs
+            .saturating_mul(table.num_groups)
+            .saturating_mul(size_of::<ExactFloatSum>());
         let mut memory = ctx.reserve_memory("hash_agg_distinct_reduce");
         memory.try_grow(scratch.saturating_add(float_bytes))?;
         Ok(memory)
@@ -2564,16 +2693,32 @@ impl HashAggregateSink {
 
     fn replay_distinct_keys(&self, ctx: &ExecContext<'_>) -> Result<()> {
         let writer = self.distinct_part.lock().unwrap().take();
-        let Some(writer) = writer else { return Ok(()); };
+        let Some(writer) = writer else {
+            return Ok(());
+        };
         check_aggregate_spill_cancellation(ctx)?;
-        let mut stack: Vec<_> = writer.finish(ctx.stats)?.into_iter().flatten().rev()
+        let mut stack: Vec<_> = writer
+            .finish_aggregate(ctx.stats)?
+            .into_iter()
+            .flatten()
+            .rev()
             .map(|reader| (AggregateSpillDepth::Radix(0), reader))
             .collect();
         while let Some((depth, reader)) = stack.pop() {
             check_aggregate_spill_cancellation(ctx)?;
+            // Ordinary partials from the previous distinct partition must not
+            // compete with the next partition's disk reads and dedup table.
+            if let Some(writer) = self.partitioner.lock().unwrap().as_mut() {
+                writer.flush_all_staged(ctx.stats)?;
+            }
             let mut keys = DistinctAggregateKeys::default();
             let replay = replay_aggregate_partition(&reader, depth, ctx, |batch| {
-                let values = batch.batch.column(0).as_any().downcast_ref::<BinaryViewArray>().unwrap();
+                let values = batch
+                    .batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<BinaryViewArray>()
+                    .unwrap();
                 for row in 0..values.len() {
                     if row.is_multiple_of(AGG_SPILL_CANCEL_ROWS) {
                         check_aggregate_spill_cancellation(ctx)?;
@@ -2585,8 +2730,13 @@ impl HashAggregateSink {
             if let AggregateReplay::Split(error) = replay {
                 drop(keys);
                 stack.extend(aggregate_spill_children(
-                    &reader, &self.distinct_schema, AggregateSpillKey::EncodedValue,
-                    self.hasher, depth, error, ctx,
+                    &reader,
+                    &self.distinct_schema,
+                    AggregateSpillKey::EncodedValue,
+                    self.hasher,
+                    depth,
+                    error,
+                    ctx,
                 )?);
                 continue;
             }
@@ -2596,7 +2746,11 @@ impl HashAggregateSink {
         Ok(())
     }
 
-    fn reduce_spilled_distinct_keys(&self, keys: DistinctAggregateKeys, ctx: &ExecContext<'_>) -> Result<()> {
+    fn reduce_spilled_distinct_keys(
+        &self,
+        keys: DistinctAggregateKeys,
+        ctx: &ExecContext<'_>,
+    ) -> Result<()> {
         let (keys, mut key_memory) = keys.into_keys(ctx);
         let mut table = HashAggTable::new(&self.group_types, &self.aggs);
         let mut memory = ctx.reserve_memory("hash_agg_distinct_reduce");
@@ -2611,21 +2765,36 @@ impl HashAggregateSink {
                          memory: &mut MemoryReservation,
                          scratch: &mut MemoryReservation| {
                 scratch.resize(bytes)?;
-                table.reduce_distinct_key(&key, Some(DistinctReductionMemory {
-                    table: memory,
-                    key: scratch,
-                    partial_columns,
-                }))
+                table.reduce_distinct_key(
+                    &key,
+                    Some(DistinctReductionMemory {
+                        table: memory,
+                        key: scratch,
+                        partial_columns,
+                    }),
+                )
             };
             if let Err(error) = apply(&mut table, &mut memory, &mut scratch) {
-                if !matches!(error, Error::MemoryLimitExceeded { .. }) || table.num_groups == 0 {
+                if !matches!(error, Error::MemoryLimitExceeded { .. }) {
                     return Err(error);
                 }
                 scratch.release_all();
-                self.write_ordinary_partials(table, Some(memory), ctx)?;
-                table = HashAggTable::new(&self.group_types, &self.aggs);
-                memory = ctx.reserve_memory("hash_agg_distinct_reduce");
-                apply(&mut table, &mut memory, &mut scratch)?;
+                if table.num_groups > 0 {
+                    self.write_ordinary_partials(table, Some(memory), ctx)?;
+                    table = HashAggTable::new(&self.group_types, &self.aggs);
+                    memory = ctx.reserve_memory("hash_agg_distinct_reduce");
+                }
+                if let Err(error) = apply(&mut table, &mut memory, &mut scratch) {
+                    if !matches!(error, Error::MemoryLimitExceeded { .. }) {
+                        return Err(error);
+                    }
+                    scratch.release_all();
+                    check_aggregate_spill_cancellation(ctx)?;
+                    if let Some(writer) = self.partitioner.lock().unwrap().as_mut() {
+                        writer.flush_all_staged(ctx.stats)?;
+                    }
+                    apply(&mut table, &mut memory, &mut scratch)?;
+                }
             }
             let bytes = key.capacity();
             drop(key);
@@ -2831,18 +3000,16 @@ impl PipelineSink for HashAggregateSink {
             Ok(MemoryPressure::Ok) => est > res.available_bytes(),
             Ok(MemoryPressure::ShouldSpill) | Err(_) => true,
         };
-        if over_budget {
-            if !self.group_by.is_empty() && global_guard.0.num_groups > 0 {
-                let drained = std::mem::replace(
-                    &mut global_guard.0,
-                    HashAggTable::new(&self.group_types, &self.aggs),
-                );
-                if let Some(r) = global_guard.1.as_mut() {
-                    r.release_all();
-                }
-                drop(global_guard);
-                self.spill_table_to_partitioner(drained, ctx)?;
+        if over_budget && !self.group_by.is_empty() && global_guard.0.num_groups > 0 {
+            let drained = std::mem::replace(
+                &mut global_guard.0,
+                HashAggTable::new(&self.group_types, &self.aggs),
+            );
+            if let Some(r) = global_guard.1.as_mut() {
+                r.release_all();
             }
+            drop(global_guard);
+            self.spill_table_to_partitioner(drained, ctx)?;
         }
         Ok(())
     }
@@ -2876,13 +3043,17 @@ impl PipelineSink for HashAggregateSink {
                     }
                     drop(key_memory);
                     if global.num_groups != 0 {
-                        let memory = global_res.get_or_insert_with(|| ctx.reserve_memory("hash_agg_global"));
+                        let memory =
+                            global_res.get_or_insert_with(|| ctx.reserve_memory("hash_agg_global"));
                         memory.absorb(&mut reduction_memory);
                         memory.resize(global.replay_live_bytes())?;
                         match global.admit_replay_output(memory) {
                             Ok(bytes) => {
                                 global.finalize_to_spool(
-                                    &self.output_schema, &self.output, Some((memory, bytes)), ctx,
+                                    &self.output_schema,
+                                    &self.output,
+                                    Some((memory, bytes)),
+                                    ctx,
                                 )?;
                                 return self.output.seal_checked(ctx);
                             }
@@ -2890,7 +3061,10 @@ impl PipelineSink for HashAggregateSink {
                                 // Keys have been deduplicated across all workers. The
                                 // populated subtotal columns can now spill together.
                                 self.write_ordinary_partials(
-                                    std::mem::replace(&mut global, HashAggTable::new(&self.group_types, &self.aggs)),
+                                    std::mem::replace(
+                                        &mut global,
+                                        HashAggTable::new(&self.group_types, &self.aggs),
+                                    ),
                                     global_res.take(),
                                     ctx,
                                 )?;
@@ -2901,8 +3075,13 @@ impl PipelineSink for HashAggregateSink {
                 }
                 Err(Error::MemoryLimitExceeded { .. }) => {
                     self.spill_distinct_local(
-                        std::mem::replace(&mut global, HashAggTable::new(&self.group_types, &self.aggs)),
-                        global_res.take().unwrap_or_else(|| ctx.reserve_memory("hash_agg_global")),
+                        std::mem::replace(
+                            &mut global,
+                            HashAggTable::new(&self.group_types, &self.aggs),
+                        ),
+                        global_res
+                            .take()
+                            .unwrap_or_else(|| ctx.reserve_memory("hash_agg_global")),
                         ctx,
                     )?;
                 }
@@ -2912,7 +3091,9 @@ impl PipelineSink for HashAggregateSink {
 
         if self.spilled.load(AtomicOrdering::Acquire) {
             if self.has_distinct_keys() {
-                let memory = global_res.take().unwrap_or_else(|| ctx.reserve_memory("hash_agg_global"));
+                let memory = global_res
+                    .take()
+                    .unwrap_or_else(|| ctx.reserve_memory("hash_agg_global"));
                 self.spill_distinct_local(global, memory, ctx)?;
                 self.replay_distinct_keys(ctx)?;
                 if !self.group_by.is_empty() {
@@ -2924,7 +3105,7 @@ impl PipelineSink for HashAggregateSink {
             }
             let pw = self.partitioner.lock().unwrap().take();
             let parts = match pw {
-                Some(w) => w.finish(ctx.stats)?,
+                Some(w) => w.finish_aggregate(ctx.stats)?,
                 None => Vec::new(),
             };
             let mut stack: Vec<_> = parts
@@ -3632,7 +3813,7 @@ impl PipelineSink for DistinctSink {
             }
             let pw = self.partitioner.lock().unwrap().take();
             let parts = match pw {
-                Some(w) => w.finish(ctx.stats)?,
+                Some(w) => w.finish_aggregate(ctx.stats)?,
                 None => Vec::new(),
             };
             let mut stack: Vec<_> = parts
@@ -3765,8 +3946,10 @@ mod tests {
             let batch = RecordBatch::try_new(
                 Arc::clone(&input_schema),
                 vec![Arc::new(Int64Array::from_iter_values(start..start + 850))],
-            ).unwrap();
-            sink.consume(ExecBatch::new(batch), &mut local, &ctx).unwrap();
+            )
+            .unwrap();
+            sink.consume(ExecBatch::new(batch), &mut local, &ctx)
+                .unwrap();
             assert_eq!(local.table.distinct.len(), 850);
             assert!(!sink.spilled.load(AtomicOrdering::Acquire));
             local
@@ -3802,10 +3985,8 @@ mod tests {
 
     #[test]
     fn distinct_aggregates_spill_hot_groups_and_mixed_ungrouped_specs() {
-        let input_schema = arrow_schema_from_types(&[
-            ("g", DataType::Int64, true),
-            ("v", DataType::Int64, true),
-        ]);
+        let input_schema =
+            arrow_schema_from_types(&[("g", DataType::Int64, true), ("v", DataType::Int64, true)]);
         let group = VecExpr::from_bound(&BoundExpr::ColumnRef {
             index: 0,
             name: "g".into(),
@@ -3838,7 +4019,11 @@ mod tests {
             ]);
             let mut sink = HashAggregateSink::new(
                 if grouped { vec![group.clone()] } else { vec![] },
-                if grouped { vec![DataType::Int64] } else { vec![] },
+                if grouped {
+                    vec![DataType::Int64]
+                } else {
+                    vec![]
+                },
                 [
                     (AggKind::Count, DataType::Int64, true),
                     (AggKind::Sum, DataType::Int64, true),
@@ -3879,7 +4064,13 @@ mod tests {
                     .unwrap();
                 assert_eq!(
                     rows,
-                    vec![vec![Value::Int64(0), Value::Null, Value::Null, Value::Int64(0), Value::Null]],
+                    vec![vec![
+                        Value::Int64(0),
+                        Value::Null,
+                        Value::Null,
+                        Value::Int64(0),
+                        Value::Null
+                    ]],
                 );
                 assert!(source.next_batch(&mut input, &ctx).unwrap().is_none());
             }
@@ -4174,10 +4365,7 @@ mod tests {
                     }
                     drop(held);
                     sink.combine(local, &ctx).unwrap();
-                    assert_eq!(
-                        sink.spilled.load(AtomicOrdering::Acquire),
-                        spill
-                    );
+                    assert_eq!(sink.spilled.load(AtomicOrdering::Acquire), spill);
                     sink.finalize(&ctx).unwrap();
                     assert_eq!(stats.snapshot().bytes_spilled > 0, spill);
 
@@ -4327,6 +4515,7 @@ mod tests {
             .flatten()
             .next()
             .unwrap();
+        let reader = aggregate_run(reader);
         assert_eq!(reader.block_count(), 3);
 
         let depth = AggregateSpillDepth::Radix(0);
@@ -4455,6 +4644,7 @@ mod tests {
             .flatten()
             .next()
             .unwrap();
+        let reader = aggregate_run(reader);
         let cap = AggregateSpillDepth::Radix(MAX_AGG_SPILL_DEPTH);
         let error = || {
             Some(Error::MemoryLimitExceeded {
@@ -4535,6 +4725,7 @@ mod tests {
         );
         let mut pieces: HashMap<i64, Vec<i64>> = HashMap::new();
         for reader in writer.finish(&stats).unwrap().into_iter().flatten() {
+            let reader = aggregate_run(reader);
             assert!(reader.block_count() > 1);
             for decoded in aggregate_spill_blocks(&reader, 0, &ctx) {
                 let decoded = decoded.unwrap();
@@ -4600,6 +4791,7 @@ mod tests {
             .flatten()
             .next()
             .unwrap();
+        let reader = aggregate_run(reader);
         let decoded = aggregate_spill_blocks(&reader, 0, &ctx)
             .next()
             .unwrap()
@@ -4674,6 +4866,7 @@ mod tests {
         drop(held);
         let mut weights = Vec::new();
         for reader in writer.finish(&stats).unwrap().into_iter().flatten() {
+            let reader = aggregate_run(reader);
             for decoded in aggregate_spill_blocks(&reader, 0, &ctx) {
                 weights.extend_from_slice(decoded.unwrap().batch.weights_slice().unwrap());
             }
@@ -4751,6 +4944,7 @@ mod tests {
                 source.push_partition_batch(0, ExecBatch::new(batch), &stats)?;
             }
             let reader = source.finish(&stats)?.into_iter().flatten().next().unwrap();
+            let reader = aggregate_run(reader);
             assert_eq!(reader.block_count(), 3);
             assert_eq!(spill.active_file_count(), 1);
 
