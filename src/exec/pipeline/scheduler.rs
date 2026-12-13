@@ -2538,6 +2538,7 @@ mod tests {
     struct BufferingFlushOp {
         tag_offset: i64,
         stop_status: FlushStatus,
+        cancel_on_second_flush: Option<Arc<AtomicUsize>>,
     }
 
     #[derive(Default)]
@@ -2578,14 +2579,20 @@ mod tests {
         fn flush_next(
             &self,
             local: &mut Self::LocalState,
-            _ctx: &ExecContext<'_>,
+            ctx: &ExecContext<'_>,
             emit: &mut dyn FnMut(ExecBatch) -> Result<bool>,
         ) -> Result<FlushStatus> {
             assert!(!local.stopped, "scheduler resumed a stopped flusher");
             let Some(next) = local.batches.pop_front() else {
                 return Ok(FlushStatus::Done);
             };
-            if !emit(next)? {
+            let accepted = emit(next)?;
+            if let Some(calls) = &self.cancel_on_second_flush
+                && calls.fetch_add(1, Ordering::Relaxed) == 1
+            {
+                ctx.cancel();
+            }
+            if !accepted {
                 local.stopped = true;
                 return Ok(self.stop_status);
             }
@@ -2613,6 +2620,7 @@ mod tests {
                 BoxedOp::new(BufferingFlushOp {
                     tag_offset,
                     stop_status,
+                    cancel_on_second_flush: None,
                 })
             })
             .collect::<Vec<_>>();
@@ -2643,6 +2651,7 @@ mod tests {
             .map(|v| vec![Value::Int64(110 + v)])
             .collect::<Vec<_>>();
         assert_eq!(rows, expected, "pull={pull}, LIMIT position {limit_idx:?}");
+        assert!(!ctx.is_cancelled());
         assert_eq!(
             stats.snapshot().batches_processed,
             if limit_idx == Some(0) { 2 } else { 3 }
@@ -2670,6 +2679,65 @@ mod tests {
             for status in [FlushStatus::Stopped, FlushStatus::Done, FlushStatus::More] {
                 assert_chained_flush_output(pull, Some(1), status);
             }
+        }
+    }
+
+    #[test]
+    fn cancellation_inside_flush_stops_push_and_discards_queued_pull_output() {
+        let schema = arrow_schema_from_types(&[("v", DataType::Int64, false)]);
+        let cfg = ExecutionConfig {
+            worker_threads: 1,
+            ..ExecutionConfig::default()
+        };
+        for pull in [false, true] {
+            let stats = AtomicExecutionStats::default();
+            let cancelled = AtomicBool::new(false);
+            let ctx = ExecContext::for_test(&[], &cfg, &stats, &cancelled);
+            let source = BoxedSource::new(VecMorselSource::new(make_batches(&schema, 3, 1)));
+            let flush_calls = Arc::new(AtomicUsize::new(0));
+            let ops = vec![BoxedOp::new(BufferingFlushOp {
+                tag_offset: 10,
+                stop_status: FlushStatus::Stopped,
+                cancel_on_second_flush: Some(Arc::clone(&flush_calls)),
+            })];
+
+            if pull {
+                let mut iter = PipelineBatchIter::new(source, ops);
+                let first = iter.next_batch(&ctx).unwrap().unwrap();
+                let mut rows = Vec::new();
+                first.append_rows(&mut rows).unwrap();
+                assert_eq!(rows, [vec![Value::Int64(10)]]);
+                assert_eq!(flush_calls.load(Ordering::Relaxed), 1);
+                assert!(!ctx.is_cancelled());
+                assert!(iter.next_batch(&ctx).unwrap().is_none());
+                assert_eq!(iter.buffered_len(), 0);
+                assert!(iter.ops.is_empty());
+                assert!(ctx.is_cancelled());
+                cancelled.store(false, Ordering::Relaxed);
+                assert!(iter.next_batch(&ctx).unwrap().is_none());
+            } else {
+                let total = Arc::new(Mutex::new(0));
+                let finalized = Arc::new(AtomicBool::new(false));
+                let pipeline = Pipeline::new(
+                    "cancel_during_flush",
+                    source,
+                    ops,
+                    BoxedSink::new(SumSink {
+                        total: Arc::clone(&total),
+                        finalized: Arc::clone(&finalized),
+                        stop_after_rows: None,
+                        seen_rows: AtomicUsize::new(0),
+                    }),
+                );
+                assert!(matches!(
+                    execute_pipeline(&pipeline, &ctx),
+                    Err(Error::Cancelled)
+                ));
+                assert_eq!(*total.lock().unwrap(), 0);
+                assert!(!finalized.load(Ordering::Relaxed));
+            }
+            assert_eq!(flush_calls.load(Ordering::Relaxed), 2);
+            assert_eq!(stats.snapshot().batches_processed, 3);
         }
     }
 
@@ -2738,6 +2806,7 @@ mod tests {
                 BoxedOp::new(BufferingFlushOp {
                     tag_offset: 10,
                     stop_status: FlushStatus::Stopped,
+                    cancel_on_second_flush: None,
                 }),
             ],
             BoxedSink::new(ResultSink::new(Arc::clone(&output))),

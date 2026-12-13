@@ -20,10 +20,19 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use fdb::exec::VecExpr;
+use fdb::exec::pipeline::{OpDesc, PipelinePlan, SinkDesc, SourceDesc};
+use fdb::exec::spill::RunFileReader;
+use fdb::sql::binder::JoinKind;
+use fdb::sql::planner::PhysicalPlan;
 use fdb::{
     AtomicExecutionStats, CancelToken, ColumnDef, DataType, Database, DbConfig, Error,
     ExecutionConfig, SqlResult, SqlSession, Value,
 };
+
+const MIB: usize = 1024 * 1024;
+const SPILL_LIMIT: usize = 2 * MIB;
+const RAM_LIMIT: usize = 512 * MIB;
 
 fn unique_test_dir(tag: &str) -> PathBuf {
     static SEQ: AtomicU64 = AtomicU64::new(1);
@@ -56,13 +65,22 @@ impl Drop for TestDir {
 }
 
 fn open_db(dir: &Path, memory_limit_bytes: usize, worker_threads: usize) -> Arc<Database> {
+    open_db_with_batch_size(dir, memory_limit_bytes, worker_threads, 512)
+}
+
+fn open_db_with_batch_size(
+    dir: &Path,
+    memory_limit_bytes: usize,
+    worker_threads: usize,
+    target_batch_size: usize,
+) -> Arc<Database> {
     let cfg = DbConfig {
         sync_on_commit: false,
         exec: ExecutionConfig {
             memory_limit_bytes,
             spill_trigger_ratio: 0.75,
             worker_threads,
-            target_batch_size: 512,
+            target_batch_size,
             ..ExecutionConfig::default()
         },
         ..DbConfig::default()
@@ -70,6 +88,7 @@ fn open_db(dir: &Path, memory_limit_bytes: usize, worker_threads: usize) -> Arc<
     Arc::new(Database::open(dir, cfg).unwrap())
 }
 
+#[track_caller]
 fn assert_clean_resources(db: &Database) {
     assert_eq!(
         db.memory_manager().used_bytes(),
@@ -103,6 +122,7 @@ fn assert_clean_resources(db: &Database) {
     }
 }
 
+#[track_caller]
 fn query_rows(session: &mut SqlSession, sql: &str) -> Vec<Vec<Value>> {
     match session
         .execute(sql)
@@ -111,6 +131,25 @@ fn query_rows(session: &mut SqlSession, sql: &str) -> Vec<Vec<Value>> {
         SqlResult::Query { rows, .. } => rows,
         other => panic!("expected Query result for `{sql}`, got {other:?}"),
     }
+}
+
+fn query_plan(session: &SqlSession, sql: &str) -> Box<PipelinePlan> {
+    let prepared = session
+        .prepare(sql)
+        .unwrap_or_else(|error| panic!("planning `{sql}` failed: {error}"));
+    match prepared.plan {
+        PhysicalPlan::Query { plan, .. } => plan,
+        other => panic!("expected query pipeline for `{sql}`, got {other:?}"),
+    }
+}
+
+fn live_runs(db: &Database) -> Vec<Arc<RunFileReader>> {
+    std::fs::read_dir(db.spill_manager().dir())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "run"))
+        .map(|path| RunFileReader::open_path(path).unwrap())
+        .collect()
 }
 
 fn query_rows_exact_bits(rows: &[Vec<Value>]) -> Vec<Vec<String>> {
@@ -128,11 +167,21 @@ fn query_rows_exact_bits(rows: &[Vec<Value>]) -> Vec<Vec<String>> {
 }
 
 fn assert_rows_exact_ordered(actual: &[Vec<Value>], expected: &[Vec<Value>], label: &str) {
-    assert_eq!(
-        query_rows_exact_bits(actual),
-        query_rows_exact_bits(expected),
-        "ordered row mismatch for {label}"
-    );
+    assert_eq!(actual.len(), expected.len(), "row count for {label}");
+    for (row, (actual, expected)) in actual.iter().zip(expected).enumerate() {
+        assert_eq!(actual.len(), expected.len(), "row {row} width for {label}");
+        for (col, (actual, expected)) in actual.iter().zip(expected).enumerate() {
+            let matches = match (actual, expected) {
+                (Value::Float32(a), Value::Float32(b)) => a.to_bits() == b.to_bits(),
+                (Value::Float64(a), Value::Float64(b)) => a.to_bits() == b.to_bits(),
+                _ => actual == expected,
+            };
+            assert!(
+                matches,
+                "{label} row {row} column {col}: {actual:?} != {expected:?}"
+            );
+        }
+    }
 }
 
 fn assert_rows_exact_unordered(actual: &[Vec<Value>], expected: &[Vec<Value>], label: &str) {
@@ -143,7 +192,7 @@ fn assert_rows_exact_unordered(actual: &[Vec<Value>], expected: &[Vec<Value>], l
     assert_eq!(a, e, "unordered row mismatch for {label}");
 }
 
-fn bulk_insert(db: &Database, table_name: &str, rows: Vec<Vec<Value>>) {
+fn bulk_insert(db: &Database, table_name: &str, rows: impl IntoIterator<Item = Vec<Value>>) {
     let mut txn = db.begin_txn();
     let tid = db.table_id(table_name).unwrap();
     for row in rows {
@@ -152,14 +201,14 @@ fn bulk_insert(db: &Database, table_name: &str, rows: Vec<Vec<Value>>) {
     txn.commit().unwrap();
 }
 
-/// 1. External Merge Sort & Large TopK fallback: 512 KiB limit vs 512 MiB RAM on wide payloads
+/// 1. External Merge Sort & Large TopK fallback: 256 KiB limit vs 512 MiB RAM on wide payloads
 ///    including `-0.0`, `+0.0`, `NaN`, NULLs, `ASC`/`DESC`, `NULLS FIRST`/`NULLS LAST`.
 #[test]
 fn external_sort_and_large_topk_match_in_memory_byte_for_byte() {
     let dir_ram = TestDir::new("sort_ram");
     let dir_spill = TestDir::new("sort_spill");
 
-    let db_ram = open_db(dir_ram.path(), 512 * 1024 * 1024, 2);
+    let db_ram = open_db(dir_ram.path(), RAM_LIMIT, 2);
     let db_spill = open_db(dir_spill.path(), 256 * 1024, 2);
 
     let cols = vec![
@@ -171,7 +220,7 @@ fn external_sort_and_large_topk_match_in_memory_byte_for_byte() {
     db_ram.create_table("items", cols.clone()).unwrap();
     db_spill.create_table("items", cols).unwrap();
 
-    // ~6 MiB of rows (>10x the 512 KiB budget -> forces multi-run external sort + multi-pass merge).
+    // ~6 MiB of rows forces multi-run external sort and fan-in reduction under 256 KiB.
     let n = 6_000usize;
     let mut rows = Vec::with_capacity(n);
     for i in 0..n {
@@ -223,7 +272,7 @@ fn grace_hash_join_all_kinds_chained_streaming_and_nlj_match_in_memory() {
     let dir_ram = TestDir::new("join_ram");
     let dir_spill = TestDir::new("join_spill");
 
-    let db_ram = open_db(dir_ram.path(), 512 * 1024 * 1024, 2);
+    let db_ram = open_db(dir_ram.path(), RAM_LIMIT, 2);
     let db_spill = open_db(dir_spill.path(), 128 * 1024, 2);
 
     let cols_a = vec![
@@ -295,18 +344,16 @@ fn grace_hash_join_all_kinds_chained_streaming_and_nlj_match_in_memory() {
     let queries = [
         // INNER + cross-table residual so build side is never pruned before HashJoinBuildSink
         "SELECT a.id, b.id, b.tag, b.pad FROM a INNER JOIN b ON a.k = b.k AND b.tag < 3 AND (a.id + b.id) >= 0",
-        // LEFT + NULL keys + empty build partitions
+        // LEFT + NULL keys + empty build partitions.
         "SELECT a.id, b.id, b.pad FROM a LEFT JOIN b ON a.k = b.k AND b.tag <= 3 AND (a.id + b.id) >= 0",
         // SEMI (EXISTS) with cross-table residual touching `b.pad`
         "SELECT a.id FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.k = a.k AND b.tag <= 3 AND (a.id + b.id) >= 0 AND b.pad > '')",
         // ANTI (NOT EXISTS) with cross-table residual touching `b.pad`
         "SELECT a.id FROM a WHERE NOT EXISTS (SELECT 1 FROM b WHERE b.k = a.k AND b.tag <= 3 AND (a.id + b.id) >= 0 AND b.pad > '')",
-        // MARK (IN) keeping full build side via cross-table predicate
+        // WHERE IN is lowered to a semi join.
         "SELECT a.id FROM a WHERE a.k IN (SELECT b.k FROM b WHERE b.tag <= 3 AND b.pad > '')",
         // SINGLE (scalar subquery against unique `c`)
         "SELECT a.id, (SELECT c.label FROM c WHERE c.k = a.k) AS lbl FROM a WHERE a.id < 400",
-        // Chained 3-way spilled join: (a JOIN b) JOIN c
-        "SELECT a.id, b.id, c.k, b.pad, c.label FROM a INNER JOIN b ON a.k = b.k INNER JOIN c ON b.k = c.k WHERE b.tag <= 3",
         // Spilled non-equi NestedLoopJoin (LEFT JOIN keeps ~800 KiB `c` on the right build side)
         "SELECT a.id, c.k, c.label FROM a LEFT JOIN c ON a.k > c.k AND a.k < c.k + 2 WHERE a.id < 80",
     ];
@@ -321,18 +368,87 @@ fn grace_hash_join_all_kinds_chained_streaming_and_nlj_match_in_memory() {
             "expected spill for `{q}`, got stats={st:?}"
         );
         assert_clean_resources(&db_spill);
+        assert_clean_resources(&db_ram);
     }
 
-    // Verify lazy `execute_stream` over a chained 3-way spilled Grace Hash Join.
+    let cross_sql = "SELECT a.pad, c.label FROM (SELECT pad FROM a WHERE id < 145) a \
+                     CROSS JOIN (SELECT label FROM c WHERE k < 290) c";
+    let plan = query_plan(&s_spill, cross_sql);
+    assert!(
+        matches!(plan.stages.as_slice(), [stage] if matches!(stage.sink, SinkDesc::NestedLoopJoinBuild { .. }))
+    );
+    assert!(plan.final_stage.ops.iter().any(|op| matches!(
+        op,
+        OpDesc::NestedLoopJoinProbe {
+            kind: JoinKind::Cross,
+            on: None,
+            ..
+        }
+    )));
+    let expected = query_rows(&mut s_ram, cross_sql);
+    let actual = query_rows(&mut s_spill, cross_sql);
+    assert_eq!(actual.len(), 145 * 145);
+    assert_rows_exact_unordered(&actual, &expected, cross_sql);
+    assert!(s_spill.last_exec_stats().bytes_spilled > 0);
+    assert_clean_resources(&db_spill);
+    assert_clean_resources(&db_ram);
+
+    // Keep both probe and build schemas distinct so the live runs identify their join stage.
     let chained_sql = "SELECT a.id, b.id, c.k, b.pad, c.label FROM a INNER JOIN b ON a.k = b.k INNER JOIN c ON b.k = c.k WHERE b.tag <= 3";
+    let plan = query_plan(&s_spill, chained_sql);
+    let builds: Vec<_> = plan
+        .stages
+        .iter()
+        .filter_map(|stage| match &stage.sink {
+            SinkDesc::HashJoinBuild {
+                join_id,
+                right_schema,
+                ..
+            } => Some((*join_id, right_schema)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(builds.len(), 2);
+    let probes: Vec<_> = plan
+        .final_stage
+        .ops
+        .iter()
+        .filter_map(|op| match op {
+            OpDesc::HashJoinProbe {
+                join_id,
+                kind: JoinKind::Inner,
+                ..
+            } => Some(*join_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(probes, builds.iter().map(|(id, _)| *id).collect::<Vec<_>>());
+    assert_ne!(builds[0].1, builds[1].1);
+
     let expected_stream = query_rows(&mut s_ram, chained_sql);
+    let pushed = query_rows(&mut s_spill, chained_sql);
+    assert!(s_spill.last_exec_stats().bytes_spilled > 0);
+    assert_rows_exact_unordered(&pushed, &expected_stream, "chained push");
+    assert_clean_resources(&db_spill);
+    assert_clean_resources(&db_ram);
+
     let mut stream = s_spill.execute_stream(chained_sql).unwrap();
+    let runs = live_runs(&db_spill);
+    for (join_id, schema) in builds {
+        assert!(
+            runs.iter()
+                .any(|run| run.schema() == schema && run.row_count() > 0),
+            "no build run for chained join #{join_id}"
+        );
+    }
+    drop(runs);
+    let build_files = stream.stats().spill_files_created;
     let mut streamed_rows = Vec::new();
     while let Some(res) = stream.next_batch() {
         let eb = res.unwrap();
         eb.append_rows(&mut streamed_rows).unwrap();
     }
-    assert!(stream.stats().bytes_spilled > 0);
+    assert!(stream.stats().spill_files_created > build_files);
     assert_rows_exact_unordered(&streamed_rows, &expected_stream, "chained_stream");
     assert_clean_resources(&db_spill);
     assert!(stream.next_batch().is_none());
@@ -348,6 +464,155 @@ fn grace_hash_join_all_kinds_chained_streaming_and_nlj_match_in_memory() {
     assert_clean_resources(&db_spill);
 }
 
+#[test]
+fn projection_mark_and_mixed_numeric_joins_match_in_memory() {
+    let dir_ram = TestDir::new("mark_ram");
+    let dir_spill = TestDir::new("mark_spill");
+    let db_ram = open_db(dir_ram.path(), RAM_LIMIT, 1);
+    let db_spill = open_db(dir_spill.path(), SPILL_LIMIT, 1);
+    let cols = vec![
+        ColumnDef::new("id", DataType::Int64, false),
+        ColumnDef::new("id32", DataType::Int32, true),
+        ColumnDef::new("id64_float", DataType::Float64, true),
+        ColumnDef::new("tag", DataType::Int32, false),
+        ColumnDef::new("payload", DataType::VarChar, false),
+    ];
+    let padding = "B".repeat(2_048);
+    let rows = 26_000i64;
+    let build_bytes = (rows as usize - 1) * padding.len();
+    assert!(build_bytes > 50 * MIB);
+    for db in [&db_ram, &db_spill] {
+        db.create_table("wide", cols.clone()).unwrap();
+        bulk_insert(
+            db,
+            "wide",
+            (0..rows).map(|id| {
+                vec![
+                    Value::Int64(id),
+                    if id == 1 {
+                        Value::Null
+                    } else {
+                        Value::Int32(id as i32)
+                    },
+                    if id == 1 {
+                        Value::Null
+                    } else {
+                        Value::Float64(id as f64)
+                    },
+                    Value::Int32((id % 3) as i32),
+                    Value::VarChar(format!("{id:04}_{padding}")),
+                ]
+            }),
+        );
+    }
+    let mut ram = SqlSession::new(Arc::clone(&db_ram));
+    let mut spill = SqlSession::new(Arc::clone(&db_spill));
+
+    for (sql, marks) in [
+        (
+            "SELECT a.id, (CASE WHEN a.id = 1 THEN NULL WHEN a.id = 0 THEN a.payload ELSE 'absent' END) \
+                    IN (SELECT CASE WHEN b.id = 1 THEN NULL ELSE b.payload END FROM wide b) \
+             FROM wide a WHERE a.id < 3",
+            [Value::Bool(true), Value::Null, Value::Null],
+        ),
+        (
+            "SELECT a.id, (CASE WHEN a.id = 1 THEN NULL WHEN a.id = 0 THEN a.payload ELSE 'absent' END) \
+                    NOT IN (SELECT b.payload FROM wide b WHERE b.id <> 1) \
+             FROM wide a WHERE a.id < 3",
+            [Value::Bool(false), Value::Null, Value::Bool(true)],
+        ),
+    ] {
+        let plan = query_plan(&spill, sql);
+        assert!(
+            matches!(plan.stages.as_slice(), [stage] if matches!(stage.sink, SinkDesc::NestedLoopJoinBuild { .. }))
+        );
+        assert!(plan.final_stage.ops.iter().any(|op| matches!(
+            op,
+            OpDesc::NestedLoopJoinProbe {
+                kind: JoinKind::Mark { is_in: true },
+                on: Some(_),
+                ..
+            }
+        )));
+        let expected = query_rows(&mut ram, sql);
+        let actual = query_rows(&mut spill, sql);
+        assert_eq!(actual.len(), 3);
+        for (id, mark) in marks.into_iter().enumerate() {
+            assert!(actual.contains(&vec![Value::Int64(id as i64), mark]));
+        }
+        assert_rows_exact_unordered(&actual, &expected, sql);
+        let stats = spill.last_exec_stats();
+        assert!(
+            stats.bytes_spilled >= build_bytes as u64,
+            "{sql}: {stats:?}"
+        );
+        assert!(
+            stats.peak_memory_bytes <= SPILL_LIMIT as u64,
+            "{sql}: {stats:?}"
+        );
+        assert_eq!(ram.last_exec_stats().bytes_spilled, 0, "{sql}");
+        assert_clean_resources(&db_spill);
+        assert_clean_resources(&db_ram);
+    }
+
+    for (sql, left_type, right_type, has_residual) in [
+        (
+            "SELECT a.id, b.payload FROM wide a LEFT JOIN wide b ON a.id32 = b.id WHERE a.id < 8",
+            DataType::Int32,
+            DataType::Int64,
+            false,
+        ),
+        (
+            "SELECT a.id, b.payload FROM wide a LEFT JOIN wide b ON a.id = b.id64_float WHERE a.id < 8",
+            DataType::Int64,
+            DataType::Float64,
+            false,
+        ),
+        (
+            "SELECT a.id, b.payload FROM wide a LEFT JOIN wide b ON a.id32 = b.id \
+               AND CASE WHEN b.tag = 0 THEN NULL ELSE a.id + b.id END >= 0 WHERE a.id < 8",
+            DataType::Int32,
+            DataType::Int64,
+            true,
+        ),
+    ] {
+        let plan = query_plan(&spill, sql);
+        assert!(
+            matches!(plan.stages.as_slice(), [stage] if matches!(
+                &stage.sink, SinkDesc::HashJoinBuild { right_keys, .. }
+                    if matches!(right_keys.as_slice(), [VecExpr::Column { data_type, .. }] if *data_type == right_type)
+            )),
+            "{sql}"
+        );
+        assert!(plan.final_stage.ops.iter().any(|op| matches!(op,
+            OpDesc::HashJoinProbe { kind: JoinKind::Left, left_keys, residual_on, combined_schema, .. }
+                if matches!(left_keys.as_slice(), [VecExpr::Column { data_type, .. }] if *data_type == left_type)
+                    && residual_on.is_some() == has_residual
+                    && (!has_residual || combined_schema.field_with_name("tag").is_ok())
+        )), "{sql}");
+        let expected = query_rows(&mut ram, sql);
+        let actual = query_rows(&mut spill, sql);
+        assert_eq!(actual.len(), 8);
+        assert!(actual.contains(&vec![Value::Int64(1), Value::Null]));
+        if has_residual {
+            assert!(actual.contains(&vec![Value::Int64(0), Value::Null]));
+        }
+        assert_rows_exact_unordered(&actual, &expected, sql);
+        let stats = spill.last_exec_stats();
+        assert!(
+            stats.bytes_spilled >= build_bytes as u64,
+            "{sql}: {stats:?}"
+        );
+        assert!(
+            stats.peak_memory_bytes <= SPILL_LIMIT as u64,
+            "{sql}: {stats:?}"
+        );
+        assert_eq!(ram.last_exec_stats().bytes_spilled, 0, "{sql}");
+        assert_clean_resources(&db_spill);
+        assert_clean_resources(&db_ram);
+    }
+}
+
 /// 3. Extreme 100% single-key skew in Grace Hash Join: exercises non-progress detection and
 ///    chunked skewed build probing across `INNER`, `LEFT`, `SEMI`, `ANTI`, `MARK`, and `SINGLE`.
 #[test]
@@ -355,7 +620,7 @@ fn grace_hash_join_extreme_single_key_skew_succeeds_across_join_kinds() {
     let dir_ram = TestDir::new("skew_ram");
     let dir_spill = TestDir::new("skew_spill");
 
-    let db_ram = open_db(dir_ram.path(), 512 * 1024 * 1024, 1);
+    let db_ram = open_db(dir_ram.path(), RAM_LIMIT, 1);
     let db_spill = open_db(dir_spill.path(), 128 * 1024, 1);
 
     let cols_l = vec![
@@ -373,7 +638,7 @@ fn grace_hash_join_extreme_single_key_skew_succeeds_across_join_kinds() {
         db.create_table("r", cols_r.clone()).unwrap();
     }
 
-    // 100% of build rows have k = 42, totaling ~1.4 MiB (> 5x the 256 KiB limit!).
+    // Every build row has k = 42. The payload alone exceeds the 128 KiB budget.
     let mut rows_r = Vec::new();
     for i in 0..1_200i64 {
         rows_r.push(vec![
@@ -383,7 +648,7 @@ fn grace_hash_join_extreme_single_key_skew_succeeds_across_join_kinds() {
         ]);
     }
     // Give `l` 600 rows with 1 KiB payload too so even if DPccp picks `l` or `r` as build side
-    // for INNER JOIN, both sides exceed the 256 KiB limit and force chunked skew probing!
+    // for INNER JOIN, both sides exceed the 128 KiB limit and force chunked skew probing.
     let mut rows_l = Vec::new();
     for i in 0..600i64 {
         let k = match i % 4 {
@@ -406,6 +671,22 @@ fn grace_hash_join_extreme_single_key_skew_succeeds_across_join_kinds() {
     let mut s_ram = SqlSession::new(Arc::clone(&db_ram));
     let mut s_spill = SqlSession::new(Arc::clone(&db_spill));
 
+    let mark_exists = "SELECT l.id, EXISTS (SELECT 1 FROM r WHERE r.k = l.k \
+                         AND ((r.id + l.id * 0) = 1195 OR r.pad = 'never')) FROM l";
+    let plan = query_plan(&s_spill, mark_exists);
+    assert!(matches!(plan.stages.as_slice(), [stage] if matches!(
+        &stage.sink, SinkDesc::HashJoinBuild { right_schema, .. }
+            if right_schema.field_with_name("pad").is_ok()
+    )));
+    assert!(plan.final_stage.ops.iter().any(|op| matches!(
+        op,
+        OpDesc::HashJoinProbe {
+            kind: JoinKind::Mark { is_in: false },
+            residual_on: Some(_),
+            ..
+        }
+    )));
+
     let queries = [
         // Use cross-table residual `(r.id + l.id * 0)` and reference `r.pad` + `l.lpad` so
         // optimizer pushdown & ColId pruning keep skewed payloads in HashJoinBuildSink!
@@ -415,13 +696,16 @@ fn grace_hash_join_extreme_single_key_skew_succeeds_across_join_kinds() {
         "SELECT l.id FROM l WHERE NOT EXISTS (SELECT 1 FROM r WHERE r.k = l.k AND ((r.id + l.id * 0) = 1195 OR r.pad = 'never'))",
         "SELECT l.id FROM l WHERE l.k IN (SELECT r.k FROM r WHERE r.pad > '')",
         "SELECT l.id, (SELECT r.pad FROM r WHERE r.k = l.k AND (r.id + l.id * 0) = 1195) FROM l WHERE l.id < 60",
+        mark_exists,
     ];
     for q in queries {
         let expected = query_rows(&mut s_ram, q);
         let actual = query_rows(&mut s_spill, q);
         assert_rows_exact_unordered(&actual, &expected, q);
-        assert!(s_spill.last_exec_stats().bytes_spilled > 0);
+        assert!(s_spill.last_exec_stats().bytes_spilled > 0, "{q}");
+        assert_eq!(s_ram.last_exec_stats().bytes_spilled, 0, "{q}");
         assert_clean_resources(&db_spill);
+        assert_clean_resources(&db_ram);
     }
 
     // Single with >1 matching row across different skew chunks must still error.
@@ -505,12 +789,10 @@ fn partitioned_hash_aggregate_distinct_and_except_match_in_memory() {
         "SELECT grp, COUNT(*), COUNT(v_i64), SUM(v_i64), SUM(v_u64), SUM(v_f64), AVG(v_i64), MIN(tag), MAX(tag) FROM events GROUP BY grp",
         // Grouped DISTINCT aggregates
         "SELECT grp, COUNT(DISTINCT tag), SUM(DISTINCT tag), AVG(DISTINCT tag) FROM events GROUP BY grp",
-        // Ungrouped COUNT(DISTINCT grp) spilling single huge HashSet
+        // Ungrouped wide and numeric DISTINCT state.
         "SELECT COUNT(DISTINCT grp) FROM events",
-        // SELECT DISTINCT
+        "SELECT COUNT(DISTINCT v_u64), SUM(DISTINCT v_u64), AVG(DISTINCT v_u64) FROM events",
         "SELECT DISTINCT grp FROM events",
-        // Z-set EXCEPT (with weights +1 and -1 cancelling across radix partitions)
-        "SELECT grp FROM events EXCEPT SELECT grp FROM sub_events",
     ];
     for q in queries {
         let expected = query_rows(&mut s_ram, q);
@@ -523,6 +805,171 @@ fn partitioned_hash_aggregate_distinct_and_except_match_in_memory() {
         );
         assert_clean_resources(&db_spill);
     }
+
+    // EXCEPT combines distinct left rows with negated distinct right rows before consolidation.
+    let except = "SELECT grp FROM events EXCEPT SELECT grp FROM sub_events";
+    let plan = query_plan(&s_spill, except);
+    let SourceDesc::Spool { spool_id, .. } = plan.final_stage.source else {
+        panic!("expected EXCEPT to read its final distinct spool");
+    };
+    assert!(plan.stages.iter().any(|stage| matches!(
+        &stage.sink, SinkDesc::Distinct { spool_id: id, .. } if *id == spool_id
+    ) && matches!(
+        &stage.stage.source, SourceDesc::Concat { branches }
+            if branches.iter().any(|branch| branch.ops.iter().any(|op| matches!(op, OpDesc::Negate)))
+    )));
+    let expected = query_rows(&mut s_ram, except);
+    assert_eq!(expected.len(), 2_000);
+    let mut stream = s_spill.execute_stream(except).unwrap();
+    let runs = live_runs(&db_spill);
+    assert_eq!(
+        runs.iter().map(|run| run.row_count()).sum::<u64>(),
+        2_000,
+        "the final weighted DISTINCT must spill its survivors"
+    );
+    drop(runs);
+    let mut actual = Vec::new();
+    while let Some(batch) = stream.next_batch() {
+        batch.unwrap().append_rows(&mut actual).unwrap();
+    }
+    assert_rows_exact_unordered(&actual, &expected, except);
+    assert_clean_resources(&db_spill);
+    assert_clean_resources(&db_ram);
+}
+
+#[test]
+fn hundred_thousand_wide_groups_spill_all_aggregate_families_exactly() {
+    let dir_ram = TestDir::new("wide_groups_ram");
+    let dir_spill = TestDir::new("wide_groups_spill");
+    // Keep the 100K-row reference in one output batch to avoid charging shared Arrow
+    // allocations once per slice. The low-memory run retains its 512-row target.
+    let db_ram = open_db_with_batch_size(dir_ram.path(), RAM_LIMIT, 1, 131_072);
+    let db_spill = open_db(dir_spill.path(), SPILL_LIMIT, 1);
+    let columns = vec![
+        ColumnDef::new("grp", DataType::VarChar, false),
+        ColumnDef::new("si", DataType::Int64, true),
+        ColumnDef::new("ui", DataType::UInt64, true),
+        ColumnDef::new("fp", DataType::Float64, true),
+        ColumnDef::new("small", DataType::Int32, true),
+        ColumnDef::new("single_precision", DataType::Float32, true),
+        ColumnDef::new("flag", DataType::Bool, true),
+        ColumnDef::new("event_time", DataType::Timestamp, true),
+        ColumnDef::new("label", DataType::VarChar, true),
+        ColumnDef::new("raw", DataType::VarBytes, true),
+    ];
+    let groups = 100_000i64;
+    let padding = "G".repeat(530);
+    let group_bytes = groups as usize * padding.len();
+    assert!(group_bytes > 50 * MIB);
+    let group_zero = Value::VarChar(format!("000000_{padding}"));
+    let big = i64::MAX - 16;
+    let remaining_measures = |value: i32| {
+        [
+            Value::Int32(value),
+            Value::Float32(value as f32 / 8.0),
+            Value::Bool(value % 2 != 0),
+            Value::Timestamp(i64::from(value)),
+            Value::VarChar(value.to_string()),
+            Value::VarBytes(value.to_be_bytes().into()),
+        ]
+    };
+    for db in [&db_ram, &db_spill] {
+        let tid = db.create_table("wide_groups", columns.clone()).unwrap();
+        let mut txn = db.begin_txn();
+        for group in 0..groups {
+            let measures = match group {
+                0 => [
+                    Value::Int64(big),
+                    Value::UInt64(u64::MAX - 10),
+                    Value::Float64(1.5),
+                ],
+                _ if group % 17 == 0 => [Value::Null, Value::Null, Value::Null],
+                _ => [
+                    Value::Int64(-group),
+                    Value::UInt64(group as u64),
+                    Value::Float64(group as f64 / 4.0),
+                ],
+            };
+            let [si, ui, fp] = measures;
+            let mut row = vec![Value::VarChar(format!("{group:06}_{padding}")), si, ui, fp];
+            if group != 0 && group % 17 == 0 {
+                row.extend([const { Value::Null }; 6]);
+            } else {
+                row.extend(remaining_measures(group as i32));
+            }
+            txn.insert(tid, row).unwrap();
+        }
+        // The second positive contribution crosses i64::MAX before the negatives cancel it.
+        for (si, value) in [(big, 3), (-big, -2), (-big + 7, 1)] {
+            let mut row = vec![
+                group_zero.clone(),
+                Value::Int64(si),
+                Value::UInt64(1),
+                Value::Float64(-0.25),
+            ];
+            row.extend(remaining_measures(value));
+            txn.insert(tid, row).unwrap();
+        }
+        txn.commit().unwrap();
+    }
+
+    // Each projection retains the same wide groups while leaving room for its reference output.
+    let numeric = "SELECT grp, COUNT(*), COUNT(si), SUM(si), SUM(ui), SUM(fp), \
+                          AVG(si), AVG(ui), AVG(fp), MIN(si), MAX(si), MIN(ui), MAX(ui), MIN(fp), MAX(fp) \
+                   FROM wide_groups GROUP BY grp";
+    let remaining = "SELECT grp, AVG(small), AVG(single_precision), MIN(small), MAX(small), \
+                             MIN(single_precision), MAX(single_precision), MIN(flag), MAX(flag), \
+                             MIN(event_time), MAX(event_time), MIN(label), MAX(label), MIN(raw), MAX(raw) \
+                      FROM wide_groups GROUP BY grp";
+    let mut ram = SqlSession::new(Arc::clone(&db_ram));
+    let mut spill = SqlSession::new(Arc::clone(&db_spill));
+    for sql in [numeric, remaining] {
+        let plan = query_plan(&spill, sql);
+        assert!(
+            matches!(plan.stages.as_slice(), [stage] if matches!(
+                &stage.sink, SinkDesc::HashAggregate { group_types, aggs, .. }
+                    if group_types == &[DataType::VarChar] && aggs.len() == 14
+            )),
+            "{sql}"
+        );
+        let mut expected = query_rows(&mut ram, sql);
+        assert_eq!(expected.len(), groups as usize);
+        assert_eq!(ram.last_exec_stats().bytes_spilled, 0, "{sql}");
+        assert_clean_resources(&db_ram);
+        let mut actual = query_rows(&mut spill, sql);
+        let stats = spill.last_exec_stats();
+        assert!(
+            stats.bytes_spilled >= group_bytes as u64,
+            "{sql}: {stats:?}"
+        );
+        assert!(
+            stats.peak_memory_bytes <= SPILL_LIMIT as u64,
+            "{sql}: {stats:?}"
+        );
+        for rows in [&mut actual, &mut expected] {
+            rows.sort_unstable_by(|a, b| {
+                let (Value::VarChar(a), Value::VarChar(b)) = (&a[0], &b[0]) else {
+                    panic!("expected string group");
+                };
+                a.cmp(b)
+            });
+        }
+        if sql == numeric {
+            assert_eq!(
+                &actual[0][..6],
+                &[
+                    group_zero.clone(),
+                    Value::Int64(4),
+                    Value::Int64(4),
+                    Value::Int64(7),
+                    Value::UInt64(u64::MAX - 7),
+                    Value::Float64(0.75),
+                ]
+            );
+        }
+        assert_rows_exact_ordered(&actual, &expected, sql);
+        assert_clean_resources(&db_spill);
+    }
 }
 
 /// 5. External `Window` (multi-partition + oversized single-partition streaming/2-pass) and
@@ -531,9 +978,11 @@ fn partitioned_hash_aggregate_distinct_and_except_match_in_memory() {
 fn external_window_and_spilled_multi_consumer_cte_match_in_memory() {
     let dir_ram = TestDir::new("win_ram");
     let dir_spill = TestDir::new("win_spill");
+    let dir_frames = TestDir::new("win_frames");
 
-    let db_ram = open_db(dir_ram.path(), 512 * 1024 * 1024, 2);
+    let db_ram = open_db(dir_ram.path(), RAM_LIMIT, 2);
     let db_spill = open_db(dir_spill.path(), 256 * 1024, 2);
+    let db_frames = open_db(dir_frames.path(), SPILL_LIMIT, 2);
 
     let cols = vec![
         ColumnDef::new("id", DataType::Int64, false),
@@ -542,11 +991,11 @@ fn external_window_and_spilled_multi_consumer_cte_match_in_memory() {
         ColumnDef::new("val", DataType::Int64, false),
         ColumnDef::new("pad", DataType::VarChar, false),
     ];
-    for db in [&db_ram, &db_spill] {
+    for db in [&db_ram, &db_spill, &db_frames] {
         db.create_table("metrics", cols.clone()).unwrap();
     }
 
-    // ~3.5 MiB of rows across 40 partitions (and 1 giant unpartitioned window exceeding 512 KiB!).
+    // A wide input across 40 partitions and ties within each ordered partition.
     let mut rows = Vec::new();
     for i in 0..4_000i64 {
         rows.push(vec![
@@ -557,15 +1006,15 @@ fn external_window_and_spilled_multi_consumer_cte_match_in_memory() {
             Value::VarChar(format!("m{i:04}_{}", "W".repeat(800))),
         ]);
     }
-    for db in [&db_ram, &db_spill] {
+    for db in [&db_ram, &db_spill, &db_frames] {
         bulk_insert(db, "metrics", rows.clone());
     }
 
     let mut s_ram = SqlSession::new(Arc::clone(&db_ram));
     let mut s_spill = SqlSession::new(Arc::clone(&db_spill));
+    let mut s_frames = SqlSession::new(Arc::clone(&db_frames));
 
-    let queries = [
-        // Multi-partition window (deterministic ROWS with tie-breaker `id` + RANGE/RANK/DENSE_RANK with ties)
+    let tight_queries = [
         "SELECT id, ROW_NUMBER() OVER (PARTITION BY part ORDER BY ord, id), \
                 RANK() OVER (PARTITION BY part ORDER BY ord), \
                 DENSE_RANK() OVER (PARTITION BY part ORDER BY ord), \
@@ -574,7 +1023,6 @@ fn external_window_and_spilled_multi_consumer_cte_match_in_memory() {
                 SUM(val) OVER (PARTITION BY part ORDER BY ord, id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), \
                 SUM(val) OVER (PARTITION BY part ORDER BY ord RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) \
          FROM metrics",
-        // Unpartitioned oversized single partition (exercises 2-pass + streaming fallback!)
         "SELECT id, ROW_NUMBER() OVER (ORDER BY ord, id), \
                 RANK() OVER (ORDER BY ord), \
                 DENSE_RANK() OVER (ORDER BY ord), \
@@ -583,20 +1031,96 @@ fn external_window_and_spilled_multi_consumer_cte_match_in_memory() {
                 SUM(val) OVER (ORDER BY ord RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), \
                 SUM(val) OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) \
          FROM metrics",
-        // Multi-consumer spilled CTE (`ref_count > 1`)
-        "WITH big AS (SELECT id, part, pad FROM metrics WHERE part < 20) \
-         SELECT a.id, b.id, a.pad FROM big a INNER JOIN big b ON a.id = b.id AND a.part = b.part",
     ];
-    for q in queries {
+    let wide_frames = "SELECT id, pad, ROW_NUMBER() OVER (PARTITION BY part ORDER BY ord, id), \
+                RANK() OVER (PARTITION BY part ORDER BY ord), \
+                DENSE_RANK() OVER (PARTITION BY part ORDER BY ord), \
+                LAG(val, 2, -999) OVER (PARTITION BY part ORDER BY ord, id), \
+                LEAD(val, 1, 999) OVER (PARTITION BY part ORDER BY ord, id), \
+                FIRST_VALUE(val) OVER (PARTITION BY part ORDER BY ord, id ROWS BETWEEN 2 PRECEDING AND 1 FOLLOWING), \
+                LAST_VALUE(val) OVER (PARTITION BY part ORDER BY ord, id ROWS BETWEEN 2 PRECEDING AND 1 FOLLOWING), \
+                SUM(val) OVER (PARTITION BY part ORDER BY ord, id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), \
+                AVG(val) OVER (PARTITION BY part ORDER BY ord, id ROWS BETWEEN 2 PRECEDING AND CURRENT ROW), \
+                MIN(val) OVER (PARTITION BY part ORDER BY ord, id ROWS BETWEEN 2 PRECEDING AND CURRENT ROW), \
+                MAX(val) OVER (PARTITION BY part ORDER BY ord, id ROWS BETWEEN 2 PRECEDING AND CURRENT ROW), \
+                SUM(val) OVER (PARTITION BY part ORDER BY ord RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), \
+                AVG(val) OVER (PARTITION BY part ORDER BY ord RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), \
+                MIN(val) OVER (PARTITION BY part ORDER BY ord RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), \
+                MAX(val) OVER (PARTITION BY part ORDER BY ord RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) \
+         FROM metrics";
+    for q in [tight_queries[0], tight_queries[1], wide_frames] {
+        let session = if q == wide_frames {
+            &mut s_frames
+        } else {
+            &mut s_spill
+        };
+        let plan = query_plan(session, q);
+        assert!(
+            plan.stages.iter().any(|stage| matches!(
+                &stage.sink, SinkDesc::Window { input_schema, partition_by, .. }
+                    if partition_by.len() == usize::from(q != tight_queries[1])
+                        && (q != wide_frames || input_schema.field_with_name("pad").is_ok())
+            )),
+            "{q}"
+        );
         let expected = query_rows(&mut s_ram, q);
-        let actual = query_rows(&mut s_spill, q);
+        let actual = query_rows(session, q);
         assert_rows_exact_unordered(&actual, &expected, q);
         assert!(
-            s_spill.last_exec_stats().bytes_spilled > 0,
+            session.last_exec_stats().bytes_spilled > 0,
             "expected spill for `{q}`"
         );
-        assert_clean_resources(&db_spill);
+        assert_eq!(s_ram.last_exec_stats().bytes_spilled, 0, "{q}");
+        assert_clean_resources(session.db());
+        assert_clean_resources(&db_ram);
     }
+
+    let cte = "WITH big AS (SELECT id, part, pad FROM metrics WHERE part < 20) \
+               SELECT a.id, b.match_id, a.pad FROM big a \
+               LEFT JOIN (SELECT id AS match_id, part FROM big) b ON a.id = b.match_id AND a.part = b.part";
+    let plan = query_plan(&s_spill, cte);
+    let spool_id = plan
+        .stages
+        .iter()
+        .find_map(|stage| match stage.sink {
+            SinkDesc::CteSpool { spool_id } => Some(spool_id),
+            _ => None,
+        })
+        .expect("a shared CTE must have its own producer");
+    let reads_cte = |source: &SourceDesc| matches!(source, SourceDesc::Spool { spool_id: id, .. } if *id == spool_id);
+    assert!(reads_cte(&plan.final_stage.source));
+    assert!(
+        plan.stages
+            .iter()
+            .any(|stage| reads_cte(&stage.stage.source)
+                && matches!(
+                    &stage.sink, SinkDesc::HashJoinBuild { right_schema, .. }
+                        if right_schema.field_with_name("pad").is_err()
+                ))
+    );
+
+    let expected = query_rows(&mut s_ram, cte);
+    assert_eq!(expected.len(), 2_000);
+    assert_eq!(s_ram.last_exec_stats().bytes_spilled, 0);
+    assert_clean_resources(&db_ram);
+    let mut stream = s_spill.execute_stream(cte).unwrap();
+    let runs = live_runs(&db_spill);
+    let cte_rows: u64 = runs
+        .iter()
+        .filter(|run| !run.is_sorted() && run.schema().field_with_name("pad").is_ok())
+        .map(|run| run.row_count())
+        .sum();
+    assert_eq!(
+        cte_rows, 2_000,
+        "the CTE producer must spill its projected payload"
+    );
+    drop(runs);
+    let mut actual = Vec::new();
+    while let Some(batch) = stream.next_batch() {
+        batch.unwrap().append_rows(&mut actual).unwrap();
+    }
+    assert_rows_exact_unordered(&actual, &expected, cte);
+    assert_clean_resources(&db_spill);
 }
 
 #[test]
@@ -615,9 +1139,7 @@ fn limited_left_subquery_drains_the_spilled_join_probe_in_push_and_pull() {
     bulk_insert(
         &db,
         "items",
-        (0..2_048)
-            .map(|id| vec![Value::Int64(id), Value::VarChar(payload.clone())])
-            .collect(),
+        (0..2_048).map(|id| vec![Value::Int64(id), Value::VarChar(payload.clone())]),
     );
 
     let sql = "SELECT a.id, b.payload \
@@ -666,9 +1188,7 @@ fn spill_query_id_is_stable_across_stream_build_and_probe() {
     bulk_insert(
         &db,
         "items",
-        (0..row_count)
-            .map(|id| vec![Value::Int64(id), Value::VarChar(payload.clone())])
-            .collect(),
+        (0..row_count).map(|id| vec![Value::Int64(id), Value::VarChar(payload.clone())]),
     );
 
     let active_runs = || -> BTreeSet<String> {
@@ -715,100 +1235,170 @@ fn spill_query_id_is_stable_across_stream_build_and_probe() {
     }
 }
 
-/// 6. 50+ MiB under `memory_limit_bytes = 2 MiB` stress test verifying bounded RAM and clean spill.
+/// Reuses one wide table for the sort, TopK, single-partition window, and join differentials.
 #[test]
-fn fifty_mib_dataset_under_two_mib_memory_limit_sort_agg_and_join() {
-    let dir = TestDir::new("stress_50mb");
-    let db = open_db(dir.path(), 2 * 1024 * 1024, 2);
+fn fifty_mib_dataset_under_two_mib_memory_limit_sort_window_and_join() {
+    let dir_ram = TestDir::new("wide_ram");
+    let dir_spill = TestDir::new("wide_spill");
+    // One reference output batch avoids charging the full shared StringView
+    // allocation for each output chunk. The spill run still reads in 512-row batches.
+    let db_ram = open_db_with_batch_size(dir_ram.path(), RAM_LIMIT, 2, 65_536);
+    let db_spill = open_db(dir_spill.path(), SPILL_LIMIT, 2);
+    let cols = vec![
+        ColumnDef::new("id", DataType::Int64, false),
+        ColumnDef::new("grp", DataType::Int64, false),
+        ColumnDef::new("f32_key", DataType::Float32, true),
+        ColumnDef::new("f64_key", DataType::Float64, true),
+        ColumnDef::new("payload", DataType::VarChar, false),
+    ];
 
-    db.create_table(
-        "big",
-        vec![
-            ColumnDef::new("id", DataType::Int64, false),
-            ColumnDef::new("grp", DataType::Int64, false),
-            ColumnDef::new("payload", DataType::VarChar, false),
-        ],
-    )
-    .unwrap();
-
-    // 18,000 rows * ~3 KiB = ~54 MiB total payload (> 25x the 2 MiB memory limit!).
-    let n = 18_000i64;
-    let chunk_pad = "Z".repeat(3_000);
-    let mut txn = db.begin_txn();
-    let tid = db.table_id("big").unwrap();
-    for i in 0..n {
-        let k = (i * 4999) % n;
-        txn.insert(
-            tid,
-            vec![
-                Value::Int64(k),
-                Value::Int64(k % 500),
-                Value::VarChar(format!("{k:06}_{chunk_pad}")),
-            ],
-        )
-        .unwrap();
-    }
-    txn.commit().unwrap();
-
-    let mut session = SqlSession::new(Arc::clone(&db));
-
-    // A. External sort of ~54 MiB streamed lazily via `execute_stream` under 2 MiB budget.
-    let mut stream = session
-        .execute_stream("SELECT id, grp, payload FROM big ORDER BY id ASC")
-        .unwrap();
-    let mut count = 0i64;
-    let mut prev_id = -1i64;
-    while let Some(res) = stream.next_batch() {
-        let eb = res.unwrap();
-        let ids = eb
-            .batch
-            .column(0)
-            .as_any()
-            .downcast_ref::<arrow_array::Int64Array>()
+    let n = 52_000i64;
+    let padding = "Z".repeat(1_040);
+    let payload_bytes = n as usize * padding.len();
+    assert!(payload_bytes > 50 * MIB);
+    for db in [&db_ram, &db_spill] {
+        let tid = db.create_table("big", cols.clone()).unwrap();
+        let mut txn = db.begin_txn();
+        for i in 0..n {
+            let id = (i * 4999) % n;
+            let (f32_key, f64_key) = match id % 7 {
+                0 => (Value::Null, Value::Null),
+                1 => (Value::Float32(-0.0), Value::Float64(-0.0)),
+                2 => (Value::Float32(0.0), Value::Float64(0.0)),
+                3 | 4 => (
+                    Value::Float32(f32::from_bits(0x7fc0_0000 + (id % 7) as u32)),
+                    Value::Float64(f64::from_bits(0x7ff8_0000_0000_0000 + (id % 7) as u64)),
+                ),
+                _ => (Value::Float32(id as f32), Value::Float64(-(id as f64))),
+            };
+            txn.insert(
+                tid,
+                vec![
+                    Value::Int64(id),
+                    Value::Int64(id % 500),
+                    f32_key,
+                    f64_key,
+                    Value::VarChar(format!("{id:06}_{padding}")),
+                ],
+            )
             .unwrap();
-        for &id in ids.values() {
-            assert_eq!(id, prev_id + 1, "external sort order mismatch");
-            prev_id = id;
-            count += 1;
         }
+        txn.commit().unwrap();
     }
-    let st = stream.stats();
-    drop(stream);
-    assert_eq!(count, n);
-    assert!(
-        st.bytes_spilled >= 40 * 1024 * 1024,
-        "expected >= 40 MiB spilled for ~54 MiB sort, got {}",
-        st.bytes_spilled
-    );
-    assert!(
-        st.peak_memory_bytes <= 2 * 1024 * 1024,
-        "peak tracked memory {} exceeded 2 MiB limit",
-        st.peak_memory_bytes
-    );
-    assert_clean_resources(&db);
+    let mut ram = SqlSession::new(Arc::clone(&db_ram));
+    let mut spill = SqlSession::new(Arc::clone(&db_spill));
 
-    // B. Partitioned HashAggregate over ~54 MiB under 2 MiB budget.
-    let agg_rows = query_rows(
-        &mut session,
-        "SELECT grp, COUNT(*), MIN(id), MAX(id) FROM big GROUP BY grp",
-    );
-    assert_eq!(agg_rows.len(), 500);
-    assert_clean_resources(&db);
+    let sort_sql = "SELECT id, grp, f32_key, f64_key, payload FROM big \
+                    ORDER BY grp DESC, f32_key ASC NULLS FIRST, f64_key DESC NULLS LAST, id";
+    let topk_sql = "SELECT id, grp, f32_key, f64_key, payload FROM big \
+                    ORDER BY f64_key DESC NULLS FIRST, f32_key ASC NULLS LAST, id \
+                    LIMIT 50000 OFFSET 1000";
+    for (sql, row_count) in [(sort_sql, n as usize), (topk_sql, 50_000)] {
+        let plan = query_plan(&spill, sql);
+        assert!(
+            matches!(plan.stages.as_slice(), [stage] if match &stage.sink {
+                SinkDesc::Sort { order_by, .. } => sql == sort_sql && order_by.len() == 4,
+                SinkDesc::TopK { order_by, limit, offset: Some(offset), .. } => {
+                    sql == topk_sql && order_by.len() == 3
+                        && limit.to_string() == "50000" && offset.to_string() == "1000"
+                }
+                _ => false,
+            })
+        );
 
-    // C. Grace Hash Join on ~54 MiB self-join (1-to-1 on id) streamed under 2 MiB budget.
-    let mut join_stream = session
-        .execute_stream("SELECT a.id, b.grp FROM big a INNER JOIN big b ON a.id = b.id")
-        .unwrap();
-    let mut joined_count = 0i64;
-    while let Some(res) = join_stream.next_batch() {
-        joined_count += res.unwrap().num_rows() as i64;
+        let expected = query_rows(&mut ram, sql);
+        assert_eq!(expected.len(), row_count, "{sql}");
+        assert_eq!(ram.last_exec_stats().bytes_spilled, 0, "{sql}");
+        assert_clean_resources(&db_ram);
+
+        let mut stream = spill.execute_stream(sql).unwrap();
+        let stats = stream.stats();
+        assert!(
+            stats.bytes_spilled >= payload_bytes as u64,
+            "{sql}: {stats:?}"
+        );
+        assert!(
+            stats.peak_memory_bytes <= SPILL_LIMIT as u64,
+            "{sql}: {stats:?}"
+        );
+        let reduced = live_runs(&db_spill);
+        assert!(!reduced.is_empty() && reduced.iter().all(|run| run.is_sorted()));
+        // Any initial sorted run retired before the first pull was consumed by fan-in reduction.
+        assert!(
+            stats.spill_files_created > reduced.len() as u64,
+            "{sql}: {stats:?}"
+        );
+        drop(reduced);
+        let mut offset = 0;
+        while let Some(batch) = stream.next_batch() {
+            let mut rows = Vec::new();
+            batch.unwrap().append_rows(&mut rows).unwrap();
+            let end = offset + rows.len();
+            assert_rows_exact_ordered(&rows, &expected[offset..end], sql);
+            offset = end;
+        }
+        assert_eq!(offset, expected.len());
+        assert_clean_resources(&db_spill);
     }
-    let jst = join_stream.stats();
-    drop(join_stream);
-    assert_eq!(joined_count, n);
-    assert!(jst.bytes_spilled > 0);
-    assert!(jst.peak_memory_bytes <= 2 * 1024 * 1024);
-    assert_clean_resources(&db);
+
+    let window_sql = "SELECT id, payload, ROW_NUMBER() OVER (ORDER BY id), \
+                             LAG(grp, 2, -1) OVER (ORDER BY id), \
+                             LEAD(grp, 1, -1) OVER (ORDER BY id), \
+                             SUM(grp) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) \
+                      FROM big";
+    let plan = query_plan(&spill, window_sql);
+    assert!(matches!(plan.stages.as_slice(), [stage] if matches!(
+        &stage.sink, SinkDesc::Window { input_schema, partition_by, order_by, funcs, .. }
+            if input_schema.field_with_name("payload").is_ok()
+                && partition_by.is_empty() && order_by.len() == 1 && funcs.len() == 4
+    )));
+    let mut expected = query_rows(&mut ram, window_sql);
+    assert_eq!(expected.len(), n as usize);
+    assert_eq!(ram.last_exec_stats().bytes_spilled, 0, "{window_sql}");
+    assert_clean_resources(&db_ram);
+    let mut actual = query_rows(&mut spill, window_sql);
+    let stats = spill.last_exec_stats();
+    assert!(
+        stats.bytes_spilled >= payload_bytes as u64,
+        "{window_sql}: {stats:?}"
+    );
+    assert!(
+        stats.peak_memory_bytes <= SPILL_LIMIT as u64,
+        "{window_sql}: {stats:?}"
+    );
+    for rows in [&mut actual, &mut expected] {
+        rows.sort_unstable_by_key(|row| match row[0] {
+            Value::Int64(id) => id,
+            ref value => panic!("expected numeric id, got {value:?}"),
+        });
+    }
+    assert_rows_exact_ordered(&actual, &expected, window_sql);
+    drop((actual, expected));
+    assert_clean_resources(&db_spill);
+
+    let join_sql = "SELECT a.id, b.id, a.payload = b.payload \
+                    FROM big a LEFT JOIN big b ON a.id = b.id";
+    let plan = query_plan(&spill, join_sql);
+    assert!(matches!(plan.stages.as_slice(), [stage] if matches!(
+        &stage.sink, SinkDesc::HashJoinBuild { right_schema, .. }
+            if right_schema.field_with_name("payload").is_ok()
+    )));
+    let expected = query_rows(&mut ram, join_sql);
+    assert_eq!(expected.len(), n as usize);
+    assert_eq!(ram.last_exec_stats().bytes_spilled, 0, "{join_sql}");
+    assert_clean_resources(&db_ram);
+    let actual = query_rows(&mut spill, join_sql);
+    assert_rows_exact_unordered(&actual, &expected, join_sql);
+    let stats = spill.last_exec_stats();
+    assert!(
+        stats.bytes_spilled >= payload_bytes as u64,
+        "{join_sql}: {stats:?}"
+    );
+    assert!(
+        stats.peak_memory_bytes <= SPILL_LIMIT as u64,
+        "{join_sql}: {stats:?}"
+    );
+    assert_clean_resources(&db_spill);
 }
 
 /// 7. Resource hygiene: early drop of `SqlBatchStream`, cancellation mid-spill, crash-orphan
@@ -831,13 +1421,12 @@ fn spill_hygiene_early_drop_cancellation_orphan_sweep_and_memory_limit_error() {
         .collect();
     bulk_insert(&db, "t", rows);
 
-    let session = SqlSession::new(Arc::clone(&db));
+    let mut session = SqlSession::new(Arc::clone(&db));
+    let sql = "SELECT id, pad FROM t ORDER BY id ASC";
 
     // A. Open spilled sort stream, pull 1 batch, drop early -> zero leaked files or bytes!
     {
-        let mut stream = session
-            .execute_stream("SELECT id, pad FROM t ORDER BY id ASC")
-            .unwrap();
+        let mut stream = session.execute_stream(sql).unwrap();
         let first = stream.next_batch().unwrap().unwrap();
         assert!(first.num_rows() > 0);
         assert!(stream.stats().spill_files_created > 0);
@@ -845,17 +1434,59 @@ fn spill_hygiene_early_drop_cancellation_orphan_sweep_and_memory_limit_error() {
     }
     assert_clean_resources(&db);
 
-    // B. Pre-cancelled token aborts cleanly with Error::Cancelled and zero leaks.
     let cancel = CancelToken::new();
     cancel.cancel();
     let err = session
-        .execute_stream_params_with_token("SELECT id, pad FROM t ORDER BY id", &[], cancel)
+        .execute_stream_params_with_token(sql, &[], cancel)
         .err()
-        .expect("expected Cancelled error");
+        .expect("expected pre-cancelled query to return an error");
     assert!(matches!(err, Error::Cancelled));
     assert_clean_resources(&db);
 
-    // C. Plant fake orphaned `q_999_0.run` + unrelated `keep.txt` in `tmp_spill/`, reopen DB.
+    // Cancel with an active spill reader and more results to pull.
+    let mut stream = session.execute_stream(sql).unwrap();
+    let first = stream.next_batch().unwrap().unwrap();
+    assert!((1..1_200).contains(&first.num_rows()));
+    assert!(stream.stats().bytes_spilled > 0);
+    assert!(db.spill_manager().active_file_count() > 0);
+    drop(first);
+    stream.cancel_token().cancel();
+    assert!(stream.next_batch().is_none());
+    assert_clean_resources(&db);
+    drop(stream);
+
+    let early_limit = "SELECT a.id, b.pad FROM t a LEFT JOIN t b ON a.id = b.id LIMIT 10";
+    let rows = query_rows(&mut session, early_limit);
+    assert_eq!(rows.len(), 10);
+    assert!(session.last_exec_stats().bytes_spilled > 0);
+    assert_clean_resources(&db);
+
+    let mut stream = session.execute_stream(early_limit).unwrap();
+    assert!(stream.stats().bytes_spilled > 0);
+    let mut rows = Vec::new();
+    while let Some(batch) = stream.next_batch() {
+        batch.unwrap().append_rows(&mut rows).unwrap();
+    }
+    assert_eq!(rows.len(), 10);
+    assert_clean_resources(&db);
+    drop(stream);
+
+    let runtime_error = "SELECT b.pad, 1 / (a.id - b.id) FROM t a LEFT JOIN t b ON a.id = b.id";
+    let files_before = db.spill_manager().total_files_created();
+    let err = session.execute(runtime_error).unwrap_err();
+    assert!(matches!(err, Error::SqlExec(ref msg) if msg.contains("division by zero")));
+    assert!(db.spill_manager().total_files_created() > files_before);
+    assert_clean_resources(&db);
+
+    let mut stream = session.execute_stream(runtime_error).unwrap();
+    assert!(stream.stats().bytes_spilled > 0);
+    let err = stream.next_batch().unwrap().unwrap_err();
+    assert!(matches!(err, Error::SqlExec(ref msg) if msg.contains("division by zero")));
+    assert!(stream.next_batch().is_none());
+    assert_clean_resources(&db);
+    drop(stream);
+
+    // Plant an orphaned run next to an unrelated file before reopening the database.
     let spill_dir = db.spill_manager().dir().to_path_buf();
     std::fs::create_dir_all(&spill_dir).unwrap();
     let orphan = spill_dir.join("q_999_0.run");
@@ -876,22 +1507,15 @@ fn spill_hygiene_early_drop_cancellation_orphan_sweep_and_memory_limit_error() {
     );
     assert_clean_resources(&reopened);
 
-    // D. Tiny indivisible memory limit (64 bytes) cleanly returns `MemoryLimitExceeded` on
-    //    non-spillable allocation without leaking bytes or panicking.
-    let mem = reopened.memory_manager();
-    let tiny_mgr = Arc::new(fdb::MemoryManager::new(64, 0.75));
-    let mut r = tiny_mgr.reserve("oversized", None);
-    let err = r.try_grow(128).unwrap_err();
-    assert!(matches!(
-        err,
-        Error::MemoryLimitExceeded {
-            requested: 128,
-            limit: 64
-        }
-    ));
-    drop(r);
-    assert_eq!(tiny_mgr.used_bytes(), 0);
-    assert_eq!(mem.used_bytes(), 0);
+    drop(reopened);
+    let tiny = open_db(dir.path(), 64, 1);
+    let mut session = SqlSession::new(Arc::clone(&tiny));
+    let err = session.execute(sql).unwrap_err();
+    assert!(
+        matches!(err, Error::MemoryLimitExceeded { limit: 64, .. }),
+        "{err:?}"
+    );
+    assert_clean_resources(&tiny);
 }
 
 #[test]

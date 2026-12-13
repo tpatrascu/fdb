@@ -392,8 +392,8 @@ mod tests {
     use std::sync::{Arc, Barrier};
     use std::thread;
 
-    use arrow_array::builder::StringViewBuilder;
-    use arrow_array::{Int64Array, RecordBatch};
+    use arrow_array::builder::{BinaryViewBuilder, StringViewBuilder};
+    use arrow_array::{Int64Array, RecordBatch, RecordBatchOptions};
     use arrow_schema::{DataType as ArrowDataType, Field, Schema};
 
     use super::*;
@@ -457,23 +457,53 @@ mod tests {
 
     #[test]
     fn concurrent_queries_have_isolated_query_peaks_under_shared_limit() {
-        let mgr = Arc::new(MemoryManager::new(10_000, 0.8));
-        let q1 = Arc::new(QueryMemoryAccount::new());
-        let q2 = Arc::new(QueryMemoryAccount::new());
+        let mgr = Arc::new(MemoryManager::new(1000, 0.8));
+        let queries = [
+            Arc::new(QueryMemoryAccount::new()),
+            Arc::new(QueryMemoryAccount::new()),
+        ];
+        let attempt = Barrier::new(2);
+        let shrink = Barrier::new(2);
+        let outcomes = thread::scope(|scope| {
+            let workers = queries.each_ref().map(|query| {
+                let mut reservation = mgr.reserve("query", Some(Arc::clone(query)));
+                let attempt = &attempt;
+                let shrink = &shrink;
+                scope.spawn(move || {
+                    let initial = reservation.try_grow(400);
+                    attempt.wait();
+                    let extra = reservation.try_grow(200);
+                    let admitted = reservation.reserved();
+                    shrink.wait();
+                    reservation.shrink(100);
+                    (initial, extra, admitted, reservation.reserved())
+                })
+            });
+            workers.map(|worker| worker.join().unwrap())
+        });
 
-        let mut r1 = mgr.reserve("q1", Some(Arc::clone(&q1)));
-        let mut r2 = mgr.reserve("q2", Some(Arc::clone(&q2)));
-        r1.try_grow(4000).unwrap();
-        r2.try_grow(2500).unwrap();
-        assert_eq!(mgr.used_bytes(), 6500);
-        assert_eq!(q1.peak_bytes(), 4000);
-        assert_eq!(q2.peak_bytes(), 2500);
-
-        drop(r1);
-        drop(r2);
+        let mut peaks = Vec::new();
+        for (query, (initial, extra, admitted, remaining)) in queries.iter().zip(outcomes) {
+            assert_eq!(initial.unwrap(), MemoryPressure::Ok);
+            match extra {
+                Ok(MemoryPressure::ShouldSpill) => assert_eq!(admitted, 600),
+                Err(Error::MemoryLimitExceeded {
+                    requested: 1200,
+                    limit: 1000,
+                }) => {
+                    assert_eq!(admitted, 400);
+                }
+                other => panic!("unexpected outcome under contention: {other:?}"),
+            }
+            assert_eq!(remaining, admitted - 100);
+            assert_eq!(query.used_bytes(), 0);
+            assert_eq!(query.peak_bytes(), admitted);
+            peaks.push(admitted);
+        }
+        peaks.sort_unstable();
+        assert_eq!(peaks, [400, 600]);
         assert_eq!(mgr.used_bytes(), 0);
-        assert_eq!(q1.used_bytes(), 0);
-        assert_eq!(q2.used_bytes(), 0);
+        assert_eq!(mgr.peak_bytes(), 1000);
     }
 
     #[test]
@@ -575,5 +605,38 @@ mod tests {
         let weighted = ExecBatch::with_weights(rb, Int64Array::from(vec![1i64; 100])).unwrap();
         let mem_w = exec_batch_memory_bytes(&weighted);
         assert!(mem_w >= mem_u + 800);
+    }
+
+    #[test]
+    fn exec_batch_memory_bytes_counts_binary_views_and_zero_column_rows() {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "b",
+            ArrowDataType::BinaryView,
+            true,
+        )]));
+        let mut builder = BinaryViewBuilder::new();
+        for _ in 0..10 {
+            builder.append_value([0xff; 512]);
+        }
+        builder.append_null();
+        let values = builder.finish();
+        assert!(values.get_array_memory_size() >= 512 * 10);
+        let rb = RecordBatch::try_new(schema, vec![Arc::new(values)]).unwrap();
+        assert_eq!(
+            record_batch_memory_bytes(&rb),
+            rb.column(0).get_array_memory_size()
+        );
+
+        let schema = Arc::new(Schema::empty());
+        for (rows, expected) in [(0, 0), (1, 64), (100, 800)] {
+            let options = RecordBatchOptions::new().with_row_count(Some(rows));
+            let rb =
+                RecordBatch::try_new_with_options(Arc::clone(&schema), vec![], &options).unwrap();
+            assert_eq!(record_batch_memory_bytes(&rb), expected);
+            let weights = Int64Array::from(vec![1; rows]);
+            let weight_bytes = weights.get_array_memory_size();
+            let batch = ExecBatch::with_weights(rb, weights).unwrap();
+            assert_eq!(exec_batch_memory_bytes(&batch), expected + weight_bytes);
+        }
     }
 }

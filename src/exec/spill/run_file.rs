@@ -1963,12 +1963,11 @@ fn view_row_payload_bytes(column: &dyn Array, row: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use std::fs::OpenOptions;
-    use std::io::Write;
 
     use arrow_array::builder::{BinaryViewBuilder, StringViewBuilder};
     use arrow_array::{
         BooleanArray, Float32Array, Float64Array, Int32Array, Int64Array, RecordBatch,
-        TimestampMicrosecondArray, UInt64Array,
+        RecordBatchOptions, TimestampMicrosecondArray, UInt64Array,
     };
     use arrow_schema::{DataType as ArrowDataType, TimeUnit};
 
@@ -2210,7 +2209,7 @@ mod tests {
         sb.append_value("a very long string view payload exceeding 12 bytes with\0nul");
         let mut bb = BinaryViewBuilder::new();
         bb.append_value(b"\x00\x01\xff");
-        bb.append_value(b"binary payload longer than twelve bytes!");
+        bb.append_value(b"binary payload\0longer than twelve bytes!");
         bb.append_null();
 
         let f64_vals = vec![
@@ -2218,7 +2217,11 @@ mod tests {
             Some(0.0f64),
             Some(f64::from_bits(0x7ff8_0000_0000_0001)),
         ];
-        let f32_vals = vec![Some(-0.0f32), Some(0.0f32), Some(f32::NAN)];
+        let f32_vals = vec![
+            Some(-0.0f32),
+            Some(0.0f32),
+            Some(f32::from_bits(0x7fc0_0001)),
+        ];
         let rb = RecordBatch::try_new(
             Arc::clone(&schema),
             vec![
@@ -2246,6 +2249,47 @@ mod tests {
         (schema, eb, keys)
     }
 
+    fn assert_decoded_batch(actual: &ExecBatch, expected: &ExecBatch) {
+        assert_eq!(actual.schema(), expected.schema());
+        assert_eq!(actual.num_rows(), expected.num_rows());
+        assert_eq!(actual.weights_slice(), expected.weights_slice());
+        for (index, (actual, expected)) in actual
+            .batch
+            .columns()
+            .iter()
+            .zip(expected.batch.columns())
+            .enumerate()
+        {
+            match expected.data_type() {
+                ArrowDataType::Float32 => {
+                    let bits = |array: &dyn Array| {
+                        array
+                            .as_any()
+                            .downcast_ref::<Float32Array>()
+                            .unwrap()
+                            .iter()
+                            .map(|value| value.map(f32::to_bits))
+                            .collect::<Vec<_>>()
+                    };
+                    assert_eq!(bits(actual.as_ref()), bits(expected.as_ref()));
+                }
+                ArrowDataType::Float64 => {
+                    let bits = |array: &dyn Array| {
+                        array
+                            .as_any()
+                            .downcast_ref::<Float64Array>()
+                            .unwrap()
+                            .iter()
+                            .map(|value| value.map(f64::to_bits))
+                            .collect::<Vec<_>>()
+                    };
+                    assert_eq!(bits(actual.as_ref()), bits(expected.as_ref()));
+                }
+                _ => assert!(actual.as_ref() == expected.as_ref(), "column {index}"),
+            }
+        }
+    }
+
     #[test]
     fn keyed_columnar_block_roundtrip_and_cdc_rejection() {
         let (schema, eb, keys) = sample_all_types_batch();
@@ -2263,22 +2307,7 @@ mod tests {
         let (dec_eb, dec_keys) = decode_keyed_exec_batch(&mut s_run, Some(&schema)).unwrap();
         assert!(s_run.is_empty());
         assert_eq!(dec_keys.as_ref(), Some(&keys));
-        assert_eq!(dec_eb.weights_slice(), eb.weights_slice());
-        let f64_orig = eb
-            .batch
-            .column(5)
-            .as_any()
-            .downcast_ref::<Float64Array>()
-            .unwrap();
-        let f64_dec = dec_eb
-            .batch
-            .column(5)
-            .as_any()
-            .downcast_ref::<Float64Array>()
-            .unwrap();
-        for i in 0..3 {
-            assert_eq!(f64_orig.value(i).to_bits(), f64_dec.value(i).to_bits());
-        }
+        assert_decoded_batch(&dec_eb, &eb);
     }
 
     #[test]
@@ -2389,6 +2418,10 @@ mod tests {
                 ..entry.clone()
             },
             BlockIndexEntry {
+                block_len: u32::MAX,
+                ..entry.clone()
+            },
+            BlockIndexEntry {
                 min_key: b"d".to_vec(),
                 ..entry.clone()
             },
@@ -2420,6 +2453,21 @@ mod tests {
     }
 
     #[test]
+    fn schema_descriptor_validator_rejects_counts_beyond_its_bounds() {
+        let path = Path::new("test.run");
+        assert!(matches!(
+            decode_schema_descriptor(&u32::MAX.to_le_bytes(), path),
+            Err(Error::SpillCorrupt { reason, .. }) if reason.contains("col_count")
+        ));
+        let mut descriptor = 0u32.to_le_bytes().to_vec();
+        descriptor.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert!(matches!(
+            decode_schema_descriptor(&descriptor, path),
+            Err(Error::SpillCorrupt { reason, .. }) if reason.contains("sort_key_count")
+        ));
+    }
+
+    #[test]
     fn standalone_weighted_sorted_run_reopens_across_equal_boundary_keys() {
         let mgr = SpillManager::ephemeral();
         let stats = AtomicExecutionStats::default();
@@ -2445,21 +2493,88 @@ mod tests {
         let reader = RunFileReader::open_path(path).unwrap();
         assert_eq!(reader.schema(), &schema);
         assert_eq!(reader.sort_dirs(), dirs.as_slice());
+        assert!(reader.is_sorted() && reader.has_weights());
+        assert!(reader.bloom.is_some());
         assert_eq!(reader.block_count(), 2);
         assert_eq!(reader.row_count(), 4);
-        assert!(reader.may_contain_key(keys.key_at(1)));
+        for row in 0..batch.num_rows() {
+            assert!(reader.may_contain_key(keys.key_at(row)));
+        }
+        assert_eq!(reader.seek_block(keys.key_at(0)), Some(0));
         assert_eq!(reader.seek_block(keys.key_at(1)), Some(0));
         assert_eq!(reader.seek_block(keys.key_at(2)), Some(1));
+        assert!(!reader.may_contain_key(&[0xFF; 16]));
+        assert_eq!(reader.seek_block(&[0xFF; 16]), None);
         for offset in 0..2 {
             let (decoded, decoded_keys) = reader.read_block(offset).unwrap();
-            let expected_keys = keys.slice(offset, 2);
-            assert_eq!(decoded_keys.as_ref(), Some(&expected_keys));
-            let mut expected = Vec::new();
-            encode_keyed_exec_batch(&batch.slice(offset, 2), Some(&expected_keys), &mut expected)
-                .unwrap();
-            let mut actual = Vec::new();
-            encode_keyed_exec_batch(&decoded, decoded_keys.as_ref(), &mut actual).unwrap();
-            assert_eq!(actual, expected);
+            assert_eq!(decoded_keys, Some(keys.slice(offset, 2)));
+            assert_decoded_batch(&decoded, &batch.slice(offset, 2));
+        }
+    }
+
+    #[test]
+    fn unsorted_unweighted_run_reopens_in_append_order() {
+        let mgr = Arc::new(SpillManager::ephemeral());
+        let stats = AtomicExecutionStats::default();
+        let (schema, batch, _) = sample_all_types_batch();
+        let batch = ExecBatch::new(batch.batch);
+        let blocks = [batch.slice(2, 1), batch.slice(0, 2)];
+        let mut writer = RunFileWriter::create_spill(
+            &mgr,
+            1,
+            Arc::clone(&schema),
+            RunWriteOptions::unsorted(false),
+            &stats,
+        )
+        .unwrap();
+        for block in &blocks {
+            writer.append_block(block, None, Some(&stats)).unwrap();
+        }
+        let sealed = writer.finish(Some(&stats)).unwrap();
+        let reader = RunFileReader::open_path(sealed.path().to_path_buf()).unwrap();
+        assert_eq!(reader.schema(), &schema);
+        assert!(!reader.is_sorted() && !reader.has_weights());
+        assert!(reader.sort_dirs().is_empty());
+        assert_eq!(reader.block_count(), blocks.len());
+        assert_eq!(reader.row_count(), 3);
+        assert_eq!(reader.seek_block(b"key"), None);
+        for (index, expected) in blocks.iter().enumerate() {
+            let (decoded, keys) = reader.read_block(index).unwrap();
+            assert!(keys.is_none());
+            assert_decoded_batch(&decoded, expected);
+        }
+    }
+
+    #[test]
+    fn empty_and_zero_column_runs_reopen_with_their_row_counts() {
+        let mgr = Arc::new(SpillManager::ephemeral());
+        let stats = AtomicExecutionStats::default();
+        let schema = Arc::new(Schema::empty());
+        for weights in [vec![], vec![1, -3, 5]] {
+            let options = RecordBatchOptions::new().with_row_count(Some(weights.len()));
+            let rb =
+                RecordBatch::try_new_with_options(Arc::clone(&schema), vec![], &options).unwrap();
+            let batch = ExecBatch::with_weights(rb, Int64Array::from(weights)).unwrap();
+            let mut writer = RunFileWriter::create_spill(
+                &mgr,
+                1,
+                Arc::clone(&schema),
+                RunWriteOptions::unsorted(true),
+                &stats,
+            )
+            .unwrap();
+            writer.append_block(&batch, None, Some(&stats)).unwrap();
+            let sealed = writer.finish(Some(&stats)).unwrap();
+            let reader = RunFileReader::open_path(sealed.path().to_path_buf()).unwrap();
+            assert_eq!(reader.schema(), &schema);
+            assert_eq!(reader.row_count(), batch.num_rows() as u64);
+            assert_eq!(reader.block_count(), usize::from(!batch.is_empty()));
+            assert!(reader.has_weights());
+            if !batch.is_empty() {
+                let (decoded, keys) = reader.read_block(0).unwrap();
+                assert!(keys.is_none());
+                assert_decoded_batch(&decoded, &batch);
+            }
         }
     }
 
@@ -2606,7 +2721,7 @@ mod tests {
     }
 
     #[test]
-    fn run_file_roundtrip_bloom_seek_and_corruption_detection() {
+    fn run_file_reports_crc_failures_for_each_damaged_region() {
         let mgr = Arc::new(SpillManager::ephemeral());
         let stats = AtomicExecutionStats::default();
         let (schema, eb, keys) = sample_all_types_batch();
@@ -2623,40 +2738,48 @@ mod tests {
         let mut w =
             RunFileWriter::create_spill(&mgr, 1, Arc::clone(&schema), opts, &stats).unwrap();
         w.append_block(&eb, Some(&keys), Some(&stats)).unwrap();
-        let reader = w.finish(Some(&stats)).unwrap();
-        assert_eq!(reader.block_count(), 1);
-        assert_eq!(reader.row_count(), 3);
-        assert!(reader.may_contain_key(keys.key_at(1)));
-        assert_eq!(reader.seek_block(keys.key_at(0)), Some(0));
-        assert_eq!(reader.seek_block(keys.key_at(2)), Some(0));
-        assert_eq!(reader.seek_block(&[0xFF; 16]), None);
-
-        let (rb, rkeys) = reader.read_block(0).unwrap();
-        assert_eq!(rb.num_rows(), 3);
-        assert_eq!(rkeys.unwrap(), keys);
-
-        // Corruption checks: copy file, flip bytes in header / block / footer -> SpillCorrupt.
+        let sealed = w.finish(Some(&stats)).unwrap();
+        let reader = RunFileReader::open_path(sealed.path().to_path_buf()).unwrap();
+        reader.read_block(0).unwrap();
         let orig_bytes = std::fs::read(reader.path()).unwrap();
-        for &flip_pos in &[10usize, orig_bytes.len() - 2, RUN_HEADER_LEN + 20] {
+        let entry = &reader.index_entries()[0];
+        let block_start = usize::try_from(entry.file_offset).unwrap();
+        let block_end = block_start + entry.block_len as usize;
+        let index_start = u64::from_le_bytes(orig_bytes[24..32].try_into().unwrap()) as usize;
+        let bloom_start = u64::from_le_bytes(orig_bytes[32..40].try_into().unwrap()) as usize;
+        let footer_start = orig_bytes.len() - RUN_FOOTER_LEN;
+        assert_eq!(&orig_bytes[block_start..block_start + 4], b"FDBB");
+        assert_eq!(block_end, index_start);
+        assert!(block_start + BLOCK_HEADER_LEN < block_end);
+        assert!(index_start + 4 < bloom_start && bloom_start + 12 < footer_start);
+
+        // Flip one bit in each checksum's covered data, leaving its stored CRC intact.
+        for (flip_pos, block_damage, message) in [
+            (59, false, "run header CRC32C mismatch"),
+            (block_start + 12, true, "ColumnarBlock CRC32C mismatch"),
+            (block_end - 1, true, "ColumnarBlock CRC32C mismatch"),
+            (index_start + 4, false, "sparse block index CRC32C mismatch"),
+            (bloom_start + 12, false, "bloom filter CRC32C mismatch"),
+            (footer_start, false, "run footer CRC32C mismatch"),
+        ] {
             let mut corrupted = orig_bytes.clone();
-            corrupted[flip_pos] ^= 0xFF;
-            let cpath = mgr.dir().join(format!("corrupt_{flip_pos}.run"));
-            {
-                let mut f = OpenOptions::new()
-                    .create(true)
-                    .write(true)
-                    .truncate(true)
-                    .open(&cpath)
-                    .unwrap();
-                f.write_all(&corrupted).unwrap();
-            }
-            let res =
-                RunFileReader::open_path(cpath.clone()).and_then(|r| r.read_block(0).map(|_| ()));
+            corrupted[flip_pos] ^= 1;
+            let (handle, file) = mgr.create_spill_file(1, &stats).unwrap();
+            drop(file);
+            std::fs::write(handle.path(), &corrupted).unwrap();
+            let open = RunFileReader::open_path(handle.path().to_path_buf());
+            let error = if block_damage {
+                open.expect("damaged block should leave file metadata readable")
+                    .read_block(0)
+                    .unwrap_err()
+            } else {
+                open.unwrap_err()
+            };
             assert!(
-                matches!(res, Err(Error::SpillCorrupt { .. })),
-                "expected SpillCorrupt for bit flip at {flip_pos}, got {res:?}"
+                matches!(&error, Error::SpillCorrupt { path, reason }
+                    if path.as_path() == handle.path() && reason.contains(message)),
+                "expected {message} for bit flip at {flip_pos}, got {error:?}"
             );
-            let _ = std::fs::remove_file(&cpath);
         }
     }
 }

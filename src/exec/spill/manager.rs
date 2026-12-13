@@ -393,6 +393,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn spill_file_names_are_unique_within_and_across_queries() {
+        let mgr = SpillManager::ephemeral();
+        let stats = AtomicExecutionStats::default();
+        let first = mgr.alloc_query_id();
+        let second = mgr.alloc_query_id();
+        assert_ne!(first, second);
+
+        let handles = [first, first, second].map(|query_id| {
+            let (handle, _) = mgr.create_spill_file(query_id, &stats).unwrap();
+            let name = handle.path().file_name().unwrap().to_str().unwrap();
+            let sequence = name
+                .strip_prefix(&format!("q_{query_id}_"))
+                .and_then(|suffix| suffix.strip_suffix(".run"))
+                .unwrap();
+            assert!(sequence.parse::<u64>().is_ok());
+            handle
+        });
+        let paths = handles.each_ref().map(|handle| handle.path().to_path_buf());
+        for (index, path) in paths.iter().enumerate() {
+            assert!(path.is_file());
+            assert!(!paths[..index].contains(path));
+        }
+        assert_eq!(mgr.active_file_count(), 3);
+        assert_eq!(stats.snapshot().spill_files_created, 3);
+
+        drop(handles);
+        assert!(paths.iter().all(|path| !path.exists()));
+        assert_eq!(mgr.active_file_count(), 0);
+    }
+
+    #[test]
     fn spill_file_unlinks_on_drop_and_sweep_ignores_unrelated_files() {
         let tmp = std::env::temp_dir().join(format!(
             "fdb_spill_mgr_test_{}_{}",

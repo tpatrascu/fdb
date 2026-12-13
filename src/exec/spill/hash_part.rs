@@ -609,7 +609,7 @@ mod tests {
     use arrow_schema::{DataType as ArrowDataType, Field, Schema};
 
     use super::*;
-    use crate::exec::spill::memory::MemoryManager;
+    use crate::exec::spill::memory::{MemoryManager, QueryMemoryAccount};
 
     #[test]
     fn radix_writes_borrowed_rows_when_gather_does_not_fit() {
@@ -868,6 +868,7 @@ mod tests {
     fn radix_partition_writer_scatters_lazily_and_stays_under_budget() {
         let mgr = Arc::new(SpillManager::ephemeral());
         let mem = Arc::new(MemoryManager::new(256 * 1024, 0.75));
+        let account = Arc::new(QueryMemoryAccount::new());
         let stats = AtomicExecutionStats::default();
         let schema = Arc::new(Schema::new(vec![Field::new(
             "k",
@@ -881,7 +882,7 @@ mod tests {
             16,
             1,
             Arc::clone(&mgr),
-            mem.reserve("part", None),
+            mem.reserve("part", Some(Arc::clone(&account))),
             128 * 1024,
         );
 
@@ -889,8 +890,16 @@ mod tests {
         let ids: Vec<i64> = (0..n as i64).collect();
         let rb = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(Int64Array::from(ids))])
             .unwrap();
-        let part_ids: Vec<u16> = (0..n)
-            .map(|i| hasher.partition_of(&(i as i64).to_le_bytes(), 16) as u16)
+        let mut expected = [(); 16].map(|_| Vec::new());
+        let part_ids: Vec<u16> = (0..n as i64)
+            .map(|row| {
+                let part = hasher.partition_of(&row.to_le_bytes(), 16);
+                if part == 3 || row % 17 == 0 {
+                    return u16::MAX;
+                }
+                expected[part].push(row);
+                part as u16
+            })
             .collect();
         pw.write_batch_by_partitions(&ExecBatch::new(rb), &part_ids, &stats)
             .unwrap();
@@ -900,9 +909,19 @@ mod tests {
             mem.used_bytes() > 0,
             "sealed readers still own their indexes"
         );
+        assert_eq!(mgr.active_file_count(), 15);
+        assert_eq!(stats.snapshot().spill_files_created, 15);
 
-        let mut seen = Vec::new();
-        for r in parts.into_iter().flatten() {
+        for (partition, (reader, expected)) in parts.into_iter().zip(expected).enumerate() {
+            let Some(r) = reader else {
+                assert!(expected.is_empty(), "missing partition {partition}");
+                continue;
+            };
+            assert!(
+                !expected.is_empty(),
+                "spilled an empty partition {partition}"
+            );
+            let mut seen = Vec::new();
             for b in 0..r.block_count() {
                 let (eb, _) = r.read_block(b).unwrap();
                 let col = eb
@@ -913,9 +932,72 @@ mod tests {
                     .unwrap();
                 seen.extend(col.values().iter().copied());
             }
+            assert_eq!(seen, expected, "partition {partition}");
         }
-        seen.sort_unstable();
-        assert_eq!(seen, (0..n as i64).collect::<Vec<_>>());
+        assert_eq!(mgr.active_file_count(), 0);
+        assert_eq!(mem.used_bytes(), 0);
+        assert_eq!(account.used_bytes(), 0);
+        assert!(mem.peak_bytes() > 0 && mem.peak_bytes() <= mem.limit_bytes());
+        assert_eq!(account.peak_bytes(), mem.peak_bytes());
+    }
+
+    #[test]
+    fn radix_global_pressure_flushes_the_largest_staged_partition_first() {
+        let mgr = Arc::new(SpillManager::ephemeral());
+        let mem = Arc::new(MemoryManager::new(128 * 1024, 0.5));
+        let stats = AtomicExecutionStats::default();
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "k",
+            ArrowDataType::Int64,
+            false,
+        )]));
+        let batch = |rows| {
+            ExecBatch::new(
+                RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![Arc::new(Int64Array::from(vec![0; rows]))],
+                )
+                .unwrap(),
+            )
+        };
+        let mut writer = RadixPartitionWriter::new(
+            Arc::clone(&schema),
+            false,
+            4,
+            1,
+            Arc::clone(&mgr),
+            mem.reserve("radix", None),
+            mem.limit_bytes(),
+        );
+        writer.push_partition_batch(0, batch(32), &stats).unwrap();
+        writer.push_partition_batch(3, batch(512), &stats).unwrap();
+        assert_eq!(mgr.active_file_count(), 0);
+        assert!(writer.partitions[3].staged_bytes > writer.partitions[0].staged_bytes);
+
+        let mut competitor = mem.reserve("competing query", None);
+        competitor
+            .try_grow(mem.spill_trigger_bytes() - mem.used_bytes())
+            .unwrap();
+        assert!(!mem.should_spill());
+        writer.push_partition_batch(1, batch(16), &stats).unwrap();
+
+        assert!(mem.peak_bytes() > mem.spill_trigger_bytes());
+        assert!(mem.peak_bytes() <= mem.limit_bytes());
+        assert_eq!(mgr.active_file_count(), 1);
+        assert!(writer.partitions[3].writer.is_some());
+        assert_eq!(writer.partitions[3].staged_bytes, 0);
+        for part in [0, 1] {
+            assert!(writer.partitions[part].writer.is_none());
+            assert!(writer.partitions[part].staged_bytes > 0);
+        }
+
+        drop(competitor);
+        let readers = writer.finish(&stats).unwrap();
+        assert_eq!(readers[0].as_ref().unwrap().row_count(), 32);
+        assert_eq!(readers[1].as_ref().unwrap().row_count(), 16);
+        assert!(readers[2].is_none());
+        assert_eq!(readers[3].as_ref().unwrap().row_count(), 512);
+        drop(readers);
         assert_eq!(mgr.active_file_count(), 0);
         assert_eq!(mem.used_bytes(), 0);
     }

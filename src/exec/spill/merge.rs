@@ -2059,6 +2059,7 @@ mod tests {
 
     #[test]
     fn reduce_sorted_runs_multi_pass_fanin_2_unlinks_intermediate_files() {
+        const RUN_COUNT: i64 = 27;
         let mgr = Arc::new(SpillManager::ephemeral());
         let mem = Arc::new(MemoryManager::new(4 * 1024 * 1024, 0.75));
         let stats = AtomicExecutionStats::default();
@@ -2069,7 +2070,7 @@ mod tests {
         ]));
 
         let mut runs = Vec::new();
-        for i in (0..15i64).rev() {
+        for i in (0..RUN_COUNT).rev() {
             runs.push(make_sorted_run(
                 &mgr,
                 &stats,
@@ -2079,7 +2080,7 @@ mod tests {
                 None,
             ));
         }
-        assert_eq!(mgr.active_file_count(), 15);
+        assert_eq!(mgr.active_file_count(), RUN_COUNT as usize);
         let reduced = reduce_sorted_runs(
             runs,
             &schema,
@@ -2118,7 +2119,7 @@ mod tests {
                 .unwrap();
             all.extend(ks.values().iter().copied());
         }
-        assert_eq!(all, (0..30i64).collect::<Vec<_>>());
+        assert_eq!(all, (0..2 * RUN_COUNT).collect::<Vec<_>>());
         drop(cursor);
         assert_eq!(mgr.active_file_count(), 0);
         assert_eq!(mem.used_bytes(), 0);
