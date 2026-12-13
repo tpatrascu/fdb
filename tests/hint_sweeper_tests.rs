@@ -765,7 +765,7 @@ fn explicit_sweeps_are_counted_separately_from_background_work() {
 
 #[test]
 fn view_seeding_does_not_attempt_inline_hint_stamps() {
-    use fdb::{AggSpec, AggValue};
+    use fdb::ViewRefreshMode;
 
     let dir = test_dir("snapshot_view_hints");
     let db = Database::open(&dir, no_bg_config(true)).unwrap();
@@ -784,22 +784,34 @@ fn view_seeding_does_not_attempt_inline_hint_stamps() {
     assert_eq!(before.pages_inspected, 0);
 
     let distinct = db
-        .register_distinct_view("distinct", left, None, None)
+        .create_materialized_view(
+            "distinct_v",
+            r#"SELECT DISTINCT k FROM "left""#,
+            ViewRefreshMode::Sync,
+        )
         .unwrap();
-    assert_eq!(distinct.snapshot().len(), 2);
-    assert_eq!(distinct.snapshot().total_weight(), 2);
+    assert_eq!(distinct.materialize_rows().unwrap().len(), 2);
     assert_eq!(db.hint_sweeper_stats(), before);
     let grouped = db
-        .register_group_by_view("grouped", left, None, vec![], vec![AggSpec::Count])
+        .create_materialized_view(
+            "grouped_v",
+            r#"SELECT COUNT(*) FROM "left""#,
+            ViewRefreshMode::Sync,
+        )
         .unwrap();
     assert_eq!(
-        grouped.snapshot().get(&vec![]),
-        Some(&vec![AggValue::Count(2)])
+        grouped.materialize_rows().unwrap(),
+        vec![vec![Value::Int64(2)]]
     );
     assert_eq!(db.hint_sweeper_stats(), before);
-    let joined = db.register_join_view("joined", left, 0, right, 0).unwrap();
-    assert_eq!(joined.snapshot().len(), 1);
-    assert_eq!(joined.snapshot().total_weight(), 1);
+    let joined = db
+        .create_materialized_view(
+            "joined_v",
+            r#"SELECT * FROM "left" JOIN "right" ON "left".k = "right".k"#,
+            ViewRefreshMode::Sync,
+        )
+        .unwrap();
+    assert_eq!(joined.materialize_rows().unwrap().len(), 1);
     assert_eq!(db.hint_sweeper_stats(), before);
 
     // Seeding still establishes the state needed for subsequent incremental commits.
@@ -807,13 +819,12 @@ fn view_seeding_does_not_attempt_inline_hint_stamps() {
     txn.insert(left, vec![Value::Int64(3)]).unwrap();
     txn.insert(right, vec![Value::Int64(3)]).unwrap();
     txn.commit().unwrap();
-    assert_eq!(distinct.snapshot().len(), 3);
+    assert_eq!(distinct.materialize_rows().unwrap().len(), 3);
     assert_eq!(
-        grouped.snapshot().get(&vec![]),
-        Some(&vec![AggValue::Count(3)])
+        grouped.materialize_rows().unwrap(),
+        vec![vec![Value::Int64(3)]]
     );
-    assert_eq!(joined.snapshot().len(), 2);
-    assert_eq!(joined.snapshot().total_weight(), 2);
+    assert_eq!(joined.materialize_rows().unwrap().len(), 2);
     drop(db);
     std::fs::remove_dir_all(dir).unwrap();
 }

@@ -17,6 +17,7 @@ use crate::exec::pipeline::plan::{
 use crate::exec::pipeline::sort::SortKeySpec;
 use crate::exec::pipeline::window::VecWindowFunc;
 use crate::exec::vec_expr::VecExpr;
+use crate::page::meta::ViewRefreshMode;
 use crate::sql::binder::{
     BoundConflictTarget, BoundDelete, BoundInsert, BoundInsertSource, BoundOnConflict, BoundQuery,
     BoundRelation, BoundReturning, BoundStatement, BoundTableIndexSpec, BoundUpdate, ExplainMode,
@@ -30,7 +31,7 @@ use crate::sql::ir::{
 use crate::sql::opt::access_path::extract_row_id_point_lookup as mir_extract_row_id_point_lookup;
 use crate::sql::opt::{self, stats};
 use crate::sql::types::ColumnMeta;
-use crate::sql::views::view_columns;
+use crate::sql::views::{explain_dbsp_query, view_columns};
 use crate::types::{ColumnDef, DataType, IndexId, TableId, TableSchema};
 
 #[derive(Debug, Clone)]
@@ -148,7 +149,9 @@ pub enum PhysicalPlan {
     },
     CreateMaterializedView {
         name: String,
+        sql_definition: String,
         query: Box<BoundQuery>,
+        refresh_mode: ViewRefreshMode,
         if_not_exists: bool,
     },
     DropMaterializedView {
@@ -304,7 +307,9 @@ fn plan_stmt_inner(
         BoundStatement::ShowIndexes { table_name } => Ok(PhysicalPlan::ShowIndexes { table_name }),
         BoundStatement::CreateMaterializedView {
             name,
+            sql_definition,
             query,
+            refresh_mode,
             if_not_exists,
         } => {
             // Collect stamps by lowering the view query (validating references).
@@ -312,7 +317,9 @@ fn plan_stmt_inner(
             collect_graph_stamps(&raw, stamps, view_stamps);
             Ok(PhysicalPlan::CreateMaterializedView {
                 name,
+                sql_definition,
                 query: Box::new(query),
+                refresh_mode,
                 if_not_exists,
             })
         }
@@ -379,6 +386,28 @@ fn plan_stmt_inner(
                     )?;
                     Ok(PhysicalPlan::ExplainText(p.explain()))
                 }
+            },
+            ExplainMode::Dbsp => match *statement {
+                BoundStatement::Query(q) => {
+                    let raw = lower_query(&q)?;
+                    collect_graph_stamps(&raw, stamps, view_stamps);
+                    let text = explain_dbsp_query(db, &q, ViewRefreshMode::Sync)?;
+                    Ok(PhysicalPlan::ExplainText(text))
+                }
+                BoundStatement::CreateMaterializedView {
+                    query,
+                    refresh_mode,
+                    ..
+                } => {
+                    let raw = lower_query(&query)?;
+                    collect_graph_stamps(&raw, stamps, view_stamps);
+                    let text = explain_dbsp_query(db, &query, refresh_mode)?;
+                    Ok(PhysicalPlan::ExplainText(text))
+                }
+                _ => Err(Error::SqlPlan(
+                    "EXPLAIN DBSP requires a SELECT query or CREATE MATERIALIZED VIEW statement"
+                        .into(),
+                )),
             },
         },
     }
@@ -896,7 +925,7 @@ impl<'a> PhysicalLowerer<'a> {
                 let full_metas = self
                     .db
                     .get_view(view_name)
-                    .and_then(|v| view_columns(self.db, &v).ok())
+                    .map(|v| view_columns(&v))
                     .ok_or_else(|| {
                         Error::SqlPlan(format!(
                             "materialized view '{view_name}' is no longer available"
@@ -2462,8 +2491,13 @@ impl PhysicalPlan {
             PhysicalPlan::ShowIndexes { table_name } => {
                 let _ = write!(out, "{pad}ShowIndexes [table={table_name:?}]");
             }
-            PhysicalPlan::CreateMaterializedView { name, .. } => {
-                let _ = write!(out, "{pad}CreateMaterializedView [view={name}]");
+            PhysicalPlan::CreateMaterializedView {
+                name, refresh_mode, ..
+            } => {
+                let _ = write!(
+                    out,
+                    "{pad}CreateMaterializedView [view={name}, refresh={refresh_mode:?}]"
+                );
             }
             PhysicalPlan::DropMaterializedView { name, .. } => {
                 let _ = write!(out, "{pad}DropMaterializedView [view={name}]");

@@ -196,9 +196,7 @@ impl Deref for PageBuf {
 
 impl std::fmt::Debug for PageBuf {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PageBuf")
-            .field("len", &self.len())
-            .finish()
+        f.debug_struct("PageBuf").field("len", &self.len()).finish()
     }
 }
 

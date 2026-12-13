@@ -2,7 +2,7 @@
 //! - Concurrent durable `Transaction::commit()` and reopen via WAL replay
 //! - Serialized baseline (`group_commit.enabled = false`) vs enabled comparison
 //! - Prefix-consistent MVCC snapshots & repeatable snapshot isolation under group commit
-//! - Live DBSP `DistinctView`, `GroupByView`, and `JoinView` under concurrent group commit +
+//! - Live DBSP `MaterializedView`s (DISTINCT, GROUP BY, JOIN) under concurrent group commit +
 //!   exact `SUM(INT64)` overflow fallback rejection before WAL commit
 //! - Concurrent DDL (`ALTER TABLE ADD COLUMN`), mid-flight view registration, vacuum & checkpoint
 //! - Concurrent durable `SqlSession` transactions with primary-key and secondary indexes
@@ -13,12 +13,25 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
 use std::thread;
 
+use fdb::dbsp::AbelianGroup;
 use fdb::wal::{manager::WalManager, record::WalRecord};
 use fdb::{
-    AggSpec, AggValue, ArrowZSetBatch, ColumnDef, DataType, Database, DbConfig, Error,
-    GroupCommitConfig, OrdValue, RowId, RowTuple, SqlResult, SqlSession, Value, ZSet,
-    aggregate_i64_batches,
+    ArrowZSetBatch, ColumnDef, DataType, Database, DbConfig, Error, GroupCommitConfig,
+    MaterializedView, OrdValue, RowId, RowTuple, SqlResult, SqlSession, Value, ViewRefreshMode,
+    ZSet, aggregate_i64_batches,
 };
+
+fn view_snapshot_zset(view: &MaterializedView) -> ZSet<RowTuple> {
+    let cancel = AtomicBool::new(false);
+    let snap = view.snapshot_output();
+    let mut iter = snap.scan_all(&cancel).unwrap();
+    let mut out = ZSet::new();
+    while let Some((eb, _)) = iter.next_batch().unwrap() {
+        let az = ArrowZSetBatch::new(eb.batch, eb.weights.unwrap()).unwrap();
+        out.add_assign(&az.to_zset().unwrap());
+    }
+    out
+}
 
 fn test_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("fdb_gc_test_{name}_{}", std::process::id()));
@@ -41,8 +54,10 @@ fn viewless_writes_validate_rows_and_seed_a_later_view() {
     ));
     txn.insert(table, vec![Value::Int64(17)]).unwrap();
     assert_eq!(txn.commit().unwrap(), base_ts + 1);
-    let view = db.register_distinct_view("d", table, None, None).unwrap();
-    let seeded = view.snapshot();
+    let view = db
+        .create_materialized_view("d", "SELECT DISTINCT n FROM t", ViewRefreshMode::Sync)
+        .unwrap();
+    let seeded = view_snapshot_zset(&view);
     assert_eq!(seeded.len(), 1);
     assert_eq!(seeded.weight(&vec![OrdValue(Value::Int64(17))]), 1);
     drop(db);
@@ -59,7 +74,7 @@ fn negative_sum_overflow_is_rejected_before_commit_wal() {
         .unwrap();
     let base_ts = db.latest_commit_ts();
     let view = db
-        .register_group_by_view("g", table, None, vec![], vec![AggSpec::SumI64 { col: 0 }])
+        .create_materialized_view("g", "SELECT SUM(n) FROM t", ViewRefreshMode::Sync)
         .unwrap();
     let mut seed = db.begin_txn();
     let seed_row = seed.insert(table, vec![Value::Int64(i64::MIN)]).unwrap();
@@ -73,9 +88,10 @@ fn negative_sum_overflow_is_rejected_before_commit_wal() {
     ));
     assert_eq!(db.latest_commit_ts(), base_ts + 1);
     assert_eq!(
-        view.snapshot().get(&vec![]),
-        Some(&vec![AggValue::SumI64(i64::MIN)])
+        view.materialize_rows().unwrap(),
+        vec![vec![Value::Int64(i64::MIN)]]
     );
+    drop(view);
     drop(db);
 
     let (frames, tail) = WalManager::inspect_file(dir.join("wal.log")).unwrap();
@@ -394,19 +410,26 @@ fn group_commit_with_live_dbsp_views_and_exact_overflow_rejection() {
         }
 
         let distinct_view = db
-            .register_distinct_view("distinct_custs", orders_tid, None, Some(vec![0]))
+            .create_materialized_view(
+                "distinct_custs",
+                "SELECT DISTINCT cust_id FROM orders",
+                ViewRefreshMode::Sync,
+            )
             .unwrap();
         let group_view = db
-            .register_group_by_view(
+            .create_materialized_view(
                 "cust_totals",
-                orders_tid,
-                None,
-                vec![0],
-                vec![AggSpec::Count, AggSpec::SumI64 { col: 1 }],
+                "SELECT cust_id, COUNT(*), SUM(amount) FROM orders GROUP BY cust_id",
+                ViewRefreshMode::Sync,
             )
             .unwrap();
         let join_view = db
-            .register_join_view("cust_orders", customers_tid, 0, orders_tid, 0)
+            .create_materialized_view(
+                "cust_orders",
+                "SELECT customers.cust_id, customers.tier, orders.cust_id AS o_cid, orders.amount \
+                 FROM customers JOIN orders ON customers.cust_id = orders.cust_id",
+                ViewRefreshMode::Sync,
+            )
             .unwrap();
 
         let workers = 6usize;
@@ -458,7 +481,7 @@ fn group_commit_with_live_dbsp_views_and_exact_overflow_rejection() {
         let snap_txn = db.begin_txn();
         let mut expected_distinct: ZSet<RowTuple> = ZSet::new();
         let mut expected_groups: BTreeMap<RowTuple, (i64, i64)> = BTreeMap::new();
-        let mut expected_join: ZSet<(OrdValue, RowTuple, RowTuple)> = ZSet::new();
+        let mut expected_join: ZSet<RowTuple> = ZSet::new();
 
         for b in snap_txn.scan_all_arrow(orders_tid, None).unwrap() {
             let batch = ArrowZSetBatch::from_unweighted(b.into_record_batch());
@@ -472,11 +495,12 @@ fn group_commit_with_live_dbsp_views_and_exact_overflow_rejection() {
                     entry.1 += amt * w;
                 }
                 if let Value::Int32(cid) = row[0].0 {
-                    let cust_row = vec![
+                    let mut joined_row = vec![
                         OrdValue(Value::Int32(cid)),
                         OrdValue(Value::VarChar(format!("tier-{cid}"))),
                     ];
-                    expected_join.insert((row[0].clone(), cust_row, row.clone()), w);
+                    joined_row.extend(row.iter().cloned());
+                    expected_join.insert(joined_row, w);
                 }
             }
         }
@@ -486,15 +510,23 @@ fn group_commit_with_live_dbsp_views_and_exact_overflow_rejection() {
                 expected_distinct_set.insert(k.clone(), 1);
             }
         }
-        let expected_group_aggs: BTreeMap<RowTuple, Vec<AggValue>> = expected_groups
-            .into_iter()
-            .filter(|(_, (cnt, _))| *cnt > 0)
-            .map(|(k, (cnt, sum))| (k, vec![AggValue::Count(cnt), AggValue::SumI64(sum)]))
-            .collect();
+        let mut expected_group_zset: ZSet<RowTuple> = ZSet::new();
+        for (k, (cnt, sum)) in expected_groups {
+            if cnt > 0 {
+                expected_group_zset.insert(
+                    vec![
+                        k[0].clone(),
+                        OrdValue(Value::Int64(cnt)),
+                        OrdValue(Value::Int64(sum)),
+                    ],
+                    1,
+                );
+            }
+        }
 
-        assert_eq!(distinct_view.snapshot(), expected_distinct_set);
-        assert_eq!(group_view.snapshot(), expected_group_aggs);
-        assert_eq!(join_view.snapshot(), expected_join);
+        assert_eq!(view_snapshot_zset(&distinct_view), expected_distinct_set);
+        assert_eq!(view_snapshot_zset(&group_view), expected_group_zset);
+        assert_eq!(view_snapshot_zset(&join_view), expected_join);
 
         // Now test exact SUM(INT64) overflow fallback near i64::MAX under concurrency!
         // Group 99 starts at i64::MAX - 10; two concurrent txns each try to add +8.
@@ -537,8 +569,12 @@ fn group_commit_with_live_dbsp_views_and_exact_overflow_rejection() {
             "the second +8 commit must be rejected BEFORE WAL commit"
         );
         assert_eq!(
-            group_view.snapshot().get(&vec![OrdValue(Value::Int32(99))]),
-            Some(&vec![AggValue::Count(2), AggValue::SumI64(i64::MAX - 2)])
+            view_snapshot_zset(&group_view).weight(&vec![
+                OrdValue(Value::Int32(99)),
+                OrdValue(Value::Int64(2)),
+                OrdValue(Value::Int64(i64::MAX - 2)),
+            ]),
+            1
         );
 
         (orders_tid, customers_tid)
@@ -705,7 +741,11 @@ fn group_commit_concurrent_with_ddl_view_registration_and_checkpoint() {
     // while 6 threads are actively group-committing!
     thread::sleep(std::time::Duration::from_millis(5));
     let temp_view = db
-        .register_distinct_view("temp_distinct", tid, None, Some(vec![0]))
+        .create_materialized_view(
+            "temp_distinct",
+            "SELECT DISTINCT bucket FROM metrics",
+            ViewRefreshMode::Sync,
+        )
         .unwrap();
     db.alter_table_add_column(
         tid,
@@ -713,15 +753,13 @@ fn group_commit_concurrent_with_ddl_view_registration_and_checkpoint() {
     )
     .unwrap();
     let mid_flight_view = db
-        .register_group_by_view(
+        .create_materialized_view(
             "mid_flight_totals",
-            tid,
-            None,
-            vec![0],
-            vec![AggSpec::Count, AggSpec::SumI64 { col: 1 }],
+            "SELECT bucket, COUNT(*), SUM(val) FROM metrics GROUP BY bucket",
+            ViewRefreshMode::Sync,
         )
         .unwrap();
-    assert!(db.drop_view("temp_distinct"));
+    assert!(db.drop_view("temp_distinct").unwrap());
     drop(temp_view);
     let _ = db.vacuum(tid).unwrap();
     db.checkpoint().unwrap();
@@ -746,21 +784,22 @@ fn group_commit_concurrent_with_ddl_view_registration_and_checkpoint() {
         }
     }
     drop(snap_txn);
-    let expected_aggs: BTreeMap<RowTuple, Vec<AggValue>> = expected
-        .into_iter()
-        .map(|(k, (c, s))| (k, vec![AggValue::Count(c), AggValue::SumI64(s)]))
-        .collect();
-    assert_eq!(mid_flight_view.snapshot(), expected_aggs);
-
-    let total_rows: i64 = expected_aggs
-        .values()
-        .map(|v| match v[0] {
-            AggValue::Count(c) => c,
-            _ => 0,
-        })
-        .sum();
+    let mut expected_zset = ZSet::new();
+    let mut total_rows = 0i64;
+    for (k, (c, s)) in expected {
+        total_rows += c;
+        expected_zset.insert(
+            vec![
+                k[0].clone(),
+                OrdValue(Value::Int64(c)),
+                OrdValue(Value::Int64(s)),
+            ],
+            1,
+        );
+    }
+    assert_eq!(view_snapshot_zset(&mid_flight_view), expected_zset);
     assert_eq!(total_rows, 6 * 30);
-
+    drop(mid_flight_view);
     drop(db);
     let db2 = Database::open(&dir, cfg).unwrap();
     let txn = db2.begin_txn();

@@ -453,12 +453,7 @@ impl TxnManager {
                 TxnStatus::Active => {}
             }
         }
-        (
-            TxnId(st.next_txn_id),
-            st.next_commit_ts,
-            committed,
-            aborted,
-        )
+        (TxnId(st.next_txn_id), st.next_commit_ts, committed, aborted)
     }
 
     /// Check if a version `(xmin, xmax)` is visible under `snap`.
@@ -468,7 +463,12 @@ impl TxnManager {
     }
 
     /// Classify a slot `(xmin, xmax)` for MVCC-safe unique constraint enforcement.
-    pub fn classify_unique_slot(&self, xmin: TxnId, xmax: TxnId, snap: &Snapshot) -> UniqueSlotState {
+    pub fn classify_unique_slot(
+        &self,
+        xmin: TxnId,
+        xmax: TxnId,
+        snap: &Snapshot,
+    ) -> UniqueSlotState {
         let st = self.state.read().unwrap();
         if Self::is_visible_locked(&st, xmin, xmax, snap) {
             return UniqueSlotState::Visible;
@@ -502,12 +502,7 @@ impl TxnManager {
     }
 
     #[inline]
-    fn is_visible_locked(
-        st: &TxnManagerState,
-        xmin: TxnId,
-        xmax: TxnId,
-        snap: &Snapshot,
-    ) -> bool {
+    fn is_visible_locked(st: &TxnManagerState, xmin: TxnId, xmax: TxnId, snap: &Snapshot) -> bool {
         // 1. Must be visibly created.
         let created = if !snap.own_txn_id.is_none() && xmin == snap.own_txn_id {
             true

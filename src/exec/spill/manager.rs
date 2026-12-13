@@ -119,6 +119,7 @@ impl Drop for SpillDirectory {
 pub struct SpillManager {
     directory: Arc<SpillDirectory>,
     next_query_id: AtomicU64,
+    next_spine_id: AtomicU64,
     next_file_seq: AtomicU64,
     total_files_created: AtomicU64,
     total_bytes_spilled: AtomicU64,
@@ -128,7 +129,8 @@ impl SpillManager {
     /// Open a spill manager rooted at `dir`.
     ///
     /// With `sweep_orphans`, lock an existing directory and remove regular files named
-    /// `q_<query_id>_<seq>.run`. A missing directory is created and locked on first use.
+    /// `q_<query_id>_<seq>.run` or `s_<spine_id>_<run_id>.spine`. A missing directory is created
+    /// and locked on first use.
     /// Use a directory whose ancestors can be trusted to keep its path in place.
     /// Lock contention returns an I/O error with kind `WouldBlock`.
     pub fn open(dir: PathBuf, sweep_orphans: bool) -> Result<Self> {
@@ -160,6 +162,7 @@ impl SpillManager {
         Self {
             directory: Arc::new(directory),
             next_query_id: AtomicU64::new(1),
+            next_spine_id: AtomicU64::new(1),
             next_file_seq: AtomicU64::new(1),
             total_files_created: AtomicU64::new(0),
             total_bytes_spilled: AtomicU64::new(0),
@@ -188,6 +191,11 @@ impl SpillManager {
     #[inline]
     pub fn alloc_query_id(&self) -> u64 {
         self.next_query_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn alloc_spine_id(&self) -> u64 {
+        self.next_spine_id.fetch_add(1, Ordering::Relaxed)
     }
 
     /// Number of currently live (un-dropped) spill files created by this manager.
@@ -226,12 +234,34 @@ impl SpillManager {
         Ok((handle, file))
     }
 
+    /// Create a new unique ephemeral spine file `<dir>/s_<spine_id>_<run_id>.spine` opened read+write.
+    pub fn create_spine_file(&self, spine_id: u64, run_id: u64) -> Result<(Arc<SpillFile>, File)> {
+        self.directory.acquire(true)?;
+        let path = self.dir().join(format!("s_{spine_id}_{run_id}.spine"));
+        let file = private_file_options().create_new(true).open(&path)?;
+        self.directory.active_files.fetch_add(1, Ordering::Relaxed);
+        self.total_files_created.fetch_add(1, Ordering::Relaxed);
+        let handle = Arc::new(SpillFile {
+            path,
+            directory: Arc::clone(&self.directory),
+        });
+        Ok((handle, file))
+    }
+
     /// Record `bytes` written to spill storage in both manager and query telemetry.
     #[inline]
     pub fn record_bytes_spilled(&self, bytes: u64, stats: &AtomicExecutionStats) {
         if bytes > 0 {
             self.total_bytes_spilled.fetch_add(bytes, Ordering::Relaxed);
             stats.add_bytes_spilled(bytes);
+        }
+    }
+
+    /// Record `bytes` written to an ephemeral `.spine` run in manager telemetry.
+    #[inline]
+    pub(crate) fn record_spine_bytes_spilled(&self, bytes: u64) {
+        if bytes > 0 {
+            self.total_bytes_spilled.fetch_add(bytes, Ordering::Relaxed);
         }
     }
 }
@@ -345,7 +375,8 @@ fn verify_file_identity(path: &Path, expected: &Metadata, file: &File) -> io::Re
     Ok(())
 }
 
-/// Remove orphaned regular `q_<query_id>_<seq>.run` files from `dir`.
+/// Remove orphaned regular `q_<query_id>_<seq>.run` and `s_<spine_id>_<run_id>.spine` files
+/// from `dir`.
 ///
 /// An existing directory is locked during cleanup. If a spill manager or file handle
 /// owns the lock, returns an I/O error with kind `WouldBlock`.
@@ -376,10 +407,17 @@ fn sweep_locked_directory(dir: &Path) -> io::Result<usize> {
 }
 
 fn is_spill_file_name(name: &str) -> bool {
-    name.strip_prefix("q_")
+    let query_run = name
+        .strip_prefix("q_")
         .and_then(|name| name.strip_suffix(".run"))
         .and_then(|name| name.split_once('_'))
-        .is_some_and(|(query, seq)| [query, seq].into_iter().all(is_spill_number))
+        .is_some_and(|(query, seq)| [query, seq].into_iter().all(is_spill_number));
+    let spine_run = name
+        .strip_prefix("s_")
+        .and_then(|name| name.strip_suffix(".spine"))
+        .and_then(|name| name.split_once('_'))
+        .is_some_and(|(spine, run)| [spine, run].into_iter().all(is_spill_number));
+    query_run || spine_run
 }
 
 fn is_spill_number(number: &str) -> bool {
@@ -435,25 +473,45 @@ mod tests {
         ));
         std::fs::create_dir_all(&tmp).unwrap();
         let orphan = tmp.join("q_999_1.run");
+        let orphan_spine = tmp.join("s_7_3.spine");
         let keep = tmp.join("keep.txt");
+        let keep_dir = tmp.join("v_1");
         std::fs::write(&orphan, b"stale").unwrap();
+        std::fs::write(&orphan_spine, b"stale spine").unwrap();
         std::fs::write(&keep, b"important").unwrap();
+        std::fs::create_dir_all(&keep_dir).unwrap();
+        let checkpoint_spine = keep_dir.join("run_1.spine");
+        std::fs::write(&checkpoint_spine, b"durable").unwrap();
 
         let mgr = SpillManager::open(tmp.clone(), true).unwrap();
         assert!(!orphan.exists(), "orphan q_*.run should be swept on open");
+        assert!(
+            !orphan_spine.exists(),
+            "orphan s_*.spine should be swept on open"
+        );
         assert!(keep.exists(), "unrelated file must not be touched");
+        assert!(
+            checkpoint_spine.exists(),
+            "checkpoint subdirectories must not be touched"
+        );
 
         let stats = AtomicExecutionStats::default();
         let qid = mgr.alloc_query_id();
+        let sid = mgr.alloc_spine_id();
         let created_path;
+        let spine_path;
         {
             let (sf, _file) = mgr.create_spill_file(qid, &stats).unwrap();
+            let (spf, _sfile) = mgr.create_spine_file(sid, 1).unwrap();
             created_path = sf.path().to_path_buf();
+            spine_path = spf.path().to_path_buf();
             assert!(created_path.exists());
-            assert_eq!(mgr.active_file_count(), 1);
+            assert!(spine_path.exists());
+            assert_eq!(mgr.active_file_count(), 2);
             assert_eq!(stats.snapshot().spill_files_created, 1);
         }
         assert!(!created_path.exists(), "SpillFile must unlink on drop");
+        assert!(!spine_path.exists(), "Spine SpillFile must unlink on drop");
         assert_eq!(mgr.active_file_count(), 0);
 
         drop(mgr);

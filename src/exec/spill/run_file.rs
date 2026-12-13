@@ -1,20 +1,21 @@
 //! Shared Format v1 sorted/sequential columnar run file (`.run` / `.spine`).
 //!
-//! Layout (`"FDBR"`, version 1):
+//! Layout (`"FDBR"`, updated Format v1):
 //! ```text
 //!   1. File Header (64 B):
 //!        [0..4]   magic: "FDBR"
 //!        [4..8]   version: u32 (= 1)
-//!        [8..12]  flags: u32 (SORTED | HAS_WEIGHTS | HAS_BLOOM)
+//!        [8..12]  flags: u32 (SORTED | HAS_WEIGHTS | HAS_BLOOM | HAS_DESCRIPTOR_CRC)
 //!        [12..16] block_count: u32
 //!        [16..24] row_count: u64
 //!        [24..32] index_offset: u64
 //!        [32..40] bloom_offset: u64 (0 if absent)
 //!        [40..48] schema_offset: u64 (= 64)
 //!        [48..52] schema_len: u32
-//!        [52..60] reserved: [u8; 8] (zeros)
-//!        [60..64] header_crc32c: u32 (CRC32C over [4..60])
-//!   2. Schema & Sort Descriptor (starts at byte 64, length `schema_len`)
+//!        [52..56] schema_crc32c: u32 (CRC32C over [64 .. 64 + schema_len])
+//!        [56..60] reserved: [u8; 4] (zeros)
+//!        [60..64] header_crc32c: u32 (CRC32C over [4..60], transitively covering schema_crc32c)
+//!   2. Schema, Sort & Bloom Policy Descriptor (starts at byte 64, length `schema_len`)
 //!   3. Data Blocks 0..M-1 (each a verbatim `ColumnarBlock` "FDBB" with its own CRC32C)
 //!   4. Sparse Block Index (at `index_offset`, trailing CRC32C)
 //!   5. [Optional] Blocked Bloom Filter (at `bloom_offset`, trailing CRC32C)
@@ -24,16 +25,17 @@
 //!        [12..16] footer_crc32c: u32 (CRC32C over [0..12])
 //! ```
 //!
-//! Phase 4B ephemeral OLAP spills (`.run`) use this layout. Durable `ColumnarSpine` runs
-//! (`.spine`) need a version with checksum coverage for the schema and sort descriptor.
+//! Every `.run` and `.spine` writer sets `RUN_FLAG_HAS_DESCRIPTOR_CRC` and writes
+//! `schema_crc32c`. Readers require the flag and reject previous layouts deterministically.
 //! `RunFileReader` uses positional `pread` (`FileExt::read_exact_at`) for lock-free concurrent
 //! block reads.
 
 use std::fs::{File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
-use std::os::unix::fs::{FileExt, MetadataExt};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use arrow_array::{Array, BinaryViewArray, Int64Array, RecordBatch, StringViewArray, make_array};
 use arrow_buffer::{BooleanBuffer, Buffer, NullBuffer};
@@ -50,6 +52,7 @@ use crate::exec::batch::{ExecBatch, arrow_type_to_fdb};
 use crate::exec::spill::manager::{SpillFile, SpillManager};
 use crate::exec::spill::memory::{MemoryReservation, exec_batch_memory_bytes};
 use crate::exec::spill::{map_spill_read_error, spill_corrupt as corrupt};
+use crate::index::key::{TAG_NON_NULL, TAG_NULL, TAG_NULL_FIRST, prefix_successor};
 use crate::types::{DataType, read_slice, read_u8, read_u32, read_u64};
 
 pub const RUN_MAGIC: [u8; 4] = *b"FDBR";
@@ -60,14 +63,262 @@ pub const RUN_FOOTER_LEN: usize = 16;
 pub const RUN_FLAG_SORTED: u32 = 1 << 0;
 pub const RUN_FLAG_HAS_WEIGHTS: u32 = 1 << 1;
 pub const RUN_FLAG_HAS_BLOOM: u32 = 1 << 2;
+pub const RUN_FLAG_HAS_DESCRIPTOR_CRC: u32 = 1 << 3;
 
-const KNOWN_RUN_FLAGS: u32 = RUN_FLAG_SORTED | RUN_FLAG_HAS_WEIGHTS | RUN_FLAG_HAS_BLOOM;
+const KNOWN_RUN_FLAGS: u32 =
+    RUN_FLAG_SORTED | RUN_FLAG_HAS_WEIGHTS | RUN_FLAG_HAS_BLOOM | RUN_FLAG_HAS_DESCRIPTOR_CRC;
+
+/// Reserved single-byte prefix sentinel for non-matching NULL join keys retained on the left
+/// side of `LEFT` / `ANTI` DBSP joins. Distinct from every encoded join-key component tag
+/// (`0x00`, `0x10`, `0x11`, `0x12`, `0x20`).
+pub const JOIN_NULL_SENTINEL: u8 = 0xFF;
+
+const BLOOM_POLICY_TAG_FULL_KEY: u8 = 0;
+const BLOOM_POLICY_TAG_SORT_PREFIX: u8 = 1;
+const BLOOM_POLICY_TAG_JOIN_PREFIX: u8 = 2;
+
+const DEFAULT_MAX_RETAINED_SPINE_FDS: usize = 64;
+static RETAINED_SPINE_FDS: AtomicUsize = AtomicUsize::new(0);
+#[cfg(test)]
+static TEST_MAX_RETAINED_SPINE_FDS: AtomicUsize = AtomicUsize::new(DEFAULT_MAX_RETAINED_SPINE_FDS);
+
+#[derive(Debug)]
+struct SpineFdGuard;
+
+impl SpineFdGuard {
+    fn try_acquire() -> Option<Self> {
+        #[cfg(test)]
+        let cap = TEST_MAX_RETAINED_SPINE_FDS.load(Ordering::Acquire);
+        #[cfg(not(test))]
+        let cap = DEFAULT_MAX_RETAINED_SPINE_FDS;
+        let mut cur = RETAINED_SPINE_FDS.load(Ordering::Acquire);
+        loop {
+            if cur >= cap {
+                return None;
+            }
+            match RETAINED_SPINE_FDS.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+impl Drop for SpineFdGuard {
+    fn drop(&mut self) {
+        RETAINED_SPINE_FDS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Persisted Bloom key extraction policy for a sorted `.run` / `.spine` file.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum BloomKeyExtractor {
+    /// Index the entire encoded key (`FullRow` spines, OLAP sorted runs).
+    #[default]
+    FullKey,
+    /// Index the leading `SortKeyDir`-encoded prefix columns before the full-row tiebreaker.
+    SortPrefix(Vec<(DataType, SortKeyDir)>),
+    /// Index the leading canonical join-key prefix columns (or `JOIN_NULL_SENTINEL`).
+    JoinPrefix(Vec<DataType>),
+}
+
+impl BloomKeyExtractor {
+    /// Validate that the extractor specification is well-formed.
+    pub fn validate(&self) -> Result<()> {
+        match self {
+            BloomKeyExtractor::FullKey => Ok(()),
+            BloomKeyExtractor::SortPrefix(cols) if cols.is_empty() => Err(Error::InvalidSchema(
+                "BloomKeyExtractor::SortPrefix requires at least one column".into(),
+            )),
+            BloomKeyExtractor::JoinPrefix(types) if types.is_empty() => Err(Error::InvalidSchema(
+                "BloomKeyExtractor::JoinPrefix requires at least one column".into(),
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    /// Extra descriptor bytes beyond the 1-byte policy tag.
+    fn extra_encoded_bytes(&self) -> usize {
+        match self {
+            BloomKeyExtractor::FullKey => 0,
+            BloomKeyExtractor::SortPrefix(cols) => {
+                4usize.saturating_add(cols.len().saturating_mul(2))
+            }
+            BloomKeyExtractor::JoinPrefix(types) => 4usize.saturating_add(types.len()),
+        }
+    }
+
+    /// Extract the indexed prefix slice from `full_key` in O(prefix_len) without allocating.
+    ///
+    /// Returns `Err` if `full_key` is malformed or truncated relative to this policy.
+    pub fn extract_prefix<'a>(&self, full_key: &'a [u8]) -> Result<&'a [u8]> {
+        match self {
+            BloomKeyExtractor::FullKey => Ok(full_key),
+            BloomKeyExtractor::SortPrefix(cols) => {
+                if cols.is_empty() {
+                    return Err(Error::InvalidSchema("empty SortPrefix Bloom policy".into()));
+                }
+                let mut pos = 0usize;
+                for &(dt, dir) in cols {
+                    let tag = *full_key.get(pos).ok_or_else(|| {
+                        Error::InvalidSchema("truncated SortPrefix encoded key".into())
+                    })?;
+                    pos += 1;
+                    let null_tag = if dir.nulls_first {
+                        TAG_NULL_FIRST
+                    } else {
+                        TAG_NULL
+                    };
+                    if tag == null_tag {
+                        continue;
+                    }
+                    if tag != TAG_NON_NULL {
+                        return Err(Error::InvalidSchema(format!(
+                            "invalid SortPrefix tag 0x{tag:02x}"
+                        )));
+                    }
+                    pos = scan_ordered_payload(full_key, pos, dt, dir.asc)?;
+                }
+                Ok(&full_key[..pos])
+            }
+            BloomKeyExtractor::JoinPrefix(types) => {
+                if types.is_empty() {
+                    return Err(Error::InvalidSchema("empty JoinPrefix Bloom policy".into()));
+                }
+                if full_key.first() == Some(&JOIN_NULL_SENTINEL) {
+                    return Ok(&full_key[..1]);
+                }
+                let mut pos = 0usize;
+                for &dt in types {
+                    let tag = *full_key.get(pos).ok_or_else(|| {
+                        Error::InvalidSchema("truncated JoinPrefix encoded key".into())
+                    })?;
+                    pos += 1;
+                    if tag == 0x00 {
+                        // null_safe NULL component
+                        continue;
+                    }
+                    match dt {
+                        DataType::Int32
+                        | DataType::Int64
+                        | DataType::UInt64
+                        | DataType::Float32
+                        | DataType::Float64 => {
+                            if !matches!(tag, 0x10..=0x12) {
+                                return Err(Error::InvalidSchema(format!(
+                                    "invalid numeric JoinPrefix tag 0x{tag:02x}"
+                                )));
+                            }
+                            if pos.checked_add(8).is_none_or(|end| end > full_key.len()) {
+                                return Err(Error::InvalidSchema(
+                                    "truncated numeric JoinPrefix payload".into(),
+                                ));
+                            }
+                            pos += 8;
+                        }
+                        DataType::Bool
+                        | DataType::Timestamp
+                        | DataType::VarChar
+                        | DataType::VarBytes => {
+                            if tag != 0x20 {
+                                return Err(Error::InvalidSchema(format!(
+                                    "invalid non-numeric JoinPrefix tag 0x{tag:02x}"
+                                )));
+                            }
+                            let val_tag = *full_key.get(pos).ok_or_else(|| {
+                                Error::InvalidSchema("truncated JoinPrefix value tag".into())
+                            })?;
+                            if val_tag != TAG_NON_NULL {
+                                return Err(Error::InvalidSchema(format!(
+                                    "invalid JoinPrefix value tag 0x{val_tag:02x}"
+                                )));
+                            }
+                            pos += 1;
+                            pos = scan_ordered_payload(full_key, pos, dt, true)?;
+                        }
+                    }
+                }
+                Ok(&full_key[..pos])
+            }
+        }
+    }
+}
+
+fn scan_ordered_payload(buf: &[u8], mut pos: usize, dt: DataType, asc: bool) -> Result<usize> {
+    match dt {
+        DataType::Bool => {
+            let b = *buf
+                .get(pos)
+                .ok_or_else(|| Error::InvalidSchema("truncated Bool encoded key".into()))?;
+            let valid = if asc { b <= 1 } else { b >= 0xFE };
+            if !valid {
+                return Err(Error::InvalidSchema(format!(
+                    "invalid Bool encoded key byte 0x{b:02x}"
+                )));
+            }
+            Ok(pos + 1)
+        }
+        DataType::Int32 | DataType::Float32 => {
+            let end = pos
+                .checked_add(4)
+                .filter(|&e| e <= buf.len())
+                .ok_or_else(|| Error::InvalidSchema("truncated 4-byte encoded key".into()))?;
+            Ok(end)
+        }
+        DataType::Int64 | DataType::UInt64 | DataType::Float64 | DataType::Timestamp => {
+            let end = pos
+                .checked_add(8)
+                .filter(|&e| e <= buf.len())
+                .ok_or_else(|| Error::InvalidSchema("truncated 8-byte encoded key".into()))?;
+            Ok(end)
+        }
+        DataType::VarChar | DataType::VarBytes => {
+            let esc = if asc { 0x00u8 } else { 0xFFu8 };
+            let escaped_zero_second = if asc { 0xFFu8 } else { 0x00u8 };
+            loop {
+                let b = *buf.get(pos).ok_or_else(|| {
+                    Error::InvalidSchema("unterminated varlen encoded key".into())
+                })?;
+                pos += 1;
+                if b == esc {
+                    let next = *buf.get(pos).ok_or_else(|| {
+                        Error::InvalidSchema("truncated varlen escape in encoded key".into())
+                    })?;
+                    pos += 1;
+                    if next == esc {
+                        return Ok(pos);
+                    }
+                    if next != escaped_zero_second {
+                        return Err(Error::InvalidSchema(format!(
+                            "invalid varlen escape sequence 0x{b:02x} 0x{next:02x}"
+                        )));
+                    }
+                }
+            }
+        }
+    }
+}
 
 /// Sort-key direction persisted in a `.run` / `.spine` schema descriptor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SortKeyDir {
     pub asc: bool,
     pub nulls_first: bool,
+}
+
+impl SortKeyDir {
+    #[inline]
+    pub const fn asc() -> Self {
+        Self {
+            asc: true,
+            nulls_first: false,
+        }
+    }
 }
 
 /// Sparse index entry describing one `ColumnarBlock` inside a `.run` / `.spine` file.
@@ -88,6 +339,7 @@ pub struct RunWriteOptions {
     pub sort_dirs: Vec<SortKeyDir>,
     pub enable_bloom: bool,
     pub expected_rows: usize,
+    pub bloom_extractor: BloomKeyExtractor,
 }
 
 impl RunWriteOptions {
@@ -98,6 +350,7 @@ impl RunWriteOptions {
             sort_dirs: Vec::new(),
             enable_bloom: false,
             expected_rows: 0,
+            bloom_extractor: BloomKeyExtractor::FullKey,
         }
     }
 
@@ -108,6 +361,7 @@ impl RunWriteOptions {
             sort_dirs,
             enable_bloom: false,
             expected_rows: 0,
+            bloom_extractor: BloomKeyExtractor::FullKey,
         }
     }
 }
@@ -300,8 +554,10 @@ impl FileIdentity {
 fn encode_schema_descriptor(
     schema: &SchemaRef,
     sort_dirs: &[SortKeyDir],
+    bloom_extractor: &BloomKeyExtractor,
     capacity: usize,
 ) -> Result<Vec<u8>> {
+    bloom_extractor.validate()?;
     let col_count = u32::try_from(schema.fields().len())
         .map_err(|_| Error::Unsupported("run file schema column count exceeds u32::MAX".into()))?;
     let sort_count = u32::try_from(sort_dirs.len())
@@ -329,10 +585,46 @@ fn encode_schema_descriptor(
         }
         buf.push(flags);
     }
+    match bloom_extractor {
+        BloomKeyExtractor::FullKey => {
+            buf.push(BLOOM_POLICY_TAG_FULL_KEY);
+        }
+        BloomKeyExtractor::SortPrefix(cols) => {
+            let count = u32::try_from(cols.len()).map_err(|_| {
+                Error::Unsupported("run file bloom sort prefix count exceeds u32::MAX".into())
+            })?;
+            buf.push(BLOOM_POLICY_TAG_SORT_PREFIX);
+            buf.extend_from_slice(&count.to_le_bytes());
+            for &(dt, dir) in cols {
+                buf.push(dt as u8);
+                let mut flags = 0u8;
+                if dir.asc {
+                    flags |= 1 << 0;
+                }
+                if dir.nulls_first {
+                    flags |= 1 << 1;
+                }
+                buf.push(flags);
+            }
+        }
+        BloomKeyExtractor::JoinPrefix(types) => {
+            let count = u32::try_from(types.len()).map_err(|_| {
+                Error::Unsupported("run file bloom join prefix count exceeds u32::MAX".into())
+            })?;
+            buf.push(BLOOM_POLICY_TAG_JOIN_PREFIX);
+            buf.extend_from_slice(&count.to_le_bytes());
+            for &dt in types {
+                buf.push(dt as u8);
+            }
+        }
+    }
     Ok(buf)
 }
 
-fn decode_schema_descriptor(bytes: &[u8], path: &Path) -> Result<(SchemaRef, Vec<SortKeyDir>)> {
+fn decode_schema_descriptor(
+    bytes: &[u8],
+    path: &Path,
+) -> Result<(SchemaRef, Vec<SortKeyDir>, BloomKeyExtractor)> {
     let mut cur = bytes;
     let col_count = read_u32(&mut cur).map_err(|e| corrupt(path, e.to_string()))? as usize;
     // Each column consumes at least 6 bytes (dt + nullable + name_len).
@@ -378,13 +670,68 @@ fn decode_schema_descriptor(bytes: &[u8], path: &Path) -> Result<(SchemaRef, Vec
             nulls_first: (f & 2) != 0,
         });
     }
+    let bloom_tag = read_u8(&mut cur).map_err(|e| corrupt(path, e.to_string()))?;
+    let bloom_extractor = match bloom_tag {
+        BLOOM_POLICY_TAG_FULL_KEY => BloomKeyExtractor::FullKey,
+        BLOOM_POLICY_TAG_SORT_PREFIX => {
+            let count = read_u32(&mut cur).map_err(|e| corrupt(path, e.to_string()))? as usize;
+            if count == 0 || count > cur.len() / 2 {
+                return Err(corrupt(
+                    path,
+                    format!("bloom sort prefix count {count} out of descriptor bounds"),
+                ));
+            }
+            let mut cols = Vec::with_capacity(count);
+            for _ in 0..count {
+                let dt_tag = read_u8(&mut cur).map_err(|e| corrupt(path, e.to_string()))?;
+                let dt = DataType::from_u8(dt_tag).map_err(|e| corrupt(path, e.to_string()))?;
+                let f = read_u8(&mut cur).map_err(|e| corrupt(path, e.to_string()))?;
+                if (f & !0x03) != 0 {
+                    return Err(corrupt(
+                        path,
+                        format!("unknown bloom sort prefix flags 0x{f:02x}"),
+                    ));
+                }
+                cols.push((
+                    dt,
+                    SortKeyDir {
+                        asc: (f & 1) != 0,
+                        nulls_first: (f & 2) != 0,
+                    },
+                ));
+            }
+            BloomKeyExtractor::SortPrefix(cols)
+        }
+        BLOOM_POLICY_TAG_JOIN_PREFIX => {
+            let count = read_u32(&mut cur).map_err(|e| corrupt(path, e.to_string()))? as usize;
+            if count == 0 || count > cur.len() {
+                return Err(corrupt(
+                    path,
+                    format!("bloom join prefix count {count} out of descriptor bounds"),
+                ));
+            }
+            let mut types = Vec::with_capacity(count);
+            for _ in 0..count {
+                let dt_tag = read_u8(&mut cur).map_err(|e| corrupt(path, e.to_string()))?;
+                let dt = DataType::from_u8(dt_tag).map_err(|e| corrupt(path, e.to_string()))?;
+                types.push(dt);
+            }
+            BloomKeyExtractor::JoinPrefix(types)
+        }
+        other => {
+            return Err(corrupt(
+                path,
+                format!("unknown bloom key policy tag 0x{other:02x}"),
+            ));
+        }
+    };
     if !cur.is_empty() {
         return Err(corrupt(
             path,
             format!("schema descriptor has {} trailing bytes", cur.len()),
         ));
     }
-    Ok((Arc::new(Schema::new(fields)), sort_dirs))
+    Ok((Arc::new(Schema::new(fields)), sort_dirs, bloom_extractor))
 }
 
 // Callers have validated packed offsets through the block codec before inspecting rows.
@@ -439,6 +786,7 @@ fn validate_block_keys(
     keys: Option<&EncodedKeys>,
     entry: &BlockIndexEntry,
     sorted: bool,
+    run_bounds: Option<(&[u8], &[u8])>,
     path: &Path,
     block_idx: usize,
 ) -> Result<()> {
@@ -455,13 +803,25 @@ fn validate_block_keys(
                 format!("block {block_idx} keys are empty or out of order"),
             ));
         }
-        if keys.key_at(0) != entry.min_key.as_slice()
-            || keys.key_at(keys.len() - 1) != entry.max_key.as_slice()
-        {
-            return Err(corrupt(
-                path,
-                format!("block {block_idx} keys disagree with sparse block index fences"),
-            ));
+        match run_bounds {
+            None => {
+                if keys.key_at(0) != entry.min_key.as_slice()
+                    || keys.key_at(keys.len() - 1) != entry.max_key.as_slice()
+                {
+                    return Err(corrupt(
+                        path,
+                        format!("block {block_idx} keys disagree with sparse block index fences"),
+                    ));
+                }
+            }
+            Some((run_min_key, run_max_key)) => {
+                if keys.key_at(0) < run_min_key || keys.key_at(keys.len() - 1) > run_max_key {
+                    return Err(corrupt(
+                        path,
+                        format!("block {block_idx} keys fall outside run min/max bounds"),
+                    ));
+                }
+            }
         }
     }
     Ok(())
@@ -475,13 +835,17 @@ pub struct RunFileWriter {
     /// Managed spill files stay closed between appends. Standalone callers supply their handle.
     file: Option<File>,
     identity: Option<FileIdentity>,
+    retain_fd: bool,
     schema: SchemaRef,
     options: RunWriteOptions,
     schema_len: u32,
+    schema_crc32c: u32,
     write_offset: u64,
     row_count: u64,
+    total_abs_weight: u128,
     index: Vec<BlockIndexEntry>,
     compact_index: Option<Vec<BlockLocation>>,
+    compact_in_memory_fences: bool,
     bloom: Option<BlockedBloomFilter>,
     reservation: Option<MemoryReservation>,
     workspace: Option<MemoryReservation>,
@@ -528,7 +892,13 @@ impl RunFileWriter {
         workspace: &mut MemoryReservation,
     ) -> Result<Self> {
         Self::create_managed(
-            spill_mgr, query_id, schema, options, stats, Some(reservation), Some(workspace),
+            spill_mgr,
+            query_id,
+            schema,
+            options,
+            stats,
+            Some(reservation),
+            Some(workspace),
         )
     }
 
@@ -548,11 +918,66 @@ impl RunFileWriter {
             Some(Arc::clone(spill_mgr)),
             path,
             file,
+            false,
             schema,
             options,
             Some(stats),
             reservation,
             workspace,
+        )
+    }
+
+    /// Create a new ephemeral `.spine` writer managed by `spill_mgr` (`s_<spine_id>_<run_id>.spine`).
+    pub fn create_spine(
+        spill_mgr: &Arc<SpillManager>,
+        spine_id: u64,
+        run_id: u64,
+        schema: SchemaRef,
+        options: RunWriteOptions,
+        reservation: MemoryReservation,
+    ) -> Result<Self> {
+        let (spill_file, file) = spill_mgr.create_spine_file(spine_id, run_id)?;
+        let path = spill_file.path().to_path_buf();
+        Self::new_inner(
+            Some(spill_file),
+            Some(Arc::clone(spill_mgr)),
+            path,
+            file,
+            true,
+            schema,
+            options,
+            None,
+            Some(reservation),
+            None,
+        )
+    }
+
+    /// Create a durable `.spine` writer inside a checkpoint directory (Phase 6 hook).
+    pub fn create_directory_spine(
+        path: PathBuf,
+        schema: SchemaRef,
+        options: RunWriteOptions,
+        reservation: MemoryReservation,
+    ) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut open = OpenOptions::new();
+        open.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        open.mode(0o600);
+        let file = open.open(&path)?;
+        Self::new_inner(
+            None,
+            None,
+            path,
+            file,
+            true,
+            schema,
+            options,
+            None,
+            Some(reservation),
+            None,
         )
     }
 
@@ -575,7 +1000,9 @@ impl RunFileWriter {
         // A newly sealed run must support positional reads. Check that the handle can read
         // before writing anything, without changing its position.
         file.read_at(&mut [0u8; 1], 0)?;
-        Self::new_inner(None, None, path, file, schema, options, None, None, None)
+        Self::new_inner(
+            None, None, path, file, false, schema, options, None, None, None,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -584,13 +1011,22 @@ impl RunFileWriter {
         spill_mgr: Option<Arc<SpillManager>>,
         path: PathBuf,
         mut file: File,
+        retain_fd: bool,
         schema: SchemaRef,
         options: RunWriteOptions,
         stats: Option<&AtomicExecutionStats>,
         mut reservation: Option<MemoryReservation>,
         mut workspace: Option<&mut MemoryReservation>,
     ) -> Result<Self> {
-        let schema_bytes = spill_schema_bytes(&schema).saturating_add(options.sort_dirs.len());
+        options.bloom_extractor.validate()?;
+        if !options.sorted && options.bloom_extractor != BloomKeyExtractor::FullKey {
+            return Err(Error::InvalidSchema(
+                "unsorted RunFileWriter cannot use a prefix BloomKeyExtractor".into(),
+            ));
+        }
+        let schema_bytes = spill_schema_bytes(&schema)
+            .saturating_add(options.sort_dirs.len())
+            .saturating_add(options.bloom_extractor.extra_encoded_bytes());
         let schema_len = u32::try_from(schema_bytes).map_err(|_| {
             Error::Unsupported("run file schema descriptor exceeds u32::MAX".into())
         })?;
@@ -604,18 +1040,29 @@ impl RunFileWriter {
         } else {
             None
         };
-        let write_offset = (|| -> Result<u64> {
-            let schema_desc = encode_schema_descriptor(&schema, &options.sort_dirs, schema_bytes)?;
+        let encoded = (|| -> Result<(u64, u32)> {
+            let schema_desc = encode_schema_descriptor(
+                &schema,
+                &options.sort_dirs,
+                &options.bloom_extractor,
+                schema_bytes,
+            )?;
+            debug_assert_eq!(schema_desc.len(), schema_bytes);
+            let schema_crc32c = crc32c(&schema_desc);
             file.write_all(&[0u8; RUN_HEADER_LEN])?;
             file.write_all(&schema_desc)?;
-            Ok((RUN_HEADER_LEN + schema_desc.len()) as u64)
+            Ok(((RUN_HEADER_LEN + schema_desc.len()) as u64, schema_crc32c))
         })();
         if let (Some(workspace), Some(schema_scratch)) = (workspace, schema_scratch.as_mut()) {
             workspace.absorb(schema_scratch);
         }
-        let write_offset = write_offset?;
-        if let (Some(mgr), Some(st)) = (&spill_mgr, stats) {
-            mgr.record_bytes_spilled(write_offset, st);
+        let (write_offset, schema_crc32c) = encoded?;
+        if let Some(mgr) = &spill_mgr {
+            if let Some(st) = stats {
+                mgr.record_bytes_spilled(write_offset, st);
+            } else {
+                mgr.record_spine_bytes_spilled(write_offset);
+            }
         }
         let bloom = if options.enable_bloom && options.sorted {
             if let Some(res) = reservation.as_mut() {
@@ -628,24 +1075,28 @@ impl RunFileWriter {
         } else {
             None
         };
-        let identity = spill_file
-            .as_ref()
-            .map(|_| FileIdentity::of(&file))
+        let track_identity = spill_file.is_some() || retain_fd;
+        let identity = track_identity
+            .then(|| FileIdentity::of(&file))
             .transpose()?;
-        let file = spill_file.is_none().then_some(file);
+        let file = (!track_identity).then_some(file);
         Ok(Self {
             spill_file,
             spill_mgr,
             path,
             file,
             identity,
+            retain_fd,
             schema,
             options,
             schema_len,
+            schema_crc32c,
             write_offset,
             row_count: 0,
+            total_abs_weight: 0,
             index: Vec::new(),
             compact_index: None,
+            compact_in_memory_fences: false,
             bloom,
             reservation,
             workspace: None,
@@ -655,6 +1106,12 @@ impl RunFileWriter {
     pub(crate) fn use_compact_index(&mut self) {
         assert!(!self.options.sorted && self.row_count == 0);
         self.compact_index = Some(Vec::new());
+    }
+
+    /// Retain only run-wide `min_key`/`max_key` in RAM after sealing the on-disk Sparse Block
+    /// Index, freeing per-block fence keys for sequential-only sorted `.spine` runs.
+    pub(crate) fn set_compact_in_memory_fences(&mut self) {
+        self.compact_in_memory_fences = true;
     }
 
     #[inline]
@@ -679,6 +1136,15 @@ impl RunFileWriter {
         batch: &ExecBatch,
         keys: Option<&EncodedKeys>,
         stats: &AtomicExecutionStats,
+    ) -> Result<()> {
+        self.append_bounded_opt(batch, keys, Some(stats))
+    }
+
+    pub(crate) fn append_bounded_opt(
+        &mut self,
+        batch: &ExecBatch,
+        keys: Option<&EncodedKeys>,
+        stats: Option<&AtomicExecutionStats>,
     ) -> Result<()> {
         let divisor = if self.options.sorted { 8 } else { 16 };
         self.append_sized_blocks(batch, keys, stats, divisor, |batch, row| {
@@ -738,7 +1204,7 @@ impl RunFileWriter {
         batch: &ExecBatch,
         stats: &AtomicExecutionStats,
     ) -> Result<()> {
-        self.append_sized_blocks(batch, None, stats, 32, spool_block_row_bytes)
+        self.append_sized_blocks(batch, None, Some(stats), 32, spool_block_row_bytes)
     }
 
     /// Encode a borrowed row without making a gathered Arrow copy first.
@@ -750,7 +1216,7 @@ impl RunFileWriter {
         workspace: &mut MemoryReservation,
     ) -> Result<()> {
         self.with_workspace(workspace, |writer| {
-            writer.append_range(batch, None, row, 1, stats)
+            writer.append_range(batch, None, row, 1, Some(stats))
         })
     }
 
@@ -758,12 +1224,12 @@ impl RunFileWriter {
         &mut self,
         batch: &ExecBatch,
         keys: Option<&EncodedKeys>,
-        stats: &AtomicExecutionStats,
+        stats: Option<&AtomicExecutionStats>,
         divisor: usize,
         row_size: impl Fn(&ExecBatch, usize) -> usize,
     ) -> Result<()> {
         let Some(reservation) = &self.reservation else {
-            return self.append_block(batch, keys, Some(stats));
+            return self.append_block(batch, keys, stats);
         };
         let block_target = reservation.limit_bytes() / divisor;
         if let Some(keys) = keys {
@@ -790,7 +1256,7 @@ impl RunFileWriter {
         keys: Option<&EncodedKeys>,
         offset: usize,
         len: usize,
-        stats: &AtomicExecutionStats,
+        stats: Option<&AtomicExecutionStats>,
     ) -> Result<()> {
         match self.try_append_range(batch, keys, offset, len, stats) {
             Err(Error::MemoryLimitExceeded { .. }) if len > 1 => {
@@ -808,10 +1274,10 @@ impl RunFileWriter {
         keys: Option<&EncodedKeys>,
         offset: usize,
         len: usize,
-        stats: &AtomicExecutionStats,
+        stats: Option<&AtomicExecutionStats>,
     ) -> Result<()> {
         if offset == 0 && len == batch.num_rows() {
-            return self.append_block(batch, keys, Some(stats));
+            return self.append_block(batch, keys, stats);
         }
         let mut slice_bytes = batch.num_columns().saturating_mul(256);
         if let Some(keys) = keys {
@@ -822,7 +1288,7 @@ impl RunFileWriter {
         }
         let mut range_memory = self.reserve_write_scratch("spill_write_slice", slice_bytes)?;
         let keys = keys.map(|keys| keys.slice(offset, len));
-        let result = self.append_block(&batch.slice(offset, len), keys.as_ref(), Some(stats));
+        let result = self.append_block(&batch.slice(offset, len), keys.as_ref(), stats);
         drop(keys);
         self.restore_write_scratch(&mut range_memory);
         result
@@ -891,7 +1357,14 @@ impl RunFileWriter {
             let mut scratch = Vec::with_capacity(encoded_len);
             encode_keyed_exec_batch(batch, keys, &mut scratch)?;
             debug_assert_eq!(encoded_len, scratch.len());
-            self.write_encoded_block(scratch, keys, n, stats)
+            self.write_encoded_block(scratch, keys, n, stats)?;
+            let batch_abs = batch.weights_slice().map_or(n as u128, |ws| {
+                ws.iter().fold(0u128, |acc, &w| {
+                    acc.saturating_add(u128::from(w.unsigned_abs()))
+                })
+            });
+            self.total_abs_weight = self.total_abs_weight.saturating_add(batch_abs);
+            Ok(())
         })();
         self.restore_write_scratch(&mut scratch_memory);
         result
@@ -915,6 +1388,13 @@ impl RunFileWriter {
                 return Err(Error::InvalidSchema(
                     "RunFileWriter keys must be appended in non-decreasing order".into(),
                 ));
+            }
+            if self.bloom.is_some()
+                && !matches!(self.options.bloom_extractor, BloomKeyExtractor::FullKey)
+            {
+                for row in 0..n {
+                    self.options.bloom_extractor.extract_prefix(k.key_at(row))?;
+                }
             }
             (min, k.key_at(n - 1))
         } else {
@@ -1006,8 +1486,21 @@ impl RunFileWriter {
         self.write_offset = next_offset;
         self.row_count = next_row_count;
         if let (Some(bloom), Some(keys)) = (&mut self.bloom, keys) {
+            let mut prev_prefix: Option<&[u8]> = self.index.last().and_then(|entry| {
+                self.options
+                    .bloom_extractor
+                    .extract_prefix(entry.max_key.as_slice())
+                    .ok()
+            });
             for row in 0..n {
-                bloom.insert(keys.key_at(row));
+                let prefix = self
+                    .options
+                    .bloom_extractor
+                    .extract_prefix(keys.key_at(row))?;
+                if prev_prefix != Some(prefix) {
+                    bloom.insert(prefix);
+                    prev_prefix = Some(prefix);
+                }
             }
         }
         if let Some(index) = &mut self.compact_index {
@@ -1026,8 +1519,12 @@ impl RunFileWriter {
             });
         }
 
-        if let (Some(mgr), Some(st)) = (&self.spill_mgr, stats) {
-            mgr.record_bytes_spilled(u64::from(block_len), st);
+        if let Some(mgr) = &self.spill_mgr {
+            if let Some(st) = stats {
+                mgr.record_bytes_spilled(u64::from(block_len), st);
+            } else {
+                mgr.record_spine_bytes_spilled(u64::from(block_len));
+            }
         }
         Ok(())
     }
@@ -1035,19 +1532,32 @@ impl RunFileWriter {
     /// Finalize the run file (Sparse Block Index, optional Bloom Filter, Footer, patched Header)
     /// and return an immutable, `pread`-based [`RunFileReader`].
     pub fn finish(self, stats: Option<&AtomicExecutionStats>) -> Result<Arc<RunFileReader>> {
+        self.finish_with_sync(stats, false)
+    }
+
+    /// Finalize the run file and optionally `fdatasync` it (used by Phase 6 durable checkpoints).
+    pub fn finish_with_sync(
+        self,
+        stats: Option<&AtomicExecutionStats>,
+        sync_data: bool,
+    ) -> Result<Arc<RunFileReader>> {
         if self.compact_index.is_some() {
             return Err(Error::InvalidSchema(
                 "aggregate runs require an aggregate reader".into(),
             ));
         }
-        self.seal(stats).map(|run| run.reader)
+        self.seal(stats, sync_data).map(|run| run.reader)
     }
 
     pub(crate) fn finish_aggregate(self, stats: &AtomicExecutionStats) -> Result<AggregateRun> {
-        self.seal(Some(stats))
+        self.seal(Some(stats), false)
     }
 
-    fn seal(mut self, stats: Option<&AtomicExecutionStats>) -> Result<AggregateRun> {
+    fn seal(
+        mut self,
+        stats: Option<&AtomicExecutionStats>,
+        sync_data: bool,
+    ) -> Result<AggregateRun> {
         let entries = self
             .compact_index
             .as_ref()
@@ -1105,7 +1615,7 @@ impl RunFileWriter {
         file.write_all(&idx_crc.to_le_bytes())?;
         self.write_offset += 4;
 
-        let mut flags = 0u32;
+        let mut flags = RUN_FLAG_HAS_DESCRIPTOR_CRC;
         if self.options.sorted {
             flags |= RUN_FLAG_SORTED;
         }
@@ -1131,8 +1641,12 @@ impl RunFileWriter {
         self.write_offset += RUN_FOOTER_LEN as u64;
 
         let tail_bytes = self.write_offset - index_offset;
-        if let (Some(mgr), Some(st)) = (&self.spill_mgr, stats) {
-            mgr.record_bytes_spilled(tail_bytes, st);
+        if let Some(mgr) = &self.spill_mgr {
+            if let Some(st) = stats {
+                mgr.record_bytes_spilled(tail_bytes, st);
+            } else {
+                mgr.record_spine_bytes_spilled(tail_bytes);
+            }
         }
 
         // Patch the 64-byte header at offset 0.
@@ -1146,36 +1660,80 @@ impl RunFileWriter {
         header[32..40].copy_from_slice(&bloom_offset.to_le_bytes());
         header[40..48].copy_from_slice(&(RUN_HEADER_LEN as u64).to_le_bytes());
         header[48..52].copy_from_slice(&self.schema_len.to_le_bytes());
-        // [52..60] reserved zeros
+        header[52..56].copy_from_slice(&self.schema_crc32c.to_le_bytes());
+        // [56..60] reserved zeros
         let header_crc = crc32c(&header[4..60]);
         header[60..64].copy_from_slice(&header_crc.to_le_bytes());
 
         file.seek(SeekFrom::Start(0))?;
         file.write_all(&header)?;
         file.flush()?;
-        if self.spill_file.is_none() && file.metadata()?.len() != self.write_offset {
+        if sync_data {
+            file.sync_data()?;
+        }
+        if self.spill_file.is_none()
+            && !self.retain_fd
+            && file.metadata()?.len() != self.write_offset
+        {
             return Err(Error::InvalidSchema(
                 "RunFileWriter file length changed while sealing; use an exclusive non-append handle"
                     .into(),
             ));
         }
 
-        let file = self.spill_file.is_none().then_some(file);
+        let (file, fd_guard) = if self.retain_fd {
+            match SpineFdGuard::try_acquire() {
+                Some(guard) => (Some(file), Some(guard)),
+                None => (None, None),
+            }
+        } else if self.spill_file.is_none() {
+            (Some(file), None)
+        } else {
+            (None, None)
+        };
+        let mut index = self.index;
+        let mut reservation = self.reservation;
+        let (fences_retained, run_min_key, run_max_key) =
+            if self.compact_in_memory_fences && self.options.sorted && !index.is_empty() {
+                let min_k = std::mem::take(&mut index[0].min_key);
+                let last_idx = index.len() - 1;
+                let max_k = std::mem::take(&mut index[last_idx].max_key);
+                let mut freed = 0usize;
+                for entry in &mut index {
+                    freed = freed
+                        .saturating_add(entry.min_key.len())
+                        .saturating_add(entry.max_key.len());
+                    entry.min_key = Vec::new();
+                    entry.max_key = Vec::new();
+                }
+                if let Some(res) = reservation.as_mut() {
+                    res.shrink(freed);
+                }
+                (false, min_k, max_k)
+            } else {
+                (true, Vec::new(), Vec::new())
+            };
         Ok(AggregateRun {
             compact: self.compact_index,
             reader: Arc::new(RunFileReader {
                 _spill_file: self.spill_file,
                 path: self.path,
                 file,
+                _fd_guard: fd_guard,
                 identity: self.identity,
                 schema: self.schema,
                 sort_dirs: self.options.sort_dirs,
+                bloom_extractor: self.options.bloom_extractor,
                 flags,
                 row_count: self.row_count,
                 file_bytes: self.write_offset,
-                index: self.index,
+                total_abs_weight: Some(self.total_abs_weight),
+                index,
+                fences_retained,
+                run_min_key,
+                run_max_key,
                 bloom: self.bloom,
-                _reservation: self.reservation,
+                _reservation: reservation,
             }),
         })
     }
@@ -1187,13 +1745,19 @@ pub struct RunFileReader {
     _spill_file: Option<Arc<SpillFile>>,
     path: PathBuf,
     file: Option<File>,
+    _fd_guard: Option<SpineFdGuard>,
     identity: Option<FileIdentity>,
     schema: SchemaRef,
     sort_dirs: Vec<SortKeyDir>,
+    bloom_extractor: BloomKeyExtractor,
     flags: u32,
     row_count: u64,
     file_bytes: u64,
+    total_abs_weight: Option<u128>,
     index: Vec<BlockIndexEntry>,
+    fences_retained: bool,
+    run_min_key: Vec<u8>,
+    run_max_key: Vec<u8>,
     bloom: Option<BlockedBloomFilter>,
     _reservation: Option<MemoryReservation>,
 }
@@ -1423,9 +1987,16 @@ impl RunFileReader {
                 format!("unknown run file flags: 0x{flags:08x}"),
             ));
         }
-        if header[52..60] != [0u8; 8] {
+        if (flags & RUN_FLAG_HAS_DESCRIPTOR_CRC) == 0 {
+            return Err(corrupt(
+                &path,
+                "run file missing mandatory RUN_FLAG_HAS_DESCRIPTOR_CRC flag (incompatible pre-Phase 5 layout)",
+            ));
+        }
+        if header[56..60] != [0u8; 4] {
             return Err(corrupt(&path, "non-zero reserved bytes in run header"));
         }
+        let expected_schema_crc = u32::from_le_bytes(header[52..56].try_into().unwrap());
         let block_count = u32::from_le_bytes(header[12..16].try_into().unwrap()) as usize;
         let row_count = u64::from_le_bytes(header[16..24].try_into().unwrap());
         let index_offset = u64::from_le_bytes(header[24..32].try_into().unwrap());
@@ -1471,14 +2042,29 @@ impl RunFileReader {
             footer_start
         };
 
-        // 3. Decode Schema & Sort Descriptor.
+        // 3. Verify checksum & decode Schema, Sort & Bloom Policy Descriptor.
         let schema_bytes = read_exact_at(
             &file,
             &path,
             schema_offset,
             usize::try_from(schema_len).map_err(|_| corrupt(&path, "schema_len overflow"))?,
         )?;
-        let (schema, sort_dirs) = decode_schema_descriptor(&schema_bytes, &path)?;
+        let actual_schema_crc = crc32c(&schema_bytes);
+        if actual_schema_crc != expected_schema_crc {
+            return Err(corrupt(
+                &path,
+                format!(
+                    "schema descriptor CRC32C mismatch (expected 0x{expected_schema_crc:08x}, got 0x{actual_schema_crc:08x})"
+                ),
+            ));
+        }
+        let (schema, sort_dirs, bloom_extractor) = decode_schema_descriptor(&schema_bytes, &path)?;
+        if (flags & RUN_FLAG_SORTED) == 0 && bloom_extractor != BloomKeyExtractor::FullKey {
+            return Err(corrupt(
+                &path,
+                "unsorted run file cannot declare a prefix bloom policy",
+            ));
+        }
 
         // 4. Decode & validate Sparse Block Index.
         let index_len = usize::try_from(index_end - index_offset)
@@ -1583,13 +2169,19 @@ impl RunFileReader {
             _spill_file: spill_file,
             path,
             file: Some(file),
+            _fd_guard: None,
             identity: None,
             schema,
             sort_dirs,
+            bloom_extractor,
             flags,
             row_count,
             file_bytes,
+            total_abs_weight: None,
             index,
+            fences_retained: true,
+            run_min_key: Vec::new(),
+            run_max_key: Vec::new(),
             bloom,
             _reservation: None,
         }))
@@ -1608,6 +2200,16 @@ impl RunFileReader {
     #[inline]
     pub fn sort_dirs(&self) -> &[SortKeyDir] {
         &self.sort_dirs
+    }
+
+    #[inline]
+    pub fn bloom_extractor(&self) -> &BloomKeyExtractor {
+        &self.bloom_extractor
+    }
+
+    #[inline]
+    pub fn has_retained_fd(&self) -> bool {
+        self.file.is_some()
     }
 
     #[inline]
@@ -1630,6 +2232,12 @@ impl RunFileReader {
         self.row_count
     }
 
+    /// Upper bound on the sum of `|weight|` across all rows in this run.
+    #[inline]
+    pub(crate) fn abs_weight_bound(&self) -> u128 {
+        self.total_abs_weight.unwrap_or(u128::MAX)
+    }
+
     #[inline]
     pub fn file_bytes(&self) -> u64 {
         self.file_bytes
@@ -1641,13 +2249,32 @@ impl RunFileReader {
     }
 
     #[inline]
+    pub(crate) fn fences_retained(&self) -> bool {
+        self.fences_retained
+    }
+
+    #[inline]
     pub fn min_key(&self) -> Option<&[u8]> {
-        self.index.first().map(|e| e.min_key.as_slice())
+        if self.index.is_empty() {
+            return None;
+        }
+        if self.fences_retained {
+            self.index.first().map(|e| e.min_key.as_slice())
+        } else {
+            Some(self.run_min_key.as_slice())
+        }
     }
 
     #[inline]
     pub fn max_key(&self) -> Option<&[u8]> {
-        self.index.last().map(|e| e.max_key.as_slice())
+        if self.index.is_empty() {
+            return None;
+        }
+        if self.fences_retained {
+            self.index.last().map(|e| e.max_key.as_slice())
+        } else {
+            Some(self.run_max_key.as_slice())
+        }
     }
 
     /// Largest encoded block length in bytes.
@@ -1842,10 +2469,13 @@ impl RunFileReader {
                 ),
             ));
         }
+        let run_bounds = (!self.fences_retained)
+            .then_some((self.run_min_key.as_slice(), self.run_max_key.as_slice()));
         validate_block_keys(
             keys.as_ref(),
             entry,
             self.is_sorted(),
+            run_bounds,
             &self.path,
             block_idx,
         )?;
@@ -1870,19 +2500,53 @@ impl RunFileReader {
         })
     }
 
-    /// Fast O(1) key-absence check using global fence keys and optional `BlockedBloomFilter`.
+    /// Fast O(1) exact full-key absence check using global fence keys and optional
+    /// `BlockedBloomFilter` (deriving the indexed prefix when the run uses a prefix filter).
     pub fn may_contain_key(&self, encoded_key: &[u8]) -> bool {
         if !self.is_sorted() || self.index.is_empty() {
             return false;
         }
-        if encoded_key < self.index[0].min_key.as_slice()
-            || encoded_key > self.index[self.index.len() - 1].max_key.as_slice()
-        {
+        let (min_k, max_k) = (self.min_key().unwrap(), self.max_key().unwrap());
+        if encoded_key < min_k || encoded_key > max_k {
             return false;
         }
         match &self.bloom {
-            Some(b) => b.may_contain(encoded_key),
+            Some(b) => match self.bloom_extractor.extract_prefix(encoded_key) {
+                Ok(prefix) => b.may_contain(prefix),
+                Err(_) => true,
+            },
             None => true,
+        }
+    }
+
+    /// Fast O(1) prefix-absence check using global fence keys and optional prefix
+    /// `BlockedBloomFilter` (consulting Bloom only when `prefix` matches the indexed prefix layout).
+    pub fn may_contain_prefix(&self, prefix: &[u8]) -> bool {
+        if !self.is_sorted() || self.index.is_empty() {
+            return false;
+        }
+        let (min_k, max_k) = (self.min_key().unwrap(), self.max_key().unwrap());
+        if max_k < prefix {
+            return false;
+        }
+        if let Some(succ) = prefix_successor(prefix)
+            && min_k >= succ.as_slice()
+        {
+            return false;
+        }
+        let Some(bloom) = &self.bloom else {
+            return true;
+        };
+        match &self.bloom_extractor {
+            BloomKeyExtractor::FullKey => true,
+            BloomKeyExtractor::SortPrefix(_) | BloomKeyExtractor::JoinPrefix(_) => {
+                match self.bloom_extractor.extract_prefix(prefix) {
+                    Ok(extracted) if extracted.len() == prefix.len() => {
+                        bloom.may_contain(extracted)
+                    }
+                    _ => true,
+                }
+            }
         }
     }
 
@@ -1890,6 +2554,9 @@ impl RunFileReader {
     pub fn seek_block(&self, encoded_key: &[u8]) -> Option<usize> {
         if !self.is_sorted() || self.index.is_empty() {
             return None;
+        }
+        if !self.fences_retained {
+            return (encoded_key <= self.run_max_key.as_slice()).then_some(0);
         }
         let idx = self
             .index
@@ -1917,7 +2584,8 @@ pub(crate) fn spill_write_row_headroom(columns: usize, row_bound: usize) -> usiz
 }
 
 pub(crate) fn spill_schema_bytes(schema: &SchemaRef) -> usize {
-    schema.fields().iter().fold(8usize, |len, field| {
+    // 4B col_count + 4B sort_count + 1B default FullKey bloom policy tag = 9B base.
+    schema.fields().iter().fold(9usize, |len, field| {
         len.saturating_add(6).saturating_add(field.name().len())
     })
 }
@@ -2438,7 +3106,7 @@ mod tests {
             min_key: b"a".to_vec(),
             ..entry.clone()
         };
-        validate_block_keys(Some(&keys), &entry, true, path, 0).unwrap();
+        validate_block_keys(Some(&keys), &entry, true, None, path, 0).unwrap();
         for (block_keys, index_entry, sorted) in [
             (None, &entry, true),
             (Some(&keys), &entry, false),
@@ -2446,7 +3114,7 @@ mod tests {
             (Some(&keys), &wrong_fence, true),
         ] {
             assert!(matches!(
-                validate_block_keys(block_keys, index_entry, sorted, path, 0),
+                validate_block_keys(block_keys, index_entry, sorted, None, path, 0),
                 Err(Error::SpillCorrupt { .. })
             ));
         }
@@ -2734,6 +3402,7 @@ mod tests {
             }],
             enable_bloom: true,
             expected_rows: 3,
+            bloom_extractor: BloomKeyExtractor::FullKey,
         };
         let mut w =
             RunFileWriter::create_spill(&mgr, 1, Arc::clone(&schema), opts, &stats).unwrap();
@@ -2781,5 +3450,306 @@ mod tests {
                 "expected {message} for bit flip at {flip_pos}, got {error:?}"
             );
         }
+    }
+
+    #[test]
+    fn format_v1_rejects_legacy_layout_missing_flag_reserved_bytes_and_descriptor_corruption() {
+        let mgr = Arc::new(SpillManager::ephemeral());
+        let stats = AtomicExecutionStats::default();
+        let (schema, eb, keys) = sample_all_types_batch();
+        let mut opts = RunWriteOptions::sorted(
+            vec![SortKeyDir {
+                asc: true,
+                nulls_first: false,
+            }],
+            true,
+        );
+        opts.enable_bloom = true;
+        opts.expected_rows = 3;
+        let mut w =
+            RunFileWriter::create_spill(&mgr, 1, Arc::clone(&schema), opts, &stats).unwrap();
+        w.append_block(&eb, Some(&keys), Some(&stats)).unwrap();
+        let sealed = w.finish(Some(&stats)).unwrap();
+        let orig = std::fs::read(sealed.path()).unwrap();
+
+        let write_and_open = |bytes: &[u8]| {
+            let (h, f) = mgr.create_spill_file(1, &stats).unwrap();
+            drop(f);
+            std::fs::write(h.path(), bytes).unwrap();
+            RunFileReader::open_path(h.path().to_path_buf())
+        };
+
+        // 1. Pre-Phase 5 layout: flags without RUN_FLAG_HAS_DESCRIPTOR_CRC, [52..60] zeroed,
+        //    recomputed valid header CRC. Must fail deterministically.
+        let mut legacy = orig.clone();
+        let old_flags =
+            u32::from_le_bytes(legacy[8..12].try_into().unwrap()) & !RUN_FLAG_HAS_DESCRIPTOR_CRC;
+        legacy[8..12].copy_from_slice(&old_flags.to_le_bytes());
+        legacy[52..60].fill(0);
+        let legacy_crc = crc32c(&legacy[4..60]);
+        legacy[60..64].copy_from_slice(&legacy_crc.to_le_bytes());
+        assert!(matches!(
+            write_and_open(&legacy),
+            Err(Error::SpillCorrupt { reason, .. }) if reason.contains("RUN_FLAG_HAS_DESCRIPTOR_CRC")
+        ));
+
+        // 2. Non-zero reserved byte at [56..60] with recomputed header CRC.
+        let mut bad_reserved = orig.clone();
+        bad_reserved[56] = 1;
+        let bad_res_crc = crc32c(&bad_reserved[4..60]);
+        bad_reserved[60..64].copy_from_slice(&bad_res_crc.to_le_bytes());
+        assert!(matches!(
+            write_and_open(&bad_reserved),
+            Err(Error::SpillCorrupt { reason, .. }) if reason.contains("non-zero reserved bytes")
+        ));
+
+        // 3. Structure-preserving descriptor corruption: flip nullable flag of column 0 (still a
+        //    valid 0/1 byte!) without updating header schema_crc32c.
+        let mut desc_corrupt = orig.clone();
+        // Descriptor starts at byte 64: [0..4] col_count, [4] dt_tag, [5] nullable_byte.
+        desc_corrupt[64 + 5] ^= 1;
+        assert!(matches!(
+            write_and_open(&desc_corrupt),
+            Err(Error::SpillCorrupt { reason, .. }) if reason.contains("schema descriptor CRC32C mismatch")
+        ));
+    }
+
+    #[test]
+    fn prefix_bloom_policies_roundtrip_across_reopen_and_handle_shorter_probes_and_null_sentinel() {
+        let mgr = Arc::new(SpillManager::ephemeral());
+        let mem = Arc::new(crate::exec::spill::MemoryManager::new(
+            4 * 1024 * 1024,
+            0.75,
+        ));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("g1", ArrowDataType::Int64, true),
+            Field::new("g2", ArrowDataType::Utf8View, true),
+            Field::new("v", ArrowDataType::Int64, false),
+        ]));
+        let rb = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(vec![Some(1), Some(1), Some(3), None])),
+                Arc::new(StringViewArray::from(vec![
+                    Some("alpha\0x"),
+                    Some("alpha\0x"),
+                    Some("beta"),
+                    None,
+                ])),
+                Arc::new(Int64Array::from(vec![10, 20, 30, 40])),
+            ],
+        )
+        .unwrap();
+        let eb = ExecBatch::with_weights(rb, Int64Array::from(vec![1, 2, 1, 1])).unwrap();
+
+        // 1. SortPrefix (2 cols: Int64 ASC NULLS LAST, VarChar DESC NULLS FIRST) + row tiebreaker.
+        let dir0 = SortKeyDir {
+            asc: true,
+            nulls_first: false,
+        };
+        let dir1 = SortKeyDir {
+            asc: false,
+            nulls_first: true,
+        };
+        let mut prefix_keys = vec![Vec::new(); 4];
+        encode_sort_key_column(
+            eb.batch.column(0).as_ref(),
+            dir0.asc,
+            dir0.nulls_first,
+            &mut prefix_keys,
+        )
+        .unwrap();
+        encode_sort_key_column(
+            eb.batch.column(1).as_ref(),
+            dir1.asc,
+            dir1.nulls_first,
+            &mut prefix_keys,
+        )
+        .unwrap();
+        let mut full_keys = prefix_keys.clone();
+        encode_sort_key_column(eb.batch.column(2).as_ref(), true, false, &mut full_keys).unwrap();
+        let packed = EncodedKeys::from_row_keys(&full_keys).unwrap();
+
+        let policy =
+            BloomKeyExtractor::SortPrefix(vec![(DataType::Int64, dir0), (DataType::VarChar, dir1)]);
+        let mut opts = RunWriteOptions::sorted(vec![dir0, dir1], true);
+        opts.enable_bloom = true;
+        opts.expected_rows = 4;
+        opts.bloom_extractor = policy.clone();
+
+        let sid = mgr.alloc_spine_id();
+        let mut writer = RunFileWriter::create_spine(
+            &mgr,
+            sid,
+            1,
+            Arc::clone(&schema),
+            opts,
+            mem.reserve("spine_test", None),
+        )
+        .unwrap();
+        writer.append_block(&eb, Some(&packed), None).unwrap();
+        let reader = writer.finish_with_sync(None, true).unwrap();
+        let reopened = RunFileReader::open_path(reader.path().to_path_buf()).unwrap();
+        assert_eq!(reopened.bloom_extractor(), &policy);
+
+        // Exact 2-column prefixes and full keys present must return true.
+        for row in 0..4 {
+            assert!(reopened.may_contain_prefix(&prefix_keys[row]));
+            assert!(reopened.may_contain_key(&full_keys[row]));
+        }
+        // Shorter 1-column prefix probe falls back to fences (returns true when inside fences).
+        let mut shorter = vec![Vec::new(); 1];
+        encode_sort_key_column(
+            &Int64Array::from(vec![1i64]),
+            dir0.asc,
+            dir0.nulls_first,
+            &mut shorter,
+        )
+        .unwrap();
+        assert!(reopened.may_contain_prefix(&shorter[0]));
+
+        // Non-existent 2-column prefix inside fences is rejected by Bloom with high probability
+        // (test many keys to be deterministic).
+        let mut rejected = 0usize;
+        for probe in 100..200i64 {
+            let mut pk = vec![Vec::new(); 1];
+            encode_sort_key_column(
+                &Int64Array::from(vec![probe]),
+                dir0.asc,
+                dir0.nulls_first,
+                &mut pk,
+            )
+            .unwrap();
+            encode_sort_key_column(
+                &StringViewArray::from(vec!["missing"]),
+                dir1.asc,
+                dir1.nulls_first,
+                &mut pk,
+            )
+            .unwrap();
+            if !reopened.may_contain_prefix(&pk[0]) {
+                rejected += 1;
+            }
+        }
+        assert!(
+            rejected > 90,
+            "expected prefix Bloom to reject absent prefixes, rejected {rejected}/100"
+        );
+
+        // 2. JoinPrefix including reserved NULL sentinel 0xFF and malformed key rejection.
+        let join_policy = BloomKeyExtractor::JoinPrefix(vec![DataType::Int64, DataType::VarChar]);
+        let mut j_keys = vec![Vec::new(); 3];
+        // Row 0: null_safe NULL + VarChar "a"
+        j_keys[0].push(0x00);
+        j_keys[0].push(0x20);
+        crate::index::key::encode_value(&crate::types::Value::VarChar("a".into()), &mut j_keys[0]);
+        let j0_prefix = j_keys[0].clone();
+        j_keys[0].extend_from_slice(&[0x01, 0x02]); // tiebreaker
+        // Row 1: numeric Int64(7) + VarChar "b"
+        j_keys[1].push(0x10);
+        j_keys[1].extend_from_slice(&7i64.to_be_bytes());
+        j_keys[1].push(0x20);
+        crate::index::key::encode_value(&crate::types::Value::VarChar("b".into()), &mut j_keys[1]);
+        let j1_prefix = j_keys[1].clone();
+        j_keys[1].extend_from_slice(&[0x03, 0x04]); // tiebreaker
+        // Row 2: reserved NULL join sentinel 0xFF + tiebreaker
+        j_keys[2].push(JOIN_NULL_SENTINEL);
+        let j2_prefix = vec![JOIN_NULL_SENTINEL];
+        j_keys[2].extend_from_slice(&[0x05, 0x06]); // tiebreaker
+
+        let j_packed = EncodedKeys::from_row_keys(&j_keys).unwrap();
+        let mut j_opts = RunWriteOptions::sorted(vec![], true);
+        j_opts.enable_bloom = true;
+        j_opts.expected_rows = 3;
+        j_opts.bloom_extractor = join_policy.clone();
+
+        let mut jw = RunFileWriter::create_spine(
+            &mgr,
+            mgr.alloc_spine_id(),
+            1,
+            Arc::clone(&schema),
+            j_opts.clone(),
+            mem.reserve("spine_join", None),
+        )
+        .unwrap();
+        // Malformed key rejected before writing block.
+        let bad_keys = EncodedKeys::from_row_keys(&[vec![0x99], vec![0x9A], vec![0x9B]]).unwrap();
+        assert!(matches!(
+            jw.append_block(&eb.slice(0, 3), Some(&bad_keys), None),
+            Err(Error::InvalidSchema(_))
+        ));
+        jw.append_block(&eb.slice(0, 3), Some(&j_packed), None)
+            .unwrap();
+        let jr = jw.finish(None).unwrap();
+        let jr_reopen = RunFileReader::open_path(jr.path().to_path_buf()).unwrap();
+        assert_eq!(jr_reopen.bloom_extractor(), &join_policy);
+        assert!(jr_reopen.may_contain_prefix(&j0_prefix));
+        assert!(jr_reopen.may_contain_prefix(&j1_prefix));
+        assert!(jr_reopen.may_contain_prefix(&j2_prefix));
+        assert!(jr_reopen.may_contain_key(&j_keys[2]));
+
+        // FullKey policy must NOT consult Bloom on shorter prefix probes.
+        let mut fk_opts = RunWriteOptions::sorted(vec![dir0], true);
+        fk_opts.enable_bloom = true;
+        fk_opts.expected_rows = 4;
+        fk_opts.bloom_extractor = BloomKeyExtractor::FullKey;
+        let mut fkw = RunFileWriter::create_spine(
+            &mgr,
+            mgr.alloc_spine_id(),
+            1,
+            Arc::clone(&schema),
+            fk_opts,
+            mem.reserve("spine_fk", None),
+        )
+        .unwrap();
+        fkw.append_block(&eb, Some(&packed), None).unwrap();
+        let fkr = fkw.finish(None).unwrap();
+        assert!(fkr.may_contain_prefix(&prefix_keys[0]));
+        assert!(fkr.may_contain_key(&full_keys[0]));
+
+        drop((reader, reopened, jr, jr_reopen, fkr));
+        assert_eq!(mem.used_bytes(), 0);
+        assert_eq!(mgr.active_file_count(), 0);
+    }
+
+    #[test]
+    fn spine_fd_retention_respects_bounded_budget_and_falls_back_to_reopen() {
+        let mgr = Arc::new(SpillManager::ephemeral());
+        let mem = Arc::new(crate::exec::spill::MemoryManager::new(
+            4 * 1024 * 1024,
+            0.75,
+        ));
+        let (schema, eb, keys) = sample_all_types_batch();
+        let prev_cap = TEST_MAX_RETAINED_SPINE_FDS.swap(2, Ordering::SeqCst);
+        let mut readers = Vec::new();
+        for run_id in 1..=4u64 {
+            let mut w = RunFileWriter::create_spine(
+                &mgr,
+                1,
+                run_id,
+                Arc::clone(&schema),
+                RunWriteOptions::sorted(vec![], true),
+                mem.reserve("fd_test", None),
+            )
+            .unwrap();
+            w.append_block(&eb, Some(&keys), None).unwrap();
+            readers.push(w.finish(None).unwrap());
+        }
+        TEST_MAX_RETAINED_SPINE_FDS.store(prev_cap, Ordering::SeqCst);
+
+        let retained = readers.iter().filter(|r| r.has_retained_fd()).count();
+        assert!(
+            retained <= 2,
+            "retained FDs ({retained}) must respect budget"
+        );
+        // Every reader (retained or reopen fallback) reads identically.
+        for r in &readers {
+            let (decoded, decoded_keys) = r.read_block(0).unwrap();
+            assert_eq!(decoded_keys.as_ref(), Some(&keys));
+            assert_decoded_batch(&decoded, &eb);
+        }
+        drop(readers);
+        assert_eq!(mem.used_bytes(), 0);
+        assert_eq!(mgr.active_file_count(), 0);
     }
 }

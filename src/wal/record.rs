@@ -864,7 +864,8 @@ pub fn decode_wal_frame(bytes: &[u8], offset: usize) -> Result<Option<(WalFrame,
         bytes[offset + 16..offset + 24].try_into().unwrap(),
     ));
     let rtype = WalRecordType::from_u8(bytes[offset + 24], offset as u64)?;
-    let payload_len = u32::from_le_bytes(bytes[offset + 28..offset + 32].try_into().unwrap()) as usize;
+    let payload_len =
+        u32::from_le_bytes(bytes[offset + 28..offset + 32].try_into().unwrap()) as usize;
 
     let frame_end = offset + WAL_FRAME_HEADER_SIZE + payload_len;
     if frame_end > bytes.len() {

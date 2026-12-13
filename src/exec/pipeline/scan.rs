@@ -1,17 +1,18 @@
-//! Vectorized pipeline sources: `PaxMorselSource`, `IndexScanSource`, `ViewScanSource`,
+//! Vectorized pipeline sources: `PaxMorselSource`, `IndexScanSource`, `SpineScanSource`,
 //! `ValuesSource`, `EmptySource`, and streaming `ConcatSource`.
 
 use std::cmp::Ordering;
-use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
 use arrow_schema::SchemaRef;
 
 use crate::db::OwnedIndexScan;
+use crate::dbsp::ops::{PositiveWeightExpander, align_batch_schema};
 use crate::error::{Error, Result};
 use crate::exec::batch::{ExecBatch, rows_to_record_batch};
 use crate::exec::pipeline::{BoxedSource, ExecContext, LocalStateBox, PipelineSource};
+use crate::exec::spill::spine::OwnedSpineScanCursor;
 use crate::exec::vec_expr::VecExpr;
 use crate::exec::{ArrowPaxBatch, ColumnPredicate, OwnedPaxCursor};
 use crate::index::key::encode_scan_bounds;
@@ -21,7 +22,6 @@ use crate::sql::planner::RowIdBounds;
 use crate::sql::types::{
     coerce_value, numeric_comparison_pivot, row_id_comparison_pivot, value_data_type,
 };
-use crate::sql::views::materialize_view_rows;
 use crate::types::{DataType, IndexId, RowId, TableId, Value};
 
 // =========================================================================
@@ -639,11 +639,12 @@ impl PipelineSource for IndexScanSource {
 }
 
 // =========================================================================
-// ViewScanSource
+// SpineScanSource (Lock-Free Streaming Materialized View Scan)
 // =========================================================================
 
-/// Scans a registered DBSP materialized view snapshot in coalesced `ExecBatch` chunks.
-pub struct ViewScanSource {
+/// Lazily streams a registered DBSP materialized view's immutable [`SpineSnapshot`] in bounded
+/// `ExecBatch` chunks without holding any view lock during execution.
+pub struct SpineScanSource {
     view_name: String,
     registration_id: u64,
     width: usize,
@@ -651,12 +652,13 @@ pub struct ViewScanSource {
     filter: Option<VecExpr>,
 }
 
-pub struct ViewScanLocal {
+pub struct SpineScanLocal {
     initialized: bool,
-    pending: VecDeque<ExecBatch>,
+    cursor: Option<OwnedSpineScanCursor>,
+    expander: Option<PositiveWeightExpander>,
 }
 
-impl ViewScanSource {
+impl SpineScanSource {
     pub fn new(
         view_name: String,
         registration_id: u64,
@@ -674,13 +676,14 @@ impl ViewScanSource {
     }
 }
 
-impl PipelineSource for ViewScanSource {
-    type LocalState = ViewScanLocal;
+impl PipelineSource for SpineScanSource {
+    type LocalState = SpineScanLocal;
 
     fn init_local(&self, _ctx: &ExecContext<'_>) -> Result<Self::LocalState> {
-        Ok(ViewScanLocal {
+        Ok(SpineScanLocal {
             initialized: false,
-            pending: VecDeque::new(),
+            cursor: None,
+            expander: None,
         })
     }
 
@@ -690,39 +693,63 @@ impl PipelineSource for ViewScanSource {
         ctx: &ExecContext<'_>,
     ) -> Result<Option<ExecBatch>> {
         if ctx.is_cancelled() {
-            local.pending.clear();
+            local.expander = None;
+            local.cursor = None;
             return Ok(None);
         }
         if !local.initialized {
             local.initialized = true;
             let db = ctx.db()?;
             let view = prepared_view(db, &self.view_name, self.registration_id)?;
-            let rows = materialize_view_rows(&view);
-            if rows.iter().any(|row| row.len() != self.width) {
+            let snap = view.snapshot_output();
+            if snap.schema().fields().len() != self.width {
                 return Err(Error::SqlExec(format!(
                     "materialized view '{}' returned a different row width than the bound schema",
                     self.view_name
                 )));
             }
-            ctx.stats.add_rows_scanned(rows.len() as u64);
-            let chunk_size = ctx.target_batch_size();
-            for chunk in rows.chunks(chunk_size) {
-                if ctx.is_cancelled() {
-                    local.pending.clear();
+            let res = ctx.reserve_memory("spine_scan_cursor");
+            local.cursor = Some(snap.owned_scan_cursor(res)?);
+        }
+
+        let chunk_size = ctx.target_batch_size().max(1);
+        loop {
+            if ctx.is_cancelled() {
+                local.expander = None;
+                local.cursor = None;
+                return Ok(None);
+            }
+            if let Some(exp) = local.expander.as_mut() {
+                if let Some(chunk) = exp.next_chunk()? {
+                    ctx.stats.add_rows_scanned(chunk.num_rows() as u64);
+                    let aligned_rb = align_batch_schema(chunk.batch, &self.output_schema)?;
+                    let mut eb = ExecBatch::new(aligned_rb);
+                    if let Some(ref pred) = self.filter {
+                        let mask = pred.eval_bool_mask(&eb.batch, ctx.params)?;
+                        eb = eb.filter(&mask)?;
+                    }
+                    if !eb.is_empty() {
+                        return Ok(Some(eb.compact_sparse_views()?));
+                    }
+                    continue;
+                }
+                local.expander = None;
+            }
+            let Some(cur) = local.cursor.as_mut() else {
+                return Ok(None);
+            };
+            match cur.next_batch(ctx.cancelled)? {
+                Some((eb, _)) => {
+                    if !eb.is_empty() {
+                        local.expander = Some(PositiveWeightExpander::new(eb, chunk_size));
+                    }
+                }
+                None => {
+                    local.cursor = None;
                     return Ok(None);
-                }
-                let rb = rows_to_record_batch(&self.output_schema, chunk)?;
-                let mut eb = ExecBatch::new(rb);
-                if let Some(ref pred) = self.filter {
-                    let mask = pred.eval_bool_mask(&eb.batch, ctx.params)?;
-                    eb = eb.filter(&mask)?;
-                }
-                if !eb.is_empty() {
-                    local.pending.push_back(eb.compact_sparse_views()?);
                 }
             }
         }
-        Ok(local.pending.pop_front())
     }
 }
 

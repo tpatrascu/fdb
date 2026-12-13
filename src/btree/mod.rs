@@ -23,8 +23,8 @@
 
 use std::collections::HashSet;
 use std::ops::Range;
-use std::sync::{Mutex, RwLock};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Mutex, RwLock};
 
 use crate::error::{Error, Result};
 use crate::index::key::encode_key_prefix;
@@ -557,9 +557,7 @@ pub(crate) fn point_get_with_sweeper(
         }
         (out, unhinted_committed)
     };
-    if enqueue_for_hints
-        && let Some(sweeper) = hint_sweeper
-    {
+    if enqueue_for_hints && let Some(sweeper) = hint_sweeper {
         sweeper.on_point_read_unhinted_leaf(leaf_id);
     }
     Ok(found_row)
@@ -603,7 +601,9 @@ pub(crate) fn check_row_unique_conflict(
             continue;
         }
         match state {
-            UniqueSlotState::Visible => return Ok(UniqueCheckOutcome::VisibleConflict(candidate_row_id)),
+            UniqueSlotState::Visible => {
+                return Ok(UniqueCheckOutcome::VisibleConflict(candidate_row_id));
+            }
             UniqueSlotState::Concurrent(holder) => {
                 concurrent = Some(holder);
             }
@@ -777,7 +777,17 @@ pub fn insert_row(
             });
             match res {
                 Ok(slot) => {
-                    log_inserted_slot(bp, &mut guard, table.table_id, leaf_id, slot, row_id, &schema, values, txn_id)?;
+                    log_inserted_slot(
+                        bp,
+                        &mut guard,
+                        table.table_id,
+                        leaf_id,
+                        slot,
+                        row_id,
+                        &schema,
+                        values,
+                        txn_id,
+                    )?;
                     return Ok(InsertOutcome {
                         page_id: leaf_id,
                         slot,
@@ -869,7 +879,17 @@ fn insert_row_under_smo_write(
                 leaf.insert_row(schema, row_id, txn_id, values, &mut ovf)
             });
             if let Ok(slot) = direct {
-                log_inserted_slot(bp, &mut guard, table.table_id, leaf_id, slot, row_id, schema, values, txn_id)?;
+                log_inserted_slot(
+                    bp,
+                    &mut guard,
+                    table.table_id,
+                    leaf_id,
+                    slot,
+                    row_id,
+                    schema,
+                    values,
+                    txn_id,
+                )?;
                 return Ok(InsertOutcome {
                     page_id: leaf_id,
                     slot,
@@ -943,7 +963,17 @@ fn insert_row_under_smo_write(
                     leaf.insert_row(schema, row_id, txn_id, values, &mut ovf)
                 });
                 if let Ok(slot) = after_compact {
-                    log_inserted_slot(bp, &mut guard, table.table_id, leaf_id, slot, row_id, schema, values, txn_id)?;
+                    log_inserted_slot(
+                        bp,
+                        &mut guard,
+                        table.table_id,
+                        leaf_id,
+                        slot,
+                        row_id,
+                        schema,
+                        values,
+                        txn_id,
+                    )?;
                     return Ok(InsertOutcome {
                         page_id: leaf_id,
                         slot,

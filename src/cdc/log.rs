@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -22,6 +22,10 @@ struct CdcLogInner {
     manifest: CdcManifest,
     active_writer: Option<SegmentWriter>,
     last_commit_ts: u64,
+    /// Highest `commit_ts` known to have completed Stage 3 (including commits that emitted no
+    /// CDC frame, tracked when async materialized views exist so `AsyncViewWorker` advances
+    /// without waiting for a non-empty commit).
+    observed_commit_ts: u64,
     total_batches_appended: u64,
     segments_gc_deleted: u64,
     /// Segments GC unlinked from the manifest whose file could not actually be removed. The log
@@ -69,6 +73,7 @@ pub struct CdcLog {
     inner: Mutex<CdcLogInner>,
     notify_cv: Condvar,
     closed: AtomicBool,
+    view_watermark_count: AtomicUsize,
     /// One-shot hook failing the next `manifest.current` write, so the transactional-GC
     /// guarantee (nothing evicted in memory, nothing unlinked) is testable deterministically.
     #[cfg(test)]
@@ -361,6 +366,7 @@ impl CdcLog {
                 manifest,
                 active_writer,
                 last_commit_ts,
+                observed_commit_ts: last_commit_ts,
                 total_batches_appended: 0,
                 segments_gc_deleted: 0,
                 segments_gc_unlink_failures: 0,
@@ -371,6 +377,7 @@ impl CdcLog {
             }),
             notify_cv: Condvar::new(),
             closed: AtomicBool::new(false),
+            view_watermark_count: AtomicUsize::new(0),
             #[cfg(test)]
             test_manifest_write_hook: Mutex::new(None),
         })
@@ -719,6 +726,7 @@ impl CdcLog {
             meta.frame_count = count;
         }
         guard.last_commit_ts = commit_ts;
+        guard.observed_commit_ts = guard.observed_commit_ts.max(commit_ts);
         // `min_available_commit_ts` means "the oldest `commit_ts` this log can actually serve".
         // On a database whose earlier runs ran with `cdc.enabled = false` it stayed 0, so a slot
         // requesting commit 1 was accepted and the consumer silently received a stream that
@@ -917,15 +925,40 @@ impl CdcLog {
         self.lock_inner().manifest.slots.clone()
     }
 
-    /// Register or advance an in-memory view checkpoint watermark (used in Phase 6).
+    /// Register or advance an in-memory view checkpoint watermark.
     pub fn update_view_watermark(&self, view_id: ViewId, commit_ts: u64) {
         let mut guard = self.lock_inner();
         guard.view_watermarks.insert(view_id, commit_ts);
+        guard.observed_commit_ts = guard.observed_commit_ts.max(commit_ts);
+        self.view_watermark_count
+            .store(guard.view_watermarks.len(), Ordering::Release);
     }
 
     pub fn remove_view_watermark(&self, view_id: ViewId) {
         let mut guard = self.lock_inner();
         guard.view_watermarks.remove(&view_id);
+        self.view_watermark_count
+            .store(guard.view_watermarks.len(), Ordering::Release);
+    }
+
+    /// Record a Stage-3 commit that emitted no CDC frame (e.g. read-only or cancelling deltas)
+    /// when async materialized views are registered, waking workers so their watermarks advance.
+    #[inline]
+    pub(crate) fn note_empty_commit(&self, commit_ts: u64) {
+        if self.view_watermark_count.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut guard = self.lock_inner();
+        if commit_ts > guard.observed_commit_ts {
+            guard.observed_commit_ts = commit_ts;
+            self.notify_cv.notify_all();
+        }
+    }
+
+    #[inline]
+    pub(crate) fn observed_commit_ts(&self) -> u64 {
+        let guard = self.lock_inner();
+        guard.observed_commit_ts.max(guard.last_commit_ts)
     }
 
     /// Record that the logical CDC stream is no longer known to be complete, and block later
@@ -1197,10 +1230,52 @@ impl CdcLog {
 
     /// Block until `last_commit_ts >= target_commit_ts`, `self.is_closed()`, or `timeout` elapses.
     /// Returns `true` if new data may be available (`last_commit_ts >= target_commit_ts`).
-    pub(crate) fn wait_for_commit_ts(
+    /// Wake all blocking CDC readers and async view workers immediately (e.g., on view drop).
+    pub(crate) fn notify_waiters(&self) {
+        let _guard = self.lock_inner();
+        self.notify_cv.notify_all();
+    }
+
+    pub(crate) fn wait_for_observed_commit_ts_or_stop(
         &self,
         target_commit_ts: u64,
         timeout: Option<Duration>,
+        stop: &AtomicBool,
+    ) -> bool {
+        let deadline = timeout.map(|d| Instant::now() + d);
+        let mut guard = self.lock_inner();
+        loop {
+            if guard.observed_commit_ts.max(guard.last_commit_ts) >= target_commit_ts {
+                return true;
+            }
+            if self.closed.load(Ordering::Acquire) || stop.load(Ordering::Acquire) {
+                return false;
+            }
+            match deadline {
+                None => {
+                    guard = self.notify_cv.wait(guard).unwrap();
+                }
+                Some(dl) => {
+                    let now = Instant::now();
+                    if now >= dl {
+                        return false;
+                    }
+                    let (new_guard, res) = self.notify_cv.wait_timeout(guard, dl - now).unwrap();
+                    guard = new_guard;
+                    if res.timed_out() {
+                        return guard.observed_commit_ts.max(guard.last_commit_ts)
+                            >= target_commit_ts;
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn wait_for_commit_ts_or_stop(
+        &self,
+        target_commit_ts: u64,
+        timeout: Option<Duration>,
+        stop: &AtomicBool,
     ) -> bool {
         let deadline = timeout.map(|d| Instant::now() + d);
         let mut guard = self.lock_inner();
@@ -1208,7 +1283,7 @@ impl CdcLog {
             if guard.last_commit_ts >= target_commit_ts {
                 return true;
             }
-            if self.closed.load(Ordering::Acquire) {
+            if self.closed.load(Ordering::Acquire) || stop.load(Ordering::Acquire) {
                 return false;
             }
             match deadline {

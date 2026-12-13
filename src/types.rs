@@ -532,7 +532,9 @@ impl Value {
             4 => Ok(Value::UInt64(u64::from_le_bytes(read_exact::<8>(input)?))),
             5 => Ok(Value::Float32(f32::from_le_bytes(read_exact::<4>(input)?))),
             6 => Ok(Value::Float64(f64::from_le_bytes(read_exact::<8>(input)?))),
-            7 => Ok(Value::Timestamp(i64::from_le_bytes(read_exact::<8>(input)?))),
+            7 => Ok(Value::Timestamp(i64::from_le_bytes(read_exact::<8>(
+                input,
+            )?))),
             8 => {
                 let b = decode_bytes(input)?;
                 let s = String::from_utf8(b)

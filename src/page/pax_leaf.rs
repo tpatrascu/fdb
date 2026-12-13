@@ -23,9 +23,7 @@ use crate::page::{
     PAGE_HEADER_SIZE, PageBuf, PageHeader, PageType, Pod, align_up, aligned_slice,
     aligned_slice_mut, stamp_page_checksum,
 };
-use crate::types::{
-    ColumnDef, DataType, Lsn, PageId, RowId, TableId, TableSchema, TxnId, Value,
-};
+use crate::types::{ColumnDef, DataType, Lsn, PageId, RowId, TableId, TableSchema, TxnId, Value};
 
 pub const PAX_LEAF_HEADER_OFFSET: usize = PAGE_HEADER_SIZE; // 32
 pub const PAX_LEAF_HEADER_SIZE: usize = 56; // 32..88
@@ -846,7 +844,9 @@ impl<'a> PaxLeafRef<'a> {
             ));
         }
         if projection.is_some_and(|cols| cols.iter().any(|&col| col >= schema.columns.len())) {
-            return Err(Error::InvalidSchema("projection column is out of bounds".into()));
+            return Err(Error::InvalidSchema(
+                "projection column is out of bounds".into(),
+            ));
         }
         // The Arrow slices below are cut straight out of `page_buf` at the directory's
         // `value_offset`s with schema-derived lengths, and `Buffer::slice_with_length` panics
@@ -899,15 +899,24 @@ impl<'a> PaxLeafRef<'a> {
                 }
                 DataType::Int32 => {
                     let sliced = page_buf.slice_with_length(val_off, cap * 4);
-                    Arc::new(Int32Array::new(ScalarBuffer::<i32>::new(sliced, 0, cap), nulls))
+                    Arc::new(Int32Array::new(
+                        ScalarBuffer::<i32>::new(sliced, 0, cap),
+                        nulls,
+                    ))
                 }
                 DataType::Int64 => {
                     let sliced = page_buf.slice_with_length(val_off, cap * 8);
-                    Arc::new(Int64Array::new(ScalarBuffer::<i64>::new(sliced, 0, cap), nulls))
+                    Arc::new(Int64Array::new(
+                        ScalarBuffer::<i64>::new(sliced, 0, cap),
+                        nulls,
+                    ))
                 }
                 DataType::UInt64 => {
                     let sliced = page_buf.slice_with_length(val_off, cap * 8);
-                    Arc::new(UInt64Array::new(ScalarBuffer::<u64>::new(sliced, 0, cap), nulls))
+                    Arc::new(UInt64Array::new(
+                        ScalarBuffer::<u64>::new(sliced, 0, cap),
+                        nulls,
+                    ))
                 }
                 DataType::Float32 => {
                     let sliced = page_buf.slice_with_length(val_off, cap * 4);
@@ -972,7 +981,11 @@ impl<'a> PaxLeafRef<'a> {
         }
 
         let options = arrow_array::RecordBatchOptions::new().with_row_count(Some(cap));
-        Ok(RecordBatch::try_new_with_options(arrow_schema, arrays, &options)?)
+        Ok(RecordBatch::try_new_with_options(
+            arrow_schema,
+            arrays,
+            &options,
+        )?)
     }
 
     /// Rebuild this page into a compacted Arrow-backed `PageBuf`, upgrading to the latest `schema`
@@ -1190,12 +1203,13 @@ impl<'a> PaxLeafRef<'a> {
 fn build_constant_arrow_array(col: &ColumnDef, len: usize) -> Result<ArrayRef> {
     let val = col.default.as_ref().unwrap_or(&Value::Null);
     if matches!(val, Value::Null) {
-        return Ok(arrow_array::new_null_array(&col.data_type.to_arrow_type(), len));
+        return Ok(arrow_array::new_null_array(
+            &col.data_type.to_arrow_type(),
+            len,
+        ));
     }
     let arr: ArrayRef = match (col.data_type, val) {
-        (DataType::Bool, Value::Bool(v)) => {
-            Arc::new(BooleanArray::from(vec![*v; len]))
-        }
+        (DataType::Bool, Value::Bool(v)) => Arc::new(BooleanArray::from(vec![*v; len])),
         (DataType::Int32, Value::Int32(v)) => Arc::new(Int32Array::from_value(*v, len)),
         (DataType::Int64, Value::Int64(v)) => Arc::new(Int64Array::from_value(*v, len)),
         (DataType::UInt64, Value::UInt64(v)) => Arc::new(UInt64Array::from_value(*v, len)),
@@ -1204,18 +1218,12 @@ fn build_constant_arrow_array(col: &ColumnDef, len: usize) -> Result<ArrayRef> {
         (DataType::Timestamp, Value::Timestamp(v)) => {
             Arc::new(TimestampMicrosecondArray::from_value(*v, len))
         }
-        (DataType::VarChar, Value::VarChar(s)) => {
-            Arc::new(StringViewArray::from_iter_values(std::iter::repeat_n(
-                s.as_str(),
-                len,
-            )))
-        }
-        (DataType::VarBytes, Value::VarBytes(b)) => {
-            Arc::new(BinaryViewArray::from_iter_values(std::iter::repeat_n(
-                b.as_slice(),
-                len,
-            )))
-        }
+        (DataType::VarChar, Value::VarChar(s)) => Arc::new(StringViewArray::from_iter_values(
+            std::iter::repeat_n(s.as_str(), len),
+        )),
+        (DataType::VarBytes, Value::VarBytes(b)) => Arc::new(BinaryViewArray::from_iter_values(
+            std::iter::repeat_n(b.as_slice(), len),
+        )),
         _ => arrow_array::new_null_array(&col.data_type.to_arrow_type(), len),
     };
     Ok(arr)
@@ -1478,15 +1486,7 @@ impl<'a> PaxLeafMut<'a> {
                 });
             }
         };
-        self.insert_row_at_slot(
-            schema,
-            slot,
-            row_id,
-            xmin,
-            TxnId::NONE,
-            values,
-            overflow,
-        )?;
+        self.insert_row_at_slot(schema, slot, row_id, xmin, TxnId::NONE, values, overflow)?;
         Ok(slot)
     }
 
@@ -1938,30 +1938,20 @@ fn build_split_half(
 ) -> Result<PageBuf> {
     let mut layout = PaxLayout::compute(page_size, schema, budget)?;
     if layout.slot_capacity < slots.len() {
-        layout =
-            PaxLayout::try_for_capacity(page_size, schema, slots.len().max(MIN_SLOT_CAPACITY));
+        layout = PaxLayout::try_for_capacity(page_size, schema, slots.len().max(MIN_SLOT_CAPACITY));
     }
     let needed_heap: usize = slots
         .iter()
         .map(|&s| slot_heap_bytes(src, s as usize, schema))
         .sum();
     if page_size.saturating_sub(layout.heap_lower) < needed_heap {
-        layout =
-            PaxLayout::try_for_capacity(page_size, schema, slots.len().max(MIN_SLOT_CAPACITY));
+        layout = PaxLayout::try_for_capacity(page_size, schema, slots.len().max(MIN_SLOT_CAPACITY));
     }
 
     let mut buf = PageBuf::new(page_size);
     buf.with_mut(|b| -> Result<()> {
         let mut dst = PaxLeafMut::init(
-            b,
-            page_id,
-            schema,
-            &layout,
-            prev_leaf,
-            next_leaf,
-            min_key,
-            max_key,
-            lsn,
+            b, page_id, schema, &layout, prev_leaf, next_leaf, min_key, max_key, lsn,
         );
         dst.bump_max_commit_ts(src.max_commit_ts());
         for (dst_slot, &src_slot) in slots.iter().enumerate() {

@@ -9,6 +9,7 @@ use sqlparser::tokenizer::{Location, Token, Tokenizer};
 
 use crate::db::Database;
 use crate::error::{Error, Result};
+use crate::page::meta::ViewRefreshMode;
 use crate::sql::expr::{BinaryOp, BoundExpr, ScalarFunc, UnaryOp, eval_expr, fold_balanced_bound};
 use crate::sql::types::{
     ColumnMeta, coerce_value, normalize_ident, normalize_object_name, promote_numeric_type,
@@ -21,6 +22,7 @@ use crate::types::{ColumnDef, DataType, IndexDef, IndexId, TableId, TableSchema,
 pub enum ExplainMode {
     Physical,
     Logical,
+    Dbsp,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -71,7 +73,9 @@ pub enum BoundStatement {
     },
     CreateMaterializedView {
         name: String,
+        sql_definition: String,
         query: BoundQuery,
+        refresh_mode: ViewRefreshMode,
         if_not_exists: bool,
     },
     DropMaterializedView {
@@ -976,56 +980,245 @@ pub fn parse_and_bind(db: &Database, sql: &str) -> Result<BoundStatement> {
         {
             return Err(Error::SqlPlan("nested EXPLAIN is not supported".into()));
         }
-        // Locate the LOGICAL token in the full token stream and parse the remainder.
-        let mut seen_sig = 0usize;
-        let mut logical_pos = None;
-        for (idx, twl) in tokens.iter().enumerate() {
-            if !matches!(twl.token, Token::Whitespace(_) | Token::SemiColon) {
-                seen_sig += 1;
-                if seen_sig == 2 {
-                    logical_pos = Some(idx);
-                    break;
-                }
-            }
-        }
-        let rest_tokens = tokens[(logical_pos.unwrap() + 1)..].to_vec();
-        let mut stmts = Parser::new(&dialect)
-            .with_tokens_with_locations(rest_tokens)
-            .parse_statements()
-            .map_err(|e| Error::SqlParse(e.to_string()))?;
-        if stmts.is_empty() {
-            return Err(Error::SqlParse(
-                "EXPLAIN LOGICAL requires a SQL statement".into(),
-            ));
-        }
-        if stmts.len() > 1 {
-            return Err(Error::SqlParse(
-                "expected a single SQL statement after EXPLAIN LOGICAL".into(),
-            ));
-        }
-        let inner = bind_statement(db, stmts.remove(0))?;
-        if matches!(inner, BoundStatement::Explain { .. }) {
-            return Err(Error::SqlPlan("nested EXPLAIN is not supported".into()));
-        }
+        let rest_tokens = slice_tokens_after_nth_sig(&tokens, 2);
+        let inner = parse_and_bind_non_explain_tokens(
+            db,
+            sql,
+            rest_tokens,
+            "EXPLAIN LOGICAL requires a SQL statement",
+            "expected a single SQL statement after EXPLAIN LOGICAL",
+        )?;
         return Ok(BoundStatement::Explain {
             mode: ExplainMode::Logical,
             statement: Box::new(inner),
         });
     }
 
+    if significant.len() >= 2
+        && matches!(significant[0], Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("explain"))
+        && matches!(significant[1], Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("dbsp"))
+    {
+        if significant.len() >= 3
+            && matches!(significant[2], Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("explain"))
+        {
+            return Err(Error::SqlPlan("nested EXPLAIN is not supported".into()));
+        }
+        let rest_tokens = slice_tokens_after_nth_sig(&tokens, 2);
+        let inner = parse_and_bind_non_explain_tokens(
+            db,
+            sql,
+            rest_tokens,
+            "EXPLAIN DBSP requires a SQL statement",
+            "expected a single SQL statement after EXPLAIN DBSP",
+        )?;
+        return Ok(BoundStatement::Explain {
+            mode: ExplainMode::Dbsp,
+            statement: Box::new(inner),
+        });
+    }
+
+    if significant.len() >= 4
+        && matches!(significant[0], Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("explain"))
+        && matches!(significant[1], Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("create"))
+        && matches!(significant[2], Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("materialized"))
+        && matches!(significant[3], Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("view"))
+    {
+        let rest_tokens = slice_tokens_after_nth_sig(&tokens, 1);
+        let inner = parse_and_bind_non_explain_tokens(
+            db,
+            sql,
+            rest_tokens,
+            "EXPLAIN requires a SQL statement",
+            "expected a single SQL statement after EXPLAIN",
+        )?;
+        return Ok(BoundStatement::Explain {
+            mode: ExplainMode::Physical,
+            statement: Box::new(inner),
+        });
+    }
+
+    parse_and_bind_tokens(
+        db,
+        sql,
+        tokens,
+        "empty SQL statement",
+        "expected a single SQL statement per execute call",
+    )
+}
+
+fn slice_tokens_after_nth_sig(
+    tokens: &[sqlparser::tokenizer::TokenWithSpan],
+    nth: usize,
+) -> Vec<sqlparser::tokenizer::TokenWithSpan> {
+    let mut seen = 0usize;
+    for (idx, twl) in tokens.iter().enumerate() {
+        if !matches!(twl.token, Token::Whitespace(_) | Token::SemiColon) {
+            seen += 1;
+            if seen == nth {
+                return tokens[(idx + 1)..].to_vec();
+            }
+        }
+    }
+    Vec::new()
+}
+
+fn parse_and_bind_non_explain_tokens(
+    db: &Database,
+    sql: &str,
+    tokens: Vec<sqlparser::tokenizer::TokenWithSpan>,
+    empty_msg: &str,
+    multi_msg: &str,
+) -> Result<BoundStatement> {
+    let inner = parse_and_bind_tokens(db, sql, tokens, empty_msg, multi_msg)?;
+    if matches!(inner, BoundStatement::Explain { .. }) {
+        return Err(Error::SqlPlan("nested EXPLAIN is not supported".into()));
+    }
+    Ok(inner)
+}
+
+fn location_to_byte_offset(sql: &str, loc: Location) -> usize {
+    let mut cur = Location::from((1, 1));
+    for (offset, ch) in sql.char_indices() {
+        if cur == loc {
+            return offset;
+        }
+        if ch == '\n' {
+            cur.line += 1;
+            cur.column = 1;
+        } else {
+            cur.column += 1;
+        }
+    }
+    sql.len()
+}
+
+fn is_unquoted_kw(tok: &Token, kw: &str) -> bool {
+    matches!(tok, Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(kw))
+}
+
+type PreprocessedCreateMvTokens = (
+    Vec<sqlparser::tokenizer::TokenWithSpan>,
+    Option<(ViewRefreshMode, String)>,
+);
+
+/// Preprocess `CREATE MATERIALIZED VIEW [IF NOT EXISTS] <name> [REFRESH SYNC | ASYNC] AS <query>`
+/// to extract the optional `REFRESH` mode and raw SQL query slice after `AS`.
+fn preprocess_create_mv_tokens(
+    sql: &str,
+    tokens: Vec<sqlparser::tokenizer::TokenWithSpan>,
+) -> Result<PreprocessedCreateMvTokens> {
+    let sig_indices: Vec<usize> = tokens
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, twl)| {
+            (!matches!(twl.token, Token::Whitespace(_) | Token::SemiColon)).then_some(idx)
+        })
+        .collect();
+    if sig_indices.len() < 4
+        || !is_unquoted_kw(&tokens[sig_indices[0]].token, "create")
+        || !is_unquoted_kw(&tokens[sig_indices[1]].token, "materialized")
+        || !is_unquoted_kw(&tokens[sig_indices[2]].token, "view")
+    {
+        return Ok((tokens, None));
+    }
+
+    let mut k = 3usize;
+    if k + 2 < sig_indices.len()
+        && is_unquoted_kw(&tokens[sig_indices[k]].token, "if")
+        && is_unquoted_kw(&tokens[sig_indices[k + 1]].token, "not")
+        && is_unquoted_kw(&tokens[sig_indices[k + 2]].token, "exists")
+    {
+        k += 3;
+    }
+
+    // Consume view name (`ident` or `schema.ident`).
+    if k >= sig_indices.len() {
+        return Ok((tokens, None));
+    }
+    k += 1;
+    while k + 1 < sig_indices.len() && matches!(tokens[sig_indices[k]].token, Token::Period) {
+        k += 2;
+    }
+
+    let mut refresh_mode = ViewRefreshMode::Sync;
+    let mut remove_range: Option<(usize, usize)> = None;
+    if k < sig_indices.len() && is_unquoted_kw(&tokens[sig_indices[k]].token, "refresh") {
+        if k + 1 >= sig_indices.len() {
+            return Err(Error::SqlParse(
+                "expected SYNC or ASYNC after REFRESH in CREATE MATERIALIZED VIEW".into(),
+            ));
+        }
+        let mode_tok = &tokens[sig_indices[k + 1]].token;
+        refresh_mode = if is_unquoted_kw(mode_tok, "sync") {
+            ViewRefreshMode::Sync
+        } else if is_unquoted_kw(mode_tok, "async") {
+            ViewRefreshMode::Async
+        } else {
+            return Err(Error::SqlParse(format!(
+                "invalid REFRESH mode '{mode_tok}' in CREATE MATERIALIZED VIEW; expected SYNC or ASYNC"
+            )));
+        };
+        remove_range = Some((sig_indices[k], sig_indices[k + 1]));
+        k += 2;
+    }
+
+    let sql_definition =
+        if k < sig_indices.len() && is_unquoted_kw(&tokens[sig_indices[k]].token, "as") {
+            let as_end = location_to_byte_offset(sql, tokens[sig_indices[k]].span.end);
+            sql[as_end..]
+                .trim()
+                .trim_end_matches(';')
+                .trim()
+                .to_string()
+        } else {
+            String::new()
+        };
+
+    let clean_tokens = match remove_range {
+        Some((start, end)) => tokens
+            .into_iter()
+            .enumerate()
+            .filter_map(|(idx, tok)| (idx < start || idx > end).then_some(tok))
+            .collect(),
+        None => tokens,
+    };
+
+    Ok((clean_tokens, Some((refresh_mode, sql_definition))))
+}
+
+fn parse_and_bind_tokens(
+    db: &Database,
+    sql: &str,
+    tokens: Vec<sqlparser::tokenizer::TokenWithSpan>,
+    empty_msg: &str,
+    multi_msg: &str,
+) -> Result<BoundStatement> {
+    let dialect = PostgreSqlDialect {};
+    let (clean_tokens, mv_meta) = preprocess_create_mv_tokens(sql, tokens)?;
     let mut stmts = Parser::new(&dialect)
-        .with_tokens_with_locations(tokens)
+        .with_tokens_with_locations(clean_tokens)
         .parse_statements()
         .map_err(|e| Error::SqlParse(e.to_string()))?;
     if stmts.is_empty() {
-        return Err(Error::SqlParse("empty SQL statement".into()));
+        return Err(Error::SqlParse(empty_msg.into()));
     }
     if stmts.len() > 1 {
-        return Err(Error::SqlParse(
-            "expected a single SQL statement per execute call".into(),
-        ));
+        return Err(Error::SqlParse(multi_msg.into()));
     }
-    bind_statement(db, stmts.remove(0))
+    let mut bound = bind_statement(db, stmts.remove(0))?;
+    if let (
+        BoundStatement::CreateMaterializedView {
+            refresh_mode,
+            sql_definition,
+            ..
+        },
+        Some((mode, def)),
+    ) = (&mut bound, mv_meta)
+    {
+        *refresh_mode = mode;
+        *sql_definition = def;
+    }
+    Ok(bound)
 }
 
 /// Split a SQL script into statement text for sequential execution.
@@ -1126,7 +1319,9 @@ pub fn bind_statement(db: &Database, stmt: AstStmt) -> Result<BoundStatement> {
             let query = bind_query(db, *cv.query)?;
             Ok(BoundStatement::CreateMaterializedView {
                 name,
+                sql_definition: String::new(),
                 query,
+                refresh_mode: ViewRefreshMode::Sync,
                 if_not_exists: cv.if_not_exists,
             })
         }
@@ -1725,7 +1920,7 @@ fn bind_relation(
     }
 
     if let Some(view) = db.get_view(name) {
-        let cols = view_columns(db, &view)?;
+        let cols = view_columns(&view);
         let user_col_count = cols.len();
         let columns: Vec<ScopeColumn> = cols
             .into_iter()

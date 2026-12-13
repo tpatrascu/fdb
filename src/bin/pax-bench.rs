@@ -15,8 +15,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use fdb::{
-    AggSpec, ColumnDef, ColumnPredicate, DataType, Database, DbConfig, GroupCommitConfig, RowId,
-    Value, aggregate_f64_batches,
+    ColumnDef, ColumnPredicate, DataType, Database, DbConfig, GroupCommitConfig, RowId, Value,
+    ViewRefreshMode, aggregate_f64_batches,
 };
 
 fn main() -> fdb::Result<()> {
@@ -34,7 +34,10 @@ fn main() -> fdb::Result<()> {
         if !(keep_sample && page_size == 32_768) {
             let _ = std::fs::remove_dir_all(&dir);
         } else {
-            println!("  [Sample DB preserved at {} for pax-inspect]\n", dir.display());
+            println!(
+                "  [Sample DB preserved at {} for pax-inspect]\n",
+                dir.display()
+            );
         }
     }
 
@@ -143,7 +146,10 @@ fn run_group_commit_benchmark() -> fdb::Result<()> {
 }
 
 fn run_suite_for_page_size(dir: &PathBuf, page_size: usize, num_rows: usize) -> fdb::Result<()> {
-    println!("--- Page Size: {} KB ({num_rows} rows) ---", page_size / 1024);
+    println!(
+        "--- Page Size: {} KB ({num_rows} rows) ---",
+        page_size / 1024
+    );
 
     let cfg = DbConfig {
         page_size,
@@ -273,12 +279,10 @@ fn run_suite_for_page_size(dir: &PathBuf, page_size: usize, num_rows: usize) -> 
     );
 
     // 5. DBSP Incremental GroupBy View vs Full Recomputation on a 10-row delta
-    let view = db.register_group_by_view(
+    let view = db.create_materialized_view(
         "sum_by_region",
-        tid,
-        None,
-        vec![1],
-        vec![AggSpec::Count, AggSpec::SumF64 { col: 2 }],
+        "SELECT region_id, COUNT(*), SUM(amount) FROM orders GROUP BY region_id",
+        ViewRefreshMode::Sync,
     )?;
     let t0 = Instant::now();
     {
@@ -289,7 +293,7 @@ fn run_suite_for_page_size(dir: &PathBuf, page_size: usize, num_rows: usize) -> 
         txn.commit()?;
     }
     let dbsp_dur = t0.elapsed();
-    let snap = view.snapshot();
+    let snap = view.materialize_rows()?;
     println!(
         "  DBSP IVM Step (10-row delta)      : {:>8.3} ms  (groups={}, vs {:.2} ms full scan)",
         dbsp_dur.as_secs_f64() * 1000.0,

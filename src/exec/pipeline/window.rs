@@ -93,91 +93,120 @@ impl WindowSink {
     }
 
     fn validate_config(&self) -> Result<()> {
-        let expected_fields = self.input_schema.fields().len() + self.funcs.len();
-        if self.output_schema.fields().len() != expected_fields {
-            return Err(Error::InvalidSchema(format!(
-                "WindowSink output_schema has {} fields, expected {} ({} input + {} funcs)",
-                self.output_schema.fields().len(),
-                expected_fields,
-                self.input_schema.fields().len(),
-                self.funcs.len()
-            )));
+        validate_window_funcs(&self.input_schema, &self.output_schema, &self.funcs)
+    }
+
+    fn evaluator(&self) -> WindowPartitionEvaluator<'_> {
+        WindowPartitionEvaluator {
+            input_schema: &self.input_schema,
+            output_schema: &self.output_schema,
+            order_by: &self.order_by,
+            funcs: &self.funcs,
         }
-        for (idx, wf) in self.funcs.iter().enumerate() {
-            if wf.frame.units == WindowFrameUnits::Range
-                && (matches!(
-                    wf.frame.start,
-                    WindowFrameBoundSpec::Preceding(_) | WindowFrameBoundSpec::Following(_)
-                ) || matches!(
-                    wf.frame.end,
-                    WindowFrameBoundSpec::Preceding(_) | WindowFrameBoundSpec::Following(_)
-                ))
-            {
-                return Err(Error::Unsupported(format!(
-                    "WindowSink function {idx} ({:?}): RANGE frame numeric PRECEDING/FOLLOWING bounds are not supported",
-                    wf.func
-                )));
-            }
-            let valid_arity = match wf.func {
-                WindowFuncKind::RowNumber
-                | WindowFuncKind::Rank
-                | WindowFuncKind::DenseRank
-                | WindowFuncKind::CountStar => wf.args.is_empty(),
-                WindowFuncKind::Lag | WindowFuncKind::Lead => (1..=3).contains(&wf.args.len()),
-                WindowFuncKind::FirstValue
-                | WindowFuncKind::LastValue
-                | WindowFuncKind::Count
-                | WindowFuncKind::Sum
-                | WindowFuncKind::Avg
-                | WindowFuncKind::Min
-                | WindowFuncKind::Max => wf.args.len() == 1,
-            };
-            if !valid_arity {
-                return Err(Error::InvalidSchema(format!(
-                    "WindowSink function {idx} ({:?}) has invalid argument count {}",
-                    wf.func,
-                    wf.args.len()
-                )));
-            }
-            let valid_output_type = match wf.func {
-                WindowFuncKind::RowNumber
-                | WindowFuncKind::Rank
-                | WindowFuncKind::DenseRank
-                | WindowFuncKind::CountStar
-                | WindowFuncKind::Count => wf.output_type == DataType::Int64,
-                WindowFuncKind::Sum => matches!(
-                    wf.output_type,
-                    DataType::Int64 | DataType::UInt64 | DataType::Float64
-                ),
-                WindowFuncKind::Avg => wf.output_type == DataType::Float64,
-                WindowFuncKind::Lag
-                | WindowFuncKind::Lead
-                | WindowFuncKind::FirstValue
-                | WindowFuncKind::LastValue
-                | WindowFuncKind::Min
-                | WindowFuncKind::Max => true,
-            };
-            if !valid_output_type {
-                return Err(Error::InvalidSchema(format!(
-                    "WindowSink function {idx} ({:?}) has unsupported output_type {:?}",
-                    wf.func, wf.output_type
-                )));
-            }
-        }
-        Ok(())
     }
 }
 
-impl WindowSink {
+/// Validate window function specs, arities, frame bounds, and output types (shared by OLAP
+/// `WindowSink` and DBSP `SpineWindowOp`).
+pub(crate) fn validate_window_funcs(
+    input_schema: &SchemaRef,
+    output_schema: &SchemaRef,
+    funcs: &[VecWindowFunc],
+) -> Result<()> {
+    let expected_fields = input_schema.fields().len() + funcs.len();
+    if output_schema.fields().len() != expected_fields {
+        return Err(Error::InvalidSchema(format!(
+            "WindowSink output_schema has {} fields, expected {} ({} input + {} funcs)",
+            output_schema.fields().len(),
+            expected_fields,
+            input_schema.fields().len(),
+            funcs.len()
+        )));
+    }
+    for (idx, wf) in funcs.iter().enumerate() {
+        if wf.frame.units == WindowFrameUnits::Range
+            && (matches!(
+                wf.frame.start,
+                WindowFrameBoundSpec::Preceding(_) | WindowFrameBoundSpec::Following(_)
+            ) || matches!(
+                wf.frame.end,
+                WindowFrameBoundSpec::Preceding(_) | WindowFrameBoundSpec::Following(_)
+            ))
+        {
+            return Err(Error::Unsupported(format!(
+                "WindowSink function {idx} ({:?}): RANGE frame numeric PRECEDING/FOLLOWING bounds are not supported",
+                wf.func
+            )));
+        }
+        let valid_arity = match wf.func {
+            WindowFuncKind::RowNumber
+            | WindowFuncKind::Rank
+            | WindowFuncKind::DenseRank
+            | WindowFuncKind::CountStar => wf.args.is_empty(),
+            WindowFuncKind::Lag | WindowFuncKind::Lead => (1..=3).contains(&wf.args.len()),
+            WindowFuncKind::FirstValue
+            | WindowFuncKind::LastValue
+            | WindowFuncKind::Count
+            | WindowFuncKind::Sum
+            | WindowFuncKind::Avg
+            | WindowFuncKind::Min
+            | WindowFuncKind::Max => wf.args.len() == 1,
+        };
+        if !valid_arity {
+            return Err(Error::InvalidSchema(format!(
+                "WindowSink function {idx} ({:?}) has invalid argument count {}",
+                wf.func,
+                wf.args.len()
+            )));
+        }
+        let valid_output_type = match wf.func {
+            WindowFuncKind::RowNumber
+            | WindowFuncKind::Rank
+            | WindowFuncKind::DenseRank
+            | WindowFuncKind::CountStar
+            | WindowFuncKind::Count => wf.output_type == DataType::Int64,
+            WindowFuncKind::Sum => matches!(
+                wf.output_type,
+                DataType::Int64 | DataType::UInt64 | DataType::Float64
+            ),
+            WindowFuncKind::Avg => wf.output_type == DataType::Float64,
+            WindowFuncKind::Lag
+            | WindowFuncKind::Lead
+            | WindowFuncKind::FirstValue
+            | WindowFuncKind::LastValue
+            | WindowFuncKind::Min
+            | WindowFuncKind::Max => true,
+        };
+        if !valid_output_type {
+            return Err(Error::InvalidSchema(format!(
+                "WindowSink function {idx} ({:?}) has unsupported output_type {:?}",
+                wf.func, wf.output_type
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Shared single-partition window evaluator used by both OLAP `WindowSink` and DBSP
+/// `SpineWindowOp`.
+pub(crate) struct WindowPartitionEvaluator<'a> {
+    pub input_schema: &'a SchemaRef,
+    pub output_schema: &'a SchemaRef,
+    pub order_by: &'a [SortKeySpec],
+    pub funcs: &'a [VecWindowFunc],
+}
+
+impl WindowPartitionEvaluator<'_> {
     fn prepare_ram_window(
         &self,
         batches: &[ExecBatch],
         already_sorted: bool,
+        partition_by: &[VecExpr],
         ctx: &ExecContext<'_>,
     ) -> Result<(ExecBatch, MemoryReservation)> {
         let mut memory = ctx.reserve_memory("window_in_memory");
         memory.try_grow(batch_bytes(batches))?;
-        let input = concat_exec_batches(&self.input_schema, batches)?;
+        let input = concat_exec_batches(self.input_schema, batches)?;
         let n = input.num_rows();
         checked_row_count_u32(n, "window partition")?;
         let mut peer_memory = ctx.reserve_memory("window_peer_workspace");
@@ -186,7 +215,7 @@ impl WindowSink {
         ))?;
         let (sorted, partitions, peer_start, peer_end, dense_ranks) = if already_sorted {
             let (start, end, ranks) =
-                compute_single_partition_peers(&input.batch, &self.order_by, ctx)?;
+                compute_single_partition_peers(&input.batch, self.order_by, ctx)?;
             (
                 input,
                 vec![PartitionSpan { start: 0, end: n }],
@@ -196,13 +225,8 @@ impl WindowSink {
             )
         } else {
             memory.try_grow(exec_batch_memory_bytes(&input))?;
-            let result = partition_and_sort(
-                &input,
-                &self.partition_by,
-                &self.order_by,
-                ctx.params,
-                Some(ctx),
-            )?;
+            let result =
+                partition_and_sort(&input, partition_by, self.order_by, ctx.params, Some(ctx))?;
             drop(input);
             memory.resize(exec_batch_memory_bytes(&result.0))?;
             result
@@ -210,7 +234,7 @@ impl WindowSink {
 
         let mut out_cols = sorted.batch.columns().to_vec();
         out_cols.reserve(self.funcs.len());
-        for wf in &self.funcs {
+        for wf in self.funcs {
             if ctx.is_cancelled() {
                 return Err(Error::Cancelled);
             }
@@ -252,9 +276,9 @@ impl WindowSink {
             out_cols.push(column);
         }
         let batch = if self.output_schema.fields().is_empty() {
-            zero_col_record_batch(Arc::clone(&self.output_schema), n)?
+            zero_col_record_batch(Arc::clone(self.output_schema), n)?
         } else {
-            RecordBatch::try_new(Arc::clone(&self.output_schema), out_cols)?
+            RecordBatch::try_new(Arc::clone(self.output_schema), out_cols)?
         };
         Ok((
             ExecBatch {
@@ -265,34 +289,37 @@ impl WindowSink {
         ))
     }
 
-    fn emit_ram_window(&self, batch: ExecBatch, ctx: &ExecContext<'_>) -> Result<()> {
+    fn emit_ram_window(
+        &self,
+        batch: ExecBatch,
+        ctx: &ExecContext<'_>,
+        emit: &mut impl FnMut(ExecBatch) -> Result<()>,
+    ) -> Result<()> {
         let mut offset = 0;
         while offset < batch.num_rows() {
             if ctx.is_cancelled() {
                 return Err(Error::Cancelled);
             }
             let len = (batch.num_rows() - offset).min(ctx.target_batch_size());
-            self.output
-                .push_batch_checked(batch.slice(offset, len), ctx)?;
+            emit(batch.slice(offset, len))?;
             offset += len;
         }
         Ok(())
     }
 
-    /// Streaming evaluator for a single oversized partition spilled to sequential runs
-    /// (e.g., unpartitioned `OVER (ORDER BY x)` over 50+ MiB under a 2 MiB budget).
+    /// Streaming evaluator for a single oversized partition spilled to sequential runs.
     fn eval_and_emit_spilled_partition(
         &self,
         readers: &[Arc<RunFileReader>],
         ctx: &ExecContext<'_>,
+        emit: &mut impl FnMut(ExecBatch) -> Result<()>,
     ) -> Result<()> {
         if readers.is_empty() {
             return Ok(());
         }
 
-        // Verify all window functions in this stage are streamable over a spilled partition.
         let mut states: Vec<StreamingWinState> = Vec::with_capacity(self.funcs.len());
-        for wf in &self.funcs {
+        for wf in self.funcs {
             let st = StreamingWinState::try_new(wf, !self.order_by.is_empty(), ctx);
             let Some(st) = st else {
                 return Err(Error::MemoryLimitExceeded {
@@ -304,7 +331,7 @@ impl WindowSink {
             };
             states.push(st);
         }
-        self.eval_and_emit_spilled_runs(readers, &mut states, ctx)
+        self.eval_and_emit_spilled_runs(readers, &mut states, ctx, emit)
     }
 
     fn eval_and_emit_spilled_runs(
@@ -312,13 +339,13 @@ impl WindowSink {
         readers: &[Arc<RunFileReader>],
         states: &mut [StreamingWinState],
         ctx: &ExecContext<'_>,
+        emit: &mut impl FnMut(ExecBatch) -> Result<()>,
     ) -> Result<()> {
         let blocks = || {
             readers.iter().flat_map(|reader| {
                 (0..reader.block_count()).map(move |block_idx| (reader, block_idx))
             })
         };
-        // Check if any function is RANGE .. CURRENT ROW (needs peer-group batching across blocks).
         let needs_peer_group_buffering = self.funcs.iter().any(|wf| {
             wf.frame.units == WindowFrameUnits::Range
                 && wf.frame.start == WindowFrameBoundSpec::UnboundedPreceding
@@ -341,11 +368,10 @@ impl WindowSink {
             needs_peer_group_buffering
                 || states
                     .iter()
-                    .zip(&self.funcs)
+                    .zip(self.funcs)
                     .any(|(state, wf)| state.needs_row_access(wf.func)),
             ctx,
         )?;
-        // Pass 1 (only when a function requires whole-partition reduction, e.g. UNBOUNDED FOLLOWING).
         if states.iter().any(StreamingWinState::needs_prepass) {
             let mut end = 0;
             for (reader, b_idx) in blocks() {
@@ -364,7 +390,6 @@ impl WindowSink {
                 }
             }
         }
-
 
         let mut block_start = 0usize;
         let mut peer_start = 0usize;
@@ -398,7 +423,7 @@ impl WindowSink {
             } else {
                 encode_order_keys(
                     &batch.batch,
-                    &self.order_by,
+                    self.order_by,
                     ctx.params,
                     Some(&mut key_memory),
                 )?
@@ -435,6 +460,7 @@ impl WindowSink {
                             peer_start..end,
                             dense_rank,
                             ctx,
+                            emit,
                         )?;
                     }
                     dense_rank += 1;
@@ -464,6 +490,7 @@ impl WindowSink {
                     dense_rank,
                     Some((&ranks, &dense_ranks)),
                     ctx,
+                    emit,
                 )?;
             }
             previous_key = keys.pop();
@@ -476,7 +503,7 @@ impl WindowSink {
             block_start += rows;
         }
         if needs_peer_group_buffering && peer_start < block_start {
-            let empty = ExecBatch::empty(Arc::clone(&self.input_schema));
+            let empty = ExecBatch::empty(Arc::clone(self.input_schema));
             self.emit_spilled_peer(
                 states,
                 &mut replay,
@@ -485,6 +512,7 @@ impl WindowSink {
                 peer_start..block_start,
                 dense_rank,
                 ctx,
+                emit,
             )?;
         }
         Ok(())
@@ -514,8 +542,8 @@ impl WindowSink {
         peer: std::ops::Range<usize>,
         dense_rank: i64,
         ctx: &ExecContext<'_>,
+        emit: &mut impl FnMut(ExecBatch) -> Result<()>,
     ) -> Result<()> {
-        // LAST_VALUE evaluates only the selected final row of the complete peer.
         if self.funcs.iter().zip(states.iter()).any(|(wf, state)| {
             wf.func == WindowFuncKind::LastValue
                 && matches!(state, StreamingWinState::PrefixRange(_))
@@ -554,6 +582,7 @@ impl WindowSink {
                 dense_rank,
                 None,
                 ctx,
+                emit,
             )?;
             pos += len;
         }
@@ -571,6 +600,7 @@ impl WindowSink {
         dense_rank: i64,
         row_ranks: Option<(&[i64], &[i64])>,
         ctx: &ExecContext<'_>,
+        emit: &mut impl FnMut(ExecBatch) -> Result<()>,
     ) -> Result<()> {
         let n = batch.num_rows();
         let mut memory = ctx.reserve_memory("window_output_columns");
@@ -591,15 +621,57 @@ impl WindowSink {
             columns.push(array);
         }
         let out = if self.output_schema.fields().is_empty() {
-            zero_col_record_batch(Arc::clone(&self.output_schema), n)?
+            zero_col_record_batch(Arc::clone(self.output_schema), n)?
         } else {
-            RecordBatch::try_new(Arc::clone(&self.output_schema), columns)?
+            RecordBatch::try_new(Arc::clone(self.output_schema), columns)?
         };
         let output = ExecBatch {
             batch: out,
             weights: batch.weights.clone(),
         };
-        self.output.push_batch_checked(output, ctx)
+        emit(output)
+    }
+}
+
+impl WindowSink {
+    fn prepare_ram_window(
+        &self,
+        batches: &[ExecBatch],
+        already_sorted: bool,
+        ctx: &ExecContext<'_>,
+    ) -> Result<(ExecBatch, MemoryReservation)> {
+        self.evaluator()
+            .prepare_ram_window(batches, already_sorted, &self.partition_by, ctx)
+    }
+
+    fn emit_ram_window(&self, batch: ExecBatch, ctx: &ExecContext<'_>) -> Result<()> {
+        self.evaluator().emit_ram_window(batch, ctx, &mut |out| {
+            self.output.push_batch_checked(out, ctx)
+        })
+    }
+
+    #[cfg(test)]
+    fn eval_and_emit_spilled_partition(
+        &self,
+        readers: &[Arc<RunFileReader>],
+        ctx: &ExecContext<'_>,
+    ) -> Result<()> {
+        self.evaluator()
+            .eval_and_emit_spilled_partition(readers, ctx, &mut |out| {
+                self.output.push_batch_checked(out, ctx)
+            })
+    }
+
+    fn eval_and_emit_spilled_runs(
+        &self,
+        readers: &[Arc<RunFileReader>],
+        states: &mut [StreamingWinState],
+        ctx: &ExecContext<'_>,
+    ) -> Result<()> {
+        self.evaluator()
+            .eval_and_emit_spilled_runs(readers, states, ctx, &mut |out| {
+                self.output.push_batch_checked(out, ctx)
+            })
     }
 
     fn finalize_spilled(&self, runs: Vec<Arc<RunFileReader>>, ctx: &ExecContext<'_>) -> Result<()> {
@@ -727,7 +799,7 @@ impl WindowSink {
     }
 }
 
-struct WindowPartition {
+pub(crate) struct WindowPartition {
     batches: Vec<ExecBatch>,
     reservation: MemoryReservation,
     spill: Option<SequentialSpillRuns>,
@@ -735,7 +807,7 @@ struct WindowPartition {
 }
 
 impl WindowPartition {
-    fn new(ctx: &ExecContext<'_>) -> Self {
+    pub(crate) fn new(ctx: &ExecContext<'_>) -> Self {
         Self {
             batches: Vec::new(),
             reservation: ctx.reserve_memory("window_part"),
@@ -744,7 +816,11 @@ impl WindowPartition {
         }
     }
 
-    fn spill_before_read(&mut self, read_headroom: usize, ctx: &ExecContext<'_>) -> Result<()> {
+    pub(crate) fn spill_before_read(
+        &mut self,
+        read_headroom: usize,
+        ctx: &ExecContext<'_>,
+    ) -> Result<()> {
         if ctx.is_cancelled() {
             return Err(Error::Cancelled);
         }
@@ -755,7 +831,7 @@ impl WindowPartition {
         Ok(())
     }
 
-    fn push(&mut self, slice: ExecBatch, ctx: &ExecContext<'_>) -> Result<()> {
+    pub(crate) fn push(&mut self, slice: ExecBatch, ctx: &ExecContext<'_>) -> Result<()> {
         if slice.is_empty() {
             return Ok(());
         }
@@ -789,13 +865,18 @@ impl WindowPartition {
         Ok(spill)
     }
 
-    fn emit(&mut self, sink: &WindowSink, ctx: &ExecContext<'_>) -> Result<()> {
+    pub(crate) fn emit_with(
+        &mut self,
+        eval: &WindowPartitionEvaluator<'_>,
+        ctx: &ExecContext<'_>,
+        emit: &mut impl FnMut(ExecBatch) -> Result<()>,
+    ) -> Result<()> {
         if self.spill.is_none() && !self.batches.is_empty() {
-            match sink.prepare_ram_window(&self.batches, true, ctx) {
+            match eval.prepare_ram_window(&self.batches, true, &[], ctx) {
                 Ok((batch, _memory)) => {
                     self.batches.clear();
                     self.reservation.release_all();
-                    return sink.emit_ram_window(batch, ctx);
+                    return eval.emit_ram_window(batch, ctx, emit);
                 }
                 Err(Error::MemoryLimitExceeded { .. }) => {
                     self.spill_staged(ctx)?;
@@ -806,10 +887,16 @@ impl WindowPartition {
         if let Some(spill) = self.spill.take() {
             self.reservation.release_all();
             let readers = spill.finish(ctx)?;
-            sink.eval_and_emit_spilled_partition(&readers, ctx)
+            eval.eval_and_emit_spilled_partition(&readers, ctx, emit)
         } else {
             Ok(())
         }
+    }
+
+    fn emit(&mut self, sink: &WindowSink, ctx: &ExecContext<'_>) -> Result<()> {
+        self.emit_with(&sink.evaluator(), ctx, &mut |out| {
+            sink.output.push_batch_checked(out, ctx)
+        })
     }
 }
 
@@ -846,13 +933,29 @@ fn compute_single_partition_peers(
 enum StreamAggAcc {
     CountStar(i64),
     Count(i64),
-    SumI64 { sum: i128, seen: bool },
-    SumU64 { sum: u64, seen: bool },
-    SumF64 { sum: f64, seen: bool },
-    Avg { int_sum: i128, float_sum: f64, count: u64 },
+    SumI64 {
+        sum: i128,
+        seen: bool,
+    },
+    SumU64 {
+        sum: u64,
+        seen: bool,
+    },
+    SumF64 {
+        sum: f64,
+        seen: bool,
+    },
+    Avg {
+        int_sum: i128,
+        float_sum: f64,
+        count: u64,
+    },
     Min(Option<Value>),
     Max(Option<Value>),
-    FirstValue { val: Option<Value>, seen: bool },
+    FirstValue {
+        val: Option<Value>,
+        seen: bool,
+    },
     LastValue(Option<Value>),
 }
 

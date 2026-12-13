@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 
 use fdb::{
-    AggSpec, AggValue, ColumnDef, DataType, Database, DbConfig, RowId, RowTuple, Value,
+    ColumnDef, DataType, Database, DbConfig, OrdValue, RowId, RowTuple, Value, ViewRefreshMode,
     aggregate_i64_batches,
 };
 
@@ -45,12 +45,10 @@ fn concurrent_htap_oltp_writers_arrow_scans_and_dbsp_view() {
 
     // Live DBSP Group-By View maintained across all concurrent threads!
     let view = db
-        .register_group_by_view(
+        .create_materialized_view(
             "bucket_totals",
-            tid,
-            None,
-            vec![0],
-            vec![AggSpec::Count, AggSpec::SumI64 { col: 1 }],
+            "SELECT bucket, COUNT(*), SUM(amount) FROM orders GROUP BY bucket",
+            ViewRefreshMode::Sync,
         )
         .unwrap();
 
@@ -148,26 +146,34 @@ fn concurrent_htap_oltp_writers_arrow_scans_and_dbsp_view() {
         }
     }
     drop(snap_txn);
-    let expected_aggs: BTreeMap<RowTuple, Vec<AggValue>> = expected
+    let expected_aggs: BTreeMap<RowTuple, (i64, i64)> = expected
         .into_iter()
         .filter(|(_, (cnt, _))| *cnt > 0)
-        .map(|(k, (cnt, sum))| (k, vec![AggValue::Count(cnt), AggValue::SumI64(sum)]))
+        .collect();
+    let actual_aggs: BTreeMap<RowTuple, (i64, i64)> = view
+        .materialize_rows()
+        .unwrap()
+        .into_iter()
+        .map(|row| {
+            let key = vec![OrdValue(row[0].clone())];
+            let Value::Int64(cnt) = row[1] else {
+                panic!("expected Int64 count, got {:?}", row[1]);
+            };
+            let Value::Int64(sum) = row[2] else {
+                panic!("expected Int64 sum, got {:?}", row[2]);
+            };
+            (key, (cnt, sum))
+        })
         .collect();
 
     assert_eq!(
-        view.snapshot(),
-        expected_aggs,
+        actual_aggs, expected_aggs,
         "DBSP live view diverged from exact snapshot recomputation under concurrency!"
     );
 
     // Reopen database after checkpoint and confirm identical row count & sums
-    let expected_total_rows: i64 = expected_aggs
-        .values()
-        .map(|v| match v[0] {
-            AggValue::Count(c) => c,
-            _ => 0,
-        })
-        .sum();
+    let expected_total_rows: i64 = expected_aggs.values().map(|&(cnt, _)| cnt).sum();
+    drop(view);
     drop(db);
 
     let db2 = Database::open(&dir, cfg).unwrap();
@@ -790,9 +796,8 @@ fn continuous_chunked_scans_and_parallel_morsels_do_not_starve_splits_or_miss_ro
                             .map(|morsel| {
                                 let reader = Arc::clone(&reader);
                                 inner.spawn(move || {
-                                    let batches = reader
-                                        .scan_arrow(tid, morsel, Some(&[0]), true)
-                                        .unwrap();
+                                    let batches =
+                                        reader.scan_arrow(tid, morsel, Some(&[0]), true).unwrap();
                                     let mut rids = Vec::new();
                                     let mut sum = 0i64;
                                     for b in batches {

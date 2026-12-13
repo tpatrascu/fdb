@@ -22,6 +22,7 @@ use distinct_keys::{
     DistinctAggregateKeys, columnar_is_valid, columnar_payload_bytes, encode_distinct_key,
 };
 use exact_float_sum::ExactFloatSum;
+pub(crate) use exact_float_sum::{CANONICAL_NAN_BITS, RetractableFloatSum};
 
 use crate::error::{Error, Result};
 use crate::exec::batch::{
@@ -1297,11 +1298,7 @@ fn build_partial_agg_schema(group_types: &[DataType], aggs: &[VecAggSpec]) -> Sc
                     ));
                 }
                 other => {
-                    fields.push(Field::new(
-                        format!("a{i}_s"),
-                        other.to_arrow_type(),
-                        true,
-                    ));
+                    fields.push(Field::new(format!("a{i}_s"), other.to_arrow_type(), true));
                 }
             },
             AggKind::Avg => {
@@ -1348,10 +1345,14 @@ impl GroupKeyCol {
             Self::UInt64(v) => v.capacity().saturating_mul(16),
             Self::Float64(v) => v.capacity().saturating_mul(16),
             Self::VarChar(v) => v.capacity().saturating_mul(24).saturating_add(
-                v.iter().map(|o| o.as_ref().map_or(0, String::capacity)).sum::<usize>(),
+                v.iter()
+                    .map(|o| o.as_ref().map_or(0, String::capacity))
+                    .sum::<usize>(),
             ),
             Self::VarBytes(v) => v.capacity().saturating_mul(24).saturating_add(
-                v.iter().map(|o| o.as_ref().map_or(0, Vec::capacity)).sum::<usize>(),
+                v.iter()
+                    .map(|o| o.as_ref().map_or(0, Vec::capacity))
+                    .sum::<usize>(),
             ),
         }
     }
@@ -1367,10 +1368,14 @@ impl ExtremeCol {
             Self::UInt64(v) => v.capacity().saturating_mul(16),
             Self::Float64(v) => v.capacity().saturating_mul(16),
             Self::VarChar(v) => v.capacity().saturating_mul(24).saturating_add(
-                v.iter().map(|o| o.as_ref().map_or(0, String::capacity)).sum::<usize>(),
+                v.iter()
+                    .map(|o| o.as_ref().map_or(0, String::capacity))
+                    .sum::<usize>(),
             ),
             Self::VarBytes(v) => v.capacity().saturating_mul(24).saturating_add(
-                v.iter().map(|o| o.as_ref().map_or(0, Vec::capacity)).sum::<usize>(),
+                v.iter()
+                    .map(|o| o.as_ref().map_or(0, Vec::capacity))
+                    .sum::<usize>(),
             ),
         }
     }
@@ -2332,11 +2337,7 @@ impl HashAggregateSink {
         }
     }
 
-    fn spill_table_to_partitioner(
-        &self,
-        table: HashAggTable,
-        ctx: &ExecContext<'_>,
-    ) -> Result<()> {
+    fn spill_table_to_partitioner(&self, table: HashAggTable, ctx: &ExecContext<'_>) -> Result<()> {
         self.write_ordinary_partials(table, None, ctx)
     }
 

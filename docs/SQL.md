@@ -288,14 +288,14 @@ DROP INDEX [IF EXISTS] index_name;
 #### `CREATE MATERIALIZED VIEW` & `DROP MATERIALIZED VIEW`
 
 ```sql
-CREATE MATERIALIZED VIEW [IF NOT EXISTS] view_name AS
+CREATE MATERIALIZED VIEW [IF NOT EXISTS] view_name [REFRESH SYNC | REFRESH ASYNC] AS
     select_query;
 
 DROP [MATERIALIZED] VIEW [IF EXISTS] view_name;
 ```
 
-- Compiles supported `SELECT` shapes directly into live in-memory DBSP views (`DistinctView`, `GroupByView`, `JoinView`). See [§9](#9-sql--live-dbsp-materialized-views) for the exact supported query shapes and limitations.
-- `DROP VIEW` is accepted as an alias for `DROP MATERIALIZED VIEW`.
+- Compiles any incrementalizable SQL query through the optimizer (`PlanGraph -> DbspCircuit`) into a unified out-of-core spine-backed `MaterializedView` (`REFRESH SYNC` by default; `REFRESH ASYNC` spawns a background worker tailing CDC). See [§9](#9-sql--live-dbsp-materialized-views) for the exact supported constructs and `Error::ViewNotIncremental` rules.
+- `DROP VIEW` is accepted as an alias for `DROP MATERIALIZED VIEW`. Dropping a view referenced by another view fails with `Error::SqlExec`.
 
 #### Introspection & Maintenance
 
@@ -303,7 +303,7 @@ DROP [MATERIALIZED] VIEW [IF EXISTS] view_name;
 SHOW TABLES;
 SHOW INDEXES [{ON | FROM} table_name];
 {DESCRIBE | DESC} table_or_view_name;
-EXPLAIN [LOGICAL] statement;
+EXPLAIN [LOGICAL | DBSP] statement;
 VACUUM [table_name];
 CHECKPOINT;
 ```
@@ -311,7 +311,7 @@ CHECKPOINT;
 - **`SHOW TABLES`:** Returns `(name VARCHAR, type VARCHAR)` with `type` in `{'TABLE', 'MATERIALIZED VIEW'}`.
 - **`SHOW INDEXES [ON | FROM table]`:** Returns `(index_name VARCHAR, table_name VARCHAR, columns VARCHAR, unique BOOL, primary BOOL)`.
 - **`DESCRIBE` / `DESC`:** Returns `(column_name VARCHAR, data_type VARCHAR, nullable BOOL, default VARCHAR)` for either a base table or a materialized view (excludes `_row_id`).
-- **`EXPLAIN` / `EXPLAIN LOGICAL`:** Returns `(QUERY PLAN VARCHAR)`. `EXPLAIN` prints the physical execution plan (OLTP fast path or `PipelinePlan`); `EXPLAIN LOGICAL` prints the optimized logical `PlanGraph` IR. Unsupported modifiers (`ANALYZE`, `VERBOSE`, `QUERY PLAN`, `ESTIMATE`, `FORMAT`, `EXPLAIN (...)`, and nested `EXPLAIN`) are rejected at bind time.
+- **`EXPLAIN` / `EXPLAIN LOGICAL` / `EXPLAIN DBSP`:** Returns `(QUERY PLAN VARCHAR)`. `EXPLAIN` prints the physical execution plan (OLTP fast path or `PipelinePlan`); `EXPLAIN LOGICAL` prints the optimized logical `PlanGraph` IR; `EXPLAIN DBSP` validates incrementalizability and prints the compiled `DbspCircuit` operator DAG, spine key specs, and commit mode (works on queries and `CREATE MATERIALIZED VIEW ...` without registering the view). Unsupported modifiers (`ANALYZE`, `VERBOSE`, `QUERY PLAN`, `ESTIMATE`, `FORMAT`, `EXPLAIN (...)`, and nested `EXPLAIN`) are rejected at bind time.
 - **`VACUUM [table]`:** Reclaims dead MVCC versions below `oldest_active_read_ts()`, compacts fragmented PAX leaves, and prunes dead secondary index entries. Without a table name, vacuums all tables.
 - **`CHECKPOINT`:** Flushes dirty buffer-pool frames, writes a durable WAL checkpoint, and truncates the WAL when idle. See [OPERATIONS.md](OPERATIONS.md).
 
@@ -704,37 +704,20 @@ See [TRANSACTIONS.md](TRANSACTIONS.md) and [ERRORS.md](ERRORS.md) for isolation 
 
 ## 9. SQL ↔ Live DBSP Materialized Views
 
-`CREATE MATERIALIZED VIEW <name> AS <SELECT ...>` compiles supported SQL shapes directly into `fdb`'s $O(|\Delta|)$ incremental DBSP views ([`src/sql/views.rs`](../src/sql/views.rs)):
+`CREATE MATERIALIZED VIEW [IF NOT EXISTS] <name> [REFRESH SYNC | ASYNC] AS <query>` lowers the query through the full SQL binder and stratified optimizer (`PlanGraph -> DbspCircuit`, [`src/sql/views.rs`](../src/sql/views.rs), [`src/dbsp/circuit.rs`](../src/dbsp/circuit.rs)) into a unified, out-of-core spine-backed `MaterializedView`:
 
-1. **Incremental Distinct (`DistinctView`):**
-   ```sql
-   CREATE MATERIALIZED VIEW active_depts AS
-   SELECT DISTINCT dept FROM emp WHERE salary >= 100;
-   ```
-   *(Single base table, plain base-table columns in `SELECT DISTINCT`, optional pushable `WHERE` predicate.)*
-2. **Incremental Group-By Aggregation (`GroupByView`):**
-   ```sql
-   CREATE MATERIALIZED VIEW dept_stats AS
-   SELECT dept, COUNT(*) AS headcount, SUM(salary) AS payroll, MAX(salary) AS top_sal
-   FROM emp
-   WHERE salary >= 50
-   GROUP BY dept;
-   ```
-   *(Single base table; `GROUP BY` columns must be plain base-table columns listed first in `SELECT` in exact order, followed by non-`DISTINCT` `COUNT(*)`/`COUNT`/`SUM`/`AVG`/`MIN`/`MAX` over plain columns; `SUM` supports `INT32`, `INT64`, `FLOAT32`, `FLOAT64` — not `UINT64`; optional pushable `WHERE` predicate.)*
-3. **Incremental Bilinear Equi-Join (`JoinView`):**
-   ```sql
-   CREATE MATERIALIZED VIEW emp_with_floor AS
-   SELECT * FROM emp JOIN dept_info ON emp.dept = dept_info.dept;
-   ```
-   *(Single `INNER JOIN` between two base tables on a single `t1.col = t2.col` equality predicate over compatible numeric or `TIMESTAMP`/`VARCHAR` columns, selecting all source columns in order, with no `WHERE`, `GROUP BY`, or `DISTINCT`.)*
+- **Stateless linear operators:** `SELECT *` / expressions / `WHERE` (arbitrary SQL predicates) / `PROJECT` / `UNION ALL` / `VALUES`.
+- **Set operations & deduplication:** `SELECT DISTINCT`, `UNION`, `INTERSECT`, `EXCEPT`.
+- **Joins:** Multi-way joins, self-joins, `INNER`, `CROSS`, `LEFT OUTER`, `SEMI`, and `ANTI` joins (including decorrelated `EXISTS` / `IN` / `NOT EXISTS` subqueries), composite keys, cross-numeric and `Timestamp`/`VarChar` keys, `IS NOT DISTINCT FROM`, and residual predicates.
+- **Aggregates & `HAVING`:** `GROUP BY` (including arbitrary expressions), ungrouped global aggregates (exact SQL empty-table row semantics), `HAVING`, `COUNT(*)`, `COUNT(expr)`, `SUM` (`Int32`/`Int64`/`UInt64`/`Float32`/`Float64` with checked integer overflow and retraction-exact float sums), `AVG`, `MIN`, `MAX`, and `DISTINCT` inside aggregates (`COUNT(DISTINCT x)`, `SUM(DISTINCT x)`, etc.).
+- **Window functions:** `ROW_NUMBER`, `RANK`, `DENSE_RANK`, `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE`, and running `SUM`/`COUNT`/`AVG`/`MIN`/`MAX` over `ROWS` or standard `RANGE` frames (including out-of-core spilled partition replay).
+- **Bounded Top-K & CTEs:** `ORDER BY ... LIMIT K [OFFSET M]`, multi-reference non-recursive `WITH` CTEs, and derived tables.
+- **Cascading & Async views:** `REFRESH SYNC` views can depend on other `REFRESH SYNC` views (maintained in strict topological order at commit Stage 3); `REFRESH ASYNC` views spawn a background worker tailing `CdcReader` (pinning CDC watermarks even when `CdcConfig::enabled == false`) and can depend on any existing view.
+- **Inspection & streaming:** Inspect plans with `EXPLAIN DBSP <sql>`, query lock-free via `SELECT ... FROM view_name` (`SpineScanSource`), inspect metadata via `SHOW TABLES` / `DESCRIBE`, wait on async catch-up via `Database::wait_for_view_commit_ts`, and subscribe to view deltas via `Database::open_view_cdc_reader` / `open_view_cdc_reader_with_snapshot`.
 
-Pushable `WHERE` predicates for `DistinctView` and `GroupByView` (`try_to_view_predicate`, [`src/sql/expr.rs`](../src/sql/expr.rs)) support simple column-to-constant comparisons (`=`, `!=`, `<`, `<=`, `>`, `>=`, `IS [NOT] NULL`, `AND`, `OR`) over user columns (no `_row_id`, no parameters, no functions/expressions).
+Constructs that cannot be maintained incrementally (unbounded `ORDER BY` without `LIMIT`, `OFFSET` without `LIMIT`, `_row_id`, query parameters `$1`, scalar subqueries `Join(Single)`, expression-position `Join(Mark)`, numeric `RANGE` window frames, and `REFRESH SYNC` depending on `REFRESH ASYNC`) are rejected upfront with `Error::ViewNotIncremental`.
 
-Subsequent committed SQL `INSERT`, `UPDATE`, and `DELETE` statements automatically dispatch consolidated `ArrowZSetBatch` deltas to dependent views in commit-timestamp order (rolled-back transactions never mutate views). Those deltas match the logical CDC log — see [CDC.md](CDC.md) and [DBSP_ZSETS.md](DBSP_ZSETS.md). Views can be queried like read-only tables, inspected with `SHOW TABLES` / `DESCRIBE`, and removed with `DROP [MATERIALIZED] VIEW [IF EXISTS] name`.
-
-**Views are in-memory, not durable.** Registering a view seeds it from a snapshot at the current `commit_ts` and maintains it inline during Stage 3 commit publication (read-your-writes consistent), but views do not survive a database reopen and must be recreated. The catalog format reserves a `ViewCatalogEntry` record and `ViewRefreshMode` (`Sync`/`Async`), but nothing writes those entries yet and there is no background refresh worker or `REFRESH` statement.
-
-A view's output columns are fixed at creation: `ALTER TABLE ADD COLUMN` on a source table preserves existing view bindings and continues maintaining them using the original columns.
+**Session lifecycle (Phase 5):** Registering a view seeds it from a consistent MVCC snapshot at the current `commit_ts` and maintains it out-of-core via `ColumnarSpine` runs in `tmp_spill/`, but view definitions and durable checkpoints are not yet persisted across `Database::open` (scheduled for Phase 6). A view's output columns are fixed at creation: `ALTER TABLE ADD COLUMN` on a source table preserves existing view bindings and continues maintaining them cleanly.
 
 ---
 
@@ -750,7 +733,7 @@ The SQL binder ([`src/sql/binder.rs`](../src/sql/binder.rs)), IR lowering ([`src
 | **Aggregates & Windows** | Aggregate `FILTER (WHERE ...)` and window `FILTER (WHERE ...)`; `IGNORE NULLS` / `RESPECT NULLS`; named `WINDOW w AS (...)` clauses; `DISTINCT` inside window functions; `GROUPS` window frames; `RANGE` window frames with numeric or interval offsets; `NTILE`, `PERCENT_RANK`, `CUME_DIST`, `NTH_VALUE`, `STRING_AGG`, `ARRAY_AGG`, `STDDEV`, `VARIANCE`. |
 | **Expressions & Functions** | Date/time functions (`NOW`, `EXTRACT`, `DATE_TRUNC`, `INTERVAL`); math functions beyond `ABS` (`ROUND`, `FLOOR`, `CEIL`, `POWER`, `SQRT`, `MOD` function — use `%` operator); string functions beyond `LOWER`/`UPPER`/`LENGTH`/`SUBSTRING`/`TRIM`/`CONCAT` (no `REPLACE`, `SPLIT_PART`, `POSITION`, `LPAD`/`RPAD`, regex `~`/`SIMILAR TO`); bitwise operators (`&`, `\|`, `^`, `<<`, `>>`); `?` / `:name` parameter placeholders (use `$1`, `$2`, ...); 3+ part compound identifiers (`schema.table.col`). |
 | **Transactions & `EXPLAIN`** | Nested transactions / `SAVEPOINT` / `RELEASE SAVEPOINT` / `ROLLBACK TO`; DDL, `VACUUM`, or `CHECKPOINT` inside an open transaction; `EXPLAIN ANALYZE`, `EXPLAIN VERBOSE`, `EXPLAIN QUERY PLAN`, `EXPLAIN ESTIMATE`, `EXPLAIN FORMAT ...`, `EXPLAIN (...)` options, and nested `EXPLAIN`. |
-| **Materialized Views** | Views over other views, CTEs, or derived tables; `WITH`, `HAVING`, `ORDER BY`, `LIMIT`, `OFFSET`, set operations, window functions, `DISTINCT` inside aggregates, `SUM(UINT64)`, non-column expressions in `SELECT`/`GROUP BY`, `LEFT`/`CROSS` joins, multi-way joins, `WHERE` on join views, and `REFRESH MATERIALIZED VIEW`. |
+| **Materialized Views** | Non-incremental constructs (`Error::ViewNotIncremental`): unbounded `ORDER BY` without `LIMIT`, `OFFSET` without `LIMIT`, `_row_id`, query parameters `$1`, scalar subqueries (`Join(Single)`), expression-position mark joins (`Join(Mark)`), numeric `RANGE` window frames, `REFRESH SYNC` depending on `REFRESH ASYNC`; manual `REFRESH MATERIALIZED VIEW` statement; durable persistence across `Database::open` (Phase 6). |
 
 ---
 

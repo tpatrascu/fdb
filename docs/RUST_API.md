@@ -30,7 +30,7 @@ The crate root [lib.rs](../src/lib.rs) re-exports the engine surface across nine
 | Vectorized pipelines & spill | `ExecBatch`, `ExecBatchCoalescer`, `ExecContext`, `ExecutionConfig`, `ExecutionStats`, `AtomicExecutionStats`, `Pipeline`, `PipelineBatchIter`, `PipelineSource`, `VectorizedOp`, `PipelineSink`, `BoxedSource`, `BoxedOp`, `BoxedSink`, `execute_pipeline`, `execute_pipelines`, `VecExpr`, `ColumnarValue`, `MemoryManager`, `MemoryReservation`, `SpillManager`, `MergeCursor`, `MergeMode`, `DEFAULT_MEMORY_LIMIT_BYTES`, `DEFAULT_SPILL_TRIGGER_RATIO`, `DEFAULT_SPINE_MEM_BUDGET_BYTES`, `MAX_WORKER_THREADS` | [exec/mod.rs](../src/exec/mod.rs), [batch.rs](../src/exec/batch.rs), [pipeline/mod.rs](../src/exec/pipeline/mod.rs), [spill/mod.rs](../src/exec/spill/mod.rs) |
 | SQL engine | `SqlSession`, `SqlResult`, `SqlBatchStream`, `PreparedStatement`, `ColumnMeta`, `CancelToken`, `ReadOnlyGuard` | [sql/mod.rs](../src/sql/mod.rs), [executor.rs](../src/sql/executor.rs), [planner.rs](../src/sql/planner.rs), [sql/types.rs](../src/sql/types.rs) |
 | Logical CDC | `CdcConfig`, `CdcLog`, `CdcReader`, `CdcBatch`, `CdcEntry`, `CdcDdlEvent`, `CdcSlot`, `CdcStats`, `CdcDegradation`, `DEFAULT_CDC_SEGMENT_SIZE_BYTES`, `DEFAULT_CDC_MAX_RETENTION_BYTES`, `DEFAULT_CDC_WAL_CHUNK_ROWS`, `DEFAULT_CDC_WAL_CHUNK_BYTES`, `MIN_CDC_WAL_CHUNK_BYTES`, `DEFAULT_CDC_MAX_TXN_DELTA_ROWS`, `DEFAULT_CDC_MAX_TXN_DELTA_BYTES`, `MAX_FRAME_PAYLOAD_LEN` | [cdc/mod.rs](../src/cdc/mod.rs), [cdc/log.rs](../src/cdc/log.rs), [cdc/reader.rs](../src/cdc/reader.rs) |
-| DBSP & live views | `AbelianGroup`, `ZSet`, `IndexedZSet`, `ArrowZSetBatch`, `Delay`, `Integrate`, `Differentiate`, `IncrementalFilter`, `IncrementalMap`, `IncrementalDistinct`, `IncrementalGroupBy`, `IncrementalJoin`, `AggSpec`, `AggValue`, `DistinctView`, `GroupByView`, `JoinView`, `RegisteredView` | [dbsp/mod.rs](../src/dbsp/mod.rs), [zset.rs](../src/dbsp/zset.rs), [operator.rs](../src/dbsp/operator.rs), [view.rs](../src/dbsp/view.rs) |
+| DBSP, spines & live views | `AbelianGroup`, `ZSet`, `IndexedZSet`, `ArrowZSetBatch`, `Delay`, `Integrate`, `Differentiate`, `IncrementalFilter`, `IncrementalMap`, `IncrementalDistinct`, `IncrementalGroupBy`, `IncrementalJoin`, `AggSpec`, `AggValue`, `ColumnarSpine`, `SpineKeySpec`, `SpineSnapshot`, `SpineStats`, `DbspCircuit`, `MaterializedView`, `ViewSpineStats` | [dbsp/mod.rs](../src/dbsp/mod.rs), [zset.rs](../src/dbsp/zset.rs), [operator.rs](../src/dbsp/operator.rs), [circuit.rs](../src/dbsp/circuit.rs), [view.rs](../src/dbsp/view.rs), [spine.rs](../src/exec/spill/spine.rs) |
 
 Two useful types are public in submodules rather than re-exported at the crate root:
 
@@ -669,48 +669,31 @@ committed snapshot, and arms logical delta recording.
 
 | Method | Signature | Description |
 | --- | --- | --- |
-| `register_distinct_view` | `(&self, name: impl Into<String>, table_id: TableId, predicate: Option<ColumnPredicate>, projection: Option<Vec<usize>>) -> Result<Arc<DistinctView>>` | Incremental distinct set over a table with optional filter and column projection. |
-| `register_group_by_view` | `(&self, name: impl Into<String>, table_id: TableId, predicate: Option<ColumnPredicate>, group_cols: Vec<usize>, specs: Vec<AggSpec>) -> Result<Arc<GroupByView>>` | Retraction-safe incremental group-by aggregation (`Count`, `CountNonNull`, `SumI64`, `SumF64`, `AvgF64`, `Min`, `Max`). |
-| `register_join_view` | `(&self, name: impl Into<String>, left_table_id: TableId, left_key_col: usize, right_table_id: TableId, right_key_col: usize) -> Result<Arc<JoinView>>` | Incremental bilinear equi-join across two tables. |
-| `get_view` | `(&self, name: &str) -> Option<RegisteredView>` | Look up a registered view by name (`RegisteredView::Distinct`, `GroupBy`, or `Join`). |
+| `create_materialized_view` | `(&self, name: &str, sql_query: &str, refresh_mode: ViewRefreshMode) -> Result<Arc<MaterializedView>>` | Parse, optimize, validate, seed, and register a spine-backed DBSP materialized view (`Sync` or `Async`). |
+| `get_view` | `(&self, name: &str) -> Option<Arc<MaterializedView>>` | Look up a registered view by name. |
 | `list_views` | `(&self) -> Vec<String>` | Sorted list of registered view names. |
-| `drop_view` | `(&self, name: &str) -> bool` | Unregisters all views matching `name`; returns `true` if at least one view was removed. |
+| `drop_view` | `(&self, name: &str) -> Result<bool>` | Unregisters `name` (stopping any `Async` worker outside locks); fails with `Error::SqlExec` if dependent views exist. |
+| `view_applied_commit_ts` | `(&self, name: &str) -> Result<u64>` | Highest `commit_ts` applied to `name`. |
+| `wait_for_view_commit_ts` | `(&self, name: &str, target_ts: u64, timeout: Option<Duration>) -> Result<bool>` | Block until `name` catches up to `target_ts` (or propagate async worker failure). |
+| `open_view_cdc_reader` | `(&self, name: &str) -> Result<CdcReader>` | Stream future `CdcEntry::ViewZSetDelta` changes emitted by `name`. |
+| `open_view_cdc_reader_with_snapshot` | `(&self, name: &str) -> Result<(CdcReader, SpineSnapshot)>` | Atomically capture `name`'s current `SpineSnapshot` and subscribe a `CdcReader` at the exact same published commit boundary. |
 
-### View handle APIs ([view.rs](../src/dbsp/view.rs))
+### `MaterializedView` handle API ([view.rs](../src/dbsp/view.rs))
 
-| View type | Public fields | Key methods |
-| --- | --- | --- |
-| `DistinctView` | `name: String`, `table_id: TableId`, `predicate: Option<ColumnPredicate>`, `projection: Option<Vec<usize>>` | `snapshot(&self) -> ZSet<RowTuple>`, `last_delta(&self) -> ZSet<RowTuple>`, `steps(&self) -> u64`, `apply_delta(&self, batch: &ArrowZSetBatch) -> Result<()>` |
-| `GroupByView` | `name: String`, `table_id: TableId`, `predicate: Option<ColumnPredicate>`, `group_cols: Vec<usize>`, `specs: Vec<AggSpec>` | `snapshot(&self) -> BTreeMap<RowTuple, Vec<AggValue>>`, `last_delta(&self) -> ZSet<(RowTuple, Vec<AggValue>)>`, `steps(&self) -> u64`, `apply_delta(&self, batch: &ArrowZSetBatch) -> Result<()>` |
-| `JoinView` | `name: String`, `left_table_id: TableId`, `left_key_col: usize`, `right_table_id: TableId`, `right_key_col: usize` | `snapshot(&self) -> ZSet<(OrdValue, RowTuple, RowTuple)>`, `last_delta(&self) -> ZSet<(OrdValue, RowTuple, RowTuple)>`, `steps(&self) -> u64`, `apply_deltas(&self, left: Option<&ArrowZSetBatch>, right: Option<&ArrowZSetBatch>) -> Result<()>` |
-| `RegisteredView` | Enum variants `Distinct(Arc<DistinctView>)`, `GroupBy(Arc<GroupByView>)`, `Join(Arc<JoinView>)` | `name(&self) -> &str` |
+- **Metadata:** `name()`, `view_id()`, `registration_id()`, `refresh_mode()`, `sql_definition()`, `output_columns()`, `output_schema()`, `source_table_ids()`, `source_view_ids()`, `commit_mode()`, `explain_dbsp()`.
+- **Lock-free reads & telemetry:** `snapshot_output() -> SpineSnapshot`, `materialize_rows() -> Result<Vec<Vec<Value>>>`, `last_delta() -> Option<SpineSnapshot>`, `steps() -> u64`, `applied_commit_ts() -> u64`, `last_error() -> Option<String>`, `spine_stats() -> ViewSpineStats`, `wait_for_commit_ts(target_ts, timeout)`, `set_cdc_buffer_limits(max_batches, max_bytes)`.
 
-Important lifecycle caveats verified in [db.rs](../src/db.rs) and [view.rs](../src/dbsp/view.rs):
+Important lifecycle notes verified in [db.rs](../src/db.rs) and [view.rs](../src/dbsp/view.rs):
 
-- **In-memory registry**: Views registered through `register_*_view` (and SQL `CREATE MATERIALIZED VIEW`)
-  live in `Database`'s in-memory `ViewRegistry` and are **not** automatically restored across
-  `Database::open`. Re-register your views after reopening a database; each registration seeds
-  itself from the recovered base tables. (`ViewRefreshMode` is re-exported from
-  [meta.rs](../src/page/meta.rs) for the on-disk catalog format, but durable view hydration is not
-  wired into `Database::open`.)
-- **Table drop protection**: `Database::drop_table` fails with `Error::SqlExec` while any
-  registered view references that table. Call `drop_view` first.
-- **Duplicate view names**: `register_*_view` does not reject duplicate view names at the Rust API
-  level (`get_view(name)` returns the first match, and `drop_view(name)` removes all matching
-  registrations). Keep view names unique in your application.
-- **Standalone DBSP operators**: You can also drive `ZSet<K>`, `IndexedZSet<K, V>`,
-  `ArrowZSetBatch` (including `ArrowZSetBatch::from_unweighted`), `Delay`, `Integrate`,
-  `Differentiate`, `IncrementalFilter`, `IncrementalMap`, `IncrementalDistinct`,
-  `IncrementalGroupBy`, and `IncrementalJoin` directly outside `Database`. See
-  [DBSP_ZSETS.md](DBSP_ZSETS.md) for the algebraic model.
+- **Session-scoped registry (Phase 5):** Views registered through `create_materialized_view` (and SQL `CREATE MATERIALIZED VIEW`) spill out-of-core to `tmp_spill/*.spine` during execution, but are not yet restored across `Database::open` (durable view catalog & checkpoints arrive in Phase 6). Drop any external `Arc<MaterializedView>` handles before dropping and reopening `Database` on the same directory so the spill namespace lock is released.
+- **Table & view drop protection:** `Database::drop_table` fails with `Error::SqlExec` while any registered view references that table, and `Database::drop_view` fails with `Error::SqlExec` while another view depends on it.
+- **Unique view names:** `create_materialized_view` rejects names that collide with an existing table or materialized view.
+- **Standalone DBSP operators:** You can also drive `ZSet<K>`, `IndexedZSet<K, V>`, `ArrowZSetBatch` (including `ArrowZSetBatch::from_unweighted`), `Delay`, `Integrate`, `Differentiate`, `IncrementalFilter`, `IncrementalMap`, `IncrementalDistinct`, `IncrementalGroupBy`, `IncrementalJoin`, and `ColumnarSpine` directly outside `Database`. See [DBSP_ZSETS.md](DBSP_ZSETS.md).
 
-### Live `GroupByView` example
+### Live `MaterializedView` example
 
 ```rust
-use fdb::{
-    AggSpec, AggValue, ColumnDef, ColumnPredicate, DataType, Database, DbConfig, Value,
-    values_to_tuple,
-};
+use fdb::{ColumnDef, DataType, Database, DbConfig, Value, ViewRefreshMode};
 
 fn main() -> fdb::Result<()> {
     let path = std::env::args_os().nth(1).expect("pass a fresh database directory");
@@ -724,15 +707,10 @@ fn main() -> fdb::Result<()> {
         ],
     )?;
 
-    let view = db.register_group_by_view(
+    let view = db.create_materialized_view(
         "active_dept_stats",
-        sales,
-        Some(ColumnPredicate::Eq {
-            col: 2,
-            value: Value::Bool(true),
-        }),
-        vec![0],
-        vec![AggSpec::Count, AggSpec::SumI64 { col: 1 }, AggSpec::Max { col: 1 }],
+        "SELECT dept, COUNT(*), SUM(amount), MAX(amount) FROM sales WHERE active = true GROUP BY dept",
+        ViewRefreshMode::Sync,
     )?;
 
     let mut t1 = db.begin_txn();
@@ -750,30 +728,29 @@ fn main() -> fdb::Result<()> {
     )?;
     t1.commit()?;
 
-    let key = values_to_tuple(&[Value::VarChar("eng".into())]);
-    let snap = view.snapshot();
     assert_eq!(
-        snap.get(&key),
-        Some(&vec![
-            AggValue::Count(2),
-            AggValue::SumI64(350),
-            AggValue::Max(Some(Value::Int64(250).as_ord())),
-        ])
+        view.materialize_rows()?,
+        vec![vec![
+            Value::VarChar("eng".into()),
+            Value::Int64(2),
+            Value::Int64(350),
+            Value::Int64(250),
+        ]]
     );
 
-    // Deleting a row retracts its contribution in O(|Δ|) on commit.
+    // Deleting a row retracts its contribution incrementally on commit.
     let mut t2 = db.begin_txn();
     t2.delete(sales, r1)?;
     t2.commit()?;
 
-    let snap_after = view.snapshot();
     assert_eq!(
-        snap_after.get(&key),
-        Some(&vec![
-            AggValue::Count(1),
-            AggValue::SumI64(250),
-            AggValue::Max(Some(Value::Int64(250).as_ord())),
-        ])
+        view.materialize_rows()?,
+        vec![vec![
+            Value::VarChar("eng".into()),
+            Value::Int64(1),
+            Value::Int64(250),
+            Value::Int64(250),
+        ]]
     );
     assert_eq!(view.steps(), 2);
     Ok(())
@@ -800,7 +777,7 @@ auto-traits:
 | `ReadOnlyGuard` | Yes | Yes | RAII wrapper around `OwnedTransaction`; safe to move across threads. |
 | `CdcLog` | Yes | Yes | Internally synchronized; shared via `Arc<CdcLog>` inside `Database` and `CdcReader`. |
 | `CdcReader` | Yes | Yes | Single-consumer cursor (`next_batch*` require `&mut self`); safe to move to a dedicated tailer thread. |
-| `DistinctView`, `GroupByView`, `JoinView`, `RegisteredView` | Yes | Yes | Internally locked (`RwLock` + reservation `Mutex`); share `Arc<*View>` freely to call `snapshot()` / `last_delta()` concurrently with commits. |
+| `MaterializedView`, `SpineSnapshot` | Yes | Yes | Lock-free `snapshot_output()` / `materialize_rows()` reads acquire only an immutable snapshot clone; share `Arc<MaterializedView>` freely across reader threads and concurrent commits. |
 | `ZSet`, `IndexedZSet`, `ArrowZSetBatch` | Yes | Yes | Value types (when `K`/`V` are `Send`/`Sync`). |
 | `MemoryManager`, `SpillManager`, `MemoryReservation`, `Pipeline`, `ExecContext<'a>` | Yes | Yes | Designed for shared parallel pipeline execution. |
 | `Error`, `DbConfig`, `DatabaseStats` | Yes | Yes | Standard error and telemetry value types. |

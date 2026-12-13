@@ -222,10 +222,7 @@ impl<K: Ord + Clone, V: Ord + Clone> IndexedZSet<K, V> {
     }
 
     /// Bilinear equi-join on matching keys `K`: emits `(k, v1, v2)` with weight `w1 * w2`.
-    pub fn equi_join<V2: Ord + Clone>(
-        &self,
-        other: &IndexedZSet<K, V2>,
-    ) -> ZSet<(K, V, V2)> {
+    pub fn equi_join<V2: Ord + Clone>(&self, other: &IndexedZSet<K, V2>) -> ZSet<(K, V, V2)> {
         let mut out = ZSet::new();
         // Iterate over the smaller side for O(min(|A|, |B|) log max(|A|, |B|)).
         if self.groups.len() <= other.groups.len() {
@@ -424,10 +421,7 @@ impl ArrowZSetBatch {
     }
 
     /// Build an `ArrowZSetBatch` from materialized `(values, weight)` rows (e.g. transaction commit deltas).
-    pub fn from_weighted_rows(
-        schema: &TableSchema,
-        rows: &[(Vec<Value>, Weight)],
-    ) -> Result<Self> {
+    pub fn from_weighted_rows(schema: &TableSchema, rows: &[(Vec<Value>, Weight)]) -> Result<Self> {
         let arrow_schema = schema.to_arrow_schema(None, false);
         if rows.is_empty() {
             return Ok(Self {

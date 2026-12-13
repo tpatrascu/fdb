@@ -33,7 +33,7 @@ pub use plan::{
     execute_pipeline_plan, open_pipeline_plan_stream,
 };
 pub use scan::{
-    ConcatSource, EmptySource, IndexScanSource, PaxMorselSource, ValuesSource, ViewScanSource,
+    ConcatSource, EmptySource, IndexScanSource, PaxMorselSource, SpineScanSource, ValuesSource,
 };
 pub use scheduler::{Pipeline, PipelineBatchIter, execute_pipeline, execute_pipelines};
 pub use sort::{SortKeySpec, SortSink, TopKSink};
@@ -45,13 +45,7 @@ pub use window::{VecWindowFunc, WindowSink};
 
 /// Shared read-only execution context borrowed by all pipeline workers inside a query invocation.
 pub struct ExecContext<'a> {
-    #[cfg(not(test))]
-    db: &'a Database,
-    #[cfg(not(test))]
-    txn: &'a OwnedTransaction,
-    #[cfg(test)]
     db: Option<&'a Database>,
-    #[cfg(test)]
     txn: Option<&'a OwnedTransaction>,
     pub params: &'a [Value],
     pub config: &'a ExecutionConfig,
@@ -89,15 +83,32 @@ impl<'a> ExecContext<'a> {
         let memory = Arc::clone(db.memory_manager());
         let spill = Arc::clone(db.spill_manager());
         Self {
-            #[cfg(not(test))]
-            db,
-            #[cfg(not(test))]
-            txn,
-            #[cfg(test)]
             db: Some(db),
-            #[cfg(test)]
             txn: Some(txn),
             params,
+            config,
+            stats,
+            cancelled,
+            memory,
+            spill,
+            query_id,
+        }
+    }
+
+    /// Construct a standalone execution context backed by an explicit [`MemoryManager`] and
+    /// [`SpillManager`] (used by DBSP operators reusing shared spill-capable evaluators).
+    pub(crate) fn for_spill_eval(
+        config: &'a ExecutionConfig,
+        stats: &'a AtomicExecutionStats,
+        cancelled: &'a AtomicBool,
+        memory: Arc<MemoryManager>,
+        spill: Arc<SpillManager>,
+    ) -> Self {
+        let query_id = spill.alloc_query_id();
+        Self {
+            db: None,
+            txn: None,
+            params: &[],
             config,
             stats,
             cancelled,
@@ -179,30 +190,16 @@ impl<'a> ExecContext<'a> {
 
     #[inline]
     pub fn db(&self) -> Result<&'a Database> {
-        #[cfg(not(test))]
-        {
-            Ok(self.db)
-        }
-        #[cfg(test)]
-        {
-            self.db.ok_or_else(|| {
-                Error::SqlExec("execution context has no database handle attached".into())
-            })
-        }
+        self.db.ok_or_else(|| {
+            Error::SqlExec("execution context has no database handle attached".into())
+        })
     }
 
     #[inline]
     pub fn txn(&self) -> Result<&'a OwnedTransaction> {
-        #[cfg(not(test))]
-        {
-            Ok(self.txn)
-        }
-        #[cfg(test)]
-        {
-            self.txn.ok_or_else(|| {
-                Error::SqlExec("execution context has no active transaction attached".into())
-            })
-        }
+        self.txn.ok_or_else(|| {
+            Error::SqlExec("execution context has no active transaction attached".into())
+        })
     }
 
     #[inline]

@@ -24,7 +24,9 @@ use arrow_array::Int64Array;
 
 use crate::error::{Error, Result};
 use crate::exec::batch::{ExecBatch, rows_to_record_batch};
-use crate::types::{ColumnDef, OrdValue, RowTuple, TableId, TableSchema, TxnId, Value, Weight};
+use crate::types::{
+    ColumnDef, OrdValue, RowTuple, TableId, TableSchema, TxnId, Value, ViewId, Weight,
+};
 
 pub use self::log::CdcLog;
 pub use self::reader::CdcReader;
@@ -199,6 +201,16 @@ pub enum CdcEntry {
     },
     /// Schema lifecycle event ordered strictly by `commit_ts`.
     Ddl(CdcDdlEvent),
+    /// Consolidated Z-set delta emitted by a live materialized view (`open_view_cdc_reader`).
+    ///
+    /// Exposed as an immutable, replayable [`crate::exec::spill::SpineSnapshot`] so arbitrarily
+    /// large or spilled view deltas remain bounded in memory while preserving atomic per-commit
+    /// delivery.
+    ViewZSetDelta {
+        view_id: ViewId,
+        view_name: String,
+        delta: crate::exec::spill::SpineSnapshot,
+    },
 }
 
 /// Logical DDL event persisted in the CDC stream.

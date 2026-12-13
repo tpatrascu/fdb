@@ -2603,7 +2603,7 @@ fn live_stream_fails_when_its_materialized_view_is_dropped() {
         .unwrap();
     assert!(!stream.next_batch().expect("batch").expect("ok").is_empty());
 
-    assert!(db.drop_view("orders_by_cust"));
+    assert!(db.drop_view("orders_by_cust").unwrap());
     let err = stream
         .next_batch()
         .expect("the stream must report the dropped view rather than ending cleanly")

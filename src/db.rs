@@ -1,15 +1,15 @@
 //! Top-level `Database` and `Transaction` orchestration uniting the Arrow CoW BufferPool,
 //! clustered PAX B+ trees, MVCC, WAL + Checkpointing, and DBSP Materialized Views.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::Read;
 use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use arrow_array::RecordBatch;
 
@@ -24,16 +24,19 @@ use crate::cdc::{
     CdcConfig, CdcDdlEvent, CdcDegradation, CdcEntry, CdcLog, CdcReader, CdcSlot, CdcStats,
     MAX_FRAME_PAYLOAD_LEN, consolidate_pending_deltas,
 };
-use crate::dbsp::operator::AggSpec;
-use crate::dbsp::view::{
-    DistinctView, GroupByView, JoinKeyTransform, JoinView, RegisteredView, ViewRegistry,
+use crate::dbsp::circuit::{
+    CircuitCatalog, ViewLookupInfo, lower_plan_graph_to_circuit, validate_dbsp_plan,
 };
-use crate::dbsp::zset::ArrowZSetBatch;
+use crate::dbsp::ops::{SpineFactory, with_uniform_weight};
+use crate::dbsp::view::{
+    MaterializedView, RetiredViewResources, ViewRegistry, spawn_async_view_worker,
+};
 use crate::error::{Error, Result};
+use crate::exec::batch::ExecBatch;
+use crate::exec::spill::SpineSnapshot;
 use crate::exec::{
-    ArrowPaxBatch, ColumnPredicate, ExecutionConfig, MemoryManager, OwnedPaxCursor, PaxCursorTable,
-    PaxRangeCursor, SpillManager, scan_arrow_batches_streaming_with_sweeper,
-    scan_arrow_batches_with_sweeper,
+    ArrowPaxBatch, ExecutionConfig, MemoryManager, OwnedPaxCursor, PaxCursorTable, PaxRangeCursor,
+    SpillManager, scan_arrow_batches_streaming_with_sweeper, scan_arrow_batches_with_sweeper,
 };
 use crate::index::key::{
     decode_entry_row_id, encode_index_entry, encode_key_prefix, encode_row_index_entry,
@@ -51,16 +54,21 @@ use crate::mvcc::txn::{Snapshot, TxnManager};
 use crate::page::btree_internal::BTreeInternalRef;
 use crate::page::meta::{
     CatalogData, IndexCatalogEntry, MetaPageData, TableCatalogEntry, ViewCatalogEntry,
+    ViewRefreshMode,
 };
 use crate::page::pax_leaf::{DEFAULT_AVG_VARLEN_BUDGET, PaxLeafRef};
 use crate::page::{
     DEFAULT_PAGE_SIZE, PageBuf, PageHeader, PageType, stamp_page_checksum, validate_page_size,
 };
+use crate::sql::ir::{
+    ApplyKind, ColId, IndexAccessPath, JoinEqKey, MirExpr, MirRowIdBounds, NodeId, PlanGraph,
+    RelNode,
+};
 use crate::storage::buffer_pool::{BufferPool, BufferPoolStats};
 use crate::storage::disk::DiskManager;
 use crate::types::{
     ColumnDef, IndexDef, IndexId, Lsn, PageId, Row, RowId, TableId, TableSchema, TxnId, Value,
-    Weight,
+    ViewId, Weight,
 };
 use crate::wal::manager::{GroupCommitConfig, WalManager, WalStats};
 use crate::wal::record::WalRecord;
@@ -126,6 +134,7 @@ pub struct DatabaseStats {
     pub hint_sweeper: HintSweeperStats,
     pub wal: WalStats,
     pub cdc: CdcStats,
+    pub spine_compactions: u64,
 }
 
 struct CommitPublishState {
@@ -171,6 +180,7 @@ pub struct Database {
     /// Serializes exact view overflow validation when optimistic bounds are insufficient.
     view_fallback_lock: Mutex<()>,
     views: ViewRegistry,
+    spine_compactions: Arc<AtomicU64>,
     /// Monotonic latch: `true` once anything in this process could ever consume logical Z-set
     /// deltas (`cdc.enabled`, a durable slot, a CDC view watermark or a registered materialized
     /// view). Transactions that begin while it is `false` skip buffering `pending_deltas`
@@ -221,6 +231,7 @@ pub struct Database {
 impl Drop for Database {
     fn drop(&mut self) {
         self.cdc.close();
+        self.views.stop_all_async_workers(&self.cdc);
     }
 }
 
@@ -236,7 +247,7 @@ type BeforePublishHook = Box<dyn FnOnce(u64) + Send>;
 type PendingDdlFrame = (u64, Vec<u8>);
 
 struct PreparedCommitDeltas {
-    arrow_deltas: HashMap<TableId, ArrowZSetBatch>,
+    view_deltas: HashMap<TableId, ExecBatch>,
     wal_chunks: Vec<WalRecord>,
     cdc_frame: Option<Vec<u8>>,
 }
@@ -496,6 +507,7 @@ impl Database {
             commit_publish_cv: Condvar::new(),
             view_fallback_lock: Mutex::new(()),
             views,
+            spine_compactions: Arc::new(AtomicU64::new(0)),
             delta_recording_armed,
             last_recovery: recovery_opt,
             #[cfg(test)]
@@ -643,7 +655,10 @@ impl Database {
             self.arm_delta_recording();
             self.txn_mgr.begin()
         };
-        match self.cdc.create_slot_acked(name, snapshot.read_ts, table_filter) {
+        match self
+            .cdc
+            .create_slot_acked(name, snapshot.read_ts, table_filter)
+        {
             Ok(slot) => Ok((
                 slot,
                 OwnedTransaction {
@@ -723,6 +738,7 @@ impl Database {
             hint_sweeper: self.hint_sweeper.stats(),
             wal: self.wal.stats(),
             cdc: self.cdc.stats(),
+            spine_compactions: self.spine_compactions.load(AtomicOrdering::Relaxed),
         }
     }
 
@@ -1049,7 +1065,8 @@ impl Database {
         // Backfill all visible rows at latest committed timestamp.
         let backfill_res: Result<()> = (|| {
             let snap = self.txn_mgr.snapshot_at(self.txn_mgr.latest_commit_ts());
-            let leaves = collect_leaves_in_range(&self.bp, &table_handle, RowId(0)..RowId(u64::MAX))?;
+            let leaves =
+                collect_leaves_in_range(&self.bp, &table_handle, RowId(0)..RowId(u64::MAX))?;
             let ovf_reader = self.bp.overflow_store();
             let page_size = self.config.page_size;
 
@@ -1432,7 +1449,7 @@ impl Database {
         Ok(())
     }
 
-    pub fn get_view(&self, name: &str) -> Option<RegisteredView> {
+    pub fn get_view(&self, name: &str) -> Option<Arc<MaterializedView>> {
         self.views.get_view(name)
     }
 
@@ -1440,9 +1457,357 @@ impl Database {
         self.views.list_views()
     }
 
-    pub fn drop_view(&self, name: &str) -> bool {
-        let _commit_order = self.commit_ddl_gate.write().unwrap();
-        self.views.drop_view(name)
+    /// Drop a registered materialized view by name.
+    ///
+    /// Returns `Ok(true)` if dropped, `Ok(false)` if not found, or `Err(Error::SqlExec)` if
+    /// another materialized view depends on it. Stops and joins any background `Async` worker
+    /// outside DDL and registry locks.
+    pub fn drop_view(&self, name: &str) -> Result<bool> {
+        let removed = {
+            let _commit_order = self.commit_ddl_gate.write().unwrap();
+            self.views.drop_view(name)?
+        };
+        if let Some(view) = removed {
+            view.mark_dropped_and_close_cdc();
+            view.stop_and_join_async_worker(&self.cdc);
+            if view.refresh_mode() == ViewRefreshMode::Async {
+                self.cdc.remove_view_watermark(view.view_id());
+            }
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Create, seed, and register a live spine-backed DBSP materialized view from a SQL query.
+    pub fn create_materialized_view(
+        &self,
+        name: &str,
+        sql_query: &str,
+        refresh_mode: ViewRefreshMode,
+    ) -> Result<Arc<MaterializedView>> {
+        let stmt = crate::sql::binder::parse_and_bind(self, sql_query)?;
+        let query = match stmt {
+            crate::sql::binder::BoundStatement::Query(q) => q,
+            _ => {
+                return Err(Error::SqlPlan(
+                    "create_materialized_view requires a SQL SELECT/query".into(),
+                ));
+            }
+        };
+        let raw = crate::sql::ir::lower::lower_query(&query)?;
+        let graph = crate::sql::opt::optimize_with_config(
+            raw,
+            self,
+            &crate::sql::opt::OptimizeConfig {
+                enable_access_paths: false,
+                ..Default::default()
+            },
+        )?;
+        self.create_materialized_view_from_graph(
+            name,
+            sql_query.trim().trim_end_matches(';').trim().to_string(),
+            graph,
+            refresh_mode,
+            false,
+        )
+    }
+
+    /// Return the highest `commit_ts` applied to materialized view `name`.
+    pub fn view_applied_commit_ts(&self, name: &str) -> Result<u64> {
+        let view = self
+            .views
+            .get_view(name)
+            .ok_or_else(|| Error::SqlPlan(format!("materialized view '{name}' not found")))?;
+        if view.refresh_mode() == ViewRefreshMode::Sync {
+            Ok(view.applied_commit_ts().max(self.latest_commit_ts()))
+        } else {
+            Ok(view.applied_commit_ts())
+        }
+    }
+
+    /// Block until materialized view `name` has applied `target_ts`, `timeout` expires, or the
+    /// view fails / is dropped.
+    pub fn wait_for_view_commit_ts(
+        &self,
+        name: &str,
+        target_ts: u64,
+        timeout: Option<Duration>,
+    ) -> Result<bool> {
+        let view = self
+            .views
+            .get_view(name)
+            .ok_or_else(|| Error::SqlPlan(format!("materialized view '{name}' not found")))?;
+        if view.refresh_mode() == ViewRefreshMode::Sync {
+            if self.latest_commit_ts() >= target_ts {
+                return Ok(true);
+            }
+            let deadline = timeout.map(|d| Instant::now() + d);
+            loop {
+                if self.latest_commit_ts() >= target_ts {
+                    return Ok(true);
+                }
+                let rem = match deadline {
+                    None => Some(Duration::from_millis(10)),
+                    Some(dl) => {
+                        let now = Instant::now();
+                        if now >= dl {
+                            return Ok(self.latest_commit_ts() >= target_ts);
+                        }
+                        Some((dl - now).min(Duration::from_millis(10)))
+                    }
+                };
+                if view.wait_for_commit_ts(target_ts, rem)? {
+                    return Ok(true);
+                }
+            }
+        } else {
+            view.wait_for_commit_ts(target_ts, timeout)
+        }
+    }
+
+    /// Open a live [`CdcReader`] streaming future [`CdcEntry::ViewZSetDelta`] changes emitted by
+    /// materialized view `name`.
+    pub fn open_view_cdc_reader(&self, name: &str) -> Result<CdcReader> {
+        let view = self
+            .views
+            .get_view(name)
+            .ok_or_else(|| Error::SqlPlan(format!("materialized view '{name}' not found")))?;
+        Ok(CdcReader::from_view_subscription(
+            view.open_cdc_subscription(),
+        ))
+    }
+
+    /// Atomically capture materialized view `name`'s current [`SpineSnapshot`] and subscribe a
+    /// [`CdcReader`] at the exact same published commit boundary (zero gap, zero duplicate).
+    pub fn open_view_cdc_reader_with_snapshot(
+        &self,
+        name: &str,
+    ) -> Result<(CdcReader, SpineSnapshot)> {
+        let view = self
+            .views
+            .get_view(name)
+            .ok_or_else(|| Error::SqlPlan(format!("materialized view '{name}' not found")))?;
+        let (sub, snap) = view.open_cdc_subscription_with_snapshot();
+        Ok((CdcReader::from_view_subscription(sub), snap))
+    }
+
+    /// Inline all `RelNode::ViewScan` nodes in `graph` recursively (minting fresh `ColId`s) so an
+    /// `Async` materialized view tails base tables directly while still returning its direct
+    /// upstream `source_view_ids` for `DROP MATERIALIZED VIEW` protection.
+    pub(crate) fn inline_async_view_scans(
+        &self,
+        mut graph: PlanGraph,
+    ) -> Result<(PlanGraph, Vec<ViewId>)> {
+        let mut direct_source_views: BTreeSet<ViewId> = BTreeSet::new();
+        let topo = graph.topological_order()?;
+        for &nid in &topo {
+            if let RelNode::ViewScan { view_name, .. } = graph.node(nid) {
+                let v = self.views.get_view(view_name).ok_or_else(|| {
+                    Error::SqlPlan(format!(
+                        "materialized view '{view_name}' is no longer available"
+                    ))
+                })?;
+                direct_source_views.insert(v.view_id());
+            }
+        }
+        if direct_source_views.is_empty() {
+            return Ok((graph, Vec::new()));
+        }
+
+        // Iteratively expand any reachable `ViewScan` (handles transitive Sync/Async chains).
+        let mut expansions = 0usize;
+        loop {
+            let topo = graph.topological_order()?;
+            let next_vs = topo.into_iter().find_map(|nid| match graph.node(nid) {
+                RelNode::ViewScan {
+                    view_name, cols, ..
+                } => Some((nid, view_name.clone(), cols.clone())),
+                _ => None,
+            });
+            let Some((target_nid, view_name, vs_cols)) = next_vs else {
+                break;
+            };
+            expansions += 1;
+            if expansions > 128 {
+                return Err(Error::SqlPlan(
+                    "materialized view dependency chain exceeds maximum inline depth".into(),
+                ));
+            }
+            let upstream = self.views.get_view(&view_name).ok_or_else(|| {
+                Error::SqlPlan(format!(
+                    "materialized view '{view_name}' is no longer available"
+                ))
+            })?;
+            let up_graph = upstream.optimized_graph();
+            inline_single_view_scan(&mut graph, target_nid, &vs_cols, up_graph)?;
+        }
+
+        Ok((graph, direct_source_views.into_iter().collect()))
+    }
+
+    pub(crate) fn create_materialized_view_from_graph(
+        &self,
+        name: &str,
+        sql_definition: String,
+        graph: PlanGraph,
+        refresh_mode: ViewRefreshMode,
+        if_not_exists: bool,
+    ) -> Result<Arc<MaterializedView>> {
+        let _checkpoint = self.checkpoint_gate.read().unwrap();
+        let _commit_lock = self.commit_ddl_gate.write().unwrap();
+
+        if self.table_exists(name) {
+            return Err(Error::SqlPlan(format!(
+                "cannot create materialized view '{name}': a table with that name already exists"
+            )));
+        }
+        if let Some(existing) = self.views.get_view(name) {
+            if if_not_exists {
+                return Ok(existing);
+            }
+            return Err(Error::SqlPlan(format!(
+                "materialized view '{name}' already exists"
+            )));
+        }
+
+        // For Async views referencing other views, inline ViewScans into base-table Scans so the
+        // async worker tails `CdcReader` directly while preserving direct `source_view_ids` for
+        // `DROP MATERIALIZED VIEW` protection.
+        let (effective_graph, direct_source_view_ids) = if refresh_mode == ViewRefreshMode::Async {
+            self.inline_async_view_scans(graph)?
+        } else {
+            let mut direct_views = BTreeSet::new();
+            for nid in graph.topological_order()? {
+                if let RelNode::ViewScan { view_name, .. } = graph.node(nid) {
+                    let v = self.views.get_view(view_name).ok_or_else(|| {
+                        Error::SqlPlan(format!(
+                            "materialized view '{view_name}' is no longer available"
+                        ))
+                    })?;
+                    direct_views.insert(v.view_id());
+                }
+            }
+            (graph, direct_views.into_iter().collect())
+        };
+
+        let meta = crate::sql::opt::stats::compute_meta(&effective_graph, self)?;
+        validate_dbsp_plan(&effective_graph, &meta, self, refresh_mode)?;
+
+        let factory = SpineFactory::ephemeral(
+            Arc::clone(&self.memory_mgr),
+            Arc::clone(&self.spill_mgr),
+            self.config.exec.spine_mem_budget_bytes,
+            self.config.exec.target_batch_size,
+            Some(Arc::clone(&self.spine_compactions)),
+        );
+        let circuit =
+            lower_plan_graph_to_circuit(&effective_graph, &meta, self, refresh_mode, factory)?;
+
+        let view_id = {
+            let mut cat = self.catalog.write().unwrap();
+            let id = ViewId(cat.next_view_id);
+            cat.next_view_id = cat.next_view_id.checked_add(1).ok_or_else(|| {
+                Error::InvalidSchema("materialized view ID space exhausted".into())
+            })?;
+            id
+        };
+
+        let view = Arc::new(MaterializedView::new(
+            view_id,
+            name.to_string(),
+            sql_definition,
+            refresh_mode,
+            direct_source_view_ids,
+            Arc::new(effective_graph),
+            circuit,
+            Arc::clone(&self.memory_mgr),
+            self.config.exec.target_batch_size,
+        ));
+
+        // Seed from consistent MVCC snapshot at `seed_ts` in bounded chunks.
+        let seed_ts = self.latest_commit_ts();
+        if seed_ts > 0 {
+            let snap = self.txn_mgr.snapshot_at(seed_ts);
+            let scan_cfg = self.config.exec.pax_scan_config();
+            for &table_id in view.source_table_ids() {
+                let handle = self.get_table_handle(table_id)?;
+                scan_arrow_batches_streaming_with_sweeper(
+                    &self.bp,
+                    &self.txn_mgr,
+                    &handle,
+                    RowId(0)..RowId(u64::MAX),
+                    None,
+                    false,
+                    &snap,
+                    None,
+                    scan_cfg,
+                    None,
+                    |pax_batch| {
+                        let visible = pax_batch.filter_visible()?;
+                        if visible.num_rows() == 0 {
+                            return Ok(true);
+                        }
+                        let eb = with_uniform_weight(visible, 1)?;
+                        let mut td = HashMap::with_capacity(1);
+                        td.insert(table_id, eb);
+                        view.seed_batch(&td, &HashMap::new())?;
+                        Ok(true)
+                    },
+                )?;
+            }
+        }
+        // Seed direct upstream `Sync` views (for cascading `Sync -> Sync`), unconditionally
+        // because an upstream view can already hold rows at `seed_ts == 0` (e.g. `VALUES` or
+        // ungrouped `COUNT(*)` over an empty table).
+        if refresh_mode == ViewRefreshMode::Sync {
+            for &up_vid in view.source_view_ids() {
+                if let Some(up_view) = self.views.get_view_by_id(up_vid) {
+                    let up_snap = up_view.snapshot_output();
+                    if !up_snap.is_physically_empty() {
+                        let mut vd = HashMap::with_capacity(1);
+                        vd.insert(up_vid, up_snap);
+                        view.seed_batch(&HashMap::new(), &vd)?;
+                    }
+                }
+            }
+        }
+        view.finish_seeding(seed_ts);
+
+        // Arm logical-delta recording BEFORE making the view visible or pinning CDC watermarks.
+        self.arm_delta_recording();
+
+        if refresh_mode == ViewRefreshMode::Async {
+            self.cdc.update_view_watermark(view_id, seed_ts);
+            let reader = match CdcReader::new(
+                Arc::clone(&self.cdc),
+                seed_ts.saturating_add(1),
+                Some(format!("view:{name}")),
+                Some(view.source_table_ids().to_vec()),
+            ) {
+                Ok(r) => r,
+                Err(e) => {
+                    self.cdc.remove_view_watermark(view_id);
+                    return Err(e);
+                }
+            };
+            if let Err(e) =
+                spawn_async_view_worker(Arc::clone(&view), Arc::clone(&self.cdc), reader)
+            {
+                self.cdc.remove_view_watermark(view_id);
+                return Err(e);
+            }
+        }
+
+        if let Err(e) = self.views.register(Arc::clone(&view)) {
+            if refresh_mode == ViewRefreshMode::Async {
+                view.mark_dropped_and_close_cdc();
+                view.stop_and_join_async_worker(&self.cdc);
+                self.cdc.remove_view_watermark(view_id);
+            }
+            return Err(e);
+        }
+        Ok(view)
     }
 
     fn get_table_handle(&self, table_id: TableId) -> Result<Arc<TableHandle>> {
@@ -1533,7 +1898,9 @@ impl Database {
                     schema: handle.schema_snapshot(),
                     root_page_id: handle.root_page(),
                     next_row_id: RowId(
-                        handle.next_row_id.load(std::sync::atomic::Ordering::Acquire),
+                        handle
+                            .next_row_id
+                            .load(std::sync::atomic::Ordering::Acquire),
                     ),
                     avg_varlen_budget: handle.avg_varlen_budget,
                 });
@@ -1808,232 +2175,6 @@ impl Database {
         }
     }
 
-    fn seed_view_zset_batches_locked(
-        &self,
-        table_id: TableId,
-        at_ts: u64,
-        projection: Option<&[usize]>,
-        include_row_id: bool,
-    ) -> Result<Vec<ArrowZSetBatch>> {
-        let handle = self.get_table_handle(table_id)?;
-        let snap = self.txn_mgr.snapshot_at(at_ts);
-        let batches = scan_arrow_batches_with_sweeper(
-            &self.bp,
-            &self.txn_mgr,
-            &handle,
-            RowId(0)..RowId(u64::MAX),
-            projection,
-            include_row_id,
-            &snap,
-            // Caller already holds checkpoint_gate and commit_ddl_gate.
-            // Avoid recursive gate acquisition and inline write latches here.
-            None,
-            self.config.exec.pax_scan_config(),
-        )?;
-
-        let mut out = Vec::with_capacity(batches.len());
-        for b in batches {
-            let visible = b.filter_visible()?;
-            if visible.num_rows() == 0 {
-                continue;
-            }
-            out.push(ArrowZSetBatch::from_unweighted(visible));
-        }
-        Ok(out)
-    }
-
-    fn validate_view(
-        &self,
-        table_id: TableId,
-        predicate: Option<&ColumnPredicate>,
-        columns: impl IntoIterator<Item = usize>,
-    ) -> Result<TableSchema> {
-        let schema = self.table_schema(table_id)?;
-        for column in columns {
-            if column >= schema.columns.len() {
-                return Err(Error::InvalidSchema(format!(
-                    "view column {column} is out of bounds"
-                )));
-            }
-        }
-        if let Some(predicate) = predicate {
-            let empty = RecordBatch::new_empty(schema.to_arrow_schema(None, false));
-            predicate.eval(&empty)?;
-        }
-        Ok(schema)
-    }
-
-    /// Register and seed a live DBSP Incremental Distinct Materialized View.
-    pub fn register_distinct_view(
-        &self,
-        name: impl Into<String>,
-        table_id: TableId,
-        predicate: Option<ColumnPredicate>,
-        projection: Option<Vec<usize>>,
-    ) -> Result<Arc<DistinctView>> {
-        self.register_distinct_view_with_names(name, table_id, predicate, projection, None)
-    }
-
-    pub(crate) fn register_distinct_view_with_names(
-        &self,
-        name: impl Into<String>,
-        table_id: TableId,
-        predicate: Option<ColumnPredicate>,
-        projection: Option<Vec<usize>>,
-        column_names: Option<Vec<String>>,
-    ) -> Result<Arc<DistinctView>> {
-        let _checkpoint = self.checkpoint_gate.read().unwrap();
-        let _commit_lock = self.commit_ddl_gate.write().unwrap();
-        let schema = self.validate_view(
-            table_id,
-            predicate.as_ref(),
-            projection.iter().flatten().copied(),
-        )?;
-        let mut view = DistinctView::new(name, table_id, predicate, projection);
-        if view.projection.is_none() {
-            view.full_projection = Some((0..schema.columns.len()).collect());
-        }
-        if let (Some(names), Some(projection)) = (&column_names, view.bound_projection())
-            && names.len() != projection.len()
-        {
-            return Err(Error::SqlExec(
-                "source schema changed while creating the materialized view".into(),
-            ));
-        }
-        view.sql_column_names = column_names;
-        let view = Arc::new(view);
-        let cur_ts = self.latest_commit_ts();
-        if cur_ts > 0 {
-            for batch in self.seed_view_zset_batches_locked(table_id, cur_ts, None, false)? {
-                view.apply_delta(&batch)?;
-            }
-        }
-        // Arm logical-delta recording before the view becomes visible, under
-        // `commit_ddl_gate.write()`: every transaction that begins after this records
-        // the deltas the view needs (see `Database::delta_recording_armed`).
-        self.arm_delta_recording();
-        self.views.register_distinct(Arc::clone(&view));
-        Ok(view)
-    }
-
-    /// Register and seed a live DBSP Incremental Group-By Materialized View.
-    pub fn register_group_by_view(
-        &self,
-        name: impl Into<String>,
-        table_id: TableId,
-        predicate: Option<ColumnPredicate>,
-        group_cols: Vec<usize>,
-        specs: Vec<AggSpec>,
-    ) -> Result<Arc<GroupByView>> {
-        self.register_group_by_view_with_names(name, table_id, predicate, group_cols, specs, None)
-    }
-
-    pub(crate) fn register_group_by_view_with_names(
-        &self,
-        name: impl Into<String>,
-        table_id: TableId,
-        predicate: Option<ColumnPredicate>,
-        group_cols: Vec<usize>,
-        specs: Vec<AggSpec>,
-        column_names: Option<Vec<String>>,
-    ) -> Result<Arc<GroupByView>> {
-        let _checkpoint = self.checkpoint_gate.read().unwrap();
-        let _commit_lock = self.commit_ddl_gate.write().unwrap();
-        let aggregate_columns = specs.iter().filter_map(AggSpec::column);
-        self.validate_view(
-            table_id,
-            predicate.as_ref(),
-            group_cols.iter().copied().chain(aggregate_columns),
-        )?;
-        let mut view = GroupByView::new(name, table_id, predicate, group_cols, specs);
-        view.sql_column_names = column_names;
-        let view = Arc::new(view);
-        let cur_ts = self.latest_commit_ts();
-        if cur_ts > 0 {
-            view.apply_batches(
-                &self.seed_view_zset_batches_locked(table_id, cur_ts, None, false)?,
-            )?;
-        }
-        // Arm logical-delta recording before the view becomes visible, under
-        // `commit_ddl_gate.write()`: every transaction that begins after this records
-        // the deltas the view needs (see `Database::delta_recording_armed`).
-        self.arm_delta_recording();
-        self.views.register_group_by(Arc::clone(&view));
-        Ok(view)
-    }
-
-    /// Register and seed a live DBSP Incremental Equi-Join Materialized View across two tables.
-    pub fn register_join_view(
-        &self,
-        name: impl Into<String>,
-        left_table_id: TableId,
-        left_key_col: usize,
-        right_table_id: TableId,
-        right_key_col: usize,
-    ) -> Result<Arc<JoinView>> {
-        self.register_join_view_with_names(
-            name,
-            (left_table_id, left_key_col),
-            (right_table_id, right_key_col),
-            None,
-            None,
-        )
-    }
-
-    pub(crate) fn register_join_view_with_names(
-        &self,
-        name: impl Into<String>,
-        left: (TableId, usize),
-        right: (TableId, usize),
-        column_names: Option<Vec<String>>,
-        map_key: Option<JoinKeyTransform>,
-    ) -> Result<Arc<JoinView>> {
-        let _checkpoint = self.checkpoint_gate.read().unwrap();
-        let _commit_lock = self.commit_ddl_gate.write().unwrap();
-        let (left_table_id, left_key_col) = left;
-        let (right_table_id, right_key_col) = right;
-        let left_schema = self.validate_view(left_table_id, None, [left_key_col])?;
-        let right_schema = self.validate_view(right_table_id, None, [right_key_col])?;
-        if let Some(names) = &column_names
-            && names.len() != left_schema.columns.len() + right_schema.columns.len()
-        {
-            return Err(Error::SqlExec(
-                "source schema changed while creating the materialized view".into(),
-            ));
-        }
-        let mut view = JoinView::new(
-            name,
-            left_table_id,
-            left_key_col,
-            right_table_id,
-            right_key_col,
-        );
-        view.source_projections = Some([
-            (0..left_schema.columns.len()).collect(),
-            (0..right_schema.columns.len()).collect(),
-        ]);
-        view.sql_column_names = column_names;
-        view.map_key = map_key;
-        let view = Arc::new(view);
-        let cur_ts = self.latest_commit_ts();
-        if cur_ts > 0 {
-            view.apply_batches(
-                &self.seed_view_zset_batches_locked(left_table_id, cur_ts, None, false)?,
-                [],
-            )?;
-            view.apply_batches(
-                [],
-                &self.seed_view_zset_batches_locked(right_table_id, cur_ts, None, false)?,
-            )?;
-        }
-        // Arm logical-delta recording before the view becomes visible, under
-        // `commit_ddl_gate.write()`: every transaction that begins after this records
-        // the deltas the view needs (see `Database::delta_recording_armed`).
-        self.arm_delta_recording();
-        self.views.register_join(Arc::clone(&view));
-        Ok(view)
-    }
-
     /// Vacuum dead MVCC versions, compact fragmented PAX leaf pages, stamp committed hint bits,
     /// and prune dead secondary index entries for a table.
     pub fn vacuum(&self, table_id: TableId) -> Result<VacuumStats> {
@@ -2085,8 +2226,7 @@ impl Database {
                         hook();
                     }
                 }
-                stats.index_entries_reclaimed +=
-                    prune_index_entries(&self.bp, &index, &dead_keys)?;
+                stats.index_entries_reclaimed += prune_index_entries(&self.bp, &index, &dead_keys)?;
                 drop(maintenance);
                 // `RwLock` favours queued writers, so without an explicit hand-off a long run
                 // of batches can keep an indexed writer waiting across many of them.
@@ -2232,7 +2372,7 @@ impl Database {
         wal_delta_chunks: &[WalRecord],
         cdc_frame_payload: Option<&[u8]>,
         finished: &mut bool,
-        apply_views: impl FnOnce(),
+        apply_views: impl FnOnce(u64, TxnId) -> RetiredViewResources,
     ) -> Result<CommitStagesOk> {
         let mut assign_guard = Some(self.commit_assign_lock.lock().unwrap());
         let commit_ts = self.txn_mgr.reserve_commit_ts(txn_id)?;
@@ -2309,6 +2449,242 @@ impl Database {
     }
 }
 
+impl CircuitCatalog for Database {
+    fn lookup_table_schema(&self, table_id: TableId) -> Result<TableSchema> {
+        self.table_schema(table_id)
+    }
+
+    fn lookup_view_info(&self, view_name: &str) -> Option<ViewLookupInfo> {
+        let view = self.views.get_view(view_name)?;
+        Some(ViewLookupInfo {
+            view_id: view.view_id(),
+            registration_id: view.registration_id(),
+            refresh_mode: view.refresh_mode(),
+            output_schema: Arc::clone(view.output_schema()),
+        })
+    }
+}
+
+/// Replace `target_nid` (a `RelNode::ViewScan`) in `dst` with a freshly remapped copy of
+/// `up_graph` bridged via a `RelNode::Project` onto `vs_cols`.
+fn inline_single_view_scan(
+    dst: &mut PlanGraph,
+    target_nid: NodeId,
+    vs_cols: &[(usize, ColId)],
+    up_graph: &PlanGraph,
+) -> Result<()> {
+    let mut col_map: BTreeMap<ColId, ColId> = BTreeMap::new();
+    for (idx, ci) in up_graph.cols.iter().enumerate() {
+        let mapped = dst.mint_col(ci.name.clone(), ci.data_type, ci.nullable);
+        col_map.insert(ColId(idx as u32), mapped);
+    }
+    let map_col = |c: ColId| -> ColId { col_map.get(&c).copied().unwrap_or(c) };
+
+    let mut node_map: BTreeMap<NodeId, NodeId> = BTreeMap::new();
+    let up_topo = up_graph.topological_order()?;
+    for up_nid in up_topo {
+        let cloned = match up_graph.node(up_nid) {
+            RelNode::Scan {
+                table_id,
+                table_name,
+                schema_version,
+                cols,
+                row_id_range,
+                pushed_filters,
+                index_hint,
+            } => RelNode::Scan {
+                table_id: *table_id,
+                table_name: table_name.clone(),
+                schema_version: *schema_version,
+                cols: cols.iter().map(|&(r, c)| (r, map_col(c))).collect(),
+                row_id_range: row_id_range.as_ref().map(|b| {
+                    Box::new(MirRowIdBounds {
+                        lower: b
+                            .lower
+                            .as_ref()
+                            .map(|(e, inc)| (e.remap_cols(&col_map), *inc)),
+                        upper: b
+                            .upper
+                            .as_ref()
+                            .map(|(e, inc)| (e.remap_cols(&col_map), *inc)),
+                    })
+                }),
+                pushed_filters: pushed_filters
+                    .iter()
+                    .map(|f| f.remap_cols(&col_map))
+                    .collect(),
+                index_hint: index_hint.as_ref().map(|h| {
+                    Box::new(IndexAccessPath {
+                        index_id: h.index_id,
+                        index_name: h.index_name.clone(),
+                        is_unique: h.is_unique,
+                        key_col_types: h.key_col_types.clone(),
+                        eq_prefix: h.eq_prefix.iter().map(|e| e.remap_cols(&col_map)).collect(),
+                        range_lower: h
+                            .range_lower
+                            .as_ref()
+                            .map(|(e, inc)| (e.remap_cols(&col_map), *inc)),
+                        range_upper: h
+                            .range_upper
+                            .as_ref()
+                            .map(|(e, inc)| (e.remap_cols(&col_map), *inc)),
+                    })
+                }),
+            },
+            RelNode::ViewScan {
+                view_name,
+                registration_id,
+                cols,
+            } => RelNode::ViewScan {
+                view_name: view_name.clone(),
+                registration_id: *registration_id,
+                cols: cols.iter().map(|&(pos, c)| (pos, map_col(c))).collect(),
+            },
+            RelNode::Values { cols, rows } => RelNode::Values {
+                cols: cols.iter().map(|&c| map_col(c)).collect(),
+                rows: rows
+                    .iter()
+                    .map(|row| row.iter().map(|e| e.remap_cols(&col_map)).collect())
+                    .collect(),
+            },
+            RelNode::Empty { cols } => RelNode::Empty {
+                cols: cols.iter().map(|&c| map_col(c)).collect(),
+            },
+            RelNode::Filter { input, predicates } => RelNode::Filter {
+                input: node_map[input],
+                predicates: predicates.iter().map(|p| p.remap_cols(&col_map)).collect(),
+            },
+            RelNode::Project { input, exprs } => RelNode::Project {
+                input: node_map[input],
+                exprs: exprs
+                    .iter()
+                    .map(|(c, e)| (map_col(*c), e.remap_cols(&col_map)))
+                    .collect(),
+            },
+            RelNode::UnionAll {
+                inputs,
+                output_cols,
+            } => RelNode::UnionAll {
+                inputs: inputs.iter().map(|n| node_map[n]).collect(),
+                output_cols: output_cols.iter().map(|&c| map_col(c)).collect(),
+            },
+            RelNode::Negate { input } => RelNode::Negate {
+                input: node_map[input],
+            },
+            RelNode::Join {
+                left,
+                right,
+                kind,
+                mark_col,
+                eq_keys,
+                residual,
+            } => RelNode::Join {
+                left: node_map[left],
+                right: node_map[right],
+                kind: *kind,
+                mark_col: mark_col.map(&map_col),
+                eq_keys: eq_keys
+                    .iter()
+                    .map(|k| JoinEqKey {
+                        left: k.left.remap_cols(&col_map),
+                        right: k.right.remap_cols(&col_map),
+                        null_safe: k.null_safe,
+                    })
+                    .collect(),
+                residual: residual.iter().map(|r| r.remap_cols(&col_map)).collect(),
+            },
+            RelNode::Aggregate {
+                input,
+                group_by,
+                aggs,
+            } => RelNode::Aggregate {
+                input: node_map[input],
+                group_by: group_by.iter().map(|&c| map_col(c)).collect(),
+                aggs: aggs
+                    .iter()
+                    .map(|(c, a)| (map_col(*c), a.remap_cols(&col_map)))
+                    .collect(),
+            },
+            RelNode::Distinct { input } => RelNode::Distinct {
+                input: node_map[input],
+            },
+            RelNode::Window {
+                input,
+                partition_by,
+                order_by,
+                funcs,
+            } => RelNode::Window {
+                input: node_map[input],
+                partition_by: partition_by
+                    .iter()
+                    .map(|e| e.remap_cols(&col_map))
+                    .collect(),
+                order_by: order_by.iter().map(|o| o.remap_cols(&col_map)).collect(),
+                funcs: funcs
+                    .iter()
+                    .map(|(c, w)| (map_col(*c), w.remap_cols(&col_map)))
+                    .collect(),
+            },
+            RelNode::TopK {
+                input,
+                order_by,
+                limit,
+                offset,
+            } => RelNode::TopK {
+                input: node_map[input],
+                order_by: order_by.iter().map(|o| o.remap_cols(&col_map)).collect(),
+                limit: limit.as_ref().map(|e| e.remap_cols(&col_map)),
+                offset: offset.as_ref().map(|e| e.remap_cols(&col_map)),
+            },
+            RelNode::Apply {
+                outer,
+                inner,
+                kind,
+                correlated_cols,
+            } => RelNode::Apply {
+                outer: node_map[outer],
+                inner: node_map[inner],
+                kind: match kind {
+                    ApplyKind::Semi => ApplyKind::Semi,
+                    ApplyKind::Anti => ApplyKind::Anti,
+                    ApplyKind::Left => ApplyKind::Left,
+                    ApplyKind::Single { out_col } => ApplyKind::Single {
+                        out_col: map_col(*out_col),
+                    },
+                    ApplyKind::Mark {
+                        out_col,
+                        is_in,
+                        predicate,
+                    } => ApplyKind::Mark {
+                        out_col: map_col(*out_col),
+                        is_in: *is_in,
+                        predicate: predicate.as_ref().map(|p| p.remap_cols(&col_map)),
+                    },
+                },
+                correlated_cols: correlated_cols.iter().map(|&c| map_col(c)).collect(),
+            },
+        };
+        let new_nid = dst.add_node(cloned);
+        node_map.insert(up_nid, new_nid);
+    }
+
+    let inlined_root = node_map[&up_graph.root];
+    let mut exprs = Vec::with_capacity(vs_cols.len());
+    for &(out_pos, target_col) in vs_cols {
+        let up_col = *up_graph.output_cols.get(out_pos).ok_or_else(|| {
+            Error::SqlPlan(format!(
+                "view output column index {out_pos} out of bounds during async view inlining"
+            ))
+        })?;
+        exprs.push((target_col, MirExpr::Col(map_col(up_col))));
+    }
+    *dst.node_mut(target_nid) = RelNode::Project {
+        input: inlined_root,
+        exprs,
+    };
+    Ok(())
+}
+
 /// What the 3-stage commit pipeline reports once the WAL commit itself did not fail outright.
 ///
 /// Both failure channels are data rather than `?`-propagated errors so `TxnState::commit` can
@@ -2371,6 +2747,7 @@ impl CommitSlotGuard<'_> {
     /// closure inside a `match`. The behaviour is unchanged.
     fn append_stage3_cdc_frame(&self, cdc_frame_payload: Option<&[u8]>) -> Result<()> {
         let Some(frame_payload) = cdc_frame_payload else {
+            self.db.cdc.note_empty_commit(self.commit_ts);
             return Ok(());
         };
         #[cfg(test)]
@@ -2407,7 +2784,7 @@ impl CommitSlotGuard<'_> {
         lsn: Lsn,
         cdc_frame_payload: Option<&[u8]>,
         finished: &mut bool,
-        apply_views: impl FnOnce(),
+        apply_views: impl FnOnce(u64, TxnId) -> RetiredViewResources,
     ) -> (std::thread::Result<()>, Result<()>) {
         let mut pub_st = self.db.lock_commit_publish_state();
         while pub_st.next_publish_ts < self.commit_ts {
@@ -2462,8 +2839,8 @@ impl CommitSlotGuard<'_> {
         // false): the commit is not visible, so pushing its deltas into the DBSP views would
         // publish rows no snapshot can see. After a CDC panic the transaction *is* published,
         // so the views must still be applied or they would silently lag the base tables.
-        let view_outcome = if *finished {
-            catch_unwind(AssertUnwindSafe(|| {
+        let (view_outcome, retired_views) = if *finished {
+            match catch_unwind(AssertUnwindSafe(|| {
                 #[cfg(test)]
                 {
                     let hook = self.db.test_apply_views_hook.lock().unwrap().take();
@@ -2471,11 +2848,14 @@ impl CommitSlotGuard<'_> {
                         hook();
                     }
                 }
-                apply_views();
-            }))
+                apply_views(self.commit_ts, self.txn_id)
+            })) {
+                Ok(retired) => (Ok(()), Some(retired)),
+                Err(payload) => (Err(payload), None),
+            }
         } else {
             drop(apply_views);
-            Ok(())
+            (Ok(()), None)
         };
         // Monotonic rather than a bare `= self.commit_ts + 1`. The wait loop above already
         // establishes `next_publish_ts >= self.commit_ts`, so the `debug_assert_eq!` is really
@@ -2489,6 +2869,10 @@ impl CommitSlotGuard<'_> {
         pub_st.next_publish_ts = pub_st.next_publish_ts.max(self.commit_ts + 1);
         self.resolved = true;
         self.db.commit_publish_cv.notify_all();
+        // Release `commit_publish_state` BEFORE dropping retired spine runs/files so unlink I/O
+        // and deallocation never execute under the publication lock (HTAP Stage-3 safety).
+        drop(pub_st);
+        drop(retired_views);
 
         // One panic payload travels back, through the channel the caller already resumes. The
         // publish/CDC payload wins over a view-apply payload: it is the earlier panic and hence
@@ -2867,7 +3251,8 @@ impl TxnState {
             if idx.def.unique {
                 has_unique = true;
             }
-            let entry = encode_row_index_entry(&values, &idx.def.column_indices, row_id, page_size)?;
+            let entry =
+                encode_row_index_entry(&values, &idx.def.column_indices, row_id, page_size)?;
             let has_null = row_key_has_null(&values, &idx.def.column_indices);
             prepared_entries.push((Arc::clone(idx), entry, has_null));
         }
@@ -2989,14 +3374,7 @@ impl TxnState {
         let has_unique = indexes.iter().any(|idx| idx.def.unique);
         let _unique_guard = has_unique.then(|| handle.unique_lock.lock().unwrap());
 
-        let Some(existing) = point_get(
-            &db.bp,
-            &db.txn_mgr,
-            &handle,
-            row_id,
-            None,
-            &self.snapshot,
-        )?
+        let Some(existing) = point_get(&db.bp, &db.txn_mgr, &handle, row_id, None, &self.snapshot)?
         else {
             return Ok(false);
         };
@@ -3177,7 +3555,12 @@ impl TxnState {
         index_scan_range(&db.bp, &index, lower, upper, on_row_id)
     }
 
-    fn index_get(&self, db: &Database, index_id: IndexId, key_values: &[Value]) -> Result<Vec<RowId>> {
+    fn index_get(
+        &self,
+        db: &Database,
+        index_id: IndexId,
+        key_values: &[Value],
+    ) -> Result<Vec<RowId>> {
         self.ensure_active()?;
         let index = db.get_index_handle(index_id)?;
         let prefix = encode_key_prefix(key_values);
@@ -3200,9 +3583,8 @@ impl TxnState {
         self.check_unique_prefix(db, &table, &index, &prefix, None)
     }
 
-    /// Consolidate pending per-table deltas into pure Z-set `ExecBatch`es, building
-    /// `ArrowZSetBatch` inputs for synchronous views and pre-encoding bounded WAL chunks +
-    /// `.clog` frame payload outside `commit_assign_lock`.
+    /// Consolidate pending per-table deltas into pure Z-set `ExecBatch`es for synchronous views
+    /// and pre-encode bounded WAL chunks + `.clog` frame payload outside `commit_assign_lock`.
     fn prepare_commit_deltas(
         &self,
         db: &Database,
@@ -3211,7 +3593,7 @@ impl TxnState {
     ) -> Result<PreparedCommitDeltas> {
         if self.pending_deltas.is_empty() || (!record_cdc && !need_views) {
             return Ok(PreparedCommitDeltas {
-                arrow_deltas: HashMap::new(),
+                view_deltas: HashMap::new(),
                 wal_chunks: Vec::new(),
                 cdc_frame: None,
             });
@@ -3219,7 +3601,7 @@ impl TxnState {
         let mut table_ids: Vec<TableId> = self.pending_deltas.keys().copied().collect();
         table_ids.sort_unstable();
 
-        let mut arrow_deltas = HashMap::new();
+        let mut view_deltas = HashMap::new();
         let mut chunk_payloads: Vec<Vec<u8>> = Vec::new();
         let chunk_rows = db.config.cdc.wal_chunk_rows.max(1);
         let chunk_bytes = db.config.cdc.wal_chunk_bytes.max(1);
@@ -3233,12 +3615,12 @@ impl TxnState {
             let Some(consolidated) = consolidate_pending_deltas(&schema, rows)? else {
                 continue;
             };
+            if need_views && !record_cdc {
+                view_deltas.insert(tid, consolidated);
+                continue;
+            }
             if need_views {
-                let weights = consolidated
-                    .weights
-                    .clone()
-                    .expect("consolidated delta must carry weights");
-                arrow_deltas.insert(tid, ArrowZSetBatch::new(consolidated.batch.clone(), weights)?);
+                view_deltas.insert(tid, consolidated.clone());
             }
             if record_cdc {
                 let total = consolidated.num_rows();
@@ -3305,7 +3687,7 @@ impl TxnState {
         };
 
         Ok(PreparedCommitDeltas {
-            arrow_deltas,
+            view_deltas,
             wal_chunks,
             cdc_frame,
         })
@@ -3319,14 +3701,12 @@ impl TxnState {
         let serialize_sync = !db.config.group_commit.enabled;
 
         let record_cdc = !self.pending_deltas.is_empty() && db.cdc.should_record();
-        let has_subscribed_views = !self.pending_deltas.is_empty()
-            && db
-                .views
-                .has_views_for_any(self.pending_deltas.keys().copied());
+        let has_sync_views = !self.pending_deltas.is_empty()
+            && db.views.has_sync_views_for_any(self.pending_deltas.keys());
 
         // Fail closed if a consumer appeared after this transaction dropped its logical deltas.
         //
-        // `record_cdc`/`has_subscribed_views` above are gated on a non-empty buffer, so both are
+        // `record_cdc`/`has_sync_views` above are gated on a non-empty buffer, so both are
         // `false` exactly when the buffer was dropped -- the reconciliation needs the *un-gated*
         // live predicates. `written_rows` carries the `TableId` of every mutated row, so it
         // supplies the touched tables that `pending_deltas` no longer can (conservatively: it
@@ -3343,17 +3723,17 @@ impl TxnState {
             && (db.cdc.should_record()
                 || db
                     .views
-                    .has_views_for_any(self.written_rows.iter().map(|&(tid, _)| tid)))
+                    .has_views_for_any(self.written_rows.iter().map(|(tid, _)| tid)))
         {
             self.abort_only = true;
             return Err(Error::CdcConsumerRaced { txn: txn_id });
         }
 
         let PreparedCommitDeltas {
-            arrow_deltas,
+            view_deltas,
             wal_chunks,
             cdc_frame,
-        } = self.prepare_commit_deltas(db, record_cdc, has_subscribed_views)?;
+        } = self.prepare_commit_deltas(db, record_cdc, has_sync_views)?;
 
         // Pre-pay the `.clog` segment rotation this frame would otherwise force while holding
         // the commit sequencer (F-017). Only `commit_ddl_gate.read()` and
@@ -3370,19 +3750,19 @@ impl TxnState {
             commit_ts,
             view_outcome,
             cdc_outcome,
-        } = if arrow_deltas.is_empty() {
+        } = if view_deltas.is_empty() {
             db.execute_commit_stages(
                 txn_id,
                 serialize_sync,
                 &wal_chunks,
                 cdc_frame.as_deref(),
                 &mut self.finished,
-                || {},
+                |_, _| RetiredViewResources::default(),
             )?
         } else if serialize_sync {
             let _fallback = db.view_fallback_lock.lock().unwrap();
             db.views
-                .commit_deltas_with_publish(&arrow_deltas, |apply_views| {
+                .commit_deltas_with_publish(&view_deltas, |apply_views| {
                     db.execute_commit_stages(
                         txn_id,
                         true,
@@ -3392,20 +3772,20 @@ impl TxnState {
                         apply_views,
                     )
                 })?
-        } else if let Some(prepared) = db.views.prepare_for_group_commit(&arrow_deltas)? {
+        } else if let Some(prepared) = db.views.prepare_for_group_commit(&view_deltas)? {
             db.execute_commit_stages(
                 txn_id,
                 false,
                 &wal_chunks,
                 cdc_frame.as_deref(),
                 &mut self.finished,
-                || prepared.apply(),
+                |ts, tid| prepared.apply(ts, tid),
             )?
         } else {
-            // Serialize exact view overflow validation before appending TxnCommit.
+            // Serialize exact view validation and topological preparation before appending TxnCommit.
             let _fallback = db.view_fallback_lock.lock().unwrap();
             db.views
-                .commit_deltas_with_publish(&arrow_deltas, |apply_views| {
+                .commit_deltas_with_publish(&view_deltas, |apply_views| {
                     db.execute_commit_stages(
                         txn_id,
                         false,
@@ -3989,7 +4369,9 @@ impl OwnedTransaction {
             return self.inner.abort_internal(&self.db);
         }
         self.inner.finished = true;
-        self.db.txn_mgr.finish_readonly(self.inner.snapshot.own_txn_id);
+        self.db
+            .txn_mgr
+            .finish_readonly(self.inner.snapshot.own_txn_id);
         Ok(())
     }
 }
@@ -4124,7 +4506,7 @@ mod tests {
                 .unwrap();
             let base_ts = db.latest_commit_ts();
             let view = db
-                .register_group_by_view("counts", table, None, vec![], vec![AggSpec::Count])
+                .create_materialized_view("counts", "SELECT n FROM t", ViewRefreshMode::Sync)
                 .unwrap();
             let mut failed = db.begin_txn();
             let failed_row = failed.insert(table, vec![Value::Int64(11)]).unwrap();
@@ -4139,6 +4521,7 @@ mod tests {
             let next_row = next.insert(table, vec![Value::Int64(22)]).unwrap();
             assert_eq!(next.commit().unwrap(), base_ts + 2);
             assert_eq!(view.steps(), 1);
+            drop(view);
             drop(db);
             let reopened = Database::open(&dir, config).unwrap();
             let reader = reopened.begin_txn();
@@ -4171,7 +4554,11 @@ mod tests {
             .unwrap();
         let base_ts = db.latest_commit_ts();
         let view = db
-            .register_group_by_view("counts", table, None, vec![], vec![AggSpec::Count])
+            .create_materialized_view(
+                "counts",
+                "SELECT n, COUNT(*) FROM t GROUP BY n",
+                ViewRefreshMode::Sync,
+            )
             .unwrap();
         let mut writer = db.begin_txn();
         writer.insert(table, vec![Value::Int64(11)]).unwrap();
@@ -4193,7 +4580,9 @@ mod tests {
             let (send_snapshot, snapshot_ready) = std::sync::mpsc::channel();
             let reader = Arc::clone(&view);
             scope.spawn(move || {
-                send_snapshot.send(reader.snapshot()).unwrap();
+                send_snapshot
+                    .send(reader.materialize_rows().unwrap())
+                    .unwrap();
             });
             let snapshot = snapshot_ready.recv_timeout(Duration::from_secs(2));
             release.send(()).unwrap();
@@ -4230,7 +4619,7 @@ mod tests {
                 .unwrap();
             let base_ts = db.latest_commit_ts();
             let view = db
-                .register_group_by_view("counts", table, None, vec![], vec![AggSpec::Count])
+                .create_materialized_view("counts", "SELECT n FROM t", ViewRefreshMode::Sync)
                 .unwrap();
             let mut failed = db.begin_txn();
             let failed_row = failed.insert(table, vec![Value::Int64(11)]).unwrap();
@@ -4253,7 +4642,7 @@ mod tests {
             assert_eq!(db.wal_stats().sync_epoch_errors, u64::from(!fail_spill));
             assert_eq!(db.latest_commit_ts(), base_ts);
             assert_eq!(view.in_flight_reservations(), 0);
-            assert!(view.snapshot().is_empty());
+            assert!(view.materialize_rows().unwrap().is_empty());
 
             let mut writer = db.begin_txn();
             writer.insert(table, vec![Value::Int64(22)]).unwrap();
@@ -5367,7 +5756,10 @@ mod tests {
         let (tid, ts1, ts2) = {
             let db = Database::open(&dir, cfg.clone()).unwrap();
             let tid = db
-                .create_table("events", vec![ColumnDef::new("v", crate::DataType::Int64, false)])
+                .create_table(
+                    "events",
+                    vec![ColumnDef::new("v", crate::DataType::Int64, false)],
+                )
                 .unwrap();
             let mut t1 = db.begin_txn();
             t1.insert(tid, vec![Value::Int64(10)]).unwrap();

@@ -33,22 +33,23 @@ pub use cdc::{
 };
 pub use db::{Database, DatabaseStats, DbConfig, OwnedTransaction, Transaction};
 pub use dbsp::AbelianGroup;
+pub use dbsp::circuit::{DbspCircuit, ViewSpineStats};
 pub use dbsp::operator::{
     AggSpec, AggValue, Delay, Differentiate, IncrementalDistinct, IncrementalFilter,
     IncrementalGroupBy, IncrementalJoin, IncrementalMap, Integrate,
 };
-pub use dbsp::view::{DistinctView, GroupByView, JoinView, RegisteredView};
+pub use dbsp::view::MaterializedView;
 pub use dbsp::zset::{ArrowZSetBatch, IndexedZSet, ZSet};
 pub use error::{Error, Result};
 pub use exec::{
     ArrowPaxBatch, AtomicExecutionStats, BoxedOp, BoxedSink, BoxedSource, ColumnPredicate,
-    ColumnarValue, DEFAULT_CURSOR_CHUNK_LEAVES, DEFAULT_MEMORY_LIMIT_BYTES,
+    ColumnarSpine, ColumnarValue, DEFAULT_CURSOR_CHUNK_LEAVES, DEFAULT_MEMORY_LIMIT_BYTES,
     DEFAULT_SPILL_TRIGGER_RATIO, DEFAULT_SPINE_MEM_BUDGET_BYTES, DEFAULT_TARGET_BATCH_SIZE,
     ExecBatch, ExecBatchCoalescer, ExecContext, ExecutionConfig, ExecutionStats,
     MAX_WORKER_THREADS, MemoryManager, MemoryReservation, MergeCursor, MergeMode,
     NumericAggSummary, PaxRangeCursor, PaxScanConfig, Pipeline, PipelineBatchIter, PipelineSink,
-    PipelineSource, SpillManager, VecExpr, VectorizedOp, aggregate_f64_batches,
-    aggregate_i64_batches, execute_pipeline, execute_pipelines,
+    PipelineSource, SpillManager, SpineKeySpec, SpineSnapshot, SpineStats, VecExpr, VectorizedOp,
+    aggregate_f64_batches, aggregate_i64_batches, execute_pipeline, execute_pipelines,
 };
 pub use mvcc::hint_sweeper::{HintSweepResult, HintSweeperConfig, HintSweeperStats};
 pub use page::DEFAULT_PAGE_SIZE;

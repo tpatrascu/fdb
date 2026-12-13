@@ -24,7 +24,7 @@ use fdb::wal::{manager::WalManager, record::WalRecord};
 use fdb::{
     ArrowZSetBatch, CdcBatch, CdcConfig, CdcDdlEvent, CdcEntry, ColumnDef, DataType, Database,
     DbConfig, Error, GroupCommitConfig, MAX_FRAME_PAYLOAD_LEN, MIN_CDC_WAL_CHUNK_BYTES, RowTuple,
-    TableId, Value, ZSet, values_to_tuple,
+    TableId, Value, ViewRefreshMode, ZSet, values_to_tuple,
 };
 
 fn test_dir(name: &str) -> PathBuf {
@@ -1611,7 +1611,7 @@ fn drain_cdc_stream(
     while let Some(batch) = reader.next_batch().unwrap() {
         let entry = match &batch.entries[0] {
             CdcEntry::ZSetDelta { delta, .. } => Some(delta_to_zset(delta)),
-            CdcEntry::Ddl(_) => None,
+            CdcEntry::Ddl(_) | CdcEntry::ViewZSetDelta { .. } => None,
         };
         out.push((batch.commit_ts, entry));
     }
@@ -2141,33 +2141,30 @@ fn registering_a_view_arms_delta_recording_for_later_transactions() {
     let seeded = seed.insert(tid, vec![Value::Int64(1)]).unwrap();
     seed.commit().unwrap();
 
-    let view = db.register_distinct_view("v", tid, None, None).unwrap();
-    assert_eq!(
-        view.snapshot().weight(&values_to_tuple(&[Value::Int64(1)])),
-        1
-    );
+    let view = db
+        .create_materialized_view("v", "SELECT DISTINCT n FROM t", ViewRefreshMode::Sync)
+        .unwrap();
+    let rows_set = |v: &fdb::MaterializedView| -> Vec<Vec<Value>> {
+        let mut r = v.materialize_rows().unwrap();
+        r.sort_by_key(|row| values_to_tuple(row));
+        r
+    };
+    assert_eq!(rows_set(&view), vec![vec![Value::Int64(1)]]);
 
     let mut txn = db.begin_txn();
     let added = txn.insert(tid, vec![Value::Int64(2)]).unwrap();
     assert!(txn.update(tid, seeded, &[(0, Value::Int64(9))]).unwrap());
     txn.commit().unwrap();
 
-    let after_insert = view.snapshot();
-    assert_eq!(after_insert.weight(&values_to_tuple(&[Value::Int64(2)])), 1);
-    assert_eq!(after_insert.weight(&values_to_tuple(&[Value::Int64(9)])), 1);
-    assert_eq!(after_insert.weight(&values_to_tuple(&[Value::Int64(1)])), 0);
+    assert_eq!(
+        rows_set(&view),
+        vec![vec![Value::Int64(2)], vec![Value::Int64(9)]]
+    );
 
     let mut txn = db.begin_txn();
     assert!(txn.delete(tid, added).unwrap());
     txn.commit().unwrap();
-    assert_eq!(
-        view.snapshot().weight(&values_to_tuple(&[Value::Int64(2)])),
-        0
-    );
-    assert_eq!(
-        view.snapshot().weight(&values_to_tuple(&[Value::Int64(9)])),
-        1
-    );
+    assert_eq!(rows_set(&view), vec![vec![Value::Int64(9)]]);
 
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);

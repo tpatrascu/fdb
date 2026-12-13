@@ -6,7 +6,7 @@ The logical CDC log is **Layer 2** of `fdb`'s three-layer architecture: a single
 flowchart LR
     L1["Layer 1 — Relational PAX B+ Tree\n(data.pax + wal.log)\nrow_ids, xmin, xmax, user columns"]
     L2["Layer 2 — Logical Z-Set CDC Log\n(src/cdc/ writing db_dir/cdc/)\n.clog segments + manifest.current"]
-    L3A["Layer 3a — Live DBSP Views\nDistinctView / GroupByView / JoinView"]
+    L3A["Layer 3a — Live DBSP Views\nMaterializedView (DbspCircuit + ColumnarSpine)\nSync & Async Refresh + View CDC"]
     L3B["Layer 3b — External Consumers\ndurable CdcSlot + CdcReader"]
     L1 -- "commit-time consolidated Δ" --> L2
     L2 --> L3A

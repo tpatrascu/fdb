@@ -1,397 +1,703 @@
-//! Live DBSP `MaterializedView`s subscribed to transactional `ArrowZSetBatch` commit streams.
+//! Unified spine-backed DBSP [`MaterializedView`], topological [`ViewRegistry`],
+//! background `AsyncViewWorker`, and bounded in-memory [`ViewCdcHub`] / [`ViewCdcSubscription`].
+//!
+//! # Lock Hierarchy (Strictly Acyclic)
+//! `ViewRegistry::inner` -> `MaterializedView::reservations` -> `MaterializedView::circuit`
+//! -> `MaterializedView::output_snapshot` -> `MaterializedView::progress` -> `ViewCdcHub::inner`.
+//!
+//! Lock-free query readers acquire ONLY `output_snapshot.read()` briefly to clone an immutable
+//! [`SpineSnapshot`] handle in constant time and stream all batches without holding any view lock.
 
-use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
-use arrow_buffer::i256;
+use arrow_array::Int64Array;
+use arrow_schema::SchemaRef;
 
-use crate::dbsp::AbelianGroup;
-use crate::dbsp::operator::{
-    AggSpec, AggValue, IncrementalDistinct, IncrementalGroupBy, IncrementalJoin,
-    PreparedGroupByStep,
+use crate::cdc::log::CdcLog;
+use crate::cdc::{CdcBatch, CdcEntry, CdcReader};
+use crate::dbsp::circuit::{
+    CircuitCommitMode, DbspCircuit, LinearCircuitEval, PreparedCircuitStep,
+    RetiredCircuitResources, ViewSpineStats,
 };
-use crate::dbsp::zset::{ArrowZSetBatch, IndexedZSet, ZSet, extract_row_tuple};
+use crate::dbsp::ops::extract_row_values;
 use crate::error::{Error, Result};
-use crate::exec::ColumnPredicate;
-use crate::types::{OrdValue, RowTuple, TableId};
+use crate::exec::batch::{ExecBatch, compact_owned_byte_view_record_batch, zero_col_record_batch};
+use crate::exec::spill::{
+    ColumnarSpine, MemSpineRun, MemoryManager, MemoryReservation, RetiredSpineResources, SpineRun,
+    SpineSnapshot,
+};
+use crate::page::meta::ViewRefreshMode;
+use crate::sql::ir::PlanGraph;
+use crate::sql::types::ColumnMeta;
+use crate::types::{TableId, TxnId, Value, ViewId};
 
-// A prepared statement can be passed between sessions and databases.
-static NEXT_VIEW_ID: AtomicU64 = AtomicU64::new(1);
+// Globally unique per-registration identifier so prepared statements detect drop/recreate.
+static NEXT_VIEW_REGISTRATION_ID: AtomicU64 = AtomicU64::new(1);
 
-/// Live DBSP Incremental Distinct View over a table (with optional Arrow predicate + projection).
-pub struct DistinctView {
-    pub name: String,
-    pub table_id: TableId,
-    pub predicate: Option<ColumnPredicate>,
-    pub projection: Option<Vec<usize>>,
-    pub(crate) full_projection: Option<Vec<usize>>,
-    pub(crate) sql_column_names: Option<Vec<String>>,
-    registration_id: u64,
-    inner: RwLock<DistinctViewState>,
+/// Default maximum pending commits queued per `open_view_cdc_reader` subscriber before eviction.
+pub const DEFAULT_VIEW_CDC_MAX_BATCHES: usize = 4096;
+/// Default maximum retained delta bytes (RAM + spill estimate) queued per view CDC subscriber.
+pub const DEFAULT_VIEW_CDC_MAX_BYTES: usize = 64 * 1024 * 1024;
+
+// ============================================================================
+// Bounded View CDC Hub & Subscription (`open_view_cdc_reader`)
+// ============================================================================
+
+struct QueuedViewCdcItem {
+    commit_ts: u64,
+    txn_id: TxnId,
+    delta: SpineSnapshot,
+    est_bytes: usize,
 }
 
-struct DistinctViewState {
-    op: IncrementalDistinct<RowTuple>,
-    last_delta: ZSet<RowTuple>,
-    steps: u64,
+struct ViewCdcSubscriberState {
+    queue: VecDeque<QueuedViewCdcItem>,
+    max_batches: usize,
+    max_bytes: usize,
+    queued_bytes: usize,
+    last_delivered_ts: u64,
+    expired: bool,
+    expired_requested_ts: u64,
+    expired_min_avail_ts: u64,
 }
 
-impl DistinctView {
-    pub fn new(
-        name: impl Into<String>,
-        table_id: TableId,
-        predicate: Option<ColumnPredicate>,
-        projection: Option<Vec<usize>>,
+struct ViewCdcHubInner {
+    next_sub_id: u64,
+    closed: bool,
+    subscribers: HashMap<u64, ViewCdcSubscriberState>,
+}
+
+/// Fan-out publication hub for live [`CdcEntry::ViewZSetDelta`] subscribers attached to one
+/// [`MaterializedView`].
+pub(crate) struct ViewCdcHub {
+    view_id: ViewId,
+    view_name: String,
+    max_batches: AtomicUsize,
+    max_bytes: AtomicUsize,
+    subscriber_count: AtomicUsize,
+    inner: Mutex<ViewCdcHubInner>,
+    cv: Condvar,
+}
+
+impl ViewCdcHub {
+    pub(crate) fn new(view_id: ViewId, view_name: String) -> Self {
+        Self::with_limits(
+            view_id,
+            view_name,
+            DEFAULT_VIEW_CDC_MAX_BATCHES,
+            DEFAULT_VIEW_CDC_MAX_BYTES,
+        )
+    }
+
+    pub(crate) fn with_limits(
+        view_id: ViewId,
+        view_name: String,
+        max_batches: usize,
+        max_bytes: usize,
     ) -> Self {
         Self {
-            name: name.into(),
-            table_id,
-            predicate,
-            projection,
-            full_projection: None,
-            sql_column_names: None,
-            registration_id: NEXT_VIEW_ID.fetch_add(1, Ordering::Relaxed),
-            inner: RwLock::new(DistinctViewState {
-                op: IncrementalDistinct::new(),
-                last_delta: ZSet::new(),
-                steps: 0,
+            view_id,
+            view_name,
+            max_batches: AtomicUsize::new(max_batches.max(1)),
+            max_bytes: AtomicUsize::new(max_bytes.max(1)),
+            subscriber_count: AtomicUsize::new(0),
+            inner: Mutex::new(ViewCdcHubInner {
+                next_sub_id: 1,
+                closed: false,
+                subscribers: HashMap::new(),
             }),
+            cv: Condvar::new(),
         }
     }
 
-    pub fn apply_delta(&self, batch: &ArrowZSetBatch) -> Result<()> {
-        self.apply_prepared(self.prepare_delta(batch)?);
-        Ok(())
+    pub(crate) fn set_limits(&self, max_batches: usize, max_bytes: usize) {
+        self.max_batches
+            .store(max_batches.max(1), Ordering::Release);
+        self.max_bytes.store(max_bytes.max(1), Ordering::Release);
     }
 
-    fn prepare_delta(&self, batch: &ArrowZSetBatch) -> Result<BTreeMap<RowTuple, i128>> {
-        if batch.num_rows() != batch.weights.values().len() {
-            return Err(Error::InvalidSchema(
-                "distinct batch and weights have different lengths".into(),
-            ));
+    #[inline]
+    pub(crate) fn subscriber_count(&self) -> usize {
+        self.subscriber_count.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn subscribe(self: &Arc<Self>, start_position: u64) -> ViewCdcSubscription {
+        // Pre-allocate full bounded ring capacity OUTSIDE the lock so Stage-3 `publish` never
+        // performs fallible queue reallocations.
+        let max_batches = self.max_batches.load(Ordering::Acquire);
+        let max_bytes = self.max_bytes.load(Ordering::Acquire);
+        let prealloc = VecDeque::with_capacity(max_batches);
+        let mut guard = self.inner.lock().unwrap();
+        let sub_id = guard.next_sub_id;
+        guard.next_sub_id = guard.next_sub_id.wrapping_add(1).max(1);
+        guard.subscribers.insert(
+            sub_id,
+            ViewCdcSubscriberState {
+                queue: prealloc,
+                max_batches,
+                max_bytes,
+                queued_bytes: 0,
+                last_delivered_ts: start_position,
+                expired: false,
+                expired_requested_ts: 0,
+                expired_min_avail_ts: 0,
+            },
+        );
+        self.subscriber_count.fetch_add(1, Ordering::Release);
+        ViewCdcSubscription {
+            hub: Arc::clone(self),
+            sub_id,
+            view_id: self.view_id,
+            view_name: self.view_name.clone(),
+            position: start_position,
         }
-        let filtered = match &self.predicate {
-            Some(p) => batch.filter_by_predicate(p)?,
-            None => batch.clone(),
-        };
-        let projected = match self.bound_projection() {
-            Some(cols)
-                if self.projection.is_some() || cols.len() != filtered.batch.num_columns() =>
+    }
+
+    /// Infallibly publish a non-empty delta handle to all active subscribers at Stage 3.
+    ///
+    /// Returns any evicted handles from slow subscribers so callers drop them outside publication
+    /// locks.
+    pub(crate) fn publish(
+        &self,
+        commit_ts: u64,
+        txn_id: TxnId,
+        delta: &SpineSnapshot,
+    ) -> Vec<SpineSnapshot> {
+        if self.subscriber_count.load(Ordering::Acquire) == 0 || delta.is_physically_empty() {
+            return Vec::new();
+        }
+        let delta_bytes = delta.total_bytes_estimate();
+        let mut evicted = Vec::new();
+        let mut guard = self.inner.lock().unwrap();
+        if guard.closed || guard.subscribers.is_empty() {
+            return evicted;
+        }
+        for sub in guard.subscribers.values_mut() {
+            if sub.expired {
+                continue;
+            }
+            if sub.queue.len() >= sub.max_batches
+                || sub.queued_bytes.saturating_add(delta_bytes) > sub.max_bytes
             {
-                filtered.project(cols)?
+                sub.expired = true;
+                sub.expired_requested_ts = sub.last_delivered_ts.saturating_add(1);
+                sub.expired_min_avail_ts = commit_ts;
+                sub.queued_bytes = 0;
+                for item in sub.queue.drain(..) {
+                    evicted.push(item.delta);
+                }
+            } else {
+                debug_assert!(sub.queue.len() < sub.queue.capacity());
+                sub.queue.push_back(QueuedViewCdcItem {
+                    commit_ts,
+                    txn_id,
+                    delta: delta.clone(),
+                    est_bytes: delta_bytes,
+                });
+                sub.queued_bytes = sub.queued_bytes.saturating_add(delta_bytes);
             }
-            _ => filtered,
+        }
+        self.cv.notify_all();
+        evicted
+    }
+
+    pub(crate) fn close(&self) {
+        let mut guard = self.inner.lock().unwrap();
+        guard.closed = true;
+        self.cv.notify_all();
+    }
+}
+
+/// Live subscriber handle backing `CdcReader` for [`crate::Database::open_view_cdc_reader`].
+pub(crate) struct ViewCdcSubscription {
+    hub: Arc<ViewCdcHub>,
+    sub_id: u64,
+    view_id: ViewId,
+    view_name: String,
+    position: u64,
+}
+
+impl ViewCdcSubscription {
+    #[inline]
+    pub(crate) fn position(&self) -> u64 {
+        self.position
+    }
+
+    pub(crate) fn next_batch(&mut self) -> Result<Option<CdcBatch>> {
+        let mut guard = self.hub.inner.lock().unwrap();
+        let Some(sub) = guard.subscribers.get_mut(&self.sub_id) else {
+            return Ok(None);
         };
-        let mut rows = BTreeMap::new();
-        for (index, &weight) in projected.weights.values().iter().enumerate() {
-            if weight != 0 {
-                let row = extract_row_tuple(&projected.batch, index)?;
-                *rows.entry(row).or_insert(0) += i128::from(weight);
-            }
+        if let Some(item) = sub.queue.pop_front() {
+            sub.queued_bytes = sub.queued_bytes.saturating_sub(item.est_bytes);
+            sub.last_delivered_ts = item.commit_ts;
+            self.position = item.commit_ts;
+            return Ok(Some(CdcBatch {
+                commit_ts: item.commit_ts,
+                txn_id: item.txn_id,
+                entries: vec![CdcEntry::ViewZSetDelta {
+                    view_id: self.view_id,
+                    view_name: self.view_name.clone(),
+                    delta: item.delta,
+                }],
+            }));
         }
-        rows.retain(|_, weight| *weight != 0);
-        Ok(rows)
-    }
-
-    pub(crate) fn bound_projection(&self) -> Option<&[usize]> {
-        self.projection
-            .as_deref()
-            .or(self.full_projection.as_deref())
-    }
-
-    fn apply_prepared(&self, delta: BTreeMap<RowTuple, i128>) {
-        if delta.is_empty() {
-            return;
+        if sub.expired {
+            return Err(Error::CdcSlotExpired {
+                slot: format!("view:{}", self.view_name),
+                requested_ts: sub.expired_requested_ts,
+                min_available_ts: sub.expired_min_avail_ts,
+            });
         }
-        let mut st = self.inner.write().unwrap();
-        st.last_delta = st
-            .op
-            .step_weights(delta.iter().map(|(key, &weight)| (key, weight)));
-        st.steps += 1;
+        Ok(None)
     }
 
-    pub fn snapshot(&self) -> ZSet<RowTuple> {
-        self.inner.read().unwrap().op.current_distinct()
-    }
-
-    pub fn last_delta(&self) -> ZSet<RowTuple> {
-        self.inner.read().unwrap().last_delta.clone()
-    }
-
-    pub fn steps(&self) -> u64 {
-        self.inner.read().unwrap().steps
-    }
-}
-
-/// Live DBSP Incremental Group-By / Aggregation Materialized View.
-pub struct GroupByView {
-    pub name: String,
-    pub table_id: TableId,
-    pub predicate: Option<ColumnPredicate>,
-    pub group_cols: Vec<usize>,
-    pub specs: Vec<AggSpec>,
-    pub(crate) sql_column_names: Option<Vec<String>>,
-    registration_id: u64,
-    // Lock order: `reservations` -> `inner` (strictly acyclic).
-    reservations: Mutex<GroupByReservationState>,
-    reservations_cv: Condvar,
-    inner: RwLock<GroupByViewState>,
-}
-
-struct GroupByReservationState {
-    in_flight: usize,
-    reserved_pos: Vec<i256>,
-    reserved_neg: Vec<i256>,
-}
-
-struct GroupByViewState {
-    op: IncrementalGroupBy,
-    last_delta: ZSet<(RowTuple, Vec<AggValue>)>,
-    steps: u64,
-}
-
-struct PreparedGroupByViewDelta<'a> {
-    view: &'a GroupByView,
-    // Excludes competing writers until the validated step applies. Readers can
-    // still take the state lock during the WAL sync.
-    _reservations: MutexGuard<'a, GroupByReservationState>,
-    step: PreparedGroupByStep,
-    rows: BTreeMap<RowTuple, i128>,
-}
-
-impl PreparedGroupByViewDelta<'_> {
-    fn apply(self) {
-        let mut state = self.view.inner.write().unwrap();
-        state.last_delta = state.op.apply_step(
-            self.step,
-            self.rows.iter().map(|(row, &weight)| (row, weight)),
-        );
-        state.steps += 1;
-    }
-}
-
-/// Lock-free headroom reservation held across WAL group commit `fdatasync` and applied in Stage 3.
-struct ReservedGroupByDelta {
-    view: Arc<GroupByView>,
-    rows: BTreeMap<RowTuple, i128>,
-    max_pos: Vec<i256>,
-    max_neg: Vec<i256>,
-    released: bool,
-}
-
-impl ReservedGroupByDelta {
-    fn release_locked(
-        res: &mut GroupByReservationState,
-        max_pos: &[i256],
-        max_neg: &[i256],
-        cv: &Condvar,
-    ) {
-        for (slot, &delta) in res.reserved_pos.iter_mut().zip(max_pos.iter()) {
-            *slot -= delta;
-        }
-        for (slot, &delta) in res.reserved_neg.iter_mut().zip(max_neg.iter()) {
-            *slot -= delta;
-        }
-        res.in_flight = res.in_flight.saturating_sub(1);
-        if res.in_flight == 0 {
-            cv.notify_all();
-        }
-    }
-
-    fn apply(mut self) {
-        let mut res = self.view.reservations.lock().unwrap();
-        {
-            let mut state = self.view.inner.write().unwrap();
-            let prepared = state
-                .op
-                .prepare_step(self.rows.iter().map(|(row, &weight)| (row, weight)))
-                .expect("reserved group-by headroom guarantees valid output");
-            state.last_delta = state.op.apply_step(
-                prepared,
-                self.rows.iter().map(|(row, &weight)| (row, weight)),
-            );
-            state.steps += 1;
-        }
-        Self::release_locked(
-            &mut res,
-            &self.max_pos,
-            &self.max_neg,
-            &self.view.reservations_cv,
-        );
-        self.released = true;
-    }
-}
-
-impl Drop for ReservedGroupByDelta {
-    fn drop(&mut self) {
-        if !self.released
-            && let Ok(mut res) = self.view.reservations.lock()
-        {
-            Self::release_locked(
-                &mut res,
-                &self.max_pos,
-                &self.max_neg,
-                &self.view.reservations_cv,
-            );
-            self.released = true;
-        }
-    }
-}
-
-enum GroupByReserveOutcome {
-    Empty,
-    Reserved(ReservedGroupByDelta),
-    NeedsExactFallback,
-}
-
-impl GroupByView {
-    pub fn new(
-        name: impl Into<String>,
-        table_id: TableId,
-        predicate: Option<ColumnPredicate>,
-        group_cols: Vec<usize>,
-        specs: Vec<AggSpec>,
-    ) -> Self {
-        let checked_len = IncrementalGroupBy::checked_spec_count(&specs);
-        Self {
-            name: name.into(),
-            table_id,
-            predicate,
-            group_cols: group_cols.clone(),
-            specs: specs.clone(),
-            sql_column_names: None,
-            registration_id: NEXT_VIEW_ID.fetch_add(1, Ordering::Relaxed),
-            reservations: Mutex::new(GroupByReservationState {
-                in_flight: 0,
-                reserved_pos: vec![i256::ZERO; checked_len],
-                reserved_neg: vec![i256::ZERO; checked_len],
-            }),
-            reservations_cv: Condvar::new(),
-            inner: RwLock::new(GroupByViewState {
-                op: IncrementalGroupBy::new(group_cols, specs),
-                last_delta: ZSet::new(),
-                steps: 0,
-            }),
-        }
-    }
-
-    pub fn apply_delta(&self, batch: &ArrowZSetBatch) -> Result<()> {
-        self.apply_batches(std::slice::from_ref(batch))
-    }
-
-    pub(crate) fn apply_batches(&self, batches: &[ArrowZSetBatch]) -> Result<()> {
-        if let Some(prepared) = self.prepare_batches(batches)? {
-            prepared.apply();
-        }
-        Ok(())
-    }
-
-    fn extract_rows(&self, batches: &[ArrowZSetBatch]) -> Result<BTreeMap<RowTuple, i128>> {
-        let mut rows = BTreeMap::new();
-        for batch in batches {
-            if batch.num_rows() != batch.weights.values().len() {
-                return Err(Error::InvalidSchema(
-                    "group-by batch and weights have different lengths".into(),
-                ));
-            }
-            let filtered = match &self.predicate {
-                Some(predicate) => batch.filter_by_predicate(predicate)?,
-                None => batch.clone(),
+    pub(crate) fn next_batch_blocking(
+        &mut self,
+        timeout: Option<Duration>,
+    ) -> Result<Option<CdcBatch>> {
+        let deadline = timeout.map(|d| Instant::now() + d);
+        let mut guard = self.hub.inner.lock().unwrap();
+        loop {
+            let Some(sub) = guard.subscribers.get_mut(&self.sub_id) else {
+                return Ok(None);
             };
-            for (index, &weight) in filtered.weights.values().iter().enumerate() {
-                if weight != 0 {
-                    let row = extract_row_tuple(&filtered.batch, index)?;
-                    *rows.entry(row).or_insert(0) += i128::from(weight);
+            if let Some(item) = sub.queue.pop_front() {
+                sub.queued_bytes = sub.queued_bytes.saturating_sub(item.est_bytes);
+                sub.last_delivered_ts = item.commit_ts;
+                self.position = item.commit_ts;
+                return Ok(Some(CdcBatch {
+                    commit_ts: item.commit_ts,
+                    txn_id: item.txn_id,
+                    entries: vec![CdcEntry::ViewZSetDelta {
+                        view_id: self.view_id,
+                        view_name: self.view_name.clone(),
+                        delta: item.delta,
+                    }],
+                }));
+            }
+            if sub.expired {
+                return Err(Error::CdcSlotExpired {
+                    slot: format!("view:{}", self.view_name),
+                    requested_ts: sub.expired_requested_ts,
+                    min_available_ts: sub.expired_min_avail_ts,
+                });
+            }
+            if guard.closed {
+                return Ok(None);
+            }
+            match deadline {
+                None => {
+                    guard = self.hub.cv.wait(guard).unwrap();
+                }
+                Some(dl) => {
+                    let now = Instant::now();
+                    if now >= dl {
+                        return Ok(None);
+                    }
+                    let (new_guard, res) = self.hub.cv.wait_timeout(guard, dl - now).unwrap();
+                    guard = new_guard;
+                    if res.timed_out() {
+                        // One last check before returning Ok(None).
+                        if let Some(sub) = guard.subscribers.get_mut(&self.sub_id) {
+                            if let Some(item) = sub.queue.pop_front() {
+                                sub.queued_bytes = sub.queued_bytes.saturating_sub(item.est_bytes);
+                                sub.last_delivered_ts = item.commit_ts;
+                                self.position = item.commit_ts;
+                                return Ok(Some(CdcBatch {
+                                    commit_ts: item.commit_ts,
+                                    txn_id: item.txn_id,
+                                    entries: vec![CdcEntry::ViewZSetDelta {
+                                        view_id: self.view_id,
+                                        view_name: self.view_name.clone(),
+                                        delta: item.delta,
+                                    }],
+                                }));
+                            }
+                            if sub.expired {
+                                return Err(Error::CdcSlotExpired {
+                                    slot: format!("view:{}", self.view_name),
+                                    requested_ts: sub.expired_requested_ts,
+                                    min_available_ts: sub.expired_min_avail_ts,
+                                });
+                            }
+                        }
+                        return Ok(None);
+                    }
                 }
             }
         }
-        rows.retain(|_, weight| *weight != 0);
+    }
+}
+
+impl Drop for ViewCdcSubscription {
+    fn drop(&mut self) {
+        let mut leftover = Vec::new();
+        if let Ok(mut guard) = self.hub.inner.lock()
+            && let Some(mut removed) = guard.subscribers.remove(&self.sub_id)
+        {
+            self.hub.subscriber_count.fetch_sub(1, Ordering::AcqRel);
+            for item in removed.queue.drain(..) {
+                leftover.push(item.delta);
+            }
+        }
+        drop(leftover);
+    }
+}
+
+// ============================================================================
+// Retired Stage-3 Resources (Drop strictly outside publication locks!)
+// ============================================================================
+
+/// Retired spine runs, snapshots, and evicted CDC handles returned from Stage-3 view publication
+/// so callers drop (and unlink ephemeral `.spine` files) AFTER releasing `commit_publish_state`.
+#[derive(Default)]
+pub(crate) struct RetiredViewResources {
+    _circuits: Vec<RetiredCircuitResources>,
+    _spines: Vec<RetiredSpineResources>,
+    _snapshots: Vec<SpineSnapshot>,
+}
+
+impl RetiredViewResources {
+    fn push_circuit(&mut self, r: RetiredCircuitResources) {
+        self._circuits.push(r);
+    }
+
+    fn push_spine(&mut self, r: RetiredSpineResources) {
+        self._spines.push(r);
+    }
+
+    fn push_snapshot(&mut self, s: SpineSnapshot) {
+        self._snapshots.push(s);
+    }
+
+    fn extend_snapshots(&mut self, ss: Vec<SpineSnapshot>) {
+        self._snapshots.extend(ss);
+    }
+
+    fn merge(&mut self, other: RetiredViewResources) {
+        self._circuits.extend(other._circuits);
+        self._spines.extend(other._spines);
+        self._snapshots.extend(other._snapshots);
+    }
+}
+
+// ============================================================================
+// Unified Spine-Backed MaterializedView
+// ============================================================================
+
+#[derive(Default)]
+struct ViewReservationState {
+    in_flight: usize,
+    pending_l0_slots: usize,
+    pending_mem_bytes: usize,
+    pending_abs_weight: u128,
+}
+
+struct CircuitState {
+    circuit: DbspCircuit,
+    last_delta: Option<SpineSnapshot>,
+    steps: u64,
+    /// Conservative upper bound on the maximum absolute weight in `output_spine` for Tier-1
+    /// optimistic headroom validation.
+    max_abs_weight_upper_bound: u128,
+}
+
+struct ViewProgress {
+    applied_commit_ts: u64,
+    last_error: Option<String>,
+    dropped: bool,
+}
+
+struct AsyncWorkerHandle {
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+/// Unified out-of-core spine-backed DBSP materialized view supporting both `REFRESH SYNC` and
+/// `REFRESH ASYNC`, composable SQL queries, lock-free snapshot reads, and view CDC streaming.
+pub struct MaterializedView {
+    view_id: ViewId,
+    registration_id: u64,
+    name: String,
+    sql_definition: String,
+    refresh_mode: ViewRefreshMode,
+    output_columns: Vec<ColumnMeta>,
+    output_schema: SchemaRef,
+    source_table_ids: Vec<TableId>,
+    source_view_ids: Vec<ViewId>,
+    optimized_graph: Arc<PlanGraph>,
+    commit_mode: CircuitCommitMode,
+    linear_eval: Option<Arc<LinearCircuitEval>>,
+    memory: Arc<MemoryManager>,
+    target_batch_size: usize,
+
+    // Lock order: `reservations` -> `circuit` -> `output_snapshot` -> `progress` -> `cdc_hub`.
+    reservations: Mutex<ViewReservationState>,
+    reservations_cv: Condvar,
+    circuit: Mutex<CircuitState>,
+    output_snapshot: RwLock<SpineSnapshot>,
+    progress: Mutex<ViewProgress>,
+    progress_cv: Condvar,
+    cdc_hub: Arc<ViewCdcHub>,
+    async_worker: Mutex<Option<AsyncWorkerHandle>>,
+}
+
+impl MaterializedView {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        view_id: ViewId,
+        name: String,
+        sql_definition: String,
+        refresh_mode: ViewRefreshMode,
+        source_view_ids: Vec<ViewId>,
+        optimized_graph: Arc<PlanGraph>,
+        circuit: DbspCircuit,
+        memory: Arc<MemoryManager>,
+        target_batch_size: usize,
+    ) -> Self {
+        let registration_id = NEXT_VIEW_REGISTRATION_ID.fetch_add(1, Ordering::Relaxed);
+        let output_columns = circuit.output_columns().to_vec();
+        let output_schema = Arc::clone(circuit.output_schema());
+        let source_table_ids = circuit.source_table_ids().to_vec();
+        let commit_mode = circuit.commit_mode();
+        let linear_eval = circuit.linear_eval().cloned();
+        let init_snap = circuit.snapshot_output();
+        let init_weight_bound = init_snap.runs().iter().fold(0u128, |acc, r| {
+            acc.saturating_add(u128::from(r.row_count()))
+        });
+        let cdc_hub = Arc::new(ViewCdcHub::new(view_id, name.clone()));
+
+        Self {
+            view_id,
+            registration_id,
+            name,
+            sql_definition,
+            refresh_mode,
+            output_columns,
+            output_schema,
+            source_table_ids,
+            source_view_ids,
+            optimized_graph,
+            commit_mode,
+            linear_eval,
+            memory,
+            target_batch_size,
+            reservations: Mutex::new(ViewReservationState::default()),
+            reservations_cv: Condvar::new(),
+            circuit: Mutex::new(CircuitState {
+                circuit,
+                last_delta: None,
+                steps: 0,
+                max_abs_weight_upper_bound: init_weight_bound,
+            }),
+            output_snapshot: RwLock::new(init_snap),
+            progress: Mutex::new(ViewProgress {
+                applied_commit_ts: 0,
+                last_error: None,
+                dropped: false,
+            }),
+            progress_cv: Condvar::new(),
+            cdc_hub,
+            async_worker: Mutex::new(None),
+        }
+    }
+
+    #[inline]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    #[inline]
+    pub fn view_id(&self) -> ViewId {
+        self.view_id
+    }
+
+    #[inline]
+    pub fn registration_id(&self) -> u64 {
+        self.registration_id
+    }
+
+    #[inline]
+    pub fn refresh_mode(&self) -> ViewRefreshMode {
+        self.refresh_mode
+    }
+
+    #[inline]
+    pub fn sql_definition(&self) -> &str {
+        &self.sql_definition
+    }
+
+    #[inline]
+    pub fn output_columns(&self) -> &[ColumnMeta] {
+        &self.output_columns
+    }
+
+    #[inline]
+    pub fn output_schema(&self) -> &SchemaRef {
+        &self.output_schema
+    }
+
+    #[inline]
+    pub fn source_table_ids(&self) -> &[TableId] {
+        &self.source_table_ids
+    }
+
+    #[inline]
+    pub fn source_view_ids(&self) -> &[ViewId] {
+        &self.source_view_ids
+    }
+
+    #[inline]
+    pub(crate) fn optimized_graph(&self) -> &Arc<PlanGraph> {
+        &self.optimized_graph
+    }
+
+    #[inline]
+    pub fn commit_mode(&self) -> CircuitCommitMode {
+        self.commit_mode
+    }
+
+    #[inline]
+    pub fn applied_commit_ts(&self) -> u64 {
+        self.progress.lock().unwrap().applied_commit_ts
+    }
+
+    #[inline]
+    pub fn steps(&self) -> u64 {
+        self.circuit.lock().unwrap().steps
+    }
+
+    #[inline]
+    pub fn last_error(&self) -> Option<String> {
+        self.progress.lock().unwrap().last_error.clone()
+    }
+
+    /// Constant-time lock-free snapshot clone of the materialized view's current output spine.
+    #[inline]
+    pub fn snapshot_output(&self) -> SpineSnapshot {
+        self.output_snapshot.read().unwrap().clone()
+    }
+
+    /// Materialize all positive-weight rows of the current published snapshot (expanding
+    /// multiplicities) into plain SQL rows.
+    pub fn materialize_rows(&self) -> Result<Vec<Vec<Value>>> {
+        let snap = self.snapshot_output();
+        let cancelled = AtomicBool::new(false);
+        let mut iter = snap.scan_all(&cancelled)?;
+        let mut rows = Vec::new();
+        while let Some((eb, _)) = iter.next_batch()? {
+            let ws = eb.weights_slice();
+            for r in 0..eb.num_rows() {
+                let w = ws.map_or(1i64, |s| s[r]);
+                if w <= 0 {
+                    continue;
+                }
+                let vals = extract_row_values(&eb.batch, r)?;
+                for _ in 0..w {
+                    rows.push(vals.clone());
+                }
+            }
+        }
         Ok(rows)
     }
 
-    fn prepare_batches(
-        &self,
-        batches: &[ArrowZSetBatch],
-    ) -> Result<Option<PreparedGroupByViewDelta<'_>>> {
-        let rows = self.extract_rows(batches)?;
-        if rows.is_empty() {
-            return Ok(None);
-        }
+    /// Replayable snapshot of the last non-initial delta emitted by this view, if any.
+    pub fn last_delta(&self) -> Option<SpineSnapshot> {
+        self.circuit.lock().unwrap().last_delta.clone()
+    }
 
-        // Wait for any lock-free group-commit headroom reservations on this view to finish
-        // before locking `inner` so validated inputs and published state remain paired.
-        let mut res = self.reservations.lock().unwrap();
-        while res.in_flight > 0 {
-            res = self.reservations_cv.wait(res).unwrap();
-        }
-        let step = self
-            .inner
-            .read()
+    /// Format the DBSP circuit plan for `EXPLAIN DBSP`.
+    pub fn explain_dbsp(&self) -> String {
+        self.circuit
+            .lock()
             .unwrap()
-            .op
-            .prepare_step(rows.iter().map(|(row, &weight)| (row, weight)))?;
-        Ok(Some(PreparedGroupByViewDelta {
-            view: self,
-            _reservations: res,
-            step,
-            rows,
-        }))
+            .circuit
+            .explain_dbsp(self.refresh_mode)
     }
 
-    fn try_reserve_for_group_commit(
-        self: &Arc<Self>,
-        batches: &[ArrowZSetBatch],
-    ) -> Result<GroupByReserveOutcome> {
-        let rows = self.extract_rows(batches)?;
-        if rows.is_empty() {
-            return Ok(GroupByReserveOutcome::Empty);
-        }
-        let bounds = IncrementalGroupBy::compute_checked_bounds(
-            &self.group_cols,
-            &self.specs,
-            rows.iter().map(|(row, &weight)| (row, weight)),
-        )?;
-
-        let mut res = self.reservations.lock().unwrap();
-        let state = self.inner.read().unwrap();
-        if !state
-            .op
-            .can_reserve_checked(&bounds, &res.reserved_pos, &res.reserved_neg)
-        {
-            return Ok(GroupByReserveOutcome::NeedsExactFallback);
-        }
-        let mut next_pos = Vec::with_capacity(res.reserved_pos.len());
-        let mut next_neg = Vec::with_capacity(res.reserved_neg.len());
-        for (&cur, &delta) in res.reserved_pos.iter().zip(bounds.max_pos.iter()) {
-            let Some(sum) = cur.checked_add(delta) else {
-                return Ok(GroupByReserveOutcome::NeedsExactFallback);
-            };
-            next_pos.push(sum);
-        }
-        for (&cur, &delta) in res.reserved_neg.iter().zip(bounds.max_neg.iter()) {
-            let Some(sum) = cur.checked_add(delta) else {
-                return Ok(GroupByReserveOutcome::NeedsExactFallback);
-            };
-            next_neg.push(sum);
-        }
-        res.reserved_pos = next_pos;
-        res.reserved_neg = next_neg;
-        res.in_flight += 1;
-        drop(state);
-        drop(res);
-
-        Ok(GroupByReserveOutcome::Reserved(ReservedGroupByDelta {
-            view: Arc::clone(self),
-            rows,
-            max_pos: bounds.max_pos,
-            max_neg: bounds.max_neg,
-            released: false,
-        }))
+    /// Aggregated memory, disk, run, and compaction telemetry across all spines of this view.
+    pub fn spine_stats(&self) -> ViewSpineStats {
+        self.circuit.lock().unwrap().circuit.spine_stats()
     }
 
-    pub fn snapshot(&self) -> BTreeMap<RowTuple, Vec<AggValue>> {
-        self.inner.read().unwrap().op.snapshot()
+    /// Flush all internal and output spines to disk (Phase 6 checkpoint hook).
+    pub fn flush_all_spines_to_disk(&self, sync_data: bool) -> Result<()> {
+        self.circuit
+            .lock()
+            .unwrap()
+            .circuit
+            .flush_all_spines_to_disk(sync_data)
+    }
+
+    /// Wait until this view has applied `target_commit_ts`, returning `Ok(true)` if reached,
+    /// `Ok(false)` if timed out or dropped, or `Err` if the async worker recorded a runtime error.
+    pub fn wait_for_commit_ts(
+        &self,
+        target_commit_ts: u64,
+        timeout: Option<Duration>,
+    ) -> Result<bool> {
+        let deadline = timeout.map(|d| Instant::now() + d);
+        let mut guard = self.progress.lock().unwrap();
+        loop {
+            if let Some(ref err) = guard.last_error {
+                return Err(Error::SqlExec(format!(
+                    "async materialized view '{}' failed: {err}",
+                    self.name
+                )));
+            }
+            if guard.applied_commit_ts >= target_commit_ts {
+                return Ok(true);
+            }
+            if guard.dropped {
+                return Ok(false);
+            }
+            match deadline {
+                None => {
+                    guard = self.progress_cv.wait(guard).unwrap();
+                }
+                Some(dl) => {
+                    let now = Instant::now();
+                    if now >= dl {
+                        return Ok(false);
+                    }
+                    let (new_guard, res) = self.progress_cv.wait_timeout(guard, dl - now).unwrap();
+                    guard = new_guard;
+                    if res.timed_out() {
+                        if let Some(ref err) = guard.last_error {
+                            return Err(Error::SqlExec(format!(
+                                "async materialized view '{}' failed: {err}",
+                                self.name
+                            )));
+                        }
+                        return Ok(guard.applied_commit_ts >= target_commit_ts);
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn open_cdc_subscription(&self) -> ViewCdcSubscription {
+        // Follow strict acyclic lock order: `output_snapshot` -> `progress` -> `cdc_hub`.
+        let _snap_guard = self.output_snapshot.read().unwrap();
+        let pos = self.progress.lock().unwrap().applied_commit_ts;
+        self.cdc_hub.subscribe(pos)
+    }
+
+    pub(crate) fn open_cdc_subscription_with_snapshot(
+        &self,
+    ) -> (ViewCdcSubscription, SpineSnapshot) {
+        // Holding `output_snapshot.read()` blocks any concurrent Stage-3 publisher from swapping
+        // `output_snapshot`, guaranteeing zero gap and zero duplicate between `snap` and `sub`.
+        let snap_guard = self.output_snapshot.read().unwrap();
+        let snap = snap_guard.clone();
+        let pos = self.progress.lock().unwrap().applied_commit_ts;
+        let sub = self.cdc_hub.subscribe(pos);
+        (sub, snap)
     }
 
     #[cfg(test)]
@@ -399,428 +705,681 @@ impl GroupByView {
         self.reservations.lock().unwrap().in_flight
     }
 
-    pub fn last_delta(&self) -> ZSet<(RowTuple, Vec<AggValue>)> {
-        self.inner.read().unwrap().last_delta.clone()
+    /// Configure the per-subscriber bounded queue limits for future `open_view_cdc_reader`
+    /// subscriptions on this view (`max_batches` and `max_bytes`, both clamped to `>= 1`).
+    pub fn set_cdc_buffer_limits(&self, max_batches: usize, max_bytes: usize) {
+        self.cdc_hub.set_limits(max_batches, max_bytes);
     }
 
-    pub fn steps(&self) -> u64 {
-        self.inner.read().unwrap().steps
+    /// Feed one bounded seeding chunk during `CREATE MATERIALIZED VIEW` before registration.
+    pub(crate) fn seed_batch(
+        &self,
+        table_deltas: &HashMap<TableId, ExecBatch>,
+        view_deltas: &HashMap<ViewId, SpineSnapshot>,
+    ) -> Result<()> {
+        let mut st = self.circuit.lock().unwrap();
+        let step = st.circuit.prepare_step(table_deltas, view_deltas)?;
+        let (out_delta, retired) = st.circuit.apply_prepared(step);
+        let added_bound = snapshot_abs_weight_bound(&out_delta);
+        st.max_abs_weight_upper_bound = st.max_abs_weight_upper_bound.saturating_add(added_bound);
+        let snap = st.circuit.snapshot_output();
+        drop(st);
+        let old_snap = std::mem::replace(&mut *self.output_snapshot.write().unwrap(), snap);
+        drop(old_snap);
+        drop(retired);
+        Ok(())
     }
-}
 
-/// Live DBSP Incremental Equi-Join Materialized View across two tables.
-pub struct JoinView {
-    pub name: String,
-    pub left_table_id: TableId,
-    pub left_key_col: usize,
-    pub right_table_id: TableId,
-    pub right_key_col: usize,
-    pub(crate) source_projections: Option<[Vec<usize>; 2]>,
-    pub(crate) sql_column_names: Option<Vec<String>>,
-    pub(crate) map_key: Option<JoinKeyTransform>,
-    registration_id: u64,
-    // As with GroupByView, all state writers take the reservation lock first.
-    reservations: Mutex<JoinReservations>,
-    reservations_cv: Condvar,
-    inner: RwLock<JoinViewState>,
-}
-
-type JoinInput = IndexedZSet<OrdValue, RowTuple>;
-type JoinRow = (OrdValue, RowTuple, RowTuple);
-pub(crate) type JoinKeyTransform = fn(OrdValue) -> Result<Option<OrdValue>>;
-
-#[derive(Default)]
-struct JoinReservations {
-    current: [u128; 2],
-    pending: [u128; 2],
-    in_flight: usize,
-}
-
-struct JoinViewState {
-    op: IncrementalJoin<OrdValue, RowTuple, RowTuple>,
-    materialized: ZSet<JoinRow>,
-    last_delta: ZSet<JoinRow>,
-    steps: u64,
-}
-
-impl JoinViewState {
-    fn projected_weights(&self, deltas: &[JoinInput; 2], current: [u128; 2]) -> Result<[u128; 2]> {
-        let mut projected = current;
-        for (side, input) in [self.op.left_state(), self.op.right_state()]
-            .into_iter()
-            .enumerate()
+    /// Finalize seeding: reset `steps = 0` and `last_delta = None`, and record `seed_ts`.
+    pub(crate) fn finish_seeding(&self, seed_ts: u64) {
         {
-            for (key, rows) in deltas[side].iter_groups() {
-                let old_rows = input.get_group(key);
-                for (row, weight) in rows.iter() {
-                    let old = old_rows.map_or(0, |rows| rows.weight(row));
-                    let new = old
-                        .checked_add(weight)
-                        .ok_or_else(|| Error::SqlExec("join input weight overflow".into()))?;
-                    projected[side] -= u128::from(old.unsigned_abs());
-                    projected[side] += u128::from(new.unsigned_abs());
-                }
+            let mut st = self.circuit.lock().unwrap();
+            st.steps = 0;
+            st.last_delta = None;
+            let snap = st.circuit.snapshot_output();
+            *self.output_snapshot.write().unwrap() = snap;
+        }
+        let mut prog = self.progress.lock().unwrap();
+        prog.applied_commit_ts = seed_ts;
+        self.progress_cv.notify_all();
+    }
+
+    /// Advance `applied_commit_ts` when the async worker catches up across filtered-out commits.
+    pub(crate) fn advance_applied_commit_ts(&self, commit_ts: u64) {
+        let mut prog = self.progress.lock().unwrap();
+        if commit_ts > prog.applied_commit_ts {
+            prog.applied_commit_ts = commit_ts;
+            self.progress_cv.notify_all();
+        }
+    }
+
+    pub(crate) fn record_async_error(&self, err: String) {
+        let mut prog = self.progress.lock().unwrap();
+        if prog.last_error.is_none() {
+            prog.last_error = Some(err);
+        }
+        self.progress_cv.notify_all();
+    }
+
+    pub(crate) fn mark_dropped_and_close_cdc(&self) {
+        {
+            let mut prog = self.progress.lock().unwrap();
+            prog.dropped = true;
+            self.progress_cv.notify_all();
+        }
+        self.cdc_hub.close();
+    }
+
+    pub(crate) fn attach_async_worker(&self, stop: Arc<AtomicBool>, thread: JoinHandle<()>) {
+        *self.async_worker.lock().unwrap() = Some(AsyncWorkerHandle {
+            stop,
+            thread: Some(thread),
+        });
+    }
+
+    /// Signal the background `AsyncViewWorker` to stop, wake `CdcLog` immediately, and join it.
+    /// Must be called OUTSIDE `ViewRegistry::inner` and `commit_ddl_gate`.
+    pub(crate) fn stop_and_join_async_worker(&self, cdc: &CdcLog) {
+        let handle = self.async_worker.lock().unwrap().take();
+        if let Some(mut h) = handle {
+            h.stop.store(true, Ordering::Release);
+            cdc.notify_waiters();
+            if let Some(t) = h.thread.take() {
+                let _ = t.join();
             }
         }
-        Ok(projected)
     }
 
-    fn checked_delta(&self, [left, right]: &[JoinInput; 2]) -> Result<ZSet<JoinRow>> {
-        // Check the final products and the delta separately. The three bilinear
-        // terms can exceed i64 and cancel even when both exposed weights fit.
-        let mut wide = BTreeMap::new();
-        for (left, right) in [
-            (left, right),
-            (left, self.op.right_state()),
-            (self.op.left_state(), right),
-        ] {
-            for (key, left_rows) in left.iter_groups() {
-                if let Some(right_rows) = right.get_group(key) {
-                    for (left_row, left_weight) in left_rows.iter() {
-                        for (right_row, right_weight) in right_rows.iter() {
-                            *wide
-                                .entry((key.clone(), left_row.clone(), right_row.clone()))
-                                .or_insert(i256::ZERO) +=
-                                i256::from(left_weight) * i256::from(right_weight);
+    /// Step an `Async` view from its background worker thread (not on the OLTP commit path).
+    pub(crate) fn step_async_batch(
+        &self,
+        table_deltas: &HashMap<TableId, ExecBatch>,
+        commit_ts: u64,
+        txn_id: TxnId,
+    ) -> Result<()> {
+        let retired = {
+            let empty_views = HashMap::new();
+            let mut st = self.circuit.lock().unwrap();
+            let step = st.circuit.prepare_step(table_deltas, &empty_views)?;
+            let (out_delta, retired_circuit) = st.circuit.apply_prepared(step);
+            let added_bound = snapshot_abs_weight_bound(&out_delta);
+            st.max_abs_weight_upper_bound =
+                st.max_abs_weight_upper_bound.saturating_add(added_bound);
+            st.steps += 1;
+            let new_snap = st.circuit.snapshot_output();
+            let old_last = st.last_delta.replace(out_delta.clone());
+            let old_snap = std::mem::replace(&mut *self.output_snapshot.write().unwrap(), new_snap);
+            {
+                let mut prog = self.progress.lock().unwrap();
+                if commit_ts > prog.applied_commit_ts {
+                    prog.applied_commit_ts = commit_ts;
+                }
+                self.progress_cv.notify_all();
+            }
+            let evicted = self.cdc_hub.publish(commit_ts, txn_id, &out_delta);
+            let mut ret = RetiredViewResources::default();
+            ret.push_circuit(retired_circuit);
+            ret.push_snapshot(old_snap);
+            if let Some(prev) = old_last {
+                ret.push_snapshot(prev);
+            }
+            ret.extend_snapshots(evicted);
+            ret
+        };
+        drop(retired);
+        Ok(())
+    }
+
+    // --- Tier-1 Optimistic Group Commit (for non-cascading `OptimisticLinear` views) ---
+
+    fn try_reserve_optimistic(
+        self: &Arc<Self>,
+        table_deltas: &HashMap<TableId, ExecBatch>,
+    ) -> Result<OptimisticReserveOutcome> {
+        let Some(ref eval) = self.linear_eval else {
+            return Ok(OptimisticReserveOutcome::NeedsExactFallback);
+        };
+        // Lock-free evaluation & standalone MemSpineRun construction outside all view locks!
+        let Some(out_eb) = eval.eval_table_deltas(table_deltas)? else {
+            return Ok(OptimisticReserveOutcome::Empty);
+        };
+        let mem_run = match ColumnarSpine::build_standalone_fullrow_mem_run(
+            &self.output_schema,
+            &self.memory,
+            &out_eb,
+        ) {
+            Ok(Some(r)) => r,
+            Ok(None) => return Ok(OptimisticReserveOutcome::Empty),
+            Err(Error::MemoryLimitExceeded { .. }) => {
+                return Ok(OptimisticReserveOutcome::NeedsExactFallback);
+            }
+            Err(e) => return Err(e),
+        };
+        let run_max_abs = mem_run.max_abs_weight();
+        let run_mem_bytes = mem_run.mem_bytes();
+
+        // Check admission under `reservations` -> `circuit`.
+        let mut res = self.reservations.lock().unwrap();
+        let st = self.circuit.lock().unwrap();
+        let spine = st.circuit.output_spine();
+        if !spine.can_accept_optimistic_l0(
+            res.pending_l0_slots,
+            res.pending_mem_bytes,
+            run_mem_bytes,
+        ) {
+            return Ok(OptimisticReserveOutcome::NeedsExactFallback);
+        }
+        let worst_weight = st
+            .max_abs_weight_upper_bound
+            .saturating_add(res.pending_abs_weight)
+            .saturating_add(run_max_abs);
+        if worst_weight > i64::MAX as u128 {
+            return Ok(OptimisticReserveOutcome::NeedsExactFallback);
+        }
+
+        // Pre-allocate and charge the Stage-3 snapshot run buffer so Stage 3 never allocates.
+        let future_run_cap = spine
+            .snapshot()
+            .run_count()
+            .saturating_add(res.pending_l0_slots)
+            .saturating_add(2);
+        let mut next_runs_res = self.memory.reserve("spine_opt_published_runs", None);
+        if next_runs_res
+            .try_grow(future_run_cap.saturating_mul(size_of::<SpineRun>()))
+            .is_err()
+        {
+            return Ok(OptimisticReserveOutcome::NeedsExactFallback);
+        }
+        let next_runs_buf = Vec::with_capacity(future_run_cap);
+        drop(st);
+
+        res.in_flight += 1;
+        res.pending_l0_slots += 1;
+        res.pending_mem_bytes = res.pending_mem_bytes.saturating_add(run_mem_bytes);
+        res.pending_abs_weight = res.pending_abs_weight.saturating_add(run_max_abs);
+
+        Ok(OptimisticReserveOutcome::Reserved(ReservedLinearDelta {
+            view: Arc::clone(self),
+            run: Some(mem_run),
+            run_mem_bytes,
+            run_max_abs,
+            next_runs_buf: Some(next_runs_buf),
+            next_runs_res: Some(next_runs_res),
+            released: false,
+        }))
+    }
+
+    // --- Tier-2 Exact Preparation (for all stateful, cascading, or fallback views) ---
+
+    fn prepare_exact<'a>(
+        &'a self,
+        table_deltas: &HashMap<TableId, ExecBatch>,
+        view_deltas: &HashMap<ViewId, SpineSnapshot>,
+    ) -> Result<PreparedExactViewDelta<'a>> {
+        // Drain any in-flight Tier-1 optimistic commits before inspecting exact state, and hold
+        // `reservations` guard until Stage-3 install (or WAL abort) so no competing writer mutates
+        // `circuit` in between.
+        let mut res = self.reservations.lock().unwrap();
+        while res.in_flight > 0 {
+            res = self.reservations_cv.wait(res).unwrap();
+        }
+        let step = {
+            let st = self.circuit.lock().unwrap();
+            st.circuit.prepare_step(table_deltas, view_deltas)?
+        };
+        Ok(PreparedExactViewDelta {
+            view: self,
+            _reservations: res,
+            step,
+        })
+    }
+}
+
+fn snapshot_abs_weight_bound(snap: &SpineSnapshot) -> u128 {
+    snap.runs().iter().fold(0u128, |acc, r| match r {
+        SpineRun::InMemory(m) => acc.saturating_add(m.max_abs_weight()),
+        SpineRun::OnDisk(d) => {
+            acc.saturating_add(u128::from(d.row_count()).saturating_mul(i64::MAX as u128))
+        }
+    })
+}
+
+enum OptimisticReserveOutcome {
+    Empty,
+    Reserved(ReservedLinearDelta),
+    NeedsExactFallback,
+}
+
+struct ReservedLinearDelta {
+    view: Arc<MaterializedView>,
+    run: Option<Arc<MemSpineRun>>,
+    run_mem_bytes: usize,
+    run_max_abs: u128,
+    next_runs_buf: Option<Vec<SpineRun>>,
+    next_runs_res: Option<MemoryReservation>,
+    released: bool,
+}
+
+impl ReservedLinearDelta {
+    fn release_locked(
+        res: &mut ViewReservationState,
+        mem_bytes: usize,
+        abs_weight: u128,
+        cv: &Condvar,
+    ) {
+        res.in_flight = res.in_flight.saturating_sub(1);
+        res.pending_l0_slots = res.pending_l0_slots.saturating_sub(1);
+        res.pending_mem_bytes = res.pending_mem_bytes.saturating_sub(mem_bytes);
+        res.pending_abs_weight = res.pending_abs_weight.saturating_sub(abs_weight);
+        if res.in_flight == 0 {
+            cv.notify_all();
+        }
+    }
+
+    fn apply(mut self, commit_ts: u64, txn_id: TxnId) -> RetiredViewResources {
+        let mut retired = RetiredViewResources::default();
+        let run = self.run.take().expect("ReservedLinearDelta run present");
+        let next_runs_buf = self
+            .next_runs_buf
+            .take()
+            .expect("ReservedLinearDelta next_runs_buf present");
+        let next_runs_res = self
+            .next_runs_res
+            .take()
+            .expect("ReservedLinearDelta next_runs_res present");
+
+        let delta_snap = SpineSnapshot::from_runs(
+            Arc::clone(&self.view.output_schema),
+            Arc::from([SpineRun::InMemory(Arc::clone(&run))]),
+            Arc::clone(&self.view.memory),
+            self.view.target_batch_size,
+        );
+
+        let mut res = self.view.reservations.lock().unwrap();
+        {
+            let mut st = self.view.circuit.lock().unwrap();
+            let ret_spine = st.circuit.output_spine_mut().apply_optimistic_l0_run(
+                run,
+                next_runs_buf,
+                next_runs_res,
+            );
+            retired.push_spine(ret_spine);
+            st.max_abs_weight_upper_bound = st
+                .max_abs_weight_upper_bound
+                .saturating_add(self.run_max_abs);
+            st.steps += 1;
+            let new_snap = st.circuit.snapshot_output();
+            if let Some(prev) = st.last_delta.replace(delta_snap.clone()) {
+                retired.push_snapshot(prev);
+            }
+            let old_snap =
+                std::mem::replace(&mut *self.view.output_snapshot.write().unwrap(), new_snap);
+            retired.push_snapshot(old_snap);
+            {
+                let mut prog = self.view.progress.lock().unwrap();
+                if commit_ts > prog.applied_commit_ts {
+                    prog.applied_commit_ts = commit_ts;
+                }
+                self.view.progress_cv.notify_all();
+            }
+            let evicted = self.view.cdc_hub.publish(commit_ts, txn_id, &delta_snap);
+            retired.extend_snapshots(evicted);
+        }
+        Self::release_locked(
+            &mut res,
+            self.run_mem_bytes,
+            self.run_max_abs,
+            &self.view.reservations_cv,
+        );
+        self.released = true;
+        retired
+    }
+}
+
+impl Drop for ReservedLinearDelta {
+    fn drop(&mut self) {
+        if !self.released
+            && let Ok(mut res) = self.view.reservations.lock()
+        {
+            Self::release_locked(
+                &mut res,
+                self.run_mem_bytes,
+                self.run_max_abs,
+                &self.view.reservations_cv,
+            );
+            self.released = true;
+        }
+    }
+}
+
+struct PreparedExactViewDelta<'a> {
+    view: &'a MaterializedView,
+    _reservations: MutexGuard<'a, ViewReservationState>,
+    step: PreparedCircuitStep,
+}
+
+impl PreparedExactViewDelta<'_> {
+    #[inline]
+    fn out_delta(&self) -> &SpineSnapshot {
+        self.step.out_delta()
+    }
+
+    fn apply(self, commit_ts: u64, txn_id: TxnId) -> RetiredViewResources {
+        let mut retired = RetiredViewResources::default();
+        let mut st = self.view.circuit.lock().unwrap();
+        let (out_delta, retired_circuit) = st.circuit.apply_prepared(self.step);
+        retired.push_circuit(retired_circuit);
+        let added_bound = snapshot_abs_weight_bound(&out_delta);
+        st.max_abs_weight_upper_bound = st.max_abs_weight_upper_bound.saturating_add(added_bound);
+        st.steps += 1;
+        let new_snap = st.circuit.snapshot_output();
+        if let Some(prev) = st.last_delta.replace(out_delta.clone()) {
+            retired.push_snapshot(prev);
+        }
+        let old_snap =
+            std::mem::replace(&mut *self.view.output_snapshot.write().unwrap(), new_snap);
+        retired.push_snapshot(old_snap);
+        {
+            let mut prog = self.view.progress.lock().unwrap();
+            if commit_ts > prog.applied_commit_ts {
+                prog.applied_commit_ts = commit_ts;
+            }
+            self.view.progress_cv.notify_all();
+        }
+        let evicted = self.view.cdc_hub.publish(commit_ts, txn_id, &out_delta);
+        retired.extend_snapshots(evicted);
+        retired
+    }
+}
+
+// ============================================================================
+// Background AsyncViewWorker
+// ============================================================================
+
+const ASYNC_COALESCE_MAX_BATCHES: usize = 64;
+const ASYNC_COALESCE_MAX_ROWS: usize = 16_384;
+
+/// Spawn a background worker thread `fdb-view-<name>` tailing `reader` and incrementally
+/// maintaining `view` asynchronously.
+pub(crate) fn spawn_async_view_worker(
+    view: Arc<MaterializedView>,
+    cdc: Arc<CdcLog>,
+    reader: CdcReader,
+) -> Result<()> {
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_worker = Arc::clone(&stop);
+    let view_worker = Arc::clone(&view);
+    let thread_name = format!("fdb-view-{}", view.name());
+    let handle = std::thread::Builder::new()
+        .name(thread_name)
+        .spawn(move || {
+            async_view_worker_loop(view_worker, cdc, reader, stop_worker);
+        })?;
+    view.attach_async_worker(stop, handle);
+    Ok(())
+}
+
+fn async_view_worker_loop(
+    view: Arc<MaterializedView>,
+    cdc: Arc<CdcLog>,
+    mut reader: CdcReader,
+    stop: Arc<AtomicBool>,
+) {
+    let mut pending_batch: Option<CdcBatch> = None;
+
+    while !stop.load(Ordering::Acquire) {
+        let first = if let Some(b) = pending_batch.take() {
+            b
+        } else {
+            // Sample `cdc.observed_commit_ts()` BEFORE reading so if `next_batch` returns
+            // `Ok(None)`, we know every commit `<= head_before` has been processed, filtered out,
+            // or committed with empty deltas.
+            let head_before = cdc.observed_commit_ts();
+            match reader.next_batch() {
+                Ok(Some(b)) => b,
+                Ok(None) => {
+                    let caught_up_ts = reader.position().max(head_before);
+                    if caught_up_ts > view.applied_commit_ts() {
+                        view.advance_applied_commit_ts(caught_up_ts);
+                        cdc.update_view_watermark(view.view_id(), caught_up_ts);
+                    }
+                    reader.advance_past_empty(caught_up_ts);
+                    if cdc.is_closed() || stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    // Block until a newer commit (data or empty) completes Stage 3, timeout
+                    // expires, or stop is signaled.
+                    let target = caught_up_ts.max(view.applied_commit_ts()).saturating_add(1);
+                    let _ = cdc.wait_for_observed_commit_ts_or_stop(
+                        target,
+                        Some(Duration::from_millis(50)),
+                        &stop,
+                    );
+                    continue;
+                }
+                Err(err) => {
+                    view.record_async_error(err.to_string());
+                    break;
+                }
+            }
+        };
+
+        // Coalesce bursts up to 64 batches / 16K rows when no view CDC subscriber needs per-commit
+        // granularity, while never mixing different `schema_version`s for the same table.
+        let can_coalesce = view.cdc_hub.subscriber_count() == 0;
+        let mut last_commit_ts = first.commit_ts;
+        let mut last_txn_id = first.txn_id;
+        let mut batch_count = 1usize;
+        let mut total_rows = count_cdc_batch_rows(&first);
+        let mut per_table: HashMap<TableId, (u32, Vec<ExecBatch>)> = HashMap::new();
+        absorb_cdc_batch(&first, &mut per_table);
+
+        if can_coalesce {
+            while batch_count < ASYNC_COALESCE_MAX_BATCHES
+                && total_rows < ASYNC_COALESCE_MAX_ROWS
+                && !stop.load(Ordering::Acquire)
+            {
+                match reader.next_batch() {
+                    Ok(Some(next_b)) => {
+                        if !can_merge_schema_versions(&next_b, &per_table) {
+                            pending_batch = Some(next_b);
+                            break;
                         }
+                        last_commit_ts = next_b.commit_ts;
+                        last_txn_id = next_b.txn_id;
+                        batch_count += 1;
+                        total_rows += count_cdc_batch_rows(&next_b);
+                        absorb_cdc_batch(&next_b, &mut per_table);
+                    }
+                    Ok(None) => break,
+                    Err(err) => {
+                        view.record_async_error(err.to_string());
+                        return;
                     }
                 }
             }
         }
-        let mut delta = ZSet::new();
-        for (row, weight) in wide {
-            let weight = weight
-                .to_i128()
-                .and_then(|w| i64::try_from(w).ok())
-                .ok_or_else(|| Error::SqlExec("join output delta weight overflow".into()))?;
-            self.materialized
-                .weight(&row)
-                .checked_add(weight)
-                .ok_or_else(|| Error::SqlExec("join output weight overflow".into()))?;
-            delta.insert(row, weight);
-        }
-        Ok(delta)
-    }
 
-    fn apply(&mut self, [left, right]: &[JoinInput; 2], checked: Option<ZSet<JoinRow>>) {
-        let delta = if let Some(checked) = checked {
-            self.op.apply_inputs(left, right);
-            checked
-        } else {
-            self.op.step(left, right)
+        if per_table.is_empty() {
+            // Only DDL events in this commit(s); advance watermark cleanly.
+            view.advance_applied_commit_ts(last_commit_ts);
+            cdc.update_view_watermark(view.view_id(), last_commit_ts);
+            continue;
+        }
+
+        let table_deltas = match concat_per_table_deltas(per_table) {
+            Ok(td) => td,
+            Err(err) => {
+                view.record_async_error(err.to_string());
+                break;
+            }
         };
-        self.materialized.add_assign(&delta);
-        self.last_delta = delta;
-        self.steps += 1;
-    }
-}
 
-struct PreparedJoinViewDelta<'a> {
-    view: &'a JoinView,
-    reservations: MutexGuard<'a, JoinReservations>,
-    deltas: [JoinInput; 2],
-    projected_weights: [u128; 2],
-    checked: Option<ZSet<JoinRow>>,
-}
-
-impl PreparedJoinViewDelta<'_> {
-    fn apply(mut self) {
-        self.view
-            .inner
-            .write()
-            .unwrap()
-            .apply(&self.deltas, self.checked);
-        self.reservations.current = self.projected_weights;
-    }
-}
-
-struct ReservedJoinDelta {
-    view: Arc<JoinView>,
-    deltas: [JoinInput; 2],
-    weights: [u128; 2],
-}
-
-impl ReservedJoinDelta {
-    fn apply(self) {
-        let mut reservations = self.view.reservations.lock().unwrap();
-        let mut state = self.view.inner.write().unwrap();
-        let projected = state
-            .projected_weights(&self.deltas, reservations.current)
-            .expect("reserved join mass bounds input weights");
-        state.apply(&self.deltas, None);
-        reservations.current = projected;
-    }
-}
-
-impl Drop for ReservedJoinDelta {
-    fn drop(&mut self) {
-        let mut reservations = self
-            .view
-            .reservations
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for (pending, weight) in reservations.pending.iter_mut().zip(self.weights) {
-            *pending -= weight;
+        if let Err(err) = view.step_async_batch(&table_deltas, last_commit_ts, last_txn_id) {
+            view.record_async_error(err.to_string());
+            break;
         }
-        reservations.in_flight -= 1;
-        if reservations.in_flight == 0 {
-            self.view.reservations_cv.notify_all();
-        }
+        cdc.update_view_watermark(view.view_id(), last_commit_ts);
     }
 }
 
-impl JoinView {
-    pub fn new(
-        name: impl Into<String>,
-        left_table_id: TableId,
-        left_key_col: usize,
-        right_table_id: TableId,
-        right_key_col: usize,
-    ) -> Self {
-        Self {
-            name: name.into(),
-            left_table_id,
-            left_key_col,
-            right_table_id,
-            right_key_col,
-            source_projections: None,
-            sql_column_names: None,
-            map_key: None,
-            registration_id: NEXT_VIEW_ID.fetch_add(1, Ordering::Relaxed),
-            reservations: Mutex::default(),
-            reservations_cv: Condvar::new(),
-            inner: RwLock::new(JoinViewState {
-                op: IncrementalJoin::new(),
-                materialized: ZSet::new(),
-                last_delta: ZSet::new(),
-                steps: 0,
-            }),
-        }
-    }
-
-    pub fn apply_deltas(
-        &self,
-        left_batch: Option<&ArrowZSetBatch>,
-        right_batch: Option<&ArrowZSetBatch>,
-    ) -> Result<()> {
-        self.apply_batches(left_batch, right_batch)
-    }
-
-    pub(crate) fn apply_batches<'a>(
-        &self,
-        left: impl IntoIterator<Item = &'a ArrowZSetBatch>,
-        right: impl IntoIterator<Item = &'a ArrowZSetBatch>,
-    ) -> Result<()> {
-        let deltas = self.prepare_deltas(left, right)?;
-        if let Some(prepared) = self.prepare_exact(deltas)? {
-            prepared.apply();
-        }
-        Ok(())
-    }
-
-    fn prepare_deltas<'a>(
-        &self,
-        left: impl IntoIterator<Item = &'a ArrowZSetBatch>,
-        right: impl IntoIterator<Item = &'a ArrowZSetBatch>,
-    ) -> Result<[JoinInput; 2]> {
-        Ok([
-            self.prepare_input(left, 0, self.left_key_col)?,
-            self.prepare_input(right, 1, self.right_key_col)?,
-        ])
-    }
-
-    fn prepare_input<'a>(
-        &self,
-        batches: impl IntoIterator<Item = &'a ArrowZSetBatch>,
-        side: usize,
-        key_col: usize,
-    ) -> Result<JoinInput> {
-        let mut rows = BTreeMap::new();
-        for batch in batches.into_iter().filter(|batch| !batch.is_empty()) {
-            let projected;
-            let batch = if let Some(projections) = &self.source_projections
-                && let columns = &projections[side]
-                && columns.len() != batch.batch.num_columns()
-            {
-                projected = batch.project(columns)?;
-                &projected
-            } else {
-                batch
-            };
-            let map_key = self.map_key.unwrap_or(|key| Ok(Some(key)));
-            batch.collect_indexed_weights(key_col, map_key, &mut rows)?;
-        }
-        ArrowZSetBatch::index_weights(rows)
-    }
-
-    fn delta_weights(deltas: &[JoinInput; 2]) -> [u128; 2] {
-        std::array::from_fn(|side| {
-            deltas[side]
-                .iter_groups()
-                .flat_map(|(_, group)| group.iter())
-                .map(|(_, weight)| u128::from(weight.unsigned_abs()))
-                .sum()
+fn count_cdc_batch_rows(batch: &CdcBatch) -> usize {
+    batch
+        .entries
+        .iter()
+        .map(|e| match e {
+            CdcEntry::ZSetDelta { delta, .. } => delta.num_rows(),
+            CdcEntry::Ddl(_) | CdcEntry::ViewZSetDelta { .. } => 0,
         })
-    }
+        .sum()
+}
 
-    fn weights_fit(current: [u128; 2], pending: [u128; 2], weights: [u128; 2]) -> bool {
-        let [left, right] =
-            std::array::from_fn(|side| current[side] + pending[side] + weights[side]);
-        let max = i64::MAX as u128;
-        // The product bounds the sum of absolute contributions from all three
-        // bilinear terms, for any order in which the current reservations apply.
-        left <= max && right <= max && left * right <= max
-    }
-
-    fn try_reserve(self: &Arc<Self>, deltas: [JoinInput; 2]) -> Option<ReservedJoinDelta> {
-        let weights = Self::delta_weights(&deltas);
-        let mut reservations = self.reservations.lock().unwrap();
-        if !Self::weights_fit(reservations.current, reservations.pending, weights) {
-            return None;
+fn can_merge_schema_versions(
+    batch: &CdcBatch,
+    existing: &HashMap<TableId, (u32, Vec<ExecBatch>)>,
+) -> bool {
+    for e in &batch.entries {
+        if let CdcEntry::ZSetDelta {
+            table_id,
+            schema_version,
+            ..
+        } = e
+            && let Some((prev_ver, _)) = existing.get(table_id)
+            && prev_ver != schema_version
+        {
+            return false;
         }
-        reservations.in_flight += 1;
-        for (pending, weight) in reservations.pending.iter_mut().zip(weights) {
-            *pending += weight;
+    }
+    true
+}
+
+fn absorb_cdc_batch(batch: &CdcBatch, dst: &mut HashMap<TableId, (u32, Vec<ExecBatch>)>) {
+    for e in &batch.entries {
+        if let CdcEntry::ZSetDelta {
+            table_id,
+            schema_version,
+            delta,
+        } = e
+            && !delta.is_empty()
+        {
+            dst.entry(*table_id)
+                .or_insert_with(|| (*schema_version, Vec::new()))
+                .1
+                .push(delta.clone());
         }
-        Some(ReservedJoinDelta {
-            view: Arc::clone(self),
-            deltas,
-            weights,
-        })
-    }
-
-    fn prepare_exact(&self, deltas: [JoinInput; 2]) -> Result<Option<PreparedJoinViewDelta<'_>>> {
-        if deltas.iter().all(IndexedZSet::is_empty) {
-            return Ok(None);
-        }
-        let mut reservations = self.reservations.lock().unwrap();
-        while reservations.in_flight > 0 {
-            reservations = self.reservations_cv.wait(reservations).unwrap();
-        }
-        let state = self.inner.read().unwrap();
-        let projected_weights = state.projected_weights(&deltas, reservations.current)?;
-        let checked =
-            if Self::weights_fit(reservations.current, [0; 2], Self::delta_weights(&deltas)) {
-                None
-            } else {
-                Some(state.checked_delta(&deltas)?)
-            };
-        Ok(Some(PreparedJoinViewDelta {
-            view: self,
-            reservations,
-            deltas,
-            projected_weights,
-            checked,
-        }))
-    }
-
-    pub fn snapshot(&self) -> ZSet<(OrdValue, RowTuple, RowTuple)> {
-        self.inner.read().unwrap().materialized.clone()
-    }
-
-    pub fn last_delta(&self) -> ZSet<(OrdValue, RowTuple, RowTuple)> {
-        self.inner.read().unwrap().last_delta.clone()
-    }
-
-    pub fn steps(&self) -> u64 {
-        self.inner.read().unwrap().steps
     }
 }
 
-/// Registry owned by `Database` that dispatches committed transaction `ArrowZSetBatch` deltas
-/// to all registered DBSP materialized views in commit order.
-#[derive(Default)]
-pub struct ViewRegistry {
-    inner: RwLock<ViewRegistryInner>,
+fn concat_per_table_deltas(
+    per_table: HashMap<TableId, (u32, Vec<ExecBatch>)>,
+) -> Result<HashMap<TableId, ExecBatch>> {
+    let mut out = HashMap::with_capacity(per_table.len());
+    for (tid, (_, mut batches)) in per_table {
+        if batches.is_empty() {
+            continue;
+        }
+        if batches.len() == 1 {
+            out.insert(tid, batches.pop().unwrap());
+            continue;
+        }
+        let schema = batches[0].schema();
+        let mut rbs = Vec::with_capacity(batches.len());
+        let mut weights = Vec::new();
+        for b in batches {
+            let n = b.num_rows();
+            if let Some(ws) = b.weights_slice() {
+                weights.extend_from_slice(ws);
+            } else {
+                weights.resize(weights.len() + n, 1);
+            }
+            rbs.push(b.batch);
+        }
+        let rb = if schema.fields().is_empty() {
+            zero_col_record_batch(schema, weights.len())?
+        } else {
+            let c = arrow_select::concat::concat_batches(&schema, &rbs)?;
+            compact_owned_byte_view_record_batch(c)?
+        };
+        out.insert(tid, ExecBatch::with_weights(rb, Int64Array::from(weights))?);
+    }
+    Ok(out)
+}
+
+// ============================================================================
+// Topological ViewRegistry & Group Commit Coordinator
+// ============================================================================
+
+/// Pre-reserved Tier-1 optimistic view updates held across WAL group-commit `fdatasync` and
+/// installed infallibly at Stage 3.
+pub(crate) struct PreparedGroupCommitViews {
+    reserved: Vec<ReservedLinearDelta>,
+}
+
+impl PreparedGroupCommitViews {
+    pub(crate) fn apply(self, commit_ts: u64, txn_id: TxnId) -> RetiredViewResources {
+        let mut retired = RetiredViewResources::default();
+        for r in self.reserved {
+            retired.merge(r.apply(commit_ts, txn_id));
+        }
+        retired
+    }
 }
 
 #[derive(Default)]
 struct ViewRegistryInner {
-    distinct_views: Vec<Arc<DistinctView>>,
-    group_by_views: Vec<Arc<GroupByView>>,
-    join_views: Vec<Arc<JoinView>>,
-    sql_column_names: HashMap<String, Vec<String>>,
+    views: HashMap<String, Arc<MaterializedView>>,
+    views_by_id: HashMap<ViewId, Arc<MaterializedView>>,
+    /// Topological ordering of all registered views (upstream views before downstream views).
+    topo_order: Vec<ViewId>,
 }
 
-enum DeferredViewDelta {
-    Distinct(Arc<DistinctView>, BTreeMap<RowTuple, i128>),
-    GroupBy(ReservedGroupByDelta),
-    Join(ReservedJoinDelta),
-}
-
-impl DeferredViewDelta {
-    fn apply(self) {
-        match self {
-            Self::Distinct(view, delta) => view.apply_prepared(delta),
-            Self::GroupBy(delta) => delta.apply(),
-            Self::Join(delta) => delta.apply(),
+impl ViewRegistryInner {
+    fn rebuild_topo_order(&mut self) {
+        let mut in_deg: HashMap<ViewId, usize> = HashMap::with_capacity(self.views_by_id.len());
+        let mut dependents: HashMap<ViewId, Vec<ViewId>> = HashMap::new();
+        for (&vid, v) in &self.views_by_id {
+            in_deg.entry(vid).or_insert(0);
+            for &dep in v.source_view_ids() {
+                if self.views_by_id.contains_key(&dep) {
+                    *in_deg.entry(vid).or_insert(0) += 1;
+                    dependents.entry(dep).or_default().push(vid);
+                }
+            }
         }
+        let mut ready: Vec<ViewId> = in_deg
+            .iter()
+            .filter_map(|(&vid, &deg)| (deg == 0).then_some(vid))
+            .collect();
+        ready.sort_unstable();
+        let mut queue = VecDeque::from(ready);
+        let mut order = Vec::with_capacity(self.views_by_id.len());
+        while let Some(u) = queue.pop_front() {
+            order.push(u);
+            if let Some(mut nexts) = dependents.remove(&u) {
+                nexts.sort_unstable();
+                for v in nexts {
+                    let deg = in_deg.get_mut(&v).unwrap();
+                    *deg -= 1;
+                    if *deg == 0 {
+                        queue.push_back(v);
+                    }
+                }
+            }
+        }
+        self.topo_order = order;
+    }
+
+    fn has_sync_dependents(&self, view_id: ViewId) -> bool {
+        self.views_by_id.values().any(|v| {
+            v.refresh_mode() == ViewRefreshMode::Sync && v.source_view_ids().contains(&view_id)
+        })
     }
 }
 
-/// Validated, lock-free view deltas carried across WAL group commit `fdatasync` and applied
-/// in strict `commit_ts` order during Stage 3 publication.
+/// Thread-safe registry of live spine-backed materialized views maintained by a [`crate::Database`].
 #[derive(Default)]
-pub(crate) struct PreparedGroupCommitViews {
-    deltas: Vec<DeferredViewDelta>,
-}
-
-impl PreparedGroupCommitViews {
-    pub(crate) fn apply(self) {
-        for delta in self.deltas {
-            delta.apply();
-        }
-    }
-}
-
-enum PreparedViewDelta<'a> {
-    Distinct(Arc<DistinctView>, BTreeMap<RowTuple, i128>),
-    GroupBy(PreparedGroupByViewDelta<'a>),
-    Join(PreparedJoinViewDelta<'a>),
-}
-
-impl PreparedViewDelta<'_> {
-    fn apply(self) {
-        match self {
-            Self::Distinct(view, delta) => view.apply_prepared(delta),
-            Self::GroupBy(delta) => delta.apply(),
-            Self::Join(delta) => delta.apply(),
-        }
-    }
-}
-
-/// Handle to any registered DBSP materialized view.
-#[derive(Clone)]
-pub enum RegisteredView {
-    Distinct(Arc<DistinctView>),
-    GroupBy(Arc<GroupByView>),
-    Join(Arc<JoinView>),
-}
-
-impl RegisteredView {
-    pub fn name(&self) -> &str {
-        match self {
-            RegisteredView::Distinct(v) => &v.name,
-            RegisteredView::GroupBy(v) => &v.name,
-            RegisteredView::Join(v) => &v.name,
-        }
-    }
-
-    pub(crate) fn registration_id(&self) -> u64 {
-        match self {
-            Self::Distinct(v) => v.registration_id,
-            Self::GroupBy(v) => v.registration_id,
-            Self::Join(v) => v.registration_id,
-        }
-    }
-
-    pub(crate) fn sql_column_names(&self) -> Option<&[String]> {
-        match self {
-            Self::Distinct(v) => v.sql_column_names.as_deref(),
-            Self::GroupBy(v) => v.sql_column_names.as_deref(),
-            Self::Join(v) => v.sql_column_names.as_deref(),
-        }
-    }
+pub struct ViewRegistry {
+    inner: RwLock<ViewRegistryInner>,
 }
 
 impl ViewRegistry {
@@ -828,361 +1387,237 @@ impl ViewRegistry {
         Self::default()
     }
 
-    pub fn register_distinct(&self, view: Arc<DistinctView>) {
-        self.inner.write().unwrap().distinct_views.push(view);
+    pub fn register(&self, view: Arc<MaterializedView>) -> Result<()> {
+        let mut guard = self.inner.write().unwrap();
+        if guard.views.contains_key(view.name()) {
+            return Err(Error::InvalidSchema(format!(
+                "materialized view '{}' already exists",
+                view.name()
+            )));
+        }
+        guard
+            .views
+            .insert(view.name().to_string(), Arc::clone(&view));
+        guard.views_by_id.insert(view.view_id(), view);
+        guard.rebuild_topo_order();
+        Ok(())
     }
 
-    pub fn register_group_by(&self, view: Arc<GroupByView>) {
-        self.inner.write().unwrap().group_by_views.push(view);
+    pub fn get_view(&self, name: &str) -> Option<Arc<MaterializedView>> {
+        self.inner.read().unwrap().views.get(name).cloned()
     }
 
-    pub fn register_join(&self, view: Arc<JoinView>) {
-        self.inner.write().unwrap().join_views.push(view);
-    }
-
-    pub fn get_view(&self, name: &str) -> Option<RegisteredView> {
-        let guard = self.inner.read().unwrap();
-        if let Some(v) = guard.distinct_views.iter().find(|v| v.name == name) {
-            return Some(RegisteredView::Distinct(Arc::clone(v)));
-        }
-        if let Some(v) = guard.group_by_views.iter().find(|v| v.name == name) {
-            return Some(RegisteredView::GroupBy(Arc::clone(v)));
-        }
-        if let Some(v) = guard.join_views.iter().find(|v| v.name == name) {
-            return Some(RegisteredView::Join(Arc::clone(v)));
-        }
-        None
+    pub fn get_view_by_id(&self, id: ViewId) -> Option<Arc<MaterializedView>> {
+        self.inner.read().unwrap().views_by_id.get(&id).cloned()
     }
 
     pub fn list_views(&self) -> Vec<String> {
-        let guard = self.inner.read().unwrap();
-        let mut names: Vec<String> = guard
-            .distinct_views
-            .iter()
-            .map(|v| v.name.clone())
-            .chain(guard.group_by_views.iter().map(|v| v.name.clone()))
-            .chain(guard.join_views.iter().map(|v| v.name.clone()))
-            .collect();
-        names.sort();
+        let mut names: Vec<String> = self.inner.read().unwrap().views.keys().cloned().collect();
+        names.sort_unstable();
         names
     }
 
-    pub fn drop_view(&self, name: &str) -> bool {
+    /// Remove a view by name if no other view depends on it.
+    ///
+    /// Returns `Ok(None)` if not found, `Err(Error::SqlExec)` if dependent views exist, or
+    /// `Ok(Some(view))` so the caller can stop any async worker & clean up CDC outside locks.
+    pub fn drop_view(&self, name: &str) -> Result<Option<Arc<MaterializedView>>> {
         let mut guard = self.inner.write().unwrap();
-        let before =
-            guard.distinct_views.len() + guard.group_by_views.len() + guard.join_views.len();
-        guard.distinct_views.retain(|v| v.name != name);
-        guard.group_by_views.retain(|v| v.name != name);
-        guard.join_views.retain(|v| v.name != name);
-        guard.sql_column_names.remove(name);
-        let after =
-            guard.distinct_views.len() + guard.group_by_views.len() + guard.join_views.len();
-        after < before
-    }
-
-    pub fn set_sql_column_names(&self, name: impl Into<String>, cols: Vec<String>) {
-        self.inner
-            .write()
-            .unwrap()
-            .sql_column_names
-            .insert(name.into(), cols);
-    }
-
-    pub fn sql_column_names(&self, name: &str) -> Option<Vec<String>> {
-        self.inner
-            .read()
-            .unwrap()
-            .sql_column_names
-            .get(name)
-            .cloned()
+        let Some(target) = guard.views.get(name) else {
+            return Ok(None);
+        };
+        let target_id = target.view_id();
+        let mut dependents: Vec<String> = guard
+            .views_by_id
+            .values()
+            .filter(|v| v.view_id() != target_id && v.source_view_ids().contains(&target_id))
+            .map(|v| v.name().to_string())
+            .collect();
+        if !dependents.is_empty() {
+            dependents.sort_unstable();
+            return Err(Error::SqlExec(format!(
+                "cannot drop materialized view '{name}': referenced by dependent view(s): {}",
+                dependents.join(", ")
+            )));
+        }
+        let removed = guard.views.remove(name).unwrap();
+        guard.views_by_id.remove(&target_id);
+        guard.rebuild_topo_order();
+        Ok(Some(removed))
     }
 
     pub fn has_views_for_table(&self, table_id: TableId) -> bool {
-        let guard = self.inner.read().unwrap();
-        guard.distinct_views.iter().any(|v| v.table_id == table_id)
-            || guard.group_by_views.iter().any(|v| v.table_id == table_id)
-            || guard
-                .join_views
-                .iter()
-                .any(|v| v.left_table_id == table_id || v.right_table_id == table_id)
+        self.inner
+            .read()
+            .unwrap()
+            .views_by_id
+            .values()
+            .any(|v| v.source_table_ids().contains(&table_id))
     }
 
-    /// Whether *any* view is registered, regardless of source table.
-    ///
-    /// Used to initialise `Database::delta_recording_armed`: a transaction may only skip
-    /// buffering its logical deltas when nothing at all could consume them.
-    pub(crate) fn has_any_views(&self) -> bool {
-        let guard = self.inner.read().unwrap();
-        !guard.distinct_views.is_empty()
-            || !guard.group_by_views.is_empty()
-            || !guard.join_views.is_empty()
-    }
-
-    pub(crate) fn has_views_for_any(&self, tables: impl IntoIterator<Item = TableId>) -> bool {
-        let guard = self.inner.read().unwrap();
-        if guard.distinct_views.is_empty()
-            && guard.group_by_views.is_empty()
-            && guard.join_views.is_empty()
-        {
+    pub fn has_views_for_any<'a>(&self, table_ids: impl IntoIterator<Item = &'a TableId>) -> bool {
+        let tables: Vec<TableId> = table_ids.into_iter().copied().collect();
+        if tables.is_empty() {
             return false;
         }
-        for table_id in tables {
-            if guard.distinct_views.iter().any(|v| v.table_id == table_id)
-                || guard.group_by_views.iter().any(|v| v.table_id == table_id)
-                || guard
-                    .join_views
-                    .iter()
-                    .any(|v| v.left_table_id == table_id || v.right_table_id == table_id)
-            {
-                return true;
-            }
-        }
-        false
+        self.inner
+            .read()
+            .unwrap()
+            .views_by_id
+            .values()
+            .any(|v| v.source_table_ids().iter().any(|t| tables.contains(t)))
     }
 
-    /// Validate and reserve all view deltas without holding view locks across WAL `fdatasync`.
-    ///
-    /// Returns:
-    /// - `Ok(Some(prepared))` when all subscribed views passed validation and (for `GroupByView`)
-    ///   have safe `i64` headroom for concurrent group commit.
-    /// - `Ok(None)` when at least one `GroupByView` is near `i64::MIN`/`i64::MAX` and requires
-    ///   the serialized exact-validation fallback (`commit_deltas`).
-    pub(crate) fn prepare_for_group_commit(
+    pub fn has_sync_views_for_any<'a>(
         &self,
-        deltas: &HashMap<TableId, ArrowZSetBatch>,
-    ) -> Result<Option<PreparedGroupCommitViews>> {
-        if deltas.is_empty() {
-            return Ok(Some(PreparedGroupCommitViews::default()));
+        table_ids: impl IntoIterator<Item = &'a TableId>,
+    ) -> bool {
+        let tables: Vec<TableId> = table_ids.into_iter().copied().collect();
+        if tables.is_empty() {
+            return false;
         }
-
-        // Snapshot subscribed Arc handles briefly under `inner.read()` so no registry lock is
-        // held during delta conversion or headroom reservation.
-        let (distinct_views, mut group_by_views, mut join_views) = {
-            let guard = self.inner.read().unwrap();
-            let distinct: Vec<Arc<DistinctView>> = guard
-                .distinct_views
-                .iter()
-                .filter(|v| deltas.contains_key(&v.table_id))
-                .cloned()
-                .collect();
-            let group_by: Vec<Arc<GroupByView>> = guard
-                .group_by_views
-                .iter()
-                .filter(|v| deltas.contains_key(&v.table_id))
-                .cloned()
-                .collect();
-            let joins: Vec<Arc<JoinView>> = guard
-                .join_views
-                .iter()
-                .filter(|v| {
-                    deltas.contains_key(&v.left_table_id) || deltas.contains_key(&v.right_table_id)
-                })
-                .cloned()
-                .collect();
-            (distinct, group_by, joins)
-        };
-
-        if distinct_views.is_empty() && group_by_views.is_empty() && join_views.is_empty() {
-            return Ok(Some(PreparedGroupCommitViews::default()));
-        }
-
-        let mut prepared =
-            Vec::with_capacity(distinct_views.len() + group_by_views.len() + join_views.len());
-
-        for view in distinct_views {
-            if let Some(batch) = deltas.get(&view.table_id) {
-                prepared.push(DeferredViewDelta::Distinct(
-                    Arc::clone(&view),
-                    view.prepare_delta(batch)?,
-                ));
-            }
-        }
-
-        // Acquire optimistic reservations in canonical `Arc::as_ptr` order and deduplicate shared
-        // native handles, matching `commit_deltas`.
-        group_by_views.sort_unstable_by_key(Arc::as_ptr);
-        group_by_views.dedup_by_key(|v| Arc::as_ptr(v));
-        for view in group_by_views {
-            if let Some(batch) = deltas.get(&view.table_id) {
-                match view.try_reserve_for_group_commit(std::slice::from_ref(batch))? {
-                    GroupByReserveOutcome::Empty => {}
-                    GroupByReserveOutcome::Reserved(reserved) => {
-                        prepared.push(DeferredViewDelta::GroupBy(reserved));
-                    }
-                    GroupByReserveOutcome::NeedsExactFallback => {
-                        // Dropping `prepared` automatically releases any earlier reservations.
-                        return Ok(None);
-                    }
-                }
-            }
-        }
-
-        join_views.sort_unstable_by_key(Arc::as_ptr);
-        join_views.dedup_by_key(|view| Arc::as_ptr(view));
-        for view in join_views {
-            let left = deltas.get(&view.left_table_id);
-            let right = deltas.get(&view.right_table_id);
-            if left.is_some() || right.is_some() {
-                let inputs = view.prepare_deltas(left, right)?;
-                if inputs.iter().all(IndexedZSet::is_empty) {
-                    continue;
-                }
-                let Some(reserved) = view.try_reserve(inputs) else {
-                    return Ok(None);
-                };
-                prepared.push(DeferredViewDelta::Join(reserved));
-            }
-        }
-
-        Ok(Some(PreparedGroupCommitViews { deltas: prepared }))
-    }
-
-    /// Dispatch a committed transaction's per-table deltas to all subscribed views.
-    pub fn dispatch_commit_deltas(&self, deltas: &HashMap<TableId, ArrowZSetBatch>) -> Result<()> {
-        self.commit_deltas(deltas, || Ok(()))
-    }
-
-    /// Validate view work before committing, then publish the prepared changes on success.
-    pub(crate) fn commit_deltas<T>(
-        &self,
-        deltas: &HashMap<TableId, ArrowZSetBatch>,
-        commit: impl FnOnce() -> Result<T>,
-    ) -> Result<T> {
-        self.commit_deltas_with_publish(deltas, |apply_views| {
-            let result = commit()?;
-            apply_views();
-            Ok(result)
+        self.inner.read().unwrap().views_by_id.values().any(|v| {
+            v.refresh_mode() == ViewRefreshMode::Sync
+                && v.source_table_ids().iter().any(|t| tables.contains(t))
         })
     }
 
-    /// Validate view work before committing and hand the infallible apply closure to `commit`
-    /// so Stage 3 publication can apply views while holding the publish sequencer lock.
-    /// The registry read guard keeps subscriptions stable. Exact group-by preparation drains
-    /// optimistic reservations first, so an earlier publish slot cannot need a reservation
-    /// lock held by this batch. The state lock itself is only taken during prepare and apply.
-    pub(crate) fn commit_deltas_with_publish<T>(
+    pub fn has_any_views(&self) -> bool {
+        !self.inner.read().unwrap().views.is_empty()
+    }
+
+    /// Stop and join all background `AsyncViewWorker` threads and close all view CDC hubs
+    /// (called from `Database::drop`).
+    pub(crate) fn stop_all_async_workers(&self, cdc: &CdcLog) {
+        let all_views: Vec<Arc<MaterializedView>> = self
+            .inner
+            .read()
+            .unwrap()
+            .views_by_id
+            .values()
+            .cloned()
+            .collect();
+        for v in &all_views {
+            v.mark_dropped_and_close_cdc();
+        }
+        for v in &all_views {
+            v.stop_and_join_async_worker(cdc);
+        }
+    }
+
+    /// Attempt Tier-1 lock-free optimistic group-commit preparation for all affected `Sync` views.
+    ///
+    /// Returns `Ok(Some(prepared))` when every affected `Sync` view is a non-cascading
+    /// `OptimisticLinear` view with admitted L0 headroom, or `Ok(None)` to fall back cleanly to
+    /// Tier-2 [`Self::commit_deltas_with_publish`].
+    pub(crate) fn prepare_for_group_commit(
         &self,
-        deltas: &HashMap<TableId, ArrowZSetBatch>,
-        commit: impl FnOnce(Box<dyn FnOnce() + '_>) -> Result<T>,
-    ) -> Result<T> {
+        deltas: &HashMap<TableId, ExecBatch>,
+    ) -> Result<Option<PreparedGroupCommitViews>> {
         if deltas.is_empty() {
-            return commit(Box::new(|| {}));
+            return Ok(Some(PreparedGroupCommitViews {
+                reserved: Vec::new(),
+            }));
         }
-        let guard = self.inner.read().unwrap();
-        let mut prepared = Vec::new();
-        for view in &guard.distinct_views {
-            if let Some(batch) = deltas.get(&view.table_id) {
-                prepared.push(PreparedViewDelta::Distinct(
-                    Arc::clone(view),
-                    view.prepare_delta(batch)?,
-                ));
+        let affected: Vec<Arc<MaterializedView>> = {
+            let guard = self.inner.read().unwrap();
+            let mut list = Vec::new();
+            for &vid in &guard.topo_order {
+                let view = &guard.views_by_id[&vid];
+                if view.refresh_mode() != ViewRefreshMode::Sync {
+                    continue;
+                }
+                let direct_hit = view
+                    .source_table_ids()
+                    .iter()
+                    .any(|tid| deltas.contains_key(tid));
+                if !direct_hit {
+                    continue;
+                }
+                if view.commit_mode() != CircuitCommitMode::OptimisticLinear
+                    || guard.has_sync_dependents(vid)
+                {
+                    return Ok(None);
+                }
+                list.push(Arc::clone(view));
             }
+            list
+        };
+        if affected.is_empty() {
+            return Ok(Some(PreparedGroupCommitViews {
+                reserved: Vec::new(),
+            }));
         }
-        let mut groups = guard
-            .group_by_views
-            .iter()
-            .filter_map(|view| {
-                let batch = deltas.get(&view.table_id)?;
-                Some((view, batch))
-            })
-            .collect::<Vec<_>>();
-        // Registries can share native view handles. Take their write locks in a consistent
-        // order and prepare a shared view only once per commit.
-        groups.sort_unstable_by_key(|(view, _)| Arc::as_ptr(view));
-        groups.dedup_by_key(|(view, _)| Arc::as_ptr(view));
-        for (view, batch) in groups {
-            if let Some(delta) = view.prepare_batches(std::slice::from_ref(batch))? {
-                prepared.push(PreparedViewDelta::GroupBy(delta));
-            }
-        }
-        let mut joins = guard.join_views.iter().collect::<Vec<_>>();
-        joins.sort_unstable_by_key(|view| Arc::as_ptr(view));
-        joins.dedup_by_key(|view| Arc::as_ptr(view));
-        for view in joins {
-            let left = deltas.get(&view.left_table_id);
-            let right = deltas.get(&view.right_table_id);
-            if left.is_some() || right.is_some() {
-                let inputs = view.prepare_deltas(left, right)?;
-                if let Some(delta) = view.prepare_exact(inputs)? {
-                    prepared.push(PreparedViewDelta::Join(delta));
+        // Canonical `ViewId` order avoids any lock-order cycle across concurrent group commits.
+        let mut sorted = affected;
+        sorted.sort_unstable_by_key(|v| v.view_id());
+
+        let mut reserved = Vec::with_capacity(sorted.len());
+        for view in sorted {
+            match view.try_reserve_optimistic(deltas)? {
+                OptimisticReserveOutcome::Empty => {}
+                OptimisticReserveOutcome::Reserved(r) => reserved.push(r),
+                OptimisticReserveOutcome::NeedsExactFallback => {
+                    // Drop all partial reservations cleanly before returning `Ok(None)`.
+                    drop(reserved);
+                    return Ok(None);
                 }
             }
         }
-        commit(Box::new(move || {
-            for delta in prepared {
-                delta.apply();
+        Ok(Some(PreparedGroupCommitViews { reserved }))
+    }
+
+    /// Tier-2 exact topological preparation & Stage-3 infallible publication across all affected
+    /// `Sync` views (including cascading `Sync -> Sync` views).
+    pub(crate) fn commit_deltas_with_publish<T>(
+        &self,
+        deltas: &HashMap<TableId, ExecBatch>,
+        commit: impl FnOnce(Box<dyn FnOnce(u64, TxnId) -> RetiredViewResources + '_>) -> Result<T>,
+    ) -> Result<T> {
+        if deltas.is_empty() {
+            return commit(Box::new(|_, _| RetiredViewResources::default()));
+        }
+        let guard = self.inner.read().unwrap();
+        // Collect views in strict topological order (all views stay alive via `guard`).
+        let ordered_sync_views: Vec<&MaterializedView> = guard
+            .topo_order
+            .iter()
+            .filter_map(|vid| {
+                let v = guard.views_by_id.get(vid)?;
+                (v.refresh_mode() == ViewRefreshMode::Sync).then_some(v.as_ref())
+            })
+            .collect();
+
+        let mut propagated_view_deltas: HashMap<ViewId, SpineSnapshot> = HashMap::new();
+        let mut touched_view_ids: HashSet<ViewId> = HashSet::new();
+        let mut prepared: Vec<PreparedExactViewDelta<'_>> = Vec::new();
+
+        for view in ordered_sync_views {
+            let hit_table = view
+                .source_table_ids()
+                .iter()
+                .any(|tid| deltas.contains_key(tid));
+            let hit_view = view
+                .source_view_ids()
+                .iter()
+                .any(|vid| touched_view_ids.contains(vid));
+            if !hit_table && !hit_view {
+                continue;
             }
+            let prep = view.prepare_exact(deltas, &propagated_view_deltas)?;
+            if !prep.out_delta().is_physically_empty() {
+                touched_view_ids.insert(view.view_id());
+                propagated_view_deltas.insert(view.view_id(), prep.out_delta().clone());
+            }
+            prepared.push(prep);
+        }
+
+        commit(Box::new(move |commit_ts, txn_id| {
+            let mut retired = RetiredViewResources::default();
+            for p in prepared {
+                retired.merge(p.apply(commit_ts, txn_id));
+            }
+            retired
         }))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::types::Value;
-
-    fn ord(value: i64) -> OrdValue {
-        OrdValue(Value::Int64(value))
-    }
-
-    fn join_state() -> JoinViewState {
-        JoinViewState {
-            op: IncrementalJoin::new(),
-            materialized: ZSet::new(),
-            last_delta: ZSet::new(),
-            steps: 0,
-        }
-    }
-
-    fn side(key: i64, value: i64, weight: i64) -> JoinInput {
-        let mut input = IndexedZSet::new();
-        input.insert(ord(key), vec![ord(value)], weight);
-        input
-    }
-
-    /// `checked_delta` only runs when the reservation bound says the bilinear terms
-    /// may leave `i64`, which +-1 Z-set weights from the public write path can never
-    /// do. Drive it directly so both of its adjacent guards are exercised.
-    #[test]
-    fn join_checked_delta_rejects_a_step_weight_outside_i64() {
-        let state = join_state();
-        // i64::MAX * 2 is a representable i128 but not a representable i64 weight.
-        match state.checked_delta(&[side(1, 10, i64::MAX), side(1, 20, 2)]) {
-            Err(Error::SqlExec(message)) => {
-                assert_eq!(message, "join output delta weight overflow");
-            }
-            other => panic!("expected a delta weight overflow, got {other:?}"),
-        }
-        // One less on each side and the same product is publishable.
-        let delta = state
-            .checked_delta(&[side(1, 10, i64::MAX), side(1, 20, 1)])
-            .unwrap();
-        assert_eq!(
-            delta.weight(&(ord(1), vec![ord(10)], vec![ord(20)])),
-            i64::MAX
-        );
-    }
-
-    #[test]
-    fn join_checked_delta_rejects_a_materialized_weight_outside_i64() {
-        let mut state = join_state();
-        let joined = (ord(1), vec![ord(10)], vec![ord(20)]);
-        // The right side already holds the match and the published join weight is
-        // already at the ceiling, so a perfectly representable +1 delta still
-        // pushes the materialized total out of i64.
-        state.op.apply_inputs(&IndexedZSet::new(), &side(1, 20, 1));
-        state.materialized.insert(joined.clone(), i64::MAX);
-        match state.checked_delta(&[side(1, 10, 1), IndexedZSet::new()]) {
-            Err(Error::SqlExec(message)) => assert_eq!(message, "join output weight overflow"),
-            other => panic!("expected a materialized weight overflow, got {other:?}"),
-        }
-
-        // One below the ceiling the same step is accepted, so the guard keys off
-        // the sum and not merely off the presence of a large weight.
-        state.materialized.insert(joined.clone(), -1);
-        let delta = state
-            .checked_delta(&[side(1, 10, 1), IndexedZSet::new()])
-            .unwrap();
-        assert_eq!(delta.weight(&joined), 1);
     }
 }

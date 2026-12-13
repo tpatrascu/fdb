@@ -14,7 +14,7 @@ use crate::exec::pipeline::join::{
     NestedLoopJoinBuildSink, NestedLoopJoinProbeOp, NestedLoopJoinState,
 };
 use crate::exec::pipeline::scan::{
-    ConcatSource, EmptySource, IndexScanSource, PaxMorselSource, ValuesSource, ViewScanSource,
+    ConcatSource, EmptySource, IndexScanSource, PaxMorselSource, SpineScanSource, ValuesSource,
     eval_usize_limit,
 };
 use crate::exec::pipeline::scheduler::{
@@ -789,7 +789,7 @@ impl RuntimeState {
                 width,
                 output_schema,
                 filter,
-            } => BoxedSource::new(ViewScanSource::new(
+            } => BoxedSource::new(SpineScanSource::new(
                 view_name.clone(),
                 *registration_id,
                 *width,
@@ -1238,10 +1238,7 @@ impl SourceDesc {
                 {
                     let _ = write!(out, ", range={range}");
                 }
-                let _ = write!(
-                    out,
-                    ", projection={projection:?}, row_id={include_row_id}"
-                );
+                let _ = write!(out, ", projection={projection:?}, row_id={include_row_id}");
                 if !filters.is_empty() {
                     let fs: Vec<String> = filters.iter().map(ToString::to_string).collect();
                     let _ = write!(out, ", filters=[{}]", fs.join(" AND "));

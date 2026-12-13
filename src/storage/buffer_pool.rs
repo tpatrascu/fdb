@@ -836,11 +836,7 @@ impl BufferPool {
     }
 
     /// Write a multi-page overflow chain for `data`, logging each overflow page to WAL.
-    pub fn write_overflow_chain(
-        &self,
-        table_id: TableId,
-        data: &[u8],
-    ) -> Result<PageId> {
+    pub fn write_overflow_chain(&self, table_id: TableId, data: &[u8]) -> Result<PageId> {
         let cap = overflow_page_capacity(self.page_size());
         let chunks: Vec<&[u8]> = data.chunks(cap).collect();
         let mut page_ids = Vec::with_capacity(chunks.len());
@@ -1481,7 +1477,10 @@ mod tests {
         }
         let stats_after = pool.stats();
         assert_eq!(stats_after.cow_clones, stats_before.cow_clones);
-        assert_eq!(stats_after.inplace_mutations, stats_before.inplace_mutations);
+        assert_eq!(
+            stats_after.inplace_mutations,
+            stats_before.inplace_mutations
+        );
         drop(snap);
 
         // Once quiet and unshared, try_with_mut_inplace mutates in place and bump_wal_lsn

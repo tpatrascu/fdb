@@ -525,11 +525,12 @@ Keep two rules in mind when using explicit transactions in `fdb`:
 
 ## Create a live `MATERIALIZED VIEW` that updates as rows change
 
-`CREATE MATERIALIZED VIEW` compiles a supported `SELECT` into one of `fdb`'s native DBSP
-incremental views (`DistinctView`, `GroupByView`, or `JoinView` in [view.rs](../src/dbsp/view.rs)
-and [views.rs](../src/sql/views.rs)). When the view is created, `fdb` seeds it from the current
-table state; after that, every committed `INSERT`, `UPDATE`, and `DELETE` pushes consolidated Z-set
-deltas directly into the view in commit-timestamp order (`O(|delta|)` work per commit).
+`CREATE MATERIALIZED VIEW [IF NOT EXISTS] <name> [REFRESH SYNC | ASYNC] AS <select>` compiles any
+incrementalizable SQL query through the optimizer into a live spine-backed DBSP `MaterializedView`
+([view.rs](../src/dbsp/view.rs), [circuit.rs](../src/dbsp/circuit.rs), and [views.rs](../src/sql/views.rs)).
+When the view is created, `fdb` seeds it from the current table state; after that, every committed
+`INSERT`, `UPDATE`, and `DELETE` pushes consolidated Z-set deltas into the view in commit-timestamp
+order (`REFRESH SYNC`, default) or through a background worker tailing CDC (`REFRESH ASYNC`).
 
 > **Important:** Materialized views in `fdb` are currently **in-memory** (`ViewRegistry` in
 > [db.rs](../src/db.rs)) and do not persist across process restarts. Run the view creation,

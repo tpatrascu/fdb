@@ -1,18 +1,90 @@
-//! Sequential and blocking-tail reader over the logical Z-set CDC log (`CdcReader`).
+//! Sequential and blocking-tail reader over the logical Z-set CDC log or live materialized
+//! view delta stream (`CdcReader`).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::cdc::codec::unpack_frame_entries;
 use crate::cdc::log::CdcLog;
 use crate::cdc::segment::{SegmentReader, segment_filename};
 use crate::cdc::{CdcBatch, CdcDdlEvent, CdcEntry};
+use crate::dbsp::view::ViewCdcSubscription;
 use crate::error::{Error, Result};
 use crate::types::TableId;
 
-/// Cursor reading committed Z-set batches in strict `commit_ts` order from a [`CdcLog`].
+enum CdcReaderInner {
+    Log(LogCdcReader),
+    View(ViewCdcSubscription),
+}
+
+/// Cursor reading committed Z-set batches in strict `commit_ts` order from either a [`CdcLog`]
+/// (base tables / DDL) or a live materialized view (`open_view_cdc_reader`).
 pub struct CdcReader {
+    inner: CdcReaderInner,
+}
+
+impl CdcReader {
+    pub(crate) fn new(
+        log: Arc<CdcLog>,
+        from_commit_ts: u64,
+        slot_name: Option<String>,
+        table_filter: Option<Vec<TableId>>,
+    ) -> Result<Self> {
+        Ok(Self {
+            inner: CdcReaderInner::Log(LogCdcReader::new(
+                log,
+                from_commit_ts,
+                slot_name,
+                table_filter,
+            )?),
+        })
+    }
+
+    pub(crate) fn from_view_subscription(sub: ViewCdcSubscription) -> Self {
+        Self {
+            inner: CdcReaderInner::View(sub),
+        }
+    }
+
+    /// Returns the highest `commit_ts` returned (or skipped) so far (`0` before reading commit 1).
+    #[inline]
+    pub fn position(&self) -> u64 {
+        match &self.inner {
+            CdcReaderInner::Log(r) => r.position(),
+            CdcReaderInner::View(v) => v.position(),
+        }
+    }
+
+    /// Non-blocking read of the next committed [`CdcBatch`].
+    /// Returns `Ok(None)` when caught up to the live head of the stream.
+    pub fn next_batch(&mut self) -> Result<Option<CdcBatch>> {
+        match &mut self.inner {
+            CdcReaderInner::Log(r) => r.next_batch(),
+            CdcReaderInner::View(v) => v.next_batch(),
+        }
+    }
+
+    /// Blocking tail: waits until the next matching [`CdcBatch`] arrives, `timeout` expires, or
+    /// the owning `Database` / materialized view is closed/dropped.
+    pub fn next_batch_blocking(&mut self, timeout: Option<Duration>) -> Result<Option<CdcBatch>> {
+        match &mut self.inner {
+            CdcReaderInner::Log(r) => r.next_batch_blocking(timeout),
+            CdcReaderInner::View(v) => v.next_batch_blocking(timeout),
+        }
+    }
+
+    /// Advance the reader's internal cursor past empty/filtered commits already verified absent
+    /// from the CDC log (used by `AsyncViewWorker`).
+    pub(crate) fn advance_past_empty(&mut self, commit_ts: u64) {
+        if let CdcReaderInner::Log(r) = &mut self.inner {
+            r.next_commit_ts = r.next_commit_ts.max(commit_ts.saturating_add(1));
+        }
+    }
+}
+
+struct LogCdcReader {
     log: Arc<CdcLog>,
     next_commit_ts: u64,
     slot_name: Option<String>,
@@ -23,8 +95,8 @@ pub struct CdcReader {
     local_col_names: HashMap<TableId, Vec<String>>,
 }
 
-impl CdcReader {
-    pub(crate) fn new(
+impl LogCdcReader {
+    fn new(
         log: Arc<CdcLog>,
         from_commit_ts: u64,
         slot_name: Option<String>,
@@ -49,15 +121,12 @@ impl CdcReader {
         })
     }
 
-    /// Returns the highest `commit_ts` returned (or skipped) so far (`0` before reading commit 1).
     #[inline]
-    pub fn position(&self) -> u64 {
+    fn position(&self) -> u64 {
         self.next_commit_ts.saturating_sub(1)
     }
 
-    /// Non-blocking read of the next committed [`CdcBatch`] matching `table_filter` (if any).
-    /// Returns `Ok(None)` when caught up to the live head of the log.
-    pub fn next_batch(&mut self) -> Result<Option<CdcBatch>> {
+    fn next_batch(&mut self) -> Result<Option<CdcBatch>> {
         loop {
             let Some(frame) = self.next_raw_frame()? else {
                 return Ok(None);
@@ -103,6 +172,7 @@ impl CdcReader {
                     .filter(|e| match e {
                         CdcEntry::ZSetDelta { table_id, .. } => filter.contains(table_id),
                         CdcEntry::Ddl(ddl) => filter.contains(&ddl.table_id()),
+                        CdcEntry::ViewZSetDelta { .. } => false,
                     })
                     .collect(),
             };
@@ -119,20 +189,26 @@ impl CdcReader {
         }
     }
 
-    /// Blocking tail: waits on the log's condition variable until the next matching [`CdcBatch`]
-    /// arrives, `timeout` expires, or the owning `Database` is dropped.
-    pub fn next_batch_blocking(&mut self, timeout: Option<Duration>) -> Result<Option<CdcBatch>> {
+    fn next_batch_blocking(&mut self, timeout: Option<Duration>) -> Result<Option<CdcBatch>> {
+        static NEVER_STOP: AtomicBool = AtomicBool::new(false);
+        self.next_batch_blocking_until_stopped(timeout, &NEVER_STOP)
+    }
+
+    fn next_batch_blocking_until_stopped(
+        &mut self,
+        timeout: Option<Duration>,
+        stop: &AtomicBool,
+    ) -> Result<Option<CdcBatch>> {
         let deadline = timeout.map(|d| Instant::now() + d);
         loop {
-            // Sampled *before* `next_batch()`, so an append that lands in the window between
-            // the read and the wait raises the watermark above `watermark_before` and is simply
-            // picked up by the next iteration. Sampling it after the read would make that
-            // perfectly normal interleaving indistinguishable from real divergence.
+            if stop.load(Ordering::Acquire) {
+                return Ok(None);
+            }
             let watermark_before = self.log.last_commit_ts();
             if let Some(batch) = self.next_batch()? {
                 return Ok(Some(batch));
             }
-            if self.log.is_closed() {
+            if self.log.is_closed() || stop.load(Ordering::Acquire) {
                 return Ok(None);
             }
             let remaining = match deadline {
@@ -145,22 +221,18 @@ impl CdcReader {
                     Some(dl - now)
                 }
             };
-            let woke = self.log.wait_for_commit_ts(self.next_commit_ts, remaining);
+            let woke = self
+                .log
+                .wait_for_commit_ts_or_stop(self.next_commit_ts, remaining, stop);
+            if stop.load(Ordering::Acquire) {
+                return Ok(None);
+            }
             if !woke && self.log.is_closed() {
-                // One final check in case a commit landed right before close.
                 return self.next_batch();
             }
             if !woke && deadline.is_some_and(|dl| Instant::now() >= dl) {
                 return self.next_batch();
             }
-            // `wait_for_commit_ts` reports `true` as soon as the watermark reaches the target,
-            // returning immediately when it already did. If the watermark has not moved and it
-            // still promises a frame at or after the position `next_batch()` just failed to read
-            // from, no amount of further waiting can help: the log is advertising data it cannot
-            // deliver. Looping would spin at 100% CPU -- forever when `timeout` is `None`, and
-            // for the whole timeout otherwise, after which `Ok(None)` would misreport the gap as
-            // "caught up" (F-012). `next_commit_ts` is read here, after that `next_batch()`,
-            // because it legitimately advances past frames the table filter excluded.
             if woke {
                 let watermark_after = self.log.last_commit_ts();
                 if watermark_after == watermark_before && watermark_after >= self.next_commit_ts {
@@ -180,19 +252,8 @@ impl CdcReader {
     }
 
     fn next_raw_frame(&mut self) -> Result<Option<crate::cdc::segment::RawCdcFrame>> {
-        // The segment this call already opened and drained without producing a frame.
-        //
-        // `segment_for_commit_ts` picks the first segment whose `max_commit_ts` reaches
-        // `self.next_commit_ts`, so with `next_commit_ts` fixed it is a pure function of the
-        // manifest and keeps returning the same `seg_id`. Re-selecting an id this call has
-        // already drained therefore proves the manifest's `max_commit_ts` overstates the frames
-        // the file can actually yield: a *sealed* segment never gains frames, and the live tail
-        // of an *unsealed* segment returns `Ok(None)` below instead of looping, so
-        // `next_commit_ts` cannot have advanced in between. Without this guard the loop re-opens
-        // the same file forever and even the non-blocking `next_batch()` never returns (F-012).
         let mut drained_seg_id: Option<u64> = None;
         loop {
-            // Check expiration before attempting to read.
             let min_avail = self.log.min_available_commit_ts();
             if min_avail > 0 && self.next_commit_ts < min_avail {
                 return Err(Error::CdcSlotExpired {
@@ -205,7 +266,6 @@ impl CdcReader {
                 });
             }
 
-            // Refresh bounds on currently open segment (in case new frames were appended or it was sealed).
             if let Some(reader) = self.current_seg.as_mut() {
                 let seg_id = reader.seg_id();
                 if let Some(meta) = self.log.segment_meta(seg_id) {
@@ -214,19 +274,15 @@ impl CdcReader {
                         return Ok(Some(frame));
                     }
                     if !meta.sealed {
-                        // Caught up to the live end of the active segment.
                         return Ok(None);
                     }
-                    // Reached end of sealed segment; advance to the next segment.
                     drained_seg_id = Some(seg_id);
                     self.current_seg = None;
                 } else {
-                    // Segment was evicted/GC'd while open.
                     self.current_seg = None;
                 }
             }
 
-            // Locate the next segment covering `self.next_commit_ts`.
             let Some(meta) = self
                 .log
                 .segment_for_commit_ts(self.next_commit_ts, self.slot_name.as_deref())?

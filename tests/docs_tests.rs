@@ -48,6 +48,38 @@ const FORBIDDEN_IDENTIFIERS: &[(&str, &str)] = &[
         "removed in Phase 4A: no such WAL record type exists; see docs/STORAGE_FORMAT.md §7 for \
          the authoritative record list",
     ),
+    (
+        "DistinctView",
+        "removed in Phase 5: replaced by the unified spine-backed MaterializedView and DbspCircuit",
+    ),
+    (
+        "GroupByView",
+        "removed in Phase 5: replaced by the unified spine-backed MaterializedView and DbspCircuit",
+    ),
+    (
+        "JoinView",
+        "removed in Phase 5: replaced by the unified spine-backed MaterializedView and DbspCircuit",
+    ),
+    (
+        "RegisteredView",
+        "removed in Phase 5: replaced by Arc<MaterializedView> returned directly from Database::get_view",
+    ),
+    (
+        "ViewScanSource",
+        "removed in Phase 5: replaced by the lock-free streaming SpineScanSource",
+    ),
+    (
+        "register_distinct_view",
+        "removed in Phase 5: use Database::create_materialized_view instead",
+    ),
+    (
+        "register_group_by_view",
+        "removed in Phase 5: use Database::create_materialized_view instead",
+    ),
+    (
+        "register_join_view",
+        "removed in Phase 5: use Database::create_materialized_view instead",
+    ),
 ];
 
 /// Repo-root Markdown files that are part of the gate alongside `docs/*.md`.

@@ -13,6 +13,7 @@ pub mod manager;
 pub mod memory;
 pub mod merge;
 pub mod run_file;
+pub mod spine;
 
 pub use hash_part::{PartitionHasher, RadixPartitionWriter};
 pub use manager::{SpillFile, SpillManager, sweep_orphan_spill_files};
@@ -22,9 +23,15 @@ pub use memory::{
 };
 pub use merge::{MergeCursor, MergeMode, MergeRunSource, reduce_sorted_runs};
 pub use run_file::{
-    BlockIndexEntry, BlockedBloomFilter, RUN_FLAG_HAS_BLOOM, RUN_FLAG_HAS_WEIGHTS, RUN_FLAG_SORTED,
-    RUN_FOOTER_LEN, RUN_HEADER_LEN, RUN_MAGIC, RUN_VERSION, RunFileReader, RunFileWriter,
-    RunWriteOptions, SortKeyDir,
+    BlockIndexEntry, BlockedBloomFilter, BloomKeyExtractor, JOIN_NULL_SENTINEL, RUN_FLAG_HAS_BLOOM,
+    RUN_FLAG_HAS_DESCRIPTOR_CRC, RUN_FLAG_HAS_WEIGHTS, RUN_FLAG_SORTED, RUN_FOOTER_LEN,
+    RUN_HEADER_LEN, RUN_MAGIC, RUN_VERSION, RunFileReader, RunFileWriter, RunWriteOptions,
+    SortKeyDir,
+};
+pub use spine::{
+    ColumnarSpine, LEVEL_FANOUT, MemSpineRun, PreparedSpineUpdate, RetiredSpineResources,
+    SpineBacking, SpineKeySpec, SpinePositiveRangeIter, SpineRun, SpineScanIter, SpineSnapshot,
+    SpineStats,
 };
 
 /// Report a spill format or codec violation for the given file.

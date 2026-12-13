@@ -76,8 +76,8 @@ Every checksum in `fdb` uses **CRC32C (Castagnoli)** implemented in pure Rust in
 | CDC `.clog` sealed footer | `cdc/seg_*.clog` | `[32..36]` (EOF − 4) | `[0..32]` (`index_offset \|\| min_commit_ts \|\| max_commit_ts \|\| frame_count \|\| magic`) | `footer_crc32c` (`[32..36]`) | `SegmentWriter::seal_and_sync` in [`cdc/segment.rs`](../src/cdc/segment.rs) |
 | `ColumnarBlock` | `.clog`, `wal.log`, `.run`, `.spine` | `[20..24]` | `[4..20] \|\| [24..24 + payload_len]` (`row_count \|\| col_count \|\| flags \|\| payload_len \|\| payload`) | `magic` (`[0..4]`) and `crc32c` (`[20..24]`) | `block_crc` in [`cdc/codec.rs`](../src/cdc/codec.rs) |
 | CDC manifest | `cdc/manifest.current` | `[8..12]` | `[12..EOF]` (entire manifest body) | `magic` (`[0..4]`), `format_version` (`[4..8]`), and `body_crc32c` (`[8..12]`) | `CdcManifest::encode` / `decode` in [`cdc/manifest.rs`](../src/cdc/manifest.rs) |
-| Run file header | `*.run` / `*.spine` | `[60..64]` | `[4..60]` (`version..reserved`) | `magic` (`[0..4]`) and `header_crc32c` (`[60..64]`) | `RunFileWriter::finish` in [`run_file.rs`](../src/exec/spill/run_file.rs) |
-| Run file schema descriptor | `*.run` / `*.spine` | — | **Not checksummed in Format v1** (structural validation only) | Entire schema & sort descriptor `[64..64 + schema_len]` | `encode_schema_descriptor` in [`run_file.rs`](../src/exec/spill/run_file.rs) |
+| Run file header | `*.run` / `*.spine` | `[60..64]` | `[4..60]` (`version..reserved`, including `schema_crc32c` at `[52..56]`) | `magic` (`[0..4]`) and `header_crc32c` (`[60..64]`) | `RunFileWriter::finish` in [`run_file.rs`](../src/exec/spill/run_file.rs) |
+| Run file schema descriptor | `*.run` / `*.spine` | Header `[52..56]` (`schema_crc32c`) | `[64..64 + schema_len]` (schema, sort keys, and Bloom key policy) | Checked before use when `RUN_FLAG_HAS_DESCRIPTOR_CRC` (mandatory in v1) is set | `encode_schema_descriptor` / `RunFileWriter::finish` in [`run_file.rs`](../src/exec/spill/run_file.rs) |
 | Run file sparse block index | `*.run` / `*.spine` | Trailing 4 B | `entry_count \|\| entries...` up to trailing CRC | Trailing `index_crc32c` | `RunFileWriter::finish` in [`run_file.rs`](../src/exec/spill/run_file.rs) |
 | Run file Bloom filter | `*.run` / `*.spine` | Trailing 4 B | `num_blocks \|\| hash_seed \|\| data` | Trailing `bloom_crc32c` | `BlockedBloomFilter::write_to` in [`run_file.rs`](../src/exec/spill/run_file.rs) |
 | Run file footer | `*.run` / `*.spine` | `[12..16]` (EOF − 4) | `[0..12]` (`index_offset \|\| magic`) | `footer_crc32c` (`[12..16]`) | `RunFileWriter::finish` in [`run_file.rs`](../src/exec/spill/run_file.rs) |
@@ -639,48 +639,46 @@ Each **`CdcSlot`** is variable-length:
 
 ## 8.5 Columnar Run Files (`.run` / `.spine`, `"FDBR"` Format v1)
 
-Implemented in [`exec/spill/run_file.rs`](../src/exec/spill/run_file.rs) and
-[`exec/spill/manager.rs`](../src/exec/spill/manager.rs). Ephemeral OLAP spills use Format v1.
-Phase 5 DBSP `ColumnarSpine` runs (`.spine`) are intended to share the run layout with the
-descriptor protection described below.
+Implemented in [`exec/spill/run_file.rs`](../src/exec/spill/run_file.rs),
+[`exec/spill/manager.rs`](../src/exec/spill/manager.rs), and
+[`exec/spill/spine.rs`](../src/exec/spill/spine.rs). Both ephemeral OLAP query spills (`.run`) and
+out-of-core DBSP `ColumnarSpine` LSM runs (`.spine`) use `"FDBR"` Format v1 with mandatory
+descriptor checksums and persisted Bloom key policies.
 
-An OLAP spill is named `q_<query_id>_<seq>.run`. By default it lives under
-`<db_dir>/tmp_spill`. With `exec.spill_dir` configured, the database uses a child named
-`fdb-spill-<hash>` (16-hex-digit FNV-1a hash of the canonical database path) under that root. The
-namespace is created on first spill. On Unix, new namespace directories use mode `0700` and new
-runs and lock files use mode `0600`, subject to the process umask.
+An OLAP spill is named `q_<query_id>_<seq>.run` and an ephemeral spine run is named
+`s_<spine_id>_<run_id>.spine`. By default both live under `<db_dir>/tmp_spill`. With
+`exec.spill_dir` configured, the database uses a child named `fdb-spill-<hash>` (16-hex-digit
+FNV-1a hash of the canonical database path) under that root. The namespace is created on first
+spill. On Unix, new namespace directories use mode `0700` and new runs and lock files use mode
+`0600`, subject to the process umask.
 
-The `.fdb-spill.lock` file provides exclusive namespace ownership for the spill manager and
-its live file handles. Open sweeps orphaned runs only after acquiring that lock. The last
-file handle unlinks its run, and spill files are written without `fsync`. The filesystem must
-support advisory locking, and the namespace needs a trusted parent path. A database move
-can leave the previous namespace behind. Legacy runs stored directly in a shared root need
-separate cleanup after the older processes have closed.
+The `.fdb-spill.lock` file provides exclusive namespace ownership for the spill manager and its
+live file handles. Open sweeps orphaned `.run` and `.spine` files only after acquiring that lock.
+For ephemeral runs, dropping the last `Arc<SpillRunFile>` unlinks the file; `.spine` files are
+re-opened on demand under a bounded reader FD cache so large spine trees do not exhaust OS file
+descriptors. Ephemeral spills are written without `fsync`; `SpineBacking::Directory` supports
+optional `sync_data` on flush for Phase 6 durable view checkpoints.
 
 ```mermaid
 flowchart LR
-    FH["File Header\n(64 B, CRC over 4..60)"] --> SD["Schema & Sort Descriptor\n(at 64, len schema_len,\nUNCHECKSUMMED in v1)"]
+    FH["File Header\n(64 B, CRC over 4..60,\nschema_crc32c at 52..56)"] --> SD["Schema, Sort & Bloom Descriptor\n(at 64, len schema_len,\ncovered by schema_crc32c)"]
     SD --> BLKS["Data Blocks 0..M-1\n(ColumnarBlock FDBB,\nper-block CRC)"]
     BLKS --> IDX["Sparse Block Index\n(at index_offset,\ntrailing index_crc32c)"]
     IDX --> BLM["Optional Bloom Filter\n(at bloom_offset,\ntrailing bloom_crc32c)"]
     BLM --> FT["File Footer\n(16 B at EOF-16,\nCRC over 0..12)"]
 ```
 
-- **File Header (64 B):** `magic ("FDBR")`, `version = 1u32`, `flags: u32` (`bit 0 = SORTED`, `bit 1 = HAS_WEIGHTS`, `bit 2 = HAS_BLOOM`), `block_count: u32`, `row_count: u64`, `index_offset: u64`, `bloom_offset: u64` (`0` if absent), `schema_offset: u64` (`64`), `schema_len: u32`, `reserved: [u8; 8]` (zero), `header_crc32c: u32` (CRC32C over `[4..60]`).
-- **Schema & Sort Descriptor (at byte 64):** `col_count: u32`, per-column `(data_type: u8, nullable: u8, name_len: u32, name_utf8)`, `sort_key_count: u32`, per-key `flags: u8` (`bit 0 = asc`, `bit 1 = nulls_first`).
+- **File Header (64 B):** `magic ("FDBR")`, `version = 1u32`, `flags: u32` (`bit 0 = SORTED`, `bit 1 = HAS_WEIGHTS`, `bit 2 = HAS_BLOOM`, `bit 3 = RUN_FLAG_HAS_DESCRIPTOR_CRC` — mandatory), `block_count: u32`, `row_count: u64`, `index_offset: u64`, `bloom_offset: u64` (`0` if absent), `schema_offset: u64` (`64`), `schema_len: u32`, `schema_crc32c: u32` (`[52..56]`, CRC32C over `[64..64 + schema_len]`), `reserved: [u8; 4]` (`[56..60]`, zero), `header_crc32c: u32` (`[60..64]`, CRC32C over `[4..60]`).
+- **Schema, Sort & Bloom Descriptor (at byte 64):** `col_count: u32`, per-column `(data_type: u8, nullable: u8, name_len: u32, name_utf8)`, `sort_key_count: u32`, per-key `flags: u8` (`bit 0 = asc`, `bit 1 = nulls_first`), followed by `bloom_policy_tag: u8` (`0 = FullKey`, `1 = FixedLenPrefix { len: u32 }`, `2 = FirstKeyBytes` with length-delimited prefix semantics) and optional payload.
 - **Data Blocks `0..M-1`:** Verbatim `ColumnarBlock` (`"FDBB"`) frames carrying `FLAG_HAS_KEYS` iff `SORTED` and `FLAG_HAS_WEIGHTS` iff `HAS_WEIGHTS`.
 - **Sparse Block Index (at `index_offset`):** `entry_count: u32`, per-block `(file_offset: u64, block_len: u32, row_count: u32, min_key_len: u32, min_key, max_key_len: u32, max_key)`, trailing `index_crc32c: u32`. Enables $O(\log B)$ block seek.
 - **Optional Blocked Bloom Filter (at `bloom_offset`, iff `HAS_BLOOM`):** `num_blocks: u32` (64-byte cache-line blocks), `hash_seed: u64`, `data: [u8; num_blocks * 64]`, trailing `bloom_crc32c: u32`.
 - **File Footer (16 B at EOF − 16):** `index_offset: u64`, `magic ("FDBR")`, `footer_crc32c: u32` (CRC32C over `[0..12]`).
 
-Run readers return `Error::SpillCorrupt` with the file path for format and codec violations,
-including premature EOF while reading an expected section. Other filesystem I/O failures
-propagate as `Error::Io` with their original diagnostics.
-
-Format v1 validates the structure of the schema and sort descriptor, whose bytes lie
-outside all CRC32C coverage. A change that preserves the structure, such as a valid column
-name or sort flag, can pass validation. Durable adoption requires a new run format version
-that covers the full descriptor with a checksum and verifies it before using the descriptor.
+Run readers require `RUN_FLAG_HAS_DESCRIPTOR_CRC` and verify `schema_crc32c` before trusting the
+descriptor (rejecting pre-Phase 5 standalone runs without `RUN_FLAG_HAS_DESCRIPTOR_CRC` as
+`Error::SpillCorrupt`). Format and codec violations — including premature EOF — return
+`Error::SpillCorrupt` with the file path; other filesystem I/O failures propagate as `Error::Io`.
 
 ---
 

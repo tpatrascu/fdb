@@ -10,7 +10,7 @@ use arrow_array::RecordBatch;
 use arrow_schema::{Field, Schema, SchemaRef};
 
 use crate::db::{Database, OwnedTransaction};
-use crate::dbsp::view::RegisteredView;
+use crate::dbsp::view::MaterializedView;
 use crate::error::{Error, Result};
 use crate::exec::batch::{ExecBatch, rows_to_record_batch, zero_col_record_batch};
 use crate::exec::pipeline::plan::{
@@ -413,7 +413,7 @@ pub fn execute_plan(
                 });
             }
             if let Some(view) = db.get_view(name) {
-                let cols = view_columns(db, &view)?;
+                let cols = view_columns(&view);
                 let rows = cols
                     .into_iter()
                     .map(|c| {
@@ -577,18 +577,27 @@ pub fn execute_plan(
         }
         PhysicalPlan::CreateMaterializedView {
             name,
+            sql_definition,
             query,
+            refresh_mode,
             if_not_exists,
         } => {
             ensure_no_open_txn(active_txn, "CREATE MATERIALIZED VIEW")?;
-            create_dbsp_materialized_view(db, name, query, *if_not_exists)?;
+            create_dbsp_materialized_view(
+                db,
+                name,
+                sql_definition.clone(),
+                query,
+                *refresh_mode,
+                *if_not_exists,
+            )?;
             Ok(SqlResult::CommandOk {
                 tag: "CREATE MATERIALIZED VIEW".into(),
             })
         }
         PhysicalPlan::DropMaterializedView { name, if_exists } => {
             ensure_no_open_txn(active_txn, "DROP MATERIALIZED VIEW")?;
-            let dropped = db.drop_view(name);
+            let dropped = db.drop_view(name)?;
             if !dropped && !*if_exists {
                 return Err(Error::SqlPlan(format!(
                     "materialized view '{name}' not found"
@@ -923,7 +932,7 @@ pub(crate) fn prepared_view(
     db: &Database,
     name: &str,
     registration_id: u64,
-) -> Result<RegisteredView> {
+) -> Result<Arc<MaterializedView>> {
     db.get_view(name)
         .filter(|view| view.registration_id() == registration_id)
         .ok_or_else(|| {
@@ -1489,8 +1498,7 @@ mod tests {
             ("truncated before _row_id", &ok[..1], 1usize),
             ("empty row", &ok[..0], 1),
         ] {
-            let err = dml_scan_row_id(row, n_user)
-                .expect_err(&format!("{label} must be rejected"));
+            let err = dml_scan_row_id(row, n_user).expect_err(&format!("{label} must be rejected"));
             assert!(
                 matches!(err, Error::SqlExec(ref m) if m.contains("DML scan row")),
                 "{label}: unexpected error {err:?}"

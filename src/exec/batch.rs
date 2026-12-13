@@ -779,7 +779,7 @@ pub fn value_to_array(val: &Value, target_type: DataType, len: usize) -> Result<
 
 /// Convert row-oriented `Vec<Vec<Value>>` into a columnar Arrow `RecordBatch` matching `schema`.
 ///
-/// Used at row boundaries (`ValuesSource`, `IndexScanSource`, `ViewScanSource`, and tests).
+/// Used at row boundaries (`ValuesSource`, `IndexScanSource`, and tests).
 pub fn rows_to_record_batch(schema: &SchemaRef, rows: &[Vec<Value>]) -> Result<RecordBatch> {
     let n_rows = rows.len();
     let n_cols = schema.fields().len();

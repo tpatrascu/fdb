@@ -34,8 +34,9 @@ pub use pipeline::{
     PipelineSource, VectorizedOp, execute_pipeline, execute_pipelines,
 };
 pub use spill::{
-    MemoryManager, MemoryPressure, MemoryReservation, MergeCursor, MergeMode, MergeRunSource,
-    QueryMemoryAccount, RunFileReader, RunFileWriter, SpillManager,
+    BloomKeyExtractor, ColumnarSpine, MemoryManager, MemoryPressure, MemoryReservation,
+    MergeCursor, MergeMode, MergeRunSource, QueryMemoryAccount, RunFileReader, RunFileWriter,
+    SpillManager, SpineBacking, SpineKeySpec, SpineRun, SpineScanIter, SpineSnapshot, SpineStats,
 };
 pub use vec_expr::{ColumnarValue, VecExpr};
 
@@ -1081,17 +1082,18 @@ enum CmpOp {
 }
 
 fn eval_cmp(col: &Arc<dyn Array>, val: &Value, op: CmpOp) -> Result<BooleanArray> {
-    let apply = |lhs: &dyn arrow_array::Datum, rhs: &dyn arrow_array::Datum| -> Result<BooleanArray> {
-        let res = match op {
-            CmpOp::Eq => cmp::eq(lhs, rhs)?,
-            CmpOp::Ne => cmp::neq(lhs, rhs)?,
-            CmpOp::Lt => cmp::lt(lhs, rhs)?,
-            CmpOp::Le => cmp::lt_eq(lhs, rhs)?,
-            CmpOp::Gt => cmp::gt(lhs, rhs)?,
-            CmpOp::Ge => cmp::gt_eq(lhs, rhs)?,
+    let apply =
+        |lhs: &dyn arrow_array::Datum, rhs: &dyn arrow_array::Datum| -> Result<BooleanArray> {
+            let res = match op {
+                CmpOp::Eq => cmp::eq(lhs, rhs)?,
+                CmpOp::Ne => cmp::neq(lhs, rhs)?,
+                CmpOp::Lt => cmp::lt(lhs, rhs)?,
+                CmpOp::Le => cmp::lt_eq(lhs, rhs)?,
+                CmpOp::Gt => cmp::gt(lhs, rhs)?,
+                CmpOp::Ge => cmp::gt_eq(lhs, rhs)?,
+            };
+            Ok(res)
         };
-        Ok(res)
-    };
     match val {
         Value::Bool(v) => apply(col, &BooleanArray::new_scalar(*v)),
         Value::Int32(v) => apply(col, &Int32Array::new_scalar(*v)),

@@ -1311,7 +1311,9 @@ impl PipelineSink for SortSink {
                 return Err(Error::Cancelled);
             }
             if self.order_by.is_empty() {
-                return self.output.seal_spilled_runs_checked(shared.spilled_runs, ctx);
+                return self
+                    .output
+                    .seal_spilled_runs_checked(shared.spilled_runs, ctx);
             }
             let dirs = keys.dirs();
             let reduced = reduce_sorted_runs(

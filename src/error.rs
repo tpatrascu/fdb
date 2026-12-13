@@ -11,14 +11,26 @@ pub enum Error {
     Io(io::Error),
     Arrow(arrow_schema::ArrowError),
     InvalidConfig(String),
-    CorruptPage { page_id: PageId, reason: String },
+    CorruptPage {
+        page_id: PageId,
+        reason: String,
+    },
     /// The file was written by a build using a different on-disk format identity (file magic).
     /// `format_version` numbers were reused across incompatible layouts; identity fails closed.
-    UnsupportedFileFormat { found: [u8; 8], expected: &'static [u8; 8] },
+    UnsupportedFileFormat {
+        found: [u8; 8],
+        expected: &'static [u8; 8],
+    },
     /// The database file was written by a build using a different on-disk format version.
     /// `fdb` has no in-place migration: both directions are rejected deliberately.
-    UnsupportedFormatVersion { found: u32, expected: u32 },
-    CorruptWal { offset: u64, reason: String },
+    UnsupportedFormatVersion {
+        found: u32,
+        expected: u32,
+    },
+    CorruptWal {
+        offset: u64,
+        reason: String,
+    },
     MemoryLimitExceeded {
         requested: usize,
         limit: usize,
@@ -40,21 +52,41 @@ pub enum Error {
     CdcSlotNotFound(String),
     CdcSlotAlreadyExists(String),
     InvalidSchema(String),
-    TypeMismatch { column: String, expected: &'static str, actual: &'static str },
-    NotNullViolation { column: String },
+    TypeMismatch {
+        column: String,
+        expected: &'static str,
+        actual: &'static str,
+    },
+    NotNullViolation {
+        column: String,
+    },
     TableNotFound(String),
     TableIdNotFound(TableId),
     TableAlreadyExists(String),
     IndexNotFound(String),
     IndexIdNotFound(IndexId),
     IndexAlreadyExists(String),
-    UniqueViolation { index: String, table: String },
-    IndexKeyTooLarge { len: usize, max: usize },
-    WriteConflict { row_id: u64, holder: TxnId },
+    UniqueViolation {
+        index: String,
+        table: String,
+    },
+    IndexKeyTooLarge {
+        len: usize,
+        max: usize,
+    },
+    WriteConflict {
+        row_id: u64,
+        holder: TxnId,
+    },
     TxnNotActive(TxnId),
     TxnNeedsAbort(TxnId),
-    PageFull { page_id: PageId },
-    PageVersionChainFull { page_id: PageId, row_id: u64 },
+    PageFull {
+        page_id: PageId,
+    },
+    PageVersionChainFull {
+        page_id: PageId,
+        row_id: u64,
+    },
     BufferPoolFull,
     ScanCursorFailed,
     PagePinned(PageId),
@@ -63,6 +95,7 @@ pub enum Error {
     SqlParse(String),
     SqlPlan(String),
     SqlExec(String),
+    ViewNotIncremental(String),
     Cancelled,
     /// WAL could not confirm either transaction outcome. Reopen to resolve from the log.
     CommitOutcomeUnknown {
@@ -120,11 +153,9 @@ impl fmt::Display for Error {
                 f,
                 "execution memory limit exceeded (requested {requested} bytes, limit {limit} bytes)"
             ),
-            Error::SpillCorrupt { path, reason } => write!(
-                f,
-                "corrupt spill file '{}': {reason}",
-                path.display()
-            ),
+            Error::SpillCorrupt { path, reason } => {
+                write!(f, "corrupt spill file '{}': {reason}", path.display())
+            }
             Error::CdcCorrupt {
                 path,
                 offset,
@@ -162,8 +193,15 @@ impl fmt::Display for Error {
                  version {found} and reload it here"
             ),
             Error::InvalidSchema(msg) => write!(f, "invalid schema: {msg}"),
-            Error::TypeMismatch { column, expected, actual } => {
-                write!(f, "type mismatch for column '{column}': expected {expected}, got {actual}")
+            Error::TypeMismatch {
+                column,
+                expected,
+                actual,
+            } => {
+                write!(
+                    f,
+                    "type mismatch for column '{column}': expected {expected}, got {actual}"
+                )
             }
             Error::NotNullViolation { column } => {
                 write!(f, "NOT NULL constraint violated for column '{column}'")
@@ -181,10 +219,17 @@ impl fmt::Display for Error {
                 )
             }
             Error::IndexKeyTooLarge { len, max } => {
-                write!(f, "index key length {len} bytes exceeds maximum {max} bytes")
+                write!(
+                    f,
+                    "index key length {len} bytes exceeds maximum {max} bytes"
+                )
             }
             Error::WriteConflict { row_id, holder } => {
-                write!(f, "MVCC write-write conflict on row {row_id} (conflicting txn {})", holder.0)
+                write!(
+                    f,
+                    "MVCC write-write conflict on row {row_id} (conflicting txn {})",
+                    holder.0
+                )
             }
             Error::TxnNotActive(txn) => write!(f, "transaction {} is not active", txn.0),
             Error::TxnNeedsAbort(txn) => {
@@ -192,7 +237,11 @@ impl fmt::Display for Error {
             }
             Error::PageFull { page_id } => write!(f, "page {} is full", page_id.0),
             Error::PageVersionChainFull { page_id, row_id } => {
-                write!(f, "page {} cannot split single row {} MVCC version chain", page_id.0, row_id)
+                write!(
+                    f,
+                    "page {} cannot split single row {} MVCC version chain",
+                    page_id.0, row_id
+                )
             }
             Error::BufferPoolFull => write!(f, "buffer pool has no unpinned frames to evict"),
             Error::ScanCursorFailed => write!(f, "scan cursor cannot resume after a failed read"),
@@ -206,6 +255,9 @@ impl fmt::Display for Error {
             Error::SqlParse(msg) => write!(f, "SQL parse error: {msg}"),
             Error::SqlPlan(msg) => write!(f, "SQL plan error: {msg}"),
             Error::SqlExec(msg) => write!(f, "SQL execution error: {msg}"),
+            Error::ViewNotIncremental(msg) => {
+                write!(f, "materialized view query is not incrementalizable: {msg}")
+            }
             Error::Cancelled => write!(f, "query cancelled"),
             Error::CommitOutcomeUnknown {
                 txn_id,

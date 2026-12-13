@@ -95,9 +95,9 @@ Phase 1 optimizer pass implementing Neumann & Kemper `Apply` subquery unnesting 
 - **Code:** [src/sql/opt/decorrelate.rs](../src/sql/opt/decorrelate.rs) (`decorrelate`), [src/sql/ir/validate.rs](../src/sql/ir/validate.rs)
 - **Docs:** [SQL_INTERNALS.md](SQL_INTERNALS.md), [ARCHITECTURE.md](ARCHITECTURE.md)
 
-### `DistinctView`
-Live DBSP incremental materialized view maintaining the deduplicated set of rows (`IncrementalDistinct<RowTuple>`) over a base table, with optional `ColumnPredicate` filtering and column projection. Driven by consolidated commit deltas in Stage 3, it tracks per-key multiplicities and emits $+1$ only when a tuple transitions from multiplicity $0 \to >0$ and $-1$ only when it drops to $0$, exposing both `snapshot()` and per-step `last_delta()`.
-- **Code:** [src/dbsp/view.rs](../src/dbsp/view.rs) (`DistinctView`), [src/dbsp/operator.rs](../src/dbsp/operator.rs) (`IncrementalDistinct`)
+### `DbspCircuit`
+Composable topological incremental query DAG compiled from any incrementalizable optimizer `PlanGraph` by `lower_plan_graph_to_circuit`. Combines stateless Arrow operators (`Scan`, `ViewScan`, `Filter`, `Project`, `UnionAll`, `Negate`, `Values`, `Empty`) with out-of-core `ColumnarSpine`-backed stateful DBSP operators (`SpineDistinctOp`, `SpineBilinearJoinOp`, `SpineOuterJoinOp`, `SpineSemiJoinOp`, `SpineGroupByOp`, `SpineWindowOp`, `SpineTopKOp`) feeding a canonical `FullRow` output `ColumnarSpine`.
+- **Code:** [src/dbsp/circuit.rs](../src/dbsp/circuit.rs) (`DbspCircuit`, `validate_dbsp_plan`, `lower_plan_graph_to_circuit`), [src/dbsp/ops/](../src/dbsp/ops/)
 - **Docs:** [DBSP_ZSETS.md](DBSP_ZSETS.md), [SQL.md](SQL.md)
 
 ---
@@ -139,11 +139,6 @@ Out-of-core hash-join spill strategy implemented by `HashJoinBuildSink` and `Has
 - **Code:** [src/exec/pipeline/join.rs](../src/exec/pipeline/join.rs) (`HashJoinBuildSink`, `HashJoinProbeOp`, `MAX_GRACE_DEPTH`), [src/exec/spill/hash_part.rs](../src/exec/spill/hash_part.rs)
 - **Docs:** [EXECUTION.md](EXECUTION.md)
 
-### `GroupByView`
-Live DBSP incremental materialized view maintaining grouped aggregates (`Count`, `CountNonNull`, `SumI64`, `SumF64`, `AvgF64`, `Min`, `Max`) over a base table via `IncrementalGroupBy`, with optional `ColumnPredicate` filtering. `Min` and `Max` keep per-group ordered multisets (`BTreeMap<OrdValue, Weight>`) so retractions expose the next live extremum without rescanning, and group reservations validate integer sum overflow before commit reaches the WAL. Groups whose `i128` total weight drops to $\le 0$ are pruned with a `-1` retraction.
-- **Code:** [src/dbsp/view.rs](../src/dbsp/view.rs) (`GroupByView`), [src/dbsp/operator.rs](../src/dbsp/operator.rs) (`IncrementalGroupBy`, `AggSpec`, `AggValue`)
-- **Docs:** [DBSP_ZSETS.md](DBSP_ZSETS.md), [SQL.md](SQL.md)
-
 ### Group commit
 Leader-follower WAL durability batching in `WalManager` (configured by `GroupCommitConfig`, enabled by default with `max_delay_us = 0`). Concurrent threads committing with `sync_on_commit = true` append their WAL records to the in-memory append buffer and then share a single leader `write_all` + `fdatasync` call per sync epoch rather than issuing one disk sync per transaction. Setting `max_delay_us > 0` adds an optional leader coalescing window (bounded by `max_batch_size`); setting `enabled = false` serializes `fdatasync` per commit for benchmarking.
 - **Code:** [src/wal/manager.rs](../src/wal/manager.rs) (`WalManager`, `GroupCommitConfig`, `WalStats`)
@@ -184,15 +179,6 @@ Streaming join operator (`IndexNestedLoopJoinOp`) selected when a join can probe
 
 ---
 
-## J
-
-### `JoinView`
-Live DBSP incremental equi-join view (`IncrementalJoin<OrdValue, RowTuple, RowTuple>`) over two base tables, maintaining integrated left and right `IndexedZSet`s. On simultaneous deltas $(\Delta A_t, \Delta B_t)$ from Stage 3 commits (including transactions touching both tables), it evaluates the exact bilinear derivative $(\Delta A_t \bowtie \Delta B_t) + (I(A)_{t-1} \bowtie \Delta B_t) + (\Delta A_t \bowtie I(B)_{t-1})$ in time proportional to matching keys and supports numeric key normalization via `JoinKeyTransform`.
-- **Code:** [src/dbsp/view.rs](../src/dbsp/view.rs) (`JoinView`, `JoinKeyTransform`), [src/dbsp/operator.rs](../src/dbsp/operator.rs) (`IncrementalJoin`)
-- **Docs:** [DBSP_ZSETS.md](DBSP_ZSETS.md), [SQL.md](SQL.md)
-
----
-
 ## L
 
 ### Latch coupling (optimistic)
@@ -219,9 +205,9 @@ CRC32C-checksummed CDC metadata file (`MANIFEST_MAGIC = b"FDBM"`, `MANIFEST_FORM
 - **Code:** [src/cdc/manifest.rs](../src/cdc/manifest.rs) (`CdcManifest`, `MANIFEST_MAGIC`, `MANIFEST_FORMAT_VERSION`)
 - **Docs:** [CDC.md](CDC.md), [STORAGE_FORMAT.md](STORAGE_FORMAT.md)
 
-### Materialized view
-Live incremental view backed by DBSP Z-set operators (`DistinctView`, `GroupByView`, or `JoinView`, wrapped in `RegisteredView`) that updates synchronously in strict `commit_ts` order during Stage 3 of every committing transaction. Views can be created from Rust (`Database::register_distinct_view`, `register_group_by_view`, `register_join_view`) or SQL (`CREATE MATERIALIZED VIEW`) and are automatically seeded from existing base-table rows upon registration. Note: while `CatalogData::views` (`ViewCatalogEntry`, `ViewRefreshMode::{Sync, Async}`) exists in the on-disk Format v1 catalog schema, live registrations currently reside in the in-memory `ViewRegistry` for the open `Database` handle.
-- **Code:** [src/dbsp/view.rs](../src/dbsp/view.rs) (`RegisteredView`, `DistinctView`, `GroupByView`, `JoinView`), [src/sql/views.rs](../src/sql/views.rs), [src/page/meta.rs](../src/page/meta.rs) (`ViewCatalogEntry`, `ViewRefreshMode`)
+### Materialized view (`MaterializedView`)
+Unified live incremental view backed by a composable `DbspCircuit` and out-of-core size-tiered `ColumnarSpine`s. Supports `ViewRefreshMode::Sync` (updated inline in strict `commit_ts` order at Stage 3, including cascading `Sync -> Sync` views) and `ViewRefreshMode::Async` (maintained by a background worker tailing `CdcReader` while pinning `CdcLog` view watermarks), lock-free streaming SQL queries via `SpineScanSource`, and view delta streaming via `open_view_cdc_reader`. Created via `Database::create_materialized_view` or SQL `CREATE MATERIALIZED VIEW ... [REFRESH SYNC | ASYNC] AS <query>`. Durable catalog persistence and view checkpoints arrive in Phase 6.
+- **Code:** [src/dbsp/view.rs](../src/dbsp/view.rs) (`MaterializedView`, `ViewRegistry`), [src/dbsp/circuit.rs](../src/dbsp/circuit.rs) (`DbspCircuit`), [src/exec/spill/spine.rs](../src/exec/spill/spine.rs) (`ColumnarSpine`), [src/sql/views.rs](../src/sql/views.rs), [src/page/meta.rs](../src/page/meta.rs) (`ViewCatalogEntry`, `ViewRefreshMode`)
 - **Docs:** [DBSP_ZSETS.md](DBSP_ZSETS.md), [SQL.md](SQL.md)
 
 ### `MemoryManager` / `MemoryReservation`
@@ -254,7 +240,7 @@ Append-only in-page versioning scheme providing Snapshot Isolation without read 
 ## O
 
 ### `OrdValue`
-Total-ordering wrapper around `Value` (`RowTuple = Vec<OrdValue>`) that orders floating-point values via IEEE-754 `f32::total_cmp` / `f64::total_cmp` and hashes them bit-for-bit, distinguishing `-0.0` from `+0.0` and `-NaN` from `+NaN` and placing `NULL` at a fixed deterministic tag. Used as the key type in `ZSet`, `IndexedZSet`, `consolidate_pending_deltas`, and `JoinView` so rows with floats or `NULL`s behave deterministically in maps and sets.
+Total-ordering wrapper around `Value` (`RowTuple = Vec<OrdValue>`) that orders floating-point values via IEEE-754 `f32::total_cmp` / `f64::total_cmp` and hashes them bit-for-bit, distinguishing `-0.0` from `+0.0` and `-NaN` from `+NaN` and placing `NULL` at a fixed deterministic tag. Used as the key type in `ZSet`, `IndexedZSet`, `consolidate_pending_deltas`, and `SpineGroupByOp` so rows with floats or `NULL`s behave deterministically in maps, sets, and spines.
 - **Code:** [src/types.rs](../src/types.rs) (`OrdValue`, `RowTuple`, `values_to_tuple`)
 - **Docs:** [DBSP_ZSETS.md](DBSP_ZSETS.md), [INDEXES.md](INDEXES.md)
 

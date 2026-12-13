@@ -170,7 +170,9 @@ impl EncodedKeys {
     /// Approximate heap memory consumed by this key buffer.
     #[inline]
     pub fn memory_bytes(&self) -> usize {
-        self.offsets.capacity().saturating_mul(4)
+        self.offsets
+            .capacity()
+            .saturating_mul(4)
             .saturating_add(self.bytes.capacity())
     }
 
@@ -971,6 +973,9 @@ pub fn encode_cdc_entry(entry: &CdcEntry, out: &mut Vec<u8>) -> Result<()> {
             out.push(ENTRY_TAG_DDL);
             encode_cdc_ddl(ddl, out)
         }
+        CdcEntry::ViewZSetDelta { .. } => Err(Error::Unsupported(
+            "CdcEntry::ViewZSetDelta cannot be encoded into base-table .clog segments".into(),
+        )),
     }
 }
 
@@ -1165,6 +1170,18 @@ where
             }
             CdcEntry::Ddl(ddl) => {
                 entries.push(CdcEntry::Ddl(ddl.clone()));
+                i += 1;
+            }
+            CdcEntry::ViewZSetDelta {
+                view_id,
+                view_name,
+                delta,
+            } => {
+                entries.push(CdcEntry::ViewZSetDelta {
+                    view_id: *view_id,
+                    view_name: view_name.clone(),
+                    delta: delta.clone(),
+                });
                 i += 1;
             }
         }

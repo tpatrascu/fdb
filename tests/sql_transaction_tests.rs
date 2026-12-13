@@ -336,11 +336,32 @@ fn sql_materialized_equi_join_preserves_numeric_and_null_semantics() {
         )
         .unwrap();
     assert_view_matches(&mut session);
+    // Phase 5 composable DBSP engine supports arbitrary projected joins in materialized views.
+    session
+        .execute(
+            "CREATE MATERIALIZED VIEW subset AS SELECT a_value FROM a JOIN b ON a.a_key = b.b_key",
+        )
+        .unwrap();
+    assert_eq!(
+        rows(
+            session
+                .execute("SELECT a_value FROM subset ORDER BY a_value")
+                .unwrap()
+        ),
+        rows(
+            session
+                .execute("SELECT a_value FROM a JOIN b ON a.a_key = b.b_key ORDER BY a_value")
+                .unwrap()
+        )
+    );
+    // Unbounded ORDER BY without LIMIT remains non-incremental.
     assert!(matches!(
-        session.execute("CREATE MATERIALIZED VIEW subset AS SELECT a_value FROM a JOIN b ON a.a_key = b.b_key"),
-        Err(Error::SqlPlan(message)) if message.contains("select all source columns")
+        session.execute(
+            "CREATE MATERIALIZED VIEW bad_order AS SELECT a_value FROM a ORDER BY a_value"
+        ),
+        Err(Error::ViewNotIncremental(_))
     ));
-    assert!(session.db().get_view("subset").is_none());
+    assert!(session.db().get_view("bad_order").is_none());
 }
 
 #[test]

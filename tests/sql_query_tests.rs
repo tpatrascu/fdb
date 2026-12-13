@@ -213,12 +213,7 @@ fn left_join_metadata_marks_null_padded_columns() {
     );
     assert_eq!(
         rows[1],
-        vec![
-            Value::Int32(2),
-            Value::Null,
-            Value::Null,
-            Value::Null,
-        ]
+        vec![Value::Int32(2), Value::Null, Value::Null, Value::Null,]
     );
 
     let SqlResult::Query { columns, .. } = session
@@ -472,11 +467,27 @@ fn materialized_view_counts_only_non_null_argument_weights() {
             vec![Value::Int32(2), Value::Int64(2), Value::Int64(1)],
         ]
     );
-    assert!(matches!(
-        session.execute(
-            "CREATE MATERIALIZED VIEW invalid AS SELECT g, COUNT(x + 1) FROM t GROUP BY g"
+    // Phase 5 composable DBSP engine supports expression arguments inside aggregates.
+    session
+        .execute(
+            "CREATE MATERIALIZED VIEW expr_agg AS SELECT g, COUNT(x + 1) AS n FROM t GROUP BY g",
+        )
+        .unwrap();
+    assert_eq!(
+        query_rows(
+            session
+                .execute("SELECT * FROM expr_agg ORDER BY g")
+                .unwrap()
         ),
-        Err(Error::SqlPlan(_))
+        vec![
+            vec![Value::Int32(1), Value::Int64(0)],
+            vec![Value::Int32(2), Value::Int64(1)],
+        ]
+    );
+    // Unbounded ORDER BY without LIMIT is rejected as non-incremental.
+    assert!(matches!(
+        session.execute("CREATE MATERIALIZED VIEW invalid AS SELECT g FROM t ORDER BY g"),
+        Err(Error::ViewNotIncremental(_))
     ));
 
     let db = session.db();

@@ -278,7 +278,7 @@ All pipeline sources implement `PipelineSource` ([pipeline/mod.rs](../src/exec/p
 | :--- | :--- | :--- | :--- |
 | `PaxScan` | `PaxMorselSource` | `1` if `selective_limit_hint`, else `morsels.len().max(1)` | Parallel `RowId` morsel table scan with `ColumnPredicate` pushdown and residual `VecExpr` filters |
 | `IndexScan` | `IndexScanSource` | `1` | Secondary B+ tree range scan + projected PAX point lookups + MVCC recheck + residual filters |
-| `ViewScan` | `ViewScanSource` | `1` | Materializes a live DBSP materialized view snapshot, validates width, chunks into `ExecBatch`es, optional `VecExpr` filter |
+| `ViewScan` | `SpineScanSource` | `1` | Clones an immutable `SpineSnapshot` lock-free, streams `PositiveWeightExpander` batches from memory/disk runs, checks drop/recreate registration stamp, optional `VecExpr` filter |
 | `Values` | `ValuesSource` | `1` | Eagerly folds every `VALUES` cell once at construction (`eval_expr`), streams pre-built `target_batch_size` chunks |
 | `Empty` | `EmptySource` | `1` | Immediately yields `Ok(None)` (used for `WHERE FALSE` and `LIMIT 0` short-circuits) |
 | `Concat` | `ConcatSource` | `min` across branches (at least `1`) | Streams multiple branches sequentially per worker (`UNION ALL`, `EXCEPT` inputs) without intermediate materialization |
@@ -304,10 +304,10 @@ All pipeline sources implement `PipelineSource` ([pipeline/mod.rs](../src/exec/p
    - Increments `stats.rows_scanned` with pre-filter visible rows, applies `pushed_pred` (`ArrowPaxBatch::filter_with_predicate`), then applies each residual `VecExpr` filter.
    - Applies `limit_hint` *after* all filters using a shared atomic `emitted_rows` counter so concurrent workers collectively emit at most `limit_hint` qualifying rows (truncating the straddling batch). Compacts sparse views if filtering or slicing reduced row count.
 
-### `IndexScanSource`, `ViewScanSource`, `ValuesSource`, and `ConcatSource`
+### `IndexScanSource`, `SpineScanSource`, `ValuesSource`, and `ConcatSource`
 
 - **`IndexScanSource`**: Evaluates `eq_prefix`, `range_lower`, and `range_upper` once at construction using `coerce_index_eq_value` and `coerce_index_range_bound` (preserving cross-numeric inequality semantics) and encodes byte bounds via `encode_scan_bounds`. Pulls up to `min(target_batch_size, limit_hint)` visible projected rows per poll via `OwnedTransaction::next_owned_index_rows` (which handles index traversal, `RowId` lookup, and MVCC recheck), converts to `RecordBatch` (`rows_to_record_batch`), applies residual `VecExpr` filters, enforces `limit_hint`, and compacts sparse views. On error, transitions to `IndexScanState::Failed` and returns `Error::ScanCursorFailed` on any subsequent call.
-- **`ViewScanSource`**: On first poll, validates the materialized view's `registration_id` via `prepared_view`, materializes rows via `materialize_view_rows`, checks row width against `self.width`, records `rows_scanned`, chunks into `target_batch_size` batches, applies its optional `VecExpr` filter, and queues non-empty compacted batches.
+- **`SpineScanSource`**: Validates the materialized view's `registration_id` via `prepared_view`, clones an immutable `SpineSnapshot` lock-free in $O(1)$ without holding any view lock during scanning, streams positive-weight output rows in bounded `target_batch_size` chunks (expanding multiplicities via `PositiveWeightExpander`), re-checks the `registration_id` stamp on every batch to detect concurrent `DROP MATERIALIZED VIEW`, records `rows_scanned`, and applies its optional `VecExpr` filter.
 - **`ValuesSource`**: Eagerly evaluates all row-independent `BoundExpr` cells once at construction (`ValuesSource::build`), moving parameter/fold errors out of the hot loop and reporting `max_parallelism = 1`.
 - **`ConcatSource`**: Wraps each branch that has operators in `StageAsSource` ([plan.rs](../src/exec/pipeline/plan.rs), backed by `StageStepperState`). Each worker maintains its own `ConcatLocal { cur_idx, cur_local }` starting at branch 0 and pulling from the shared branch source objects. Because a single non-concurrency-safe branch (such as `ValuesSource` or a `StageAsSource` containing a serial `LimitOffsetOp`) would duplicate rows if pulled by multiple workers, `ConcatSource::max_parallelism` returns the **minimum** `max_parallelism` across all branches (clamped to `>= 1`).
 

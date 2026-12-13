@@ -439,8 +439,8 @@ pub fn compute_meta(graph: &PlanGraph, provider: &dyn TableStatsProvider) -> Res
             RelNode::TopK {
                 input,
                 limit,
+                offset,
                 order_by,
-                ..
             } => {
                 let in_idx = input.0 as usize;
                 let mut est_rows = stats[in_idx].est_rows;
@@ -458,6 +458,8 @@ pub fn compute_meta(graph: &PlanGraph, provider: &dyn TableStatsProvider) -> Res
                     DbspCompat::Stateful
                 } else if !order_by.is_empty() {
                     DbspCompat::BatchOnly("unbounded ORDER BY without LIMIT".into())
+                } else if offset.is_some() {
+                    DbspCompat::BatchOnly("OFFSET without LIMIT".into())
                 } else {
                     DbspCompat::Linear
                 };

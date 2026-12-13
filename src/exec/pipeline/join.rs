@@ -87,7 +87,7 @@ fn key_family(value: &Value) -> Option<KeyFamily> {
 ///   exact `total_cmp` identity for `-0.0`, `+0.0`, `NaN`, and `u64::MAX`!
 /// - Non-numeric -> tag `0x20` + `encode_value`.
 #[inline]
-fn encode_join_key_value(val: &Value, null_safe: bool, out: &mut Vec<u8>) -> bool {
+pub(crate) fn encode_join_key_value(val: &Value, null_safe: bool, out: &mut Vec<u8>) -> bool {
     if matches!(val, Value::Null) {
         if null_safe {
             out.push(0x00);
@@ -546,10 +546,7 @@ fn estimate_hash_table_bytes(raw_bytes: usize, rows: usize, num_keys: usize) -> 
 }
 
 #[inline]
-fn families_compatible(
-    probe_fams: &[Option<KeyFamily>],
-    right_fams: &[Option<KeyFamily>],
-) -> bool {
+fn families_compatible(probe_fams: &[Option<KeyFamily>], right_fams: &[Option<KeyFamily>]) -> bool {
     probe_fams
         .iter()
         .zip(right_fams.iter())
@@ -948,11 +945,8 @@ impl PipelineSink for HashJoinBuildSink {
         staged.extend(local.staged);
 
         let total_rows: usize = staged.iter().map(RecordBatch::num_rows).sum();
-        let est_ht = estimate_hash_table_bytes(
-            res.reserved(),
-            total_rows,
-            self.state.right_keys.len(),
-        );
+        let est_ht =
+            estimate_hash_table_bytes(res.reserved(), total_rows, self.state.right_keys.len());
         if est_ht.saturating_sub(res.reserved()) > res.available_bytes()
             || ctx.memory_manager().should_spill()
         {
@@ -986,8 +980,7 @@ impl PipelineSink for HashJoinBuildSink {
 
         let total_rows: usize = staged.iter().map(RecordBatch::num_rows).sum();
         let raw_bytes: usize = staged.iter().map(record_batch_memory_bytes).sum();
-        let est_ht =
-            estimate_hash_table_bytes(raw_bytes, total_rows, self.state.right_keys.len());
+        let est_ht = estimate_hash_table_bytes(raw_bytes, total_rows, self.state.right_keys.len());
         let already_spilled = self.state.spilled_flag.load(AtomicOrdering::Acquire);
         let mut ht_res = staged_res.unwrap_or_else(|| ctx.reserve_memory("hash_join_table"));
         // Multiple input batches may coexist with their concatenation until the build drops them.
@@ -2369,11 +2362,18 @@ impl HashJoinProbeOp {
     ) -> Result<FlushStatus> {
         let chunk_size = ctx.target_batch_size().max(1);
         if task.tile.is_none() {
-            let Some((left, _)) = task.input.next_with(&task.probe_reader, chunk_size, |index| {
-                Ok(task.probe_reader
-                    .read_batch_retained(index, ctx.reserve_memory("hash_join_fallback_probe_block"))?
-                    .batch)
-            })? else {
+            let Some((left, _)) =
+                task.input
+                    .next_with(&task.probe_reader, chunk_size, |index| {
+                        Ok(task
+                            .probe_reader
+                            .read_batch_retained(
+                                index,
+                                ctx.reserve_memory("hash_join_fallback_probe_block"),
+                            )?
+                            .batch)
+                    })?
+            else {
                 return Ok(FlushStatus::Done);
             };
             checked_row_count_u32(left.num_rows(), "Grace fallback probe tile")?;
@@ -2386,8 +2386,11 @@ impl HashJoinProbeOp {
                 _ => size_of::<bool>(),
             };
             reservation.try_grow(n_left.saturating_mul(row_state_bytes))?;
-            let single_match_blocks =
-                if self.kind == JoinKind::Single { vec![None; n_left] } else { Vec::new() };
+            let single_match_blocks = if self.kind == JoinKind::Single {
+                vec![None; n_left]
+            } else {
+                Vec::new()
+            };
             task.tile = Some(Box::new(GraceFallbackTile {
                 left_keys: self.eval_grace_probe_keys(&left, ctx)?,
                 left,
@@ -2414,14 +2417,22 @@ impl HashJoinProbeOp {
                 if tile.final_row == tile.left.num_rows() {
                     task.tile = None;
                 }
-                return Ok(if keep { FlushStatus::More } else { FlushStatus::Stopped });
+                return Ok(if keep {
+                    FlushStatus::More
+                } else {
+                    FlushStatus::Stopped
+                });
             }
             let right = RecordBatch::new_empty(Arc::clone(&self.state.right_schema));
             let keep = self
                 .fallback_evaluator(&tile.left, &right, std::mem::take(&mut tile.acc), ctx)
                 .finish(emit)?;
             task.tile = None;
-            return Ok(if keep { FlushStatus::More } else { FlushStatus::Stopped });
+            return Ok(if keep {
+                FlushStatus::More
+            } else {
+                FlushStatus::Stopped
+            });
         }
 
         // The build cursor advances inside each probe row. Keep partial candidate
@@ -2432,7 +2443,8 @@ impl HashJoinProbeOp {
             if l as usize == tile.left.num_rows() {
                 break;
             }
-            if tile.acc.is_left_row_decided(l as usize) || tile.build_block == reader.block_count() {
+            if tile.acc.is_left_row_decided(l as usize) || tile.build_block == reader.block_count()
+            {
                 tile.advance_left();
                 continue;
             }
@@ -2498,13 +2510,23 @@ impl HashJoinProbeOp {
             }
 
             if tile.candidates.len() == tile.candidates.capacity() {
-                let extra = tile.candidates.len().max(1).min(chunk_size - tile.candidates.len());
+                let extra = tile
+                    .candidates
+                    .len()
+                    .max(1)
+                    .min(chunk_size - tile.candidates.len());
                 tile._reservation.try_grow(extra.saturating_mul(
                     size_of::<(u32, GraceFallbackMatch)>() + 2 * size_of::<u32>(),
                 ))?;
                 tile.candidates.reserve_exact(extra);
             }
-            tile.candidates.push((l, GraceFallbackMatch { block: index, row: r }));
+            tile.candidates.push((
+                l,
+                GraceFallbackMatch {
+                    block: index,
+                    row: r,
+                },
+            ));
             if tile.candidates.len() == chunk_size {
                 return self.flush_fallback_candidates(tile, reader, ctx, emit);
             }
@@ -2582,7 +2604,9 @@ impl HashJoinProbeOp {
             self.fallback_evaluator(&tile.left, &right, std::mem::take(&mut tile.acc), ctx);
         for (index, &(left, hit)) in candidates.iter().enumerate() {
             eval.acc.cand_l.push(left);
-            eval.acc.cand_r.push(if same_block { hit.row } else { index as u32 });
+            eval.acc
+                .cand_r
+                .push(if same_block { hit.row } else { index as u32 });
         }
         let keep = eval.flush_candidates(emit)?;
         if let JoinAccState::Single { first_match } = &mut eval.acc.state {
@@ -2598,7 +2622,11 @@ impl HashJoinProbeOp {
         }
         tile.acc = eval.acc;
         tile.candidates.clear();
-        Ok(if keep { FlushStatus::More } else { FlushStatus::Stopped })
+        Ok(if keep {
+            FlushStatus::More
+        } else {
+            FlushStatus::Stopped
+        })
     }
 
     fn emit_fallback_single(
@@ -3073,8 +3101,7 @@ impl HashJoinProbeOp {
         }
 
         let repart_budget = ctx.memory_manager().spill_trigger_bytes();
-        let part_budget =
-            (ctx.memory_manager().available_bytes() / 3).min(repart_budget / 2);
+        let part_budget = (ctx.memory_manager().available_bytes() / 3).min(repart_budget / 2);
 
         // 2. If no active task, pop the next partition task or cross-family fallback.
         if grace.active_task.is_none() {
@@ -3525,16 +3552,20 @@ impl PipelineSink for NestedLoopJoinBuildSink {
             &self.state.staged,
             "NestedLoopJoinState::staged",
         )?);
-        let staged_res = lock_staged(&self.state.staged_res, "NestedLoopJoinState::staged_res")?.take();
+        let staged_res =
+            lock_staged(&self.state.staged_res, "NestedLoopJoinState::staged_res")?.take();
 
         if self.state.spilled_flag.load(AtomicOrdering::Acquire) {
             drop(staged_res);
             if !staged.is_empty() {
                 self.state.spill_batches(&staged, ctx)?;
             }
-            let w = lock_staged(&self.state.spill_writer, "NestedLoopJoinState::spill_writer")?
-                .take()
-                .expect("spilled_flag implies spill_writer");
+            let w = lock_staged(
+                &self.state.spill_writer,
+                "NestedLoopJoinState::spill_writer",
+            )?
+            .take()
+            .expect("spilled_flag implies spill_writer");
             let reader = w.finish(Some(ctx.stats))?;
             self.state
                 .mode
@@ -3553,9 +3584,12 @@ impl PipelineSink for NestedLoopJoinBuildSink {
         if res.resize(bytes).is_err() && rb.num_rows() > 0 {
             res.release_all();
             self.state.spill_batches(std::slice::from_ref(&rb), ctx)?;
-            let w = lock_staged(&self.state.spill_writer, "NestedLoopJoinState::spill_writer")?
-                .take()
-                .unwrap();
+            let w = lock_staged(
+                &self.state.spill_writer,
+                "NestedLoopJoinState::spill_writer",
+            )?
+            .take()
+            .unwrap();
             let reader = w.finish(Some(ctx.stats))?;
             self.state
                 .mode
@@ -3774,7 +3808,8 @@ impl VectorizedOp for NestedLoopJoinProbeOp {
                                     )?;
                                     let out = match self.on.as_ref() {
                                         Some(pred) => {
-                                            let mask = pred.eval_bool_mask(&combined, ctx.params)?;
+                                            let mask =
+                                                pred.eval_bool_mask(&combined, ctx.params)?;
                                             ExecBatch::new(combined).filter(&mask)?
                                         }
                                         None => ExecBatch::new(combined),
@@ -3791,7 +3826,8 @@ impl VectorizedOp for NestedLoopJoinProbeOp {
                                     )?;
                                     let out = match self.on.as_ref() {
                                         Some(pred) => {
-                                            let mask = pred.eval_bool_mask(&combined, ctx.params)?;
+                                            let mask =
+                                                pred.eval_bool_mask(&combined, ctx.params)?;
                                             for (pos, &l) in cand_l.iter().enumerate() {
                                                 if mask.value(pos) {
                                                     matched[l as usize] = true;
@@ -3820,7 +3856,8 @@ impl VectorizedOp for NestedLoopJoinProbeOp {
                                                 cand_r,
                                                 &self.combined_schema,
                                             )?;
-                                            let mask = pred.eval_bool_mask(&combined, ctx.params)?;
+                                            let mask =
+                                                pred.eval_bool_mask(&combined, ctx.params)?;
                                             for (pos, &l) in cand_l.iter().enumerate() {
                                                 if mask.value(pos) {
                                                     matched[l as usize] = true;
@@ -3900,13 +3937,8 @@ impl VectorizedOp for NestedLoopJoinProbeOp {
                                 }
                             }
                         }
-                        if !flush_nlj(
-                            &mut cand_l,
-                            &mut cand_r,
-                            &mut matched,
-                            &mut saw_null,
-                            emit,
-                        )? {
+                        if !flush_nlj(&mut cand_l, &mut cand_r, &mut matched, &mut saw_null, emit)?
+                        {
                             return Ok(false);
                         }
                     }
@@ -5678,7 +5710,11 @@ mod tests {
                 assert!(iter.next_batch(&ctx).unwrap().is_none());
                 assert_eq!(
                     ctx.memory_manager().used_bytes(),
-                    if retained_by_build { retained_index_bytes } else { 0 }
+                    if retained_by_build {
+                        retained_index_bytes
+                    } else {
+                        0
+                    }
                 );
                 assert_eq!(
                     ctx.spill_manager().active_file_count(),
@@ -6667,8 +6703,7 @@ mod tests {
             &[vec![Value::VarChar("1970-01-01 00:00:00".into())]],
         )
         .unwrap();
-        let right =
-            rows_to_record_batch(&right_schema, &[vec![Value::Timestamp(0)]]).unwrap();
+        let right = rows_to_record_batch(&right_schema, &[vec![Value::Timestamp(0)]]).unwrap();
         for residual in [None, Some(VecExpr::Literal(Value::Bool(true)))] {
             for spill in [false, true] {
                 for stop_after_first_output in [false, true] {
@@ -6968,11 +7003,9 @@ mod tests {
         .into_iter()
         .map(|row| rows_to_record_batch(&right_schema, &[row]).unwrap())
         .collect();
-        let probe = rows_to_record_batch(
-            &left_schema,
-            &[vec![Value::Timestamp(0), Value::Int64(1)]],
-        )
-        .unwrap();
+        let probe =
+            rows_to_record_batch(&left_schema, &[vec![Value::Timestamp(0), Value::Int64(1)]])
+                .unwrap();
         let run = |spill| {
             run_hash_join(
                 &build,
@@ -7007,11 +7040,11 @@ mod tests {
             ],
         )
         .unwrap();
-        let build = [rows_to_record_batch(
-            &left_schema,
-            &[vec![Value::Timestamp(0), Value::Int64(1)]],
-        )
-        .unwrap()];
+        let build =
+            [
+                rows_to_record_batch(&left_schema, &[vec![Value::Timestamp(0), Value::Int64(1)]])
+                    .unwrap(),
+            ];
         for spill in [false, true] {
             let mut got = run_hash_join(
                 &build,
@@ -7031,7 +7064,12 @@ mod tests {
             assert_eq!(
                 got,
                 vec![
-                    vec![valid.clone(), Value::Int64(1), Value::Timestamp(0), Value::Int64(1)],
+                    vec![
+                        valid.clone(),
+                        Value::Int64(1),
+                        Value::Timestamp(0),
+                        Value::Int64(1)
+                    ],
                     vec![invalid.clone(), Value::Null, Value::Null, Value::Null],
                 ]
             );
@@ -7050,7 +7088,9 @@ mod tests {
         let probe = rows_to_record_batch(&left_schema, &probe_rows).unwrap();
         let build: Vec<_> = ["1970-01-01 00:00:00", "not a timestamp"]
             .into_iter()
-            .map(|s| rows_to_record_batch(&right_schema, &[vec![Value::VarChar(s.into())]]).unwrap())
+            .map(|s| {
+                rows_to_record_batch(&right_schema, &[vec![Value::VarChar(s.into())]]).unwrap()
+            })
             .collect();
         for (residual, target, fails) in [
             (None, 2, false),
@@ -10057,12 +10097,7 @@ mod tests {
             .collect();
         let pad_c = "C".repeat(600);
         let rows_c: Vec<_> = (0..320i64)
-            .map(|i| {
-                vec![
-                    Value::Int64(i),
-                    Value::VarChar(format!("c{i:04}_{pad_c}")),
-                ]
-            })
+            .map(|i| vec![Value::Int64(i), Value::VarChar(format!("c{i:04}_{pad_c}"))])
             .collect();
 
         let batch_a = ExecBatch::new(rows_to_record_batch(&schema_a, &rows_a).unwrap());

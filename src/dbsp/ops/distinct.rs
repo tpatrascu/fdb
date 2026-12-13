@@ -1,0 +1,126 @@
+//! Out-of-core spine-backed incremental `DISTINCT` operator (`SpineDistinctOp`).
+//!
+//! Maintains exact integrated input weights (preserving negative weights for `EXCEPT`) in a
+//! `FullRow` [`ColumnarSpine`] and emits `+1` on `old <= 0 && new > 0` and `-1` on
+//! `old > 0 && new <= 0`.
+
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+use arrow_array::Int64Array;
+use arrow_schema::SchemaRef;
+
+use crate::dbsp::ops::{SpineFactory, take_rows_compact};
+use crate::error::{Error, Result};
+use crate::exec::batch::ExecBatch;
+use crate::exec::spill::{
+    ColumnarSpine, PreparedSpineUpdate, RetiredSpineResources, SpineKeySpec, SpineSnapshot,
+    SpineStats,
+};
+
+pub struct PreparedDistinctStep {
+    spine_update: PreparedSpineUpdate,
+    out_delta: SpineSnapshot,
+}
+
+impl PreparedDistinctStep {
+    #[inline]
+    pub fn out_delta(&self) -> &SpineSnapshot {
+        &self.out_delta
+    }
+}
+
+pub struct SpineDistinctOp {
+    schema: SchemaRef,
+    spine: ColumnarSpine,
+}
+
+impl SpineDistinctOp {
+    pub fn new(schema: SchemaRef, factory: &SpineFactory) -> Self {
+        let spine = factory.create_spine(Arc::clone(&schema), SpineKeySpec::FullRow);
+        Self { schema, spine }
+    }
+
+    pub fn prepare_step(
+        &self,
+        delta: &SpineSnapshot,
+        factory: &SpineFactory,
+    ) -> Result<PreparedDistinctStep> {
+        if delta.is_physically_empty() {
+            return Ok(PreparedDistinctStep {
+                spine_update: self
+                    .spine
+                    .prepare_delta(&ExecBatch::empty(Arc::clone(&self.schema)))?,
+                out_delta: factory.empty_snapshot(Arc::clone(&self.schema)),
+            });
+        }
+        let old_snap = self.spine.snapshot();
+        let mut consolidator = factory.create_temp_consolidator(Arc::clone(&self.schema));
+        let cancelled = AtomicBool::new(false);
+        let mut iter = delta.scan_all(&cancelled)?;
+
+        while let Some((eb, keys)) = iter.next_batch()? {
+            let n = eb.num_rows();
+            if n == 0 {
+                continue;
+            }
+            let ws = eb.weights_slice();
+            let mut emit_indices: Vec<u32> = Vec::new();
+            let mut emit_weights: Vec<i64> = Vec::new();
+
+            for row in 0..n {
+                let dw = i128::from(ws.map_or(1i64, |s| s[row]));
+                if dw == 0 {
+                    continue;
+                }
+                let old_w = old_snap.get_exact_weight(keys.key_at(row))?;
+                let new_w = old_w
+                    .checked_add(dw)
+                    .ok_or_else(|| Error::SqlExec("DISTINCT weight overflow".into()))?;
+                if new_w != 0 && i64::try_from(new_w).is_err() {
+                    return Err(Error::SqlExec("DISTINCT weight overflow".into()));
+                }
+                let out_w = if old_w <= 0 && new_w > 0 {
+                    1i64
+                } else if old_w > 0 && new_w <= 0 {
+                    -1i64
+                } else {
+                    0i64
+                };
+                if out_w != 0 {
+                    emit_indices.push(row as u32);
+                    emit_weights.push(out_w);
+                }
+            }
+            if !emit_indices.is_empty() {
+                let rb = take_rows_compact(&self.schema, &eb.batch, &emit_indices)?;
+                let out_eb = ExecBatch::with_weights(rb, Int64Array::from(emit_weights))?;
+                consolidator.push_batch(&out_eb)?;
+            }
+        }
+
+        let spine_update = self.spine.prepare_delta_snapshot(delta, false)?;
+        let out_delta = consolidator.finish()?;
+        Ok(PreparedDistinctStep {
+            spine_update,
+            out_delta,
+        })
+    }
+
+    pub fn apply_prepared(
+        &mut self,
+        step: PreparedDistinctStep,
+    ) -> (SpineSnapshot, RetiredSpineResources) {
+        let retired = self.spine.apply_prepared(step.spine_update);
+        (step.out_delta, retired)
+    }
+
+    pub fn stats(&self) -> SpineStats {
+        self.spine.stats()
+    }
+
+    pub fn flush_to_disk(&mut self, sync_data: bool) -> Result<()> {
+        let _ = self.spine.flush_all_to_disk(sync_data)?;
+        Ok(())
+    }
+}

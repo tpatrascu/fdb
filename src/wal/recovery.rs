@@ -39,8 +39,9 @@ pub enum RecoveredCdcFrame {
 impl RecoveredCdcFrame {
     pub fn commit_ts(&self) -> u64 {
         match self {
-            RecoveredCdcFrame::Txn { commit_ts, .. }
-            | RecoveredCdcFrame::Ddl { commit_ts, .. } => *commit_ts,
+            RecoveredCdcFrame::Txn { commit_ts, .. } | RecoveredCdcFrame::Ddl { commit_ts, .. } => {
+                *commit_ts
+            }
         }
     }
 }
@@ -708,11 +709,7 @@ pub fn recover(
             };
 
             match &frame.record {
-                WalRecord::InsertSlot {
-                    row_id,
-                    values,
-                    ..
-                } => {
+                WalRecord::InsertSlot { row_id, values, .. } => {
                     schema.validate_row(values)?;
                     leaf.insert_row_at_slot(
                         schema,

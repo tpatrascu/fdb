@@ -688,10 +688,10 @@ fn sql_dbsp_materialized_views_live_updates() {
     s.execute("INSERT INTO dept_info VALUES ('eng', 3), ('ops', 1)")
         .unwrap();
 
-    // 1. Live DBSP DistinctView
+    // 1. Live DBSP DISTINCT materialized view
     s.execute("CREATE MATERIALIZED VIEW mv_high_depts AS SELECT DISTINCT dept FROM emp WHERE salary >= 100")
         .unwrap();
-    // 2. Live DBSP GroupByView
+    // 2. Live DBSP GROUP BY materialized view
     s.execute(
         "CREATE MATERIALIZED VIEW mv_dept_stats AS
          SELECT dept, COUNT(*) AS headcount, SUM(salary) AS payroll, MAX(salary) AS top_salary
@@ -699,7 +699,7 @@ fn sql_dbsp_materialized_views_live_updates() {
          GROUP BY dept",
     )
     .unwrap();
-    // 3. Live DBSP JoinView
+    // 3. Live DBSP JOIN materialized view
     s.execute(
         "CREATE MATERIALIZED VIEW mv_emp_floor AS
          SELECT * FROM emp JOIN dept_info ON emp.dept = dept_info.dept",
