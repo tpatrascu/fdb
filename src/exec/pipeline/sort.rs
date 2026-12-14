@@ -11,7 +11,7 @@ use arrow_schema::SchemaRef;
 
 use crate::cdc::codec::EncodedKeys;
 use crate::error::{Error, Result};
-use crate::exec::batch::{ExecBatch, compact_owned_byte_view_record_batch, zero_col_record_batch};
+use crate::exec::batch::{ExecBatch, StageOutcome, attach_batch_charges, zero_col_record_batch};
 use crate::exec::pipeline::agg::encode_columnar_sort_key;
 use crate::exec::pipeline::join::{checked_row_count_u32, concat_exec_batches};
 use crate::exec::pipeline::spool::SpoolBuffer;
@@ -19,7 +19,8 @@ use crate::exec::pipeline::{ExecContext, PipelineSink};
 use crate::exec::spill::run_file::{spill_gather_row_bytes, spill_schema_bytes};
 use crate::exec::spill::{
     MemoryPressure, MemoryReservation, MergeCursor, MergeMode, MergeRunSource, RunFileReader,
-    RunFileWriter, RunWriteOptions, SortKeyDir, exec_batch_memory_bytes, reduce_sorted_runs,
+    RunFileWriter, RunWriteOptions, SortKeyDir, exec_batch_memory_bytes, logical_exec_batch_bytes,
+    reduce_sorted_runs,
 };
 use crate::exec::vec_expr::{ColumnarValue, SortKeyType, VecExpr};
 use crate::index::key::{TAG_NON_NULL, encode_value_ordered};
@@ -1052,38 +1053,53 @@ impl SortLocal {
 
     pub(crate) fn consume(
         &mut self,
-        batch: ExecBatch,
+        mut batch: ExecBatch,
         schema: &SchemaRef,
         keys: &SortRunKeys<'_>,
         spill_gate: &RwLock<()>,
         ctx: &ExecContext<'_>,
     ) -> Result<()> {
-        // A source batch can carry its producer's charge in its buffers (a spilled spool block
-        // or a merge cursor output, see `retain_batch_reservation`). Staging it as-is would keep
-        // that charge alive while `self.reservation` charges the same bytes again, so staged
-        // input would count twice against the hard cap and a later flush could find no headroom
-        // depending on how many blocks the workers happened to hold. Stage an owned copy instead
-        // and drop the original so the producer's charge is released now.
-        let owned = detach_staged_batch(&batch)?;
-        drop(batch);
-        let batch = owned;
-        let bytes = exec_batch_memory_bytes(&batch);
+        // Transfer exclusive producer charges (`Charged`) into `self.reservation` with zero copy,
+        // pass freshly owned (`Uncharged`) batches through with zero copy, and detach only shared,
+        // sparse, or spine-pinned batches when actually staged. The direct-flush path borrows
+        // `batch` without copying.
         let threshold = external_sort_run_flush_threshold(ctx);
-        let skip_stage = !self.spilled_runs.is_empty()
-            && self.reservation.reserved().saturating_add(bytes) >= threshold;
+        let was_charged = batch.is_charged_or_pinned();
+        let prev_reserved = self.reservation.reserved();
+        let est_bytes = logical_exec_batch_bytes(&batch);
+        let skip_stage =
+            !self.spilled_runs.is_empty() && prev_reserved.saturating_add(est_bytes) >= threshold;
         if !skip_stage {
             let _stage = spill_gate.read().unwrap();
-            let admission = self.reservation.try_grow(bytes);
-            let staged_bytes = self.reservation.reserved();
-            let must_flush = !matches!(admission, Ok(MemoryPressure::Ok))
-                || sort_workspace_exceeds_headroom(ctx, staged_bytes)
-                || (!self.spilled_runs.is_empty() && staged_bytes >= threshold);
-            if !must_flush {
-                self.batches.push(batch);
-                return Ok(());
-            }
-            if admission.is_ok() {
-                self.reservation.shrink(bytes);
+            let cap = if !self.spilled_runs.is_empty() {
+                Some(threshold.saturating_sub(1))
+            } else {
+                Some(ctx.memory_manager().spill_trigger_bytes())
+            };
+            match batch.try_stage_into(&mut self.reservation, cap)? {
+                StageOutcome::Staged {
+                    batch: staged,
+                    pressure,
+                } => {
+                    let staged_bytes = self.reservation.reserved();
+                    let must_flush = pressure != MemoryPressure::Ok
+                        || sort_workspace_exceeds_headroom(ctx, staged_bytes);
+                    if !must_flush {
+                        self.batches.push(staged);
+                        return Ok(());
+                    }
+                    batch = staged.unstage_for_spill(
+                        was_charged,
+                        &mut self.reservation,
+                        prev_reserved,
+                        "sort_pending_batch",
+                    );
+                }
+                StageOutcome::NeedSpill {
+                    batch: returned, ..
+                } => {
+                    batch = returned;
+                }
             }
         }
 
@@ -1102,29 +1118,48 @@ impl SortLocal {
             result?;
         }
 
-        if bytes < threshold {
-            let admission = self.reservation.try_grow(bytes);
-            if matches!(admission, Ok(MemoryPressure::Ok))
-                && !sort_workspace_exceeds_headroom(ctx, bytes)
-            {
-                self.batches.push(batch);
-                return Ok(());
-            }
-            if admission.is_ok() {
-                self.reservation.shrink(bytes);
+        if logical_exec_batch_bytes(&batch) < threshold {
+            let still_charged = batch.is_charged_or_pinned();
+            match batch.try_stage_into(&mut self.reservation, Some(threshold.saturating_sub(1)))? {
+                StageOutcome::Staged {
+                    batch: staged,
+                    pressure,
+                } => {
+                    let staged_bytes = self.reservation.reserved();
+                    if pressure == MemoryPressure::Ok
+                        && !sort_workspace_exceeds_headroom(ctx, staged_bytes)
+                    {
+                        self.batches.push(staged);
+                        return Ok(());
+                    }
+                    batch = staged.unstage_for_spill(
+                        still_charged,
+                        &mut self.reservation,
+                        0,
+                        "sort_pending_batch",
+                    );
+                }
+                StageOutcome::NeedSpill {
+                    batch: returned, ..
+                } => {
+                    batch = returned;
+                }
             }
         }
 
-        // An incoming batch is borrowed from the upstream operator during this
-        // call. Hold its full charge while flushing when single-row flush headroom
-        // still fits; otherwise process it in bounded slices.
-        let headroom = sort_single_row_flush_headroom(schema, &batch);
-        if self
-            .reservation
-            .try_grow(bytes.saturating_add(headroom))
-            .is_ok()
-        {
-            self.reservation.shrink(headroom);
+        // Direct-flush path: borrow `batch` with zero extra copy. If `batch` is uncharged, hold
+        // its full charge while flushing when single-row flush headroom still fits; if already
+        // charged/pinned, its bytes are already accounted in `MemoryManager`.
+        if !batch.is_charged_or_pinned() {
+            let bytes = exec_batch_memory_bytes(&batch);
+            let headroom = sort_single_row_flush_headroom(schema, &batch);
+            if self
+                .reservation
+                .try_grow(bytes.saturating_add(headroom))
+                .is_ok()
+            {
+                self.reservation.shrink(headroom);
+            }
         }
         let result = flush_run_or_split(
             schema,
@@ -1137,15 +1172,6 @@ impl SortLocal {
         self.reservation.release_all();
         result
     }
-}
-
-/// Copy `batch` into buffers that share no allocation with it, view payloads included.
-fn detach_staged_batch(batch: &ExecBatch) -> Result<ExecBatch> {
-    let ExecBatch { batch, weights } = batch.detach_rows(0, batch.num_rows())?;
-    Ok(ExecBatch {
-        batch: compact_owned_byte_view_record_batch(batch)?,
-        weights,
-    })
 }
 
 pub(crate) struct SortShared {
@@ -1349,9 +1375,12 @@ impl PipelineSink for SortSink {
                 usize::MAX,
                 ctx,
             ) {
-                Ok((batches, _output_memory)) => {
+                Ok((batches, mut output_memory)) => {
                     shared.clear();
-                    self.output.push_batches_checked(batches, ctx)?;
+                    let charged =
+                        attach_batch_charges(batches, &mut output_memory, "sort_ram_output");
+                    drop(output_memory);
+                    self.output.push_batches_checked(charged, ctx)?;
                     return self.output.seal_checked(ctx);
                 }
                 Err(Error::MemoryLimitExceeded { .. }) => shared.flush(&self.schema, &keys, ctx)?,
@@ -1574,11 +1603,7 @@ fn gather_entries_into_batch(
         } else {
             RecordBatch::try_new(Arc::clone(schema), taken.batch.columns().to_vec())?
         };
-        return ExecBatch {
-            batch: rb,
-            weights: taken.weights,
-        }
-        .compact_sparse_views();
+        return ExecBatch::from_parts(rb, taken.weights, taken.ownership).compact_sparse_views();
     }
     // Group rows by batch index (preserving `entries` order via a single concat + take).
     let mut offsets = Vec::with_capacity(batches.len());
@@ -1731,20 +1756,62 @@ impl PipelineSink for TopKSink {
         } else {
             0
         };
-        let retained_bytes = exec_batch_memory_bytes(&batch).saturating_add(heap_growth);
-        let pressure = match local.sort.reservation.try_grow(retained_bytes) {
-            Ok(pressure) => pressure,
-            Err(Error::MemoryLimitExceeded { .. }) => {
+        let was_charged = batch.is_charged_or_pinned();
+        let prev_reserved = local.sort.reservation.reserved();
+        let (batch, pressure) = match batch.try_stage_into(&mut local.sort.reservation, None)? {
+            StageOutcome::Staged {
+                batch: staged,
+                pressure: stage_pressure,
+            } => match local.sort.reservation.try_grow(heap_growth) {
+                Ok(grow_pressure) => {
+                    let pressure = if stage_pressure == MemoryPressure::ShouldSpill
+                        || grow_pressure == MemoryPressure::ShouldSpill
+                    {
+                        MemoryPressure::ShouldSpill
+                    } else {
+                        MemoryPressure::Ok
+                    };
+                    (staged, pressure)
+                }
+                Err(Error::MemoryLimitExceeded { .. }) => {
+                    let restored = staged.unstage_for_spill(
+                        was_charged,
+                        &mut local.sort.reservation,
+                        prev_reserved,
+                        "topk_pending_batch",
+                    );
+                    drop(row_keys);
+                    drop(key_memory);
+                    drop(stage);
+                    local.switch_to_spilled_mode(
+                        &self.schema,
+                        &self.keys(),
+                        &self.spill_gate,
+                        ctx,
+                    )?;
+                    local.sort.consume(
+                        restored,
+                        &self.schema,
+                        &self.keys(),
+                        &self.spill_gate,
+                        ctx,
+                    )?;
+                    return Ok(true);
+                }
+                Err(error) => return Err(error),
+            },
+            StageOutcome::NeedSpill {
+                batch: returned, ..
+            } => {
                 drop(row_keys);
                 drop(key_memory);
                 drop(stage);
                 local.switch_to_spilled_mode(&self.schema, &self.keys(), &self.spill_gate, ctx)?;
                 local
                     .sort
-                    .consume(batch, &self.schema, &self.keys(), &self.spill_gate, ctx)?;
+                    .consume(returned, &self.schema, &self.keys(), &self.spill_gate, ctx)?;
                 return Ok(true);
             }
-            Err(error) => return Err(error),
         };
         if grows_heap {
             local.heap.reserve_exact(needed - local.heap.len());
@@ -1856,9 +1923,12 @@ impl PipelineSink for TopKSink {
                 self.limit,
                 ctx,
             ) {
-                Ok((batches, _output_memory)) => {
+                Ok((batches, mut output_memory)) => {
                     sh.clear();
-                    self.output.push_batches_checked(batches, ctx)?;
+                    let charged =
+                        attach_batch_charges(batches, &mut output_memory, "topk_ram_output");
+                    drop(output_memory);
+                    self.output.push_batches_checked(charged, ctx)?;
                     return self.output.seal_checked(ctx);
                 }
                 Err(Error::MemoryLimitExceeded { .. }) => {
@@ -1890,11 +1960,11 @@ impl PipelineSink for TopKSink {
                         if skipped < self.offset {
                             let s = self.offset - skipped;
                             skipped = self.offset;
-                            eb = eb.slice(s, n - s).compact_sparse_views()?;
+                            eb = eb.slice_owned(s, n - s).compact_sparse_views()?;
                         }
                         let rem = self.limit - taken;
                         if eb.num_rows() > rem {
-                            eb = eb.slice(0, rem).compact_sparse_views()?;
+                            eb = eb.slice_owned(0, rem).compact_sparse_views()?;
                         }
                         taken += eb.num_rows();
                         self.output.push_batch_checked(eb, ctx)?;
@@ -3800,7 +3870,10 @@ mod tests {
             .map(|entry| entry.key.capacity())
             .sum::<usize>();
         assert!(key_bytes >= 8192);
-        assert!(ctx.memory_manager().used_bytes() >= retained_bytes + key_bytes);
+        let actual_retained_bytes = batch_bytes(&local.sort.batches);
+        assert!(actual_retained_bytes <= retained_bytes);
+        assert!(actual_retained_bytes >= 16_384);
+        assert!(ctx.memory_manager().used_bytes() >= actual_retained_bytes + key_bytes);
         drop(local);
         assert_eq!(ctx.memory_manager().used_bytes(), 0);
     }
@@ -4083,5 +4156,224 @@ mod tests {
         drop(reservation);
         assert_eq!(ctx.memory_manager().used_bytes(), 0);
         assert_eq!(ctx.spill_manager().active_file_count(), 0);
+    }
+
+    #[test]
+    fn all_retaining_sinks_absorb_sole_owner_charged_batches_zero_copy_without_double_count() {
+        use crate::exec::pipeline::agg::DistinctSink;
+        use crate::exec::pipeline::join::{
+            HashJoinBuildSink, HashJoinState, NestedLoopJoinBuildSink, NestedLoopJoinState,
+        };
+        use crate::exec::pipeline::spool::CteSpoolSink;
+        use crate::exec::pipeline::window::WindowPartition;
+        use arrow_array::StringViewArray;
+
+        let payload_ptr = |batch: &ExecBatch| -> *const u8 {
+            batch
+                .batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<StringViewArray>()
+                .unwrap()
+                .data_buffers()[0]
+                .as_ptr()
+        };
+
+        // 1. SortLocal: zero-copy absorption of sole-owner Charged batches AND zero-copy staging of
+        //    uncharged PAX-like batches, with zero peak double-count.
+        {
+            let (order_by, schema, make_batch, config) = retained_staging_fixture(4 * 1024 * 1024);
+            let stats = AtomicExecutionStats::default();
+            let cancelled = AtomicBool::new(false);
+            let ctx = ExecContext::for_test(&[], &config, &stats, &cancelled);
+            let families = Mutex::new(SpillKeyFamilies::new(1));
+            let keys = SortRunKeys {
+                partition_by: &[],
+                order_by: &order_by,
+                order_families: &families,
+            };
+            let spill_gate = RwLock::new(());
+            let mut local = SortLocal::new(ctx.reserve_memory("sort_local"));
+            let mut ptrs = Vec::new();
+            let mut total_bytes = 0usize;
+            for i in 0..3 {
+                let raw = make_batch(i * 16, 16).compact_sparse_views().unwrap();
+                let b = exec_batch_memory_bytes(&raw);
+                ptrs.push(payload_ptr(&raw));
+                total_bytes += b;
+                let input = if i < 2 {
+                    let mut prod = ctx.reserve_memory("producer");
+                    prod.try_grow(b).unwrap();
+                    crate::exec::spill::run_file::retain_batch_reservation(raw, prod).unwrap()
+                } else {
+                    raw
+                };
+                local
+                    .consume(input, &schema, &keys, &spill_gate, &ctx)
+                    .unwrap();
+            }
+            assert_eq!(local.batches.len(), 3);
+            for (staged, expected_ptr) in local.batches.iter().zip(ptrs) {
+                assert_eq!(
+                    payload_ptr(staged),
+                    expected_ptr,
+                    "SortLocal must not copy sole-owner Charged or dense Uncharged batches"
+                );
+            }
+            assert_eq!(ctx.memory_manager().used_bytes(), total_bytes);
+            assert_eq!(ctx.memory_manager().peak_bytes(), total_bytes);
+            drop(local);
+            assert_eq!(ctx.memory_manager().used_bytes(), 0);
+        }
+
+        // 2. TopKSink: absorbs sole-owner Charged batch without double-counting.
+        {
+            let (order_by, schema, make_batch, config) = retained_staging_fixture(4 * 1024 * 1024);
+            let stats = AtomicExecutionStats::default();
+            let cancelled = AtomicBool::new(false);
+            let ctx = ExecContext::for_test(&[], &config, &stats, &cancelled);
+            let raw = make_batch(0, 16).compact_sparse_views().unwrap();
+            let b = exec_batch_memory_bytes(&raw);
+            let ptr = payload_ptr(&raw);
+            let mut prod = ctx.reserve_memory("topk_prod");
+            prod.try_grow(b).unwrap();
+            let charged =
+                crate::exec::spill::run_file::retain_batch_reservation(raw, prod).unwrap();
+            let sink = TopKSink::new(schema, order_by, 8, 0, Arc::new(SpoolBuffer::new()));
+            let mut local = sink.init_local(&ctx).unwrap();
+            sink.consume(charged, &mut local, &ctx).unwrap();
+            assert_eq!(payload_ptr(&local.sort.batches[0]), ptr);
+            assert!(
+                ctx.memory_manager().peak_bytes() < b + b / 2,
+                "TopK peak {} must not double-count input {b}",
+                ctx.memory_manager().peak_bytes()
+            );
+            drop(local);
+            assert_eq!(ctx.memory_manager().used_bytes(), 0);
+        }
+
+        // 3. WindowPartition: absorbs sole-owner Charged batch with zero copy and zero double-count.
+        {
+            let (_, _, make_batch, config) = retained_staging_fixture(4 * 1024 * 1024);
+            let stats = AtomicExecutionStats::default();
+            let cancelled = AtomicBool::new(false);
+            let ctx = ExecContext::for_test(&[], &config, &stats, &cancelled);
+            let raw = make_batch(0, 16).compact_sparse_views().unwrap();
+            let b = exec_batch_memory_bytes(&raw);
+            let mut prod = ctx.reserve_memory("win_prod");
+            prod.try_grow(b).unwrap();
+            let charged =
+                crate::exec::spill::run_file::retain_batch_reservation(raw, prod).unwrap();
+            let mut part = WindowPartition::new(&ctx);
+            part.push(charged, &ctx).unwrap();
+            assert_eq!(ctx.memory_manager().used_bytes(), b);
+            assert_eq!(ctx.memory_manager().peak_bytes(), b);
+            drop(part);
+            assert_eq!(ctx.memory_manager().used_bytes(), 0);
+        }
+
+        // 4. HashJoinBuildSink: absorbs sole-owner Charged batch without double-counting.
+        {
+            let (_, schema, make_batch, config) = retained_staging_fixture(4 * 1024 * 1024);
+            let stats = AtomicExecutionStats::default();
+            let cancelled = AtomicBool::new(false);
+            let ctx = ExecContext::for_test(&[], &config, &stats, &cancelled);
+            let raw = make_batch(0, 16).compact_sparse_views().unwrap();
+            let b = exec_batch_memory_bytes(&raw);
+            let mut prod = ctx.reserve_memory("hj_prod");
+            prod.try_grow(b).unwrap();
+            let charged =
+                crate::exec::spill::run_file::retain_batch_reservation(raw, prod).unwrap();
+            let state = Arc::new(HashJoinState::new(
+                Arc::clone(&schema),
+                vec![VecExpr::Column {
+                    index: 0,
+                    name: "id".into(),
+                    data_type: DataType::Int64,
+                }],
+                vec![false],
+            ));
+            let sink = HashJoinBuildSink::new(state);
+            let mut local = sink.init_local(&ctx).unwrap();
+            sink.consume(charged, &mut local, &ctx).unwrap();
+            assert_eq!(ctx.memory_manager().used_bytes(), b);
+            assert_eq!(ctx.memory_manager().peak_bytes(), b);
+            drop(local);
+            assert_eq!(ctx.memory_manager().used_bytes(), 0);
+        }
+
+        // 5. NestedLoopJoinBuildSink: absorbs sole-owner Charged batch without double-counting.
+        {
+            let (_, schema, make_batch, config) = retained_staging_fixture(4 * 1024 * 1024);
+            let stats = AtomicExecutionStats::default();
+            let cancelled = AtomicBool::new(false);
+            let ctx = ExecContext::for_test(&[], &config, &stats, &cancelled);
+            let raw = make_batch(0, 16).compact_sparse_views().unwrap();
+            let b = exec_batch_memory_bytes(&raw);
+            let mut prod = ctx.reserve_memory("nlj_prod");
+            prod.try_grow(b).unwrap();
+            let charged =
+                crate::exec::spill::run_file::retain_batch_reservation(raw, prod).unwrap();
+            let state = Arc::new(NestedLoopJoinState::new(schema));
+            let sink = NestedLoopJoinBuildSink::new(state);
+            let mut local = sink.init_local(&ctx).unwrap();
+            sink.consume(charged, &mut local, &ctx).unwrap();
+            assert_eq!(ctx.memory_manager().used_bytes(), b);
+            assert_eq!(ctx.memory_manager().peak_bytes(), b);
+            drop(local);
+            assert_eq!(ctx.memory_manager().used_bytes(), 0);
+        }
+
+        // 6. CteSpoolSink: absorbs sole-owner Charged batch through consume + combine + finalize
+        //    with zero double-counting.
+        {
+            let (_, _, make_batch, config) = retained_staging_fixture(4 * 1024 * 1024);
+            let stats = AtomicExecutionStats::default();
+            let cancelled = AtomicBool::new(false);
+            let ctx = ExecContext::for_test(&[], &config, &stats, &cancelled);
+            let raw = make_batch(0, 16).compact_sparse_views().unwrap();
+            let b = exec_batch_memory_bytes(&raw);
+            let mut prod = ctx.reserve_memory("cte_prod");
+            prod.try_grow(b).unwrap();
+            let charged =
+                crate::exec::spill::run_file::retain_batch_reservation(raw, prod).unwrap();
+            let buf = Arc::new(SpoolBuffer::new());
+            let sink = CteSpoolSink::new(Arc::clone(&buf));
+            let mut local = sink.init_local(&ctx).unwrap();
+            sink.consume(charged, &mut local, &ctx).unwrap();
+            sink.combine(local, &ctx).unwrap();
+            sink.finalize(&ctx).unwrap();
+            assert_eq!(ctx.memory_manager().used_bytes(), b);
+            assert_eq!(ctx.memory_manager().peak_bytes(), b);
+            drop(sink);
+            drop(buf);
+            assert_eq!(ctx.memory_manager().used_bytes(), 0);
+        }
+
+        // 7. DistinctSink: absorbs sole-owner Charged batch without double-counting.
+        {
+            let (_, schema, make_batch, config) = retained_staging_fixture(4 * 1024 * 1024);
+            let stats = AtomicExecutionStats::default();
+            let cancelled = AtomicBool::new(false);
+            let ctx = ExecContext::for_test(&[], &config, &stats, &cancelled);
+            let raw = make_batch(0, 16).compact_sparse_views().unwrap();
+            let b = exec_batch_memory_bytes(&raw);
+            let mut prod = ctx.reserve_memory("distinct_prod");
+            prod.try_grow(b).unwrap();
+            let charged =
+                crate::exec::spill::run_file::retain_batch_reservation(raw, prod).unwrap();
+            let sink = DistinctSink::new(schema, Arc::new(SpoolBuffer::new()));
+            let mut local = sink.init_local(&ctx).unwrap();
+            sink.consume(charged, &mut local, &ctx).unwrap();
+            assert_eq!(
+                ctx.memory_manager().peak_bytes(),
+                ctx.memory_manager().used_bytes(),
+                "DistinctSink peak {} must equal live used {} (zero double-count of input {b})",
+                ctx.memory_manager().peak_bytes(),
+                ctx.memory_manager().used_bytes()
+            );
+            drop(local);
+            assert_eq!(ctx.memory_manager().used_bytes(), 0);
+        }
     }
 }

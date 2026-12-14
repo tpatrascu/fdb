@@ -7,24 +7,27 @@
 //! OLAP [`WindowPartition`] / [`WindowPartitionEvaluator`] (spilling oversized partitions
 //! automatically), and consolidates `new - old` via [`DeltaConsolidator`].
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use arrow_array::Int64Array;
 use arrow_schema::SchemaRef;
 
 use crate::cdc::codec::EncodedKeys;
 use crate::dbsp::ops::{PositiveWeightExpander, SpineFactory, with_uniform_weight};
 use crate::error::{Error, Result};
 use crate::exec::AtomicExecutionStats;
-use crate::exec::batch::ExecBatch;
+use crate::exec::batch::{ExecBatch, StageOutcome};
 use crate::exec::pipeline::ExecContext;
 use crate::exec::pipeline::sort::{SortKeySpec, encode_order_keys, encode_partition_keys};
 use crate::exec::pipeline::window::{
     VecWindowFunc, WindowPartition, WindowPartitionEvaluator, validate_window_funcs,
 };
 use crate::exec::spill::{
-    BloomKeyExtractor, ColumnarSpine, PreparedSpineUpdate, RetiredSpineResources, SortKeyDir,
-    SpineKeySpec, SpineSnapshot, SpineStats,
+    BloomKeyExtractor, ColumnarSpine, MemoryPressure, MemoryReservation, PreparedSpineUpdate,
+    ReservationKind, RetiredSpineResources, SortKeyDir, SpineKeySpec, SpineSnapshot, SpineStats,
+    record_batch_memory_bytes,
 };
 use crate::exec::vec_expr::VecExpr;
 use crate::index::key::{encode_row_key_columns, encode_value_ordered};
@@ -192,6 +195,9 @@ impl SpineWindowOp {
         let read_headroom = run_read_bytes
             .saturating_add((factory.memory.limit_bytes() / 8).clamp(32 * 1024, 256 * 1024))
             .min(factory.memory.limit_bytes() / 2);
+        let exp_chunk_bytes = (factory.memory.limit_bytes() / 8)
+            .clamp(8 * 1024, 128 * 1024)
+            .min((factory.memory.limit_bytes() / 4).max(1));
         {
             let mut iter = if part_prefix.is_empty() {
                 snap.scan_all(cancelled)?
@@ -203,8 +209,21 @@ impl SpineWindowOp {
                 let Some((eb, _)) = iter.next_batch()? else {
                     break;
                 };
-                let mut exp = PositiveWeightExpander::new(eb, factory.target_batch_size);
-                while let Some(chunk) = exp.next_chunk()? {
+                let mut exp = PositiveWeightExpander::new(
+                    eb,
+                    factory.target_batch_size,
+                    exp_chunk_bytes,
+                    factory.memory.reserve_with_kind(
+                        "dbsp_window_expander",
+                        ReservationKind::Spine,
+                        None,
+                    ),
+                );
+                loop {
+                    win_part.spill_before_read(exp_chunk_bytes, &ctx)?;
+                    let Some(chunk) = exp.next_chunk()? else {
+                        break;
+                    };
                     if !chunk.is_empty() {
                         has_rows = true;
                         win_part.push(chunk, &ctx)?;
@@ -222,33 +241,72 @@ impl SpineWindowOp {
             order_by: &self.order_by,
             funcs: &self.funcs,
         };
-        let flush_bytes_cap = (factory.memory.limit_bytes() / 16).clamp(32 * 1024, 128 * 1024);
+        let flush_bytes_cap = (factory.memory.limit_bytes() / 16)
+            .clamp(16 * 1024, 128 * 1024)
+            .min((factory.memory.limit_bytes() / 4).max(1));
         let mut pending_rbs: Vec<arrow_array::RecordBatch> = Vec::new();
         let mut pending_rows = 0usize;
-        let mut pending_bytes = 0usize;
+        let mut pending_res =
+            factory
+                .memory
+                .reserve_with_kind("dbsp_window_pending", ReservationKind::Spine, None);
         let flush_pending = |rbs: &mut Vec<arrow_array::RecordBatch>,
                              rows: &mut usize,
-                             bytes: &mut usize,
+                             pending_res: &mut MemoryReservation,
                              consolidator: &mut crate::dbsp::ops::DeltaConsolidator|
          -> Result<()> {
             if rbs.is_empty() {
+                pending_res.release_all();
+                *rows = 0;
                 return Ok(());
             }
-            let combined = if rbs.len() == 1 {
-                rbs.pop().unwrap()
-            } else if self.output_schema.fields().is_empty() {
+            if rbs.len() == 1 {
+                let rb = rbs.pop().unwrap();
+                *rows = 0;
+                let weighted = with_uniform_weight(rb, sign)?;
+                let res = consolidator.push_batch(&weighted);
+                drop(weighted);
+                pending_res.release_all();
+                return res;
+            }
+            if self.output_schema.fields().is_empty() {
                 let n = *rows;
                 rbs.clear();
-                crate::exec::batch::zero_col_record_batch(Arc::clone(&self.output_schema), n)?
-            } else {
+                *rows = 0;
+                let rb =
+                    crate::exec::batch::zero_col_record_batch(Arc::clone(&self.output_schema), n)?;
+                let weighted = with_uniform_weight(rb, sign)?;
+                let res = consolidator.push_batch(&weighted);
+                drop(weighted);
+                pending_res.release_all();
+                return res;
+            }
+            // Admit concatenation workspace before merging multiple batches; if headroom is tight,
+            // stream each retained batch individually so we never spike uncharged above the cap.
+            let concat_bytes = pending_res.reserved();
+            if pending_res.try_admit(concat_bytes).is_some() {
                 let c = arrow_select::concat::concat_batches(&self.output_schema, rbs.iter())?;
                 rbs.clear();
-                crate::exec::batch::compact_owned_byte_view_record_batch(c)?
-            };
+                *rows = 0;
+                let combined = crate::exec::batch::compact_owned_byte_view_record_batch(c)?;
+                let _ = pending_res.resize(record_batch_memory_bytes(&combined));
+                let weighted = with_uniform_weight(combined, sign)?;
+                let res = consolidator.push_batch(&weighted);
+                drop(weighted);
+                pending_res.release_all();
+                return res;
+            }
             *rows = 0;
-            *bytes = 0;
-            let weighted = with_uniform_weight(combined, sign)?;
-            consolidator.push_batch(&weighted)
+            for rb in rbs.drain(..) {
+                let b = record_batch_memory_bytes(&rb);
+                let weighted = with_uniform_weight(rb, sign)?;
+                let res = consolidator.push_batch(&weighted);
+                drop(weighted);
+                pending_res.shrink(b);
+                res?;
+            }
+            pending_res.release_all();
+            Ok(())
         };
 
         win_part.emit_with(&eval, &ctx, &mut |out_eb| {
@@ -256,24 +314,44 @@ impl SpineWindowOp {
                 return Ok(());
             }
             let compacted = out_eb.compact_sparse_views()?;
-            let b = crate::exec::spill::record_batch_memory_bytes(&compacted.batch);
-            pending_rows += compacted.num_rows();
-            pending_bytes = pending_bytes.saturating_add(b);
-            pending_rbs.push(compacted.batch);
-            if pending_rows >= factory.target_batch_size || pending_bytes >= flush_bytes_cap {
-                flush_pending(
-                    &mut pending_rbs,
-                    &mut pending_rows,
-                    &mut pending_bytes,
-                    consolidator,
-                )?;
+            match compacted.try_stage_into(&mut pending_res, Some(flush_bytes_cap))? {
+                StageOutcome::Staged { batch, pressure } => {
+                    pending_rows += batch.num_rows();
+                    pending_rbs.push(batch.batch);
+                    if pending_rows >= factory.target_batch_size
+                        || pending_res.reserved() >= flush_bytes_cap
+                        || pressure == MemoryPressure::ShouldSpill
+                    {
+                        flush_pending(
+                            &mut pending_rbs,
+                            &mut pending_rows,
+                            &mut pending_res,
+                            consolidator,
+                        )?;
+                    }
+                }
+                StageOutcome::NeedSpill { batch, .. } => {
+                    flush_pending(
+                        &mut pending_rbs,
+                        &mut pending_rows,
+                        &mut pending_res,
+                        consolidator,
+                    )?;
+                    let n = batch.num_rows();
+                    let weighted = ExecBatch::from_parts(
+                        batch.batch,
+                        Some(Int64Array::from(vec![sign; n])),
+                        batch.ownership,
+                    );
+                    consolidator.push_batch(&weighted)?;
+                }
             }
             Ok(())
         })?;
         flush_pending(
             &mut pending_rbs,
             &mut pending_rows,
-            &mut pending_bytes,
+            &mut pending_res,
             consolidator,
         )
     }
@@ -342,61 +420,109 @@ impl SpineWindowOp {
                 false,
             )]));
             let mut part_cons = factory.create_temp_consolidator(Arc::clone(&part_schema));
+            let prefix_flush_cap = (factory.memory.limit_bytes() / 16)
+                .clamp(16 * 1024, 128 * 1024)
+                .min((factory.memory.limit_bytes() / 4).max(1));
             {
                 let mut touched_iter = staged_delta_snap.scan_all(cancelled)?;
                 let mut last_part_prefix: Option<Vec<u8>> = None;
                 let mut batch_prefixes: Vec<Vec<u8>> = Vec::new();
+                let mut batch_prefix_res = factory.memory.reserve_with_kind(
+                    "dbsp_window_prefixes",
+                    ReservationKind::Spine,
+                    None,
+                );
                 while let Some((eb, enc_keys)) = touched_iter.next_batch()? {
                     for row in 0..eb.num_rows() {
                         let prefix = self.bloom_extractor.extract_prefix(enc_keys.key_at(row))?;
                         if last_part_prefix.as_deref() == Some(prefix) {
                             continue;
                         }
+                        let entry_bytes = prefix.len().saturating_add(size_of::<Vec<u8>>());
+                        if !batch_prefixes.is_empty()
+                            && (batch_prefix_res.reserved().saturating_add(entry_bytes)
+                                > prefix_flush_cap
+                                || batch_prefix_res.try_admit(entry_bytes).is_none())
+                        {
+                            push_prefix_batch(&part_schema, &batch_prefixes, &mut part_cons)?;
+                            batch_prefixes.clear();
+                            batch_prefix_res.release_all();
+                        }
+                        if batch_prefix_res.reserved() == 0 || batch_prefixes.is_empty() {
+                            let _ = batch_prefix_res.try_grow(entry_bytes);
+                        }
                         let owned = prefix.to_vec();
                         last_part_prefix = Some(owned.clone());
                         batch_prefixes.push(owned);
-                        if batch_prefixes.len() >= factory.target_batch_size {
+                        if batch_prefixes.len() >= factory.target_batch_size
+                            || batch_prefix_res.reserved() >= prefix_flush_cap
+                        {
                             push_prefix_batch(&part_schema, &batch_prefixes, &mut part_cons)?;
                             batch_prefixes.clear();
+                            batch_prefix_res.release_all();
                         }
                     }
                 }
                 if !batch_prefixes.is_empty() {
                     push_prefix_batch(&part_schema, &batch_prefixes, &mut part_cons)?;
+                    batch_prefixes.clear();
+                    batch_prefix_res.release_all();
                 }
             }
             drop(staged_delta_snap);
 
             let touched_parts_snap = part_cons.finish()?;
             let mut part_iter = touched_parts_snap.scan_all(cancelled)?;
-            while let Some((peb, _)) = part_iter.next_batch()? {
+            while let Some((mut peb, _)) = part_iter.next_batch()? {
                 let col = peb
                     .batch
                     .column(0)
                     .as_any()
                     .downcast_ref::<arrow_array::BinaryViewArray>()
                     .unwrap();
-                let prefixes: Vec<Vec<u8>> =
-                    (0..peb.num_rows()).map(|r| col.value(r).to_vec()).collect();
-                drop(peb);
-                for owned_prefix in prefixes {
-                    self.eval_partition_snapshot(
-                        &old_snap,
-                        &owned_prefix,
-                        -1,
-                        factory,
-                        &mut consolidator,
-                        cancelled,
-                    )?;
-                    self.eval_partition_snapshot(
-                        &new_snap,
-                        &owned_prefix,
-                        1,
-                        factory,
-                        &mut consolidator,
-                        cancelled,
-                    )?;
+                let mut prefixes: VecDeque<Vec<u8>> = VecDeque::with_capacity(peb.num_rows());
+                let mut total_prefix_bytes = 0usize;
+                for r in 0..peb.num_rows() {
+                    let bytes = col.value(r).to_vec();
+                    total_prefix_bytes = total_prefix_bytes
+                        .saturating_add(bytes.len().saturating_add(size_of::<Vec<u8>>()));
+                    prefixes.push_back(bytes);
                 }
+                let mut part_prefixes_res = factory.memory.reserve_with_kind(
+                    "dbsp_window_part_prefixes",
+                    ReservationKind::Spine,
+                    None,
+                );
+                if let Some(mut exclusive) = peb.take_exclusive_reservation() {
+                    part_prefixes_res.absorb(&mut exclusive);
+                }
+                drop(peb);
+                let _ = part_prefixes_res.resize(total_prefix_bytes);
+                while let Some(owned_prefix) = prefixes.pop_front() {
+                    let entry_bytes = owned_prefix.len().saturating_add(size_of::<Vec<u8>>());
+                    let res = (|| -> Result<()> {
+                        self.eval_partition_snapshot(
+                            &old_snap,
+                            &owned_prefix,
+                            -1,
+                            factory,
+                            &mut consolidator,
+                            cancelled,
+                        )?;
+                        self.eval_partition_snapshot(
+                            &new_snap,
+                            &owned_prefix,
+                            1,
+                            factory,
+                            &mut consolidator,
+                            cancelled,
+                        )
+                    })();
+                    drop(owned_prefix);
+                    part_prefixes_res.shrink(entry_bytes);
+                    res?;
+                }
+                part_prefixes_res.release_all();
             }
         }
 

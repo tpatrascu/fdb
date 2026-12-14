@@ -54,6 +54,9 @@ pub const DEFAULT_CURSOR_CHUNK_LEAVES: usize = 64;
 /// Default target row count per coalesced output `RecordBatch`.
 pub const DEFAULT_TARGET_BATCH_SIZE: usize = 4096;
 
+/// Default target logical byte size per coalesced `ExecBatch` (4 MiB).
+pub const DEFAULT_TARGET_BATCH_BYTES: usize = 4 * 1024 * 1024;
+
 /// Default total RAM budget across active OLAP spills and in-memory DBSP Spine levels (512 MiB).
 pub const DEFAULT_MEMORY_LIMIT_BYTES: usize = 512 * 1024 * 1024;
 
@@ -82,6 +85,8 @@ pub struct ExecutionConfig {
     pub worker_threads: usize,
     /// Target rows per coalesced `ExecBatch` (default: 4096).
     pub target_batch_size: usize,
+    /// Target logical bytes per coalesced `ExecBatch` (default: 4 MiB).
+    pub target_batch_bytes: usize,
     /// PAX leaves scanned per `smo_lock.read()` chunk (default: 64).
     pub cursor_chunk_leaves: usize,
     /// Per-DBSP-Spine in-memory run budget before flushing L2+ to disk (default: 32 MiB).
@@ -100,6 +105,7 @@ impl Default for ExecutionConfig {
             spill_dir: None,
             worker_threads,
             target_batch_size: DEFAULT_TARGET_BATCH_SIZE,
+            target_batch_bytes: DEFAULT_TARGET_BATCH_BYTES,
             cursor_chunk_leaves: DEFAULT_CURSOR_CHUNK_LEAVES,
             spine_mem_budget_bytes: DEFAULT_SPINE_MEM_BUDGET_BYTES,
         }
@@ -113,6 +119,7 @@ impl ExecutionConfig {
         PaxScanConfig {
             cursor_chunk_leaves: self.cursor_chunk_leaves.max(1),
             target_batch_size: self.target_batch_size.max(1),
+            target_batch_bytes: self.target_batch_bytes.max(1),
         }
     }
 
@@ -136,6 +143,7 @@ impl ExecutionConfig {
             ("spine_mem_budget_bytes", self.spine_mem_budget_bytes),
             ("worker_threads", self.worker_threads),
             ("target_batch_size", self.target_batch_size),
+            ("target_batch_bytes", self.target_batch_bytes),
             ("cursor_chunk_leaves", self.cursor_chunk_leaves),
         ] {
             if size == 0 {
@@ -277,6 +285,8 @@ pub struct PaxScanConfig {
     pub cursor_chunk_leaves: usize,
     /// Target rows per coalesced Arrow scan batch. DBSP deltas retain per-leaf batches.
     pub target_batch_size: usize,
+    /// Target logical bytes per coalesced Arrow scan batch.
+    pub target_batch_bytes: usize,
 }
 
 impl Default for PaxScanConfig {
@@ -284,6 +294,7 @@ impl Default for PaxScanConfig {
         Self {
             cursor_chunk_leaves: DEFAULT_CURSOR_CHUNK_LEAVES,
             target_batch_size: DEFAULT_TARGET_BATCH_SIZE,
+            target_batch_bytes: DEFAULT_TARGET_BATCH_BYTES,
         }
     }
 }
@@ -624,7 +635,11 @@ impl PaxCursorCore {
             finished: false,
             failed: false,
             occupancy,
-            coalescer: ExecBatchCoalescer::new(arrow_schema, config.target_batch_size),
+            coalescer: ExecBatchCoalescer::with_byte_limit(
+                arrow_schema,
+                config.target_batch_size,
+                config.target_batch_bytes,
+            ),
         }
     }
 
@@ -1485,6 +1500,7 @@ mod tests {
         let cfg = PaxScanConfig {
             cursor_chunk_leaves: 1,
             target_batch_size: 500,
+            ..PaxScanConfig::default()
         };
         let mut cursor = PaxRangeCursor::new(
             &bp,
@@ -1622,6 +1638,7 @@ mod tests {
         let config = ExecutionConfig {
             cursor_chunk_leaves: 0,
             target_batch_size: 0,
+            target_batch_bytes: 0,
             ..ExecutionConfig::default()
         };
         assert_eq!(
@@ -1629,6 +1646,7 @@ mod tests {
             PaxScanConfig {
                 cursor_chunk_leaves: 1,
                 target_batch_size: 1,
+                target_batch_bytes: 1,
             },
         );
     }

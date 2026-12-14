@@ -713,6 +713,10 @@ impl PipelineSource for SpineScanSource {
         }
 
         let chunk_size = ctx.target_batch_size().max(1);
+        let max_chunk_bytes = ctx
+            .config
+            .target_batch_bytes
+            .min((ctx.memory_manager().limit_bytes() / 4).max(1));
         loop {
             if ctx.is_cancelled() {
                 local.expander = None;
@@ -723,10 +727,10 @@ impl PipelineSource for SpineScanSource {
                 if let Some(chunk) = exp.next_chunk()? {
                     ctx.stats.add_rows_scanned(chunk.num_rows() as u64);
                     let aligned_rb = align_batch_schema(chunk.batch, &self.output_schema)?;
-                    let mut eb = ExecBatch::new(aligned_rb);
+                    let mut eb = ExecBatch::from_parts(aligned_rb, None, chunk.ownership);
                     if let Some(ref pred) = self.filter {
                         let mask = pred.eval_bool_mask(&eb.batch, ctx.params)?;
-                        eb = eb.filter(&mask)?;
+                        eb = eb.into_filtered(&mask)?;
                     }
                     if !eb.is_empty() {
                         return Ok(Some(eb.compact_sparse_views()?));
@@ -738,10 +742,15 @@ impl PipelineSource for SpineScanSource {
             let Some(cur) = local.cursor.as_mut() else {
                 return Ok(None);
             };
-            match cur.next_batch(ctx.cancelled)? {
-                Some((eb, _)) => {
+            match cur.next_payload_batch(ctx.cancelled)? {
+                Some(eb) => {
                     if !eb.is_empty() {
-                        local.expander = Some(PositiveWeightExpander::new(eb, chunk_size));
+                        local.expander = Some(PositiveWeightExpander::new(
+                            eb,
+                            chunk_size,
+                            max_chunk_bytes,
+                            ctx.reserve_memory("spine_scan_expander"),
+                        ));
                     }
                 }
                 None => {

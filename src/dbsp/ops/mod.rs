@@ -20,9 +20,11 @@ use crate::exec::ExecutionConfig;
 use crate::exec::batch::{
     ExecBatch, arrow_type_to_fdb, compact_owned_byte_view_record_batch, zero_col_record_batch,
 };
+use crate::exec::spill::run_file::spill_gather_row_bytes;
 use crate::exec::spill::{
-    ColumnarSpine, MemoryManager, MergeCursor, MergeMode, MergeRunSource, SpillManager,
-    SpineBacking, SpineKeySpec, SpineRun, SpineSnapshot,
+    ColumnarSpine, MemoryManager, MemoryReservation, MergeCursor, MergeMode, MergeRunSource,
+    ReservationKind, SpillManager, SpineBacking, SpineKeySpec, SpineRun, SpineSnapshot,
+    logical_record_batch_bytes, record_batch_memory_bytes,
 };
 use crate::exec::vec_expr::ColumnarValue;
 
@@ -104,6 +106,7 @@ impl SpineFactory {
             spill_dir: None,
             worker_threads: 1,
             target_batch_size: self.target_batch_size,
+            target_batch_bytes: crate::exec::DEFAULT_TARGET_BATCH_BYTES.min(limit.max(1)),
             cursor_chunk_leaves: 64,
             spine_mem_budget_bytes: self.mem_budget_bytes,
         }
@@ -192,11 +195,35 @@ impl DeltaConsolidator {
             let eb = ExecBatch::with_weights(rb, Int64Array::from(ws))?;
             return self.push_batch(&eb);
         }
-        let mut indices: Vec<u32> = Vec::with_capacity(n);
-        let mut out_ws: Vec<i64> = Vec::with_capacity(n);
+        let byte_cap = (self.memory.limit_bytes() / 16).clamp(16 * 1024, 256 * 1024);
+        let mut indices: Vec<u32> = Vec::with_capacity(n.min(self.target_batch_size));
+        let mut out_ws: Vec<i64> = Vec::with_capacity(n.min(self.target_batch_size));
+        let mut acc_bytes = 0usize;
         for (row, &w) in weights.iter().enumerate() {
+            let row_bytes = spill_gather_row_bytes(&rb, row).saturating_add(8);
             let mut rem = w;
             while rem != 0 {
+                if !indices.is_empty()
+                    && (indices.len() >= self.target_batch_size
+                        || acc_bytes.saturating_add(row_bytes) > byte_cap)
+                {
+                    let mut work_res = self.memory.reserve_with_kind(
+                        "consolidator_wide_split",
+                        ReservationKind::Spine,
+                        None,
+                    );
+                    let _ = work_res.try_grow(acc_bytes.saturating_add(indices.len() * 12));
+                    let sub_rb = take_rows_compact(&self.schema, &rb, &indices)?;
+                    let eb = ExecBatch::with_weights(
+                        sub_rb,
+                        Int64Array::from(std::mem::take(&mut out_ws)),
+                    )?;
+                    self.push_batch(&eb)?;
+                    drop(eb);
+                    drop(work_res);
+                    indices.clear();
+                    acc_bytes = 0;
+                }
                 let piece = if rem > i128::from(i64::MAX) {
                     i64::MAX
                 } else if rem < i128::from(i64::MIN) {
@@ -207,21 +234,21 @@ impl DeltaConsolidator {
                 rem -= i128::from(piece);
                 indices.push(row as u32);
                 out_ws.push(piece);
-                if indices.len() >= self.target_batch_size {
-                    let sub_rb = take_rows_compact(&self.schema, &rb, &indices)?;
-                    let eb = ExecBatch::with_weights(
-                        sub_rb,
-                        Int64Array::from(std::mem::take(&mut out_ws)),
-                    )?;
-                    self.push_batch(&eb)?;
-                    indices.clear();
-                }
+                acc_bytes = acc_bytes.saturating_add(row_bytes);
             }
         }
         if !indices.is_empty() {
+            let mut work_res = self.memory.reserve_with_kind(
+                "consolidator_wide_split",
+                ReservationKind::Spine,
+                None,
+            );
+            let _ = work_res.try_grow(acc_bytes.saturating_add(indices.len() * 12));
             let sub_rb = take_rows_compact(&self.schema, &rb, &indices)?;
             let eb = ExecBatch::with_weights(sub_rb, Int64Array::from(out_ws))?;
             self.push_batch(&eb)?;
+            drop(eb);
+            drop(work_res);
         }
         Ok(())
     }
@@ -302,7 +329,8 @@ impl DeltaConsolidator {
                 split_overflow_pieces: false,
             },
             self.target_batch_size,
-            self.memory.reserve("delta_consolidate_merge", None),
+            self.memory
+                .reserve_with_kind("delta_consolidate_merge", ReservationKind::Spine, None),
         )?;
 
         let mut ram_batches: Vec<ExecBatch> = Vec::new();
@@ -444,32 +472,51 @@ pub(crate) fn with_uniform_weight(batch: RecordBatch, weight: i64) -> Result<Exe
 }
 
 /// Stateful chunked positive-weight expander: expands rows with `weight > 0` into unweighted
-/// `ExecBatch`es of at most `chunk_size` rows without materializing huge multiplicity bursts.
+/// `ExecBatch`es bounded by both `chunk_size` rows and `max_chunk_bytes` (with pre-admission of
+/// gathered copies into `MemoryManager` so wide rows with high multiplicity cannot bypass the cap).
 pub(crate) struct PositiveWeightExpander {
-    batch: ExecBatch,
+    batch: Option<ExecBatch>,
     schema: SchemaRef,
     row_idx: usize,
     remaining_for_row: u64,
     chunk_size: usize,
+    max_chunk_bytes: usize,
+    res_template: MemoryReservation,
+    all_unit_weights: bool,
 }
 
 impl PositiveWeightExpander {
-    pub(crate) fn new(batch: ExecBatch, chunk_size: usize) -> Self {
+    pub(crate) fn new(
+        batch: ExecBatch,
+        chunk_size: usize,
+        max_chunk_bytes: usize,
+        res_template: MemoryReservation,
+    ) -> Self {
         let schema = batch.schema();
+        let all_unit_weights = batch
+            .weights_slice()
+            .is_none_or(|ws| ws.iter().all(|&w| w == 1));
         let mut exp = Self {
-            batch,
+            batch: Some(batch),
             schema,
             row_idx: 0,
             remaining_for_row: 0,
             chunk_size: chunk_size.max(1),
+            max_chunk_bytes: max_chunk_bytes.max(1),
+            res_template,
+            all_unit_weights,
         };
         exp.advance_to_next_positive();
         exp
     }
 
     fn advance_to_next_positive(&mut self) {
-        let n = self.batch.num_rows();
-        let ws = self.batch.weights_slice();
+        let Some(batch) = self.batch.as_ref() else {
+            self.remaining_for_row = 0;
+            return;
+        };
+        let n = batch.num_rows();
+        let ws = batch.weights_slice();
         while self.row_idx < n {
             let w = ws.map_or(1i64, |s| s[self.row_idx]);
             if w > 0 {
@@ -481,38 +528,83 @@ impl PositiveWeightExpander {
         self.remaining_for_row = 0;
     }
 
-    /// Return the next unweighted chunk (at most `chunk_size` rows), or `Ok(None)` when done.
+    /// Return the next unweighted chunk (bounded by `chunk_size` rows and `max_chunk_bytes`), or
+    /// `Ok(None)` when done.
     pub(crate) fn next_chunk(&mut self) -> Result<Option<ExecBatch>> {
-        let n = self.batch.num_rows();
+        let n = match self.batch.as_ref() {
+            Some(b) => b.num_rows(),
+            None => return Ok(None),
+        };
         if self.row_idx >= n {
+            self.batch = None;
             return Ok(None);
         }
 
-        // Fast path: starting at row 0 and all weights == 1 -> emit slices with zero row copying!
-        if self.row_idx == 0
-            && self.remaining_for_row == 1
-            && self
-                .batch
-                .weights_slice()
-                .is_none_or(|ws| ws.iter().all(|&w| w == 1))
-        {
-            if n <= self.chunk_size {
+        // Fast path: all weights == 1 -> emit zero-copy slices preserving `BatchOwnership`.
+        if self.all_unit_weights {
+            let rb = &self.batch.as_ref().unwrap().batch;
+            if self.row_idx == 0
+                && n <= self.chunk_size
+                && logical_record_batch_bytes(rb) <= self.max_chunk_bytes
+            {
+                let eb = self.batch.take().unwrap();
                 self.row_idx = n;
                 self.remaining_for_row = 0;
-                return Ok(Some(ExecBatch::new(self.batch.batch.clone())));
+                return Ok(Some(ExecBatch::from_parts(eb.batch, None, eb.ownership)));
             }
-            let slice = self.batch.batch.slice(0, self.chunk_size);
-            self.row_idx = self.chunk_size;
-            self.advance_to_next_positive();
-            return Ok(Some(ExecBatch::new(slice)));
+            let start = self.row_idx;
+            let mut len = 0usize;
+            let mut acc_bytes = 0usize;
+            while start + len < n && len < self.chunk_size {
+                let row_bytes = spill_gather_row_bytes(rb, start + len).max(8);
+                if len > 0 && acc_bytes.saturating_add(row_bytes) > self.max_chunk_bytes {
+                    break;
+                }
+                acc_bytes = acc_bytes.saturating_add(row_bytes);
+                len += 1;
+            }
+            let end = start + len;
+            self.row_idx = end;
+            if end >= n {
+                let eb = self.batch.take().unwrap();
+                self.remaining_for_row = 0;
+                let sliced = eb.slice_owned(start, len);
+                return Ok(Some(ExecBatch::from_parts(
+                    sliced.batch,
+                    None,
+                    sliced.ownership,
+                )));
+            }
+            self.remaining_for_row = 1;
+            let sliced = self.batch.as_ref().unwrap().slice(start, len);
+            return Ok(Some(ExecBatch::from_parts(
+                sliced.batch,
+                None,
+                sliced.ownership,
+            )));
         }
 
+        let avail = self.res_template.available_bytes();
+        let byte_cap = self.max_chunk_bytes.min(avail.saturating_div(2).max(1));
         let mut indices: Vec<u32> = Vec::with_capacity(self.chunk_size.min(4096));
+        let mut acc_bytes = 0usize;
         while self.row_idx < n && indices.len() < self.chunk_size {
-            let take = ((self.chunk_size - indices.len()) as u64).min(self.remaining_for_row);
+            let row_bytes =
+                spill_gather_row_bytes(&self.batch.as_ref().unwrap().batch, self.row_idx).max(8);
+            if !indices.is_empty() && acc_bytes.saturating_add(row_bytes) > byte_cap {
+                break;
+            }
+            let max_by_rows = self.chunk_size - indices.len();
+            let max_by_bytes = (byte_cap.saturating_sub(acc_bytes) / row_bytes)
+                .max(usize::from(indices.is_empty()));
+            let take = (max_by_rows.min(max_by_bytes) as u64).min(self.remaining_for_row);
+            if take == 0 {
+                break;
+            }
             for _ in 0..take {
                 indices.push(self.row_idx as u32);
             }
+            acc_bytes = acc_bytes.saturating_add((take as usize).saturating_mul(row_bytes));
             self.remaining_for_row -= take;
             if self.remaining_for_row == 0 {
                 self.row_idx += 1;
@@ -520,10 +612,22 @@ impl PositiveWeightExpander {
             }
         }
         if indices.is_empty() {
+            self.batch = None;
             return Ok(None);
         }
-        let rb = take_rows_compact(&self.schema, &self.batch.batch, &indices)?;
-        Ok(Some(ExecBatch::new(rb)))
+        let est = acc_bytes
+            .saturating_add(indices.len().saturating_mul(4))
+            .max(64);
+        let mut chunk_res = self.res_template.sibling("positive_weight_expander");
+        chunk_res.try_grow(est)?;
+        let rb = take_rows_compact(&self.schema, &self.batch.as_ref().unwrap().batch, &indices)?;
+        if self.row_idx >= n {
+            // Drop input batch early so its reservation is released before any alignment growth.
+            self.batch = None;
+        }
+        let actual = record_batch_memory_bytes(&rb);
+        chunk_res.resize(actual)?;
+        Ok(Some(ExecBatch::new(rb).attach_reservation(chunk_res)))
     }
 }
 

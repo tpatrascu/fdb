@@ -1,14 +1,32 @@
 //! Lock-free execution memory manager (`MemoryManager`), per-query telemetry tracker
 //! (`QueryMemoryAccount`), RAII reservations (`MemoryReservation`), and Arrow batch sizing.
 
+use std::mem::size_of;
+use std::ops::Deref;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use arrow_array::{Array, RecordBatch};
+use arrow_array::cast::AsArray;
+use arrow_array::types::ByteViewType;
+use arrow_array::{Array, GenericByteViewArray, RecordBatch};
+use arrow_schema::DataType as ArrowDataType;
 
+use crate::cdc::codec::EncodedKeys;
 use crate::error::{Error, Result};
 use crate::exec::ExecutionConfig;
 use crate::exec::batch::ExecBatch;
+
+/// Subsystem classification for a [`MemoryReservation`] under the shared [`MemoryManager`] cap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReservationKind {
+    /// Query pipeline operators, spill buffers, and temporary execution scratch.
+    #[default]
+    Olap,
+    /// Persistent in-memory `ColumnarSpine` runs, run lists, and DBSP operator state.
+    Spine,
+    /// Live materialized-view CDC subscriber queues and async delta coalescing buffers.
+    ViewCdc,
+}
 
 /// Outcome of growing a [`MemoryReservation`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,6 +105,8 @@ pub struct MemoryManager {
     spill_trigger_bytes: usize,
     used_bytes: AtomicUsize,
     peak_bytes: AtomicUsize,
+    spine_used_bytes: AtomicUsize,
+    view_cdc_used_bytes: AtomicUsize,
 }
 
 impl MemoryManager {
@@ -106,6 +126,8 @@ impl MemoryManager {
             spill_trigger_bytes,
             used_bytes: AtomicUsize::new(0),
             peak_bytes: AtomicUsize::new(0),
+            spine_used_bytes: AtomicUsize::new(0),
+            view_cdc_used_bytes: AtomicUsize::new(0),
         }
     }
 
@@ -130,6 +152,23 @@ impl MemoryManager {
     }
 
     #[inline]
+    pub fn spine_used_bytes(&self) -> usize {
+        self.spine_used_bytes.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn view_cdc_used_bytes(&self) -> usize {
+        self.view_cdc_used_bytes.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn olap_used_bytes(&self) -> usize {
+        self.used_bytes()
+            .saturating_sub(self.spine_used_bytes())
+            .saturating_sub(self.view_cdc_used_bytes())
+    }
+
+    #[inline]
     pub fn peak_bytes(&self) -> usize {
         self.peak_bytes.load(Ordering::Relaxed)
     }
@@ -150,11 +189,59 @@ impl MemoryManager {
         label: &'static str,
         query_account: Option<Arc<QueryMemoryAccount>>,
     ) -> MemoryReservation {
+        self.reserve_with_kind(label, ReservationKind::Olap, query_account)
+    }
+
+    /// Create an empty RAII [`MemoryReservation`] tagged with its [`ReservationKind`].
+    pub fn reserve_with_kind(
+        self: &Arc<Self>,
+        label: &'static str,
+        kind: ReservationKind,
+        query_account: Option<Arc<QueryMemoryAccount>>,
+    ) -> MemoryReservation {
         MemoryReservation {
             mgr: Arc::clone(self),
             query_account,
             reserved: 0,
             label,
+            kind,
+        }
+    }
+
+    #[inline]
+    fn kind_counter(&self, kind: ReservationKind) -> Option<&AtomicUsize> {
+        match kind {
+            ReservationKind::Olap => None,
+            ReservationKind::Spine => Some(&self.spine_used_bytes),
+            ReservationKind::ViewCdc => Some(&self.view_cdc_used_bytes),
+        }
+    }
+
+    #[inline]
+    fn add_kind(&self, kind: ReservationKind, delta: usize) {
+        if delta == 0 {
+            return;
+        }
+        if let Some(counter) = self.kind_counter(kind) {
+            counter.fetch_add(delta, Ordering::AcqRel);
+        }
+    }
+
+    #[inline]
+    fn sub_kind(&self, kind: ReservationKind, delta: usize) {
+        if delta == 0 {
+            return;
+        }
+        if let Some(counter) = self.kind_counter(kind) {
+            let mut cur = counter.load(Ordering::Acquire);
+            loop {
+                let next = cur.saturating_sub(delta);
+                match counter.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+                {
+                    Ok(_) => break,
+                    Err(actual) => cur = actual,
+                }
+            }
         }
     }
 
@@ -226,17 +313,24 @@ pub struct MemoryReservation {
     query_account: Option<Arc<QueryMemoryAccount>>,
     reserved: usize,
     label: &'static str,
+    kind: ReservationKind,
 }
 
 impl MemoryReservation {
     /// Create an empty reservation for an independently owned allocation in this query.
     pub(crate) fn sibling(&self, label: &'static str) -> Self {
-        self.mgr.reserve(label, self.query_account.clone())
+        self.mgr
+            .reserve_with_kind(label, self.kind, self.query_account.clone())
     }
 
     #[inline]
     pub fn label(&self) -> &'static str {
         self.label
+    }
+
+    #[inline]
+    pub fn kind(&self) -> ReservationKind {
+        self.kind
     }
 
     #[inline]
@@ -276,10 +370,20 @@ impl MemoryReservation {
     pub fn try_grow(&mut self, delta: usize) -> Result<MemoryPressure> {
         let pressure = self.mgr.try_alloc(delta)?;
         self.reserved = self.reserved.saturating_add(delta);
+        self.mgr.add_kind(self.kind, delta);
         if let Some(acct) = &self.query_account {
             acct.add(delta);
         }
         Ok(pressure)
+    }
+
+    /// Non-error soft admission check for spill-capable operators.
+    ///
+    /// Returns `Some(pressure)` if `delta` was admitted, or `None` without modifying the
+    /// reservation if adding `delta` would exceed `mgr.limit_bytes()`.
+    #[inline]
+    pub(crate) fn try_admit(&mut self, delta: usize) -> Option<MemoryPressure> {
+        self.try_grow(delta).ok()
     }
 
     /// Release `delta` bytes (clamped to `self.reserved`).
@@ -289,10 +393,11 @@ impl MemoryReservation {
             return;
         }
         self.reserved -= actual;
-        // Retire the query charge before another reservation can reuse this capacity.
+        // Retire query and kind charges before another reservation can reuse this capacity.
         if let Some(acct) = &self.query_account {
             acct.sub(actual);
         }
+        self.mgr.sub_kind(self.kind, actual);
         self.mgr.free(actual);
     }
 
@@ -319,6 +424,49 @@ impl MemoryReservation {
         part
     }
 
+    /// Move up to `bytes` already-admitted bytes into a new relabeled sibling reservation
+    /// with zero global counter churn (clamped to `self.reserved`, never panics).
+    pub(crate) fn try_split_off(&mut self, bytes: usize, label: &'static str) -> Self {
+        let actual = bytes.min(self.reserved);
+        let mut part = self.sibling(label);
+        self.reserved -= actual;
+        part.reserved = actual;
+        part
+    }
+
+    /// Atomically move up to `bytes` from `self` into `dst` with zero global counter churn.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `self` and `dst` belong to different [`MemoryManager`]s and `actual > 0`.
+    pub(crate) fn transfer_to(&mut self, dst: &mut MemoryReservation, bytes: usize) {
+        let actual = bytes.min(self.reserved);
+        if actual == 0 {
+            return;
+        }
+        assert!(
+            Arc::ptr_eq(&self.mgr, &dst.mgr),
+            "cannot transfer a reservation to a different memory manager"
+        );
+        self.reserved -= actual;
+        dst.reserved = dst.reserved.saturating_add(actual);
+        if self.kind != dst.kind {
+            self.mgr.sub_kind(self.kind, actual);
+            dst.mgr.add_kind(dst.kind, actual);
+        }
+        match (&dst.query_account, &self.query_account) {
+            (Some(a), Some(b)) if Arc::ptr_eq(a, b) => {}
+            (dst_acct, src_acct) => {
+                if let Some(s) = src_acct {
+                    s.sub(actual);
+                }
+                if let Some(d) = dst_acct {
+                    d.add(actual);
+                }
+            }
+        }
+    }
+
     /// Release all bytes currently held by this reservation.
     #[inline]
     pub fn release_all(&mut self) {
@@ -332,33 +480,121 @@ impl MemoryReservation {
     ///
     /// Panics if `other` has reserved bytes against a different manager.
     pub fn absorb(&mut self, other: &mut MemoryReservation) {
-        if other.reserved == 0 {
-            return;
-        }
-        assert!(
-            Arc::ptr_eq(&self.mgr, &other.mgr),
-            "cannot absorb a reservation from a different memory manager"
-        );
-        let transferred = other.reserved;
-        other.reserved = 0;
-        self.reserved = self.reserved.saturating_add(transferred);
-        match (&self.query_account, &other.query_account) {
-            (Some(a), Some(b)) if Arc::ptr_eq(a, b) => {}
-            (dst, src) => {
-                if let Some(s) = src {
-                    s.sub(transferred);
-                }
-                if let Some(d) = dst {
-                    d.add(transferred);
-                }
-            }
-        }
+        let all = other.reserved;
+        other.transfer_to(self, all);
     }
 }
 
 impl Drop for MemoryReservation {
     fn drop(&mut self) {
         self.release_all();
+    }
+}
+
+/// Packed [`EncodedKeys`] paired with an optional RAII [`MemoryReservation`] keeping its bytes
+/// charged independently of any associated [`ExecBatch`].
+///
+/// Dereferences transparently to [`EncodedKeys`], so callers inspecting keys (`len`, `key_at`,
+/// `&*keys`) work unchanged while dropping the paired batch no longer drops the key charge (and
+/// dropping the keys immediately frees their charge).
+#[derive(Debug, Clone)]
+pub struct OwnedEncodedKeys {
+    keys: Arc<EncodedKeys>,
+    _reservation: Option<Arc<MemoryReservation>>,
+}
+
+impl OwnedEncodedKeys {
+    /// Wrap uncharged [`EncodedKeys`].
+    #[inline]
+    pub fn new(keys: EncodedKeys) -> Self {
+        Self {
+            keys: Arc::new(keys),
+            _reservation: None,
+        }
+    }
+
+    /// Wrap [`EncodedKeys`] together with an exclusively owned reservation covering its bytes.
+    #[inline]
+    pub(crate) fn with_reservation(keys: EncodedKeys, reservation: MemoryReservation) -> Self {
+        let _reservation = (reservation.reserved() > 0).then(|| Arc::new(reservation));
+        Self {
+            keys: Arc::new(keys),
+            _reservation,
+        }
+    }
+
+    /// Wrap shared `Arc<EncodedKeys>` with an optional shared reservation (e.g., `MemSpineRun`).
+    #[inline]
+    pub(crate) fn from_arc(
+        keys: Arc<EncodedKeys>,
+        reservation: Option<Arc<MemoryReservation>>,
+    ) -> Self {
+        Self {
+            keys,
+            _reservation: reservation,
+        }
+    }
+
+    #[inline]
+    pub fn as_encoded_keys(&self) -> &EncodedKeys {
+        &self.keys
+    }
+
+    /// Extract the underlying [`EncodedKeys`] (zero-copy when unshared), dropping any attached
+    /// reservation.
+    pub fn into_encoded_keys(self) -> EncodedKeys {
+        match Arc::try_unwrap(self.keys) {
+            Ok(keys) => keys,
+            Err(shared) => (*shared).clone(),
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn reserved_bytes(&self) -> usize {
+        self._reservation.as_ref().map_or(0, |r| r.reserved())
+    }
+}
+
+impl Deref for OwnedEncodedKeys {
+    type Target = EncodedKeys;
+
+    #[inline]
+    fn deref(&self) -> &EncodedKeys {
+        &self.keys
+    }
+}
+
+impl AsRef<EncodedKeys> for OwnedEncodedKeys {
+    #[inline]
+    fn as_ref(&self) -> &EncodedKeys {
+        &self.keys
+    }
+}
+
+impl PartialEq<EncodedKeys> for OwnedEncodedKeys {
+    fn eq(&self, other: &EncodedKeys) -> bool {
+        self.keys.as_ref() == other
+    }
+}
+
+impl PartialEq<OwnedEncodedKeys> for EncodedKeys {
+    fn eq(&self, other: &OwnedEncodedKeys) -> bool {
+        self == other.keys.as_ref()
+    }
+}
+
+impl PartialEq for OwnedEncodedKeys {
+    fn eq(&self, other: &Self) -> bool {
+        self.keys == other.keys
+    }
+}
+
+impl Eq for OwnedEncodedKeys {}
+
+impl From<EncodedKeys> for OwnedEncodedKeys {
+    fn from(keys: EncodedKeys) -> Self {
+        Self::new(keys)
     }
 }
 
@@ -382,6 +618,53 @@ pub fn exec_batch_memory_bytes(batch: &ExecBatch) -> usize {
     let mut total = record_batch_memory_bytes(&batch.batch);
     if let Some(w) = &batch.weights {
         total = total.saturating_add(w.get_array_memory_size());
+    }
+    total
+}
+
+/// Logical heap bytes occupied by `array`'s visible rows, ignoring parent capacity retained by
+/// zero-copy Arrow slices or sparse variadic `ByteView` buffers.
+pub(crate) fn logical_array_bytes(array: &dyn Array) -> usize {
+    fn view_bytes<T: ByteViewType>(array: &GenericByteViewArray<T>) -> usize {
+        let null_bytes = if array.nulls().is_some() {
+            array.len().div_ceil(8)
+        } else {
+            0
+        };
+        array
+            .len()
+            .saturating_mul(size_of::<u128>())
+            .saturating_add(array.total_buffer_bytes_used())
+            .saturating_add(null_bytes)
+    }
+    match array.data_type() {
+        ArrowDataType::Utf8View => view_bytes(array.as_string_view()),
+        ArrowDataType::BinaryView => view_bytes(array.as_binary_view()),
+        _ => array
+            .to_data()
+            .get_slice_memory_size()
+            .unwrap_or_else(|_| array.get_array_memory_size()),
+    }
+}
+
+/// Logical heap bytes occupied by `batch`'s rows, ignoring parent capacity retained by slices.
+pub(crate) fn logical_record_batch_bytes(batch: &RecordBatch) -> usize {
+    let mut total = 0usize;
+    for col in batch.columns() {
+        total = total.saturating_add(logical_array_bytes(col.as_ref()));
+    }
+    if total == 0 && batch.num_rows() > 0 {
+        total = batch.num_rows().saturating_mul(8).max(64);
+    }
+    total
+}
+
+/// Logical heap bytes occupied by `batch` (payload columns plus optional weights), ignoring
+/// oversized parent allocations retained by slices.
+pub(crate) fn logical_exec_batch_bytes(batch: &ExecBatch) -> usize {
+    let mut total = logical_record_batch_bytes(&batch.batch);
+    if let Some(w) = &batch.weights {
+        total = total.saturating_add(logical_array_bytes(w));
     }
     total
 }

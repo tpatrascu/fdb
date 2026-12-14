@@ -296,10 +296,11 @@ fn align_batch_schema(batch: ExecBatch, target_schema: &SchemaRef) -> Result<Exe
     } else {
         RecordBatch::try_new(Arc::clone(target_schema), batch.batch.columns().to_vec())?
     };
-    Ok(ExecBatch {
-        batch: aligned,
-        weights: batch.weights,
-    })
+    Ok(ExecBatch::from_parts(
+        aligned,
+        batch.weights,
+        batch.ownership,
+    ))
 }
 
 pub fn execute_plan(

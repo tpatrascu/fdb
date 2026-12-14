@@ -18,7 +18,7 @@ use arrow_schema::{DataType as ArrowDataType, SchemaRef};
 use arrow_select::take;
 
 use crate::error::{Error, Result};
-use crate::exec::batch::{ExecBatch, value_to_array, zero_col_record_batch};
+use crate::exec::batch::{ExecBatch, StageOutcome, value_to_array, zero_col_record_batch};
 use crate::exec::pipeline::agg::encode_columnar_sort_key;
 use crate::exec::pipeline::join::{checked_row_count_u32, concat_exec_batches};
 use crate::exec::pipeline::sort::{
@@ -281,10 +281,7 @@ impl WindowPartitionEvaluator<'_> {
             RecordBatch::try_new(Arc::clone(self.output_schema), out_cols)?
         };
         Ok((
-            ExecBatch {
-                batch,
-                weights: sorted.weights,
-            },
+            ExecBatch::from_parts(batch, sorted.weights, sorted.ownership),
             memory,
         ))
     }
@@ -292,18 +289,35 @@ impl WindowPartitionEvaluator<'_> {
     fn emit_ram_window(
         &self,
         batch: ExecBatch,
+        mut memory: MemoryReservation,
         ctx: &ExecContext<'_>,
         emit: &mut impl FnMut(ExecBatch) -> Result<()>,
     ) -> Result<()> {
-        let mut offset = 0;
-        while offset < batch.num_rows() {
+        let total_rows = batch.num_rows();
+        if total_rows == 0 {
+            return Ok(());
+        }
+        let target = ctx.target_batch_size().max(1);
+        if total_rows <= target {
+            let bytes = exec_batch_memory_bytes(&batch);
+            let part = memory.try_split_off(bytes, "window_ram_output");
+            drop(memory);
+            return emit(batch.attach_reservation(part));
+        }
+        let mut offset = 0usize;
+        while offset < total_rows {
             if ctx.is_cancelled() {
                 return Err(Error::Cancelled);
             }
-            let len = (batch.num_rows() - offset).min(ctx.target_batch_size());
-            emit(batch.slice(offset, len))?;
+            let len = (total_rows - offset).min(target);
+            // Detach slices so downstream SpoolBuffer sees exact right-sized bytes rather than
+            // repeating full parent buffer capacity on every chunk.
+            let chunk = batch.detach_rows(offset, len)?;
+            emit(chunk)?;
             offset += len;
         }
+        drop(batch);
+        drop(memory);
         Ok(())
     }
 
@@ -625,10 +639,7 @@ impl WindowPartitionEvaluator<'_> {
         } else {
             RecordBatch::try_new(Arc::clone(self.output_schema), columns)?
         };
-        let output = ExecBatch {
-            batch: out,
-            weights: batch.weights.clone(),
-        };
+        let output = ExecBatch::from_parts(out, batch.weights.clone(), batch.derived_ownership());
         emit(output)
     }
 }
@@ -644,10 +655,16 @@ impl WindowSink {
             .prepare_ram_window(batches, already_sorted, &self.partition_by, ctx)
     }
 
-    fn emit_ram_window(&self, batch: ExecBatch, ctx: &ExecContext<'_>) -> Result<()> {
-        self.evaluator().emit_ram_window(batch, ctx, &mut |out| {
-            self.output.push_batch_checked(out, ctx)
-        })
+    fn emit_ram_window(
+        &self,
+        batch: ExecBatch,
+        memory: MemoryReservation,
+        ctx: &ExecContext<'_>,
+    ) -> Result<()> {
+        self.evaluator()
+            .emit_ram_window(batch, memory, ctx, &mut |out| {
+                self.output.push_batch_checked(out, ctx)
+            })
     }
 
     #[cfg(test)]
@@ -785,7 +802,7 @@ impl WindowSink {
                 let sl = if start == 0 {
                     eb
                 } else {
-                    eb.slice(start, n - start).compact_sparse_views()?
+                    eb.slice_owned(start, n - start).compact_sparse_views()?
                 };
                 partition.push(sl, ctx)?;
             }
@@ -831,19 +848,30 @@ impl WindowPartition {
         Ok(())
     }
 
-    pub(crate) fn push(&mut self, slice: ExecBatch, ctx: &ExecContext<'_>) -> Result<()> {
+    pub(crate) fn push(&mut self, mut slice: ExecBatch, ctx: &ExecContext<'_>) -> Result<()> {
         if slice.is_empty() {
             return Ok(());
         }
         if self.spill.is_none() {
-            let bytes = exec_batch_memory_bytes(&slice);
-            match self.reservation.try_grow(bytes) {
-                Ok(MemoryPressure::Ok) if self.reservation.reserved() < self.cap => {
-                    self.batches.push(slice);
+            match slice.try_stage_into(&mut self.reservation, Some(self.cap.saturating_sub(1)))? {
+                StageOutcome::Staged {
+                    batch,
+                    pressure: MemoryPressure::Ok,
+                } => {
+                    self.batches.push(batch);
                     return Ok(());
                 }
-                Ok(_) => self.reservation.shrink(bytes),
-                Err(_) => {}
+                StageOutcome::Staged {
+                    batch,
+                    pressure: MemoryPressure::ShouldSpill,
+                } => {
+                    self.batches.push(batch);
+                    self.spill_staged(ctx)?;
+                    return Ok(());
+                }
+                StageOutcome::NeedSpill { batch, .. } => {
+                    slice = batch;
+                }
             }
         }
         self.spill_staged(ctx)?
@@ -873,10 +901,10 @@ impl WindowPartition {
     ) -> Result<()> {
         if self.spill.is_none() && !self.batches.is_empty() {
             match eval.prepare_ram_window(&self.batches, true, &[], ctx) {
-                Ok((batch, _memory)) => {
+                Ok((batch, memory)) => {
                     self.batches.clear();
                     self.reservation.release_all();
-                    return eval.emit_ram_window(batch, ctx, emit);
+                    return eval.emit_ram_window(batch, memory, ctx, emit);
                 }
                 Err(Error::MemoryLimitExceeded { .. }) => {
                     self.spill_staged(ctx)?;
@@ -1915,9 +1943,9 @@ impl PipelineSink for WindowSink {
         }
 
         match self.prepare_ram_window(&shared.staged, false, ctx) {
-            Ok((batch, _memory)) => {
+            Ok((batch, memory)) => {
                 shared.clear();
-                self.emit_ram_window(batch, ctx)?;
+                self.emit_ram_window(batch, memory, ctx)?;
                 self.output.seal_checked(ctx)
             }
             Err(Error::MemoryLimitExceeded { .. }) => {
@@ -4646,8 +4674,8 @@ mod tests {
             assert!(runs[0].block_count() > 1);
             sink.eval_and_emit_spilled_partition(&runs, &ctx)?;
         } else {
-            let (batch, _memory) = sink.prepare_ram_window(batches, true, &ctx)?;
-            sink.emit_ram_window(batch, &ctx)?;
+            let (batch, memory) = sink.prepare_ram_window(batches, true, &ctx)?;
+            sink.emit_ram_window(batch, memory, &ctx)?;
         }
         output.seal_checked(&ctx)?;
         let source = SpoolSource::new_ordered(output);

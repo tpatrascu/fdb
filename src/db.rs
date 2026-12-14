@@ -1659,7 +1659,7 @@ impl Database {
             .get_view(name)
             .ok_or_else(|| Error::SqlPlan(format!("materialized view '{name}' not found")))?;
         Ok(CdcReader::from_view_subscription(
-            view.open_cdc_subscription(),
+            view.open_cdc_subscription()?,
         ))
     }
 
@@ -1673,7 +1673,7 @@ impl Database {
             .views
             .get_view(name)
             .ok_or_else(|| Error::SqlPlan(format!("materialized view '{name}' not found")))?;
-        let (sub, snap) = view.open_cdc_subscription_with_snapshot();
+        let (sub, snap) = view.open_cdc_subscription_with_snapshot()?;
         Ok((CdcReader::from_view_subscription(sub), snap))
     }
 

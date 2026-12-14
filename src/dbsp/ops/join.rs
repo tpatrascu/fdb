@@ -21,9 +21,11 @@ use crate::dbsp::ops::{DeltaConsolidator, SpineFactory, take_rows_compact};
 use crate::error::{Error, Result};
 use crate::exec::batch::{ExecBatch, compact_owned_byte_view_record_batch, zero_col_record_batch};
 use crate::exec::pipeline::join::encode_join_key_value;
+use crate::exec::spill::run_file::spill_gather_row_bytes;
 use crate::exec::spill::{
-    BloomKeyExtractor, ColumnarSpine, JOIN_NULL_SENTINEL, PreparedSpineUpdate,
-    RetiredSpineResources, SortKeyDir, SpineKeySpec, SpineSnapshot, SpineStats,
+    BloomKeyExtractor, ColumnarSpine, JOIN_NULL_SENTINEL, MemoryManager, PreparedSpineUpdate,
+    ReservationKind, RetiredSpineResources, SortKeyDir, SpineKeySpec, SpineSnapshot, SpineStats,
+    record_batch_memory_bytes,
 };
 use crate::exec::vec_expr::{ColumnarValue, VecExpr};
 use crate::index::key::encode_row_key_columns;
@@ -440,6 +442,7 @@ fn emit_inner_join_probe(
     residual: &[VecExpr],
     output_schema: &SchemaRef,
     target_batch_size: usize,
+    memory: &Arc<MemoryManager>,
     consolidator: &mut DeltaConsolidator,
 ) -> Result<()> {
     if probe_snap.is_physically_empty() || build_snap.is_physically_empty() {
@@ -448,10 +451,14 @@ fn emit_inner_join_probe(
     let cancelled = AtomicBool::new(false);
     let mut probe_iter = probe_snap.scan_all(&cancelled)?;
     let tile_limit = target_batch_size.max(1);
+    let tile_byte_cap = (memory.limit_bytes() / 16)
+        .clamp(16 * 1024, 256 * 1024)
+        .min((memory.limit_bytes() / 4).max(1));
 
-    let mut left_idx_buf: Vec<u32> = Vec::with_capacity(tile_limit);
-    let mut right_idx_buf: Vec<u32> = Vec::with_capacity(tile_limit);
-    let mut weight_buf: Vec<i128> = Vec::with_capacity(tile_limit);
+    let mut left_idx_buf: Vec<u32> = Vec::with_capacity(tile_limit.min(4096));
+    let mut right_idx_buf: Vec<u32> = Vec::with_capacity(tile_limit.min(4096));
+    let mut weight_buf: Vec<i128> = Vec::with_capacity(tile_limit.min(4096));
+    let mut tile_est_bytes = 0usize;
 
     while let Some((pb, pkeys)) = probe_iter.next_batch()? {
         let pn = pb.num_rows();
@@ -459,6 +466,9 @@ fn emit_inner_join_probe(
             continue;
         }
         let pws = pb.weights_slice();
+        let probe_row_bytes: Vec<usize> = (0..pn)
+            .map(|r| spill_gather_row_bytes(&pb.batch, r).max(8))
+            .collect();
         let mut group_start = 0usize;
         while group_start < pn {
             let prefix = keys.extract_prefix(pkeys.key_at(group_start))?;
@@ -486,6 +496,9 @@ fn emit_inner_join_probe(
                     continue;
                 }
                 let bws = bb.weights_slice();
+                let build_row_bytes: Vec<usize> = (0..bn)
+                    .map(|r| spill_gather_row_bytes(&bb.batch, r).max(8))
+                    .collect();
                 let (left_rb, right_rb) = if probe_is_left {
                     (&pb.batch, &bb.batch)
                 } else {
@@ -497,6 +510,7 @@ fn emit_inner_join_probe(
                     if pw == 0 {
                         continue;
                     }
+                    let prb = probe_row_bytes[p_row];
                     for b_row in 0..bn {
                         let bw = i128::from(bws.map_or(1i64, |s| s[b_row]));
                         if bw == 0 {
@@ -505,6 +519,29 @@ fn emit_inner_join_probe(
                         let prod = pw
                             .checked_mul(bw)
                             .ok_or_else(|| Error::SqlExec("JOIN weight overflow".into()))?;
+                        let pair_bytes = prb
+                            .saturating_add(build_row_bytes[b_row])
+                            .saturating_add(24);
+                        if !weight_buf.is_empty()
+                            && tile_est_bytes.saturating_add(pair_bytes) > tile_byte_cap
+                        {
+                            flush_join_tile(
+                                output_schema,
+                                left_rb,
+                                right_rb,
+                                &left_idx_buf,
+                                &right_idx_buf,
+                                &weight_buf,
+                                tile_est_bytes,
+                                residual,
+                                memory,
+                                consolidator,
+                            )?;
+                            left_idx_buf.clear();
+                            right_idx_buf.clear();
+                            weight_buf.clear();
+                            tile_est_bytes = 0;
+                        }
                         if probe_is_left {
                             left_idx_buf.push(p_row as u32);
                             right_idx_buf.push(b_row as u32);
@@ -513,8 +550,9 @@ fn emit_inner_join_probe(
                             right_idx_buf.push(p_row as u32);
                         }
                         weight_buf.push(prod);
+                        tile_est_bytes = tile_est_bytes.saturating_add(pair_bytes);
 
-                        if weight_buf.len() >= tile_limit {
+                        if weight_buf.len() >= tile_limit || tile_est_bytes >= tile_byte_cap {
                             flush_join_tile(
                                 output_schema,
                                 left_rb,
@@ -522,12 +560,15 @@ fn emit_inner_join_probe(
                                 &left_idx_buf,
                                 &right_idx_buf,
                                 &weight_buf,
+                                tile_est_bytes,
                                 residual,
+                                memory,
                                 consolidator,
                             )?;
                             left_idx_buf.clear();
                             right_idx_buf.clear();
                             weight_buf.clear();
+                            tile_est_bytes = 0;
                         }
                     }
                 }
@@ -539,12 +580,15 @@ fn emit_inner_join_probe(
                         &left_idx_buf,
                         &right_idx_buf,
                         &weight_buf,
+                        tile_est_bytes,
                         residual,
+                        memory,
                         consolidator,
                     )?;
                     left_idx_buf.clear();
                     right_idx_buf.clear();
                     weight_buf.clear();
+                    tile_est_bytes = 0;
                 }
             }
             group_start = group_end;
@@ -561,26 +605,68 @@ fn flush_join_tile(
     left_idx: &[u32],
     right_idx: &[u32],
     weights: &[i128],
+    est_bytes: usize,
     residual: &[VecExpr],
+    memory: &Arc<MemoryManager>,
     consolidator: &mut DeltaConsolidator,
 ) -> Result<()> {
+    let mut tile_res = memory.reserve_with_kind("dbsp_join_tile", ReservationKind::Spine, None);
+    if let Err(Error::MemoryLimitExceeded { .. }) = tile_res.try_grow(est_bytes.max(64)) {
+        drop(tile_res);
+        if left_idx.len() > 1 {
+            let mid = left_idx.len() / 2;
+            let half_est = est_bytes.div_ceil(2);
+            flush_join_tile(
+                output_schema,
+                left_rb,
+                right_rb,
+                &left_idx[..mid],
+                &right_idx[..mid],
+                &weights[..mid],
+                half_est,
+                residual,
+                memory,
+                consolidator,
+            )?;
+            return flush_join_tile(
+                output_schema,
+                left_rb,
+                right_rb,
+                &left_idx[mid..],
+                &right_idx[mid..],
+                &weights[mid..],
+                half_est,
+                residual,
+                memory,
+                consolidator,
+            );
+        }
+        // Single-row tile exceeds remaining headroom: re-attempt exact admission or surface OOM.
+        tile_res = memory.reserve_with_kind("dbsp_join_tile", ReservationKind::Spine, None);
+        let _ = tile_res.try_grow(est_bytes.max(64));
+    }
     let joined = build_joined_batch(output_schema, left_rb, right_rb, left_idx, right_idx)?;
-    match eval_residual_mask(&joined, residual)? {
+    let _ = tile_res.resize(record_batch_memory_bytes(&joined));
+    let res = match eval_residual_mask(&joined, residual)? {
         None => consolidator.push_wide_weighted_batch(joined, weights),
         Some(keep) if keep.is_empty() => Ok(()),
         Some(keep) => {
             let filtered_rb = take_rows_compact(output_schema, &joined, &keep)?;
+            drop(joined);
+            let _ = tile_res.resize(record_batch_memory_bytes(&filtered_rb));
             let filtered_ws: Vec<i128> = keep.iter().map(|&i| weights[i as usize]).collect();
             consolidator.push_wide_weighted_batch(filtered_rb, &filtered_ws)
         }
-    }
+    };
+    drop(tile_res);
+    res
 }
 
 /// Cursor streaming distinct join-key prefixes in ascending order from a sorted `SpineSnapshot`.
 struct DistinctPrefixIter<'a> {
     inner: crate::exec::spill::SpineScanIter<'a>,
     keys: &'a JoinKeySpec,
-    cur_keys: Option<EncodedKeys>,
+    cur_keys: Option<crate::exec::spill::OwnedEncodedKeys>,
     pos: usize,
     last_emitted: Option<Vec<u8>>,
 }
@@ -653,6 +739,83 @@ fn sum_right_weight_under_prefix(
     Ok(total)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn eval_residual_tile_matches(
+    joined_schema: &SchemaRef,
+    left_rb: &RecordBatch,
+    right_rb: &RecordBatch,
+    l_idx: &[u32],
+    r_idx: &[u32],
+    est_bytes: usize,
+    residual: &[VecExpr],
+    memory: &Arc<MemoryManager>,
+    matched: &mut [bool],
+    remaining: &mut usize,
+) -> Result<()> {
+    let mut tile_res = memory.reserve_with_kind("dbsp_join_res_tile", ReservationKind::Spine, None);
+    if let Err(Error::MemoryLimitExceeded { .. }) = tile_res.try_grow(est_bytes.max(64)) {
+        drop(tile_res);
+        if l_idx.len() > 1 {
+            let mid = l_idx.len() / 2;
+            let half_est = est_bytes.div_ceil(2);
+            eval_residual_tile_matches(
+                joined_schema,
+                left_rb,
+                right_rb,
+                &l_idx[..mid],
+                &r_idx[..mid],
+                half_est,
+                residual,
+                memory,
+                matched,
+                remaining,
+            )?;
+            if *remaining == 0 {
+                return Ok(());
+            }
+            return eval_residual_tile_matches(
+                joined_schema,
+                left_rb,
+                right_rb,
+                &l_idx[mid..],
+                &r_idx[mid..],
+                half_est,
+                residual,
+                memory,
+                matched,
+                remaining,
+            );
+        }
+        tile_res = memory.reserve_with_kind("dbsp_join_res_tile", ReservationKind::Spine, None);
+        let _ = tile_res.try_grow(est_bytes.max(64));
+    }
+    let joined = build_joined_batch(joined_schema, left_rb, right_rb, l_idx, r_idx)?;
+    let _ = tile_res.resize(record_batch_memory_bytes(&joined));
+    let hits = eval_residual_mask(&joined, residual)?;
+    match hits {
+        None => {
+            for &li in l_idx {
+                if !matched[li as usize] {
+                    matched[li as usize] = true;
+                    *remaining -= 1;
+                }
+            }
+        }
+        Some(keep) => {
+            for k in keep {
+                let li = l_idx[k as usize] as usize;
+                if !matched[li] {
+                    matched[li] = true;
+                    *remaining -= 1;
+                }
+            }
+        }
+    }
+    drop(joined);
+    drop(tile_res);
+    Ok(())
+}
+
 /// Determine for each row in `left_rb` whether it matches at least one positive-weight row in
 /// `right_snap` under `prefix` and `residual`.
 #[allow(clippy::too_many_arguments)]
@@ -664,6 +827,7 @@ fn compute_left_batch_residual_matches(
     residual: &[VecExpr],
     joined_schema: &SchemaRef,
     target_batch_size: usize,
+    memory: &Arc<MemoryManager>,
 ) -> Result<Vec<bool>> {
     let ln = left_rb.num_rows();
     let mut matched = vec![false; ln];
@@ -678,8 +842,15 @@ fn compute_left_batch_residual_matches(
         right_snap.seek_prefix_iter(prefix, &cancelled)?
     };
     let tile_limit = target_batch_size.max(1);
-    let mut l_idx_buf: Vec<u32> = Vec::with_capacity(tile_limit);
-    let mut r_idx_buf: Vec<u32> = Vec::with_capacity(tile_limit);
+    let tile_byte_cap = (memory.limit_bytes() / 16)
+        .clamp(16 * 1024, 256 * 1024)
+        .min((memory.limit_bytes() / 4).max(1));
+    let left_row_bytes: Vec<usize> = (0..ln)
+        .map(|r| spill_gather_row_bytes(left_rb, r).max(8))
+        .collect();
+    let mut l_idx_buf: Vec<u32> = Vec::with_capacity(tile_limit.min(4096));
+    let mut r_idx_buf: Vec<u32> = Vec::with_capacity(tile_limit.min(4096));
+    let mut tile_est_bytes = 0usize;
 
     while remaining > 0
         && let Some((rb, _)) = right_iter.next_batch()?
@@ -689,47 +860,61 @@ fn compute_left_batch_residual_matches(
             continue;
         }
         let rws = rb.weights_slice();
+        let right_row_bytes: Vec<usize> = (0..rn)
+            .map(|r| spill_gather_row_bytes(&rb.batch, r).max(8))
+            .collect();
         for l_row in 0..ln {
             if matched[l_row] {
                 continue;
             }
+            let lrb = left_row_bytes[l_row];
             for r_row in 0..rn {
                 let rw = rws.map_or(1i64, |s| s[r_row]);
                 if rw <= 0 {
                     continue;
                 }
-                l_idx_buf.push(l_row as u32);
-                r_idx_buf.push(r_row as u32);
-                if l_idx_buf.len() >= tile_limit {
-                    let joined = build_joined_batch(
+                let pair_bytes = lrb.saturating_add(right_row_bytes[r_row]).saturating_add(8);
+                if !l_idx_buf.is_empty()
+                    && tile_est_bytes.saturating_add(pair_bytes) > tile_byte_cap
+                {
+                    eval_residual_tile_matches(
                         joined_schema,
                         left_rb,
                         &rb.batch,
                         &l_idx_buf,
                         &r_idx_buf,
+                        tile_est_bytes,
+                        residual,
+                        memory,
+                        &mut matched,
+                        &mut remaining,
                     )?;
-                    let hits = eval_residual_mask(&joined, residual)?;
-                    match hits {
-                        None => {
-                            for &li in &l_idx_buf {
-                                if !matched[li as usize] {
-                                    matched[li as usize] = true;
-                                    remaining -= 1;
-                                }
-                            }
-                        }
-                        Some(keep) => {
-                            for k in keep {
-                                let li = l_idx_buf[k as usize] as usize;
-                                if !matched[li] {
-                                    matched[li] = true;
-                                    remaining -= 1;
-                                }
-                            }
-                        }
-                    }
                     l_idx_buf.clear();
                     r_idx_buf.clear();
+                    tile_est_bytes = 0;
+                    if matched[l_row] || remaining == 0 {
+                        break;
+                    }
+                }
+                l_idx_buf.push(l_row as u32);
+                r_idx_buf.push(r_row as u32);
+                tile_est_bytes = tile_est_bytes.saturating_add(pair_bytes);
+                if l_idx_buf.len() >= tile_limit || tile_est_bytes >= tile_byte_cap {
+                    eval_residual_tile_matches(
+                        joined_schema,
+                        left_rb,
+                        &rb.batch,
+                        &l_idx_buf,
+                        &r_idx_buf,
+                        tile_est_bytes,
+                        residual,
+                        memory,
+                        &mut matched,
+                        &mut remaining,
+                    )?;
+                    l_idx_buf.clear();
+                    r_idx_buf.clear();
+                    tile_est_bytes = 0;
                     if matched[l_row] || remaining == 0 {
                         break;
                     }
@@ -740,30 +925,21 @@ fn compute_left_batch_residual_matches(
             }
         }
         if !l_idx_buf.is_empty() {
-            let joined =
-                build_joined_batch(joined_schema, left_rb, &rb.batch, &l_idx_buf, &r_idx_buf)?;
-            let hits = eval_residual_mask(&joined, residual)?;
-            match hits {
-                None => {
-                    for &li in &l_idx_buf {
-                        if !matched[li as usize] {
-                            matched[li as usize] = true;
-                            remaining -= 1;
-                        }
-                    }
-                }
-                Some(keep) => {
-                    for k in keep {
-                        let li = l_idx_buf[k as usize] as usize;
-                        if !matched[li] {
-                            matched[li] = true;
-                            remaining -= 1;
-                        }
-                    }
-                }
-            }
+            eval_residual_tile_matches(
+                joined_schema,
+                left_rb,
+                &rb.batch,
+                &l_idx_buf,
+                &r_idx_buf,
+                tile_est_bytes,
+                residual,
+                memory,
+                &mut matched,
+                &mut remaining,
+            )?;
             l_idx_buf.clear();
             r_idx_buf.clear();
+            tile_est_bytes = 0;
         }
     }
     Ok(matched)
@@ -892,6 +1068,7 @@ impl SpineBilinearJoinOp {
             &self.residual,
             &self.output_schema,
             factory.target_batch_size,
+            &factory.memory,
             &mut consolidator,
         )?;
         // Term 2: I(A)_t ⋈ ΔB = (I(A)_{t-1} + ΔA) ⋈ ΔB
@@ -903,6 +1080,7 @@ impl SpineBilinearJoinOp {
             &self.residual,
             &self.output_schema,
             factory.target_batch_size,
+            &factory.memory,
             &mut consolidator,
         )?;
 
@@ -1060,6 +1238,7 @@ fn prepare_match_transition_join(
             residual,
             output_schema,
             factory.target_batch_size,
+            &factory.memory,
             &mut consolidator,
         )?;
         emit_inner_join_probe(
@@ -1070,6 +1249,7 @@ fn prepare_match_transition_join(
             residual,
             output_schema,
             factory.target_batch_size,
+            &factory.memory,
             &mut consolidator,
         )?;
     }
@@ -1190,6 +1370,7 @@ fn prepare_match_transition_join(
                         residual,
                         joined_schema,
                         factory.target_batch_size,
+                        &factory.memory,
                     )?;
                     let ws = eb.weights_slice();
                     let mut out_ws = Vec::with_capacity(n);
@@ -1248,6 +1429,7 @@ fn prepare_match_transition_join(
                             residual,
                             joined_schema,
                             factory.target_batch_size,
+                            &factory.memory,
                         )?;
                         let ws = eb.weights_slice();
                         let mut out_ws = Vec::with_capacity(n);

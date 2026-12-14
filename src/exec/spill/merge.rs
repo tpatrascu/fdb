@@ -18,11 +18,12 @@ use crate::exec::AtomicExecutionStats;
 use crate::exec::batch::{ExecBatch, compact_owned_byte_view_record_batch, zero_col_record_batch};
 use crate::exec::spill::manager::SpillManager;
 use crate::exec::spill::memory::{
-    MemoryManager, MemoryReservation, exec_batch_memory_bytes, record_batch_memory_bytes,
+    MemoryManager, MemoryReservation, OwnedEncodedKeys, exec_batch_memory_bytes,
+    record_batch_memory_bytes,
 };
 use crate::exec::spill::run_file::{
     DecodedRunBlock, RunFileReader, RunFileWriter, RunWriteOptions, SortKeyDir,
-    batch_reservation_overhead, retain_shared_batch_reservation, spill_gather_row_bytes,
+    spill_gather_row_bytes,
 };
 use crate::index::key::{encode_value, prefix_successor};
 use crate::sql::types::ColumnReader;
@@ -257,18 +258,14 @@ impl RunCursor {
         let DecodedRunBlock {
             batch,
             keys,
-            reservation: mut charge,
+            reservation: charge,
         } = reader.read_block_reserved(idx, reservation.sibling("merge_disk_block"))?;
         let keys = keys.ok_or_else(|| Error::SpillCorrupt {
             path: reader.path().to_path_buf(),
             reason: format!("sorted merge block {idx} missing encoded keys"),
         })?;
-        charge.try_grow(batch_reservation_overhead(
-            batch.num_columns(),
-            batch.weights.is_some(),
-        ))?;
         let charge = Arc::new(charge);
-        self.current_batch = Some(retain_shared_batch_reservation(batch, Arc::clone(&charge))?);
+        self.current_batch = Some(batch.attach_shared_reservation(Arc::clone(&charge), false));
         self.current_keys = Some(Arc::new(keys));
         self.block_reservation = Some(charge);
         *next_block_idx += 1;
@@ -604,19 +601,17 @@ impl MergeCursor {
         Ok(())
     }
 
-    /// Pull the next merged `(ExecBatch, EncodedKeys)` batch (up to `target_batch_size` rows),
+    /// Pull the next merged `(ExecBatch, OwnedEncodedKeys)` batch (up to `target_batch_size` rows),
     /// returning `Ok(None)` when all runs are exhausted.
+    ///
+    /// The returned [`ExecBatch`] and [`OwnedEncodedKeys`] carry independent [`MemoryReservation`]s
+    /// so dropping keys frees key memory immediately and dropping the batch never leaks key charges.
     pub fn next_batch(
         &mut self,
         cancelled: &AtomicBool,
-    ) -> Result<Option<(ExecBatch, EncodedKeys)>> {
+    ) -> Result<Option<(ExecBatch, OwnedEncodedKeys)>> {
         match self.mode {
-            MergeMode::RawSort => {
-                let mut keys = EncodedKeys::new();
-                Ok(self
-                    .next_batch_raw(cancelled, Some(&mut keys))?
-                    .map(|batch| (batch, keys)))
-            }
+            MergeMode::RawSort => self.next_batch_raw_keyed(cancelled),
             MergeMode::ZSetConsolidate => self.next_batch_consolidate(|| {
                 if cancelled.load(AtomicOrdering::Relaxed) {
                     return Err(Error::Cancelled);
@@ -665,8 +660,12 @@ impl MergeCursor {
         &mut self,
         cancelled: &AtomicBool,
     ) -> Result<Option<ExecBatch>> {
-        debug_assert_eq!(self.mode, MergeMode::RawSort);
-        self.next_batch_raw(cancelled, None)
+        match self.mode {
+            MergeMode::RawSort => self
+                .next_batch_raw(cancelled, None)
+                .map(|opt| opt.map(|(b, _)| b)),
+            _ => self.next_batch(cancelled).map(|opt| opt.map(|(b, _)| b)),
+        }
     }
 
     fn advance_run(&mut self, run_idx: usize) -> bool {
@@ -725,11 +724,26 @@ impl MergeCursor {
         Ok(())
     }
 
+    fn next_batch_raw_keyed(
+        &mut self,
+        cancelled: &AtomicBool,
+    ) -> Result<Option<(ExecBatch, OwnedEncodedKeys)>> {
+        let mut keys = EncodedKeys::new();
+        let Some((batch, keys_res)) = self.next_batch_raw(cancelled, Some(&mut keys))? else {
+            return Ok(None);
+        };
+        let owned_keys = match keys_res {
+            Some(res) => OwnedEncodedKeys::with_reservation(keys, res),
+            None => OwnedEncodedKeys::new(keys),
+        };
+        Ok(Some((batch, owned_keys)))
+    }
+
     fn next_batch_raw(
         &mut self,
         cancelled: &AtomicBool,
         mut out_keys: Option<&mut EncodedKeys>,
-    ) -> Result<Option<ExecBatch>> {
+    ) -> Result<Option<(ExecBatch, Option<MemoryReservation>)>> {
         self.load_pending_run(cancelled)?;
         if self.heap.is_empty() {
             return Ok(None);
@@ -813,14 +827,13 @@ impl MergeCursor {
         drop(picks);
         drop(batches);
         drop(active_slot);
-        let retained_bytes = exec_batch_memory_bytes(&eb)
-            .saturating_add(out_keys.as_deref().map_or(0, EncodedKeys::memory_bytes))
-            .saturating_add(self.raw_wrap_bytes());
-        output_memory.resize(retained_bytes)?;
-        Ok(Some(retain_shared_batch_reservation(
-            eb,
-            Arc::new(output_memory),
-        )?))
+        let batch_bytes = exec_batch_memory_bytes(&eb);
+        let keys_bytes = out_keys.as_deref().map_or(0, EncodedKeys::memory_bytes);
+        output_memory.resize(batch_bytes.saturating_add(keys_bytes))?;
+        let keys_res = out_keys
+            .is_some()
+            .then(|| output_memory.try_split_off(keys_bytes, "merge_output_keys"));
+        Ok(Some((eb.attach_reservation(output_memory), keys_res)))
     }
 
     fn raw_gather_metadata_bytes(&self) -> usize {
@@ -831,11 +844,6 @@ impl MergeCursor {
             .saturating_mul(384)
             .saturating_add(self.runs.len().saturating_mul(64))
             .saturating_add(256)
-            .saturating_add(self.raw_wrap_bytes())
-    }
-
-    fn raw_wrap_bytes(&self) -> usize {
-        batch_reservation_overhead(self.schema.fields().len(), self.preserve_weights)
     }
 
     fn raw_gather_row_bytes(&self, item: &HeapItem, keyed: bool) -> usize {
@@ -857,7 +865,7 @@ impl MergeCursor {
         &mut self,
         split_overflow_pieces: bool,
         mut check_cancelled: impl FnMut() -> Result<()>,
-    ) -> Result<Option<(ExecBatch, EncodedKeys)>> {
+    ) -> Result<Option<(ExecBatch, OwnedEncodedKeys)>> {
         let result = self.assemble_spine_batch(split_overflow_pieces, &mut check_cancelled);
         if result.is_err() {
             self.spine_pending = None;
@@ -870,7 +878,7 @@ impl MergeCursor {
         &mut self,
         split_overflow_pieces: bool,
         check_cancelled: &mut impl FnMut() -> Result<()>,
-    ) -> Result<Option<(ExecBatch, EncodedKeys)>> {
+    ) -> Result<Option<(ExecBatch, OwnedEncodedKeys)>> {
         check_cancelled()?;
         if self.spine_pending.is_none() {
             self.refill_pending_run()?;
@@ -1066,21 +1074,20 @@ impl MergeCursor {
         let batch = ExecBatch::with_weights(rb, Int64Array::from(weights))?;
         drop(picks);
         drop(batches);
-        output_memory.resize(
-            exec_batch_memory_bytes(&batch)
-                .saturating_add(keys.memory_bytes())
-                .saturating_add(self.raw_wrap_bytes()),
-        )?;
+        let batch_bytes = exec_batch_memory_bytes(&batch);
+        let keys_bytes = keys.memory_bytes();
+        output_memory.resize(batch_bytes.saturating_add(keys_bytes))?;
+        let keys_res = output_memory.try_split_off(keys_bytes, "merge_spine_output_keys");
         Ok(Some((
-            retain_shared_batch_reservation(batch, Arc::new(output_memory))?,
-            keys,
+            batch.attach_reservation(output_memory),
+            OwnedEncodedKeys::with_reservation(keys, keys_res),
         )))
     }
 
     fn next_batch_consolidate(
         &mut self,
         mut check_cancelled: impl FnMut() -> Result<()>,
-    ) -> Result<Option<(ExecBatch, EncodedKeys)>> {
+    ) -> Result<Option<(ExecBatch, OwnedEncodedKeys)>> {
         let result = self.assemble_zset_batch(&mut check_cancelled);
         if result.is_err() {
             self.zset_group = None;
@@ -1092,7 +1099,7 @@ impl MergeCursor {
     fn assemble_zset_batch(
         &mut self,
         check_cancelled: &mut impl FnMut() -> Result<()>,
-    ) -> Result<Option<(ExecBatch, EncodedKeys)>> {
+    ) -> Result<Option<(ExecBatch, OwnedEncodedKeys)>> {
         check_cancelled()?;
         self.refill_pending_run()?;
         if self.zset_group.is_none() && self.heap.is_empty() {
@@ -1177,14 +1184,13 @@ impl MergeCursor {
         let batch = ExecBatch::with_weights(rb, Int64Array::from(weights))?;
         drop(picks);
         drop(batches);
-        output_memory.resize(
-            exec_batch_memory_bytes(&batch)
-                .saturating_add(keys.memory_bytes())
-                .saturating_add(self.raw_wrap_bytes()),
-        )?;
+        let batch_bytes = exec_batch_memory_bytes(&batch);
+        let keys_bytes = keys.memory_bytes();
+        output_memory.resize(batch_bytes.saturating_add(keys_bytes))?;
+        let keys_res = output_memory.try_split_off(keys_bytes, "merge_zset_output_keys");
         Ok(Some((
-            retain_shared_batch_reservation(batch, Arc::new(output_memory))?,
-            keys,
+            batch.attach_reservation(output_memory),
+            OwnedEncodedKeys::with_reservation(keys, keys_res),
         )))
     }
 
@@ -1577,12 +1583,12 @@ pub fn reduce_sorted_runs(
                 );
                 writer_headroom.try_grow((available / 4).min(memory.limit_bytes() / 16))?;
                 cursor.output_limit = available / 2;
-                let output = cursor.next_batch(cancelled)?;
-                drop(writer_headroom);
-                let Some((batch, keys)) = output else {
+                let Some((batch, keys)) = cursor.next_batch(cancelled)? else {
                     break;
                 };
-                writer.append_bounded(&batch, Some(&keys), stats)?;
+                writer.with_workspace(&mut writer_headroom, |w| {
+                    w.append_bounded(&batch, Some(&keys), stats)
+                })?;
             }
             // Drop cursor (and its consumed child `Arc<RunFileReader>`s) before moving to next chunk.
             drop(cursor);
@@ -2371,6 +2377,8 @@ mod tests {
         assert_eq!(batch.weights_slice().unwrap(), &[7]);
         assert_eq!(keys, after_key);
         drop(batch);
+        assert!(keys.reserved_bytes() > 0);
+        drop(keys);
         assert!(cursor.next_batch(&cancelled).unwrap().is_none());
 
         cursor.seek(&[]).unwrap();
@@ -2821,5 +2829,69 @@ mod tests {
         drop((cursor, disk_run));
         assert_eq!(mem.used_bytes(), 0);
         assert_eq!(mgr.active_file_count(), 0);
+    }
+
+    #[test]
+    fn owned_encoded_keys_tracks_key_charge_independently_of_exec_batch() {
+        let spill = Arc::new(SpillManager::ephemeral());
+        let mem = Arc::new(MemoryManager::new(1024 * 1024, 0.75));
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", ArrowDataType::Int64, false),
+            Field::new("v", ArrowDataType::Utf8View, false),
+        ]));
+        let long = "K".repeat(512);
+        let reader = make_sorted_run(
+            &spill,
+            &stats,
+            &schema,
+            &[1, 2, 3, 4],
+            &[&long, &long, &long, &long],
+            Some(&[1, 1, 1, 1]),
+        );
+
+        // Case 1: drop `ExecBatch` first (DistinctPrefixIter pattern) -> `OwnedEncodedKeys` keeps
+        // its key bytes charged until dropped.
+        let mut cursor = MergeCursor::new(
+            Arc::clone(&schema),
+            vec![MergeRunSource::OnDisk(Arc::clone(&reader))],
+            MergeMode::SpineConsolidate {
+                split_overflow_pieces: false,
+            },
+            16,
+            mem.reserve("test_merge_keys", None),
+        )
+        .unwrap();
+        let (eb, keys) = cursor.next_batch(&cancelled).unwrap().unwrap();
+        drop(cursor);
+        let key_charge = keys.reserved_bytes();
+        assert!(key_charge > 0);
+        drop(eb);
+        assert_eq!(mem.used_bytes(), key_charge);
+        drop(keys);
+        assert_eq!(mem.used_bytes(), 0);
+
+        // Case 2: drop `OwnedEncodedKeys` first -> key bytes release immediately while `eb` stays
+        // charged until dropped.
+        let mut cursor2 = MergeCursor::new(
+            Arc::clone(&schema),
+            vec![MergeRunSource::OnDisk(reader)],
+            MergeMode::SpineConsolidate {
+                split_overflow_pieces: false,
+            },
+            16,
+            mem.reserve("test_merge_batch", None),
+        )
+        .unwrap();
+        let (eb2, keys2) = cursor2.next_batch(&cancelled).unwrap().unwrap();
+        drop(cursor2);
+        let both_used = mem.used_bytes();
+        let key_charge2 = keys2.reserved_bytes();
+        drop(keys2);
+        assert_eq!(mem.used_bytes(), both_used - key_charge2);
+        assert!(mem.used_bytes() > 0);
+        drop(eb2);
+        assert_eq!(mem.used_bytes(), 0);
     }
 }

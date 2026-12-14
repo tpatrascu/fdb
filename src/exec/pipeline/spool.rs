@@ -8,7 +8,7 @@ use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
 
 use crate::error::{Error, Result};
-use crate::exec::batch::{ExecBatch, zero_col_record_batch};
+use crate::exec::batch::{ExecBatch, StageOutcome, attach_batch_charges, zero_col_record_batch};
 use crate::exec::pipeline::{ExecContext, PipelineSink, PipelineSource, VectorizedOp};
 use crate::exec::spill::{
     MemoryPressure, MemoryReservation, MergeCursor, MergeMode, MergeRunSource, RunFileReader,
@@ -242,7 +242,7 @@ impl SpoolBuffer {
         if batch.is_empty() {
             return Ok(());
         }
-        let batch = batch.compact_sparse_views()?;
+        let mut batch = batch.compact_sparse_views()?;
         let mut st = self.staged.lock().unwrap();
 
         if let Some(spill) = &mut st.spill {
@@ -252,17 +252,36 @@ impl SpoolBuffer {
         }
 
         if !st.spill_output {
-            let bytes = exec_batch_memory_bytes(&batch);
+            let was_charged = batch.is_charged_or_pinned();
             let res = st
                 .reservation
                 .get_or_insert_with(|| ctx.reserve_memory("spool_buffer"));
-            match res.try_grow(bytes) {
-                Ok(MemoryPressure::Ok) => {
-                    st.batches.push(batch);
+            let prev_reserved = res.reserved();
+            let cap = Some(ctx.memory_manager().spill_trigger_bytes());
+            match batch.try_stage_into(res, cap)? {
+                StageOutcome::Staged {
+                    batch: staged,
+                    pressure: MemoryPressure::Ok,
+                } => {
+                    st.batches.push(staged);
                     return Ok(());
                 }
-                Ok(MemoryPressure::ShouldSpill) => res.shrink(bytes),
-                Err(_) => {}
+                StageOutcome::Staged {
+                    batch: staged,
+                    pressure: MemoryPressure::ShouldSpill,
+                } => {
+                    batch = staged.unstage_for_spill(
+                        was_charged,
+                        res,
+                        prev_reserved,
+                        "spool_pending_spill",
+                    );
+                }
+                StageOutcome::NeedSpill {
+                    batch: returned, ..
+                } => {
+                    batch = returned;
+                }
             }
         }
 
@@ -422,24 +441,57 @@ impl PipelineSink for CteSpoolSink {
         if batch.is_empty() {
             return Ok(true);
         }
-        let batch = batch.compact_sparse_views()?;
-        let bytes = exec_batch_memory_bytes(&batch);
-        match local.reservation.try_grow(bytes) {
-            Ok(MemoryPressure::Ok) => {
-                local.batches.push(batch);
+        let was_charged = batch.is_charged_or_pinned();
+        let prev_reserved = local.reservation.reserved();
+        let cap = Some(ctx.memory_manager().spill_trigger_bytes());
+        match batch.try_stage_into(&mut local.reservation, cap)? {
+            StageOutcome::Staged {
+                batch: staged,
+                pressure: MemoryPressure::Ok,
+            } => {
+                local.batches.push(staged);
             }
-            Ok(MemoryPressure::ShouldSpill) | Err(_) => {
-                let staged = std::mem::take(&mut local.batches);
+            StageOutcome::Staged {
+                batch: staged,
+                pressure: MemoryPressure::ShouldSpill,
+            } => {
+                let pending = staged.unstage_for_spill(
+                    was_charged,
+                    &mut local.reservation,
+                    prev_reserved,
+                    "cte_spool_pending",
+                );
+                let staged_batches = attach_batch_charges(
+                    std::mem::take(&mut local.batches),
+                    &mut local.reservation,
+                    "cte_spool_handoff",
+                );
                 local.reservation.release_all();
-                self.buffer.push_batches_checked(staged, ctx)?;
-                self.buffer.push_batch_checked(batch, ctx)?;
+                self.buffer.push_batches_checked(staged_batches, ctx)?;
+                self.buffer.push_batch_checked(pending, ctx)?;
+            }
+            StageOutcome::NeedSpill {
+                batch: returned, ..
+            } => {
+                let staged_batches = attach_batch_charges(
+                    std::mem::take(&mut local.batches),
+                    &mut local.reservation,
+                    "cte_spool_handoff",
+                );
+                local.reservation.release_all();
+                self.buffer.push_batches_checked(staged_batches, ctx)?;
+                self.buffer.push_batch_checked(returned, ctx)?;
             }
         }
         Ok(true)
     }
 
     fn combine(&self, mut local: Self::LocalState, ctx: &ExecContext<'_>) -> Result<()> {
-        let batches = std::mem::take(&mut local.batches);
+        let batches = attach_batch_charges(
+            std::mem::take(&mut local.batches),
+            &mut local.reservation,
+            "cte_spool_handoff",
+        );
         local.reservation.release_all();
         if batches.is_empty() {
             return Ok(());
@@ -785,7 +837,7 @@ impl VectorizedOp for FilterOp {
         if kept == batch.num_rows() {
             return emit(batch);
         }
-        let filtered = batch.filter(&mask)?.compact_sparse_views()?;
+        let filtered = batch.into_filtered(&mask)?.compact_sparse_views()?;
         emit(filtered)
     }
 }
@@ -835,10 +887,7 @@ impl VectorizedOp for ProjectOp {
             }
             RecordBatch::try_new(Arc::clone(&self.output_schema), cols)?
         };
-        emit(ExecBatch {
-            batch: projected,
-            weights: batch.weights,
-        })
+        emit(batch.into_projected(projected))
     }
 }
 
@@ -862,7 +911,7 @@ impl VectorizedOp for NegateOp {
         if batch.is_empty() {
             return Ok(true);
         }
-        emit(batch.negate()?)
+        emit(batch.negate_owned()?)
     }
 }
 
@@ -988,7 +1037,7 @@ impl LimitOffsetOp {
         let slice = if start == 0 && take_len == n {
             batch
         } else {
-            batch.slice(start, take_len).compact_sparse_views()?
+            batch.slice_owned(start, take_len).compact_sparse_views()?
         };
         *emitted += take_len;
         let downstream = emit(slice)?;
@@ -1029,7 +1078,7 @@ impl LimitOffsetOp {
         let slice = if reserved == n {
             batch
         } else {
-            batch.slice(0, reserved).compact_sparse_views()?
+            batch.slice_owned(0, reserved).compact_sparse_views()?
         };
         let downstream = emit(slice)?;
         if !downstream {

@@ -2201,20 +2201,36 @@ impl HashAggTable {
         }
         if let Some(res) = &mut output_memory {
             let live = record_batch_memory_bytes(&full_batch);
-            debug_assert!(live <= res.reserved());
-            res.shrink(res.reserved().saturating_sub(live));
+            if live <= res.reserved() {
+                res.shrink(res.reserved() - live);
+            } else if res.try_grow(live - res.reserved()).is_err() {
+                res.release_all();
+            }
         }
 
-        let chunk = ctx.target_batch_size();
+        let chunk = ctx.target_batch_size().max(1);
+        let total_rows = full_batch.num_rows();
+        if total_rows <= chunk {
+            let mut eb = ExecBatch::new(full_batch);
+            if let Some(res) = output_memory {
+                eb = eb.attach_reservation(res);
+            }
+            output.push_batch_checked(eb, ctx)?;
+            return Ok(());
+        }
+        let full_eb = ExecBatch::new(full_batch);
         let mut offset = 0usize;
-        while offset < full_batch.num_rows() {
+        while offset < total_rows {
             if ctx.is_cancelled() {
                 return Err(Error::Cancelled);
             }
-            let len = (full_batch.num_rows() - offset).min(chunk);
-            output.push_batch_checked(ExecBatch::new(full_batch.slice(offset, len)), ctx)?;
+            let len = (total_rows - offset).min(chunk);
+            let detached = full_eb.detach_rows(offset, len)?;
+            output.push_batch_checked(detached, ctx)?;
             offset += len;
         }
+        drop(full_eb);
+        drop(output_memory);
         Ok(())
     }
 
@@ -3170,7 +3186,11 @@ impl PipelineSink for HashAggregateSink {
             self.output.seal_checked(ctx)?;
             return Ok(());
         }
-        global.finalize_to_spool(&self.output_schema, &self.output, None, ctx)?;
+        let handoff = global_res.as_mut().map(|r| {
+            let bytes = r.reserved();
+            (r, bytes)
+        });
+        global.finalize_to_spool(&self.output_schema, &self.output, handoff, ctx)?;
         drop(global_res);
         self.output.seal_checked(ctx)?;
         Ok(())
@@ -3221,7 +3241,7 @@ impl DistinctLocal {
             .saturating_add(key_bytes)
     }
 
-    fn consume_batch(&mut self, schema: &SchemaRef, batch: ExecBatch) -> Result<()> {
+    fn consume_batch(&mut self, schema: &SchemaRef, mut batch: ExecBatch) -> Result<()> {
         let n = batch.num_rows();
         if n == 0 {
             return Ok(());
@@ -3233,13 +3253,24 @@ impl DistinctLocal {
             let unique_rb = if schema.fields().is_empty() {
                 zero_col_record_batch(Arc::clone(schema), new_indices.len())?
             } else if new_indices.len() == n {
-                compact_sparse_byte_view_record_batch(batch.batch)?
+                if let Some(mut res) = batch.take_exclusive_reservation() {
+                    if let Some(dst) = self.reservation.as_mut() {
+                        dst.absorb(&mut res);
+                    }
+                    compact_sparse_byte_view_record_batch(batch.batch)?
+                } else if batch.is_charged_or_pinned() {
+                    batch.detach_fully()?.batch
+                } else {
+                    compact_sparse_byte_view_record_batch(batch.batch)?
+                }
             } else {
                 let idx_arr = UInt32Array::from(new_indices);
-                compact_sparse_byte_view_record_batch(take::take_record_batch(
-                    &batch.batch,
-                    &idx_arr,
-                )?)?
+                let taken = take::take_record_batch(&batch.batch, &idx_arr)?;
+                if batch.is_charged_or_pinned() {
+                    compact_owned_byte_view_record_batch(taken)?
+                } else {
+                    compact_sparse_byte_view_record_batch(taken)?
+                }
             };
             self.keep_batch(unique_rb);
         }

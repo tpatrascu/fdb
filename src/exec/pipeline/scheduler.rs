@@ -718,11 +718,11 @@ impl StageStepperState {
                 let take = remaining.min(self.input_chunk_rows.max(1));
                 if offset == 0 && take == pending_batch.num_rows() {
                     pending_batch
+                } else if offset + take == pending_batch.num_rows() {
+                    pending_batch.slice_owned(offset, take)
                 } else {
                     let slice = pending_batch.slice(offset, take);
-                    if offset + take < pending_batch.num_rows() {
-                        self.pending_input = Some((pending_batch, offset + take));
-                    }
+                    self.pending_input = Some((pending_batch, offset + take));
                     slice
                 }
             } else {

@@ -3,6 +3,8 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use arrow_array::builder::{BinaryViewBuilder, StringViewBuilder};
 use arrow_array::types::ByteViewType;
@@ -17,8 +19,64 @@ use arrow_select::coalesce::BatchCoalescer;
 use arrow_select::{concat, filter, take};
 
 use crate::error::{Error, Result};
+use crate::exec::DEFAULT_TARGET_BATCH_BYTES;
+use crate::exec::spill::{
+    MemoryPressure, MemoryReservation, exec_batch_memory_bytes, logical_exec_batch_bytes,
+    logical_record_batch_bytes,
+};
 use crate::sql::types::{ColumnMeta, ColumnReader, append_record_batch_rows, coerce_value};
 use crate::types::{DataType, Value};
+
+#[cfg(test)]
+static TEST_STAGE_DETACH_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(crate) fn reset_stage_detach_count() {
+    TEST_STAGE_DETACH_COUNT.store(0, Ordering::SeqCst);
+}
+
+#[cfg(test)]
+pub(crate) fn stage_detach_count() -> usize {
+    TEST_STAGE_DETACH_COUNT.load(Ordering::SeqCst)
+}
+
+/// Memory-accounting ownership state attached to an [`ExecBatch`].
+///
+/// Replaces hidden buffer-level custom allocations for OLAP spill reads and merge outputs so
+/// retaining sinks can absorb an exclusive producer charge with zero copies via
+/// [`ExecBatch::try_stage_into`] / [`ExecBatch::stage_into`].
+#[derive(Debug, Clone)]
+pub(crate) enum BatchOwnership {
+    /// Freshly owned, uncharged buffers (e.g., PAX/Index/Values scan or detached copy).
+    Uncharged,
+    /// Charge is held directly on this `ExecBatch` (covering `batch` + `weights` only, never
+    /// `EncodedKeys`). When unshared and not a sparse slice, a retaining sink absorbs this
+    /// reservation via `Arc::try_unwrap` with zero copies.
+    Charged {
+        reservation: Arc<MemoryReservation>,
+        /// True when produced by slicing, filtering, or projecting over a larger charged batch.
+        derived: bool,
+    },
+    /// Charge is pinned inside Arrow custom allocations (used exclusively by immutable
+    /// `MemSpineRun` snapshot aliases that may outlive `ExecBatch`), plus an `Arc` anchor so
+    /// 0-column or bufferless arrays never drop their reservation early. Retaining sinks must
+    /// detach into owned buffers before charging their own reservation.
+    PinnedExternal(Arc<MemoryReservation>),
+}
+
+/// Outcome of attempting to stage an [`ExecBatch`] into a sink's [`MemoryReservation`].
+#[derive(Debug)]
+pub(crate) enum StageOutcome {
+    /// The batch is now accounted under `dst` (via zero-copy absorb or right-sized detach)
+    /// and its returned `ownership` is [`BatchOwnership::Uncharged`].
+    Staged {
+        batch: ExecBatch,
+        pressure: MemoryPressure,
+    },
+    /// `dst` could not admit the batch within the global hard cap or caller limit.
+    /// Returns the batch intact so the operator can spill existing state and retry.
+    NeedSpill { batch: ExecBatch, needed: usize },
+}
 
 /// Universal columnar batch flowing through vectorized OLAP pipelines and DBSP circuits.
 ///
@@ -30,6 +88,8 @@ pub struct ExecBatch {
     /// `None` => implicit weight +1 for every row (OLAP zero-overhead fast path).
     /// `Some(w)` => signed DBSP Z-set multiplicity per row (`w.len() == batch.num_rows()`).
     pub weights: Option<Int64Array>,
+    /// Memory-accounting ownership of this batch's buffers.
+    pub(crate) ownership: BatchOwnership,
 }
 
 impl ExecBatch {
@@ -39,6 +99,7 @@ impl ExecBatch {
         Self {
             batch,
             weights: None,
+            ownership: BatchOwnership::Uncharged,
         }
     }
 
@@ -50,7 +111,157 @@ impl ExecBatch {
         Ok(Self {
             batch,
             weights: Some(weights),
+            ownership: BatchOwnership::Uncharged,
         })
+    }
+
+    /// Construct from validated parts with explicit memory-accounting ownership.
+    #[inline]
+    pub(crate) fn from_parts(
+        batch: RecordBatch,
+        weights: Option<Int64Array>,
+        ownership: BatchOwnership,
+    ) -> Self {
+        Self {
+            batch,
+            weights,
+            ownership,
+        }
+    }
+
+    /// Construct from optional weights without duplicating validation boilerplate.
+    #[inline]
+    pub(crate) fn from_optional_weights(
+        batch: RecordBatch,
+        weights: Option<Int64Array>,
+    ) -> Result<Self> {
+        match weights {
+            Some(w) => Self::with_weights(batch, w),
+            None => Ok(Self::new(batch)),
+        }
+    }
+
+    /// Attach an exclusively owned [`MemoryReservation`] covering `batch` + `weights`.
+    #[inline]
+    pub(crate) fn attach_reservation(mut self, reservation: MemoryReservation) -> Self {
+        if reservation.reserved() == 0 {
+            self.ownership = BatchOwnership::Uncharged;
+        } else {
+            self.ownership = BatchOwnership::Charged {
+                reservation: Arc::new(reservation),
+                derived: false,
+            };
+        }
+        self
+    }
+
+    /// Attach a shared [`MemoryReservation`] (e.g., when projecting or slicing an upstream batch).
+    #[inline]
+    pub(crate) fn attach_shared_reservation(
+        mut self,
+        reservation: Arc<MemoryReservation>,
+        derived: bool,
+    ) -> Self {
+        if reservation.reserved() == 0 {
+            self.ownership = BatchOwnership::Uncharged;
+        } else {
+            self.ownership = BatchOwnership::Charged {
+                reservation,
+                derived,
+            };
+        }
+        self
+    }
+
+    /// Tag this batch as backed by externally pinned Arrow custom allocations (`MemSpineRun`).
+    #[inline]
+    pub(crate) fn into_pinned_external(mut self, reservation: Arc<MemoryReservation>) -> Self {
+        self.ownership = BatchOwnership::PinnedExternal(reservation);
+        self
+    }
+
+    #[inline]
+    pub(crate) fn ownership(&self) -> &BatchOwnership {
+        &self.ownership
+    }
+
+    #[inline]
+    pub(crate) fn is_charged_or_pinned(&self) -> bool {
+        !matches!(self.ownership, BatchOwnership::Uncharged)
+    }
+
+    /// Unwrap an exclusively owned `Charged` reservation out of `self`, leaving `self`
+    /// [`BatchOwnership::Uncharged`]. Returns `None` if uncharged, shared, or externally pinned.
+    pub(crate) fn take_exclusive_reservation(&mut self) -> Option<MemoryReservation> {
+        let current = std::mem::replace(&mut self.ownership, BatchOwnership::Uncharged);
+        match current {
+            BatchOwnership::Charged {
+                reservation,
+                derived,
+            } => match Arc::try_unwrap(reservation) {
+                Ok(res) => Some(res),
+                Err(shared) => {
+                    self.ownership = BatchOwnership::Charged {
+                        reservation: shared,
+                        derived,
+                    };
+                    None
+                }
+            },
+            other => {
+                self.ownership = other;
+                None
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn into_parts_with_ownership(
+        self,
+    ) -> (RecordBatch, Option<Int64Array>, BatchOwnership) {
+        (self.batch, self.weights, self.ownership)
+    }
+
+    /// Re-derive ownership for a batch derived from `self` (slice/projection/view-sharing filter).
+    #[inline]
+    pub(crate) fn derived_ownership(&self) -> BatchOwnership {
+        match &self.ownership {
+            BatchOwnership::Uncharged => BatchOwnership::Uncharged,
+            BatchOwnership::Charged { reservation, .. } => BatchOwnership::Charged {
+                reservation: Arc::clone(reservation),
+                derived: true,
+            },
+            BatchOwnership::PinnedExternal(reservation) => {
+                BatchOwnership::PinnedExternal(Arc::clone(reservation))
+            }
+        }
+    }
+
+    /// Consume `self` after producing a projected `RecordBatch`, retaining ownership iff
+    /// `weights` are carried over or any output buffer aliases an input buffer.
+    pub(crate) fn into_projected(self, projected: RecordBatch) -> Self {
+        let shares = self.weights.is_some()
+            || (self.is_charged_or_pinned()
+                && record_batch_shares_buffers(&projected, &self.batch));
+        let ownership = if shares {
+            match self.ownership {
+                BatchOwnership::Uncharged => BatchOwnership::Uncharged,
+                BatchOwnership::Charged { reservation, .. } => BatchOwnership::Charged {
+                    reservation,
+                    derived: true,
+                },
+                BatchOwnership::PinnedExternal(reservation) => {
+                    BatchOwnership::PinnedExternal(reservation)
+                }
+            }
+        } else {
+            BatchOwnership::Uncharged
+        };
+        Self {
+            batch: projected,
+            weights: self.weights,
+            ownership,
+        }
     }
 
     fn validate_weights(batch: &RecordBatch, weights: &Int64Array) -> Result<()> {
@@ -89,6 +300,7 @@ impl ExecBatch {
         Self {
             batch: RecordBatch::new_empty(schema),
             weights: None,
+            ownership: BatchOwnership::Uncharged,
         }
     }
 
@@ -135,8 +347,8 @@ impl ExecBatch {
 
     /// Zero-copy slice of rows `[offset .. offset + length)`.
     ///
-    /// Slices can retain the original batch's allocations. Use [`Self::compact_views`] before
-    /// retaining a sparse slice.
+    /// Slices can retain the original batch's allocations. Use [`Self::compact_views`] or
+    /// [`Self::detach_if_oversized`] before retaining a sparse slice.
     ///
     /// # Panics
     ///
@@ -147,9 +359,53 @@ impl ExecBatch {
             offset <= rows && length <= rows - offset,
             "ExecBatch slice range is out of bounds"
         );
+        let ownership = if length == 0 {
+            BatchOwnership::Uncharged
+        } else if offset == 0 && length == rows {
+            self.ownership.clone()
+        } else {
+            self.derived_ownership()
+        };
         Self {
             batch: self.batch.slice(offset, length),
             weights: self.weights.as_ref().map(|w| w.slice(offset, length)),
+            ownership,
+        }
+    }
+
+    /// Consume `self` and return a zero-copy slice of rows `[offset .. offset + length)`,
+    /// preserving exclusive `Arc` ownership without bumping the reservation refcount.
+    pub(crate) fn slice_owned(self, offset: usize, length: usize) -> Self {
+        let rows = self.num_rows();
+        assert!(
+            offset <= rows && length <= rows - offset,
+            "ExecBatch slice range is out of bounds"
+        );
+        if offset == 0 && length == rows {
+            return self;
+        }
+        if length == 0 {
+            let weights = self.weights.map(|_| Int64Array::from(Vec::<i64>::new()));
+            return Self {
+                batch: RecordBatch::new_empty(self.batch.schema()),
+                weights,
+                ownership: BatchOwnership::Uncharged,
+            };
+        }
+        let ownership = match self.ownership {
+            BatchOwnership::Uncharged => BatchOwnership::Uncharged,
+            BatchOwnership::Charged { reservation, .. } => BatchOwnership::Charged {
+                reservation,
+                derived: true,
+            },
+            BatchOwnership::PinnedExternal(reservation) => {
+                BatchOwnership::PinnedExternal(reservation)
+            }
+        };
+        Self {
+            batch: self.batch.slice(offset, length),
+            weights: self.weights.map(|w| w.slice(offset, length)),
+            ownership,
         }
     }
 
@@ -176,7 +432,274 @@ impl ExecBatch {
             .weights
             .as_ref()
             .map(|w| Int64Array::from(w.values()[offset..end].to_vec()));
-        Self { batch, weights }.compact_sparse_views()
+        Self {
+            batch,
+            weights,
+            ownership: BatchOwnership::Uncharged,
+        }
+        .compact_sparse_views()
+    }
+
+    /// Copy all rows into completely independent buffers (including forcing compaction of
+    /// `Utf8View`/`BinaryView` payload buffers so no upstream custom allocation or shared
+    /// data buffer remains referenced).
+    pub(crate) fn detach_fully(&self) -> Result<Self> {
+        let detached = self.detach_rows(0, self.num_rows())?;
+        Ok(Self {
+            batch: compact_owned_byte_view_record_batch(detached.batch)?,
+            weights: detached.weights,
+            ownership: BatchOwnership::Uncharged,
+        })
+    }
+
+    /// Compact sparse byte views and detach oversized fixed-width/boolean/weight slices when
+    /// retained buffer capacity exceeds 2× the logical row bytes (and > 4 KiB).
+    pub(crate) fn detach_if_oversized(self) -> Result<Self> {
+        if self.is_empty() {
+            let weights = self.weights.map(|_| Int64Array::from(Vec::<i64>::new()));
+            return Ok(Self {
+                batch: RecordBatch::new_empty(self.batch.schema()),
+                weights,
+                ownership: BatchOwnership::Uncharged,
+            });
+        }
+        let batch = self.compact_sparse_views()?;
+        let retained = exec_batch_memory_bytes(&batch);
+        let logical = logical_exec_batch_bytes(&batch);
+        if retained > 4096 && retained > logical.saturating_mul(2) {
+            batch.detach_fully()
+        } else {
+            Ok(batch)
+        }
+    }
+
+    /// Transfer or admit `self` into a retaining sink's `MemoryReservation`.
+    ///
+    /// - `Uncharged`: grows `dst` directly with **zero copy** (detaching only if oversized slice).
+    /// - `Charged` (sole owner, same manager, not sparse): unwraps and **absorbs** the producer's
+    ///   reservation into `dst` with **zero copy and zero global churn**.
+    /// - `Charged` (shared / sparse / different manager) or `PinnedExternal`: pre-admits logical
+    ///   bytes before detaching into independent buffers, drops `self` (releasing the producer's
+    ///   charge), and resizes `dst` to the exact detached footprint.
+    ///
+    /// On hard cap or `max_total_bytes` exhaustion, returns [`StageOutcome::NeedSpill`] with the
+    /// batch intact so spill-capable sinks can flush existing state and retry.
+    pub(crate) fn try_stage_into(
+        self,
+        dst: &mut MemoryReservation,
+        max_total_bytes: Option<usize>,
+    ) -> Result<StageOutcome> {
+        if self.is_empty() {
+            let pressure = if dst.should_spill() {
+                MemoryPressure::ShouldSpill
+            } else {
+                MemoryPressure::Ok
+            };
+            let weights = self.weights.map(|_| Int64Array::from(Vec::<i64>::new()));
+            return Ok(StageOutcome::Staged {
+                batch: Self {
+                    batch: RecordBatch::new_empty(self.batch.schema()),
+                    weights,
+                    ownership: BatchOwnership::Uncharged,
+                },
+                pressure,
+            });
+        }
+
+        let (rb, weights, ownership) = self.into_parts_with_ownership();
+        match ownership {
+            BatchOwnership::Uncharged => {
+                let batch = Self::from_parts(rb, weights, BatchOwnership::Uncharged)
+                    .detach_if_oversized()?;
+                let bytes = exec_batch_memory_bytes(&batch);
+                if max_total_bytes.is_some_and(|cap| dst.reserved().saturating_add(bytes) > cap) {
+                    return Ok(StageOutcome::NeedSpill {
+                        batch,
+                        needed: bytes,
+                    });
+                }
+                match dst.try_grow(bytes) {
+                    Ok(pressure) => Ok(StageOutcome::Staged { batch, pressure }),
+                    Err(Error::MemoryLimitExceeded { .. }) => Ok(StageOutcome::NeedSpill {
+                        batch,
+                        needed: bytes,
+                    }),
+                    Err(err) => Err(err),
+                }
+            }
+            BatchOwnership::Charged {
+                reservation,
+                derived,
+            } => {
+                let uncharged_view = Self::from_parts(rb, weights, BatchOwnership::Uncharged);
+                let charged = reservation.reserved();
+                let logical = logical_exec_batch_bytes(&uncharged_view);
+                let same_mgr = Arc::ptr_eq(dst.manager(), reservation.manager());
+                let dense_enough = !derived || charged <= logical.saturating_mul(2).max(4096);
+                let fits_cap =
+                    max_total_bytes.is_none_or(|cap| dst.reserved().saturating_add(charged) <= cap);
+
+                if same_mgr && dense_enough {
+                    if !fits_cap {
+                        let restored = Self::from_parts(
+                            uncharged_view.batch,
+                            uncharged_view.weights,
+                            BatchOwnership::Charged {
+                                reservation,
+                                derived,
+                            },
+                        );
+                        return Ok(StageOutcome::NeedSpill {
+                            batch: restored,
+                            needed: charged,
+                        });
+                    }
+                    match Arc::try_unwrap(reservation) {
+                        Ok(mut res) => {
+                            dst.absorb(&mut res);
+                            let pressure = if dst.should_spill() {
+                                MemoryPressure::ShouldSpill
+                            } else {
+                                MemoryPressure::Ok
+                            };
+                            return Ok(StageOutcome::Staged {
+                                batch: uncharged_view,
+                                pressure,
+                            });
+                        }
+                        Err(shared) => {
+                            let restored = Self::from_parts(
+                                uncharged_view.batch,
+                                uncharged_view.weights,
+                                BatchOwnership::Charged {
+                                    reservation: shared,
+                                    derived,
+                                },
+                            );
+                            return Self::detach_stage_into(
+                                restored,
+                                logical,
+                                dst,
+                                max_total_bytes,
+                            );
+                        }
+                    }
+                }
+                let restored = Self::from_parts(
+                    uncharged_view.batch,
+                    uncharged_view.weights,
+                    BatchOwnership::Charged {
+                        reservation,
+                        derived,
+                    },
+                );
+                Self::detach_stage_into(restored, logical, dst, max_total_bytes)
+            }
+            BatchOwnership::PinnedExternal(reservation) => {
+                let restored =
+                    Self::from_parts(rb, weights, BatchOwnership::PinnedExternal(reservation));
+                let logical = logical_exec_batch_bytes(&restored);
+                Self::detach_stage_into(restored, logical, dst, max_total_bytes)
+            }
+        }
+    }
+
+    /// Pre-admit logical bytes, detach `batch` into independent buffers, release `batch`'s
+    /// upstream reservation, resize to exact detached bytes, and absorb into `dst`.
+    fn detach_stage_into(
+        batch: Self,
+        logical: usize,
+        dst: &mut MemoryReservation,
+        max_total_bytes: Option<usize>,
+    ) -> Result<StageOutcome> {
+        let needed = logical.max(64);
+        if max_total_bytes.is_some_and(|cap| dst.reserved().saturating_add(needed) > cap) {
+            return Ok(StageOutcome::NeedSpill { batch, needed });
+        }
+        let mut copy_res = dst.sibling(dst.label());
+        match copy_res.try_grow(needed) {
+            Ok(_) => {}
+            Err(Error::MemoryLimitExceeded { .. }) => {
+                return Ok(StageOutcome::NeedSpill { batch, needed });
+            }
+            Err(err) => return Err(err),
+        }
+        #[cfg(test)]
+        TEST_STAGE_DETACH_COUNT.fetch_add(1, Ordering::Relaxed);
+        let detached = batch.detach_fully()?;
+        // Release the upstream reservation before resizing `copy_res` for any Arrow alignment
+        // padding so freed upstream headroom is immediately available.
+        drop(batch);
+        let actual = exec_batch_memory_bytes(&detached);
+        if max_total_bytes.is_some_and(|cap| dst.reserved().saturating_add(actual) > cap) {
+            drop(copy_res);
+            return Ok(StageOutcome::NeedSpill {
+                batch: detached,
+                needed: actual,
+            });
+        }
+        match copy_res.resize(actual) {
+            Ok(_) => {
+                dst.absorb(&mut copy_res);
+                let pressure = if dst.should_spill() {
+                    MemoryPressure::ShouldSpill
+                } else {
+                    MemoryPressure::Ok
+                };
+                Ok(StageOutcome::Staged {
+                    batch: detached,
+                    pressure,
+                })
+            }
+            Err(Error::MemoryLimitExceeded { .. }) => {
+                drop(copy_res);
+                Ok(StageOutcome::NeedSpill {
+                    batch: detached,
+                    needed: actual,
+                })
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Undo staging of `self` into `dst` when a sink decides to spill immediately instead of
+    /// retaining it.
+    ///
+    /// - If the incoming batch was already `Charged` or `PinnedExternal` (`was_charged == true`),
+    ///   re-attach the `added` bytes back onto `self` so its upstream charge stays live until the
+    ///   batch is dropped after spilling.
+    /// - If it was `Uncharged` on entry, shrink `added` back off `dst` so previously staged
+    ///   batches remain fully charged while the direct-spill writer retains full headroom.
+    pub(crate) fn unstage_for_spill(
+        self,
+        was_charged: bool,
+        dst: &mut MemoryReservation,
+        prev_reserved: usize,
+        label: &'static str,
+    ) -> Self {
+        let added = dst.reserved().saturating_sub(prev_reserved);
+        if was_charged && added > 0 {
+            let part = dst.try_split_off(added, label);
+            self.attach_reservation(part)
+        } else {
+            dst.shrink(added);
+            self
+        }
+    }
+
+    /// Transfer or admit `self` into `dst`, returning `Error::MemoryLimitExceeded` if it cannot fit.
+    #[cfg(test)]
+    pub(crate) fn stage_into(
+        self,
+        dst: &mut MemoryReservation,
+    ) -> Result<(ExecBatch, MemoryPressure)> {
+        match self.try_stage_into(dst, None)? {
+            StageOutcome::Staged { batch, pressure } => Ok((batch, pressure)),
+            StageOutcome::NeedSpill { needed, .. } => Err(Error::MemoryLimitExceeded {
+                requested: dst.manager().used_bytes().saturating_add(needed),
+                limit: dst.limit_bytes(),
+            }),
+        }
     }
 
     /// Filter rows by a boolean mask (SQL NULLs treated as false), keeping `weights` in lockstep.
@@ -202,6 +725,7 @@ impl ExecBatch {
                     .weights
                     .as_ref()
                     .map(|_| Int64Array::from(Vec::<i64>::new())),
+                ownership: BatchOwnership::Uncharged,
             });
         }
         let batch = if self.num_columns() == 0 {
@@ -221,7 +745,79 @@ impl ExecBatch {
             }
             None => None,
         };
-        Ok(Self { batch, weights })
+        // Arrow `filter_record_batch` allocates new buffers for fixed-width columns and only
+        // retains input data buffers for `Utf8View`/`BinaryView` columns.
+        let ownership = if has_byte_view_columns(&self.batch) {
+            self.derived_ownership()
+        } else {
+            BatchOwnership::Uncharged
+        };
+        Ok(Self {
+            batch,
+            weights,
+            ownership,
+        })
+    }
+
+    /// Consume `self` and filter rows by `mask`, preserving exclusive ownership when all rows pass
+    /// and releasing upstream charges immediately when fixed-width filtering produces fresh buffers.
+    pub(crate) fn into_filtered(self, mask: &BooleanArray) -> Result<Self> {
+        let n = self.num_rows();
+        if mask.len() != n {
+            return Err(Error::InvalidSchema(format!(
+                "filter mask length {} does not match batch row count {n}",
+                mask.len()
+            )));
+        }
+        let kept = mask.true_count();
+        if kept == n && mask.null_count() == 0 {
+            return Ok(self);
+        }
+        if kept == 0 {
+            let weights = self.weights.map(|_| Int64Array::from(Vec::<i64>::new()));
+            return Ok(Self {
+                batch: RecordBatch::new_empty(self.batch.schema()),
+                weights,
+                ownership: BatchOwnership::Uncharged,
+            });
+        }
+        let has_views = has_byte_view_columns(&self.batch);
+        let batch = if self.num_columns() == 0 {
+            zero_col_record_batch(self.schema(), kept)?
+        } else {
+            filter::filter_record_batch(&self.batch, mask)?
+        };
+        let weights = match &self.weights {
+            Some(w) => {
+                let filtered = filter::filter(w, mask)?;
+                let arr = filtered
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .clone();
+                Some(arr)
+            }
+            None => None,
+        };
+        let ownership = if has_views {
+            match self.ownership {
+                BatchOwnership::Uncharged => BatchOwnership::Uncharged,
+                BatchOwnership::Charged { reservation, .. } => BatchOwnership::Charged {
+                    reservation,
+                    derived: true,
+                },
+                BatchOwnership::PinnedExternal(reservation) => {
+                    BatchOwnership::PinnedExternal(reservation)
+                }
+            }
+        } else {
+            BatchOwnership::Uncharged
+        };
+        Ok(Self {
+            batch,
+            weights,
+            ownership,
+        })
     }
 
     /// Gather rows at `indices`, keeping `weights` in lockstep.
@@ -244,6 +840,7 @@ impl ExecBatch {
                     .weights
                     .as_ref()
                     .map(|_| Int64Array::from(Vec::<i64>::new())),
+                ownership: BatchOwnership::Uncharged,
             });
         }
         // Arrow checks all non-null indices against the row count, including zero-column batches.
@@ -256,7 +853,16 @@ impl ExecBatch {
             }
             None => None,
         };
-        Ok(Self { batch, weights })
+        let ownership = if has_byte_view_columns(&self.batch) {
+            self.derived_ownership()
+        } else {
+            BatchOwnership::Uncharged
+        };
+        Ok(Self {
+            batch,
+            weights,
+            ownership,
+        })
     }
 
     /// Negate Z-set weights (`-A`). For unweighted batches (implicit +1), produces `-1` weights.
@@ -277,6 +883,29 @@ impl ExecBatch {
         Ok(Self {
             batch: self.batch.clone(),
             weights: Some(weights),
+            ownership: self.ownership.clone(),
+        })
+    }
+
+    /// Consume `self` and negate Z-set weights, preserving exclusive batch ownership.
+    pub(crate) fn negate_owned(self) -> Result<Self> {
+        let weights = match &self.weights {
+            None => Int64Array::from(vec![-1i64; self.num_rows()]),
+            Some(w) => {
+                let mut negated = Vec::with_capacity(w.len());
+                for &v in w.values().iter() {
+                    let nv = v
+                        .checked_neg()
+                        .ok_or_else(|| Error::SqlExec("Z-set weight negation overflow".into()))?;
+                    negated.push(nv);
+                }
+                Int64Array::from(negated)
+            }
+        };
+        Ok(Self {
+            batch: self.batch,
+            weights: Some(weights),
+            ownership: self.ownership,
         })
     }
 
@@ -330,7 +959,7 @@ impl ExecBatch {
         if nonzero_count == 0 {
             return Ok(None);
         }
-        let filtered = self.filter(&mask)?.compact_sparse_views()?;
+        let filtered = self.into_filtered(&mask)?.compact_sparse_views()?;
         if filtered.is_empty() {
             Ok(None)
         } else {
@@ -344,6 +973,7 @@ impl ExecBatch {
         Ok(Self {
             batch: compacted,
             weights: self.weights.clone(),
+            ownership: self.ownership.clone(),
         })
     }
 
@@ -352,6 +982,7 @@ impl ExecBatch {
         Ok(Self {
             batch: compact_sparse_byte_view_record_batch(self.batch)?,
             weights: self.weights,
+            ownership: self.ownership,
         })
     }
 
@@ -394,7 +1025,18 @@ impl ExecBatch {
         } else {
             None
         };
-        Self { batch, weights }.compact_sparse_views()
+        let detach_views =
+            has_byte_view_columns(&batch) && batches.iter().any(ExecBatch::is_charged_or_pinned);
+        let batch = if detach_views {
+            compact_owned_byte_view_record_batch(batch)?
+        } else {
+            compact_sparse_byte_view_record_batch(batch)?
+        };
+        Ok(Self {
+            batch,
+            weights,
+            ownership: BatchOwnership::Uncharged,
+        })
     }
 
     /// Append all rows of this batch as `Vec<Value>` into `out`.
@@ -403,17 +1045,21 @@ impl ExecBatch {
     }
 }
 
-/// Accumulates small or irregular `ExecBatch`es into chunks of `target_batch_size` rows.
+/// Accumulates small or irregular `ExecBatch`es into chunks bounded by `target_batch_size` rows
+/// and `target_batch_bytes` logical bytes.
 ///
 /// Handles 0-column batches and weighted Z-set batches cleanly alongside normal Arrow batches.
 pub struct ExecBatchCoalescer {
     schema: SchemaRef,
     target_batch_size: usize,
+    target_batch_bytes: usize,
     /// Fast path when unweighted and schema has >= 1 column.
     arrow_coalescer: Option<BatchCoalescer>,
+    arrow_buffered_bytes: usize,
     /// Row buffer used when weighted or 0-column (or once weights appear in the stream).
     pending: VecDeque<ExecBatch>,
     pending_rows: usize,
+    pending_bytes: usize,
     completed: VecDeque<ExecBatch>,
     state: CoalescerState,
 }
@@ -426,15 +1072,27 @@ enum CoalescerState {
 
 impl ExecBatchCoalescer {
     pub fn new(schema: SchemaRef, target_batch_size: usize) -> Self {
+        Self::with_byte_limit(schema, target_batch_size, DEFAULT_TARGET_BATCH_BYTES)
+    }
+
+    pub fn with_byte_limit(
+        schema: SchemaRef,
+        target_batch_size: usize,
+        target_batch_bytes: usize,
+    ) -> Self {
         let target_batch_size = target_batch_size.max(1);
+        let target_batch_bytes = target_batch_bytes.max(1);
         let arrow_coalescer = (!schema.fields().is_empty())
             .then(|| BatchCoalescer::new(Arc::clone(&schema), target_batch_size));
         Self {
             schema,
             target_batch_size,
+            target_batch_bytes,
             arrow_coalescer,
+            arrow_buffered_bytes: 0,
             pending: VecDeque::new(),
             pending_rows: 0,
+            pending_bytes: 0,
             completed: VecDeque::new(),
             state: CoalescerState::Open,
         }
@@ -443,6 +1101,11 @@ impl ExecBatchCoalescer {
     #[inline]
     pub fn target_batch_size(&self) -> usize {
         self.target_batch_size
+    }
+
+    #[inline]
+    pub fn target_batch_bytes(&self) -> usize {
+        self.target_batch_bytes
     }
 
     /// Push a batch into the coalescer. Valid empty batches are ignored.
@@ -475,17 +1138,54 @@ impl ExecBatchCoalescer {
             && let Some(mut ac) = self.arrow_coalescer.take()
         {
             ac.finish_buffered_batch()?;
+            self.arrow_buffered_bytes = 0;
             while let Some(rb) = ac.next_completed_batch() {
                 if rb.num_rows() > 0 {
-                    self.pending_rows += rb.num_rows();
-                    self.pending
-                        .push_back(ExecBatch::new(rb).compact_sparse_views()?);
+                    let eb = ExecBatch::new(rb).compact_sparse_views()?;
+                    self.pending_rows += eb.num_rows();
+                    self.pending_bytes = self
+                        .pending_bytes
+                        .saturating_add(logical_exec_batch_bytes(&eb));
+                    self.pending.push_back(eb);
                 }
             }
         }
 
         if let Some(ac) = &mut self.arrow_coalescer {
-            let batch = batch.batch;
+            let detach_views = batch.is_charged_or_pinned() && has_byte_view_columns(&batch.batch);
+            let batch_bytes = logical_record_batch_bytes(&batch.batch);
+            let batch = if detach_views {
+                compact_owned_byte_view_record_batch(batch.batch)?
+            } else {
+                batch.batch
+            };
+            if ac.get_buffered_rows() > 0
+                && self.arrow_buffered_bytes.saturating_add(batch_bytes) >= self.target_batch_bytes
+            {
+                ac.finish_buffered_batch()?;
+                self.arrow_buffered_bytes = 0;
+                while let Some(rb) = ac.next_completed_batch() {
+                    if rb.num_rows() > 0 {
+                        self.completed
+                            .push_back(ExecBatch::new(rb).compact_sparse_views()?);
+                    }
+                }
+            }
+
+            if batch_bytes >= self.target_batch_bytes && batch.num_rows() > 1 {
+                let avg_row = (batch_bytes / batch.num_rows()).max(1);
+                let chunk_rows =
+                    (self.target_batch_bytes / avg_row).clamp(1, self.target_batch_size);
+                let mut offset = 0usize;
+                while offset < batch.num_rows() {
+                    let len = chunk_rows.min(batch.num_rows() - offset);
+                    let slice = ExecBatch::new(batch.slice(offset, len)).detach_if_oversized()?;
+                    self.completed.push_back(slice);
+                    offset += len;
+                }
+                return Ok(());
+            }
+
             let remaining = self.target_batch_size - ac.get_buffered_rows();
             let tail_rows = batch.num_rows().saturating_sub(remaining) % self.target_batch_size;
             if tail_rows != 0 && has_byte_view_columns(&batch) {
@@ -499,14 +1199,37 @@ impl ExecBatchCoalescer {
             } else {
                 ac.push_batch(batch)?;
             }
+            let mut drained = false;
             while let Some(rb) = ac.next_completed_batch() {
+                drained = true;
                 self.completed
                     .push_back(ExecBatch::new(rb).compact_sparse_views()?);
+            }
+            if ac.get_buffered_rows() == 0 {
+                self.arrow_buffered_bytes = 0;
+            } else if drained {
+                let tail_est = batch_bytes
+                    .saturating_mul(ac.get_buffered_rows())
+                    .div_ceil(tail_rows.max(1));
+                self.arrow_buffered_bytes = tail_est.min(batch_bytes);
+            } else {
+                self.arrow_buffered_bytes = self.arrow_buffered_bytes.saturating_add(batch_bytes);
+            }
+            if ac.get_buffered_rows() > 0 && self.arrow_buffered_bytes >= self.target_batch_bytes {
+                ac.finish_buffered_batch()?;
+                self.arrow_buffered_bytes = 0;
+                while let Some(rb) = ac.next_completed_batch() {
+                    if rb.num_rows() > 0 {
+                        self.completed
+                            .push_back(ExecBatch::new(rb).compact_sparse_views()?);
+                    }
+                }
             }
             return Ok(());
         }
 
         // General path: weighted or 0-column batches.
+        let batch_bytes = logical_exec_batch_bytes(&batch);
         let pending_rows = self
             .pending_rows
             .checked_add(batch.num_rows())
@@ -517,9 +1240,13 @@ impl ExecBatchCoalescer {
             batch
         };
         self.pending_rows = pending_rows;
+        self.pending_bytes = self.pending_bytes.saturating_add(batch_bytes);
         self.pending.push_back(batch);
         while self.pending_rows >= self.target_batch_size {
             self.flush_pending(self.target_batch_size)?;
+        }
+        if self.pending_rows > 0 && self.pending_bytes >= self.target_batch_bytes {
+            self.flush_pending(self.pending_rows)?;
         }
         Ok(())
     }
@@ -557,6 +1284,9 @@ impl ExecBatchCoalescer {
             self.pending.push_front(tail);
         }
         self.pending_rows -= rows;
+        self.pending_bytes = self.pending.iter().fold(0usize, |acc, b| {
+            acc.saturating_add(logical_exec_batch_bytes(b))
+        });
         self.completed.push_back(chunk);
         Ok(())
     }
@@ -619,6 +1349,23 @@ impl ExecBatchCoalescer {
     }
 }
 
+/// Split already-admitted bytes out of `res` onto each batch in `batches` so downstream sinks
+/// (e.g., `SpoolBuffer`) can absorb them via [`ExecBatch::try_stage_into`] with zero
+/// double-counting and zero uncharged release-before-push gaps.
+pub(crate) fn attach_batch_charges(
+    batches: Vec<ExecBatch>,
+    res: &mut MemoryReservation,
+    label: &'static str,
+) -> Vec<ExecBatch> {
+    let mut out = Vec::with_capacity(batches.len());
+    for batch in batches {
+        let bytes = exec_batch_memory_bytes(&batch);
+        let part = res.try_split_off(bytes, label);
+        out.push(batch.attach_reservation(part));
+    }
+    out
+}
+
 /// Construct a 0-column `RecordBatch` with an explicit `row_count`.
 #[inline]
 pub fn zero_col_record_batch(schema: SchemaRef, row_count: usize) -> Result<RecordBatch> {
@@ -628,6 +1375,50 @@ pub fn zero_col_record_batch(schema: SchemaRef, row_count: usize) -> Result<Reco
         Vec::new(),
         &options,
     )?)
+}
+
+/// Returns `true` if any non-empty buffer in `dst` aliases memory within any buffer of `src`.
+pub(crate) fn record_batch_shares_buffers(dst: &RecordBatch, src: &RecordBatch) -> bool {
+    let mut src_ranges: Vec<(usize, usize)> = Vec::new();
+    for col in src.columns() {
+        let data = col.to_data();
+        for buf in data.buffers() {
+            if !buf.is_empty() {
+                let start = buf.as_ptr() as usize;
+                src_ranges.push((start, start.saturating_add(buf.len())));
+            }
+        }
+        if let Some(nulls) = data.nulls()
+            && !nulls.buffer().is_empty()
+        {
+            let buf = nulls.buffer();
+            let start = buf.as_ptr() as usize;
+            src_ranges.push((start, start.saturating_add(buf.len())));
+        }
+    }
+    if src_ranges.is_empty() {
+        return false;
+    }
+    let overlaps = |buf: &Buffer| {
+        if buf.is_empty() {
+            return false;
+        }
+        let start = buf.as_ptr() as usize;
+        let end = start.saturating_add(buf.len());
+        src_ranges.iter().any(|&(s, e)| start < e && s < end)
+    };
+    for col in dst.columns() {
+        let data = col.to_data();
+        if data.buffers().iter().any(overlaps) {
+            return true;
+        }
+        if let Some(nulls) = data.nulls()
+            && overlaps(nulls.buffer())
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Compact `Utf8View`/`BinaryView` columns of a `RecordBatch` via `.gc()`.
@@ -1295,10 +2086,11 @@ mod tests {
                 Err(Error::InvalidSchema(_))
             ));
         }
-        let malformed = ExecBatch {
-            batch: batch.batch.clone(),
-            weights: Some(Int64Array::from(vec![None])),
-        };
+        let malformed = ExecBatch::from_parts(
+            batch.batch.clone(),
+            Some(Int64Array::from(vec![None])),
+            BatchOwnership::Uncharged,
+        );
         assert!(matches!(
             ExecBatch::concat(&schema, &[malformed]),
             Err(Error::InvalidSchema(_))
@@ -1328,10 +2120,11 @@ mod tests {
                 c.push(ExecBatch::empty(Arc::clone(&other_schema))),
                 Err(Error::InvalidSchema(_))
             ));
-            let malformed = ExecBatch {
-                batch: batch.batch.clone(),
-                weights: Some(Int64Array::from(vec![1, 1])),
-            };
+            let malformed = ExecBatch::from_parts(
+                batch.batch.clone(),
+                Some(Int64Array::from(vec![1, 1])),
+                BatchOwnership::Uncharged,
+            );
             assert!(matches!(c.push(malformed), Err(Error::InvalidSchema(_))));
             assert!(c.next_completed().is_none());
             let out = c.finish_and_drain().unwrap();
@@ -1620,5 +2413,107 @@ mod tests {
         assert_eq!(n.len(), 3);
         assert_eq!(n.null_count(), 3);
         assert_eq!(n.data_type(), &ArrowDataType::Utf8View);
+    }
+
+    #[test]
+    fn stage_into_absorbs_sole_owner_charged_batch_zero_copy_and_detaches_shared_or_pinned() {
+        let mgr = Arc::new(crate::exec::spill::MemoryManager::new(
+            4 * 1024 * 1024,
+            0.75,
+        ));
+        let raw = view_batch(b'z');
+        let orig_bytes = exec_batch_memory_bytes(&raw);
+        let orig_ptr = view_columns(&raw).0.data_buffers()[0].as_ptr();
+
+        // 1. Sole-owner `Charged` batch transfers directly into `sink_res` with zero copy and
+        //    zero peak double-counting.
+        let mut producer = mgr.reserve("producer", None);
+        producer.try_grow(orig_bytes).unwrap();
+        let charged = raw.attach_reservation(producer);
+        let mut sink_res = mgr.reserve("sink", None);
+        let (staged, pressure) = charged.stage_into(&mut sink_res).unwrap();
+        assert_eq!(pressure, MemoryPressure::Ok);
+        assert_eq!(view_columns(&staged).0.data_buffers()[0].as_ptr(), orig_ptr);
+        assert_eq!(sink_res.reserved(), orig_bytes);
+        assert_eq!(mgr.used_bytes(), orig_bytes);
+        assert_eq!(mgr.peak_bytes(), orig_bytes);
+        drop(staged);
+        drop(sink_res);
+        assert_eq!(mgr.used_bytes(), 0);
+
+        // 2. Shared `Charged` batch (Arc refcount > 1) detaches cleanly without double-counting.
+        reset_stage_detach_count();
+        let raw2 = view_batch(b'q');
+        let b2 = exec_batch_memory_bytes(&raw2);
+        let p2 = view_columns(&raw2).0.data_buffers()[0].as_ptr();
+        let mut prod2 = mgr.reserve("producer_shared", None);
+        prod2.try_grow(b2).unwrap();
+        let shared_a = raw2.attach_reservation(prod2);
+        let shared_b = shared_a.clone();
+        let detaches_before = stage_detach_count();
+        let mut sink2 = mgr.reserve("sink2", None);
+        let (detached, _) = shared_b.stage_into(&mut sink2).unwrap();
+        assert!(stage_detach_count() > detaches_before);
+        assert_ne!(view_columns(&detached).0.data_buffers()[0].as_ptr(), p2);
+        drop(shared_a);
+        assert_eq!(mgr.used_bytes(), sink2.reserved());
+        drop(detached);
+        drop(sink2);
+        assert_eq!(mgr.used_bytes(), 0);
+
+        // 3. `PinnedExternal` batch always detaches cleanly and drops upstream ref.
+        let raw3 = view_batch(b'p');
+        let b3 = exec_batch_memory_bytes(&raw3);
+        let p3 = view_columns(&raw3).0.data_buffers()[0].as_ptr();
+        let mut prod3 = mgr.reserve("pinned", None);
+        prod3.try_grow(b3).unwrap();
+        let pinned = raw3.into_pinned_external(Arc::new(prod3));
+        let mut sink3 = mgr.reserve("sink3", None);
+        let (detached3, _) = pinned.stage_into(&mut sink3).unwrap();
+        assert_ne!(view_columns(&detached3).0.data_buffers()[0].as_ptr(), p3);
+        assert_eq!(mgr.used_bytes(), sink3.reserved());
+        drop(detached3);
+        drop(sink3);
+        assert_eq!(mgr.used_bytes(), 0);
+    }
+
+    #[test]
+    fn zero_col_charged_batch_preserves_reservation_until_drop() {
+        let mgr = Arc::new(crate::exec::spill::MemoryManager::new(1024 * 1024, 0.75));
+        let schema = Arc::new(Schema::empty());
+        let rb = zero_col_record_batch(Arc::clone(&schema), 128).unwrap();
+        let eb = ExecBatch::new(rb);
+        let mut res = mgr.reserve("zero_col", None);
+        res.try_grow(4096).unwrap();
+        let charged = eb.attach_reservation(res);
+        assert_eq!(mgr.used_bytes(), 4096);
+
+        let mut sink_res = mgr.reserve("sink", None);
+        let (staged, _) = charged.stage_into(&mut sink_res).unwrap();
+        assert_eq!(staged.num_rows(), 128);
+        assert_eq!(sink_res.reserved(), 4096);
+        assert_eq!(mgr.used_bytes(), 4096);
+        drop(staged);
+        drop(sink_res);
+        assert_eq!(mgr.used_bytes(), 0);
+    }
+
+    #[test]
+    fn coalescer_with_byte_limit_splits_wide_batches() {
+        let batch = view_batch(b'w');
+        let mut coalescer = ExecBatchCoalescer::with_byte_limit(batch.schema(), 1024, 32 * 1024);
+        coalescer.push(batch.clone()).unwrap();
+        let mut chunks = Vec::new();
+        while let Some(c) = coalescer.next_completed() {
+            chunks.push(c);
+        }
+        chunks.extend(coalescer.finish_and_drain().unwrap());
+        assert!(
+            chunks.len() > 4,
+            "byte-limited coalescer must split wide batches well below 1024-row cap, got {} chunks",
+            chunks.len()
+        );
+        let total_rows: usize = chunks.iter().map(ExecBatch::num_rows).sum();
+        assert_eq!(total_rows, batch.num_rows());
     }
 }

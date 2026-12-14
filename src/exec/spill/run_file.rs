@@ -1202,7 +1202,7 @@ impl RunFileWriter {
         })
     }
 
-    fn with_workspace<T>(
+    pub(crate) fn with_workspace<T>(
         &mut self,
         workspace: &mut MemoryReservation,
         write: impl FnOnce(&mut Self) -> Result<T>,
@@ -1884,16 +1884,14 @@ pub(crate) struct DecodedRunBlock {
     pub reservation: MemoryReservation,
 }
 
-/// Keep the charge with Arrow buffers through projection, slices, and batch clones.
+/// Attach an exclusive [`MemoryReservation`] directly to `batch` (zero `unsafe`, zero buffer
+/// wrapping overhead, works for 0-column and bufferless batches).
+#[cfg(test)]
 pub(crate) fn retain_batch_reservation(
     batch: ExecBatch,
-    mut reservation: MemoryReservation,
+    reservation: MemoryReservation,
 ) -> Result<ExecBatch> {
-    reservation.try_grow(batch_reservation_overhead(
-        batch.num_columns(),
-        batch.weights.is_some(),
-    ))?;
-    retain_shared_batch_reservation(batch, Arc::new(reservation))
+    Ok(batch.attach_reservation(reservation))
 }
 
 pub(crate) fn batch_reservation_overhead(columns: usize, has_weights: bool) -> usize {
@@ -1902,6 +1900,12 @@ pub(crate) fn batch_reservation_overhead(columns: usize, has_weights: bool) -> u
         .saturating_mul(512)
 }
 
+/// Pin `reservation` inside every Arrow buffer of `batch` AND tag `batch` as
+/// [`crate::exec::batch::BatchOwnership::PinnedExternal`].
+///
+/// Reserved exclusively for immutable `MemSpineRun` snapshot aliases whose buffers may outlive
+/// `ExecBatch`. Anchoring `reservation` on `ExecBatch` as well ensures 0-column / bufferless
+/// batches never drop their charge silently.
 pub(crate) fn retain_shared_batch_reservation(
     batch: ExecBatch,
     reservation: Arc<MemoryReservation>,
@@ -1955,10 +1959,11 @@ pub(crate) fn retain_shared_batch_reservation(
     } else {
         RecordBatch::try_new(batch.schema(), columns)?
     };
-    match weights {
-        Some(weights) => ExecBatch::with_weights(record, weights),
-        None => Ok(ExecBatch::new(record)),
-    }
+    let wrapped = match weights {
+        Some(weights) => ExecBatch::with_weights(record, weights)?,
+        None => ExecBatch::new(record),
+    };
+    Ok(wrapped.into_pinned_external(reservation))
 }
 
 impl RunFileReader {
@@ -2482,7 +2487,7 @@ impl RunFileReader {
         } = self.read_block_reserved(block_idx, reservation)?;
         drop(keys);
         reservation.resize(exec_batch_memory_bytes(&batch))?;
-        retain_batch_reservation(batch, reservation)
+        Ok(batch.attach_reservation(reservation))
     }
 
     /// Read and CRC-verify block `block_idx` via lock-free positional `pread`.

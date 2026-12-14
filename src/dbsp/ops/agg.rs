@@ -27,8 +27,9 @@ use crate::error::{Error, Result};
 use crate::exec::batch::{ExecBatch, extract_value_at, rows_to_record_batch};
 use crate::exec::pipeline::agg::{CANONICAL_NAN_BITS, RetractableFloatSum, VecAggSpec};
 use crate::exec::spill::{
-    BloomKeyExtractor, ColumnarSpine, PreparedSpineUpdate, RetiredSpineResources, SortKeyDir,
-    SpineBacking, SpineKeySpec, SpineSnapshot, SpineStats,
+    BloomKeyExtractor, ColumnarSpine, MemoryPressure, MemoryReservation, PreparedSpineUpdate,
+    ReservationKind, RetiredSpineResources, SortKeyDir, SpineBacking, SpineKeySpec, SpineSnapshot,
+    SpineStats,
 };
 use crate::exec::vec_expr::{ColumnarValue, VecExpr};
 use crate::index::key::{encode_row_key_columns, encode_value_ordered};
@@ -1145,7 +1146,7 @@ impl SpineGroupByOp {
 
         // 2. Sort incoming `delta` by `encoded_group_key || full_row` in a bounded ephemeral spine
         //    so we stream one group at a time in O(1) RAM regardless of group cardinality.
-        let temp_sort_spine = ColumnarSpine::new(
+        let mut temp_sort_spine = ColumnarSpine::new(
             Arc::clone(&self.input_schema),
             SpineKeySpec::External {
                 sort_dirs: vec![SortKeyDir::asc()],
@@ -1160,6 +1161,7 @@ impl SpineGroupByOp {
             factory.target_batch_size,
             None,
         );
+        temp_sort_spine.set_enable_bloom(false);
         let group_by = &self.group_by;
         let group_types = &self.group_types;
         let (_, grouped_delta_snap) = temp_sort_spine.stage_snapshot_with_keys(delta, |eb| {
@@ -1194,6 +1196,54 @@ impl SpineGroupByOp {
         let mut out_rows_buf: Vec<Vec<Value>> = Vec::new();
         let mut out_w_buf: Vec<i64> = Vec::new();
         let flush_chunk = factory.target_batch_size.max(1);
+        let flush_bytes_cap = (factory.memory.limit_bytes() / 16)
+            .clamp(16 * 1024, 128 * 1024)
+            .min((factory.memory.limit_bytes() / 4).max(1));
+        let mut state_buf_res =
+            factory
+                .memory
+                .reserve_with_kind("dbsp_agg_state_buf", ReservationKind::Spine, None);
+        let mut out_buf_res =
+            factory
+                .memory
+                .reserve_with_kind("dbsp_agg_out_buf", ReservationKind::Spine, None);
+
+        let flush_state_buf = |state_col0: &mut Vec<Vec<u8>>,
+                               state_col1: &mut Vec<Vec<u8>>,
+                               state_ws: &mut Vec<i64>,
+                               state_res: &mut MemoryReservation,
+                               state_cons: &mut DeltaConsolidator|
+         -> Result<()> {
+            if state_ws.is_empty() {
+                state_res.release_all();
+                return Ok(());
+            }
+            let eb = build_two_binary_batch(&state_schema, state_col0, state_col1, state_ws)?;
+            state_col0.clear();
+            state_col1.clear();
+            state_ws.clear();
+            let res = state_cons.push_batch(&eb);
+            drop(eb);
+            state_res.release_all();
+            res
+        };
+        let flush_out_buf = |out_rows: &mut Vec<Vec<Value>>,
+                             out_ws: &mut Vec<i64>,
+                             out_res: &mut MemoryReservation,
+                             out_cons: &mut DeltaConsolidator|
+         -> Result<()> {
+            if out_ws.is_empty() {
+                out_res.release_all();
+                return Ok(());
+            }
+            let rb = rows_to_record_batch(&self.output_schema, out_rows)?;
+            out_rows.clear();
+            let eb = ExecBatch::with_weights(rb, Int64Array::from(std::mem::take(out_ws)))?;
+            let res = out_cons.push_batch(&eb);
+            drop(eb);
+            out_res.release_all();
+            res
+        };
 
         struct ActiveGroup {
             raw_key: Vec<u8>,
@@ -1203,12 +1253,15 @@ impl SpineGroupByOp {
             new_state: GroupState,
         }
 
+        #[allow(clippy::too_many_arguments)]
         let finalize_group = |active: ActiveGroup,
                               state_col0: &mut Vec<Vec<u8>>,
                               state_col1: &mut Vec<Vec<u8>>,
                               state_ws: &mut Vec<i64>,
+                              state_res: &mut MemoryReservation,
                               out_rows: &mut Vec<Vec<Value>>,
                               out_ws: &mut Vec<i64>,
+                              out_res: &mut MemoryReservation,
                               state_cons: &mut DeltaConsolidator,
                               out_cons: &mut DeltaConsolidator|
          -> Result<()> {
@@ -1296,6 +1349,34 @@ impl SpineGroupByOp {
                 Some(new_state.encode())
             };
             if active.old_blob != new_blob_opt {
+                let mut added_bytes = 0usize;
+                if let Some(ref old_blob) = active.old_blob {
+                    added_bytes = added_bytes
+                        .saturating_add(active.raw_key.len())
+                        .saturating_add(old_blob.len())
+                        .saturating_add(size_of::<i64>() + 2 * size_of::<Vec<u8>>());
+                }
+                if let Some(ref new_blob) = new_blob_opt {
+                    added_bytes = added_bytes
+                        .saturating_add(active.raw_key.len())
+                        .saturating_add(new_blob.len())
+                        .saturating_add(size_of::<i64>() + 2 * size_of::<Vec<u8>>());
+                }
+                if !state_ws.is_empty()
+                    && state_res.reserved().saturating_add(added_bytes) > flush_bytes_cap
+                {
+                    flush_state_buf(state_col0, state_col1, state_ws, state_res, state_cons)?;
+                }
+                let pressure = match state_res.try_grow(added_bytes) {
+                    Ok(p) => p,
+                    Err(Error::MemoryLimitExceeded { .. }) if !state_ws.is_empty() => {
+                        flush_state_buf(state_col0, state_col1, state_ws, state_res, state_cons)?;
+                        let _ = state_res.try_grow(added_bytes);
+                        MemoryPressure::ShouldSpill
+                    }
+                    Err(Error::MemoryLimitExceeded { .. }) => MemoryPressure::ShouldSpill,
+                    Err(e) => return Err(e),
+                };
                 if let Some(old_blob) = active.old_blob {
                     state_col0.push(active.raw_key.clone());
                     state_col1.push(old_blob);
@@ -1306,13 +1387,11 @@ impl SpineGroupByOp {
                     state_col1.push(new_blob);
                     state_ws.push(1);
                 }
-                if state_ws.len() >= flush_chunk {
-                    let eb =
-                        build_two_binary_batch(&state_schema, state_col0, state_col1, state_ws)?;
-                    state_cons.push_batch(&eb)?;
-                    state_col0.clear();
-                    state_col1.clear();
-                    state_ws.clear();
+                if state_ws.len() >= flush_chunk
+                    || state_res.reserved() >= flush_bytes_cap
+                    || pressure == MemoryPressure::ShouldSpill
+                {
+                    flush_state_buf(state_col0, state_col1, state_ws, state_res, state_cons)?;
                 }
             }
 
@@ -1329,6 +1408,43 @@ impl SpineGroupByOp {
                 _ => false,
             };
             if !rows_identical {
+                let row_heap_bytes = |row: &[Value]| -> usize {
+                    row.iter()
+                        .map(|v| {
+                            let heap = match v {
+                                Value::VarChar(s) => s.len(),
+                                Value::VarBytes(b) => b.len(),
+                                _ => 0,
+                            };
+                            size_of::<Value>().saturating_add(heap)
+                        })
+                        .fold(
+                            size_of::<Vec<Value>>() + size_of::<i64>(),
+                            usize::saturating_add,
+                        )
+                };
+                let mut added_bytes = 0usize;
+                if let Some(ref r) = old_row {
+                    added_bytes = added_bytes.saturating_add(row_heap_bytes(r));
+                }
+                if let Some(ref r) = new_row {
+                    added_bytes = added_bytes.saturating_add(row_heap_bytes(r));
+                }
+                if !out_ws.is_empty()
+                    && out_res.reserved().saturating_add(added_bytes) > flush_bytes_cap
+                {
+                    flush_out_buf(out_rows, out_ws, out_res, out_cons)?;
+                }
+                let pressure = match out_res.try_grow(added_bytes) {
+                    Ok(p) => p,
+                    Err(Error::MemoryLimitExceeded { .. }) if !out_ws.is_empty() => {
+                        flush_out_buf(out_rows, out_ws, out_res, out_cons)?;
+                        let _ = out_res.try_grow(added_bytes);
+                        MemoryPressure::ShouldSpill
+                    }
+                    Err(Error::MemoryLimitExceeded { .. }) => MemoryPressure::ShouldSpill,
+                    Err(e) => return Err(e),
+                };
                 if let Some(r) = old_row {
                     out_rows.push(r);
                     out_ws.push(-1);
@@ -1337,11 +1453,11 @@ impl SpineGroupByOp {
                     out_rows.push(r);
                     out_ws.push(1);
                 }
-                if out_ws.len() >= flush_chunk {
-                    let rb = rows_to_record_batch(&self.output_schema, out_rows)?;
-                    let eb = ExecBatch::with_weights(rb, Int64Array::from(std::mem::take(out_ws)))?;
-                    out_cons.push_batch(&eb)?;
-                    out_rows.clear();
+                if out_ws.len() >= flush_chunk
+                    || out_res.reserved() >= flush_bytes_cap
+                    || pressure == MemoryPressure::ShouldSpill
+                {
+                    flush_out_buf(out_rows, out_ws, out_res, out_cons)?;
                 }
             }
             Ok(())
@@ -1386,8 +1502,10 @@ impl SpineGroupByOp {
                             &mut state_col0_buf,
                             &mut state_col1_buf,
                             &mut state_w_buf,
+                            &mut state_buf_res,
                             &mut out_rows_buf,
                             &mut out_w_buf,
+                            &mut out_buf_res,
                             &mut state_delta_consolidator,
                             &mut out_delta_consolidator,
                         )?;
@@ -1432,27 +1550,30 @@ impl SpineGroupByOp {
                 &mut state_col0_buf,
                 &mut state_col1_buf,
                 &mut state_w_buf,
+                &mut state_buf_res,
                 &mut out_rows_buf,
                 &mut out_w_buf,
+                &mut out_buf_res,
                 &mut state_delta_consolidator,
                 &mut out_delta_consolidator,
             )?;
         }
 
-        if !state_w_buf.is_empty() {
-            let eb = build_two_binary_batch(
-                &state_schema,
-                &state_col0_buf,
-                &state_col1_buf,
-                &state_w_buf,
-            )?;
-            state_delta_consolidator.push_batch(&eb)?;
-        }
-        if !out_w_buf.is_empty() {
-            let rb = rows_to_record_batch(&self.output_schema, &out_rows_buf)?;
-            let eb = ExecBatch::with_weights(rb, Int64Array::from(out_w_buf))?;
-            out_delta_consolidator.push_batch(&eb)?;
-        }
+        flush_state_buf(
+            &mut state_col0_buf,
+            &mut state_col1_buf,
+            &mut state_w_buf,
+            &mut state_buf_res,
+            &mut state_delta_consolidator,
+        )?;
+        flush_out_buf(
+            &mut out_rows_buf,
+            &mut out_w_buf,
+            &mut out_buf_res,
+            &mut out_delta_consolidator,
+        )?;
+        drop(state_buf_res);
+        drop(out_buf_res);
 
         let state_delta_snap = state_delta_consolidator.finish()?;
         let state_update = self

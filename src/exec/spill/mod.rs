@@ -18,9 +18,10 @@ pub mod spine;
 pub use hash_part::{PartitionHasher, RadixPartitionWriter};
 pub use manager::{SpillFile, SpillManager, sweep_orphan_spill_files};
 pub use memory::{
-    MemoryManager, MemoryPressure, MemoryReservation, QueryMemoryAccount, exec_batch_memory_bytes,
-    record_batch_memory_bytes,
+    MemoryManager, MemoryPressure, MemoryReservation, OwnedEncodedKeys, QueryMemoryAccount,
+    ReservationKind, exec_batch_memory_bytes, record_batch_memory_bytes,
 };
+pub(crate) use memory::{logical_exec_batch_bytes, logical_record_batch_bytes};
 pub use merge::{MergeCursor, MergeMode, MergeRunSource, reduce_sorted_runs};
 pub use run_file::{
     BlockIndexEntry, BlockedBloomFilter, BloomKeyExtractor, JOIN_NULL_SENTINEL, RUN_FLAG_HAS_BLOOM,

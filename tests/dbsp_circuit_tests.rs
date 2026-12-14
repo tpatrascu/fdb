@@ -1553,3 +1553,146 @@ fn explain_dbsp_and_view_not_incremental_matrix() {
         );
     }
 }
+
+#[test]
+fn f006_memory_admission_wide_expander_linear_fallback_view_cdc_ring_and_async_burst() {
+    let dir = TestDir::new("f006_admission");
+    let mem_limit = 768 * 1024; // Tight 768 KiB cap (< 936 KiB 4-way UNION ALL commit)
+    let cfg = DbConfig {
+        page_size: 16_384,
+        buffer_pool_pages: 64,
+        sync_on_commit: false,
+        exec: ExecutionConfig {
+            memory_limit_bytes: mem_limit,
+            spill_trigger_ratio: 0.70,
+            spine_mem_budget_bytes: 16 * 1024,
+            target_batch_size: 128,
+            target_batch_bytes: 32 * 1024,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let db = Arc::new(Database::open(dir.path(), cfg).unwrap());
+    let mut s = SqlSession::new(Arc::clone(&db));
+
+    s.execute_batch(
+        "CREATE TABLE wide_src (id INT, k INT, payload VARCHAR);
+         CREATE TABLE dim (k INT, tag VARCHAR);
+         INSERT INTO dim VALUES (0, 'd0'), (1, 'd1'), (2, 'd2'), (3, 'd3');",
+    )
+    .unwrap();
+
+    // 1. Linear UNION ALL view (exercises admitted LinearCircuitEval + clean Tier-2 fallback on
+    //    oversized wide deltas, AND high-multiplicity wide PositiveWeightExpander on SELECT!).
+    let union_sql = "SELECT id, k, payload FROM wide_src UNION ALL SELECT id, k, payload FROM wide_src \
+         UNION ALL SELECT id, k, payload FROM wide_src UNION ALL SELECT id, k, payload FROM wide_src";
+    s.execute(&format!("CREATE MATERIALIZED VIEW mv_union AS {union_sql}"))
+        .unwrap();
+
+    // 2. Stateful GroupBy, Join, Window, and ASYNC views under the same tight 512 KiB cap.
+    let gb_sql = "SELECT k, COUNT(*) AS cnt, MAX(id) AS hi FROM wide_src GROUP BY k";
+    let join_sql = "SELECT w.id, w.k, d.tag, w.payload FROM wide_src w JOIN dim d ON w.k = d.k";
+    let win_sql = "SELECT id, k, payload, ROW_NUMBER() OVER (PARTITION BY k ORDER BY id) AS rn \
+                   FROM wide_src";
+    s.execute(&format!("CREATE MATERIALIZED VIEW mv_gb AS {gb_sql}"))
+        .unwrap();
+    s.execute(&format!("CREATE MATERIALIZED VIEW mv_join AS {join_sql}"))
+        .unwrap();
+    s.execute(&format!("CREATE MATERIALIZED VIEW mv_win AS {win_sql}"))
+        .unwrap();
+    s.execute(&format!(
+        "CREATE MATERIALIZED VIEW mv_async REFRESH ASYNC AS {gb_sql}"
+    ))
+    .unwrap();
+
+    // 3. ViewCdcHub subscriber ring admission (`ReservationKind::ViewCdc`):
+    //    - Opening a reader reserves ring bytes under `view_cdc_used_bytes()`.
+    //    - Requesting a ring that exceeds `memory_limit_bytes` fails with `MemoryLimitExceeded`
+    //      without leaking `view_cdc_used_bytes()`.
+    assert_eq!(db.memory_manager().view_cdc_used_bytes(), 0);
+    {
+        let _r = db.open_view_cdc_reader("mv_union").unwrap();
+        assert!(
+            db.memory_manager().view_cdc_used_bytes() > 0,
+            "subscriber ring must be tracked under view_cdc_used_bytes()"
+        );
+    }
+    assert_eq!(
+        db.memory_manager().view_cdc_used_bytes(),
+        0,
+        "dropping subscriber must release ring reservation"
+    );
+    let mv_union = db.get_view("mv_union").unwrap();
+    mv_union.set_cdc_buffer_limits(100_000, 64 * 1024 * 1024);
+    assert!(
+        matches!(
+            db.open_view_cdc_reader("mv_union"),
+            Err(Error::MemoryLimitExceeded { .. })
+        ),
+        "oversized subscriber ring must be rejected by MemoryManager"
+    );
+    assert_eq!(db.memory_manager().view_cdc_used_bytes(), 0);
+    mv_union.set_cdc_buffer_limits(64, 1024 * 1024);
+
+    // 4. Commit a burst of wide rows (each ~520 bytes; one large commit of 450 rows = ~234 KiB raw,
+    //    > 936 KiB after 4-way UNION ALL > 768 KiB cap so LinearCircuitEval falls back cleanly).
+    let tid = db.table_id("wide_src").unwrap();
+    let pad = "Z".repeat(512);
+    {
+        let mut txn = db.begin_txn();
+        for i in 0..450i32 {
+            txn.insert(
+                tid,
+                vec![
+                    Value::Int32(i),
+                    Value::Int32(i % 4),
+                    Value::VarChar(format!("big_{i:03}_{pad}")),
+                ],
+            )
+            .unwrap();
+        }
+        txn.commit().unwrap();
+    }
+    // Rapid burst of 15 smaller wide commits to exercise async burst coalescing under tight cap.
+    let mut last_ts = 0u64;
+    for batch in 0..15i32 {
+        let mut txn = db.begin_txn();
+        for j in 0..12i32 {
+            let idx = 500 + batch * 12 + j;
+            txn.insert(
+                tid,
+                vec![
+                    Value::Int32(idx),
+                    Value::Int32(idx % 4),
+                    Value::VarChar(format!("burst_{idx:03}_{pad}")),
+                ],
+            )
+            .unwrap();
+        }
+        last_ts = txn.commit().unwrap();
+    }
+
+    // Async view must catch up cleanly without OOM under the tight 768 KiB cap.
+    assert!(
+        db.wait_for_view_commit_ts("mv_async", last_ts, Some(Duration::from_secs(30)))
+            .unwrap()
+    );
+    assert_eq!(db.memory_manager().view_cdc_used_bytes(), 0);
+
+    // 5. Querying `mv_union` exercises `PositiveWeightExpander` expanding 4x multiplicity over
+    //    wide rows (~1.3 MiB expanded) under the 768 KiB cap (`peak_memory_bytes <= mem_limit`).
+    let union_rows = query_rows(s.execute("SELECT id, k, payload FROM mv_union").unwrap());
+    assert_eq!(union_rows.len(), (450 + 15 * 12) * 4);
+    assert!(
+        s.last_exec_stats().peak_memory_bytes <= mem_limit as u64,
+        "wide expander query peak {} exceeded {mem_limit}",
+        s.last_exec_stats().peak_memory_bytes
+    );
+
+    // Exact equivalence across all views!
+    assert_view_matches_sql(&mut s, "mv_gb", gb_sql);
+    assert_view_matches_sql(&mut s, "mv_join", join_sql);
+    assert_view_matches_sql(&mut s, "mv_win", win_sql);
+    assert_view_matches_sql(&mut s, "mv_async", gb_sql);
+    assert_eq!(db.memory_manager().olap_used_bytes(), 0);
+}
