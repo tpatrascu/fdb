@@ -177,6 +177,12 @@ pub struct Database {
     /// Stage 3 sequencer: publishes `TxnStatus::Committed` and applies DBSP views in strict `commit_ts` order.
     commit_publish_state: Mutex<CommitPublishState>,
     commit_publish_cv: Condvar,
+    /// Highest `commit_ts` whose Stage 3 publication (MVCC, CDC and every synchronous view swap)
+    /// has completed. Updated under `commit_publish_state` (lock order: `commit_publish_state`
+    /// then `published_frontier`) and read by view barriers without the sequencer lock, so a
+    /// barrier never waits behind an in-progress Stage 3.
+    published_frontier: Mutex<u64>,
+    published_frontier_cv: Condvar,
     /// Serializes exact view overflow validation when optimistic bounds are insufficient.
     view_fallback_lock: Mutex<()>,
     views: ViewRegistry,
@@ -211,6 +217,10 @@ pub struct Database {
     test_vacuum_prune_hook: Mutex<Option<VacuumPruneHook>>,
     #[cfg(test)]
     test_apply_views_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// One-shot test hook handed to the next async materialized view created, which its worker
+    /// runs once before its first CDC read (see `MaterializedView::set_test_async_start_hook`).
+    #[cfg(test)]
+    test_async_worker_start_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// One-shot test hook fired in Stage 3 right before `cdc.append_committed`.
     ///
     /// * `Ok(false)` skips the CDC append without degrading the log (simulating a crash between
@@ -225,6 +235,16 @@ pub struct Database {
     /// unpublished, which is what slot creation has to drain (F-004).
     #[cfg(test)]
     test_before_publish_hook: Mutex<Option<BeforePublishHook>>,
+    /// One-shot test hook fired on the committing thread after its views are prepared (Tier-1
+    /// reservations admitted / Tier-2 steps prepared) and before Stage 1 or WAL sync starts.
+    #[cfg(test)]
+    test_after_view_prepare_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Allocations observed on committing threads inside Stage-3 `apply_views` (F-005), and
+    /// the number of such applies.
+    #[cfg(test)]
+    test_stage3_view_allocs: std::sync::atomic::AtomicU64,
+    #[cfg(test)]
+    test_stage3_view_applies: std::sync::atomic::AtomicU64,
     _directory_lock: File,
 }
 
@@ -232,6 +252,7 @@ impl Drop for Database {
     fn drop(&mut self) {
         self.cdc.close();
         self.views.stop_all_async_workers(&self.cdc);
+        self.wake_view_barriers();
     }
 }
 
@@ -505,6 +526,8 @@ impl Database {
             commit_assign_lock: Mutex::new(()),
             commit_publish_state: Mutex::new(CommitPublishState { next_publish_ts }),
             commit_publish_cv: Condvar::new(),
+            published_frontier: Mutex::new(next_publish_ts.saturating_sub(1)),
+            published_frontier_cv: Condvar::new(),
             view_fallback_lock: Mutex::new(()),
             views,
             spine_compactions: Arc::new(AtomicU64::new(0)),
@@ -515,9 +538,17 @@ impl Database {
             #[cfg(test)]
             test_apply_views_hook: Mutex::new(None),
             #[cfg(test)]
+            test_async_worker_start_hook: Mutex::new(None),
+            #[cfg(test)]
             test_before_cdc_append_hook: Mutex::new(None),
             #[cfg(test)]
             test_before_publish_hook: Mutex::new(None),
+            #[cfg(test)]
+            test_after_view_prepare_hook: Mutex::new(None),
+            #[cfg(test)]
+            test_stage3_view_allocs: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            test_stage3_view_applies: std::sync::atomic::AtomicU64::new(0),
             _directory_lock: directory_lock,
         })
     }
@@ -544,6 +575,39 @@ impl Database {
 
     pub fn latest_commit_ts(&self) -> u64 {
         self.txn_mgr.latest_commit_ts()
+    }
+
+    /// Highest `commit_ts` whose Stage 3 publication, including every synchronous view swap, has
+    /// completed. Every lower commit has also completed because Stage 3 runs in `commit_ts`
+    /// order.
+    fn published_view_frontier(&self) -> u64 {
+        *self
+            .published_frontier
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Record a sequencer advance. Called with `commit_publish_state` held, after the slot's
+    /// views have been applied.
+    fn advance_published_frontier(&self, next_publish_ts: u64) {
+        let mut frontier = self
+            .published_frontier
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let published = next_publish_ts.saturating_sub(1);
+        if published > *frontier {
+            *frontier = published;
+            self.published_frontier_cv.notify_all();
+        }
+    }
+
+    /// Wake synchronous view barriers so they observe a dropped view.
+    fn wake_view_barriers(&self) {
+        let _frontier = self
+            .published_frontier
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.published_frontier_cv.notify_all();
     }
 
     pub fn hint_sweeper_stats(&self) -> HintSweeperStats {
@@ -601,7 +665,11 @@ impl Database {
         let _checkpoint = self.checkpoint_gate.read().unwrap();
         let _commit_order = self.commit_ddl_gate.write().unwrap();
         self.arm_delta_recording();
-        self.cdc.create_slot(name, from_commit_ts, table_filter)
+        let slot = self.cdc.create_slot(name, from_commit_ts, table_filter)?;
+        // No commit is in flight under the exclusive gate, so every commit after the latest
+        // published one now records its deltas (F-003).
+        self.cdc.note_recording_armed_at(self.latest_commit_ts());
+        Ok(slot)
     }
 
     /// Atomically create a durable CDC slot aligned with a consistent MVCC snapshot transaction.
@@ -659,13 +727,16 @@ impl Database {
             .cdc
             .create_slot_acked(name, snapshot.read_ts, table_filter)
         {
-            Ok(slot) => Ok((
-                slot,
-                OwnedTransaction {
-                    db: Arc::clone(self),
-                    inner: TxnState::new(snapshot, self.records_deltas()),
-                },
-            )),
+            Ok(slot) => {
+                self.cdc.note_recording_armed_at(snapshot.read_ts);
+                Ok((
+                    slot,
+                    OwnedTransaction {
+                        db: Arc::clone(self),
+                        inner: TxnState::new(snapshot, self.records_deltas()),
+                    },
+                ))
+            }
             Err(err) => {
                 self.txn_mgr.finish_readonly(snapshot.own_txn_id);
                 Err(err)
@@ -1469,6 +1540,7 @@ impl Database {
         };
         if let Some(view) = removed {
             view.mark_dropped_and_close_cdc();
+            self.wake_view_barriers();
             view.stop_and_join_async_worker(&self.cdc);
             if view.refresh_mode() == ViewRefreshMode::Async {
                 self.cdc.remove_view_watermark(view.view_id());
@@ -1520,7 +1592,7 @@ impl Database {
             .get_view(name)
             .ok_or_else(|| Error::SqlPlan(format!("materialized view '{name}' not found")))?;
         if view.refresh_mode() == ViewRefreshMode::Sync {
-            Ok(view.applied_commit_ts().max(self.latest_commit_ts()))
+            Ok(view.applied_commit_ts().max(self.published_view_frontier()))
         } else {
             Ok(view.applied_commit_ts())
         }
@@ -1539,26 +1611,39 @@ impl Database {
             .get_view(name)
             .ok_or_else(|| Error::SqlPlan(format!("materialized view '{name}' not found")))?;
         if view.refresh_mode() == ViewRefreshMode::Sync {
-            if self.latest_commit_ts() >= target_ts {
-                return Ok(true);
-            }
+            // Sync views publish inside Stage 3, after the MVCC watermark advances. Wait on the
+            // published frontier, which only moves past a commit once every synchronous view has
+            // applied it (even when the view was unchanged).
             let deadline = timeout.map(|d| Instant::now() + d);
+            let mut frontier = self
+                .published_frontier
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             loop {
-                if self.latest_commit_ts() >= target_ts {
+                if *frontier >= target_ts {
                     return Ok(true);
                 }
-                let rem = match deadline {
-                    None => Some(Duration::from_millis(10)),
+                if view.is_dropped() {
+                    return Ok(false);
+                }
+                match deadline {
+                    None => {
+                        frontier = self
+                            .published_frontier_cv
+                            .wait(frontier)
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    }
                     Some(dl) => {
                         let now = Instant::now();
                         if now >= dl {
-                            return Ok(self.latest_commit_ts() >= target_ts);
+                            return Ok(false);
                         }
-                        Some((dl - now).min(Duration::from_millis(10)))
+                        frontier = self
+                            .published_frontier_cv
+                            .wait_timeout(frontier, dl - now)
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .0;
                     }
-                };
-                if view.wait_for_commit_ts(target_ts, rem)? {
-                    return Ok(true);
                 }
             }
         } else {
@@ -1779,6 +1864,13 @@ impl Database {
 
         if refresh_mode == ViewRefreshMode::Async {
             self.cdc.update_view_watermark(view_id, seed_ts);
+            // `commit_ddl_gate.write()` is held and `seed_ts` is the latest published commit, so
+            // a frameless commit right after the seed is not lost history (F-003).
+            self.cdc.note_recording_armed_at(seed_ts);
+            #[cfg(test)]
+            if let Some(hook) = self.test_async_worker_start_hook.lock().unwrap().take() {
+                view.set_test_async_start_hook(hook);
+            }
             let reader = match CdcReader::new(
                 Arc::clone(&self.cdc),
                 seed_ts.saturating_add(1),
@@ -2039,6 +2131,7 @@ impl Database {
         // because `ddl_ts` is already reserved and published at this point.
         debug_assert_eq!(pub_st.next_publish_ts, ddl_ts);
         pub_st.next_publish_ts = pub_st.next_publish_ts.max(ddl_ts + 1);
+        self.advance_published_frontier(pub_st.next_publish_ts);
         self.commit_publish_cv.notify_all();
         Ok(ddl_ts)
     }
@@ -2848,6 +2941,13 @@ impl CommitSlotGuard<'_> {
                         hook();
                     }
                 }
+                #[cfg(test)]
+                let _probe = {
+                    self.db
+                        .test_stage3_view_applies
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    crate::test_alloc::Probe::start(&self.db.test_stage3_view_allocs)
+                };
                 apply_views(self.commit_ts, self.txn_id)
             })) {
                 Ok(retired) => (Ok(()), Some(retired)),
@@ -2867,6 +2967,7 @@ impl CommitSlotGuard<'_> {
         // transaction is already committed, durable and published by this point, so failing
         // would invent a new way for a correct commit to be reported as broken.
         pub_st.next_publish_ts = pub_st.next_publish_ts.max(self.commit_ts + 1);
+        self.db.advance_published_frontier(pub_st.next_publish_ts);
         self.resolved = true;
         self.db.commit_publish_cv.notify_all();
         // Release `commit_publish_state` BEFORE dropping retired spine runs/files so unlink I/O
@@ -2898,6 +2999,7 @@ impl CommitSlotGuard<'_> {
             .abort_committing(self.txn_id, self.commit_ts);
         // Monotonic for the same reason as in `finish_ok`; see the comment there.
         pub_st.next_publish_ts = pub_st.next_publish_ts.max(self.commit_ts + 1);
+        self.db.advance_published_frontier(pub_st.next_publish_ts);
         self.resolved = true;
         self.db.commit_publish_cv.notify_all();
     }
@@ -3773,6 +3875,13 @@ impl TxnState {
                     )
                 })?
         } else if let Some(prepared) = db.views.prepare_for_group_commit(&view_deltas)? {
+            #[cfg(test)]
+            {
+                let hook = db.test_after_view_prepare_hook.lock().unwrap().take();
+                if let Some(hook) = hook {
+                    hook();
+                }
+            }
             db.execute_commit_stages(
                 txn_id,
                 false,
@@ -6565,6 +6674,997 @@ mod tests {
         assert!(snap.get(tid, removed).unwrap().is_none());
         drop(snap);
         drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn snapshot_weight_total(snap: &crate::exec::spill::SpineSnapshot) -> i64 {
+        let cancelled = std::sync::atomic::AtomicBool::new(false);
+        let mut iter = snap.scan_all(&cancelled).unwrap();
+        let mut total = 0i64;
+        while let Some((eb, _)) = iter.next_batch().unwrap() {
+            total += match eb.weights_slice() {
+                Some(ws) => ws.iter().sum::<i64>(),
+                None => eb.num_rows() as i64,
+            };
+        }
+        total
+    }
+
+    fn view_test_db(label: &str, group_commit: bool) -> (PathBuf, Database, TableId) {
+        let dir = std::env::temp_dir().join(format!(
+            "fdb_view_pub_{label}_{group_commit}_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = Database::open(
+            &dir,
+            DbConfig {
+                sync_on_commit: true,
+                group_commit: GroupCommitConfig {
+                    enabled: group_commit,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let table = db
+            .create_table(
+                "t",
+                vec![ColumnDef::new("n", crate::DataType::Int64, false)],
+            )
+            .unwrap();
+        (dir, db, table)
+    }
+
+    /// F-001: an enrollment that races a publication either sees the old snapshot and receives
+    /// the event, or sees the new snapshot and receives nothing for that commit.
+    #[test]
+    fn view_cdc_enrollment_during_publication_has_no_duplicate_or_gap() {
+        let cases = [
+            ("tier1", true, "SELECT n FROM t", ViewRefreshMode::Sync),
+            ("tier2", false, "SELECT n FROM t", ViewRefreshMode::Sync),
+            (
+                "exact",
+                true,
+                "SELECT n, COUNT(*) AS c FROM t GROUP BY n",
+                ViewRefreshMode::Sync,
+            ),
+            ("async", true, "SELECT n FROM t", ViewRefreshMode::Async),
+        ];
+        for (label, group_commit, sql, mode) in cases {
+            let (dir, db, table) = view_test_db(label, group_commit);
+            let view = db.create_materialized_view("v", sql, mode).unwrap();
+            let (paused_tx, paused_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            view.set_test_publication_hook(Box::new(move || {
+                paused_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            }));
+            let db = Arc::new(db);
+            let writer_db = Arc::clone(&db);
+            let writer = std::thread::spawn(move || {
+                let mut txn = writer_db.begin_txn();
+                txn.insert(table, vec![Value::Int64(7)]).unwrap();
+                txn.commit().unwrap()
+            });
+            paused_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            let enroll_db = Arc::clone(&db);
+            let enroller =
+                std::thread::spawn(move || enroll_db.open_view_cdc_reader_with_snapshot("v"));
+            std::thread::sleep(Duration::from_millis(50));
+            release_tx.send(()).unwrap();
+            let commit_ts = writer.join().unwrap();
+            let (mut reader, snap) = enroller.join().unwrap().unwrap();
+            if mode == ViewRefreshMode::Async {
+                assert!(
+                    db.wait_for_view_commit_ts("v", commit_ts, Some(Duration::from_secs(10)))
+                        .unwrap()
+                );
+            }
+            let start = snapshot_weight_total(&snap);
+            let mut tail = 0i64;
+            while let Some(batch) = reader.next_batch().unwrap() {
+                assert!(batch.commit_ts <= commit_ts);
+                for entry in batch.entries {
+                    if let crate::cdc::CdcEntry::ViewZSetDelta { delta, .. } = entry {
+                        tail += snapshot_weight_total(&delta);
+                    }
+                }
+            }
+            assert_eq!(
+                start + tail,
+                1,
+                "{label}: snapshot plus tail must hold one row"
+            );
+            assert_eq!(
+                start, 1,
+                "{label}: enrollment waits for the publication boundary"
+            );
+            drop(reader);
+            drop(view);
+            drop(Arc::try_unwrap(db).ok().unwrap());
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    /// F-004: the synchronous barrier stays pending until Stage 3 has applied the view.
+    #[test]
+    fn sync_view_barrier_waits_for_view_publication() {
+        for group_commit in [true, false] {
+            let (dir, db, table) = view_test_db("barrier", group_commit);
+            db.create_materialized_view("v", "SELECT n FROM t", ViewRefreshMode::Sync)
+                .unwrap();
+            let target = db.latest_commit_ts() + 1;
+            let (paused_tx, paused_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            *db.test_apply_views_hook.lock().unwrap() = Some(Box::new(move || {
+                paused_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            }));
+            std::thread::scope(|scope| {
+                let writer = scope.spawn(|| {
+                    let mut txn = db.begin_txn();
+                    txn.insert(table, vec![Value::Int64(1)]).unwrap();
+                    txn.commit().unwrap()
+                });
+                paused_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                assert!(db.latest_commit_ts() >= target, "MVCC already published");
+                assert!(db.view_applied_commit_ts("v").unwrap() < target);
+                assert!(
+                    !db.wait_for_view_commit_ts("v", target, Some(Duration::from_millis(100)))
+                        .unwrap()
+                );
+                assert_eq!(
+                    db.get_view("v").unwrap().materialize_rows().unwrap().len(),
+                    0
+                );
+                release_tx.send(()).unwrap();
+                assert_eq!(writer.join().unwrap(), target);
+            });
+            assert!(db.wait_for_view_commit_ts("v", target, None).unwrap());
+            assert!(db.view_applied_commit_ts("v").unwrap() >= target);
+            assert_eq!(
+                db.get_view("v").unwrap().materialize_rows().unwrap().len(),
+                1
+            );
+            drop(db);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    /// F-004: a no-timeout barrier on a future commit returns promptly when the view is dropped.
+    #[test]
+    fn sync_view_barrier_without_timeout_returns_after_drop() {
+        let (dir, db, _table) = view_test_db("barrier_drop", true);
+        db.create_materialized_view("v", "SELECT n FROM t", ViewRefreshMode::Sync)
+            .unwrap();
+        let target = db.latest_commit_ts() + 100;
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                done_tx
+                    .send(db.wait_for_view_commit_ts("v", target, None))
+                    .unwrap();
+            });
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(db.drop_view("v").unwrap());
+            let outcome = done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(!outcome.unwrap());
+        });
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// F-001: enrollment during a coalesced async step waits for that step, so no subscriber
+    /// receives one event spanning several source commits.
+    #[test]
+    fn view_cdc_enrollment_waits_for_coalesced_async_step() {
+        let (dir, db, table) = view_test_db("coalesce", true);
+        let view = db
+            .create_materialized_view("v", "SELECT n FROM t", ViewRefreshMode::Async)
+            .unwrap();
+        let (step_tx, step_rx) = std::sync::mpsc::channel::<usize>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let arm = |tx: std::sync::mpsc::Sender<usize>| {
+            let rx = Arc::clone(&release_rx);
+            view.set_test_async_step_hook(Box::new(move |count| {
+                tx.send(count).unwrap();
+                rx.lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(10))
+                    .unwrap();
+            }));
+        };
+        arm(step_tx.clone());
+        let insert = |n: i64| {
+            let mut txn = db.begin_txn();
+            txn.insert(table, vec![Value::Int64(n)]).unwrap();
+            txn.commit().unwrap()
+        };
+        insert(1);
+        assert_eq!(step_rx.recv_timeout(Duration::from_secs(10)).unwrap(), 1);
+        insert(2);
+        let last = insert(3);
+        arm(step_tx.clone());
+        release_tx.send(()).unwrap();
+        assert_eq!(step_rx.recv_timeout(Duration::from_secs(10)).unwrap(), 2);
+        std::thread::scope(|scope| {
+            let enroller = scope.spawn(|| db.open_view_cdc_reader_with_snapshot("v").unwrap());
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(
+                !enroller.is_finished(),
+                "enrollment waits for the coalesced step"
+            );
+            release_tx.send(()).unwrap();
+            let (mut reader, snap) = enroller.join().unwrap();
+            assert_eq!(snapshot_weight_total(&snap), 3);
+            assert!(reader.next_batch().unwrap().is_none());
+        });
+        assert!(
+            db.wait_for_view_commit_ts("v", last, Some(Duration::from_secs(10)))
+                .unwrap()
+        );
+        drop(view);
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Commit a transaction whose logical delta cancels to nothing, so Stage 3 emits no CDC
+    /// frame (`note_empty_commit`).
+    fn commit_frameless(db: &Database, table: TableId) -> u64 {
+        let mut txn = db.begin_txn();
+        let row = txn.insert(table, vec![Value::Int64(-1)]).unwrap();
+        assert!(txn.delete(table, row).unwrap());
+        txn.commit().unwrap()
+    }
+
+    /// Commit one row whose Stage 3 CDC append fails, returning its (visible) `commit_ts`.
+    fn commit_with_lost_cdc_frame(db: &Database, table: TableId, n: i64) -> u64 {
+        *db.test_before_cdc_append_hook.lock().unwrap() = Some(Box::new(|_ts| {
+            Err(Error::Io(std::io::Error::other(
+                "injected Stage 3 CDC append failure",
+            )))
+        }));
+        let mut txn = db.begin_txn();
+        txn.insert(table, vec![Value::Int64(n)]).unwrap();
+        match txn.commit() {
+            Err(Error::CommittedWithDegradedCdc { commit_ts, .. }) => commit_ts,
+            other => panic!("expected CommittedWithDegradedCdc, got {other:?}"),
+        }
+    }
+
+    /// F-002: a later frameless commit raises the observed head past a commit whose CDC frame
+    /// was lost. The async worker must not treat that as proof the lost commit was empty: the
+    /// barrier fails with a gap error and the view stays below the lost commit.
+    #[test]
+    fn async_view_barrier_fails_instead_of_crossing_lost_cdc_frame_after_empty_commit() {
+        let (dir, db, table) = view_test_db("f002_empty", true);
+        let view = db
+            .create_materialized_view("v", "SELECT n FROM t", ViewRefreshMode::Async)
+            .unwrap();
+        let mut txn = db.begin_txn();
+        txn.insert(table, vec![Value::Int64(1)]).unwrap();
+        let applied = txn.commit().unwrap();
+        assert!(
+            db.wait_for_view_commit_ts("v", applied, Some(Duration::from_secs(10)))
+                .unwrap()
+        );
+
+        let lost = commit_with_lost_cdc_frame(&db, table, 2);
+        let empty = commit_frameless(&db, table);
+        assert!(empty > lost);
+
+        for target in [lost, empty] {
+            let err = db
+                .wait_for_view_commit_ts("v", target, Some(Duration::from_secs(10)))
+                .expect_err("a barrier across a lost CDC frame must fail, not succeed or hang");
+            assert!(err.to_string().contains("CDC log gap"), "{err}");
+        }
+        assert!(
+            view.applied_commit_ts() < lost,
+            "the view advanced across the lost commit {lost}: {}",
+            view.applied_commit_ts()
+        );
+        assert_eq!(snapshot_weight_total(&view.snapshot_output()), 1);
+        drop(view);
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// F-002: a new async view's seed watermark is not commit activity, so registering it
+    /// after a lost CDC frame must not let an existing async view skip that frame. The new view
+    /// is seeded from MVCC and therefore does contain the lost commit's row.
+    #[test]
+    fn async_view_seed_watermark_does_not_let_another_view_cross_lost_cdc_frame() {
+        let (dir, db, table) = view_test_db("f002_seed", true);
+        let view = db
+            .create_materialized_view("v", "SELECT n FROM t", ViewRefreshMode::Async)
+            .unwrap();
+        let lost = commit_with_lost_cdc_frame(&db, table, 5);
+        let seeded = db
+            .create_materialized_view("v2", "SELECT n FROM t", ViewRefreshMode::Async)
+            .unwrap();
+        assert!(seeded.applied_commit_ts() >= lost);
+        assert_eq!(snapshot_weight_total(&seeded.snapshot_output()), 1);
+        assert!(seeded.last_error().is_none());
+
+        let err = db
+            .wait_for_view_commit_ts("v", lost, Some(Duration::from_secs(10)))
+            .expect_err("a barrier across a lost CDC frame must fail");
+        assert!(err.to_string().contains("CDC log gap"), "{err}");
+        assert!(view.applied_commit_ts() < lost);
+        assert_eq!(snapshot_weight_total(&view.snapshot_output()), 0);
+        drop((view, seeded));
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// F-003: on a log that has never recorded a frame, a frameless commit right after an async
+    /// view's seed followed by the first real frame must not expire the view's reader -- the
+    /// frameless commit is not lost history.
+    #[test]
+    fn async_view_survives_frameless_commit_before_first_cdc_frame() {
+        let (dir, db, table) = view_test_db("f003", true);
+        assert_eq!(db.cdc.min_available_commit_ts(), 0, "no frame recorded yet");
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        *db.test_async_worker_start_hook.lock().unwrap() = Some(Box::new(move || {
+            started_tx.send(()).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        }));
+        let view = db
+            .create_materialized_view("v", "SELECT n FROM t", ViewRefreshMode::Async)
+            .unwrap();
+        let seed_ts = view.applied_commit_ts();
+        started_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+
+        let empty = commit_frameless(&db, table);
+        assert_eq!(empty, seed_ts + 1);
+        let mut txn = db.begin_txn();
+        txn.insert(table, vec![Value::Int64(9)]).unwrap();
+        let first_frame = txn.commit().unwrap();
+        assert!(
+            db.cdc.min_available_commit_ts() <= empty,
+            "the frameless commit {empty} was reported as unavailable history"
+        );
+        release_tx.send(()).unwrap();
+
+        assert!(
+            db.wait_for_view_commit_ts("v", first_frame, Some(Duration::from_secs(10)))
+                .unwrap()
+        );
+        assert!(view.last_error().is_none(), "{:?}", view.last_error());
+        assert_eq!(
+            view.materialize_rows().unwrap(),
+            vec![vec![Value::Int64(9)]]
+        );
+        drop(view);
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Open a database whose CDC log retains only a few small segments, create async view `v`
+    /// over `t` with its worker parked before its first read, and commit until retention has
+    /// evicted history the worker still needs. Returns the release sender and the last commit.
+    fn async_view_behind_retention(
+        label: &str,
+    ) -> (
+        PathBuf,
+        Database,
+        Arc<MaterializedView>,
+        std::sync::mpsc::Sender<()>,
+        u64,
+    ) {
+        let dir =
+            std::env::temp_dir().join(format!("fdb_view_term_{label}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = Database::open(
+            &dir,
+            DbConfig {
+                sync_on_commit: true,
+                cdc: CdcConfig {
+                    enabled: true,
+                    segment_size_bytes: 512,
+                    max_retention_bytes: 2048,
+                    ..CdcConfig::default()
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let table = db
+            .create_table(
+                "t",
+                vec![ColumnDef::new("n", crate::DataType::Int64, false)],
+            )
+            .unwrap();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        *db.test_async_worker_start_hook.lock().unwrap() = Some(Box::new(move || {
+            started_tx.send(()).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        }));
+        let view = db
+            .create_materialized_view("v", "SELECT n FROM t", ViewRefreshMode::Async)
+            .unwrap();
+        let seed_ts = view.applied_commit_ts();
+        started_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        let mut last = seed_ts;
+        for i in 0..2_000i64 {
+            if db.cdc_stats().min_available_commit_ts > seed_ts + 1 {
+                break;
+            }
+            let mut txn = db.begin_txn();
+            for j in 0..16 {
+                txn.insert(table, vec![Value::Int64(i * 16 + j)]).unwrap();
+            }
+            last = txn.commit().unwrap();
+        }
+        assert!(
+            db.cdc_stats().min_available_commit_ts > seed_ts + 1,
+            "retention never evicted the parked view's history"
+        );
+        (dir, db, view, release_tx, last)
+    }
+
+    /// F-024: a base CDC expiration that terminates the async worker reaches the barrier as the
+    /// typed `CdcSlotExpired`, not a stringified `SqlExec`.
+    #[test]
+    fn async_view_barrier_reports_typed_cdc_slot_expired() {
+        let (dir, db, view, release_tx, last) = async_view_behind_retention("barrier");
+        release_tx.send(()).unwrap();
+        match db.wait_for_view_commit_ts("v", last, Some(Duration::from_secs(10))) {
+            Err(Error::CdcSlotExpired { slot, .. }) => assert_eq!(slot, "view:v"),
+            other => panic!("expected CdcSlotExpired, got {other:?}"),
+        }
+        // A barrier issued after the failure sees the same typed error, and `last_error` keeps
+        // its human-readable form.
+        assert!(matches!(
+            view.wait_for_commit_ts(last, None),
+            Err(Error::CdcSlotExpired { .. })
+        ));
+        assert!(
+            view.last_error()
+                .is_some_and(|e| e.contains("evicted") && e.contains("view:v")),
+            "{:?}",
+            view.last_error()
+        );
+        drop(view);
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// F-024: a view CDC tail blocked with no timeout wakes with the worker's typed terminal
+    /// error instead of hanging until DROP.
+    #[test]
+    fn view_cdc_tail_without_timeout_wakes_with_worker_terminal_error() {
+        let (dir, db, view, release_tx, _last) = async_view_behind_retention("tail");
+        let mut reader = db.open_view_cdc_reader("v").unwrap();
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        let tail = std::thread::spawn(move || {
+            let res = reader.next_batch_blocking(None);
+            result_tx.send(res.map(|b| b.map(|b| b.commit_ts))).unwrap();
+            reader
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        release_tx.send(()).unwrap();
+        match result_rx.recv_timeout(Duration::from_secs(10)) {
+            Ok(Err(Error::CdcSlotExpired { slot, .. })) => assert_eq!(slot, "view:v"),
+            Ok(other) => panic!("expected CdcSlotExpired, got {other:?}"),
+            Err(_) => panic!("view CDC tail stayed blocked after the async worker failed"),
+        }
+        let mut reader = tail.join().unwrap();
+        // The terminal state is sticky for every later poll.
+        assert!(matches!(
+            reader.next_batch(),
+            Err(Error::CdcSlotExpired { .. })
+        ));
+        drop(reader);
+        drop(view);
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// F-024: DROP's stop flag reaches an in-flight window partition replay, which aborts with
+    /// nothing published, so DROP does not wait for the whole replay and the worker exits
+    /// without recording an error.
+    #[test]
+    fn drop_view_cancels_in_flight_async_window_replay() {
+        let (dir, db, table) = view_test_db("f024_drop", true);
+        let view = db
+            .create_materialized_view(
+                "w",
+                "SELECT n, ROW_NUMBER() OVER (ORDER BY n) AS rn FROM t",
+                ViewRefreshMode::Async,
+            )
+            .unwrap();
+        let mut txn = db.begin_txn();
+        txn.insert(table, vec![Value::Int64(1)]).unwrap();
+        let first = txn.commit().unwrap();
+        assert!(
+            db.wait_for_view_commit_ts("w", first, Some(Duration::from_secs(10)))
+                .unwrap()
+        );
+        let applied_before = view.applied_commit_ts();
+        let steps_before = view.steps();
+        assert_eq!(snapshot_weight_total(&view.snapshot_output()), 1);
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        view.set_test_window_replay_hook(Box::new(move || {
+            entered_tx.send(()).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        }));
+        let mut txn = db.begin_txn();
+        txn.insert(table, vec![Value::Int64(2)]).unwrap();
+        txn.commit().unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+
+        std::thread::scope(|scope| {
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let db = &db;
+            scope.spawn(move || {
+                let dropped = db.drop_view("w");
+                done_tx.send(dropped).unwrap();
+            });
+            // `drop_view` marks the view dropped, then raises the stop flag and joins.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !view.is_dropped() {
+                assert!(Instant::now() < deadline, "drop_view never started");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            release_tx.send(()).unwrap();
+            assert!(
+                done_rx
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("drop_view did not complete")
+                    .unwrap()
+            );
+        });
+        assert_eq!(view.applied_commit_ts(), applied_before);
+        assert_eq!(view.steps(), steps_before);
+        assert_eq!(snapshot_weight_total(&view.snapshot_output()), 1);
+        assert!(view.last_error().is_none(), "{:?}", view.last_error());
+        drop(view);
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn stage3_test_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("fdb_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn reset_stage3_alloc_probe(db: &Database) {
+        db.test_stage3_view_allocs.store(0, AtomicOrdering::SeqCst);
+        db.test_stage3_view_applies.store(0, AtomicOrdering::SeqCst);
+    }
+
+    fn stage3_alloc_probe(db: &Database) -> (u64, u64) {
+        (
+            db.test_stage3_view_allocs.load(AtomicOrdering::SeqCst),
+            db.test_stage3_view_applies.load(AtomicOrdering::SeqCst),
+        )
+    }
+
+    /// F-005: Tier-1 reservations that publish in the reverse of their reservation order must
+    /// still find enough pre-WAL capacity, and Stage-3 publication (including evicting a slow
+    /// view CDC subscriber) must not allocate at all.
+    #[test]
+    fn stage3_tier1_reordered_group_commits_publish_without_allocating() {
+        let dir = stage3_test_dir("stage3_tier1_no_alloc");
+        let config = DbConfig {
+            sync_on_commit: true,
+            group_commit: GroupCommitConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let db = Database::open(&dir, config).unwrap();
+        let table = db
+            .create_table(
+                "t",
+                vec![ColumnDef::new("n", crate::DataType::Int64, false)],
+            )
+            .unwrap();
+        let view = db
+            .create_materialized_view("lin", "SELECT n FROM t", ViewRefreshMode::Sync)
+            .unwrap();
+        assert_eq!(
+            view.commit_mode(),
+            crate::dbsp::circuit::CircuitCommitMode::OptimisticLinear
+        );
+        // One subscriber that the second publication evicts, and one that keeps up.
+        view.set_cdc_buffer_limits(1, usize::MAX);
+        let mut evicted_reader = db.open_view_cdc_reader("lin").unwrap();
+        view.set_cdc_buffer_limits(16, usize::MAX);
+        let mut live_reader = db.open_view_cdc_reader("lin").unwrap();
+
+        // A reserves first (from an empty L0) and parks before Stage 1, so B and C reserve
+        // later yet publish first.
+        let mut a = db.begin_txn();
+        a.insert(table, vec![Value::Int64(1)]).unwrap();
+        let (parked_tx, parked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        *db.test_after_view_prepare_hook.lock().unwrap() = Some(Box::new(move || {
+            parked_tx.send(()).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        }));
+        reset_stage3_alloc_probe(&db);
+        let (ts_a, ts_b, ts_c) = std::thread::scope(|scope| {
+            let a = scope.spawn(move || a.commit().unwrap());
+            parked_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert_eq!(view.in_flight_reservations(), 1);
+            let mut b = db.begin_txn();
+            b.insert(table, vec![Value::Int64(2)]).unwrap();
+            let ts_b = b.commit().unwrap();
+            let mut c = db.begin_txn();
+            c.insert(table, vec![Value::Int64(3)]).unwrap();
+            let ts_c = c.commit().unwrap();
+            assert_eq!(view.steps(), 2, "B and C published while A was parked");
+            release_tx.send(()).unwrap();
+            (a.join().unwrap(), ts_b, ts_c)
+        });
+        assert!(ts_b < ts_c && ts_c < ts_a, "A must publish last");
+        assert_eq!(
+            stage3_alloc_probe(&db),
+            (0, 3),
+            "Stage-3 Tier-1 publication allocated"
+        );
+
+        assert_eq!(view.in_flight_reservations(), 0);
+        assert_eq!(view.steps(), 3);
+        assert_eq!(view.applied_commit_ts(), ts_a);
+        assert_eq!(view.spine_stats().mem_runs, 3);
+        let mut rows = view.materialize_rows().unwrap();
+        rows.sort_by_key(|r| match r[0] {
+            Value::Int64(n) => n,
+            _ => unreachable!(),
+        });
+        assert_eq!(
+            rows,
+            vec![
+                vec![Value::Int64(1)],
+                vec![Value::Int64(2)],
+                vec![Value::Int64(3)]
+            ]
+        );
+        for ts in [ts_b, ts_c, ts_a] {
+            assert_eq!(live_reader.next_batch().unwrap().unwrap().commit_ts, ts);
+        }
+        assert!(matches!(
+            evicted_reader.next_batch(),
+            Err(Error::CdcSlotExpired { .. })
+        ));
+        drop((evicted_reader, live_reader, view, db));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// F-005: Tier-2 exact publication of a stateful aggregate view, with one subscriber being
+    /// evicted, performs no allocation at Stage 3 (with and without group commit).
+    #[test]
+    fn stage3_tier2_exact_publish_and_cdc_eviction_do_not_allocate() {
+        for enabled in [true, false] {
+            let dir = stage3_test_dir(&format!("stage3_tier2_no_alloc_{enabled}"));
+            let config = DbConfig {
+                sync_on_commit: true,
+                group_commit: GroupCommitConfig {
+                    enabled,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let db = Database::open(&dir, config).unwrap();
+            let table = db
+                .create_table(
+                    "t",
+                    vec![ColumnDef::new("n", crate::DataType::Int64, false)],
+                )
+                .unwrap();
+            let view = db
+                .create_materialized_view(
+                    "agg",
+                    "SELECT n, COUNT(*) AS c FROM t GROUP BY n",
+                    ViewRefreshMode::Sync,
+                )
+                .unwrap();
+            assert_ne!(
+                view.commit_mode(),
+                crate::dbsp::circuit::CircuitCommitMode::OptimisticLinear
+            );
+            view.set_cdc_buffer_limits(1, usize::MAX);
+            let mut evicted_reader = db.open_view_cdc_reader("agg").unwrap();
+            view.set_cdc_buffer_limits(16, usize::MAX);
+            let mut live_reader = db.open_view_cdc_reader("agg").unwrap();
+
+            reset_stage3_alloc_probe(&db);
+            let mut tss = Vec::new();
+            for n in [1, 1, 2] {
+                let mut txn = db.begin_txn();
+                txn.insert(table, vec![Value::Int64(n)]).unwrap();
+                tss.push(txn.commit().unwrap());
+            }
+            assert_eq!(
+                stage3_alloc_probe(&db),
+                (0, 3),
+                "Stage-3 Tier-2 publication allocated (group commit {enabled})"
+            );
+            assert_eq!(view.steps(), 3);
+            let mut rows = view.materialize_rows().unwrap();
+            rows.sort_by_key(|r| match r[0] {
+                Value::Int64(n) => n,
+                _ => unreachable!(),
+            });
+            assert_eq!(
+                rows,
+                vec![
+                    vec![Value::Int64(1), Value::Int64(2)],
+                    vec![Value::Int64(2), Value::Int64(1)]
+                ]
+            );
+            for ts in &tss {
+                assert_eq!(live_reader.next_batch().unwrap().unwrap().commit_ts, *ts);
+            }
+            assert!(matches!(
+                evicted_reader.next_batch(),
+                Err(Error::CdcSlotExpired { .. })
+            ));
+            drop((evicted_reader, live_reader, view, db));
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    /// F-016: the Tier-1 weight proof is seeded from per-run weight bounds, not row counts. A
+    /// shared constant `UNION ALL` subgraph consolidates to one row of weight `i64::MAX`; a unit
+    /// insert of the same row on the base-table branch must be rejected before WAL instead of
+    /// being appended as an L0 run whose combined key weight overflows on read.
+    #[test]
+    fn optimistic_init_bound_counts_constant_weight_not_rows() {
+        let dir = stage3_test_dir("f016_const_weight");
+        let db = Database::open(&dir, DbConfig::default()).unwrap();
+        let t = db
+            .create_table(
+                "t",
+                vec![ColumnDef::new("x", crate::DataType::Int64, false)],
+            )
+            .unwrap();
+        // c_i weighs 2^i for row (1) and d_i = c_0 + .. + c_i weighs 2^(i+1) - 1, so d_62
+        // consolidates to a single row of weight i64::MAX.
+        let mut ctes = vec![
+            "c0 AS (SELECT 1 AS x)".to_string(),
+            "d0 AS (SELECT x FROM c0)".to_string(),
+        ];
+        for i in 1..=62 {
+            let p = i - 1;
+            ctes.push(format!(
+                "c{i} AS (SELECT x FROM c{p} UNION ALL SELECT x FROM c{p})"
+            ));
+            ctes.push(format!(
+                "d{i} AS (SELECT x FROM c{i} UNION ALL SELECT x FROM d{p})"
+            ));
+        }
+        let sql = format!(
+            "WITH {} SELECT x FROM d62 UNION ALL SELECT x FROM t",
+            ctes.join(", ")
+        );
+        let view = db
+            .create_materialized_view("hot", &sql, ViewRefreshMode::Sync)
+            .unwrap();
+        assert_eq!(
+            view.commit_mode(),
+            crate::dbsp::circuit::CircuitCommitMode::OptimisticLinear
+        );
+        let expect_initial = |view: &MaterializedView| {
+            let snap = view.snapshot_output();
+            let cancelled = AtomicBool::new(false);
+            let mut iter = snap.scan_all(&cancelled).unwrap();
+            let mut total = 0i128;
+            while let Some((eb, _)) = iter.next_batch().unwrap() {
+                total += eb
+                    .weights_slice()
+                    .unwrap()
+                    .iter()
+                    .map(|&w| i128::from(w))
+                    .sum::<i128>();
+            }
+            assert_eq!(total, i128::from(i64::MAX));
+        };
+        expect_initial(&view);
+        let steps = view.steps();
+
+        let mut w = db.begin_txn();
+        let row = w.insert(t, vec![Value::Int64(1)]).unwrap();
+        assert!(w.commit().is_err(), "overflowing view delta must abort");
+        assert!(db.begin_txn().get(t, row).unwrap().is_none());
+        assert_eq!(view.steps(), steps);
+        assert_eq!(view.in_flight_reservations(), 0);
+        expect_initial(&view);
+
+        // A row that does not collide with the constant still commits.
+        let mut ok = db.begin_txn();
+        ok.insert(t, vec![Value::Int64(2)]).unwrap();
+        ok.commit().unwrap();
+        assert_eq!(view.steps(), steps + 1);
+        drop((view, db));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// F-016: a spilled exact delta must not pin an `OptimisticLinear` view on the exact path:
+    /// the weight bound is recomputed from the published runs after every publication.
+    #[test]
+    fn small_spilled_exact_delta_keeps_view_tier1_eligible() {
+        let dir = stage3_test_dir("f016_spilled_exact");
+        let mut config = DbConfig::default();
+        config.exec.spine_mem_budget_bytes = 16 * 1024;
+        let db = Database::open(&dir, config).unwrap();
+        let t = db
+            .create_table(
+                "t",
+                vec![ColumnDef::new("n", crate::DataType::Int64, false)],
+            )
+            .unwrap();
+        let view = db
+            .create_materialized_view("lin", "SELECT n FROM t", ViewRefreshMode::Sync)
+            .unwrap();
+        assert_eq!(
+            view.commit_mode(),
+            crate::dbsp::circuit::CircuitCommitMode::OptimisticLinear
+        );
+
+        // Larger than the spine budget: Tier-1 admission fails and the exact delta spills.
+        let mut big = db.begin_txn();
+        for n in 0..4000 {
+            big.insert(t, vec![Value::Int64(n)]).unwrap();
+        }
+        big.commit().unwrap();
+        let delta = view.last_delta().unwrap();
+        assert!(
+            delta
+                .runs()
+                .iter()
+                .any(|r| matches!(r, crate::exec::spill::SpineRun::OnDisk(_))),
+            "exact delta should have spilled"
+        );
+
+        for n in [10_000, 10_001] {
+            let saw_tier1 = Arc::new(AtomicBool::new(false));
+            let flag = Arc::clone(&saw_tier1);
+            let v = Arc::clone(&view);
+            *db.test_after_view_prepare_hook.lock().unwrap() = Some(Box::new(move || {
+                flag.store(v.in_flight_reservations() == 1, AtomicOrdering::SeqCst);
+            }));
+            let mut w = db.begin_txn();
+            w.insert(t, vec![Value::Int64(n)]).unwrap();
+            w.commit().unwrap();
+            assert!(
+                saw_tier1.load(AtomicOrdering::SeqCst),
+                "small linear write after a spilled exact step must take Tier-1"
+            );
+        }
+        assert_eq!(view.materialize_rows().unwrap().len(), 4002);
+        drop((view, db));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// F-023: an exact-fallback commit parked inside WAL sync must not hold any per-view
+    /// reservation mutex. A concurrent optimistic writer of the same view sees the admission
+    /// marker, falls back, and publishes strictly after the parked commit.
+    #[test]
+    fn exact_fallback_releases_per_view_reservation_lock_during_wal_sync() {
+        let dir = stage3_test_dir("exact_fallback_no_view_lock_in_sync");
+        let config = DbConfig {
+            sync_on_commit: true,
+            group_commit: GroupCommitConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let db = Database::open(&dir, config).unwrap();
+        let t = db
+            .create_table(
+                "t",
+                vec![ColumnDef::new("n", crate::DataType::Int64, false)],
+            )
+            .unwrap();
+        let u = db
+            .create_table(
+                "u",
+                vec![ColumnDef::new("k", crate::DataType::Int64, false)],
+            )
+            .unwrap();
+        let lin = db
+            .create_materialized_view("lin", "SELECT n FROM t", ViewRefreshMode::Sync)
+            .unwrap();
+        let agg = db
+            .create_materialized_view(
+                "agg",
+                "SELECT k, COUNT(*) AS c FROM u GROUP BY k",
+                ViewRefreshMode::Sync,
+            )
+            .unwrap();
+        assert_eq!(
+            lin.commit_mode(),
+            crate::dbsp::circuit::CircuitCommitMode::OptimisticLinear
+        );
+
+        // W1 touches the stateful view too, so it takes the exact path for both views.
+        let mut w1 = db.begin_txn();
+        w1.insert(t, vec![Value::Int64(1)]).unwrap();
+        w1.insert(u, vec![Value::Int64(7)]).unwrap();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Mutex::new(release_rx);
+        let entered_tx = Mutex::new(entered_tx);
+        *db.wal.test_sync_hook.lock().unwrap() = Some(Box::new(move || {
+            entered_tx.lock().unwrap().send(()).unwrap();
+            release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap();
+            Ok(())
+        }));
+        std::thread::scope(|scope| {
+            let w1 = scope.spawn(move || w1.commit().unwrap());
+            entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+
+            // Inside the WAL sync: both prepared views are admitted, yet unlocked.
+            for view in [&lin, &agg] {
+                assert!(view.exact_in_progress());
+                assert!(
+                    view.try_lock_reservations_for_test(),
+                    "per-view reservation mutex held across WAL sync"
+                );
+            }
+            assert_eq!(lin.steps(), 0);
+
+            // W2 is an optimistic candidate for `lin` only; the marker forces it onto the
+            // exact path, where it waits on `view_fallback_lock` behind W1.
+            let w2 = scope.spawn(|| {
+                let mut w2 = db.begin_txn();
+                w2.insert(t, vec![Value::Int64(2)]).unwrap();
+                w2.commit().unwrap()
+            });
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(
+                !w2.is_finished(),
+                "W2 must serialize behind the parked exact commit"
+            );
+            assert_eq!(lin.in_flight_reservations(), 0);
+            assert!(lin.try_lock_reservations_for_test());
+
+            release_tx.send(()).unwrap();
+            let ts1 = w1.join().unwrap();
+            let ts2 = w2.join().unwrap();
+            assert!(ts1 < ts2);
+            assert_eq!(lin.applied_commit_ts(), ts2);
+            assert_eq!(agg.applied_commit_ts(), ts1);
+        });
+        for view in [&lin, &agg] {
+            assert!(!view.exact_in_progress());
+        }
+        assert_eq!(lin.steps(), 2);
+        assert_eq!(lin.materialize_rows().unwrap().len(), 2);
+        assert_eq!(
+            agg.materialize_rows().unwrap(),
+            vec![vec![Value::Int64(7), Value::Int64(1)]]
+        );
+
+        // A WAL failure aborts the exact step and must clear the admission marker.
+        *db.wal.test_sync_hook.lock().unwrap() = Some(Box::new(|| {
+            Err(std::io::Error::other("injected sync failure"))
+        }));
+        let mut failed = db.begin_txn();
+        failed.insert(u, vec![Value::Int64(8)]).unwrap();
+        assert!(failed.commit().is_err());
+        assert!(!agg.exact_in_progress());
+        drop((lin, agg, db));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

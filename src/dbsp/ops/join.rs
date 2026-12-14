@@ -780,6 +780,9 @@ pub struct PreparedJoinStep {
 }
 
 impl PreparedJoinStep {
+    /// Retired spine owners pushed by every join operator's `apply_prepared_into`.
+    pub const RETIRED_SPINE_COUNT: usize = 2;
+
     #[inline]
     pub fn out_delta(&self) -> &SpineSnapshot {
         &self.out_delta
@@ -915,9 +918,21 @@ impl SpineBilinearJoinOp {
         &mut self,
         step: PreparedJoinStep,
     ) -> (SpineSnapshot, Vec<RetiredSpineResources>) {
-        let r1 = self.left_spine.apply_prepared(step.left_update);
-        let r2 = self.right_spine.apply_prepared(step.right_update);
-        (step.out_delta, vec![r1, r2])
+        let mut retired = Vec::with_capacity(PreparedJoinStep::RETIRED_SPINE_COUNT);
+        let out = self.apply_prepared_into(step, &mut retired);
+        (out, retired)
+    }
+
+    /// [`Self::apply_prepared`] pushing retired owners into caller-provided storage with spare
+    /// capacity for [`PreparedJoinStep::RETIRED_SPINE_COUNT`] entries (no Stage-3 allocation).
+    pub fn apply_prepared_into(
+        &mut self,
+        step: PreparedJoinStep,
+        retired: &mut Vec<RetiredSpineResources>,
+    ) -> SpineSnapshot {
+        retired.push(self.left_spine.apply_prepared(step.left_update));
+        retired.push(self.right_spine.apply_prepared(step.right_update));
+        step.out_delta
     }
 
     pub fn stats(&self) -> (SpineStats, SpineStats) {
@@ -1429,9 +1444,21 @@ impl SpineOuterJoinOp {
         &mut self,
         step: PreparedJoinStep,
     ) -> (SpineSnapshot, Vec<RetiredSpineResources>) {
-        let r1 = self.left_spine.apply_prepared(step.left_update);
-        let r2 = self.right_spine.apply_prepared(step.right_update);
-        (step.out_delta, vec![r1, r2])
+        let mut retired = Vec::with_capacity(PreparedJoinStep::RETIRED_SPINE_COUNT);
+        let out = self.apply_prepared_into(step, &mut retired);
+        (out, retired)
+    }
+
+    /// [`Self::apply_prepared`] pushing retired owners into caller-provided storage with spare
+    /// capacity for [`PreparedJoinStep::RETIRED_SPINE_COUNT`] entries (no Stage-3 allocation).
+    pub fn apply_prepared_into(
+        &mut self,
+        step: PreparedJoinStep,
+        retired: &mut Vec<RetiredSpineResources>,
+    ) -> SpineSnapshot {
+        retired.push(self.left_spine.apply_prepared(step.left_update));
+        retired.push(self.right_spine.apply_prepared(step.right_update));
+        step.out_delta
     }
 
     pub fn stats(&self) -> (SpineStats, SpineStats) {
@@ -1522,9 +1549,21 @@ impl SpineSemiJoinOp {
         &mut self,
         step: PreparedJoinStep,
     ) -> (SpineSnapshot, Vec<RetiredSpineResources>) {
-        let r1 = self.left_spine.apply_prepared(step.left_update);
-        let r2 = self.right_spine.apply_prepared(step.right_update);
-        (step.out_delta, vec![r1, r2])
+        let mut retired = Vec::with_capacity(PreparedJoinStep::RETIRED_SPINE_COUNT);
+        let out = self.apply_prepared_into(step, &mut retired);
+        (out, retired)
+    }
+
+    /// [`Self::apply_prepared`] pushing retired owners into caller-provided storage with spare
+    /// capacity for [`PreparedJoinStep::RETIRED_SPINE_COUNT`] entries (no Stage-3 allocation).
+    pub fn apply_prepared_into(
+        &mut self,
+        step: PreparedJoinStep,
+        retired: &mut Vec<RetiredSpineResources>,
+    ) -> SpineSnapshot {
+        retired.push(self.left_spine.apply_prepared(step.left_update));
+        retired.push(self.right_spine.apply_prepared(step.right_update));
+        step.out_delta
     }
 
     pub fn stats(&self) -> (SpineStats, SpineStats) {

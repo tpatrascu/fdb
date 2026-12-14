@@ -29,9 +29,9 @@ pub use run_file::{
     SortKeyDir,
 };
 pub use spine::{
-    ColumnarSpine, LEVEL_FANOUT, MemSpineRun, PreparedSpineUpdate, RetiredSpineResources,
-    SpineBacking, SpineKeySpec, SpinePositiveRangeIter, SpineRun, SpineScanIter, SpineSnapshot,
-    SpineStats,
+    ColumnarSpine, IntoSpineRunList, LEVEL_FANOUT, MemSpineRun, PreparedSpineUpdate,
+    RetiredSpineResources, SpineBacking, SpineKeySpec, SpinePositiveRangeIter, SpineRun,
+    SpineRunList, SpineRuns, SpineScanIter, SpineSnapshot, SpineStats,
 };
 
 /// Report a spill format or codec violation for the given file.

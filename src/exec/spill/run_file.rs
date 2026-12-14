@@ -338,6 +338,8 @@ pub struct RunWriteOptions {
     pub has_weights: bool,
     pub sort_dirs: Vec<SortKeyDir>,
     pub enable_bloom: bool,
+    /// Upper bound on the distinct Bloom keys (prefixes under the run's
+    /// [`BloomKeyExtractor`]) the run will hold; sizes the filter at ~10 bits per key.
     pub expected_rows: usize,
     pub bloom_extractor: BloomKeyExtractor,
 }
@@ -388,7 +390,11 @@ impl BlockedBloomFilter {
     }
 
     pub fn new(expected_keys: usize, hash_seed: u64) -> Self {
-        let num_blocks = Self::block_count(expected_keys);
+        Self::with_blocks(Self::block_count(expected_keys), hash_seed)
+    }
+
+    fn with_blocks(num_blocks: usize, hash_seed: u64) -> Self {
+        debug_assert!((1..=(1 << 22)).contains(&num_blocks));
         Self {
             num_blocks: num_blocks as u32,
             hash_seed,
@@ -847,8 +853,45 @@ pub struct RunFileWriter {
     compact_index: Option<Vec<BlockLocation>>,
     compact_in_memory_fences: bool,
     bloom: Option<BlockedBloomFilter>,
+    /// Distinct Bloom keys appended so far, counted whenever Bloom was requested (even if the
+    /// filter itself was not admitted); `None` once any block arrives without encoded keys.
+    distinct_prefixes: Option<u64>,
     reservation: Option<MemoryReservation>,
     workspace: Option<MemoryReservation>,
+}
+
+/// Fraction of the currently available memory a new run's Bloom filter may claim. The rest stays
+/// free for the merge cursor, write headroom and block encoding that follow writer creation.
+const BLOOM_HEADROOM_DIVISOR: usize = 4;
+
+/// Admit a Bloom filter for a new sorted run.
+///
+/// The filter is optional pruning metadata: readers treat a missing filter as "may contain", so
+/// correctness never depends on it. Under memory pressure the filter is therefore degraded
+/// rather than failing the write: it is capped at `available / BLOOM_HEADROOM_DIVISOR` bytes
+/// (fewer blocks, so a higher false-positive rate than the ~1% target), and omitted entirely
+/// (fence-only run) when not even one block can be admitted.
+fn admit_bloom_filter(
+    expected_keys: usize,
+    reservation: Option<&mut MemoryReservation>,
+) -> Result<Option<BlockedBloomFilter>> {
+    const SEED: u64 = 0x517C_C1B7_2722_0A95;
+    let full_blocks = BlockedBloomFilter::block_count(expected_keys);
+    let Some(res) = reservation else {
+        return Ok(Some(BlockedBloomFilter::with_blocks(full_blocks, SEED)));
+    };
+    let headroom_blocks =
+        res.available_bytes() / BLOOM_HEADROOM_DIVISOR / BlockedBloomFilter::BLOCK_BYTES;
+    let blocks = full_blocks.min(headroom_blocks);
+    if blocks == 0 {
+        return Ok(None);
+    }
+    match res.try_grow(blocks * BlockedBloomFilter::BLOCK_BYTES) {
+        Ok(_) => Ok(Some(BlockedBloomFilter::with_blocks(blocks, SEED))),
+        // Lost a race for the headroom: fall back to a fence-only run.
+        Err(Error::MemoryLimitExceeded { .. }) => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 impl RunFileWriter {
@@ -1064,14 +1107,9 @@ impl RunFileWriter {
                 mgr.record_spine_bytes_spilled(write_offset);
             }
         }
-        let bloom = if options.enable_bloom && options.sorted {
-            if let Some(res) = reservation.as_mut() {
-                res.try_grow(BlockedBloomFilter::block_count(options.expected_rows) * 64)?;
-            }
-            Some(BlockedBloomFilter::new(
-                options.expected_rows,
-                0x517C_C1B7_2722_0A95,
-            ))
+        let count_prefixes = options.enable_bloom && options.sorted;
+        let bloom = if count_prefixes {
+            admit_bloom_filter(options.expected_rows, reservation.as_mut())?
         } else {
             None
         };
@@ -1098,6 +1136,7 @@ impl RunFileWriter {
             compact_index: None,
             compact_in_memory_fences: false,
             bloom,
+            distinct_prefixes: count_prefixes.then_some(0),
             reservation,
             workspace: None,
         })
@@ -1389,7 +1428,7 @@ impl RunFileWriter {
                     "RunFileWriter keys must be appended in non-decreasing order".into(),
                 ));
             }
-            if self.bloom.is_some()
+            if (self.bloom.is_some() || self.distinct_prefixes.is_some())
                 && !matches!(self.options.bloom_extractor, BloomKeyExtractor::FullKey)
             {
                 for row in 0..n {
@@ -1485,23 +1524,34 @@ impl RunFileWriter {
         drop(scratch);
         self.write_offset = next_offset;
         self.row_count = next_row_count;
-        if let (Some(bloom), Some(keys)) = (&mut self.bloom, keys) {
-            let mut prev_prefix: Option<&[u8]> = self.index.last().and_then(|entry| {
-                self.options
-                    .bloom_extractor
-                    .extract_prefix(entry.max_key.as_slice())
-                    .ok()
-            });
-            for row in 0..n {
-                let prefix = self
-                    .options
-                    .bloom_extractor
-                    .extract_prefix(keys.key_at(row))?;
-                if prev_prefix != Some(prefix) {
-                    bloom.insert(prefix);
-                    prev_prefix = Some(prefix);
+        match keys {
+            Some(keys) if self.bloom.is_some() || self.distinct_prefixes.is_some() => {
+                // The previous block's max key carries the last prefix, so a prefix spanning
+                // blocks is inserted and counted once.
+                let mut prev_prefix: Option<&[u8]> = self.index.last().and_then(|entry| {
+                    self.options
+                        .bloom_extractor
+                        .extract_prefix(entry.max_key.as_slice())
+                        .ok()
+                });
+                let mut distinct = 0u64;
+                for row in 0..n {
+                    let prefix = self
+                        .options
+                        .bloom_extractor
+                        .extract_prefix(keys.key_at(row))?;
+                    if prev_prefix != Some(prefix) {
+                        if let Some(bloom) = &mut self.bloom {
+                            bloom.insert(prefix);
+                        }
+                        distinct += 1;
+                        prev_prefix = Some(prefix);
+                    }
                 }
+                self.distinct_prefixes = self.distinct_prefixes.map(|d| d.saturating_add(distinct));
             }
+            Some(_) => {}
+            None => self.distinct_prefixes = None,
         }
         if let Some(index) = &mut self.compact_index {
             index.push(BlockLocation {
@@ -1733,6 +1783,7 @@ impl RunFileWriter {
                 run_min_key,
                 run_max_key,
                 bloom: self.bloom,
+                distinct_prefixes: self.distinct_prefixes,
                 _reservation: reservation,
             }),
         })
@@ -1759,6 +1810,8 @@ pub struct RunFileReader {
     run_min_key: Vec<u8>,
     run_max_key: Vec<u8>,
     bloom: Option<BlockedBloomFilter>,
+    /// Distinct Bloom keys counted while this process wrote the run (not persisted).
+    distinct_prefixes: Option<u64>,
     _reservation: Option<MemoryReservation>,
 }
 
@@ -2183,6 +2236,7 @@ impl RunFileReader {
             run_min_key: Vec::new(),
             run_max_key: Vec::new(),
             bloom,
+            distinct_prefixes: None,
             _reservation: None,
         }))
     }
@@ -2205,6 +2259,18 @@ impl RunFileReader {
     #[inline]
     pub fn bloom_extractor(&self) -> &BloomKeyExtractor {
         &self.bloom_extractor
+    }
+
+    /// Number of 64-byte blocks in this run's Bloom filter, or `None` when the run has no filter
+    /// (Bloom disabled, or not admitted under memory pressure; readers then rely on fences only).
+    pub fn bloom_block_count(&self) -> Option<u32> {
+        self.bloom.as_ref().map(|b| b.num_blocks)
+    }
+
+    /// Distinct Bloom keys (prefixes under [`Self::bloom_extractor`]) in this run, when this
+    /// process wrote it with Bloom requested; `None` for runs opened from disk.
+    pub fn distinct_prefix_count(&self) -> Option<u64> {
+        self.distinct_prefixes
     }
 
     #[inline]
@@ -3751,5 +3817,90 @@ mod tests {
         drop(readers);
         assert_eq!(mem.used_bytes(), 0);
         assert_eq!(mgr.active_file_count(), 0);
+    }
+
+    #[test]
+    fn bloom_admission_degrades_then_omits_filter_under_memory_pressure() {
+        const CAP: usize = 64 * 1024;
+        let mgr = Arc::new(SpillManager::ephemeral());
+        let mem = Arc::new(crate::exec::spill::MemoryManager::new(CAP, 0.75));
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "k",
+            ArrowDataType::Int64,
+            false,
+        )]));
+        let dir = SortKeyDir {
+            asc: true,
+            nulls_first: false,
+        };
+        let values: Vec<i64> = (0..1000).map(|i| i * 2).collect();
+        let mut key_rows = vec![Vec::new(); values.len()];
+        encode_sort_key_column(
+            &Int64Array::from(values.clone()),
+            dir.asc,
+            dir.nulls_first,
+            &mut key_rows,
+        )
+        .unwrap();
+        let keys = EncodedKeys::from_row_keys(&key_rows).unwrap();
+        let eb = ExecBatch::with_weights(
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(Int64Array::from(values.clone()))],
+            )
+            .unwrap(),
+            Int64Array::from(vec![1i64; values.len()]),
+        )
+        .unwrap();
+
+        // `leave` = bytes left available when the writer is created.
+        let write = |leave: usize| {
+            let mut held = mem.reserve("test_hold", None);
+            held.try_grow(mem.available_bytes() - leave).unwrap();
+            let mut opts = RunWriteOptions::sorted(vec![dir], true);
+            opts.enable_bloom = true;
+            // A full-size filter (~1.2 MiB) would never fit under the 64 KiB cap.
+            opts.expected_rows = 1_000_000;
+            let sid = mgr.alloc_spine_id();
+            let mut writer = RunFileWriter::create_spine(
+                &mgr,
+                sid,
+                1,
+                Arc::clone(&schema),
+                opts,
+                mem.reserve("spine_test", None),
+            )
+            .unwrap();
+            // Admission happens at creation; the held bytes are free again for block encoding.
+            drop(held);
+            writer.append_block(&eb, Some(&keys), None).unwrap();
+            writer.finish_with_sync(None, false).unwrap()
+        };
+
+        // Capped by headroom: a smaller filter with a higher false-positive rate.
+        let degraded = write(CAP);
+        let blocks = degraded.bloom_block_count().unwrap();
+        assert!(blocks >= 1 && (blocks as usize) * 64 <= CAP / 4);
+        // No headroom for even one block: a fence-only run.
+        let fence_only = write(128);
+        assert_eq!(fence_only.bloom_block_count(), None);
+        let reopened = RunFileReader::open_path(fence_only.path().to_path_buf()).unwrap();
+        assert_eq!(reopened.bloom_block_count(), None);
+
+        for reader in [&degraded, &fence_only, &reopened] {
+            assert_eq!(reader.row_count(), values.len() as u64);
+            // Pruning metadata never hides a present key.
+            for key in &key_rows {
+                assert!(reader.may_contain_key(key));
+                assert!(reader.may_contain_prefix(key));
+            }
+        }
+        assert_eq!(degraded.distinct_prefix_count(), Some(values.len() as u64));
+        assert_eq!(
+            fence_only.distinct_prefix_count(),
+            Some(values.len() as u64)
+        );
+        drop((degraded, fence_only));
+        assert_eq!(mem.used_bytes(), 0);
     }
 }

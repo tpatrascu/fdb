@@ -8,13 +8,13 @@
 //! automatically), and consolidates `new - old` via [`DeltaConsolidator`].
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use arrow_schema::SchemaRef;
 
 use crate::cdc::codec::EncodedKeys;
 use crate::dbsp::ops::{PositiveWeightExpander, SpineFactory, with_uniform_weight};
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::exec::AtomicExecutionStats;
 use crate::exec::batch::ExecBatch;
 use crate::exec::pipeline::ExecContext;
@@ -50,6 +50,10 @@ pub struct SpineWindowOp {
     funcs: Vec<VecWindowFunc>,
     bloom_extractor: BloomKeyExtractor,
     spine: ColumnarSpine,
+    /// Runs once at the start of the next partition replay (`eval_partition_snapshot`), before
+    /// the replay's first cancellation check.
+    #[cfg(test)]
+    test_replay_hook: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl SpineWindowOp {
@@ -93,7 +97,14 @@ impl SpineWindowOp {
             funcs,
             bloom_extractor,
             spine,
+            #[cfg(test)]
+            test_replay_hook: std::sync::Mutex::new(None),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_replay_hook(&self, hook: Box<dyn FnOnce() + Send>) {
+        *self.test_replay_hook.lock().unwrap() = Some(hook);
     }
 
     fn encode_window_keys(&self, eb: &ExecBatch) -> Result<Option<(ExecBatch, EncodedKeys)>> {
@@ -141,17 +152,27 @@ impl SpineWindowOp {
         sign: i64,
         factory: &SpineFactory,
         consolidator: &mut crate::dbsp::ops::DeltaConsolidator,
+        cancelled: &AtomicBool,
     ) -> Result<()> {
+        #[cfg(test)]
+        {
+            let hook = self.test_replay_hook.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        if cancelled.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
         if snap.is_physically_empty() {
             return Ok(());
         }
-        let cancelled = AtomicBool::new(false);
         let stats = AtomicExecutionStats::default();
         let exec_cfg = factory.exec_config();
         let ctx = ExecContext::for_spill_eval(
             &exec_cfg,
             &stats,
-            &cancelled,
+            cancelled,
             Arc::clone(&factory.memory),
             Arc::clone(&factory.spill),
         );
@@ -173,9 +194,9 @@ impl SpineWindowOp {
             .min(factory.memory.limit_bytes() / 2);
         {
             let mut iter = if part_prefix.is_empty() {
-                snap.scan_all(&cancelled)?
+                snap.scan_all(cancelled)?
             } else {
-                snap.seek_prefix_iter(part_prefix, &cancelled)?
+                snap.seek_prefix_iter(part_prefix, cancelled)?
             };
             loop {
                 win_part.spill_before_read(read_headroom, &ctx)?;
@@ -262,6 +283,17 @@ impl SpineWindowOp {
         delta: &SpineSnapshot,
         factory: &SpineFactory,
     ) -> Result<PreparedWindowStep> {
+        self.prepare_step_cancellable(delta, factory, &AtomicBool::new(false))
+    }
+
+    /// [`Self::prepare_step`] whose partition enumeration and replays poll `cancelled`,
+    /// returning [`Error::Cancelled`] once it is set.
+    pub fn prepare_step_cancellable(
+        &self,
+        delta: &SpineSnapshot,
+        factory: &SpineFactory,
+        cancelled: &AtomicBool,
+    ) -> Result<PreparedWindowStep> {
         if delta.is_physically_empty() {
             return Ok(PreparedWindowStep {
                 spine_update: self
@@ -291,13 +323,19 @@ impl SpineWindowOp {
         if self.partition_by.is_empty() {
             drop(staged_delta_snap);
             // Single global partition.
-            self.eval_partition_snapshot(&old_snap, &[], -1, factory, &mut consolidator)?;
-            self.eval_partition_snapshot(&new_snap, &[], 1, factory, &mut consolidator)?;
+            self.eval_partition_snapshot(
+                &old_snap,
+                &[],
+                -1,
+                factory,
+                &mut consolidator,
+                cancelled,
+            )?;
+            self.eval_partition_snapshot(&new_snap, &[], 1, factory, &mut consolidator, cancelled)?;
         } else {
             // Collect distinct touched partition prefixes into a bounded ephemeral spine (or small
             // RAM vec) and drop `staged_delta_snap` / its scan cursor BEFORE evaluating partitions
             // so `WindowPartition` has full memory headroom.
-            let cancelled = AtomicBool::new(false);
             let part_schema = Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
                 "part_prefix",
                 arrow_schema::DataType::BinaryView,
@@ -305,7 +343,7 @@ impl SpineWindowOp {
             )]));
             let mut part_cons = factory.create_temp_consolidator(Arc::clone(&part_schema));
             {
-                let mut touched_iter = staged_delta_snap.scan_all(&cancelled)?;
+                let mut touched_iter = staged_delta_snap.scan_all(cancelled)?;
                 let mut last_part_prefix: Option<Vec<u8>> = None;
                 let mut batch_prefixes: Vec<Vec<u8>> = Vec::new();
                 while let Some((eb, enc_keys)) = touched_iter.next_batch()? {
@@ -330,7 +368,7 @@ impl SpineWindowOp {
             drop(staged_delta_snap);
 
             let touched_parts_snap = part_cons.finish()?;
-            let mut part_iter = touched_parts_snap.scan_all(&cancelled)?;
+            let mut part_iter = touched_parts_snap.scan_all(cancelled)?;
             while let Some((peb, _)) = part_iter.next_batch()? {
                 let col = peb
                     .batch
@@ -348,6 +386,7 @@ impl SpineWindowOp {
                         -1,
                         factory,
                         &mut consolidator,
+                        cancelled,
                     )?;
                     self.eval_partition_snapshot(
                         &new_snap,
@@ -355,6 +394,7 @@ impl SpineWindowOp {
                         1,
                         factory,
                         &mut consolidator,
+                        cancelled,
                     )?;
                 }
             }

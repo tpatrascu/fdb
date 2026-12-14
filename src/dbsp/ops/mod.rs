@@ -268,7 +268,7 @@ impl DeltaConsolidator {
             return match self.spine.compact_into_single_disk_run(false)? {
                 Some(reader) => Ok(SpineSnapshot::from_runs(
                     self.schema,
-                    Arc::from([SpineRun::OnDisk(reader)]),
+                    vec![SpineRun::OnDisk(reader)],
                     self.memory,
                     self.target_batch_size,
                 )),
@@ -331,7 +331,7 @@ impl DeltaConsolidator {
             return match self.spine.compact_into_single_disk_run(false)? {
                 Some(reader) => Ok(SpineSnapshot::from_runs(
                     self.schema,
-                    Arc::from([SpineRun::OnDisk(reader)]),
+                    vec![SpineRun::OnDisk(reader)],
                     self.memory,
                     self.target_batch_size,
                 )),

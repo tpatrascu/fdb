@@ -818,6 +818,12 @@ impl PreparedGroupByStep {
     pub fn out_delta(&self) -> &SpineSnapshot {
         &self.out_delta
     }
+
+    /// Upper bound on the retired spine owners [`SpineGroupByOp::apply_prepared_into`] pushes.
+    #[inline]
+    pub fn retired_spine_count(&self) -> usize {
+        1 + self.extremum_updates.len() + self.distinct_updates.len()
+    }
 }
 
 pub struct SpineGroupByOp {
@@ -1467,6 +1473,18 @@ impl SpineGroupByOp {
         step: PreparedGroupByStep,
     ) -> (SpineSnapshot, Vec<RetiredSpineResources>) {
         let mut retired = Vec::with_capacity(self.spine_count());
+        let out = self.apply_prepared_into(step, &mut retired);
+        (out, retired)
+    }
+
+    /// [`Self::apply_prepared`] pushing retired owners into caller-provided storage, which must
+    /// have spare capacity for [`PreparedGroupByStep::retired_spine_count`] entries so Stage 3
+    /// performs no allocation.
+    pub fn apply_prepared_into(
+        &mut self,
+        step: PreparedGroupByStep,
+        retired: &mut Vec<RetiredSpineResources>,
+    ) -> SpineSnapshot {
         retired.push(self.state_spine.apply_prepared(step.state_update));
         for (spine_opt, upd_opt) in self.extremum_spines.iter_mut().zip(step.extremum_updates) {
             if let (Some(spine), Some(upd)) = (spine_opt, upd_opt) {
@@ -1478,7 +1496,7 @@ impl SpineGroupByOp {
                 retired.push(spine.apply_prepared(upd));
             }
         }
-        (step.out_delta, retired)
+        step.out_delta
     }
 
     pub fn stats(&self) -> Vec<SpineStats> {

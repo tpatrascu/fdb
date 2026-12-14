@@ -153,6 +153,32 @@ impl ExecBatch {
         }
     }
 
+    /// Copy rows `[offset .. offset + length)` into right-sized owned buffers.
+    ///
+    /// Unlike [`Self::slice`], the result retains none of the source's fixed-width, validity,
+    /// or weight buffers, and sparse view payloads are compacted, so memory estimates of the
+    /// result reflect only the copied rows.
+    pub(crate) fn detach_rows(&self, offset: usize, length: usize) -> Result<Self> {
+        let rows = self.num_rows();
+        let end = offset
+            .checked_add(length)
+            .filter(|&end| end <= rows)
+            .ok_or_else(|| Error::SqlExec("ExecBatch detach range is out of bounds".into()))?;
+        let batch = if self.batch.num_columns() == 0 {
+            zero_col_record_batch(self.schema(), length)?
+        } else if let (Ok(start), Ok(stop)) = (u32::try_from(offset), u32::try_from(end)) {
+            take::take_record_batch(&self.batch, &UInt32Array::from_iter_values(start..stop))?
+        } else {
+            let indices = UInt64Array::from_iter_values(offset as u64..end as u64);
+            take::take_record_batch(&self.batch, &indices)?
+        };
+        let weights = self
+            .weights
+            .as_ref()
+            .map(|w| Int64Array::from(w.values()[offset..end].to_vec()));
+        Self { batch, weights }.compact_sparse_views()
+    }
+
     /// Filter rows by a boolean mask (SQL NULLs treated as false), keeping `weights` in lockstep.
     ///
     /// View columns can share their payload buffers with the original batch. Use

@@ -16,8 +16,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use arrow_array::{Int64Array, RecordBatch, UInt32Array};
-use arrow_schema::SchemaRef;
+use arrow_array::cast::AsArray;
+use arrow_array::types::ByteViewType;
+use arrow_array::{Array, GenericByteViewArray, Int64Array, RecordBatch, UInt32Array};
+use arrow_schema::{DataType as ArrowDataType, SchemaRef};
 use arrow_select::take::take_record_batch;
 
 use crate::cdc::codec::EncodedKeys;
@@ -30,6 +32,7 @@ use crate::exec::spill::memory::{
 use crate::exec::spill::merge::{MergeCursor, MergeMode, MergeRunSource};
 use crate::exec::spill::run_file::{
     BloomKeyExtractor, RunFileReader, RunFileWriter, RunWriteOptions, SortKeyDir,
+    batch_reservation_overhead, retain_shared_batch_reservation,
 };
 use crate::index::key::{encode_row_key_columns, encode_sort_key_column, prefix_successor};
 use crate::types::DataType;
@@ -215,10 +218,68 @@ pub struct MemSpineRun {
     max_key: Vec<u8>,
     mem_bytes: usize,
     has_split_pieces: bool,
-    _reservation: MemoryReservation,
+    /// Cached [`Self::key_weight_bound`], computed once at construction.
+    key_weight_bound: u128,
+    /// Charge for `batch`, `keys`, and this struct. Shared with every Arrow buffer of `batch`
+    /// (see [`retain_shared_batch_reservation`]) and with merge cursors reading `keys`, so the
+    /// bytes stay charged while any alias outlives this run (e.g. after compaction or DROP).
+    reservation: Arc<MemoryReservation>,
+}
+
+/// Upper bound on `|sum of weights|` of any single key in a sorted, consolidated run: the
+/// largest `|weight|` when every key occupies one row, else (overflow-split pieces of one key
+/// share several rows) the sum of all `|weight|`s.
+fn mem_run_key_weight_bound(eb: &ExecBatch, has_split_pieces: bool) -> u128 {
+    match eb.weights_slice() {
+        None if has_split_pieces => eb.num_rows() as u128,
+        None => u128::from(!eb.is_empty()),
+        Some(ws) if has_split_pieces => ws.iter().fold(0u128, |acc, &w| {
+            acc.saturating_add(u128::from(w.unsigned_abs()))
+        }),
+        Some(ws) => ws
+            .iter()
+            .map(|&w| u128::from(w.unsigned_abs()))
+            .max()
+            .unwrap_or(0),
+    }
 }
 
 impl MemSpineRun {
+    /// Build a run whose charge `res` (grown to the live footprint) is co-owned by every Arrow
+    /// buffer of `batch`, so slices and clones handed out by scans keep it charged.
+    fn new_charged(
+        batch: ExecBatch,
+        keys: EncodedKeys,
+        has_split_pieces: bool,
+        mut res: MemoryReservation,
+    ) -> Result<Arc<Self>> {
+        let min_key = keys.key_at(0).to_vec();
+        let max_key = keys.key_at(keys.len() - 1).to_vec();
+        let live_bytes = exec_batch_memory_bytes(&batch)
+            .saturating_add(keys.memory_bytes())
+            .saturating_add(min_key.capacity())
+            .saturating_add(max_key.capacity())
+            .saturating_add(size_of::<MemSpineRun>())
+            .saturating_add(batch_reservation_overhead(
+                batch.num_columns(),
+                batch.weights.is_some(),
+            ));
+        res.resize(live_bytes)?;
+        let reservation = Arc::new(res);
+        let batch = retain_shared_batch_reservation(batch, Arc::clone(&reservation))?;
+        let key_weight_bound = mem_run_key_weight_bound(&batch, has_split_pieces);
+        Ok(Arc::new(MemSpineRun {
+            batch,
+            keys: Arc::new(keys),
+            min_key,
+            max_key,
+            mem_bytes: live_bytes,
+            has_split_pieces,
+            key_weight_bound,
+            reservation,
+        }))
+    }
+
     #[inline]
     pub fn row_count(&self) -> usize {
         self.batch.num_rows()
@@ -261,6 +322,13 @@ impl MemSpineRun {
             })
     }
 
+    /// Upper bound on the absolute combined weight of any single key in this run (the largest
+    /// row `|weight|`, or the total `|weight|` if overflow-split pieces share a key). O(1).
+    #[inline]
+    pub fn key_weight_bound(&self) -> u128 {
+        self.key_weight_bound
+    }
+
     /// Sum of absolute weights across rows in this run.
     pub fn total_abs_weight(&self) -> u128 {
         self.batch
@@ -298,6 +366,19 @@ impl SpineRun {
     pub(crate) fn abs_weight_bound(&self) -> u128 {
         match self {
             SpineRun::InMemory(r) => r.total_abs_weight(),
+            SpineRun::OnDisk(r) => r.abs_weight_bound(),
+        }
+    }
+
+    /// Upper bound on the absolute combined weight of any single key within this run. O(1).
+    ///
+    /// In-memory runs use their cached per-key bound. On-disk runs use the total `|weight|`
+    /// recorded when the file was sealed (it also covers overflow-split pieces); a run reopened
+    /// without that metadata reports `u128::MAX`.
+    #[inline]
+    pub(crate) fn key_weight_bound(&self) -> u128 {
+        match self {
+            SpineRun::InMemory(r) => r.key_weight_bound(),
             SpineRun::OnDisk(r) => r.abs_weight_bound(),
         }
     }
@@ -369,6 +450,7 @@ impl SpineRun {
             SpineRun::InMemory(r) => MergeRunSource::InMemoryShared {
                 batch: r.batch.clone(),
                 keys: Arc::clone(&r.keys),
+                owner: Arc::clone(&r.reservation),
             },
             SpineRun::OnDisk(r) => MergeRunSource::OnDisk(Arc::clone(r)),
         }
@@ -385,12 +467,91 @@ pub struct SpineStats {
     pub compactions: u64,
 }
 
+/// Run vector behind a [`SpineRunList`], co-owning the memory charge for its own allocation.
+///
+/// The charge lives inside the shared allocation so it is released only when the last
+/// [`SpineRunList`] alias (the live spine, any [`SpineSnapshot`], or retired resources) drops,
+/// never while an older snapshot still holds the list.
+#[derive(Debug, Default)]
+pub struct SpineRuns {
+    runs: Vec<SpineRun>,
+    charge: Option<MemoryReservation>,
+}
+
+impl SpineRuns {
+    /// Wrap `runs` together with the reservation charged for their allocation.
+    pub(crate) fn charged(runs: Vec<SpineRun>, charge: MemoryReservation) -> Self {
+        Self {
+            runs,
+            charge: Some(charge),
+        }
+    }
+
+    /// Bind `charge` to this list, releasing any previously bound charge. Allocation-free.
+    pub(crate) fn set_charge(&mut self, charge: MemoryReservation) {
+        self.charge = Some(charge);
+    }
+
+    /// Bytes charged for this list's allocation (0 when uncharged).
+    pub fn charged_bytes(&self) -> usize {
+        self.charge.as_ref().map_or(0, MemoryReservation::reserved)
+    }
+}
+
+impl From<Vec<SpineRun>> for SpineRuns {
+    fn from(runs: Vec<SpineRun>) -> Self {
+        Self { runs, charge: None }
+    }
+}
+
+impl std::ops::Deref for SpineRuns {
+    type Target = Vec<SpineRun>;
+
+    #[inline]
+    fn deref(&self) -> &Vec<SpineRun> {
+        &self.runs
+    }
+}
+
+impl std::ops::DerefMut for SpineRuns {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Vec<SpineRun> {
+        &mut self.runs
+    }
+}
+
+/// Shared immutable run list behind a [`SpineSnapshot`].
+///
+/// A `Vec` rather than a slice so a uniquely owned buffer sized and charged before WAL
+/// submission can be filled in place at Stage 3 (via [`Arc::get_mut`]) without any allocation,
+/// even when the final run count is only known at publication time.
+pub type SpineRunList = Arc<SpineRuns>;
+
+/// Conversion into a [`SpineRunList`] for [`SpineSnapshot::from_runs`].
+pub trait IntoSpineRunList {
+    fn into_spine_run_list(self) -> SpineRunList;
+}
+
+impl IntoSpineRunList for SpineRunList {
+    #[inline]
+    fn into_spine_run_list(self) -> SpineRunList {
+        self
+    }
+}
+
+impl IntoSpineRunList for Vec<SpineRun> {
+    #[inline]
+    fn into_spine_run_list(self) -> SpineRunList {
+        Arc::new(SpineRuns::from(self))
+    }
+}
+
 /// Constant-time cloneable, lock-free immutable snapshot of a [`ColumnarSpine`] (or a
 /// consolidated, potentially spill-backed delta).
 #[derive(Debug, Clone)]
 pub struct SpineSnapshot {
     schema: SchemaRef,
-    runs: Arc<[SpineRun]>,
+    runs: SpineRunList,
     memory: Arc<MemoryManager>,
     target_batch_size: usize,
 }
@@ -400,22 +561,22 @@ impl SpineSnapshot {
     pub fn empty(schema: SchemaRef, memory: Arc<MemoryManager>, target_batch_size: usize) -> Self {
         Self {
             schema,
-            runs: Arc::from([]),
+            runs: Arc::new(SpineRuns::default()),
             memory,
             target_batch_size: target_batch_size.max(1),
         }
     }
 
-    /// Construct a snapshot directly over an immutable slice of runs.
+    /// Construct a snapshot directly over an immutable list of runs.
     pub fn from_runs(
         schema: SchemaRef,
-        runs: Arc<[SpineRun]>,
+        runs: impl IntoSpineRunList,
         memory: Arc<MemoryManager>,
         target_batch_size: usize,
     ) -> Self {
         Self {
             schema,
-            runs,
+            runs: runs.into_spine_run_list(),
             memory,
             target_batch_size: target_batch_size.max(1),
         }
@@ -469,7 +630,7 @@ impl SpineSnapshot {
         combined.extend(extra.iter().cloned());
         Self {
             schema: Arc::clone(&self.schema),
-            runs: Arc::from(combined),
+            runs: Arc::new(SpineRuns::from(combined)),
             memory: Arc::clone(&self.memory),
             target_batch_size: self.target_batch_size,
         }
@@ -885,8 +1046,8 @@ impl SpinePositiveRangeIter<'_> {
 pub struct PreparedSpineUpdate {
     is_noop: bool,
     next_levels: Vec<Vec<SpineRun>>,
-    next_runs: Arc<[SpineRun]>,
-    next_runs_reservation: MemoryReservation,
+    /// Carries its own charge (see [`SpineRuns`]).
+    next_runs: SpineRunList,
     next_mem_bytes: usize,
     added_compactions: u64,
     schema: SchemaRef,
@@ -917,8 +1078,7 @@ impl PreparedSpineUpdate {
 #[derive(Default)]
 pub struct RetiredSpineResources {
     _old_levels: Vec<Vec<SpineRun>>,
-    _old_runs: Option<Arc<[SpineRun]>>,
-    _old_res: Option<MemoryReservation>,
+    _old_runs: Option<SpineRunList>,
 }
 
 /// Size-tiered out-of-core LSM-spine backing every stateful DBSP operator and materialized view.
@@ -926,8 +1086,9 @@ pub struct ColumnarSpine {
     schema: SchemaRef,
     key_spec: SpineKeySpec,
     levels: Vec<Vec<SpineRun>>,
-    published_runs: Arc<[SpineRun]>,
-    published_runs_res: MemoryReservation,
+    /// Carries its own charge (see [`SpineRuns`]), so it outlives republication while any
+    /// snapshot still shares it.
+    published_runs: SpineRunList,
     mem_budget_bytes: usize,
     total_mem_bytes: usize,
     memory: Arc<MemoryManager>,
@@ -952,13 +1113,11 @@ impl ColumnarSpine {
         levels.push(Vec::with_capacity(LEVEL_FANOUT));
         levels.push(Vec::with_capacity(LEVEL_FANOUT));
         levels.push(Vec::with_capacity(LEVEL_FANOUT));
-        let published_runs_res = memory.reserve("spine_published_runs", None);
         Self {
             schema,
             key_spec,
             levels,
-            published_runs: Arc::from([]),
-            published_runs_res,
+            published_runs: Arc::new(SpineRuns::default()),
             mem_budget_bytes: mem_budget_bytes.max(1),
             total_mem_bytes: 0,
             memory,
@@ -1007,6 +1166,13 @@ impl ColumnarSpine {
             Arc::clone(&self.memory),
             self.target_batch_size,
         )
+    }
+
+    /// Upper bound on the absolute logical weight of any key in the published spine: the sum
+    /// over runs of [`SpineRun::key_weight_bound`] (a key appears in each consolidated run at
+    /// most once, or as overflow-split pieces covered by the run bound). Allocation-free, O(runs).
+    pub(crate) fn key_weight_bound(&self) -> u128 {
+        runs_key_weight_bound(&self.published_runs)
     }
 
     /// Operational telemetry for this spine.
@@ -1062,7 +1228,10 @@ impl ColumnarSpine {
         if batch.is_empty() {
             return Ok(None);
         }
+        let admission = admit_key_encoding(&self.memory, batch)?;
         let keys = self.key_spec.encode_keys(&batch.batch)?;
+        // The run build below re-admits the whole workspace, keys included.
+        drop(admission);
         self.try_build_mem_run_keyed(batch, &keys, false)
     }
 
@@ -1076,32 +1245,69 @@ impl ColumnarSpine {
         if batch.is_empty() {
             return Ok(None);
         }
+        let admission = admit_key_encoding(memory, batch)?;
         let keys = SpineKeySpec::FullRow.encode_keys(&batch.batch)?;
+        drop(admission);
         build_mem_run_keyed_standalone(schema, memory, batch, &keys, false)
     }
 
-    /// Infallible Stage-3 installation of a pre-staged optimistic L0 run using pre-reserved
-    /// snapshot capacity.
+    /// Upper bound on the published run count after any number of concurrently admitted
+    /// optimistic L0 appends land, in any order.
+    ///
+    /// Admission ([`Self::can_accept_optimistic_l0`]) keeps `L0 + pending < LEVEL_FANOUT`, so
+    /// once every in-flight reservation has published, L0 holds at most `LEVEL_FANOUT - 1` runs.
+    /// Levels `>= 1` change only through an exact [`Self::apply_prepared`] (which is never
+    /// admitted while an optimistic reservation is in flight) or a checkpoint
+    /// [`Self::flush_all_to_disk`], which collapses everything into at most one run. Hence the
+    /// published list never exceeds `max(levels_ge1, 1) + LEVEL_FANOUT - 1 <= levels_ge1 +
+    /// LEVEL_FANOUT` runs while the reservation is alive, whatever the publication order.
+    pub(crate) fn optimistic_published_run_bound(&self) -> usize {
+        let ge1: usize = self.levels.iter().skip(1).map(Vec::len).sum();
+        ge1.saturating_add(LEVEL_FANOUT)
+    }
+
+    /// Infallible Stage-3 installation of a pre-staged optimistic L0 run.
+    ///
+    /// `next_runs` must be uniquely owned and pre-sized (pre-WAL) to at least
+    /// [`Self::optimistic_published_run_bound`] at reservation time; it is filled in place so
+    /// publication performs no allocation.
     pub fn apply_optimistic_l0_run(
         &mut self,
         run: Arc<MemSpineRun>,
-        mut next_runs_buf: Vec<SpineRun>,
+        mut next_runs: SpineRunList,
         next_runs_res: MemoryReservation,
     ) -> RetiredSpineResources {
         debug_assert!(self.levels[0].len() < self.levels[0].capacity());
         self.total_mem_bytes = self.total_mem_bytes.saturating_add(run.mem_bytes);
         self.levels[0].push(SpineRun::InMemory(run));
-        next_runs_buf.clear();
+        let total: usize = self.levels.iter().map(Vec::len).sum();
+        let buf = match Arc::get_mut(&mut next_runs) {
+            Some(buf) => buf,
+            None => {
+                // Never shared before publication; tolerate it in release builds by copying.
+                debug_assert!(
+                    false,
+                    "optimistic published-run buffer must be uniquely owned"
+                );
+                next_runs = Arc::new(SpineRuns::from(Vec::with_capacity(total)));
+                Arc::get_mut(&mut next_runs).expect("fresh Arc is unique")
+            }
+        };
+        // Bind the pre-WAL charge to the list allocation itself (a move; allocation-free).
+        buf.set_charge(next_runs_res);
+        debug_assert!(
+            total <= buf.capacity(),
+            "optimistic published-run bound violated: {total} > {}",
+            buf.capacity()
+        );
+        buf.clear();
         for level in &self.levels {
-            next_runs_buf.extend(level.iter().cloned());
+            buf.extend(level.iter().cloned());
         }
-        let next_runs: Arc<[SpineRun]> = Arc::from(next_runs_buf);
         let old_runs = std::mem::replace(&mut self.published_runs, next_runs);
-        let old_res = std::mem::replace(&mut self.published_runs_res, next_runs_res);
         RetiredSpineResources {
             _old_levels: Vec::new(),
             _old_runs: Some(old_runs),
-            _old_res: Some(old_res),
         }
     }
 
@@ -1110,8 +1316,10 @@ impl ColumnarSpine {
         if batch.is_empty() {
             return Ok(self.noop_update());
         }
-        let keys = self.key_spec.encode_keys(&batch.batch)?;
-        self.prepare_keyed_delta(batch, &keys)
+        let Some(staged_run) = self.stage_unkeyed_batch(batch)? else {
+            return Ok(self.noop_update());
+        };
+        self.prepare_from_staged_runs(vec![staged_run])
     }
 
     /// Prepare a spine update from an already-keyed `ExecBatch` without mutating live levels.
@@ -1269,7 +1477,7 @@ impl ColumnarSpine {
 
         let staged_snap = SpineSnapshot::from_runs(
             Arc::clone(&self.schema),
-            Arc::from(all_staged.clone()),
+            all_staged.clone(),
             Arc::clone(&self.memory),
             self.target_batch_size,
         );
@@ -1387,10 +1595,11 @@ impl ColumnarSpine {
         while next_levels.len() > 3 && next_levels.last().is_some_and(Vec::is_empty) {
             next_levels.pop();
         }
-        if next_levels[0].capacity() < LEVEL_FANOUT {
-            let need = LEVEL_FANOUT - next_levels[0].capacity();
-            next_levels[0].reserve(need);
-        }
+        // `reserve` is relative to `len`, so ask for the shortfall against `len` to guarantee
+        // `capacity >= LEVEL_FANOUT`: Tier-1 `apply_optimistic_l0_run` pushes into L0 at Stage 3
+        // and relies on this headroom to never reallocate.
+        let l0_len = next_levels[0].len();
+        next_levels[0].reserve(LEVEL_FANOUT.saturating_sub(l0_len));
 
         // Pre-build & charge `published_runs` slice so Stage 3 apply is infallible.
         let total_run_count: usize = next_levels.iter().map(Vec::len).sum();
@@ -1400,13 +1609,12 @@ impl ColumnarSpine {
         for level in &next_levels {
             flat.extend(level.iter().cloned());
         }
-        let next_runs: Arc<[SpineRun]> = Arc::from(flat);
+        let next_runs: SpineRunList = Arc::new(SpineRuns::charged(flat, next_runs_reservation));
 
         Ok(PreparedSpineUpdate {
             is_noop: false,
             next_levels,
             next_runs,
-            next_runs_reservation,
             next_mem_bytes,
             added_compactions,
             schema: Arc::clone(&self.schema),
@@ -1423,7 +1631,6 @@ impl ColumnarSpine {
         }
         let old_levels = std::mem::replace(&mut self.levels, update.next_levels);
         let old_runs = std::mem::replace(&mut self.published_runs, update.next_runs);
-        let old_res = std::mem::replace(&mut self.published_runs_res, update.next_runs_reservation);
         self.total_mem_bytes = update.next_mem_bytes;
         if update.added_compactions > 0 {
             self.compactions = self.compactions.saturating_add(update.added_compactions);
@@ -1434,7 +1641,6 @@ impl ColumnarSpine {
         RetiredSpineResources {
             _old_levels: old_levels,
             _old_runs: Some(old_runs),
-            _old_res: Some(old_res),
         }
     }
 
@@ -1474,12 +1680,14 @@ impl ColumnarSpine {
         }
         let mut next_runs_reservation = self.memory.reserve("spine_published_runs", None);
         next_runs_reservation.try_grow(out.len().saturating_mul(size_of::<SpineRun>()))?;
-        let next_runs: Arc<[SpineRun]> = Arc::from(next_levels[2].clone());
+        let next_runs: SpineRunList = Arc::new(SpineRuns::charged(
+            next_levels[2].clone(),
+            next_runs_reservation,
+        ));
         let _retired = self.apply_prepared(PreparedSpineUpdate {
             is_noop: false,
             next_levels,
             next_runs,
-            next_runs_reservation,
             next_mem_bytes: 0,
             added_compactions: 1,
             schema: Arc::clone(&self.schema),
@@ -1494,7 +1702,6 @@ impl ColumnarSpine {
             is_noop: true,
             next_levels: Vec::new(),
             next_runs: Arc::clone(&self.published_runs),
-            next_runs_reservation: self.memory.reserve("spine_noop", None),
             next_mem_bytes: self.total_mem_bytes,
             added_compactions: 0,
             schema: Arc::clone(&self.schema),
@@ -1518,7 +1725,7 @@ impl ColumnarSpine {
         let old_snap = self.snapshot();
         let delta_snap = SpineSnapshot::from_runs(
             Arc::clone(&self.schema),
-            Arc::from(delta_runs.to_vec()),
+            delta_runs.to_vec(),
             Arc::clone(&self.memory),
             self.target_batch_size,
         );
@@ -1545,6 +1752,26 @@ impl ColumnarSpine {
         Ok(())
     }
 
+    /// Encode keys per `key_spec` and stage `batch` like [`Self::stage_incoming_keyed_batch`].
+    ///
+    /// Keys for the whole batch are encoded only once their workspace has been admitted;
+    /// otherwise the batch is encoded, consolidated, and spilled in admitted chunks.
+    fn stage_unkeyed_batch(&self, batch: &ExecBatch) -> Result<Option<SpineRun>> {
+        let admission = match admit_key_encoding(&self.memory, batch) {
+            Ok(admission) => admission,
+            Err(Error::MemoryLimitExceeded { .. }) => {
+                return self
+                    .spill_oversized_batch(batch, ChunkKeys::Encode(&self.key_spec))
+                    .map(|opt| opt.map(SpineRun::OnDisk));
+            }
+            Err(e) => return Err(e),
+        };
+        let keys = self.key_spec.encode_keys(&batch.batch)?;
+        // Staging re-admits the whole workspace, keys included.
+        drop(admission);
+        self.stage_incoming_keyed_batch(batch, &keys)
+    }
+
     /// Sort & consolidate an incoming keyed batch into either a single `MemSpineRun` or a spilled
     /// `OnDisk` run if it exceeds `mem_budget_bytes` or encounters memory pressure.
     fn stage_incoming_keyed_batch(
@@ -1564,7 +1791,7 @@ impl ColumnarSpine {
             Ok(None) => Ok(None),
             Err(Error::MemoryLimitExceeded { .. }) => {
                 // Oversized incoming delta: chunk into admitted slices, spill each chunk, and merge.
-                self.spill_oversized_keyed_batch(batch, keys)
+                self.spill_oversized_batch(batch, ChunkKeys::Encoded(keys))
                     .map(|opt| opt.map(SpineRun::OnDisk))
             }
             Err(e) => Err(e),
@@ -1579,6 +1806,57 @@ impl ColumnarSpine {
     ) -> Result<Option<Arc<MemSpineRun>>> {
         build_mem_run_keyed_standalone(&self.schema, &self.memory, batch, keys, allow_split_pieces)
     }
+}
+
+/// Logical heap bytes of `array`'s rows, ignoring capacity retained by zero-copy slices.
+fn logical_array_bytes(array: &dyn Array) -> usize {
+    fn view_bytes<T: ByteViewType>(array: &GenericByteViewArray<T>) -> usize {
+        array
+            .len()
+            .saturating_mul(size_of::<u128>())
+            .saturating_add(array.total_buffer_bytes_used())
+            .saturating_add(array.len().div_ceil(8))
+    }
+    match array.data_type() {
+        ArrowDataType::Utf8View => view_bytes(array.as_string_view()),
+        ArrowDataType::BinaryView => view_bytes(array.as_binary_view()),
+        _ => array
+            .to_data()
+            .get_slice_memory_size()
+            .unwrap_or_else(|_| array.get_array_memory_size()),
+    }
+}
+
+/// Conservative per-row workspace estimate for encoding, sorting, and consolidating `batch`:
+/// an owned payload and weight copy, an encoded key of similar size plus its offset, and the
+/// sort scratch charged by [`build_mem_run_keyed_standalone`].
+fn estimated_row_workspace_bytes(batch: &ExecBatch) -> usize {
+    let rows = batch.num_rows().max(1);
+    let payload = batch
+        .batch
+        .columns()
+        .iter()
+        .fold(0usize, |acc, c| acc.saturating_add(logical_array_bytes(c)));
+    payload
+        .div_ceil(rows)
+        .saturating_add(size_of::<i64>())
+        .saturating_mul(2)
+        .saturating_add(size_of::<u32>() * 3 + size_of::<i64>() + 8)
+}
+
+/// Admit the estimated workspace of `batch` before its keys are encoded.
+fn admit_key_encoding(memory: &Arc<MemoryManager>, batch: &ExecBatch) -> Result<MemoryReservation> {
+    let mut admission = memory.reserve("spine_key_encode", None);
+    admission.try_grow(estimated_row_workspace_bytes(batch).saturating_mul(batch.num_rows()))?;
+    Ok(admission)
+}
+
+/// Key source for chunked staging of an oversized batch.
+enum ChunkKeys<'a> {
+    /// Caller-encoded keys covering every row of the batch.
+    Encoded(&'a EncodedKeys),
+    /// Encode each admitted chunk with this spec.
+    Encode(&'a SpineKeySpec),
 }
 
 fn build_mem_run_keyed_standalone(
@@ -1685,28 +1963,55 @@ fn build_mem_run_keyed_standalone(
         compact_owned_byte_view_record_batch(taken)?
     };
     let out_eb = ExecBatch::with_weights(rb, Int64Array::from(out_weights))?;
-    let min_key = out_keys.key_at(0).to_vec();
-    let max_key = out_keys.key_at(out_keys.len() - 1).to_vec();
+    MemSpineRun::new_charged(out_eb, out_keys, has_split_pieces, res).map(Some)
+}
 
-    let live_bytes = exec_batch_memory_bytes(&out_eb)
-        .saturating_add(out_keys.memory_bytes())
-        .saturating_add(min_key.capacity())
-        .saturating_add(max_key.capacity())
-        .saturating_add(size_of::<MemSpineRun>());
-    res.resize(live_bytes)?;
-
-    Ok(Some(Arc::new(MemSpineRun {
-        batch: out_eb,
-        keys: Arc::new(out_keys),
-        min_key,
-        max_key,
-        mem_bytes: live_bytes,
-        has_split_pieces,
-        _reservation: res,
-    })))
+/// Sum of [`SpineRun::key_weight_bound`] over `runs` (saturating). Allocation-free.
+pub(crate) fn runs_key_weight_bound(runs: &[SpineRun]) -> u128 {
+    runs.iter()
+        .fold(0u128, |acc, r| acc.saturating_add(r.key_weight_bound()))
 }
 
 impl ColumnarSpine {
+    /// Upper bound on the distinct Bloom keys in `runs`, used to size a replacement run's
+    /// filter. Many rows sharing one join/sort prefix need only one filter entry, so sizing by
+    /// row count would demand filter memory far beyond what pruning can use.
+    fn bloom_key_bound(&self, runs: &[SpineRun]) -> usize {
+        runs.iter()
+            .map(|run| match run {
+                SpineRun::InMemory(m) => self.mem_run_bloom_keys(m),
+                SpineRun::OnDisk(r) => {
+                    let rows = usize::try_from(r.row_count()).unwrap_or(usize::MAX);
+                    r.distinct_prefix_count()
+                        .map_or(rows, |d| usize::try_from(d).unwrap_or(usize::MAX))
+                }
+            })
+            .fold(0, usize::saturating_add)
+    }
+
+    /// Distinct Bloom keys in a sorted in-memory run (its row count when Bloom is off or a key
+    /// does not decode under the extractor).
+    fn mem_run_bloom_keys(&self, run: &MemSpineRun) -> usize {
+        let rows = run.row_count();
+        if !self.enable_bloom {
+            return rows;
+        }
+        let extractor = self.key_spec.bloom_extractor();
+        let keys = run.keys.as_ref();
+        let mut prev: Option<&[u8]> = None;
+        let mut distinct = 0usize;
+        for i in 0..keys.len() {
+            let Ok(prefix) = extractor.extract_prefix(keys.key_at(i)) else {
+                return rows;
+            };
+            if prev != Some(prefix) {
+                distinct += 1;
+                prev = Some(prefix);
+            }
+        }
+        distinct
+    }
+
     fn max_disk_block_bytes(&self) -> usize {
         (self.memory.limit_bytes() / 32).clamp(64 * 1024, 256 * 1024)
     }
@@ -1717,7 +2022,7 @@ impl ColumnarSpine {
     ) -> Result<Option<Arc<RunFileReader>>> {
         let mut opts = RunWriteOptions::sorted(self.key_spec.sort_dirs(&self.schema), true);
         opts.enable_bloom = self.enable_bloom;
-        opts.expected_rows = mem_run.row_count();
+        opts.expected_rows = self.mem_run_bloom_keys(&mem_run);
         opts.bloom_extractor = self.key_spec.bloom_extractor();
         let mut writer = self.backing.create_writer(
             Arc::clone(&self.schema),
@@ -1748,21 +2053,31 @@ impl ColumnarSpine {
         Ok((reader.row_count() > 0).then_some(reader))
     }
 
-    fn spill_oversized_keyed_batch(
+    /// Stage an oversized batch in admitted chunks, spilling each chunk, and merge the results.
+    ///
+    /// Each chunk is copied into right-sized owned buffers before admission so its estimate
+    /// does not include the source's shared fixed-width and weight buffers, and keys are
+    /// encoded per chunk when not supplied.
+    fn spill_oversized_batch(
         &self,
         batch: &ExecBatch,
-        keys: &EncodedKeys,
+        keys: ChunkKeys<'_>,
     ) -> Result<Option<Arc<RunFileReader>>> {
         let total = batch.num_rows();
         let mut chunk_runs: Vec<SpineRun> = Vec::new();
         let mut offset = 0usize;
-        let mut chunk_rows = self.target_batch_size.min(total).max(1);
+        let rows_that_fit =
+            (self.memory.available_bytes() / estimated_row_workspace_bytes(batch)).max(1);
+        let mut chunk_rows = self.target_batch_size.min(total).min(rows_that_fit).max(1);
 
         while offset < total {
             let mut len = (total - offset).min(chunk_rows);
             let mem_run = loop {
-                let sub_batch = batch.slice(offset, len).compact_sparse_views()?;
-                let sub_keys = keys.slice(offset, len);
+                let sub_batch = batch.detach_rows(offset, len)?;
+                let sub_keys = match keys {
+                    ChunkKeys::Encoded(keys) => keys.slice(offset, len),
+                    ChunkKeys::Encode(spec) => spec.encode_keys(&sub_batch.batch)?,
+                };
                 match self.try_build_mem_run_keyed(&sub_batch, &sub_keys, true) {
                     Ok(opt) => break opt,
                     Err(Error::MemoryLimitExceeded { .. }) if len > 1 => {
@@ -1870,24 +2185,7 @@ impl ColumnarSpine {
         drop(batches);
 
         let out_eb = ExecBatch::with_weights(combined, Int64Array::from(weights))?;
-        let min_key = out_keys.key_at(0).to_vec();
-        let max_key = out_keys.key_at(out_keys.len() - 1).to_vec();
-        let live_bytes = exec_batch_memory_bytes(&out_eb)
-            .saturating_add(out_keys.memory_bytes())
-            .saturating_add(min_key.capacity())
-            .saturating_add(max_key.capacity())
-            .saturating_add(size_of::<MemSpineRun>());
-        acc_res.resize(live_bytes)?;
-
-        Ok(Some(Arc::new(MemSpineRun {
-            batch: out_eb,
-            keys: Arc::new(out_keys),
-            min_key,
-            max_key,
-            mem_bytes: live_bytes,
-            has_split_pieces,
-            _reservation: acc_res,
-        })))
+        MemSpineRun::new_charged(out_eb, out_keys, has_split_pieces, acc_res).map(Some)
     }
 
     /// Consume a temporary spine and consolidate all of its runs into at most one on-disk
@@ -1900,8 +2198,7 @@ impl ColumnarSpine {
         for lvl in &mut self.levels {
             all_runs.append(lvl);
         }
-        self.published_runs = Arc::from([]);
-        self.published_runs_res.release_all();
+        self.published_runs = Arc::new(SpineRuns::default());
         self.total_mem_bytes = 0;
         self.compact_runs_to_disk_inner(all_runs, false, split_overflow_pieces)
     }
@@ -1985,10 +2282,7 @@ impl ColumnarSpine {
         cancelled: &AtomicBool,
         split_overflow_pieces: bool,
     ) -> Result<Option<Arc<RunFileReader>>> {
-        let est_rows: usize = runs
-            .iter()
-            .map(|r| usize::try_from(r.row_count()).unwrap_or(usize::MAX))
-            .fold(0, usize::saturating_add);
+        let est_keys = self.bloom_key_bound(&runs);
         let sources: Vec<MergeRunSource> = runs.iter().map(SpineRun::to_merge_source).collect();
         let mut cursor = MergeCursor::new(
             Arc::clone(&self.schema),
@@ -2002,7 +2296,7 @@ impl ColumnarSpine {
 
         let mut opts = RunWriteOptions::sorted(self.key_spec.sort_dirs(&self.schema), true);
         opts.enable_bloom = self.enable_bloom;
-        opts.expected_rows = est_rows;
+        opts.expected_rows = est_keys;
         opts.bloom_extractor = self.key_spec.bloom_extractor();
 
         let mut writer = self.backing.create_writer(
@@ -2118,6 +2412,84 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn oversized_owned_fixed_width_batch_stages_in_detached_admitted_chunks() {
+        const CAP: usize = 256 * 1024;
+        const ROWS: i64 = 40_000;
+        const KEYS: i64 = 1_000;
+        let spill = Arc::new(SpillManager::ephemeral());
+        let mem = Arc::new(MemoryManager::new(CAP, 0.75));
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "k",
+            ArrowDataType::Int64,
+            false,
+        )]));
+        // Owned Int64 payload and weight buffers of 320 KB each: far above the cap, while
+        // every row is only a few dozen bytes of workspace.
+        let rb = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from_iter_values(
+                (0..ROWS).map(|i| i % KEYS),
+            ))],
+        )
+        .unwrap();
+        let batch = ExecBatch::with_weights(
+            rb,
+            Int64Array::from_iter_values((0..ROWS).map(|i| if i % 2 == 0 { 2 } else { -1 })),
+        )
+        .unwrap();
+        assert!(exec_batch_memory_bytes(&batch) > CAP);
+
+        // A zero-copy one-row slice still reports the whole shared buffers; a detached one
+        // reports only its own row, so a one-row workspace fits.
+        assert!(exec_batch_memory_bytes(&batch.slice(0, 1)) > CAP);
+        let one_row = batch.detach_rows(0, 1).unwrap();
+        assert!(exec_batch_memory_bytes(&one_row) < 1024);
+        let one_keys = SpineKeySpec::FullRow.encode_keys(&one_row.batch).unwrap();
+        assert!(
+            build_mem_run_keyed_standalone(&schema, &mem, &one_row, &one_keys, false)
+                .unwrap()
+                .is_some()
+        );
+        // Key encoding of the whole batch is refused before any keys are allocated.
+        assert!(matches!(
+            ColumnarSpine::build_standalone_fullrow_mem_run(&schema, &mem, &batch),
+            Err(Error::MemoryLimitExceeded { .. })
+        ));
+
+        let mut spine = ColumnarSpine::new(
+            Arc::clone(&schema),
+            SpineKeySpec::FullRow,
+            16 * 1024,
+            Arc::clone(&mem),
+            SpineBacking::ephemeral(Arc::clone(&spill)),
+            1024,
+            None,
+        );
+        spine.insert_delta(&batch).unwrap();
+        assert!(mem.peak_bytes() <= CAP);
+
+        let cancelled = AtomicBool::new(false);
+        let mut iter = spine.snapshot().scan_all(&cancelled).unwrap();
+        let mut got = Vec::new();
+        while let Some((eb, _)) = iter.next_batch().unwrap() {
+            let ks = eb
+                .batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            let ws = eb.weights_slice().unwrap();
+            got.extend((0..eb.num_rows()).map(|i| (ks.value(i), ws[i])));
+        }
+        // Each key appears 40 times, alternating +2 / -1 by row parity (keys keep parity).
+        let want: Vec<(i64, i64)> = (0..KEYS)
+            .map(|k| (k, if k % 2 == 0 { 80 } else { -40 }))
+            .collect();
+        assert_eq!(got, want);
+        assert!(mem.peak_bytes() <= CAP);
     }
 
     #[test]
@@ -2444,6 +2816,221 @@ mod tests {
         drop(retired);
         drop(spine);
         assert_eq!(spill.active_file_count(), 0);
+        assert_eq!(mem.used_bytes(), 0);
+    }
+
+    fn mem_spine(mem: &Arc<MemoryManager>, spill: &Arc<SpillManager>) -> ColumnarSpine {
+        ColumnarSpine::new(
+            kv_schema(),
+            SpineKeySpec::FullRow,
+            1024 * 1024,
+            Arc::clone(mem),
+            SpineBacking::ephemeral(Arc::clone(spill)),
+            64,
+            None,
+        )
+    }
+
+    fn in_memory_run_bytes(snap: &SpineSnapshot) -> usize {
+        snap.runs()
+            .iter()
+            .map(|r| match r {
+                SpineRun::InMemory(m) => m.mem_bytes(),
+                SpineRun::OnDisk(_) => panic!("expected in-memory runs only"),
+            })
+            .sum()
+    }
+
+    #[test]
+    fn multi_run_cursor_keeps_run_charges_until_dropped_after_spine_retirement() {
+        let spill = Arc::new(SpillManager::ephemeral());
+        let mem = Arc::new(MemoryManager::new(16 * 1024 * 1024, 0.75));
+        let schema = kv_schema();
+        let mut spine = mem_spine(&mem, &spill);
+        spine
+            .insert_delta(&make_kv_batch(&schema, &[(Some(1), Some("one"), 1)]))
+            .unwrap();
+        spine
+            .insert_delta(&make_kv_batch(&schema, &[(Some(2), Some("two"), 2)]))
+            .unwrap();
+        let snap = spine.snapshot();
+        assert_eq!(snap.run_count(), 2);
+        let run_bytes = in_memory_run_bytes(&snap);
+        assert!(run_bytes > 0);
+
+        let mut cursor = snap
+            .owned_scan_cursor(mem.reserve("test_scan", None))
+            .unwrap();
+        // Retire every other owner of the runs: the snapshot, the live spine, its run list.
+        drop((snap, spine));
+        assert!(
+            mem.used_bytes() >= run_bytes,
+            "retired runs read by a live cursor must stay charged: used {} < runs {run_bytes}",
+            mem.used_bytes()
+        );
+
+        let cancelled = AtomicBool::new(false);
+        let (eb, _) = cursor.next_batch(&cancelled).unwrap().unwrap();
+        assert_eq!(eb.weights_slice().unwrap(), &[1, 2]);
+        assert!(cursor.next_batch(&cancelled).unwrap().is_none());
+        drop(eb);
+        drop(cursor);
+        assert_eq!(mem.used_bytes(), 0);
+    }
+
+    #[test]
+    fn single_run_batch_alias_keeps_run_charge_until_alias_dropped() {
+        let spill = Arc::new(SpillManager::ephemeral());
+        let mem = Arc::new(MemoryManager::new(16 * 1024 * 1024, 0.75));
+        let schema = kv_schema();
+        let mut spine = mem_spine(&mem, &spill);
+        spine
+            .insert_delta(&make_kv_batch(
+                &schema,
+                &[(Some(1), Some("one"), 1), (Some(2), Some("two"), 3)],
+            ))
+            .unwrap();
+        let snap = spine.snapshot();
+        assert_eq!(snap.run_count(), 1);
+        let run_bytes = in_memory_run_bytes(&snap);
+
+        let cancelled = AtomicBool::new(false);
+        let mut iter = snap.scan_all(&cancelled).unwrap();
+        let (alias, _) = iter.next_batch().unwrap().unwrap();
+        assert!(matches!(iter.inner, SpineScanInner::SingleMem { .. }));
+        drop(iter);
+        drop((snap, spine));
+        // Only the run's own charge remains: it is co-owned by the escaped batch buffers.
+        assert_eq!(mem.used_bytes(), run_bytes);
+        assert_eq!(alias.weights_slice().unwrap(), &[1, 3]);
+
+        let slice = alias.slice(1, 1);
+        drop(alias);
+        assert_eq!(mem.used_bytes(), run_bytes, "slices also keep the charge");
+        drop(slice);
+        assert_eq!(mem.used_bytes(), 0);
+    }
+
+    #[test]
+    fn old_snapshot_keeps_run_list_charge_across_republish() {
+        let spill = Arc::new(SpillManager::ephemeral());
+        let mem = Arc::new(MemoryManager::new(16 * 1024 * 1024, 0.75));
+        let schema = kv_schema();
+        let mut spine = mem_spine(&mem, &spill);
+        spine
+            .insert_delta(&make_kv_batch(&schema, &[(Some(1), Some("one"), 1)]))
+            .unwrap();
+        let old = spine.snapshot();
+        let list_charge = old.runs.charged_bytes();
+        assert!(list_charge > 0, "published run list must be charged");
+        let run_bytes = in_memory_run_bytes(&old);
+
+        // Republish twice (retiring the old list from the spine), then drop the spine.
+        spine
+            .insert_delta(&make_kv_batch(&schema, &[(Some(2), Some("two"), 1)]))
+            .unwrap();
+        spine
+            .insert_delta(&make_kv_batch(&schema, &[(Some(3), Some("three"), 1)]))
+            .unwrap();
+        drop(spine);
+        assert_eq!(mem.used_bytes(), run_bytes + list_charge);
+        assert_eq!(drain_kv(&old), vec![(Some(1), Some("one".into()), 1)]);
+
+        drop(old);
+        assert_eq!(mem.used_bytes(), 0);
+    }
+
+    #[test]
+    fn hot_prefix_compaction_degrades_bloom_instead_of_failing_under_cap() {
+        const CAP: usize = 1024 * 1024;
+        const BATCH: i64 = 4096;
+        const BATCHES: i64 = 96;
+        let spill = Arc::new(SpillManager::ephemeral());
+        let mem = Arc::new(MemoryManager::new(CAP, 0.75));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("grp", ArrowDataType::Int64, false),
+            Field::new("val", ArrowDataType::Int64, false),
+        ]));
+        let asc = SortKeyDir {
+            asc: true,
+            nulls_first: false,
+        };
+        // One Bloom prefix (`grp`) shared by every row; rows stay distinct via the tiebreaker.
+        let key_spec = SpineKeySpec::SortPrefix {
+            prefix_cols: vec![(0, asc)],
+            prefix_types: vec![DataType::Int64],
+            append_row_tiebreaker: true,
+        };
+        let mut spine = ColumnarSpine::new(
+            Arc::clone(&schema),
+            key_spec,
+            64 * 1024,
+            Arc::clone(&mem),
+            SpineBacking::ephemeral(Arc::clone(&spill)),
+            1024,
+            None,
+        );
+        for b in 0..BATCHES {
+            let rb = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from_iter_values(std::iter::repeat_n(
+                        7,
+                        BATCH as usize,
+                    ))),
+                    Arc::new(Int64Array::from_iter_values(b * BATCH..(b + 1) * BATCH)),
+                ],
+            )
+            .unwrap();
+            let eb = ExecBatch::with_weights(
+                rb,
+                Int64Array::from_iter_values(std::iter::repeat_n(1, BATCH as usize)),
+            )
+            .unwrap();
+            spine.insert_delta(&eb).unwrap();
+        }
+        assert!(mem.peak_bytes() <= CAP);
+
+        let snap = spine.snapshot();
+        let disk: Vec<&Arc<RunFileReader>> = snap
+            .runs()
+            .iter()
+            .filter_map(|r| match r {
+                SpineRun::OnDisk(d) => Some(d),
+                SpineRun::InMemory(_) => None,
+            })
+            .collect();
+        assert!(!disk.is_empty());
+        // Filters are sized by the single distinct prefix, not the row count.
+        for r in &disk {
+            assert!(r.bloom_block_count().is_some_and(|b| b <= 2));
+        }
+
+        let mut p7 = Vec::new();
+        encode_value(&Value::Int64(7), &mut p7);
+        let cancelled = AtomicBool::new(false);
+        let mut iter = snap.seek_prefix_iter(&p7, &cancelled).unwrap();
+        let mut vals = Vec::new();
+        while let Some((eb, _)) = iter.next_batch().unwrap() {
+            let vs = eb
+                .batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            assert!(eb.weights_slice().unwrap().iter().all(|&w| w == 1));
+            vals.extend(vs.values().iter().copied());
+        }
+        drop(iter);
+        assert_eq!(vals, (0..BATCH * BATCHES).collect::<Vec<_>>());
+
+        let mut p8 = Vec::new();
+        encode_value(&Value::Int64(8), &mut p8);
+        let mut iter = snap.seek_prefix_iter(&p8, &cancelled).unwrap();
+        assert!(iter.next_batch().unwrap().is_none());
+        drop(iter);
+        drop(snap);
+        drop(spine);
         assert_eq!(mem.used_bytes(), 0);
     }
 }

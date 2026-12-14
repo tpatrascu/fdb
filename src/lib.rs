@@ -24,6 +24,91 @@ pub mod storage;
 pub mod types;
 pub mod wal;
 
+/// Test-only allocation probe: a counting wrapper around the system allocator that counts
+/// allocations made by the *current thread* while a [`test_alloc::Probe`] is alive. Used to
+/// prove Stage-3 view publication performs no allocation (R06 / F-005).
+#[cfg(test)]
+pub(crate) mod test_alloc {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    pub(crate) struct CountingAlloc;
+
+    // `const`-initialized, `Drop`-free thread locals: accessing them never allocates and never
+    // registers a destructor, so they are safe to touch from inside the global allocator.
+    thread_local! {
+        static DEPTH: Cell<u32> = const { Cell::new(0) };
+        static COUNT: Cell<u64> = const { Cell::new(0) };
+    }
+
+    #[inline]
+    fn note_alloc() {
+        // `try_with`: thread-local storage may already be gone during thread teardown.
+        let _ = DEPTH.try_with(|d| {
+            if d.get() > 0 {
+                let _ = COUNT.try_with(|c| c.set(c.get() + 1));
+            }
+        });
+    }
+
+    // SAFETY: every method forwards the caller's arguments unchanged to `System`, which upholds
+    // the `GlobalAlloc` contract; the only extra work is a thread-local counter update that
+    // neither allocates nor unwinds.
+    unsafe impl GlobalAlloc for CountingAlloc {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            note_alloc();
+            // SAFETY: forwarded verbatim; the caller upholds `GlobalAlloc::alloc`'s contract.
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            note_alloc();
+            // SAFETY: forwarded verbatim; the caller upholds `GlobalAlloc::alloc_zeroed`'s contract.
+            unsafe { System.alloc_zeroed(layout) }
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            note_alloc();
+            // SAFETY: forwarded verbatim; `ptr`/`layout` come from this allocator, i.e. `System`.
+            unsafe { System.realloc(ptr, layout, new_size) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            // SAFETY: forwarded verbatim; `ptr`/`layout` come from this allocator, i.e. `System`.
+            unsafe { System.dealloc(ptr, layout) }
+        }
+    }
+
+    /// Counts this thread's allocations until dropped (also on unwind), then adds them to `sink`.
+    pub(crate) struct Probe<'a> {
+        start: u64,
+        sink: &'a AtomicU64,
+    }
+
+    impl<'a> Probe<'a> {
+        pub(crate) fn start(sink: &'a AtomicU64) -> Self {
+            DEPTH.with(|d| d.set(d.get() + 1));
+            Self {
+                start: COUNT.with(Cell::get),
+                sink,
+            }
+        }
+    }
+
+    impl Drop for Probe<'_> {
+        fn drop(&mut self) {
+            let n = COUNT.with(Cell::get) - self.start;
+            DEPTH.with(|d| d.set(d.get() - 1));
+            self.sink.fetch_add(n, Ordering::SeqCst);
+        }
+    }
+}
+
+#[cfg(test)]
+#[global_allocator]
+static TEST_ALLOC: test_alloc::CountingAlloc = test_alloc::CountingAlloc;
+
 pub use btree::{TableMorselPlan, VacuumStats};
 pub use cdc::{
     CdcBatch, CdcConfig, CdcDdlEvent, CdcDegradation, CdcEntry, CdcLog, CdcReader, CdcSlot,

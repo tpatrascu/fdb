@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use arrow_array::{Array, ArrayRef, BooleanArray, Int64Array, RecordBatch, new_null_array};
 use arrow_schema::{DataType as ArrowDataType, Field, Schema, SchemaRef};
@@ -695,6 +695,9 @@ pub struct PreparedCircuitStep {
     op_steps: Vec<PreparedOpStep>,
     output_update: PreparedSpineUpdate,
     out_delta: SpineSnapshot,
+    /// Retirement storage sized pre-WAL for every spine this step installs, so
+    /// [`DbspCircuit::apply_prepared`] never allocates at Stage 3.
+    retired: Vec<RetiredSpineResources>,
 }
 
 impl PreparedCircuitStep {
@@ -711,6 +714,21 @@ impl PreparedCircuitStep {
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.out_delta.is_physically_empty() && self.output_update.is_noop()
+    }
+}
+
+impl PreparedOpStep {
+    /// Upper bound on the retired spine owners this step's operator pushes when applied.
+    fn retired_spine_count(&self) -> usize {
+        match self {
+            PreparedOpStep::BilinearJoin(..)
+            | PreparedOpStep::OuterJoin(..)
+            | PreparedOpStep::SemiJoin(..) => PreparedJoinStep::RETIRED_SPINE_COUNT,
+            PreparedOpStep::GroupBy(_, st) => st.retired_spine_count(),
+            PreparedOpStep::Distinct(..)
+            | PreparedOpStep::Window(..)
+            | PreparedOpStep::TopK(..) => 1,
+        }
     }
 }
 
@@ -792,12 +810,36 @@ impl DbspCircuit {
         self.output_spine.snapshot()
     }
 
+    /// Install a one-shot replay hook on the first `Window` operator; returns `false` if none.
+    #[cfg(test)]
+    pub(crate) fn set_test_window_replay_hook(&self, hook: Box<dyn FnOnce() + Send>) -> bool {
+        for op in &self.ops {
+            if let CircuitOp::Window { op, .. } = op {
+                op.set_test_replay_hook(hook);
+                return true;
+            }
+        }
+        false
+    }
+
     /// Evaluate the entire circuit DAG without mutating any live spine, returning a pre-admitted
     /// [`PreparedCircuitStep`] ready for infallible Stage-3 publication.
     pub fn prepare_step(
         &self,
         table_deltas: &HashMap<TableId, ExecBatch>,
         view_deltas: &HashMap<ViewId, SpineSnapshot>,
+    ) -> Result<PreparedCircuitStep> {
+        self.prepare_step_cancellable(table_deltas, view_deltas, &AtomicBool::new(false))
+    }
+
+    /// [`Self::prepare_step`] that polls `cancelled` between operators and inside spine scans and
+    /// window partition replays, returning [`Error::Cancelled`] once it is set. Preparation
+    /// mutates no live spine, so a cancelled step leaves the circuit exactly as it was.
+    pub fn prepare_step_cancellable(
+        &self,
+        table_deltas: &HashMap<TableId, ExecBatch>,
+        view_deltas: &HashMap<ViewId, SpineSnapshot>,
+        cancelled: &AtomicBool,
     ) -> Result<PreparedCircuitStep> {
         let mut remaining_refs = vec![0u32; self.ops.len()];
         for op in &self.ops {
@@ -824,9 +866,11 @@ impl DbspCircuit {
         }
         let mut stream_deltas: Vec<SpineSnapshot> = Vec::with_capacity(self.ops.len());
         let mut op_steps: Vec<PreparedOpStep> = Vec::new();
-        let cancelled = AtomicBool::new(false);
 
         for (idx, op) in self.ops.iter().enumerate() {
+            if cancelled.load(Ordering::Acquire) {
+                return Err(Error::Cancelled);
+            }
             let sid = StreamId(idx);
             let out_snap = match op {
                 CircuitOp::Scan {
@@ -864,7 +908,7 @@ impl DbspCircuit {
                             let mut cons = self
                                 .factory
                                 .create_temp_consolidator(Arc::clone(output_schema));
-                            let mut iter = vd.scan_all(&cancelled)?;
+                            let mut iter = vd.scan_all(cancelled)?;
                             while let Some((eb, _)) = iter.next_batch()? {
                                 if eb.is_empty() {
                                     continue;
@@ -898,7 +942,7 @@ impl DbspCircuit {
                         let mut cons = self
                             .factory
                             .create_temp_consolidator(Arc::clone(output_schema));
-                        let mut iter = inp.scan_all(&cancelled)?;
+                        let mut iter = inp.scan_all(cancelled)?;
                         while let Some((eb, _)) = iter.next_batch()? {
                             if let Some(filtered) = eval_filter_batch(&eb, predicate)? {
                                 cons.push_batch(&filtered)?;
@@ -920,7 +964,7 @@ impl DbspCircuit {
                         let mut cons = self
                             .factory
                             .create_temp_consolidator(Arc::clone(output_schema));
-                        let mut iter = inp.scan_all(&cancelled)?;
+                        let mut iter = inp.scan_all(cancelled)?;
                         while let Some((eb, _)) = iter.next_batch()? {
                             if eb.is_empty() {
                                 continue;
@@ -943,7 +987,7 @@ impl DbspCircuit {
                         if inp.is_physically_empty() {
                             continue;
                         }
-                        let mut iter = inp.scan_all(&cancelled)?;
+                        let mut iter = inp.scan_all(cancelled)?;
                         while let Some((eb, _)) = iter.next_batch()? {
                             if eb.is_empty() {
                                 continue;
@@ -969,7 +1013,7 @@ impl DbspCircuit {
                         let mut cons = self
                             .factory
                             .create_temp_consolidator(Arc::clone(output_schema));
-                        let mut iter = inp.scan_all(&cancelled)?;
+                        let mut iter = inp.scan_all(cancelled)?;
                         while let Some((eb, _)) = iter.next_batch()? {
                             if eb.is_empty() {
                                 continue;
@@ -1023,7 +1067,11 @@ impl DbspCircuit {
                     out
                 }
                 CircuitOp::Window { input, op } => {
-                    let step = op.prepare_step(&stream_deltas[input.0], &self.factory)?;
+                    let step = op.prepare_step_cancellable(
+                        &stream_deltas[input.0],
+                        &self.factory,
+                        cancelled,
+                    )?;
                     let out = step.out_delta().clone();
                     op_steps.push(PreparedOpStep::Window(sid, step));
                     out
@@ -1074,10 +1122,17 @@ impl DbspCircuit {
         let output_update = self
             .output_spine
             .prepare_delta_snapshot(&root_delta, true)?;
+        // One slot per operator spine plus the output spine, admitted before WAL.
+        let retired_cap = op_steps
+            .iter()
+            .map(PreparedOpStep::retired_spine_count)
+            .sum::<usize>()
+            + 1;
         Ok(PreparedCircuitStep {
             op_steps,
             output_update,
             out_delta: root_delta,
+            retired: Vec::with_capacity(retired_cap),
         })
     }
 
@@ -1087,7 +1142,8 @@ impl DbspCircuit {
         &mut self,
         step: PreparedCircuitStep,
     ) -> (SpineSnapshot, RetiredCircuitResources) {
-        let mut retired = RetiredCircuitResources::default();
+        // Pre-sized in `prepare_step_cancellable`: every push below stays within capacity.
+        let mut retired = step.retired;
         for op_step in step.op_steps {
             match op_step {
                 PreparedOpStep::Distinct(sid, st) => {
@@ -1098,26 +1154,22 @@ impl DbspCircuit {
                 }
                 PreparedOpStep::BilinearJoin(sid, st) => {
                     if let CircuitOp::BilinearJoin { op, .. } = &mut self.ops[sid.0] {
-                        let (_, rs) = op.apply_prepared(st);
-                        retired.extend(rs);
+                        op.apply_prepared_into(st, &mut retired);
                     }
                 }
                 PreparedOpStep::OuterJoin(sid, st) => {
                     if let CircuitOp::OuterJoin { op, .. } = &mut self.ops[sid.0] {
-                        let (_, rs) = op.apply_prepared(st);
-                        retired.extend(rs);
+                        op.apply_prepared_into(st, &mut retired);
                     }
                 }
                 PreparedOpStep::SemiJoin(sid, st) => {
                     if let CircuitOp::SemiJoin { op, .. } = &mut self.ops[sid.0] {
-                        let (_, rs) = op.apply_prepared(st);
-                        retired.extend(rs);
+                        op.apply_prepared_into(st, &mut retired);
                     }
                 }
                 PreparedOpStep::GroupBy(sid, st) => {
                     if let CircuitOp::GroupBy { op, .. } = &mut self.ops[sid.0] {
-                        let (_, rs) = op.apply_prepared(st);
-                        retired.extend(rs);
+                        op.apply_prepared_into(st, &mut retired);
                     }
                 }
                 PreparedOpStep::Window(sid, st) => {
@@ -1135,7 +1187,10 @@ impl DbspCircuit {
             }
         }
         retired.push(self.output_spine.apply_prepared(step.output_update));
-        (step.out_delta, retired)
+        (
+            step.out_delta,
+            RetiredCircuitResources { _retired: retired },
+        )
     }
 
     /// Initialize constant `Values` and empty-table ungrouped `Aggregate` states into the circuit

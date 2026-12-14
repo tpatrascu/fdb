@@ -24,8 +24,36 @@ struct CdcLogInner {
     last_commit_ts: u64,
     /// Highest `commit_ts` known to have completed Stage 3 (including commits that emitted no
     /// CDC frame, tracked when async materialized views exist so `AsyncViewWorker` advances
-    /// without waiting for a non-empty commit).
+    /// without waiting for a non-empty commit, and commits whose frame was lost -- see
+    /// `lost_frames`).
+    ///
+    /// This is *commit activity only*: a view checkpoint watermark is not a commit and must
+    /// never raise it, or an async worker would treat the watermark as proof that every commit
+    /// below it was frameless (F-002). It is also **not** a gap-free frontier on its own; the
+    /// async worker must resolve it against `lost_frames` via [`ObservedFrontier::resolve`].
     observed_commit_ts: u64,
+    /// Inclusive `(lowest, highest)` `commit_ts` of the commits whose frame this session failed
+    /// to put into the log (a failed or refused Stage 3 append, a dropped DDL frame, a failed
+    /// WAL-tail projection). Every such commit is visible in MVCC but absent from the log, so a
+    /// tailing consumer positioned below one must not advance across it on the strength of
+    /// `observed_commit_ts` (F-002). Commits strictly between the two bounds that are *not*
+    /// lost cannot be told apart from lost ones, which is why the resolution is conservative.
+    lost_frames: Option<(u64, u64)>,
+    /// `commit_ts` `A` at which a consumer armed recording while the log had never recorded a
+    /// frame (`min_available_commit_ts == 0`), with recording continuously on since.
+    ///
+    /// Invariant: every commit `> A` either appended its frame, or had no logical delta and so
+    /// legitimately has none (or is a lost frame, which degrades the log and blocks appends for
+    /// the rest of the session). The arm point is taken under `commit_ddl_gate.write()`, so no
+    /// commit is in flight, and a transaction that began before the arm and dropped its deltas
+    /// fails closed with `CdcConsumerRaced`. Hence when the first frame ever is appended at
+    /// `F`, the history is complete from `min(F, A + 1)` -- not only from `F`: a frameless
+    /// commit in `(A, F)` is not lost history and must not expire a consumer enrolled at `A + 1`
+    /// (F-003). It is cleared as soon as recording turns off (the last consumer goes away with
+    /// `cdc.enabled = false`), because commits after that may carry deltas without frames, which
+    /// is exactly the F-038 case `min_available_commit_ts` must keep reporting as expired.
+    /// In-memory only: a reopen falls back to the first-frame rule.
+    recording_complete_since: Option<u64>,
     total_batches_appended: u64,
     segments_gc_deleted: u64,
     /// Segments GC unlinked from the manifest whose file could not actually be removed. The log
@@ -60,6 +88,41 @@ struct GcPlan {
     manifest: CdcManifest,
     /// Segment files to unlink, only after `manifest` has been persisted.
     to_unlink: Vec<u64>,
+}
+
+/// The observed commit head and lost-frame range, sampled together by
+/// [`CdcLog::observed_frontier`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ObservedFrontier {
+    head: u64,
+    lost_frames: Option<(u64, u64)>,
+}
+
+impl ObservedFrontier {
+    /// Resolve how far a consumer whose next unread `commit_ts` is `position + 1`, and that has
+    /// just found no further readable frame, may advance.
+    ///
+    /// Returns the gap-free `commit_ts` it may treat as applied (never below `position`) and,
+    /// when a lost frame lies ahead of `position`, the inclusive `commit_ts` range known to
+    /// contain the first one. Such a gap can never be filled by this session (appends past it
+    /// are refused until a reopen re-projects the `wal.log` tail), so it is terminal for the
+    /// consumer. A lost frame at or below `position` is behind the consumer and is ignored.
+    pub(crate) fn resolve(&self, position: u64) -> (u64, Option<(u64, u64)>) {
+        match self.lost_frames {
+            Some((first, last)) if last > position => {
+                if first > position {
+                    // Every commit in `(position, first)` is frameless: no lost frame there and
+                    // the reader found no frame either.
+                    (first - 1, Some((first, first)))
+                } else {
+                    // Some lost frame lies in `(position, last]`, but the range cannot say which
+                    // commit, so nothing past `position` is provably gap-free.
+                    (position, Some((position + 1, last)))
+                }
+            }
+            _ => (position.max(self.head), None),
+        }
+    }
 }
 
 /// One-shot test fault injected into the `manifest.current` write.
@@ -367,6 +430,8 @@ impl CdcLog {
                 active_writer,
                 last_commit_ts,
                 observed_commit_ts: last_commit_ts,
+                lost_frames: None,
+                recording_complete_since: None,
                 total_batches_appended: 0,
                 segments_gc_deleted: 0,
                 segments_gc_unlink_failures: 0,
@@ -453,7 +518,35 @@ impl CdcLog {
             return true;
         }
         let guard = self.lock_inner();
-        !guard.manifest.slots.is_empty() || !guard.view_watermarks.is_empty()
+        self.should_record_locked(&guard)
+    }
+
+    fn should_record_locked(&self, guard: &CdcLogInner) -> bool {
+        self.config.enabled || !guard.manifest.slots.is_empty() || !guard.view_watermarks.is_empty()
+    }
+
+    /// Clear `recording_complete_since` once nothing makes commits record frames any more.
+    fn reset_recording_floor_if_idle_locked(&self, guard: &mut CdcLogInner) {
+        if !self.should_record_locked(guard) {
+            guard.recording_complete_since = None;
+        }
+    }
+
+    /// Record that a consumer has just armed frame recording at `commit_ts` (F-003).
+    ///
+    /// Must be called with `commit_ddl_gate.write()` held, after the consumer is registered (so
+    /// `should_record()` is already true) and with `commit_ts` equal to the latest published
+    /// commit: then no commit is in flight and every later commit records its deltas. See
+    /// `CdcLogInner::recording_complete_since` for the invariant. A no-op once the log has
+    /// recorded a frame, because `min_available_commit_ts` is then already authoritative.
+    pub(crate) fn note_recording_armed_at(&self, commit_ts: u64) {
+        let mut guard = self.lock_inner();
+        if guard.manifest.min_available_commit_ts != 0 || !self.should_record_locked(&guard) {
+            return;
+        }
+        // An existing floor stays valid: it is cleared whenever recording turns off, so its
+        // presence proves recording has been on continuously since that earlier arm point.
+        guard.recording_complete_since.get_or_insert(commit_ts);
     }
 
     /// Record or update a table's column names so `CdcReader` produces named Arrow fields.
@@ -514,6 +607,7 @@ impl CdcLog {
     pub(crate) fn record_append_failure(&self, commit_ts: u64, err: &Error) {
         let mut guard = self.lock_inner();
         Self::note_append_failure_locked(&mut guard, commit_ts, err);
+        self.notify_cv.notify_all();
     }
 
     /// Raise the in-memory watermark above the frames the segments can actually yield,
@@ -575,7 +669,7 @@ impl CdcLog {
             && guard.appends_blocked
             && let Some(d) = guard.degradation.as_ref()
         {
-            return Err(Error::CdcCorrupt {
+            let err = Error::CdcCorrupt {
                 path: self.cdc_dir.clone(),
                 offset: 0,
                 reason: format!(
@@ -584,7 +678,12 @@ impl CdcLog {
                      logical tail",
                     d.at_commit_ts, d.reason
                 ),
-            });
+            };
+            // The refused commit is visible in MVCC but has no frame: a lost frame, not an
+            // empty commit.
+            Self::note_lost_frame_locked(&mut guard, commit_ts);
+            self.notify_cv.notify_all();
+            return Err(err);
         }
         match self.append_locked(&mut guard, commit_ts, txn_id, payload) {
             Ok(()) => {
@@ -594,6 +693,7 @@ impl CdcLog {
             Err(err) => {
                 if live_commit {
                     Self::note_append_failure_locked(&mut guard, commit_ts, &err);
+                    self.notify_cv.notify_all();
                 } else {
                     guard.active_writer = None;
                 }
@@ -618,6 +718,21 @@ impl CdcLog {
             },
         );
         guard.active_writer = None;
+        Self::note_lost_frame_locked(guard, commit_ts);
+    }
+
+    /// Record that `commit_ts` completed Stage 3 without its frame reaching the log.
+    ///
+    /// The commit counts as observed activity (so a tailing async worker wakes up and notices
+    /// the gap instead of waiting for a later commit), and is remembered in `lost_frames` so
+    /// that activity is never mistaken for a frameless commit (F-002). Callers notify
+    /// `notify_cv`.
+    fn note_lost_frame_locked(guard: &mut CdcLogInner, commit_ts: u64) {
+        guard.lost_frames = Some(match guard.lost_frames {
+            Some((lo, hi)) => (lo.min(commit_ts), hi.max(commit_ts)),
+            None => (commit_ts, commit_ts),
+        });
+        guard.observed_commit_ts = guard.observed_commit_ts.max(commit_ts);
     }
 
     /// Pre-pay the segment rotation a commit of `frame_payload_len` bytes is about to force,
@@ -732,8 +847,15 @@ impl CdcLog {
         // requesting commit 1 was accepted and the consumer silently received a stream that
         // began hundreds of commits late instead of `CdcSlotExpired` (F-038). The first frame
         // ever recorded is that lower bound. `commit_ts` is always >= 1, so this fires once.
+        //
+        // A consumer that armed recording before this first frame (`recording_complete_since`)
+        // proves the commits between its arm point and this frame were frameless rather than
+        // lost, so the floor is the arm point + 1 in that case (F-003).
         if guard.manifest.min_available_commit_ts == 0 {
-            guard.manifest.min_available_commit_ts = commit_ts;
+            guard.manifest.min_available_commit_ts = match guard.recording_complete_since {
+                Some(armed_at) => commit_ts.min(armed_at.saturating_add(1)),
+                None => commit_ts,
+            };
         }
         guard.total_batches_appended += 1;
         Ok(())
@@ -907,7 +1029,9 @@ impl CdcLog {
         let mut candidate = guard.manifest.clone();
         candidate.slots.remove(pos);
         let plan = self.plan_gc(candidate, &guard.view_watermarks);
-        self.commit_gc_plan_locked(&mut guard, plan)
+        let outcome = self.commit_gc_plan_locked(&mut guard, plan);
+        self.reset_recording_floor_if_idle_locked(&mut guard);
+        outcome
     }
 
     pub fn get_slot(&self, name: &str) -> Result<CdcSlot> {
@@ -928,8 +1052,10 @@ impl CdcLog {
     /// Register or advance an in-memory view checkpoint watermark.
     pub fn update_view_watermark(&self, view_id: ViewId, commit_ts: u64) {
         let mut guard = self.lock_inner();
+        // Deliberately does not touch `observed_commit_ts`: a watermark (a new view's seed, or
+        // a worker's progress) is not commit activity, and raising the observed head from it
+        // would let another async worker skip a lost frame below it (F-002).
         guard.view_watermarks.insert(view_id, commit_ts);
-        guard.observed_commit_ts = guard.observed_commit_ts.max(commit_ts);
         self.view_watermark_count
             .store(guard.view_watermarks.len(), Ordering::Release);
     }
@@ -937,6 +1063,7 @@ impl CdcLog {
     pub fn remove_view_watermark(&self, view_id: ViewId) {
         let mut guard = self.lock_inner();
         guard.view_watermarks.remove(&view_id);
+        self.reset_recording_floor_if_idle_locked(&mut guard);
         self.view_watermark_count
             .store(guard.view_watermarks.len(), Ordering::Release);
     }
@@ -955,10 +1082,17 @@ impl CdcLog {
         }
     }
 
-    #[inline]
-    pub(crate) fn observed_commit_ts(&self) -> u64 {
+    /// Snapshot the observed commit head together with the lost-frame range, atomically.
+    ///
+    /// An async worker samples this **before** a nonblocking read; if the read then reports
+    /// the end of the readable frames, [`ObservedFrontier::resolve`] says how far it may
+    /// advance without crossing a lost frame.
+    pub(crate) fn observed_frontier(&self) -> ObservedFrontier {
         let guard = self.lock_inner();
-        guard.observed_commit_ts.max(guard.last_commit_ts)
+        ObservedFrontier {
+            head: guard.observed_commit_ts.max(guard.last_commit_ts),
+            lost_frames: guard.lost_frames,
+        }
     }
 
     /// Record that the logical CDC stream is no longer known to be complete, and block later
@@ -980,8 +1114,13 @@ impl CdcLog {
     /// later frames already appended past it. Blocking there would make every subsequent commit
     /// report `CommittedWithDegradedCdc` for the rest of the session without protecting
     /// anything, which is the very "wedged database" failure mode this remediation removed.
+    ///
+    /// Every caller reports the frame of `d.at_commit_ts` as missing from the log, so that
+    /// `commit_ts` is also recorded as a lost frame for tailing async workers (F-002).
     pub fn mark_degraded_with_blocking(&self, d: CdcDegradation, block_appends: bool) {
         let mut guard = self.lock_inner();
+        Self::note_lost_frame_locked(&mut guard, d.at_commit_ts);
+        self.notify_cv.notify_all();
         if guard.degradation.is_none() {
             guard.degradation = Some(d);
         }

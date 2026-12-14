@@ -11,7 +11,7 @@ use arrow_schema::SchemaRef;
 
 use crate::cdc::codec::EncodedKeys;
 use crate::error::{Error, Result};
-use crate::exec::batch::{ExecBatch, zero_col_record_batch};
+use crate::exec::batch::{ExecBatch, compact_owned_byte_view_record_batch, zero_col_record_batch};
 use crate::exec::pipeline::agg::encode_columnar_sort_key;
 use crate::exec::pipeline::join::{checked_row_count_u32, concat_exec_batches};
 use crate::exec::pipeline::spool::SpoolBuffer;
@@ -912,6 +912,40 @@ fn flush_owned_runs_or_split(
     if batches.is_empty() {
         return Ok(());
     }
+    if batches.len() > 1 {
+        // Concatenate up front and retire the staged originals before sorting. Otherwise the
+        // staged batches and their concatenated copy are both held (and charged) while the
+        // keys are encoded and the run is gathered, and the flush can take the headroom that
+        // other workers need for their bounded in-flight reads.
+        let staged_bytes = batch_bytes(&batches);
+        let mut concat = ctx.reserve_memory("sort_run_concat");
+        let full = match concat.try_grow(staged_bytes) {
+            Ok(_) => concat_exec_batches(schema, &batches).and_then(|full| {
+                concat.resize(exec_batch_memory_bytes(&full))?;
+                Ok(full)
+            }),
+            Err(error) => Err(error),
+        };
+        match full {
+            Ok(full) => {
+                drop(batches);
+                reservation.shrink(staged_bytes);
+                reservation.absorb(&mut concat);
+                batches = vec![full];
+            }
+            Err(Error::MemoryLimitExceeded { .. }) => {
+                drop(concat);
+                let right = batches.split_off(batches.len() / 2);
+                flush_owned_runs_or_split(schema, keys, batches, reservation, runs, ctx)?;
+                return flush_owned_runs_or_split(schema, keys, right, reservation, runs, ctx);
+            }
+            Err(error) => {
+                drop(concat);
+                reservation.shrink(staged_bytes);
+                return Err(error);
+            }
+        }
+    }
     match flush_sorted_run(schema, keys, &batches, ctx) {
         Ok(run) => {
             runs.extend(run);
@@ -1024,6 +1058,15 @@ impl SortLocal {
         spill_gate: &RwLock<()>,
         ctx: &ExecContext<'_>,
     ) -> Result<()> {
+        // A source batch can carry its producer's charge in its buffers (a spilled spool block
+        // or a merge cursor output, see `retain_batch_reservation`). Staging it as-is would keep
+        // that charge alive while `self.reservation` charges the same bytes again, so staged
+        // input would count twice against the hard cap and a later flush could find no headroom
+        // depending on how many blocks the workers happened to hold. Stage an owned copy instead
+        // and drop the original so the producer's charge is released now.
+        let owned = detach_staged_batch(&batch)?;
+        drop(batch);
+        let batch = owned;
         let bytes = exec_batch_memory_bytes(&batch);
         let threshold = external_sort_run_flush_threshold(ctx);
         let skip_stage = !self.spilled_runs.is_empty()
@@ -1094,6 +1137,15 @@ impl SortLocal {
         self.reservation.release_all();
         result
     }
+}
+
+/// Copy `batch` into buffers that share no allocation with it, view payloads included.
+fn detach_staged_batch(batch: &ExecBatch) -> Result<ExecBatch> {
+    let ExecBatch { batch, weights } = batch.detach_rows(0, batch.num_rows())?;
+    Ok(ExecBatch {
+        batch: compact_owned_byte_view_record_batch(batch)?,
+        weights,
+    })
 }
 
 pub(crate) struct SortShared {
@@ -3897,6 +3949,134 @@ mod tests {
         assert!(runs.len() >= 2);
         let total_rows: u64 = runs.iter().map(|r| r.row_count()).sum();
         assert_eq!(total_rows, 64);
+
+        drop(runs);
+        drop(competing);
+        drop(reservation);
+        assert_eq!(ctx.memory_manager().used_bytes(), 0);
+        assert_eq!(ctx.spill_manager().active_file_count(), 0);
+    }
+
+    fn retained_staging_fixture(
+        memory_limit_bytes: usize,
+    ) -> (
+        Vec<SortKeySpec>,
+        SchemaRef,
+        impl Fn(i64, usize) -> ExecBatch,
+        ExecutionConfig,
+    ) {
+        let schema = arrow_schema_from_types(&[
+            ("id", DataType::Int64, false),
+            ("pad", DataType::VarChar, false),
+        ]);
+        let pad = "R".repeat(2_000);
+        let batch_schema = Arc::clone(&schema);
+        let make_batch = move |base: i64, rows: usize| {
+            let data: Vec<_> = (0..rows)
+                .map(|i| {
+                    let id = base + (rows - 1 - i) as i64;
+                    vec![Value::Int64(id), Value::VarChar(format!("{id:04}_{pad}"))]
+                })
+                .collect();
+            ExecBatch::new(rows_to_record_batch(&batch_schema, &data).unwrap())
+        };
+        let order_by = vec![SortKeySpec {
+            expr: VecExpr::Column {
+                index: 0,
+                name: "id".into(),
+                data_type: DataType::Int64,
+            },
+            asc: true,
+            nulls_first: false,
+        }];
+        let config = ExecutionConfig {
+            memory_limit_bytes,
+            spill_trigger_ratio: 0.75,
+            worker_threads: 1,
+            target_batch_size: 64,
+            ..ExecutionConfig::default()
+        };
+        (order_by, schema, make_batch, config)
+    }
+
+    #[test]
+    fn sort_local_staging_releases_the_producer_charge_of_retained_input() {
+        let (order_by, schema, make_batch, config) = retained_staging_fixture(4 * 1024 * 1024);
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let ctx = ExecContext::for_test(&[], &config, &stats, &cancelled);
+        let families = Mutex::new(SpillKeyFamilies::new(1));
+        let keys = SortRunKeys {
+            partition_by: &[],
+            order_by: &order_by,
+            order_families: &families,
+        };
+        let spill_gate = RwLock::new(());
+        let mut local = SortLocal::new(ctx.reserve_memory("test_local"));
+
+        for i in 0..4 {
+            // A spilled spool block: its buffers keep the reader's charge alive.
+            let batch = make_batch(i * 16, 16);
+            let mut producer = ctx.reserve_memory("test_spool_read_block");
+            producer.try_grow(exec_batch_memory_bytes(&batch)).unwrap();
+            let retained =
+                crate::exec::spill::run_file::retain_batch_reservation(batch, producer).unwrap();
+            local
+                .consume(retained, &schema, &keys, &spill_gate, &ctx)
+                .unwrap();
+        }
+        assert_eq!(
+            local.batches.len(),
+            4,
+            "the input must be staged, not spilled"
+        );
+        assert!(local.spilled_runs.is_empty());
+        // Staged rows are charged once, by the sink.
+        assert_eq!(local.reservation.reserved(), batch_bytes(&local.batches));
+        assert_eq!(
+            ctx.memory_manager().used_bytes(),
+            local.reservation.reserved(),
+            "staged batches must not keep their producer's charge alive"
+        );
+        drop(local);
+        assert_eq!(ctx.memory_manager().used_bytes(), 0);
+    }
+
+    #[test]
+    fn sort_flush_retires_staged_originals_before_encoding_keys() {
+        let (order_by, schema, make_batch, config) = retained_staging_fixture(512 * 1024);
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let ctx = ExecContext::for_test(&[], &config, &stats, &cancelled);
+        let families = Mutex::new(SpillKeyFamilies::new(1));
+        let keys = SortRunKeys {
+            partition_by: &[],
+            order_by: &order_by,
+            order_families: &families,
+        };
+
+        let batches: Vec<_> = (0..4).map(|i| make_batch(i * 16, 16)).collect();
+        let staged_bytes = batch_bytes(&batches);
+        let mut reservation = ctx.reserve_memory("test_staged");
+        reservation.try_grow(staged_bytes).unwrap();
+        // Room for the concatenated copy plus a little slack, but not for the copy, the staged
+        // originals and the encoded keys at once (the slack is what another worker's bounded
+        // in-flight read would need).
+        let mut competing = ctx.reserve_memory("test_competing");
+        let leave = staged_bytes.saturating_add(4 * 1024);
+        let hold = ctx.memory_manager().available_bytes().saturating_sub(leave);
+        competing.try_grow(hold).unwrap();
+
+        let mut runs = Vec::new();
+        flush_owned_runs_or_split(&schema, &keys, batches, &mut reservation, &mut runs, &ctx)
+            .unwrap();
+        assert_eq!(reservation.reserved(), 0);
+        assert_eq!(
+            runs.len(),
+            1,
+            "the flush must fit in one run once the staged originals are retired"
+        );
+        assert_eq!(runs[0].row_count(), 64);
 
         drop(runs);
         drop(competing);

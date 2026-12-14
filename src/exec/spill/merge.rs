@@ -56,6 +56,9 @@ pub enum MergeRunSource {
     InMemoryShared {
         batch: ExecBatch,
         keys: Arc<EncodedKeys>,
+        /// Charge for the shared `batch`/`keys`, held by the cursor so the bytes stay charged
+        /// while it reads them even if their original owner (a spine run) is retired.
+        owner: Arc<MemoryReservation>,
     },
     OnDisk(Arc<RunFileReader>),
 }
@@ -113,7 +116,7 @@ impl RunCursor {
                     block_reservation: None,
                 })
             }
-            MergeRunSource::InMemoryShared { batch, keys } => {
+            MergeRunSource::InMemoryShared { batch, keys, owner } => {
                 if batch.is_empty() {
                     return Ok(Self {
                         source: RunCursorSource::InMemory,
@@ -136,7 +139,7 @@ impl RunCursor {
                     current_batch: Some(batch),
                     current_keys: Some(keys),
                     row_idx,
-                    block_reservation: None,
+                    block_reservation: Some(owner),
                 })
             }
             MergeRunSource::OnDisk(reader) => {
