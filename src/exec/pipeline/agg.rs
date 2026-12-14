@@ -33,7 +33,7 @@ use crate::exec::pipeline::join::{checked_row_count_u32, concat_record_batches};
 use crate::exec::pipeline::spool::SpoolBuffer;
 use crate::exec::pipeline::{ExecContext, PipelineSink};
 use crate::exec::spill::run_file::{
-    AggregateRun, BlockIndexEntry, DecodedRunBlock, spill_gather_row_bytes, spill_schema_bytes,
+    BlockIndexEntry, DecodedRunBlock, RunFileReader, spill_gather_row_bytes, spill_schema_bytes,
     spill_write_row_headroom,
 };
 use crate::exec::spill::{
@@ -977,13 +977,8 @@ fn check_aggregate_spill_cancellation(ctx: &ExecContext<'_>) -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
-fn aggregate_run(reader: Arc<crate::exec::spill::RunFileReader>) -> AggregateRun {
-    AggregateRun::from_reader(reader)
-}
-
 fn aggregate_spill_blocks<'a>(
-    reader: &'a AggregateRun,
+    reader: &'a RunFileReader,
     start: usize,
     ctx: &'a ExecContext<'_>,
 ) -> impl Iterator<Item = Result<DecodedRunBlock>> + 'a {
@@ -1116,7 +1111,7 @@ impl AggregateSpillDepth {
     }
 }
 
-type AggregateSpillPartition = (AggregateSpillDepth, AggregateRun);
+type AggregateSpillPartition = (AggregateSpillDepth, Arc<RunFileReader>);
 
 enum AggregateReplay {
     Complete,
@@ -1124,7 +1119,7 @@ enum AggregateReplay {
 }
 
 fn replay_aggregate_partition(
-    reader: &AggregateRun,
+    reader: &RunFileReader,
     depth: AggregateSpillDepth,
     ctx: &ExecContext<'_>,
     mut apply: impl FnMut(&ExecBatch) -> Result<(usize, usize)>,
@@ -1152,7 +1147,7 @@ fn replay_aggregate_partition(
 }
 
 fn aggregate_spill_children(
-    reader: &AggregateRun,
+    reader: &RunFileReader,
     schema: &SchemaRef,
     key_kind: AggregateSpillKey,
     hasher: PartitionHasher,
@@ -1238,7 +1233,7 @@ fn aggregate_spill_children(
     drop(pivot);
     drop(pivot_memory);
     check_aggregate_spill_cancellation(ctx)?;
-    let children = writer.finish_aggregate(ctx.stats)?;
+    let children = writer.finish(ctx.stats)?;
     Ok(children
         .into_iter()
         .enumerate()
@@ -2715,7 +2710,7 @@ impl HashAggregateSink {
         };
         check_aggregate_spill_cancellation(ctx)?;
         let mut stack: Vec<_> = writer
-            .finish_aggregate(ctx.stats)?
+            .finish(ctx.stats)?
             .into_iter()
             .flatten()
             .rev()
@@ -3122,7 +3117,7 @@ impl PipelineSink for HashAggregateSink {
             }
             let pw = self.partitioner.lock().unwrap().take();
             let parts = match pw {
-                Some(w) => w.finish_aggregate(ctx.stats)?,
+                Some(w) => w.finish(ctx.stats)?,
                 None => Vec::new(),
             };
             let mut stack: Vec<_> = parts
@@ -3845,7 +3840,7 @@ impl PipelineSink for DistinctSink {
             }
             let pw = self.partitioner.lock().unwrap().take();
             let parts = match pw {
-                Some(w) => w.finish_aggregate(ctx.stats)?,
+                Some(w) => w.finish(ctx.stats)?,
                 None => Vec::new(),
             };
             let mut stack: Vec<_> = parts
@@ -4547,7 +4542,7 @@ mod tests {
             .flatten()
             .next()
             .unwrap();
-        let reader = aggregate_run(reader);
+        let _ = &reader;
         assert_eq!(reader.block_count(), 3);
 
         let depth = AggregateSpillDepth::Radix(0);
@@ -4676,7 +4671,7 @@ mod tests {
             .flatten()
             .next()
             .unwrap();
-        let reader = aggregate_run(reader);
+        let _ = &reader;
         let cap = AggregateSpillDepth::Radix(MAX_AGG_SPILL_DEPTH);
         let error = || {
             Some(Error::MemoryLimitExceeded {
@@ -4757,7 +4752,7 @@ mod tests {
         );
         let mut pieces: HashMap<i64, Vec<i64>> = HashMap::new();
         for reader in writer.finish(&stats).unwrap().into_iter().flatten() {
-            let reader = aggregate_run(reader);
+            let _ = &reader;
             assert!(reader.block_count() > 1);
             for decoded in aggregate_spill_blocks(&reader, 0, &ctx) {
                 let decoded = decoded.unwrap();
@@ -4823,7 +4818,7 @@ mod tests {
             .flatten()
             .next()
             .unwrap();
-        let reader = aggregate_run(reader);
+        let _ = &reader;
         let decoded = aggregate_spill_blocks(&reader, 0, &ctx)
             .next()
             .unwrap()
@@ -4898,7 +4893,7 @@ mod tests {
         drop(held);
         let mut weights = Vec::new();
         for reader in writer.finish(&stats).unwrap().into_iter().flatten() {
-            let reader = aggregate_run(reader);
+            let _ = &reader;
             for decoded in aggregate_spill_blocks(&reader, 0, &ctx) {
                 weights.extend_from_slice(decoded.unwrap().batch.weights_slice().unwrap());
             }
@@ -4976,7 +4971,7 @@ mod tests {
                 source.push_partition_batch(0, ExecBatch::new(batch), &stats)?;
             }
             let reader = source.finish(&stats)?.into_iter().flatten().next().unwrap();
-            let reader = aggregate_run(reader);
+            let _ = &reader;
             assert_eq!(reader.block_count(), 3);
             assert_eq!(spill.active_file_count(), 1);
 

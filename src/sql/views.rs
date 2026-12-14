@@ -8,6 +8,7 @@ use crate::dbsp::circuit::lower_plan_graph_to_circuit;
 use crate::dbsp::ops::SpineFactory;
 use crate::dbsp::view::MaterializedView;
 use crate::error::Result;
+use crate::exec::AtomicExecutionStats;
 use crate::page::meta::ViewRefreshMode;
 use crate::sql::binder::BoundQuery;
 use crate::sql::ir::lower::lower_query;
@@ -28,6 +29,7 @@ pub fn create_dbsp_materialized_view(
     query: &BoundQuery,
     refresh_mode: ViewRefreshMode,
     if_not_exists: bool,
+    stats: Option<&AtomicExecutionStats>,
 ) -> Result<()> {
     let raw = lower_query(query)?;
     let graph = opt::optimize_with_config(
@@ -44,6 +46,7 @@ pub fn create_dbsp_materialized_view(
         graph,
         refresh_mode,
         if_not_exists,
+        stats,
     )?;
     Ok(())
 }

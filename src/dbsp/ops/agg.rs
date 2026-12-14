@@ -28,14 +28,18 @@ use crate::exec::batch::{ExecBatch, extract_value_at, rows_to_record_batch};
 use crate::exec::pipeline::agg::{CANONICAL_NAN_BITS, RetractableFloatSum, VecAggSpec};
 use crate::exec::spill::{
     BloomKeyExtractor, ColumnarSpine, MemoryPressure, MemoryReservation, PreparedSpineUpdate,
-    ReservationKind, RetiredSpineResources, SortKeyDir, SpineBacking, SpineKeySpec, SpineSnapshot,
-    SpineStats,
+    ReservationKind, RetiredSpineResources, SortKeyDir, SpineBacking, SpineKeySpec,
+    SpinePrefixCursor, SpineSnapshot, SpineStats, SpineWeightProbe,
 };
 use crate::exec::vec_expr::{ColumnarValue, VecExpr};
 use crate::index::key::{encode_row_key_columns, encode_value_ordered};
 use crate::sql::binder::AggKind;
 use crate::sql::types::coerce_value;
-use crate::types::{DataType, Value};
+use crate::types::{DataType, OrdValue, Value};
+
+/// Leading cancelled-key threshold on a `MIN`/`MAX` prefix probe above which
+/// `SpineGroupByOp` proactively compacts `extremum_spines[i]` before Stage 3 (`F-022`).
+const EXTREMUM_TOMBSTONE_COMPACT_THRESHOLD: u64 = 64;
 
 // ============================================================================
 // Exact 256-bit signed integer (`I256`) for retractable integer sums & AVG
@@ -280,8 +284,11 @@ enum AggAccState {
         float_sum: RetractableFloatSum,
         non_null: i128,
     },
-    /// Value lives in `extremum_spines[i]`.
-    Extremum,
+    /// Cached current extremum value and its exact consolidated multiplicity (`> 0`) for this
+    /// group (`None` iff no positive-weight non-null values exist in `extremum_spines[i]`).
+    Extremum {
+        cached: Option<(OrdValue, i128)>,
+    },
 }
 
 impl AggAccState {
@@ -308,13 +315,14 @@ impl AggAccState {
                 float_sum: RetractableFloatSum::default(),
                 non_null: 0,
             },
-            AggKind::Min | AggKind::Max => Self::Extremum,
+            AggKind::Min | AggKind::Max => Self::Extremum { cached: None },
         }
     }
 
     fn is_zero(&self) -> bool {
         match self {
-            Self::CountStar | Self::Extremum => true,
+            Self::CountStar => true,
+            Self::Extremum { cached } => cached.is_none(),
             Self::Count { non_null } => *non_null == 0,
             Self::SumI64 { sum, non_null } | Self::SumU64 { sum, non_null } => {
                 *non_null == 0 && sum.is_zero()
@@ -338,7 +346,7 @@ impl AggAccState {
             return Ok(());
         }
         match self {
-            Self::CountStar | Self::Extremum => Ok(()),
+            Self::CountStar | Self::Extremum { .. } => Ok(()),
             Self::Count { non_null } => {
                 *non_null = non_null.checked_add(weight).ok_or_else(|| {
                     Error::SqlExec(if spec.distinct {
@@ -437,12 +445,7 @@ impl AggAccState {
         }
     }
 
-    fn finalize_value(
-        &self,
-        total_weight: i128,
-        spec: &VecAggSpec,
-        extremum_val: Option<Value>,
-    ) -> Result<Value> {
+    fn finalize_value(&self, total_weight: i128, spec: &VecAggSpec) -> Result<Value> {
         match self {
             Self::CountStar => {
                 let c = i64::try_from(total_weight)
@@ -505,7 +508,9 @@ impl AggAccState {
                 };
                 Ok(Value::Float64(out))
             }
-            Self::Extremum => Ok(extremum_val.unwrap_or(Value::Null)),
+            Self::Extremum { cached } => {
+                Ok(cached.as_ref().map_or(Value::Null, |(v, _)| v.0.clone()))
+            }
         }
     }
 
@@ -547,7 +552,17 @@ impl AggAccState {
                 out.extend_from_slice(&(fbuf.len() as u32).to_le_bytes());
                 out.extend_from_slice(&fbuf);
             }
-            Self::Extremum => out.push(6),
+            Self::Extremum { cached } => {
+                out.push(6);
+                match cached {
+                    None => out.push(0),
+                    Some((val, weight)) => {
+                        out.push(1);
+                        val.0.encode(out);
+                        out.extend_from_slice(&weight.to_le_bytes());
+                    }
+                }
+            }
         }
     }
 
@@ -613,7 +628,28 @@ impl AggAccState {
                     non_null: i128::from_le_bytes(c.try_into().unwrap()),
                 })
             }
-            6 => Ok(Self::Extremum),
+            6 => {
+                let present = *bytes.get(*pos).ok_or_else(invalid)?;
+                *pos += 1;
+                match present {
+                    0 => Ok(Self::Extremum { cached: None }),
+                    1 => {
+                        let mut slice = &bytes[*pos..];
+                        let start_len = slice.len();
+                        let val = Value::decode(&mut slice)?;
+                        *pos += start_len - slice.len();
+                        let w_slice = bytes.get(*pos..*pos + 16).ok_or_else(invalid)?;
+                        *pos += 16;
+                        let weight = i128::from_le_bytes(w_slice.try_into().unwrap());
+                        Ok(Self::Extremum {
+                            cached: Some((OrdValue(val), weight)),
+                        })
+                    }
+                    other => Err(Error::InvalidSchema(format!(
+                        "invalid extremum cache tag {other}"
+                    ))),
+                }
+            }
             other => Err(Error::InvalidSchema(format!(
                 "invalid group accumulator tag {other}"
             ))),
@@ -686,11 +722,11 @@ impl GroupState {
         })
     }
 
-    fn finalize_row(&self, specs: &[VecAggSpec], extrema: &[Option<Value>]) -> Result<Vec<Value>> {
+    fn finalize_row(&self, specs: &[VecAggSpec]) -> Result<Vec<Value>> {
         let mut row = Vec::with_capacity(self.group_values.len() + specs.len());
         row.extend(self.group_values.iter().cloned());
-        for (i, (acc, spec)) in self.aggs.iter().zip(specs.iter()).enumerate() {
-            row.push(acc.finalize_value(self.total_weight, spec, extrema[i].clone())?);
+        for (acc, spec) in self.aggs.iter().zip(specs.iter()) {
+            row.push(acc.finalize_value(self.total_weight, spec)?);
         }
         Ok(row)
     }
@@ -825,6 +861,26 @@ impl PreparedGroupByStep {
     pub fn retired_spine_count(&self) -> usize {
         1 + self.extremum_updates.len() + self.distinct_updates.len()
     }
+
+    #[inline]
+    pub fn added_compactions(&self) -> u64 {
+        let ext: u64 = self
+            .extremum_updates
+            .iter()
+            .flatten()
+            .map(PreparedSpineUpdate::added_compactions)
+            .fold(0u64, u64::saturating_add);
+        let dist: u64 = self
+            .distinct_updates
+            .iter()
+            .flatten()
+            .map(PreparedSpineUpdate::added_compactions)
+            .fold(0u64, u64::saturating_add);
+        self.state_update
+            .added_compactions()
+            .saturating_add(ext)
+            .saturating_add(dist)
+    }
 }
 
 pub struct SpineGroupByOp {
@@ -853,7 +909,9 @@ impl SpineGroupByOp {
             prefix_types: vec![DataType::VarBytes],
             append_row_tiebreaker: true,
         };
-        let state_spine = factory.create_spine(state_schema, state_key_spec);
+        let state_spine = factory
+            .create_spine(state_schema, state_key_spec)
+            .expect("state_spine SpineKeySpec is always valid");
 
         let mut extremum_spines = Vec::with_capacity(aggs.len());
         let mut distinct_spines = Vec::with_capacity(aggs.len());
@@ -875,7 +933,11 @@ impl SpineGroupByOp {
                             SortKeyDir::asc(),
                         )]),
                     };
-                    extremum_spines.push(Some(factory.create_spine(ext_schema, ext_key_spec)));
+                    extremum_spines.push(Some(
+                        factory
+                            .create_spine(ext_schema, ext_key_spec)
+                            .expect("extremum_spine SpineKeySpec is always valid"),
+                    ));
                     distinct_spines.push(None);
                 }
                 AggKind::Count | AggKind::Sum | AggKind::Avg if spec.distinct => {
@@ -886,7 +948,11 @@ impl SpineGroupByOp {
                         prefix_types: vec![DataType::VarBytes],
                         append_row_tiebreaker: true,
                     };
-                    distinct_spines.push(Some(factory.create_spine(dist_schema, dist_key_spec)));
+                    distinct_spines.push(Some(
+                        factory
+                            .create_spine(dist_schema, dist_key_spec)
+                            .expect("distinct_spine SpineKeySpec is always valid"),
+                    ));
                 }
                 _ => {
                     extremum_spines.push(None);
@@ -924,8 +990,7 @@ impl SpineGroupByOp {
             return Ok(None);
         }
         let empty_state = GroupState::empty(Vec::new(), &self.aggs);
-        let extrema = vec![None; self.aggs.len()];
-        let row = empty_state.finalize_row(&self.aggs, &extrema)?;
+        let row = empty_state.finalize_row(&self.aggs)?;
         let rb = rows_to_record_batch(&self.output_schema, &[row])?;
         let eb = ExecBatch::with_weights(rb, Int64Array::from(vec![1i64]))?;
         let mut consolidator = factory.create_temp_consolidator(Arc::clone(&self.output_schema));
@@ -934,44 +999,23 @@ impl SpineGroupByOp {
     }
 
     fn lookup_old_state(
-        state_snap: &SpineSnapshot,
+        state_cursor: &mut SpinePrefixCursor,
         group_key_prefix: &[u8],
     ) -> Result<Option<(Vec<u8>, GroupState)>> {
-        if state_snap.is_physically_empty() {
+        let (first_pos, _) = state_cursor.first_positive_under_prefix(group_key_prefix)?;
+        let Some((rb, row, _)) = first_pos else {
             return Ok(None);
-        }
-        let cancelled = AtomicBool::new(false);
-        let mut iter = state_snap.seek_prefix_iter(group_key_prefix, &cancelled)?;
-        while let Some((eb, _)) = iter.next_batch()? {
-            let ws = eb.weights_slice();
-            let blob_col = eb
-                .batch
-                .column(1)
-                .as_any()
-                .downcast_ref::<BinaryViewArray>()
-                .ok_or_else(|| {
-                    Error::InvalidSchema("state_spine column 1 is not BinaryViewArray".into())
-                })?;
-            for row in 0..eb.num_rows() {
-                let w = ws.map_or(1i64, |s| s[row]);
-                if w > 0 {
-                    let blob = blob_col.value(row).to_vec();
-                    let state = GroupState::decode(&blob)?;
-                    return Ok(Some((blob, state)));
-                }
-            }
-        }
-        Ok(None)
-    }
-
-    fn lookup_extremum(snap: &SpineSnapshot, group_key_prefix: &[u8]) -> Result<Option<Value>> {
-        if snap.is_physically_empty() {
-            return Ok(None);
-        }
-        match snap.first_positive_under_prefix(group_key_prefix)? {
-            Some((rb, row)) => Ok(Some(extract_value_at(rb.column(1).as_ref(), row)?)),
-            None => Ok(None),
-        }
+        };
+        let blob_col = rb
+            .column(1)
+            .as_any()
+            .downcast_ref::<BinaryViewArray>()
+            .ok_or_else(|| {
+                Error::InvalidSchema("state_spine column 1 is not BinaryViewArray".into())
+            })?;
+        let blob = blob_col.value(row).to_vec();
+        let state = GroupState::decode(&blob)?;
+        Ok(Some((blob, state)))
     }
 
     pub fn prepare_step(
@@ -1010,7 +1054,6 @@ impl SpineGroupByOp {
         }
 
         // 1. Stage all extremum_spines and distinct_spines in bounded memory without mutating live spines.
-        let mut old_ext_snaps: Vec<Option<SpineSnapshot>> = Vec::with_capacity(self.aggs.len());
         let mut new_ext_snaps: Vec<Option<SpineSnapshot>> = Vec::with_capacity(self.aggs.len());
         let mut extremum_updates: Vec<Option<PreparedSpineUpdate>> =
             Vec::with_capacity(self.aggs.len());
@@ -1077,12 +1120,10 @@ impl SpineGroupByOp {
                     Ok(Some((out_eb, keys)))
                 })?;
 
-                old_ext_snaps.push(Some(ext_spine.snapshot()));
                 let upd = ext_spine.prepare_from_staged_runs_inner(staged_runs, true)?;
                 new_ext_snaps.push(Some(upd.snapshot()));
                 extremum_updates.push(Some(upd));
             } else {
-                old_ext_snaps.push(None);
                 new_ext_snaps.push(None);
                 extremum_updates.push(None);
             }
@@ -1160,7 +1201,7 @@ impl SpineGroupByOp {
             SpineBacking::ephemeral(Arc::clone(&factory.spill)),
             factory.target_batch_size,
             None,
-        );
+        )?;
         temp_sort_spine.set_enable_bloom(false);
         let group_by = &self.group_by;
         let group_types = &self.group_types;
@@ -1184,6 +1225,14 @@ impl SpineGroupByOp {
 
         // 3. Stream `grouped_delta_snap` group-by-group, updating states & emitting exact output deltas.
         let old_state_snap = self.state_spine.snapshot();
+        let mut old_state_cursor = old_state_snap.reusable_prefix_cursor(16)?;
+        let mut new_ext_cursors: Vec<Option<SpinePrefixCursor>> =
+            (0..self.aggs.len()).map(|_| None).collect();
+        let mut ext_needs_compaction: Vec<bool> = vec![false; self.aggs.len()];
+        let mut old_dist_probes: Vec<Option<SpineWeightProbe>> = old_dist_snaps
+            .iter()
+            .map(|opt| opt.as_ref().map(SpineSnapshot::weight_probe))
+            .collect();
         let state_schema = Arc::clone(self.state_spine.schema());
         let mut state_delta_consolidator =
             factory.create_temp_consolidator(Arc::clone(&state_schema));
@@ -1245,16 +1294,29 @@ impl SpineGroupByOp {
             res
         };
 
+        #[derive(Debug, Clone, Copy, Default)]
+        struct ExtremumDeltaTracker {
+            /// True if any positive-weight non-null delta row for this group had a value
+            /// strictly better than `old_cached` (or `old_cached` was `None` and `w > 0`).
+            better_pos_touched: bool,
+            /// Net delta weight on rows whose coerced non-null value equals `old_cached`.
+            dw_at_old: i128,
+        }
+
         struct ActiveGroup {
             raw_key: Vec<u8>,
             prefix_key: Vec<u8>,
             old_blob: Option<Vec<u8>>,
             old_state: GroupState,
             new_state: GroupState,
+            ext_trackers: Vec<ExtremumDeltaTracker>,
         }
 
         #[allow(clippy::too_many_arguments)]
         let finalize_group = |active: ActiveGroup,
+                              new_ext_cursors: &mut [Option<SpinePrefixCursor>],
+                              ext_needs_compaction: &mut [bool],
+                              old_dist_probes: &mut [Option<SpineWeightProbe>],
                               state_col0: &mut Vec<Vec<u8>>,
                               state_col1: &mut Vec<Vec<u8>>,
                               state_ws: &mut Vec<i64>,
@@ -1266,10 +1328,11 @@ impl SpineGroupByOp {
                               out_cons: &mut DeltaConsolidator|
          -> Result<()> {
             let mut new_state = active.new_state;
-            // Apply any DISTINCT aggregate crossings for this group from `staged_dist_snaps`.
+            // Apply any DISTINCT aggregate crossings for this group from `staged_dist_snaps`
+            // using a shared forward-sweeping `SpineWeightProbe`.
             for (i, spec) in self.aggs.iter().enumerate() {
-                if let (Some(old_dist), Some(staged_dist)) =
-                    (&old_dist_snaps[i], &staged_dist_snaps[i])
+                if let (Some(old_dist_probe), Some(staged_dist)) =
+                    (&mut old_dist_probes[i], &staged_dist_snaps[i])
                 {
                     let cancelled = AtomicBool::new(false);
                     let mut d_iter =
@@ -1287,7 +1350,7 @@ impl SpineGroupByOp {
                             if dw == 0 {
                                 continue;
                             }
-                            let old_w = old_dist.get_exact_weight(dkeys.key_at(r))?;
+                            let old_w = old_dist_probe.get_weight(dkeys.key_at(r))?;
                             let new_w = old_w.checked_add(dw).ok_or_else(|| {
                                 Error::SqlExec("DISTINCT aggregate weight overflow".into())
                             })?;
@@ -1308,36 +1371,72 @@ impl SpineGroupByOp {
                 }
             }
 
+            // Update cached `MIN`/`MAX` accumulators (`F-022`):
+            // - Skip probing `new_ext_snap` entirely when the cached extremum survives untouched
+            //   (0 blocks decoded).
+            // - On miss (strictly better value inserted or old extremum retracted to `<= 0`),
+            //   probe via the lazily-created reusable `SpinePrefixCursor`, and mark the spine
+            //   for proactive compaction if skipped cancelled tombstones hit the threshold.
+            for (i, ext_snap_opt) in new_ext_snaps.iter().enumerate() {
+                let Some(ext_snap) = ext_snap_opt else {
+                    continue;
+                };
+                let old_cached = match &active.old_state.aggs[i] {
+                    AggAccState::Extremum { cached } => cached.as_ref(),
+                    _ => None,
+                };
+                let tracker = active.ext_trackers[i];
+                let fast_new = match old_cached {
+                    Some((old_ov, old_w)) if !tracker.better_pos_touched => {
+                        let new_w = old_w
+                            .checked_add(tracker.dw_at_old)
+                            .ok_or_else(|| Error::SqlExec("MIN/MAX weight overflow".into()))?;
+                        if new_w > 0 {
+                            Some(Some((old_ov.clone(), new_w)))
+                        } else {
+                            None
+                        }
+                    }
+                    None if !tracker.better_pos_touched => Some(None),
+                    _ => None,
+                };
+                let new_cached = match fast_new {
+                    Some(hit) => hit,
+                    None => {
+                        if new_ext_cursors[i].is_none() {
+                            new_ext_cursors[i] = Some(ext_snap.reusable_prefix_cursor(16)?);
+                        }
+                        let (first_pos, skipped) = new_ext_cursors[i]
+                            .as_mut()
+                            .unwrap()
+                            .first_positive_under_prefix(&active.prefix_key)?;
+                        if skipped >= EXTREMUM_TOMBSTONE_COMPACT_THRESHOLD {
+                            ext_needs_compaction[i] = true;
+                        }
+                        match first_pos {
+                            Some((rb, row, weight)) => {
+                                let val = extract_value_at(rb.column(1).as_ref(), row)?;
+                                Some((OrdValue(val), i128::from(weight)))
+                            }
+                            None => None,
+                        }
+                    }
+                };
+                new_state.aggs[i] = AggAccState::Extremum { cached: new_cached };
+            }
+
             let is_ungrouped = self.is_ungrouped();
             let old_emitted = is_ungrouped || active.old_state.total_weight > 0;
             let new_emitted = is_ungrouped || new_state.total_weight > 0;
 
             let old_row = if old_emitted {
-                let mut old_ext = Vec::with_capacity(self.aggs.len());
-                for snap_opt in &old_ext_snaps {
-                    match snap_opt {
-                        Some(snap) => {
-                            old_ext.push(Self::lookup_extremum(snap, &active.prefix_key)?);
-                        }
-                        None => old_ext.push(None),
-                    }
-                }
-                Some(active.old_state.finalize_row(&self.aggs, &old_ext)?)
+                Some(active.old_state.finalize_row(&self.aggs)?)
             } else {
                 None
             };
 
             let new_row = if new_emitted {
-                let mut new_ext = Vec::with_capacity(self.aggs.len());
-                for snap_opt in &new_ext_snaps {
-                    match snap_opt {
-                        Some(snap) => {
-                            new_ext.push(Self::lookup_extremum(snap, &active.prefix_key)?);
-                        }
-                        None => new_ext.push(None),
-                    }
-                }
-                Some(new_state.finalize_row(&self.aggs, &new_ext)?)
+                Some(new_state.finalize_row(&self.aggs)?)
             } else {
                 None
             };
@@ -1474,10 +1573,11 @@ impl SpineGroupByOp {
             }
             let (raw_gkeys, group_evaled) =
                 encode_group_keys_for_batch(&eb.batch, &self.group_by, &self.group_types)?;
-            // Evaluate non-distinct, non-extremum aggregate arguments once per batch.
+            // Evaluate non-distinct aggregate arguments once per batch (including MIN/MAX so
+            // cached extremum fast-path checks see exact coerced delta values).
             let mut arg_evals: Vec<Option<ColumnarValue>> = Vec::with_capacity(self.aggs.len());
             for (i, spec) in self.aggs.iter().enumerate() {
-                if self.extremum_spines[i].is_some() || self.distinct_spines[i].is_some() {
+                if self.distinct_spines[i].is_some() {
                     arg_evals.push(None);
                 } else if let Some(arg) = &spec.arg {
                     arg_evals.push(Some(arg.eval(&eb.batch, &[])?));
@@ -1499,6 +1599,9 @@ impl SpineGroupByOp {
                     if let Some(prev) = active.take() {
                         finalize_group(
                             prev,
+                            &mut new_ext_cursors,
+                            &mut ext_needs_compaction,
+                            &mut old_dist_probes,
                             &mut state_col0_buf,
                             &mut state_col1_buf,
                             &mut state_w_buf,
@@ -1512,7 +1615,7 @@ impl SpineGroupByOp {
                     }
                     let prefix_key = encode_group_key_prefix(&raw_key);
                     let (old_blob, old_state) =
-                        match Self::lookup_old_state(&old_state_snap, &prefix_key)? {
+                        match Self::lookup_old_state(&mut old_state_cursor, &prefix_key)? {
                             Some((blob, st)) => (Some(blob), st),
                             None => {
                                 let gvals =
@@ -1527,6 +1630,7 @@ impl SpineGroupByOp {
                         old_blob,
                         old_state,
                         new_state,
+                        ext_trackers: vec![ExtremumDeltaTracker::default(); self.aggs.len()],
                     });
                 }
 
@@ -1537,9 +1641,41 @@ impl SpineGroupByOp {
                     .checked_add(w)
                     .ok_or_else(|| Error::SqlExec("COUNT overflow".into()))?;
                 for (i, spec) in self.aggs.iter().enumerate() {
-                    if let Some(ref arg_cv) = arg_evals[i] {
-                        let val = arg_cv.value_at(row)?;
-                        grp.new_state.aggs[i].apply_weighted(&val, w, spec)?;
+                    let Some(ref arg_cv) = arg_evals[i] else {
+                        continue;
+                    };
+                    let raw_val = arg_cv.value_at(row)?;
+                    if self.extremum_spines[i].is_some() {
+                        if matches!(raw_val, Value::Null) {
+                            continue;
+                        }
+                        let coerced = coerce_value(raw_val, spec.output_type)?;
+                        let ov = OrdValue(coerced);
+                        let is_min = spec.kind == AggKind::Min;
+                        match &grp.old_state.aggs[i] {
+                            AggAccState::Extremum {
+                                cached: Some((old_ov, _)),
+                            } => {
+                                let ord = ov.cmp(old_ov);
+                                if ord.is_eq() {
+                                    grp.ext_trackers[i].dw_at_old =
+                                        grp.ext_trackers[i].dw_at_old.checked_add(w).ok_or_else(
+                                            || Error::SqlExec("MIN/MAX weight overflow".into()),
+                                        )?;
+                                } else if w > 0
+                                    && ((is_min && ord.is_lt()) || (!is_min && ord.is_gt()))
+                                {
+                                    grp.ext_trackers[i].better_pos_touched = true;
+                                }
+                            }
+                            _ => {
+                                if w > 0 {
+                                    grp.ext_trackers[i].better_pos_touched = true;
+                                }
+                            }
+                        }
+                    } else {
+                        grp.new_state.aggs[i].apply_weighted(&raw_val, w, spec)?;
                     }
                 }
             }
@@ -1547,6 +1683,9 @@ impl SpineGroupByOp {
         if let Some(last) = active.take() {
             finalize_group(
                 last,
+                &mut new_ext_cursors,
+                &mut ext_needs_compaction,
+                &mut old_dist_probes,
                 &mut state_col0_buf,
                 &mut state_col1_buf,
                 &mut state_w_buf,
@@ -1557,6 +1696,25 @@ impl SpineGroupByOp {
                 &mut state_delta_consolidator,
                 &mut out_delta_consolidator,
             )?;
+        }
+
+        drop(iter);
+        drop(old_state_cursor);
+        drop(new_ext_cursors);
+        drop(old_dist_probes);
+        drop(new_ext_snaps);
+        drop(old_dist_snaps);
+        drop(staged_dist_snaps);
+
+        // Proactively compact any `extremum_spine` that encountered a deep leading tombstone run
+        // so subsequent probes remain O(1) blocks (`F-022`).
+        for (i, needs_compact) in ext_needs_compaction.into_iter().enumerate() {
+            if needs_compact
+                && let (Some(ext_spine), Some(upd)) =
+                    (&self.extremum_spines[i], extremum_updates[i].take())
+            {
+                extremum_updates[i] = Some(ext_spine.compact_prepared_update(upd)?);
+            }
         }
 
         flush_state_buf(

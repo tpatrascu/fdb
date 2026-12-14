@@ -34,9 +34,10 @@ pub use pipeline::{
     PipelineSource, VectorizedOp, execute_pipeline, execute_pipelines,
 };
 pub use spill::{
-    BloomKeyExtractor, ColumnarSpine, MemoryManager, MemoryPressure, MemoryReservation,
-    MergeCursor, MergeMode, MergeRunSource, QueryMemoryAccount, RunFileReader, RunFileWriter,
-    SpillManager, SpineBacking, SpineKeySpec, SpineRun, SpineScanIter, SpineSnapshot, SpineStats,
+    BloomKeyExtractor, ColumnarSpine, DEFAULT_MAX_OPEN_RUN_FDS, MemoryManager, MemoryPressure,
+    MemoryReservation, MergeCursor, MergeMode, MergeRunSource, QueryMemoryAccount, RunFdPool,
+    RunFdPoolStats, RunFileReader, RunFileWriter, SpillManager, SpineBacking, SpineKeySpec,
+    SpineRun, SpineScanIter, SpineSnapshot, SpineStats,
 };
 pub use vec_expr::{ColumnarValue, VecExpr};
 
@@ -172,7 +173,7 @@ pub struct ExecutionStats {
     pub bytes_spilled: u64,
     /// Total temporary spill files created by this query.
     pub spill_files_created: u64,
-    /// Spine compactions performed. SQL reports zero until Spine accounting is available.
+    /// Spine compactions performed during this statement or transaction commit.
     pub spine_compactions: u64,
 }
 
@@ -255,8 +256,16 @@ impl AtomicExecutionStats {
     }
 
     #[inline]
+    pub fn add_spine_compactions(&self, compactions: u64) {
+        if compactions > 0 {
+            self.spine_compactions
+                .fetch_add(compactions, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
     pub fn inc_spine_compactions(&self) {
-        self.spine_compactions.fetch_add(1, Ordering::Relaxed);
+        self.add_spine_compactions(1);
     }
 
     /// Read each counter independently. During concurrent updates the values may reflect

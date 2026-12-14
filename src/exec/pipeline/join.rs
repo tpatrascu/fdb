@@ -1232,17 +1232,18 @@ fn grace_probe_headroom(
         .map(|row| spill_gather_row_bytes(build, row))
         .max()
         .unwrap_or_default();
-    let per_block = reader
-        .index_entries()
-        .iter()
-        .map(|entry| {
-            let joined_row = build_row.saturating_add(reader.block_gather_row_bound(entry));
+    let per_block = (0..reader.block_count())
+        .map(|b_idx| {
+            let joined_row = build_row
+                .saturating_add(reader.block_gather_row_bound_at(b_idx).unwrap_or_default());
             let write_row = spill_write_row_headroom(columns, joined_row).max(schema_bytes);
             let scatter = routing
                 .saturating_add(array_metadata.saturating_mul(2))
                 .saturating_add(joined_row)
                 .saturating_add(write_row);
-            reader.retained_block_headroom(entry, scatter)
+            reader
+                .retained_block_headroom_at(b_idx, scatter)
+                .unwrap_or_default()
         })
         .max()
         .unwrap_or_default();

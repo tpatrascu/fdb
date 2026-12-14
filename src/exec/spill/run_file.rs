@@ -15,7 +15,7 @@
 //!        [52..56] schema_crc32c: u32 (CRC32C over [64 .. 64 + schema_len])
 //!        [56..60] reserved: [u8; 4] (zeros)
 //!        [60..64] header_crc32c: u32 (CRC32C over [4..60], transitively covering schema_crc32c)
-//!   2. Schema, Sort & Bloom Policy Descriptor (starts at byte 64, length `schema_len`)
+//!   2. Schema, Sort, Bloom Policy & Run-Stats Descriptor (starts at byte 64, length `schema_len`)
 //!   3. Data Blocks 0..M-1 (each a verbatim `ColumnarBlock` "FDBB" with its own CRC32C)
 //!   4. Sparse Block Index (at `index_offset`, trailing CRC32C)
 //!   5. [Optional] Blocked Bloom Filter (at `bloom_offset`, trailing CRC32C)
@@ -30,12 +30,13 @@
 //! `RunFileReader` uses positional `pread` (`FileExt::read_exact_at`) for lock-free concurrent
 //! block reads.
 
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use arrow_array::{Array, BinaryViewArray, Int64Array, RecordBatch, StringViewArray, make_array};
 use arrow_buffer::{BooleanBuffer, Buffer, NullBuffer};
@@ -50,7 +51,9 @@ use crate::error::{Error, Result};
 use crate::exec::AtomicExecutionStats;
 use crate::exec::batch::{ExecBatch, arrow_type_to_fdb};
 use crate::exec::spill::manager::{SpillFile, SpillManager};
-use crate::exec::spill::memory::{MemoryReservation, exec_batch_memory_bytes};
+use crate::exec::spill::memory::{
+    MemoryManager, MemoryReservation, ReservationKind, exec_batch_memory_bytes,
+};
 use crate::exec::spill::{map_spill_read_error, spill_corrupt as corrupt};
 use crate::index::key::{TAG_NON_NULL, TAG_NULL, TAG_NULL_FIRST, prefix_successor};
 use crate::types::{DataType, read_slice, read_u8, read_u32, read_u64};
@@ -77,42 +80,384 @@ const BLOOM_POLICY_TAG_FULL_KEY: u8 = 0;
 const BLOOM_POLICY_TAG_SORT_PREFIX: u8 = 1;
 const BLOOM_POLICY_TAG_JOIN_PREFIX: u8 = 2;
 
-const DEFAULT_MAX_RETAINED_SPINE_FDS: usize = 64;
-static RETAINED_SPINE_FDS: AtomicUsize = AtomicUsize::new(0);
-#[cfg(test)]
-static TEST_MAX_RETAINED_SPINE_FDS: AtomicUsize = AtomicUsize::new(DEFAULT_MAX_RETAINED_SPINE_FDS);
+/// Fixed-size run-statistics trailer appended to the checksummed schema descriptor:
+/// `meta_flags(1) + total_abs_weight(16) + max_key_abs_weight(16) + distinct_prefixes(8) = 41B`.
+const RUN_STATS_TRAILER_LEN: usize = 41;
+const META_FLAG_HAS_SPLIT_PIECES: u8 = 1 << 0;
+const META_FLAG_HAS_DISTINCT_PREFIXES: u8 = 1 << 1;
+const KNOWN_META_FLAGS: u8 = META_FLAG_HAS_SPLIT_PIECES | META_FLAG_HAS_DISTINCT_PREFIXES;
+
+/// Default maximum number of concurrently cached open run file descriptors per [`RunFdPool`].
+pub const DEFAULT_MAX_OPEN_RUN_FDS: usize = 64;
+
+static NEXT_RUN_UID: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+fn next_run_uid() -> u64 {
+    NEXT_RUN_UID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Snapshot of [`RunFdPool`] utilization and cache behavior.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RunFdPoolStats {
+    pub open_fds: usize,
+    pub capacity: usize,
+    pub hits: u64,
+    pub misses: u64,
+    pub evictions: u64,
+    pub reopens: u64,
+    pub blocks_decoded: u64,
+}
 
 #[derive(Debug)]
-struct SpineFdGuard;
+struct FdLruNode {
+    run_uid: u64,
+    identity: FileIdentity,
+    file: Arc<File>,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
 
-impl SpineFdGuard {
-    fn try_acquire() -> Option<Self> {
-        #[cfg(test)]
-        let cap = TEST_MAX_RETAINED_SPINE_FDS.load(Ordering::Acquire);
-        #[cfg(not(test))]
-        let cap = DEFAULT_MAX_RETAINED_SPINE_FDS;
-        let mut cur = RETAINED_SPINE_FDS.load(Ordering::Acquire);
-        loop {
-            if cur >= cap {
-                return None;
+#[derive(Debug)]
+struct FdPoolInner {
+    capacity: usize,
+    map: HashMap<u64, usize>,
+    entries: Vec<Option<FdLruNode>>,
+    free_slots: Vec<usize>,
+    head: Option<usize>,
+    tail: Option<usize>,
+}
+
+impl FdPoolInner {
+    fn new(capacity: usize) -> Self {
+        let cap = capacity.max(1);
+        Self {
+            capacity: cap,
+            map: HashMap::with_capacity(cap),
+            entries: Vec::with_capacity(cap),
+            free_slots: Vec::new(),
+            head: None,
+            tail: None,
+        }
+    }
+
+    fn detach(&mut self, slot: usize) {
+        let (prev, next) = {
+            let node = self.entries[slot].as_ref().expect("valid LRU slot");
+            (node.prev, node.next)
+        };
+        if let Some(p) = prev {
+            self.entries[p].as_mut().expect("valid prev slot").next = next;
+        } else {
+            self.head = next;
+        }
+        if let Some(n) = next {
+            self.entries[n].as_mut().expect("valid next slot").prev = prev;
+        } else {
+            self.tail = prev;
+        }
+        let node = self.entries[slot].as_mut().expect("valid LRU slot");
+        node.prev = None;
+        node.next = None;
+    }
+
+    fn push_front(&mut self, slot: usize) {
+        let old_head = self.head;
+        {
+            let node = self.entries[slot].as_mut().expect("valid LRU slot");
+            node.prev = None;
+            node.next = old_head;
+        }
+        if let Some(h) = old_head {
+            self.entries[h].as_mut().expect("valid head slot").prev = Some(slot);
+        } else {
+            self.tail = Some(slot);
+        }
+        self.head = Some(slot);
+    }
+
+    fn pop_lru(&mut self) -> Option<Arc<File>> {
+        let slot = self.tail?;
+        self.detach(slot);
+        let node = self.entries[slot].take().expect("valid tail slot");
+        self.map.remove(&node.run_uid);
+        self.free_slots.push(slot);
+        Some(node.file)
+    }
+
+    fn remove_uid(&mut self, run_uid: u64) -> Option<Arc<File>> {
+        let slot = self.map.remove(&run_uid)?;
+        self.detach(slot);
+        let node = self.entries[slot].take().expect("valid mapped slot");
+        self.free_slots.push(slot);
+        Some(node.file)
+    }
+
+    fn insert(
+        &mut self,
+        run_uid: u64,
+        identity: FileIdentity,
+        file: Arc<File>,
+    ) -> Option<Arc<File>> {
+        if let Some(&slot) = self.map.get(&run_uid) {
+            let old_file = {
+                let node = self.entries[slot].as_mut().expect("valid mapped slot");
+                node.identity = identity;
+                std::mem::replace(&mut node.file, file)
+            };
+            self.detach(slot);
+            self.push_front(slot);
+            return Some(old_file);
+        }
+        let evicted = if self.map.len() >= self.capacity {
+            self.pop_lru()
+        } else {
+            None
+        };
+        let node = FdLruNode {
+            run_uid,
+            identity,
+            file,
+            prev: None,
+            next: None,
+        };
+        let slot = match self.free_slots.pop() {
+            Some(s) => {
+                self.entries[s] = Some(node);
+                s
             }
-            match RETAINED_SPINE_FDS.compare_exchange_weak(
-                cur,
-                cur + 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return Some(Self),
-                Err(actual) => cur = actual,
+            None => {
+                let s = self.entries.len();
+                self.entries.push(Some(node));
+                s
             }
+        };
+        self.map.insert(run_uid, slot);
+        self.push_front(slot);
+        evicted
+    }
+}
+
+/// Bounded O(1) LRU cache of open `.run` / `.spine` file descriptors.
+///
+/// Shared across all sealed and reopened [`RunFileReader`]s in a database or standalone pool so
+/// concurrent readers perform lock-free positional `pread` on cached `Arc<File>` handles without
+/// exceeding the OS file-descriptor cap or suffering per-block `open(2)` churn.
+#[derive(Debug)]
+pub struct RunFdPool {
+    inner: Mutex<FdPoolInner>,
+    hits: AtomicU64,
+    misses: AtomicU64,
+    evictions: AtomicU64,
+    reopens: AtomicU64,
+    blocks_decoded: AtomicU64,
+}
+
+impl Default for RunFdPool {
+    fn default() -> Self {
+        Self::new(DEFAULT_MAX_OPEN_RUN_FDS)
+    }
+}
+
+impl RunFdPool {
+    /// Construct a bounded LRU descriptor pool holding at most `capacity` (clamped `>= 1`) open FDs.
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            inner: Mutex::new(FdPoolInner::new(capacity)),
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+            evictions: AtomicU64::new(0),
+            reopens: AtomicU64::new(0),
+            blocks_decoded: AtomicU64::new(0),
+        }
+    }
+
+    /// Process-wide fallback pool used by standalone [`RunFileReader::open_path`] / `open_file`
+    /// and [`RunFileWriter::create_file`] callers that do not pass an explicit pool.
+    pub fn global() -> &'static Arc<Self> {
+        static GLOBAL: OnceLock<Arc<RunFdPool>> = OnceLock::new();
+        GLOBAL.get_or_init(|| Arc::new(RunFdPool::default()))
+    }
+
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.inner.lock().unwrap().capacity
+    }
+
+    #[inline]
+    pub fn open_count(&self) -> usize {
+        self.inner.lock().unwrap().map.len()
+    }
+
+    #[inline]
+    pub fn contains(&self, run_uid: u64) -> bool {
+        self.inner.lock().unwrap().map.contains_key(&run_uid)
+    }
+
+    #[inline]
+    pub fn blocks_decoded(&self) -> u64 {
+        self.blocks_decoded.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    fn record_block_decoded(&self) {
+        self.blocks_decoded.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn stats(&self) -> RunFdPoolStats {
+        let g = self.inner.lock().unwrap();
+        RunFdPoolStats {
+            open_fds: g.map.len(),
+            capacity: g.capacity,
+            hits: self.hits.load(Ordering::Relaxed),
+            misses: self.misses.load(Ordering::Relaxed),
+            evictions: self.evictions.load(Ordering::Relaxed),
+            reopens: self.reopens.load(Ordering::Relaxed),
+            blocks_decoded: self.blocks_decoded.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Evict one LRU entry ahead of opening a new descriptor if the pool is at capacity,
+    /// ensuring live OS descriptors never transiently exceed `capacity`.
+    fn prepare_open_slot(&self) {
+        let evicted = {
+            let mut g = self.inner.lock().unwrap();
+            if g.map.len() >= g.capacity {
+                g.pop_lru()
+            } else {
+                None
+            }
+        };
+        if evicted.is_some() {
+            self.evictions.fetch_add(1, Ordering::Relaxed);
+            drop(evicted);
+        }
+    }
+
+    fn insert(&self, run_uid: u64, identity: FileIdentity, file: Arc<File>) {
+        let evicted = {
+            let mut g = self.inner.lock().unwrap();
+            let was_present = g.map.contains_key(&run_uid);
+            let ev = g.insert(run_uid, identity, file);
+            (!was_present && ev.is_some()).then_some(ev).flatten()
+        };
+        if evicted.is_some() {
+            self.evictions.fetch_add(1, Ordering::Relaxed);
+            drop(evicted);
+        }
+    }
+
+    fn evict(&self, run_uid: u64) {
+        let removed = {
+            let mut g = self.inner.lock().unwrap();
+            g.remove_uid(run_uid)
+        };
+        drop(removed);
+    }
+
+    fn get_or_open(
+        &self,
+        run_uid: u64,
+        path: &Path,
+        identity: FileIdentity,
+    ) -> std::io::Result<Arc<File>> {
+        // Fast path: O(1) hit in LRU cache; clone Arc<File> and perform pread lock-free.
+        let evicted_before_open = {
+            let mut g = self.inner.lock().unwrap();
+            if let Some(&slot) = g.map.get(&run_uid) {
+                let matches = g.entries[slot]
+                    .as_ref()
+                    .is_some_and(|n| n.identity == identity);
+                if matches {
+                    let file = Arc::clone(&g.entries[slot].as_ref().unwrap().file);
+                    g.detach(slot);
+                    g.push_front(slot);
+                    self.hits.fetch_add(1, Ordering::Relaxed);
+                    return Ok(file);
+                }
+                let stale = g.remove_uid(run_uid);
+                drop(stale);
+            }
+            if g.map.len() >= g.capacity {
+                g.pop_lru()
+            } else {
+                None
+            }
+        };
+        if evicted_before_open.is_some() {
+            self.evictions.fetch_add(1, Ordering::Relaxed);
+            drop(evicted_before_open);
+        }
+        self.misses.fetch_add(1, Ordering::Relaxed);
+
+        // Slow path: reopen outside the pool mutex with FileIdentity verification.
+        let reopened = Arc::new(identity.reopen(path, false)?);
+        self.reopens.fetch_add(1, Ordering::Relaxed);
+
+        let (result, evicted_after_insert) = {
+            let mut g = self.inner.lock().unwrap();
+            if let Some(&slot) = g.map.get(&run_uid)
+                && g.entries[slot]
+                    .as_ref()
+                    .is_some_and(|n| n.identity == identity)
+            {
+                let existing = Arc::clone(&g.entries[slot].as_ref().unwrap().file);
+                g.detach(slot);
+                g.push_front(slot);
+                (existing, Some(reopened))
+            } else {
+                let ev = g.insert(run_uid, identity, Arc::clone(&reopened));
+                (reopened, ev)
+            }
+        };
+        if evicted_after_insert.is_some()
+            && !Arc::ptr_eq(&result, evicted_after_insert.as_ref().unwrap())
+        {
+            self.evictions.fetch_add(1, Ordering::Relaxed);
+        }
+        drop(evicted_after_insert);
+        Ok(result)
+    }
+}
+
+/// RAII staging guard that unlinks an uncommitted durable `.spine.tmp` file on failure or drop.
+#[derive(Debug)]
+struct PendingFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl PendingFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PendingFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(&self.path);
         }
     }
 }
 
-impl Drop for SpineFdGuard {
-    fn drop(&mut self) {
-        RETAINED_SPINE_FDS.fetch_sub(1, Ordering::AcqRel);
+fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        File::open(parent)?.sync_all()?;
     }
+    Ok(())
+}
+
+fn staging_tmp_path(final_path: &Path) -> PathBuf {
+    let mut os = final_path.as_os_str().to_os_string();
+    os.push(".tmp");
+    PathBuf::from(os)
 }
 
 /// Persisted Bloom key extraction policy for a sorted `.run` / `.spine` file.
@@ -557,7 +902,55 @@ impl FileIdentity {
     }
 }
 
-fn encode_schema_descriptor(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RunStatsMetadata {
+    total_abs_weight: u128,
+    max_key_abs_weight: u128,
+    has_split_pieces: bool,
+    distinct_prefixes: Option<u64>,
+}
+
+fn validate_sort_and_bloom_policy(
+    sorted: bool,
+    sort_dirs: &[SortKeyDir],
+    bloom_extractor: &BloomKeyExtractor,
+) -> Result<()> {
+    bloom_extractor.validate()?;
+    if !sorted {
+        if !sort_dirs.is_empty() {
+            return Err(Error::InvalidSchema(
+                "unsorted RunFileWriter cannot declare sort_dirs".into(),
+            ));
+        }
+        if *bloom_extractor != BloomKeyExtractor::FullKey {
+            return Err(Error::InvalidSchema(
+                "unsorted RunFileWriter cannot use a prefix BloomKeyExtractor".into(),
+            ));
+        }
+        return Ok(());
+    }
+    if let BloomKeyExtractor::SortPrefix(cols) = bloom_extractor
+        && !sort_dirs.is_empty()
+    {
+        if sort_dirs.len() < cols.len() {
+            return Err(Error::InvalidSchema(format!(
+                "SortPrefix Bloom policy has {} columns, exceeding sort_dirs len {}",
+                cols.len(),
+                sort_dirs.len()
+            )));
+        }
+        for (idx, (&(_, bdir), &sdir)) in cols.iter().zip(sort_dirs.iter()).enumerate() {
+            if bdir != sdir {
+                return Err(Error::InvalidSchema(format!(
+                    "SortPrefix Bloom direction at column {idx} disagrees with sort_dirs"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn encode_schema_descriptor_prefix(
     schema: &SchemaRef,
     sort_dirs: &[SortKeyDir],
     bloom_extractor: &BloomKeyExtractor,
@@ -627,10 +1020,31 @@ fn encode_schema_descriptor(
     Ok(buf)
 }
 
+fn encode_run_stats_trailer(meta: RunStatsMetadata) -> [u8; RUN_STATS_TRAILER_LEN] {
+    let mut out = [0u8; RUN_STATS_TRAILER_LEN];
+    let mut flags = 0u8;
+    if meta.has_split_pieces {
+        flags |= META_FLAG_HAS_SPLIT_PIECES;
+    }
+    if meta.distinct_prefixes.is_some() {
+        flags |= META_FLAG_HAS_DISTINCT_PREFIXES;
+    }
+    out[0] = flags;
+    out[1..17].copy_from_slice(&meta.total_abs_weight.to_le_bytes());
+    out[17..33].copy_from_slice(&meta.max_key_abs_weight.to_le_bytes());
+    out[33..41].copy_from_slice(&meta.distinct_prefixes.unwrap_or(0).to_le_bytes());
+    out
+}
+
 fn decode_schema_descriptor(
     bytes: &[u8],
     path: &Path,
-) -> Result<(SchemaRef, Vec<SortKeyDir>, BloomKeyExtractor)> {
+) -> Result<(
+    SchemaRef,
+    Vec<SortKeyDir>,
+    BloomKeyExtractor,
+    RunStatsMetadata,
+)> {
     let mut cur = bytes;
     let col_count = read_u32(&mut cur).map_err(|e| corrupt(path, e.to_string()))? as usize;
     // Each column consumes at least 6 bytes (dt + nullable + name_len).
@@ -731,13 +1145,52 @@ fn decode_schema_descriptor(
             ));
         }
     };
+    let trailer = read_slice(&mut cur, RUN_STATS_TRAILER_LEN)
+        .map_err(|e| corrupt(path, format!("run stats metadata truncated: {e}")))?;
     if !cur.is_empty() {
         return Err(corrupt(
             path,
             format!("schema descriptor has {} trailing bytes", cur.len()),
         ));
     }
-    Ok((Arc::new(Schema::new(fields)), sort_dirs, bloom_extractor))
+    let meta_flags = trailer[0];
+    if (meta_flags & !KNOWN_META_FLAGS) != 0 {
+        return Err(corrupt(
+            path,
+            format!("unknown run stats meta flags 0x{meta_flags:02x}"),
+        ));
+    }
+    let has_split_pieces = (meta_flags & META_FLAG_HAS_SPLIT_PIECES) != 0;
+    let has_distinct_prefixes = (meta_flags & META_FLAG_HAS_DISTINCT_PREFIXES) != 0;
+    let total_abs_weight = u128::from_le_bytes(trailer[1..17].try_into().unwrap());
+    let max_key_abs_weight = u128::from_le_bytes(trailer[17..33].try_into().unwrap());
+    let distinct_prefixes_raw = u64::from_le_bytes(trailer[33..41].try_into().unwrap());
+    if max_key_abs_weight > total_abs_weight {
+        return Err(corrupt(
+            path,
+            format!(
+                "run stats max_key_abs_weight ({max_key_abs_weight}) exceeds total_abs_weight ({total_abs_weight})"
+            ),
+        ));
+    }
+    if !has_distinct_prefixes && distinct_prefixes_raw != 0 {
+        return Err(corrupt(
+            path,
+            "run stats distinct_prefixes non-zero when unset",
+        ));
+    }
+    let meta = RunStatsMetadata {
+        total_abs_weight,
+        max_key_abs_weight,
+        has_split_pieces,
+        distinct_prefixes: has_distinct_prefixes.then_some(distinct_prefixes_raw),
+    };
+    Ok((
+        Arc::new(Schema::new(fields)),
+        sort_dirs,
+        bloom_extractor,
+        meta,
+    ))
 }
 
 // Callers have validated packed offsets through the block codec before inspecting rows.
@@ -788,73 +1241,37 @@ fn validate_index_entry(
     Ok(end_offset)
 }
 
-fn validate_block_keys(
-    keys: Option<&EncodedKeys>,
-    entry: &BlockIndexEntry,
-    sorted: bool,
-    run_bounds: Option<(&[u8], &[u8])>,
-    path: &Path,
-    block_idx: usize,
-) -> Result<()> {
-    if sorted != keys.is_some() {
-        return Err(corrupt(
-            path,
-            format!("block {block_idx} FLAG_HAS_KEYS disagrees with run header"),
-        ));
-    }
-    if let Some(keys) = keys {
-        if keys.is_empty() || !keys_are_sorted(keys) {
-            return Err(corrupt(
-                path,
-                format!("block {block_idx} keys are empty or out of order"),
-            ));
-        }
-        match run_bounds {
-            None => {
-                if keys.key_at(0) != entry.min_key.as_slice()
-                    || keys.key_at(keys.len() - 1) != entry.max_key.as_slice()
-                {
-                    return Err(corrupt(
-                        path,
-                        format!("block {block_idx} keys disagree with sparse block index fences"),
-                    ));
-                }
-            }
-            Some((run_min_key, run_max_key)) => {
-                if keys.key_at(0) < run_min_key || keys.key_at(keys.len() - 1) > run_max_key {
-                    return Err(corrupt(
-                        path,
-                        format!("block {block_idx} keys fall outside run min/max bounds"),
-                    ));
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
 /// Sequential writer producing a checksummed Format v1 `.run` or `.spine` file.
 pub struct RunFileWriter {
     spill_file: Option<Arc<SpillFile>>,
     spill_mgr: Option<Arc<SpillManager>>,
-    path: PathBuf,
-    /// Managed spill files stay closed between appends. Standalone callers supply their handle.
+    fd_pool: Arc<RunFdPool>,
+    /// Final published path of this run (equals `write_path` for ephemeral/standalone runs).
+    final_path: PathBuf,
+    /// Path currently written to (`.tmp` staging path for durable directory spines).
+    write_path: PathBuf,
+    /// RAII cleanup guard for durable `.tmp` staging files (disarmed on atomic rename).
+    pending_guard: Option<PendingFileGuard>,
+    /// Managed spill/spine files stay closed between appends. Standalone callers supply their handle.
     file: Option<File>,
-    identity: Option<FileIdentity>,
-    retain_fd: bool,
+    identity: FileIdentity,
+    standalone_handle: bool,
+    poisoned: bool,
     schema: SchemaRef,
     options: RunWriteOptions,
     schema_len: u32,
-    schema_crc32c: u32,
+    schema_prefix_crc: u32,
     write_offset: u64,
     row_count: u64,
     total_abs_weight: u128,
+    max_key_abs_weight: u128,
+    cur_key_abs_weight: u128,
+    has_split_pieces: bool,
     index: Vec<BlockIndexEntry>,
     compact_index: Option<Vec<BlockLocation>>,
     compact_in_memory_fences: bool,
     bloom: Option<BlockedBloomFilter>,
-    /// Distinct Bloom keys appended so far, counted whenever Bloom was requested (even if the
-    /// filter itself was not admitted); `None` once any block arrives without encoded keys.
+    /// Distinct Bloom keys appended so far for sorted runs (`None` for unsorted runs).
     distinct_prefixes: Option<u64>,
     reservation: Option<MemoryReservation>,
     workspace: Option<MemoryReservation>,
@@ -959,7 +1376,10 @@ impl RunFileWriter {
         Self::new_inner(
             Some(spill_file),
             Some(Arc::clone(spill_mgr)),
+            Arc::clone(spill_mgr.fd_pool()),
+            path.clone(),
             path,
+            None,
             file,
             false,
             schema,
@@ -984,9 +1404,12 @@ impl RunFileWriter {
         Self::new_inner(
             Some(spill_file),
             Some(Arc::clone(spill_mgr)),
+            Arc::clone(spill_mgr.fd_pool()),
+            path.clone(),
             path,
+            None,
             file,
-            true,
+            false,
             schema,
             options,
             None,
@@ -995,9 +1418,28 @@ impl RunFileWriter {
         )
     }
 
-    /// Create a durable `.spine` writer inside a checkpoint directory (Phase 6 hook).
+    /// Create a durable `.spine` writer inside a checkpoint directory (Phase 6 hook),
+    /// staged via `<path>.tmp` with RAII cleanup and atomic `rename` on seal.
     pub fn create_directory_spine(
         path: PathBuf,
+        schema: SchemaRef,
+        options: RunWriteOptions,
+        reservation: MemoryReservation,
+    ) -> Result<Self> {
+        Self::create_directory_spine_in_pool(
+            path,
+            Arc::clone(RunFdPool::global()),
+            schema,
+            options,
+            reservation,
+        )
+    }
+
+    /// Create a durable `.spine` writer inside a checkpoint directory sharing an explicit
+    /// bounded [`RunFdPool`].
+    pub fn create_directory_spine_in_pool(
+        path: PathBuf,
+        fd_pool: Arc<RunFdPool>,
         schema: SchemaRef,
         options: RunWriteOptions,
         reservation: MemoryReservation,
@@ -1005,17 +1447,23 @@ impl RunFileWriter {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
+        let tmp_path = staging_tmp_path(&path);
+        fd_pool.prepare_open_slot();
         let mut open = OpenOptions::new();
         open.read(true).write(true).create_new(true);
         #[cfg(unix)]
         open.mode(0o600);
-        let file = open.open(&path)?;
+        let file = open.open(&tmp_path)?;
+        let pending_guard = PendingFileGuard::new(tmp_path.clone());
         Self::new_inner(
             None,
             None,
+            fd_pool,
             path,
+            tmp_path,
+            Some(pending_guard),
             file,
-            true,
+            false,
             schema,
             options,
             None,
@@ -1044,7 +1492,19 @@ impl RunFileWriter {
         // before writing anything, without changing its position.
         file.read_at(&mut [0u8; 1], 0)?;
         Self::new_inner(
-            None, None, path, file, false, schema, options, None, None, None,
+            None,
+            None,
+            Arc::clone(RunFdPool::global()),
+            path.clone(),
+            path,
+            None,
+            file,
+            true,
+            schema,
+            options,
+            None,
+            None,
+            None,
         )
     }
 
@@ -1052,21 +1512,23 @@ impl RunFileWriter {
     fn new_inner(
         spill_file: Option<Arc<SpillFile>>,
         spill_mgr: Option<Arc<SpillManager>>,
-        path: PathBuf,
+        fd_pool: Arc<RunFdPool>,
+        final_path: PathBuf,
+        write_path: PathBuf,
+        pending_guard: Option<PendingFileGuard>,
         mut file: File,
-        retain_fd: bool,
+        standalone_handle: bool,
         schema: SchemaRef,
         options: RunWriteOptions,
         stats: Option<&AtomicExecutionStats>,
         mut reservation: Option<MemoryReservation>,
         mut workspace: Option<&mut MemoryReservation>,
     ) -> Result<Self> {
-        options.bloom_extractor.validate()?;
-        if !options.sorted && options.bloom_extractor != BloomKeyExtractor::FullKey {
-            return Err(Error::InvalidSchema(
-                "unsorted RunFileWriter cannot use a prefix BloomKeyExtractor".into(),
-            ));
-        }
+        validate_sort_and_bloom_policy(
+            options.sorted,
+            &options.sort_dirs,
+            &options.bloom_extractor,
+        )?;
         let schema_bytes = spill_schema_bytes(&schema)
             .saturating_add(options.sort_dirs.len())
             .saturating_add(options.bloom_extractor.extra_encoded_bytes());
@@ -1084,22 +1546,24 @@ impl RunFileWriter {
             None
         };
         let encoded = (|| -> Result<(u64, u32)> {
-            let schema_desc = encode_schema_descriptor(
+            let prefix_cap = schema_bytes.saturating_sub(RUN_STATS_TRAILER_LEN);
+            let schema_prefix = encode_schema_descriptor_prefix(
                 &schema,
                 &options.sort_dirs,
                 &options.bloom_extractor,
-                schema_bytes,
+                prefix_cap,
             )?;
-            debug_assert_eq!(schema_desc.len(), schema_bytes);
-            let schema_crc32c = crc32c(&schema_desc);
+            debug_assert_eq!(schema_prefix.len() + RUN_STATS_TRAILER_LEN, schema_bytes);
+            let schema_prefix_crc = crc32c(&schema_prefix);
             file.write_all(&[0u8; RUN_HEADER_LEN])?;
-            file.write_all(&schema_desc)?;
-            Ok(((RUN_HEADER_LEN + schema_desc.len()) as u64, schema_crc32c))
+            file.write_all(&schema_prefix)?;
+            file.write_all(&[0u8; RUN_STATS_TRAILER_LEN])?;
+            Ok(((RUN_HEADER_LEN + schema_bytes) as u64, schema_prefix_crc))
         })();
         if let (Some(workspace), Some(schema_scratch)) = (workspace, schema_scratch.as_mut()) {
             workspace.absorb(schema_scratch);
         }
-        let (write_offset, schema_crc32c) = encoded?;
+        let (write_offset, schema_prefix_crc) = encoded?;
         if let Some(mgr) = &spill_mgr {
             if let Some(st) = stats {
                 mgr.record_bytes_spilled(write_offset, st);
@@ -1107,36 +1571,40 @@ impl RunFileWriter {
                 mgr.record_spine_bytes_spilled(write_offset);
             }
         }
-        let count_prefixes = options.enable_bloom && options.sorted;
-        let bloom = if count_prefixes {
+        let bloom = if options.enable_bloom && options.sorted {
             admit_bloom_filter(options.expected_rows, reservation.as_mut())?
         } else {
             None
         };
-        let track_identity = spill_file.is_some() || retain_fd;
-        let identity = track_identity
-            .then(|| FileIdentity::of(&file))
-            .transpose()?;
-        let file = (!track_identity).then_some(file);
+        let identity = FileIdentity::of(&file)?;
+        let file = standalone_handle.then_some(file);
+        let is_sorted = options.sorted;
         Ok(Self {
             spill_file,
             spill_mgr,
-            path,
+            fd_pool,
+            final_path,
+            write_path,
+            pending_guard,
             file,
             identity,
-            retain_fd,
+            standalone_handle,
+            poisoned: false,
             schema,
             options,
             schema_len,
-            schema_crc32c,
+            schema_prefix_crc,
             write_offset,
             row_count: 0,
             total_abs_weight: 0,
+            max_key_abs_weight: 0,
+            cur_key_abs_weight: 0,
+            has_split_pieces: false,
             index: Vec::new(),
             compact_index: None,
             compact_in_memory_fences: false,
             bloom,
-            distinct_prefixes: count_prefixes.then_some(0),
+            distinct_prefixes: is_sorted.then_some(0),
             reservation,
             workspace: None,
         })
@@ -1147,15 +1615,15 @@ impl RunFileWriter {
         self.compact_index = Some(Vec::new());
     }
 
-    /// Retain only run-wide `min_key`/`max_key` in RAM after sealing the on-disk Sparse Block
-    /// Index, freeing per-block fence keys for sequential-only sorted `.spine` runs.
+    /// Compact per-block fences into [`RunIndex::CompactSampled`] on seal (retaining bounded
+    /// sampled fence anchors so prefix seek and upper-bound pruning stay fast without O(B) RAM).
     pub(crate) fn set_compact_in_memory_fences(&mut self) {
         self.compact_in_memory_fences = true;
     }
 
     #[inline]
     pub fn path(&self) -> &Path {
-        &self.path
+        &self.final_path
     }
 
     #[inline]
@@ -1267,6 +1735,11 @@ impl RunFileWriter {
         divisor: usize,
         row_size: impl Fn(&ExecBatch, usize) -> usize,
     ) -> Result<()> {
+        if self.poisoned {
+            return Err(Error::InvalidSchema(
+                "RunFileWriter is poisoned after a prior write error".into(),
+            ));
+        }
         let Some(reservation) = &self.reservation else {
             return self.append_block(batch, keys, stats);
         };
@@ -1340,6 +1813,11 @@ impl RunFileWriter {
         keys: Option<&EncodedKeys>,
         stats: Option<&AtomicExecutionStats>,
     ) -> Result<()> {
+        if self.poisoned {
+            return Err(Error::InvalidSchema(
+                "RunFileWriter is poisoned after a prior write error".into(),
+            ));
+        }
         let n = batch.num_rows();
         if n == 0 {
             return Ok(());
@@ -1392,18 +1870,12 @@ impl RunFileWriter {
         let encoded_len = keyed_exec_batch_len(batch, keys)?;
         let bytes = encoded_len.saturating_add(batch.num_columns().saturating_mul(3));
         let mut scratch_memory = self.reserve_write_scratch("spill_encode", bytes)?;
+        let weights = batch.weights_slice();
         let result = (|| {
             let mut scratch = Vec::with_capacity(encoded_len);
             encode_keyed_exec_batch(batch, keys, &mut scratch)?;
             debug_assert_eq!(encoded_len, scratch.len());
-            self.write_encoded_block(scratch, keys, n, stats)?;
-            let batch_abs = batch.weights_slice().map_or(n as u128, |ws| {
-                ws.iter().fold(0u128, |acc, &w| {
-                    acc.saturating_add(u128::from(w.unsigned_abs()))
-                })
-            });
-            self.total_abs_weight = self.total_abs_weight.saturating_add(batch_abs);
-            Ok(())
+            self.write_encoded_block(scratch, keys, weights, n, stats)
         })();
         self.restore_write_scratch(&mut scratch_memory);
         result
@@ -1413,6 +1885,7 @@ impl RunFileWriter {
         &mut self,
         scratch: Vec<u8>,
         keys: Option<&EncodedKeys>,
+        weights: Option<&[i64]>,
         n: usize,
         stats: Option<&AtomicExecutionStats>,
     ) -> Result<()> {
@@ -1428,9 +1901,8 @@ impl RunFileWriter {
                     "RunFileWriter keys must be appended in non-decreasing order".into(),
                 ));
             }
-            if (self.bloom.is_some() || self.distinct_prefixes.is_some())
-                && !matches!(self.options.bloom_extractor, BloomKeyExtractor::FullKey)
-            {
+            // Enforce Bloom key-policy validation on every sorted block even when Bloom is disabled.
+            if !matches!(self.options.bloom_extractor, BloomKeyExtractor::FullKey) {
                 for row in 0..n {
                     self.options.bloom_extractor.extract_prefix(k.key_at(row))?;
                 }
@@ -1511,11 +1983,11 @@ impl RunFileWriter {
             Some(file) => file.write_all_at(&scratch, file_offset),
             None => self
                 .identity
-                .unwrap()
-                .reopen(&self.path, true)
+                .reopen(&self.write_path, true)
                 .and_then(|file| file.write_all_at(&scratch, file_offset)),
         };
         if let Err(error) = write {
+            self.poisoned = true;
             if let Some(reservation) = self.reservation.as_mut() {
                 reservation.shrink(fence_bytes);
             }
@@ -1525,21 +1997,28 @@ impl RunFileWriter {
         self.write_offset = next_offset;
         self.row_count = next_row_count;
         match keys {
-            Some(keys) if self.bloom.is_some() || self.distinct_prefixes.is_some() => {
-                // The previous block's max key carries the last prefix, so a prefix spanning
-                // blocks is inserted and counted once.
-                let mut prev_prefix: Option<&[u8]> = self.index.last().and_then(|entry| {
-                    self.options
-                        .bloom_extractor
-                        .extract_prefix(entry.max_key.as_slice())
-                        .ok()
-                });
+            Some(keys) => {
+                // Track exact per-key weight bounds, split pieces, Bloom insertions, and distinct
+                // prefixes in one sequential pass over this block's sorted keys.
+                let mut prev_key: Option<&[u8]> =
+                    self.index.last().map(|entry| entry.max_key.as_slice());
+                let mut prev_prefix: Option<&[u8]> =
+                    prev_key.and_then(|pk| self.options.bloom_extractor.extract_prefix(pk).ok());
                 let mut distinct = 0u64;
                 for row in 0..n {
-                    let prefix = self
-                        .options
-                        .bloom_extractor
-                        .extract_prefix(keys.key_at(row))?;
+                    let rk = keys.key_at(row);
+                    let abs_w = weights.map_or(1u128, |ws| u128::from(ws[row].unsigned_abs()));
+                    self.total_abs_weight = self.total_abs_weight.saturating_add(abs_w);
+                    if prev_key == Some(rk) {
+                        self.has_split_pieces = true;
+                        self.cur_key_abs_weight = self.cur_key_abs_weight.saturating_add(abs_w);
+                    } else {
+                        self.cur_key_abs_weight = abs_w;
+                        prev_key = Some(rk);
+                    }
+                    self.max_key_abs_weight = self.max_key_abs_weight.max(self.cur_key_abs_weight);
+
+                    let prefix = self.options.bloom_extractor.extract_prefix(rk)?;
                     if prev_prefix != Some(prefix) {
                         if let Some(bloom) = &mut self.bloom {
                             bloom.insert(prefix);
@@ -1550,8 +2029,16 @@ impl RunFileWriter {
                 }
                 self.distinct_prefixes = self.distinct_prefixes.map(|d| d.saturating_add(distinct));
             }
-            Some(_) => {}
-            None => self.distinct_prefixes = None,
+            None => {
+                let batch_abs = weights.map_or(n as u128, |ws| {
+                    ws.iter().fold(0u128, |acc, &w| {
+                        acc.saturating_add(u128::from(w.unsigned_abs()))
+                    })
+                });
+                self.total_abs_weight = self.total_abs_weight.saturating_add(batch_abs);
+                self.max_key_abs_weight = self.total_abs_weight;
+                self.distinct_prefixes = None;
+            }
         }
         if let Some(index) = &mut self.compact_index {
             index.push(BlockLocation {
@@ -1591,23 +2078,19 @@ impl RunFileWriter {
         stats: Option<&AtomicExecutionStats>,
         sync_data: bool,
     ) -> Result<Arc<RunFileReader>> {
-        if self.compact_index.is_some() {
-            return Err(Error::InvalidSchema(
-                "aggregate runs require an aggregate reader".into(),
-            ));
-        }
-        self.seal(stats, sync_data).map(|run| run.reader)
-    }
-
-    pub(crate) fn finish_aggregate(self, stats: &AtomicExecutionStats) -> Result<AggregateRun> {
-        self.seal(Some(stats), false)
+        self.seal(stats, sync_data)
     }
 
     fn seal(
         mut self,
         stats: Option<&AtomicExecutionStats>,
         sync_data: bool,
-    ) -> Result<AggregateRun> {
+    ) -> Result<Arc<RunFileReader>> {
+        if self.poisoned {
+            return Err(Error::InvalidSchema(
+                "RunFileWriter is poisoned after a prior write error".into(),
+            ));
+        }
         let entries = self
             .compact_index
             .as_ref()
@@ -1617,7 +2100,10 @@ impl RunFileWriter {
 
         let mut file = match self.file.take() {
             Some(file) => file,
-            None => self.identity.unwrap().reopen(&self.path, true)?,
+            None => {
+                self.fd_pool.prepare_open_slot();
+                self.identity.reopen(&self.write_path, true)?
+            }
         };
         let index_offset = self.write_offset;
         file.seek(SeekFrom::Start(index_offset))?;
@@ -1699,6 +2185,20 @@ impl RunFileWriter {
             }
         }
 
+        // Patch the fixed-size run-stats trailer inside the schema descriptor and compute final CRC.
+        let run_stats = RunStatsMetadata {
+            total_abs_weight: self.total_abs_weight,
+            max_key_abs_weight: self.max_key_abs_weight,
+            has_split_pieces: self.has_split_pieces,
+            distinct_prefixes: self.distinct_prefixes,
+        };
+        let stats_trailer = encode_run_stats_trailer(run_stats);
+        let schema_crc32c = crc32c_update(self.schema_prefix_crc, &stats_trailer);
+        let trailer_offset =
+            RUN_HEADER_LEN as u64 + u64::from(self.schema_len) - RUN_STATS_TRAILER_LEN as u64;
+        file.seek(SeekFrom::Start(trailer_offset))?;
+        file.write_all(&stats_trailer)?;
+
         // Patch the 64-byte header at offset 0.
         let mut header = [0u8; RUN_HEADER_LEN];
         header[0..4].copy_from_slice(&RUN_MAGIC);
@@ -1710,7 +2210,7 @@ impl RunFileWriter {
         header[32..40].copy_from_slice(&bloom_offset.to_le_bytes());
         header[40..48].copy_from_slice(&(RUN_HEADER_LEN as u64).to_le_bytes());
         header[48..52].copy_from_slice(&self.schema_len.to_le_bytes());
-        header[52..56].copy_from_slice(&self.schema_crc32c.to_le_bytes());
+        header[52..56].copy_from_slice(&schema_crc32c.to_le_bytes());
         // [56..60] reserved zeros
         let header_crc = crc32c(&header[4..60]);
         header[60..64].copy_from_slice(&header_crc.to_le_bytes());
@@ -1721,72 +2221,340 @@ impl RunFileWriter {
         if sync_data {
             file.sync_data()?;
         }
-        if self.spill_file.is_none()
-            && !self.retain_fd
-            && file.metadata()?.len() != self.write_offset
-        {
+        if self.standalone_handle && file.metadata()?.len() != self.write_offset {
             return Err(Error::InvalidSchema(
                 "RunFileWriter file length changed while sealing; use an exclusive non-append handle"
                     .into(),
             ));
         }
 
-        let (file, fd_guard) = if self.retain_fd {
-            match SpineFdGuard::try_acquire() {
-                Some(guard) => (Some(file), Some(guard)),
-                None => (None, None),
+        // Durable directory spines publish atomically via rename(.tmp -> final) + optional dir sync.
+        if let Some(mut guard) = self.pending_guard.take() {
+            std::fs::rename(&self.write_path, &self.final_path)?;
+            guard.disarm();
+            if sync_data {
+                sync_parent_dir(&self.final_path)?;
             }
-        } else if self.spill_file.is_none() {
-            (Some(file), None)
-        } else {
-            (None, None)
-        };
-        let mut index = self.index;
+        }
+
         let mut reservation = self.reservation;
-        let (fences_retained, run_min_key, run_max_key) =
-            if self.compact_in_memory_fences && self.options.sorted && !index.is_empty() {
-                let min_k = std::mem::take(&mut index[0].min_key);
-                let last_idx = index.len() - 1;
-                let max_k = std::mem::take(&mut index[last_idx].max_key);
-                let mut freed = 0usize;
-                for entry in &mut index {
-                    freed = freed
-                        .saturating_add(entry.min_key.len())
-                        .saturating_add(entry.max_key.len());
-                    entry.min_key = Vec::new();
-                    entry.max_key = Vec::new();
-                }
-                if let Some(res) = reservation.as_mut() {
-                    res.shrink(freed);
-                }
-                (false, min_k, max_k)
-            } else {
-                (true, Vec::new(), Vec::new())
-            };
-        Ok(AggregateRun {
-            compact: self.compact_index,
-            reader: Arc::new(RunFileReader {
-                _spill_file: self.spill_file,
-                path: self.path,
-                file,
-                _fd_guard: fd_guard,
-                identity: self.identity,
-                schema: self.schema,
-                sort_dirs: self.options.sort_dirs,
-                bloom_extractor: self.options.bloom_extractor,
-                flags,
-                row_count: self.row_count,
-                file_bytes: self.write_offset,
-                total_abs_weight: Some(self.total_abs_weight),
-                index,
-                fences_retained,
-                run_min_key,
-                run_max_key,
-                bloom: self.bloom,
-                distinct_prefixes: self.distinct_prefixes,
-                _reservation: reservation,
+        let run_index = if let Some(locs) = self.compact_index {
+            RunIndex::CompactSampled {
+                locs,
+                anchors: Vec::new(),
+            }
+        } else if self.compact_in_memory_fences && self.options.sorted && !self.index.is_empty() {
+            compact_sorted_index(self.index, reservation.as_mut())
+        } else {
+            RunIndex::FullFences(self.index)
+        };
+
+        let run_uid = next_run_uid();
+        self.fd_pool.insert(run_uid, self.identity, Arc::new(file));
+
+        Ok(Arc::new(RunFileReader {
+            _spill_file: self.spill_file,
+            run_uid,
+            fd_pool: self.fd_pool,
+            path: self.final_path,
+            identity: self.identity,
+            schema: self.schema,
+            sort_dirs: self.options.sort_dirs,
+            bloom_extractor: self.options.bloom_extractor,
+            flags,
+            row_count: self.row_count,
+            file_bytes: self.write_offset,
+            total_abs_weight: self.total_abs_weight,
+            max_key_abs_weight: self.max_key_abs_weight,
+            has_split_pieces: self.has_split_pieces,
+            index: run_index,
+            bloom: self.bloom,
+            distinct_prefixes: self.distinct_prefixes,
+            blocks_decoded: AtomicU64::new(0),
+            _reservation: reservation,
+        }))
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BlockLocation {
+    file_offset: u64,
+    block_len: u32,
+    row_count: u32,
+}
+
+/// Unified in-memory block index for [`RunFileReader`].
+#[derive(Debug)]
+enum RunIndex {
+    /// Full per-block min/max fences: O(log B) seek + exact block pruning.
+    FullFences(Vec<BlockIndexEntry>),
+    /// Compact runs (unsorted HashAgg / spilled DeltaConsolidator): 16B `BlockLocation`s plus
+    /// sampled fence anchors (every `stride` blocks, always including first and last for sorted
+    /// runs) so prefix seek, upper-bound pruning, and inter-block validation stay accurate without
+    /// retaining O(B) unbounded fence memory.
+    CompactSampled {
+        locs: Vec<BlockLocation>,
+        anchors: Vec<(usize, Vec<u8>, Vec<u8>)>,
+    },
+}
+
+fn compact_sorted_index(
+    index: Vec<BlockIndexEntry>,
+    reservation: Option<&mut MemoryReservation>,
+) -> RunIndex {
+    let n = index.len();
+    let old_bytes = index
+        .capacity()
+        .saturating_mul(size_of::<BlockIndexEntry>())
+        + index.iter().fold(0usize, |acc, e| {
+            acc.saturating_add(e.min_key.len())
+                .saturating_add(e.max_key.len())
+        });
+    let anchor_budget = reservation.as_deref().map_or(16 * 1024, |res| {
+        (res.limit_bytes() / 256).clamp(2 * 1024, 16 * 1024)
+    });
+    let total_anchor_bytes = index.iter().fold(0usize, |acc, e| {
+        acc.saturating_add(size_of::<(usize, Vec<u8>, Vec<u8>)>())
+            .saturating_add(e.min_key.len())
+            .saturating_add(e.max_key.len())
+    });
+    let stride = total_anchor_bytes.div_ceil(anchor_budget).max(1);
+    let mut locs = Vec::with_capacity(n);
+    let mut anchors = Vec::new();
+    let mut kept_anchor_bytes = 0usize;
+    let mut kept_total_bytes = 0usize;
+    for (idx, entry) in index.into_iter().enumerate() {
+        locs.push(BlockLocation {
+            file_offset: entry.file_offset,
+            block_len: entry.block_len,
+            row_count: entry.row_count,
+        });
+        if idx == 0 || idx + 1 == n || idx % stride == 0 {
+            let entry_key_bytes = entry.min_key.len().saturating_add(entry.max_key.len());
+            let entry_total =
+                entry_key_bytes.saturating_add(size_of::<(usize, Vec<u8>, Vec<u8>)>());
+            if kept_total_bytes.saturating_add(entry_total) <= anchor_budget {
+                kept_anchor_bytes = kept_anchor_bytes.saturating_add(entry_key_bytes);
+                kept_total_bytes = kept_total_bytes.saturating_add(entry_total);
+                anchors.push((idx, entry.min_key, entry.max_key));
+            }
+        }
+    }
+    let new_bytes = locs
+        .capacity()
+        .saturating_mul(size_of::<BlockLocation>())
+        .saturating_add(
+            anchors
+                .capacity()
+                .saturating_mul(size_of::<(usize, Vec<u8>, Vec<u8>)>()),
+        )
+        .saturating_add(kept_anchor_bytes);
+    if let Some(res) = reservation
+        && old_bytes > new_bytes
+    {
+        res.shrink(old_bytes - new_bytes);
+    }
+    RunIndex::CompactSampled { locs, anchors }
+}
+
+impl RunIndex {
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            RunIndex::FullFences(v) => v.len(),
+            RunIndex::CompactSampled { locs, .. } => locs.len(),
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    fn loc(&self, block_idx: usize) -> Option<BlockLocation> {
+        match self {
+            RunIndex::FullFences(v) => v.get(block_idx).map(|e| BlockLocation {
+                file_offset: e.file_offset,
+                block_len: e.block_len,
+                row_count: e.row_count,
             }),
-        })
+            RunIndex::CompactSampled { locs, .. } => locs.get(block_idx).copied(),
+        }
+    }
+
+    #[inline]
+    fn min_key(&self) -> Option<&[u8]> {
+        match self {
+            RunIndex::FullFences(v) => v.first().map(|e| e.min_key.as_slice()),
+            RunIndex::CompactSampled { anchors, .. } => anchors
+                .first()
+                .filter(|(b, _, _)| *b == 0)
+                .map(|(_, min_k, _)| min_k.as_slice()),
+        }
+    }
+
+    #[inline]
+    fn max_key(&self) -> Option<&[u8]> {
+        match self {
+            RunIndex::FullFences(v) => v.last().map(|e| e.max_key.as_slice()),
+            RunIndex::CompactSampled { locs, anchors } => anchors
+                .last()
+                .filter(|(b, _, _)| *b + 1 == locs.len())
+                .map(|(_, _, max_k)| max_k.as_slice()),
+        }
+    }
+
+    fn seek_block(&self, encoded_key: &[u8]) -> Option<usize> {
+        match self {
+            RunIndex::FullFences(v) => {
+                let idx = v.partition_point(|e| e.max_key.as_slice() < encoded_key);
+                (idx < v.len()).then_some(idx)
+            }
+            RunIndex::CompactSampled { locs, anchors } => {
+                if locs.is_empty() {
+                    return None;
+                }
+                if anchors.is_empty() {
+                    return Some(0);
+                }
+                let a_pos = anchors.partition_point(|(_, _, max_k)| max_k.as_slice() < encoded_key);
+                if a_pos >= anchors.len() {
+                    let last_blk = anchors[anchors.len() - 1].0;
+                    return (last_blk + 1 < locs.len()).then_some(last_blk + 1);
+                }
+                let (anchor_blk, ref min_k, _) = anchors[a_pos];
+                if encoded_key > min_k.as_slice() {
+                    Some(anchor_blk)
+                } else if a_pos == 0 {
+                    Some(0)
+                } else {
+                    Some(anchors[a_pos - 1].0 + 1)
+                }
+            }
+        }
+    }
+
+    /// True when block `block_idx` is provably wholly `>= hi` from retained fence anchors.
+    fn block_min_key_ge(&self, block_idx: usize, hi: &[u8]) -> bool {
+        match self {
+            RunIndex::FullFences(v) => v.get(block_idx).is_some_and(|e| e.min_key.as_slice() >= hi),
+            RunIndex::CompactSampled { anchors, .. } => {
+                let pos = anchors.partition_point(|(b, _, _)| *b <= block_idx);
+                if pos == 0 {
+                    return false;
+                }
+                let (a_blk, ref a_min, ref a_max) = anchors[pos - 1];
+                if a_blk == block_idx {
+                    a_min.as_slice() >= hi
+                } else {
+                    a_max.as_slice() >= hi
+                }
+            }
+        }
+    }
+
+    /// True when block `block_idx` is provably wholly `> key` from retained fence anchors.
+    fn block_min_key_gt(&self, block_idx: usize, key: &[u8]) -> bool {
+        match self {
+            RunIndex::FullFences(v) => v.get(block_idx).is_some_and(|e| e.min_key.as_slice() > key),
+            RunIndex::CompactSampled { anchors, .. } => {
+                let pos = anchors.partition_point(|(b, _, _)| *b <= block_idx);
+                if pos == 0 {
+                    return false;
+                }
+                let (a_blk, ref a_min, ref a_max) = anchors[pos - 1];
+                if a_blk == block_idx {
+                    a_min.as_slice() > key
+                } else {
+                    a_max.as_slice() > key
+                }
+            }
+        }
+    }
+
+    fn validate_block_keys(
+        &self,
+        block_idx: usize,
+        keys: Option<&EncodedKeys>,
+        sorted: bool,
+        path: &Path,
+    ) -> Result<()> {
+        if sorted != keys.is_some() {
+            return Err(corrupt(
+                path,
+                format!("block {block_idx} FLAG_HAS_KEYS disagrees with run header"),
+            ));
+        }
+        let Some(keys) = keys else {
+            return Ok(());
+        };
+        if keys.is_empty() || !keys_are_sorted(keys) {
+            return Err(corrupt(
+                path,
+                format!("block {block_idx} keys are empty or out of order"),
+            ));
+        }
+        let first = keys.key_at(0);
+        let last = keys.key_at(keys.len() - 1);
+        match self {
+            RunIndex::FullFences(v) => {
+                let entry = &v[block_idx];
+                if first != entry.min_key.as_slice() || last != entry.max_key.as_slice() {
+                    return Err(corrupt(
+                        path,
+                        format!("block {block_idx} keys disagree with sparse block index fences"),
+                    ));
+                }
+            }
+            RunIndex::CompactSampled { anchors, .. } => {
+                match anchors.binary_search_by_key(&block_idx, |(b, _, _)| *b) {
+                    Ok(pos) => {
+                        let (_, ref min_k, ref max_k) = anchors[pos];
+                        if first != min_k.as_slice() || last != max_k.as_slice() {
+                            return Err(corrupt(
+                                path,
+                                format!(
+                                    "block {block_idx} keys disagree with sampled fence anchor"
+                                ),
+                            ));
+                        }
+                    }
+                    Err(ins) => {
+                        if ins > 0 && first < anchors[ins - 1].2.as_slice() {
+                            return Err(corrupt(
+                                path,
+                                format!("block {block_idx} min_key precedes previous fence anchor"),
+                            ));
+                        }
+                        if ins < anchors.len() && last > anchors[ins].1.as_slice() {
+                            return Err(corrupt(
+                                path,
+                                format!("block {block_idx} max_key exceeds next fence anchor"),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn max_loc_metric<F: Fn(BlockLocation) -> usize>(&self, f: F) -> usize {
+        match self {
+            RunIndex::FullFences(v) => v
+                .iter()
+                .map(|e| {
+                    f(BlockLocation {
+                        file_offset: e.file_offset,
+                        block_len: e.block_len,
+                        row_count: e.row_count,
+                    })
+                })
+                .max()
+                .unwrap_or(0),
+            RunIndex::CompactSampled { locs, .. } => locs.iter().copied().map(f).max().unwrap_or(0),
+        }
     }
 }
 
@@ -1794,87 +2562,31 @@ impl RunFileWriter {
 #[derive(Debug)]
 pub struct RunFileReader {
     _spill_file: Option<Arc<SpillFile>>,
+    run_uid: u64,
+    fd_pool: Arc<RunFdPool>,
     path: PathBuf,
-    file: Option<File>,
-    _fd_guard: Option<SpineFdGuard>,
-    identity: Option<FileIdentity>,
+    identity: FileIdentity,
     schema: SchemaRef,
     sort_dirs: Vec<SortKeyDir>,
     bloom_extractor: BloomKeyExtractor,
     flags: u32,
     row_count: u64,
     file_bytes: u64,
-    total_abs_weight: Option<u128>,
-    index: Vec<BlockIndexEntry>,
-    fences_retained: bool,
-    run_min_key: Vec<u8>,
-    run_max_key: Vec<u8>,
+    total_abs_weight: u128,
+    max_key_abs_weight: u128,
+    has_split_pieces: bool,
+    index: RunIndex,
     bloom: Option<BlockedBloomFilter>,
-    /// Distinct Bloom keys counted while this process wrote the run (not persisted).
+    /// Persisted distinct Bloom keys under [`Self::bloom_extractor`] (`None` for unsorted runs).
     distinct_prefixes: Option<u64>,
+    blocks_decoded: AtomicU64,
     _reservation: Option<MemoryReservation>,
 }
 
-/// Private aggregate replay reader. Unsorted runs have no fence keys, so a
-/// replay stack need only retain the physical locations of their blocks.
-pub(crate) struct AggregateRun {
-    compact: Option<Vec<BlockLocation>>,
-    reader: Arc<RunFileReader>,
-}
-
-struct BlockLocation {
-    file_offset: u64,
-    block_len: u32,
-    row_count: u32,
-}
-
-impl AggregateRun {
-    #[cfg(test)]
-    pub(crate) fn from_reader(reader: Arc<RunFileReader>) -> Self {
-        Self {
-            reader,
-            compact: None,
-        }
-    }
-
-    pub(crate) fn block_count(&self) -> usize {
-        self.compact
-            .as_ref()
-            .map_or_else(|| self.reader.block_count(), Vec::len)
-    }
-
-    pub(crate) fn has_weights(&self) -> bool {
-        self.reader.has_weights()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn row_count(&self) -> u64 {
-        self.reader.row_count()
-    }
-
-    pub(crate) fn read_block_reserved(
-        &self,
-        block_idx: usize,
-        reservation: MemoryReservation,
-    ) -> Result<DecodedRunBlock> {
-        let Some(index) = &self.compact else {
-            return self.reader.read_block_reserved(block_idx, reservation);
-        };
-        let location = index.get(block_idx).ok_or_else(|| {
-            corrupt(
-                &self.reader.path,
-                format!("block_idx {block_idx} out of range"),
-            )
-        })?;
-        let entry = BlockIndexEntry {
-            file_offset: location.file_offset,
-            block_len: location.block_len,
-            row_count: location.row_count,
-            min_key: Vec::new(),
-            max_key: Vec::new(),
-        };
-        self.reader
-            .read_block_reserved_entry(block_idx, &entry, reservation)
+impl Drop for RunFileReader {
+    fn drop(&mut self) {
+        // Evict cached descriptor before `_spill_file` drops and unlinks ephemeral runs.
+        self.fd_pool.evict(self.run_uid);
     }
 }
 
@@ -1967,18 +2679,56 @@ pub(crate) fn retain_shared_batch_reservation(
 }
 
 impl RunFileReader {
-    /// Open and validate an existing `.run` or `.spine` file from disk.
+    /// Open and validate an existing `.run` or `.spine` file from disk using the global
+    /// bounded [`RunFdPool`].
     pub fn open_path(path: PathBuf) -> Result<Arc<Self>> {
-        let file = File::open(&path)?;
-        Self::open_file(None, path, file)
+        Self::open_path_in_pool(path, RunFdPool::global())
     }
 
-    /// Open and validate a `.run` or `.spine` file from an open `File` handle.
+    /// Open and validate an existing `.run` or `.spine` file sharing an explicit bounded
+    /// [`RunFdPool`].
+    pub fn open_path_in_pool(path: PathBuf, fd_pool: &Arc<RunFdPool>) -> Result<Arc<Self>> {
+        fd_pool.prepare_open_slot();
+        let file = File::open(&path)?;
+        Self::open_inner(None, path, file, None, Arc::clone(fd_pool))
+    }
+
+    /// Open and validate an existing `.run` or `.spine` file from disk, reserving its in-memory
+    /// sparse index and optional Bloom filter in `memory` before allocating and sharing `fd_pool`.
+    pub fn open_managed(
+        path: PathBuf,
+        memory: &Arc<MemoryManager>,
+        fd_pool: &Arc<RunFdPool>,
+    ) -> Result<Arc<Self>> {
+        fd_pool.prepare_open_slot();
+        let file = File::open(&path)?;
+        Self::open_inner(None, path, file, Some(memory), Arc::clone(fd_pool))
+    }
+
+    /// Open and validate a `.run` or `.spine` file from an open `File` handle using the global
+    /// bounded [`RunFdPool`].
     pub fn open_file(
         spill_file: Option<Arc<SpillFile>>,
         path: PathBuf,
         file: File,
     ) -> Result<Arc<Self>> {
+        Self::open_inner(
+            spill_file,
+            path,
+            file,
+            None,
+            Arc::clone(RunFdPool::global()),
+        )
+    }
+
+    fn open_inner(
+        spill_file: Option<Arc<SpillFile>>,
+        path: PathBuf,
+        file: File,
+        memory: Option<&Arc<MemoryManager>>,
+        fd_pool: Arc<RunFdPool>,
+    ) -> Result<Arc<Self>> {
+        let identity = FileIdentity::of(&file)?;
         let file_bytes = file.metadata()?.len();
         let min_len = (RUN_HEADER_LEN + RUN_FOOTER_LEN) as u64;
         if file_bytes < min_len {
@@ -2100,13 +2850,18 @@ impl RunFileReader {
             footer_start
         };
 
-        // 3. Verify checksum & decode Schema, Sort & Bloom Policy Descriptor.
-        let schema_bytes = read_exact_at(
-            &file,
-            &path,
-            schema_offset,
-            usize::try_from(schema_len).map_err(|_| corrupt(&path, "schema_len overflow"))?,
-        )?;
+        let mut meta_res = memory
+            .map(|mem| mem.reserve_with_kind("run_reopen_meta", ReservationKind::Spine, None));
+        let mut scratch_res = memory
+            .map(|mem| mem.reserve_with_kind("run_reopen_scratch", ReservationKind::Spine, None));
+
+        // 3. Verify checksum & decode Schema, Sort, Bloom Policy & Run-Stats Descriptor.
+        let schema_len_usize =
+            usize::try_from(schema_len).map_err(|_| corrupt(&path, "schema_len overflow"))?;
+        if let Some(ref mut sc) = scratch_res {
+            sc.resize(schema_len_usize)?;
+        }
+        let schema_bytes = read_exact_at(&file, &path, schema_offset, schema_len_usize)?;
         let actual_schema_crc = crc32c(&schema_bytes);
         if actual_schema_crc != expected_schema_crc {
             return Err(corrupt(
@@ -2116,19 +2871,40 @@ impl RunFileReader {
                 ),
             ));
         }
-        let (schema, sort_dirs, bloom_extractor) = decode_schema_descriptor(&schema_bytes, &path)?;
-        if (flags & RUN_FLAG_SORTED) == 0 && bloom_extractor != BloomKeyExtractor::FullKey {
+        let (schema, sort_dirs, bloom_extractor, run_stats) =
+            decode_schema_descriptor(&schema_bytes, &path)?;
+        drop(schema_bytes);
+        if let Some(ref mut sc) = scratch_res {
+            sc.release_all();
+        }
+        let sorted = (flags & RUN_FLAG_SORTED) != 0;
+        validate_sort_and_bloom_policy(sorted, &sort_dirs, &bloom_extractor)
+            .map_err(|e| corrupt(&path, e.to_string()))?;
+        if !sorted && run_stats.has_split_pieces {
             return Err(corrupt(
                 &path,
-                "unsorted run file cannot declare a prefix bloom policy",
+                "unsorted run file cannot set has_split_pieces",
+            ));
+        }
+        if row_count == 0
+            && (run_stats.total_abs_weight != 0
+                || run_stats.max_key_abs_weight != 0
+                || run_stats.has_split_pieces)
+        {
+            return Err(corrupt(
+                &path,
+                "empty run file has non-zero persisted weight stats",
             ));
         }
 
-        // 4. Decode & validate Sparse Block Index.
+        // 4. Decode & validate Sparse Block Index (admitting metadata before decoding).
         let index_len = usize::try_from(index_end - index_offset)
             .map_err(|_| corrupt(&path, "index section length overflow"))?;
         if index_len < 8 {
             return Err(corrupt(&path, "sparse block index truncated"));
+        }
+        if let Some(ref mut sc) = scratch_res {
+            sc.resize(index_len)?;
         }
         let idx_raw = read_exact_at(&file, &path, index_offset, index_len)?;
         let idx_body = &idx_raw[..idx_raw.len() - 4];
@@ -2158,10 +2934,16 @@ impl RunFileReader {
                 format!("index entry_count {idx_count} exceeds section bounds"),
             ));
         }
+        if let Some(ref mut mr) = meta_res {
+            let est_index_bytes = idx_count
+                .saturating_mul(size_of::<BlockIndexEntry>())
+                .saturating_add(cur.len().saturating_sub(idx_count.saturating_mul(24)))
+                .saturating_add(size_of::<RunFileReader>());
+            mr.try_grow(est_index_bytes)?;
+        }
         let mut index: Vec<BlockIndexEntry> = Vec::with_capacity(idx_count);
         let mut total_rows_check = 0u64;
         let mut next_offset = data_start;
-        let sorted = (flags & RUN_FLAG_SORTED) != 0;
         for _ in 0..idx_count {
             let file_offset = read_u64(&mut cur).map_err(|e| corrupt(&path, e.to_string()))?;
             let block_len = read_u32(&mut cur).map_err(|e| corrupt(&path, e.to_string()))?;
@@ -2200,6 +2982,10 @@ impl RunFileReader {
                 format!("sparse block index has {} trailing bytes", cur.len()),
             ));
         }
+        drop(idx_raw);
+        if let Some(ref mut sc) = scratch_res {
+            sc.release_all();
+        }
         if total_rows_check != row_count {
             return Err(corrupt(
                 &path,
@@ -2213,36 +2999,67 @@ impl RunFileReader {
             ));
         }
 
-        // 5. Optional Blocked Bloom Filter.
+        // 5. Optional Blocked Bloom Filter (admitting before reading/allocating).
         let bloom = if has_bloom {
             let bloom_len = usize::try_from(footer_start - bloom_offset)
                 .map_err(|_| corrupt(&path, "bloom section length overflow"))?;
+            if let Some(ref mut sc) = scratch_res {
+                sc.resize(bloom_len)?;
+            }
+            if let Some(ref mut mr) = meta_res {
+                mr.try_grow(bloom_len)?;
+            }
             let bloom_raw = read_exact_at(&file, &path, bloom_offset, bloom_len)?;
-            Some(BlockedBloomFilter::decode(&bloom_raw, &path)?)
+            let decoded = BlockedBloomFilter::decode(&bloom_raw, &path)?;
+            drop(bloom_raw);
+            if let Some(ref mut sc) = scratch_res {
+                sc.release_all();
+            }
+            Some(decoded)
         } else {
             None
         };
+        drop(scratch_res);
+
+        // Shrink `meta_res` to exact live retained metadata footprint.
+        if let Some(ref mut mr) = meta_res {
+            let index_live = index
+                .capacity()
+                .saturating_mul(size_of::<BlockIndexEntry>())
+                .saturating_add(index.iter().fold(0usize, |acc, e| {
+                    acc.saturating_add(e.min_key.capacity())
+                        .saturating_add(e.max_key.capacity())
+                }));
+            let bloom_live = bloom.as_ref().map_or(0, |b| b.data.capacity());
+            let live = index_live
+                .saturating_add(bloom_live)
+                .saturating_add(size_of::<RunFileReader>());
+            mr.resize(live)?;
+        }
+
+        let run_uid = next_run_uid();
+        fd_pool.insert(run_uid, identity, Arc::new(file));
 
         Ok(Arc::new(Self {
             _spill_file: spill_file,
+            run_uid,
+            fd_pool,
             path,
-            file: Some(file),
-            _fd_guard: None,
-            identity: None,
+            identity,
             schema,
             sort_dirs,
             bloom_extractor,
             flags,
             row_count,
             file_bytes,
-            total_abs_weight: None,
-            index,
-            fences_retained: true,
-            run_min_key: Vec::new(),
-            run_max_key: Vec::new(),
+            total_abs_weight: run_stats.total_abs_weight,
+            max_key_abs_weight: run_stats.max_key_abs_weight,
+            has_split_pieces: run_stats.has_split_pieces,
+            index: RunIndex::FullFences(index),
             bloom,
-            distinct_prefixes: None,
-            _reservation: None,
+            distinct_prefixes: run_stats.distinct_prefixes,
+            blocks_decoded: AtomicU64::new(0),
+            _reservation: meta_res,
         }))
     }
 
@@ -2272,15 +3089,22 @@ impl RunFileReader {
         self.bloom.as_ref().map(|b| b.num_blocks)
     }
 
-    /// Distinct Bloom keys (prefixes under [`Self::bloom_extractor`]) in this run, when this
-    /// process wrote it with Bloom requested; `None` for runs opened from disk.
+    /// Persisted count of distinct Bloom keys (prefixes under [`Self::bloom_extractor`]) in this
+    /// sorted run, or `None` for unsorted runs.
     pub fn distinct_prefix_count(&self) -> Option<u64> {
         self.distinct_prefixes
     }
 
+    /// True if this reader currently holds a live descriptor entry in its [`RunFdPool`].
     #[inline]
     pub fn has_retained_fd(&self) -> bool {
-        self.file.is_some()
+        self.fd_pool.contains(self.run_uid)
+    }
+
+    /// Number of blocks decoded through this reader instance.
+    #[inline]
+    pub fn blocks_decoded(&self) -> u64 {
+        self.blocks_decoded.load(Ordering::Relaxed)
     }
 
     #[inline]
@@ -2299,14 +3123,31 @@ impl RunFileReader {
     }
 
     #[inline]
+    pub fn block_row_count(&self, block_idx: usize) -> Option<u32> {
+        self.index.loc(block_idx).map(|loc| loc.row_count)
+    }
+
+    #[inline]
     pub fn row_count(&self) -> u64 {
         self.row_count
     }
 
-    /// Upper bound on the sum of `|weight|` across all rows in this run.
+    /// Persisted sum of `|weight|` across all rows in this run (saturating `u128`).
     #[inline]
-    pub(crate) fn abs_weight_bound(&self) -> u128 {
-        self.total_abs_weight.unwrap_or(u128::MAX)
+    pub fn total_abs_weight(&self) -> u128 {
+        self.total_abs_weight
+    }
+
+    /// Persisted upper bound on the absolute combined weight of any single key in this run.
+    #[inline]
+    pub fn key_weight_bound(&self) -> u128 {
+        self.max_key_abs_weight
+    }
+
+    /// True if any key in this sorted run was written across multiple adjacent rows (split pieces).
+    #[inline]
+    pub fn has_split_pieces(&self) -> bool {
+        self.has_split_pieces
     }
 
     #[inline]
@@ -2316,52 +3157,44 @@ impl RunFileReader {
 
     #[inline]
     pub fn index_entries(&self) -> &[BlockIndexEntry] {
-        &self.index
+        match &self.index {
+            RunIndex::FullFences(v) => v,
+            RunIndex::CompactSampled { .. } => &[],
+        }
     }
 
+    /// True when block `block_idx` is provably wholly `>= hi` from retained fence anchors.
     #[inline]
-    pub(crate) fn fences_retained(&self) -> bool {
-        self.fences_retained
+    pub(crate) fn block_min_key_ge(&self, block_idx: usize, hi: &[u8]) -> bool {
+        self.index.block_min_key_ge(block_idx, hi)
+    }
+
+    /// True when block `block_idx` is provably wholly `> key` from retained fence anchors.
+    #[inline]
+    pub(crate) fn block_min_key_gt(&self, block_idx: usize, key: &[u8]) -> bool {
+        self.index.block_min_key_gt(block_idx, key)
     }
 
     #[inline]
     pub fn min_key(&self) -> Option<&[u8]> {
-        if self.index.is_empty() {
-            return None;
-        }
-        if self.fences_retained {
-            self.index.first().map(|e| e.min_key.as_slice())
-        } else {
-            Some(self.run_min_key.as_slice())
-        }
+        self.index.min_key()
     }
 
     #[inline]
     pub fn max_key(&self) -> Option<&[u8]> {
-        if self.index.is_empty() {
-            return None;
-        }
-        if self.fences_retained {
-            self.index.last().map(|e| e.max_key.as_slice())
-        } else {
-            Some(self.run_max_key.as_slice())
-        }
+        self.index.max_key()
     }
 
     /// Largest encoded block length in bytes.
     pub fn max_block_bytes(&self) -> usize {
-        self.index
-            .iter()
-            .map(|e| e.block_len as usize)
-            .max()
-            .unwrap_or(0)
+        self.index.max_loc_metric(|loc| loc.block_len as usize)
     }
 
-    fn decoded_block_bound(&self, entry: &BlockIndexEntry) -> usize {
+    fn decoded_block_bound(&self, loc: BlockLocation) -> usize {
         // Fixed-width values, encoded keys, and exact-size view data total at most the encoded
         // length. Each view also builds 16 bytes per row and a validity bitmap. Arrow rounds
         // bitmap allocations, and each column has array and shared-buffer metadata.
-        let rows = entry.row_count as usize;
+        let rows = loc.row_count as usize;
         let view_columns = self
             .schema
             .fields()
@@ -2388,47 +3221,52 @@ impl RunFileReader {
         } else {
             0
         };
-        (entry.block_len as usize)
+        (loc.block_len as usize)
             .saturating_add(views)
             .saturating_add(metadata)
             .saturating_add(zero_col_estimate)
     }
 
     pub(crate) fn max_block_read_bytes(&self) -> usize {
-        self.index
-            .iter()
-            .map(|entry| self.block_read_bound(entry))
-            .max()
-            .unwrap_or(0)
+        self.index.max_loc_metric(|loc| self.block_read_bound(loc))
     }
 
     pub(crate) fn max_retained_block_read_bytes(&self) -> usize {
         self.index
-            .iter()
-            .map(|entry| self.retained_block_headroom(entry, 0))
-            .max()
-            .unwrap_or(0)
+            .max_loc_metric(|loc| self.retained_block_headroom_loc(loc, 0))
     }
 
     pub(crate) fn retained_block_read_bytes(&self, block_idx: usize) -> Option<usize> {
         self.index
-            .get(block_idx)
-            .map(|entry| self.retained_block_headroom(entry, 0))
+            .loc(block_idx)
+            .map(|loc| self.retained_block_headroom_loc(loc, 0))
     }
 
-    pub(crate) fn retained_block_headroom(
+    pub(crate) fn retained_block_headroom_at(
         &self,
-        entry: &BlockIndexEntry,
+        block_idx: usize,
         after_read: usize,
-    ) -> usize {
+    ) -> Option<usize> {
+        self.index
+            .loc(block_idx)
+            .map(|loc| self.retained_block_headroom_loc(loc, after_read))
+    }
+
+    fn retained_block_headroom_loc(&self, loc: BlockLocation, after_read: usize) -> usize {
         let wrappers = batch_reservation_overhead(self.schema.fields().len(), self.has_weights());
         // The serialized buffer is released before wrapping the decoded arrays or gathering
         // output. Both phases need room for the decoded block.
-        self.decoded_block_bound(entry)
-            .saturating_add((entry.block_len as usize).max(wrappers.saturating_add(after_read)))
+        self.decoded_block_bound(loc)
+            .saturating_add((loc.block_len as usize).max(wrappers.saturating_add(after_read)))
     }
 
-    pub(crate) fn block_gather_row_bound(&self, entry: &BlockIndexEntry) -> usize {
+    pub(crate) fn block_gather_row_bound_at(&self, block_idx: usize) -> Option<usize> {
+        self.index
+            .loc(block_idx)
+            .map(|loc| self.block_gather_row_bound_loc(loc))
+    }
+
+    fn block_gather_row_bound_loc(&self, loc: BlockLocation) -> usize {
         let payload = if self.schema.fields().iter().any(|field| {
             matches!(
                 field.data_type(),
@@ -2436,35 +3274,26 @@ impl RunFileReader {
             )
         }) {
             // A row's byte-view payload is at most the encoded size of the whole block.
-            entry.block_len as usize
+            loc.block_len as usize
         } else {
             0
         };
         spill_gather_row_base_bytes(self.schema.fields().len()).saturating_add(payload)
     }
 
-    fn block_read_bound(&self, entry: &BlockIndexEntry) -> usize {
-        self.decoded_block_bound(entry)
-            .saturating_add(entry.block_len as usize)
+    fn block_read_bound(&self, loc: BlockLocation) -> usize {
+        self.decoded_block_bound(loc)
+            .saturating_add(loc.block_len as usize)
     }
 
     pub(crate) fn read_block_reserved(
         &self,
         block_idx: usize,
-        reservation: MemoryReservation,
-    ) -> Result<DecodedRunBlock> {
-        let entry = self.block_entry(block_idx)?;
-        self.read_block_reserved_entry(block_idx, entry, reservation)
-    }
-
-    fn read_block_reserved_entry(
-        &self,
-        block_idx: usize,
-        entry: &BlockIndexEntry,
         mut reservation: MemoryReservation,
     ) -> Result<DecodedRunBlock> {
-        reservation.try_grow(self.block_read_bound(entry))?;
-        let (batch, keys) = self.read_block_entry(block_idx, entry)?;
+        let loc = self.block_loc(block_idx)?;
+        reservation.try_grow(self.block_read_bound(loc))?;
+        let (batch, keys) = self.read_block_loc(block_idx, loc)?;
         let live = exec_batch_memory_bytes(&batch)
             .saturating_add(keys.as_ref().map_or(0, EncodedKeys::memory_bytes));
         reservation.resize(live)?;
@@ -2492,30 +3321,24 @@ impl RunFileReader {
 
     /// Read and CRC-verify block `block_idx` via lock-free positional `pread`.
     pub fn read_block(&self, block_idx: usize) -> Result<(ExecBatch, Option<EncodedKeys>)> {
-        let entry = self.block_entry(block_idx)?;
-        self.read_block_entry(block_idx, entry)
+        let loc = self.block_loc(block_idx)?;
+        self.read_block_loc(block_idx, loc)
     }
 
-    fn read_block_entry(
+    fn read_block_loc(
         &self,
         block_idx: usize,
-        entry: &BlockIndexEntry,
+        loc: BlockLocation,
     ) -> Result<(ExecBatch, Option<EncodedKeys>)> {
-        let read = |file| {
-            read_exact_at(
-                file,
-                &self.path,
-                entry.file_offset,
-                entry.block_len as usize,
-            )
-        };
-        let raw = match &self.file {
-            Some(file) => read(file)?,
-            None => read(&self.identity.unwrap().reopen(&self.path, false)?)?,
-        };
+        let file = self
+            .fd_pool
+            .get_or_open(self.run_uid, &self.path, self.identity)?;
+        let raw = read_exact_at(&file, &self.path, loc.file_offset, loc.block_len as usize)?;
+        self.blocks_decoded.fetch_add(1, Ordering::Relaxed);
+        self.fd_pool.record_block_decoded();
         // The index was validated on open. Reject a disagreeing row count before the decoder
         // allocates buffers sized using the block header.
-        if raw[4..8] != entry.row_count.to_le_bytes() {
+        if raw[4..8] != loc.row_count.to_le_bytes() {
             return Err(corrupt(
                 &self.path,
                 format!("block {block_idx} row_count disagrees with index"),
@@ -2530,26 +3353,18 @@ impl RunFileReader {
                 format!("block {block_idx} had {} trailing bytes", slice.len()),
             ));
         }
-        if batch.num_rows() != entry.row_count as usize {
+        if batch.num_rows() != loc.row_count as usize {
             return Err(corrupt(
                 &self.path,
                 format!(
                     "block {block_idx} row_count {} != index {}",
                     batch.num_rows(),
-                    entry.row_count
+                    loc.row_count
                 ),
             ));
         }
-        let run_bounds = (!self.fences_retained)
-            .then_some((self.run_min_key.as_slice(), self.run_max_key.as_slice()));
-        validate_block_keys(
-            keys.as_ref(),
-            entry,
-            self.is_sorted(),
-            run_bounds,
-            &self.path,
-            block_idx,
-        )?;
+        self.index
+            .validate_block_keys(block_idx, keys.as_ref(), self.is_sorted(), &self.path)?;
         if self.has_weights() != batch.weights.is_some() {
             return Err(corrupt(
                 &self.path,
@@ -2559,8 +3374,8 @@ impl RunFileReader {
         Ok((batch, keys))
     }
 
-    fn block_entry(&self, block_idx: usize) -> Result<&BlockIndexEntry> {
-        self.index.get(block_idx).ok_or_else(|| {
+    fn block_loc(&self, block_idx: usize) -> Result<BlockLocation> {
+        self.index.loc(block_idx).ok_or_else(|| {
             corrupt(
                 &self.path,
                 format!(
@@ -2621,18 +3436,12 @@ impl RunFileReader {
         }
     }
 
-    /// Binary search the Sparse Block Index for the first block whose `max_key >= encoded_key`.
+    /// Binary search the block index for the first block whose `max_key >= encoded_key`.
     pub fn seek_block(&self, encoded_key: &[u8]) -> Option<usize> {
         if !self.is_sorted() || self.index.is_empty() {
             return None;
         }
-        if !self.fences_retained {
-            return (encoded_key <= self.run_max_key.as_slice()).then_some(0);
-        }
-        let idx = self
-            .index
-            .partition_point(|e| e.max_key.as_slice() < encoded_key);
-        (idx < self.index.len()).then_some(idx)
+        self.index.seek_block(encoded_key)
     }
 }
 
@@ -2655,10 +3464,13 @@ pub(crate) fn spill_write_row_headroom(columns: usize, row_bound: usize) -> usiz
 }
 
 pub(crate) fn spill_schema_bytes(schema: &SchemaRef) -> usize {
-    // 4B col_count + 4B sort_count + 1B default FullKey bloom policy tag = 9B base.
-    schema.fields().iter().fold(9usize, |len, field| {
-        len.saturating_add(6).saturating_add(field.name().len())
-    })
+    // 4B col_count + 4B sort_count + 1B FullKey bloom policy tag + 41B run-stats trailer = 50B base.
+    schema
+        .fields()
+        .iter()
+        .fold(9usize + RUN_STATS_TRAILER_LEN, |len, field| {
+            len.saturating_add(6).saturating_add(field.name().len())
+        })
 }
 
 fn spill_gather_row_base_bytes(columns: usize) -> usize {
@@ -2743,7 +3555,7 @@ mod tests {
         let writer_bytes = memory.used_bytes();
         assert!(writer_bytes >= size_of::<BlockIndexEntry>());
         let reader = writer.finish(Some(&stats)).unwrap();
-        assert!(reader.file.is_none());
+        assert_eq!(spill.fd_pool().open_count(), 1);
         assert_eq!(memory.used_bytes(), writer_bytes);
         let DecodedRunBlock {
             batch: read,
@@ -2850,10 +3662,10 @@ mod tests {
             writer.append_block(&batch, None, Some(&stats)).unwrap();
         }
         assert_eq!(memory.used_bytes() - before, 8 * size_of::<BlockLocation>());
-        let run = writer.finish_aggregate(&stats).unwrap();
+        let run = writer.finish(Some(&stats)).unwrap();
         assert_eq!(run.block_count(), 8);
         assert_eq!(run.row_count(), 8 * batch.num_rows() as u64);
-        let reopened = RunFileReader::open_path(run.reader.path.clone()).unwrap();
+        let reopened = RunFileReader::open_path(run.path().to_path_buf()).unwrap();
         assert_eq!(reopened.block_count(), run.block_count());
         for block in 0..run.block_count() {
             let decoded = run
@@ -3177,7 +3989,9 @@ mod tests {
             min_key: b"a".to_vec(),
             ..entry.clone()
         };
-        validate_block_keys(Some(&keys), &entry, true, None, path, 0).unwrap();
+        RunIndex::FullFences(vec![entry.clone()])
+            .validate_block_keys(0, Some(&keys), true, path)
+            .unwrap();
         for (block_keys, index_entry, sorted) in [
             (None, &entry, true),
             (Some(&keys), &entry, false),
@@ -3185,10 +3999,40 @@ mod tests {
             (Some(&keys), &wrong_fence, true),
         ] {
             assert!(matches!(
-                validate_block_keys(block_keys, index_entry, sorted, None, path, 0),
+                RunIndex::FullFences(vec![index_entry.clone()])
+                    .validate_block_keys(0, block_keys, sorted, path),
                 Err(Error::SpillCorrupt { .. })
             ));
         }
+        // CompactSampled also validates exact anchors and inter-block order between anchors.
+        let compact = RunIndex::CompactSampled {
+            locs: vec![
+                BlockLocation {
+                    file_offset: 100,
+                    block_len: 32,
+                    row_count: 2,
+                };
+                3
+            ],
+            anchors: vec![
+                (0, b"a".to_vec(), b"b".to_vec()),
+                (2, b"d".to_vec(), b"e".to_vec()),
+            ],
+        };
+        let mid_ok = EncodedKeys::from_row_keys(&[b"b".to_vec(), b"d".to_vec()]).unwrap();
+        compact
+            .validate_block_keys(1, Some(&mid_ok), true, path)
+            .unwrap();
+        let mid_below_prev = EncodedKeys::from_row_keys(&[b"a".to_vec(), b"c".to_vec()]).unwrap();
+        assert!(matches!(
+            compact.validate_block_keys(1, Some(&mid_below_prev), true, path),
+            Err(Error::SpillCorrupt { .. })
+        ));
+        let mid_above_next = EncodedKeys::from_row_keys(&[b"c".to_vec(), b"e".to_vec()]).unwrap();
+        assert!(matches!(
+            compact.validate_block_keys(1, Some(&mid_above_next), true, path),
+            Err(Error::SpillCorrupt { .. })
+        ));
     }
 
     #[test]
@@ -3785,13 +4629,13 @@ mod tests {
 
     #[test]
     fn spine_fd_retention_respects_bounded_budget_and_falls_back_to_reopen() {
-        let mgr = Arc::new(SpillManager::ephemeral());
+        let fd_pool = Arc::new(RunFdPool::new(2));
+        let mgr = Arc::new(SpillManager::ephemeral_with_fd_pool(Arc::clone(&fd_pool)));
         let mem = Arc::new(crate::exec::spill::MemoryManager::new(
             4 * 1024 * 1024,
             0.75,
         ));
         let (schema, eb, keys) = sample_all_types_batch();
-        let prev_cap = TEST_MAX_RETAINED_SPINE_FDS.swap(2, Ordering::SeqCst);
         let mut readers = Vec::new();
         for run_id in 1..=4u64 {
             let mut w = RunFileWriter::create_spine(
@@ -3806,20 +4650,19 @@ mod tests {
             w.append_block(&eb, Some(&keys), None).unwrap();
             readers.push(w.finish(None).unwrap());
         }
-        TEST_MAX_RETAINED_SPINE_FDS.store(prev_cap, Ordering::SeqCst);
 
         let retained = readers.iter().filter(|r| r.has_retained_fd()).count();
-        assert!(
-            retained <= 2,
-            "retained FDs ({retained}) must respect budget"
-        );
-        // Every reader (retained or reopen fallback) reads identically.
+        assert_eq!(retained, 2, "LRU pool must retain exactly capacity=2 FDs");
+        assert_eq!(fd_pool.open_count(), 2);
+        // Every reader (cached or evicted + reopened via LRU pool) reads identically.
         for r in &readers {
             let (decoded, decoded_keys) = r.read_block(0).unwrap();
             assert_eq!(decoded_keys.as_ref(), Some(&keys));
             assert_decoded_batch(&decoded, &eb);
         }
+        assert!(fd_pool.open_count() <= 2);
         drop(readers);
+        assert_eq!(fd_pool.open_count(), 0);
         assert_eq!(mem.used_bytes(), 0);
         assert_eq!(mgr.active_file_count(), 0);
     }
@@ -3907,5 +4750,480 @@ mod tests {
         );
         drop((degraded, fence_only));
         assert_eq!(mem.used_bytes(), 0);
+    }
+
+    #[test]
+    fn f017_run_fd_pool_bounds_128_sealed_and_reopened_runs() {
+        use std::sync::atomic::AtomicBool;
+
+        use crate::exec::spill::merge::{MergeCursor, MergeMode, MergeRunSource};
+
+        let dir = std::env::temp_dir().join(format!(
+            "fdb_f017_fd_pool_{}_{}",
+            std::process::id(),
+            next_run_uid()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let durable_dir = dir.join("durable");
+        std::fs::create_dir_all(&durable_dir).unwrap();
+
+        let pool = Arc::new(RunFdPool::new(16));
+        let spill = Arc::new(SpillManager::ephemeral_with_fd_pool(Arc::clone(&pool)));
+        let mem = Arc::new(crate::exec::spill::MemoryManager::new(
+            64 * 1024 * 1024,
+            0.75,
+        ));
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "k",
+            ArrowDataType::Int64,
+            false,
+        )]));
+        let sort_dir = SortKeyDir::asc();
+
+        let make_block = |base: i64| {
+            let vals: Vec<i64> = (base..base + 4).collect();
+            let arr = Int64Array::from(vals);
+            let mut key_rows = vec![Vec::new(); 4];
+            encode_sort_key_column(&arr, true, false, &mut key_rows).unwrap();
+            let keys = EncodedKeys::from_row_keys(&key_rows).unwrap();
+            let rb = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(arr)]).unwrap();
+            let eb = ExecBatch::with_weights(rb, Int64Array::from(vec![1i64; 4])).unwrap();
+            (eb, keys)
+        };
+
+        let mut sealed_readers = Vec::with_capacity(64);
+        let mut reopened_readers = Vec::with_capacity(64);
+
+        // 64 sealed ephemeral runs + 64 durable reopened runs = 128 live readers under 16-FD cap.
+        for i in 0..64usize {
+            let mut opts = RunWriteOptions::sorted(vec![sort_dir], true);
+            opts.enable_bloom = false;
+            let sid = spill.alloc_spine_id();
+            let mut w = RunFileWriter::create_spine(
+                &spill,
+                sid,
+                1,
+                Arc::clone(&schema),
+                opts,
+                mem.reserve("f017_sealed", None),
+            )
+            .unwrap();
+            for b in 0..4i64 {
+                let (eb, keys) = make_block((i as i64) * 100 + b * 4);
+                w.append_block(&eb, Some(&keys), None).unwrap();
+            }
+            sealed_readers.push(w.finish_with_sync(None, false).unwrap());
+            assert!(pool.stats().open_fds <= 16);
+        }
+
+        for i in 0..64usize {
+            let mut opts = RunWriteOptions::sorted(vec![sort_dir], true);
+            opts.enable_bloom = false;
+            let path = durable_dir.join(format!("run_{i}.spine"));
+            let mut w = RunFileWriter::create_directory_spine_in_pool(
+                path.clone(),
+                Arc::clone(&pool),
+                Arc::clone(&schema),
+                opts,
+                mem.reserve("f017_dir", None),
+            )
+            .unwrap();
+            for b in 0..4i64 {
+                let (eb, keys) = make_block(10_000 + (i as i64) * 100 + b * 4);
+                w.append_block(&eb, Some(&keys), None).unwrap();
+            }
+            let r = w.finish_with_sync(None, false).unwrap();
+            drop(r);
+            let reopened = RunFileReader::open_managed(path, &mem, &pool).unwrap();
+            reopened_readers.push(reopened);
+            assert!(pool.stats().open_fds <= 16);
+        }
+
+        // Touch all 128 readers: live OS FDs in pool must stay strictly `<= 16`.
+        for r in sealed_readers.iter().chain(reopened_readers.iter()) {
+            let (eb, _) = r.read_block(0).unwrap();
+            assert_eq!(eb.num_rows(), 4);
+            assert!(pool.stats().open_fds <= 16);
+        }
+        assert!(pool.stats().evictions >= 112);
+
+        // Merge 8 active 4-block runs (32 total block reads, well within the 16-FD pool):
+        // after at most 8 initial warmups, every subsequent block read must be an LRU cache hit
+        // with zero per-block reopen churn!
+        let active_runs: Vec<Arc<RunFileReader>> = sealed_readers
+            .iter()
+            .take(4)
+            .chain(reopened_readers.iter().take(4))
+            .cloned()
+            .collect();
+        let before = pool.stats();
+        let sources: Vec<MergeRunSource> = active_runs
+            .iter()
+            .cloned()
+            .map(MergeRunSource::OnDisk)
+            .collect();
+        let cancelled = AtomicBool::new(false);
+        let mut cursor = MergeCursor::new(
+            Arc::clone(&schema),
+            sources,
+            MergeMode::SpineConsolidate {
+                split_overflow_pieces: false,
+            },
+            16,
+            mem.reserve("f017_merge", None),
+        )
+        .unwrap();
+        let mut total_rows = 0usize;
+        while let Some((eb, _)) = cursor.next_batch(&cancelled).unwrap() {
+            total_rows += eb.num_rows();
+            assert!(pool.stats().open_fds <= 16);
+        }
+        drop(cursor);
+        let after = pool.stats();
+        assert_eq!(total_rows, 8 * 16);
+        let hits = after.hits - before.hits;
+        let reopens = after.reopens - before.reopens;
+        assert!(
+            hits >= 24,
+            "expected >= 24 LRU FD cache hits across 32 block reads, got {hits} (reopens={reopens})"
+        );
+        assert!(
+            reopens <= 8,
+            "expected at most 8 initial warmups (zero per-block reopen churn), got {reopens}"
+        );
+        assert!(after.open_fds <= 16);
+
+        drop(active_runs);
+        drop(sealed_readers);
+        drop(reopened_readers);
+        assert_eq!(pool.stats().open_fds, 0);
+        assert_eq!(mem.used_bytes(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn f019_compact_reader_decodes_identical_bounded_blocks_for_narrow_prefix() {
+        use std::sync::atomic::AtomicBool;
+
+        use crate::exec::spill::merge::{MergeCursor, MergeMode, MergeRunSource};
+
+        let dir = std::env::temp_dir().join(format!(
+            "fdb_f019_compact_{}_{}",
+            std::process::id(),
+            next_run_uid()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let pool = Arc::new(RunFdPool::new(16));
+        let mem = Arc::new(crate::exec::spill::MemoryManager::new(
+            16 * 1024 * 1024,
+            0.75,
+        ));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("g", ArrowDataType::Int64, false),
+            Field::new("v", ArrowDataType::Int64, false),
+        ]));
+        let dirs = vec![SortKeyDir::asc(), SortKeyDir::asc()];
+
+        let write_run = |path: PathBuf, compact: bool| {
+            let mut opts = RunWriteOptions::sorted(dirs.clone(), true);
+            opts.enable_bloom = false;
+            opts.bloom_extractor =
+                BloomKeyExtractor::SortPrefix(vec![(DataType::Int64, SortKeyDir::asc())]);
+            let mut w = RunFileWriter::create_directory_spine_in_pool(
+                path,
+                Arc::clone(&pool),
+                Arc::clone(&schema),
+                opts,
+                mem.reserve("f019_write", None),
+            )
+            .unwrap();
+            if compact {
+                w.set_compact_in_memory_fences();
+            }
+            // 16 groups × 2 blocks per group = 32 blocks total.
+            for g in 0..16i64 {
+                for half in 0..2i64 {
+                    let gs = Int64Array::from(vec![g; 8]);
+                    let vs = Int64Array::from((0..8i64).map(|j| half * 8 + j).collect::<Vec<_>>());
+                    let mut key_rows = vec![Vec::new(); 8];
+                    encode_sort_key_column(&gs, true, false, &mut key_rows).unwrap();
+                    encode_sort_key_column(&vs, true, false, &mut key_rows).unwrap();
+                    let keys = EncodedKeys::from_row_keys(&key_rows).unwrap();
+                    let rb =
+                        RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(gs), Arc::new(vs)])
+                            .unwrap();
+                    let eb = ExecBatch::with_weights(rb, Int64Array::from(vec![1i64; 8])).unwrap();
+                    w.append_block(&eb, Some(&keys), None).unwrap();
+                }
+            }
+            w.finish_with_sync(None, false).unwrap()
+        };
+
+        let regular = write_run(dir.join("regular.spine"), false);
+        let compact = write_run(dir.join("compact.spine"), true);
+        let reopened = RunFileReader::open_managed(dir.join("compact.spine"), &mem, &pool).unwrap();
+        assert_eq!(regular.block_count(), 32);
+        assert_eq!(compact.block_count(), 32);
+        assert_eq!(reopened.block_count(), 32);
+
+        let mut target_prefix = vec![Vec::new()];
+        encode_sort_key_column(
+            &Int64Array::from(vec![7i64]),
+            true,
+            false,
+            &mut target_prefix,
+        )
+        .unwrap();
+        let prefix = &target_prefix[0];
+
+        let probe_reader = |reader: &Arc<RunFileReader>| -> (Vec<i64>, u64) {
+            let before = reader.blocks_decoded();
+            let cancelled = AtomicBool::new(false);
+            let mut cursor = MergeCursor::new(
+                Arc::clone(&schema),
+                vec![MergeRunSource::OnDisk(Arc::clone(reader))],
+                MergeMode::SpineConsolidate {
+                    split_overflow_pieces: false,
+                },
+                64,
+                mem.reserve("f019_probe", None),
+            )
+            .unwrap();
+            cursor.seek_prefix(prefix).unwrap();
+            let mut vals = Vec::new();
+            while let Some((eb, _)) = cursor.next_batch(&cancelled).unwrap() {
+                let col = eb
+                    .batch
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap();
+                for r in 0..eb.num_rows() {
+                    vals.push(col.value(r));
+                }
+            }
+            (vals, reader.blocks_decoded() - before)
+        };
+
+        let (reg_vals, reg_blocks) = probe_reader(&regular);
+        let (cmp_vals, cmp_blocks) = probe_reader(&compact);
+        let (reo_vals, reo_blocks) = probe_reader(&reopened);
+
+        let expected: Vec<i64> = (0..16).collect();
+        assert_eq!(reg_vals, expected);
+        assert_eq!(cmp_vals, expected);
+        assert_eq!(reo_vals, expected);
+        assert_eq!(reg_blocks, cmp_blocks);
+        assert_eq!(reg_blocks, reo_blocks);
+        assert!(
+            cmp_blocks <= 3,
+            "narrow prefix probe decoded {cmp_blocks} blocks out of 32 (expected <= 3)"
+        );
+
+        drop((regular, compact, reopened));
+        assert_eq!(mem.used_bytes(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn f025_directory_spine_atomic_staging_cleanup_and_writer_poisoning() {
+        let dir = std::env::temp_dir().join(format!(
+            "fdb_f025_staging_{}_{}",
+            std::process::id(),
+            next_run_uid()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let pool = Arc::new(RunFdPool::new(16));
+        let mem = Arc::new(crate::exec::spill::MemoryManager::new(128 * 1024, 0.75));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", ArrowDataType::Int64, false),
+            Field::new("pad", ArrowDataType::Utf8View, false),
+        ]));
+        let make_block = |base: i64, pad_len: usize| {
+            let pad = "X".repeat(pad_len);
+            let ks = Int64Array::from((base..base + 4).collect::<Vec<_>>());
+            let mut vb = StringViewBuilder::new();
+            for _ in 0..4 {
+                vb.append_value(&pad);
+            }
+            let mut key_rows = vec![Vec::new(); 4];
+            encode_sort_key_column(&ks, true, false, &mut key_rows).unwrap();
+            let keys = EncodedKeys::from_row_keys(&key_rows).unwrap();
+            let rb = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(ks), Arc::new(vb.finish())],
+            )
+            .unwrap();
+            let eb = ExecBatch::with_weights(rb, Int64Array::from(vec![1i64; 4])).unwrap();
+            (eb, keys)
+        };
+
+        // 1. Mid-write admission error must remove `<path>.tmp` on Drop and leave zero `.spine` files.
+        let path1 = dir.join("run_1.spine");
+        let tmp1 = staging_tmp_path(&path1);
+        {
+            let mut opts = RunWriteOptions::sorted(vec![SortKeyDir::asc()], true);
+            opts.enable_bloom = false;
+            let mut w = RunFileWriter::create_directory_spine_in_pool(
+                path1.clone(),
+                Arc::clone(&pool),
+                Arc::clone(&schema),
+                opts,
+                mem.reserve("f025_adm", None),
+            )
+            .unwrap();
+            let (eb1, k1) = make_block(0, 64);
+            w.append_block(&eb1, Some(&k1), None).unwrap();
+            assert!(tmp1.exists());
+            assert!(!path1.exists());
+
+            // Exhaust nearly all memory so the next append hits `MemoryLimitExceeded`.
+            let mut hold = mem.reserve("f025_hold", None);
+            hold.try_grow(mem.available_bytes().saturating_sub(64))
+                .unwrap();
+            let (eb2, k2) = make_block(10, 4096);
+            assert!(matches!(
+                w.append_block(&eb2, Some(&k2), None),
+                Err(Error::MemoryLimitExceeded { .. })
+            ));
+            drop(hold);
+        }
+        let entries_after_adm: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert!(
+            entries_after_adm.is_empty(),
+            "expected zero leftover .tmp/.spine files after admission error, found {entries_after_adm:?}"
+        );
+
+        // 2. Mid-write I/O error poisons writer so further appends and `finish` fail closed and
+        //    no partial `.spine` or `.tmp` remains.
+        let path2 = dir.join("run_2.spine");
+        let tmp2 = staging_tmp_path(&path2);
+        {
+            let mut opts = RunWriteOptions::sorted(vec![SortKeyDir::asc()], true);
+            opts.enable_bloom = false;
+            let mut w = RunFileWriter::create_directory_spine_in_pool(
+                path2.clone(),
+                Arc::clone(&pool),
+                Arc::clone(&schema),
+                opts,
+                mem.reserve("f025_io", None),
+            )
+            .unwrap();
+            let (eb1, k1) = make_block(0, 64);
+            w.append_block(&eb1, Some(&k1), None).unwrap();
+            assert!(tmp2.exists());
+
+            // Inject I/O error by removing the staging file before the next managed reopen/write.
+            std::fs::remove_file(&tmp2).unwrap();
+            let (eb2, k2) = make_block(10, 64);
+            assert!(matches!(
+                w.append_block(&eb2, Some(&k2), None),
+                Err(Error::Io(_))
+            ));
+            // Recreate a decoy file at `tmp2` — writer MUST remain poisoned and fail closed!
+            std::fs::write(&tmp2, b"decoy").unwrap();
+            let (eb3, k3) = make_block(20, 64);
+            assert!(w.append_block(&eb3, Some(&k3), None).is_err());
+            assert!(w.finish_with_sync(None, false).is_err());
+        }
+        let entries_after_io: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert!(
+            entries_after_io.is_empty(),
+            "expected zero leftover .tmp/.spine files after poisoned I/O error, found {entries_after_io:?}"
+        );
+
+        // 3. Successful seal atomically renames `.tmp` -> `.spine` and disarms cleanup.
+        let path3 = dir.join("run_3.spine");
+        let mut opts = RunWriteOptions::sorted(vec![SortKeyDir::asc()], true);
+        opts.enable_bloom = false;
+        let mut w = RunFileWriter::create_directory_spine_in_pool(
+            path3.clone(),
+            Arc::clone(&pool),
+            Arc::clone(&schema),
+            opts,
+            mem.reserve("f025_ok", None),
+        )
+        .unwrap();
+        let (eb, k) = make_block(0, 64);
+        w.append_block(&eb, Some(&k), None).unwrap();
+        let reader = w.finish_with_sync(None, true).unwrap();
+        assert!(path3.exists());
+        assert!(!staging_tmp_path(&path3).exists());
+        assert_eq!(reader.row_count(), 4);
+        drop(reader);
+        assert_eq!(mem.used_bytes(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reopened_spine_restores_key_weight_bound_and_open_managed_charges_memory() {
+        let dir = std::env::temp_dir().join(format!(
+            "fdb_reopen_meta_{}_{}",
+            std::process::id(),
+            next_run_uid()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let pool = Arc::new(RunFdPool::new(16));
+        let mem = Arc::new(crate::exec::spill::MemoryManager::new(
+            4 * 1024 * 1024,
+            0.75,
+        ));
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "k",
+            ArrowDataType::Int64,
+            false,
+        )]));
+        let path = dir.join("run_1.spine");
+        let ks = Int64Array::from(vec![10i64, 20, 30]);
+        let mut key_rows = vec![Vec::new(); 3];
+        encode_sort_key_column(&ks, true, false, &mut key_rows).unwrap();
+        let keys = EncodedKeys::from_row_keys(&key_rows).unwrap();
+        let rb = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(ks)]).unwrap();
+        let eb = ExecBatch::with_weights(rb, Int64Array::from(vec![10i64, 42, -7])).unwrap();
+
+        let mut opts = RunWriteOptions::sorted(vec![SortKeyDir::asc()], true);
+        opts.enable_bloom = true;
+        opts.expected_rows = 3;
+        let mut w = RunFileWriter::create_directory_spine_in_pool(
+            path.clone(),
+            Arc::clone(&pool),
+            Arc::clone(&schema),
+            opts,
+            mem.reserve("reopen_write", None),
+        )
+        .unwrap();
+        w.append_block(&eb, Some(&keys), None).unwrap();
+        let sealed = w.finish_with_sync(None, false).unwrap();
+        assert_eq!(sealed.key_weight_bound(), 42);
+        assert_eq!(sealed.total_abs_weight(), 59);
+        assert!(!sealed.has_split_pieces());
+        drop(sealed);
+        assert_eq!(mem.used_bytes(), 0);
+
+        let reopened = RunFileReader::open_managed(path, &mem, &pool).unwrap();
+        assert_eq!(reopened.key_weight_bound(), 42);
+        assert!(reopened.key_weight_bound() < u128::MAX);
+        assert_eq!(reopened.total_abs_weight(), 59);
+        assert!(!reopened.has_split_pieces());
+        assert_eq!(reopened.distinct_prefix_count(), Some(3));
+        assert!(
+            mem.used_bytes() > 0,
+            "open_managed must admit retained index/bloom metadata into MemoryManager"
+        );
+        drop(reopened);
+        assert_eq!(mem.used_bytes(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

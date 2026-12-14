@@ -661,7 +661,7 @@ optional `sync_data` on flush for Phase 6 durable view checkpoints.
 
 ```mermaid
 flowchart LR
-    FH["File Header\n(64 B, CRC over 4..60,\nschema_crc32c at 52..56)"] --> SD["Schema, Sort & Bloom Descriptor\n(at 64, len schema_len,\ncovered by schema_crc32c)"]
+    FH["File Header\n(64 B, CRC over 4..60,\nschema_crc32c at 52..56)"] --> SD["Schema, Sort, Bloom & Run-Stats Descriptor\n(at 64, len schema_len,\ncovered by schema_crc32c)"]
     SD --> BLKS["Data Blocks 0..M-1\n(ColumnarBlock FDBB,\nper-block CRC)"]
     BLKS --> IDX["Sparse Block Index\n(at index_offset,\ntrailing index_crc32c)"]
     IDX --> BLM["Optional Bloom Filter\n(at bloom_offset,\ntrailing bloom_crc32c)"]
@@ -669,7 +669,7 @@ flowchart LR
 ```
 
 - **File Header (64 B):** `magic ("FDBR")`, `version = 1u32`, `flags: u32` (`bit 0 = SORTED`, `bit 1 = HAS_WEIGHTS`, `bit 2 = HAS_BLOOM`, `bit 3 = RUN_FLAG_HAS_DESCRIPTOR_CRC` — mandatory), `block_count: u32`, `row_count: u64`, `index_offset: u64`, `bloom_offset: u64` (`0` if absent), `schema_offset: u64` (`64`), `schema_len: u32`, `schema_crc32c: u32` (`[52..56]`, CRC32C over `[64..64 + schema_len]`), `reserved: [u8; 4]` (`[56..60]`, zero), `header_crc32c: u32` (`[60..64]`, CRC32C over `[4..60]`).
-- **Schema, Sort & Bloom Descriptor (at byte 64):** `col_count: u32`, per-column `(data_type: u8, nullable: u8, name_len: u32, name_utf8)`, `sort_key_count: u32`, per-key `flags: u8` (`bit 0 = asc`, `bit 1 = nulls_first`), followed by `bloom_policy_tag: u8` (`0 = FullKey`, `1 = FixedLenPrefix { len: u32 }`, `2 = FirstKeyBytes` with length-delimited prefix semantics) and optional payload.
+- **Schema, Sort, Bloom & Run-Stats Descriptor (at byte 64):** `col_count: u32`, per-column `(data_type: u8, nullable: u8, name_len: u32, name_utf8)`, `sort_key_count: u32`, per-key `flags: u8` (`bit 0 = asc`, `bit 1 = nulls_first`), `bloom_policy_tag: u8` (`0 = FullKey`, `1 = SortPrefix`, `2 = JoinPrefix`) and optional policy payload, followed by a fixed 41-byte run-stats trailer (`meta_flags: u8` [`bit 0 = has_split_pieces`, `bit 1 = has_distinct_prefixes`], `total_abs_weight: u128`, `max_key_abs_weight: u128`, `distinct_prefixes: u64`). All bytes `[64..64 + schema_len]` are covered by `schema_crc32c`.
 - **Data Blocks `0..M-1`:** Verbatim `ColumnarBlock` (`"FDBB"`) frames carrying `FLAG_HAS_KEYS` iff `SORTED` and `FLAG_HAS_WEIGHTS` iff `HAS_WEIGHTS`.
 - **Sparse Block Index (at `index_offset`):** `entry_count: u32`, per-block `(file_offset: u64, block_len: u32, row_count: u32, min_key_len: u32, min_key, max_key_len: u32, max_key)`, trailing `index_crc32c: u32`. Enables $O(\log B)$ block seek.
 - **Optional Blocked Bloom Filter (at `bloom_offset`, iff `HAS_BLOOM`):** `num_blocks: u32` (64-byte cache-line blocks), `hash_seed: u64`, `data: [u8; num_blocks * 64]`, trailing `bloom_crc32c: u32`.

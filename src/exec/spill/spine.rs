@@ -22,9 +22,10 @@ use arrow_select::take::take_record_batch;
 
 use crate::cdc::codec::EncodedKeys;
 use crate::error::{Error, Result};
+use crate::exec::AtomicExecutionStats;
 use crate::exec::batch::{
-    BatchOwnership, ExecBatch, StageOutcome, compact_owned_byte_view_record_batch,
-    zero_col_record_batch,
+    BatchOwnership, ExecBatch, StageOutcome, arrow_type_to_fdb,
+    compact_owned_byte_view_record_batch, zero_col_record_batch,
 };
 use crate::exec::spill::manager::SpillManager;
 use crate::exec::spill::memory::{
@@ -33,8 +34,8 @@ use crate::exec::spill::memory::{
 };
 use crate::exec::spill::merge::{MergeCursor, MergeMode, MergeRunSource};
 use crate::exec::spill::run_file::{
-    BloomKeyExtractor, RunFileReader, RunFileWriter, RunWriteOptions, SortKeyDir,
-    batch_reservation_overhead, retain_shared_batch_reservation,
+    BloomKeyExtractor, DecodedRunBlock, RunFdPool, RunFileReader, RunFileWriter, RunWriteOptions,
+    SortKeyDir, batch_reservation_overhead, retain_shared_batch_reservation,
 };
 use crate::index::key::{encode_row_key_columns, encode_sort_key_column, prefix_successor};
 use crate::types::DataType;
@@ -111,8 +112,79 @@ impl SpineKeySpec {
         }
     }
 
+    /// Validate that this key spec is well-formed and strictly injective for `schema` (F-021).
+    pub fn validate(&self, schema: &SchemaRef) -> Result<()> {
+        match self {
+            SpineKeySpec::FullRow => Ok(()),
+            SpineKeySpec::SortPrefix {
+                prefix_cols,
+                prefix_types,
+                append_row_tiebreaker,
+            } => {
+                if prefix_cols.len() != prefix_types.len() {
+                    return Err(Error::InvalidSchema(format!(
+                        "SpineKeySpec::SortPrefix prefix_cols len ({}) != prefix_types len ({})",
+                        prefix_cols.len(),
+                        prefix_types.len()
+                    )));
+                }
+                let num_cols = schema.fields().len();
+                let mut covered = vec![false; num_cols];
+                for (i, &(col_idx, _)) in prefix_cols.iter().enumerate() {
+                    let field = schema.fields().get(col_idx).ok_or_else(|| {
+                        Error::InvalidSchema(format!(
+                            "SpineKeySpec::SortPrefix column {col_idx} out of bounds ({num_cols})"
+                        ))
+                    })?;
+                    let actual_dt = arrow_type_to_fdb(field.data_type())?;
+                    if actual_dt != prefix_types[i] {
+                        return Err(Error::InvalidSchema(format!(
+                            "SpineKeySpec::SortPrefix column {col_idx} type {:?} != schema type {:?}",
+                            prefix_types[i], actual_dt
+                        )));
+                    }
+                    covered[col_idx] = true;
+                }
+                if !append_row_tiebreaker && !covered.iter().all(|&c| c) {
+                    return Err(Error::InvalidSchema(
+                        "SpineKeySpec::SortPrefix with append_row_tiebreaker=false must cover every payload column to guarantee injective keys".into(),
+                    ));
+                }
+                Ok(())
+            }
+            SpineKeySpec::External {
+                sort_dirs,
+                bloom_extractor,
+            } => {
+                bloom_extractor.validate()?;
+                if let BloomKeyExtractor::SortPrefix(cols) = bloom_extractor
+                    && !sort_dirs.is_empty()
+                {
+                    if sort_dirs.len() < cols.len() {
+                        return Err(Error::InvalidSchema(format!(
+                            "SpineKeySpec::External SortPrefix Bloom policy ({} cols) exceeds sort_dirs ({})",
+                            cols.len(),
+                            sort_dirs.len()
+                        )));
+                    }
+                    for (idx, (&(_, bdir), &sdir)) in cols.iter().zip(sort_dirs.iter()).enumerate()
+                    {
+                        if bdir != sdir {
+                            return Err(Error::InvalidSchema(format!(
+                                "SpineKeySpec::External SortPrefix Bloom direction at column {idx} disagrees with sort_dirs"
+                            )));
+                        }
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
     /// Encode keys for every row of `batch` according to this spec.
     pub fn encode_keys(&self, batch: &RecordBatch) -> Result<EncodedKeys> {
+        let schema = batch.schema();
+        self.validate(&schema)?;
         let n = batch.num_rows();
         if n == 0 {
             return Ok(EncodedKeys::new());
@@ -173,6 +245,7 @@ pub enum SpineBacking {
     Directory {
         dir: PathBuf,
         next_run_id: Arc<AtomicU64>,
+        fd_pool: Arc<RunFdPool>,
     },
 }
 
@@ -202,10 +275,20 @@ impl SpineBacking {
                 let run_id = next_run_id.fetch_add(1, Ordering::Relaxed);
                 RunFileWriter::create_spine(spill, *spine_id, run_id, schema, options, reservation)
             }
-            SpineBacking::Directory { dir, next_run_id } => {
+            SpineBacking::Directory {
+                dir,
+                next_run_id,
+                fd_pool,
+            } => {
                 let run_id = next_run_id.fetch_add(1, Ordering::Relaxed);
                 let path = dir.join(format!("run_{run_id}.spine"));
-                RunFileWriter::create_directory_spine(path, schema, options, reservation)
+                RunFileWriter::create_directory_spine_in_pool(
+                    path,
+                    Arc::clone(fd_pool),
+                    schema,
+                    options,
+                    reservation,
+                )
             }
         }
     }
@@ -247,6 +330,17 @@ fn mem_run_key_weight_bound(eb: &ExecBatch, has_split_pieces: bool) -> u128 {
 }
 
 impl MemSpineRun {
+    /// Build a [`MemSpineRun`] directly from an already-sorted, consolidated `(batch, keys)` pair
+    /// without re-encoding or re-sorting (used by zero-re-sort `DeltaConsolidator::finish`).
+    pub(crate) fn from_sorted_consolidated(
+        batch: ExecBatch,
+        keys: EncodedKeys,
+        has_split_pieces: bool,
+        res: MemoryReservation,
+    ) -> Result<Arc<Self>> {
+        Self::new_charged(batch, keys, has_split_pieces, res)
+    }
+
     /// Build a run whose charge `res` (grown to the live footprint) is co-owned by every Arrow
     /// buffer of `batch`, so slices and clones handed out by scans keep it charged.
     fn new_charged(
@@ -371,24 +465,15 @@ impl SpineRun {
         self.row_count() == 0
     }
 
-    #[inline]
-    pub(crate) fn abs_weight_bound(&self) -> u128 {
-        match self {
-            SpineRun::InMemory(r) => r.total_abs_weight(),
-            SpineRun::OnDisk(r) => r.abs_weight_bound(),
-        }
-    }
-
     /// Upper bound on the absolute combined weight of any single key within this run. O(1).
     ///
-    /// In-memory runs use their cached per-key bound. On-disk runs use the total `|weight|`
-    /// recorded when the file was sealed (it also covers overflow-split pieces); a run reopened
-    /// without that metadata reports `u128::MAX`.
+    /// Both in-memory and on-disk runs (including reopened `.spine` files) carry persisted
+    /// exact per-key weight bounds.
     #[inline]
     pub(crate) fn key_weight_bound(&self) -> u128 {
         match self {
             SpineRun::InMemory(r) => r.key_weight_bound(),
-            SpineRun::OnDisk(r) => r.abs_weight_bound(),
+            SpineRun::OnDisk(r) => r.key_weight_bound(),
         }
     }
 
@@ -816,11 +901,9 @@ impl SpineSnapshot {
                     let Some(mut b_idx) = reader.seek_block(full_key) else {
                         continue;
                     };
-                    let entries = reader.index_entries();
-                    let has_fences = reader.fences_retained();
-                    while b_idx < entries.len() {
-                        let entry = &entries[b_idx];
-                        if has_fences && entry.min_key.as_slice() > full_key {
+                    let block_count = reader.block_count();
+                    while b_idx < block_count {
+                        if reader.block_min_key_gt(b_idx, full_key) {
                             break;
                         }
                         let decoded = reader.read_block_reserved(
@@ -856,6 +939,70 @@ impl SpineSnapshot {
             }
         }
         Ok(total)
+    }
+
+    /// Construct a reusable sorted-key weight prober that caches decoded disk blocks across
+    /// consecutive sorted probes (converting N point reads into one forward block sweep).
+    pub(crate) fn weight_probe(&self) -> SpineWeightProbe {
+        let runs = self
+            .runs
+            .iter()
+            .filter(|r| !r.is_empty())
+            .map(|run| match run {
+                SpineRun::InMemory(mem) => WeightProbeRun::InMemory {
+                    run: Arc::clone(mem),
+                    pos: 0,
+                },
+                SpineRun::OnDisk(reader) => WeightProbeRun::OnDisk {
+                    reader: Arc::clone(reader),
+                    cached_block_idx: None,
+                    cached_block: None,
+                },
+            })
+            .collect();
+        SpineWeightProbe {
+            runs,
+            memory: Arc::clone(&self.memory),
+        }
+    }
+
+    /// Construct a reusable seekable prefix cursor for repeated sorted prefix lookups (e.g.
+    /// `SpineGroupByOp` `MIN`/`MAX` and `state_spine` lookups) without allocating a fresh
+    /// `MergeCursor` per group.
+    pub(crate) fn reusable_prefix_cursor(&self, batch_size: usize) -> Result<SpinePrefixCursor> {
+        let non_empty: Vec<&SpineRun> = self.runs.iter().filter(|r| !r.is_empty()).collect();
+        if non_empty.is_empty() {
+            return Ok(SpinePrefixCursor::Empty);
+        }
+        if non_empty.len() == 1
+            && let SpineRun::InMemory(mem) = non_empty[0]
+            && !mem.has_split_pieces
+        {
+            return Ok(SpinePrefixCursor::SingleMem {
+                run: Arc::clone(mem),
+            });
+        }
+        let sources: Vec<MergeRunSource> = non_empty
+            .into_iter()
+            .map(SpineRun::to_merge_source)
+            .collect();
+        let res = self.memory.reserve_with_kind(
+            "spine_reusable_prefix_cursor",
+            ReservationKind::Spine,
+            None,
+        );
+        let mut cursor = MergeCursor::new(
+            Arc::clone(&self.schema),
+            sources,
+            MergeMode::SpineConsolidate {
+                split_overflow_pieces: false,
+            },
+            batch_size.max(1),
+            res,
+        )?;
+        let out_cap = (self.memory.limit_bytes() / 32).clamp(32 * 1024, 1024 * 1024);
+        cursor.set_output_limit(out_cap);
+        Ok(SpinePrefixCursor::Merge(Box::new(cursor)))
     }
 
     /// Return the very first consolidated row with `weight > 0` under `prefix` (in key order).
@@ -1104,6 +1251,276 @@ impl PreparedSpineUpdate {
     pub fn is_noop(&self) -> bool {
         self.is_noop
     }
+
+    #[inline]
+    pub fn added_compactions(&self) -> u64 {
+        self.added_compactions
+    }
+
+    #[inline]
+    pub fn run_count(&self) -> usize {
+        self.next_runs.len()
+    }
+}
+
+/// Forward-sweeping exact weight prober caching the active decoded block per on-disk run so
+/// batches of sorted point lookups decode each touched disk block once instead of once per row.
+pub(crate) struct SpineWeightProbe {
+    runs: Vec<WeightProbeRun>,
+    memory: Arc<MemoryManager>,
+}
+
+enum WeightProbeRun {
+    InMemory {
+        run: Arc<MemSpineRun>,
+        pos: usize,
+    },
+    OnDisk {
+        reader: Arc<RunFileReader>,
+        cached_block_idx: Option<usize>,
+        cached_block: Option<Box<DecodedRunBlock>>,
+    },
+}
+
+impl SpineWeightProbe {
+    fn evict_all_disk_blocks(&mut self) {
+        for run in &mut self.runs {
+            if let WeightProbeRun::OnDisk {
+                cached_block_idx,
+                cached_block,
+                ..
+            } = run
+            {
+                *cached_block = None;
+                *cached_block_idx = None;
+            }
+        }
+    }
+
+    fn load_disk_block(
+        memory: &Arc<MemoryManager>,
+        reader: &RunFileReader,
+        block_idx: usize,
+    ) -> Result<DecodedRunBlock> {
+        reader.read_block_reserved(
+            block_idx,
+            memory.reserve_with_kind("spine_weight_probe", ReservationKind::Spine, None),
+        )
+    }
+
+    /// Return the exact consolidated `i128` weight for `full_key` across all runs.
+    ///
+    /// Optimized for keys probed in non-decreasing order; also handles arbitrary order cleanly.
+    pub(crate) fn get_weight(&mut self, full_key: &[u8]) -> Result<i128> {
+        let mut total = 0i128;
+        let run_count = self.runs.len();
+        for idx in 0..run_count {
+            match &mut self.runs[idx] {
+                WeightProbeRun::InMemory { run, pos } => {
+                    if run.batch.is_empty()
+                        || full_key < run.min_key.as_slice()
+                        || full_key > run.max_key.as_slice()
+                    {
+                        continue;
+                    }
+                    let keys = run.keys.as_ref();
+                    if *pos > 0 && (*pos >= keys.len() || keys.key_at(*pos) > full_key) {
+                        *pos = binary_search_keys(keys, full_key);
+                    } else {
+                        // Forward galloping search from `*pos` for O(1) amortized sorted lookups.
+                        let len = keys.len();
+                        if *pos < len && keys.key_at(*pos) < full_key {
+                            let mut step = 1usize;
+                            let mut hi = (*pos + step).min(len);
+                            while hi < len && keys.key_at(hi) < full_key {
+                                *pos = hi;
+                                step = step.saturating_mul(2);
+                                hi = (*pos + step).min(len);
+                            }
+                            let mut lo = *pos;
+                            while lo < hi {
+                                let mid = lo + (hi - lo) / 2;
+                                if keys.key_at(mid) < full_key {
+                                    lo = mid + 1;
+                                } else {
+                                    hi = mid;
+                                }
+                            }
+                            *pos = lo;
+                        }
+                    }
+                    let weights = run.batch.weights_slice();
+                    let mut scan = *pos;
+                    while scan < keys.len() && keys.key_at(scan) == full_key {
+                        let w = weights.map_or(1i64, |ws| ws[scan]);
+                        total = total.checked_add(i128::from(w)).ok_or_else(|| {
+                            Error::SqlExec("Z-set weight overflow in spine point lookup".into())
+                        })?;
+                        scan += 1;
+                    }
+                    *pos = scan;
+                }
+                WeightProbeRun::OnDisk { reader, .. } => {
+                    if !reader.may_contain_key(full_key) {
+                        continue;
+                    }
+                    let reader = Arc::clone(reader);
+                    let block_count = reader.block_count();
+                    let start_block = {
+                        let WeightProbeRun::OnDisk {
+                            cached_block_idx,
+                            cached_block,
+                            ..
+                        } = &self.runs[idx]
+                        else {
+                            unreachable!()
+                        };
+                        if let (Some(c_idx), Some(blk)) = (*cached_block_idx, cached_block.as_ref())
+                            && let Some(keys) = blk.keys.as_ref()
+                            && !keys.is_empty()
+                            && full_key >= keys.key_at(0)
+                            && full_key <= keys.key_at(keys.len() - 1)
+                        {
+                            Some(c_idx)
+                        } else {
+                            reader.seek_block(full_key)
+                        }
+                    };
+                    let Some(mut b_idx) = start_block else {
+                        continue;
+                    };
+                    while b_idx < block_count {
+                        if reader.block_min_key_gt(b_idx, full_key) {
+                            break;
+                        }
+                        let is_cached = matches!(
+                            &self.runs[idx],
+                            WeightProbeRun::OnDisk {
+                                cached_block_idx: Some(c),
+                                cached_block: Some(_),
+                                ..
+                            } if *c == b_idx
+                        );
+                        if !is_cached {
+                            if let WeightProbeRun::OnDisk {
+                                cached_block_idx,
+                                cached_block,
+                                ..
+                            } = &mut self.runs[idx]
+                            {
+                                *cached_block = None;
+                                *cached_block_idx = None;
+                            }
+                            let decoded = match Self::load_disk_block(&self.memory, &reader, b_idx)
+                            {
+                                Ok(blk) => blk,
+                                Err(Error::MemoryLimitExceeded { .. }) => {
+                                    // Under a tight cap, evict other runs' cached blocks and retry.
+                                    self.evict_all_disk_blocks();
+                                    Self::load_disk_block(&self.memory, &reader, b_idx)?
+                                }
+                                Err(e) => return Err(e),
+                            };
+                            if let WeightProbeRun::OnDisk {
+                                cached_block_idx,
+                                cached_block,
+                                ..
+                            } = &mut self.runs[idx]
+                            {
+                                *cached_block_idx = Some(b_idx);
+                                *cached_block = Some(Box::new(decoded));
+                            }
+                        }
+                        let WeightProbeRun::OnDisk {
+                            cached_block: Some(decoded),
+                            ..
+                        } = &self.runs[idx]
+                        else {
+                            unreachable!()
+                        };
+                        let keys = decoded.keys.as_ref().ok_or_else(|| Error::SpillCorrupt {
+                            path: reader.path().to_path_buf(),
+                            reason: format!("spine block {b_idx} missing encoded keys"),
+                        })?;
+                        if keys.key_at(0) > full_key {
+                            break;
+                        }
+                        let mut pos = binary_search_keys(keys, full_key);
+                        let weights = decoded.batch.weights_slice();
+                        while pos < keys.len() && keys.key_at(pos) == full_key {
+                            let w = weights.map_or(1i64, |ws| ws[pos]);
+                            total = total.checked_add(i128::from(w)).ok_or_else(|| {
+                                Error::SqlExec("Z-set weight overflow in spine point lookup".into())
+                            })?;
+                            pos += 1;
+                        }
+                        if keys.key_at(keys.len() - 1) > full_key {
+                            break;
+                        }
+                        b_idx += 1;
+                    }
+                }
+            }
+        }
+        Ok(total)
+    }
+}
+
+/// First consolidated positive-weight row `(batch, row_idx, weight)` returned by a prefix probe.
+pub(crate) type FirstPositiveHit = (RecordBatch, usize, i64);
+
+/// Reusable seekable prefix cursor over a [`SpineSnapshot`] (avoids allocating a fresh
+/// `MergeCursor` per touched group in `SpineGroupByOp`).
+pub(crate) enum SpinePrefixCursor {
+    Empty,
+    SingleMem { run: Arc<MemSpineRun> },
+    Merge(Box<MergeCursor>),
+}
+
+impl SpinePrefixCursor {
+    /// Return `(Option<(batch, row_idx, weight)>, skipped_cancelled_keys)` for the very first
+    /// consolidated row with `weight > 0` under `prefix`.
+    pub(crate) fn first_positive_under_prefix(
+        &mut self,
+        prefix: &[u8],
+    ) -> Result<(Option<FirstPositiveHit>, u64)> {
+        match self {
+            SpinePrefixCursor::Empty => Ok((None, 0)),
+            SpinePrefixCursor::SingleMem { run } => {
+                let lo = binary_search_keys(&run.keys, prefix);
+                let hi = match prefix_successor(prefix) {
+                    Some(succ) => binary_search_keys(&run.keys, &succ),
+                    None => run.keys.len(),
+                };
+                let ws = run.batch.weights_slice();
+                for row in lo..hi {
+                    let w = ws.map_or(1i64, |s| s[row]);
+                    if w > 0 {
+                        return Ok((Some((run.batch.batch.clone(), row, w)), 0));
+                    }
+                }
+                Ok((None, 0))
+            }
+            SpinePrefixCursor::Merge(cursor) => {
+                cursor.seek_prefix(prefix)?;
+                let cancelled = AtomicBool::new(false);
+                while let Some(eb) = cursor.next_payload_batch(&cancelled)? {
+                    if let Some(ws) = eb.weights_slice() {
+                        for (i, &w) in ws.iter().enumerate() {
+                            if w > 0 {
+                                let skipped = cursor.skipped_cancelled_keys();
+                                return Ok((Some((eb.batch, i, w)), skipped));
+                            }
+                        }
+                    } else if !eb.is_empty() {
+                        let skipped = cursor.skipped_cancelled_keys();
+                        return Ok((Some((eb.batch, 0, 1)), skipped));
+                    }
+                }
+                Ok((None, cursor.skipped_cancelled_keys()))
+            }
+        }
+    }
 }
 
 /// Retired run/file owners returned by [`ColumnarSpine::apply_prepared`] so they can be dropped
@@ -1130,6 +1547,7 @@ pub struct ColumnarSpine {
     enable_bloom: bool,
     compactions: u64,
     global_compactions: Option<Arc<AtomicU64>>,
+    exec_stats: Option<Arc<AtomicExecutionStats>>,
 }
 
 impl ColumnarSpine {
@@ -1141,12 +1559,13 @@ impl ColumnarSpine {
         backing: SpineBacking,
         target_batch_size: usize,
         global_compactions: Option<Arc<AtomicU64>>,
-    ) -> Self {
+    ) -> Result<Self> {
+        key_spec.validate(&schema)?;
         let mut levels = Vec::with_capacity(4);
         levels.push(Vec::with_capacity(LEVEL_FANOUT));
         levels.push(Vec::with_capacity(LEVEL_FANOUT));
         levels.push(Vec::with_capacity(LEVEL_FANOUT));
-        Self {
+        Ok(Self {
             schema,
             key_spec,
             levels,
@@ -1159,7 +1578,14 @@ impl ColumnarSpine {
             enable_bloom: true,
             compactions: 0,
             global_compactions,
-        }
+            exec_stats: None,
+        })
+    }
+
+    /// Attach per-execution telemetry so compactions applied to this spine also increment
+    /// `ExecutionStats::spine_compactions` (F-026).
+    pub fn set_exec_stats(&mut self, stats: Option<Arc<AtomicExecutionStats>>) {
+        self.exec_stats = stats;
     }
 
     pub(crate) fn set_enable_bloom(&mut self, enabled: bool) {
@@ -1669,6 +2095,9 @@ impl ColumnarSpine {
             if let Some(ref g) = self.global_compactions {
                 g.fetch_add(update.added_compactions, Ordering::Relaxed);
             }
+            if let Some(ref st) = self.exec_stats {
+                st.add_spine_compactions(update.added_compactions);
+            }
         }
         RetiredSpineResources {
             _old_levels: old_levels,
@@ -1744,44 +2173,154 @@ impl ColumnarSpine {
         }
     }
 
+    /// Compact all runs in a prepared update into a single consolidated run (in RAM when under
+    /// budget, else on disk) to purge accumulated leading tombstones before Stage 3 applies it
+    /// (used by `SpineGroupByOp` `MIN`/`MAX` hot-prefix tombstone cleanup, F-022).
+    pub(crate) fn compact_prepared_update(
+        &self,
+        update: PreparedSpineUpdate,
+    ) -> Result<PreparedSpineUpdate> {
+        let mut all_runs: Vec<SpineRun> = if update.is_noop {
+            self.published_runs.iter().cloned().collect()
+        } else {
+            update
+                .next_levels
+                .iter()
+                .flat_map(|lvl| lvl.iter().cloned())
+                .collect()
+        };
+        all_runs.retain(|r| !r.is_empty());
+        if all_runs.len() <= 1 {
+            return Ok(update);
+        }
+        let mut next_levels = vec![
+            Vec::with_capacity(LEVEL_FANOUT),
+            Vec::with_capacity(LEVEL_FANOUT),
+            Vec::with_capacity(LEVEL_FANOUT),
+        ];
+        let mut next_mem_bytes = 0usize;
+        let has_disk = all_runs.iter().any(|r| matches!(r, SpineRun::OnDisk(_)));
+        if !has_disk && !self.memory.should_spill() {
+            match self.compact_runs_to_mem(&all_runs) {
+                Ok(Some(mem))
+                    if mem.mem_bytes <= self.mem_budget_bytes && !self.memory.should_spill() =>
+                {
+                    next_mem_bytes = mem.mem_bytes;
+                    next_levels[1].push(SpineRun::InMemory(mem));
+                }
+                Ok(None) => {}
+                Ok(Some(_)) | Err(Error::MemoryLimitExceeded { .. }) => {
+                    if let Some(disk) = self.compact_runs_to_disk(all_runs, false)? {
+                        next_levels[2].push(SpineRun::OnDisk(disk));
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        } else if let Some(disk) = self.compact_runs_to_disk(all_runs, false)? {
+            next_levels[2].push(SpineRun::OnDisk(disk));
+        }
+
+        let total_run_count: usize = next_levels.iter().map(Vec::len).sum();
+        let mut next_runs_reservation =
+            self.memory
+                .reserve_with_kind("spine_published_runs", ReservationKind::Spine, None);
+        next_runs_reservation.try_grow(total_run_count.saturating_mul(size_of::<SpineRun>()))?;
+        let mut flat = Vec::with_capacity(total_run_count);
+        for level in &next_levels {
+            flat.extend(level.iter().cloned());
+        }
+        let next_runs: SpineRunList = Arc::new(SpineRuns::charged(flat, next_runs_reservation));
+        Ok(PreparedSpineUpdate {
+            is_noop: false,
+            next_levels,
+            next_runs,
+            next_mem_bytes,
+            added_compactions: update.added_compactions.saturating_add(1),
+            schema: Arc::clone(&self.schema),
+            memory: Arc::clone(&self.memory),
+            target_batch_size: self.target_batch_size,
+        })
+    }
+
     fn validate_final_i64_weights(&self, delta_runs: &[SpineRun]) -> Result<()> {
-        let mut total_abs = 0u128;
+        let mut total_key_bound = 0u128;
         for run in self.published_runs.iter().chain(delta_runs.iter()) {
-            total_abs = total_abs.saturating_add(run.abs_weight_bound());
-            if total_abs > i64::MAX as u128 {
+            total_key_bound = total_key_bound.saturating_add(run.key_weight_bound());
+            if total_key_bound > i64::MAX as u128 {
                 break;
             }
         }
-        if total_abs <= i64::MAX as u128 {
+        if total_key_bound <= i64::MAX as u128 {
             return Ok(());
         }
+        let sources: Vec<MergeRunSource> = delta_runs
+            .iter()
+            .filter(|r| !r.is_empty())
+            .map(SpineRun::to_merge_source)
+            .collect();
+        if sources.is_empty() {
+            return Ok(());
+        }
+        // Keep delta sums wide (`split_overflow_pieces: true`) so a delta summing to `i64::MAX + 1`
+        // that cancels against `old_w = -1` validates in exact `i128` BEFORE narrowing (F-020).
         let cancelled = AtomicBool::new(false);
-        let old_snap = self.snapshot();
-        let delta_snap = SpineSnapshot::from_runs(
+        let mut cursor = MergeCursor::new(
             Arc::clone(&self.schema),
-            delta_runs.to_vec(),
-            Arc::clone(&self.memory),
+            sources,
+            MergeMode::SpineConsolidate {
+                split_overflow_pieces: true,
+            },
             self.target_batch_size,
-        );
-        let mut iter = delta_snap.scan_all(&cancelled)?;
-        while let Some((eb, keys)) = iter.next_batch()? {
-            let ws = eb.weights_slice();
-            if old_snap.is_physically_empty() {
-                // `scan_all` already verified every delta weight fits in `i64`.
-                continue;
+            self.memory
+                .reserve_with_kind("spine_validate_i64", ReservationKind::Spine, None),
+        )?;
+        let out_cap = (self.memory.limit_bytes() / 32).clamp(32 * 1024, 1024 * 1024);
+        cursor.set_output_limit(out_cap);
+
+        let old_snap = self.snapshot();
+        let old_empty = old_snap.is_physically_empty();
+        let mut probe = (!old_empty).then(|| old_snap.weight_probe());
+        let mut check_key = |key: &[u8], delta_w: i128| -> Result<()> {
+            let old_w = match probe.as_mut() {
+                Some(p) => p.get_weight(key)?,
+                None => 0i128,
+            };
+            let new_w = old_w.checked_add(delta_w).ok_or_else(|| {
+                Error::SqlExec("Z-set weight overflow during spine preparation".into())
+            })?;
+            if i64::try_from(new_w).is_err() {
+                return Err(Error::SqlExec(
+                    "Z-set weight overflow during spine preparation".into(),
+                ));
             }
+            Ok(())
+        };
+
+        let mut pending: Option<(Vec<u8>, i128)> = None;
+        while let Some((eb, keys)) = cursor.next_batch(&cancelled)? {
+            let ws = eb.weights_slice();
             for row in 0..eb.num_rows() {
+                let k = keys.key_at(row);
                 let dw = i128::from(ws.map_or(1i64, |s| s[row]));
-                let old_w = old_snap.get_exact_weight(keys.key_at(row))?;
-                let new_w = old_w.checked_add(dw).ok_or_else(|| {
-                    Error::SqlExec("Z-set weight overflow during spine preparation".into())
-                })?;
-                if i64::try_from(new_w).is_err() {
-                    return Err(Error::SqlExec(
-                        "Z-set weight overflow during spine preparation".into(),
-                    ));
+                match pending.as_mut() {
+                    Some((pk, acc)) if pk.as_slice() == k => {
+                        *acc = acc.checked_add(dw).ok_or_else(|| {
+                            Error::SqlExec("Z-set weight overflow during spine preparation".into())
+                        })?;
+                    }
+                    Some(_) => {
+                        let (prev_k, prev_acc) = pending.take().unwrap();
+                        check_key(&prev_k, prev_acc)?;
+                        pending = Some((k.to_vec(), dw));
+                    }
+                    None => {
+                        pending = Some((k.to_vec(), dw));
+                    }
                 }
             }
+        }
+        if let Some((prev_k, prev_acc)) = pending {
+            check_key(&prev_k, prev_acc)?;
         }
         Ok(())
     }
@@ -1806,7 +2345,7 @@ impl ColumnarSpine {
 
     /// Sort & consolidate an incoming keyed batch into either a single `MemSpineRun` or a spilled
     /// `OnDisk` run if it exceeds `mem_budget_bytes` or encounters memory pressure.
-    fn stage_incoming_keyed_batch(
+    pub(crate) fn stage_incoming_keyed_batch(
         &self,
         batch: &ExecBatch,
         keys: &EncodedKeys,
@@ -2225,13 +2764,18 @@ impl ColumnarSpine {
             }
             for row in 0..keys.len() {
                 let k = keys.key_at(row);
-                if last_key.as_deref() == Some(k) {
+                let prev_eq = if row == 0 {
+                    last_key.as_deref() == Some(k)
+                } else {
+                    keys.key_at(row - 1) == k
+                };
+                if prev_eq {
                     has_split_pieces = true;
                 }
                 out_keys.push_key(k)?;
-                if row + 1 == keys.len() {
-                    last_key = Some(k.to_vec());
-                }
+            }
+            if !keys.is_empty() {
+                last_key = Some(keys.key_at(keys.len() - 1).to_vec());
             }
             drop(keys);
             if let Some(ws) = staged_eb.weights_slice() {
@@ -2286,7 +2830,7 @@ impl ColumnarSpine {
         self.compact_runs_to_disk_inner(all_runs, false, split_overflow_pieces)
     }
 
-    fn compact_runs_to_disk(
+    pub(crate) fn compact_runs_to_disk(
         &self,
         runs: Vec<SpineRun>,
         sync_data: bool,
@@ -2403,6 +2947,9 @@ impl ColumnarSpine {
             .max()
             .unwrap_or(0);
         loop {
+            // Refill any exhausted run block BEFORE pre-reserving writer headroom so the
+            // positional read never overlaps with `write_headroom` or the prior output batch.
+            cursor.load_pending_run(cancelled)?;
             let avail = self.memory.available_bytes();
             // Leave room for at least one disk-block reload inside `cursor.next_batch` before
             // pre-reserving writer headroom so `write_headroom` never starves `merge_disk_block`.
@@ -2568,7 +3115,8 @@ mod tests {
             SpineBacking::ephemeral(Arc::clone(&spill)),
             1024,
             None,
-        );
+        )
+        .unwrap();
         spine.insert_delta(&batch).unwrap();
         assert!(mem.peak_bytes() <= CAP);
 
@@ -2612,7 +3160,8 @@ mod tests {
             SpineBacking::ephemeral(Arc::clone(&spill)),
             128,
             Some(Arc::clone(&global_comp)),
-        );
+        )
+        .unwrap();
 
         let long_s = "long_string_payload_".repeat(16);
         let long_b = vec![0xABu8; 256];
@@ -2722,7 +3271,8 @@ mod tests {
             SpineBacking::ephemeral(Arc::clone(&spill)),
             64,
             None,
-        );
+        )
+        .unwrap();
 
         spine
             .insert_delta(&make_kv_batch(
@@ -2825,7 +3375,8 @@ mod tests {
                 SpineBacking::ephemeral(Arc::clone(&spill)),
                 32,
                 None,
-            );
+            )
+            .unwrap();
             // Insert group 1 values (10, 20, 30) and filler groups to push group 1 to disk.
             spine
                 .insert_delta(&make_gv(&[(1, 10, 1), (1, 20, 2), (1, 30, 1)]))
@@ -2892,7 +3443,8 @@ mod tests {
             SpineBacking::ephemeral(Arc::clone(&spill)),
             64,
             None,
-        );
+        )
+        .unwrap();
         spine
             .insert_delta(&make_kv_batch(&schema, &[(Some(1), Some("one"), 1)]))
             .unwrap();
@@ -2930,6 +3482,7 @@ mod tests {
             64,
             None,
         )
+        .unwrap()
     }
 
     fn in_memory_run_bytes(snap: &SpineSnapshot) -> usize {
@@ -3070,7 +3623,8 @@ mod tests {
             SpineBacking::ephemeral(Arc::clone(&spill)),
             1024,
             None,
-        );
+        )
+        .unwrap();
         for b in 0..BATCHES {
             let rb = RecordBatch::try_new(
                 Arc::clone(&schema),
@@ -3148,7 +3702,8 @@ mod tests {
             SpineBacking::ephemeral(Arc::clone(&spill)),
             256,
             None,
-        );
+        )
+        .unwrap();
         let payload = "P".repeat(256);
         for round in 0..10i64 {
             let rows: Vec<(Option<i64>, Option<&str>, i64)> = (0..8)
@@ -3191,7 +3746,8 @@ mod tests {
             SpineBacking::ephemeral(Arc::clone(&spill)),
             64,
             None,
-        );
+        )
+        .unwrap();
         let rb = crate::exec::batch::zero_col_record_batch(Arc::clone(&schema), 4).unwrap();
         let eb = ExecBatch::with_weights(rb, Int64Array::from(vec![1, 1, 1, 1])).unwrap();
         spine.insert_delta(&eb).unwrap();
@@ -3210,5 +3766,263 @@ mod tests {
         drop(out_eb);
         assert_eq!(mem.used_bytes(), 0);
         assert_eq!(mem.spine_used_bytes(), 0);
+    }
+
+    #[test]
+    fn f020_wide_weight_intermediate_splits_match_i128_oracle() {
+        use crate::exec::AtomicExecutionStats;
+        use crate::exec::spill::merge::reduce_sorted_runs;
+
+        let spill = Arc::new(SpillManager::ephemeral());
+        let mem = Arc::new(MemoryManager::new(16 * 1024 * 1024, 0.75));
+        let schema = kv_schema();
+        let cancelled = AtomicBool::new(false);
+
+        // Helper writing one single-key weighted disk run.
+        let write_disk_run = |w: i64| -> Arc<RunFileReader> {
+            let eb = make_kv_batch(&schema, &[(Some(42), Some("hot"), w)]);
+            let keys = SpineKeySpec::FullRow.encode_keys(&eb.batch).unwrap();
+            let opts = RunWriteOptions::sorted(Vec::new(), true);
+            let sid = spill.alloc_spine_id();
+            let mut writer = RunFileWriter::create_spine(
+                &spill,
+                sid,
+                1,
+                Arc::clone(&schema),
+                opts,
+                mem.reserve("f020_disk_run", None),
+            )
+            .unwrap();
+            writer.append_block(&eb, Some(&keys), None).unwrap();
+            writer.finish_with_sync(None, false).unwrap()
+        };
+
+        // Case 1: Fan-in 2 reduction over [i64::MAX, +1, -1] (SpineConsolidate & ZSetConsolidate).
+        // Intermediate merge of [i64::MAX, +1] must split rather than fail; final merge with -1
+        // yields exact i64::MAX matching the i128 oracle.
+        for mode in [
+            MergeMode::SpineConsolidate {
+                split_overflow_pieces: false,
+            },
+            MergeMode::ZSetConsolidate,
+        ] {
+            let runs = vec![
+                write_disk_run(i64::MAX),
+                write_disk_run(1),
+                write_disk_run(-1),
+            ];
+            let stats = AtomicExecutionStats::default();
+            let reduced = reduce_sorted_runs(
+                runs,
+                &schema,
+                &[],
+                mode,
+                2,
+                16,
+                1,
+                &mem,
+                &spill,
+                &stats,
+                &cancelled,
+            )
+            .unwrap();
+            assert!(reduced.len() <= 2);
+            let sources: Vec<MergeRunSource> =
+                reduced.into_iter().map(MergeRunSource::OnDisk).collect();
+            let mut cursor = MergeCursor::new(
+                Arc::clone(&schema),
+                sources,
+                mode,
+                16,
+                mem.reserve("f020_final", None),
+            )
+            .unwrap();
+            let mut out = Vec::new();
+            while let Some((eb, _)) = cursor.next_batch(&cancelled).unwrap() {
+                let ws = eb.weights_slice().unwrap();
+                for &w in ws {
+                    out.push(w);
+                }
+            }
+            assert_eq!(
+                out,
+                vec![i64::MAX],
+                "mode {mode:?} diverged from i128 oracle"
+            );
+        }
+
+        // Case 2: Checked spine preparation where `old = -1` and multi-run delta sums to
+        // `i64::MAX + 1` (exact i128 net = `i64::MAX`).
+        {
+            let mut spine = ColumnarSpine::new(
+                Arc::clone(&schema),
+                SpineKeySpec::FullRow,
+                4 * 1024 * 1024,
+                Arc::clone(&mem),
+                SpineBacking::ephemeral(Arc::clone(&spill)),
+                64,
+                None,
+            )
+            .unwrap();
+            spine
+                .insert_delta(&make_kv_batch(&schema, &[(Some(42), Some("hot"), -1)]))
+                .unwrap();
+            let delta_runs = vec![
+                SpineRun::OnDisk(write_disk_run(i64::MAX)),
+                SpineRun::OnDisk(write_disk_run(1)),
+            ];
+            let upd = spine
+                .prepare_from_staged_runs_inner(delta_runs, true)
+                .unwrap();
+            let _ = spine.apply_prepared(upd);
+            let rows = drain_kv(&spine.snapshot());
+            assert_eq!(rows, vec![(Some(42), Some("hot".to_string()), i64::MAX)]);
+        }
+
+        // Case 3: 4-insert L0 -> L1 RAM compaction producing split pieces (`i64::MAX + 1`),
+        // followed by `-1` cancelling back to exact `i64::MAX`.
+        {
+            let mut spine = ColumnarSpine::new(
+                Arc::clone(&schema),
+                SpineKeySpec::FullRow,
+                4 * 1024 * 1024,
+                Arc::clone(&mem),
+                SpineBacking::ephemeral(Arc::clone(&spill)),
+                64,
+                None,
+            )
+            .unwrap();
+            // Insert 4 L0 runs via `prepare_from_staged_runs_inner(..., false)` so L0 hits
+            // `LEVEL_FANOUT = 4` and compacts into L1 RAM with split pieces for key 42.
+            for (k, w) in [
+                (42i64, i64::MAX),
+                (42i64, 1i64),
+                (99i64, 5i64),
+                (100i64, 7i64),
+            ] {
+                let eb = make_kv_batch(&schema, &[(Some(k), Some("v"), w)]);
+                let keys = SpineKeySpec::FullRow.encode_keys(&eb.batch).unwrap();
+                let run = spine
+                    .stage_incoming_keyed_batch(&eb, &keys)
+                    .unwrap()
+                    .unwrap();
+                let upd = spine
+                    .prepare_from_staged_runs_inner(vec![run], false)
+                    .unwrap();
+                let _ = spine.apply_prepared(upd);
+            }
+            assert!(
+                spine.stats().compactions >= 1,
+                "expected L0->L1 RAM compaction on 4th insert"
+            );
+            // Verify L1 RAM run tracked `has_split_pieces` and `get_exact_weight` returns i64::MAX + 1.
+            let probe_eb = make_kv_batch(&schema, &[(Some(42), Some("v"), 1)]);
+            let probe_keys = SpineKeySpec::FullRow.encode_keys(&probe_eb.batch).unwrap();
+            assert_eq!(
+                spine
+                    .snapshot()
+                    .get_exact_weight(probe_keys.key_at(0))
+                    .unwrap(),
+                i128::from(i64::MAX) + 1
+            );
+            // Now cancel by `-1` -> final validated net weight is exact `i64::MAX`.
+            spine
+                .insert_delta(&make_kv_batch(&schema, &[(Some(42), Some("v"), -1)]))
+                .unwrap();
+            let rows = drain_kv(&spine.snapshot());
+            assert_eq!(
+                rows,
+                vec![
+                    (Some(42), Some("v".to_string()), i64::MAX),
+                    (Some(99), Some("v".to_string()), 5),
+                    (Some(100), Some("v".to_string()), 7),
+                ]
+            );
+        }
+
+        assert_eq!(mem.used_bytes(), 0);
+    }
+
+    #[test]
+    fn f021_sort_prefix_injectivity_enforced() {
+        let spill = Arc::new(SpillManager::ephemeral());
+        let mem = Arc::new(MemoryManager::new(1024 * 1024, 0.75));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", ArrowDataType::Int64, false),
+            Field::new("b", ArrowDataType::Int64, false),
+        ]));
+
+        // Partial prefix without row tiebreaker is non-injective and MUST be rejected.
+        let partial = SpineKeySpec::SortPrefix {
+            prefix_cols: vec![(0, SortKeyDir::asc())],
+            prefix_types: vec![DataType::Int64],
+            append_row_tiebreaker: false,
+        };
+        assert!(matches!(
+            ColumnarSpine::new(
+                Arc::clone(&schema),
+                partial,
+                64 * 1024,
+                Arc::clone(&mem),
+                SpineBacking::ephemeral(Arc::clone(&spill)),
+                64,
+                None,
+            ),
+            Err(Error::InvalidSchema(_))
+        ));
+
+        // Duplicate column covering only col 0 without row tiebreaker must ALSO be rejected.
+        let dup_partial = SpineKeySpec::SortPrefix {
+            prefix_cols: vec![
+                (0, SortKeyDir::asc()),
+                (
+                    0,
+                    SortKeyDir {
+                        asc: false,
+                        nulls_first: false,
+                    },
+                ),
+            ],
+            prefix_types: vec![DataType::Int64, DataType::Int64],
+            append_row_tiebreaker: false,
+        };
+        assert!(matches!(
+            ColumnarSpine::new(
+                Arc::clone(&schema),
+                dup_partial,
+                64 * 1024,
+                Arc::clone(&mem),
+                SpineBacking::ephemeral(Arc::clone(&spill)),
+                64,
+                None,
+            ),
+            Err(Error::InvalidSchema(_))
+        ));
+
+        // Full-coverage prefix without row tiebreaker IS injective and MUST be accepted.
+        let full_cov = SpineKeySpec::SortPrefix {
+            prefix_cols: vec![
+                (0, SortKeyDir::asc()),
+                (
+                    1,
+                    SortKeyDir {
+                        asc: false,
+                        nulls_first: false,
+                    },
+                ),
+            ],
+            prefix_types: vec![DataType::Int64, DataType::Int64],
+            append_row_tiebreaker: false,
+        };
+        let spine = ColumnarSpine::new(
+            Arc::clone(&schema),
+            full_cov,
+            64 * 1024,
+            Arc::clone(&mem),
+            SpineBacking::ephemeral(Arc::clone(&spill)),
+            64,
+            None,
+        );
+        assert!(spine.is_ok());
     }
 }

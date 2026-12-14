@@ -24,16 +24,17 @@ pub use memory::{
 pub(crate) use memory::{logical_exec_batch_bytes, logical_record_batch_bytes};
 pub use merge::{MergeCursor, MergeMode, MergeRunSource, reduce_sorted_runs};
 pub use run_file::{
-    BlockIndexEntry, BlockedBloomFilter, BloomKeyExtractor, JOIN_NULL_SENTINEL, RUN_FLAG_HAS_BLOOM,
-    RUN_FLAG_HAS_DESCRIPTOR_CRC, RUN_FLAG_HAS_WEIGHTS, RUN_FLAG_SORTED, RUN_FOOTER_LEN,
-    RUN_HEADER_LEN, RUN_MAGIC, RUN_VERSION, RunFileReader, RunFileWriter, RunWriteOptions,
-    SortKeyDir,
+    BlockIndexEntry, BlockedBloomFilter, BloomKeyExtractor, DEFAULT_MAX_OPEN_RUN_FDS,
+    JOIN_NULL_SENTINEL, RUN_FLAG_HAS_BLOOM, RUN_FLAG_HAS_DESCRIPTOR_CRC, RUN_FLAG_HAS_WEIGHTS,
+    RUN_FLAG_SORTED, RUN_FOOTER_LEN, RUN_HEADER_LEN, RUN_MAGIC, RUN_VERSION, RunFdPool,
+    RunFdPoolStats, RunFileReader, RunFileWriter, RunWriteOptions, SortKeyDir,
 };
 pub use spine::{
     ColumnarSpine, IntoSpineRunList, LEVEL_FANOUT, MemSpineRun, PreparedSpineUpdate,
     RetiredSpineResources, SpineBacking, SpineKeySpec, SpinePositiveRangeIter, SpineRun,
     SpineRunList, SpineRuns, SpineScanIter, SpineSnapshot, SpineStats,
 };
+pub(crate) use spine::{SpinePrefixCursor, SpineWeightProbe};
 
 /// Report a spill format or codec violation for the given file.
 pub fn spill_corrupt(path: &Path, reason: impl Into<String>) -> Error {

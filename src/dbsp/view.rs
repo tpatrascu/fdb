@@ -25,6 +25,7 @@ use crate::dbsp::circuit::{
 };
 use crate::dbsp::ops::extract_row_values;
 use crate::error::{Error, Result};
+use crate::exec::AtomicExecutionStats;
 use crate::exec::batch::{ExecBatch, compact_owned_byte_view_record_batch, zero_col_record_batch};
 use crate::exec::spill::spine::runs_key_weight_bound;
 use crate::exec::spill::{
@@ -965,9 +966,9 @@ impl MaterializedView {
     pub(crate) fn open_cdc_subscription(&self) -> Result<ViewCdcSubscription> {
         let ring = self.cdc_hub.prepare_subscriber_ring()?;
         self.cdc_hub.begin_enrollment();
-        // Follow strict acyclic lock order: `output_snapshot` -> `progress` -> `cdc_hub`.
-        // Publishers hold `output_snapshot.write()` across swap, progress and enqueue, so the
-        // position read here and the enqueue set are taken at one publication boundary.
+        // `progress` and `cdc_hub` are independent leaf locks (never nested), both acquired under
+        // `output_snapshot`. Publishers hold `output_snapshot.write()` across swap, CDC enqueue,
+        // and progress advance, so the position read here and subscription share one boundary.
         let _snap_guard = self.output_snapshot.read().unwrap();
         let pos = self.progress.lock().unwrap().applied_commit_ts;
         Ok(self.cdc_hub.subscribe_prepared(pos, ring))
@@ -1048,23 +1049,21 @@ impl MaterializedView {
     /// releasing it would let GC reclaim frames a retry of this registration would need.
     pub(crate) fn record_async_error(&self, err: &Error) {
         let terminal = ViewTerminalError::from_error(err);
-        {
-            let mut prog = self.progress.lock().unwrap();
-            if prog.last_error.is_none() {
-                prog.last_error = Some(terminal.clone());
-            }
-            self.progress_cv.notify_all();
-        }
+        // Fail the CDC hub before waking `wait_for_commit_ts` so callers observing the barrier
+        // error immediately see the terminal status on non-blocking CDC reads as well.
         self.cdc_hub.fail(&terminal);
+        let mut prog = self.progress.lock().unwrap();
+        if prog.last_error.is_none() {
+            prog.last_error = Some(terminal);
+        }
+        self.progress_cv.notify_all();
     }
 
     pub(crate) fn mark_dropped_and_close_cdc(&self) {
-        {
-            let mut prog = self.progress.lock().unwrap();
-            prog.dropped = true;
-            self.progress_cv.notify_all();
-        }
         self.cdc_hub.close();
+        let mut prog = self.progress.lock().unwrap();
+        prog.dropped = true;
+        self.progress_cv.notify_all();
     }
 
     pub(crate) fn attach_async_worker(&self, stop: Arc<AtomicBool>, thread: JoinHandle<()>) {
@@ -1155,6 +1154,10 @@ impl MaterializedView {
         let mut out_guard = self.output_snapshot.write().unwrap();
         let old_snap = std::mem::replace(&mut *out_guard, new_snap);
         self.run_test_publication_hook();
+        // Enqueue the delta into subscriber queues before advancing `applied_commit_ts` and waking
+        // `wait_for_commit_ts`, so callers returning from the barrier observe the delta via
+        // non-blocking `next_batch()` without racing `cdc_hub.publish()`.
+        self.cdc_hub.publish(commit_ts, txn_id, &out_delta);
         {
             let mut prog = self.progress.lock().unwrap();
             if commit_ts > prog.applied_commit_ts {
@@ -1162,7 +1165,6 @@ impl MaterializedView {
             }
             self.progress_cv.notify_all();
         }
-        self.cdc_hub.publish(commit_ts, txn_id, &out_delta);
         drop(out_guard);
         RetiredViewPublication {
             _circuit: None,
@@ -2048,6 +2050,7 @@ impl ViewRegistry {
     pub(crate) fn commit_deltas_with_publish<T>(
         &self,
         deltas: &HashMap<TableId, ExecBatch>,
+        stats: Option<&AtomicExecutionStats>,
         commit: impl FnOnce(Box<dyn FnOnce(u64, TxnId) -> RetiredViewResources + '_>) -> Result<T>,
     ) -> Result<T> {
         if deltas.is_empty() {
@@ -2088,11 +2091,18 @@ impl ViewRegistry {
             prepared.push(prep);
         }
 
+        let compactions: u64 = prepared
+            .iter()
+            .map(|p| p.step.added_compactions())
+            .fold(0u64, u64::saturating_add);
         // Retirement storage for every prepared view is allocated here, before WAL.
         let mut retired = RetiredViewResources::with_capacity(prepared.len());
         commit(Box::new(move |commit_ts, txn_id| {
             for p in prepared {
                 p.apply(commit_ts, txn_id, &mut retired);
+            }
+            if let Some(st) = stats {
+                st.add_spine_compactions(compactions);
             }
             retired
         }))

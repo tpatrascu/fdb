@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::error::Result;
 use crate::exec::AtomicExecutionStats;
+use crate::exec::spill::run_file::RunFdPool;
 
 const LOCK_NAME: &str = ".fdb-spill.lock";
 
@@ -118,6 +119,7 @@ impl Drop for SpillDirectory {
 #[derive(Debug)]
 pub struct SpillManager {
     directory: Arc<SpillDirectory>,
+    fd_pool: Arc<RunFdPool>,
     next_query_id: AtomicU64,
     next_spine_id: AtomicU64,
     next_file_seq: AtomicU64,
@@ -134,7 +136,19 @@ impl SpillManager {
     /// Use a directory whose ancestors can be trusted to keep its path in place.
     /// Lock contention returns an I/O error with kind `WouldBlock`.
     pub fn open(dir: PathBuf, sweep_orphans: bool) -> Result<Self> {
-        Self::open_namespace(SpillDirectory::new(absolute_path(&dir)?, sweep_orphans))
+        Self::open_with_fd_pool(dir, sweep_orphans, Arc::new(RunFdPool::default()))
+    }
+
+    /// Open a spill manager rooted at `dir` sharing an explicit bounded [`RunFdPool`].
+    pub fn open_with_fd_pool(
+        dir: PathBuf,
+        sweep_orphans: bool,
+        fd_pool: Arc<RunFdPool>,
+    ) -> Result<Self> {
+        Self::open_namespace(
+            SpillDirectory::new(absolute_path(&dir)?, sweep_orphans),
+            fd_pool,
+        )
     }
 
     pub(crate) fn open_for_database(db_dir: &Path, configured_root: Option<&Path>) -> Result<Self> {
@@ -148,19 +162,20 @@ impl SpillManager {
         let mut directory = SpillDirectory::new(dir, true);
         directory.configured_root = root;
         directory.repair_legacy_permissions = true;
-        Self::open_namespace(directory)
+        Self::open_namespace(directory, Arc::new(RunFdPool::default()))
     }
 
-    fn open_namespace(directory: SpillDirectory) -> Result<Self> {
+    fn open_namespace(directory: SpillDirectory, fd_pool: Arc<RunFdPool>) -> Result<Self> {
         if directory.sweep_orphans {
             directory.acquire(false)?;
         }
-        Ok(Self::new(directory))
+        Ok(Self::new(directory, fd_pool))
     }
 
-    fn new(directory: SpillDirectory) -> Self {
+    fn new(directory: SpillDirectory, fd_pool: Arc<RunFdPool>) -> Self {
         Self {
             directory: Arc::new(directory),
+            fd_pool,
             next_query_id: AtomicU64::new(1),
             next_spine_id: AtomicU64::new(1),
             next_file_seq: AtomicU64::new(1),
@@ -174,13 +189,30 @@ impl SpillManager {
     /// and removed when the last manager or spill file handle drops.
     #[cfg(test)]
     pub(crate) fn ephemeral() -> Self {
+        Self::ephemeral_with_fd_pool(Arc::new(RunFdPool::default()))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ephemeral_with_fd_pool(fd_pool: Arc<RunFdPool>) -> Self {
         static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
         let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
         let dir =
             std::env::temp_dir().join(format!("fdb_test_spill_{}_{}", std::process::id(), seq));
         let mut directory = SpillDirectory::new(dir, false);
         directory.ephemeral = true;
-        Self::new(directory)
+        Self::new(directory, fd_pool)
+    }
+
+    /// Shared bounded LRU file-descriptor cache for all runs managed by this spill namespace.
+    #[inline]
+    pub fn fd_pool(&self) -> &Arc<RunFdPool> {
+        &self.fd_pool
+    }
+
+    /// Cumulative number of disk run blocks decoded via this manager's FD pool.
+    #[inline]
+    pub fn blocks_decoded(&self) -> u64 {
+        self.fd_pool.blocks_decoded()
     }
 
     #[inline]

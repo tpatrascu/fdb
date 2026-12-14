@@ -329,7 +329,7 @@ pub fn encode_row_key_columns(batch: &RecordBatch) -> Result<Vec<Vec<u8>>> {
 }
 
 /// Prefix-free order-preserving byte encoding: escape `0x00 -> 0x00 0xFF`, terminate with `0x00 0x00`.
-fn encode_ordered_bytes(bytes: &[u8], out: &mut Vec<u8>) {
+pub(crate) fn encode_ordered_bytes(bytes: &[u8], out: &mut Vec<u8>) {
     out.reserve(bytes.len() + 2);
     for &b in bytes {
         if b == 0x00 {

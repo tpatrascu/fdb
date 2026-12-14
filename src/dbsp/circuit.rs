@@ -969,6 +969,18 @@ impl PreparedCircuitStep {
     pub fn is_empty(&self) -> bool {
         self.out_delta.is_physically_empty() && self.output_update.is_noop()
     }
+
+    #[inline]
+    pub fn added_compactions(&self) -> u64 {
+        let ops_compactions: u64 = self
+            .op_steps
+            .iter()
+            .map(PreparedOpStep::added_compactions)
+            .fold(0u64, u64::saturating_add);
+        self.output_update
+            .added_compactions()
+            .saturating_add(ops_compactions)
+    }
 }
 
 impl PreparedOpStep {
@@ -982,6 +994,19 @@ impl PreparedOpStep {
             PreparedOpStep::Distinct(..)
             | PreparedOpStep::Window(..)
             | PreparedOpStep::TopK(..) => 1,
+        }
+    }
+
+    #[inline]
+    fn added_compactions(&self) -> u64 {
+        match self {
+            PreparedOpStep::Distinct(_, st) => st.added_compactions(),
+            PreparedOpStep::BilinearJoin(_, st)
+            | PreparedOpStep::OuterJoin(_, st)
+            | PreparedOpStep::SemiJoin(_, st) => st.added_compactions(),
+            PreparedOpStep::GroupBy(_, st) => st.added_compactions(),
+            PreparedOpStep::Window(_, st) => st.added_compactions(),
+            PreparedOpStep::TopK(_, st) => st.added_compactions(),
         }
     }
 }
@@ -1650,14 +1675,20 @@ impl DbspCircuit {
                     stats.add_spine(r);
                 }
                 CircuitOp::OuterJoin { op, .. } => {
-                    let (l, r) = op.stats();
+                    let (l, r, rc) = op.stats();
                     stats.add_spine(l);
                     stats.add_spine(r);
+                    if let Some(rc) = rc {
+                        stats.add_spine(rc);
+                    }
                 }
                 CircuitOp::SemiJoin { op, .. } => {
-                    let (l, r) = op.stats();
+                    let (l, r, rc) = op.stats();
                     stats.add_spine(l);
                     stats.add_spine(r);
+                    if let Some(rc) = rc {
+                        stats.add_spine(rc);
+                    }
                 }
                 CircuitOp::GroupBy { op, .. } => {
                     for s in op.stats() {
@@ -2411,7 +2442,7 @@ pub fn lower_plan_graph_to_circuit<C: CircuitCatalog + ?Sized>(
         .collect();
     let output_schema = schema_for_cols(graph, &graph.output_cols);
     let mut output_spine =
-        spine_factory.create_spine(Arc::clone(&output_schema), SpineKeySpec::FullRow);
+        spine_factory.create_spine(Arc::clone(&output_schema), SpineKeySpec::FullRow)?;
     // `output_spine` is only scanned sequentially (never point-queried), so skip Bloom RAM.
     output_spine.set_enable_bloom(false);
 
@@ -3242,5 +3273,428 @@ mod tests {
         assert!(explain.contains("DbspCircuit (Refresh: Sync"));
         assert!(explain.contains("Aggregate(ungrouped)"));
         assert!(explain.contains("ColumnarSpine"));
+    }
+
+    #[test]
+    fn f014_wide_cancelled_join_pair_stages_o1_rows() {
+        let (_dir, factory) = make_factory(8 * 1024 * 1024, 1024 * 1024);
+        let left_schema = Arc::new(Schema::new(vec![
+            Field::new("k", ArrowDataType::Int64, false),
+            Field::new("lv", ArrowDataType::Int64, false),
+        ]));
+        let right_schema = Arc::new(Schema::new(vec![
+            Field::new("k", ArrowDataType::Int64, false),
+            Field::new("rv", ArrowDataType::Int64, false),
+        ]));
+        let keys = JoinKeySpec {
+            left_exprs: vec![VecExpr::Column {
+                index: 0,
+                name: "k".into(),
+                data_type: DataType::Int64,
+            }],
+            right_exprs: vec![VecExpr::Column {
+                index: 0,
+                name: "k".into(),
+                data_type: DataType::Int64,
+            }],
+            null_safe: vec![false],
+            bloom_types: Some(vec![DataType::Int64]),
+            left_cast_to_ts: vec![false],
+            right_cast_to_ts: vec![false],
+        };
+        let mut op = SpineBilinearJoinOp::new(
+            JoinKind::Inner,
+            Arc::clone(&left_schema),
+            Arc::clone(&right_schema),
+            keys,
+            Vec::new(),
+            &factory,
+        )
+        .unwrap();
+
+        // Seed right side with weight 10^9 while left is empty (no join output yet).
+        let w_right = 1_000_000_000i64;
+        let w_left = 100_000_000_000i64; // product = 10^20 > 10 * i64::MAX (~9.22e19)!
+        assert!(i128::from(w_left) * i128::from(w_right) > 10 * i128::from(i64::MAX));
+
+        let empty_l = factory.empty_snapshot(Arc::clone(&left_schema));
+        let seed_r = batch_to_snap(
+            &factory,
+            &make_batch(
+                &right_schema,
+                &[(vec![Value::Int64(1), Value::Int64(10)], w_right)],
+            ),
+        );
+        let s0 = op.prepare_step(&empty_l, &seed_r, &factory).unwrap();
+        let (out0, _) = op.apply_prepared(s0);
+        assert!(out0.is_physically_empty());
+
+        // Single simultaneous step: ΔL = +10^11 and ΔR = -10^9.
+        // Term 1 (ΔL ⋈ R_old) emits +10^20 (> 10 * i64::MAX); Term 2 (L_new ⋈ ΔR) emits -10^20.
+        // Both cancel in `DeltaConsolidator` in O(1) staged rows (< 16), never expanding `|w| / i64::MAX`.
+        let d_left = batch_to_snap(
+            &factory,
+            &make_batch(
+                &left_schema,
+                &[(vec![Value::Int64(1), Value::Int64(7)], w_left)],
+            ),
+        );
+        let d_right = batch_to_snap(
+            &factory,
+            &make_batch(
+                &right_schema,
+                &[(vec![Value::Int64(1), Value::Int64(10)], -w_right)],
+            ),
+        );
+        factory.reset_consolidator_staged_rows();
+        let s1 = op.prepare_step(&d_left, &d_right, &factory).unwrap();
+        let staged_rows = factory.consolidator_staged_rows();
+        let (out1, _) = op.apply_prepared(s1);
+        assert!(
+            out1.is_physically_empty(),
+            "cancelling wide join product must produce empty output delta"
+        );
+        assert!(
+            staged_rows < 16,
+            "expected O(1) intermediate rows (< 16) for cancelled >10*i64::MAX join product, got {staged_rows}"
+        );
+
+        // Also verify wide + narrow cancellation leaving a small non-zero survivor (`+7`),
+        // and verify uncancelled wide product returns an overflow error cleanly.
+        let mut cons = factory.create_temp_consolidator(Arc::clone(&left_schema));
+        let wide_rb =
+            rows_to_record_batch(&left_schema, &[vec![Value::Int64(9), Value::Int64(99)]]).unwrap();
+        let huge = 20 * i128::from(i64::MAX);
+        cons.push_wide_weighted_batch(wide_rb.clone(), &[huge])
+            .unwrap();
+        cons.push_wide_weighted_batch(wide_rb.clone(), &[-huge])
+            .unwrap();
+        cons.push_batch(&make_batch(
+            &left_schema,
+            &[(vec![Value::Int64(9), Value::Int64(99)], 7)],
+        ))
+        .unwrap();
+        assert!(cons.staged_rows_written() < 16);
+        let snap = cons.finish().unwrap();
+        assert_eq!(
+            snap_to_multiset(&snap),
+            BTreeMap::from([(
+                vec![
+                    crate::types::OrdValue(Value::Int64(9)),
+                    crate::types::OrdValue(Value::Int64(99)),
+                ],
+                7
+            )])
+        );
+
+        let mut cons_overflow = factory.create_temp_consolidator(Arc::clone(&left_schema));
+        cons_overflow
+            .push_wide_weighted_batch(wide_rb, &[huge])
+            .unwrap();
+        assert!(cons_overflow.finish().is_err());
+    }
+
+    #[test]
+    fn f022_hot_prefix_minmax_and_joins_decode_o1_blocks() {
+        // ---- Part A: Hot-group MIN/MAX after 5,000 cancellations ----
+        {
+            let (_dir, factory) = make_factory(8 * 1024 * 1024, 32 * 1024);
+            let in_schema = Arc::new(Schema::new(vec![
+                Field::new("g", ArrowDataType::Int64, false),
+                Field::new("v", ArrowDataType::Utf8View, true),
+            ]));
+            let out_schema = Arc::new(Schema::new(vec![
+                Field::new("g", ArrowDataType::Int64, false),
+                Field::new("min_v", ArrowDataType::Utf8View, true),
+                Field::new("max_v", ArrowDataType::Utf8View, true),
+            ]));
+            let mut op = SpineGroupByOp::new(
+                Arc::clone(&in_schema),
+                Arc::clone(&out_schema),
+                vec![VecExpr::Column {
+                    index: 0,
+                    name: "g".into(),
+                    data_type: DataType::Int64,
+                }],
+                vec![DataType::Int64],
+                vec![
+                    VecAggSpec {
+                        kind: AggKind::Min,
+                        arg: Some(VecExpr::Column {
+                            index: 1,
+                            name: "v".into(),
+                            data_type: DataType::VarChar,
+                        }),
+                        distinct: false,
+                        output_type: DataType::VarChar,
+                    },
+                    VecAggSpec {
+                        kind: AggKind::Max,
+                        arg: Some(VecExpr::Column {
+                            index: 1,
+                            name: "v".into(),
+                            data_type: DataType::VarChar,
+                        }),
+                        distinct: false,
+                        output_type: DataType::VarChar,
+                    },
+                ],
+                &factory,
+            );
+
+            let pad = "P".repeat(120);
+            let fmt_val = |i: usize| format!("k{i:06}_{pad}");
+
+            // Insert 5,000 rows (1..=5000) + two survivors (5001, 5002) and flush to disk across
+            // many blocks so unaccelerated scans would decode dozens of blocks.
+            let mut seed_rows = Vec::with_capacity(5002);
+            for i in 1..=5002usize {
+                seed_rows.push((vec![Value::Int64(1), Value::VarChar(fmt_val(i))], 1i64));
+            }
+            let d_seed = batch_to_snap(&factory, &make_batch(&in_schema, &seed_rows));
+            let s_seed = op.prepare_step(&d_seed, &factory).unwrap();
+            let _ = op.apply_prepared(s_seed);
+            op.flush_to_disk(false).unwrap();
+            drop(d_seed);
+
+            // Cancel all 5,000 leading keys (1..=5000). This triggers proactive tombstone compaction
+            // on the MIN extremum spine so subsequent probes see zero dead tombstone prefix.
+            let cancel_rows: Vec<(Vec<Value>, i64)> = (1..=5000usize)
+                .map(|i| (vec![Value::Int64(1), Value::VarChar(fmt_val(i))], -1i64))
+                .collect();
+            let d_cancel = batch_to_snap(&factory, &make_batch(&in_schema, &cancel_rows));
+            let s_cancel = op.prepare_step(&d_cancel, &factory).unwrap();
+            let (out_cancel, _) = op.apply_prepared(s_cancel);
+            drop(d_cancel);
+            // Verify MIN advanced to 5001 and MAX stayed 5002.
+            let cancel_map = snap_to_multiset(&out_cancel);
+            assert_eq!(
+                cancel_map.get(&vec![
+                    crate::types::OrdValue(Value::Int64(1)),
+                    crate::types::OrdValue(Value::VarChar(fmt_val(5001))),
+                    crate::types::OrdValue(Value::VarChar(fmt_val(5002))),
+                ]),
+                Some(&1)
+            );
+
+            // Step A1: Non-winning update (`5001 < 5001_mid < 5002`) hits cached extremum -> O(1) blocks!
+            let mid_val = format!("k005001_z_{pad}");
+            let d_mid = batch_to_snap(
+                &factory,
+                &make_batch(
+                    &in_schema,
+                    &[(vec![Value::Int64(1), Value::VarChar(mid_val)], 1)],
+                ),
+            );
+            let before_cached = factory.spill.blocks_decoded();
+            let s_mid = op.prepare_step(&d_mid, &factory).unwrap();
+            let decoded_cached = factory.spill.blocks_decoded() - before_cached;
+            let (out_mid, _) = op.apply_prepared(s_mid);
+            assert!(out_mid.is_physically_empty());
+            assert!(
+                decoded_cached <= 4,
+                "cached MIN/MAX update decoded {decoded_cached} blocks (expected O(1) <= 4)"
+            );
+
+            // Step A2: Retract the current minimum (`5001`) -> must probe in O(1) blocks because
+            // the 5,000 tombstones were purged!
+            let d_retract_min = batch_to_snap(
+                &factory,
+                &make_batch(
+                    &in_schema,
+                    &[(vec![Value::Int64(1), Value::VarChar(fmt_val(5001))], -1)],
+                ),
+            );
+            let before_retract = factory.spill.blocks_decoded();
+            let s_ret = op.prepare_step(&d_retract_min, &factory).unwrap();
+            let decoded_retract = factory.spill.blocks_decoded() - before_retract;
+            let (out_ret, _) = op.apply_prepared(s_ret);
+            let ret_map = snap_to_multiset(&out_ret);
+            assert_eq!(
+                ret_map.get(&vec![
+                    crate::types::OrdValue(Value::Int64(1)),
+                    crate::types::OrdValue(Value::VarChar(format!("k005001_z_{pad}"))),
+                    crate::types::OrdValue(Value::VarChar(fmt_val(5002))),
+                ]),
+                Some(&1)
+            );
+            assert!(
+                decoded_retract <= 6,
+                "post-tombstone MIN retraction decoded {decoded_retract} blocks (expected O(1) <= 6)"
+            );
+        }
+
+        // ---- Part B: Residual-free Semi / Anti / Left join on a 10,000-row right prefix ----
+        let left_schema = Arc::new(Schema::new(vec![
+            Field::new("k", ArrowDataType::Int64, false),
+            Field::new("lid", ArrowDataType::Int64, false),
+        ]));
+        let right_schema = Arc::new(Schema::new(vec![
+            Field::new("k", ArrowDataType::Int64, false),
+            Field::new("rid", ArrowDataType::Int64, false),
+            Field::new("rpad", ArrowDataType::Utf8View, false),
+        ]));
+        let make_join_keys = || JoinKeySpec {
+            left_exprs: vec![VecExpr::Column {
+                index: 0,
+                name: "k".into(),
+                data_type: DataType::Int64,
+            }],
+            right_exprs: vec![VecExpr::Column {
+                index: 0,
+                name: "k".into(),
+                data_type: DataType::Int64,
+            }],
+            null_safe: vec![false],
+            bloom_types: Some(vec![DataType::Int64]),
+            left_cast_to_ts: vec![false],
+            right_cast_to_ts: vec![false],
+        };
+        let rpad = "R".repeat(128);
+        let right_10k_rows: Vec<(Vec<Value>, i64)> = (0..10_000i64)
+            .map(|i| {
+                (
+                    vec![
+                        Value::Int64(1),
+                        Value::Int64(i),
+                        Value::VarChar(rpad.clone()),
+                    ],
+                    1i64,
+                )
+            })
+            .collect();
+        let right_10k_batch = make_batch(&right_schema, &right_10k_rows);
+
+        // B1 & B2: Semi and Anti joins on 10,000-row hot right prefix.
+        for kind in [JoinKind::Semi, JoinKind::Anti] {
+            let (_dir, factory) = make_factory(16 * 1024 * 1024, 32 * 1024);
+            let mut op = SpineSemiJoinOp::new(
+                kind,
+                Arc::clone(&left_schema),
+                Arc::clone(&right_schema),
+                make_join_keys(),
+                Vec::new(),
+                &factory,
+            )
+            .unwrap();
+
+            let d_l0 = batch_to_snap(
+                &factory,
+                &make_batch(&left_schema, &[(vec![Value::Int64(1), Value::Int64(1)], 1)]),
+            );
+            let d_r0 = batch_to_snap(&factory, &right_10k_batch);
+            let s0 = op.prepare_step(&d_l0, &d_r0, &factory).unwrap();
+            let _ = op.apply_prepared(s0);
+            op.flush_to_disk(false).unwrap();
+            let (_, r_stats, rc_stats) = op.stats();
+            assert!(
+                r_stats.total_disk_bytes > 1_000_000,
+                "expected >1 MiB multi-block right spine for {kind:?}"
+            );
+            assert!(rc_stats.is_some());
+            drop((d_l0, d_r0));
+
+            // Touch 1 left row AND 1 right row under the 10,000-row hot prefix `k = 1`.
+            let d_l1 = batch_to_snap(
+                &factory,
+                &make_batch(&left_schema, &[(vec![Value::Int64(1), Value::Int64(2)], 1)]),
+            );
+            let d_r1 = batch_to_snap(
+                &factory,
+                &make_batch(
+                    &right_schema,
+                    &[(
+                        vec![
+                            Value::Int64(1),
+                            Value::Int64(99_999),
+                            Value::VarChar(rpad.clone()),
+                        ],
+                        1,
+                    )],
+                ),
+            );
+            let before = factory.spill.blocks_decoded();
+            let s1 = op.prepare_step(&d_l1, &d_r1, &factory).unwrap();
+            let decoded = factory.spill.blocks_decoded() - before;
+            let (out1, _) = op.apply_prepared(s1);
+            let out_map = snap_to_multiset(&out1);
+            if kind == JoinKind::Semi {
+                assert_eq!(
+                    out_map,
+                    BTreeMap::from([(
+                        vec![
+                            crate::types::OrdValue(Value::Int64(1)),
+                            crate::types::OrdValue(Value::Int64(2)),
+                        ],
+                        1
+                    )])
+                );
+            } else {
+                assert!(out_map.is_empty());
+            }
+            assert!(
+                decoded <= 8,
+                "{kind:?} hot-prefix probe decoded {decoded} blocks on 10k-row right prefix (expected O(1) <= 8)"
+            );
+        }
+
+        // B3: Residual-free Left join on 10,000-row hot right prefix (right-side delta).
+        {
+            let (_dir, factory) = make_factory(16 * 1024 * 1024, 32 * 1024);
+            let mut op = SpineOuterJoinOp::new(
+                Arc::clone(&left_schema),
+                Arc::clone(&right_schema),
+                make_join_keys(),
+                Vec::new(),
+                &factory,
+            );
+
+            let d_l0 = batch_to_snap(
+                &factory,
+                &make_batch(&left_schema, &[(vec![Value::Int64(1), Value::Int64(1)], 1)]),
+            );
+            let d_r0 = batch_to_snap(&factory, &right_10k_batch);
+            let s0 = op.prepare_step(&d_l0, &d_r0, &factory).unwrap();
+            let _ = op.apply_prepared(s0);
+            op.flush_to_disk(false).unwrap();
+            drop((d_l0, d_r0));
+
+            let empty_l = factory.empty_snapshot(Arc::clone(&left_schema));
+            let d_r1 = batch_to_snap(
+                &factory,
+                &make_batch(
+                    &right_schema,
+                    &[(
+                        vec![
+                            Value::Int64(1),
+                            Value::Int64(99_999),
+                            Value::VarChar(rpad.clone()),
+                        ],
+                        1,
+                    )],
+                ),
+            );
+            let before = factory.spill.blocks_decoded();
+            let s1 = op.prepare_step(&empty_l, &d_r1, &factory).unwrap();
+            let decoded = factory.spill.blocks_decoded() - before;
+            let (out1, _) = op.apply_prepared(s1);
+            assert_eq!(
+                snap_to_multiset(&out1),
+                BTreeMap::from([(
+                    vec![
+                        crate::types::OrdValue(Value::Int64(1)),
+                        crate::types::OrdValue(Value::Int64(1)),
+                        crate::types::OrdValue(Value::Int64(1)),
+                        crate::types::OrdValue(Value::Int64(99_999)),
+                        crate::types::OrdValue(Value::VarChar(rpad)),
+                    ],
+                    1
+                )])
+            );
+            assert!(
+                decoded <= 8,
+                "Left join hot-prefix right delta decoded {decoded} blocks on 10k-row right prefix (expected O(1) <= 8)"
+            );
+        }
     }
 }

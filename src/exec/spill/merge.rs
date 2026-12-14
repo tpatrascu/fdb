@@ -3,12 +3,15 @@
 //! (DBSP / `Distinct`) modes plus `O(log B)` `seek` and multi-pass fan-in reduction.
 
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::HashMap;
 use std::mem::size_of;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
-use arrow_array::{Array, BinaryViewArray, Int64Array, RecordBatch, StringViewArray};
+use arrow_array::{
+    Array, BinaryViewArray, BooleanArray, Float32Array, Float64Array, Int32Array, Int64Array,
+    RecordBatch, StringViewArray, TimestampMicrosecondArray, UInt64Array,
+};
 use arrow_schema::SchemaRef;
 use arrow_select::interleave::interleave;
 
@@ -25,8 +28,11 @@ use crate::exec::spill::run_file::{
     DecodedRunBlock, RunFileReader, RunFileWriter, RunWriteOptions, SortKeyDir,
     spill_gather_row_bytes,
 };
-use crate::index::key::{encode_value, prefix_successor};
+use crate::index::key::{
+    TAG_NON_NULL, TAG_NULL, encode_ordered_bytes, encode_value, prefix_successor,
+};
 use crate::sql::types::ColumnReader;
+use crate::types::{DataType, Value};
 
 const RAW_GATHER_ROW_OVERHEAD: usize = 64;
 
@@ -64,6 +70,163 @@ pub enum MergeRunSource {
     OnDisk(Arc<RunFileReader>),
 }
 
+/// Hoisted per-batch typed Arrow column reader avoiding repeated dynamic downcasts and
+/// `Value::VarChar` / `Value::VarBytes` heap allocations while encoding row payloads.
+enum OwnedColumnReader {
+    Bool(BooleanArray),
+    Int32(Int32Array),
+    Int64(Int64Array),
+    UInt64(UInt64Array),
+    Float32(Float32Array),
+    Float64(Float64Array),
+    Timestamp(TimestampMicrosecondArray),
+    VarChar(StringViewArray),
+    VarBytes(BinaryViewArray),
+}
+
+impl OwnedColumnReader {
+    fn from_batch(batch: &RecordBatch) -> Result<Vec<Self>> {
+        let mut out = Vec::with_capacity(batch.num_columns());
+        for col in batch.columns() {
+            let reader = match DataType::from_arrow_type(col.data_type()) {
+                Some(DataType::Bool) => Self::Bool(
+                    col.as_any()
+                        .downcast_ref::<BooleanArray>()
+                        .expect("BooleanArray")
+                        .clone(),
+                ),
+                Some(DataType::Int32) => Self::Int32(
+                    col.as_any()
+                        .downcast_ref::<Int32Array>()
+                        .expect("Int32Array")
+                        .clone(),
+                ),
+                Some(DataType::Int64) => Self::Int64(
+                    col.as_any()
+                        .downcast_ref::<Int64Array>()
+                        .expect("Int64Array")
+                        .clone(),
+                ),
+                Some(DataType::UInt64) => Self::UInt64(
+                    col.as_any()
+                        .downcast_ref::<UInt64Array>()
+                        .expect("UInt64Array")
+                        .clone(),
+                ),
+                Some(DataType::Float32) => Self::Float32(
+                    col.as_any()
+                        .downcast_ref::<Float32Array>()
+                        .expect("Float32Array")
+                        .clone(),
+                ),
+                Some(DataType::Float64) => Self::Float64(
+                    col.as_any()
+                        .downcast_ref::<Float64Array>()
+                        .expect("Float64Array")
+                        .clone(),
+                ),
+                Some(DataType::Timestamp) => Self::Timestamp(
+                    col.as_any()
+                        .downcast_ref::<TimestampMicrosecondArray>()
+                        .expect("TimestampMicrosecondArray")
+                        .clone(),
+                ),
+                Some(DataType::VarChar) => Self::VarChar(
+                    col.as_any()
+                        .downcast_ref::<StringViewArray>()
+                        .expect("StringViewArray")
+                        .clone(),
+                ),
+                Some(DataType::VarBytes) => Self::VarBytes(
+                    col.as_any()
+                        .downcast_ref::<BinaryViewArray>()
+                        .expect("BinaryViewArray")
+                        .clone(),
+                ),
+                None => {
+                    return Err(Error::Unsupported(format!(
+                        "unsupported Arrow column type in SQL scan: {}",
+                        col.data_type()
+                    )));
+                }
+            };
+            out.push(reader);
+        }
+        Ok(out)
+    }
+
+    #[inline]
+    fn encode_at(&self, row: usize, out: &mut Vec<u8>) {
+        match self {
+            Self::Bool(a) => {
+                if a.is_null(row) {
+                    out.push(TAG_NULL);
+                } else {
+                    encode_value(&Value::Bool(a.value(row)), out);
+                }
+            }
+            Self::Int32(a) => {
+                if a.is_null(row) {
+                    out.push(TAG_NULL);
+                } else {
+                    encode_value(&Value::Int32(a.value(row)), out);
+                }
+            }
+            Self::Int64(a) => {
+                if a.is_null(row) {
+                    out.push(TAG_NULL);
+                } else {
+                    encode_value(&Value::Int64(a.value(row)), out);
+                }
+            }
+            Self::UInt64(a) => {
+                if a.is_null(row) {
+                    out.push(TAG_NULL);
+                } else {
+                    encode_value(&Value::UInt64(a.value(row)), out);
+                }
+            }
+            Self::Float32(a) => {
+                if a.is_null(row) {
+                    out.push(TAG_NULL);
+                } else {
+                    encode_value(&Value::Float32(a.value(row)), out);
+                }
+            }
+            Self::Float64(a) => {
+                if a.is_null(row) {
+                    out.push(TAG_NULL);
+                } else {
+                    encode_value(&Value::Float64(a.value(row)), out);
+                }
+            }
+            Self::Timestamp(a) => {
+                if a.is_null(row) {
+                    out.push(TAG_NULL);
+                } else {
+                    encode_value(&Value::Timestamp(a.value(row)), out);
+                }
+            }
+            Self::VarChar(a) => {
+                if a.is_null(row) {
+                    out.push(TAG_NULL);
+                } else {
+                    out.push(TAG_NON_NULL);
+                    encode_ordered_bytes(a.value(row).as_bytes(), out);
+                }
+            }
+            Self::VarBytes(a) => {
+                if a.is_null(row) {
+                    out.push(TAG_NULL);
+                } else {
+                    out.push(TAG_NON_NULL);
+                    encode_ordered_bytes(a.value(row), out);
+                }
+            }
+        }
+    }
+}
+
 struct RunCursor {
     source: RunCursorSource,
     /// Persistent batch and keys for a RAM run, or the currently loaded disk block.
@@ -73,6 +236,8 @@ struct RunCursor {
     row_idx: usize,
     /// Also held by the block's Arrow buffers while output assembly references them.
     block_reservation: Option<Arc<MemoryReservation>>,
+    /// Lazily constructed per-batch typed column readers for `ZSetConsolidate`.
+    row_readers: Option<std::result::Result<Vec<OwnedColumnReader>, String>>,
 }
 
 enum RunCursorSource {
@@ -80,6 +245,7 @@ enum RunCursorSource {
     OnDisk {
         reader: Arc<RunFileReader>,
         next_block_idx: usize,
+        loaded_block_idx: Option<usize>,
     },
 }
 
@@ -99,6 +265,7 @@ impl RunCursor {
                         current_keys: None,
                         row_idx: 0,
                         block_reservation: None,
+                        row_readers: None,
                     });
                 }
                 if keys.len() != batch.num_rows() {
@@ -115,6 +282,7 @@ impl RunCursor {
                     current_keys: Some(Arc::new(keys)),
                     row_idx,
                     block_reservation: None,
+                    row_readers: None,
                 })
             }
             MergeRunSource::InMemoryShared { batch, keys, owner } => {
@@ -125,6 +293,7 @@ impl RunCursor {
                         current_keys: None,
                         row_idx: 0,
                         block_reservation: None,
+                        row_readers: None,
                     });
                 }
                 if keys.len() != batch.num_rows() {
@@ -141,6 +310,7 @@ impl RunCursor {
                     current_keys: Some(keys),
                     row_idx,
                     block_reservation: Some(owner),
+                    row_readers: None,
                 })
             }
             MergeRunSource::OnDisk(reader) => {
@@ -148,14 +318,16 @@ impl RunCursor {
                     source: RunCursorSource::OnDisk {
                         reader,
                         next_block_idx: 0,
+                        loaded_block_idx: None,
                     },
                     current_batch: None,
                     current_keys: None,
                     row_idx: 0,
                     block_reservation: None,
+                    row_readers: None,
                 };
                 if let Some(target) = initial_seek {
-                    cur.seek(target, upper_bound, reservation)?;
+                    cur.seek(target, upper_bound, None, reservation)?;
                 } else {
                     cur.load_next_block(upper_bound, reservation)?;
                 }
@@ -165,22 +337,27 @@ impl RunCursor {
     }
 
     #[inline]
-    fn heap_item(&self, run_idx: usize, upper_bound: Option<&[u8]>) -> Option<HeapItem> {
-        let keys = self.current_keys.as_ref()?;
+    fn has_active_row(&self, upper_bound: Option<&[u8]>) -> bool {
+        let Some(keys) = self.current_keys.as_ref() else {
+            return false;
+        };
         if self.row_idx >= keys.len() {
-            return None;
+            return false;
         }
         if let Some(hi) = upper_bound
             && keys.key_at(self.row_idx) >= hi
         {
-            return None;
+            return false;
         }
-        Some(HeapItem {
-            keys: Arc::clone(keys),
-            run_idx,
-            row_idx: self.row_idx,
-            _block_reservation: self.block_reservation.clone(),
-        })
+        true
+    }
+
+    #[inline]
+    fn current_key(&self) -> &[u8] {
+        self.current_keys
+            .as_ref()
+            .expect("active heap run has loaded keys")
+            .key_at(self.row_idx)
     }
 
     #[inline]
@@ -198,7 +375,14 @@ impl RunCursor {
         self.current_batch = None;
         self.current_keys = None;
         self.block_reservation = None;
+        self.row_readers = None;
         self.row_idx = 0;
+        if let RunCursorSource::OnDisk {
+            loaded_block_idx, ..
+        } = &mut self.source
+        {
+            *loaded_block_idx = None;
+        }
     }
 
     fn exhaust_disk(&mut self) {
@@ -206,6 +390,7 @@ impl RunCursor {
         if let RunCursorSource::OnDisk {
             reader,
             next_block_idx,
+            ..
         } = &mut self.source
         {
             *next_block_idx = reader.block_count();
@@ -219,15 +404,31 @@ impl RunCursor {
         let RunCursorSource::OnDisk {
             reader,
             next_block_idx,
+            ..
         } = &self.source
         else {
             return false;
         };
-        reader.fences_retained()
-            && reader
-                .index_entries()
-                .get(*next_block_idx)
-                .is_some_and(|entry| entry.min_key.as_slice() >= hi)
+        reader.block_min_key_ge(*next_block_idx, hi)
+    }
+
+    /// True if this on-disk run has a remaining block that could legally repeat `key` (only
+    /// possible when the run contains split pieces and the next block's minimum key is not
+    /// strictly greater than `key`).
+    #[inline]
+    fn next_disk_block_may_repeat_key(&self, key: &[u8]) -> bool {
+        match &self.source {
+            RunCursorSource::InMemory => false,
+            RunCursorSource::OnDisk {
+                reader,
+                next_block_idx,
+                ..
+            } => {
+                *next_block_idx < reader.block_count()
+                    && reader.has_split_pieces()
+                    && !reader.block_min_key_gt(*next_block_idx, key)
+            }
+        }
     }
 
     fn load_next_block(
@@ -239,6 +440,7 @@ impl RunCursor {
         let RunCursorSource::OnDisk {
             reader,
             next_block_idx,
+            loaded_block_idx,
         } = &mut self.source
         else {
             return Ok(false);
@@ -249,8 +451,7 @@ impl RunCursor {
             return Ok(false);
         }
         if let Some(hi) = upper_bound
-            && reader.fences_retained()
-            && reader.index_entries()[idx].min_key.as_slice() >= hi
+            && reader.block_min_key_ge(idx, hi)
         {
             *next_block_idx = reader.block_count();
             return Ok(false);
@@ -268,8 +469,30 @@ impl RunCursor {
         self.current_batch = Some(batch.attach_shared_reservation(Arc::clone(&charge), false));
         self.current_keys = Some(Arc::new(keys));
         self.block_reservation = Some(charge);
-        *next_block_idx += 1;
+        *loaded_block_idx = Some(idx);
+        *next_block_idx = idx + 1;
         Ok(true)
+    }
+
+    fn encode_current_row_payload(&mut self, out: &mut Vec<u8>) -> Result<()> {
+        if self.row_readers.is_none() {
+            let batch = &self.current_batch.as_ref().unwrap().batch;
+            let built = match OwnedColumnReader::from_batch(batch) {
+                Ok(readers) => Ok(readers),
+                Err(Error::Unsupported(msg)) => Err(msg),
+                Err(e) => return Err(e),
+            };
+            self.row_readers = Some(built);
+        }
+        match self.row_readers.as_ref().unwrap() {
+            Ok(readers) => {
+                for reader in readers {
+                    reader.encode_at(self.row_idx, out);
+                }
+                Ok(())
+            }
+            Err(msg) => Err(Error::Unsupported(msg.clone())),
+        }
     }
 
     /// Position this cursor at the first row whose encoded key is `>= target_key` (and `< upper_bound`).
@@ -277,6 +500,7 @@ impl RunCursor {
         &mut self,
         target_key: &[u8],
         upper_bound: Option<&[u8]>,
+        bloom_prefix: Option<&[u8]>,
         reservation: &MemoryReservation,
     ) -> Result<()> {
         if let Some(hi) = upper_bound
@@ -302,9 +526,35 @@ impl RunCursor {
             RunCursorSource::OnDisk {
                 reader,
                 next_block_idx,
+                loaded_block_idx,
             } => {
+                if let Some(pfx) = bloom_prefix
+                    && !reader.may_contain_prefix(pfx)
+                {
+                    self.exhaust_disk();
+                    return Ok(());
+                }
                 if let Some(block_idx) = reader.seek_block(target_key) {
-                    *next_block_idx = block_idx;
+                    // Reuse the already-decoded block when consecutive sorted seeks land on it.
+                    if *loaded_block_idx == Some(block_idx)
+                        && let Some(keys) = &self.current_keys
+                    {
+                        let pos = binary_search_keys(keys, target_key);
+                        if pos < keys.len() {
+                            if let Some(hi) = upper_bound
+                                && keys.key_at(pos) >= hi
+                            {
+                                self.exhaust_disk();
+                            } else {
+                                self.row_idx = pos;
+                                *next_block_idx = block_idx + 1;
+                            }
+                            return Ok(());
+                        }
+                        *next_block_idx = block_idx + 1;
+                    } else {
+                        *next_block_idx = block_idx;
+                    }
                     while self.load_next_block(upper_bound, reservation)? {
                         if let Some(keys) = &self.current_keys {
                             let pos = binary_search_keys(keys, target_key);
@@ -343,44 +593,100 @@ fn binary_search_keys(keys: &EncodedKeys, target: &[u8]) -> usize {
     lo
 }
 
-/// Min-heap item ordered by `(key, run_idx, row_idx)` for deterministic stability across runs.
-struct HeapItem {
-    keys: Arc<EncodedKeys>,
-    run_idx: usize,
-    row_idx: usize,
-    _block_reservation: Option<Arc<MemoryReservation>>,
+/// Index-based min-heap over active run cursors ordered by `(current_key, run_idx)`.
+///
+/// Stores only `run_idx: usize` (zero `Arc::clone` / atomic refcount churn per row).
+struct RunMinHeap {
+    entries: Vec<usize>,
 }
 
-impl HeapItem {
-    fn key(&self) -> &[u8] {
-        self.keys.key_at(self.row_idx)
+impl RunMinHeap {
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            entries: Vec::with_capacity(cap),
+        }
     }
-}
 
-impl PartialEq for HeapItem {
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp(other) == Ordering::Equal
-    }
-}
-
-impl Eq for HeapItem {}
-
-impl Ord for HeapItem {
     #[inline]
-    fn cmp(&self, other: &Self) -> Ordering {
-        // Reversed for `BinaryHeap` (max-heap -> min-heap).
-        other
-            .key()
-            .cmp(self.key())
-            .then_with(|| other.run_idx.cmp(&self.run_idx))
-            .then_with(|| other.row_idx.cmp(&self.row_idx))
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
     }
-}
 
-impl PartialOrd for HeapItem {
     #[inline]
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    #[inline]
+    fn peek(&self) -> Option<usize> {
+        self.entries.first().copied()
+    }
+
+    #[inline]
+    fn less(runs: &[RunCursor], a: usize, b: usize) -> bool {
+        match runs[a].current_key().cmp(runs[b].current_key()) {
+            Ordering::Less => true,
+            Ordering::Greater => false,
+            Ordering::Equal => a < b,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, run_idx: usize, runs: &[RunCursor]) {
+        let mut idx = self.entries.len();
+        self.entries.push(run_idx);
+        while idx > 0 {
+            let parent = (idx - 1) / 2;
+            if Self::less(runs, self.entries[idx], self.entries[parent]) {
+                self.entries.swap(idx, parent);
+                idx = parent;
+            } else {
+                break;
+            }
+        }
+    }
+
+    #[inline]
+    fn sift_down(&mut self, mut idx: usize, runs: &[RunCursor]) {
+        let len = self.entries.len();
+        loop {
+            let left = idx * 2 + 1;
+            if left >= len {
+                break;
+            }
+            let right = left + 1;
+            let smallest =
+                if right < len && Self::less(runs, self.entries[right], self.entries[left]) {
+                    right
+                } else {
+                    left
+                };
+            if Self::less(runs, self.entries[smallest], self.entries[idx]) {
+                self.entries.swap(idx, smallest);
+                idx = smallest;
+            } else {
+                break;
+            }
+        }
+    }
+
+    #[inline]
+    fn pop(&mut self, runs: &[RunCursor]) -> Option<usize> {
+        if self.entries.is_empty() {
+            return None;
+        }
+        let top = self.entries.swap_remove(0);
+        if !self.entries.is_empty() {
+            self.sift_down(0, runs);
+        }
+        Some(top)
+    }
+
+    /// Re-establish heap order after advancing the root run in place without pop+push.
+    #[inline]
+    fn replace_top(&mut self, runs: &[RunCursor]) {
+        debug_assert!(!self.entries.is_empty());
+        self.sift_down(0, runs);
     }
 }
 
@@ -400,7 +706,7 @@ struct ZSetWindow {
 
 struct ZSetRow {
     batch: RecordBatch,
-    weight: i64,
+    weight: i128,
     /// Compact representative and its share of future output gathering.
     bytes: usize,
 }
@@ -437,21 +743,27 @@ pub struct MergeCursor {
     mode: MergeMode,
     target_batch_size: usize,
     runs: Vec<RunCursor>,
-    heap: BinaryHeap<HeapItem>,
+    heap: RunMinHeap,
     reservation: MemoryReservation,
+    bound_reservation: MemoryReservation,
     pending_run: Option<usize>,
     output_limit: usize,
     /// Whether any input run carries explicit Z-set weights (`weights = Some`).
     preserve_weights: bool,
+    /// Intermediate `reduce_sorted_runs` passes split overflowed `ZSetConsolidate` weights into
+    /// signed `i64` pieces so later passes preserve cancellation.
+    split_zset_overflow: bool,
     /// Optional exclusive upper key bound (e.g., `prefix_successor(prefix)`).
     upper_bound: Option<Box<[u8]>>,
     zset_group: Option<Box<ZSetGroup>>,
     spine_pending: Option<Box<PendingSpineKey>>,
+    /// Number of cancelled keys (net weight 0) skipped in `SpineConsolidate` since creation/seek.
+    skipped_cancelled_keys: u64,
 }
 
 impl MergeCursor {
     pub(crate) fn run_overhead_bytes(run_count: usize) -> usize {
-        run_count.saturating_mul(size_of::<RunCursor>() + size_of::<HeapItem>())
+        run_count.saturating_mul(size_of::<RunCursor>() + size_of::<usize>())
     }
 
     pub fn new(
@@ -521,16 +833,19 @@ impl MergeCursor {
                 .saturating_mul(size_of::<MergeRunSource>()),
         )?;
         let bound_bytes = upper_bound.as_ref().map_or(0, |b| b.len());
-        reservation.try_grow(Self::run_overhead_bytes(run_count).saturating_add(bound_bytes))?;
+        let mut bound_reservation = reservation.sibling("merge_upper_bound");
+        bound_reservation.try_grow(bound_bytes)?;
+        reservation.try_grow(Self::run_overhead_bytes(run_count))?;
         let mut runs = Vec::with_capacity(run_count);
-        let mut heap = BinaryHeap::with_capacity(run_count);
+        let mut heap = RunMinHeap::with_capacity(run_count);
         for (run_idx, src) in sources.into_iter().enumerate() {
             let cur =
                 RunCursor::from_source(src, initial_seek, upper_bound.as_deref(), &reservation)?;
-            if let Some(item) = cur.heap_item(run_idx, upper_bound.as_deref()) {
-                heap.push(item);
-            }
+            let active = cur.has_active_row(upper_bound.as_deref());
             runs.push(cur);
+            if active {
+                heap.push(run_idx, &runs);
+            }
         }
 
         Ok(Self {
@@ -540,12 +855,15 @@ impl MergeCursor {
             runs,
             heap,
             reservation,
+            bound_reservation,
             pending_run: None,
             output_limit: usize::MAX,
             preserve_weights,
+            split_zset_overflow: false,
             upper_bound,
             zset_group: None,
             spine_pending: None,
+            skipped_cancelled_keys: 0,
         })
     }
 
@@ -554,24 +872,35 @@ impl MergeCursor {
         self.output_limit = output_limit;
     }
 
+    /// Number of cancelled (zero net weight) keys skipped in `SpineConsolidate` since creation or
+    /// the last `seek` / `seek_prefix`.
+    #[inline]
+    pub(crate) fn skipped_cancelled_keys(&self) -> u64 {
+        self.skipped_cancelled_keys
+    }
+
     /// Reposition all input runs to the first entry with `encoded_key >= target_key` (unbounded).
     pub fn seek(&mut self, target_key: &[u8]) -> Result<()> {
         self.upper_bound = None;
+        self.bound_reservation.release_all();
         self.zset_group = None;
         self.spine_pending = None;
-        self.seek_runs(target_key, &mut || Ok(()))
+        self.skipped_cancelled_keys = 0;
+        self.seek_runs(target_key, None, &mut || Ok(()))
     }
 
     /// Reposition all input runs to keys starting with `prefix` (`[prefix, prefix_successor(prefix))`).
     pub fn seek_prefix(&mut self, prefix: &[u8]) -> Result<()> {
         let upper = prefix_successor(prefix).map(Vec::into_boxed_slice);
-        if let Some(ref b) = upper {
-            self.reservation.try_grow(b.len())?;
-        }
+        let new_len = upper.as_ref().map_or(0, |b| b.len());
+        // Resize live bound charge in place BEFORE mutating `upper_bound`: if growing fails under
+        // a memory cap, both the old `upper_bound` and its exact charge remain intact (F-018).
+        self.bound_reservation.resize(new_len)?;
         self.upper_bound = upper;
         self.zset_group = None;
         self.spine_pending = None;
-        self.seek_runs(prefix, &mut || Ok(()))
+        self.skipped_cancelled_keys = 0;
+        self.seek_runs(prefix, Some(prefix), &mut || Ok(()))
     }
 
     fn clear_position(&mut self) {
@@ -587,15 +916,38 @@ impl MergeCursor {
     fn seek_runs(
         &mut self,
         target_key: &[u8],
+        bloom_prefix: Option<&[u8]>,
         check_cancelled: &mut impl FnMut() -> Result<()>,
     ) -> Result<()> {
-        self.clear_position();
+        self.heap.clear();
+        self.pending_run = None;
         let upper = self.upper_bound.as_deref();
-        for (run_idx, cur) in self.runs.iter_mut().enumerate() {
+        // Release any loaded disk blocks that will NOT be reused by this seek BEFORE reading
+        // replacement blocks so tight memory caps never experience double-block overlap.
+        for cur in &mut self.runs {
+            let keep = match &cur.source {
+                RunCursorSource::InMemory => true,
+                RunCursorSource::OnDisk {
+                    reader,
+                    loaded_block_idx,
+                    ..
+                } => {
+                    let excluded = upper.is_some_and(|hi| target_key >= hi)
+                        || bloom_prefix.is_some_and(|pfx| !reader.may_contain_prefix(pfx));
+                    !excluded
+                        && loaded_block_idx.is_some()
+                        && *loaded_block_idx == reader.seek_block(target_key)
+                }
+            };
+            if !keep {
+                cur.clear_disk_block();
+            }
+        }
+        for run_idx in 0..self.runs.len() {
             check_cancelled()?;
-            cur.seek(target_key, upper, &self.reservation)?;
-            if let Some(item) = cur.heap_item(run_idx, upper) {
-                self.heap.push(item);
+            self.runs[run_idx].seek(target_key, upper, bloom_prefix, &self.reservation)?;
+            if self.runs[run_idx].has_active_row(upper) {
+                self.heap.push(run_idx, &self.runs);
             }
         }
         Ok(())
@@ -620,7 +972,7 @@ impl MergeCursor {
             }),
             MergeMode::SpineConsolidate {
                 split_overflow_pieces,
-            } => self.next_batch_spine_consolidate(split_overflow_pieces, || {
+            } => self.next_batch_spine_consolidate_keyed(split_overflow_pieces, || {
                 if cancelled.load(AtomicOrdering::Relaxed) {
                     return Err(Error::Cancelled);
                 }
@@ -633,23 +985,24 @@ impl MergeCursor {
         let loaded_row = self
             .heap
             .peek()
-            .map(|item| self.raw_gather_row_bytes(item, false));
+            .map(|r| self.raw_gather_row_bytes_for(r, self.runs[r].row_idx, false));
         if let Some(run_idx) = self.pending_run
             && let RunCursorSource::OnDisk {
                 reader,
                 next_block_idx,
+                ..
             } = &self.runs[run_idx].source
-            && let Some(entry) = reader.index_entries().get(*next_block_idx)
+            && let Some(row_bound) = reader.block_gather_row_bound_at(*next_block_idx)
         {
             // Either the replacement block or the smallest already loaded head can supply
             // the first output row after the refill.
-            let pending_row = reader
-                .block_gather_row_bound(entry)
-                .saturating_add(RAW_GATHER_ROW_OVERHEAD);
+            let pending_row = row_bound.saturating_add(RAW_GATHER_ROW_OVERHEAD);
             let gather = self
                 .raw_gather_metadata_bytes()
                 .saturating_add(pending_row.max(loaded_row.unwrap_or_default()));
-            return reader.retained_block_headroom(entry, gather);
+            return reader
+                .retained_block_headroom_at(*next_block_idx, gather)
+                .unwrap_or(0);
         }
         loaded_row.map_or(0, |row| {
             self.raw_gather_metadata_bytes().saturating_add(row)
@@ -664,14 +1017,42 @@ impl MergeCursor {
             MergeMode::RawSort => self
                 .next_batch_raw(cancelled, None)
                 .map(|opt| opt.map(|(b, _)| b)),
-            _ => self.next_batch(cancelled).map(|opt| opt.map(|(b, _)| b)),
+            MergeMode::SpineConsolidate {
+                split_overflow_pieces,
+            } => self
+                .next_batch_spine_consolidate(split_overflow_pieces, None, || {
+                    if cancelled.load(AtomicOrdering::Relaxed) {
+                        return Err(Error::Cancelled);
+                    }
+                    Ok(())
+                })
+                .map(|opt| opt.map(|(b, _)| b)),
+            MergeMode::ZSetConsolidate => self.next_batch(cancelled).map(|opt| opt.map(|(b, _)| b)),
         }
     }
 
-    fn advance_run(&mut self, run_idx: usize) -> bool {
+    fn is_on_disk_block_tail(&self, run_idx: usize) -> bool {
+        let cur = &self.runs[run_idx];
+        matches!(cur.source, RunCursorSource::OnDisk { .. })
+            && cur
+                .current_batch
+                .as_ref()
+                .is_some_and(|b| cur.row_idx + 1 >= b.num_rows())
+    }
+
+    /// Advance the root run in place without popping+pushing when it stays within its current block.
+    fn advance_heap_top(&mut self) -> bool {
+        let run_idx = self.heap.peek().expect("non-empty heap");
         let upper = self.upper_bound.as_deref();
         let cur = &mut self.runs[run_idx];
         cur.row_idx += 1;
+        if cur.has_active_row(upper) {
+            self.heap.replace_top(&self.runs);
+            return false;
+        }
+        // Exhausted current batch or hit upper bound: pop from heap and handle disk refill.
+        self.heap.pop(&self.runs);
+        let cur = &mut self.runs[run_idx];
         if let Some(hi) = upper
             && let Some(keys) = &cur.current_keys
             && cur.row_idx < keys.len()
@@ -684,12 +1065,7 @@ impl MergeCursor {
             }
             return false;
         }
-        let exhausted_block = matches!(cur.source, RunCursorSource::OnDisk { .. })
-            && cur
-                .current_batch
-                .as_ref()
-                .is_none_or(|b| cur.row_idx >= b.num_rows());
-        if exhausted_block {
+        if matches!(cur.source, RunCursorSource::OnDisk { .. }) {
             if cur.next_disk_block_reaches_bound(upper) {
                 cur.exhaust_disk();
                 return false;
@@ -698,13 +1074,10 @@ impl MergeCursor {
             self.pending_run = Some(run_idx);
             return true;
         }
-        if let Some(item) = cur.heap_item(run_idx, upper) {
-            self.heap.push(item);
-        }
         false
     }
 
-    fn load_pending_run(&mut self, cancelled: &AtomicBool) -> Result<()> {
+    pub(crate) fn load_pending_run(&mut self, cancelled: &AtomicBool) -> Result<()> {
         if cancelled.load(AtomicOrdering::Relaxed) {
             return Err(Error::Cancelled);
         }
@@ -714,10 +1087,9 @@ impl MergeCursor {
     fn refill_pending_run(&mut self) -> Result<()> {
         if let Some(run_idx) = self.pending_run {
             let upper = self.upper_bound.as_deref();
-            let cur = &mut self.runs[run_idx];
-            cur.load_next_block(upper, &self.reservation)?;
-            if let Some(item) = cur.heap_item(run_idx, upper) {
-                self.heap.push(item);
+            self.runs[run_idx].load_next_block(upper, &self.reservation)?;
+            if self.runs[run_idx].has_active_row(upper) {
+                self.heap.push(run_idx, &self.runs);
             }
             self.pending_run = None;
         }
@@ -768,25 +1140,17 @@ impl MergeCursor {
             if picks.len() & 1023 == 0 && cancelled.load(AtomicOrdering::Relaxed) {
                 return Err(Error::Cancelled);
             }
-            let Some(item) = self.heap.pop() else {
+            let Some(r) = self.heap.peek() else {
                 break;
             };
-            let r = item.run_idx;
-            let row = item.row_idx;
-            let rb = &self.runs[r]
-                .current_batch
-                .as_ref()
-                .expect("heap item references loaded run batch")
-                .batch;
-            let row_bytes = self.raw_gather_row_bytes(&item, out_keys.is_some());
+            let row = self.runs[r].row_idx;
+            let row_bytes = self.raw_gather_row_bytes_for(r, row, out_keys.is_some());
             if !picks.is_empty()
                 && output_memory.reserved().saturating_add(row_bytes) > output_limit
             {
-                self.heap.push(item);
                 break;
             }
             if let Err(error) = output_memory.try_grow(row_bytes) {
-                self.heap.push(item);
                 if picks.is_empty() {
                     return Err(error);
                 }
@@ -795,6 +1159,11 @@ impl MergeCursor {
             let slot = match active_slot[r] {
                 Some(s) => s,
                 None => {
+                    let rb = &self.runs[r]
+                        .current_batch
+                        .as_ref()
+                        .expect("heap item references loaded run batch")
+                        .batch;
                     let s = batches.len();
                     batches.push(rb.clone());
                     active_slot[r] = Some(s);
@@ -806,10 +1175,10 @@ impl MergeCursor {
             }
             picks.push((slot, row));
             if let Some(keys) = &mut out_keys {
-                keys.push_key(item.key())?;
+                keys.push_key(self.runs[r].current_key())?;
             }
 
-            if self.advance_run(r) {
+            if self.advance_heap_top() {
                 // Finish this output before loading the replacement for its exhausted block.
                 break;
             }
@@ -846,27 +1215,56 @@ impl MergeCursor {
             .saturating_add(256)
     }
 
-    fn raw_gather_row_bytes(&self, item: &HeapItem, keyed: bool) -> usize {
-        let batch = self.runs[item.run_idx]
+    fn raw_gather_row_bytes_for(&self, run_idx: usize, row_idx: usize, keyed: bool) -> usize {
+        let cur = &self.runs[run_idx];
+        let batch = cur
             .current_batch
             .as_ref()
             .expect("heap item references loaded run batch");
         let key_bytes = if keyed {
-            item.key().len().saturating_mul(2)
+            cur.current_keys
+                .as_ref()
+                .expect("heap item references loaded keys")
+                .key_at(row_idx)
+                .len()
+                .saturating_mul(2)
         } else {
             0
         };
-        spill_gather_row_bytes(&batch.batch, item.row_idx)
+        spill_gather_row_bytes(&batch.batch, row_idx)
             .saturating_add(RAW_GATHER_ROW_OVERHEAD)
             .saturating_add(key_bytes)
+    }
+
+    fn next_batch_spine_consolidate_keyed(
+        &mut self,
+        split_overflow_pieces: bool,
+        check_cancelled: impl FnMut() -> Result<()>,
+    ) -> Result<Option<(ExecBatch, OwnedEncodedKeys)>> {
+        let mut keys = EncodedKeys::new();
+        let Some((batch, keys_res)) = self.next_batch_spine_consolidate(
+            split_overflow_pieces,
+            Some(&mut keys),
+            check_cancelled,
+        )?
+        else {
+            return Ok(None);
+        };
+        let owned_keys = match keys_res {
+            Some(res) => OwnedEncodedKeys::with_reservation(keys, res),
+            None => OwnedEncodedKeys::new(keys),
+        };
+        Ok(Some((batch, owned_keys)))
     }
 
     fn next_batch_spine_consolidate(
         &mut self,
         split_overflow_pieces: bool,
+        out_keys: Option<&mut EncodedKeys>,
         mut check_cancelled: impl FnMut() -> Result<()>,
-    ) -> Result<Option<(ExecBatch, OwnedEncodedKeys)>> {
-        let result = self.assemble_spine_batch(split_overflow_pieces, &mut check_cancelled);
+    ) -> Result<Option<(ExecBatch, Option<MemoryReservation>)>> {
+        let result =
+            self.assemble_spine_batch(split_overflow_pieces, out_keys, &mut check_cancelled);
         if result.is_err() {
             self.spine_pending = None;
             self.clear_position();
@@ -874,11 +1272,58 @@ impl MergeCursor {
         result
     }
 
+    fn materialize_pending_spine_key(
+        &self,
+        src_batch: &RecordBatch,
+        src_row: usize,
+        key: &[u8],
+        acc: i128,
+        sum_complete: bool,
+        mut key_mem: MemoryReservation,
+    ) -> Result<Box<PendingSpineKey>> {
+        let gather_bytes = self
+            .raw_gather_metadata_bytes()
+            .saturating_add(spill_gather_row_bytes(src_batch, src_row))
+            .saturating_add(RAW_GATHER_ROW_OVERHEAD)
+            .saturating_add(view_selection_scratch(src_batch));
+        let admit_bytes = key
+            .len()
+            .saturating_add(size_of::<PendingSpineKey>())
+            .saturating_add(gather_bytes);
+        if admit_bytes > key_mem.reserved() {
+            key_mem.try_grow(admit_bytes - key_mem.reserved())?;
+        }
+        let rep_batch = gather_interleaved(
+            &self.schema,
+            std::slice::from_ref(src_batch),
+            &[(0, src_row)],
+        )?;
+        let key_box: Box<[u8]> = key.into();
+        let rep_live = key_box
+            .len()
+            .saturating_add(size_of::<PendingSpineKey>())
+            .saturating_add(record_batch_memory_bytes(&rep_batch))
+            .saturating_add(
+                rep_batch
+                    .num_columns()
+                    .saturating_mul(size_of::<Arc<dyn Array>>()),
+            );
+        key_mem.resize(rep_live)?;
+        Ok(Box::new(PendingSpineKey {
+            key: key_box,
+            rep_batch,
+            acc,
+            sum_complete,
+            memory: key_mem,
+        }))
+    }
+
     fn assemble_spine_batch(
         &mut self,
         split_overflow_pieces: bool,
+        mut out_keys: Option<&mut EncodedKeys>,
         check_cancelled: &mut impl FnMut() -> Result<()>,
-    ) -> Result<Option<(ExecBatch, OwnedEncodedKeys)>> {
+    ) -> Result<Option<(ExecBatch, Option<MemoryReservation>)>> {
         check_cancelled()?;
         if self.spine_pending.is_none() {
             self.refill_pending_run()?;
@@ -886,202 +1331,437 @@ impl MergeCursor {
                 return Ok(None);
             }
         }
+        let num_runs = self.runs.len();
         let mut output_memory = self.reservation.sibling("merge_spine_output");
         output_memory.try_grow(self.raw_gather_metadata_bytes())?;
-        let mut batches: Vec<RecordBatch> = Vec::new();
+        let mut active_slot: Vec<Option<usize>> = vec![None; num_runs];
+        let mut src_batches: Vec<RecordBatch> = Vec::new();
+        let mut src_charges: Vec<Option<Arc<MemoryReservation>>> = Vec::new();
         let mut picks: Vec<(usize, usize)> = Vec::new();
+        let mut done_chunks: Vec<RecordBatch> = Vec::new();
+        let mut done_chunk_bytes: usize = 0;
         let mut weights: Vec<i64> = Vec::new();
-        let mut keys = EncodedKeys::new();
 
-        while batches.len() < self.target_batch_size {
+        let schema = Arc::clone(&self.schema);
+        let flush_picks_to_chunks = |picks: &mut Vec<(usize, usize)>,
+                                     src_batches: &mut Vec<RecordBatch>,
+                                     src_charges: &mut Vec<Option<Arc<MemoryReservation>>>,
+                                     active_slot: &mut [Option<usize>],
+                                     done_chunks: &mut Vec<RecordBatch>,
+                                     done_chunk_bytes: &mut usize,
+                                     weights: &[i64],
+                                     out_keys: &Option<&mut EncodedKeys>,
+                                     output_memory: &mut MemoryReservation|
+         -> Result<()> {
+            if picks.is_empty() {
+                src_batches.clear();
+                src_charges.clear();
+                active_slot.fill(None);
+                return Ok(());
+            }
+            let chunk = gather_interleaved(&schema, src_batches, picks)?;
+            *done_chunk_bytes = done_chunk_bytes.saturating_add(record_batch_memory_bytes(&chunk));
+            done_chunks.push(chunk);
+            picks.clear();
+            src_batches.clear();
+            src_charges.clear();
+            active_slot.fill(None);
+            let live_keys = out_keys.as_deref().map_or(0, EncodedKeys::memory_bytes);
+            let live_weights = weights.len().saturating_mul(size_of::<i64>());
+            let target_res = (*done_chunk_bytes)
+                .saturating_add(live_keys)
+                .saturating_add(live_weights)
+                .saturating_add(256);
+            if output_memory.reserved() > target_res {
+                output_memory.shrink(output_memory.reserved() - target_res);
+            }
+            Ok(())
+        };
+
+        'outer: while weights.len() < self.target_batch_size {
             check_cancelled()?;
-            let mut pending = match self.spine_pending.take() {
-                Some(pending) => pending,
-                None => {
-                    if let Err(err) = self.refill_pending_run() {
-                        if matches!(err, Error::MemoryLimitExceeded { .. }) && !batches.is_empty() {
-                            break;
-                        }
-                        return Err(err);
-                    }
-                    let Some(item) = self.heap.peek() else {
-                        break;
-                    };
-                    let emit_row_bytes = self.raw_gather_row_bytes(item, true).saturating_add(256);
-                    let key_len = item.key().len();
-                    if !batches.is_empty()
-                        && (output_memory.reserved().saturating_add(emit_row_bytes)
-                            > self.output_limit
-                            || keys.bytes.len().saturating_add(key_len) > u32::MAX as usize)
-                    {
-                        break;
-                    }
-                    let src_batch = &self.runs[item.run_idx]
-                        .current_batch
-                        .as_ref()
-                        .expect("heap item references loaded run batch")
-                        .batch;
-                    let gather_bytes = self
-                        .raw_gather_metadata_bytes()
-                        .saturating_add(emit_row_bytes)
-                        .saturating_add(view_selection_scratch(src_batch));
-                    let mut key_mem = self.reservation.sibling("merge_spine_key");
-                    let admit_bytes = key_len
-                        .saturating_add(size_of::<PendingSpineKey>())
-                        .saturating_add(gather_bytes);
-                    if let Err(err) = key_mem.try_grow(admit_bytes) {
-                        if matches!(err, Error::MemoryLimitExceeded { .. }) && !batches.is_empty() {
-                            break;
-                        }
-                        return Err(err);
-                    }
-                    let rep_batch = gather_interleaved(
-                        &self.schema,
-                        std::slice::from_ref(src_batch),
-                        &[(0, item.row_idx)],
-                    )?;
-                    let key: Box<[u8]> = item.key().into();
-                    let first_w = i128::from(self.runs[item.run_idx].current_weight());
-                    let r = self.heap.pop().unwrap().run_idx;
-                    self.advance_run(r);
-                    let rep_live = key
-                        .len()
-                        .saturating_add(size_of::<PendingSpineKey>())
-                        .saturating_add(record_batch_memory_bytes(&rep_batch))
-                        .saturating_add(
-                            rep_batch
-                                .num_columns()
-                                .saturating_mul(size_of::<Arc<dyn Array>>()),
-                        );
-                    key_mem.resize(rep_live)?;
-                    Box::new(PendingSpineKey {
-                        key,
-                        rep_batch,
-                        acc: first_w,
-                        sum_complete: false,
-                        memory: key_mem,
-                    })
-                }
-            };
+            let have_rows = !weights.is_empty();
 
-            let mut paused_on_mem = false;
-            while !pending.sum_complete {
-                check_cancelled()?;
-                if let Err(err) = self.refill_pending_run() {
-                    if matches!(err, Error::MemoryLimitExceeded { .. }) && !batches.is_empty() {
-                        paused_on_mem = true;
+            // Slow path: continue a pending key carried across a batch or disk-block boundary.
+            if let Some(mut pending) = self.spine_pending.take() {
+                let mut paused_on_mem = false;
+                while !pending.sum_complete {
+                    check_cancelled()?;
+                    if let Some(pr) = self.pending_run {
+                        if !picks.is_empty() && active_slot[pr].is_some() {
+                            flush_picks_to_chunks(
+                                &mut picks,
+                                &mut src_batches,
+                                &mut src_charges,
+                                &mut active_slot,
+                                &mut done_chunks,
+                                &mut done_chunk_bytes,
+                                &weights,
+                                &out_keys,
+                                &mut output_memory,
+                            )?;
+                        }
+                        match self.refill_pending_run() {
+                            Ok(()) => active_slot[pr] = None,
+                            Err(Error::MemoryLimitExceeded { .. }) if !weights.is_empty() => {
+                                paused_on_mem = true;
+                                break;
+                            }
+                            Err(err) => return Err(err),
+                        }
+                    }
+                    let matches = self
+                        .heap
+                        .peek()
+                        .is_some_and(|r| self.runs[r].current_key() == pending.key.as_ref());
+                    if !matches {
+                        pending.sum_complete = true;
                         break;
                     }
-                    return Err(err);
+                    let r = self.heap.peek().unwrap();
+                    let w = i128::from(self.runs[r].current_weight());
+                    pending.acc = pending.acc.checked_add(w).ok_or_else(|| {
+                        Error::SqlExec("Z-set weight overflow during spine consolidation".into())
+                    })?;
+                    self.advance_heap_top();
                 }
-                let matches = self
-                    .heap
-                    .peek()
-                    .is_some_and(|item| item.key() == pending.key.as_ref());
-                if !matches {
-                    pending.sum_complete = true;
-                    break;
-                }
-                let item = self.heap.pop().unwrap();
-                let w = i128::from(self.runs[item.run_idx].current_weight());
-                pending.acc = pending.acc.checked_add(w).ok_or_else(|| {
-                    Error::SqlExec("Z-set weight overflow during spine consolidation".into())
-                })?;
-                let r = item.run_idx;
-                drop(item);
-                self.advance_run(r);
-            }
-            if paused_on_mem {
-                self.spine_pending = Some(pending);
-                break;
-            }
-            if pending.acc == 0 {
-                continue;
-            }
-            if !split_overflow_pieces {
-                let w = i64::try_from(pending.acc).map_err(|_| {
-                    Error::SqlExec("Z-set weight overflow during spine consolidation".into())
-                })?;
-                let gather_copy_bytes = record_batch_memory_bytes(&pending.rep_batch)
-                    .saturating_add(pending.key.len())
-                    .saturating_add(64);
-                let total_row_bytes = gather_copy_bytes.saturating_add(pending.memory.reserved());
-                if !batches.is_empty()
-                    && (output_memory.reserved().saturating_add(total_row_bytes)
-                        > self.output_limit
-                        || keys.bytes.len().saturating_add(pending.key.len()) > u32::MAX as usize)
-                {
+                if paused_on_mem {
                     self.spine_pending = Some(pending);
                     break;
                 }
-                if let Err(err) = output_memory.try_grow(gather_copy_bytes) {
-                    if matches!(err, Error::MemoryLimitExceeded { .. }) && !batches.is_empty() {
+                if pending.acc == 0 {
+                    self.skipped_cancelled_keys += 1;
+                    continue;
+                }
+                let key_len = if out_keys.is_some() {
+                    pending.key.len()
+                } else {
+                    0
+                };
+                if !split_overflow_pieces {
+                    let w = i64::try_from(pending.acc).map_err(|_| {
+                        Error::SqlExec("Z-set weight overflow during spine consolidation".into())
+                    })?;
+                    let gather_copy_bytes = record_batch_memory_bytes(&pending.rep_batch)
+                        .saturating_add(key_len)
+                        .saturating_add(64);
+                    let total_row_bytes =
+                        gather_copy_bytes.saturating_add(pending.memory.reserved());
+                    if have_rows
+                        && (output_memory.reserved().saturating_add(total_row_bytes)
+                            > self.output_limit
+                            || out_keys.as_ref().is_some_and(|k| {
+                                k.bytes.len().saturating_add(pending.key.len()) > u32::MAX as usize
+                            }))
+                    {
                         self.spine_pending = Some(pending);
                         break;
                     }
-                    return Err(err);
-                }
-                keys.push_key(&pending.key)?;
-                picks.push((batches.len(), 0));
-                batches.push(pending.rep_batch);
-                weights.push(w);
-                output_memory.absorb(&mut pending.memory);
-            } else {
-                let gather_copy_bytes = record_batch_memory_bytes(&pending.rep_batch)
-                    .saturating_add(pending.key.len())
-                    .saturating_add(64);
-                while pending.acc != 0 && batches.len() < self.target_batch_size {
-                    if !batches.is_empty()
-                        && (output_memory.reserved().saturating_add(gather_copy_bytes)
-                            > self.output_limit
-                            || keys.bytes.len().saturating_add(pending.key.len())
-                                > u32::MAX as usize)
-                    {
-                        break;
-                    }
                     if let Err(err) = output_memory.try_grow(gather_copy_bytes) {
-                        if matches!(err, Error::MemoryLimitExceeded { .. }) && !batches.is_empty() {
+                        if matches!(err, Error::MemoryLimitExceeded { .. }) && have_rows {
+                            self.spine_pending = Some(pending);
                             break;
                         }
                         return Err(err);
                     }
-                    let piece = if pending.acc > i128::from(i64::MAX) {
+                    if let Some(keys) = &mut out_keys {
+                        keys.push_key(&pending.key)?;
+                    }
+                    let slot = src_batches.len();
+                    src_batches.push(pending.rep_batch);
+                    src_charges.push(None);
+                    picks.push((slot, 0));
+                    weights.push(w);
+                    output_memory.absorb(&mut pending.memory);
+                } else {
+                    let gather_copy_bytes = record_batch_memory_bytes(&pending.rep_batch)
+                        .saturating_add(key_len)
+                        .saturating_add(64);
+                    let slot = src_batches.len();
+                    let mut pushed_slot = false;
+                    while pending.acc != 0 && weights.len() < self.target_batch_size {
+                        if !weights.is_empty()
+                            && (output_memory.reserved().saturating_add(gather_copy_bytes)
+                                > self.output_limit
+                                || out_keys.as_ref().is_some_and(|k| {
+                                    k.bytes.len().saturating_add(pending.key.len())
+                                        > u32::MAX as usize
+                                }))
+                        {
+                            break;
+                        }
+                        if let Err(err) = output_memory.try_grow(gather_copy_bytes) {
+                            if matches!(err, Error::MemoryLimitExceeded { .. })
+                                && !weights.is_empty()
+                            {
+                                break;
+                            }
+                            return Err(err);
+                        }
+                        if !pushed_slot {
+                            src_batches.push(pending.rep_batch.clone());
+                            src_charges.push(None);
+                            pushed_slot = true;
+                        }
+                        let piece = if pending.acc > i128::from(i64::MAX) {
+                            i64::MAX
+                        } else if pending.acc < i128::from(i64::MIN) {
+                            i64::MIN
+                        } else {
+                            pending.acc as i64
+                        };
+                        pending.acc -= i128::from(piece);
+                        if let Some(keys) = &mut out_keys {
+                            keys.push_key(&pending.key)?;
+                        }
+                        picks.push((slot, 0));
+                        weights.push(piece);
+                    }
+                    if pending.acc != 0 {
+                        self.spine_pending = Some(pending);
+                        break;
+                    }
+                    output_memory.absorb(&mut pending.memory);
+                }
+                continue;
+            }
+
+            // Fast path: single-pass gather referencing source blocks directly (zero per-key
+            // `interleave`, zero per-key `.gc()`, zero allocations for cancelled keys).
+            if let Some(pr) = self.pending_run {
+                if !picks.is_empty() && active_slot[pr].is_some() {
+                    if output_memory.reserved() >= self.output_limit / 2 {
+                        break;
+                    }
+                    flush_picks_to_chunks(
+                        &mut picks,
+                        &mut src_batches,
+                        &mut src_charges,
+                        &mut active_slot,
+                        &mut done_chunks,
+                        &mut done_chunk_bytes,
+                        &weights,
+                        &out_keys,
+                        &mut output_memory,
+                    )?;
+                }
+                match self.refill_pending_run() {
+                    Ok(()) => active_slot[pr] = None,
+                    Err(Error::MemoryLimitExceeded { .. }) if !weights.is_empty() => break,
+                    Err(err) => return Err(err),
+                }
+            }
+            let Some(top_run) = self.heap.peek() else {
+                break;
+            };
+            let rep_row = self.runs[top_run].row_idx;
+            let key_len = self.runs[top_run].current_key().len();
+            let row_payload_bytes = spill_gather_row_bytes(
+                &self.runs[top_run]
+                    .current_batch
+                    .as_ref()
+                    .expect("heap item references loaded run batch")
+                    .batch,
+                rep_row,
+            );
+            let emit_row_bytes = row_payload_bytes
+                .saturating_add(if out_keys.is_some() { key_len + 4 } else { 0 })
+                .saturating_add(RAW_GATHER_ROW_OVERHEAD);
+            if have_rows
+                && (output_memory.reserved().saturating_add(emit_row_bytes) > self.output_limit
+                    || out_keys
+                        .as_ref()
+                        .is_some_and(|k| k.bytes.len().saturating_add(key_len) > u32::MAX as usize))
+            {
+                break;
+            }
+            if let Err(err) = output_memory.try_grow(emit_row_bytes) {
+                if matches!(err, Error::MemoryLimitExceeded { .. }) && have_rows {
+                    break;
+                }
+                return Err(err);
+            }
+
+            let rep_keys = Arc::clone(self.runs[top_run].current_keys.as_ref().unwrap());
+            let rep_batch = self.runs[top_run]
+                .current_batch
+                .as_ref()
+                .unwrap()
+                .batch
+                .clone();
+            let rep_charge = self.runs[top_run].block_reservation.clone();
+            let rep_key: &[u8] = rep_keys.key_at(rep_row);
+            let mut acc = i128::from(self.runs[top_run].current_weight());
+            self.advance_heap_top();
+
+            let mut exhausted_after_emit = false;
+            loop {
+                while let Some(r) = self.heap.peek() {
+                    if self.runs[r].current_key() != rep_key {
+                        break;
+                    }
+                    // If one run already hit end-of-block, do not overwrite `self.pending_run`
+                    // before handling it.
+                    if self.pending_run.is_some() && self.is_on_disk_block_tail(r) {
+                        break;
+                    }
+                    let w = i128::from(self.runs[r].current_weight());
+                    acc = acc.checked_add(w).ok_or_else(|| {
+                        Error::SqlExec("Z-set weight overflow during spine consolidation".into())
+                    })?;
+                    self.advance_heap_top();
+                }
+                let Some(pr) = self.pending_run else {
+                    break;
+                };
+                // If `pr` cannot repeat `rep_key` in its next disk block (standard consolidated
+                // run without split pieces across the boundary) and no other run in the heap
+                // still holds `rep_key`, `rep_key` is already complete!
+                let heap_still_matches = self
+                    .heap
+                    .peek()
+                    .is_some_and(|r| self.runs[r].current_key() == rep_key);
+                if !heap_still_matches && !self.runs[pr].next_disk_block_may_repeat_key(rep_key) {
+                    exhausted_after_emit = true;
+                    break;
+                }
+                // Otherwise a split-piece key or simultaneous block tail needs `pr` refilled.
+                if pr != top_run && active_slot[pr].is_none() {
+                    match self.refill_pending_run() {
+                        Ok(()) => continue,
+                        Err(Error::MemoryLimitExceeded { .. }) if !weights.is_empty() => {}
+                        Err(err) => return Err(err),
+                    }
+                }
+                let key_mem = output_memory.try_split_off(emit_row_bytes, "merge_spine_key");
+                let pending = self.materialize_pending_spine_key(
+                    &rep_batch, rep_row, rep_key, acc, false, key_mem,
+                )?;
+                drop((rep_batch, rep_keys, rep_charge));
+                self.spine_pending = Some(pending);
+                if !weights.is_empty() {
+                    break 'outer;
+                }
+                continue 'outer;
+            }
+
+            if acc == 0 {
+                self.skipped_cancelled_keys += 1;
+                output_memory.shrink(emit_row_bytes);
+                continue;
+            }
+
+            let slot = match active_slot[top_run] {
+                Some(s) => s,
+                None => {
+                    let s = src_batches.len();
+                    src_batches.push(rep_batch.clone());
+                    src_charges.push(rep_charge.clone());
+                    active_slot[top_run] = Some(s);
+                    s
+                }
+            };
+
+            if !split_overflow_pieces {
+                let w = i64::try_from(acc).map_err(|_| {
+                    Error::SqlExec("Z-set weight overflow during spine consolidation".into())
+                })?;
+                if let Some(keys) = &mut out_keys {
+                    keys.push_key(rep_key)?;
+                }
+                picks.push((slot, rep_row));
+                weights.push(w);
+            } else if let Ok(w) = i64::try_from(acc) {
+                if let Some(keys) = &mut out_keys {
+                    keys.push_key(rep_key)?;
+                }
+                picks.push((slot, rep_row));
+                weights.push(w);
+            } else {
+                // Rare: `|acc| > i64::MAX` split across signed `i64` pieces referencing `(slot, rep_row)`.
+                let mut first_piece = true;
+                while acc != 0 && weights.len() < self.target_batch_size {
+                    if !first_piece {
+                        if output_memory.reserved().saturating_add(emit_row_bytes)
+                            > self.output_limit
+                            || out_keys.as_ref().is_some_and(|k| {
+                                k.bytes.len().saturating_add(rep_key.len()) > u32::MAX as usize
+                            })
+                        {
+                            break;
+                        }
+                        if let Err(err) = output_memory.try_grow(emit_row_bytes) {
+                            if matches!(err, Error::MemoryLimitExceeded { .. }) {
+                                break;
+                            }
+                            return Err(err);
+                        }
+                    }
+                    first_piece = false;
+                    let piece = if acc > i128::from(i64::MAX) {
                         i64::MAX
-                    } else if pending.acc < i128::from(i64::MIN) {
+                    } else if acc < i128::from(i64::MIN) {
                         i64::MIN
                     } else {
-                        pending.acc as i64
+                        acc as i64
                     };
-                    pending.acc -= i128::from(piece);
-                    keys.push_key(&pending.key)?;
-                    picks.push((batches.len(), 0));
-                    batches.push(pending.rep_batch.clone());
+                    acc -= i128::from(piece);
+                    if let Some(keys) = &mut out_keys {
+                        keys.push_key(rep_key)?;
+                    }
+                    picks.push((slot, rep_row));
                     weights.push(piece);
                 }
-                if pending.acc != 0 {
+                if acc != 0 {
+                    let key_mem = self.reservation.sibling("merge_spine_key");
+                    let pending = self.materialize_pending_spine_key(
+                        &rep_batch, rep_row, rep_key, acc, true, key_mem,
+                    )?;
                     self.spine_pending = Some(pending);
                     break;
                 }
-                output_memory.absorb(&mut pending.memory);
+            }
+            if exhausted_after_emit && output_memory.reserved() >= self.output_limit / 2 {
+                break;
             }
         }
 
-        if batches.is_empty() {
+        if weights.is_empty() {
             return Ok(None);
         }
         check_cancelled()?;
-        let rb = gather_interleaved(&self.schema, &batches, &picks)?;
+        let rb = if done_chunks.is_empty() {
+            let gathered = gather_interleaved(&self.schema, &src_batches, &picks)?;
+            drop(picks);
+            drop(src_batches);
+            drop(src_charges);
+            drop(active_slot);
+            gathered
+        } else {
+            if !picks.is_empty() {
+                done_chunks.push(gather_interleaved(&self.schema, &src_batches, &picks)?);
+            }
+            drop(picks);
+            drop(src_batches);
+            drop(src_charges);
+            drop(active_slot);
+            if done_chunks.len() == 1 {
+                done_chunks.pop().unwrap()
+            } else if self.schema.fields().is_empty() {
+                zero_col_record_batch(Arc::clone(&self.schema), weights.len())?
+            } else {
+                let c = arrow_select::concat::concat_batches(&self.schema, &done_chunks)?;
+                compact_owned_byte_view_record_batch(c)?
+            }
+        };
         let batch = ExecBatch::with_weights(rb, Int64Array::from(weights))?;
-        drop(picks);
-        drop(batches);
         let batch_bytes = exec_batch_memory_bytes(&batch);
-        let keys_bytes = keys.memory_bytes();
+        let keys_bytes = out_keys.as_deref().map_or(0, EncodedKeys::memory_bytes);
         output_memory.resize(batch_bytes.saturating_add(keys_bytes))?;
-        let keys_res = output_memory.try_split_off(keys_bytes, "merge_spine_output_keys");
-        Ok(Some((
-            batch.attach_reservation(output_memory),
-            OwnedEncodedKeys::with_reservation(keys, keys_res),
-        )))
+        let keys_res = out_keys
+            .is_some()
+            .then(|| output_memory.try_split_off(keys_bytes, "merge_spine_output_keys"));
+        Ok(Some((batch.attach_reservation(output_memory), keys_res)))
     }
 
     fn next_batch_consolidate(
@@ -1117,9 +1797,10 @@ impl MergeCursor {
             let mut group = match self.zset_group.take() {
                 Some(group) => group,
                 None => {
-                    let Some(item) = self.heap.peek() else { break };
+                    let Some(r) = self.heap.peek() else { break };
+                    let key_bytes = self.runs[r].current_key();
                     let mut key_memory = self.reservation.sibling("merge_zset_key");
-                    let group_bytes = size_of::<ZSetGroup>().saturating_add(item.key().len());
+                    let group_bytes = size_of::<ZSetGroup>().saturating_add(key_bytes.len());
                     if let Err(error) = key_memory.try_grow(group_bytes) {
                         if batches.is_empty() {
                             return Err(error);
@@ -1127,7 +1808,7 @@ impl MergeCursor {
                         break;
                     }
                     Box::new(ZSetGroup {
-                        key: item.key().into(),
+                        key: key_bytes.into(),
                         _key_memory: key_memory,
                         next_window_start: Some(0),
                         window: None,
@@ -1148,25 +1829,70 @@ impl MergeCursor {
                 return Err(error);
             }
             let window = group.window.as_mut().expect("prepared Z-set window");
-            if let Some(row) = window.rows.last() {
-                if row.weight != 0
-                    && !batches.is_empty()
-                    && (output_memory.reserved().saturating_add(row.bytes) > self.output_limit
-                        || keys.bytes.len().saturating_add(group.key.len()) > u32::MAX as usize)
-                {
-                    self.zset_group = Some(group);
-                    break;
-                }
-                let row = window.rows.pop().unwrap();
+            if let Some(row) = window.rows.last_mut() {
                 if row.weight == 0 {
+                    let row = window.rows.pop().unwrap();
                     drop(row.batch);
                     window.memory.shrink(row.bytes);
-                } else {
+                } else if !self.split_zset_overflow {
+                    let w = i64::try_from(row.weight).map_err(|_| {
+                        Error::SqlExec(
+                            "Z-set weight overflow during MergeCursor consolidation".into(),
+                        )
+                    })?;
+                    if !batches.is_empty()
+                        && (output_memory.reserved().saturating_add(row.bytes) > self.output_limit
+                            || keys.bytes.len().saturating_add(group.key.len()) > u32::MAX as usize)
+                    {
+                        self.zset_group = Some(group);
+                        break;
+                    }
+                    let row = window.rows.pop().unwrap();
                     output_memory.absorb(&mut window.memory.split_off(row.bytes));
                     keys.push_key(&group.key)?;
                     picks.push((batches.len(), 0));
                     batches.push(row.batch);
-                    weights.push(row.weight);
+                    weights.push(w);
+                } else {
+                    // Intermediate `reduce_sorted_runs` split emission for `ZSetConsolidate`.
+                    if !batches.is_empty()
+                        && (output_memory.reserved().saturating_add(row.bytes) > self.output_limit
+                            || keys.bytes.len().saturating_add(group.key.len()) > u32::MAX as usize)
+                    {
+                        self.zset_group = Some(group);
+                        break;
+                    }
+                    let piece = if row.weight > i128::from(i64::MAX) {
+                        i64::MAX
+                    } else if row.weight < i128::from(i64::MIN) {
+                        i64::MIN
+                    } else {
+                        row.weight as i64
+                    };
+                    row.weight -= i128::from(piece);
+                    if row.weight == 0 {
+                        let row = window.rows.pop().unwrap();
+                        output_memory.absorb(&mut window.memory.split_off(row.bytes));
+                        keys.push_key(&group.key)?;
+                        picks.push((batches.len(), 0));
+                        batches.push(row.batch);
+                        weights.push(piece);
+                    } else {
+                        if let Err(err) = output_memory.try_grow(row.bytes) {
+                            row.weight += i128::from(piece);
+                            if matches!(err, Error::MemoryLimitExceeded { .. })
+                                && !batches.is_empty()
+                            {
+                                self.zset_group = Some(group);
+                                break;
+                            }
+                            return Err(err);
+                        }
+                        keys.push_key(&group.key)?;
+                        picks.push((batches.len(), 0));
+                        batches.push(row.batch.clone());
+                        weights.push(piece);
+                    }
                 }
             }
             if window.rows.is_empty() {
@@ -1202,7 +1928,7 @@ impl MergeCursor {
         let mut candidate_limit = usize::MAX;
         loop {
             if group.rewind {
-                self.seek_runs(&group.key, check_cancelled)?;
+                self.seek_runs(&group.key, None, check_cancelled)?;
             }
             group.rewind = true;
             let mut candidates = ZSetCandidates {
@@ -1238,7 +1964,7 @@ impl MergeCursor {
         let start = group.next_window_start.expect("unfinished Z-set group");
         let mut singleton_error = None;
         let boundary =
-            self.scan_zset_group(&group.key, 0, check_cancelled, |cursor, item, pos| {
+            self.scan_zset_group(&group.key, 0, check_cancelled, |cursor, run_idx, pos| {
                 if pos < start {
                     return Ok(true);
                 }
@@ -1246,22 +1972,22 @@ impl MergeCursor {
                     return Err(error);
                 }
                 let mut scratch = cursor.reservation.sibling("merge_zset_identity");
-                let identity = match cursor.zset_identity(item, &mut scratch) {
+                let identity = match cursor.zset_identity(run_idx, &mut scratch) {
                     Ok(identity) => identity,
                     Err(error @ Error::Unsupported(_)) if pos == 0 => {
                         // An isolated key can pass through any Arrow payload supported by
                         // gathering. Require identity encoding only if another row shares it.
                         singleton_error = Some(error);
-                        if cursor.runs[item.run_idx].current_weight() == 0 {
+                        if cursor.runs[run_idx].current_weight() == 0 {
                             return Ok(true);
                         }
-                        return cursor.admit_zset_candidate(candidates, None, item, true);
+                        return cursor.admit_zset_candidate(candidates, None, run_idx, true);
                     }
                     Err(error) => return Err(error),
                 };
                 if let Some(&idx) = candidates.index.get(identity.as_slice()) {
                     if start == 0 {
-                        let weight = cursor.runs[item.run_idx].current_weight();
+                        let weight = cursor.runs[run_idx].current_weight();
                         add_zset_weight(&mut candidates.window.rows[idx].weight, weight)?;
                     }
                     return Ok(true);
@@ -1269,18 +1995,17 @@ impl MergeCursor {
                 if candidates.window.rows.len() == candidate_limit {
                     return Ok(false);
                 }
-                cursor.admit_zset_candidate(candidates, Some(identity), item, start == 0)
+                cursor.admit_zset_candidate(candidates, Some(identity), run_idx, start == 0)
             })?;
 
         // The normal case reduces each group in one pass. A group that exceeds the budget
         // uses contiguous windows of input ordinals. Replay skips identities already seen
         // before the current window and sums selected identities through the end of the key.
-        // This takes extra passes only for hot keys and preserves first-seen order and the
-        // original order of every payload's checked additions.
+        // This takes extra passes only for hot keys and preserves first-seen order.
         let reduction_start = if start == 0 {
             boundary
         } else {
-            self.seek_runs(&group.key, check_cancelled)?;
+            self.seek_runs(&group.key, None, check_cancelled)?;
             Some(0)
         };
         if let Some(reduction_start) = reduction_start {
@@ -1288,14 +2013,14 @@ impl MergeCursor {
                 &group.key,
                 reduction_start,
                 check_cancelled,
-                |cursor, item, pos| {
+                |cursor, run_idx, pos| {
                     if !candidates.index.is_empty() {
                         let mut scratch = cursor.reservation.sibling("merge_zset_identity");
-                        let identity = cursor.zset_identity(item, &mut scratch)?;
+                        let identity = cursor.zset_identity(run_idx, &mut scratch)?;
                         if pos < start {
                             candidates.index.remove(identity.as_slice());
                         } else if let Some(&idx) = candidates.index.get(identity.as_slice()) {
-                            let weight = cursor.runs[item.run_idx].current_weight();
+                            let weight = cursor.runs[run_idx].current_weight();
                             add_zset_weight(&mut candidates.window.rows[idx].weight, weight)?;
                         }
                     }
@@ -1311,37 +2036,40 @@ impl MergeCursor {
         key: &[u8],
         mut ordinal: usize,
         check_cancelled: &mut impl FnMut() -> Result<()>,
-        mut visit: impl FnMut(&Self, &HeapItem, usize) -> Result<bool>,
+        mut visit: impl FnMut(&mut Self, usize, usize) -> Result<bool>,
     ) -> Result<Option<usize>> {
         loop {
             check_cancelled()?;
             self.refill_pending_run()?;
-            let Some(item) = self.heap.peek().filter(|item| item.key() == key) else {
+            let Some(run_idx) = self
+                .heap
+                .peek()
+                .filter(|&r| self.runs[r].current_key() == key)
+            else {
                 return Ok(None);
             };
-            if !visit(self, item, ordinal)? {
+            if !visit(self, run_idx, ordinal)? {
                 return Ok(Some(ordinal));
             }
-            // Drop this item's Arc before advancing, so a refill can use the retired block's
-            // reservation. Candidate representatives own independent Arrow buffers.
-            let run_idx = self.heap.pop().unwrap().run_idx;
-            self.advance_run(run_idx);
+            self.advance_heap_top();
             ordinal += 1;
         }
     }
 
-    fn zset_identity(&self, item: &HeapItem, scratch: &mut MemoryReservation) -> Result<Vec<u8>> {
-        let batch = &self.runs[item.run_idx]
-            .current_batch
-            .as_ref()
-            .unwrap()
-            .batch;
-        let row_bytes = spill_gather_row_bytes(batch, item.row_idx);
-        // Byte escaping can double the encoded width. ColumnReader temporarily owns at most
-        // one additional variable-width value while encoding it.
+    fn zset_identity(
+        &mut self,
+        run_idx: usize,
+        scratch: &mut MemoryReservation,
+    ) -> Result<Vec<u8>> {
+        let row_idx = self.runs[run_idx].row_idx;
+        let row_bytes = {
+            let batch = &self.runs[run_idx].current_batch.as_ref().unwrap().batch;
+            spill_gather_row_bytes(batch, row_idx)
+        };
+        // Byte escaping can double the encoded width.
         scratch.try_grow(row_bytes.saturating_mul(3))?;
         let mut identity = Vec::with_capacity(row_bytes.saturating_mul(2));
-        encode_row_payload(batch, item.row_idx, &mut identity)?;
+        self.runs[run_idx].encode_current_row_payload(&mut identity)?;
         Ok(identity)
     }
 
@@ -1349,14 +2077,11 @@ impl MergeCursor {
         &self,
         candidates: &mut ZSetCandidates,
         identity: Option<Vec<u8>>,
-        item: &HeapItem,
+        run_idx: usize,
         accumulate: bool,
     ) -> Result<bool> {
-        let batch = &self.runs[item.run_idx]
-            .current_batch
-            .as_ref()
-            .unwrap()
-            .batch;
+        let row_idx = self.runs[run_idx].row_idx;
+        let batch = &self.runs[run_idx].current_batch.as_ref().unwrap().batch;
         // Cover table and row-vector growth, including the old allocations during a resize.
         let entry_bytes = 4 * (size_of::<(Box<[u8]>, usize)>() + size_of::<ZSetRow>() + 1);
         let entry_bytes = entry_bytes.saturating_add(identity.as_ref().map_or(0, Vec::len));
@@ -1379,7 +2104,7 @@ impl MergeCursor {
             0
         };
         let output_bytes = self
-            .raw_gather_row_bytes(item, true)
+            .raw_gather_row_bytes_for(run_idx, row_idx, true)
             .saturating_add(256)
             .saturating_add(passthrough_bytes);
         let gather_bytes = self
@@ -1398,11 +2123,8 @@ impl MergeCursor {
             }
             return Ok(false);
         }
-        let compact = gather_interleaved(
-            &self.schema,
-            std::slice::from_ref(batch),
-            &[(0, item.row_idx)],
-        )?;
+        let compact =
+            gather_interleaved(&self.schema, std::slice::from_ref(batch), &[(0, row_idx)])?;
         let bytes = record_batch_memory_bytes(&compact)
             .saturating_add(
                 compact
@@ -1412,9 +2134,9 @@ impl MergeCursor {
             .saturating_add(output_bytes);
         memory.resize(before.saturating_add(entry_bytes).saturating_add(bytes))?;
         let weight = if accumulate {
-            self.runs[item.run_idx].current_weight()
+            i128::from(self.runs[run_idx].current_weight())
         } else {
-            0
+            0i128
         };
         if let Some(identity) = identity {
             candidates
@@ -1430,8 +2152,8 @@ impl MergeCursor {
     }
 }
 
-fn add_zset_weight(total: &mut i64, weight: i64) -> Result<()> {
-    *total = total.checked_add(weight).ok_or_else(|| {
+fn add_zset_weight(total: &mut i128, weight: i64) -> Result<()> {
+    *total = total.checked_add(i128::from(weight)).ok_or_else(|| {
         Error::SqlExec("Z-set weight overflow during MergeCursor consolidation".into())
     })?;
     Ok(())
@@ -1454,14 +2176,6 @@ fn view_selection_scratch(batch: &RecordBatch) -> usize {
         .max()
         .unwrap_or(0)
         .saturating_mul(size_of::<u32>())
-}
-
-fn encode_row_payload(batch: &RecordBatch, row: usize, out: &mut Vec<u8>) -> Result<()> {
-    for col in batch.columns() {
-        let reader = ColumnReader::from_array(col.as_ref())?;
-        encode_value(&reader.get(row), out);
-    }
-    Ok(())
 }
 
 /// Interleave rows `(batch_idx, row_idx)` from `batches` into a single compact `RecordBatch`.
@@ -1553,13 +2267,25 @@ pub fn reduce_sorted_runs(
                 "merge_reduce",
                 Some(Arc::clone(stats.query_memory_account())),
             );
+            // Intermediate fan-in passes ALWAYS split intermediate `i128` sums exceeding `i64`
+            // into signed `i64` pieces so cancellation with remaining runs is preserved (F-020).
+            let intermediate_mode = match mode {
+                MergeMode::RawSort => MergeMode::RawSort,
+                MergeMode::ZSetConsolidate => MergeMode::ZSetConsolidate,
+                MergeMode::SpineConsolidate { .. } => MergeMode::SpineConsolidate {
+                    split_overflow_pieces: true,
+                },
+            };
             let mut cursor = MergeCursor::new(
                 Arc::clone(schema),
                 sources,
-                mode,
+                intermediate_mode,
                 target_batch_size,
                 reservation,
             )?;
+            if matches!(mode, MergeMode::ZSetConsolidate) {
+                cursor.split_zset_overflow = true;
+            }
             let opts = RunWriteOptions::sorted(sort_dirs.to_vec(), has_weights);
             let mut writer = RunFileWriter::create_budgeted_spill(
                 spill,
@@ -2321,7 +3047,9 @@ mod tests {
             memory.reserve("test_zset", None),
         )
         .unwrap();
-        let hot_key = cursor.heap.peek().unwrap().key().to_vec();
+        let hot_key = cursor.runs[cursor.heap.peek().unwrap()]
+            .current_key()
+            .to_vec();
         let mut actual = Vec::new();
         let mut saw_replay = false;
         while let Some((batch, keys)) = cursor.next_batch(&cancelled).unwrap() {
@@ -2434,34 +3162,64 @@ mod tests {
     }
 
     #[test]
-    fn zset_merge_checks_intermediate_weights_in_run_order() {
+    fn zset_merge_accumulates_in_i128_and_narrows_at_final_emission() {
         let memory = Arc::new(MemoryManager::new(64 * 1024, 0.75));
         let schema = Arc::new(Schema::new(vec![
             Field::new("k", ArrowDataType::Int64, false),
             Field::new("v", ArrowDataType::Utf8View, false),
         ]));
-        let mut reservation = memory.reserve("test_zset", None);
-        let runs = [&[i64::MAX][..], &[1, -1]]
-            .into_iter()
-            .map(|weights| {
-                let (batch, keys) = make_sorted_batch(
-                    &schema,
-                    &[0; 2][..weights.len()],
-                    &["same"; 2][..weights.len()],
-                    Some(weights),
-                );
-                reservation
-                    .try_grow(exec_batch_memory_bytes(&batch) + keys.memory_bytes())
-                    .unwrap();
-                MergeRunSource::InMemory { batch, keys }
-            })
-            .collect();
-        let mut cursor =
-            MergeCursor::new(schema, runs, MergeMode::ZSetConsolidate, 1, reservation).unwrap();
+        let build_runs = |weight_sets: &[&[i64]], reservation: &mut MemoryReservation| {
+            weight_sets
+                .iter()
+                .map(|weights| {
+                    let (batch, keys) = make_sorted_batch(
+                        &schema,
+                        &[0; 2][..weights.len()],
+                        &["same"; 2][..weights.len()],
+                        Some(weights),
+                    );
+                    reservation
+                        .try_grow(exec_batch_memory_bytes(&batch) + keys.memory_bytes())
+                        .unwrap();
+                    MergeRunSource::InMemory { batch, keys }
+                })
+                .collect::<Vec<_>>()
+        };
+
+        // Order-independent exact i128 consolidation: `i64::MAX + 1 - 1 = i64::MAX` succeeds!
+        let mut res_ok = memory.reserve("test_zset_ok", None);
+        let runs_ok = build_runs(&[&[i64::MAX], &[1, -1]], &mut res_ok);
+        let mut cursor_ok = MergeCursor::new(
+            Arc::clone(&schema),
+            runs_ok,
+            MergeMode::ZSetConsolidate,
+            1,
+            res_ok,
+        )
+        .unwrap();
+        let (eb, _) = cursor_ok
+            .next_batch(&AtomicBool::new(false))
+            .unwrap()
+            .unwrap();
+        assert_eq!(eb.weights_slice().unwrap(), &[i64::MAX]);
+        drop(eb);
         assert!(
-            matches!(cursor.next_batch(&AtomicBool::new(false)), Err(Error::SqlExec(message)) if message.contains("Z-set weight overflow"))
+            cursor_ok
+                .next_batch(&AtomicBool::new(false))
+                .unwrap()
+                .is_none()
         );
-        assert!(cursor.zset_group.is_none());
+        drop(cursor_ok);
+
+        // True overflow (`i64::MAX + 1`) still fails cleanly at final emission.
+        let mut res_err = memory.reserve("test_zset_err", None);
+        let runs_err = build_runs(&[&[i64::MAX], &[1]], &mut res_err);
+        let mut cursor_err =
+            MergeCursor::new(schema, runs_err, MergeMode::ZSetConsolidate, 1, res_err).unwrap();
+        assert!(
+            matches!(cursor_err.next_batch(&AtomicBool::new(false)), Err(Error::SqlExec(message)) if message.contains("Z-set weight overflow"))
+        );
+        assert!(cursor_err.zset_group.is_none());
     }
 
     #[test]
@@ -2892,6 +3650,68 @@ mod tests {
         assert_eq!(mem.used_bytes(), both_used - key_charge2);
         assert!(mem.used_bytes() > 0);
         drop(eb2);
+        assert_eq!(mem.used_bytes(), 0);
+    }
+
+    #[test]
+    fn f018_alternating_seek_prefix_and_seek_keeps_reservation_flat() {
+        let spill = Arc::new(SpillManager::ephemeral());
+        // Tight cap: 1,000 leaked 64-byte bounds would overflow if `seek_prefix` leaked charges.
+        let mem = Arc::new(MemoryManager::new(48 * 1024, 0.75));
+        let stats = AtomicExecutionStats::default();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", ArrowDataType::Int64, false),
+            Field::new("v", ArrowDataType::Utf8View, false),
+        ]));
+        let r1 = make_sorted_run(
+            &spill,
+            &stats,
+            &schema,
+            &[1, 3, 5, 7],
+            &["a", "c", "e", "g"],
+            Some(&[1, 1, 1, 1]),
+        );
+        let r2 = make_sorted_run(
+            &spill,
+            &stats,
+            &schema,
+            &[2, 4, 6, 8],
+            &["b", "d", "f", "h"],
+            Some(&[1, 1, 1, 1]),
+        );
+
+        let mut cursor = MergeCursor::new(
+            Arc::clone(&schema),
+            vec![MergeRunSource::OnDisk(r1), MergeRunSource::OnDisk(r2)],
+            MergeMode::SpineConsolidate {
+                split_overflow_pieces: false,
+            },
+            16,
+            mem.reserve("f018_cursor", None),
+        )
+        .unwrap();
+
+        let pfx_short = vec![0x01u8; 16];
+        let pfx_long = vec![0x01u8; 64];
+
+        // Prime one cycle so disk blocks are in steady state.
+        cursor.seek_prefix(&pfx_long).unwrap();
+        cursor.seek(&[]).unwrap();
+        let baseline_used = mem.used_bytes();
+        let baseline_cursor_res = cursor.reservation.reserved();
+        let baseline_bound_res = cursor.bound_reservation.reserved();
+        assert_eq!(baseline_bound_res, 0);
+
+        for i in 0..1_000usize {
+            let pfx = if i % 2 == 0 { &pfx_long } else { &pfx_short };
+            cursor.seek_prefix(pfx).unwrap();
+            assert_eq!(cursor.bound_reservation.reserved(), pfx.len());
+            cursor.seek(&[]).unwrap();
+            assert_eq!(cursor.bound_reservation.reserved(), 0);
+            assert_eq!(cursor.reservation.reserved(), baseline_cursor_res);
+        }
+        assert_eq!(mem.used_bytes(), baseline_used);
+        drop(cursor);
         assert_eq!(mem.used_bytes(), 0);
     }
 }

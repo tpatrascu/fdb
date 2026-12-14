@@ -43,6 +43,11 @@ impl PreparedWindowStep {
     pub fn out_delta(&self) -> &SpineSnapshot {
         &self.out_delta
     }
+
+    #[inline]
+    pub fn added_compactions(&self) -> u64 {
+        self.spine_update.added_compactions()
+    }
 }
 
 pub struct SpineWindowOp {
@@ -90,7 +95,7 @@ impl SpineWindowOp {
             sort_dirs,
             bloom_extractor: bloom_extractor.clone(),
         };
-        let spine = factory.create_spine(Arc::clone(&input_schema), key_spec);
+        let spine = factory.create_spine(Arc::clone(&input_schema), key_spec)?;
 
         Ok(Self {
             input_schema,

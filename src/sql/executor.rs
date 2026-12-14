@@ -333,7 +333,9 @@ pub fn execute_plan(
             let Some(txn) = active_txn.take() else {
                 return Err(Error::SqlExec("no active transaction to COMMIT".into()));
             };
-            let ts = txn.commit()?;
+            let commit_stats = AtomicExecutionStats::default();
+            let ts = txn.commit_with_stats(&commit_stats)?;
+            *last_stats = commit_stats.snapshot();
             Ok(SqlResult::CommandOk {
                 tag: format!("COMMIT (ts={ts})"),
             })
@@ -584,6 +586,7 @@ pub fn execute_plan(
             if_not_exists,
         } => {
             ensure_no_open_txn(active_txn, "CREATE MATERIALIZED VIEW")?;
+            let view_stats = AtomicExecutionStats::default();
             create_dbsp_materialized_view(
                 db,
                 name,
@@ -591,7 +594,9 @@ pub fn execute_plan(
                 query,
                 *refresh_mode,
                 *if_not_exists,
+                Some(&view_stats),
             )?;
+            *last_stats = view_stats.snapshot();
             Ok(SqlResult::CommandOk {
                 tag: "CREATE MATERIALIZED VIEW".into(),
             })
@@ -670,7 +675,11 @@ pub fn execute_plan(
                 let res = execute_write_plan(db, &mut txn, plan, params, last_stats);
                 match res {
                     Ok(result) => {
-                        txn.commit()?;
+                        let commit_stats = AtomicExecutionStats::default();
+                        txn.commit_with_stats(&commit_stats)?;
+                        last_stats.spine_compactions = last_stats
+                            .spine_compactions
+                            .saturating_add(commit_stats.snapshot().spine_compactions);
                         Ok(result)
                     }
                     Err(err) => {

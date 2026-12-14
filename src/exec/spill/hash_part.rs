@@ -15,9 +15,8 @@ use crate::exec::batch::ExecBatch;
 use crate::exec::spill::manager::SpillManager;
 use crate::exec::spill::memory::{MemoryReservation, exec_batch_memory_bytes};
 use crate::exec::spill::run_file::{
-    AggregateRun, BlockIndexEntry, RunFileReader, RunFileWriter, RunWriteOptions,
-    hash_bytes_seeded, spill_gather_row_bytes, spill_schema_bytes, spill_write_row_headroom,
-    splitmix64,
+    BlockIndexEntry, RunFileReader, RunFileWriter, RunWriteOptions, hash_bytes_seeded,
+    spill_gather_row_bytes, spill_schema_bytes, spill_write_row_headroom, splitmix64,
 };
 
 /// Deterministic seeded hash function mapping canonical key bytes to a partition in `0..P`.
@@ -555,13 +554,6 @@ impl RadixPartitionWriter {
     /// and return `P` optional partition readers (`None` for empty partitions).
     pub fn finish(self, stats: &AtomicExecutionStats) -> Result<Vec<Option<Arc<RunFileReader>>>> {
         self.finish_readers(stats, |writer| writer.finish(Some(stats)))
-    }
-
-    pub(crate) fn finish_aggregate(
-        self,
-        stats: &AtomicExecutionStats,
-    ) -> Result<Vec<Option<AggregateRun>>> {
-        self.finish_readers(stats, |writer| writer.finish_aggregate(stats))
     }
 
     fn finish_readers<R>(

@@ -31,6 +31,11 @@ impl PreparedTopKStep {
     pub fn out_delta(&self) -> &SpineSnapshot {
         &self.out_delta
     }
+
+    #[inline]
+    pub fn added_compactions(&self) -> u64 {
+        self.spine_update.added_compactions()
+    }
 }
 
 pub struct SpineTopKOp {
@@ -64,7 +69,9 @@ impl SpineTopKOp {
                 bloom_extractor: BloomKeyExtractor::FullKey,
             }
         };
-        let mut spine = factory.create_spine(Arc::clone(&schema), key_spec);
+        let mut spine = factory
+            .create_spine(Arc::clone(&schema), key_spec)
+            .expect("TopK SpineKeySpec is always valid");
         // TopK only scans sorted order from offset 0 (never point-looked-up), so skip Bloom RAM.
         spine.set_enable_bloom(false);
         Self {

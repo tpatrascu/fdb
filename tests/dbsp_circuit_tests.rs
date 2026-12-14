@@ -1696,3 +1696,78 @@ fn f006_memory_admission_wide_expander_linear_fallback_view_cdc_ring_and_async_b
     assert_view_matches_sql(&mut s, "mv_async", gb_sql);
     assert_eq!(db.memory_manager().olap_used_bytes(), 0);
 }
+
+#[test]
+fn f026_spine_compactions_reported_in_database_and_execution_stats() {
+    let dir = TestDir::new("f026_compactions");
+    let db = Arc::new(
+        Database::open(
+            dir.path(),
+            DbConfig {
+                sync_on_commit: false,
+                exec: ExecutionConfig {
+                    memory_limit_bytes: 16 * 1024 * 1024,
+                    spine_mem_budget_bytes: 8 * 1024,
+                    target_batch_size: 64,
+                    ..ExecutionConfig::default()
+                },
+                ..DbConfig::default()
+            },
+        )
+        .unwrap(),
+    );
+    let mut s = SqlSession::new(Arc::clone(&db));
+    s.execute_batch(
+        "CREATE TABLE metrics (k INT, v BIGINT);
+         CREATE MATERIALIZED VIEW mv_metrics REFRESH SYNC AS
+           SELECT k, SUM(v) AS total FROM metrics GROUP BY k;",
+    )
+    .unwrap();
+
+    // 1. Autocommit DMLs triggering L0->L1 / L2 compaction must report `spine_compactions > 0`
+    //    in both `ExecutionStats` and `DatabaseStats`.
+    let mut autocommit_compactions = 0u64;
+    for i in 0..8i32 {
+        s.execute(&format!(
+            "INSERT INTO metrics VALUES ({}, {})",
+            i % 4,
+            i64::from(i) * 10
+        ))
+        .unwrap();
+        autocommit_compactions += s.last_exec_stats().spine_compactions;
+    }
+    assert!(
+        autocommit_compactions > 0,
+        "expected autocommit DML ExecutionStats::spine_compactions > 0"
+    );
+    assert!(
+        db.stats().spine_compactions >= autocommit_compactions,
+        "expected DatabaseStats::spine_compactions ({}) >= {autocommit_compactions}",
+        db.stats().spine_compactions
+    );
+
+    // 2. Explicit BEGIN / INSERT / COMMIT must report `spine_compactions > 0` on COMMIT.
+    let mut explicit_commit_compactions = 0u64;
+    for round in 0..8i32 {
+        s.execute("BEGIN").unwrap();
+        s.execute(&format!(
+            "INSERT INTO metrics VALUES ({}, {})",
+            round % 4,
+            100 + i64::from(round)
+        ))
+        .unwrap();
+        s.execute("COMMIT").unwrap();
+        explicit_commit_compactions += s.last_exec_stats().spine_compactions;
+    }
+    assert!(
+        explicit_commit_compactions > 0,
+        "expected explicit COMMIT ExecutionStats::spine_compactions > 0"
+    );
+    assert!(db.stats().spine_compactions >= autocommit_compactions + explicit_commit_compactions);
+
+    assert_view_matches_sql(
+        &mut s,
+        "mv_metrics",
+        "SELECT k, SUM(v) AS total FROM metrics GROUP BY k",
+    );
+}

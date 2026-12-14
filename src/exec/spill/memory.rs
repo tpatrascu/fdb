@@ -549,6 +549,17 @@ impl OwnedEncodedKeys {
         }
     }
 
+    /// Extract the underlying [`EncodedKeys`] together with its exclusively owned reservation
+    /// (if unshared). Any still-shared reservation is dropped while cloning `EncodedKeys`.
+    pub(crate) fn into_parts(self) -> (EncodedKeys, Option<MemoryReservation>) {
+        let keys = match Arc::try_unwrap(self.keys) {
+            Ok(keys) => keys,
+            Err(shared) => (*shared).clone(),
+        };
+        let res = self._reservation.and_then(|arc| Arc::try_unwrap(arc).ok());
+        (keys, res)
+    }
+
     #[cfg(test)]
     #[inline]
     pub(crate) fn reserved_bytes(&self) -> usize {

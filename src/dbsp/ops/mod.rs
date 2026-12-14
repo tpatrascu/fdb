@@ -7,26 +7,31 @@ pub mod join;
 pub mod topk;
 pub mod window;
 
+use std::cmp::Ordering as CmpOrdering;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use arrow_array::{ArrayRef, Int64Array, RecordBatch, UInt32Array};
-use arrow_schema::SchemaRef;
+use arrow_array::{ArrayRef, Int64Array, RecordBatch, UInt32Array, UInt64Array};
+use arrow_schema::{DataType as ArrowDataType, Field, Schema, SchemaRef};
 use arrow_select::take::take_record_batch;
 
+use crate::cdc::codec::EncodedKeys;
 use crate::error::{Error, Result};
-use crate::exec::ExecutionConfig;
 use crate::exec::batch::{
     ExecBatch, arrow_type_to_fdb, compact_owned_byte_view_record_batch, zero_col_record_batch,
 };
 use crate::exec::spill::run_file::spill_gather_row_bytes;
 use crate::exec::spill::{
-    ColumnarSpine, MemoryManager, MemoryReservation, MergeCursor, MergeMode, MergeRunSource,
-    ReservationKind, SpillManager, SpineBacking, SpineKeySpec, SpineRun, SpineSnapshot,
-    logical_record_batch_bytes, record_batch_memory_bytes,
+    BloomKeyExtractor, ColumnarSpine, MemSpineRun, MemoryManager, MemoryReservation, MergeCursor,
+    MergeMode, MergeRunSource, OwnedEncodedKeys, ReservationKind, RunFileReader, RunFileWriter,
+    RunWriteOptions, SpillManager, SpineBacking, SpineKeySpec, SpineRun, SpineSnapshot,
+    exec_batch_memory_bytes, logical_record_batch_bytes, record_batch_memory_bytes,
+    reduce_sorted_runs,
 };
 use crate::exec::vec_expr::ColumnarValue;
+use crate::exec::{AtomicExecutionStats, ExecutionConfig};
+use crate::index::key::encode_row_key_columns;
 
 /// Factory creating [`ColumnarSpine`]s and bounded temporary [`DeltaConsolidator`]s with
 /// shared memory/spill management and global compaction telemetry.
@@ -39,7 +44,9 @@ pub struct SpineFactory {
     pub mem_budget_bytes: usize,
     pub target_batch_size: usize,
     pub global_compactions: Option<Arc<AtomicU64>>,
+    pub exec_stats: Option<Arc<AtomicExecutionStats>>,
     next_dir_spine_idx: Arc<AtomicU64>,
+    consolidator_staged_rows: Arc<AtomicU64>,
 }
 
 impl SpineFactory {
@@ -57,23 +64,45 @@ impl SpineFactory {
             mem_budget_bytes: mem_budget_bytes.max(1),
             target_batch_size: target_batch_size.max(1),
             global_compactions,
+            exec_stats: None,
             next_dir_spine_idx: Arc::new(AtomicU64::new(0)),
+            consolidator_staged_rows: Arc::new(AtomicU64::new(0)),
         }
     }
 
+    /// Attach a per-statement / per-commit [`AtomicExecutionStats`] accumulator so spines
+    /// created by this factory also credit `ExecutionStats::spine_compactions`.
+    pub fn with_exec_stats(mut self, stats: Arc<AtomicExecutionStats>) -> Self {
+        self.exec_stats = Some(stats);
+        self
+    }
+
+    /// Total intermediate rows staged into [`DeltaConsolidator`]s created by this factory.
+    #[inline]
+    pub fn consolidator_staged_rows(&self) -> u64 {
+        self.consolidator_staged_rows.load(Ordering::Relaxed)
+    }
+
+    /// Reset the consolidator intermediate row counter (for diagnostics and tests).
+    #[inline]
+    pub fn reset_consolidator_staged_rows(&self) {
+        self.consolidator_staged_rows.store(0, Ordering::Relaxed);
+    }
+
     /// Create a persistent/stateful [`ColumnarSpine`] owned by an operator.
-    pub fn create_spine(&self, schema: SchemaRef, key_spec: SpineKeySpec) -> ColumnarSpine {
+    pub fn create_spine(&self, schema: SchemaRef, key_spec: SpineKeySpec) -> Result<ColumnarSpine> {
         let backing = match &self.dir_root {
             Some(root) => {
                 let idx = self.next_dir_spine_idx.fetch_add(1, Ordering::Relaxed);
                 SpineBacking::Directory {
                     dir: root.join(format!("spine_{idx}")),
                     next_run_id: Arc::new(AtomicU64::new(1)),
+                    fd_pool: Arc::clone(self.spill.fd_pool()),
                 }
             }
             None => SpineBacking::ephemeral(Arc::clone(&self.spill)),
         };
-        ColumnarSpine::new(
+        let mut spine = ColumnarSpine::new(
             schema,
             key_spec,
             self.mem_budget_bytes,
@@ -81,7 +110,9 @@ impl SpineFactory {
             backing,
             self.target_batch_size,
             self.global_compactions.clone(),
-        )
+        )?;
+        spine.set_exec_stats(self.exec_stats.clone());
+        Ok(spine)
     }
 
     /// Create a temporary ephemeral [`DeltaConsolidator`] for intermediate or output deltas.
@@ -113,11 +144,278 @@ impl SpineFactory {
     }
 }
 
+/// Columnar batch paired with exact `i128` row weights for wide intermediate Z-set terms
+/// (such as join products exceeding `i64::MAX`) that may cancel before final `i64` emission.
+#[derive(Debug, Clone)]
+pub struct WideWeightedBatch {
+    pub batch: ExecBatch,
+    pub weights_i128: Vec<i128>,
+}
+
+impl WideWeightedBatch {
+    pub fn new(batch: RecordBatch, weights_i128: Vec<i128>) -> Result<Self> {
+        if batch.num_rows() != weights_i128.len() {
+            return Err(Error::InvalidSchema(format!(
+                "WideWeightedBatch row count {} != weights length {}",
+                batch.num_rows(),
+                weights_i128.len()
+            )));
+        }
+        Ok(Self {
+            batch: ExecBatch::new(batch),
+            weights_i128,
+        })
+    }
+}
+
+#[inline]
+fn split_i128(w: i128) -> (i64, u64) {
+    ((w >> 64) as i64, w as u64)
+}
+
+#[inline]
+fn join_i128(hi: i64, lo: u64) -> i128 {
+    ((hi as i128) << 64) | i128::from(lo)
+}
+
+enum WideRun {
+    InMemory {
+        batch: ExecBatch,
+        keys: Arc<EncodedKeys>,
+        res: Arc<MemoryReservation>,
+    },
+    OnDisk(Arc<RunFileReader>),
+}
+
+impl WideRun {
+    fn to_merge_source(&self) -> MergeRunSource {
+        match self {
+            WideRun::InMemory { batch, keys, res } => MergeRunSource::InMemoryShared {
+                batch: batch.clone(),
+                keys: Arc::clone(keys),
+                owner: Arc::clone(res),
+            },
+            WideRun::OnDisk(reader) => MergeRunSource::OnDisk(Arc::clone(reader)),
+        }
+    }
+}
+
+struct KeyedRowStream {
+    cursor: MergeCursor,
+    batch: Option<ExecBatch>,
+    keys: Option<OwnedEncodedKeys>,
+    row: usize,
+}
+
+impl KeyedRowStream {
+    fn new(cursor: MergeCursor, cancelled: &AtomicBool) -> Result<Self> {
+        let mut s = Self {
+            cursor,
+            batch: None,
+            keys: None,
+            row: 0,
+        };
+        s.refill(cancelled)?;
+        Ok(s)
+    }
+
+    fn refill(&mut self, cancelled: &AtomicBool) -> Result<()> {
+        self.batch = None;
+        self.keys = None;
+        self.row = 0;
+        while let Some((eb, keys)) = self.cursor.next_batch(cancelled)? {
+            if eb.num_rows() > 0 {
+                self.batch = Some(eb);
+                self.keys = Some(keys);
+                self.row = 0;
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn current_key(&self) -> Option<&[u8]> {
+        self.keys.as_ref().map(|k| k.key_at(self.row))
+    }
+
+    #[inline]
+    fn current_i64_weight(&self) -> i64 {
+        self.batch
+            .as_ref()
+            .and_then(|eb| eb.weights_slice())
+            .map_or(1, |ws| ws[self.row])
+    }
+
+    #[inline]
+    fn current_wide_weight(&self, payload_cols: usize) -> i128 {
+        let rb = &self.batch.as_ref().unwrap().batch;
+        let hi = rb
+            .column(payload_cols)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("__fdb_w_hi Int64Array")
+            .value(self.row);
+        let lo = rb
+            .column(payload_cols + 1)
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .expect("__fdb_w_lo UInt64Array")
+            .value(self.row);
+        join_i128(hi, lo)
+    }
+
+    /// Zero-copy 1-row slice of the payload columns (`0..payload_cols`) for the current row.
+    fn slice_current_payload(&self, payload_schema: &SchemaRef) -> Result<RecordBatch> {
+        let payload_cols = payload_schema.fields().len();
+        if payload_cols == 0 {
+            return zero_col_record_batch(Arc::clone(payload_schema), 1);
+        }
+        let rb = &self.batch.as_ref().unwrap().batch;
+        let cols: Vec<ArrayRef> = (0..payload_cols)
+            .map(|c| rb.column(c).slice(self.row, 1))
+            .collect();
+        Ok(RecordBatch::try_new(Arc::clone(payload_schema), cols)?)
+    }
+
+    fn advance(&mut self, cancelled: &AtomicBool) -> Result<()> {
+        let n = self.batch.as_ref().map_or(0, ExecBatch::num_rows);
+        self.row += 1;
+        if self.row >= n {
+            self.refill(cancelled)?;
+        }
+        Ok(())
+    }
+}
+
+/// Concatenate non-empty strictly-sorted `(ExecBatch, OwnedEncodedKeys)` chunks into a single
+/// [`MemSpineRun`] without re-encoding or re-sorting, spilling to a single sorted `.spine` run
+/// if memory headroom is insufficient for concatenation.
+fn package_sorted_consolidated_ram(
+    schema: &SchemaRef,
+    memory: &Arc<MemoryManager>,
+    spill: &Arc<SpillManager>,
+    target_batch_size: usize,
+    mut batches: Vec<ExecBatch>,
+    mut keys_vec: Vec<OwnedEncodedKeys>,
+) -> Result<SpineSnapshot> {
+    if batches.is_empty() {
+        return Ok(SpineSnapshot::empty(
+            Arc::clone(schema),
+            Arc::clone(memory),
+            target_batch_size,
+        ));
+    }
+    if batches.len() == 1 {
+        let eb = batches.pop().unwrap();
+        let owned_keys = keys_vec.pop().unwrap();
+        let (keys, key_res) = owned_keys.into_parts();
+        let mut run_res =
+            memory.reserve_with_kind("delta_consolidate_run", ReservationKind::Spine, None);
+        if let Some(mut kr) = key_res {
+            run_res.absorb(&mut kr);
+        }
+        let mem_run = MemSpineRun::from_sorted_consolidated(eb, keys, false, run_res)?;
+        return Ok(SpineSnapshot::from_runs(
+            Arc::clone(schema),
+            vec![SpineRun::InMemory(mem_run)],
+            Arc::clone(memory),
+            target_batch_size,
+        ));
+    }
+
+    let total_rows: usize = batches.iter().map(ExecBatch::num_rows).sum();
+    let total_key_bytes: usize = keys_vec.iter().map(|k| k.bytes.len()).sum();
+    let total_batch_bytes: usize = batches
+        .iter()
+        .map(exec_batch_memory_bytes)
+        .fold(0usize, usize::saturating_add);
+    let est_concat_bytes = total_batch_bytes
+        .saturating_add(total_key_bytes)
+        .saturating_add(total_rows.saturating_add(1).saturating_mul(4))
+        .saturating_add(128);
+
+    let mut run_res =
+        memory.reserve_with_kind("delta_consolidate_run", ReservationKind::Spine, None);
+    let can_concat_in_ram =
+        total_key_bytes <= u32::MAX as usize && run_res.try_grow(est_concat_bytes).is_ok();
+    if can_concat_in_ram {
+        let rbs: Vec<RecordBatch> = batches.iter().map(|b| b.batch.clone()).collect();
+        let mut ws = Vec::with_capacity(total_rows);
+        for b in &batches {
+            if let Some(s) = b.weights_slice() {
+                ws.extend_from_slice(s);
+            } else {
+                ws.resize(ws.len() + b.num_rows(), 1);
+            }
+        }
+        let rb = if schema.fields().is_empty() {
+            zero_col_record_batch(Arc::clone(schema), ws.len())?
+        } else {
+            let c = arrow_select::concat::concat_batches(schema, &rbs)?;
+            compact_owned_byte_view_record_batch(c)?
+        };
+        let combined_eb = ExecBatch::with_weights(rb, Int64Array::from(ws))?;
+        let mut combined_keys = EncodedKeys::with_capacity(total_rows, total_key_bytes);
+        for ks in &keys_vec {
+            for r in 0..ks.len() {
+                combined_keys.push_key(ks.key_at(r))?;
+            }
+        }
+        drop(rbs);
+        drop(batches);
+        drop(keys_vec);
+        let mem_run =
+            MemSpineRun::from_sorted_consolidated(combined_eb, combined_keys, false, run_res)?;
+        return Ok(SpineSnapshot::from_runs(
+            Arc::clone(schema),
+            vec![SpineRun::InMemory(mem_run)],
+            Arc::clone(memory),
+            target_batch_size,
+        ));
+    }
+
+    // Tight memory fallback: stream already-sorted, consolidated chunks directly into one disk run.
+    drop(run_res);
+    let writer_res =
+        memory.reserve_with_kind("delta_consolidate_spill", ReservationKind::Spine, None);
+    let opts = RunWriteOptions {
+        sorted: true,
+        has_weights: true,
+        enable_bloom: false,
+        sort_dirs: Vec::new(),
+        bloom_extractor: BloomKeyExtractor::FullKey,
+        expected_rows: 0,
+    };
+    let mut writer = RunFileWriter::create_spine(
+        spill,
+        spill.alloc_spine_id(),
+        1,
+        Arc::clone(schema),
+        opts,
+        writer_res,
+    )?;
+    for (eb, ks) in batches.into_iter().zip(keys_vec) {
+        writer.append_block(&eb, Some(ks.as_encoded_keys()), None)?;
+    }
+    let reader = writer.finish(None)?;
+    Ok(SpineSnapshot::from_runs(
+        Arc::clone(schema),
+        vec![SpineRun::OnDisk(reader)],
+        Arc::clone(memory),
+        target_batch_size,
+    ))
+}
+
 /// Bounded-memory, spill-capable full-row Z-set delta consolidator.
 ///
 /// Accumulates signed batches in `i128`, cancels opposing weights, discards zero-weight rows,
 /// validates final `i64` output weights, and produces a replayable [`SpineSnapshot`] (in-memory
 /// when small, spill-backed when oversized).
+///
+/// Weights exceeding `i64` (such as wide intermediate join products) are stored as single rows
+/// with `(w_hi: i64, w_lo: u64)` columns in spillable sorted runs rather than expanded into
+/// `|w| / i64::MAX` physical row copies, so cancelling wide pairs stage `O(1)` intermediate rows.
 pub struct DeltaConsolidator {
     spine: ColumnarSpine,
     schema: SchemaRef,
@@ -127,6 +425,11 @@ pub struct DeltaConsolidator {
     target_batch_size: usize,
     pushed_any: bool,
     total_abs_weight: u128,
+    wide_schema: Option<SchemaRef>,
+    wide_runs: Vec<WideRun>,
+    wide_mem_bytes: usize,
+    staged_rows_written: u64,
+    factory_staged_rows: Option<Arc<AtomicU64>>,
 }
 
 impl DeltaConsolidator {
@@ -140,7 +443,8 @@ impl DeltaConsolidator {
             backing,
             factory.target_batch_size,
             None,
-        );
+        )
+        .expect("FullRow SpineKeySpec is always valid");
         spine.set_enable_bloom(false);
         Self {
             spine,
@@ -151,7 +455,46 @@ impl DeltaConsolidator {
             target_batch_size: factory.target_batch_size,
             pushed_any: false,
             total_abs_weight: 0,
+            wide_schema: None,
+            wide_runs: Vec::new(),
+            wide_mem_bytes: 0,
+            staged_rows_written: 0,
+            factory_staged_rows: Some(Arc::clone(&factory.consolidator_staged_rows)),
         }
+    }
+
+    #[inline]
+    fn record_staged_rows(&mut self, rows: u64) {
+        if rows == 0 {
+            return;
+        }
+        self.staged_rows_written = self.staged_rows_written.saturating_add(rows);
+        if let Some(ref counter) = self.factory_staged_rows {
+            counter.fetch_add(rows, Ordering::Relaxed);
+        }
+    }
+
+    /// Total intermediate rows staged into this consolidator across both narrow and wide paths.
+    #[inline]
+    pub fn staged_rows_written(&self) -> u64 {
+        self.staged_rows_written
+    }
+
+    fn wide_schema(&mut self) -> SchemaRef {
+        if let Some(ref s) = self.wide_schema {
+            return Arc::clone(s);
+        }
+        let mut fields: Vec<Field> = self
+            .schema
+            .fields()
+            .iter()
+            .map(|f| f.as_ref().clone())
+            .collect();
+        fields.push(Field::new("__fdb_w_hi", ArrowDataType::Int64, false));
+        fields.push(Field::new("__fdb_w_lo", ArrowDataType::UInt64, false));
+        let ws = Arc::new(Schema::new(fields));
+        self.wide_schema = Some(Arc::clone(&ws));
+        ws
     }
 
     /// Push a weighted `ExecBatch` into the consolidator (spilling automatically if large).
@@ -160,6 +503,7 @@ impl DeltaConsolidator {
             return Ok(());
         }
         self.pushed_any = true;
+        self.record_staged_rows(batch.num_rows() as u64);
         if let Some(ws) = batch.weights_slice() {
             for &w in ws {
                 self.total_abs_weight = self
@@ -174,15 +518,27 @@ impl DeltaConsolidator {
         self.spine.insert_delta(batch)
     }
 
-    /// Push a single weighted `ExecBatch` whose rows already have validated `i128` weights
-    /// (splitting any `i128` outside `i64` into signed `i64` pieces so intermediate terms
-    /// cancel cleanly in `finish`).
+    /// Push a [`WideWeightedBatch`] whose rows carry exact `i128` weights.
+    pub fn push_wide_batch(&mut self, batch: WideWeightedBatch) -> Result<()> {
+        self.push_wide_weighted_batch(batch.batch.batch, &batch.weights_i128)
+    }
+
+    /// Push a single weighted `RecordBatch` whose rows carry exact `i128` weights.
+    ///
+    /// Takes the fast `i64` spine path whenever every non-zero weight fits in `i64`. When any
+    /// weight exceeds `i64`, consolidates the batch in `i128` and stages wide rows as 1 row each
+    /// with `(i64, u64)` weight columns so cancelling wide pairs execute in `O(1)` intermediate rows.
     pub fn push_wide_weighted_batch(&mut self, rb: RecordBatch, weights: &[i128]) -> Result<()> {
         let n = rb.num_rows();
         if n == 0 {
             return Ok(());
         }
-        debug_assert_eq!(n, weights.len());
+        if n != weights.len() {
+            return Err(Error::InvalidSchema(format!(
+                "push_wide_weighted_batch row count {n} != weights length {}",
+                weights.len()
+            )));
+        }
         let mut fast_all_fit = true;
         for &w in weights {
             if w != 0 && i64::try_from(w).is_err() {
@@ -195,62 +551,426 @@ impl DeltaConsolidator {
             let eb = ExecBatch::with_weights(rb, Int64Array::from(ws))?;
             return self.push_batch(&eb);
         }
-        let byte_cap = (self.memory.limit_bytes() / 16).clamp(16 * 1024, 256 * 1024);
-        let mut indices: Vec<u32> = Vec::with_capacity(n.min(self.target_batch_size));
-        let mut out_ws: Vec<i64> = Vec::with_capacity(n.min(self.target_batch_size));
-        let mut acc_bytes = 0usize;
-        for (row, &w) in weights.iter().enumerate() {
-            let row_bytes = spill_gather_row_bytes(&rb, row).saturating_add(8);
-            let mut rem = w;
-            while rem != 0 {
-                if !indices.is_empty()
-                    && (indices.len() >= self.target_batch_size
-                        || acc_bytes.saturating_add(row_bytes) > byte_cap)
-                {
-                    let mut work_res = self.memory.reserve_with_kind(
-                        "consolidator_wide_split",
-                        ReservationKind::Spine,
-                        None,
-                    );
-                    let _ = work_res.try_grow(acc_bytes.saturating_add(indices.len() * 12));
-                    let sub_rb = take_rows_compact(&self.schema, &rb, &indices)?;
-                    let eb = ExecBatch::with_weights(
-                        sub_rb,
-                        Int64Array::from(std::mem::take(&mut out_ws)),
-                    )?;
-                    self.push_batch(&eb)?;
-                    drop(eb);
-                    drop(work_res);
-                    indices.clear();
-                    acc_bytes = 0;
-                }
-                let piece = if rem > i128::from(i64::MAX) {
-                    i64::MAX
-                } else if rem < i128::from(i64::MIN) {
-                    i64::MIN
-                } else {
-                    rem as i64
-                };
-                rem -= i128::from(piece);
-                indices.push(row as u32);
-                out_ws.push(piece);
-                acc_bytes = acc_bytes.saturating_add(row_bytes);
+
+        self.pushed_any = true;
+        let row_keys = encode_row_key_columns(&rb)?;
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_unstable_by(|&a, &b| row_keys[a].cmp(&row_keys[b]));
+
+        let mut i64_indices: Vec<u32> = Vec::new();
+        let mut i64_ws: Vec<i64> = Vec::new();
+        let mut wide_indices: Vec<u32> = Vec::new();
+        let mut wide_hi: Vec<i64> = Vec::new();
+        let mut wide_lo: Vec<u64> = Vec::new();
+        let mut wide_keys: Vec<Vec<u8>> = Vec::new();
+
+        let mut pos = 0usize;
+        while pos < order.len() {
+            let rep = order[pos];
+            let rep_key = &row_keys[rep];
+            let mut sum = 0i128;
+            while pos < order.len() && row_keys[order[pos]] == *rep_key {
+                sum = sum
+                    .checked_add(weights[order[pos]])
+                    .ok_or_else(|| Error::SqlExec("Z-set delta weight overflow".into()))?;
+                pos += 1;
+            }
+            if sum == 0 {
+                continue;
+            }
+            self.total_abs_weight = self.total_abs_weight.saturating_add(sum.unsigned_abs());
+            if let Ok(w64) = i64::try_from(sum) {
+                i64_indices.push(rep as u32);
+                i64_ws.push(w64);
+            } else {
+                let (hi, lo) = split_i128(sum);
+                wide_indices.push(rep as u32);
+                wide_hi.push(hi);
+                wide_lo.push(lo);
+                wide_keys.push(rep_key.clone());
             }
         }
-        if !indices.is_empty() {
-            let mut work_res = self.memory.reserve_with_kind(
-                "consolidator_wide_split",
+
+        if !i64_indices.is_empty() {
+            let sub_rb = take_rows_compact(&self.schema, &rb, &i64_indices)?;
+            let eb = ExecBatch::with_weights(sub_rb, Int64Array::from(i64_ws))?;
+            self.push_batch(&eb)?;
+        }
+
+        if !wide_indices.is_empty() {
+            self.stage_sorted_wide_rows(&rb, &wide_indices, wide_hi, wide_lo, &wide_keys)?;
+        }
+        Ok(())
+    }
+
+    fn stage_sorted_wide_rows(
+        &mut self,
+        rb: &RecordBatch,
+        indices: &[u32],
+        w_hi: Vec<i64>,
+        w_lo: Vec<u64>,
+        sorted_keys: &[Vec<u8>],
+    ) -> Result<()> {
+        let wide_schema = self.wide_schema();
+        let payload_rb = take_rows_compact(&self.schema, rb, indices)?;
+        let mut cols: Vec<ArrayRef> = Vec::with_capacity(self.schema.fields().len() + 2);
+        cols.extend(payload_rb.columns().iter().cloned());
+        cols.push(Arc::new(Int64Array::from(w_hi)));
+        cols.push(Arc::new(UInt64Array::from(w_lo)));
+        let wide_rb = RecordBatch::try_new(Arc::clone(&wide_schema), cols)?;
+        let keys = EncodedKeys::from_row_keys(sorted_keys)?;
+        let wide_eb = ExecBatch::new(wide_rb);
+        self.record_staged_rows(wide_eb.num_rows() as u64);
+
+        let run_bytes = exec_batch_memory_bytes(&wide_eb).saturating_add(keys.memory_bytes());
+        if self.wide_mem_bytes.saturating_add(run_bytes) <= self.mem_budget_bytes
+            && !self.memory.should_spill()
+        {
+            let mut res = self.memory.reserve_with_kind(
+                "consolidator_wide_mem",
                 ReservationKind::Spine,
                 None,
             );
-            let _ = work_res.try_grow(acc_bytes.saturating_add(indices.len() * 12));
-            let sub_rb = take_rows_compact(&self.schema, &rb, &indices)?;
-            let eb = ExecBatch::with_weights(sub_rb, Int64Array::from(out_ws))?;
-            self.push_batch(&eb)?;
-            drop(eb);
-            drop(work_res);
+            if res.try_grow(run_bytes).is_ok() {
+                self.wide_mem_bytes = self.wide_mem_bytes.saturating_add(run_bytes);
+                self.wide_runs.push(WideRun::InMemory {
+                    batch: wide_eb,
+                    keys: Arc::new(keys),
+                    res: Arc::new(res),
+                });
+                return Ok(());
+            }
         }
+
+        let writer_res =
+            self.memory
+                .reserve_with_kind("consolidator_wide_spill", ReservationKind::Spine, None);
+        let opts = RunWriteOptions {
+            sorted: true,
+            has_weights: false,
+            enable_bloom: false,
+            sort_dirs: Vec::new(),
+            bloom_extractor: BloomKeyExtractor::FullKey,
+            expected_rows: 0,
+        };
+        let mut writer = RunFileWriter::create_spine(
+            &self.spill,
+            self.spill.alloc_spine_id(),
+            1,
+            wide_schema,
+            opts,
+            writer_res,
+        )?;
+        writer.append_block(&wide_eb, Some(&keys), None)?;
+        let reader = writer.finish(None)?;
+        self.wide_runs.push(WideRun::OnDisk(reader));
         Ok(())
+    }
+
+    fn finish_with_wide_runs(mut self) -> Result<SpineSnapshot> {
+        let cancelled = AtomicBool::new(false);
+        let wide_schema = self
+            .wide_schema
+            .take()
+            .expect("wide_runs non-empty implies wide_schema exists");
+        let payload_cols = self.schema.fields().len();
+
+        // Stream A: narrow `self.spine` (if non-empty), keeping split pieces unvalidated so
+        // cancellation against `wide_runs` happens in exact `i128`.
+        let mut stream_a = {
+            let snap = self.spine.snapshot();
+            if snap.is_physically_empty() {
+                drop(snap);
+                None
+            } else {
+                let has_disk = snap.runs().iter().any(|r| matches!(r, SpineRun::OnDisk(_)));
+                let sources = if has_disk || snap.run_count() > 8 || self.memory.should_spill() {
+                    drop(snap);
+                    match self.spine.compact_into_single_disk_run(true)? {
+                        Some(reader) => vec![MergeRunSource::OnDisk(reader)],
+                        None => Vec::new(),
+                    }
+                } else {
+                    let srcs: Vec<MergeRunSource> = snap
+                        .runs()
+                        .iter()
+                        .filter(|r| !r.is_empty())
+                        .map(SpineRun::to_merge_source)
+                        .collect();
+                    drop(snap);
+                    srcs
+                };
+                if sources.is_empty() {
+                    None
+                } else {
+                    let cursor = MergeCursor::new(
+                        Arc::clone(&self.schema),
+                        sources,
+                        MergeMode::SpineConsolidate {
+                            split_overflow_pieces: true,
+                        },
+                        self.target_batch_size,
+                        self.memory.reserve_with_kind(
+                            "delta_wide_merge_narrow",
+                            ReservationKind::Spine,
+                            None,
+                        ),
+                    )?;
+                    Some(KeyedRowStream::new(cursor, &cancelled)?)
+                }
+            }
+        };
+
+        // Stream B: wide `i128` runs in sorted `FullRow(payload)` key order.
+        let mut wide_mem_sources = Vec::new();
+        let mut wide_disk_runs = Vec::new();
+        for run in self.wide_runs.drain(..) {
+            match run {
+                WideRun::InMemory { .. } => wide_mem_sources.push(run.to_merge_source()),
+                WideRun::OnDisk(r) => wide_disk_runs.push(r),
+            }
+        }
+        if wide_disk_runs.len() > 16 {
+            let dummy_stats = AtomicExecutionStats::default();
+            wide_disk_runs = reduce_sorted_runs(
+                wide_disk_runs,
+                &wide_schema,
+                &[],
+                MergeMode::RawSort,
+                16,
+                self.target_batch_size,
+                0,
+                &self.memory,
+                &self.spill,
+                &dummy_stats,
+                &cancelled,
+            )?;
+        }
+        let mut wide_sources = wide_mem_sources;
+        wide_sources.extend(wide_disk_runs.into_iter().map(MergeRunSource::OnDisk));
+        let mut stream_b = {
+            let cursor = MergeCursor::new(
+                wide_schema,
+                wide_sources,
+                MergeMode::RawSort,
+                self.target_batch_size,
+                self.memory.reserve_with_kind(
+                    "delta_wide_merge_wide",
+                    ReservationKind::Spine,
+                    None,
+                ),
+            )?;
+            KeyedRowStream::new(cursor, &cancelled)?
+        };
+
+        // 2-way lockstep merge summing exact `i128` weights per key, cancelling zeros, and
+        // narrowing surviving weights to `i64` once at final emission.
+        let max_block = (self.memory.limit_bytes() / 16).clamp(32 * 1024, 256 * 1024);
+        let mut out_rbs: Vec<RecordBatch> = Vec::new();
+        let mut out_ws: Vec<i64> = Vec::new();
+        let mut out_keys = EncodedKeys::new();
+        let mut out_bytes = 0usize;
+
+        let mut ram_batches: Vec<ExecBatch> = Vec::new();
+        let mut ram_keys: Vec<OwnedEncodedKeys> = Vec::new();
+        let mut ram_bytes = 0usize;
+        let mut disk_writer: Option<RunFileWriter> = None;
+
+        let flush_chunk = |out_rbs: &mut Vec<RecordBatch>,
+                           out_ws: &mut Vec<i64>,
+                           out_keys: &mut EncodedKeys,
+                           out_bytes: &mut usize,
+                           ram_batches: &mut Vec<ExecBatch>,
+                           ram_keys: &mut Vec<OwnedEncodedKeys>,
+                           ram_bytes: &mut usize,
+                           disk_writer: &mut Option<RunFileWriter>,
+                           schema: &SchemaRef,
+                           memory: &Arc<MemoryManager>,
+                           spill: &Arc<SpillManager>,
+                           mem_budget_bytes: usize|
+         -> Result<()> {
+            if out_ws.is_empty() {
+                return Ok(());
+            }
+            let ws = std::mem::take(out_ws);
+            let ks = std::mem::take(out_keys);
+            let rbs = std::mem::take(out_rbs);
+            *out_bytes = 0;
+
+            let rb = if schema.fields().is_empty() {
+                zero_col_record_batch(Arc::clone(schema), ws.len())?
+            } else if rbs.len() == 1 {
+                compact_owned_byte_view_record_batch(rbs.into_iter().next().unwrap())?
+            } else {
+                let c = arrow_select::concat::concat_batches(schema, &rbs)?;
+                compact_owned_byte_view_record_batch(c)?
+            };
+            let eb = ExecBatch::with_weights(rb, Int64Array::from(ws))?;
+            let eb_bytes = exec_batch_memory_bytes(&eb);
+            let ks_bytes = ks.memory_bytes();
+
+            let must_spill = disk_writer.is_some()
+                || ram_bytes.saturating_add(eb_bytes).saturating_add(ks_bytes) > mem_budget_bytes
+                || memory.should_spill();
+
+            if !must_spill {
+                let mut eb_res =
+                    memory.reserve_with_kind("delta_wide_out_batch", ReservationKind::Spine, None);
+                let mut ks_res =
+                    memory.reserve_with_kind("delta_wide_out_keys", ReservationKind::Spine, None);
+                if eb_res.try_grow(eb_bytes).is_ok() && ks_res.try_grow(ks_bytes).is_ok() {
+                    *ram_bytes = ram_bytes.saturating_add(eb_bytes).saturating_add(ks_bytes);
+                    ram_batches.push(eb.attach_reservation(eb_res));
+                    ram_keys.push(OwnedEncodedKeys::with_reservation(ks, ks_res));
+                    return Ok(());
+                }
+            }
+
+            if disk_writer.is_none() {
+                let opts = RunWriteOptions {
+                    sorted: true,
+                    has_weights: true,
+                    enable_bloom: false,
+                    sort_dirs: Vec::new(),
+                    bloom_extractor: BloomKeyExtractor::FullKey,
+                    expected_rows: 0,
+                };
+                let mut w = RunFileWriter::create_spine(
+                    spill,
+                    spill.alloc_spine_id(),
+                    1,
+                    Arc::clone(schema),
+                    opts,
+                    memory.reserve_with_kind("delta_wide_out_spill", ReservationKind::Spine, None),
+                )?;
+                for (prev_eb, prev_ks) in ram_batches.drain(..).zip(ram_keys.drain(..)) {
+                    w.append_block(&prev_eb, Some(prev_ks.as_encoded_keys()), None)?;
+                }
+                *ram_bytes = 0;
+                *disk_writer = Some(w);
+            }
+            disk_writer
+                .as_mut()
+                .unwrap()
+                .append_block(&eb, Some(&ks), None)?;
+            Ok(())
+        };
+
+        loop {
+            let ka = stream_a.as_ref().and_then(KeyedRowStream::current_key);
+            let kb = stream_b.current_key();
+            let pick_a = match (ka, kb) {
+                (None, None) => break,
+                (Some(_), None) => true,
+                (None, Some(_)) => false,
+                (Some(a), Some(b)) => a.cmp(b) != CmpOrdering::Greater,
+            };
+
+            let (min_key, rep_slice) = if pick_a {
+                let sa = stream_a.as_ref().unwrap();
+                (
+                    sa.current_key().unwrap().to_vec(),
+                    sa.slice_current_payload(&self.schema)?,
+                )
+            } else {
+                (
+                    stream_b.current_key().unwrap().to_vec(),
+                    stream_b.slice_current_payload(&self.schema)?,
+                )
+            };
+
+            let mut sum = 0i128;
+            if let Some(ref mut sa) = stream_a {
+                while sa.current_key() == Some(min_key.as_slice()) {
+                    sum = sum
+                        .checked_add(i128::from(sa.current_i64_weight()))
+                        .ok_or_else(|| Error::SqlExec("Z-set delta weight overflow".into()))?;
+                    sa.advance(&cancelled)?;
+                }
+            }
+            while stream_b.current_key() == Some(min_key.as_slice()) {
+                sum = sum
+                    .checked_add(stream_b.current_wide_weight(payload_cols))
+                    .ok_or_else(|| Error::SqlExec("Z-set delta weight overflow".into()))?;
+                stream_b.advance(&cancelled)?;
+            }
+
+            if sum == 0 {
+                continue;
+            }
+            let final_w = i64::try_from(sum)
+                .map_err(|_| Error::SqlExec(format!("Z-set delta weight overflow: {sum}")))?;
+
+            let row_bytes = spill_gather_row_bytes(&rep_slice, 0)
+                .saturating_add(min_key.len())
+                .saturating_add(16);
+            if !self.schema.fields().is_empty() {
+                out_rbs.push(compact_owned_byte_view_record_batch(rep_slice)?);
+            }
+            out_ws.push(final_w);
+            out_keys.push_key(&min_key)?;
+            out_bytes = out_bytes.saturating_add(row_bytes);
+
+            if out_ws.len() >= self.target_batch_size || out_bytes >= max_block {
+                flush_chunk(
+                    &mut out_rbs,
+                    &mut out_ws,
+                    &mut out_keys,
+                    &mut out_bytes,
+                    &mut ram_batches,
+                    &mut ram_keys,
+                    &mut ram_bytes,
+                    &mut disk_writer,
+                    &self.schema,
+                    &self.memory,
+                    &self.spill,
+                    self.mem_budget_bytes,
+                )?;
+            }
+        }
+
+        flush_chunk(
+            &mut out_rbs,
+            &mut out_ws,
+            &mut out_keys,
+            &mut out_bytes,
+            &mut ram_batches,
+            &mut ram_keys,
+            &mut ram_bytes,
+            &mut disk_writer,
+            &self.schema,
+            &self.memory,
+            &self.spill,
+            self.mem_budget_bytes,
+        )?;
+        drop(stream_a);
+        drop(stream_b);
+
+        if let Some(writer) = disk_writer {
+            let reader = writer.finish(None)?;
+            if reader.row_count() == 0 {
+                return Ok(SpineSnapshot::empty(
+                    self.schema,
+                    self.memory,
+                    self.target_batch_size,
+                ));
+            }
+            return Ok(SpineSnapshot::from_runs(
+                self.schema,
+                vec![SpineRun::OnDisk(reader)],
+                self.memory,
+                self.target_batch_size,
+            ));
+        }
+
+        package_sorted_consolidated_ram(
+            &self.schema,
+            &self.memory,
+            &self.spill,
+            self.target_batch_size,
+            ram_batches,
+            ram_keys,
+        )
     }
 
     /// Finalize consolidation: eliminate zero-weight rows, validate final `i64` weights, and
@@ -262,6 +982,9 @@ impl DeltaConsolidator {
                 self.memory,
                 self.target_batch_size,
             ));
+        }
+        if !self.wide_runs.is_empty() {
+            return self.finish_with_wide_runs();
         }
         let snap = self.spine.snapshot();
         if snap.is_physically_empty() {
@@ -276,13 +999,21 @@ impl DeltaConsolidator {
         if snap.run_count() == 1 && self.total_abs_weight <= i64::MAX as u128 {
             return Ok(snap);
         }
-        if snap.run_count() == 1
-            && let SpineRun::InMemory(mem) = &snap.runs()[0]
-        {
-            let keys = mem.keys();
-            let all_distinct = (1..keys.len()).all(|i| keys.key_at(i - 1) != keys.key_at(i));
-            if all_distinct {
-                return Ok(snap);
+        if snap.run_count() == 1 {
+            match &snap.runs()[0] {
+                SpineRun::InMemory(mem) => {
+                    let keys = mem.keys();
+                    let all_distinct =
+                        (1..keys.len()).all(|i| keys.key_at(i - 1) != keys.key_at(i));
+                    if all_distinct {
+                        return Ok(snap);
+                    }
+                }
+                SpineRun::OnDisk(reader) => {
+                    if !reader.has_split_pieces() {
+                        return Ok(snap);
+                    }
+                }
             }
         }
 
@@ -334,6 +1065,7 @@ impl DeltaConsolidator {
         )?;
 
         let mut ram_batches: Vec<ExecBatch> = Vec::new();
+        let mut ram_keys: Vec<OwnedEncodedKeys> = Vec::new();
         let mut ram_bytes = 0usize;
         let max_block = (self.memory.limit_bytes() / 16).clamp(32 * 1024, 256 * 1024);
         cursor.set_output_limit(max_block);
@@ -342,8 +1074,7 @@ impl DeltaConsolidator {
             if eb.is_empty() {
                 continue;
             }
-            let added = crate::exec::spill::exec_batch_memory_bytes(&eb)
-                .saturating_add(keys.memory_bytes());
+            let added = exec_batch_memory_bytes(&eb).saturating_add(keys.memory_bytes());
             if ram_bytes.saturating_add(added) > self.mem_budget_bytes || self.memory.should_spill()
             {
                 fell_back_to_disk = true;
@@ -351,10 +1082,12 @@ impl DeltaConsolidator {
             }
             ram_bytes = ram_bytes.saturating_add(added);
             ram_batches.push(eb);
+            ram_keys.push(keys);
         }
         drop(cursor);
         if fell_back_to_disk {
             drop(ram_batches);
+            drop(ram_keys);
             drop(snap);
             return match self.spine.compact_into_single_disk_run(false)? {
                 Some(reader) => Ok(SpineSnapshot::from_runs(
@@ -373,44 +1106,16 @@ impl DeltaConsolidator {
         drop(snap);
         drop(self.spine);
 
-        if ram_batches.is_empty() {
-            return Ok(SpineSnapshot::empty(
-                self.schema,
-                self.memory,
-                self.target_batch_size,
-            ));
-        }
-
-        // Pack `ram_batches` into one `MemSpineRun` via a fresh temporary spine (already sorted
-        // and consolidated, so 1 single run).
-        let combined = if ram_batches.len() == 1 {
-            ram_batches.pop().unwrap()
-        } else {
-            let rbs: Vec<RecordBatch> = ram_batches.iter().map(|b| b.batch.clone()).collect();
-            let mut ws = Vec::new();
-            for b in &ram_batches {
-                ws.extend_from_slice(b.weights_slice().unwrap());
-            }
-            let rb = if self.schema.fields().is_empty() {
-                zero_col_record_batch(Arc::clone(&self.schema), ws.len())?
-            } else {
-                let c = arrow_select::concat::concat_batches(&self.schema, &rbs)?;
-                compact_owned_byte_view_record_batch(c)?
-            };
-            ExecBatch::with_weights(rb, Int64Array::from(ws))?
-        };
-        let mut final_spine = ColumnarSpine::new(
-            Arc::clone(&self.schema),
-            SpineKeySpec::FullRow,
-            self.mem_budget_bytes,
-            Arc::clone(&self.memory),
-            SpineBacking::ephemeral(Arc::clone(&self.spill)),
+        // Package already-sorted, consolidated `(ram_batches, ram_keys)` directly into a
+        // `MemSpineRun` without creating a throwaway `ColumnarSpine` or re-sorting.
+        package_sorted_consolidated_ram(
+            &self.schema,
+            &self.memory,
+            &self.spill,
             self.target_batch_size,
-            None,
-        );
-        final_spine.set_enable_bloom(false);
-        final_spine.insert_delta(&combined)?;
-        Ok(final_spine.snapshot())
+            ram_batches,
+            ram_keys,
+        )
     }
 }
 

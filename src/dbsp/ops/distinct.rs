@@ -28,6 +28,11 @@ impl PreparedDistinctStep {
     pub fn out_delta(&self) -> &SpineSnapshot {
         &self.out_delta
     }
+
+    #[inline]
+    pub fn added_compactions(&self) -> u64 {
+        self.spine_update.added_compactions()
+    }
 }
 
 pub struct SpineDistinctOp {
@@ -37,7 +42,9 @@ pub struct SpineDistinctOp {
 
 impl SpineDistinctOp {
     pub fn new(schema: SchemaRef, factory: &SpineFactory) -> Self {
-        let spine = factory.create_spine(Arc::clone(&schema), SpineKeySpec::FullRow);
+        let spine = factory
+            .create_spine(Arc::clone(&schema), SpineKeySpec::FullRow)
+            .expect("FullRow SpineKeySpec is always valid");
         Self { schema, spine }
     }
 
@@ -55,6 +62,7 @@ impl SpineDistinctOp {
             });
         }
         let old_snap = self.spine.snapshot();
+        let mut old_probe = old_snap.weight_probe();
         let mut consolidator = factory.create_temp_consolidator(Arc::clone(&self.schema));
         let cancelled = AtomicBool::new(false);
         let mut iter = delta.scan_all(&cancelled)?;
@@ -73,7 +81,7 @@ impl SpineDistinctOp {
                 if dw == 0 {
                     continue;
                 }
-                let old_w = old_snap.get_exact_weight(keys.key_at(row))?;
+                let old_w = old_probe.get_weight(keys.key_at(row))?;
                 let new_w = old_w
                     .checked_add(dw)
                     .ok_or_else(|| Error::SqlExec("DISTINCT weight overflow".into()))?;
@@ -99,6 +107,8 @@ impl SpineDistinctOp {
             }
         }
 
+        drop(old_probe);
+        drop(iter);
         let spine_update = self.spine.prepare_delta_snapshot(delta, false)?;
         let out_delta = consolidator.finish()?;
         Ok(PreparedDistinctStep {

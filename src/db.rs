@@ -33,10 +33,11 @@ use crate::dbsp::view::{
 };
 use crate::error::{Error, Result};
 use crate::exec::batch::ExecBatch;
-use crate::exec::spill::SpineSnapshot;
+use crate::exec::spill::{RunFdPool, SpineSnapshot};
 use crate::exec::{
-    ArrowPaxBatch, ExecutionConfig, MemoryManager, OwnedPaxCursor, PaxCursorTable, PaxRangeCursor,
-    SpillManager, scan_arrow_batches_streaming_with_sweeper, scan_arrow_batches_with_sweeper,
+    ArrowPaxBatch, AtomicExecutionStats, ExecutionConfig, MemoryManager, OwnedPaxCursor,
+    PaxCursorTable, PaxRangeCursor, SpillManager, scan_arrow_batches_streaming_with_sweeper,
+    scan_arrow_batches_with_sweeper,
 };
 use crate::index::key::{
     decode_entry_row_id, encode_index_entry, encode_key_prefix, encode_row_index_entry,
@@ -567,6 +568,10 @@ impl Database {
 
     pub fn spill_manager(&self) -> &Arc<SpillManager> {
         &self.spill_mgr
+    }
+
+    pub fn run_fd_pool(&self) -> &Arc<RunFdPool> {
+        self.spill_mgr.fd_pool()
     }
 
     pub fn last_recovery(&self) -> Option<&RecoveryResult> {
@@ -1582,6 +1587,7 @@ impl Database {
             graph,
             refresh_mode,
             false,
+            None,
         )
     }
 
@@ -1738,6 +1744,7 @@ impl Database {
         graph: PlanGraph,
         refresh_mode: ViewRefreshMode,
         if_not_exists: bool,
+        stats: Option<&AtomicExecutionStats>,
     ) -> Result<Arc<MaterializedView>> {
         let _checkpoint = self.checkpoint_gate.read().unwrap();
         let _commit_lock = self.commit_ddl_gate.write().unwrap();
@@ -1858,6 +1865,9 @@ impl Database {
             }
         }
         view.finish_seeding(seed_ts);
+        if let Some(st) = stats {
+            st.add_spine_compactions(view.spine_stats().compactions);
+        }
 
         // Arm logical-delta recording BEFORE making the view visible or pinning CDC watermarks.
         self.arm_delta_recording();
@@ -3796,6 +3806,14 @@ impl TxnState {
     }
 
     fn commit(&mut self, db: &Database) -> Result<u64> {
+        self.commit_with_stats(db, None)
+    }
+
+    fn commit_with_stats(
+        &mut self,
+        db: &Database,
+        stats: Option<&AtomicExecutionStats>,
+    ) -> Result<u64> {
         self.ensure_active()?;
         let _checkpoint = db.checkpoint_gate.read().unwrap();
         let _ddl_gate = db.commit_ddl_gate.read().unwrap();
@@ -3864,7 +3882,7 @@ impl TxnState {
         } else if serialize_sync {
             let _fallback = db.view_fallback_lock.lock().unwrap();
             db.views
-                .commit_deltas_with_publish(&view_deltas, |apply_views| {
+                .commit_deltas_with_publish(&view_deltas, stats, |apply_views| {
                     db.execute_commit_stages(
                         txn_id,
                         true,
@@ -3894,7 +3912,7 @@ impl TxnState {
             // Serialize exact view validation and topological preparation before appending TxnCommit.
             let _fallback = db.view_fallback_lock.lock().unwrap();
             db.views
-                .commit_deltas_with_publish(&view_deltas, |apply_views| {
+                .commit_deltas_with_publish(&view_deltas, stats, |apply_views| {
                     db.execute_commit_stages(
                         txn_id,
                         false,
@@ -4116,6 +4134,12 @@ impl<'db> Transaction<'db> {
     /// to all registered DBSP materialized views in commit timestamp order.
     pub fn commit(mut self) -> Result<u64> {
         self.inner.commit(self.db)
+    }
+
+    /// Commit the transaction and credit any synchronous DBSP spine compactions applied during
+    /// Stage 3 into `stats`.
+    pub fn commit_with_stats(mut self, stats: &AtomicExecutionStats) -> Result<u64> {
+        self.inner.commit_with_stats(self.db, Some(stats))
     }
 
     /// Abort the transaction, immediately undoing all in-page writes and logging `TxnAbort`.
@@ -4462,6 +4486,12 @@ impl OwnedTransaction {
 
     pub fn commit(mut self) -> Result<u64> {
         self.inner.commit(&self.db)
+    }
+
+    /// Commit the transaction and credit any synchronous DBSP spine compactions applied during
+    /// Stage 3 into `stats`.
+    pub fn commit_with_stats(mut self, stats: &AtomicExecutionStats) -> Result<u64> {
+        self.inner.commit_with_stats(&self.db, Some(stats))
     }
 
     pub fn abort(mut self) -> Result<()> {

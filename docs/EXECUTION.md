@@ -765,7 +765,7 @@ Every query updates a thread-safe `AtomicExecutionStats` ([exec/mod.rs](../src/e
 | `peak_memory_bytes` | `u64` | Peak tracked execution memory reserved by this specific query via its `QueryMemoryAccount` |
 | `bytes_spilled` | `u64` | Total bytes written to temporary `.run` spill files (headers, schema descriptors, blocks, indexes, Bloom filters, footers) |
 | `spill_files_created` | `u64` | Total ephemeral `.run` files created for this query |
-| `spine_compactions` | `u64` | Spine compactions performed (currently always `0` for SQL queries; reserved for durable DBSP spine accounting) |
+| `spine_compactions` | `u64` | Spine compactions performed by synchronous DBSP materialized views during `CREATE MATERIALIZED VIEW`, `COMMIT`, and autocommit DML |
 
 `AtomicExecutionStats::snapshot()` reads each atomic counter with `Ordering::Relaxed`; for exact totals, read after the query completes or the stream reaches `None`.
 
