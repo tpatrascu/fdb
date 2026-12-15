@@ -12,7 +12,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use arrow_array::{Array, ArrayRef, BooleanArray, Int64Array, RecordBatch, new_null_array};
+use arrow_buffer::BooleanBuffer;
 use arrow_schema::{DataType as ArrowDataType, Field, Schema, SchemaRef};
+use arrow_select::filter::{filter, filter_record_batch};
 
 use crate::dbsp::ops::agg::{PreparedGroupByStep, SpineGroupByOp};
 use crate::dbsp::ops::distinct::{PreparedDistinctStep, SpineDistinctOp};
@@ -22,19 +24,21 @@ use crate::dbsp::ops::join::{
 };
 use crate::dbsp::ops::topk::{PreparedTopKStep, SpineTopKOp};
 use crate::dbsp::ops::window::{PreparedWindowStep, SpineWindowOp};
-use crate::dbsp::ops::{SpineFactory, align_batch_schema, take_rows_compact, with_uniform_weight};
+use crate::dbsp::ops::{SpineFactory, align_batch_schema, with_uniform_weight};
 use crate::error::{Error, Result};
 use crate::exec::batch::{
-    ExecBatch, compact_owned_byte_view_record_batch, rows_to_record_batch, value_to_array,
-    zero_col_record_batch,
+    BatchRowSizer, ExecBatch, compact_owned_byte_view_record_batch,
+    compact_sparse_byte_view_record_batch, rows_to_record_batch, uncovered_batch_bytes,
+    value_to_array, zero_col_record_batch,
 };
 use crate::exec::pipeline::agg::VecAggSpec;
 use crate::exec::pipeline::sort::SortKeySpec;
 use crate::exec::pipeline::window::VecWindowFunc;
 use crate::exec::spill::run_file::spill_gather_row_bytes;
 use crate::exec::spill::{
-    ColumnarSpine, MemoryManager, PreparedSpineUpdate, ReservationKind, RetiredSpineResources,
-    SpineKeySpec, SpineSnapshot, SpineStats, exec_batch_memory_bytes, logical_exec_batch_bytes,
+    ColumnarSpine, MemoryManager, MemoryReservation, OpContext, PreparedSpineUpdate,
+    RetiredSpineResources, SpillManager, SpineKeySpec, SpineSnapshot, SpineStats,
+    exec_batch_memory_bytes, logical_exec_batch_bytes, logical_record_batch_bytes,
     record_batch_memory_bytes,
 };
 use crate::exec::vec_expr::{ColumnarValue, VecExpr};
@@ -72,6 +76,7 @@ pub struct ViewSpineStats {
     pub mem_runs: usize,
     pub disk_runs: usize,
     pub compactions: u64,
+    pub(crate) total_reserved_bytes: usize,
 }
 
 impl ViewSpineStats {
@@ -82,6 +87,9 @@ impl ViewSpineStats {
         self.mem_runs = self.mem_runs.saturating_add(s.mem_runs);
         self.disk_runs = self.disk_runs.saturating_add(s.disk_runs);
         self.compactions = self.compactions.saturating_add(s.compactions);
+        self.total_reserved_bytes = self
+            .total_reserved_bytes
+            .saturating_add(s.total_reserved_bytes);
     }
 }
 
@@ -363,13 +371,42 @@ enum LinearOpSpec {
 
 /// Lock-free stateless evaluator for pure linear, non-cascading circuits (`OptimisticLinear`).
 ///
-/// Evaluates a transaction's base-table `ExecBatch` deltas into a single output `ExecBatch`
-/// outside `circuit_lock` so concurrent group-commit transactions can run in parallel.
-#[derive(Debug, Clone)]
+/// Evaluates a transaction's base-table `ExecBatch` deltas outside `circuit_lock` so concurrent
+/// group-commit transactions can run in parallel. Each delta is processed in bounded chunks
+/// through the shared [`eval_stateless_batch`]; once the live intermediate bytes exceed the
+/// optimistic budget the caller falls back to exact, spill-capable evaluation (`F-007`).
+#[derive(Clone)]
 pub struct LinearCircuitEval {
     ops: Vec<LinearOpSpec>,
     root: StreamId,
     output_schema: SchemaRef,
+    spill: Arc<SpillManager>,
+    target_batch_size: usize,
+    target_batch_bytes: usize,
+    /// Live intermediate bytes the optimistic path may hold (the output spine's RAM budget).
+    optimistic_budget_bytes: usize,
+}
+
+impl std::fmt::Debug for LinearCircuitEval {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LinearCircuitEval")
+            .field("ops", &self.ops)
+            .field("root", &self.root)
+            .field("output_schema", &self.output_schema)
+            .field("optimistic_budget_bytes", &self.optimistic_budget_bytes)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Result of [`LinearCircuitEval::eval_table_deltas`].
+#[derive(Debug)]
+pub enum LinearEvalOutcome {
+    /// The deltas produce no output rows.
+    Empty,
+    /// The whole output delta, charged.
+    Output(ExecBatch),
+    /// The step exceeds the optimistic budget or the memory limit: evaluate it exactly.
+    NeedsExactFallback,
 }
 
 impl LinearCircuitEval {
@@ -377,202 +414,132 @@ impl LinearCircuitEval {
         &self,
         table_deltas: &HashMap<TableId, ExecBatch>,
         memory: &Arc<MemoryManager>,
-    ) -> Result<Option<ExecBatch>> {
+    ) -> Result<LinearEvalOutcome> {
+        match self.eval_streams(table_deltas, memory) {
+            Ok(outcome) => Ok(outcome),
+            Err(Error::MemoryLimitExceeded { .. }) => Ok(LinearEvalOutcome::NeedsExactFallback),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn eval_streams(
+        &self,
+        table_deltas: &HashMap<TableId, ExecBatch>,
+        memory: &Arc<MemoryManager>,
+    ) -> Result<LinearEvalOutcome> {
+        let cancelled = AtomicBool::new(false);
+        let op_ctx = OpContext::from_engine(
+            memory,
+            &self.spill,
+            None,
+            &cancelled,
+            self.target_batch_size,
+            self.target_batch_bytes,
+            0,
+        );
         let mut remaining_refs = vec![0u32; self.ops.len()];
         for op in &self.ops {
-            let ins: &[StreamId] = match op {
-                LinearOpSpec::Filter { input, .. }
-                | LinearOpSpec::Project { input, .. }
-                | LinearOpSpec::Negate { input } => std::slice::from_ref(input),
-                LinearOpSpec::UnionAll { inputs, .. } => inputs.as_slice(),
-                LinearOpSpec::Scan { .. } | LinearOpSpec::Empty | LinearOpSpec::Values => &[],
-            };
-            for &s in ins {
+            for &s in linear_op_inputs(op) {
                 remaining_refs[s.0] += 1;
             }
         }
 
-        let mut streams: Vec<Option<ExecBatch>> = vec![None; self.ops.len()];
+        // Each stream is a list of bounded chunks. Chunks shared by several consumers are
+        // cheap handle clones; a stream's chunks drop once its last consumer has run.
+        let mut streams: Vec<Vec<ExecBatch>> = vec![Vec::new(); self.ops.len()];
+        let mut stream_bytes = vec![0usize; self.ops.len()];
+        let mut live_bytes = 0usize;
         for (idx, op) in self.ops.iter().enumerate() {
-            let out = match op {
+            let mut out: Vec<ExecBatch> = Vec::new();
+            let mut out_bytes = 0usize;
+            let mut push = |eb: ExecBatch| -> Result<()> {
+                if eb.is_empty() {
+                    return Ok(());
+                }
+                out_bytes = out_bytes.saturating_add(exec_batch_memory_bytes(&eb));
+                if live_bytes.saturating_add(out_bytes) > self.optimistic_budget_bytes {
+                    return Err(Error::MemoryLimitExceeded {
+                        requested: live_bytes.saturating_add(out_bytes),
+                        limit: self.optimistic_budget_bytes,
+                    });
+                }
+                out.push(eb);
+                Ok(())
+            };
+            let step = match op {
                 LinearOpSpec::Scan {
                     table_id,
                     cols,
                     output_schema,
                     pushed_filter,
-                } => match table_deltas.get(table_id) {
-                    Some(td) if !td.is_empty() => {
-                        let mut work_res = memory.reserve_with_kind(
-                            "linear_eval_scan",
-                            ReservationKind::Spine,
-                            None,
-                        );
-                        if pushed_filter.is_some() {
-                            work_res.try_grow(logical_exec_batch_bytes(td).max(64))?;
-                        }
-                        match eval_scan_batch(td, cols, output_schema, pushed_filter.as_ref())? {
-                            Some(eb) if !eb.is_empty() => {
-                                if !eb.is_charged_or_pinned() && pushed_filter.is_some() {
-                                    work_res.resize(exec_batch_memory_bytes(&eb))?;
-                                    Some(eb.attach_reservation(work_res))
-                                } else {
-                                    Some(eb)
-                                }
+                } => {
+                    if let Some(td) = table_deltas.get(table_id).filter(|td| !td.is_empty()) {
+                        for_each_bounded_slice(td, &op_ctx, |chunk| {
+                            let scanned = eval_scan_batch(&chunk, cols, output_schema)?;
+                            drop(chunk);
+                            match pushed_filter {
+                                Some(pred) => eval_stateless_batch(
+                                    StatelessStep::Filter(pred),
+                                    scanned,
+                                    &op_ctx,
+                                    &mut push,
+                                ),
+                                None => push(scanned),
                             }
-                            _ => None,
-                        }
+                        })?;
                     }
-                    _ => None,
-                },
+                    None
+                }
                 LinearOpSpec::Empty | LinearOpSpec::Values => None,
-                LinearOpSpec::Filter { input, predicate } => match &streams[input.0] {
-                    Some(eb) if !eb.is_empty() => {
-                        let mut work_res = memory.reserve_with_kind(
-                            "linear_eval_filter",
-                            ReservationKind::Spine,
-                            None,
-                        );
-                        work_res.try_grow(logical_exec_batch_bytes(eb).max(64))?;
-                        match eval_filter_batch(eb, predicate)? {
-                            Some(filtered) if !filtered.is_empty() => {
-                                if !filtered.is_charged_or_pinned() {
-                                    work_res.resize(exec_batch_memory_bytes(&filtered))?;
-                                    Some(filtered.attach_reservation(work_res))
-                                } else {
-                                    Some(filtered)
-                                }
-                            }
-                            _ => None,
-                        }
-                    }
-                    _ => None,
-                },
+                LinearOpSpec::Filter { predicate, .. } => Some(StatelessStep::Filter(predicate)),
                 LinearOpSpec::Project {
-                    input,
                     exprs,
                     output_types,
                     output_schema,
-                } => match &streams[input.0] {
-                    Some(eb) if !eb.is_empty() => {
-                        let mut work_res = memory.reserve_with_kind(
-                            "linear_eval_project",
-                            ReservationKind::Spine,
-                            None,
-                        );
-                        work_res.try_grow(logical_exec_batch_bytes(eb).max(64))?;
-                        let proj = eval_project_batch(eb, exprs, output_types, output_schema)?;
-                        if !proj.is_charged_or_pinned() {
-                            work_res.resize(exec_batch_memory_bytes(&proj))?;
-                            Some(proj.attach_reservation(work_res))
-                        } else {
-                            Some(proj)
-                        }
-                    }
-                    _ => None,
-                },
-                LinearOpSpec::Negate { input } => match &streams[input.0] {
-                    Some(eb) if !eb.is_empty() => {
-                        let mut work_res = memory.reserve_with_kind(
-                            "linear_eval_negate",
-                            ReservationKind::Spine,
-                            None,
-                        );
-                        work_res
-                            .try_grow(eb.num_rows().saturating_mul(size_of::<i64>()).max(64))?;
-                        let neg = eval_negate_batch(eb)?;
-                        if !neg.is_charged_or_pinned() {
-                            work_res.resize(exec_batch_memory_bytes(&neg))?;
-                            Some(neg.attach_reservation(work_res))
-                        } else {
-                            Some(neg)
-                        }
-                    }
-                    _ => None,
-                },
-                LinearOpSpec::UnionAll {
-                    inputs,
+                    ..
+                } => Some(StatelessStep::Project {
+                    exprs,
+                    output_types,
                     output_schema,
-                } => {
-                    let mut non_empty: Vec<&ExecBatch> = Vec::new();
-                    let mut est_total_bytes = 0usize;
-                    let mut total_rows = 0usize;
-                    for &inp in inputs {
-                        if let Some(eb) = &streams[inp.0]
-                            && !eb.is_empty()
-                        {
-                            est_total_bytes =
-                                est_total_bytes.saturating_add(logical_exec_batch_bytes(eb));
-                            total_rows = total_rows.saturating_add(eb.num_rows());
-                            non_empty.push(eb);
-                        }
-                    }
-                    if non_empty.is_empty() {
-                        None
-                    } else if non_empty.len() == 1 {
-                        let eb = non_empty[0];
-                        let aligned = align_batch_schema(eb.batch.clone(), output_schema)?;
-                        let weights = match &eb.weights {
-                            Some(w) => w.clone(),
-                            None => Int64Array::from(vec![1i64; aligned.num_rows()]),
-                        };
-                        Some(ExecBatch::from_parts(
-                            aligned,
-                            Some(weights),
-                            eb.derived_ownership(),
-                        ))
-                    } else {
-                        let mut concat_res = memory.reserve_with_kind(
-                            "linear_eval_union",
-                            ReservationKind::Spine,
-                            None,
-                        );
-                        let est_with_weights = est_total_bytes
-                            .saturating_add(total_rows.saturating_mul(size_of::<i64>()))
-                            .max(64);
-                        concat_res.try_grow(est_with_weights)?;
-                        let mut aligned_rbs: Vec<RecordBatch> = Vec::with_capacity(non_empty.len());
-                        let mut weights: Vec<i64> = Vec::with_capacity(total_rows);
-                        for eb in non_empty {
-                            let rb = align_batch_schema(eb.batch.clone(), output_schema)?;
-                            let n = rb.num_rows();
-                            if let Some(ws) = eb.weights_slice() {
-                                weights.extend_from_slice(ws);
-                            } else {
-                                weights.resize(weights.len() + n, 1);
-                            }
-                            aligned_rbs.push(rb);
-                        }
-                        let rb = if output_schema.fields().is_empty() {
-                            zero_col_record_batch(Arc::clone(output_schema), weights.len())?
-                        } else {
-                            let c =
-                                arrow_select::concat::concat_batches(output_schema, &aligned_rbs)?;
-                            compact_owned_byte_view_record_batch(c)?
-                        };
-                        let combined = ExecBatch::with_weights(rb, Int64Array::from(weights))?;
-                        concat_res.resize(exec_batch_memory_bytes(&combined))?;
-                        Some(combined.attach_reservation(concat_res))
-                    }
+                }),
+                LinearOpSpec::Negate { .. } => Some(StatelessStep::Negate),
+                LinearOpSpec::UnionAll { output_schema, .. } => {
+                    Some(StatelessStep::Align(output_schema))
                 }
             };
+            if let Some(step) = step {
+                for &inp in linear_op_inputs(op) {
+                    for chunk in &streams[inp.0] {
+                        eval_stateless_batch(step, chunk.clone(), &op_ctx, &mut push)?;
+                    }
+                }
+            }
+            drop(push);
+            live_bytes = live_bytes.saturating_add(out_bytes);
             streams[idx] = out;
-            let consumed: &[StreamId] = match op {
-                LinearOpSpec::Filter { input, .. }
-                | LinearOpSpec::Project { input, .. }
-                | LinearOpSpec::Negate { input } => std::slice::from_ref(input),
-                LinearOpSpec::UnionAll { inputs, .. } => inputs.as_slice(),
-                LinearOpSpec::Scan { .. } | LinearOpSpec::Empty | LinearOpSpec::Values => &[],
-            };
-            for &c_sid in consumed {
+            stream_bytes[idx] = out_bytes;
+            for &c_sid in linear_op_inputs(op) {
                 if c_sid != self.root && remaining_refs[c_sid.0] > 0 {
                     remaining_refs[c_sid.0] -= 1;
                     if remaining_refs[c_sid.0] == 0 {
-                        streams[c_sid.0] = None;
+                        streams[c_sid.0] = Vec::new();
+                        live_bytes = live_bytes.saturating_sub(stream_bytes[c_sid.0]);
+                        stream_bytes[c_sid.0] = 0;
                     }
                 }
             }
         }
-        Ok(streams[self.root.0].take())
+        let mut root = std::mem::take(&mut streams[self.root.0]);
+        drop(streams);
+        match root.len() {
+            0 => Ok(LinearEvalOutcome::Empty),
+            1 => Ok(LinearEvalOutcome::Output(root.pop().unwrap())),
+            _ => Ok(LinearEvalOutcome::Output(concat_charged(
+                root,
+                &self.output_schema,
+                &op_ctx,
+            )?)),
+        }
     }
 
     #[inline]
@@ -581,16 +548,59 @@ impl LinearCircuitEval {
     }
 }
 
+fn linear_op_inputs(op: &LinearOpSpec) -> &[StreamId] {
+    match op {
+        LinearOpSpec::Filter { input, .. }
+        | LinearOpSpec::Project { input, .. }
+        | LinearOpSpec::Negate { input } => std::slice::from_ref(input),
+        LinearOpSpec::UnionAll { inputs, .. } => inputs.as_slice(),
+        LinearOpSpec::Scan { .. } | LinearOpSpec::Empty | LinearOpSpec::Values => &[],
+    }
+}
+
+/// Concatenate weighted chunks into one charged batch, admitting the copy before building it.
+fn concat_charged(
+    chunks: Vec<ExecBatch>,
+    output_schema: &SchemaRef,
+    op_ctx: &OpContext<'_>,
+) -> Result<ExecBatch> {
+    let total_rows: usize = chunks.iter().map(ExecBatch::num_rows).sum();
+    let est = chunks
+        .iter()
+        .map(logical_exec_batch_bytes)
+        .fold(0usize, usize::saturating_add)
+        .saturating_add(total_rows.saturating_mul(size_of::<i64>()))
+        .max(64);
+    let mut res = op_ctx.reserve_spine("linear_eval_union");
+    res.try_grow(est)?;
+    let mut weights: Vec<i64> = Vec::with_capacity(total_rows);
+    for eb in &chunks {
+        match eb.weights_slice() {
+            Some(ws) => weights.extend_from_slice(ws),
+            None => weights.resize(weights.len() + eb.num_rows(), 1),
+        }
+    }
+    let rb = if output_schema.fields().is_empty() {
+        zero_col_record_batch(Arc::clone(output_schema), total_rows)?
+    } else {
+        let rbs: Vec<RecordBatch> = chunks.iter().map(|eb| eb.batch.clone()).collect();
+        let c = arrow_select::concat::concat_batches(output_schema, &rbs)?;
+        compact_owned_byte_view_record_batch(c)?
+    };
+    drop(chunks);
+    let combined = ExecBatch::with_weights(rb, Int64Array::from(weights))?;
+    res.resize(exec_batch_memory_bytes(&combined))?;
+    Ok(combined.attach_reservation(res))
+}
+
+/// Project a base-table delta into the scan's output columns. Columns alias the delta; only
+/// defaults for columns added after the write are new.
 fn eval_scan_batch(
     table_delta: &ExecBatch,
     cols: &[ScanColSource],
     output_schema: &SchemaRef,
-    pushed_filter: Option<&VecExpr>,
-) -> Result<Option<ExecBatch>> {
+) -> Result<ExecBatch> {
     let n = table_delta.num_rows();
-    if n == 0 {
-        return Ok(None);
-    }
     let rb = if output_schema.fields().is_empty() {
         zero_col_record_batch(Arc::clone(output_schema), n)?
     } else {
@@ -615,54 +625,49 @@ fn eval_scan_batch(
         }
         RecordBatch::try_new(Arc::clone(output_schema), arrays)?
     };
-    let eb = ExecBatch::from_parts(
-        rb,
-        table_delta.weights.clone(),
-        table_delta.derived_ownership(),
-    );
-    match pushed_filter {
-        Some(pred) => eval_filter_batch(&eb, pred),
-        None => Ok(Some(eb)),
-    }
+    Ok(table_delta.clone().into_projected(rb))
 }
 
-fn eval_filter_batch(eb: &ExecBatch, predicate: &VecExpr) -> Result<Option<ExecBatch>> {
+/// One stateless Z-set step (`F-004`, `F-007`). Shared by optimistic linear evaluation,
+/// prepared steps, and empty-state initialization.
+#[derive(Clone, Copy)]
+enum StatelessStep<'a> {
+    Filter(&'a VecExpr),
+    Project {
+        exprs: &'a [VecExpr],
+        output_types: &'a [DataType],
+        output_schema: &'a SchemaRef,
+    },
+    Negate,
+    /// `UNION ALL` branch alignment to the union's output schema.
+    Align(&'a SchemaRef),
+}
+
+/// Rows kept by `predicate` as a null-free mask, or `None` when no row is kept.
+fn filter_mask(eb: &ExecBatch, predicate: &VecExpr) -> Result<Option<BooleanArray>> {
     let n = eb.num_rows();
-    if n == 0 {
-        return Ok(None);
-    }
-    let cv = predicate.eval(&eb.batch, &[])?;
-    let keep_indices: Vec<u32> = match cv {
-        ColumnarValue::Scalar(Value::Bool(true)) => return Ok(Some(eb.clone())),
+    let keep =
+        |f: &dyn Fn(usize) -> bool| BooleanArray::new(BooleanBuffer::collect_bool(n, f), None);
+    let mask = match predicate.eval(&eb.batch, &[])? {
+        ColumnarValue::Scalar(Value::Bool(true)) => keep(&|_| true),
         ColumnarValue::Scalar(Value::Bool(false) | Value::Null) => return Ok(None),
         ColumnarValue::Array(arr) => {
             let bools = arr
                 .as_any()
                 .downcast_ref::<BooleanArray>()
                 .ok_or_else(|| Error::SqlExec("filter predicate must evaluate to BOOL".into()))?;
-            let mut idx = Vec::new();
-            for i in 0..n {
-                if !bools.is_null(i) && bools.value(i) {
-                    idx.push(i as u32);
-                }
-            }
-            idx
+            keep(&|i| !bools.is_null(i) && bools.value(i))
         }
         ColumnarValue::Dynamic(vals) => {
-            let mut idx = Vec::new();
-            for (i, v) in vals.iter().enumerate() {
-                match v {
-                    Value::Bool(true) => idx.push(i as u32),
-                    Value::Bool(false) | Value::Null => {}
-                    other => {
-                        return Err(Error::SqlExec(format!(
-                            "filter predicate evaluated to {}, expected BOOL",
-                            other.type_name()
-                        )));
-                    }
+            for v in &vals {
+                if !matches!(v, Value::Bool(_) | Value::Null) {
+                    return Err(Error::SqlExec(format!(
+                        "filter predicate evaluated to {}, expected BOOL",
+                        v.type_name()
+                    )));
                 }
             }
-            idx
+            keep(&|i| matches!(vals[i], Value::Bool(true)))
         }
         ColumnarValue::Scalar(other) => {
             return Err(Error::SqlExec(format!(
@@ -671,65 +676,239 @@ fn eval_filter_batch(eb: &ExecBatch, predicate: &VecExpr) -> Result<Option<ExecB
             )));
         }
     };
-    if keep_indices.is_empty() {
-        return Ok(None);
-    }
-    if keep_indices.len() == n {
-        return Ok(Some(eb.clone()));
-    }
-    let schema = eb.schema();
-    let rb = take_rows_compact(&schema, &eb.batch, &keep_indices)?;
-    let ws = eb.weights_slice();
-    let out_ws: Vec<i64> = keep_indices
-        .iter()
-        .map(|&i| ws.map_or(1i64, |s| s[i as usize]))
-        .collect();
-    Ok(Some(ExecBatch::with_weights(rb, Int64Array::from(out_ws))?))
+    Ok((mask.true_count() > 0).then_some(mask))
 }
 
-fn eval_project_batch(
-    eb: &ExecBatch,
-    exprs: &[VecExpr],
-    output_types: &[DataType],
-    output_schema: &SchemaRef,
+/// Charge the bytes of `rb` + `weights` that `parent` does not already own, then build the
+/// derived batch. `res` holds an earlier admission estimate and is resized to the exact amount.
+fn admit_derived(
+    rb: RecordBatch,
+    weights: Option<Int64Array>,
+    parent: &ExecBatch,
+    mut res: MemoryReservation,
 ) -> Result<ExecBatch> {
-    let n = eb.num_rows();
-    if output_schema.fields().is_empty() {
-        let rb = zero_col_record_batch(Arc::clone(output_schema), n)?;
-        return Ok(ExecBatch::from_parts(
-            rb,
-            eb.weights.clone(),
-            eb.derived_ownership(),
-        ));
-    }
-    let mut cols: Vec<ArrayRef> = Vec::with_capacity(exprs.len());
-    for (expr, &dt) in exprs.iter().zip(output_types.iter()) {
-        let cv = expr.eval(&eb.batch, &[])?;
-        cols.push(cv.into_array(n, dt)?);
-    }
-    let rb = RecordBatch::try_new(Arc::clone(output_schema), cols)?;
-    Ok(ExecBatch::from_parts(
-        rb,
-        eb.weights.clone(),
-        eb.derived_ownership(),
-    ))
+    let uncovered = uncovered_batch_bytes(&rb, weights.as_ref(), &parent.owner_groups());
+    res.resize(uncovered)?;
+    Ok(ExecBatch::from_derived(rb, weights, &[parent], Some(res)))
 }
 
-fn eval_negate_batch(eb: &ExecBatch) -> Result<ExecBatch> {
-    let n = eb.num_rows();
-    let ws = eb.weights_slice();
-    let neg_ws: Vec<i64> = (0..n)
-        .map(|i| {
-            let w = ws.map_or(1i64, |s| s[i]);
-            w.checked_neg()
-                .ok_or_else(|| Error::SqlExec("Z-set weight negation overflow".into()))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    Ok(ExecBatch::from_parts(
-        eb.batch.clone(),
-        Some(Int64Array::from(neg_ws)),
-        eb.derived_ownership(),
-    ))
+/// Evaluate one stateless step over `batch`, emitting bounded, charged outputs.
+///
+/// Every new buffer is admitted before (or, for computed projections, sized from a one-row
+/// probe and corrected right after) it is built; a refusal propagates as
+/// `MemoryLimitExceeded`, never as an uncharged fallthrough.
+fn eval_stateless_batch(
+    step: StatelessStep<'_>,
+    batch: ExecBatch,
+    op_ctx: &OpContext<'_>,
+    emit: &mut dyn FnMut(ExecBatch) -> Result<()>,
+) -> Result<()> {
+    op_ctx.check_cancelled()?;
+    let n = batch.num_rows();
+    if n == 0 {
+        return Ok(());
+    }
+    match step {
+        StatelessStep::Filter(predicate) => {
+            let Some(mask) = filter_mask(&batch, predicate)? else {
+                return Ok(());
+            };
+            let kept = mask.true_count();
+            if kept == n {
+                return emit(batch);
+            }
+            let weight_bytes = usize::from(batch.weights.is_some()) * size_of::<i64>();
+            let est = mask
+                .values()
+                .set_indices()
+                .fold(0usize, |total, row| {
+                    total
+                        .saturating_add(spill_gather_row_bytes(&batch.batch, row))
+                        .saturating_add(weight_bytes)
+                })
+                .max(64);
+            let mut res = op_ctx.reserve_spine("dbsp_filter");
+            res.try_grow(est)?;
+            let rb = if batch.num_columns() == 0 {
+                zero_col_record_batch(batch.schema(), kept)?
+            } else {
+                compact_sparse_byte_view_record_batch(filter_record_batch(&batch.batch, &mask)?)?
+            };
+            let weights = match &batch.weights {
+                Some(w) => Some(
+                    filter(w, &mask)?
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .expect("filtered Int64 weights")
+                        .clone(),
+                ),
+                None => None,
+            };
+            let out = admit_derived(rb, weights, &batch, res)?;
+            drop(batch);
+            emit(out)
+        }
+        StatelessStep::Project {
+            exprs,
+            output_types,
+            output_schema,
+        } => {
+            let eval = |sub: &RecordBatch| -> Result<RecordBatch> {
+                if output_schema.fields().is_empty() {
+                    return zero_col_record_batch(Arc::clone(output_schema), sub.num_rows());
+                }
+                let mut cols: Vec<ArrayRef> = Vec::with_capacity(exprs.len());
+                for (expr, &dt) in exprs.iter().zip(output_types) {
+                    cols.push(expr.eval(sub, &[])?.into_array(sub.num_rows(), dt)?);
+                }
+                Ok(RecordBatch::try_new(Arc::clone(output_schema), cols)?)
+            };
+            if exprs.iter().all(|e| matches!(e, VecExpr::Column { .. })) {
+                // Pure column passthrough: no new buffers.
+                let rb = eval(&batch.batch)?;
+                return emit(batch.into_projected(rb));
+            }
+            // Computed columns: size bounded chunks from a one-row probe.
+            let probe = eval(&batch.batch.slice(0, 1))?;
+            let per_row = logical_record_batch_bytes(&probe).max(8);
+            drop(probe);
+            let chunk_rows = (op_ctx.chunk_budget_bytes(4) / per_row).clamp(1, n);
+            let mut start = 0usize;
+            while start < n {
+                op_ctx.check_cancelled()?;
+                let mut len = chunk_rows.min(n - start);
+                let mut res = op_ctx.reserve_spine("dbsp_project");
+                loop {
+                    match res.try_grow(per_row.saturating_mul(len)) {
+                        Ok(_) => break,
+                        Err(Error::MemoryLimitExceeded { .. }) if len > 1 => len /= 2,
+                        Err(err) => return Err(err),
+                    }
+                }
+                let sub = if start == 0 && len == n {
+                    batch.clone()
+                } else {
+                    batch.slice(start, len)
+                };
+                let rb = eval(&sub.batch)?;
+                res.resize(sub.uncovered_output_bytes(&rb, sub.weights.as_ref()))?;
+                emit(sub.into_projected_with_reservation(rb, Some(res)))?;
+                start += len;
+            }
+            Ok(())
+        }
+        StatelessStep::Negate => {
+            let mut res = op_ctx.reserve_spine("dbsp_negate");
+            res.try_grow(n.saturating_mul(size_of::<i64>()))?;
+            emit(batch.negate_owned_with_reservation(Some(res))?)
+        }
+        StatelessStep::Align(output_schema) => {
+            if batch.batch.schema_ref() == output_schema {
+                return emit(batch);
+            }
+            let aligned = align_batch_schema(batch.batch.clone(), output_schema)?;
+            let mut res = op_ctx.reserve_spine("dbsp_union_align");
+            res.try_grow(batch.uncovered_output_bytes(&aligned, batch.weights.as_ref()))?;
+            emit(batch.into_projected_with_reservation(aligned, Some(res)))
+        }
+    }
+}
+
+/// Visit `batch` in slices bounded by the batch row target and `op_ctx.chunk_budget_bytes(4)`.
+fn for_each_bounded_slice(
+    batch: &ExecBatch,
+    op_ctx: &OpContext<'_>,
+    mut f: impl FnMut(ExecBatch) -> Result<()>,
+) -> Result<()> {
+    let n = batch.num_rows();
+    let sizer = BatchRowSizer::from_exec_batch(batch);
+    let budget = op_ctx.chunk_budget_bytes(4);
+    let mut start = 0usize;
+    while start < n {
+        op_ctx.check_cancelled()?;
+        let (len, _) = sizer.next_chunk(start, op_ctx.target_batch_size, budget);
+        let chunk = if start == 0 && len == n {
+            batch.clone()
+        } else {
+            batch.slice(start, len)
+        };
+        f(chunk)?;
+        start += len;
+    }
+    Ok(())
+}
+
+/// The stateless step a circuit operator applies to each input batch, if it is stateless.
+fn stateless_step(op: &CircuitOp) -> Option<(StatelessStep<'_>, &[StreamId], &SchemaRef)> {
+    match op {
+        CircuitOp::Filter {
+            input,
+            predicate,
+            output_schema,
+        } => Some((
+            StatelessStep::Filter(predicate),
+            std::slice::from_ref(input),
+            output_schema,
+        )),
+        CircuitOp::Project {
+            input,
+            exprs,
+            output_types,
+            output_schema,
+        } => Some((
+            StatelessStep::Project {
+                exprs,
+                output_types,
+                output_schema,
+            },
+            std::slice::from_ref(input),
+            output_schema,
+        )),
+        CircuitOp::Negate {
+            input,
+            output_schema,
+        } => Some((
+            StatelessStep::Negate,
+            std::slice::from_ref(input),
+            output_schema,
+        )),
+        CircuitOp::UnionAll {
+            inputs,
+            output_schema,
+        } => Some((StatelessStep::Align(output_schema), inputs, output_schema)),
+        _ => None,
+    }
+}
+
+/// Stream every input snapshot of a stateless operator through [`eval_stateless_batch`] into
+/// one consolidated output snapshot, reading payload columns only (`F-013`).
+fn eval_stateless_op_snapshot(
+    step: StatelessStep<'_>,
+    inputs: &[StreamId],
+    output_schema: &SchemaRef,
+    stream_deltas: &[SpineSnapshot],
+    factory: &SpineFactory,
+    cancelled: &AtomicBool,
+) -> Result<SpineSnapshot> {
+    if inputs
+        .iter()
+        .all(|inp| stream_deltas[inp.0].is_physically_empty())
+    {
+        return Ok(factory.empty_snapshot(Arc::clone(output_schema)));
+    }
+    let op_ctx = factory.op_context(cancelled);
+    let mut cons = factory.create_temp_consolidator(Arc::clone(output_schema));
+    for inp in inputs {
+        let snap = &stream_deltas[inp.0];
+        if snap.is_physically_empty() {
+            continue;
+        }
+        let mut iter = snap.scan_all(cancelled)?;
+        while let Some(eb) = iter.next_payload_batch()? {
+            eval_stateless_batch(step, eb, &op_ctx, &mut |out| cons.push_batch(&out))?;
+        }
+    }
+    cons.finish()
 }
 
 fn for_each_op_input_stream(op: &CircuitOp, mut f: impl FnMut(StreamId)) {
@@ -766,53 +945,21 @@ fn push_scan_batch_chunked(
     cols: &[ScanColSource],
     output_schema: &SchemaRef,
     pushed_filter: Option<&VecExpr>,
-    factory: &SpineFactory,
+    op_ctx: &OpContext<'_>,
     cons: &mut crate::dbsp::ops::DeltaConsolidator,
 ) -> Result<()> {
-    let n = td.num_rows();
-    if n == 0 {
-        return Ok(());
-    }
-    let chunk_rows = factory.target_batch_size.max(1);
-    let chunk_byte_cap = (factory.memory.limit_bytes() / 8)
-        .clamp(32 * 1024, 512 * 1024)
-        .min((factory.memory.limit_bytes() / 4).max(1));
-    let mut start = 0usize;
-    while start < n {
-        let mut len = 0usize;
-        let mut acc_bytes = 0usize;
-        while start + len < n && len < chunk_rows {
-            let row_bytes = spill_gather_row_bytes(&td.batch, start + len).max(8);
-            if len > 0 && acc_bytes.saturating_add(row_bytes) > chunk_byte_cap {
-                break;
+    for_each_bounded_slice(td, op_ctx, |chunk| {
+        let scanned = eval_scan_batch(&chunk, cols, output_schema)?;
+        drop(chunk);
+        match pushed_filter {
+            Some(pred) => {
+                eval_stateless_batch(StatelessStep::Filter(pred), scanned, op_ctx, &mut |out| {
+                    cons.push_batch(&out)
+                })
             }
-            acc_bytes = acc_bytes.saturating_add(row_bytes);
-            len += 1;
+            None => cons.push_batch(&scanned),
         }
-        let chunk = if start == 0 && len == n {
-            td.clone()
-        } else {
-            td.slice(start, len)
-        };
-        let mut filter_res =
-            factory
-                .memory
-                .reserve_with_kind("dbsp_scan_filter", ReservationKind::Spine, None);
-        if pushed_filter.is_some() {
-            let _ = filter_res.try_grow(acc_bytes.max(64));
-        }
-        if let Some(eb) = eval_scan_batch(&chunk, cols, output_schema, pushed_filter)?
-            && !eb.is_empty()
-        {
-            if pushed_filter.is_some() {
-                let _ = filter_res.resize(exec_batch_memory_bytes(&eb));
-            }
-            cons.push_batch(&eb)?;
-        }
-        drop(filter_res);
-        start += len;
-    }
-    Ok(())
+    })
 }
 
 /// Push an unweighted `RecordBatch` into `cons` with uniform weight `+1` in byte-bounded chunks.
@@ -874,6 +1021,8 @@ enum CircuitOp {
     },
     Values {
         init_batch: RecordBatch,
+        /// Constant row count kept for `EXPLAIN DBSP` after `init_batch` is consumed (`F-015`).
+        init_row_count: usize,
         output_schema: SchemaRef,
     },
     Empty {
@@ -1149,7 +1298,7 @@ impl DbspCircuit {
                             cols,
                             output_schema,
                             pushed_filter.as_ref(),
-                            &self.factory,
+                            &self.factory.op_context(cancelled),
                             &mut cons,
                         )?;
                         cons.finish()?
@@ -1171,7 +1320,7 @@ impl DbspCircuit {
                                 .factory
                                 .create_temp_consolidator(Arc::clone(output_schema));
                             let mut iter = vd.scan_all(cancelled)?;
-                            while let Some((eb, _)) = iter.next_batch()? {
+                            while let Some(eb) = iter.next_payload_batch()? {
                                 if eb.is_empty() {
                                     continue;
                                 }
@@ -1189,97 +1338,20 @@ impl DbspCircuit {
                     // Constant `Values` only emits once during `initialize_empty_state()`.
                     self.factory.empty_snapshot(Arc::clone(output_schema))
                 }
-                CircuitOp::Filter {
-                    input,
-                    predicate,
-                    output_schema,
-                } => {
-                    let inp = &stream_deltas[input.0];
-                    if inp.is_physically_empty() {
-                        self.factory.empty_snapshot(Arc::clone(output_schema))
-                    } else {
-                        let mut cons = self
-                            .factory
-                            .create_temp_consolidator(Arc::clone(output_schema));
-                        let mut iter = inp.scan_all(cancelled)?;
-                        while let Some((eb, _)) = iter.next_batch()? {
-                            if let Some(filtered) = eval_filter_batch(&eb, predicate)? {
-                                cons.push_batch(&filtered)?;
-                            }
-                        }
-                        cons.finish()?
-                    }
-                }
-                CircuitOp::Project {
-                    input,
-                    exprs,
-                    output_types,
-                    output_schema,
-                } => {
-                    let inp = &stream_deltas[input.0];
-                    if inp.is_physically_empty() {
-                        self.factory.empty_snapshot(Arc::clone(output_schema))
-                    } else {
-                        let mut cons = self
-                            .factory
-                            .create_temp_consolidator(Arc::clone(output_schema));
-                        let mut iter = inp.scan_all(cancelled)?;
-                        while let Some((eb, _)) = iter.next_batch()? {
-                            if eb.is_empty() {
-                                continue;
-                            }
-                            let proj = eval_project_batch(&eb, exprs, output_types, output_schema)?;
-                            cons.push_batch(&proj)?;
-                        }
-                        cons.finish()?
-                    }
-                }
-                CircuitOp::UnionAll {
-                    inputs,
-                    output_schema,
-                } => {
-                    let mut cons = self
-                        .factory
-                        .create_temp_consolidator(Arc::clone(output_schema));
-                    for &inp_id in inputs {
-                        let inp = &stream_deltas[inp_id.0];
-                        if inp.is_physically_empty() {
-                            continue;
-                        }
-                        let mut iter = inp.scan_all(cancelled)?;
-                        while let Some((eb, _)) = iter.next_batch()? {
-                            if eb.is_empty() {
-                                continue;
-                            }
-                            let aligned = align_batch_schema(eb.batch, output_schema)?;
-                            let aligned_eb =
-                                ExecBatch::from_parts(aligned, eb.weights, eb.ownership);
-                            cons.push_batch(&aligned_eb)?;
-                        }
-                    }
-                    cons.finish()?
-                }
-                CircuitOp::Negate {
-                    input,
-                    output_schema,
-                } => {
-                    let inp = &stream_deltas[input.0];
-                    if inp.is_physically_empty() {
-                        self.factory.empty_snapshot(Arc::clone(output_schema))
-                    } else {
-                        let mut cons = self
-                            .factory
-                            .create_temp_consolidator(Arc::clone(output_schema));
-                        let mut iter = inp.scan_all(cancelled)?;
-                        while let Some((eb, _)) = iter.next_batch()? {
-                            if eb.is_empty() {
-                                continue;
-                            }
-                            let neg = eval_negate_batch(&eb)?;
-                            cons.push_batch(&neg)?;
-                        }
-                        cons.finish()?
-                    }
+                CircuitOp::Filter { .. }
+                | CircuitOp::Project { .. }
+                | CircuitOp::UnionAll { .. }
+                | CircuitOp::Negate { .. } => {
+                    let (step, inputs, output_schema) =
+                        stateless_step(op).expect("stateless circuit operator");
+                    eval_stateless_op_snapshot(
+                        step,
+                        inputs,
+                        output_schema,
+                        &stream_deltas,
+                        &self.factory,
+                        cancelled,
+                    )?
                 }
                 CircuitOp::Distinct { input, op } => {
                     let step = op.prepare_step(&stream_deltas[input.0], &self.factory)?;
@@ -1462,6 +1534,7 @@ impl DbspCircuit {
                 CircuitOp::Values {
                     init_batch,
                     output_schema,
+                    ..
                 } => {
                     // Consume the constant `Values` batch once so it does not stay pinned in RAM
                     // for the lifetime of the view.
@@ -1479,98 +1552,20 @@ impl DbspCircuit {
                         cons.finish()?
                     }
                 }
-                CircuitOp::Filter {
-                    input,
-                    predicate,
-                    output_schema,
-                } => {
-                    let inp = &stream_deltas[input.0];
-                    if inp.is_physically_empty() {
-                        self.factory.empty_snapshot(Arc::clone(output_schema))
-                    } else {
-                        let mut cons = self
-                            .factory
-                            .create_temp_consolidator(Arc::clone(output_schema));
-                        let mut iter = inp.scan_all(&cancelled)?;
-                        while let Some((eb, _)) = iter.next_batch()? {
-                            if let Some(filtered) = eval_filter_batch(&eb, predicate)? {
-                                cons.push_batch(&filtered)?;
-                            }
-                        }
-                        cons.finish()?
-                    }
-                }
-                CircuitOp::Project {
-                    input,
-                    exprs,
-                    output_types,
-                    output_schema,
-                } => {
-                    let inp = &stream_deltas[input.0];
-                    if inp.is_physically_empty() {
-                        self.factory.empty_snapshot(Arc::clone(output_schema))
-                    } else {
-                        let mut cons = self
-                            .factory
-                            .create_temp_consolidator(Arc::clone(output_schema));
-                        let mut iter = inp.scan_all(&cancelled)?;
-                        while let Some((eb, _)) = iter.next_batch()? {
-                            if eb.is_empty() {
-                                continue;
-                            }
-                            let proj = eval_project_batch(&eb, exprs, output_types, output_schema)?;
-                            cons.push_batch(&proj)?;
-                        }
-                        cons.finish()?
-                    }
-                }
-                CircuitOp::UnionAll {
-                    inputs,
-                    output_schema,
-                } => {
-                    let mut cons = self
-                        .factory
-                        .create_temp_consolidator(Arc::clone(output_schema));
-                    for &inp_id in inputs.iter() {
-                        let inp = &stream_deltas[inp_id.0];
-                        if inp.is_physically_empty() {
-                            continue;
-                        }
-                        let mut iter = inp.scan_all(&cancelled)?;
-                        while let Some((eb, _)) = iter.next_batch()? {
-                            if eb.is_empty() {
-                                continue;
-                            }
-                            let aligned = align_batch_schema(eb.batch, output_schema)?;
-                            cons.push_batch(&ExecBatch::from_parts(
-                                aligned,
-                                eb.weights,
-                                eb.ownership,
-                            ))?;
-                        }
-                    }
-                    cons.finish()?
-                }
-                CircuitOp::Negate {
-                    input,
-                    output_schema,
-                } => {
-                    let inp = &stream_deltas[input.0];
-                    if inp.is_physically_empty() {
-                        self.factory.empty_snapshot(Arc::clone(output_schema))
-                    } else {
-                        let mut cons = self
-                            .factory
-                            .create_temp_consolidator(Arc::clone(output_schema));
-                        let mut iter = inp.scan_all(&cancelled)?;
-                        while let Some((eb, _)) = iter.next_batch()? {
-                            if eb.is_empty() {
-                                continue;
-                            }
-                            cons.push_batch(&eval_negate_batch(&eb)?)?;
-                        }
-                        cons.finish()?
-                    }
+                op @ (CircuitOp::Filter { .. }
+                | CircuitOp::Project { .. }
+                | CircuitOp::UnionAll { .. }
+                | CircuitOp::Negate { .. }) => {
+                    let (step, inputs, output_schema) =
+                        stateless_step(op).expect("stateless circuit operator");
+                    eval_stateless_op_snapshot(
+                        step,
+                        inputs,
+                        output_schema,
+                        &stream_deltas,
+                        &self.factory,
+                        &cancelled,
+                    )?
                 }
                 CircuitOp::Distinct { input, op } => {
                     let step = op.prepare_step(&stream_deltas[input.0], &self.factory)?;
@@ -1618,7 +1613,7 @@ impl DbspCircuit {
                             let mut cons = self.factory.create_temp_consolidator(schema);
                             for snap in [&empty_row_snap, &step_delta] {
                                 let mut iter = snap.scan_all(&cancelled)?;
-                                while let Some((eb, _)) = iter.next_batch()? {
+                                while let Some(eb) = iter.next_payload_batch()? {
                                     cons.push_batch(&eb)?;
                                 }
                             }
@@ -1755,8 +1750,8 @@ impl DbspCircuit {
                 CircuitOp::ViewScan { view_name, .. } => {
                     format!("ViewScan [view={view_name}] -> Stateless")
                 }
-                CircuitOp::Values { init_batch, .. } => {
-                    format!("Values [rows={}] -> Stateless", init_batch.num_rows())
+                CircuitOp::Values { init_row_count, .. } => {
+                    format!("Values [rows={init_row_count}] -> Stateless")
                 }
                 CircuitOp::Empty { .. } => "Empty -> Stateless".to_string(),
                 CircuitOp::Filter { input, .. } => {
@@ -2031,6 +2026,7 @@ pub fn lower_plan_graph_to_circuit<C: CircuitCatalog + ?Sized>(
                     linear_ops.push(LinearOpSpec::Values);
                 }
                 ops.push(CircuitOp::Values {
+                    init_row_count: init_batch.num_rows(),
                     init_batch,
                     output_schema,
                 });
@@ -2453,6 +2449,10 @@ pub fn lower_plan_graph_to_circuit<C: CircuitCatalog + ?Sized>(
                 ops: linear_ops,
                 root: root_sid,
                 output_schema: Arc::clone(&output_schema),
+                spill: Arc::clone(&spine_factory.spill),
+                target_batch_size: spine_factory.target_batch_size,
+                target_batch_bytes: spine_factory.target_batch_bytes,
+                optimistic_budget_bytes: spine_factory.mem_budget_bytes,
             })),
         )
     } else {
@@ -2521,7 +2521,7 @@ mod tests {
         let cancelled = AtomicBool::new(false);
         let mut iter = snap.scan_all(&cancelled).unwrap();
         let mut map = BTreeMap::new();
-        while let Some((eb, _)) = iter.next_batch().unwrap() {
+        while let Some(eb) = iter.next_payload_batch().unwrap() {
             let ws = eb.weights_slice();
             for r in 0..eb.num_rows() {
                 let w = ws.map_or(1i64, |s| s[r]);
@@ -3273,6 +3273,149 @@ mod tests {
         assert!(explain.contains("DbspCircuit (Refresh: Sync"));
         assert!(explain.contains("Aggregate(ungrouped)"));
         assert!(explain.contains("ColumnarSpine"));
+    }
+
+    /// `F-013`: stateless evaluation reads payload-only batches, so no scan materializes the
+    /// encoded sort keys it never uses.
+    #[test]
+    fn stateless_snapshot_eval_scans_payload_without_building_keys() {
+        let (_dir, factory) = make_factory(8 * 1024 * 1024, 1024 * 1024);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", ArrowDataType::Int64, false),
+            Field::new("v", ArrowDataType::Int64, false),
+        ]));
+        // More rows than the factory's 64-row scan batch, so keyed scans must slice keys.
+        let rows: Vec<(Vec<Value>, i64)> = (0..200)
+            .map(|i| (vec![Value::Int64(i), Value::Int64(i * 10)], 1 + i % 3))
+            .collect();
+        let snap = batch_to_snap(&factory, &make_batch(&schema, &rows));
+        let cancelled = AtomicBool::new(false);
+        let project = [VecExpr::Column {
+            index: 1,
+            name: "v".into(),
+            data_type: DataType::Int64,
+        }];
+        let project_schema = Arc::new(Schema::new(vec![Field::new(
+            "v",
+            ArrowDataType::Int64,
+            false,
+        )]));
+
+        // The payload scan the stateless evaluators use slices no keys, while a keyed scan of
+        // the same sliced run does (positive control). Output consolidation builds its own keys.
+        crate::cdc::codec::reset_scan_output_keys_built();
+        let mut payload = snap.scan_all(&cancelled).unwrap();
+        let mut scanned = 0;
+        while let Some(eb) = payload.next_payload_batch().unwrap() {
+            scanned += eb.num_rows();
+        }
+        drop(payload);
+        assert_eq!(scanned, 200);
+        assert_eq!(crate::cdc::codec::scan_output_keys_built(), 0);
+        let mut keyed = snap.scan_all(&cancelled).unwrap();
+        while keyed.next_batch().unwrap().is_some() {}
+        drop(keyed);
+        assert!(crate::cdc::codec::scan_output_keys_built() > 0);
+
+        let negated = eval_stateless_op_snapshot(
+            StatelessStep::Negate,
+            &[StreamId(0)],
+            &schema,
+            std::slice::from_ref(&snap),
+            &factory,
+            &cancelled,
+        )
+        .unwrap();
+        let projected = eval_stateless_op_snapshot(
+            StatelessStep::Project {
+                exprs: &project,
+                output_types: &[DataType::Int64],
+                output_schema: &project_schema,
+            },
+            &[StreamId(0)],
+            &project_schema,
+            std::slice::from_ref(&snap),
+            &factory,
+            &cancelled,
+        )
+        .unwrap();
+        let expected = snap_to_multiset(&snap);
+        let negated = snap_to_multiset(&negated);
+        assert_eq!(negated.len(), expected.len());
+        for (row, w) in &expected {
+            assert_eq!(negated.get(row), Some(&-w));
+        }
+        let projected = snap_to_multiset(&projected);
+        assert_eq!(projected.len(), 200);
+        assert_eq!(
+            projected.values().copied().sum::<i64>(),
+            expected.values().sum::<i64>()
+        );
+    }
+
+    /// The optimistic linear path reports `NeedsExactFallback` (releasing everything it held)
+    /// when a step outgrows its budget, and returns one charged output otherwise.
+    #[test]
+    fn linear_eval_falls_back_when_step_exceeds_optimistic_budget() {
+        let (_dir, factory) = make_factory(8 * 1024 * 1024, 1024 * 1024);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", ArrowDataType::Int64, false),
+            Field::new("pad", ArrowDataType::Utf8View, false),
+        ]));
+        let rows: Vec<(Vec<Value>, i64)> = (0..512)
+            .map(|i| (vec![Value::Int64(i), Value::VarChar("p".repeat(200))], 1))
+            .collect();
+        let delta = make_batch(&schema, &rows);
+        let delta = ExecBatch::new(delta.batch.clone());
+        let table = TableId(7);
+        let deltas = HashMap::from([(table, delta)]);
+        let eval = |budget: usize| LinearCircuitEval {
+            ops: vec![LinearOpSpec::Scan {
+                table_id: table,
+                cols: (0..2)
+                    .map(|col_idx| ScanColSource::User {
+                        col_idx,
+                        default_val: Value::Null,
+                        data_type: if col_idx == 0 {
+                            DataType::Int64
+                        } else {
+                            DataType::VarChar
+                        },
+                    })
+                    .collect(),
+                output_schema: Arc::clone(&schema),
+                pushed_filter: None,
+            }],
+            root: StreamId(0),
+            output_schema: Arc::clone(&schema),
+            spill: Arc::clone(&factory.spill),
+            target_batch_size: 64,
+            target_batch_bytes: 16 * 1024,
+            optimistic_budget_bytes: budget,
+        };
+        let memory = Arc::clone(&factory.memory);
+        let before = memory.used_bytes();
+
+        let small = eval(8 * 1024).eval_table_deltas(&deltas, &memory).unwrap();
+        assert!(
+            matches!(small, LinearEvalOutcome::NeedsExactFallback),
+            "{small:?}"
+        );
+        assert_eq!(memory.used_bytes(), before);
+
+        match eval(4 * 1024 * 1024)
+            .eval_table_deltas(&deltas, &memory)
+            .unwrap()
+        {
+            LinearEvalOutcome::Output(out) => {
+                assert_eq!(out.num_rows(), 512);
+                assert!(out.is_charged_or_pinned());
+                assert!(memory.used_bytes() > before);
+                drop(out);
+            }
+            other => panic!("expected output, got {other:?}"),
+        }
+        assert_eq!(memory.used_bytes(), before);
     }
 
     #[test]

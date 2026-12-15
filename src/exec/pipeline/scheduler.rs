@@ -7,10 +7,14 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::error::{Error, Result};
-use crate::exec::batch::ExecBatch;
+use crate::exec::batch::{BatchRowSizer, ExecBatch, PrepareStage, StagedBatch};
+use crate::exec::pipeline::spool::SequentialSpillRuns;
 use crate::exec::pipeline::{
     BoxedOp, BoxedSink, BoxedSource, DynPipelineSource, ExecContext, FlushStatus, LocalStateBox,
 };
+use crate::exec::spill::memory::{MemoryPressure, MemoryReservation};
+use crate::exec::spill::run_file::RunFileReader;
+use std::sync::Arc;
 
 /// Initial input slice size for streaming pipelines containing an amplifying operator
 /// (e.g., join probes) to keep buffered memory bounded on the first pull (`F-009`).
@@ -525,6 +529,113 @@ impl StageResources<'_> {
     }
 }
 
+/// FIFO of outputs a stage produced but has not yet returned (`F-010`).
+///
+/// Each queued batch keeps an exact reservation. Once the RAM part reaches its byte cap,
+/// later outputs of the same step go to ephemeral spill runs, which are replayed in order
+/// after the RAM part drains. New input is only pulled once the whole queue is empty.
+#[derive(Default)]
+struct StageOutputQueue {
+    buffered: VecDeque<StagedBatch>,
+    buffered_bytes: usize,
+    spilled_overflow: Option<SequentialSpillRuns>,
+    overflow_readers: VecDeque<(Arc<RunFileReader>, usize)>,
+    template: Option<MemoryReservation>,
+}
+
+impl StageOutputQueue {
+    /// RAM bytes the queue may hold beyond its first batch.
+    fn byte_cap(ctx: &ExecContext<'_>) -> usize {
+        ctx.op_context()
+            .chunk_budget_bytes(4)
+            .min(ctx.memory_manager().spill_trigger_bytes() / 2)
+            .max(16 * 1024)
+    }
+
+    fn push(&mut self, out: ExecBatch, ctx: &ExecContext<'_>) -> Result<()> {
+        // Once outputs overflow to disk, later ones follow them there to keep FIFO order.
+        if self.spilled_overflow.is_some() || !self.overflow_readers.is_empty() {
+            return self.spill(&out, ctx);
+        }
+        let template = self
+            .template
+            .get_or_insert_with(|| ctx.reserve_memory("stage_stepper_queue"));
+        // The head of the queue only needs hard-limit admission, so a lone large batch is
+        // handed over without a disk round trip.
+        let cap = (!self.buffered.is_empty()).then(|| Self::byte_cap(ctx));
+        match StagedBatch::prepare(out, template, self.buffered_bytes, cap)? {
+            PrepareStage::Ready {
+                staged,
+                pressure: MemoryPressure::Ok,
+            } => {
+                self.buffered_bytes += staged.reserved_bytes();
+                self.buffered.push_back(staged);
+                Ok(())
+            }
+            PrepareStage::Ready {
+                staged,
+                pressure: MemoryPressure::ShouldSpill,
+            } => {
+                if self.buffered.is_empty() {
+                    self.buffered_bytes += staged.reserved_bytes();
+                    self.buffered.push_back(staged);
+                    Ok(())
+                } else {
+                    let batch = staged.into_charged_batch();
+                    self.spill(&batch, ctx)
+                }
+            }
+            PrepareStage::NeedCapacity { batch, .. } => self.spill(&batch, ctx),
+        }
+    }
+
+    fn spill(&mut self, batch: &ExecBatch, ctx: &ExecContext<'_>) -> Result<()> {
+        self.spilled_overflow
+            .get_or_insert_with(SequentialSpillRuns::default)
+            .writer_for_batch(batch, "stage_stepper_overflow_index", ctx)?
+            .append_spool_batch(batch, ctx.stats)
+    }
+
+    fn pop(&mut self, ctx: &ExecContext<'_>) -> Result<Option<ExecBatch>> {
+        if let Some(staged) = self.buffered.pop_front() {
+            self.buffered_bytes -= staged.reserved_bytes();
+            // The caller receives the batch together with its exact reservation.
+            return Ok(Some(staged.into_charged_batch()));
+        }
+        if let Some(spill) = self.spilled_overflow.take() {
+            self.overflow_readers
+                .extend(spill.finish(ctx)?.into_iter().map(|reader| (reader, 0)));
+        }
+        while let Some((reader, next)) = self.overflow_readers.front_mut() {
+            if *next >= reader.block_count() {
+                self.overflow_readers.pop_front();
+                continue;
+            }
+            let block = reader
+                .read_batch_retained(*next, ctx.reserve_memory("stage_stepper_overflow_block"))?;
+            *next += 1;
+            return Ok(Some(block));
+        }
+        Ok(None)
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.buffered.len()
+            + self
+                .overflow_readers
+                .iter()
+                .map(|(reader, next)| reader.block_count().saturating_sub(*next))
+                .sum::<usize>()
+            + usize::from(self.spilled_overflow.is_some())
+    }
+
+    /// Drop every queued batch, reservation and spill file.
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+}
+
 /// Shared pull-based execution state for stepping a streaming `source -> ops*` stage.
 ///
 /// Used by both [`PipelineBatchIter`] (final streaming stage) and `StageAsSource`
@@ -534,7 +645,8 @@ impl StageResources<'_> {
 pub(crate) struct StageStepperState {
     src_local: Option<LocalStateBox>,
     op_locals: VecDeque<LocalStateBox>,
-    buffered: VecDeque<ExecBatch>,
+    queue: StageOutputQueue,
+    /// The rest of a split source batch. It is charged before it is held across polls (`F-010`).
     pending_input: Option<(ExecBatch, usize)>,
     input_chunk_rows: usize,
     /// When `Some(idx)`, input has ended and only the operator suffix beginning at `idx`
@@ -550,7 +662,7 @@ impl StageStepperState {
         Self {
             src_local: None,
             op_locals: VecDeque::new(),
-            buffered: VecDeque::new(),
+            queue: StageOutputQueue::default(),
             pending_input: None,
             input_chunk_rows: usize::MAX,
             flush_op_idx: None,
@@ -579,7 +691,7 @@ impl StageStepperState {
         Ok(Self {
             src_local: Some(src_local),
             op_locals: op_locals.into(),
-            buffered: VecDeque::new(),
+            queue: StageOutputQueue::default(),
             pending_input: None,
             input_chunk_rows,
             flush_op_idx: None,
@@ -618,6 +730,7 @@ impl StageStepperState {
         self.src_local = None;
         self.op_locals.clear();
         self.pending_input = None;
+        self.queue.clear();
         resources.release_all();
         self.done = true;
     }
@@ -628,7 +741,7 @@ impl StageStepperState {
     /// amplifies its input; tests assert the bound through here.
     #[cfg(test)]
     pub(crate) fn buffered_len(&self) -> usize {
-        self.buffered.len()
+        self.queue.len()
     }
 
     pub(crate) fn next_batch(
@@ -649,7 +762,6 @@ impl StageStepperState {
     ) -> Result<Option<ExecBatch>> {
         let result = self.step(&mut resources, ctx, count_batches);
         if result.is_err() {
-            self.buffered.clear();
             self.finish(&mut resources);
         }
         result
@@ -665,7 +777,7 @@ impl StageStepperState {
             if ctx.is_cancelled() {
                 break;
             }
-            if let Some(batch) = self.buffered.pop_front() {
+            if let Some(batch) = self.queue.pop(ctx)? {
                 return Ok(Some(batch));
             }
             if self.done {
@@ -685,7 +797,7 @@ impl StageStepperState {
             // to this suffix, so they also give the number of locals to release.
             if let Some(first) = self.flush_op_idx {
                 let ops = resources.remaining_ops(first);
-                let buffered = &mut self.buffered;
+                let queue = &mut self.queue;
                 let status = flush_op(
                     ops,
                     self.op_locals.make_contiguous(),
@@ -694,7 +806,7 @@ impl StageStepperState {
                     None,
                     &mut |out| {
                         if let Some(out) = out.into_nonzero_weights()? {
-                            buffered.push_back(out);
+                            queue.push(out, ctx)?;
                         }
                         Ok(true)
                     },
@@ -713,9 +825,13 @@ impl StageStepperState {
                 continue;
             }
 
+            let byte_budget = ctx.op_context().chunk_budget_bytes(4);
             let chunk = if let Some((pending_batch, offset)) = self.pending_input.take() {
-                let remaining = pending_batch.num_rows() - offset;
-                let take = remaining.min(self.input_chunk_rows.max(1));
+                let (take, _) = BatchRowSizer::from_exec_batch(&pending_batch).next_chunk(
+                    offset,
+                    self.input_chunk_rows,
+                    byte_budget,
+                );
                 if offset == 0 && take == pending_batch.num_rows() {
                     pending_batch
                 } else if offset + take == pending_batch.num_rows() {
@@ -746,8 +862,16 @@ impl StageStepperState {
                     continue;
                 };
                 let total = batch.num_rows();
-                if self.input_chunk_rows < total {
-                    let take = self.input_chunk_rows.max(1);
+                let (take, _) = BatchRowSizer::from_exec_batch(&batch).next_chunk(
+                    0,
+                    self.input_chunk_rows,
+                    byte_budget,
+                );
+                if take < total {
+                    // Charge the batch before holding its remainder across polls (`F-010`).
+                    let template = ctx.reserve_memory("stage_stepper_pending_input");
+                    let (staged, _) = StagedBatch::prepare_strict(batch, &template)?;
+                    let batch = staged.into_charged_batch();
                     let slice = batch.slice(0, take);
                     self.pending_input = Some((batch, take));
                     slice
@@ -759,7 +883,7 @@ impl StageStepperState {
             let chunk_rows = chunk.num_rows();
             let mut emitted_batches = 0usize;
             let mut emitted_rows = 0usize;
-            let buffered = &mut self.buffered;
+            let queue = &mut self.queue;
             let ops = resources.remaining_ops(0);
             let stop = push_through_ops(
                 chunk,
@@ -772,7 +896,7 @@ impl StageStepperState {
                     if let Some(out) = out.into_nonzero_weights()? {
                         emitted_batches += 1;
                         emitted_rows += out.num_rows();
-                        buffered.push_back(out);
+                        queue.push(out, ctx)?;
                     }
                     Ok(true)
                 },
@@ -801,7 +925,6 @@ impl StageStepperState {
             }
         }
 
-        self.buffered.clear();
         self.finish(resources);
         Ok(None)
     }
@@ -1139,12 +1262,91 @@ mod tests {
         let ctx = ExecContext::for_test(&[], &cfg, &stats, &cancelled);
         let (mut iter, source, op) = spill_tracking_iter(&ctx, true, false);
 
-        assert!(iter.next_batch(&ctx).unwrap().is_some());
-        assert_eq!(ctx.memory_manager().used_bytes(), 0);
+        drop(iter.next_batch(&ctx).unwrap().unwrap());
+        // Only the queued output stays charged; operator and source state are released.
+        assert_eq!(iter.buffered_len(), 1);
+        assert!(ctx.memory_manager().used_bytes() > 0);
         assert_eq!(ctx.spill_manager().active_file_count(), 0);
         assert!(!source.exists() && !op.exists());
-        assert!(iter.next_batch(&ctx).unwrap().is_some());
+        let queued = iter.next_batch(&ctx).unwrap().unwrap();
+        assert!(queued.is_charged_or_pinned());
+        drop(queued);
+        assert_eq!(ctx.memory_manager().used_bytes(), 0);
         assert!(iter.next_batch(&ctx).unwrap().is_none());
+    }
+
+    /// `F-010`: queued stage outputs are charged and byte-capped; overflow goes to disk, comes back
+    /// in FIFO order, and clearing the queue releases its memory and spill files.
+    #[test]
+    fn stage_output_queue_spills_overflow_in_order_and_cleans_up() {
+        let cfg = ExecutionConfig {
+            memory_limit_bytes: 256 * 1024,
+            target_batch_bytes: 32 * 1024,
+            ..ExecutionConfig::default()
+        };
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let ctx = ExecContext::for_test(&[], &cfg, &stats, &cancelled);
+        let schema: SchemaRef = Arc::new(arrow_schema::Schema::new(vec![
+            arrow_schema::Field::new("id", arrow_schema::DataType::Int64, false),
+            arrow_schema::Field::new("pad", arrow_schema::DataType::Utf8View, false),
+        ]));
+        let pad = "p".repeat(64);
+        let make = |start: i64| {
+            let ids: Vec<i64> = (start..start + 64).collect();
+            let pads: Vec<&str> = ids.iter().map(|_| pad.as_str()).collect();
+            ExecBatch::new(
+                arrow_array::RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![
+                        Arc::new(Int64Array::from(ids)) as arrow_array::ArrayRef,
+                        Arc::new(StringViewArray::from(pads)),
+                    ],
+                )
+                .unwrap(),
+            )
+        };
+        let cap = StageOutputQueue::byte_cap(&ctx);
+        let mut queue = StageOutputQueue::default();
+        let batches: Vec<_> = (0..32).map(|i| make(i * 64)).collect();
+        ctx.memory_manager().reset_reservation_ops();
+        for batch in batches {
+            queue.push(batch, &ctx).unwrap();
+        }
+        // Queueing costs O(1) reservation operations per batch, buffered or spilled.
+        let ops = ctx.memory_manager().reservation_ops();
+        assert!(ops <= 32 * 16, "{ops} reservation ops for 32 pushes");
+        assert_eq!(queue.len(), queue.buffered.len() + 1);
+        assert!(queue.spilled_overflow.is_some(), "32 batches must overflow");
+        assert!(queue.buffered_bytes <= cap + 16 * 1024);
+        assert!(ctx.memory_manager().used_bytes() >= queue.buffered_bytes);
+        assert!(ctx.spill_manager().active_file_count() > 0);
+
+        let mut next_id = 0i64;
+        while let Some(out) = queue.pop(&ctx).unwrap() {
+            assert!(out.is_charged_or_pinned());
+            let ids = out
+                .batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            for id in ids.values() {
+                assert_eq!(*id, next_id);
+                next_id += 1;
+            }
+        }
+        assert_eq!(next_id, 32 * 64);
+        assert_eq!(ctx.memory_manager().used_bytes(), 0);
+
+        // Clearing a queue that still holds buffered and spilled outputs releases everything.
+        for i in 0..32 {
+            queue.push(make(i * 64), &ctx).unwrap();
+        }
+        assert!(ctx.spill_manager().active_file_count() > 0);
+        queue.clear();
+        assert_eq!(ctx.memory_manager().used_bytes(), 0);
+        assert_eq!(ctx.spill_manager().active_file_count(), 0);
     }
 
     #[test]

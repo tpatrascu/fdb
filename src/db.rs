@@ -36,8 +36,8 @@ use crate::exec::batch::ExecBatch;
 use crate::exec::spill::{RunFdPool, SpineSnapshot};
 use crate::exec::{
     ArrowPaxBatch, AtomicExecutionStats, ExecutionConfig, MemoryManager, OwnedPaxCursor,
-    PaxCursorTable, PaxRangeCursor, SpillManager, scan_arrow_batches_streaming_with_sweeper,
-    scan_arrow_batches_with_sweeper,
+    PaxCursorTable, PaxRangeCursor, PaxScanConfig, SpillManager,
+    scan_arrow_batches_streaming_with_sweeper, scan_arrow_batches_with_sweeper,
 };
 use crate::index::key::{
     decode_entry_row_id, encode_index_entry, encode_key_prefix, encode_row_index_entry,
@@ -1792,7 +1792,8 @@ impl Database {
             self.config.exec.spine_mem_budget_bytes,
             self.config.exec.target_batch_size,
             Some(Arc::clone(&self.spine_compactions)),
-        );
+        )
+        .with_target_batch_bytes(self.config.exec.target_batch_bytes);
         let circuit =
             lower_plan_graph_to_circuit(&effective_graph, &meta, self, refresh_mode, factory)?;
 
@@ -4261,6 +4262,7 @@ impl OwnedTransaction {
         range: Range<RowId>,
         projection: Option<&[usize]>,
         include_row_id: bool,
+        scan_config: PaxScanConfig,
     ) -> Result<OwnedPaxCursor> {
         self.inner.ensure_active()?;
         let handle = self.db.get_table_handle(table_id)?;
@@ -4281,7 +4283,7 @@ impl OwnedTransaction {
             range,
             projection,
             include_row_id,
-            self.db.config.exec.pax_scan_config(),
+            scan_config,
         ))
     }
 
@@ -7695,6 +7697,526 @@ mod tests {
         assert!(failed.commit().is_err());
         assert!(!agg.exact_in_progress());
         drop((lin, agg, db));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A1.1 / F-001 + F-002: separately deny first-frame, lookahead, and concat admission under
+    /// tight competing memory pressure, verify subscriber enrollment stays unblocked while waiting,
+    /// release pressure, send another commit, and compare final rows/watermarks with single-commit
+    /// replay. Also verify prompt cancellation during a pressure wait and typed permanent-oversize
+    /// reporting without advancing past the oversized commit.
+    #[test]
+    fn async_view_recovers_from_first_frame_lookahead_and_concat_pressure() {
+        // --- Case 1: Deny first-frame admission, verify enrollment is unblocked, release, send 3rd commit ---
+        {
+            let dir = stage3_test_dir("a11_async_first_frame");
+            let mut cfg = DbConfig::default();
+            cfg.exec.memory_limit_bytes = 768 * 1024;
+            cfg.exec.spine_mem_budget_bytes = 128 * 1024;
+            let db = Database::open(&dir, cfg).unwrap();
+            let t = db
+                .create_table(
+                    "t",
+                    vec![
+                        ColumnDef::new("id", crate::DataType::Int64, false),
+                        ColumnDef::new("payload", crate::DataType::VarChar, false),
+                    ],
+                )
+                .unwrap();
+
+            let (start_tx, start_rx) = std::sync::mpsc::channel();
+            let (release_start_tx, release_start_rx) = std::sync::mpsc::channel::<()>();
+            *db.test_async_worker_start_hook.lock().unwrap() = Some(Box::new(move || {
+                start_tx.send(()).unwrap();
+                release_start_rx
+                    .recv_timeout(Duration::from_secs(10))
+                    .unwrap();
+            }));
+            let view = db
+                .create_materialized_view("v", "SELECT id, payload FROM t", ViewRefreshMode::Async)
+                .unwrap();
+            let seed_ts = view.applied_commit_ts();
+            start_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+
+            // Commit two ~24 KiB deltas while the worker is parked.
+            let big = "a".repeat(24 * 1024);
+            let mut tx1 = db.begin_txn();
+            tx1.insert(t, vec![Value::Int64(1), Value::VarChar(big.clone())])
+                .unwrap();
+            let ts1 = tx1.commit().unwrap();
+            let mut tx2 = db.begin_txn();
+            tx2.insert(t, vec![Value::Int64(2), Value::VarChar(big.clone())])
+                .unwrap();
+            let ts2 = tx2.commit().unwrap();
+
+            // Fill almost the entire MemoryManager so even first-frame decode is denied.
+            let mut blocker = db.memory_manager().reserve("olap_blocker", None);
+            let fill = db.memory_manager().available_bytes().saturating_sub(2048);
+            blocker.try_grow(fill).unwrap();
+            release_start_tx.send(()).unwrap();
+
+            // Give the worker time to attempt first-frame admission and park outside CoalesceGuard.
+            std::thread::sleep(Duration::from_millis(60));
+            assert_eq!(view.applied_commit_ts(), seed_ts);
+            assert!(
+                view.last_error().is_none(),
+                "temporary first-frame pressure must not terminate async view: {:?}",
+                view.last_error()
+            );
+
+            // Release a small sliver for subscriber enrollment while first-frame is still blocked,
+            // proving CoalesceGuard is NOT held during the pressure wait.
+            let sub_headroom = 16 * 1024;
+            view.set_cdc_buffer_limits(16, 64 * 1024 * 1024);
+            blocker.shrink(sub_headroom);
+            let mut sub = db.open_view_cdc_reader("v").unwrap();
+            assert_eq!(sub.position(), seed_ts);
+
+            // Release competing pressure and send a 3rd commit.
+            drop(blocker);
+            let mut tx3 = db.begin_txn();
+            tx3.insert(t, vec![Value::Int64(3), Value::VarChar(big.clone())])
+                .unwrap();
+            let ts3 = tx3.commit().unwrap();
+
+            assert!(
+                db.wait_for_view_commit_ts("v", ts3, Some(Duration::from_secs(3)))
+                    .unwrap(),
+                "timed out waiting for ts3={ts3}: applied={}, err={:?}, used={}, olap={}, cdc={}, spine={}",
+                view.applied_commit_ts(),
+                view.last_error(),
+                db.memory_manager().used_bytes(),
+                db.memory_manager().olap_used_bytes(),
+                db.memory_manager().view_cdc_used_bytes(),
+                db.memory_manager().spine_used_bytes(),
+            );
+            assert!(view.last_error().is_none(), "{:?}", view.last_error());
+            assert_eq!(view.applied_commit_ts(), ts3);
+
+            // Because the subscriber enrolled during the wait, retry saw the subscriber and
+            // delivered every commit individually in strict order (no coalescing across commits).
+            let mut seen_ts = Vec::new();
+            while seen_ts.len() < 3 {
+                let ev = sub
+                    .next_batch_blocking(Some(Duration::from_secs(5)))
+                    .unwrap()
+                    .expect("expected per-commit view CDC event");
+                seen_ts.push(ev.commit_ts);
+            }
+            assert_eq!(seen_ts, vec![ts1, ts2, ts3]);
+
+            let mut rows = view.materialize_rows().unwrap();
+            rows.sort_by_key(|r| match r[0] {
+                Value::Int64(id) => id,
+                _ => unreachable!(),
+            });
+            assert_eq!(
+                rows,
+                vec![
+                    vec![Value::Int64(1), Value::VarChar(big.clone())],
+                    vec![Value::Int64(2), Value::VarChar(big.clone())],
+                    vec![Value::Int64(3), Value::VarChar(big)],
+                ]
+            );
+            assert!(db.memory_manager().view_cdc_used_bytes() > 0);
+            drop(sub);
+            assert_eq!(db.memory_manager().view_cdc_used_bytes(), 0);
+            drop((view, db));
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+
+        // --- Case 2: Deny lookahead admission, verify 1st applies, no uncharged pending frame, then replay ---
+        {
+            let dir = stage3_test_dir("a11_async_lookahead");
+            let mut cfg = DbConfig::default();
+            cfg.exec.memory_limit_bytes = 1024 * 1024;
+            cfg.exec.spine_mem_budget_bytes = 256 * 1024;
+            let db = Database::open(&dir, cfg).unwrap();
+            let t = db
+                .create_table(
+                    "t",
+                    vec![
+                        ColumnDef::new("id", crate::DataType::Int64, false),
+                        ColumnDef::new("payload", crate::DataType::VarChar, false),
+                    ],
+                )
+                .unwrap();
+
+            let (start_tx, start_rx) = std::sync::mpsc::channel();
+            let (release_start_tx, release_start_rx) = std::sync::mpsc::channel::<()>();
+            *db.test_async_worker_start_hook.lock().unwrap() = Some(Box::new(move || {
+                start_tx.send(()).unwrap();
+                release_start_rx
+                    .recv_timeout(Duration::from_secs(10))
+                    .unwrap();
+            }));
+            let view = db
+                .create_materialized_view("v", "SELECT id, payload FROM t", ViewRefreshMode::Async)
+                .unwrap();
+            start_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+
+            // Commit 1 is small (~4 KiB), Commit 2 is ~80 KiB.
+            let mut tx1 = db.begin_txn();
+            tx1.insert(
+                t,
+                vec![Value::Int64(10), Value::VarChar("s".repeat(4 * 1024))],
+            )
+            .unwrap();
+            let ts1 = tx1.commit().unwrap();
+            let mut tx2 = db.begin_txn();
+            tx2.insert(
+                t,
+                vec![Value::Int64(20), Value::VarChar("L".repeat(80 * 1024))],
+            )
+            .unwrap();
+            let ts2 = tx2.commit().unwrap();
+
+            // Gate before lookahead so commit 1 is admitted, then deny commit 2's lookahead read.
+            let (before_la_tx, before_la_rx) = std::sync::mpsc::channel();
+            let (resume_la_tx, resume_la_rx) = std::sync::mpsc::channel::<()>();
+            view.set_test_async_before_lookahead_hook(Box::new(move || {
+                before_la_tx.send(()).unwrap();
+                resume_la_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            }));
+            let (after_la_tx, after_la_rx) = std::sync::mpsc::channel();
+            let (resume_after_tx, resume_after_rx) = std::sync::mpsc::channel::<()>();
+            view.set_test_async_after_lookahead_hook(Box::new(move || {
+                after_la_tx.send(()).unwrap();
+                resume_after_rx
+                    .recv_timeout(Duration::from_secs(10))
+                    .unwrap();
+            }));
+
+            release_start_tx.send(()).unwrap();
+            before_la_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+
+            // Commit 1 is admitted right now; leave ~70 KiB free (enough for commit 1's 4 KiB
+            // step, strictly below commit 2's 80 KiB lookahead decode).
+            let mut blocker = db.memory_manager().reserve("la_blocker", None);
+            let hold = db
+                .memory_manager()
+                .available_bytes()
+                .saturating_sub(70 * 1024);
+            blocker.try_grow(hold).unwrap();
+            resume_la_tx.send(()).unwrap();
+
+            after_la_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            // Commit 2 was refused before decoding — view_cdc_used_bytes must hold only commit 1!
+            assert!(
+                db.memory_manager().view_cdc_used_bytes() < 32 * 1024,
+                "refused lookahead must not keep uncharged/oversized bytes: {}",
+                db.memory_manager().view_cdc_used_bytes()
+            );
+            resume_after_tx.send(()).unwrap();
+
+            // Commit 1 applies cleanly despite lookahead refusal.
+            assert!(
+                db.wait_for_view_commit_ts("v", ts1, Some(Duration::from_secs(10)))
+                    .unwrap()
+            );
+            // Release blocker, send commit 3, and verify all 3 commits apply in order.
+            drop(blocker);
+            let mut tx3 = db.begin_txn();
+            tx3.insert(
+                t,
+                vec![Value::Int64(30), Value::VarChar("m".repeat(4 * 1024))],
+            )
+            .unwrap();
+            let ts3 = tx3.commit().unwrap();
+            assert!(ts2 < ts3);
+            assert!(
+                db.wait_for_view_commit_ts("v", ts3, Some(Duration::from_secs(3)))
+                    .unwrap(),
+                "timed out waiting for ts3={ts3}: applied={}, err={:?}, used={}, olap={}, cdc={}, spine={}",
+                view.applied_commit_ts(),
+                view.last_error(),
+                db.memory_manager().used_bytes(),
+                db.memory_manager().olap_used_bytes(),
+                db.memory_manager().view_cdc_used_bytes(),
+                db.memory_manager().spine_used_bytes(),
+            );
+            assert!(view.last_error().is_none(), "{:?}", view.last_error());
+            let mut ids: Vec<i64> = view
+                .materialize_rows()
+                .unwrap()
+                .into_iter()
+                .map(|r| match r[0] {
+                    Value::Int64(v) => v,
+                    _ => unreachable!(),
+                })
+                .collect();
+            ids.sort_unstable();
+            assert_eq!(ids, vec![10, 20, 30]);
+            drop((view, db));
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+
+        // --- Case 3: Deny concat admission (F-001), verify fallback to smaller group without failing ---
+        {
+            let dir = stage3_test_dir("a11_async_concat_fallback");
+            let mut cfg = DbConfig::default();
+            cfg.exec.memory_limit_bytes = 512 * 1024;
+            cfg.exec.spine_mem_budget_bytes = 128 * 1024;
+            let db = Database::open(&dir, cfg).unwrap();
+            let t = db
+                .create_table(
+                    "t",
+                    vec![
+                        ColumnDef::new("id", crate::DataType::Int64, false),
+                        ColumnDef::new("payload", crate::DataType::VarChar, false),
+                    ],
+                )
+                .unwrap();
+
+            let (start_tx, start_rx) = std::sync::mpsc::channel();
+            let (release_start_tx, release_start_rx) = std::sync::mpsc::channel::<()>();
+            *db.test_async_worker_start_hook.lock().unwrap() = Some(Box::new(move || {
+                start_tx.send(()).unwrap();
+                release_start_rx
+                    .recv_timeout(Duration::from_secs(10))
+                    .unwrap();
+            }));
+            let view = db
+                .create_materialized_view("v", "SELECT id, payload FROM t", ViewRefreshMode::Async)
+                .unwrap();
+            start_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+
+            // Commit two ~20 KiB batches that coalesce into one burst before concat.
+            let payload = "c".repeat(20 * 1024);
+            let mut tx1 = db.begin_txn();
+            tx1.insert(t, vec![Value::Int64(1), Value::VarChar(payload.clone())])
+                .unwrap();
+            let ts1 = tx1.commit().unwrap();
+            let mut tx2 = db.begin_txn();
+            tx2.insert(t, vec![Value::Int64(2), Value::VarChar(payload.clone())])
+                .unwrap();
+            let _ts2 = tx2.commit().unwrap();
+
+            let (concat_tx, concat_rx) = std::sync::mpsc::channel();
+            let (resume_concat_tx, resume_concat_rx) = std::sync::mpsc::channel::<()>();
+            view.set_test_async_before_concat_hook(Box::new(move || {
+                concat_tx.send(()).unwrap();
+                resume_concat_rx
+                    .recv_timeout(Duration::from_secs(10))
+                    .unwrap();
+            }));
+            let step_counts = Arc::new(Mutex::new(Vec::new()));
+            let sc = Arc::clone(&step_counts);
+            view.set_test_async_step_hook(Box::new(move |count| {
+                sc.lock().unwrap().push(count);
+            }));
+
+            release_start_tx.send(()).unwrap();
+            // Worker has admitted BOTH commits and is about to reserve concat workspace.
+            concat_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+
+            // Steal almost all remaining memory so `async_view_concat` is refused.
+            let mut blocker = db.memory_manager().reserve("concat_blocker", None);
+            let steal = db.memory_manager().available_bytes().saturating_sub(1024);
+            blocker.try_grow(steal).unwrap();
+            resume_concat_tx.send(()).unwrap();
+
+            // Give worker a moment to reject concat, drop+rewind commit 2, and keep waiting/running
+            // without recording any terminal error.
+            std::thread::sleep(Duration::from_millis(60));
+            assert!(
+                view.last_error().is_none(),
+                "F-001: concat refusal must never terminate async refresh: {:?}",
+                view.last_error()
+            );
+
+            // Release pressure and send commit 3.
+            drop(blocker);
+            let mut tx3 = db.begin_txn();
+            tx3.insert(t, vec![Value::Int64(3), Value::VarChar(payload.clone())])
+                .unwrap();
+            let ts3 = tx3.commit().unwrap();
+
+            assert!(
+                db.wait_for_view_commit_ts("v", ts3, Some(Duration::from_secs(3)))
+                    .unwrap(),
+                "timed out waiting for ts3={ts3}: applied={}, err={:?}, used={}, olap={}, cdc={}, spine={}",
+                view.applied_commit_ts(),
+                view.last_error(),
+                db.memory_manager().used_bytes(),
+                db.memory_manager().olap_used_bytes(),
+                db.memory_manager().view_cdc_used_bytes(),
+                db.memory_manager().spine_used_bytes(),
+            );
+            assert!(view.last_error().is_none(), "{:?}", view.last_error());
+            assert_eq!(view.applied_commit_ts(), ts3);
+            assert!(ts1 < ts3);
+            // The first step fell back to 1 commit (no concat!).
+            assert_eq!(*step_counts.lock().unwrap(), vec![1]);
+            let mut ids: Vec<i64> = view
+                .materialize_rows()
+                .unwrap()
+                .into_iter()
+                .map(|r| match r[0] {
+                    Value::Int64(v) => v,
+                    _ => unreachable!(),
+                })
+                .collect();
+            ids.sort_unstable();
+            assert_eq!(ids, vec![1, 2, 3]);
+            assert_eq!(db.memory_manager().view_cdc_used_bytes(), 0);
+            drop((view, db));
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+
+        // --- Case 4: Prompt cancellation while waiting on pressure & permanent oversize detection ---
+        {
+            let dir = stage3_test_dir("a11_async_cancel_and_oversize");
+            let mut cfg = DbConfig::default();
+            cfg.exec.memory_limit_bytes = 96 * 1024;
+            cfg.exec.spine_mem_budget_bytes = 32 * 1024;
+            let db = Database::open(&dir, cfg).unwrap();
+            let t = db
+                .create_table(
+                    "t",
+                    vec![
+                        ColumnDef::new("id", crate::DataType::Int64, false),
+                        ColumnDef::new("payload", crate::DataType::VarChar, false),
+                    ],
+                )
+                .unwrap();
+
+            // 4a: Prompt cancellation while parked on temporary pressure.
+            let view_cancel = db
+                .create_materialized_view(
+                    "v_cancel",
+                    "SELECT id, payload FROM t",
+                    ViewRefreshMode::Async,
+                )
+                .unwrap();
+            let mut blocker = db.memory_manager().reserve("cancel_blocker", None);
+            let fill = db.memory_manager().available_bytes().saturating_sub(512);
+            blocker.try_grow(fill).unwrap();
+            let mut tx1 = db.begin_txn();
+            tx1.insert(
+                t,
+                vec![Value::Int64(1), Value::VarChar("z".repeat(8 * 1024))],
+            )
+            .unwrap();
+            let _ts1 = tx1.commit().unwrap();
+            std::thread::sleep(Duration::from_millis(40));
+            let t0 = Instant::now();
+            assert!(db.drop_view("v_cancel").unwrap());
+            assert!(
+                t0.elapsed() < Duration::from_secs(2),
+                "drop_view during pressure wait took {:?}",
+                t0.elapsed()
+            );
+            drop((view_cancel, blocker));
+
+            // 4b: Permanently oversized single frame (> 96 KiB limit) reports typed
+            // MemoryLimitExceeded and does NOT advance applied_commit_ts or watermark.
+            let view_over = db
+                .create_materialized_view(
+                    "v_over",
+                    "SELECT id, payload FROM t",
+                    ViewRefreshMode::Async,
+                )
+                .unwrap();
+            let seed_ts = view_over.applied_commit_ts();
+            let mut tx_big = db.begin_txn();
+            tx_big
+                .insert(
+                    t,
+                    vec![Value::Int64(99), Value::VarChar("X".repeat(120 * 1024))],
+                )
+                .unwrap();
+            let big_ts = tx_big.commit().unwrap();
+            match db.wait_for_view_commit_ts("v_over", big_ts, Some(Duration::from_secs(5))) {
+                Err(Error::MemoryLimitExceeded { .. }) => {}
+                other => {
+                    panic!("expected typed MemoryLimitExceeded for oversized frame, got {other:?}")
+                }
+            }
+            assert_eq!(
+                view_over.applied_commit_ts(),
+                seed_ts,
+                "applied_commit_ts must not advance past a permanently oversized frame"
+            );
+            drop((view_over, db));
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    /// A1.1 / F-017: both first-event eviction (empty ring with allocated capacity) and full-ring
+    /// eviction must retire the queue storage and its `ViewCdc` reservation together outside the
+    /// hub lock as soon as the expired reader polls, even while the reader stays open.
+    #[test]
+    fn view_cdc_subscriber_eviction_retires_storage_and_reservation_together() {
+        let dir = stage3_test_dir("a11_f017_eviction");
+        let db = Database::open(&dir, DbConfig::default()).unwrap();
+        let t = db
+            .create_table(
+                "t",
+                vec![
+                    ColumnDef::new("id", crate::DataType::Int64, false),
+                    ColumnDef::new("s", crate::DataType::VarChar, false),
+                ],
+            )
+            .unwrap();
+        let view = db
+            .create_materialized_view("v", "SELECT id, s FROM t", ViewRefreshMode::Sync)
+            .unwrap();
+
+        // 1. First-event eviction: max_bytes = 1 guarantees the very first event evicts while
+        //    sub.queue.len() == 0 (but sub.queue.capacity() >= 64!).
+        view.set_cdc_buffer_limits(64, 1);
+        let mut first_evicted = db.open_view_cdc_reader("v").unwrap();
+        let ring1_bytes = db.memory_manager().view_cdc_used_bytes();
+        assert!(
+            ring1_bytes > 0,
+            "subscriber ring must reserve ViewCdc bytes"
+        );
+
+        // 2. Full-ring eviction: max_batches = 2, large max_bytes.
+        view.set_cdc_buffer_limits(2, 64 * 1024 * 1024);
+        let mut full_evicted = db.open_view_cdc_reader("v").unwrap();
+        let both_rings = db.memory_manager().view_cdc_used_bytes();
+        assert!(both_rings > ring1_bytes);
+        let ring2_bytes = both_rings - ring1_bytes;
+
+        // Commit 3 events: commit 1 evicts `first_evicted` (len == 0); commits 1..2 fill
+        // `full_evicted` and commit 3 evicts it (len == 2).
+        for i in 0..3i64 {
+            let mut txn = db.begin_txn();
+            txn.insert(
+                t,
+                vec![Value::Int64(i), Value::VarChar("payload".repeat(32))],
+            )
+            .unwrap();
+            txn.commit().unwrap();
+        }
+
+        // Poll `first_evicted` while keeping it open: must return CdcSlotExpired AND release
+        // its entire empty-but-allocated ring reservation immediately!
+        match first_evicted.next_batch() {
+            Err(Error::CdcSlotExpired { .. }) => {}
+            other => panic!("expected CdcSlotExpired for first-event eviction, got {other:?}"),
+        }
+        assert_eq!(
+            db.memory_manager().view_cdc_used_bytes(),
+            ring2_bytes,
+            "F-017: first-event eviction must release its empty allocated ring charge while reader remains open"
+        );
+
+        // Poll `full_evicted` while keeping it open: must return CdcSlotExpired AND release its
+        // ring reservation outside the lock.
+        match full_evicted.next_batch() {
+            Err(Error::CdcSlotExpired { .. }) => {}
+            other => panic!("expected CdcSlotExpired for full-ring eviction, got {other:?}"),
+        }
+        assert_eq!(
+            db.memory_manager().view_cdc_used_bytes(),
+            0,
+            "F-017: full-ring eviction must release its ring charge while reader remains open"
+        );
+
+        drop((first_evicted, full_evicted, view, db));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

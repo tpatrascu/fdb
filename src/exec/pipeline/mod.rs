@@ -19,8 +19,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::db::{Database, OwnedTransaction};
 use crate::error::{Error, Result};
 use crate::exec::batch::ExecBatch;
-use crate::exec::spill::{MemoryManager, MemoryReservation, SpillManager};
-use crate::exec::{AtomicExecutionStats, ExecutionConfig, MAX_WORKER_THREADS};
+use crate::exec::spill::{MemoryManager, MemoryReservation, OpContext, SpillManager};
+use crate::exec::{
+    AtomicExecutionStats, ExecutionConfig, MAX_WORKER_THREADS, MIN_TARGET_BATCH_BYTES,
+};
 use crate::types::Value;
 
 pub use agg::{DistinctSink, HashAggregateSink, VecAggSpec};
@@ -220,6 +222,26 @@ impl<'a> ExecContext<'a> {
     #[inline]
     pub fn target_batch_size(&self) -> usize {
         self.config.target_batch_size.max(1)
+    }
+
+    #[inline]
+    pub fn target_batch_bytes(&self) -> usize {
+        self.config.target_batch_bytes.max(MIN_TARGET_BATCH_BYTES)
+    }
+
+    /// Borrow a lightweight [`OpContext`] carrying this query's memory, spill, stats,
+    /// cancellation flag, and batch row/byte targets.
+    #[inline]
+    pub fn op_context(&self) -> OpContext<'_> {
+        OpContext::from_engine(
+            &self.memory,
+            &self.spill,
+            Some(self.stats),
+            self.cancelled,
+            self.target_batch_size(),
+            self.target_batch_bytes(),
+            self.query_id,
+        )
     }
 
     /// Row count above which a `LIMIT` is large enough for parallel execution to pay off

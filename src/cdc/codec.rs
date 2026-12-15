@@ -41,6 +41,7 @@
 //! so CDC blocks remain decodable even after `DROP TABLE`, and reusable by Phases 4B-5
 //! spill `.run` and `ColumnarSpine` `.spine` files.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use arrow_array::builder::{BinaryViewBuilder, StringViewBuilder};
@@ -56,6 +57,7 @@ use crate::cdc::{CdcDdlEvent, CdcEntry};
 use crate::checksum::{crc32c, crc32c_update};
 use crate::error::{Error, Result};
 use crate::exec::batch::{ExecBatch, arrow_type_to_fdb, value_to_array, zero_col_record_batch};
+use crate::exec::spill::{MemoryReservation, exec_batch_memory_bytes};
 use crate::types::{
     ColumnDef, DataType, TableId, TableSchema, Value, read_i64, read_slice, read_u8, read_u32,
 };
@@ -69,6 +71,30 @@ pub const FLAG_HAS_WEIGHTS: u32 = 1 << 0;
 /// silently decoded as keyless inside `.clog` / `wal.log`; `.run` / `.spine` readers call
 /// `decode_keyed_exec_batch`.
 pub const FLAG_HAS_KEYS: u32 = 1 << 1;
+
+#[cfg(test)]
+thread_local! {
+    /// Per-thread so concurrently running tests cannot perturb each other's counts.
+    static TEST_SCAN_OUTPUT_KEYS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_scan_output_keys_built() {
+    TEST_SCAN_OUTPUT_KEYS_BUILT.with(|c| c.set(0));
+}
+
+/// Scan outputs that materialized encoded keys on this thread since the last reset.
+#[cfg(test)]
+pub(crate) fn scan_output_keys_built() -> usize {
+    TEST_SCAN_OUTPUT_KEYS_BUILT.with(std::cell::Cell::get)
+}
+
+/// Test probe: count scan outputs that materialized encoded keys. No-op outside tests.
+#[inline]
+pub(crate) fn note_scan_output_key_built() {
+    #[cfg(test)]
+    TEST_SCAN_OUTPUT_KEYS_BUILT.with(|c| c.set(c.get() + 1));
+}
 
 /// Contiguous packed order-preserving encoded keys for a batch of `N` rows.
 ///
@@ -174,6 +200,34 @@ impl EncodedKeys {
             .capacity()
             .saturating_mul(4)
             .saturating_add(self.bytes.capacity())
+    }
+
+    /// Exact heap bytes required by [`Self::take`] for `indices`.
+    pub(crate) fn take_memory_bytes(&self, indices: &[u32]) -> usize {
+        if indices.is_empty() {
+            return 4;
+        }
+        let mut total = 0usize;
+        for &idx in indices {
+            let i = idx as usize;
+            total = total.saturating_add((self.offsets[i + 1] - self.offsets[i]) as usize);
+        }
+        indices
+            .len()
+            .saturating_add(1)
+            .saturating_mul(4)
+            .saturating_add(total)
+    }
+
+    /// Exact heap bytes required by [`Self::slice`] for `[offset .. offset + len)`.
+    pub(crate) fn slice_memory_bytes(&self, offset: usize, len: usize) -> usize {
+        if len == 0 {
+            return 4;
+        }
+        let byte_len = (self.offsets[offset + len] - self.offsets[offset]) as usize;
+        len.saturating_add(1)
+            .saturating_mul(4)
+            .saturating_add(byte_len)
     }
 
     /// Gather keys at `indices` into a fresh packed `EncodedKeys`.
@@ -1086,6 +1140,208 @@ pub fn pack_frame_entries(encoded_entries: &[Vec<u8>]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Compute a conservative upper bound on the decoded Arrow `ExecBatch` memory bytes for the
+/// `ColumnarBlock` at the start of `input` without decoding or allocating its columns.
+pub(crate) fn decoded_columnar_block_bound(input: &[u8]) -> Result<(usize, usize)> {
+    if input.len() < BLOCK_HEADER_LEN {
+        return Err(Error::InvalidSchema(
+            "truncated ColumnarBlock header".into(),
+        ));
+    }
+    if input[0..4] != BLOCK_MAGIC {
+        return Err(Error::InvalidSchema("invalid ColumnarBlock magic".into()));
+    }
+    let row_count = u32::from_le_bytes(input[4..8].try_into().unwrap()) as usize;
+    let col_count = u32::from_le_bytes(input[8..12].try_into().unwrap()) as usize;
+    let flags = u32::from_le_bytes(input[12..16].try_into().unwrap());
+    let payload_len = u32::from_le_bytes(input[16..20].try_into().unwrap()) as usize;
+    let total_encoded = BLOCK_HEADER_LEN
+        .checked_add(payload_len)
+        .ok_or_else(|| Error::InvalidSchema("ColumnarBlock length overflow".into()))?;
+    if input.len() < total_encoded {
+        return Err(Error::InvalidSchema(
+            "truncated ColumnarBlock payload".into(),
+        ));
+    }
+    let payload = &input[BLOCK_HEADER_LEN..total_encoded];
+    let mut varlen_cols = 0usize;
+    if payload.len() >= col_count {
+        for &tag in &payload[..col_count] {
+            if let Ok(DataType::VarChar | DataType::VarBytes) = DataType::from_u8(tag) {
+                varlen_cols += 1;
+            }
+        }
+    } else {
+        varlen_cols = col_count;
+    }
+    let has_weights = (flags & FLAG_HAS_WEIGHTS) != 0;
+    let view_and_offset_overhead =
+        varlen_cols.saturating_mul(row_count.saturating_mul(20).saturating_add(4));
+    let struct_and_align = col_count
+        .saturating_add(usize::from(has_weights))
+        .saturating_mul(512);
+    let zero_col = if col_count == 0 && row_count > 0 {
+        row_count.saturating_mul(8).max(64)
+    } else {
+        0
+    };
+    let bound = payload_len
+        .saturating_add(view_and_offset_overhead)
+        .saturating_add(struct_and_align)
+        .saturating_add(zero_col)
+        .max(64);
+    Ok((total_encoded, bound))
+}
+
+/// Decode [`CdcEntry`] items from a `.clog` frame payload under `reservation`, pre-admitting
+/// each matching `ZSetDelta` block before decoding Arrow columns and skipping non-matching tables
+/// when `table_filter` is provided.
+///
+/// Tracks `peak_frame_needed` (the maximum single-frame admission required against `reservation`
+/// while `payload` is live) so callers can distinguish temporary contention from a permanently
+/// oversized frame.
+pub(crate) fn unpack_frame_entries_admitted<F>(
+    payload: &[u8],
+    table_filter: Option<&HashSet<TableId>>,
+    reservation: &mut MemoryReservation,
+    peak_frame_needed: &mut usize,
+    mut name_resolver: F,
+) -> Result<Vec<CdcEntry>>
+where
+    F: FnMut(TableId, u32) -> Option<Vec<String>>,
+{
+    let mut cur = payload;
+    let count = read_u32(&mut cur)? as usize;
+    if count > cur.len() / MIN_CDC_ENTRY_ENCODED_LEN {
+        return Err(Error::InvalidSchema(format!(
+            "CDC frame entry count {count} exceeds the {} bytes available",
+            cur.len()
+        )));
+    }
+
+    let mut raw_entries: Vec<CdcEntry> = Vec::with_capacity(count);
+    for _ in 0..count {
+        let tag = read_u8(&mut cur)?;
+        match tag {
+            ENTRY_TAG_ZSET_DELTA => {
+                let table_id = TableId(read_u32(&mut cur)?);
+                let schema_version = read_u32(&mut cur)?;
+                let (encoded_len, decode_bound) = decoded_columnar_block_bound(cur)?;
+                if table_filter.is_some_and(|f| !f.contains(&table_id)) {
+                    cur = &cur[encoded_len..];
+                    continue;
+                }
+                let needed_now = reservation.reserved().saturating_add(decode_bound);
+                *peak_frame_needed = (*peak_frame_needed).max(needed_now);
+                reservation.try_grow(decode_bound)?;
+                let names = name_resolver(table_id, schema_version);
+                let delta = decode_exec_batch_with_names(&mut cur, names.as_deref())?;
+                let weights = delta.weights_slice().ok_or_else(|| {
+                    Error::InvalidSchema("CdcEntry::ZSetDelta missing HAS_WEIGHTS flag".into())
+                })?;
+                if weights.contains(&0) {
+                    return Err(Error::InvalidSchema(
+                        "CdcEntry::ZSetDelta contains zero-weight row".into(),
+                    ));
+                }
+                let actual = exec_batch_memory_bytes(&delta);
+                if actual < decode_bound {
+                    reservation.shrink(decode_bound - actual);
+                } else if actual > decode_bound {
+                    let extra = actual - decode_bound;
+                    *peak_frame_needed =
+                        (*peak_frame_needed).max(reservation.reserved().saturating_add(extra));
+                    reservation.try_grow(extra)?;
+                }
+                raw_entries.push(CdcEntry::ZSetDelta {
+                    table_id,
+                    schema_version,
+                    delta,
+                });
+            }
+            ENTRY_TAG_DDL => {
+                raw_entries.push(CdcEntry::Ddl(decode_cdc_ddl(&mut cur)?));
+            }
+            other => {
+                return Err(Error::InvalidSchema(format!(
+                    "unknown CdcEntry tag {other}"
+                )));
+            }
+        }
+    }
+    if !cur.is_empty() {
+        return Err(Error::InvalidSchema(format!(
+            "CDC frame payload has {} trailing unread bytes",
+            cur.len()
+        )));
+    }
+
+    // Coalesce consecutive ZSetDelta chunks from the same (table_id, schema_version) by moving
+    // entries rather than cloning, pre-admitting concatenation workspace when >1 chunks merge.
+    let mut entries: Vec<CdcEntry> = Vec::with_capacity(raw_entries.len());
+    let mut iter = raw_entries.into_iter().peekable();
+    while let Some(first) = iter.next() {
+        match first {
+            CdcEntry::ZSetDelta {
+                table_id: tid,
+                schema_version: ver,
+                delta,
+            } => {
+                let mut group = vec![delta];
+                while let Some(CdcEntry::ZSetDelta {
+                    table_id: next_tid,
+                    schema_version: next_ver,
+                    ..
+                }) = iter.peek()
+                    && *next_tid == tid
+                    && *next_ver == ver
+                {
+                    if let Some(CdcEntry::ZSetDelta { delta: d, .. }) = iter.next() {
+                        group.push(d);
+                    }
+                }
+                if group.len() == 1 {
+                    entries.push(CdcEntry::ZSetDelta {
+                        table_id: tid,
+                        schema_version: ver,
+                        delta: group.pop().unwrap(),
+                    });
+                } else {
+                    let in_bytes: usize = group.iter().map(exec_batch_memory_bytes).sum();
+                    let total_rows: usize = group.iter().map(ExecBatch::num_rows).sum();
+                    let concat_est = in_bytes
+                        .saturating_add(total_rows.saturating_mul(std::mem::size_of::<i64>()))
+                        .saturating_add(group[0].num_columns().saturating_mul(256))
+                        .max(64);
+                    *peak_frame_needed =
+                        (*peak_frame_needed).max(reservation.reserved().saturating_add(concat_est));
+                    reservation.try_grow(concat_est)?;
+                    let schema = group[0].schema();
+                    let merged = ExecBatch::concat(&schema, &group)?;
+                    drop(group);
+                    let merged_bytes = exec_batch_memory_bytes(&merged);
+                    let old_plus_est = in_bytes.saturating_add(concat_est);
+                    if merged_bytes < old_plus_est {
+                        reservation.shrink(old_plus_est - merged_bytes);
+                    } else if merged_bytes > old_plus_est {
+                        let extra = merged_bytes - old_plus_est;
+                        *peak_frame_needed =
+                            (*peak_frame_needed).max(reservation.reserved().saturating_add(extra));
+                        reservation.try_grow(extra)?;
+                    }
+                    entries.push(CdcEntry::ZSetDelta {
+                        table_id: tid,
+                        schema_version: ver,
+                        delta: merged,
+                    });
+                }
+            }
+            other => entries.push(other),
+        }
+    }
+    Ok(entries)
+}
+
 /// Decode all [`CdcEntry`] items from a `.clog` frame payload, coalescing consecutive
 /// `ZSetDelta` chunks belonging to the same `(table_id, schema_version)`.
 pub fn unpack_frame_entries<F>(payload: &[u8], mut name_resolver: F) -> Result<Vec<CdcEntry>>
@@ -1114,76 +1370,44 @@ where
 
     // Coalesce consecutive ZSetDelta chunks from the same (table_id, schema_version).
     let mut entries: Vec<CdcEntry> = Vec::with_capacity(raw_entries.len());
-    let mut i = 0;
-    while i < raw_entries.len() {
-        match &raw_entries[i] {
+    let mut iter = raw_entries.into_iter().peekable();
+    while let Some(first) = iter.next() {
+        match first {
             CdcEntry::ZSetDelta {
-                table_id,
-                schema_version,
-                ..
+                table_id: tid,
+                schema_version: ver,
+                delta,
             } => {
-                let tid = *table_id;
-                let ver = *schema_version;
-                let mut end = i + 1;
-                while end < raw_entries.len() {
-                    if let CdcEntry::ZSetDelta {
-                        table_id: next_tid,
-                        schema_version: next_ver,
-                        ..
-                    } = &raw_entries[end]
-                        && *next_tid == tid
-                        && *next_ver == ver
-                    {
-                        end += 1;
-                    } else {
-                        break;
+                let mut group = vec![delta];
+                while let Some(CdcEntry::ZSetDelta {
+                    table_id: next_tid,
+                    schema_version: next_ver,
+                    ..
+                }) = iter.peek()
+                    && *next_tid == tid
+                    && *next_ver == ver
+                {
+                    if let Some(CdcEntry::ZSetDelta { delta: d, .. }) = iter.next() {
+                        group.push(d);
                     }
                 }
-                if end == i + 1 {
-                    if let CdcEntry::ZSetDelta {
-                        table_id,
-                        schema_version,
-                        delta,
-                    } = &raw_entries[i]
-                    {
-                        entries.push(CdcEntry::ZSetDelta {
-                            table_id: *table_id,
-                            schema_version: *schema_version,
-                            delta: delta.clone(),
-                        });
-                    }
+                if group.len() == 1 {
+                    entries.push(CdcEntry::ZSetDelta {
+                        table_id: tid,
+                        schema_version: ver,
+                        delta: group.pop().unwrap(),
+                    });
                 } else {
-                    let mut batches = Vec::with_capacity(end - i);
-                    for item in &raw_entries[i..end] {
-                        if let CdcEntry::ZSetDelta { delta, .. } = item {
-                            batches.push(delta.clone());
-                        }
-                    }
-                    let merged = ExecBatch::concat(&batches[0].schema(), &batches)?;
+                    let schema = group[0].schema();
+                    let merged = ExecBatch::concat(&schema, &group)?;
                     entries.push(CdcEntry::ZSetDelta {
                         table_id: tid,
                         schema_version: ver,
                         delta: merged,
                     });
                 }
-                i = end;
             }
-            CdcEntry::Ddl(ddl) => {
-                entries.push(CdcEntry::Ddl(ddl.clone()));
-                i += 1;
-            }
-            CdcEntry::ViewZSetDelta {
-                view_id,
-                view_name,
-                delta,
-            } => {
-                entries.push(CdcEntry::ViewZSetDelta {
-                    view_id: *view_id,
-                    view_name: view_name.clone(),
-                    delta: delta.clone(),
-                });
-                i += 1;
-            }
+            other => entries.push(other),
         }
     }
     Ok(entries)

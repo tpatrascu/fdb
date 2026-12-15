@@ -1643,3 +1643,96 @@ fn default_spill_namespace_restricts_legacy_permissions_and_preserves_unrelated_
     assert_eq!(std::fs::read(unrelated_file).unwrap(), b"notes");
     assert!(unrelated_dir.is_dir());
 }
+
+/// Probe 4(a): 4,096 rows of 16 KiB strings (64 MiB logical) run through a PAX scan, hash join,
+/// hash aggregate and window under a 2 MiB cap and match a 256 MiB reference exactly, with every
+/// reservation and spill file released after each query.
+#[test]
+fn sixteen_kib_rows_under_two_mib_cap_match_reference_across_operators() {
+    let dir_ref = TestDir::new("wide16k_ref");
+    let dir_cap = TestDir::new("wide16k_cap");
+    let db_ref = open_db(dir_ref.path(), 256 * MIB, 2);
+    let db_cap = open_db(dir_cap.path(), SPILL_LIMIT, 2);
+    let n = 4_096i64;
+    let pad = "W".repeat(16 * 1024 - 8);
+    for db in [&db_ref, &db_cap] {
+        SqlSession::new(Arc::clone(db))
+            .execute("CREATE TABLE wide (id BIGINT, grp BIGINT, payload VARCHAR)")
+            .unwrap();
+        bulk_insert(
+            db,
+            "wide",
+            (0..n).map(|i| {
+                vec![
+                    Value::Int64(i),
+                    Value::Int64(i % 64),
+                    Value::VarChar(format!("{i:07}_{pad}")),
+                ]
+            }),
+        );
+    }
+    let mut r = SqlSession::new(Arc::clone(&db_ref));
+    let mut c = SqlSession::new(Arc::clone(&db_cap));
+    let queries = [
+        ("scan", "SELECT id, grp, payload FROM wide WHERE id % 3 = 0"),
+        (
+            "hash_join",
+            "SELECT a.id, b.id, b.payload FROM wide a JOIN wide b ON a.id = b.id + 1",
+        ),
+        (
+            "hash_agg",
+            "SELECT grp, COUNT(*), MAX(payload), MIN(payload) FROM wide GROUP BY grp",
+        ),
+        (
+            "window",
+            "SELECT id, payload, ROW_NUMBER() OVER (PARTITION BY grp ORDER BY id DESC) FROM wide",
+        ),
+    ];
+    for (label, sql) in queries {
+        let expected = query_rows(&mut r, sql);
+        let actual = query_rows(&mut c, sql);
+        assert!(!expected.is_empty(), "{label}: empty reference");
+        assert_rows_exact_unordered(&actual, &expected, label);
+        assert_clean_resources(&db_cap);
+    }
+    assert!(db_cap.memory_manager().peak_bytes() <= SPILL_LIMIT);
+}
+
+/// Probe 4(a), DBSP leg: 64 commits maintain a filtered materialized view over 1 KiB rows under
+/// a 2 MiB cap with the default spine budget, and the view matches a 256 MiB reference.
+#[test]
+fn materialized_view_under_two_mib_cap_with_default_spine_budget_matches_reference() {
+    let dir_ref = TestDir::new("mv_cap_ref");
+    let dir_cap = TestDir::new("mv_cap_cap");
+    let db_ref = open_db(dir_ref.path(), 256 * MIB, 2);
+    let db_cap = open_db(dir_cap.path(), SPILL_LIMIT, 2);
+    let pad = "M".repeat(1_016);
+    for db in [&db_ref, &db_cap] {
+        SqlSession::new(Arc::clone(db))
+            .execute_batch(
+                "CREATE TABLE src (id BIGINT, grp BIGINT, payload VARCHAR);
+                 CREATE MATERIALIZED VIEW mv_src AS
+                     SELECT id, grp, payload FROM src WHERE grp < 32;",
+            )
+            .unwrap();
+        for commit in 0..64i64 {
+            bulk_insert(
+                db,
+                "src",
+                (commit * 64..commit * 64 + 64).map(|i| {
+                    vec![
+                        Value::Int64(i),
+                        Value::Int64(i % 64),
+                        Value::VarChar(format!("{i:07}_{pad}")),
+                    ]
+                }),
+            );
+        }
+    }
+    let sql = "SELECT id, grp, payload FROM mv_src";
+    let expected = query_rows(&mut SqlSession::new(Arc::clone(&db_ref)), sql);
+    let actual = query_rows(&mut SqlSession::new(Arc::clone(&db_cap)), sql);
+    assert_eq!(expected.len(), 2_048);
+    assert_rows_exact_unordered(&actual, &expected, "mv_src");
+    assert!(db_cap.memory_manager().peak_bytes() <= SPILL_LIMIT);
+}

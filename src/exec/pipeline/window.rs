@@ -5,7 +5,7 @@
 
 use std::cmp::Ordering;
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 
 use arrow_array::builder::{BinaryViewBuilder, StringViewBuilder};
 use arrow_array::{
@@ -18,12 +18,15 @@ use arrow_schema::{DataType as ArrowDataType, SchemaRef};
 use arrow_select::take;
 
 use crate::error::{Error, Result};
-use crate::exec::batch::{ExecBatch, StageOutcome, value_to_array, zero_col_record_batch};
+use crate::exec::batch::{
+    BatchRowSizer, ExecBatch, PrepareStage, StagedBatch, value_to_array, zero_col_record_batch,
+};
 use crate::exec::pipeline::agg::encode_columnar_sort_key;
-use crate::exec::pipeline::join::{checked_row_count_u32, concat_exec_batches};
+use crate::exec::pipeline::join::checked_row_count_u32;
 use crate::exec::pipeline::sort::{
-    SortKeySpec, SortLocal, SortRunKeys, SortShared, SpillKeyFamilies, batch_bytes,
-    compare_sort_values, encode_order_keys, encode_partition_keys, try_sort_by,
+    SortKeySpec, SortLocal, SortRunKeys, SortShared, SpillGate, SpillKeyFamilies,
+    compare_sort_values, concat_staged_batches, encode_order_keys, encode_partition_keys,
+    staged_total_bytes, try_sort_by,
 };
 use crate::exec::pipeline::spool::{SequentialSpillRuns, SpoolBuffer};
 use crate::exec::pipeline::{ExecContext, PipelineSink};
@@ -57,7 +60,7 @@ pub struct WindowSink {
     order_by: Vec<SortKeySpec>,
     order_families: Mutex<SpillKeyFamilies>,
     funcs: Vec<VecWindowFunc>,
-    spill_gate: RwLock<()>,
+    spill_gate: SpillGate,
     shared: Mutex<SortShared>,
     output: Arc<SpoolBuffer>,
 }
@@ -78,7 +81,7 @@ impl WindowSink {
             order_families: Mutex::new(SpillKeyFamilies::new(order_by.len())),
             order_by,
             funcs,
-            spill_gate: RwLock::new(()),
+            spill_gate: SpillGate::default(),
             shared: Mutex::new(SortShared::new()),
             output,
         }
@@ -197,6 +200,20 @@ pub(crate) struct WindowPartitionEvaluator<'a> {
 }
 
 impl WindowPartitionEvaluator<'_> {
+    fn prepare_ram_window_staged(
+        &self,
+        staged: &[StagedBatch],
+        already_sorted: bool,
+        partition_by: &[VecExpr],
+        ctx: &ExecContext<'_>,
+    ) -> Result<(ExecBatch, MemoryReservation)> {
+        let mut memory = ctx.reserve_memory("window_in_memory");
+        memory.try_grow(staged_total_bytes(staged))?;
+        let input = concat_staged_batches(self.input_schema, staged)?;
+        self.prepare_ram_window_input(input, memory, already_sorted, partition_by, ctx)
+    }
+
+    #[cfg(test)]
     fn prepare_ram_window(
         &self,
         batches: &[ExecBatch],
@@ -205,8 +222,19 @@ impl WindowPartitionEvaluator<'_> {
         ctx: &ExecContext<'_>,
     ) -> Result<(ExecBatch, MemoryReservation)> {
         let mut memory = ctx.reserve_memory("window_in_memory");
-        memory.try_grow(batch_bytes(batches))?;
-        let input = concat_exec_batches(self.input_schema, batches)?;
+        memory.try_grow(crate::exec::pipeline::sort::batch_bytes(batches))?;
+        let input = crate::exec::pipeline::join::concat_exec_batches(self.input_schema, batches)?;
+        self.prepare_ram_window_input(input, memory, already_sorted, partition_by, ctx)
+    }
+
+    fn prepare_ram_window_input(
+        &self,
+        input: ExecBatch,
+        mut memory: MemoryReservation,
+        already_sorted: bool,
+        partition_by: &[VecExpr],
+        ctx: &ExecContext<'_>,
+    ) -> Result<(ExecBatch, MemoryReservation)> {
         let n = input.num_rows();
         checked_row_count_u32(n, "window partition")?;
         let mut peer_memory = ctx.reserve_memory("window_peer_workspace");
@@ -298,22 +326,38 @@ impl WindowPartitionEvaluator<'_> {
             return Ok(());
         }
         let target = ctx.target_batch_size().max(1);
-        if total_rows <= target {
+        let byte_budget = ctx.op_context().chunk_budget_bytes(4);
+        if total_rows <= target && exec_batch_memory_bytes(&batch) <= byte_budget {
             let bytes = exec_batch_memory_bytes(&batch);
             let part = memory.try_split_off(bytes, "window_ram_output");
             drop(memory);
             return emit(batch.attach_reservation(part));
         }
+        let sizer = BatchRowSizer::from_exec_batch(&batch);
         let mut offset = 0usize;
         while offset < total_rows {
             if ctx.is_cancelled() {
                 return Err(Error::Cancelled);
             }
-            let len = (total_rows - offset).min(target);
-            // Detach slices so downstream SpoolBuffer sees exact right-sized bytes rather than
-            // repeating full parent buffer capacity on every chunk.
-            let chunk = batch.detach_rows(offset, len)?;
-            emit(chunk)?;
+            let (mut len, _) = sizer.next_chunk(offset, target, byte_budget);
+            len = len.max(1);
+            // Pre-admit each detached chunk before allocating its independent buffers (`F-009`).
+            let (chunk, chunk_res) = loop {
+                let peak = batch.exact_detached_peak_bytes(offset, len);
+                let mut res = ctx.reserve_memory("window_ram_output_chunk");
+                match res.try_grow(peak) {
+                    Ok(_) => {
+                        let detached = batch.detach_rows(offset, len)?;
+                        res.resize(exec_batch_memory_bytes(&detached))?;
+                        break (detached, res);
+                    }
+                    Err(Error::MemoryLimitExceeded { .. }) if len > 1 => {
+                        len = (len / 2).max(1);
+                    }
+                    Err(err) => return Err(err),
+                }
+            };
+            emit(chunk.attach_reservation(chunk_res))?;
             offset += len;
         }
         drop(batch);
@@ -639,12 +683,13 @@ impl WindowPartitionEvaluator<'_> {
         } else {
             RecordBatch::try_new(Arc::clone(self.output_schema), columns)?
         };
-        let output = ExecBatch::from_parts(out, batch.weights.clone(), batch.derived_ownership());
+        let output = ExecBatch::from_derived(out, batch.weights.clone(), &[batch], Some(memory));
         emit(output)
     }
 }
 
 impl WindowSink {
+    #[cfg(test)]
     fn prepare_ram_window(
         &self,
         batches: &[ExecBatch],
@@ -653,6 +698,16 @@ impl WindowSink {
     ) -> Result<(ExecBatch, MemoryReservation)> {
         self.evaluator()
             .prepare_ram_window(batches, already_sorted, &self.partition_by, ctx)
+    }
+
+    fn prepare_ram_window_staged(
+        &self,
+        staged: &[StagedBatch],
+        already_sorted: bool,
+        ctx: &ExecContext<'_>,
+    ) -> Result<(ExecBatch, MemoryReservation)> {
+        self.evaluator()
+            .prepare_ram_window_staged(staged, already_sorted, &self.partition_by, ctx)
     }
 
     fn emit_ram_window(
@@ -817,8 +872,9 @@ impl WindowSink {
 }
 
 pub(crate) struct WindowPartition {
-    batches: Vec<ExecBatch>,
-    reservation: MemoryReservation,
+    batches: Vec<StagedBatch>,
+    staged_bytes: usize,
+    template: MemoryReservation,
     spill: Option<SequentialSpillRuns>,
     cap: usize,
 }
@@ -827,7 +883,8 @@ impl WindowPartition {
     pub(crate) fn new(ctx: &ExecContext<'_>) -> Self {
         Self {
             batches: Vec::new(),
-            reservation: ctx.reserve_memory("window_part"),
+            staged_bytes: 0,
+            template: ctx.reserve_memory("window_part"),
             spill: None,
             cap: (ctx.memory_manager().spill_trigger_bytes() / 2).max(64 * 1024),
         }
@@ -842,7 +899,7 @@ impl WindowPartition {
             return Err(Error::Cancelled);
         }
         // Staged slices can pin more spill backing storage than their visible sizes.
-        if !self.batches.is_empty() && self.reservation.available_bytes() < read_headroom {
+        if !self.batches.is_empty() && self.template.available_bytes() < read_headroom {
             self.spill_staged(ctx)?;
         }
         Ok(())
@@ -853,23 +910,30 @@ impl WindowPartition {
             return Ok(());
         }
         if self.spill.is_none() {
-            match slice.try_stage_into(&mut self.reservation, Some(self.cap.saturating_sub(1)))? {
-                StageOutcome::Staged {
-                    batch,
+            match StagedBatch::prepare(
+                slice,
+                &self.template,
+                self.staged_bytes,
+                Some(self.cap.saturating_sub(1)),
+            )? {
+                PrepareStage::Ready {
+                    staged,
                     pressure: MemoryPressure::Ok,
                 } => {
-                    self.batches.push(batch);
+                    self.staged_bytes = self.staged_bytes.saturating_add(staged.reserved_bytes());
+                    self.batches.push(staged);
                     return Ok(());
                 }
-                StageOutcome::Staged {
-                    batch,
+                PrepareStage::Ready {
+                    staged,
                     pressure: MemoryPressure::ShouldSpill,
                 } => {
-                    self.batches.push(batch);
+                    self.staged_bytes = self.staged_bytes.saturating_add(staged.reserved_bytes());
+                    self.batches.push(staged);
                     self.spill_staged(ctx)?;
                     return Ok(());
                 }
-                StageOutcome::NeedSpill { batch, .. } => {
+                PrepareStage::NeedCapacity { batch, .. } => {
                     slice = batch;
                 }
             }
@@ -883,13 +947,12 @@ impl WindowPartition {
         let spill = self.spill.get_or_insert_with(SequentialSpillRuns::default);
         for existing in self.batches.drain(..) {
             spill
-                .writer_for_batch(&existing, "window_run_index", ctx)?
-                .append_bounded(&existing, None, ctx.stats)?;
-            let bytes = exec_batch_memory_bytes(&existing);
+                .writer_for_batch(existing.batch(), "window_run_index", ctx)?
+                .append_bounded(existing.batch(), None, ctx.stats)?;
+            // Drops payload and its exact per-batch reservation together (`F-004`).
             drop(existing);
-            self.reservation.shrink(bytes);
         }
-        self.reservation.release_all();
+        self.staged_bytes = 0;
         Ok(spill)
     }
 
@@ -900,10 +963,10 @@ impl WindowPartition {
         emit: &mut impl FnMut(ExecBatch) -> Result<()>,
     ) -> Result<()> {
         if self.spill.is_none() && !self.batches.is_empty() {
-            match eval.prepare_ram_window(&self.batches, true, &[], ctx) {
+            match eval.prepare_ram_window_staged(&self.batches, true, &[], ctx) {
                 Ok((batch, memory)) => {
                     self.batches.clear();
-                    self.reservation.release_all();
+                    self.staged_bytes = 0;
                     return eval.emit_ram_window(batch, memory, ctx, emit);
                 }
                 Err(Error::MemoryLimitExceeded { .. }) => {
@@ -913,7 +976,6 @@ impl WindowPartition {
             }
         }
         if let Some(spill) = self.spill.take() {
-            self.reservation.release_all();
             let readers = spill.finish(ctx)?;
             eval.eval_and_emit_spilled_partition(&readers, ctx, emit)
         } else {
@@ -1942,7 +2004,7 @@ impl PipelineSink for WindowSink {
             return self.finalize_spilled(shared.spilled_runs, ctx);
         }
 
-        match self.prepare_ram_window(&shared.staged, false, ctx) {
+        match self.prepare_ram_window_staged(&shared.staged, false, ctx) {
             Ok((batch, memory)) => {
                 shared.clear();
                 self.emit_ram_window(batch, memory, ctx)?;
@@ -4774,7 +4836,7 @@ mod tests {
             asc: true,
             nulls_first: false,
         }];
-        assert!(batch_bytes(&batches) > 256 * 1024);
+        assert!(crate::exec::pipeline::sort::batch_bytes(&batches) > 256 * 1024);
         let actual =
             replay_window_test(&batches, funcs.clone(), order.clone(), 256 * 1024, true).unwrap();
         let expected = replay_window_test(&batches, funcs, order, 16 * 1024 * 1024, false).unwrap();

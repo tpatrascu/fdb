@@ -1003,10 +1003,11 @@ impl SpineGroupByOp {
         group_key_prefix: &[u8],
     ) -> Result<Option<(Vec<u8>, GroupState)>> {
         let (first_pos, _) = state_cursor.first_positive_under_prefix(group_key_prefix)?;
-        let Some((rb, row, _)) = first_pos else {
+        let Some((eb, row, _)) = first_pos else {
             return Ok(None);
         };
-        let blob_col = rb
+        let blob_col = eb
+            .batch
             .column(1)
             .as_any()
             .downcast_ref::<BinaryViewArray>()
@@ -1267,12 +1268,16 @@ impl SpineGroupByOp {
                 state_res.release_all();
                 return Ok(());
             }
+            // The Arrow copy coexists with the buffered rows until they are cleared.
+            let mut convert_res = state_res.sibling("dbsp_agg_state_convert");
+            convert_res.try_grow(state_res.reserved())?;
             let eb = build_two_binary_batch(&state_schema, state_col0, state_col1, state_ws)?;
             state_col0.clear();
             state_col1.clear();
             state_ws.clear();
             let res = state_cons.push_batch(&eb);
             drop(eb);
+            drop(convert_res);
             state_res.release_all();
             res
         };
@@ -1285,11 +1290,15 @@ impl SpineGroupByOp {
                 out_res.release_all();
                 return Ok(());
             }
+            // The Arrow copy coexists with the buffered rows until they are cleared.
+            let mut convert_res = out_res.sibling("dbsp_agg_out_convert");
+            convert_res.try_grow(out_res.reserved())?;
             let rb = rows_to_record_batch(&self.output_schema, out_rows)?;
             out_rows.clear();
             let eb = ExecBatch::with_weights(rb, Int64Array::from(std::mem::take(out_ws)))?;
             let res = out_cons.push_batch(&eb);
             drop(eb);
+            drop(convert_res);
             out_res.release_all();
             res
         };
@@ -1414,8 +1423,8 @@ impl SpineGroupByOp {
                             ext_needs_compaction[i] = true;
                         }
                         match first_pos {
-                            Some((rb, row, weight)) => {
-                                let val = extract_value_at(rb.column(1).as_ref(), row)?;
+                            Some((eb, row, weight)) => {
+                                let val = extract_value_at(eb.batch.column(1).as_ref(), row)?;
                                 Some((OrdValue(val), i128::from(weight)))
                             }
                             None => None,
@@ -1466,14 +1475,14 @@ impl SpineGroupByOp {
                 {
                     flush_state_buf(state_col0, state_col1, state_ws, state_res, state_cons)?;
                 }
+                // A refusal flushes the buffer and retries strictly; a refused transition with
+                // an empty buffer fails before anything is pushed (`F-006`).
                 let pressure = match state_res.try_grow(added_bytes) {
                     Ok(p) => p,
                     Err(Error::MemoryLimitExceeded { .. }) if !state_ws.is_empty() => {
                         flush_state_buf(state_col0, state_col1, state_ws, state_res, state_cons)?;
-                        let _ = state_res.try_grow(added_bytes);
-                        MemoryPressure::ShouldSpill
+                        state_res.try_grow(added_bytes)?
                     }
-                    Err(Error::MemoryLimitExceeded { .. }) => MemoryPressure::ShouldSpill,
                     Err(e) => return Err(e),
                 };
                 if let Some(old_blob) = active.old_blob {
@@ -1534,14 +1543,14 @@ impl SpineGroupByOp {
                 {
                     flush_out_buf(out_rows, out_ws, out_res, out_cons)?;
                 }
+                // A refusal flushes the buffer and retries strictly; a refused transition with
+                // an empty buffer fails before anything is pushed (`F-006`).
                 let pressure = match out_res.try_grow(added_bytes) {
                     Ok(p) => p,
                     Err(Error::MemoryLimitExceeded { .. }) if !out_ws.is_empty() => {
                         flush_out_buf(out_rows, out_ws, out_res, out_cons)?;
-                        let _ = out_res.try_grow(added_bytes);
-                        MemoryPressure::ShouldSpill
+                        out_res.try_grow(added_bytes)?
                     }
-                    Err(Error::MemoryLimitExceeded { .. }) => MemoryPressure::ShouldSpill,
                     Err(e) => return Err(e),
                 };
                 if let Some(r) = old_row {
@@ -1566,7 +1575,7 @@ impl SpineGroupByOp {
         let mut iter = grouped_delta_snap.scan_all(&cancelled)?;
         let mut active: Option<ActiveGroup> = None;
 
-        while let Some((eb, _)) = iter.next_batch()? {
+        while let Some(eb) = iter.next_payload_batch()? {
             let n = eb.num_rows();
             if n == 0 {
                 continue;

@@ -13,9 +13,10 @@ use arrow_schema::SchemaRef;
 use crate::dbsp::ops::{SpineFactory, take_rows_compact};
 use crate::error::{Error, Result};
 use crate::exec::batch::ExecBatch;
+use crate::exec::spill::run_file::spill_gather_row_bytes;
 use crate::exec::spill::{
-    ColumnarSpine, PreparedSpineUpdate, RetiredSpineResources, SpineKeySpec, SpineSnapshot,
-    SpineStats,
+    ColumnarSpine, PreparedSpineUpdate, ReservationKind, RetiredSpineResources, SpineKeySpec,
+    SpineSnapshot, SpineStats, exec_batch_memory_bytes,
 };
 
 pub struct PreparedDistinctStep {
@@ -101,8 +102,23 @@ impl SpineDistinctOp {
                 }
             }
             if !emit_indices.is_empty() {
+                // Admit the gathered survivors and their weights before materializing them.
+                let mut out_res = factory.memory.reserve_with_kind(
+                    "dbsp_distinct_out",
+                    ReservationKind::Spine,
+                    None,
+                );
+                let est = emit_indices.iter().fold(0usize, |total, &row| {
+                    total
+                        .saturating_add(spill_gather_row_bytes(&eb.batch, row as usize))
+                        .saturating_add(size_of::<i64>())
+                });
+                out_res.try_grow(est)?;
                 let rb = take_rows_compact(&self.schema, &eb.batch, &emit_indices)?;
+                drop(emit_indices);
                 let out_eb = ExecBatch::with_weights(rb, Int64Array::from(emit_weights))?;
+                out_res.resize(exec_batch_memory_bytes(&out_eb))?;
+                let out_eb = out_eb.attach_reservation(out_res);
                 consolidator.push_batch(&out_eb)?;
             }
         }

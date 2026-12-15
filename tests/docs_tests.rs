@@ -24,6 +24,23 @@ use std::path::Path;
 /// Describe a removed design in prose instead (see the banner in `docs/IMPLEMENTATION_PLAN.md`).
 const FORBIDDEN_IDENTIFIERS: &[(&str, &str)] = &[
     (
+        "try_stage_into",
+        "removed in A1.1: retaining sinks stage batches with StagedBatch::prepare, which keeps \
+         the exact reservation with each staged batch",
+    ),
+    (
+        "StageOutcome",
+        "removed in A1.1: replaced by PrepareStage, returned by StagedBatch::prepare",
+    ),
+    (
+        "unstage_for_spill",
+        "removed in A1.1: a refused StagedBatch hands back the batch with its original ownership",
+    ),
+    (
+        "attach_batch_charges",
+        "removed in A1.1: derived batches carry their charges through ExecBatch::from_derived",
+    ),
+    (
         "diff_zset",
         "removed in Phase 4A: there is no storage-level MVCC Z-set differencing API; \
          historical deltas come from the commit-ordered CDC log in src/cdc/",

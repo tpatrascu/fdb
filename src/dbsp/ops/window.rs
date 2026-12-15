@@ -7,7 +7,6 @@
 //! OLAP [`WindowPartition`] / [`WindowPartitionEvaluator`] (spilling oversized partitions
 //! automatically), and consolidates `new - old` via [`DeltaConsolidator`].
 
-use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -18,7 +17,7 @@ use crate::cdc::codec::EncodedKeys;
 use crate::dbsp::ops::{PositiveWeightExpander, SpineFactory, with_uniform_weight};
 use crate::error::{Error, Result};
 use crate::exec::AtomicExecutionStats;
-use crate::exec::batch::{ExecBatch, StageOutcome};
+use crate::exec::batch::{ExecBatch, PrepareStage, StagedBatch};
 use crate::exec::pipeline::ExecContext;
 use crate::exec::pipeline::sort::{SortKeySpec, encode_order_keys, encode_partition_keys};
 use crate::exec::pipeline::window::{
@@ -27,7 +26,6 @@ use crate::exec::pipeline::window::{
 use crate::exec::spill::{
     BloomKeyExtractor, ColumnarSpine, MemoryPressure, MemoryReservation, PreparedSpineUpdate,
     ReservationKind, RetiredSpineResources, SortKeyDir, SpineKeySpec, SpineSnapshot, SpineStats,
-    record_batch_memory_bytes,
 };
 use crate::exec::vec_expr::VecExpr;
 use crate::index::key::{encode_row_key_columns, encode_value_ordered};
@@ -211,7 +209,7 @@ impl SpineWindowOp {
             };
             loop {
                 win_part.spill_before_read(read_headroom, &ctx)?;
-                let Some((eb, _)) = iter.next_batch()? else {
+                let Some(eb) = iter.next_payload_batch()? else {
                     break;
                 };
                 let mut exp = PositiveWeightExpander::new(
@@ -249,68 +247,69 @@ impl SpineWindowOp {
         let flush_bytes_cap = (factory.memory.limit_bytes() / 16)
             .clamp(16 * 1024, 128 * 1024)
             .min((factory.memory.limit_bytes() / 4).max(1));
-        let mut pending_rbs: Vec<arrow_array::RecordBatch> = Vec::new();
+        // Window outputs waiting to be weighted and consolidated, each with its exact
+        // reservation (`F-006`).
+        let mut pending: Vec<StagedBatch> = Vec::new();
         let mut pending_rows = 0usize;
-        let mut pending_res =
+        let mut pending_bytes = 0usize;
+        let pending_template =
             factory
                 .memory
                 .reserve_with_kind("dbsp_window_pending", ReservationKind::Spine, None);
-        let flush_pending = |rbs: &mut Vec<arrow_array::RecordBatch>,
-                             rows: &mut usize,
-                             pending_res: &mut MemoryReservation,
+        let schema = &self.output_schema;
+        // Admit the uniform weight column for `rows` rows.
+        let admit_weights = |rows: usize| -> Result<MemoryReservation> {
+            let mut res = pending_template.sibling("dbsp_window_weights");
+            res.try_grow(rows.saturating_mul(size_of::<i64>()))?;
+            Ok(res)
+        };
+        let push_weighted = |batch: ExecBatch,
                              consolidator: &mut crate::dbsp::ops::DeltaConsolidator|
          -> Result<()> {
-            if rbs.is_empty() {
-                pending_res.release_all();
-                *rows = 0;
-                return Ok(());
+            let n = batch.num_rows();
+            let w_res = admit_weights(n)?;
+            let weighted = ExecBatch::from_parts(
+                batch.batch,
+                Some(Int64Array::from(vec![sign; n])),
+                batch.ownership,
+            );
+            let res = consolidator.push_batch(&weighted);
+            drop(weighted);
+            drop(w_res);
+            res
+        };
+        let flush_pending = |pending: &mut Vec<StagedBatch>,
+                             rows: &mut usize,
+                             bytes: &mut usize,
+                             consolidator: &mut crate::dbsp::ops::DeltaConsolidator|
+         -> Result<()> {
+            let staged = std::mem::take(pending);
+            let n = std::mem::take(rows);
+            let held = std::mem::take(bytes);
+            if staged.len() > 1 && !schema.fields().is_empty() {
+                // Admit the concatenation and its weights next to the staged batches.
+                let mut concat_res = pending_template.sibling("dbsp_window_concat");
+                if concat_res
+                    .try_grow(held.saturating_add(n.saturating_mul(size_of::<i64>())))
+                    .is_ok()
+                {
+                    let rbs: Vec<_> = staged.iter().map(|s| s.batch().batch.clone()).collect();
+                    let c = arrow_select::concat::concat_batches(schema, rbs.iter())?;
+                    drop(rbs);
+                    drop(staged);
+                    let combined = crate::exec::batch::compact_owned_byte_view_record_batch(c)?;
+                    let weighted = with_uniform_weight(combined, sign)?;
+                    concat_res.resize(crate::exec::spill::exec_batch_memory_bytes(&weighted))?;
+                    let res = consolidator.push_batch(&weighted);
+                    drop(weighted);
+                    drop(concat_res);
+                    return res;
+                }
             }
-            if rbs.len() == 1 {
-                let rb = rbs.pop().unwrap();
-                *rows = 0;
-                let weighted = with_uniform_weight(rb, sign)?;
-                let res = consolidator.push_batch(&weighted);
-                drop(weighted);
-                pending_res.release_all();
-                return res;
+            // Push each staged batch on its own, releasing it right after.
+            for s in staged {
+                push_weighted(s.into_charged_batch(), consolidator)?;
             }
-            if self.output_schema.fields().is_empty() {
-                let n = *rows;
-                rbs.clear();
-                *rows = 0;
-                let rb =
-                    crate::exec::batch::zero_col_record_batch(Arc::clone(&self.output_schema), n)?;
-                let weighted = with_uniform_weight(rb, sign)?;
-                let res = consolidator.push_batch(&weighted);
-                drop(weighted);
-                pending_res.release_all();
-                return res;
-            }
-            // Admit concatenation workspace before merging multiple batches; if headroom is tight,
-            // stream each retained batch individually so we never spike uncharged above the cap.
-            let concat_bytes = pending_res.reserved();
-            if pending_res.try_admit(concat_bytes).is_some() {
-                let c = arrow_select::concat::concat_batches(&self.output_schema, rbs.iter())?;
-                rbs.clear();
-                *rows = 0;
-                let combined = crate::exec::batch::compact_owned_byte_view_record_batch(c)?;
-                let _ = pending_res.resize(record_batch_memory_bytes(&combined));
-                let weighted = with_uniform_weight(combined, sign)?;
-                let res = consolidator.push_batch(&weighted);
-                drop(weighted);
-                pending_res.release_all();
-                return res;
-            }
-            *rows = 0;
-            for rb in rbs.drain(..) {
-                let b = record_batch_memory_bytes(&rb);
-                let weighted = with_uniform_weight(rb, sign)?;
-                let res = consolidator.push_batch(&weighted);
-                drop(weighted);
-                pending_res.shrink(b);
-                res?;
-            }
-            pending_res.release_all();
             Ok(())
         };
 
@@ -319,44 +318,44 @@ impl SpineWindowOp {
                 return Ok(());
             }
             let compacted = out_eb.compact_sparse_views()?;
-            match compacted.try_stage_into(&mut pending_res, Some(flush_bytes_cap))? {
-                StageOutcome::Staged { batch, pressure } => {
-                    pending_rows += batch.num_rows();
-                    pending_rbs.push(batch.batch);
+            match StagedBatch::prepare(
+                compacted,
+                &pending_template,
+                pending_bytes,
+                Some(flush_bytes_cap),
+            )? {
+                PrepareStage::Ready { staged, pressure } => {
+                    pending_rows += staged.num_rows();
+                    pending_bytes += staged.reserved_bytes();
+                    pending.push(staged);
                     if pending_rows >= factory.target_batch_size
-                        || pending_res.reserved() >= flush_bytes_cap
+                        || pending_bytes >= flush_bytes_cap
                         || pressure == MemoryPressure::ShouldSpill
                     {
                         flush_pending(
-                            &mut pending_rbs,
+                            &mut pending,
                             &mut pending_rows,
-                            &mut pending_res,
+                            &mut pending_bytes,
                             consolidator,
                         )?;
                     }
                 }
-                StageOutcome::NeedSpill { batch, .. } => {
+                PrepareStage::NeedCapacity { batch, .. } => {
                     flush_pending(
-                        &mut pending_rbs,
+                        &mut pending,
                         &mut pending_rows,
-                        &mut pending_res,
+                        &mut pending_bytes,
                         consolidator,
                     )?;
-                    let n = batch.num_rows();
-                    let weighted = ExecBatch::from_parts(
-                        batch.batch,
-                        Some(Int64Array::from(vec![sign; n])),
-                        batch.ownership,
-                    );
-                    consolidator.push_batch(&weighted)?;
+                    push_weighted(batch, consolidator)?;
                 }
             }
             Ok(())
         })?;
         flush_pending(
-            &mut pending_rbs,
+            &mut pending,
             &mut pending_rows,
-            &mut pending_res,
+            &mut pending_bytes,
             consolidator,
         )
     }
@@ -443,18 +442,32 @@ impl SpineWindowOp {
                         if last_part_prefix.as_deref() == Some(prefix) {
                             continue;
                         }
-                        let entry_bytes = prefix.len().saturating_add(size_of::<Vec<u8>>());
+                        // The entry and the `last_part_prefix` copy.
+                        let entry_bytes = prefix
+                            .len()
+                            .saturating_mul(2)
+                            .saturating_add(size_of::<Vec<u8>>());
                         if !batch_prefixes.is_empty()
-                            && (batch_prefix_res.reserved().saturating_add(entry_bytes)
+                            && batch_prefix_res.reserved().saturating_add(entry_bytes)
                                 > prefix_flush_cap
-                                || batch_prefix_res.try_admit(entry_bytes).is_none())
                         {
                             push_prefix_batch(&part_schema, &batch_prefixes, &mut part_cons)?;
                             batch_prefixes.clear();
                             batch_prefix_res.release_all();
                         }
-                        if batch_prefix_res.reserved() == 0 || batch_prefixes.is_empty() {
-                            let _ = batch_prefix_res.try_grow(entry_bytes);
+                        // On refusal flush and retry strictly; a refused prefix with nothing
+                        // buffered fails before it is copied (`F-006`).
+                        match batch_prefix_res.try_grow(entry_bytes) {
+                            Ok(_) => {}
+                            Err(Error::MemoryLimitExceeded { .. })
+                                if !batch_prefixes.is_empty() =>
+                            {
+                                push_prefix_batch(&part_schema, &batch_prefixes, &mut part_cons)?;
+                                batch_prefixes.clear();
+                                batch_prefix_res.release_all();
+                                batch_prefix_res.try_grow(entry_bytes)?;
+                            }
+                            Err(err) => return Err(err),
                         }
                         let owned = prefix.to_vec();
                         last_part_prefix = Some(owned.clone());
@@ -478,56 +491,43 @@ impl SpineWindowOp {
 
             let touched_parts_snap = part_cons.finish()?;
             let mut part_iter = touched_parts_snap.scan_all(cancelled)?;
-            while let Some((mut peb, _)) = part_iter.next_batch()? {
+            while let Some(peb) = part_iter.next_payload_batch()? {
                 let col = peb
                     .batch
                     .column(0)
                     .as_any()
                     .downcast_ref::<arrow_array::BinaryViewArray>()
                     .unwrap();
-                let mut prefixes: VecDeque<Vec<u8>> = VecDeque::with_capacity(peb.num_rows());
-                let mut total_prefix_bytes = 0usize;
-                for r in 0..peb.num_rows() {
-                    let bytes = col.value(r).to_vec();
-                    total_prefix_bytes = total_prefix_bytes
-                        .saturating_add(bytes.len().saturating_add(size_of::<Vec<u8>>()));
-                    prefixes.push_back(bytes);
-                }
-                let mut part_prefixes_res = factory.memory.reserve_with_kind(
-                    "dbsp_window_part_prefixes",
+                // Replay one partition prefix at a time; the prefix batch keeps its own charge
+                // and only the prefix being replayed is copied (and admitted) (`F-006`).
+                let mut prefix_res = factory.memory.reserve_with_kind(
+                    "dbsp_window_part_prefix",
                     ReservationKind::Spine,
                     None,
                 );
-                if let Some(mut exclusive) = peb.take_exclusive_reservation() {
-                    part_prefixes_res.absorb(&mut exclusive);
+                for r in 0..peb.num_rows() {
+                    let value = col.value(r);
+                    prefix_res.resize(value.len().saturating_add(size_of::<Vec<u8>>()))?;
+                    let owned_prefix = value.to_vec();
+                    self.eval_partition_snapshot(
+                        &old_snap,
+                        &owned_prefix,
+                        -1,
+                        factory,
+                        &mut consolidator,
+                        cancelled,
+                    )?;
+                    self.eval_partition_snapshot(
+                        &new_snap,
+                        &owned_prefix,
+                        1,
+                        factory,
+                        &mut consolidator,
+                        cancelled,
+                    )?;
                 }
+                drop(prefix_res);
                 drop(peb);
-                let _ = part_prefixes_res.resize(total_prefix_bytes);
-                while let Some(owned_prefix) = prefixes.pop_front() {
-                    let entry_bytes = owned_prefix.len().saturating_add(size_of::<Vec<u8>>());
-                    let res = (|| -> Result<()> {
-                        self.eval_partition_snapshot(
-                            &old_snap,
-                            &owned_prefix,
-                            -1,
-                            factory,
-                            &mut consolidator,
-                            cancelled,
-                        )?;
-                        self.eval_partition_snapshot(
-                            &new_snap,
-                            &owned_prefix,
-                            1,
-                            factory,
-                            &mut consolidator,
-                            cancelled,
-                        )
-                    })();
-                    drop(owned_prefix);
-                    part_prefixes_res.shrink(entry_bytes);
-                    res?;
-                }
-                part_prefixes_res.release_all();
             }
         }
 

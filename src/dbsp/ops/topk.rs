@@ -7,17 +7,16 @@
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use arrow_array::Int64Array;
 use arrow_schema::SchemaRef;
 
 use crate::cdc::codec::EncodedKeys;
 use crate::dbsp::ops::SpineFactory;
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::exec::batch::ExecBatch;
 use crate::exec::pipeline::sort::{SortKeySpec, encode_order_keys};
 use crate::exec::spill::{
-    BloomKeyExtractor, ColumnarSpine, PreparedSpineUpdate, RetiredSpineResources, SortKeyDir,
-    SpineKeySpec, SpineSnapshot, SpineStats,
+    BloomKeyExtractor, ColumnarSpine, PreparedSpineUpdate, ReservationKind, RetiredSpineResources,
+    SortKeyDir, SpineKeySpec, SpineSnapshot, SpineStats,
 };
 use crate::index::key::encode_row_key_columns;
 
@@ -150,25 +149,23 @@ impl SpineTopKOp {
 
         // Retract old top-K slice `[offset, offset + limit)`.
         let mut old_iter = old_snap.positive_range_iter(self.offset, self.limit, &cancelled)?;
-        while let Some((eb, _)) = old_iter.next_batch()? {
+        while let Some(eb) = old_iter.next_payload_batch()? {
             if eb.is_empty() {
                 continue;
             }
-            let ws = eb.weights_slice();
-            let neg_ws: Vec<i64> = (0..eb.num_rows())
-                .map(|r| {
-                    let w = ws.map_or(1i64, |s| s[r]);
-                    w.checked_neg()
-                        .ok_or_else(|| Error::SqlExec("TopK weight negation overflow".into()))
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let neg_eb = ExecBatch::with_weights(eb.batch, Int64Array::from(neg_ws))?;
+            // Admit the negated weights; the payload keeps its owner (`F-004`).
+            let mut w_res =
+                factory
+                    .memory
+                    .reserve_with_kind("dbsp_topk_negate", ReservationKind::Spine, None);
+            w_res.try_grow(eb.num_rows().saturating_mul(size_of::<i64>()))?;
+            let neg_eb = eb.negate_owned_with_reservation(Some(w_res))?;
             consolidator.push_batch(&neg_eb)?;
         }
 
         // Insert new top-K slice `[offset, offset + limit)`.
         let mut new_iter = new_snap.positive_range_iter(self.offset, self.limit, &cancelled)?;
-        while let Some((eb, _)) = new_iter.next_batch()? {
+        while let Some(eb) = new_iter.next_payload_batch()? {
             if eb.is_empty() {
                 continue;
             }

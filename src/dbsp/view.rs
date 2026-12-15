@@ -18,9 +18,10 @@ use arrow_array::Int64Array;
 use arrow_schema::SchemaRef;
 
 use crate::cdc::log::CdcLog;
+use crate::cdc::reader::{AdmittedCdcBatch, AdmittedReadOutcome};
 use crate::cdc::{CdcBatch, CdcEntry, CdcReader};
 use crate::dbsp::circuit::{
-    CircuitCommitMode, DbspCircuit, LinearCircuitEval, PreparedCircuitStep,
+    CircuitCommitMode, DbspCircuit, LinearCircuitEval, LinearEvalOutcome, PreparedCircuitStep,
     RetiredCircuitResources, ViewSpineStats,
 };
 use crate::dbsp::ops::extract_row_values;
@@ -29,7 +30,7 @@ use crate::exec::AtomicExecutionStats;
 use crate::exec::batch::{ExecBatch, compact_owned_byte_view_record_batch, zero_col_record_batch};
 use crate::exec::spill::spine::runs_key_weight_bound;
 use crate::exec::spill::{
-    ColumnarSpine, MemSpineRun, MemoryManager, MemoryPressure, MemoryReservation, ReservationKind,
+    ColumnarSpine, MemSpineRun, MemoryManager, MemoryReservation, ReservationKind,
     RetiredSpineResources, SpineRun, SpineRunList, SpineRuns, SpineSnapshot,
     exec_batch_memory_bytes,
 };
@@ -187,12 +188,14 @@ struct QueuedViewCdcItem {
 
 struct ViewCdcSubscriberState {
     queue: VecDeque<QueuedViewCdcItem>,
-    /// The queue a Stage-3 eviction detached, parked here (by moving the whole `VecDeque`, which
-    /// allocates nothing) so the subscriber's own thread drops it outside every publication lock.
-    evicted: VecDeque<QueuedViewCdcItem>,
+    /// The queue a Stage-3 eviction detached, paired with its `MemoryReservation` and parked here
+    /// (by moving the `VecDeque` and `MemoryReservation`, which allocates nothing) so the
+    /// subscriber's own thread drops the storage before releasing the reservation outside every
+    /// publication lock.
+    evicted: Option<(VecDeque<QueuedViewCdcItem>, MemoryReservation)>,
     /// Admitted `MemoryManager` charge (`ReservationKind::ViewCdc`) for this subscriber's
-    /// preallocated ring buffer. Released when the evicted ring is drained or on unsubscribe.
-    ring_res: MemoryReservation,
+    /// preallocated ring buffer. Moved into `evicted` on eviction or dropped on unsubscribe.
+    ring_res: Option<MemoryReservation>,
     max_batches: usize,
     max_bytes: usize,
     queued_bytes: usize,
@@ -289,14 +292,26 @@ impl ViewCdcHub {
     fn prepare_subscriber_ring(&self) -> Result<PreparedViewCdcRing> {
         let max_batches = self.max_batches.load(Ordering::Acquire);
         let max_bytes = self.max_bytes.load(Ordering::Acquire);
-        let ring_bytes = max_batches.saturating_mul(size_of::<QueuedViewCdcItem>());
+        // `VecDeque::with_capacity(n)` allocates at least `n + 1` rounded up to a power of two
+        // (or `n` slots depending on std layout); pre-admit the conservative power-of-two bound
+        // and shrink to the exact allocated capacity after construction.
+        let est_slots = max_batches
+            .saturating_add(1)
+            .checked_next_power_of_two()
+            .unwrap_or(max_batches.saturating_add(1));
+        let est_ring_bytes = est_slots.saturating_mul(size_of::<QueuedViewCdcItem>());
         let mut ring_res = self.memory.reserve_with_kind(
             "view_cdc_subscriber_ring",
             ReservationKind::ViewCdc,
             None,
         );
-        ring_res.try_grow(ring_bytes)?;
+        ring_res.try_grow(est_ring_bytes)?;
         let queue = VecDeque::with_capacity(max_batches);
+        let actual_ring_bytes = queue
+            .capacity()
+            .max(max_batches)
+            .saturating_mul(size_of::<QueuedViewCdcItem>());
+        ring_res.resize(actual_ring_bytes)?;
         Ok(PreparedViewCdcRing {
             queue,
             ring_res,
@@ -318,8 +333,8 @@ impl ViewCdcHub {
             sub_id,
             ViewCdcSubscriberState {
                 queue: ring.queue,
-                evicted: VecDeque::new(),
-                ring_res: ring.ring_res,
+                evicted: None,
+                ring_res: Some(ring.ring_res),
                 max_batches: ring.max_batches,
                 max_bytes: ring.max_bytes,
                 queued_bytes: 0,
@@ -336,7 +351,7 @@ impl ViewCdcHub {
             view_id: self.view_id,
             view_name: self.view_name.clone(),
             position: start_position,
-            stale: VecDeque::new(),
+            stale: None,
         }
     }
 
@@ -393,9 +408,14 @@ impl ViewCdcHub {
                 sub.expired_requested_ts = sub.last_delivered_ts.saturating_add(1);
                 sub.expired_min_avail_ts = commit_ts;
                 sub.queued_bytes = 0;
-                // An expired subscriber is never enqueued again, so it needs no queue capacity.
-                debug_assert!(sub.evicted.is_empty());
-                sub.evicted = std::mem::take(&mut sub.queue);
+                // An expired subscriber is never enqueued again, so park both its allocated ring
+                // storage and its reservation together (zero allocation) to be dropped in order
+                // outside the lock even when `queue.len() == 0` (first-event eviction).
+                debug_assert!(sub.evicted.is_none());
+                let evicted_queue = std::mem::take(&mut sub.queue);
+                if let Some(evicted_res) = sub.ring_res.take() {
+                    sub.evicted = Some((evicted_queue, evicted_res));
+                }
             } else {
                 debug_assert!(sub.queue.len() < sub.queue.capacity());
                 sub.queue.push_back(QueuedViewCdcItem {
@@ -414,6 +434,28 @@ impl ViewCdcHub {
         let mut guard = self.inner.lock().unwrap();
         guard.closed = true;
         self.cv.notify_all();
+    }
+
+    /// Total `ViewCdc` reservation bytes held by active subscriber rings on this view.
+    fn total_ring_bytes(&self) -> usize {
+        let guard = self.inner.lock().unwrap();
+        guard
+            .subscribers
+            .values()
+            .map(|s| {
+                s.ring_res.as_ref().map_or(0, MemoryReservation::reserved)
+                    + s.evicted.as_ref().map_or(0, |(_, r)| r.reserved())
+            })
+            .sum()
+    }
+
+    /// Whether any subscriber on this view currently pins unpolled delta snapshots.
+    fn has_queued_deltas(&self) -> bool {
+        let guard = self.inner.lock().unwrap();
+        guard
+            .subscribers
+            .values()
+            .any(|s| !s.queue.is_empty() || s.evicted.as_ref().is_some_and(|(q, _)| !q.is_empty()))
     }
 
     /// Record that the async worker terminated with `err` and wake every blocked tail. The first
@@ -448,8 +490,9 @@ pub(crate) struct ViewCdcSubscription {
     view_id: ViewId,
     view_name: String,
     position: u64,
-    /// Queue detached by an eviction, moved out of the hub so it is dropped without the hub lock.
-    stale: VecDeque<QueuedViewCdcItem>,
+    /// Queue and reservation detached by an eviction, moved out of the hub as a pair so storage
+    /// drops before its reservation is released, completely outside the hub lock.
+    stale: Option<(VecDeque<QueuedViewCdcItem>, MemoryReservation)>,
 }
 
 impl ViewCdcSubscription {
@@ -479,9 +522,8 @@ impl ViewCdcSubscription {
             })));
         }
         if sub.expired {
-            if !sub.evicted.is_empty() {
-                self.stale = std::mem::take(&mut sub.evicted);
-                sub.ring_res.release_all();
+            if let Some(evicted) = sub.evicted.take() {
+                self.stale = Some(evicted);
             }
             return Some(Err(Error::CdcSlotExpired {
                 slot: format!("view:{}", self.view_name),
@@ -501,8 +543,9 @@ impl ViewCdcSubscription {
             let mut guard = hub.inner.lock().unwrap();
             self.poll_locked(&mut guard).unwrap_or(Ok(None))
         };
-        // Release evicted deltas (and any spill files they pin) without the hub lock.
-        self.stale = VecDeque::new();
+        // Release evicted ring storage (field `.0`) BEFORE its `MemoryReservation` (field `.1`),
+        // completely outside the hub lock.
+        self.stale = None;
         res
     }
 
@@ -511,7 +554,7 @@ impl ViewCdcSubscription {
         timeout: Option<Duration>,
     ) -> Result<Option<CdcBatch>> {
         let res = self.next_batch_blocking_locked(timeout);
-        self.stale = VecDeque::new();
+        self.stale = None;
         res
     }
 
@@ -682,6 +725,17 @@ pub struct MaterializedView {
     /// Runs once in the async worker thread before its first CDC read.
     #[cfg(test)]
     test_async_start_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Runs once in the async worker before reading a lookahead frame during burst coalescing.
+    #[cfg(test)]
+    test_async_before_lookahead_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Runs once in the async worker right after lookahead finishes for a burst.
+    #[cfg(test)]
+    test_async_after_lookahead_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Runs once in the async worker right before reserving concat workspace for a >1-frame burst.
+    #[cfg(test)]
+    test_async_before_concat_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Number of multi-commit coalesced steps applied by this view's async worker.
+    async_coalesced_steps: AtomicUsize,
 }
 
 impl MaterializedView {
@@ -747,6 +801,13 @@ impl MaterializedView {
             test_async_step_hook: Mutex::new(None),
             #[cfg(test)]
             test_async_start_hook: Mutex::new(None),
+            #[cfg(test)]
+            test_async_before_lookahead_hook: Mutex::new(None),
+            #[cfg(test)]
+            test_async_after_lookahead_hook: Mutex::new(None),
+            #[cfg(test)]
+            test_async_before_concat_hook: Mutex::new(None),
+            async_coalesced_steps: AtomicUsize::new(0),
         }
     }
 
@@ -758,6 +819,26 @@ impl MaterializedView {
     #[cfg(test)]
     pub(crate) fn set_test_async_start_hook(&self, hook: Box<dyn FnOnce() + Send>) {
         *self.test_async_start_hook.lock().unwrap() = Some(hook);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_async_before_lookahead_hook(&self, hook: Box<dyn FnOnce() + Send>) {
+        *self.test_async_before_lookahead_hook.lock().unwrap() = Some(hook);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_async_after_lookahead_hook(&self, hook: Box<dyn FnOnce() + Send>) {
+        *self.test_async_after_lookahead_hook.lock().unwrap() = Some(hook);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_async_before_concat_hook(&self, hook: Box<dyn FnOnce() + Send>) {
+        *self.test_async_before_concat_hook.lock().unwrap() = Some(hook);
+    }
+
+    /// Number of multi-commit coalesced steps applied by this view's async worker.
+    pub fn async_coalesced_steps(&self) -> usize {
+        self.async_coalesced_steps.load(Ordering::Relaxed)
     }
 
     /// Install a one-shot hook at the start of the next window partition replay of this view's
@@ -878,7 +959,7 @@ impl MaterializedView {
         let cancelled = AtomicBool::new(false);
         let mut iter = snap.scan_all(&cancelled)?;
         let mut rows = Vec::new();
-        while let Some((eb, _)) = iter.next_batch()? {
+        while let Some(eb) = iter.next_payload_batch()? {
             let ws = eb.weights_slice();
             for r in 0..eb.num_rows() {
                 let w = ws.map_or(1i64, |s| s[r]);
@@ -1073,17 +1154,40 @@ impl MaterializedView {
         });
     }
 
-    /// Signal the background `AsyncViewWorker` to stop, wake `CdcLog` immediately, and join it.
+    /// Signal the background `AsyncViewWorker` to stop, wake `CdcLog` and `MemoryManager`
+    /// waiters immediately, and join it.
     /// Must be called OUTSIDE `ViewRegistry::inner` and `commit_ddl_gate`.
     pub(crate) fn stop_and_join_async_worker(&self, cdc: &CdcLog) {
         let handle = self.async_worker.lock().unwrap().take();
         if let Some(mut h) = handle {
             h.stop.store(true, Ordering::Release);
             cdc.notify_waiters();
+            self.memory.notify_waiters();
             if let Some(t) = h.thread.take() {
                 let _ = t.join();
             }
         }
+    }
+
+    /// Best-effort release of avoidable in-memory spine runs owned by this async view, returning
+    /// the remaining spine reservation bytes still held by this view after flushing (including
+    /// on-disk run metadata and run-list charges).
+    fn release_avoidable_async_workspace(&self) -> usize {
+        let old_snap = {
+            let mut st = self.circuit.lock().unwrap();
+            let _ = st.circuit.flush_all_spines_to_disk(false);
+            let new_snap = st.circuit.snapshot_output();
+            let mut snap_guard = self.output_snapshot.write().unwrap();
+            std::mem::replace(&mut *snap_guard, new_snap)
+        };
+        drop(old_snap);
+        let st = self.circuit.lock().unwrap();
+        let circuit_res = st.circuit.spine_stats().total_reserved_bytes;
+        let last_delta_res = st
+            .last_delta
+            .as_ref()
+            .map_or(0, SpineSnapshot::total_reserved_bytes);
+        circuit_res.saturating_add(last_delta_res)
     }
 
     /// Step an `Async` view from its background worker thread (not on the OLTP commit path).
@@ -1184,13 +1288,12 @@ impl MaterializedView {
             return Ok(OptimisticReserveOutcome::NeedsExactFallback);
         };
         // Lock-free evaluation & standalone MemSpineRun construction outside all view locks!
-        let out_eb = match eval.eval_table_deltas(table_deltas, &self.memory) {
-            Ok(Some(eb)) => eb,
-            Ok(None) => return Ok(OptimisticReserveOutcome::Empty),
-            Err(Error::MemoryLimitExceeded { .. }) => {
+        let out_eb = match eval.eval_table_deltas(table_deltas, &self.memory)? {
+            LinearEvalOutcome::Output(eb) => eb,
+            LinearEvalOutcome::Empty => return Ok(OptimisticReserveOutcome::Empty),
+            LinearEvalOutcome::NeedsExactFallback => {
                 return Ok(OptimisticReserveOutcome::NeedsExactFallback);
             }
-            Err(e) => return Err(e),
         };
         let mem_run = match ColumnarSpine::build_standalone_fullrow_mem_run(
             &self.output_schema,
@@ -1483,7 +1586,12 @@ fn async_view_worker_loop(
     mut reader: CdcReader,
     stop: Arc<AtomicBool>,
 ) {
-    let mut pending_batch: Option<CdcBatch> = None;
+    // Pending admitted frames retain their exact `MemoryReservation`s alongside commit boundaries.
+    // On pressure, unapplied frames are dropped and `reader` rewinds to the first unapplied
+    // `commit_ts` (protected from Phase-1 GC by `cdc.view_watermarks[view_id]`).
+    let mut pending_frames: VecDeque<AdmittedCdcBatch> = VecDeque::new();
+    let mut force_single_frame_next = false;
+    let mut retried_single_after_flush = false;
 
     #[cfg(test)]
     {
@@ -1493,21 +1601,27 @@ fn async_view_worker_loop(
         }
     }
 
+    let is_only_own_memory = |own_spine_bytes: usize| -> bool {
+        let own_ring_bytes = view.cdc_hub.total_ring_bytes();
+        view.memory.olap_used_bytes() == 0
+            && view.memory.view_cdc_used_bytes() <= own_ring_bytes
+            && !view.cdc_hub.has_queued_deltas()
+            && view.memory.spine_used_bytes() <= own_spine_bytes
+    };
+
     while !stop.load(Ordering::Acquire) {
-        let first = if let Some(b) = pending_batch.take() {
-            b
+        // 1. Obtain the first admitted frame (from `pending_frames` or bounded CDC read).
+        let first = if let Some(admitted) = pending_frames.pop_front() {
+            admitted
         } else {
-            // Sample the observed frontier BEFORE reading so if `next_batch` returns `Ok(None)`,
-            // we know every commit `<= frontier.head` has been processed, filtered out,
-            // committed with empty deltas -- or lost its frame. Stage 3 runs in `commit_ts`
-            // order and records a lost frame under the same lock that raises the head, so the
-            // sampled lost-frame range covers every lost commit `<= frontier.head`.
+            // Sample the observed frontier BEFORE reading so if `next_batch_admitted` returns
+            // `Empty`, we know every commit `<= frontier.head` has been processed, filtered out,
+            // committed with empty deltas -- or lost its frame. `pending_frames` is empty here,
+            // so `reader.position()` has no unapplied frames ahead of published progress.
             let frontier = cdc.observed_frontier();
-            match reader.next_batch() {
-                Ok(Some(b)) => b,
-                Ok(None) => {
-                    // Never advance across a lost frame: the observed head only proves Stage 3
-                    // completed, not that the commit was frameless (F-002).
+            match reader.next_batch_admitted(&view.memory) {
+                Ok(AdmittedReadOutcome::Batch(admitted)) => admitted,
+                Ok(AdmittedReadOutcome::Empty) => {
                     let (caught_up_ts, gap) = frontier.resolve(reader.position());
                     if caught_up_ts > view.applied_commit_ts() {
                         view.advance_applied_commit_ts(caught_up_ts);
@@ -1515,9 +1629,6 @@ fn async_view_worker_loop(
                     }
                     reader.advance_past_empty(caught_up_ts);
                     if let Some((lo, hi)) = gap {
-                        // This session can never deliver the missing frame (live appends past
-                        // it are refused until a reopen re-projects the wal.log tail), so fail
-                        // every barrier at or past it instead of letting it hang or succeed.
                         let at = if lo == hi {
                             format!("commit_ts {lo}")
                         } else {
@@ -1527,8 +1638,6 @@ fn async_view_worker_loop(
                             .degradation()
                             .map(|d| format!(": {}", d.reason))
                             .unwrap_or_default();
-                        // Typed as `CdcCorrupt` on the CDC directory, the same variant a live append
-                        // past the gap reports (`CdcLog::append_frame_locking`).
                         view.record_async_error(&Error::CdcCorrupt {
                             path: cdc.cdc_dir().clone(),
                             offset: 0,
@@ -1542,14 +1651,41 @@ fn async_view_worker_loop(
                     if cdc.is_closed() || stop.load(Ordering::Acquire) {
                         break;
                     }
-                    // Block until a newer commit (data or empty) completes Stage 3, timeout
-                    // expires, or stop is signaled.
                     let target = caught_up_ts.max(view.applied_commit_ts()).saturating_add(1);
                     let _ = cdc.wait_for_observed_commit_ts_or_stop(
                         target,
                         Some(Duration::from_millis(50)),
                         &stop,
                     );
+                    continue;
+                }
+                Ok(AdmittedReadOutcome::PermanentlyOversized { needed, limit }) => {
+                    view.record_async_error(&Error::MemoryLimitExceeded {
+                        requested: needed,
+                        limit,
+                    });
+                    break;
+                }
+                Ok(AdmittedReadOutcome::TemporaryPressure {
+                    needed,
+                    observed_used,
+                }) => {
+                    // Release avoidable workspace outside `CoalesceGuard`, then check whether
+                    // anything else holds memory before waiting or reporting permanent oversize.
+                    let own_spine = view.release_avoidable_async_workspace();
+                    if needed <= view.memory.available_bytes() {
+                        continue;
+                    }
+                    if is_only_own_memory(own_spine) {
+                        view.record_async_error(&Error::MemoryLimitExceeded {
+                            requested: view.memory.used_bytes().saturating_add(needed),
+                            limit: view.memory.limit_bytes(),
+                        });
+                        break;
+                    }
+                    let wait_from = observed_used.min(view.memory.used_bytes()).max(1);
+                    view.memory
+                        .wait_for_release(wait_from, Duration::from_millis(20), &stop);
                     continue;
                 }
                 Err(err) => {
@@ -1559,70 +1695,170 @@ fn async_view_worker_loop(
             }
         };
 
-        // Coalesce bursts up to 64 batches / 16K rows when no view CDC subscriber needs per-commit
-        // granularity, while never mixing different `schema_version`s for the same table.
-        // `try_begin_coalesce` atomically checks for subscribers and pending enrollments; while
-        // the guard lives, enrollment waits until this step has published.
-        let coalesce_guard = view.cdc_hub.try_begin_coalesce();
+        // Handle DDL-only / empty-delta commits immediately without entering coalescing/concat.
+        if !cdc_batch_has_zset_deltas(&first.batch) {
+            let commit_ts = first.batch.commit_ts;
+            drop(first);
+            view.advance_applied_commit_ts(commit_ts);
+            cdc.update_view_watermark(view.view_id(), commit_ts);
+            continue;
+        }
+
+        // 2. Acquire coalescing guard (rechecked fresh on every iteration & retry so subscriber
+        //    enrollment is never blocked during pressure waits and gets per-commit granularity).
+        let coalesce_guard = if force_single_frame_next {
+            None
+        } else {
+            view.cdc_hub.try_begin_coalesce()
+        };
         let can_coalesce = coalesce_guard.is_some();
-        let mut last_commit_ts = first.commit_ts;
-        let mut last_txn_id = first.txn_id;
-        let mut batch_count = 1usize;
-        let mut total_rows = count_cdc_batch_rows(&first);
-        let mut burst_bytes = count_cdc_batch_bytes(&first);
+
         let burst_byte_cap = (view.memory.limit_bytes() / 8)
             .clamp(32 * 1024, 4 * 1024 * 1024)
             .min((view.memory.limit_bytes() / 4).max(1));
-        let mut burst_res =
-            view.memory
-                .reserve_with_kind("async_view_burst", ReservationKind::ViewCdc, None);
-        let first_admitted = burst_res.try_grow(burst_bytes).is_ok();
-        let mut per_table: HashMap<TableId, (u32, Vec<ExecBatch>)> = HashMap::new();
-        absorb_cdc_batch(&first, &mut per_table);
 
-        if can_coalesce && first_admitted && burst_bytes < burst_byte_cap {
-            while batch_count < ASYNC_COALESCE_MAX_BATCHES
+        let mut burst: Vec<AdmittedCdcBatch> = Vec::new();
+        let mut schema_versions: HashMap<TableId, u32> = HashMap::new();
+        record_schema_versions(&first.batch, &mut schema_versions);
+        let mut total_rows = count_cdc_batch_rows(&first.batch);
+        let mut burst_bytes = first.reservation.reserved();
+        burst.push(first);
+
+        // 3. Lookahead coalescing: keep individual `AdmittedCdcBatch` frames intact so commit
+        //    boundaries remain available until publication, and reserve concat workspace headroom
+        //    before accepting additional frames.
+        if can_coalesce && burst_bytes < burst_byte_cap {
+            #[cfg(test)]
+            {
+                let hook = view.test_async_before_lookahead_hook.lock().unwrap().take();
+                if let Some(hook) = hook {
+                    hook();
+                }
+            }
+
+            while burst.len() < ASYNC_COALESCE_MAX_BATCHES
                 && total_rows < ASYNC_COALESCE_MAX_ROWS
                 && burst_bytes < burst_byte_cap
                 && !view.memory.should_spill()
                 && !stop.load(Ordering::Acquire)
             {
-                match reader.next_batch() {
-                    Ok(Some(next_b)) => {
-                        let next_rows = count_cdc_batch_rows(&next_b);
-                        let next_bytes = count_cdc_batch_bytes(&next_b);
-                        if !can_merge_schema_versions(&next_b, &per_table)
-                            || total_rows.saturating_add(next_rows) > ASYNC_COALESCE_MAX_ROWS
-                            || burst_bytes.saturating_add(next_bytes) > burst_byte_cap
-                        {
-                            pending_batch = Some(next_b);
-                            break;
+                // Ensure sufficient headroom remains for both reading and concatenating.
+                if view.memory.available_bytes() < burst_bytes {
+                    break;
+                }
+
+                let next_admitted = if let Some(p) = pending_frames.pop_front() {
+                    Some(p)
+                } else {
+                    match reader.next_batch_admitted(&view.memory) {
+                        Ok(AdmittedReadOutcome::Batch(b)) => Some(b),
+                        Ok(AdmittedReadOutcome::Empty) => None,
+                        Ok(
+                            AdmittedReadOutcome::TemporaryPressure { .. }
+                            | AdmittedReadOutcome::PermanentlyOversized { .. },
+                        ) => {
+                            // Reader did not advance past the lookahead frame; apply the current
+                            // admitted burst first and handle this frame on the next iteration.
+                            None
                         }
-                        match burst_res.try_grow(next_bytes) {
-                            Ok(MemoryPressure::Ok) => {}
-                            Ok(MemoryPressure::ShouldSpill) => {
-                                burst_res.shrink(next_bytes);
-                                pending_batch = Some(next_b);
-                                break;
-                            }
-                            Err(Error::MemoryLimitExceeded { .. }) => {
-                                pending_batch = Some(next_b);
-                                break;
-                            }
-                            Err(err) => {
-                                view.record_async_error(&err);
-                                return;
-                            }
+                        Err(_) => {
+                            // Reader did not advance past the failing frame; apply already-admitted
+                            // valid frames first so no valid commit is dropped before reporting.
+                            None
                         }
-                        last_commit_ts = next_b.commit_ts;
-                        last_txn_id = next_b.txn_id;
-                        batch_count += 1;
-                        total_rows = total_rows.saturating_add(next_rows);
-                        burst_bytes = burst_bytes.saturating_add(next_bytes);
-                        absorb_cdc_batch(&next_b, &mut per_table);
                     }
-                    Ok(None) => break,
+                };
+
+                let Some(next_admitted) = next_admitted else {
+                    break;
+                };
+
+                let next_rows = count_cdc_batch_rows(&next_admitted.batch);
+                let next_bytes = next_admitted.reservation.reserved();
+                let next_concat_need = estimate_burst_concat_bytes_with(&burst, &next_admitted);
+                let compatible = can_merge_schema_versions(&next_admitted.batch, &schema_versions)
+                    && total_rows.saturating_add(next_rows) <= ASYNC_COALESCE_MAX_ROWS
+                    && burst_bytes.saturating_add(next_bytes) <= burst_byte_cap
+                    && !view.memory.should_spill()
+                    && next_concat_need <= view.memory.available_bytes();
+
+                if !compatible {
+                    if !view.memory.should_spill() && pending_frames.is_empty() {
+                        // Keep the already-admitted frame paired with its reservation.
+                        pending_frames.push_back(next_admitted);
+                    } else {
+                        // Release memory immediately and rewind the reader to replay this frame
+                        // (protected from GC by the unpublished view watermark).
+                        let replay_ts = next_admitted.batch.commit_ts;
+                        drop(next_admitted);
+                        pending_frames.clear();
+                        reader.rewind_to(replay_ts);
+                    }
+                    break;
+                }
+
+                record_schema_versions(&next_admitted.batch, &mut schema_versions);
+                total_rows = total_rows.saturating_add(next_rows);
+                burst_bytes = burst_bytes.saturating_add(next_bytes);
+                burst.push(next_admitted);
+            }
+
+            #[cfg(test)]
+            {
+                let hook = view.test_async_after_lookahead_hook.lock().unwrap().take();
+                if let Some(hook) = hook {
+                    hook();
+                }
+            }
+        }
+
+        // 4. Prepare table deltas by moving entries out of `burst`. If optional concatenation
+        //    hits temporary memory pressure, drop & rewind the unapplied tail to free workspace
+        //    and apply smaller admitted sub-bursts in strict commit order (down to 1 frame = 0
+        //    concat workspace).
+        let burst_first_ts = burst[0].batch.commit_ts;
+        let mut concat_res_opt: Option<MemoryReservation> = None;
+
+        if burst.len() > 1 {
+            #[cfg(test)]
+            {
+                let hook = view.test_async_before_concat_hook.lock().unwrap().take();
+                if let Some(hook) = hook {
+                    hook();
+                }
+            }
+
+            while burst.len() > 1 {
+                let concat_est = estimate_burst_concat_bytes(&burst);
+                if concat_est == 0 {
+                    // Disjoint tables across frames: no concatenation needed!
+                    break;
+                }
+                let mut res = view.memory.reserve_with_kind(
+                    "async_view_concat",
+                    ReservationKind::ViewCdc,
+                    None,
+                );
+                match res.try_grow(concat_est) {
+                    Ok(_) => {
+                        concat_res_opt = Some(res);
+                        break;
+                    }
+                    Err(Error::MemoryLimitExceeded { .. }) => {
+                        drop(res);
+                        // Shrink burst to its first half, dropping and rewinding the tail +
+                        // pending frames so their reservations immediately become free headroom.
+                        let keep = (burst.len() / 2).max(1);
+                        let tail_first_ts = burst[keep].batch.commit_ts;
+                        burst.truncate(keep);
+                        pending_frames.clear();
+                        reader.rewind_to(tail_first_ts);
+                    }
                     Err(err) => {
+                        drop(res);
+                        drop(burst);
+                        drop(pending_frames);
+                        drop(coalesce_guard);
                         view.record_async_error(&err);
                         return;
                     }
@@ -1630,22 +1866,50 @@ fn async_view_worker_loop(
             }
         }
 
-        if per_table.is_empty() {
+        let batch_count = burst.len();
+        let last_commit_ts = burst.last().unwrap().batch.commit_ts;
+        let last_txn_id = burst.last().unwrap().batch.txn_id;
+
+        let (table_deltas, burst_res) =
+            match build_burst_table_deltas(burst, concat_res_opt, &view.memory) {
+                Ok(pair) => pair,
+                Err(Error::MemoryLimitExceeded { requested, limit }) => {
+                    // Only reachable if actual concatenated Arrow size exceeded the conservative
+                    // pre-admitted estimate; rewind to `burst_first_ts` and retry single-frame.
+                    pending_frames.clear();
+                    reader.rewind_to(burst_first_ts);
+                    drop(coalesce_guard);
+                    if batch_count > 1 {
+                        force_single_frame_next = true;
+                        continue;
+                    }
+                    let own_spine = view.release_avoidable_async_workspace();
+                    if is_only_own_memory(own_spine) {
+                        view.record_async_error(&Error::MemoryLimitExceeded { requested, limit });
+                        break;
+                    }
+                    view.memory.wait_for_release(
+                        view.memory.used_bytes().max(1),
+                        Duration::from_millis(20),
+                        &stop,
+                    );
+                    continue;
+                }
+                Err(err) => {
+                    pending_frames.clear();
+                    drop(coalesce_guard);
+                    view.record_async_error(&err);
+                    break;
+                }
+            };
+
+        if table_deltas.is_empty() {
             drop(burst_res);
-            // Only DDL events in this commit(s); advance watermark cleanly.
+            drop(coalesce_guard);
             view.advance_applied_commit_ts(last_commit_ts);
             cdc.update_view_watermark(view.view_id(), last_commit_ts);
             continue;
         }
-
-        let table_deltas = match concat_per_table_deltas(per_table, &mut burst_res, &view.memory) {
-            Ok(td) => td,
-            Err(err) => {
-                drop(burst_res);
-                view.record_async_error(&err);
-                break;
-            }
-        };
 
         #[cfg(test)]
         {
@@ -1654,18 +1918,64 @@ fn async_view_worker_loop(
                 hook(batch_count);
             }
         }
+
         let stepped =
             view.step_async_batch(table_deltas, burst_res, last_commit_ts, last_txn_id, &stop);
         drop(coalesce_guard);
-        if let Err(err) = stepped {
-            // A step cancelled by DROP / close is not a view failure: exit quietly.
-            if !(matches!(err, Error::Cancelled) && stop.load(Ordering::Acquire)) {
-                view.record_async_error(&err);
+
+        match stepped {
+            Ok(()) => {
+                force_single_frame_next = false;
+                retried_single_after_flush = false;
+                if batch_count > 1 {
+                    view.async_coalesced_steps.fetch_add(1, Ordering::Relaxed);
+                }
+                cdc.update_view_watermark(view.view_id(), last_commit_ts);
             }
-            break;
+            Err(Error::Cancelled) if stop.load(Ordering::Acquire) => {
+                break;
+            }
+            Err(Error::MemoryLimitExceeded { requested, limit }) => {
+                // Rewind to `burst_first_ts` without advancing `applied_commit_ts` or watermark.
+                pending_frames.clear();
+                reader.rewind_to(burst_first_ts);
+                if batch_count > 1 {
+                    force_single_frame_next = true;
+                    retried_single_after_flush = false;
+                    continue;
+                }
+                let observed_used = view.memory.used_bytes();
+                let own_spine = view.release_avoidable_async_workspace();
+                if is_only_own_memory(own_spine) {
+                    if retried_single_after_flush {
+                        view.record_async_error(&Error::MemoryLimitExceeded { requested, limit });
+                        break;
+                    }
+                    retried_single_after_flush = true;
+                    continue;
+                }
+                retried_single_after_flush = false;
+                view.memory.wait_for_release(
+                    observed_used.min(view.memory.used_bytes()).max(1),
+                    Duration::from_millis(20),
+                    &stop,
+                );
+            }
+            Err(err) => {
+                view.record_async_error(&err);
+                break;
+            }
         }
-        cdc.update_view_watermark(view.view_id(), last_commit_ts);
     }
+}
+
+fn cdc_batch_has_zset_deltas(batch: &CdcBatch) -> bool {
+    batch.entries.iter().any(|e| {
+        matches!(
+            e,
+            CdcEntry::ZSetDelta { delta, .. } if !delta.is_empty()
+        )
+    })
 }
 
 fn count_cdc_batch_rows(batch: &CdcBatch) -> usize {
@@ -1679,37 +1989,7 @@ fn count_cdc_batch_rows(batch: &CdcBatch) -> usize {
         .sum()
 }
 
-fn count_cdc_batch_bytes(batch: &CdcBatch) -> usize {
-    batch
-        .entries
-        .iter()
-        .map(|e| match e {
-            CdcEntry::ZSetDelta { delta, .. } => exec_batch_memory_bytes(delta),
-            CdcEntry::Ddl(_) | CdcEntry::ViewZSetDelta { .. } => 0,
-        })
-        .sum()
-}
-
-fn can_merge_schema_versions(
-    batch: &CdcBatch,
-    existing: &HashMap<TableId, (u32, Vec<ExecBatch>)>,
-) -> bool {
-    for e in &batch.entries {
-        if let CdcEntry::ZSetDelta {
-            table_id,
-            schema_version,
-            ..
-        } = e
-            && let Some((prev_ver, _)) = existing.get(table_id)
-            && prev_ver != schema_version
-        {
-            return false;
-        }
-    }
-    true
-}
-
-fn absorb_cdc_batch(batch: &CdcBatch, dst: &mut HashMap<TableId, (u32, Vec<ExecBatch>)>) {
+fn record_schema_versions(batch: &CdcBatch, versions: &mut HashMap<TableId, u32>) {
     for e in &batch.entries {
         if let CdcEntry::ZSetDelta {
             table_id,
@@ -1718,21 +1998,104 @@ fn absorb_cdc_batch(batch: &CdcBatch, dst: &mut HashMap<TableId, (u32, Vec<ExecB
         } = e
             && !delta.is_empty()
         {
-            dst.entry(*table_id)
-                .or_insert_with(|| (*schema_version, Vec::new()))
-                .1
-                .push(delta.clone());
+            versions.entry(*table_id).or_insert(*schema_version);
         }
     }
 }
 
-fn concat_per_table_deltas(
-    per_table: HashMap<TableId, (u32, Vec<ExecBatch>)>,
-    burst_res: &mut MemoryReservation,
+fn can_merge_schema_versions(batch: &CdcBatch, existing: &HashMap<TableId, u32>) -> bool {
+    for e in &batch.entries {
+        if let CdcEntry::ZSetDelta {
+            table_id,
+            schema_version,
+            delta,
+        } = e
+            && !delta.is_empty()
+            && let Some(prev_ver) = existing.get(table_id)
+            && prev_ver != schema_version
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Conservative upper bound on the peak temporary workspace needed to concatenate per-table deltas
+/// across `burst` (plus an optional candidate lookahead frame `extra`).
+fn estimate_burst_concat_bytes_inner(
+    burst: &[AdmittedCdcBatch],
+    extra: Option<&AdmittedCdcBatch>,
+) -> usize {
+    let mut per_table: HashMap<TableId, (usize, usize, usize, usize)> = HashMap::new();
+    let iter = burst.iter().chain(extra);
+    for frame in iter {
+        for e in &frame.batch.entries {
+            if let CdcEntry::ZSetDelta {
+                table_id, delta, ..
+            } = e
+                && !delta.is_empty()
+            {
+                let entry = per_table.entry(*table_id).or_insert((0, 0, 0, 0));
+                entry.0 += 1;
+                entry.1 = entry.1.saturating_add(exec_batch_memory_bytes(delta));
+                entry.2 = entry.2.saturating_add(delta.num_rows());
+                entry.3 = entry.3.max(delta.num_columns());
+            }
+        }
+    }
+    let mut peak = 0usize;
+    for (_, (count, in_bytes, total_rows, num_cols)) in per_table {
+        if count > 1 {
+            // `concat_batches` + `compact_owned_byte_view_record_batch` + `Vec<i64>` weights +
+            // Arrow alignment/struct padding.
+            let table_peak = in_bytes
+                .saturating_add(total_rows.saturating_mul(size_of::<i64>()))
+                .saturating_add(num_cols.saturating_mul(512))
+                .max(64);
+            peak = peak.max(table_peak);
+        }
+    }
+    peak
+}
+
+fn estimate_burst_concat_bytes(burst: &[AdmittedCdcBatch]) -> usize {
+    estimate_burst_concat_bytes_inner(burst, None)
+}
+
+fn estimate_burst_concat_bytes_with(burst: &[AdmittedCdcBatch], extra: &AdmittedCdcBatch) -> usize {
+    estimate_burst_concat_bytes_inner(burst, Some(extra))
+}
+
+/// Move all `ZSetDelta` entries out of `burst` (zero cloning) and assemble per-table `ExecBatch`es
+/// covered by one unified `MemoryReservation`, using the pre-admitted `concat_res` whenever a
+/// table spans multiple frames.
+fn build_burst_table_deltas(
+    burst: Vec<AdmittedCdcBatch>,
+    concat_res: Option<MemoryReservation>,
     memory: &Arc<MemoryManager>,
-) -> Result<HashMap<TableId, ExecBatch>> {
+) -> Result<(HashMap<TableId, ExecBatch>, MemoryReservation)> {
+    let mut burst_res =
+        memory.reserve_with_kind("async_view_burst", ReservationKind::ViewCdc, None);
+    let mut per_table: HashMap<TableId, Vec<ExecBatch>> = HashMap::new();
+    for mut frame in burst {
+        burst_res.absorb(&mut frame.reservation);
+        for entry in frame.batch.entries {
+            if let CdcEntry::ZSetDelta {
+                table_id, delta, ..
+            } = entry
+                && !delta.is_empty()
+            {
+                per_table.entry(table_id).or_default().push(delta);
+            }
+        }
+    }
+
+    let mut concat_res = concat_res.unwrap_or_else(|| {
+        memory.reserve_with_kind("async_view_concat", ReservationKind::ViewCdc, None)
+    });
+
     let mut out = HashMap::with_capacity(per_table.len());
-    for (tid, (_, mut batches)) in per_table {
+    for (tid, mut batches) in per_table {
         if batches.is_empty() {
             continue;
         }
@@ -1743,13 +2106,13 @@ fn concat_per_table_deltas(
         let schema = batches[0].schema();
         let in_bytes: usize = batches.iter().map(exec_batch_memory_bytes).sum();
         let total_rows: usize = batches.iter().map(ExecBatch::num_rows).sum();
-        let mut concat_res =
-            memory.reserve_with_kind("async_view_concat", ReservationKind::ViewCdc, None);
-        concat_res.try_grow(
-            in_bytes
-                .saturating_add(total_rows.saturating_mul(size_of::<i64>()))
-                .max(64),
-        )?;
+        let needed = in_bytes
+            .saturating_add(total_rows.saturating_mul(size_of::<i64>()))
+            .saturating_add(batches[0].num_columns().saturating_mul(512))
+            .max(64);
+        if concat_res.reserved() < needed {
+            concat_res.try_grow(needed - concat_res.reserved())?;
+        }
         let mut rbs = Vec::with_capacity(batches.len());
         let mut weights = Vec::with_capacity(total_rows);
         for b in batches {
@@ -1768,13 +2131,25 @@ fn concat_per_table_deltas(
             compact_owned_byte_view_record_batch(c)?
         };
         drop(rbs);
-        burst_res.shrink(in_bytes);
         let combined = ExecBatch::with_weights(rb, Int64Array::from(weights))?;
-        concat_res.resize(exec_batch_memory_bytes(&combined))?;
-        burst_res.absorb(&mut concat_res);
+        let combined_bytes = exec_batch_memory_bytes(&combined);
+        // Move `in_bytes` from `burst_res` into `concat_res`, then move `combined_bytes` back into
+        // `burst_res` (zero global counter churn, preserving reusable headroom in `concat_res` for
+        // any remaining tables in this burst).
+        burst_res.transfer_to(&mut concat_res, in_bytes);
+        if concat_res.reserved() < combined_bytes {
+            concat_res.try_grow(combined_bytes - concat_res.reserved())?;
+        }
+        concat_res.transfer_to(&mut burst_res, combined_bytes);
         out.insert(tid, combined);
     }
-    Ok(out)
+    drop(concat_res);
+    // Ensure `burst_res` reflects the exact retained bytes of `out`.
+    let retained_bytes: usize = out.values().map(exec_batch_memory_bytes).sum();
+    if burst_res.reserved() > retained_bytes {
+        burst_res.shrink(burst_res.reserved() - retained_bytes);
+    }
+    Ok((out, burst_res))
 }
 
 // ============================================================================

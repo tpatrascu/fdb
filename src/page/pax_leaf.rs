@@ -988,6 +988,100 @@ impl<'a> PaxLeafRef<'a> {
         )?)
     }
 
+    /// Return the largest leading prefix count `1 <= k <= selection.len().min(max_rows)` whose
+    /// projected row bytes fit within `max_bytes` (or `1` if the very first row exceeds
+    /// `max_bytes`). Reads `VarSlot` lengths directly from the page buffer without touching
+    /// overflow pages (`F-014`).
+    pub(crate) fn chunk_selection_by_bytes(
+        &self,
+        schema: &TableSchema,
+        projection: Option<&[usize]>,
+        include_row_id: bool,
+        selection: &[u16],
+        max_rows: usize,
+        max_bytes: usize,
+    ) -> Result<usize> {
+        if selection.is_empty() {
+            return Ok(0);
+        }
+        if projection.is_some_and(|cols| cols.iter().any(|&col| col >= schema.columns.len())) {
+            return Err(Error::InvalidSchema(
+                "projection column is out of bounds".into(),
+            ));
+        }
+        self.validate_for_schema(schema)?;
+        let max_rows = max_rows.max(1).min(selection.len());
+        let page_cols = self.num_columns();
+
+        let mut fixed_per_row = if include_row_id { 8usize } else { 0usize };
+        let mut var_cols: Vec<usize> = Vec::new();
+        let col_iter = match projection {
+            Some(cols) => cols.to_vec(),
+            None => (0..schema.columns.len()).collect(),
+        };
+        for c in col_iter {
+            let col = &schema.columns[c];
+            if c >= page_cols {
+                fixed_per_row = fixed_per_row.saturating_add(match col.data_type {
+                    DataType::Bool => 1,
+                    DataType::Int32 | DataType::Float32 => 4,
+                    DataType::Int64
+                    | DataType::UInt64
+                    | DataType::Float64
+                    | DataType::Timestamp => 8,
+                    DataType::VarChar | DataType::VarBytes => {
+                        let extra = match col.default.as_ref() {
+                            Some(Value::VarChar(s)) if s.len() > 12 => s.len(),
+                            Some(Value::VarBytes(b)) if b.len() > 12 => b.len(),
+                            _ => 0,
+                        };
+                        16usize.saturating_add(extra)
+                    }
+                });
+                continue;
+            }
+            match col.data_type {
+                DataType::Bool => fixed_per_row = fixed_per_row.saturating_add(1),
+                DataType::Int32 | DataType::Float32 => {
+                    fixed_per_row = fixed_per_row.saturating_add(4);
+                }
+                DataType::Int64 | DataType::UInt64 | DataType::Float64 | DataType::Timestamp => {
+                    fixed_per_row = fixed_per_row.saturating_add(8);
+                }
+                DataType::VarChar | DataType::VarBytes => {
+                    fixed_per_row = fixed_per_row.saturating_add(16);
+                    var_cols.push(c);
+                }
+            }
+        }
+
+        if var_cols.is_empty() {
+            let row_w = fixed_per_row.max(1);
+            return Ok((max_bytes / row_w).clamp(1, max_rows));
+        }
+
+        let mut acc = 0usize;
+        let mut count = 0usize;
+        while count < max_rows {
+            let slot = usize::from(selection[count]);
+            let mut row_bytes = fixed_per_row;
+            for &c in &var_cols {
+                if !self.is_null(c, slot) {
+                    let len = self.var_slots(c)[slot].len();
+                    if len > 12 {
+                        row_bytes = row_bytes.saturating_add(len);
+                    }
+                }
+            }
+            if count > 0 && acc.saturating_add(row_bytes) > max_bytes {
+                break;
+            }
+            acc = acc.saturating_add(row_bytes);
+            count += 1;
+        }
+        Ok(count.max(1))
+    }
+
     /// Rebuild this page into a compacted Arrow-backed `PageBuf`, upgrading to the latest `schema`
     /// and optionally adapting `slot_capacity` `N` to observed varlen density.
     pub fn build_compacted(

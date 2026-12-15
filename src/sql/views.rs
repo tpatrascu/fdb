@@ -80,7 +80,8 @@ pub fn explain_dbsp_query(
         cfg.spine_mem_budget_bytes,
         cfg.target_batch_size,
         None,
-    );
+    )
+    .with_target_batch_bytes(cfg.target_batch_bytes);
     let circuit = lower_plan_graph_to_circuit(&graph, &meta, db, refresh_mode, factory)?;
     Ok(circuit.explain_dbsp(refresh_mode))
 }

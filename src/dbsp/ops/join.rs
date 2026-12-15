@@ -458,9 +458,16 @@ fn emit_inner_join_probe(
         .clamp(16 * 1024, 256 * 1024)
         .min((memory.limit_bytes() / 4).max(1));
 
-    let mut left_idx_buf: Vec<u32> = Vec::with_capacity(tile_limit.min(4096));
-    let mut right_idx_buf: Vec<u32> = Vec::with_capacity(tile_limit.min(4096));
-    let mut weight_buf: Vec<i128> = Vec::with_capacity(tile_limit.min(4096));
+    // Candidate buffers are admitted before they are allocated (`F-006`).
+    let (_cand_res, cand_cap) = admit_candidate_capacity(
+        memory,
+        2 * size_of::<u32>() + size_of::<i128>(),
+        tile_limit.min(4096),
+    )?;
+    let tile_limit = tile_limit.min(cand_cap.max(1));
+    let mut left_idx_buf: Vec<u32> = Vec::with_capacity(cand_cap);
+    let mut right_idx_buf: Vec<u32> = Vec::with_capacity(cand_cap);
+    let mut weight_buf: Vec<i128> = Vec::with_capacity(cand_cap);
     let mut tile_est_bytes = 0usize;
 
     while let Some((pb, pkeys)) = probe_iter.next_batch()? {
@@ -493,7 +500,7 @@ fn emit_inner_join_probe(
             } else {
                 build_snap.seek_prefix_iter(prefix, &cancelled)?
             };
-            while let Some((bb, _)) = build_iter.next_batch()? {
+            while let Some(bb) = build_iter.next_payload_batch()? {
                 let bn = bb.num_rows();
                 if bn == 0 {
                     continue;
@@ -614,55 +621,92 @@ fn flush_join_tile(
     consolidator: &mut DeltaConsolidator,
 ) -> Result<()> {
     let mut tile_res = memory.reserve_with_kind("dbsp_join_tile", ReservationKind::Spine, None);
-    if let Err(Error::MemoryLimitExceeded { .. }) = tile_res.try_grow(est_bytes.max(64)) {
-        drop(tile_res);
-        if left_idx.len() > 1 {
+    match tile_res.try_grow(est_bytes.max(64)) {
+        Ok(_) => {}
+        Err(Error::MemoryLimitExceeded { .. }) if left_idx.len() > 1 => {
+            drop(tile_res);
+            // Each half is sized from its own rows (`F-006`).
             let mid = left_idx.len() / 2;
-            let half_est = est_bytes.div_ceil(2);
-            flush_join_tile(
-                output_schema,
-                left_rb,
-                right_rb,
-                &left_idx[..mid],
-                &right_idx[..mid],
-                &weights[..mid],
-                half_est,
-                residual,
-                memory,
-                consolidator,
-            )?;
-            return flush_join_tile(
-                output_schema,
-                left_rb,
-                right_rb,
-                &left_idx[mid..],
-                &right_idx[mid..],
-                &weights[mid..],
-                half_est,
-                residual,
-                memory,
-                consolidator,
-            );
+            for (l, r, w) in [
+                (&left_idx[..mid], &right_idx[..mid], &weights[..mid]),
+                (&left_idx[mid..], &right_idx[mid..], &weights[mid..]),
+            ] {
+                flush_join_tile(
+                    output_schema,
+                    left_rb,
+                    right_rb,
+                    l,
+                    r,
+                    w,
+                    joined_pair_bytes(left_rb, right_rb, l, r),
+                    residual,
+                    memory,
+                    consolidator,
+                )?;
+            }
+            return Ok(());
         }
-        // Single-row tile exceeds remaining headroom: re-attempt exact admission or surface OOM.
-        tile_res = memory.reserve_with_kind("dbsp_join_tile", ReservationKind::Spine, None);
-        let _ = tile_res.try_grow(est_bytes.max(64));
+        // A refused single pair fails before anything is gathered.
+        Err(err) => return Err(err),
     }
     let joined = build_joined_batch(output_schema, left_rb, right_rb, left_idx, right_idx)?;
-    let _ = tile_res.resize(record_batch_memory_bytes(&joined));
+    tile_res.resize(record_batch_memory_bytes(&joined))?;
     let res = match eval_residual_mask(&joined, residual)? {
         None => consolidator.push_wide_weighted_batch(joined, weights),
         Some(keep) if keep.is_empty() => Ok(()),
         Some(keep) => {
+            // Admit the surviving rows while the joined tile is still alive.
+            let keep_bytes = keep.iter().fold(0usize, |total, &row| {
+                total
+                    .saturating_add(spill_gather_row_bytes(&joined, row as usize))
+                    .saturating_add(size_of::<i128>())
+            });
+            tile_res.try_grow(keep_bytes)?;
             let filtered_rb = take_rows_compact(output_schema, &joined, &keep)?;
             drop(joined);
-            let _ = tile_res.resize(record_batch_memory_bytes(&filtered_rb));
+            tile_res.resize(record_batch_memory_bytes(&filtered_rb))?;
             let filtered_ws: Vec<i128> = keep.iter().map(|&i| weights[i as usize]).collect();
             consolidator.push_wide_weighted_batch(filtered_rb, &filtered_ws)
         }
     };
     drop(tile_res);
     res
+}
+
+/// Admit candidate buffer capacity for up to `want` entries of `entry_bytes`, halving on
+/// refusal. A refused single entry is an error.
+fn admit_candidate_capacity(
+    memory: &Arc<MemoryManager>,
+    entry_bytes: usize,
+    want: usize,
+) -> Result<(crate::exec::spill::MemoryReservation, usize)> {
+    let mut res = memory.reserve_with_kind("dbsp_join_candidates", ReservationKind::Spine, None);
+    let mut cap = want.max(1);
+    loop {
+        match res.try_grow(cap.saturating_mul(entry_bytes)) {
+            Ok(_) => return Ok((res, cap)),
+            Err(Error::MemoryLimitExceeded { .. }) if cap > 1 => cap /= 2,
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// Gathered bytes of the joined pairs, using the same per-row sizes as the tile builders.
+fn joined_pair_bytes(
+    left_rb: &RecordBatch,
+    right_rb: &RecordBatch,
+    left_idx: &[u32],
+    right_idx: &[u32],
+) -> usize {
+    left_idx
+        .iter()
+        .zip(right_idx)
+        .fold(0usize, |total, (&l, &r)| {
+            total
+                .saturating_add(spill_gather_row_bytes(left_rb, l as usize).max(8))
+                .saturating_add(spill_gather_row_bytes(right_rb, r as usize).max(8))
+                .saturating_add(24)
+        })
 }
 
 /// Cursor streaming distinct join-key prefixes in ascending order from a sorted `SpineSnapshot`.
@@ -894,44 +938,39 @@ fn eval_residual_tile_matches(
     remaining: &mut usize,
 ) -> Result<()> {
     let mut tile_res = memory.reserve_with_kind("dbsp_join_res_tile", ReservationKind::Spine, None);
-    if let Err(Error::MemoryLimitExceeded { .. }) = tile_res.try_grow(est_bytes.max(64)) {
-        drop(tile_res);
-        if l_idx.len() > 1 {
+    match tile_res.try_grow(est_bytes.max(64)) {
+        Ok(_) => {}
+        Err(Error::MemoryLimitExceeded { .. }) if l_idx.len() > 1 => {
+            drop(tile_res);
+            // Each half is sized from its own rows (`F-006`).
             let mid = l_idx.len() / 2;
-            let half_est = est_bytes.div_ceil(2);
-            eval_residual_tile_matches(
-                joined_schema,
-                left_rb,
-                right_rb,
-                &l_idx[..mid],
-                &r_idx[..mid],
-                half_est,
-                residual,
-                memory,
-                matched,
-                remaining,
-            )?;
-            if *remaining == 0 {
-                return Ok(());
+            for (l, r) in [
+                (&l_idx[..mid], &r_idx[..mid]),
+                (&l_idx[mid..], &r_idx[mid..]),
+            ] {
+                if *remaining == 0 {
+                    break;
+                }
+                eval_residual_tile_matches(
+                    joined_schema,
+                    left_rb,
+                    right_rb,
+                    l,
+                    r,
+                    joined_pair_bytes(left_rb, right_rb, l, r),
+                    residual,
+                    memory,
+                    matched,
+                    remaining,
+                )?;
             }
-            return eval_residual_tile_matches(
-                joined_schema,
-                left_rb,
-                right_rb,
-                &l_idx[mid..],
-                &r_idx[mid..],
-                half_est,
-                residual,
-                memory,
-                matched,
-                remaining,
-            );
+            return Ok(());
         }
-        tile_res = memory.reserve_with_kind("dbsp_join_res_tile", ReservationKind::Spine, None);
-        let _ = tile_res.try_grow(est_bytes.max(64));
+        // A refused single pair fails before anything is gathered.
+        Err(err) => return Err(err),
     }
     let joined = build_joined_batch(joined_schema, left_rb, right_rb, l_idx, r_idx)?;
-    let _ = tile_res.resize(record_batch_memory_bytes(&joined));
+    tile_res.resize(record_batch_memory_bytes(&joined))?;
     let hits = eval_residual_mask(&joined, residual)?;
     match hits {
         None => {
@@ -989,12 +1028,16 @@ fn compute_left_batch_residual_matches(
     let left_row_bytes: Vec<usize> = (0..ln)
         .map(|r| spill_gather_row_bytes(left_rb, r).max(8))
         .collect();
-    let mut l_idx_buf: Vec<u32> = Vec::with_capacity(tile_limit.min(4096));
-    let mut r_idx_buf: Vec<u32> = Vec::with_capacity(tile_limit.min(4096));
+    // Candidate buffers are admitted before they are allocated (`F-006`).
+    let (_cand_res, cand_cap) =
+        admit_candidate_capacity(memory, 2 * size_of::<u32>(), tile_limit.min(4096))?;
+    let tile_limit = tile_limit.min(cand_cap.max(1));
+    let mut l_idx_buf: Vec<u32> = Vec::with_capacity(cand_cap);
+    let mut r_idx_buf: Vec<u32> = Vec::with_capacity(cand_cap);
     let mut tile_est_bytes = 0usize;
 
     while remaining > 0
-        && let Some((rb, _)) = right_iter.next_batch()?
+        && let Some(rb) = right_iter.next_payload_batch()?
     {
         let rn = rb.num_rows();
         if rn == 0 {
@@ -1608,7 +1651,7 @@ fn prepare_match_transition_join(
                     } else {
                         left_snap.seek_prefix_iter(&prefix, &cancelled)?
                     };
-                    while let Some((eb, _)) = iter.next_batch()? {
+                    while let Some(eb) = iter.next_payload_batch()? {
                         let n = eb.num_rows();
                         if n == 0 {
                             continue;
@@ -1737,7 +1780,7 @@ fn emit_all_positive_left_under_prefix(
     } else {
         left_snap.seek_prefix_iter(prefix, &cancelled)?
     };
-    while let Some((eb, _)) = iter.next_batch()? {
+    while let Some(eb) = iter.next_payload_batch()? {
         let n = eb.num_rows();
         if n == 0 {
             continue;
@@ -2005,5 +2048,74 @@ impl SpineSemiJoinOp {
             let _ = rc_spine.flush_all_to_disk(sync_data)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::exec::spill::SpillManager;
+    use crate::test_alloc::AllocScope;
+    use arrow_array::StringViewArray;
+
+    fn one_wide_row(name: &str, len: usize) -> RecordBatch {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            name,
+            ArrowDataType::Utf8View,
+            false,
+        )]));
+        let value = "y".repeat(len);
+        RecordBatch::try_new(
+            schema,
+            vec![Arc::new(StringViewArray::from(vec![value.as_str()]))],
+        )
+        .unwrap()
+    }
+
+    /// `F-006`: a join tile holding one pair that cannot be admitted fails with
+    /// `MemoryLimitExceeded` before gathering, concatenating, or evaluating anything.
+    #[test]
+    fn dbsp_join_tile_refused_singleton_allocates_nothing() {
+        let dir =
+            std::env::temp_dir().join(format!("fdb_dbsp_join_tile_refusal_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mem = Arc::new(MemoryManager::new(64 * 1024, 0.9));
+        let spill = Arc::new(SpillManager::open_for_database(&dir, None).unwrap());
+        let factory = SpineFactory::ephemeral(Arc::clone(&mem), spill, 32 * 1024, 64, None);
+        let left = one_wide_row("l", 16 * 1024);
+        let right = one_wide_row("r", 16 * 1024);
+        let output_schema = Arc::new(Schema::new(vec![
+            Field::new("l", ArrowDataType::Utf8View, false),
+            Field::new("r", ArrowDataType::Utf8View, false),
+        ]));
+        let mut consolidator = factory.create_temp_consolidator(Arc::clone(&output_schema));
+        let est = joined_pair_bytes(&left, &right, &[0], &[0]);
+        let mut hog = mem.reserve("hog", None);
+        hog.try_grow(mem.limit_bytes() - est / 2).unwrap();
+
+        let scope = AllocScope::start();
+        let refused = flush_join_tile(
+            &output_schema,
+            &left,
+            &right,
+            &[0],
+            &[0],
+            &[1],
+            est,
+            &[],
+            &mem,
+            &mut consolidator,
+        );
+        let metrics = scope.snapshot();
+        drop(scope);
+        assert!(
+            matches!(refused, Err(Error::MemoryLimitExceeded { .. })),
+            "{refused:?}"
+        );
+        assert_eq!(metrics.alloc_count, 0, "{metrics:?}");
+        drop(hog);
+        drop(consolidator);
+        assert_eq!(mem.used_bytes(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

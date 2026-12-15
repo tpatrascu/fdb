@@ -3155,6 +3155,14 @@ impl RunFileReader {
         self.file_bytes
     }
 
+    /// Bytes reserved in `MemoryManager` for this reader's in-memory index and Bloom metadata.
+    #[inline]
+    pub(crate) fn reserved_metadata_bytes(&self) -> usize {
+        self._reservation
+            .as_ref()
+            .map_or(0, MemoryReservation::reserved)
+    }
+
     #[inline]
     pub fn index_entries(&self) -> &[BlockIndexEntry] {
         match &self.index {
@@ -3253,11 +3261,11 @@ impl RunFileReader {
     }
 
     fn retained_block_headroom_loc(&self, loc: BlockLocation, after_read: usize) -> usize {
-        let wrappers = batch_reservation_overhead(self.schema.fields().len(), self.has_weights());
-        // The serialized buffer is released before wrapping the decoded arrays or gathering
-        // output. Both phases need room for the decoded block.
+        // OLAP retained reads attach `MemoryReservation` directly onto `ExecBatch` with zero
+        // Arrow buffer-wrapper overhead (F-018). The serialized buffer is released before
+        // downstream gather/write scratch runs, so peak is `decoded + max(serialized, after_read)`.
         self.decoded_block_bound(loc)
-            .saturating_add((loc.block_len as usize).max(wrappers.saturating_add(after_read)))
+            .saturating_add((loc.block_len as usize).max(after_read))
     }
 
     pub(crate) fn block_gather_row_bound_at(&self, block_idx: usize) -> Option<usize> {

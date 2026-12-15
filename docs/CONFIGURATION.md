@@ -127,7 +127,7 @@ Defined in [`exec/mod.rs`](../src/exec/mod.rs) and re-exported as `fdb::Executio
 | `worker_threads` | `usize` | `available_parallelism().unwrap_or(1).clamp(1, 256)` | Must be in `1..=256` (`MAX_WORKER_THREADS`). `0` returns `Error::InvalidConfig("exec.worker_threads must be > 0")`; `> 256` returns `Error::InvalidConfig("exec.worker_threads must be <= 256, got <n>")`. | Per-open |
 | `target_batch_size` | `usize` | `4096` (`DEFAULT_TARGET_BATCH_SIZE`) | Must be `> 0`. Otherwise `Error::InvalidConfig("exec.target_batch_size must be > 0")`. | Per-open |
 | `cursor_chunk_leaves` | `usize` | `64` (`DEFAULT_CURSOR_CHUNK_LEAVES`) | Must be `> 0`. Otherwise `Error::InvalidConfig("exec.cursor_chunk_leaves must be > 0")`. | Per-open |
-| `spine_mem_budget_bytes` | `usize` | `33_554_432` (`DEFAULT_SPINE_MEM_BUDGET_BYTES`, 32 MiB) | Must be `> 0`. Otherwise `Error::InvalidConfig("exec.spine_mem_budget_bytes must be > 0")`. **Currently unused at runtime** (validated at open and reserved for future columnar Spine accounting). | Per-open |
+| `spine_mem_budget_bytes` | `usize` | `33_554_432` (`DEFAULT_SPINE_MEM_BUDGET_BYTES`, 32 MiB) | Must be `> 0`. Otherwise `Error::InvalidConfig("exec.spine_mem_budget_bytes must be > 0")`. In-RAM run budget of each DBSP `ColumnarSpine`; runs past it, or past the global spill trigger, are compacted into `.spine` files. | Per-open |
 
 ### Behavioral Details and Tuning
 

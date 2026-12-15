@@ -328,6 +328,426 @@ pub fn encode_row_key_columns(batch: &RecordBatch) -> Result<Vec<Vec<u8>>> {
     Ok(keys)
 }
 
+/// Exact total encoded sort-key bytes for `array[offset..offset + len]`, allocating zero heap
+/// memory. Accounts for `0x00 -> 0x00 0xFF` escaping and `0x00 0x00` terminators on varlen
+/// columns.
+pub(crate) fn encoded_sort_key_column_total_bytes(
+    array: &dyn Array,
+    offset: usize,
+    len: usize,
+) -> Result<usize> {
+    let end = offset.checked_add(len).ok_or_else(|| {
+        Error::InvalidSchema("encoded_sort_key_column_total_bytes range overflow".into())
+    })?;
+    if end > array.len() {
+        return Err(Error::InvalidSchema(format!(
+            "encoded_sort_key_column_total_bytes range {offset}..{end} out of bounds ({})",
+            array.len()
+        )));
+    }
+    let mut total = 0usize;
+    match array.data_type() {
+        ArrowDataType::Null => {
+            total = len;
+        }
+        ArrowDataType::Boolean => {
+            for r in offset..end {
+                total = total.saturating_add(if array.is_null(r) { 1 } else { 2 });
+            }
+        }
+        ArrowDataType::Int32 | ArrowDataType::Float32 => {
+            for r in offset..end {
+                total = total.saturating_add(if array.is_null(r) { 1 } else { 5 });
+            }
+        }
+        ArrowDataType::Int64
+        | ArrowDataType::Float64
+        | ArrowDataType::UInt64
+        | ArrowDataType::Timestamp(TimeUnit::Microsecond, None) => {
+            for r in offset..end {
+                total = total.saturating_add(if array.is_null(r) { 1 } else { 9 });
+            }
+        }
+        ArrowDataType::Utf8View => {
+            let a = array.as_any().downcast_ref::<StringViewArray>().unwrap();
+            for r in offset..end {
+                if a.is_null(r) {
+                    total = total.saturating_add(1);
+                } else {
+                    let b = a.value(r).as_bytes();
+                    let zeros = b.iter().filter(|&&x| x == 0).count();
+                    total = total.saturating_add(3 + b.len() + zeros);
+                }
+            }
+        }
+        ArrowDataType::BinaryView => {
+            let a = array.as_any().downcast_ref::<BinaryViewArray>().unwrap();
+            for r in offset..end {
+                if a.is_null(r) {
+                    total = total.saturating_add(1);
+                } else {
+                    let b = a.value(r);
+                    let zeros = b.iter().filter(|&&x| x == 0).count();
+                    total = total.saturating_add(3 + b.len() + zeros);
+                }
+            }
+        }
+        other => {
+            return Err(Error::Unsupported(format!(
+                "unsupported Arrow sort key type: {other}"
+            )));
+        }
+    }
+    Ok(total)
+}
+
+fn add_encoded_sort_key_column_lengths(
+    array: &dyn Array,
+    offset: usize,
+    len: usize,
+    row_lens: &mut [usize],
+) -> Result<()> {
+    let end = offset.checked_add(len).ok_or_else(|| {
+        Error::InvalidSchema("add_encoded_sort_key_column_lengths range overflow".into())
+    })?;
+    if end > array.len() || row_lens.len() != len {
+        return Err(Error::InvalidSchema(format!(
+            "add_encoded_sort_key_column_lengths range {offset}..{end} invalid for array len {} / row_lens {}",
+            array.len(),
+            row_lens.len()
+        )));
+    }
+    match array.data_type() {
+        ArrowDataType::Null => {
+            for l in row_lens.iter_mut() {
+                *l += 1;
+            }
+        }
+        ArrowDataType::Boolean => {
+            for (i, l) in row_lens.iter_mut().enumerate() {
+                *l += if array.is_null(offset + i) { 1 } else { 2 };
+            }
+        }
+        ArrowDataType::Int32 | ArrowDataType::Float32 => {
+            for (i, l) in row_lens.iter_mut().enumerate() {
+                *l += if array.is_null(offset + i) { 1 } else { 5 };
+            }
+        }
+        ArrowDataType::Int64
+        | ArrowDataType::Float64
+        | ArrowDataType::UInt64
+        | ArrowDataType::Timestamp(TimeUnit::Microsecond, None) => {
+            for (i, l) in row_lens.iter_mut().enumerate() {
+                *l += if array.is_null(offset + i) { 1 } else { 9 };
+            }
+        }
+        ArrowDataType::Utf8View => {
+            let a = array.as_any().downcast_ref::<StringViewArray>().unwrap();
+            for (i, l) in row_lens.iter_mut().enumerate() {
+                let r = offset + i;
+                if a.is_null(r) {
+                    *l += 1;
+                } else {
+                    let b = a.value(r).as_bytes();
+                    let zeros = b.iter().filter(|&&x| x == 0).count();
+                    *l += 3 + b.len() + zeros;
+                }
+            }
+        }
+        ArrowDataType::BinaryView => {
+            let a = array.as_any().downcast_ref::<BinaryViewArray>().unwrap();
+            for (i, l) in row_lens.iter_mut().enumerate() {
+                let r = offset + i;
+                if a.is_null(r) {
+                    *l += 1;
+                } else {
+                    let b = a.value(r);
+                    let zeros = b.iter().filter(|&&x| x == 0).count();
+                    *l += 3 + b.len() + zeros;
+                }
+            }
+        }
+        other => {
+            return Err(Error::Unsupported(format!(
+                "unsupported Arrow sort key type: {other}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn encode_sort_key_column_into_flat(
+    array: &dyn Array,
+    offset: usize,
+    len: usize,
+    asc: bool,
+    nulls_first: bool,
+    buf: &mut [u8],
+    cursors: &mut [usize],
+) -> Result<()> {
+    let null_tag = if nulls_first {
+        TAG_NULL_FIRST
+    } else {
+        TAG_NULL
+    };
+    #[inline]
+    fn write_ordered_bytes_flat(bytes: &[u8], asc: bool, dst: &mut [u8], pos: &mut usize) {
+        let start = *pos;
+        for &b in bytes {
+            if b == 0x00 {
+                dst[*pos] = 0x00;
+                dst[*pos + 1] = 0xFF;
+                *pos += 2;
+            } else {
+                dst[*pos] = b;
+                *pos += 1;
+            }
+        }
+        dst[*pos] = 0x00;
+        dst[*pos + 1] = 0x00;
+        *pos += 2;
+        if !asc {
+            for b in &mut dst[start..*pos] {
+                *b = !*b;
+            }
+        }
+    }
+
+    match array.data_type() {
+        ArrowDataType::Null => {
+            for p in cursors.iter_mut().take(len) {
+                buf[*p] = null_tag;
+                *p += 1;
+            }
+        }
+        ArrowDataType::Boolean => {
+            let a = array.as_any().downcast_ref::<BooleanArray>().unwrap();
+            for (i, p) in cursors.iter_mut().enumerate().take(len) {
+                let r = offset + i;
+                if a.is_null(r) {
+                    buf[*p] = null_tag;
+                    *p += 1;
+                } else {
+                    buf[*p] = TAG_NON_NULL;
+                    let b = u8::from(a.value(r));
+                    buf[*p + 1] = if asc { b } else { !b };
+                    *p += 2;
+                }
+            }
+        }
+        ArrowDataType::Int32 => {
+            let a = array.as_any().downcast_ref::<Int32Array>().unwrap();
+            let vals = a.values();
+            for (i, p) in cursors.iter_mut().enumerate().take(len) {
+                let r = offset + i;
+                if a.is_null(r) {
+                    buf[*p] = null_tag;
+                    *p += 1;
+                } else {
+                    buf[*p] = TAG_NON_NULL;
+                    let mut ordered = (vals[r] as u32) ^ 0x8000_0000;
+                    if !asc {
+                        ordered = !ordered;
+                    }
+                    buf[*p + 1..*p + 5].copy_from_slice(&ordered.to_be_bytes());
+                    *p += 5;
+                }
+            }
+        }
+        ArrowDataType::Int64 => {
+            let a = array.as_any().downcast_ref::<Int64Array>().unwrap();
+            let vals = a.values();
+            for (i, p) in cursors.iter_mut().enumerate().take(len) {
+                let r = offset + i;
+                if a.is_null(r) {
+                    buf[*p] = null_tag;
+                    *p += 1;
+                } else {
+                    buf[*p] = TAG_NON_NULL;
+                    let mut ordered = (vals[r] as u64) ^ 0x8000_0000_0000_0000;
+                    if !asc {
+                        ordered = !ordered;
+                    }
+                    buf[*p + 1..*p + 9].copy_from_slice(&ordered.to_be_bytes());
+                    *p += 9;
+                }
+            }
+        }
+        ArrowDataType::Timestamp(TimeUnit::Microsecond, None) => {
+            let a = array
+                .as_any()
+                .downcast_ref::<TimestampMicrosecondArray>()
+                .unwrap();
+            let vals = a.values();
+            for (i, p) in cursors.iter_mut().enumerate().take(len) {
+                let r = offset + i;
+                if a.is_null(r) {
+                    buf[*p] = null_tag;
+                    *p += 1;
+                } else {
+                    buf[*p] = TAG_NON_NULL;
+                    let mut ordered = (vals[r] as u64) ^ 0x8000_0000_0000_0000;
+                    if !asc {
+                        ordered = !ordered;
+                    }
+                    buf[*p + 1..*p + 9].copy_from_slice(&ordered.to_be_bytes());
+                    *p += 9;
+                }
+            }
+        }
+        ArrowDataType::UInt64 => {
+            let a = array.as_any().downcast_ref::<UInt64Array>().unwrap();
+            let vals = a.values();
+            for (i, p) in cursors.iter_mut().enumerate().take(len) {
+                let r = offset + i;
+                if a.is_null(r) {
+                    buf[*p] = null_tag;
+                    *p += 1;
+                } else {
+                    buf[*p] = TAG_NON_NULL;
+                    let mut ordered = vals[r];
+                    if !asc {
+                        ordered = !ordered;
+                    }
+                    buf[*p + 1..*p + 9].copy_from_slice(&ordered.to_be_bytes());
+                    *p += 9;
+                }
+            }
+        }
+        ArrowDataType::Float32 => {
+            let a = array.as_any().downcast_ref::<Float32Array>().unwrap();
+            let vals = a.values();
+            for (i, p) in cursors.iter_mut().enumerate().take(len) {
+                let r = offset + i;
+                if a.is_null(r) {
+                    buf[*p] = null_tag;
+                    *p += 1;
+                } else {
+                    buf[*p] = TAG_NON_NULL;
+                    let bits = vals[r].to_bits();
+                    let mut ordered = if bits & 0x8000_0000 != 0 {
+                        !bits
+                    } else {
+                        bits ^ 0x8000_0000
+                    };
+                    if !asc {
+                        ordered = !ordered;
+                    }
+                    buf[*p + 1..*p + 5].copy_from_slice(&ordered.to_be_bytes());
+                    *p += 5;
+                }
+            }
+        }
+        ArrowDataType::Float64 => {
+            let a = array.as_any().downcast_ref::<Float64Array>().unwrap();
+            let vals = a.values();
+            for (i, p) in cursors.iter_mut().enumerate().take(len) {
+                let r = offset + i;
+                if a.is_null(r) {
+                    buf[*p] = null_tag;
+                    *p += 1;
+                } else {
+                    buf[*p] = TAG_NON_NULL;
+                    let bits = vals[r].to_bits();
+                    let mut ordered = if bits & 0x8000_0000_0000_0000 != 0 {
+                        !bits
+                    } else {
+                        bits ^ 0x8000_0000_0000_0000
+                    };
+                    if !asc {
+                        ordered = !ordered;
+                    }
+                    buf[*p + 1..*p + 9].copy_from_slice(&ordered.to_be_bytes());
+                    *p += 9;
+                }
+            }
+        }
+        ArrowDataType::Utf8View => {
+            let a = array.as_any().downcast_ref::<StringViewArray>().unwrap();
+            for (i, p) in cursors.iter_mut().enumerate().take(len) {
+                let r = offset + i;
+                if a.is_null(r) {
+                    buf[*p] = null_tag;
+                    *p += 1;
+                } else {
+                    buf[*p] = TAG_NON_NULL;
+                    *p += 1;
+                    write_ordered_bytes_flat(a.value(r).as_bytes(), asc, buf, p);
+                }
+            }
+        }
+        ArrowDataType::BinaryView => {
+            let a = array.as_any().downcast_ref::<BinaryViewArray>().unwrap();
+            for (i, p) in cursors.iter_mut().enumerate().take(len) {
+                let r = offset + i;
+                if a.is_null(r) {
+                    buf[*p] = null_tag;
+                    *p += 1;
+                } else {
+                    buf[*p] = TAG_NON_NULL;
+                    *p += 1;
+                    write_ordered_bytes_flat(a.value(r), asc, buf, p);
+                }
+            }
+        }
+        other => {
+            return Err(Error::Unsupported(format!(
+                "unsupported Arrow sort key type: {other}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Encode `cols` for rows `offset..offset + len` directly into a single flat [`EncodedKeys`]
+/// buffer without per-row `Vec<u8>` heap allocations or doubling reallocations.
+pub(crate) fn encode_sort_key_columns_flat(
+    cols: &[(&dyn Array, bool, bool)],
+    offset: usize,
+    len: usize,
+) -> Result<crate::cdc::codec::EncodedKeys> {
+    if len == 0 {
+        return Ok(crate::cdc::codec::EncodedKeys::new());
+    }
+    let mut cursors = vec![0usize; len];
+    for &(col, _, _) in cols {
+        add_encoded_sort_key_column_lengths(col, offset, len, &mut cursors)?;
+    }
+    let mut offsets = Vec::with_capacity(len + 1);
+    let mut total = 0usize;
+    offsets.push(0u32);
+    for slot in &mut cursors {
+        let rl = *slot;
+        *slot = total;
+        total = total
+            .checked_add(rl)
+            .ok_or_else(|| Error::SqlExec("encoded key buffer overflow".into()))?;
+        let off_u32 = u32::try_from(total)
+            .map_err(|_| Error::SqlExec("encoded key buffer exceeds 4 GiB".into()))?;
+        offsets.push(off_u32);
+    }
+    let mut bytes = vec![0u8; total];
+    for &(col, asc, nulls_first) in cols {
+        encode_sort_key_column_into_flat(
+            col,
+            offset,
+            len,
+            asc,
+            nulls_first,
+            &mut bytes,
+            &mut cursors,
+        )?;
+    }
+    debug_assert!(
+        cursors
+            .iter()
+            .enumerate()
+            .all(|(i, &pos)| pos == offsets[i + 1] as usize),
+        "flat key encoder cursor mismatch"
+    );
+    Ok(crate::cdc::codec::EncodedKeys { bytes, offsets })
+}
+
 /// Prefix-free order-preserving byte encoding: escape `0x00 -> 0x00 0xFF`, terminate with `0x00 0x00`.
 pub(crate) fn encode_ordered_bytes(bytes: &[u8], out: &mut Vec<u8>) {
     out.reserve(bytes.len() + 2);

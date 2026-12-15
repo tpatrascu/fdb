@@ -36,7 +36,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use crate::checksum::crc32c;
+use crate::checksum::{crc32c, crc32c_update};
 use crate::error::{Error, Result};
 use crate::types::TxnId;
 
@@ -798,8 +798,15 @@ impl SegmentReader {
         Ok(())
     }
 
-    /// Read the next valid frame if `pos < data_end_offset`.
-    pub fn next_frame(&mut self) -> Result<Option<RawCdcFrame>> {
+    /// Validated 28-byte CDC frame header read ahead of allocating the payload buffer.
+    #[inline]
+    pub(crate) fn set_pos(&mut self, pos: u64) {
+        self.pos = pos;
+    }
+
+    /// Peek and validate the next frame's 28-byte header without advancing `self.pos` or
+    /// allocating any heap payload buffer.
+    pub(crate) fn peek_frame_header(&mut self) -> Result<Option<RawFrameHeader>> {
         if self.pos >= self.data_end_offset {
             return Ok(None);
         }
@@ -833,29 +840,69 @@ impl SegmentReader {
                 reason: format!("invalid payload_len {payload_len}"),
             });
         }
-        let mut payload = vec![0u8; payload_len];
+        Ok(Some(RawFrameHeader {
+            commit_ts,
+            txn_id,
+            payload_len,
+            frame_offset,
+            frame_end,
+            expected_crc,
+            header_bytes: fhdr,
+        }))
+    }
+
+    /// Advance past a peeked frame without reading or allocating its payload.
+    #[inline]
+    pub(crate) fn skip_frame(&mut self, hdr: &RawFrameHeader) {
+        self.pos = hdr.frame_end;
+    }
+
+    /// Read and CRC-verify the payload for a previously peeked [`RawFrameHeader`], advancing
+    /// `self.pos` only after validation succeeds.
+    pub(crate) fn read_frame_body(&mut self, hdr: &RawFrameHeader) -> Result<RawCdcFrame> {
+        self.file
+            .seek(SeekFrom::Start(hdr.frame_offset + FRAME_HEADER_LEN as u64))?;
+        let mut payload = vec![0u8; hdr.payload_len];
         self.file.read_exact(&mut payload)?;
 
-        let mut check_buf = Vec::with_capacity(FRAME_HEADER_LEN - 8 + payload_len);
-        check_buf.extend_from_slice(&fhdr[8..]);
-        check_buf.extend_from_slice(&payload);
-        let actual_crc = crc32c(&check_buf);
-        if actual_crc != expected_crc {
+        let actual_crc = crc32c_update(crc32c(&hdr.header_bytes[8..]), &payload);
+        if actual_crc != hdr.expected_crc {
             return Err(Error::CdcCorrupt {
                 path: self.path.clone(),
-                offset: frame_offset,
+                offset: hdr.frame_offset,
                 reason: format!(
-                    "frame CRC32C mismatch (expected 0x{expected_crc:08x}, got 0x{actual_crc:08x})"
+                    "frame CRC32C mismatch (expected 0x{:08x}, got 0x{actual_crc:08x})",
+                    hdr.expected_crc
                 ),
             });
         }
-        self.pos = frame_end;
-        Ok(Some(RawCdcFrame {
-            commit_ts,
-            txn_id,
+        self.pos = hdr.frame_end;
+        Ok(RawCdcFrame {
+            commit_ts: hdr.commit_ts,
+            txn_id: hdr.txn_id,
             payload,
-        }))
+        })
     }
+
+    /// Read the next valid frame if `pos < data_end_offset`.
+    pub fn next_frame(&mut self) -> Result<Option<RawCdcFrame>> {
+        let Some(hdr) = self.peek_frame_header()? else {
+            return Ok(None);
+        };
+        self.read_frame_body(&hdr).map(Some)
+    }
+}
+
+/// Validated CDC frame header returned by [`SegmentReader::peek_frame_header`].
+#[derive(Debug, Clone)]
+pub(crate) struct RawFrameHeader {
+    pub(crate) commit_ts: u64,
+    pub(crate) txn_id: TxnId,
+    pub(crate) payload_len: usize,
+    pub(crate) frame_offset: u64,
+    pub(crate) frame_end: u64,
+    pub(crate) expected_crc: u32,
+    pub(crate) header_bytes: [u8; FRAME_HEADER_LEN],
 }
 
 #[cfg(test)]

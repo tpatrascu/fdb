@@ -317,11 +317,17 @@ impl PipelineSource for PaxMorselSource {
                 let Some(range) = self.morsels.get(idx).cloned() else {
                     return Ok(None);
                 };
+                let mut scan_cfg = ctx.config.pax_scan_config();
+                scan_cfg.target_batch_bytes = scan_cfg
+                    .target_batch_bytes
+                    .min(ctx.op_context().chunk_budget_bytes(4))
+                    .max(1);
                 let cur = txn.open_owned_pax_cursor(
                     self.table_id,
                     range,
                     Some(self.projection.as_slice()),
                     self.include_row_id,
+                    scan_cfg,
                 )?;
                 local.cursor = Some(cur);
             }
@@ -547,20 +553,32 @@ impl IndexScanSource {
         let batch_cap = ctx
             .target_batch_size()
             .min(self.limit_hint.unwrap_or(usize::MAX));
+        let byte_budget = ctx.op_context().chunk_budget_bytes(4);
         let mut rows = Vec::with_capacity(batch_cap.min(4096));
+        let mut acc_bytes = 0usize;
 
         loop {
-            while rows.len() < batch_cap && !ctx.is_cancelled() {
-                let Some(chunk) = txn.next_owned_index_rows(
-                    scan,
-                    upper.as_deref(),
-                    batch_cap - rows.len(),
-                    || ctx.is_cancelled(),
-                )?
+            while rows.len() < batch_cap
+                && (rows.is_empty() || acc_bytes < byte_budget)
+                && !ctx.is_cancelled()
+            {
+                let pull_cap = if rows.is_empty() {
+                    batch_cap.min(64)
+                } else {
+                    (batch_cap - rows.len()).min(64)
+                };
+                let Some(chunk) =
+                    txn.next_owned_index_rows(scan, upper.as_deref(), pull_cap, || {
+                        ctx.is_cancelled()
+                    })?
                 else {
                     break;
                 };
                 for row in chunk {
+                    acc_bytes = acc_bytes.saturating_add(estimate_values_row_bytes(
+                        &row.values,
+                        self.include_row_id,
+                    ));
                     if !self.include_row_id {
                         rows.push(row.values);
                         continue;
@@ -579,6 +597,7 @@ impl IndexScanSource {
             ctx.stats.add_rows_scanned(rows.len() as u64);
             let mut batch = ExecBatch::new(rows_to_record_batch(&self.output_schema, &rows)?);
             rows.clear();
+            acc_bytes = 0;
             for filter in &self.filters {
                 let mask = filter.eval_bool_mask(&batch.batch, ctx.params)?;
                 batch = batch.filter(&mask)?;
@@ -713,10 +732,7 @@ impl PipelineSource for SpineScanSource {
         }
 
         let chunk_size = ctx.target_batch_size().max(1);
-        let max_chunk_bytes = ctx
-            .config
-            .target_batch_bytes
-            .min((ctx.memory_manager().limit_bytes() / 4).max(1));
+        let max_chunk_bytes = ctx.op_context().chunk_budget_bytes(4);
         loop {
             if ctx.is_cancelled() {
                 local.expander = None;
@@ -795,23 +811,38 @@ pub struct ValuesLocal {
 }
 
 impl ValuesSource {
-    /// Folds every cell and builds the output chunks, each sized by `ctx.target_batch_size()`.
+    /// Folds every cell and builds the output chunks, bounded by both `ctx.target_batch_size()`
+    /// and `ctx.op_context().chunk_budget_bytes(4)`.
     pub fn build(
         rows: &[Vec<BoundExpr>],
         output_schema: &SchemaRef,
         ctx: &ExecContext<'_>,
     ) -> Result<Self> {
-        let chunk = ctx.target_batch_size();
-        let mut batches = Vec::with_capacity(rows.len().div_ceil(chunk));
-        for slice in rows.chunks(chunk) {
-            let mut evaled = Vec::with_capacity(slice.len());
-            for expr_row in slice {
-                let mut r = Vec::with_capacity(expr_row.len());
-                for e in expr_row {
-                    r.push(eval_expr(e, &[], ctx.params)?);
-                }
-                evaled.push(r);
+        let chunk_rows = ctx.target_batch_size().max(1);
+        let byte_budget = ctx.op_context().chunk_budget_bytes(4);
+        let mut batches = Vec::new();
+        let mut evaled = Vec::new();
+        let mut acc_bytes = 0usize;
+        for expr_row in rows {
+            let mut r = Vec::with_capacity(expr_row.len());
+            for e in expr_row {
+                r.push(eval_expr(e, &[], ctx.params)?);
             }
+            let row_bytes = estimate_values_row_bytes(&r, false);
+            if !evaled.is_empty()
+                && (evaled.len() >= chunk_rows || acc_bytes.saturating_add(row_bytes) > byte_budget)
+            {
+                batches.push(ExecBatch::new(rows_to_record_batch(
+                    output_schema,
+                    &evaled,
+                )?));
+                evaled.clear();
+                acc_bytes = 0;
+            }
+            acc_bytes = acc_bytes.saturating_add(row_bytes);
+            evaled.push(r);
+        }
+        if !evaled.is_empty() {
             batches.push(ExecBatch::new(rows_to_record_batch(
                 output_schema,
                 &evaled,
@@ -819,6 +850,21 @@ impl ValuesSource {
         }
         Ok(Self { batches })
     }
+}
+
+fn estimate_values_row_bytes(values: &[Value], include_row_id: bool) -> usize {
+    let mut bytes = if include_row_id { 8usize } else { 0usize };
+    for v in values {
+        bytes = bytes.saturating_add(match v {
+            Value::Null => 1,
+            Value::Bool(_) => 1,
+            Value::Int32(_) | Value::Float32(_) => 4,
+            Value::Int64(_) | Value::UInt64(_) | Value::Float64(_) | Value::Timestamp(_) => 8,
+            Value::VarChar(s) => 16usize.saturating_add(if s.len() > 12 { s.len() } else { 0 }),
+            Value::VarBytes(b) => 16usize.saturating_add(if b.len() > 12 { b.len() } else { 0 }),
+        });
+    }
+    bytes.max(1)
 }
 
 impl PipelineSource for ValuesSource {

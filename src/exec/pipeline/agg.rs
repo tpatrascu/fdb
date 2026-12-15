@@ -26,8 +26,8 @@ pub(crate) use exact_float_sum::{CANONICAL_NAN_BITS, RetractableFloatSum};
 
 use crate::error::{Error, Result};
 use crate::exec::batch::{
-    ExecBatch, compact_owned_byte_view_record_batch, compact_sparse_byte_view_record_batch,
-    zero_col_record_batch,
+    BatchRowSizer, ExecBatch, PrepareStage, StagedBatch, compact_owned_byte_view_record_batch,
+    compact_sparse_byte_view_record_batch, zero_col_record_batch,
 };
 use crate::exec::pipeline::join::{checked_row_count_u32, concat_record_batches};
 use crate::exec::pipeline::spool::SpoolBuffer;
@@ -71,6 +71,69 @@ fn aggregate_view_block_size(lengths: impl Iterator<Item = usize>) -> u32 {
 }
 
 /// Columnar SoA group-key storage for one `GROUP BY` column.
+/// Build an Arrow array from groups `[start..end)` of a `GroupKeyCol` / `ExtremeCol` by
+/// reference (bounded spill conversion keeps the table intact).
+macro_rules! range_option_array {
+    ($col:expr, $start:expr, $end:expr) => {{
+        let (start, end) = ($start, $end);
+        let array: ArrayRef = match $col {
+            Self::Bool(v) => Arc::new(BooleanArray::from(v[start..end].to_vec())),
+            Self::Int32(v) => Arc::new(Int32Array::from(v[start..end].to_vec())),
+            Self::Int64(v) => Arc::new(Int64Array::from(v[start..end].to_vec())),
+            Self::UInt64(v) => Arc::new(UInt64Array::from(v[start..end].to_vec())),
+            Self::Float32(v) => Arc::new(Float32Array::from(v[start..end].to_vec())),
+            Self::Float64(v) => Arc::new(Float64Array::from(v[start..end].to_vec())),
+            Self::Timestamp(v) => Arc::new(TimestampMicrosecondArray::from(v[start..end].to_vec())),
+            Self::VarChar(v) => {
+                let values = &v[start..end];
+                let block_size =
+                    aggregate_view_block_size(values.iter().flatten().map(String::len));
+                let mut b = StringViewBuilder::with_capacity(values.len())
+                    .with_fixed_block_size(block_size);
+                for opt in values {
+                    match opt {
+                        Some(s) => b.append_value(s),
+                        None => b.append_null(),
+                    }
+                }
+                Arc::new(b.finish())
+            }
+            Self::VarBytes(v) => {
+                let values = &v[start..end];
+                let block_size = aggregate_view_block_size(values.iter().flatten().map(Vec::len));
+                let mut b = BinaryViewBuilder::with_capacity(values.len())
+                    .with_fixed_block_size(block_size);
+                for opt in values {
+                    match opt {
+                        Some(bytes) => b.append_value(bytes),
+                        None => b.append_null(),
+                    }
+                }
+                Arc::new(b.finish())
+            }
+        };
+        array
+    }};
+}
+
+/// Heap payload bytes (string / byte capacities) of groups `[start..end)`.
+macro_rules! range_payload_bytes {
+    ($col:expr, $start:expr, $end:expr) => {{
+        let (start, end) = ($start, $end);
+        match $col {
+            Self::VarChar(v) => v[start..end]
+                .iter()
+                .flatten()
+                .fold(0usize, |total, s| total.saturating_add(s.capacity())),
+            Self::VarBytes(v) => v[start..end]
+                .iter()
+                .flatten()
+                .fold(0usize, |total, b| total.saturating_add(b.capacity())),
+            _ => 0,
+        }
+    }};
+}
+
 enum GroupKeyCol {
     Bool(Vec<Option<bool>>),
     Int32(Vec<Option<i32>>),
@@ -154,6 +217,14 @@ impl GroupKeyCol {
             (Self::VarBytes(d), Self::VarBytes(s)) => d.push(s[src_gid].take()),
             _ => unreachable!("mismatched GroupKeyCol variants"),
         }
+    }
+
+    fn arrow_array_range(&self, start: usize, end: usize) -> ArrayRef {
+        range_option_array!(self, start, end)
+    }
+
+    fn payload_bytes_range(&self, start: usize, end: usize) -> usize {
+        range_payload_bytes!(self, start, end)
     }
 
     fn into_arrow_array(self) -> ArrayRef {
@@ -422,6 +493,14 @@ impl ExtremeCol {
             }
             _ => unreachable!("mismatched ExtremeCol types"),
         }
+    }
+
+    fn arrow_array_range(&self, start: usize, end: usize) -> ArrayRef {
+        range_option_array!(self, start, end)
+    }
+
+    fn payload_bytes_range(&self, start: usize, end: usize) -> usize {
+        range_payload_bytes!(self, start, end)
     }
 
     fn into_arrow_array(self) -> ArrayRef {
@@ -1376,7 +1455,7 @@ impl ExtremeCol {
     }
 }
 
-fn float_sum_partials(sums: Vec<Option<Box<ExactFloatSum>>>) -> ArrayRef {
+fn float_sum_partials(sums: &[Option<Box<ExactFloatSum>>]) -> ArrayRef {
     let block_size =
         aggregate_view_block_size(sums.iter().flatten().map(|_| size_of::<ExactFloatSum>()));
     let mut builder =
@@ -1513,6 +1592,76 @@ impl ColAggAcc {
         }
     }
 
+    /// Append partial arrays for groups `[start..end)` by reference (bounded spill conversion).
+    fn append_partial_arrays_range(&self, start: usize, end: usize, out: &mut Vec<ArrayRef>) {
+        let split_i128 = |sums: &[i128]| {
+            let mut his = Vec::with_capacity(sums.len());
+            let mut los = Vec::with_capacity(sums.len());
+            for &s in sums {
+                his.push((s >> 64) as i64);
+                los.push(s as u64);
+            }
+            (his, los)
+        };
+        match self {
+            Self::CountStar(v) | Self::Count(v) => {
+                out.push(Arc::new(Int64Array::from(v[start..end].to_vec())));
+            }
+            Self::SumI64 { sums, seen } => {
+                let seen = &seen[start..end];
+                let (mut his, mut los) = split_i128(&sums[start..end]);
+                for (row, &has) in seen.iter().enumerate() {
+                    if !has {
+                        his[row] = 0;
+                        los[row] = 0;
+                    }
+                }
+                let nulls = build_seen_nulls(seen);
+                out.push(Arc::new(Int64Array::new(ScalarBuffer::from(his), nulls)));
+                out.push(Arc::new(UInt64Array::new(ScalarBuffer::from(los), None)));
+            }
+            Self::SumU64 { sums, seen } => {
+                let nulls = build_seen_nulls(&seen[start..end]);
+                out.push(Arc::new(UInt64Array::new(
+                    ScalarBuffer::from(sums[start..end].to_vec()),
+                    nulls,
+                )));
+            }
+            Self::SumF64(sums) => out.push(float_sum_partials(&sums[start..end])),
+            Self::Avg {
+                int_sums,
+                float_sums,
+                counts,
+            } => {
+                let (his, los) = split_i128(&int_sums[start..end]);
+                out.push(Arc::new(Int64Array::new(ScalarBuffer::from(his), None)));
+                out.push(Arc::new(UInt64Array::new(ScalarBuffer::from(los), None)));
+                out.push(float_sum_partials(&float_sums[start..end]));
+                out.push(Arc::new(UInt64Array::new(
+                    ScalarBuffer::from(counts[start..end].to_vec()),
+                    None,
+                )));
+            }
+            Self::Min(e) | Self::Max(e) => out.push(e.arrow_array_range(start, end)),
+        }
+    }
+
+    /// Heap payload bytes of groups `[start..end)` (see [`Self::replay_payload_bytes`]).
+    fn payload_bytes_range(&self, start: usize, end: usize) -> usize {
+        match self {
+            Self::SumF64(sums)
+            | Self::Avg {
+                float_sums: sums, ..
+            } => sums[start..end]
+                .iter()
+                .flatten()
+                .count()
+                .saturating_mul(size_of::<ExactFloatSum>()),
+            Self::Min(e) | Self::Max(e) => e.payload_bytes_range(start, end),
+            _ => 0,
+        }
+    }
+
     fn append_partial_arrays(self, out: &mut Vec<ArrayRef>) {
         match self {
             Self::CountStar(v) | Self::Count(v) => {
@@ -1539,7 +1688,7 @@ impl ColAggAcc {
                 let nulls = build_seen_nulls(&seen);
                 out.push(Arc::new(UInt64Array::new(ScalarBuffer::from(sums), nulls)));
             }
-            Self::SumF64(sums) => out.push(float_sum_partials(sums)),
+            Self::SumF64(sums) => out.push(float_sum_partials(&sums)),
             Self::Avg {
                 int_sums,
                 float_sums,
@@ -1553,7 +1702,7 @@ impl ColAggAcc {
                 }
                 out.push(Arc::new(Int64Array::new(ScalarBuffer::from(his), None)));
                 out.push(Arc::new(UInt64Array::new(ScalarBuffer::from(los), None)));
-                out.push(float_sum_partials(float_sums));
+                out.push(float_sum_partials(&float_sums));
                 out.push(Arc::new(UInt64Array::new(ScalarBuffer::from(counts), None)));
             }
             Self::Min(e) | Self::Max(e) => {
@@ -2097,6 +2246,40 @@ impl HashAggTable {
         replay_slots(groups).saturating_mul(per_group)
     }
 
+    /// Variable-length payload bytes of ordinary partials for groups `[start..end)`.
+    fn partial_payload_bytes_range(&self, start: usize, end: usize) -> usize {
+        let groups = self.group_cols.iter().fold(0usize, |total, col| {
+            total.saturating_add(col.payload_bytes_range(start, end))
+        });
+        self.accs.iter().fold(groups, |total, acc| {
+            total.saturating_add(acc.payload_bytes_range(start, end))
+        })
+    }
+
+    /// Materialize ordinary partials for groups `[start..end)` by reference, leaving the table
+    /// intact. Returns the batch and the groups' encoded keys.
+    fn partial_batch_range(
+        &self,
+        partial_schema: &SchemaRef,
+        start: usize,
+        end: usize,
+    ) -> Result<(ExecBatch, &[Vec<u8>])> {
+        debug_assert!(self.distinct.is_empty());
+        let rb = if partial_schema.fields().is_empty() {
+            zero_col_record_batch(Arc::clone(partial_schema), end - start)?
+        } else {
+            let mut cols = Vec::with_capacity(partial_schema.fields().len());
+            for gcol in &self.group_cols {
+                cols.push(gcol.arrow_array_range(start, end));
+            }
+            for acc in &self.accs {
+                acc.append_partial_arrays_range(start, end, &mut cols);
+            }
+            RecordBatch::try_new(Arc::clone(partial_schema), cols)?
+        };
+        Ok((ExecBatch::new(rb), &self.key_bytes_order[start..end]))
+    }
+
     fn replay_key_payload_bytes(&self) -> usize {
         self.key_bytes_order.iter().fold(0usize, |total, key| {
             total
@@ -2196,16 +2379,15 @@ impl HashAggTable {
         }
         if let Some(res) = &mut output_memory {
             let live = record_batch_memory_bytes(&full_batch);
-            if live <= res.reserved() {
-                res.shrink(res.reserved() - live);
-            } else if res.try_grow(live - res.reserved()).is_err() {
-                res.release_all();
-            }
+            // Resize `output_memory` to the exact materialized output footprint without ever
+            // releasing live coverage on failure (`F-009`).
+            res.resize(live)?;
         }
 
         let chunk = ctx.target_batch_size().max(1);
+        let byte_budget = ctx.op_context().chunk_budget_bytes(4);
         let total_rows = full_batch.num_rows();
-        if total_rows <= chunk {
+        if total_rows <= chunk && record_batch_memory_bytes(&full_batch) <= byte_budget {
             let mut eb = ExecBatch::new(full_batch);
             if let Some(res) = output_memory {
                 eb = eb.attach_reservation(res);
@@ -2214,14 +2396,31 @@ impl HashAggTable {
             return Ok(());
         }
         let full_eb = ExecBatch::new(full_batch);
+        let sizer = BatchRowSizer::from_exec_batch(&full_eb);
         let mut offset = 0usize;
         while offset < total_rows {
             if ctx.is_cancelled() {
                 return Err(Error::Cancelled);
             }
-            let len = (total_rows - offset).min(chunk);
-            let detached = full_eb.detach_rows(offset, len)?;
-            output.push_batch_checked(detached, ctx)?;
+            let (mut len, _) = sizer.next_chunk(offset, chunk, byte_budget);
+            len = len.max(1);
+            // Pre-admit each detached chunk before allocating its buffers (`F-009`).
+            let (detached, chunk_res) = loop {
+                let peak = full_eb.exact_detached_peak_bytes(offset, len);
+                let mut res = ctx.reserve_memory("hash_agg_output_chunk");
+                match res.try_grow(peak) {
+                    Ok(_) => {
+                        let d = full_eb.detach_rows(offset, len)?;
+                        res.resize(exec_batch_memory_bytes(&d))?;
+                        break (d, res);
+                    }
+                    Err(Error::MemoryLimitExceeded { .. }) if len > 1 => {
+                        len = (len / 2).max(1);
+                    }
+                    Err(err) => return Err(err),
+                }
+            };
+            output.push_batch_checked(detached.attach_reservation(chunk_res), ctx)?;
             offset += len;
         }
         drop(full_eb);
@@ -2318,6 +2517,19 @@ pub struct HashAggregateSink {
     output: Arc<SpoolBuffer>,
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static TEST_BEFORE_AGG_SPILL_CONVERT_HOOK: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_before_agg_spill_convert_hook(hook: Option<Box<dyn FnMut()>>) {
+    TEST_BEFORE_AGG_SPILL_CONVERT_HOOK.with(|slot| {
+        *slot.borrow_mut() = hook;
+    });
+}
+
 impl HashAggregateSink {
     pub fn new(
         group_by: Vec<VecExpr>,
@@ -2348,25 +2560,43 @@ impl HashAggregateSink {
         }
     }
 
-    fn spill_table_to_partitioner(&self, table: HashAggTable, ctx: &ExecContext<'_>) -> Result<()> {
-        self.write_ordinary_partials(table, None, ctx)
-    }
-
-    fn write_ordinary_partials(
+    fn spill_table_to_partitioner(
         &self,
         table: HashAggTable,
-        mut memory: Option<MemoryReservation>,
+        memory: MemoryReservation,
+        ctx: &ExecContext<'_>,
+    ) -> Result<()> {
+        self.write_ordinary_partials(table, memory, ctx)
+    }
+
+    /// Convert an ordinary (non-DISTINCT) group table into partial rows and scatter them into
+    /// the radix partitioner while `memory` keeps every live table buffer charged (`F-009`).
+    ///
+    /// The whole table is converted at once when `table + partial materialization` fits (after
+    /// flushing staged writer blocks); otherwise it is split into group ranges, pre-admitting
+    /// each split's new vectors, and each range converts and writes under its own admitted
+    /// workspace. Refusal of a single group's conversion is a hard `MemoryLimitExceeded`.
+    fn write_ordinary_partials(
+        &self,
+        mut table: HashAggTable,
+        mut memory: MemoryReservation,
         ctx: &ExecContext<'_>,
     ) -> Result<()> {
         if table.num_groups == 0 {
             return Ok(());
         }
         check_aggregate_spill_cancellation(ctx)?;
+        #[cfg(test)]
+        TEST_BEFORE_AGG_SPILL_CONVERT_HOOK.with(|slot| {
+            if let Some(hook) = slot.borrow_mut().as_mut() {
+                hook();
+            }
+        });
         let mut guard = self.partitioner.lock().unwrap();
         let budget = ctx.memory_manager().spill_trigger_bytes();
         let num_parts = choose_partition_count(budget);
         let pw = guard.get_or_insert_with(|| {
-            let writer = RadixPartitionWriter::new(
+            RadixPartitionWriter::new(
                 Arc::clone(&self.partial_schema),
                 false,
                 num_parts,
@@ -2374,83 +2604,134 @@ impl HashAggregateSink {
                 Arc::clone(ctx.spill_manager()),
                 ctx.reserve_memory("hash_agg_part"),
                 budget / 2,
-            );
-            if memory.is_some() {
-                writer.with_coalesced_blocks().with_compact_index()
-            } else {
-                writer
-            }
+            )
+            .with_coalesced_blocks()
+            .with_compact_index()
         });
-        if let Some(res) = &mut memory {
-            // Count retained table data and the Arrow buffers used to build the
-            // partials. The moved key allocation is shared with the scatter.
-            let payload = table
-                .accs
-                .iter()
-                .fold(table.replay_group_payload_bytes(), |total, acc| {
-                    total.saturating_add(acc.replay_payload_bytes())
-                });
-            let required =
-                table
-                    .estimated_memory_bytes()
-                    .saturating_add(partial_materialization_bytes(
-                        self.partial_schema.fields().len(),
-                        table.num_groups,
-                        payload,
-                        true,
-                    ));
-            if res.resize(required).is_err() {
-                check_aggregate_spill_cancellation(ctx)?;
-                pw.flush_all_staged(ctx.stats)?;
-                if res.resize(required).is_err() {
-                    // This is the only nested spill lock. The DISTINCT write
-                    // path releases its lock before writing ordinary partials.
-                    if let Some(writer) = self.distinct_part.lock().unwrap().as_mut() {
-                        check_aggregate_spill_cancellation(ctx)?;
-                        writer.flush_all_staged(ctx.stats)?;
-                    }
-                    res.resize(required)?;
+        // Drop the hash map before admitting partial materialization: conversion only reads
+        // `key_bytes_order`, `group_cols`, and `accs`, so freeing `key_map` first reduces peak
+        // memory while keeping every live buffer continuously charged (`F-009`).
+        table.key_map = HashMap::new();
+        let live = table.estimated_memory_bytes();
+        if memory.reserved() > live {
+            memory.shrink(memory.reserved() - live);
+        }
+
+        let columns = self.partial_schema.fields().len();
+        let n = table.num_groups;
+        let materialize = partial_materialization_bytes(
+            columns,
+            n,
+            table.partial_payload_bytes_range(0, n),
+            true,
+        );
+        let mut admitted = memory.try_grow(materialize);
+        if matches!(admitted, Err(Error::MemoryLimitExceeded { .. })) {
+            pw.flush_all_staged(ctx.stats)?;
+            admitted = memory.try_grow(materialize);
+            if matches!(admitted, Err(Error::MemoryLimitExceeded { .. })) {
+                // This is the only nested spill lock. The DISTINCT write
+                // path releases its lock before writing ordinary partials.
+                if let Some(writer) = self.distinct_part.lock().unwrap().as_mut() {
+                    check_aggregate_spill_cancellation(ctx)?;
+                    writer.flush_all_staged(ctx.stats)?;
                 }
+                admitted = memory.try_grow(materialize);
             }
         }
-        let (partial_batch, keys) = table.into_partial_batch(&self.partial_schema)?;
-        let p_count = pw.num_partitions();
-        let part_ids: Vec<u16> = keys
-            .iter()
-            .map(|k| self.hasher.partition_of(k, p_count) as u16)
-            .collect();
-        drop(keys);
-        check_aggregate_spill_cancellation(ctx)?;
-        if let Some(res) = &mut memory {
-            let live = exec_batch_memory_bytes(&partial_batch)
-                .saturating_add(part_ids.capacity().saturating_mul(size_of::<u16>()));
-            debug_assert!(live <= res.reserved());
-            let max_row = (0..partial_batch.num_rows())
-                .map(|row| spill_gather_row_bytes(&partial_batch.batch, row).saturating_add(8))
-                .max()
-                .unwrap_or_default();
-            let write_bytes = spill_write_row_headroom(partial_batch.num_columns(), max_row)
-                .max(spill_schema_bytes(&self.partial_schema))
-                .saturating_add(
-                    partial_batch
-                        .num_rows()
-                        .saturating_mul(size_of::<BlockIndexEntry>()),
-                );
-            let spare = res.reserved().saturating_sub(live);
-            let workspace = res.split_off(spare.min(write_bytes));
-            // Return retired table capacity to the manager so radix scatter can
-            // gather multiple rows instead of resorting to individual blocks.
-            res.shrink(spare - workspace.reserved());
-            pw.write_batch_by_partitions_with_workspace(
-                &partial_batch,
-                &part_ids,
-                ctx.stats,
-                workspace,
-            )?;
-        } else {
-            pw.write_batch_by_partitions(&partial_batch, &part_ids, ctx.stats)?;
+        match admitted {
+            Ok(_) => {
+                // Whole-table conversion moves accumulator vectors into Arrow buffers.
+                let (partial_batch, keys) = table.into_partial_batch(&self.partial_schema)?;
+                let part_ids = self.partition_ids(pw, &keys);
+                drop(keys);
+                self.scatter_partials(pw, partial_batch, part_ids, memory, ctx)?;
+            }
+            Err(Error::MemoryLimitExceeded { .. }) if n > 1 => {
+                // Bounded fallback: convert group ranges by reference while `memory` keeps the
+                // intact table charged, so the extra peak is one admitted range (`F-009`).
+                let mut offset = 0usize;
+                let mut chunk = n / 2;
+                while offset < n {
+                    check_aggregate_spill_cancellation(ctx)?;
+                    let end = offset.saturating_add(chunk).min(n);
+                    let range_bytes = partial_materialization_bytes(
+                        columns,
+                        end - offset,
+                        table.partial_payload_bytes_range(offset, end),
+                        true,
+                    );
+                    let mut range_res = memory.sibling("hash_agg_spill_range");
+                    match range_res.try_grow(range_bytes) {
+                        Ok(_) => {
+                            let (partial_batch, keys) =
+                                table.partial_batch_range(&self.partial_schema, offset, end)?;
+                            let part_ids = self.partition_ids(pw, keys);
+                            self.scatter_partials(pw, partial_batch, part_ids, range_res, ctx)?;
+                            offset = end;
+                        }
+                        Err(Error::MemoryLimitExceeded { .. }) if end - offset > 1 => {
+                            chunk = ((end - offset) / 2).max(1);
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+                drop(table);
+                drop(memory);
+            }
+            Err(error) => return Err(error),
         }
         self.spilled.store(true, AtomicOrdering::Release);
+        Ok(())
+    }
+
+    fn partition_ids(&self, pw: &RadixPartitionWriter, keys: &[Vec<u8>]) -> Vec<u16> {
+        let p_count = pw.num_partitions();
+        keys.iter()
+            .map(|k| self.hasher.partition_of(k, p_count) as u16)
+            .collect()
+    }
+
+    /// Scatter materialized partials into the radix writer. `res` covers `partial_batch`,
+    /// `part_ids`, and any retired table bytes; spare coverage up to the writer's scratch need
+    /// is lent to the writer and the rest returns to the manager first.
+    fn scatter_partials(
+        &self,
+        pw: &mut RadixPartitionWriter,
+        partial_batch: ExecBatch,
+        part_ids: Vec<u16>,
+        mut res: MemoryReservation,
+        ctx: &ExecContext<'_>,
+    ) -> Result<()> {
+        check_aggregate_spill_cancellation(ctx)?;
+        let live = exec_batch_memory_bytes(&partial_batch)
+            .saturating_add(part_ids.capacity().saturating_mul(size_of::<u16>()));
+        debug_assert!(live <= res.reserved());
+        let max_row = (0..partial_batch.num_rows())
+            .map(|row| spill_gather_row_bytes(&partial_batch.batch, row).saturating_add(8))
+            .max()
+            .unwrap_or_default();
+        let write_bytes = spill_write_row_headroom(partial_batch.num_columns(), max_row)
+            .max(spill_schema_bytes(&self.partial_schema))
+            .saturating_add(
+                partial_batch
+                    .num_rows()
+                    .saturating_mul(size_of::<BlockIndexEntry>()),
+            );
+        let spare = res.reserved().saturating_sub(live);
+        let workspace = res.split_off(spare.min(write_bytes));
+        // Return retired table capacity to the manager so radix scatter can
+        // gather multiple rows instead of resorting to individual blocks.
+        res.shrink(spare - workspace.reserved());
+        pw.write_batch_by_partitions_with_workspace(
+            &partial_batch,
+            &part_ids,
+            ctx.stats,
+            workspace,
+        )?;
+        drop(partial_batch);
+        drop(part_ids);
+        drop(res);
         Ok(())
     }
 
@@ -2503,7 +2784,7 @@ impl HashAggregateSink {
             return self.spill_distinct_keys(keys, ctx);
         }
         self.spill_distinct_keys(keys, ctx)?;
-        self.write_ordinary_partials(table, Some(memory), ctx)
+        self.write_ordinary_partials(table, memory, ctx)
     }
 
     fn drain_distinct_local(&self, local: &mut HashAggLocal, ctx: &ExecContext<'_>) -> Result<()> {
@@ -2792,7 +3073,7 @@ impl HashAggregateSink {
                 }
                 scratch.release_all();
                 if table.num_groups > 0 {
-                    self.write_ordinary_partials(table, Some(memory), ctx)?;
+                    self.write_ordinary_partials(table, memory, ctx)?;
                     table = HashAggTable::new(&self.group_types, &self.aggs);
                     memory = ctx.reserve_memory("hash_agg_distinct_reduce");
                 }
@@ -2814,13 +3095,13 @@ impl HashAggregateSink {
             drop(scratch);
             let manager = ctx.memory_manager();
             if memory.reserved() >= manager.spill_trigger_bytes() / 4 {
-                self.write_ordinary_partials(table, Some(memory), ctx)?;
+                self.write_ordinary_partials(table, memory, ctx)?;
                 table = HashAggTable::new(&self.group_types, &self.aggs);
                 memory = ctx.reserve_memory("hash_agg_distinct_reduce");
             }
         }
         drop(key_memory);
-        self.write_ordinary_partials(table, Some(memory), ctx)
+        self.write_ordinary_partials(table, memory, ctx)
     }
 
     fn validate_config(&self) -> Result<()> {
@@ -2868,41 +3149,16 @@ impl HashAggregateSink {
     }
 }
 
-impl PipelineSink for HashAggregateSink {
-    type LocalState = HashAggLocal;
-
-    fn init_local(&self, ctx: &ExecContext<'_>) -> Result<Self::LocalState> {
-        self.validate_config()?;
-        Ok(HashAggLocal {
-            table: HashAggTable::new(&self.group_types, &self.aggs),
-            reservation: ctx.reserve_memory("hash_agg_local"),
-        })
-    }
-
-    fn consume(
+impl HashAggregateSink {
+    /// Aggregate one byte-bounded slice of an ordinary (non-DISTINCT) input batch, then spill
+    /// the local table if it no longer fits (`F-009`).
+    fn consume_ordinary_chunk(
         &self,
-        batch: ExecBatch,
-        local: &mut Self::LocalState,
+        batch: &ExecBatch,
+        local: &mut HashAggLocal,
         ctx: &ExecContext<'_>,
-    ) -> Result<bool> {
-        if ctx.is_cancelled() {
-            return Err(Error::Cancelled);
-        }
-        if batch.weights.is_some() {
-            return Err(Error::Unsupported(
-                "HashAggregateSink does not support weighted Z-set batches".into(),
-            ));
-        }
+    ) -> Result<()> {
         let n = batch.num_rows();
-        if n == 0 {
-            return Ok(true);
-        }
-
-        if self.has_distinct_keys() {
-            self.consume_distinct_batch(&batch, local, ctx)?;
-            return Ok(true);
-        }
-
         let gids: Vec<usize> = if self.group_by.is_empty() {
             local.table.ensure_ungrouped_slot();
             vec![0usize; n]
@@ -2949,17 +3205,24 @@ impl PipelineSink for HashAggregateSink {
             acc.update_batch(arg_val, &gids, n)?;
         }
 
-        // Check memory pressure and flush partial aggregates to radix partitions if needed.
+        // Check memory pressure and flush partial aggregates to radix partitions if needed,
+        // keeping `local.reservation` alive across conversion (`F-009`).
         let est = local.table.estimated_memory_bytes();
-        let over_budget = !matches!(local.reservation.resize(est), Ok(MemoryPressure::Ok));
+        let over_budget = match local.reservation.resize(est) {
+            Ok(MemoryPressure::Ok) => {
+                !self.group_by.is_empty() && est > local.reservation.available_bytes()
+            }
+            Ok(MemoryPressure::ShouldSpill) | Err(_) => true,
+        };
         if over_budget {
             if !self.group_by.is_empty() && local.table.num_groups > 0 {
                 let drained = std::mem::replace(
                     &mut local.table,
                     HashAggTable::new(&self.group_types, &self.aggs),
                 );
-                local.reservation.release_all();
-                self.spill_table_to_partitioner(drained, ctx)?;
+                let drained_res =
+                    std::mem::replace(&mut local.reservation, ctx.reserve_memory("hash_agg_local"));
+                self.spill_table_to_partitioner(drained, drained_res, ctx)?;
             } else if local.reservation.resize(est).is_err() {
                 return Err(Error::MemoryLimitExceeded {
                     requested: est,
@@ -2968,6 +3231,60 @@ impl PipelineSink for HashAggregateSink {
             }
         }
 
+        Ok(())
+    }
+}
+
+impl PipelineSink for HashAggregateSink {
+    type LocalState = HashAggLocal;
+
+    fn init_local(&self, ctx: &ExecContext<'_>) -> Result<Self::LocalState> {
+        self.validate_config()?;
+        Ok(HashAggLocal {
+            table: HashAggTable::new(&self.group_types, &self.aggs),
+            reservation: ctx.reserve_memory("hash_agg_local"),
+        })
+    }
+
+    fn consume(
+        &self,
+        batch: ExecBatch,
+        local: &mut Self::LocalState,
+        ctx: &ExecContext<'_>,
+    ) -> Result<bool> {
+        if ctx.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        if batch.weights.is_some() {
+            return Err(Error::Unsupported(
+                "HashAggregateSink does not support weighted Z-set batches".into(),
+            ));
+        }
+        let n = batch.num_rows();
+        if n == 0 {
+            return Ok(true);
+        }
+
+        if self.has_distinct_keys() {
+            self.consume_distinct_batch(&batch, local, ctx)?;
+            return Ok(true);
+        }
+
+        // Group state can grow by a multiple of the input (e.g. MIN and MAX each copy a string),
+        // so a wide batch is aggregated in byte-bounded slices: no worker's table can jump far
+        // past the spill trigger between checks and leave no headroom to convert it (`F-009`).
+        let budget = ctx.op_context().chunk_budget_bytes(32);
+        let sizer = BatchRowSizer::from_exec_batch(&batch);
+        let mut offset = 0usize;
+        while offset < n {
+            let (rows, _) = sizer.next_chunk(offset, n, budget);
+            if rows == n {
+                self.consume_ordinary_chunk(&batch, local, ctx)?;
+            } else {
+                self.consume_ordinary_chunk(&batch.slice(offset, rows), local, ctx)?;
+            }
+            offset += rows;
+        }
         Ok(true)
     }
 
@@ -2983,8 +3300,7 @@ impl PipelineSink for HashAggregateSink {
             return self.combine_distinct_local(local, ctx);
         }
         if !self.group_by.is_empty() && self.spilled.load(AtomicOrdering::Acquire) {
-            local.reservation.release_all();
-            self.spill_table_to_partitioner(local.table, ctx)?;
+            self.spill_table_to_partitioner(local.table, local.reservation, ctx)?;
             return Ok(());
         }
 
@@ -3001,12 +3317,13 @@ impl PipelineSink for HashAggregateSink {
             }
             return Err(err);
         }
-        local.reservation.release_all();
 
         let est = global_guard.0.estimated_memory_bytes();
         let res = global_guard
             .1
             .get_or_insert_with(|| ctx.reserve_memory("hash_agg_global"));
+        // Transfer local reservation into global atomically before resizing (`F-009`).
+        res.absorb(&mut local.reservation);
         let over_budget = match res.resize(est) {
             // Leave room under the hard cap to materialize the output alongside this table.
             Ok(MemoryPressure::Ok) => est > res.available_bytes(),
@@ -3017,11 +3334,12 @@ impl PipelineSink for HashAggregateSink {
                 &mut global_guard.0,
                 HashAggTable::new(&self.group_types, &self.aggs),
             );
-            if let Some(r) = global_guard.1.as_mut() {
-                r.release_all();
-            }
+            let drained_res = global_guard
+                .1
+                .take()
+                .unwrap_or_else(|| ctx.reserve_memory("hash_agg_global"));
             drop(global_guard);
-            self.spill_table_to_partitioner(drained, ctx)?;
+            self.spill_table_to_partitioner(drained, drained_res, ctx)?;
         }
         Ok(())
     }
@@ -3077,7 +3395,9 @@ impl PipelineSink for HashAggregateSink {
                                         &mut global,
                                         HashAggTable::new(&self.group_types, &self.aggs),
                                     ),
-                                    global_res.take(),
+                                    global_res
+                                        .take()
+                                        .unwrap_or_else(|| ctx.reserve_memory("hash_agg_global")),
                                     ctx,
                                 )?;
                             }
@@ -3112,8 +3432,10 @@ impl PipelineSink for HashAggregateSink {
                     self.output.spill_output();
                 }
             } else {
-                drop(global_res);
-                self.spill_table_to_partitioner(global, ctx)?;
+                let memory = global_res
+                    .take()
+                    .unwrap_or_else(|| ctx.reserve_memory("hash_agg_global"));
+                self.spill_table_to_partitioner(global, memory, ctx)?;
             }
             let pw = self.partitioner.lock().unwrap().take();
             let parts = match pw {
@@ -3236,7 +3558,7 @@ impl DistinctLocal {
             .saturating_add(key_bytes)
     }
 
-    fn consume_batch(&mut self, schema: &SchemaRef, mut batch: ExecBatch) -> Result<()> {
+    fn consume_batch(&mut self, schema: &SchemaRef, batch: ExecBatch) -> Result<()> {
         let n = batch.num_rows();
         if n == 0 {
             return Ok(());
@@ -3248,24 +3570,63 @@ impl DistinctLocal {
             let unique_rb = if schema.fields().is_empty() {
                 zero_col_record_batch(Arc::clone(schema), new_indices.len())?
             } else if new_indices.len() == n {
-                if let Some(mut res) = batch.take_exclusive_reservation() {
-                    if let Some(dst) = self.reservation.as_mut() {
-                        dst.absorb(&mut res);
+                if let Some(dst) = self.reservation.as_mut() {
+                    // Route through `StagedBatch::prepare` so same-manager sole-owner batches
+                    // absorb zero-copy while foreign-manager, shared, or pinned batches copy
+                    // cleanly into `dst`'s manager without ever panicking (`F-011`).
+                    match StagedBatch::prepare(batch, dst, dst.reserved(), None)? {
+                        PrepareStage::Ready { staged, .. } => {
+                            let (eb, _) = staged.absorb_into(dst);
+                            compact_sparse_byte_view_record_batch(eb.batch)?
+                        }
+                        PrepareStage::NeedCapacity {
+                            batch: returned, ..
+                        } => {
+                            // Spilling occurs immediately after `consume_batch` in `DistinctSink`.
+                            // Keep an independent copy if the input was pinned or foreign.
+                            if returned.is_charged_or_pinned() {
+                                returned.detach_fully()?.batch
+                            } else {
+                                compact_sparse_byte_view_record_batch(returned.batch)?
+                            }
+                        }
                     }
-                    compact_sparse_byte_view_record_batch(batch.batch)?
                 } else if batch.is_charged_or_pinned() {
                     batch.detach_fully()?.batch
                 } else {
                     compact_sparse_byte_view_record_batch(batch.batch)?
                 }
             } else {
-                let idx_arr = UInt32Array::from(new_indices);
-                let taken = take::take_record_batch(&batch.batch, &idx_arr)?;
-                if batch.is_charged_or_pinned() {
-                    compact_owned_byte_view_record_batch(taken)?
+                // Pre-admit subset gather before copying selected rows (`F-011`).
+                let mut subset_res = if let Some(dst) = self.reservation.as_ref() {
+                    let sizer = BatchRowSizer::from_exec_batch(&batch);
+                    let est = new_indices
+                        .iter()
+                        .fold(0usize, |acc, &r| {
+                            acc.saturating_add(sizer.row_bytes(r as usize))
+                        })
+                        .saturating_add(new_indices.len().saturating_mul(size_of::<u32>()));
+                    let mut r = dst.sibling("distinct_subset_gather");
+                    let _ = r.try_grow(est);
+                    Some(r)
                 } else {
+                    None
+                };
+                let idx_arr = UInt32Array::from(new_indices);
+                let out_rb = if batch.is_charged_or_pinned() {
+                    batch.take_detached(&idx_arr)?.batch
+                } else {
+                    let taken = take::take_record_batch(&batch.batch, &idx_arr)?;
                     compact_sparse_byte_view_record_batch(taken)?
+                };
+                if let (Some(dst), Some(mut sub)) = (self.reservation.as_mut(), subset_res.take()) {
+                    let live = record_batch_memory_bytes(&out_rb);
+                    if live <= sub.reserved() {
+                        sub.shrink(sub.reserved() - live);
+                    }
+                    dst.absorb(&mut sub);
                 }
+                out_rb
             };
             self.keep_batch(unique_rb);
         }
@@ -3578,10 +3939,11 @@ impl DistinctRowChunk {
             RecordBatch::try_new(Arc::clone(schema), columns)?
         };
         let live = record_batch_memory_bytes(&batch);
-        self.memory
-            .shrink(self.memory.reserved().saturating_sub(live));
-        output.push_batch_checked(ExecBatch::new(batch), ctx)?;
+        let batch_res = self.memory.try_split_off(live, "distinct_emit_batch");
         self.memory.release_all();
+        // Attach the batch's exact reservation so `SpoolBuffer` absorbs it with zero double-count
+        // (`F-012`).
+        output.push_batch_checked(ExecBatch::new(batch).attach_reservation(batch_res), ctx)?;
         Ok(())
     }
 }
@@ -3708,6 +4070,18 @@ impl PipelineSink for DistinctSink {
         if batch.is_empty() {
             return Ok(true);
         }
+        if !local.order.is_empty()
+            && local
+                .estimated_memory_bytes()
+                .saturating_add(exec_batch_memory_bytes(&batch))
+                >= ctx.memory_manager().spill_trigger_bytes()
+        {
+            let drained = std::mem::replace(
+                local,
+                DistinctLocal::new(Some(ctx.reserve_memory("distinct_local"))),
+            );
+            self.spill_local_to_partitioner(drained, ctx)?;
+        }
         local.consume_batch(&self.schema, batch)?;
 
         let est = local.estimated_memory_bytes();
@@ -3741,10 +4115,21 @@ impl PipelineSink for DistinctSink {
             map: local_map,
             order: local_order,
             kept_batches: local_kept_batches,
+            kept_bytes: local_kept_bytes,
+            reservation: mut local_res,
             ..
         } = local;
+        // Keep `local_res` alive across concatenation and pre-admit the concatenated copy
+        // before freeing `local_kept_batches` (`F-009`, `F-012`).
+        let mut concat_res = ctx.reserve_memory("distinct_combine_concat");
+        if local_kept_batches.len() > 1 {
+            let _ = concat_res.try_grow(local_kept_bytes);
+        }
         let local_rb = concat_record_batches(&self.schema, &local_kept_batches)?;
         drop(local_kept_batches);
+        if let Some(res) = local_res.as_mut() {
+            res.absorb(&mut concat_res);
+        }
         checked_row_count_u32(local_rb.num_rows(), "distinct combine")?;
 
         let mut global = self.global.lock().unwrap();
@@ -3807,6 +4192,10 @@ impl PipelineSink for DistinctSink {
         let res = global
             .reservation
             .get_or_insert_with(|| ctx.reserve_memory("distinct_global"));
+        if let Some(mut lr) = local_res.take() {
+            res.absorb(&mut lr);
+        }
+        res.absorb(&mut concat_res);
         let over_budget = match res.resize(est) {
             // Leave room under the hard cap to gather the surviving rows.
             Ok(MemoryPressure::Ok) => kept_bytes > res.available_bytes(),
@@ -3999,6 +4388,9 @@ mod tests {
         batch.append_rows(&mut rows).unwrap();
         assert_eq!(rows, vec![vec![Value::Int64(1275), Value::Int64(1700)]]);
         assert!(source.next_batch(&mut input, &ctx).unwrap().is_none());
+        // Spool reads keep each batch's owner (F-012): the result stays charged until dropped.
+        assert!(batch.is_charged_or_pinned());
+        drop(batch);
         drop(input);
         drop(source);
         drop(sink);
@@ -4159,6 +4551,125 @@ mod tests {
             assert_eq!(ctx.memory_manager().used_bytes(), 0);
             assert_eq!(ctx.spill_manager().active_file_count(), 0);
         }
+    }
+
+    /// `F-009`: when the whole group table cannot be converted to partials at once, the spill
+    /// converts admitted group ranges instead and the final result is unchanged.
+    #[test]
+    fn grouped_spill_converts_group_ranges_when_whole_table_is_refused() {
+        let schema = arrow_schema_from_types(&[
+            ("g", DataType::Int64, false),
+            ("v", DataType::Int64, false),
+        ]);
+        let groups = 2048i64;
+        let input = ExecBatch::new(
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from_iter_values(0..groups)),
+                    Arc::new(Int64Array::from_iter_values((0..groups).map(|g| g * 3))),
+                ],
+            )
+            .unwrap(),
+        );
+        let col = |index: usize, name: &str| {
+            VecExpr::from_bound(&BoundExpr::ColumnRef {
+                index,
+                name: name.into(),
+                data_type: DataType::Int64,
+            })
+        };
+        let output_schema =
+            arrow_schema_from_types(&[("g", DataType::Int64, false), ("s", DataType::Int64, true)]);
+        let cfg = ExecutionConfig {
+            memory_limit_bytes: 4 * 1024 * 1024,
+            ..ExecutionConfig::default()
+        };
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let ctx = ExecContext::for_test(&[], &cfg, &stats, &cancelled);
+        let output = Arc::new(SpoolBuffer::new());
+        let sink = HashAggregateSink::new(
+            vec![col(0, "g")],
+            vec![DataType::Int64],
+            vec![VecAggSpec {
+                kind: AggKind::Sum,
+                arg: Some(col(1, "v")),
+                distinct: false,
+                output_type: DataType::Int64,
+            }],
+            Arc::clone(&output_schema),
+            Arc::clone(&output),
+        );
+        let mut local = sink.init_local(&ctx).unwrap();
+        sink.consume(input, &mut local, &ctx).unwrap();
+        let HashAggLocal {
+            mut table,
+            mut reservation,
+        } = local;
+        assert_eq!(table.num_groups, groups as usize);
+        // Start from the state the spill converts: no key map, exact live charge.
+        table.key_map = HashMap::new();
+        reservation.resize(table.estimated_memory_bytes()).unwrap();
+        let n = table.num_groups;
+        let whole = partial_materialization_bytes(
+            sink.partial_schema.fields().len(),
+            n,
+            table.partial_payload_bytes_range(0, n),
+            true,
+        );
+        let mut held = ctx.reserve_memory("competing");
+        let manager = ctx.memory_manager();
+        held.try_grow(manager.limit_bytes() - manager.used_bytes() - whole * 3 / 4)
+            .unwrap();
+        assert!(reservation.available_bytes() < whole);
+
+        // Probe 2(d)(iii): paused before conversion, the table is still charged, so a competing
+        // reservation can take at most what is left beside it.
+        let table_charge = reservation.reserved();
+        let charged_floor = held.reserved() + table_charge;
+        assert!(table_charge > 0);
+        let paused = Arc::new(AtomicBool::new(false));
+        let (hook_mgr, hook_paused) = (Arc::clone(ctx.memory_manager()), Arc::clone(&paused));
+        set_test_before_agg_spill_convert_hook(Some(Box::new(move || {
+            assert!(hook_mgr.used_bytes() >= charged_floor);
+            let mut competing = hook_mgr.reserve("paused_competitor", None);
+            assert!(
+                competing
+                    .try_grow(hook_mgr.limit_bytes() - charged_floor + 1)
+                    .is_err()
+            );
+            hook_paused.store(true, AtomicOrdering::Release);
+        })));
+        let written = sink.write_ordinary_partials(table, reservation, &ctx);
+        set_test_before_agg_spill_convert_hook(None);
+        written.unwrap();
+        assert!(paused.load(AtomicOrdering::Acquire));
+        assert!(sink.spilled.load(AtomicOrdering::Acquire));
+        drop(held);
+        sink.finalize(&ctx).unwrap();
+
+        let source = SpoolSource::new(output);
+        let mut local = source.init_local(&ctx).unwrap();
+        let mut actual = Vec::new();
+        while let Some(batch) = source.next_batch(&mut local, &ctx).unwrap() {
+            let g = batch
+                .batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            let s = batch
+                .batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            actual.extend((0..batch.num_rows()).map(|row| (g.value(row), s.value(row))));
+        }
+        actual.sort_unstable();
+        let expected: Vec<_> = (0..groups).map(|g| (g, g * 3)).collect();
+        assert_eq!(actual, expected);
     }
 
     #[test]

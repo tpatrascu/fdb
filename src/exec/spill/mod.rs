@@ -5,8 +5,14 @@
 use std::fmt;
 use std::io;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::error::Error;
+use crate::error::{Error, Result};
+use crate::exec::{
+    AtomicExecutionStats, DEFAULT_TARGET_BATCH_BYTES, DEFAULT_TARGET_BATCH_SIZE,
+    MIN_TARGET_BATCH_BYTES,
+};
 
 pub mod hash_part;
 pub mod manager;
@@ -35,6 +41,156 @@ pub use spine::{
     SpineRunList, SpineRuns, SpineScanIter, SpineSnapshot, SpineStats,
 };
 pub(crate) use spine::{SpinePrefixCursor, SpineWeightProbe};
+
+/// Shared bounded-execution context threaded across spillable storage, pipeline operators,
+/// and DBSP operators.
+///
+/// Carries the shared [`MemoryManager`], [`SpillManager`], optional execution telemetry stats,
+/// the caller's cooperative cancellation flag, and the configured batch row and byte targets.
+#[derive(Clone, Copy)]
+pub struct OpContext<'a> {
+    pub memory: &'a Arc<MemoryManager>,
+    pub spill: &'a Arc<SpillManager>,
+    pub stats: Option<&'a AtomicExecutionStats>,
+    pub cancelled: &'a AtomicBool,
+    pub target_batch_size: usize,
+    pub target_batch_bytes: usize,
+    pub query_id: u64,
+}
+
+impl<'a> OpContext<'a> {
+    /// Construct a validated [`OpContext`], rejecting `target_batch_bytes < MIN_TARGET_BATCH_BYTES`.
+    pub fn new(
+        memory: &'a Arc<MemoryManager>,
+        spill: &'a Arc<SpillManager>,
+        stats: Option<&'a AtomicExecutionStats>,
+        cancelled: &'a AtomicBool,
+        target_batch_size: usize,
+        target_batch_bytes: usize,
+        query_id: u64,
+    ) -> Result<Self> {
+        if target_batch_size == 0 {
+            return Err(Error::InvalidConfig("target_batch_size must be > 0".into()));
+        }
+        if target_batch_bytes < MIN_TARGET_BATCH_BYTES {
+            return Err(Error::InvalidConfig(format!(
+                "target_batch_bytes must be >= {MIN_TARGET_BATCH_BYTES}, got {target_batch_bytes}"
+            )));
+        }
+        Ok(Self {
+            memory,
+            spill,
+            stats,
+            cancelled,
+            target_batch_size,
+            target_batch_bytes,
+            query_id,
+        })
+    }
+
+    /// Construct from already-validated or internal engine settings, clamping row/byte targets
+    /// to safe minimums (`>= 1` row, `>= MIN_TARGET_BATCH_BYTES` bytes).
+    #[inline]
+    pub(crate) fn from_engine(
+        memory: &'a Arc<MemoryManager>,
+        spill: &'a Arc<SpillManager>,
+        stats: Option<&'a AtomicExecutionStats>,
+        cancelled: &'a AtomicBool,
+        target_batch_size: usize,
+        target_batch_bytes: usize,
+        query_id: u64,
+    ) -> Self {
+        Self {
+            memory,
+            spill,
+            stats,
+            cancelled,
+            target_batch_size: target_batch_size.max(1),
+            target_batch_bytes: target_batch_bytes.max(MIN_TARGET_BATCH_BYTES),
+            query_id,
+        }
+    }
+
+    /// Construct an [`OpContext`] with default 4,096-row / 4 MiB batch targets.
+    #[inline]
+    pub fn with_defaults(
+        memory: &'a Arc<MemoryManager>,
+        spill: &'a Arc<SpillManager>,
+        stats: Option<&'a AtomicExecutionStats>,
+        cancelled: &'a AtomicBool,
+        query_id: u64,
+    ) -> Self {
+        Self {
+            memory,
+            spill,
+            stats,
+            cancelled,
+            target_batch_size: DEFAULT_TARGET_BATCH_SIZE,
+            target_batch_bytes: DEFAULT_TARGET_BATCH_BYTES,
+            query_id,
+        }
+    }
+
+    #[inline]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn check_cancelled(&self) -> Result<()> {
+        if self.is_cancelled() {
+            Err(Error::Cancelled)
+        } else {
+            Ok(())
+        }
+    }
+
+    #[inline]
+    pub fn query_account(&self) -> Option<Arc<QueryMemoryAccount>> {
+        self.stats.map(|s| Arc::clone(s.query_memory_account()))
+    }
+
+    #[inline]
+    pub fn reserve_memory(&self, label: &'static str, kind: ReservationKind) -> MemoryReservation {
+        self.memory
+            .reserve_with_kind(label, kind, self.query_account())
+    }
+
+    #[inline]
+    pub fn reserve_olap(&self, label: &'static str) -> MemoryReservation {
+        self.reserve_memory(label, ReservationKind::Olap)
+    }
+
+    #[inline]
+    pub fn reserve_spine(&self, label: &'static str) -> MemoryReservation {
+        self.reserve_memory(label, ReservationKind::Spine)
+    }
+
+    #[inline]
+    pub fn reserve_view_cdc(&self, label: &'static str) -> MemoryReservation {
+        self.reserve_memory(label, ReservationKind::ViewCdc)
+    }
+
+    /// Unified chunk byte target capped both by `target_batch_bytes` and by
+    /// `memory.limit_bytes() / overhead_factor`.
+    ///
+    /// A single row may exceed this target only if its full working set still fits within the
+    /// manager's hard cap (`memory.available_bytes()`).
+    #[inline]
+    pub fn chunk_budget_bytes(&self, overhead_factor: usize) -> usize {
+        let cap_share = (self.memory.limit_bytes() / overhead_factor.max(1)).max(1);
+        self.target_batch_bytes.min(cap_share)
+    }
+
+    /// Live chunk byte budget narrowed further under current memory pressure so concurrent
+    /// operators scale down smoothly instead of overshooting available headroom.
+    #[inline]
+    pub fn live_chunk_budget_bytes(&self, overhead_factor: usize) -> usize {
+        let static_cap = self.chunk_budget_bytes(overhead_factor);
+        let avail_share = (self.memory.available_bytes() / overhead_factor.max(1)).max(1);
+        static_cap.min(avail_share)
+    }
+}
 
 /// Report a spill format or codec violation for the given file.
 pub fn spill_corrupt(path: &Path, reason: impl Into<String>) -> Error {

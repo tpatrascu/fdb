@@ -759,6 +759,8 @@ pub struct MergeCursor {
     spine_pending: Option<Box<PendingSpineKey>>,
     /// Number of cancelled keys (net weight 0) skipped in `SpineConsolidate` since creation/seek.
     skipped_cancelled_keys: u64,
+    #[cfg(test)]
+    test_before_raw_gather_hook: Option<Box<dyn FnMut() + Send>>,
 }
 
 impl MergeCursor {
@@ -864,7 +866,14 @@ impl MergeCursor {
             zset_group: None,
             spine_pending: None,
             skipped_cancelled_keys: 0,
+            #[cfg(test)]
+            test_before_raw_gather_hook: None,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_before_raw_gather_hook(&mut self, hook: Box<dyn FnMut() + Send>) {
+        self.test_before_raw_gather_hook = Some(hook);
     }
 
     /// Limit output batch memory used during consolidation or raw sorting.
@@ -964,7 +973,7 @@ impl MergeCursor {
     ) -> Result<Option<(ExecBatch, OwnedEncodedKeys)>> {
         match self.mode {
             MergeMode::RawSort => self.next_batch_raw_keyed(cancelled),
-            MergeMode::ZSetConsolidate => self.next_batch_consolidate(|| {
+            MergeMode::ZSetConsolidate => self.next_batch_consolidate_keyed(|| {
                 if cancelled.load(AtomicOrdering::Relaxed) {
                     return Err(Error::Cancelled);
                 }
@@ -1027,7 +1036,14 @@ impl MergeCursor {
                     Ok(())
                 })
                 .map(|opt| opt.map(|(b, _)| b)),
-            MergeMode::ZSetConsolidate => self.next_batch(cancelled).map(|opt| opt.map(|(b, _)| b)),
+            MergeMode::ZSetConsolidate => self
+                .next_batch_consolidate(None, || {
+                    if cancelled.load(AtomicOrdering::Relaxed) {
+                        return Err(Error::Cancelled);
+                    }
+                    Ok(())
+                })
+                .map(|opt| opt.map(|(b, _)| b)),
         }
     }
 
@@ -1127,12 +1143,14 @@ impl MergeCursor {
             // releases the Arrow buffers. Size the gather after loading the pending head.
             self.reservation.available_bytes() / 2
         };
-        // Keep the blocks referenced by picks alive until gather completes.
+        // Keep the blocks referenced by picks AND their reservations alive until gather completes
+        // and the raw RecordBatch clones are dropped (F-003).
         let num_runs = self.runs.len();
         let mut output_memory = self.reservation.sibling("merge_output");
         output_memory.try_grow(self.raw_gather_metadata_bytes())?;
         let mut active_slot: Vec<Option<usize>> = vec![None; num_runs];
         let mut batches: Vec<RecordBatch> = Vec::new();
+        let mut src_charges: Vec<Arc<MemoryReservation>> = Vec::new();
         let mut picks: Vec<(usize, usize)> = Vec::new();
         let mut out_weights: Vec<i64> = Vec::new();
 
@@ -1159,13 +1177,16 @@ impl MergeCursor {
             let slot = match active_slot[r] {
                 Some(s) => s,
                 None => {
-                    let rb = &self.runs[r]
+                    let eb = self.runs[r]
                         .current_batch
                         .as_ref()
-                        .expect("heap item references loaded run batch")
-                        .batch;
+                        .expect("heap item references loaded run batch");
                     let s = batches.len();
-                    batches.push(rb.clone());
+                    batches.push(eb.batch.clone());
+                    if let Some(res) = &self.runs[r].block_reservation {
+                        src_charges.push(Arc::clone(res));
+                    }
+                    src_charges.extend(eb.owner_reservations());
                     active_slot[r] = Some(s);
                     s
                 }
@@ -1187,6 +1208,10 @@ impl MergeCursor {
         if picks.is_empty() {
             return Ok(None);
         }
+        #[cfg(test)]
+        if let Some(hook) = self.test_before_raw_gather_hook.as_mut() {
+            hook();
+        }
         let rb = gather_interleaved(&self.schema, &batches, &picks)?;
         let eb = if self.preserve_weights {
             ExecBatch::with_weights(rb, Int64Array::from(out_weights))?
@@ -1195,9 +1220,13 @@ impl MergeCursor {
         };
         drop(picks);
         drop(batches);
+        drop(src_charges);
         drop(active_slot);
         let batch_bytes = exec_batch_memory_bytes(&eb);
         let keys_bytes = out_keys.as_deref().map_or(0, EncodedKeys::memory_bytes);
+        if out_keys.as_deref().is_some_and(|k| !k.is_empty()) {
+            crate::cdc::codec::note_scan_output_key_built();
+        }
         output_memory.resize(batch_bytes.saturating_add(keys_bytes))?;
         let keys_res = out_keys
             .is_some()
@@ -1757,6 +1786,9 @@ impl MergeCursor {
         let batch = ExecBatch::with_weights(rb, Int64Array::from(weights))?;
         let batch_bytes = exec_batch_memory_bytes(&batch);
         let keys_bytes = out_keys.as_deref().map_or(0, EncodedKeys::memory_bytes);
+        if out_keys.as_deref().is_some_and(|k| !k.is_empty()) {
+            crate::cdc::codec::note_scan_output_key_built();
+        }
         output_memory.resize(batch_bytes.saturating_add(keys_bytes))?;
         let keys_res = out_keys
             .is_some()
@@ -1764,11 +1796,29 @@ impl MergeCursor {
         Ok(Some((batch.attach_reservation(output_memory), keys_res)))
     }
 
+    fn next_batch_consolidate_keyed(
+        &mut self,
+        check_cancelled: impl FnMut() -> Result<()>,
+    ) -> Result<Option<(ExecBatch, OwnedEncodedKeys)>> {
+        let mut keys = EncodedKeys::new();
+        let Some((batch, keys_res)) =
+            self.next_batch_consolidate(Some(&mut keys), check_cancelled)?
+        else {
+            return Ok(None);
+        };
+        let owned_keys = match keys_res {
+            Some(res) => OwnedEncodedKeys::with_reservation(keys, res),
+            None => OwnedEncodedKeys::new(keys),
+        };
+        Ok(Some((batch, owned_keys)))
+    }
+
     fn next_batch_consolidate(
         &mut self,
+        out_keys: Option<&mut EncodedKeys>,
         mut check_cancelled: impl FnMut() -> Result<()>,
-    ) -> Result<Option<(ExecBatch, OwnedEncodedKeys)>> {
-        let result = self.assemble_zset_batch(&mut check_cancelled);
+    ) -> Result<Option<(ExecBatch, Option<MemoryReservation>)>> {
+        let result = self.assemble_zset_batch(out_keys, &mut check_cancelled);
         if result.is_err() {
             self.zset_group = None;
             self.clear_position();
@@ -1778,8 +1828,9 @@ impl MergeCursor {
 
     fn assemble_zset_batch(
         &mut self,
+        mut out_keys: Option<&mut EncodedKeys>,
         check_cancelled: &mut impl FnMut() -> Result<()>,
-    ) -> Result<Option<(ExecBatch, OwnedEncodedKeys)>> {
+    ) -> Result<Option<(ExecBatch, Option<MemoryReservation>)>> {
         check_cancelled()?;
         self.refill_pending_run()?;
         if self.zset_group.is_none() && self.heap.is_empty() {
@@ -1790,7 +1841,6 @@ impl MergeCursor {
         let mut batches = Vec::new();
         let mut picks = Vec::new();
         let mut weights = Vec::new();
-        let mut keys = EncodedKeys::new();
 
         while batches.len() < self.target_batch_size {
             check_cancelled()?;
@@ -1842,14 +1892,18 @@ impl MergeCursor {
                     })?;
                     if !batches.is_empty()
                         && (output_memory.reserved().saturating_add(row.bytes) > self.output_limit
-                            || keys.bytes.len().saturating_add(group.key.len()) > u32::MAX as usize)
+                            || out_keys.as_ref().is_some_and(|k| {
+                                k.bytes.len().saturating_add(group.key.len()) > u32::MAX as usize
+                            }))
                     {
                         self.zset_group = Some(group);
                         break;
                     }
                     let row = window.rows.pop().unwrap();
                     output_memory.absorb(&mut window.memory.split_off(row.bytes));
-                    keys.push_key(&group.key)?;
+                    if let Some(keys) = &mut out_keys {
+                        keys.push_key(&group.key)?;
+                    }
                     picks.push((batches.len(), 0));
                     batches.push(row.batch);
                     weights.push(w);
@@ -1857,7 +1911,9 @@ impl MergeCursor {
                     // Intermediate `reduce_sorted_runs` split emission for `ZSetConsolidate`.
                     if !batches.is_empty()
                         && (output_memory.reserved().saturating_add(row.bytes) > self.output_limit
-                            || keys.bytes.len().saturating_add(group.key.len()) > u32::MAX as usize)
+                            || out_keys.as_ref().is_some_and(|k| {
+                                k.bytes.len().saturating_add(group.key.len()) > u32::MAX as usize
+                            }))
                     {
                         self.zset_group = Some(group);
                         break;
@@ -1873,7 +1929,9 @@ impl MergeCursor {
                     if row.weight == 0 {
                         let row = window.rows.pop().unwrap();
                         output_memory.absorb(&mut window.memory.split_off(row.bytes));
-                        keys.push_key(&group.key)?;
+                        if let Some(keys) = &mut out_keys {
+                            keys.push_key(&group.key)?;
+                        }
                         picks.push((batches.len(), 0));
                         batches.push(row.batch);
                         weights.push(piece);
@@ -1888,7 +1946,9 @@ impl MergeCursor {
                             }
                             return Err(err);
                         }
-                        keys.push_key(&group.key)?;
+                        if let Some(keys) = &mut out_keys {
+                            keys.push_key(&group.key)?;
+                        }
                         picks.push((batches.len(), 0));
                         batches.push(row.batch.clone());
                         weights.push(piece);
@@ -1911,13 +1971,15 @@ impl MergeCursor {
         drop(picks);
         drop(batches);
         let batch_bytes = exec_batch_memory_bytes(&batch);
-        let keys_bytes = keys.memory_bytes();
+        let keys_bytes = out_keys.as_deref().map_or(0, EncodedKeys::memory_bytes);
+        if out_keys.as_deref().is_some_and(|k| !k.is_empty()) {
+            crate::cdc::codec::note_scan_output_key_built();
+        }
         output_memory.resize(batch_bytes.saturating_add(keys_bytes))?;
-        let keys_res = output_memory.try_split_off(keys_bytes, "merge_zset_output_keys");
-        Ok(Some((
-            batch.attach_reservation(output_memory),
-            OwnedEncodedKeys::with_reservation(keys, keys_res),
-        )))
+        let keys_res = out_keys
+            .is_some()
+            .then(|| output_memory.try_split_off(keys_bytes, "merge_zset_output_keys"));
+        Ok(Some((batch.attach_reservation(output_memory), keys_res)))
     }
 
     fn prepare_zset_window(
@@ -2477,6 +2539,70 @@ mod tests {
         }
         assert!(cursor.next_batch(&cancelled).unwrap().is_none());
         drop(cursor);
+        assert_eq!(memory.used_bytes(), 0);
+        assert_eq!(spill.active_file_count(), 0);
+    }
+
+    /// Probe 2(d)(i): paused before the raw gather, the source blocks are still charged; dropping
+    /// the cursor while paused-then-resumed output is held returns memory and files to baseline.
+    #[test]
+    fn raw_merge_paused_before_gather_keeps_source_blocks_charged() {
+        let spill = Arc::new(SpillManager::ephemeral());
+        let memory = Arc::new(MemoryManager::new(256 * 1024, 0.75));
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", ArrowDataType::Int64, false),
+            Field::new("v", ArrowDataType::Utf8View, false),
+        ]));
+        let long = "v".repeat(256);
+        let mut readers = Vec::new();
+        for ids in [[1, 3], [2, 4]] {
+            let mut writer = RunFileWriter::create_budgeted_spill(
+                &spill,
+                1,
+                Arc::clone(&schema),
+                RunWriteOptions::sorted(
+                    vec![SortKeyDir {
+                        asc: true,
+                        nulls_first: false,
+                    }],
+                    false,
+                ),
+                &stats,
+                memory.reserve("test_index", None),
+            )
+            .unwrap();
+            let (batch, keys) =
+                make_sorted_batch(&schema, &ids, &[long.as_str(), long.as_str()], None);
+            writer
+                .append_block(&batch, Some(&keys), Some(&stats))
+                .unwrap();
+            readers.push(MergeRunSource::OnDisk(writer.finish(Some(&stats)).unwrap()));
+        }
+        let mut cursor = MergeCursor::new(
+            schema,
+            readers,
+            MergeMode::RawSort,
+            16,
+            memory.reserve("test_merge", None),
+        )
+        .unwrap();
+        let paused_used = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (hook_memory, hook_used) = (Arc::clone(&memory), Arc::clone(&paused_used));
+        cursor.set_test_before_raw_gather_hook(Box::new(move || {
+            hook_used.fetch_max(
+                hook_memory.used_bytes(),
+                std::sync::atomic::Ordering::SeqCst,
+            );
+        }));
+        let (first, _) = cursor.next_batch(&cancelled).unwrap().unwrap();
+        // Both decoded source blocks (each holding two 256-byte strings) were charged at the pause.
+        assert!(paused_used.load(std::sync::atomic::Ordering::SeqCst) >= 4 * 256);
+        assert!(first.is_charged_or_pinned());
+        drop(cursor);
+        assert!(memory.used_bytes() > 0, "held output keeps its charge");
+        drop(first);
         assert_eq!(memory.used_bytes(), 0);
         assert_eq!(spill.active_file_count(), 0);
     }
@@ -3142,7 +3268,7 @@ mod tests {
         // Inject cancellation at a poll after scanning started, without a timing race.
         let mut polls = 0;
         assert!(matches!(
-            cursor.next_batch_consolidate(|| {
+            cursor.next_batch_consolidate_keyed(|| {
                 polls += 1;
                 if polls == 64 {
                     Err(Error::Cancelled)

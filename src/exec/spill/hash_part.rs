@@ -11,7 +11,7 @@ use arrow_schema::SchemaRef;
 
 use crate::error::{Error, Result};
 use crate::exec::AtomicExecutionStats;
-use crate::exec::batch::ExecBatch;
+use crate::exec::batch::{ExecBatch, PrepareStage, StagedBatch};
 use crate::exec::spill::manager::SpillManager;
 use crate::exec::spill::memory::{MemoryReservation, exec_batch_memory_bytes};
 use crate::exec::spill::run_file::{
@@ -63,7 +63,7 @@ impl PartitionHasher {
 }
 
 struct PartitionBuf {
-    batches: Vec<ExecBatch>,
+    batches: Vec<StagedBatch>,
     staged_bytes: usize,
     write_headroom: usize,
     writer: Option<RunFileWriter>,
@@ -344,20 +344,22 @@ impl RadixPartitionWriter {
             };
             if let Some((write_headroom, additional)) = write_headroom {
                 let idx_arr = UInt32Array::from(indices[..len].to_vec());
-                let sub = self.normalize_partition_batch(batch.take(&idx_arr)?.compact_views()?)?;
+                let sub = self.normalize_partition_batch(batch.take_detached(&idx_arr)?)?;
                 drop(idx_arr);
                 gathered.resize(exec_batch_memory_bytes(&sub).saturating_add(additional))?;
                 self.write_memory
                     .absorb(&mut gathered.split_off(additional));
-                self.reservation.absorb(&mut gathered);
-                self.stage_partition_batch(p, sub, write_headroom, stats)?;
+                let staged = StagedBatch::from_parts(sub, gathered);
+                self.stage_partition_batch(p, staged, write_headroom, stats)?;
             }
             indices = &indices[len..];
         }
         Ok(())
     }
 
-    /// Append a pre-sliced batch directly to partition `p`.
+    /// Append a pre-sliced batch directly to partition `p`, using transactional [`StagedBatch`]
+    /// staging so incoming `Charged` batches transfer zero-copy without double-counting and
+    /// shared/pinned/foreign-manager inputs admit independent copies cleanly (F-012).
     pub fn push_partition_batch(
         &mut self,
         p: usize,
@@ -370,29 +372,67 @@ impl RadixPartitionWriter {
         if p >= self.num_partitions {
             return Err(Error::InvalidSchema(format!("unknown radix partition {p}")));
         }
-        let batch = self.normalize_partition_batch(batch)?;
-        let bytes = exec_batch_memory_bytes(&batch);
+        let mut batch = self.normalize_partition_batch(batch)?;
         let row_bound = (0..batch.num_rows())
             .map(|row| spill_gather_row_bytes(&batch.batch, row).saturating_add(8))
             .max()
             .unwrap_or_default();
         let write_headroom = self.write_headroom(p, batch.num_columns(), row_bound);
-        loop {
-            let additional = write_headroom.saturating_sub(self.write_memory.reserved());
-            match self.reservation.try_grow(bytes.saturating_add(additional)) {
-                Ok(_) => {
-                    self.write_memory
-                        .absorb(&mut self.reservation.split_off(additional));
-                    break;
-                }
-                Err(error) => {
+
+        // First stage `batch` (preserving original on refusal while flushing largest partitions).
+        let staged = loop {
+            match StagedBatch::prepare(batch, &self.reservation, self.total_staged_bytes(), None)? {
+                PrepareStage::Ready { staged, .. } => break staged,
+                PrepareStage::NeedCapacity {
+                    batch: returned,
+                    needed,
+                } => {
+                    batch = returned;
                     if !self.flush_largest_partition(stats)? {
-                        return Err(error);
+                        return Err(Error::MemoryLimitExceeded {
+                            requested: self
+                                .reservation
+                                .manager()
+                                .used_bytes()
+                                .saturating_add(needed),
+                            limit: self.reservation.limit_bytes(),
+                        });
                     }
                 }
             }
+        };
+
+        // Ensure writer headroom is admitted while `staged` stays fully covered.
+        loop {
+            let additional = write_headroom.saturating_sub(self.write_memory.reserved());
+            if additional == 0 {
+                break;
+            }
+            match self.write_memory.try_grow(additional) {
+                Ok(_) => break,
+                Err(Error::MemoryLimitExceeded { .. }) => {
+                    if !self.flush_largest_partition(stats)? {
+                        // Drop `staged` automatically on error return (releasing its charge).
+                        return Err(Error::MemoryLimitExceeded {
+                            requested: self
+                                .reservation
+                                .manager()
+                                .used_bytes()
+                                .saturating_add(additional),
+                            limit: self.reservation.limit_bytes(),
+                        });
+                    }
+                }
+                Err(err) => return Err(err),
+            }
         }
-        self.stage_partition_batch(p, batch, write_headroom, stats)
+        self.stage_partition_batch(p, staged, write_headroom, stats)
+    }
+
+    fn total_staged_bytes(&self) -> usize {
+        self.partitions
+            .iter()
+            .fold(0usize, |acc, part| acc.saturating_add(part.staged_bytes))
     }
 
     fn normalize_partition_batch(&self, mut batch: ExecBatch) -> Result<ExecBatch> {
@@ -412,20 +452,20 @@ impl RadixPartitionWriter {
     fn stage_partition_batch(
         &mut self,
         p: usize,
-        batch: ExecBatch,
+        staged: StagedBatch,
         write_headroom: usize,
         stats: &AtomicExecutionStats,
     ) -> Result<()> {
-        let bytes = exec_batch_memory_bytes(&batch);
+        let bytes = staged.reserved_bytes();
         let part = &mut self.partitions[p];
-        part.batches.push(batch);
+        part.batches.push(staged);
         part.staged_bytes = part.staged_bytes.saturating_add(bytes);
         part.write_headroom = part.write_headroom.max(write_headroom);
 
         if part.staged_bytes >= self.part_flush_bytes {
             self.flush_partition(p, stats)?;
         }
-        while self.reservation.reserved() >= self.total_stage_cap
+        while self.total_staged_bytes() >= self.total_stage_cap
             || (self.flush_on_global_pressure
                 && (self.reservation.should_spill()
                     || self.reservation.available_bytes() < self.reservation.limit_bytes() / 4))
@@ -472,16 +512,19 @@ impl RadixPartitionWriter {
         }
         self.ensure_writer(p, stats)?;
         let write_headroom = self.write_memory.reserved();
-        let batches = std::mem::take(&mut self.partitions[p].batches);
-        let mut held = std::mem::take(&mut self.partitions[p].staged_bytes);
+        let staged_batches = std::mem::take(&mut self.partitions[p].batches);
+        let held = std::mem::take(&mut self.partitions[p].staged_bytes);
         self.partitions[p].write_headroom = 0;
         let writer = self.partitions[p].writer.as_mut().unwrap();
         let mut concat_res = self.reservation.sibling("radix_concat");
         let result: Result<()> = (|| {
-            if batches.len() > 1 && concat_res.try_grow(held.saturating_mul(2)).is_ok() {
-                let merged = ExecBatch::concat(&self.schema, &batches)?;
-                drop(batches);
-                self.reservation.shrink(std::mem::take(&mut held));
+            if staged_batches.len() > 1 && concat_res.try_grow(held.saturating_mul(2)).is_ok() {
+                let raw: Vec<ExecBatch> =
+                    staged_batches.iter().map(|s| s.batch().clone()).collect();
+                let merged = ExecBatch::concat(&self.schema, &raw)?;
+                drop(raw);
+                // Dropping `staged_batches` frees both input payloads and their exact charges.
+                drop(staged_batches);
                 concat_res.resize(exec_batch_memory_bytes(&merged))?;
                 writer.append_bounded_with_workspace(&merged, stats, &mut self.write_memory)?;
                 drop(merged);
@@ -494,22 +537,27 @@ impl RadixPartitionWriter {
                 );
                 Ok(())
             } else {
-                for batch in batches {
-                    writer.append_bounded_with_workspace(&batch, stats, &mut self.write_memory)?;
-                    let bytes = exec_batch_memory_bytes(&batch);
-                    drop(batch);
+                for staged in staged_batches {
+                    writer.append_bounded_with_workspace(
+                        staged.batch(),
+                        stats,
+                        &mut self.write_memory,
+                    )?;
+                    // Absorb into a local temp reservation and retire/restore write headroom
+                    // cleanly AFTER dropping the payload.
+                    let mut batch_res = self.reservation.sibling("radix_retire");
+                    let (payload, bytes) = staged.absorb_into(&mut batch_res);
+                    drop(payload);
                     retire_write_input(
-                        &mut self.reservation,
+                        &mut batch_res,
                         &mut self.write_memory,
                         write_headroom,
                         bytes,
                     );
-                    held -= bytes;
                 }
                 Ok(())
             }
         })();
-        self.reservation.shrink(held);
         self.trim_write_memory();
         result?;
         Ok(true)

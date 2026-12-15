@@ -781,7 +781,7 @@ Embedded in `DbConfig::exec` and validated on `Database::open()` (`ExecutionConf
 | `worker_threads` | `available_parallelism()` clamped to `1..=256` | `1..=256` (`MAX_WORKER_THREADS`) | Max scoped worker threads per parallel pipeline; also scales `parallel_limit_threshold()` |
 | `target_batch_size` | `4,096` (`DEFAULT_TARGET_BATCH_SIZE`) | `> 0` | Target row count for `ExecBatchCoalescer`, join tiling, spill output chunking, and `parallel_limit_threshold()` |
 | `cursor_chunk_leaves` | `64` (`DEFAULT_CURSOR_CHUNK_LEAVES`) | `> 0` | Maximum PAX leaf pages snapshotted under a single `smo_lock.read()` chunk |
-| `spine_mem_budget_bytes` | `32 MiB` (`DEFAULT_SPINE_MEM_BUDGET_BYTES`) | `> 0` | Per-DBSP-Spine in-memory run budget (reserved for durable DBSP spines) |
+| `spine_mem_budget_bytes` | `32 MiB` (`DEFAULT_SPINE_MEM_BUDGET_BYTES`) | `> 0` | Per-DBSP-Spine in-memory run budget |
 
 See [CONFIGURATION.md](CONFIGURATION.md) for full `DbConfig` tuning guidance and [ERRORS.md](ERRORS.md) for handling `Error::MemoryLimitExceeded`, `Error::Cancelled`, `Error::SpillCorrupt`, and `Error::ScanCursorFailed`.
 

@@ -6,13 +6,38 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::cdc::codec::unpack_frame_entries;
+use crate::cdc::codec::{unpack_frame_entries, unpack_frame_entries_admitted};
 use crate::cdc::log::CdcLog;
-use crate::cdc::segment::{SegmentReader, segment_filename};
+use crate::cdc::segment::{RawFrameHeader, SegmentReader, segment_filename};
 use crate::cdc::{CdcBatch, CdcDdlEvent, CdcEntry};
 use crate::dbsp::view::ViewCdcSubscription;
 use crate::error::{Error, Result};
+use crate::exec::spill::{
+    MemoryManager, MemoryReservation, ReservationKind, exec_batch_memory_bytes,
+};
 use crate::types::TableId;
+
+/// A decoded [`CdcBatch`] paired with the exact [`MemoryReservation`] covering its delta buffers.
+///
+/// Field declaration order ensures `batch` drops before `reservation`, so backing Arrow buffers
+/// are freed before their budget is returned to [`MemoryManager`].
+pub(crate) struct AdmittedCdcBatch {
+    pub(crate) batch: CdcBatch,
+    pub(crate) reservation: MemoryReservation,
+}
+
+/// Outcome of reading and admitting the next CDC frame under a bounded [`MemoryManager`].
+pub(crate) enum AdmittedReadOutcome {
+    /// Decoded and admitted frame; reader position has advanced past `commit_ts`.
+    Batch(AdmittedCdcBatch),
+    /// Caught up to the live head of the log.
+    Empty,
+    /// Temporary memory pressure prevented admitting this frame; reader position is unchanged.
+    TemporaryPressure { needed: usize, observed_used: usize },
+    /// Frame's own decode/materialization requirement exceeds the manager's hard limit;
+    /// reader position is unchanged.
+    PermanentlyOversized { needed: usize, limit: usize },
+}
 
 enum CdcReaderInner {
     Log(LogCdcReader),
@@ -82,6 +107,27 @@ impl CdcReader {
             r.next_commit_ts = r.next_commit_ts.max(commit_ts.saturating_add(1));
         }
     }
+
+    /// Rewind a log-backed reader so subsequent reads replay starting at `next_commit_ts`.
+    pub(crate) fn rewind_to(&mut self, next_commit_ts: u64) {
+        if let CdcReaderInner::Log(r) = &mut self.inner {
+            r.rewind_to(next_commit_ts);
+        }
+    }
+
+    /// Read and pre-admit the next matching [`CdcBatch`] under `memory` without advancing the
+    /// cursor on admission refusal.
+    pub(crate) fn next_batch_admitted(
+        &mut self,
+        memory: &Arc<MemoryManager>,
+    ) -> Result<AdmittedReadOutcome> {
+        match &mut self.inner {
+            CdcReaderInner::Log(r) => r.next_batch_admitted(memory),
+            CdcReaderInner::View(_) => Err(Error::Unsupported(
+                "next_batch_admitted is only supported for log-backed CdcReader".into(),
+            )),
+        }
+    }
 }
 
 struct LogCdcReader {
@@ -93,6 +139,9 @@ struct LogCdcReader {
     /// Local schema column names discovered from `CreateTable`/`AddColumn` DDL events in the stream
     /// (ensures readable column names even if a table was subsequently dropped before reopen).
     local_col_names: HashMap<TableId, Vec<String>>,
+    /// Highest `commit_ts` whose DDL events were already applied to `local_col_names` (guards
+    /// against duplicating `AddColumn` names after a replay/rewind).
+    last_ddl_commit_ts: u64,
 }
 
 impl LogCdcReader {
@@ -118,12 +167,180 @@ impl LogCdcReader {
             table_filter: table_filter.map(|v| v.into_iter().collect()),
             current_seg: None,
             local_col_names: HashMap::new(),
+            last_ddl_commit_ts: 0,
         })
     }
 
     #[inline]
     fn position(&self) -> u64 {
         self.next_commit_ts.saturating_sub(1)
+    }
+
+    fn rewind_to(&mut self, next_commit_ts: u64) {
+        self.next_commit_ts = next_commit_ts.max(1);
+        self.current_seg = None;
+    }
+
+    fn observe_ddl_entries(&mut self, commit_ts: u64, entries: &[CdcEntry]) {
+        if commit_ts <= self.last_ddl_commit_ts {
+            return;
+        }
+        for entry in entries {
+            if let CdcEntry::Ddl(ddl) = entry {
+                match ddl {
+                    CdcDdlEvent::CreateTable { table_id, schema } => {
+                        self.local_col_names.insert(
+                            *table_id,
+                            schema.columns.iter().map(|c| c.name.clone()).collect(),
+                        );
+                    }
+                    CdcDdlEvent::AddColumn {
+                        table_id, column, ..
+                    } => {
+                        if let Some(names) = self.local_col_names.get_mut(table_id) {
+                            names.push(column.name.clone());
+                        }
+                    }
+                    CdcDdlEvent::DropTable { .. } => {}
+                }
+            }
+        }
+        self.last_ddl_commit_ts = commit_ts;
+    }
+
+    fn filter_entries(&self, entries: Vec<CdcEntry>) -> Vec<CdcEntry> {
+        match &self.table_filter {
+            None => entries,
+            Some(filter) => entries
+                .into_iter()
+                .filter(|e| match e {
+                    CdcEntry::ZSetDelta { table_id, .. } => filter.contains(table_id),
+                    CdcEntry::Ddl(ddl) => filter.contains(&ddl.table_id()),
+                    CdcEntry::ViewZSetDelta { .. } => false,
+                })
+                .collect(),
+        }
+    }
+
+    fn next_batch_admitted(&mut self, memory: &Arc<MemoryManager>) -> Result<AdmittedReadOutcome> {
+        loop {
+            let Some(hdr) = self.peek_next_frame_header()? else {
+                return Ok(AdmittedReadOutcome::Empty);
+            };
+            if hdr.commit_ts < self.next_commit_ts {
+                if let Some(seg) = self.current_seg.as_mut() {
+                    seg.skip_frame(&hdr);
+                }
+                continue;
+            }
+
+            let mut frame_res =
+                memory.reserve_with_kind("async_view_cdc_decode", ReservationKind::ViewCdc, None);
+            let mut peak_needed = hdr.payload_len;
+            if let Err(err) = frame_res.try_grow(hdr.payload_len) {
+                return match err {
+                    Error::MemoryLimitExceeded { .. } => {
+                        if peak_needed > memory.limit_bytes() {
+                            Ok(AdmittedReadOutcome::PermanentlyOversized {
+                                needed: peak_needed,
+                                limit: memory.limit_bytes(),
+                            })
+                        } else {
+                            Ok(AdmittedReadOutcome::TemporaryPressure {
+                                needed: peak_needed,
+                                observed_used: memory.used_bytes(),
+                            })
+                        }
+                    }
+                    other => Err(other),
+                };
+            }
+
+            let frame = {
+                let seg = self
+                    .current_seg
+                    .as_mut()
+                    .expect("peek_next_frame_header leaves current_seg open");
+                seg.read_frame_body(&hdr)?
+            };
+
+            let entries = match unpack_frame_entries_admitted(
+                &frame.payload,
+                self.table_filter.as_ref(),
+                &mut frame_res,
+                &mut peak_needed,
+                |tid, _ver| {
+                    self.local_col_names
+                        .get(&tid)
+                        .cloned()
+                        .or_else(|| self.log.table_column_names(tid))
+                },
+            ) {
+                Ok(entries) => entries,
+                Err(Error::MemoryLimitExceeded { .. }) => {
+                    // Restore segment position without advancing `next_commit_ts` so this frame
+                    // can be replayed once memory pressure subsides.
+                    if let Some(seg) = self.current_seg.as_mut() {
+                        seg.set_pos(hdr.frame_offset);
+                    }
+                    drop(frame);
+                    drop(frame_res);
+                    return if peak_needed > memory.limit_bytes() {
+                        Ok(AdmittedReadOutcome::PermanentlyOversized {
+                            needed: peak_needed,
+                            limit: memory.limit_bytes(),
+                        })
+                    } else {
+                        Ok(AdmittedReadOutcome::TemporaryPressure {
+                            needed: peak_needed,
+                            observed_used: memory.used_bytes(),
+                        })
+                    };
+                }
+                Err(err) => {
+                    if let Some(seg) = self.current_seg.as_mut() {
+                        seg.set_pos(hdr.frame_offset);
+                    }
+                    return Err(err);
+                }
+            };
+
+            let commit_ts = frame.commit_ts;
+            let txn_id = frame.txn_id;
+            // Free raw frame payload bytes before shrinking the decode reservation to the
+            // retained Arrow delta footprint.
+            drop(frame);
+
+            self.observe_ddl_entries(commit_ts, &entries);
+            let filtered = self.filter_entries(entries);
+            self.next_commit_ts = commit_ts + 1;
+
+            if filtered.is_empty() {
+                drop(frame_res);
+                continue;
+            }
+
+            let retained_bytes: usize = filtered
+                .iter()
+                .map(|e| match e {
+                    CdcEntry::ZSetDelta { delta, .. } => exec_batch_memory_bytes(delta),
+                    CdcEntry::Ddl(_) | CdcEntry::ViewZSetDelta { .. } => 0,
+                })
+                .sum();
+            if frame_res.reserved() > retained_bytes {
+                frame_res.shrink(frame_res.reserved() - retained_bytes);
+            } else if retained_bytes > frame_res.reserved() {
+                frame_res.try_grow(retained_bytes - frame_res.reserved())?;
+            }
+            return Ok(AdmittedReadOutcome::Batch(AdmittedCdcBatch {
+                batch: CdcBatch {
+                    commit_ts,
+                    txn_id,
+                    entries: filtered,
+                },
+                reservation: frame_res,
+            }));
+        }
     }
 
     fn next_batch(&mut self) -> Result<Option<CdcBatch>> {
@@ -143,39 +360,8 @@ impl LogCdcReader {
                     .or_else(|| self.log.table_column_names(tid))
             })?;
 
-            // Observe DDL events to keep local column names accurate across replays/drops.
-            for entry in &entries {
-                if let CdcEntry::Ddl(ddl) = entry {
-                    match ddl {
-                        CdcDdlEvent::CreateTable { table_id, schema } => {
-                            self.local_col_names.insert(
-                                *table_id,
-                                schema.columns.iter().map(|c| c.name.clone()).collect(),
-                            );
-                        }
-                        CdcDdlEvent::AddColumn {
-                            table_id, column, ..
-                        } => {
-                            if let Some(names) = self.local_col_names.get_mut(table_id) {
-                                names.push(column.name.clone());
-                            }
-                        }
-                        CdcDdlEvent::DropTable { .. } => {}
-                    }
-                }
-            }
-
-            let filtered: Vec<CdcEntry> = match &self.table_filter {
-                None => entries,
-                Some(filter) => entries
-                    .into_iter()
-                    .filter(|e| match e {
-                        CdcEntry::ZSetDelta { table_id, .. } => filter.contains(table_id),
-                        CdcEntry::Ddl(ddl) => filter.contains(&ddl.table_id()),
-                        CdcEntry::ViewZSetDelta { .. } => false,
-                    })
-                    .collect(),
-            };
+            self.observe_ddl_entries(frame.commit_ts, &entries);
+            let filtered = self.filter_entries(entries);
 
             if filtered.is_empty() {
                 continue;
@@ -251,7 +437,7 @@ impl LogCdcReader {
         }
     }
 
-    fn next_raw_frame(&mut self) -> Result<Option<crate::cdc::segment::RawCdcFrame>> {
+    fn peek_next_frame_header(&mut self) -> Result<Option<RawFrameHeader>> {
         let mut drained_seg_id: Option<u64> = None;
         loop {
             let min_avail = self.log.min_available_commit_ts();
@@ -270,8 +456,8 @@ impl LogCdcReader {
                 let seg_id = reader.seg_id();
                 if let Some(meta) = self.log.segment_meta(seg_id) {
                     reader.update_bounds(meta.sealed, meta.data_end_offset);
-                    if let Some(frame) = reader.next_frame()? {
-                        return Ok(Some(frame));
+                    if let Some(hdr) = reader.peek_frame_header()? {
+                        return Ok(Some(hdr));
                     }
                     if !meta.sealed {
                         return Ok(None);
@@ -306,5 +492,16 @@ impl LogCdcReader {
             reader.seek_commit_ts(self.next_commit_ts)?;
             self.current_seg = Some(reader);
         }
+    }
+
+    fn next_raw_frame(&mut self) -> Result<Option<crate::cdc::segment::RawCdcFrame>> {
+        let Some(hdr) = self.peek_next_frame_header()? else {
+            return Ok(None);
+        };
+        let seg = self
+            .current_seg
+            .as_mut()
+            .expect("peek_next_frame_header leaves current_seg open");
+        seg.read_frame_body(&hdr).map(Some)
     }
 }

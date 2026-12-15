@@ -3,8 +3,9 @@
 
 use std::mem::size_of;
 use std::ops::Deref;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::ByteViewType;
@@ -107,6 +108,13 @@ pub struct MemoryManager {
     peak_bytes: AtomicUsize,
     spine_used_bytes: AtomicUsize,
     view_cdc_used_bytes: AtomicUsize,
+    /// Number of threads currently waiting in [`Self::wait_for_release`].
+    /// When 0 (the common case), [`Self::free`] takes zero locks.
+    release_waiters: AtomicUsize,
+    release_lock: Mutex<()>,
+    release_cv: Condvar,
+    #[cfg(test)]
+    res_ops: AtomicUsize,
 }
 
 impl MemoryManager {
@@ -128,6 +136,11 @@ impl MemoryManager {
             peak_bytes: AtomicUsize::new(0),
             spine_used_bytes: AtomicUsize::new(0),
             view_cdc_used_bytes: AtomicUsize::new(0),
+            release_waiters: AtomicUsize::new(0),
+            release_lock: Mutex::new(()),
+            release_cv: Condvar::new(),
+            #[cfg(test)]
+            res_ops: AtomicUsize::new(0),
         }
     }
 
@@ -205,6 +218,7 @@ impl MemoryManager {
             reserved: 0,
             label,
             kind,
+            ceiling: usize::MAX,
         }
     }
 
@@ -245,7 +259,10 @@ impl MemoryManager {
         }
     }
 
-    fn try_alloc(&self, delta: usize) -> Result<MemoryPressure> {
+    /// Admit `delta` bytes if total usage stays within both the hard limit and `ceiling`.
+    fn try_alloc(&self, delta: usize, ceiling: usize) -> Result<MemoryPressure> {
+        #[cfg(test)]
+        self.res_ops.fetch_add(1, Ordering::Relaxed);
         if delta == 0 {
             return Ok(if self.should_spill() {
                 MemoryPressure::ShouldSpill
@@ -253,14 +270,15 @@ impl MemoryManager {
                 MemoryPressure::Ok
             });
         }
+        let limit = self.limit_bytes.min(ceiling);
         let mut cur = self.used_bytes.load(Ordering::Acquire);
         loop {
             let next = match cur.checked_add(delta) {
-                Some(n) if n <= self.limit_bytes => n,
+                Some(n) if n <= limit => n,
                 _ => {
                     return Err(Error::MemoryLimitExceeded {
                         requested: cur.saturating_add(delta),
-                        limit: self.limit_bytes,
+                        limit,
                     });
                 }
             };
@@ -284,6 +302,8 @@ impl MemoryManager {
     }
 
     fn free(&self, delta: usize) {
+        #[cfg(test)]
+        self.res_ops.fetch_add(1, Ordering::Relaxed);
         if delta == 0 {
             return;
         }
@@ -300,6 +320,64 @@ impl MemoryManager {
                 Err(actual) => cur = actual,
             }
         }
+        if self.release_waiters.load(Ordering::Acquire) > 0 {
+            let _guard = self.release_lock.lock().unwrap();
+            self.release_cv.notify_all();
+        }
+    }
+
+    /// Wake any threads parked in [`Self::wait_for_release`] (e.g., on cancellation/DROP).
+    pub(crate) fn notify_waiters(&self) {
+        let _guard = self.release_lock.lock().unwrap();
+        self.release_cv.notify_all();
+    }
+
+    /// Block until tracked usage drops below `observed_used`, `stop` becomes true, or `timeout`
+    /// expires. Returns `true` if usage dropped below `observed_used`.
+    pub(crate) fn wait_for_release(
+        &self,
+        observed_used: usize,
+        timeout: Duration,
+        stop: &AtomicBool,
+    ) -> bool {
+        struct WaiterGuard<'a>(&'a AtomicUsize);
+        impl Drop for WaiterGuard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::Release);
+            }
+        }
+        let deadline = Instant::now() + timeout;
+        self.release_waiters.fetch_add(1, Ordering::AcqRel);
+        let _waiter_guard = WaiterGuard(&self.release_waiters);
+        let mut guard = self.release_lock.lock().unwrap();
+        loop {
+            if self.used_bytes() < observed_used {
+                return true;
+            }
+            if stop.load(Ordering::Acquire) {
+                return false;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return self.used_bytes() < observed_used;
+            }
+            let (new_guard, wait_res) =
+                self.release_cv.wait_timeout(guard, deadline - now).unwrap();
+            guard = new_guard;
+            if wait_res.timed_out() {
+                return self.used_bytes() < observed_used;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reservation_ops(&self) -> usize {
+        self.res_ops.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reset_reservation_ops(&self) {
+        self.res_ops.store(0, Ordering::Relaxed);
     }
 }
 
@@ -314,13 +392,28 @@ pub struct MemoryReservation {
     reserved: usize,
     label: &'static str,
     kind: ReservationKind,
+    /// Total manager usage this reservation may grow into; `usize::MAX` means the hard limit.
+    /// Inherited by siblings, so every admission derived from a staging template respects it.
+    ceiling: usize,
 }
 
 impl MemoryReservation {
-    /// Create an empty reservation for an independently owned allocation in this query.
+    /// Create an empty reservation for an independently owned allocation in this query. It
+    /// inherits this reservation's admission ceiling.
     pub(crate) fn sibling(&self, label: &'static str) -> Self {
-        self.mgr
-            .reserve_with_kind(label, self.kind, self.query_account.clone())
+        let mut sibling = self
+            .mgr
+            .reserve_with_kind(label, self.kind, self.query_account.clone());
+        sibling.ceiling = self.ceiling;
+        sibling
+    }
+
+    /// Refuse growth that would take total manager usage above `ceiling`, checked atomically
+    /// with the admission. Staging templates use the spill trigger, so concurrent workers can
+    /// never stage into the headroom their spill writers need.
+    pub(crate) fn with_admission_ceiling(mut self, ceiling: usize) -> Self {
+        self.ceiling = ceiling;
+        self
     }
 
     #[inline]
@@ -368,7 +461,7 @@ impl MemoryReservation {
     /// Returns [`Error::MemoryLimitExceeded`] without modifying the reservation if adding `delta`
     /// would exceed `mgr.limit_bytes()`.
     pub fn try_grow(&mut self, delta: usize) -> Result<MemoryPressure> {
-        let pressure = self.mgr.try_alloc(delta)?;
+        let pressure = self.mgr.try_alloc(delta, self.ceiling)?;
         self.reserved = self.reserved.saturating_add(delta);
         self.mgr.add_kind(self.kind, delta);
         if let Some(acct) = &self.query_account {
@@ -609,14 +702,59 @@ impl From<EncodedKeys> for OwnedEncodedKeys {
     }
 }
 
-/// Estimate heap memory occupied by a [`RecordBatch`], including variadic byte-view buffers.
+#[inline]
+pub(crate) fn buffer_backing_allocation(
+    buf: &arrow_buffer::Buffer,
+) -> Option<(usize, usize, usize)> {
+    let cap = buf.capacity();
+    let retained = cap.max(buf.ptr_offset().saturating_add(buf.len()));
+    if retained == 0 {
+        return None;
+    }
+    let base = (buf.as_ptr() as usize).saturating_sub(buf.ptr_offset());
+    Some((base, cap, retained))
+}
+
+fn add_array_memory_dedup(array: &dyn Array, seen_bases: &mut Vec<usize>) -> usize {
+    let mut bytes = array.get_array_memory_size();
+    let data = array.to_data();
+    let mut visit = |buf: &arrow_buffer::Buffer| {
+        if let Some((base, cap, retained)) = buffer_backing_allocation(buf) {
+            if seen_bases.contains(&base) {
+                bytes = bytes.saturating_sub(cap);
+            } else {
+                seen_bases.push(base);
+                if cap == 0 {
+                    // Externally owned custom allocation (e.g. `MemSpineRun`) reports
+                    // `capacity() == 0`; add its actual retained extent once.
+                    bytes = bytes.saturating_add(retained);
+                }
+            }
+        }
+    };
+    for buf in data.buffers() {
+        visit(buf);
+    }
+    if let Some(nulls) = data.nulls() {
+        visit(nulls.buffer());
+    }
+    bytes
+}
+
+/// Estimate heap memory occupied by a [`RecordBatch`], including variadic byte-view buffers,
+/// deduplicating backing allocations shared across columns.
 ///
 /// Returns at least a small fixed floor per non-empty zero-column batch so zero-column rows are
 /// still accounted for under tight memory caps.
 pub fn record_batch_memory_bytes(batch: &RecordBatch) -> usize {
+    let mut seen_bases = Vec::with_capacity(batch.num_columns().saturating_mul(2));
+    record_batch_memory_bytes_dedup(batch, &mut seen_bases)
+}
+
+fn record_batch_memory_bytes_dedup(batch: &RecordBatch, seen_bases: &mut Vec<usize>) -> usize {
     let mut total = 0usize;
     for col in batch.columns() {
-        total = total.saturating_add(col.get_array_memory_size());
+        total = total.saturating_add(add_array_memory_dedup(col.as_ref(), seen_bases));
     }
     if total == 0 && batch.num_rows() > 0 {
         total = batch.num_rows().saturating_mul(8).max(64);
@@ -624,13 +762,90 @@ pub fn record_batch_memory_bytes(batch: &RecordBatch) -> usize {
     total
 }
 
-/// Estimate heap memory occupied by an [`ExecBatch`] (payload columns plus optional weights).
+/// Estimate heap memory occupied by an [`ExecBatch`] (payload columns plus optional weights),
+/// deduplicating shared Arrow backing buffers across columns and weights.
 pub fn exec_batch_memory_bytes(batch: &ExecBatch) -> usize {
-    let mut total = record_batch_memory_bytes(&batch.batch);
+    let mut seen_bases = Vec::with_capacity(batch.num_columns().saturating_mul(2) + 2);
+    let mut total = record_batch_memory_bytes_dedup(&batch.batch, &mut seen_bases);
     if let Some(w) = &batch.weights {
-        total = total.saturating_add(w.get_array_memory_size());
+        total = total.saturating_add(add_array_memory_dedup(w, &mut seen_bases));
     }
     total
+}
+
+/// Independent live backing-allocation report constructed directly from Arrow `Buffer` and
+/// `EncodedKeys` backing pointers without consulting `MemoryManager` or `MemoryReservation`.
+#[cfg(test)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct LiveAllocReport {
+    pub(crate) distinct_allocations: usize,
+    pub(crate) total_backing_bytes: usize,
+    pub(crate) total_logical_bytes: usize,
+}
+
+#[cfg(test)]
+pub(crate) fn inspect_live_allocations(
+    batches: &[&ExecBatch],
+    keys: &[&EncodedKeys],
+) -> LiveAllocReport {
+    use std::collections::HashMap;
+    let mut allocs: HashMap<usize, usize> = HashMap::new();
+    let mut logical = 0usize;
+
+    let mut record_array = |arr: &dyn Array| {
+        let data = arr.to_data();
+        for buf in data.buffers() {
+            if let Some((base, _, retained)) = buffer_backing_allocation(buf) {
+                allocs
+                    .entry(base)
+                    .and_modify(|prev| *prev = (*prev).max(retained))
+                    .or_insert(retained);
+            }
+        }
+        if let Some(nulls) = data.nulls()
+            && let Some((base, _, retained)) = buffer_backing_allocation(nulls.buffer())
+        {
+            allocs
+                .entry(base)
+                .and_modify(|prev| *prev = (*prev).max(retained))
+                .or_insert(retained);
+        }
+    };
+
+    for eb in batches {
+        logical = logical.saturating_add(logical_exec_batch_bytes(eb));
+        for col in eb.batch.columns() {
+            record_array(col.as_ref());
+        }
+        if let Some(w) = &eb.weights {
+            record_array(w);
+        }
+    }
+    for k in keys {
+        let off_cap = k.offsets.capacity().saturating_mul(4);
+        if off_cap > 0 {
+            let base = k.offsets.as_ptr() as usize;
+            allocs
+                .entry(base)
+                .and_modify(|prev| *prev = (*prev).max(off_cap))
+                .or_insert(off_cap);
+        }
+        let byte_cap = k.bytes.capacity();
+        if byte_cap > 0 {
+            let base = k.bytes.as_ptr() as usize;
+            allocs
+                .entry(base)
+                .and_modify(|prev| *prev = (*prev).max(byte_cap))
+                .or_insert(byte_cap);
+        }
+        logical = logical.saturating_add(k.offsets.len().saturating_mul(4) + k.bytes.len());
+    }
+
+    LiveAllocReport {
+        distinct_allocations: allocs.len(),
+        total_backing_bytes: allocs.values().copied().sum(),
+        total_logical_bytes: logical,
+    }
 }
 
 /// Logical heap bytes occupied by `array`'s visible rows, ignoring parent capacity retained by
@@ -932,5 +1147,49 @@ mod tests {
             let batch = ExecBatch::with_weights(rb, weights).unwrap();
             assert_eq!(exec_batch_memory_bytes(&batch), expected + weight_bytes);
         }
+    }
+
+    #[test]
+    fn admission_ceiling_is_inherited_atomic_and_leaves_headroom_to_others() {
+        const CEILING: usize = 64 * 1024;
+        let mgr = Arc::new(MemoryManager::new(1024 * 1024, 0.75));
+        let template = mgr.reserve("staging", None).with_admission_ceiling(CEILING);
+
+        // Eight workers race 1 KiB admissions from siblings until refused: together they
+        // reach the ceiling exactly and never pass it, even transiently.
+        let held: Vec<MemoryReservation> = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut res = template.sibling("worker");
+                        while res.try_grow(1024).is_ok() {}
+                        res
+                    })
+                })
+                .collect();
+            workers.into_iter().map(|w| w.join().unwrap()).collect()
+        });
+        assert_eq!(
+            held.iter().map(MemoryReservation::reserved).sum::<usize>(),
+            CEILING
+        );
+        assert_eq!(mgr.used_bytes(), CEILING);
+        assert_eq!(mgr.peak_bytes(), CEILING);
+
+        // A refusal reports the ceiling and changes nothing; split-off parts keep the ceiling.
+        let mut late = held[0].sibling("late");
+        assert!(matches!(
+            late.try_grow(1),
+            Err(Error::MemoryLimitExceeded { limit: CEILING, .. })
+        ));
+        assert_eq!(late.reserved(), 0);
+        assert_eq!(mgr.used_bytes(), CEILING);
+
+        // Reservations without a ceiling, such as spill writers, still use the headroom.
+        let mut writer = mgr.reserve("spill_writer", None);
+        writer.try_grow(512 * 1024).unwrap();
+        drop(held);
+        drop(writer);
+        assert_eq!(mgr.used_bytes(), 0);
     }
 }

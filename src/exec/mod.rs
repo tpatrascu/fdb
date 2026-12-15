@@ -35,9 +35,9 @@ pub use pipeline::{
 };
 pub use spill::{
     BloomKeyExtractor, ColumnarSpine, DEFAULT_MAX_OPEN_RUN_FDS, MemoryManager, MemoryPressure,
-    MemoryReservation, MergeCursor, MergeMode, MergeRunSource, QueryMemoryAccount, RunFdPool,
-    RunFdPoolStats, RunFileReader, RunFileWriter, SpillManager, SpineBacking, SpineKeySpec,
-    SpineRun, SpineScanIter, SpineSnapshot, SpineStats,
+    MemoryReservation, MergeCursor, MergeMode, MergeRunSource, OpContext, QueryMemoryAccount,
+    RunFdPool, RunFdPoolStats, RunFileReader, RunFileWriter, SpillManager, SpineBacking,
+    SpineKeySpec, SpineRun, SpineScanIter, SpineSnapshot, SpineStats,
 };
 pub use vec_expr::{ColumnarValue, VecExpr};
 
@@ -57,6 +57,9 @@ pub const DEFAULT_TARGET_BATCH_SIZE: usize = 4096;
 
 /// Default target logical byte size per coalesced `ExecBatch` (4 MiB).
 pub const DEFAULT_TARGET_BATCH_BYTES: usize = 4 * 1024 * 1024;
+
+/// Minimum allowed configured `target_batch_bytes` (16 KiB).
+pub const MIN_TARGET_BATCH_BYTES: usize = 16 * 1024;
 
 /// Default total RAM budget across active OLAP spills and in-memory DBSP Spine levels (512 MiB).
 pub const DEFAULT_MEMORY_LIMIT_BYTES: usize = 512 * 1024 * 1024;
@@ -114,13 +117,13 @@ impl Default for ExecutionConfig {
 }
 
 impl ExecutionConfig {
-    /// Derive the low-level [`PaxScanConfig`] for [`PaxRangeCursor`], clamping both sizes to at least one.
+    /// Derive the low-level [`PaxScanConfig`] for [`PaxRangeCursor`], clamping sizes to valid floors.
     #[inline]
     pub fn pax_scan_config(&self) -> PaxScanConfig {
         PaxScanConfig {
             cursor_chunk_leaves: self.cursor_chunk_leaves.max(1),
             target_batch_size: self.target_batch_size.max(1),
-            target_batch_bytes: self.target_batch_bytes.max(1),
+            target_batch_bytes: self.target_batch_bytes.max(MIN_TARGET_BATCH_BYTES),
         }
     }
 
@@ -144,12 +147,17 @@ impl ExecutionConfig {
             ("spine_mem_budget_bytes", self.spine_mem_budget_bytes),
             ("worker_threads", self.worker_threads),
             ("target_batch_size", self.target_batch_size),
-            ("target_batch_bytes", self.target_batch_bytes),
             ("cursor_chunk_leaves", self.cursor_chunk_leaves),
         ] {
             if size == 0 {
                 return Err(Error::InvalidConfig(format!("exec.{field} must be > 0")));
             }
+        }
+        if self.target_batch_bytes < MIN_TARGET_BATCH_BYTES {
+            return Err(Error::InvalidConfig(format!(
+                "exec.target_batch_bytes must be >= {MIN_TARGET_BATCH_BYTES}, got {}",
+                self.target_batch_bytes
+            )));
         }
         if self.worker_threads > MAX_WORKER_THREADS {
             return Err(Error::InvalidConfig(format!(
@@ -610,6 +618,17 @@ impl PaxLeafChunkState {
     }
 }
 
+/// Remainder of a single PAX leaf whose visible selection exceeded `target_batch_bytes` or
+/// `target_batch_size`, extracted in bounded byte chunks without reading unselected overflow pages.
+struct PendingLeafExtraction {
+    page_buf: Buffer,
+    selection: Vec<u16>,
+    offset: usize,
+    /// Leaf to report to the hint sweeper once the last chunk drops `page_buf`, so quiet-read
+    /// stamping still sees `strong_count == 1` (zero CoW).
+    quiet_leaf: Option<PageId>,
+}
+
 /// Lifetime-free core PAX visibility-extraction and coalescing state machine shared by both
 /// [`PaxRangeCursor`] (borrowed handle API) and [`OwnedPaxCursor`] (`'static + Send` pipeline API).
 struct PaxCursorCore {
@@ -617,6 +636,9 @@ struct PaxCursorCore {
     schema: TableSchema,
     projection: Option<Vec<usize>>,
     include_row_id: bool,
+    target_batch_size: usize,
+    target_batch_bytes: usize,
+    pending_leaf: Option<PendingLeafExtraction>,
     finished: bool,
     failed: bool,
     occupancy: Option<(u64, u64, u64)>,
@@ -636,18 +658,23 @@ impl PaxCursorCore {
         let arrow_schema: SchemaRef = schema.to_arrow_schema(projection, include_row_id);
         let occupancy = (range.start <= RowId(1) && range.end == RowId(u64::MAX))
             .then(|| (table.smo_epoch(), 0, 0));
+        let target_batch_size = config.target_batch_size.max(1);
+        let target_batch_bytes = config.target_batch_bytes.max(1);
         Self {
             chunks: PaxLeafChunkState::new(range, config.cursor_chunk_leaves),
             schema,
             projection: projection.map(|p| p.to_vec()),
             include_row_id,
+            target_batch_size,
+            target_batch_bytes,
+            pending_leaf: None,
             finished: false,
             failed: false,
             occupancy,
             coalescer: ExecBatchCoalescer::with_byte_limit(
                 arrow_schema,
-                config.target_batch_size,
-                config.target_batch_bytes,
+                target_batch_size,
+                target_batch_bytes,
             ),
         }
     }
@@ -661,9 +688,43 @@ impl PaxCursorCore {
         hint_sweeper: Option<&HintSweeper>,
     ) -> Result<Option<RecordBatch>> {
         let ovf_reader = bp.overflow_store();
+        if let Some(mut pending) = self.pending_leaf.take() {
+            let leaf = PaxLeafRef::new(pending.page_buf.as_slice())?;
+            let remaining = &pending.selection[pending.offset..];
+            let chunk_len = leaf.chunk_selection_by_bytes(
+                &self.schema,
+                self.projection.as_deref(),
+                self.include_row_id,
+                remaining,
+                self.target_batch_size,
+                self.target_batch_bytes,
+            )?;
+            let sub = &remaining[..chunk_len];
+            let raw_batch = leaf.to_arrow_record_batch_selected(
+                &pending.page_buf,
+                &self.schema,
+                self.projection.as_deref(),
+                self.include_row_id,
+                &ovf_reader,
+                |slot| sub.binary_search(&(slot as u16)).is_ok(),
+            )?;
+            let batch = extract_selected_rows(&raw_batch, sub.to_vec(), None)?;
+            drop(raw_batch);
+            pending.offset += chunk_len;
+            if pending.offset < pending.selection.len() {
+                self.pending_leaf = Some(pending);
+            } else {
+                let quiet_leaf = pending.quiet_leaf;
+                drop(pending);
+                if let (Some(leaf_id), Some(sweeper)) = (quiet_leaf, hint_sweeper) {
+                    sweeper.on_quiet_scan_leaf(leaf_id);
+                }
+            }
+            return Ok(Some(batch));
+        }
+
         while let Some((leaf_id, page_buf)) = self.chunks.next_leaf(bp, table)? {
-            let (batch_opt, has_unhinted_committed) = {
-                let page_buf = page_buf;
+            let (batch_opt, pending_opt, has_unhinted_committed) = {
                 let leaf = PaxLeafRef::new(page_buf.as_slice())?;
                 let mut vis = txn_mgr.build_visibility(&leaf, snap);
                 let effective_start = self.chunks.chunk_floor;
@@ -679,29 +740,61 @@ impl PaxCursorCore {
                     *rows += leaf.estimated_live_rows() as u64;
                     *leaves += 1;
                 }
-                let batch_opt = if vis.selection.is_empty() {
-                    None
+                if vis.selection.is_empty() {
+                    (None, None, vis.has_unhinted_committed)
                 } else {
-                    let raw_batch = leaf.to_arrow_record_batch_selected(
-                        &page_buf,
+                    let chunk_len = leaf.chunk_selection_by_bytes(
                         &self.schema,
                         self.projection.as_deref(),
                         self.include_row_id,
-                        &ovf_reader,
-                        |slot| {
-                            if needs_range_trim {
-                                vis.selection.binary_search(&(slot as u16)).is_ok()
-                            } else {
-                                vis.arrow_mask.value(slot)
-                            }
-                        },
+                        &vis.selection,
+                        self.target_batch_size,
+                        self.target_batch_bytes,
                     )?;
-                    let mask = (!needs_range_trim).then_some(&vis.arrow_mask);
-                    Some(extract_selected_rows(&raw_batch, vis.selection, mask)?)
-                };
-                (batch_opt, vis.has_unhinted_committed)
+                    if chunk_len >= vis.selection.len() {
+                        let raw_batch = leaf.to_arrow_record_batch_selected(
+                            &page_buf,
+                            &self.schema,
+                            self.projection.as_deref(),
+                            self.include_row_id,
+                            &ovf_reader,
+                            |slot| {
+                                if needs_range_trim {
+                                    vis.selection.binary_search(&(slot as u16)).is_ok()
+                                } else {
+                                    vis.arrow_mask.value(slot)
+                                }
+                            },
+                        )?;
+                        let mask = (!needs_range_trim).then_some(&vis.arrow_mask);
+                        let batch = extract_selected_rows(&raw_batch, vis.selection, mask)?;
+                        (Some(batch), None, vis.has_unhinted_committed)
+                    } else {
+                        let sub = &vis.selection[..chunk_len];
+                        let raw_batch = leaf.to_arrow_record_batch_selected(
+                            &page_buf,
+                            &self.schema,
+                            self.projection.as_deref(),
+                            self.include_row_id,
+                            &ovf_reader,
+                            |slot| sub.binary_search(&(slot as u16)).is_ok(),
+                        )?;
+                        let batch = extract_selected_rows(&raw_batch, sub.to_vec(), None)?;
+                        let pending = PendingLeafExtraction {
+                            page_buf: page_buf.clone(),
+                            selection: vis.selection,
+                            offset: chunk_len,
+                            quiet_leaf: vis.has_unhinted_committed.then_some(leaf_id),
+                        };
+                        // The pending remainder reports the leaf after its last chunk.
+                        (Some(batch), Some(pending), false)
+                    }
+                }
             };
-            // `page_buf` is dropped above so quiet scans see `strong_count == 1` (zero CoW!).
+            // Drop `page_buf` before notifying the sweeper so quiet scans see
+            // `strong_count == 1` (zero CoW!).
+            drop(page_buf);
+            self.pending_leaf = pending_opt;
             if has_unhinted_committed && let Some(sweeper) = hint_sweeper {
                 sweeper.on_quiet_scan_leaf(leaf_id);
             }
@@ -764,6 +857,7 @@ impl PaxCursorCore {
         };
         if result.is_err() {
             self.failed = true;
+            self.pending_leaf = None;
             self.chunks.buffered_leaves.clear();
             self.occupancy = None;
         }
@@ -1655,8 +1749,19 @@ mod tests {
             PaxScanConfig {
                 cursor_chunk_leaves: 1,
                 target_batch_size: 1,
-                target_batch_bytes: 1,
+                target_batch_bytes: MIN_TARGET_BATCH_BYTES,
             },
         );
+        // F-014: reject 16,383-byte target and accept 16,384-byte target.
+        let too_small = ExecutionConfig {
+            target_batch_bytes: MIN_TARGET_BATCH_BYTES - 1,
+            ..ExecutionConfig::default()
+        };
+        assert!(matches!(too_small.validate(), Err(Error::InvalidConfig(_))));
+        let exact_min = ExecutionConfig {
+            target_batch_bytes: MIN_TARGET_BATCH_BYTES,
+            ..ExecutionConfig::default()
+        };
+        assert!(exact_min.validate().is_ok());
     }
 }

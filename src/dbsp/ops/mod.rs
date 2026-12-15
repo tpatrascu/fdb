@@ -24,9 +24,9 @@ use crate::exec::batch::{
 use crate::exec::spill::run_file::spill_gather_row_bytes;
 use crate::exec::spill::{
     BloomKeyExtractor, ColumnarSpine, MemSpineRun, MemoryManager, MemoryReservation, MergeCursor,
-    MergeMode, MergeRunSource, OwnedEncodedKeys, ReservationKind, RunFileReader, RunFileWriter,
-    RunWriteOptions, SpillManager, SpineBacking, SpineKeySpec, SpineRun, SpineSnapshot,
-    exec_batch_memory_bytes, logical_record_batch_bytes, record_batch_memory_bytes,
+    MergeMode, MergeRunSource, OpContext, OwnedEncodedKeys, ReservationKind, RunFileReader,
+    RunFileWriter, RunWriteOptions, SpillManager, SpineBacking, SpineKeySpec, SpineRun,
+    SpineSnapshot, exec_batch_memory_bytes, logical_record_batch_bytes, record_batch_memory_bytes,
     reduce_sorted_runs,
 };
 use crate::exec::vec_expr::ColumnarValue;
@@ -43,6 +43,8 @@ pub struct SpineFactory {
     pub dir_root: Option<PathBuf>,
     pub mem_budget_bytes: usize,
     pub target_batch_size: usize,
+    /// Per-chunk byte target for bounded DBSP evaluation (`>= MIN_TARGET_BATCH_BYTES`).
+    pub target_batch_bytes: usize,
     pub global_compactions: Option<Arc<AtomicU64>>,
     pub exec_stats: Option<Arc<AtomicExecutionStats>>,
     next_dir_spine_idx: Arc<AtomicU64>,
@@ -63,11 +65,31 @@ impl SpineFactory {
             dir_root: None,
             mem_budget_bytes: mem_budget_bytes.max(1),
             target_batch_size: target_batch_size.max(1),
+            target_batch_bytes: crate::exec::DEFAULT_TARGET_BATCH_BYTES,
             global_compactions,
             exec_stats: None,
             next_dir_spine_idx: Arc::new(AtomicU64::new(0)),
             consolidator_staged_rows: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    /// Use `bytes` (clamped to at least `MIN_TARGET_BATCH_BYTES`) as the per-chunk byte target.
+    pub fn with_target_batch_bytes(mut self, bytes: usize) -> Self {
+        self.target_batch_bytes = bytes.max(crate::exec::MIN_TARGET_BATCH_BYTES);
+        self
+    }
+
+    /// Bounded-execution context for DBSP operators driven by this factory.
+    pub(crate) fn op_context<'a>(&'a self, cancelled: &'a AtomicBool) -> OpContext<'a> {
+        OpContext::from_engine(
+            &self.memory,
+            &self.spill,
+            self.exec_stats.as_deref(),
+            cancelled,
+            self.target_batch_size,
+            self.target_batch_bytes,
+            0,
+        )
     }
 
     /// Attach a per-statement / per-commit [`AtomicExecutionStats`] accumulator so spines
@@ -137,7 +159,11 @@ impl SpineFactory {
             spill_dir: None,
             worker_threads: 1,
             target_batch_size: self.target_batch_size,
-            target_batch_bytes: crate::exec::DEFAULT_TARGET_BATCH_BYTES.min(limit.max(1)),
+            // `ExecutionConfig::validate` rejects targets below `MIN_TARGET_BATCH_BYTES`.
+            target_batch_bytes: self
+                .target_batch_bytes
+                .min(limit.max(1))
+                .max(crate::exec::MIN_TARGET_BATCH_BYTES),
             cursor_chunk_leaves: 64,
             spine_mem_budget_bytes: self.mem_budget_bytes,
         }
@@ -423,6 +449,7 @@ pub struct DeltaConsolidator {
     spill: Arc<SpillManager>,
     mem_budget_bytes: usize,
     target_batch_size: usize,
+    target_batch_bytes: usize,
     pushed_any: bool,
     total_abs_weight: u128,
     wide_schema: Option<SchemaRef>,
@@ -453,6 +480,7 @@ impl DeltaConsolidator {
             spill: Arc::clone(&factory.spill),
             mem_budget_bytes: factory.mem_budget_bytes,
             target_batch_size: factory.target_batch_size,
+            target_batch_bytes: factory.target_batch_bytes,
             pushed_any: false,
             total_abs_weight: 0,
             wide_schema: None,
@@ -603,6 +631,9 @@ impl DeltaConsolidator {
         Ok(())
     }
 
+    /// Stage sorted wide-weight rows in byte-bounded chunks. Each chunk's gathered copy,
+    /// weight columns and keys are admitted before they are materialized (`F-006`); a refused
+    /// single row fails without allocating.
     fn stage_sorted_wide_rows(
         &mut self,
         rb: &RecordBatch,
@@ -611,12 +642,70 @@ impl DeltaConsolidator {
         w_lo: Vec<u64>,
         sorted_keys: &[Vec<u8>],
     ) -> Result<()> {
+        let chunk_budget = (self.memory.limit_bytes() / 4)
+            .min(self.target_batch_bytes)
+            .max(1);
+        let row_bytes = |i: usize| {
+            spill_gather_row_bytes(rb, indices[i] as usize)
+                .saturating_add(2 * size_of::<i64>())
+                .saturating_add(sorted_keys[i].len())
+                .saturating_add(size_of::<u32>())
+        };
+        let mut start = 0usize;
+        while start < indices.len() {
+            let mut end = start;
+            let mut bytes = 0usize;
+            while end < indices.len() {
+                let next = row_bytes(end);
+                if end > start && bytes.saturating_add(next) > chunk_budget {
+                    break;
+                }
+                bytes = bytes.saturating_add(next);
+                end += 1;
+            }
+            let mut stage_res = self.memory.reserve_with_kind(
+                "consolidator_wide_stage",
+                ReservationKind::Spine,
+                None,
+            );
+            loop {
+                match stage_res.try_grow(bytes) {
+                    Ok(_) => break,
+                    Err(Error::MemoryLimitExceeded { .. }) if end - start > 1 => {
+                        end = start + (end - start) / 2;
+                        bytes = (start..end).map(row_bytes).fold(0, usize::saturating_add);
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            self.stage_wide_chunk(
+                rb,
+                &indices[start..end],
+                &w_hi[start..end],
+                &w_lo[start..end],
+                &sorted_keys[start..end],
+                stage_res,
+            )?;
+            start = end;
+        }
+        Ok(())
+    }
+
+    fn stage_wide_chunk(
+        &mut self,
+        rb: &RecordBatch,
+        indices: &[u32],
+        w_hi: &[i64],
+        w_lo: &[u64],
+        sorted_keys: &[Vec<u8>],
+        mut stage_res: MemoryReservation,
+    ) -> Result<()> {
         let wide_schema = self.wide_schema();
         let payload_rb = take_rows_compact(&self.schema, rb, indices)?;
         let mut cols: Vec<ArrayRef> = Vec::with_capacity(self.schema.fields().len() + 2);
         cols.extend(payload_rb.columns().iter().cloned());
-        cols.push(Arc::new(Int64Array::from(w_hi)));
-        cols.push(Arc::new(UInt64Array::from(w_lo)));
+        cols.push(Arc::new(Int64Array::from(w_hi.to_vec())));
+        cols.push(Arc::new(UInt64Array::from(w_lo.to_vec())));
         let wide_rb = RecordBatch::try_new(Arc::clone(&wide_schema), cols)?;
         let keys = EncodedKeys::from_row_keys(sorted_keys)?;
         let wide_eb = ExecBatch::new(wide_rb);
@@ -625,23 +714,18 @@ impl DeltaConsolidator {
         let run_bytes = exec_batch_memory_bytes(&wide_eb).saturating_add(keys.memory_bytes());
         if self.wide_mem_bytes.saturating_add(run_bytes) <= self.mem_budget_bytes
             && !self.memory.should_spill()
+            && stage_res.resize(run_bytes).is_ok()
         {
-            let mut res = self.memory.reserve_with_kind(
-                "consolidator_wide_mem",
-                ReservationKind::Spine,
-                None,
-            );
-            if res.try_grow(run_bytes).is_ok() {
-                self.wide_mem_bytes = self.wide_mem_bytes.saturating_add(run_bytes);
-                self.wide_runs.push(WideRun::InMemory {
-                    batch: wide_eb,
-                    keys: Arc::new(keys),
-                    res: Arc::new(res),
-                });
-                return Ok(());
-            }
+            self.wide_mem_bytes = self.wide_mem_bytes.saturating_add(run_bytes);
+            self.wide_runs.push(WideRun::InMemory {
+                batch: wide_eb,
+                keys: Arc::new(keys),
+                res: Arc::new(stage_res),
+            });
+            return Ok(());
         }
 
+        // The admitted staging charge stays on the chunk until it has been written.
         let writer_res =
             self.memory
                 .reserve_with_kind("consolidator_wide_spill", ReservationKind::Spine, None);
@@ -663,6 +747,8 @@ impl DeltaConsolidator {
         )?;
         writer.append_block(&wide_eb, Some(&keys), None)?;
         let reader = writer.finish(None)?;
+        drop(wide_eb);
+        drop(stage_res);
         self.wide_runs.push(WideRun::OnDisk(reader));
         Ok(())
     }
@@ -1291,49 +1377,121 @@ impl PositiveWeightExpander {
 
         let avail = self.res_template.available_bytes();
         let byte_cap = self.max_chunk_bytes.min(avail.saturating_div(2).max(1));
-        let mut indices: Vec<u32> = Vec::with_capacity(self.chunk_size.min(4096));
-        let mut acc_bytes = 0usize;
-        while self.row_idx < n && indices.len() < self.chunk_size {
-            let row_bytes =
-                spill_gather_row_bytes(&self.batch.as_ref().unwrap().batch, self.row_idx).max(8);
-            if !indices.is_empty() && acc_bytes.saturating_add(row_bytes) > byte_cap {
+        let has_views = self.schema.fields().iter().any(|f| {
+            matches!(
+                f.data_type(),
+                ArrowDataType::Utf8View | ArrowDataType::BinaryView
+            )
+        });
+        let mut max_take = self.chunk_size;
+        loop {
+            // Pass 1: size the chunk without allocating (`F-006`).
+            let plan = self.plan_chunk(max_take, byte_cap, None);
+            if plan.rows == 0 {
+                self.batch = None;
+                return Ok(None);
+            }
+            // Pass 2: admit the gathered copy, its index vector, and (for byte views) the
+            // compaction copy before anything is allocated.
+            let payload = if has_views {
+                plan.bytes.saturating_mul(2)
+            } else {
+                plan.bytes
+            };
+            let need = payload
+                .saturating_add(plan.rows.saturating_mul(size_of::<u32>()))
+                .max(64);
+            let mut chunk_res = self.res_template.sibling("positive_weight_expander");
+            match chunk_res.try_grow(need) {
+                Ok(_) => {}
+                Err(Error::MemoryLimitExceeded { .. }) if plan.rows > 1 => {
+                    max_take = (plan.rows / 2).max(1);
+                    continue;
+                }
+                // A refused single row fails before any allocation.
+                Err(err) => return Err(err),
+            }
+            // Pass 3: materialize exactly the admitted rows.
+            let mut indices = Vec::with_capacity(plan.rows);
+            let plan = self.plan_chunk(max_take, byte_cap, Some(&mut indices));
+            self.row_idx = plan.next_row;
+            self.remaining_for_row = plan.next_remaining;
+            let rb =
+                take_rows_compact(&self.schema, &self.batch.as_ref().unwrap().batch, &indices)?;
+            drop(indices);
+            if self.row_idx >= n {
+                // Drop input batch early so its reservation is released before any alignment growth.
+                self.batch = None;
+            }
+            let actual = record_batch_memory_bytes(&rb);
+            chunk_res.resize(actual)?;
+            return Ok(Some(ExecBatch::new(rb).attach_reservation(chunk_res)));
+        }
+    }
+
+    /// Walk the expansion from the current position, bounded by `max_take` rows and `byte_cap`
+    /// bytes (always at least one row). Pushes row indices into `out` when given; otherwise it
+    /// allocates nothing.
+    fn plan_chunk(
+        &self,
+        max_take: usize,
+        byte_cap: usize,
+        mut out: Option<&mut Vec<u32>>,
+    ) -> ExpansionPlan {
+        let mut plan = ExpansionPlan {
+            rows: 0,
+            bytes: 0,
+            next_row: self.row_idx,
+            next_remaining: self.remaining_for_row,
+        };
+        let Some(batch) = self.batch.as_ref() else {
+            return plan;
+        };
+        let n = batch.num_rows();
+        let ws = batch.weights_slice();
+        let max_take = max_take.min(self.chunk_size).max(1);
+        while plan.next_row < n && plan.rows < max_take {
+            let row_bytes = spill_gather_row_bytes(&batch.batch, plan.next_row).max(8);
+            if plan.rows > 0 && plan.bytes.saturating_add(row_bytes) > byte_cap {
                 break;
             }
-            let max_by_rows = self.chunk_size - indices.len();
-            let max_by_bytes = (byte_cap.saturating_sub(acc_bytes) / row_bytes)
-                .max(usize::from(indices.is_empty()));
-            let take = (max_by_rows.min(max_by_bytes) as u64).min(self.remaining_for_row);
+            let max_by_rows = max_take - plan.rows;
+            let max_by_bytes =
+                (byte_cap.saturating_sub(plan.bytes) / row_bytes).max(usize::from(plan.rows == 0));
+            let take = (max_by_rows.min(max_by_bytes) as u64).min(plan.next_remaining);
             if take == 0 {
                 break;
             }
-            for _ in 0..take {
-                indices.push(self.row_idx as u32);
+            if let Some(out) = out.as_deref_mut() {
+                out.extend(std::iter::repeat_n(plan.next_row as u32, take as usize));
             }
-            acc_bytes = acc_bytes.saturating_add((take as usize).saturating_mul(row_bytes));
-            self.remaining_for_row -= take;
-            if self.remaining_for_row == 0 {
-                self.row_idx += 1;
-                self.advance_to_next_positive();
+            plan.rows += take as usize;
+            plan.bytes = plan
+                .bytes
+                .saturating_add((take as usize).saturating_mul(row_bytes));
+            plan.next_remaining -= take;
+            if plan.next_remaining == 0 {
+                plan.next_row += 1;
+                while plan.next_row < n {
+                    let w = ws.map_or(1i64, |s| s[plan.next_row]);
+                    if w > 0 {
+                        plan.next_remaining = w as u64;
+                        break;
+                    }
+                    plan.next_row += 1;
+                }
             }
         }
-        if indices.is_empty() {
-            self.batch = None;
-            return Ok(None);
-        }
-        let est = acc_bytes
-            .saturating_add(indices.len().saturating_mul(4))
-            .max(64);
-        let mut chunk_res = self.res_template.sibling("positive_weight_expander");
-        chunk_res.try_grow(est)?;
-        let rb = take_rows_compact(&self.schema, &self.batch.as_ref().unwrap().batch, &indices)?;
-        if self.row_idx >= n {
-            // Drop input batch early so its reservation is released before any alignment growth.
-            self.batch = None;
-        }
-        let actual = record_batch_memory_bytes(&rb);
-        chunk_res.resize(actual)?;
-        Ok(Some(ExecBatch::new(rb).attach_reservation(chunk_res)))
+        plan
     }
+}
+
+/// Rows, gathered bytes, and resume position of one planned expansion chunk.
+struct ExpansionPlan {
+    rows: usize,
+    bytes: usize,
+    next_row: usize,
+    next_remaining: u64,
 }
 
 /// Extract column values at `row` from a `RecordBatch`.
@@ -1346,4 +1504,62 @@ pub(crate) fn extract_row_values(
         out.push(crate::exec::batch::extract_value_at(col.as_ref(), row)?);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_alloc::AllocScope;
+    use arrow_array::StringViewArray;
+
+    fn wide_weighted_row(len: usize, weight: i64) -> ExecBatch {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "s",
+            ArrowDataType::Utf8View,
+            false,
+        )]));
+        let value = "x".repeat(len);
+        let rb = RecordBatch::try_new(
+            schema,
+            vec![Arc::new(StringViewArray::from(vec![value.as_str()]))],
+        )
+        .unwrap();
+        ExecBatch::with_weights(rb, Int64Array::from(vec![weight])).unwrap()
+    }
+
+    /// `F-006`: a weight-2 row whose single expansion cannot be admitted fails with
+    /// `MemoryLimitExceeded` before anything is allocated, and expands once memory frees up.
+    #[test]
+    fn positive_weight_expander_refused_singleton_allocates_nothing() {
+        let mgr = Arc::new(MemoryManager::new(64 * 1024, 0.9));
+        let mut hog = mgr.reserve("hog", None);
+        hog.try_grow(64 * 1024 - 30 * 1024).unwrap();
+        let mut exp = PositiveWeightExpander::new(
+            wide_weighted_row(20 * 1024, 2),
+            1024,
+            1 << 20,
+            mgr.reserve_with_kind("expander", ReservationKind::Spine, None),
+        );
+
+        let scope = AllocScope::start();
+        let refused = exp.next_chunk();
+        let metrics = scope.snapshot();
+        drop(scope);
+        assert!(
+            matches!(refused, Err(Error::MemoryLimitExceeded { .. })),
+            "{refused:?}"
+        );
+        assert_eq!(metrics.alloc_count, 0, "{metrics:?}");
+
+        drop(hog);
+        let mut rows = 0;
+        while let Some(chunk) = exp.next_chunk().unwrap() {
+            assert!(chunk.weights.is_none());
+            assert!(chunk.is_charged_or_pinned());
+            rows += chunk.num_rows();
+        }
+        assert_eq!(rows, 2);
+        drop(exp);
+        assert_eq!(mgr.used_bytes(), 0);
+    }
 }

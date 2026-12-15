@@ -1771,3 +1771,29 @@ fn f026_spine_compactions_reported_in_database_and_execution_stats() {
         "SELECT k, SUM(v) AS total FROM metrics GROUP BY k",
     );
 }
+
+/// `F-015`: `EXPLAIN DBSP` reports a constant `VALUES` cardinality even though the circuit's
+/// empty-state initialization has already consumed and released the constant rows.
+#[test]
+fn explain_dbsp_keeps_values_row_count_after_initialization() {
+    let dir = TestDir::new("explain_values_rows");
+    let db = Arc::new(
+        Database::open(
+            dir.path(),
+            DbConfig {
+                sync_on_commit: false,
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
+    let mut s = SqlSession::new(Arc::clone(&db));
+    let plan = explain_text(
+        s.execute("EXPLAIN DBSP SELECT x FROM (VALUES (1), (2)) AS v(x)")
+            .unwrap(),
+    );
+    assert!(
+        plan.contains("Values [rows=2]"),
+        "missing VALUES rows:\n{plan}"
+    );
+}
