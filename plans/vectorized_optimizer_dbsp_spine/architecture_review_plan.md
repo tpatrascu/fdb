@@ -27,15 +27,17 @@ Remediation finding `N-001` (`SortLocal::consume` double-counting spool-retained
 
 ### Strategic Decision: Refactor Now, Absorb `review/e2f07bf` `B9`–`B21` Cleanly
 
-**Implementation order** — `A1 → A2 → A1.1 → A3 → A4 → A5 → A6`
+**Implementation order** — `A1 → A2 → A1.1 → A1.2 → A3 → A4 → A5 → A6`
 
-A1 landed in `b5b2afc` and A2 in `e9749bf`. The [A1 audit](../../review/b5b2afc/AUDIT_REPORT.md) found gaps in memory ownership, spill handoffs and async refresh that remain after A2. **A1.1 is the next milestone and blocks A3.** It builds on the A2 storage substrate and moves three dependencies earlier in the schedule.
+A1 was implemented in `b5b2afc`, A2 in `e9749bf` and [A1.1](#a11) in `ff190ce`. **[A1.2](#a12) is the next milestone and blocks A3.** It owns the spill issues, incomplete probes and unfinished stress gate recorded in the [A1.1 results](architecture_review_plan_A1.1_results.md).
 
-| Introduce in [A1.1](#a11) | Later work that uses it |
+| Introduced in [A1.1](#a11) | Later work that uses it |
 |---|---|
 | Shared stateless evaluation for bounded DBSP chunks | A3 unifies SQL semantics and snapshot initialization |
 | `OpContext` with memory, spill, statistics, cancellation and batch targets | A4 completes cancellation propagation and shutdown guarantees |
 | Byte-bounded execution across scans, joins, aggregates, windows and CDC | A5 optimizes copies, scheduling and throughput under the same limits |
+
+[A1.2 — Spill progress and bounded memory admission](architecture_review_plan_A1.2.md) makes the capacity to spill part of admission. It brings aggregate pre-admission and deterministic pressure tests forward from A5 and A6 and extends A2's compact indexes to writing and reopening.
 
 Part I records the original `8386ae1` diagnosis. [Part IV](#part-iv--complete-traceability-matrix) tracks the original backlog and the A1 audit separately.
 
@@ -97,10 +99,11 @@ Twelve files account for **66,017 LOC** (>50% of `src/`): `join.rs` (10,199), `d
 
 ```mermaid
 flowchart TB
-    subgraph Ownership["1. Unified Ownership & Memory Admission (A1, A1.1)"]
+    subgraph Ownership["1. Unified Ownership & Memory Admission (A1, A1.1, A1.2)"]
         EB["ExecBatch ownership\nShared allocation groups + newly owned buffers"]
         KEYS["OwnedEncodedKeys { keys, res }\nDecoupled from ExecBatch"]
         STAGE["StagedBatch\nTransfer to sink or writer with continuous admission"]
+        WORK["SpillWorkspace (A1.2)\nProtected scratch and mandatory metadata through the next release"]
         MEM["MemoryManager + Byte-Budgeted Chunking\ntarget_batch_bytes | try_split_off | transfer_to | OLAP vs Spine telemetry"]
     end
 
@@ -110,7 +113,8 @@ flowchart TB
         BURST["Replayable CDC bursts"]
     end
 
-    subgraph Storage["2. Unified Run / Merge / Spine Substrate (A2)"]
+    subgraph Storage["2. Unified Run / Merge / Spine Substrate (A2, A1.2)"]
+        INDEX["Bounded index construction and reopen\nStream full fences, retain budgeted anchors and locations"]
         RUN["RunFileReader + Unified RunIndex (FullFences | CompactSampled)\nPersisted abs_weight_bound & distinct_prefixes | Charged open_managed"]
         FD["Bounded LRU FdPool (shared by sealed & reopened runs)"]
         MRG["Single-Pass MergeCursor (index heap, hoisted ColumnReader, wide i128)\nDirect DeltaConsolidator::finish | Match-count & Extremum caches"]
@@ -132,6 +136,9 @@ flowchart TB
     end
 
     EB --> STAGE --> MEM
+    STAGE --> WORK --> MEM
+    WORK --> MRG
+    WORK --> INDEX --> RUN
     KEYS --> MRG
     RUN --> FD
     RUN --> MRG
@@ -157,12 +164,13 @@ flowchart TB
 4. **Wide-Until-Boundary Z-Set Arithmetic:** Intermediate merges (`reduce_sorted_runs`, L0→L1 RAM compaction, intermediate disk levels, bilinear join products) preserve exact `i128` multiplicities without physical row expansion; `i64` narrowing occurs **exclusively** at final logical emission or checked-commit validation.
 5. **One Semantic Truth Across Four Paths:** For any SQL query `Q`, `RAM OLAP(Q) == Forced-Spill OLAP(Q) == Sync DBSP(Q) == Async DBSP(Q) == ViewCDC Reconstruction(Q)` — including errors (`div-by-zero`, overflow, cast), `-0.0`/`+0.0`/`NaN`, mixed `CASE`/`COALESCE`, composite `NULL` join keys, guarded/transient residuals, all window frames, and `LIMIT 0`.
 6. **Provably Allocation-Free & Contention-Bounded Stage 3:** Stage-3 publication uses statically sized pre-allocated handoff slots (no `debug_assert!`-only release fallbacks), never performs `fsync` or `unlink` under publication locks, never runs view creation scans under `commit_ddl_gate.write()`, and propagates `OpContext::cancelled` through every operator and spine loop.
+7. **Spill progress under contention.** Before accepting spillable state, protect the capacity needed to release an independently owned unit even if competitors claim every remaining byte. Include input refills, conversion, writing and mandatory metadata. Keep scratch reserved through use and charge retained indexes until their last reader drops. The trigger starts spilling early. It provides no guaranteed capacity.
 
 ---
 
-## Part III — Phased Refactoring Plan (A1 → A2 → A1.1 → A3 → A4 → A5 → A6)
+## Part III — Phased Refactoring Plan (A1 → A2 → A1.1 → A1.2 → A3 → A4 → A5 → A6)
 
-Each workstream is independently shippable and must leave `cargo build --locked`, `cargo test --locked --all-targets`, `cargo clippy --locked --all-targets`, `cargo test --locked --release --test concurrency_tests`, and formatting clean on touched files (repo-wide after `A6`) before starting the next.
+Each workstream must be independently shippable and pass the [sign-off checks](#part-vi--verification-commands--milestone-sign-off) before advancing. Require clean formatting on touched files and repo-wide after A6.
 
 ---
 
@@ -332,6 +340,8 @@ Each workstream is independently shippable and must leave `cargo build --locked`
 
 ### Workstream A1.1 — Ownership and bounded execution hardening
 
+> **Implemented in `ff190ce`.** The [original steps 4E–6](architecture_review_plan_A1.1_leftovers.md) and [results](architecture_review_plan_A1.1_results.md) record the work. The design below describes that milestone. [A1.2](#a12) carries forward the outstanding verification items.
+
 **Entry point** — A2 at `e9749bf`. Build on Arrow, `MemoryManager`, reservation transfers, separate encoded keys and the A2 run substrate. Use the [audit findings](../../review/b5b2afc/AUDIT_REPORT.md) and [mapping in Part IV](#a11-findings) to track closure.
 
 Start with independent probes and reproduce the affected paths. Protect async progress immediately by reserving concat space before accepting another frame or processing one admitted commit at a time. Then migrate ownership, staging and bounded execution in that order. Finish the CDC migration on those primitives. Keep each change buildable and verify the A2 storage invariants.
@@ -379,7 +389,34 @@ Run the A1 gates against production paths and retain A2’s spill and compaction
 
 ---
 
+<a id="a12"></a>
+
+### Workstream A1.2 — Spill progress and bounded memory admission
+
+Follow the [detailed design, implementation steps and tests](architecture_review_plan_A1.2.md). Keep A1.1 ownership and rejection guarantees. A worker that stages input must also be able to drain it. A local byte cap, a snapshot of free bytes or a wait for another worker cannot provide that guarantee.
+
+| Step | Deliverable |
+|---|---|
+| A1.2.1 | Instrument admission failures and introduce a shared `SpillWorkspace`. Admit new payload, overlapping scratch and mandatory metadata together. |
+| A1.2.2 | Protect sequential writes for CTEs, output spools, queue overflow and window partitions. Propagate pressure upstream before materialization. |
+| A1.2.3 | Carry the reservation through sort, top-k, join builds, radix scatter and merge refills. Coordinate concurrent drains without circular waits. |
+| A1.2.4 | Admit aggregate, set and DBSP state growth before mutation. Trace aggregate DISTINCT separately from set DISTINCT. |
+| A1.2.5 | Bound writer and reader metadata during append, seal and reopen. Preserve exact on-disk fences, validation and prefix seek semantics. |
+| A1.2.6 | Close outstanding A1.1 probes and run deterministic contention, wide-row, cleanup, stress and performance gates. |
+
+<a id="a12-gate"></a>
+
+#### Verification Gate (A1.2)
+
+- Pause after admission, fill all remaining manager capacity and force a drain through an actual release. Repeat with charged, shared and fresh input, one and multiple workers, and trigger ratios `0.75` and `1.0`. Verify exact output, no uncovered allocation, cancellation and cleanup.
+- Maintain the DBSP view over 4,096 rows at 1, 4 and 16 KiB under 2 MiB with the default spine budget. Compare with a 256 MiB reference. Check signed changes, bounded metadata, current-format reopen, seeks, corruption and I/O faults.
+- Complete the [A1.1 evidence](#a11-gate) and [A1.2 verification matrix](architecture_review_plan_A1.2.md#verification) on the final tree, including the loaded 60-run gate and post-fix benchmarks. Record any unresolved cause explicitly.
+
+---
+
 ### Workstream A3: Single-Source SQL / OLAP / Spill / DBSP Semantic Core & Unified Key Codec
+
+**Entry gate** — Complete [A1.2](#a12-gate), including the outstanding A1.1 evidence. Apply the spill contract to bootstrap runs, shared keys and window replay, including any new frame buffers.
 
 **Solves structurally:** `F-010`, `F-012`, `F-013`, `F-015`, `F-021` (operators), `F-027`, `F-028`, `F-029`, `F-032`, and eliminates the 4-way semantic divergence that recurred in 10 of 15 audits.
 
@@ -485,7 +522,7 @@ Run the A1 gates against production paths and retain A2’s spill and compaction
 
 ### Workstream A5: Vectorized Execution & Runtime Performance Polish
 
-**Goal:** Remove the remaining structural CPU, copy, synchronization, and thread-spawning bottlenecks once ownership and bounded execution (`A1`, `A1.1`), storage (`A2`), semantics (`A3`), and concurrency (`A4`) are clean.
+**Goal:** Remove the remaining structural CPU, copy, synchronization, and thread-spawning bottlenecks once ownership and bounded execution (`A1`, `A1.1`, `A1.2`), storage (`A2`), semantics (`A3`), and concurrency (`A4`) are clean.
 
 #### Concrete Changes
 
@@ -498,13 +535,13 @@ Run the A1 gates against production paths and retain A2’s spill and compaction
    - **`TopKSink::gather_entries_into_batch` (`src/exec/pipeline/sort.rs:1553-1608`):** Use `arrow_select::interleave::interleave` over the surviving `(batch_idx, row_idx)` entries directly instead of concatenating ALL staged batches (including evicted rows!) and then calling `take`.
    - **`HashAggregateSink` & `DistinctSink` (`src/exec/pipeline/agg.rs`):**
      - Replace duplicated `Vec<u8>` keys stored in both `key_map` and `key_bytes_order` (and `DistinctLocal` `map` + `order`) with a flat key arena (`key_buf: Vec<u8>` + `Vec<(u32, u32)>` slices) — halving key heap allocations and cutting RAM ~25–40% for string/wide group keys!
-     - Amortize `HashAggregateSink` accounting by reserving bounded capacity in advance (e.g. 64 KiB). Consume that credit locally, use a smaller request under pressure and release unused capacity before spilling. Never defer charging allocated bytes.
+     - Tune the size of the aggregate growth reservations introduced in A1.2. Return optional excess under pressure while retaining the workspace needed to drain.
    - **`ColumnarSpine::write_single_mem_run_to_disk` (`src/exec/spill/spine.rs:2019-2055`):** Encode slice `[off..off+len]` directly into `ColumnarBlock` bytes without calling `compact_sparse_views()` on a throwaway slice that is dropped two lines later.
    - **`SpineGroupByOp` (`src/dbsp/ops/agg.rs`):** Construct throwaway `temp_sort_spine` with `enable_bloom = false` (saving pointless Bloom hashing/allocation on a linear-scan sort), and write `state_delta` directly in `SortPrefix` order (eliminating the `FullRow` `DeltaConsolidator` -> `SortPrefix` re-encode round trip).
    - **`HashJoin` Grace repartition (`src/exec/pipeline/join.rs`):** Persist precomputed canonical join keys in the run file's key channel during Grace spill so recursive repartitioning and partition hash-table builds avoid re-evaluating `VecExpr`s and re-encoding keys at every depth.
 
 3. **Tune the A1.1 batch targets**
-   - Benchmark the shared chunker on narrow and skewed wide rows. Tune estimates and reuse admitted scratch while preserving A1.1 hard limits, cancellation points and ordered output. Re-run the A1.1 wide-column gate after tuning.
+   - Benchmark the shared chunker on narrow and skewed wide rows. Tune estimates and reuse admitted scratch while preserving A1.1 hard limits, A1.2 spill progress, cancellation points and ordered output. Re-run both wide-column and contention gates after tuning.
 
 #### Verification Gate (A5)
 - Run `cargo run --release --bin pax-bench` before and after `A1`–`A5` and record throughput/latency deltas (point reads, scans, `ORDER BY`, `GROUP BY`, `HashJoin`, concurrent HTAP sync/async view commits, spilled multi-stage OLAP).
@@ -560,7 +597,7 @@ Run the A1 gates against production paths and retain A2’s spill and compaction
 
 ### A1 implementation audit at `b5b2afc`
 
-IDs in this table refer only to the [A1 audit](../../review/b5b2afc/AUDIT_REPORT.md). The historical findings below use a separate numbering scheme. All rows belong to [A1.1](#a11). Tier 1 blocks A3. Track any deferred Tier 2 work explicitly at sign-off.
+IDs in this table refer only to the [A1 audit](../../review/b5b2afc/AUDIT_REPORT.md). The historical findings below use a separate numbering scheme. [A1.1](#a11) implemented the changes. [A1.2](#a12) owns remaining verification and fixes. Tier 1 blocks A3. Track any deferred Tier 2 work explicitly at sign-off.
 
 | Audit IDs | Tier | Change and verification |
 |---|---|---|
@@ -572,6 +609,17 @@ IDs in this table refer only to the [A1 audit](../../review/b5b2afc/AUDIT_REPORT
 | F-015 | 2 | Explain a two-row Values node after releasing its initialization payload |
 | F-017 | 2 | Retire subscriber capacity with its reservation on eviction |
 | F-018 | 2 | Check short, wide spill blocks near the merge fan-in threshold |
+
+### A1.1 results and A1.2 follow-up
+
+These entries refer to the [A1.1 results](architecture_review_plan_A1.1_results.md) and the [A1.2 plan](architecture_review_plan_A1.2.md). They supplement the audit IDs above.
+
+| Evidence | Follow-up | Steps |
+|---|---|---|
+| Fixes 3–6, staging pressure and direct-flush race | Protect the drain before staging, including upstream expansion and writer scratch | A1.2.1–A1.2.3 |
+| Fix 2 and the unresolved aggregate DISTINCT refusal | Pre-admit growth and conversion, trace the failing phase and test retries independently | A1.2.1, A1.2.4 |
+| Wide-key spine failure | Bound fence retention and merge refill capacity together, including seal and reopen | A1.2.3, A1.2.5 |
+| Partial probes, unfinished stress loop and benchmarks predating fixes 4–6 | Complete the combined evidence on the final revision | A1.2.6 |
 
 ### Original backlog and baseline findings
 
@@ -620,6 +668,7 @@ This table covers [the original remediation backlog](../../review/e2f07bf/REMEDI
 Apply the [backward compatibility policy](#backward-compatibility-policy) to PAX pages, WAL records, CDC frames and manifests, and spill and spine files. When a layout changes, update its identifier as needed to distinguish unsupported data. Change the encoder, decoder, inspection tools, tests and `docs/STORAGE_FORMAT.md` together.
 
 - **A2 run and spine descriptors.** Include `total_abs_weight: u128`, `max_key_abs_weight: u128`, `has_split_pieces: bool` and `distinct_prefixes: u64` in the checksummed `FDBR` descriptor. Verify these values after reopening a run written by the current implementation.
+- **A1.2 run indexes.** Preserve the current checksummed `FDBR` layout. Stream full entries while bounding resident metadata. Temporary index storage belongs to the spill manager and may be discarded after its last user releases it. A sealed run must reopen independently.
 - **A4 CDC manifest.** Encode `recording_complete_since` in the checksummed `cdc/manifest.current` layout. Use zero for an unset floor. Verify both unset and armed states across reopen in `tests/cdc_tests.rs`.
 
 ### Key Risks & Mitigations
@@ -628,6 +677,7 @@ Apply the [backward compatibility policy](#backward-compatibility-policy) to PAX
    *Mitigation:* Pin MVCC history and CDC watermark before releasing `commit_ddl_gate.write()`; revalidate all `(TableId, schema_version)` and `(ViewId, registration_id)` stamps in Phase C under `commit_ddl_gate.write()`, returning a clean retriable/stale error and rolling back pins via RAII guards if any dependency changed mid-seed.
 3. **Risk: Large diff churn when splitting monoliths (`A6`).**  
    *Mitigation:* Keep `A6` splits strictly mechanical (zero logic edits inside split commits) and execute **after** `A1`–`A5` behavioral changes have landed and passed all differential gates.
+4. **Spill starvation and unbounded metadata (A1.2).** Fund the next release before mutation, test at zero free capacity and bound metadata across concurrent readers. Include merge refills and nested drains in the same budget.
 
 ### Explicit Non-Goals
 - No async runtime (`tokio` / `async-trait`) — the engine remains 100% synchronous (`ExecThreadPool` uses `std::thread`).
@@ -640,7 +690,7 @@ Apply the [backward compatibility policy](#backward-compatibility-policy) to PAX
 
 At sign-off, confirm that affected callers and documentation use the current interfaces and that no compatibility-only code or fixtures remain in the changed paths. For format changes, verify round trips and recovery using data written by the current implementation.
 
-Run at the end of **every** workstream, including **A1.1**.
+Run at the end of **every** workstream, including **A1.1** and **A1.2**.
 
 ```bash
 cargo build --locked
@@ -651,8 +701,8 @@ cargo test --locked --test docs_tests
 ```
 
 Additional workstream-specific gates:
-- **After each of `A1`, `A2` and `A1.1`:** 5× repeated `cargo test --locked --test spill_tests` + `dbsp_circuit_tests` under parallel load (`-- --test-threads=8`).
-- **After `A1.1`:** Repeat the A1 60-run loaded spill gate, run `cargo test --locked --test cdc_tests` and record the [A1.1 verification evidence](#a11-gate) before starting A3.
+- **After each of `A1`, `A2`, `A1.1` and `A1.2`** run five rounds of `spill_tests` and `dbsp_circuit_tests` with `--test-threads=8`.
+- **A1.2 sign-off** requires the [verification matrix and commands](architecture_review_plan_A1.2.md#verification), including CDC, all outstanding [A1.1 probes](#a11-gate), 60 consecutive loaded spill runs and the benchmark comparison. Run all gates on the same final revision. Keep the historical [A1.1 results](architecture_review_plan_A1.1_results.md) intact.
 - **After `A3` & `A4`:** `cargo test --locked --test dbsp_circuit_tests --test cdc_tests --test recovery_tests --test group_commit_tests --test sql_query_tests --test vectorized_exec_tests`.
 - **After `A5`:** `cargo run --release --bin pax-bench` (record before/after numbers) and `cargo run --locked --bin pax-inspect -- <db_dir> verify`.
 - **After `A6`:** Repo-wide `cargo fmt --all -- --check` and `cargo clippy --locked --all-targets -- -D warnings`, plus the new four-way `differential_matrix_tests` suite.
