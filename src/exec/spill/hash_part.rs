@@ -173,6 +173,7 @@ impl RadixPartitionWriter {
         part_ids: &[u16],
         stats: &AtomicExecutionStats,
     ) -> Result<()> {
+        let _phase = crate::exec::spill::workspace::phase_scope("radix_scatter");
         let n = batch.num_rows();
         if n == 0 {
             return Ok(());
@@ -576,6 +577,7 @@ impl RadixPartitionWriter {
     }
 
     fn flush_largest_partition(&mut self, stats: &AtomicExecutionStats) -> Result<bool> {
+        let _phase = crate::exec::spill::workspace::phase_scope("radix_flush");
         let largest = self
             .partitions
             .iter()

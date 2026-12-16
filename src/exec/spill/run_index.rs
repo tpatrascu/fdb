@@ -1,0 +1,503 @@
+//! Bounded block-index metadata for `.run` / `.spine` files (A1.2.5).
+//!
+//! The persisted sparse block index keeps its current layout: a `u32` entry count, then per
+//! block `file_offset: u64, block_len: u32, row_count: u32, min_len: u32, min_key, max_len: u32,
+//! max_key`, then a CRC32C over the count and entries. Only its resident representation changes:
+//!
+//! - Writers keep full entries in memory while they fit a small budget. Past it, existing and
+//!   following entries stream to a managed temporary file in serialized order. Seal copies that
+//!   file into the run at the normal index offset with an incremental CRC; the temporary file is
+//!   then discarded, so a sealed run reopens independently.
+//! - Readers of large indexes retain 24 bytes per block (location plus the entry's offset in the
+//!   serialized index) and a budgeted sample of fence anchors. Exact fence comparisons read the
+//!   sealed index itself through bounded stack scratch.
+//! - Reopen streams the index through a bounded chunk buffer and validates every entry before
+//!   exposing the reader.
+
+use std::cmp::Ordering;
+use std::fs::File;
+use std::mem::size_of;
+use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use crate::checksum::crc32c_update;
+use crate::error::{Error, Result};
+use crate::exec::spill::manager::{SpillFile, SpillManager};
+use crate::exec::spill::memory::MemoryReservation;
+use crate::exec::spill::{map_spill_read_error, spill_corrupt as corrupt};
+
+/// Serialized prefix of one entry: `file_offset`, `block_len`, `row_count`, `min_len`.
+pub(crate) const ENTRY_PREFIX_LEN: usize = 20;
+/// Smallest serialized entry (two empty fences).
+pub(crate) const MIN_ENTRY_LEN: usize = ENTRY_PREFIX_LEN + 4;
+
+/// Resident full-entry budget before a writer or reader pages its index.
+#[inline]
+pub(crate) fn resident_index_budget(limit_bytes: Option<usize>) -> usize {
+    limit_bytes.map_or(1024 * 1024, |limit| {
+        (limit / 64).clamp(16 * 1024, 1024 * 1024)
+    })
+}
+
+/// Budget for sampled fence anchors retained beside paged locations.
+#[inline]
+pub(crate) fn anchor_budget(limit_bytes: Option<usize>) -> usize {
+    limit_bytes.map_or(16 * 1024, |limit| (limit / 256).clamp(2 * 1024, 16 * 1024))
+}
+
+#[cfg(test)]
+pub(crate) fn serialized_entry_len(min_len: usize, max_len: usize) -> usize {
+    MIN_ENTRY_LEN
+        .saturating_add(min_len)
+        .saturating_add(max_len)
+}
+
+/// One block's location in the data section.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BlockLocation {
+    pub(crate) file_offset: u64,
+    pub(crate) block_len: u32,
+    pub(crate) row_count: u32,
+}
+
+/// A block location plus the offset of its entry within the serialized index (relative to the
+/// first entry, after the `u32` count). Readers add the index body offset.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PagedLoc {
+    pub(crate) loc: BlockLocation,
+    pub(crate) entry_offset: u64,
+}
+
+pub(crate) type Anchor = (usize, Vec<u8>, Vec<u8>);
+
+#[inline]
+pub(crate) fn anchor_cost(min: &[u8], max: &[u8]) -> usize {
+    size_of::<Anchor>()
+        .saturating_add(min.len())
+        .saturating_add(max.len())
+}
+
+/// Online fence-anchor sampler with a hard byte budget. When the budget fills, the stride
+/// doubles and anchors off the new stride are dropped, so density falls as the run grows. A
+/// single pair larger than the budget contributes no anchor.
+#[derive(Debug)]
+pub(crate) struct AnchorSampler {
+    pub(crate) anchors: Vec<Anchor>,
+    stride: usize,
+    bytes: usize,
+    budget: usize,
+}
+
+impl AnchorSampler {
+    pub(crate) fn new(budget: usize) -> Self {
+        Self {
+            anchors: Vec::new(),
+            stride: 1,
+            bytes: 0,
+            budget,
+        }
+    }
+
+    /// Bytes charged for retained anchors (keys plus tuple slots, excluding spare capacity).
+    #[inline]
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// Offer block `block`'s fences. `take` produces owned keys only when the anchor is kept.
+    pub(crate) fn offer(
+        &mut self,
+        block: usize,
+        min: &[u8],
+        max: &[u8],
+        take: impl FnOnce() -> (Vec<u8>, Vec<u8>),
+    ) {
+        let cost = anchor_cost(min, max);
+        if cost > self.budget {
+            return;
+        }
+        while block.is_multiple_of(self.stride) && self.bytes.saturating_add(cost) > self.budget {
+            self.stride = self.stride.saturating_mul(2);
+            let stride = self.stride;
+            let mut bytes = 0usize;
+            self.anchors.retain(|(b, min, max)| {
+                let keep = b.is_multiple_of(stride);
+                if keep {
+                    bytes = bytes.saturating_add(anchor_cost(min, max));
+                }
+                keep
+            });
+            self.bytes = bytes;
+        }
+        if !block.is_multiple_of(self.stride) {
+            return;
+        }
+        let (min, max) = take();
+        self.bytes = self.bytes.saturating_add(cost);
+        self.anchors.push((block, min, max));
+    }
+
+    pub(crate) fn finish(mut self) -> Vec<Anchor> {
+        self.anchors.shrink_to_fit();
+        self.anchors
+    }
+}
+
+/// Exact resident bytes of a paged index (locations and anchors with their key capacities).
+pub(crate) fn paged_index_bytes(locs_capacity: usize, anchors: &[Anchor]) -> usize {
+    locs_capacity
+        .saturating_mul(size_of::<PagedLoc>())
+        .saturating_add(anchors.capacity_bytes())
+}
+
+trait AnchorBytes {
+    fn capacity_bytes(&self) -> usize;
+}
+
+impl AnchorBytes for [Anchor] {
+    fn capacity_bytes(&self) -> usize {
+        self.iter().fold(
+            self.len().saturating_mul(size_of::<Anchor>()),
+            |total, (_, min, max)| {
+                total
+                    .saturating_add(min.capacity())
+                    .saturating_add(max.capacity())
+            },
+        )
+    }
+}
+
+// =========================================================================
+// Writer-side temporary index storage
+// =========================================================================
+
+/// Managed temporary file holding serialized index entries for one writer. Unlinked on drop.
+#[derive(Debug)]
+pub(crate) struct IndexSpool {
+    file: File,
+    path: PathBuf,
+    _spill_file: Option<Arc<SpillFile>>,
+    unmanaged: bool,
+    len: u64,
+}
+
+impl Drop for IndexSpool {
+    fn drop(&mut self) {
+        if self.unmanaged {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+impl IndexSpool {
+    /// Create the temporary index file under `spill_mgr` (swept as an orphan after a crash), or
+    /// beside `write_path` for unmanaged writers.
+    pub(crate) fn create(spill_mgr: Option<&Arc<SpillManager>>, write_path: &Path) -> Result<Self> {
+        match spill_mgr {
+            Some(mgr) => {
+                let (handle, file) = mgr.create_index_file()?;
+                Ok(Self {
+                    path: handle.path().to_path_buf(),
+                    file,
+                    _spill_file: Some(handle),
+                    unmanaged: false,
+                    len: 0,
+                })
+            }
+            None => {
+                let mut name = write_path.as_os_str().to_owned();
+                name.push(".fidx");
+                let path = PathBuf::from(name);
+                let mut options = std::fs::OpenOptions::new();
+                options.read(true).write(true).create_new(true);
+                #[cfg(unix)]
+                std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+                let file = options.open(&path)?;
+                Ok(Self {
+                    file,
+                    path,
+                    _spill_file: None,
+                    unmanaged: true,
+                    len: 0,
+                })
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> u64 {
+        self.len
+    }
+
+    /// Append one serialized entry without heap scratch. Returns its offset.
+    pub(crate) fn append(
+        &mut self,
+        file_offset: u64,
+        block_len: u32,
+        row_count: u32,
+        min_key: &[u8],
+        max_key: &[u8],
+    ) -> Result<u64> {
+        let min_len = u32::try_from(min_key.len())
+            .map_err(|_| Error::Unsupported("min_key exceeds u32::MAX".into()))?;
+        let max_len = u32::try_from(max_key.len())
+            .map_err(|_| Error::Unsupported("max_key exceeds u32::MAX".into()))?;
+        let mut prefix = [0u8; ENTRY_PREFIX_LEN];
+        prefix[..8].copy_from_slice(&file_offset.to_le_bytes());
+        prefix[8..12].copy_from_slice(&block_len.to_le_bytes());
+        prefix[12..16].copy_from_slice(&row_count.to_le_bytes());
+        prefix[16..20].copy_from_slice(&min_len.to_le_bytes());
+        let start = self.len;
+        let mut at = start;
+        for bytes in [&prefix[..], min_key, &max_len.to_le_bytes(), max_key] {
+            self.file.write_all_at(bytes, at)?;
+            at += bytes.len() as u64;
+        }
+        self.len = at;
+        Ok(start)
+    }
+
+    /// Copy every entry to `out` starting at `out_offset`, updating `crc`. Uses stack scratch.
+    pub(crate) fn copy_into(&self, out: &File, out_offset: u64, mut crc: u32) -> Result<u32> {
+        let mut buf = [0u8; 8192];
+        let mut pos = 0u64;
+        while pos < self.len {
+            let n = (self.len - pos).min(buf.len() as u64) as usize;
+            self.file
+                .read_exact_at(&mut buf[..n], pos)
+                .map_err(|error| {
+                    map_spill_read_error(&self.path, format_args!("copying index at {pos}"), error)
+                })?;
+            out.write_all_at(&buf[..n], out_offset + pos)?;
+            crc = crc32c_update(crc, &buf[..n]);
+            pos += n as u64;
+        }
+        Ok(crc)
+    }
+}
+
+// =========================================================================
+// Exact on-disk fence access
+// =========================================================================
+
+/// Which fence of an entry to read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Fence {
+    Min,
+    Max,
+}
+
+/// Locate a fence of the entry at absolute `entry_offset`: returns `(offset, len)` of its bytes.
+pub(crate) fn fence_span(
+    file: &File,
+    path: &Path,
+    entry_offset: u64,
+    fence: Fence,
+) -> Result<(u64, usize)> {
+    let mut len_buf = [0u8; 4];
+    let read = |buf: &mut [u8], at: u64| {
+        file.read_exact_at(buf, at).map_err(|error| {
+            map_spill_read_error(path, format_args!("reading index fence at {at}"), error)
+        })
+    };
+    read(&mut len_buf, entry_offset + 16)?;
+    let min_len = u32::from_le_bytes(len_buf) as u64;
+    let min_at = entry_offset + ENTRY_PREFIX_LEN as u64;
+    match fence {
+        Fence::Min => Ok((min_at, min_len as usize)),
+        Fence::Max => {
+            read(&mut len_buf, min_at + min_len)?;
+            Ok((min_at + min_len + 4, u32::from_le_bytes(len_buf) as usize))
+        }
+    }
+}
+
+/// Compare the on-disk key at `(offset, len)` with `target` using bounded stack scratch.
+pub(crate) fn compare_disk_key(
+    file: &File,
+    path: &Path,
+    offset: u64,
+    len: usize,
+    target: &[u8],
+) -> Result<Ordering> {
+    let mut buf = [0u8; 512];
+    let mut pos = 0usize;
+    while pos < len {
+        let n = (len - pos).min(buf.len());
+        file.read_exact_at(&mut buf[..n], offset + pos as u64)
+            .map_err(|error| {
+                map_spill_read_error(path, format_args!("reading index key at {offset}"), error)
+            })?;
+        let rest = target.get(pos..).unwrap_or(&[]);
+        let cmp_len = n.min(rest.len());
+        match buf[..cmp_len].cmp(&rest[..cmp_len]) {
+            Ordering::Equal if cmp_len < n => return Ok(Ordering::Greater),
+            Ordering::Equal => {}
+            other => return Ok(other),
+        }
+        pos += n;
+    }
+    Ok(len.cmp(&target.len()))
+}
+
+/// Compare one fence of the entry at `entry_offset` with `target`.
+pub(crate) fn compare_fence(
+    file: &File,
+    path: &Path,
+    entry_offset: u64,
+    fence: Fence,
+    target: &[u8],
+) -> Result<Ordering> {
+    let (offset, len) = fence_span(file, path, entry_offset, fence)?;
+    compare_disk_key(file, path, offset, len, target)
+}
+
+// =========================================================================
+// Streaming index reads on reopen
+// =========================================================================
+
+/// Bounded sequential reader over the serialized index body with an incremental CRC.
+pub(crate) struct IndexStream<'a> {
+    file: &'a File,
+    path: &'a Path,
+    /// Absolute file position of the next unread byte.
+    pos: u64,
+    /// Absolute end of the body (exclusive, before the trailing CRC).
+    end: u64,
+    buf: Vec<u8>,
+    buf_start: usize,
+    buf_end: usize,
+    crc: u32,
+}
+
+impl<'a> IndexStream<'a> {
+    /// `chunk` bytes of scratch must already be admitted by the caller.
+    pub(crate) fn new(file: &'a File, path: &'a Path, start: u64, end: u64, chunk: usize) -> Self {
+        Self {
+            file,
+            path,
+            pos: start,
+            end,
+            buf: vec![0u8; chunk.max(64)],
+            buf_start: 0,
+            buf_end: 0,
+            crc: 0,
+        }
+    }
+
+    /// Bytes of the body not yet consumed.
+    #[inline]
+    pub(crate) fn remaining(&self) -> u64 {
+        self.end - self.pos + (self.buf_end - self.buf_start) as u64
+    }
+
+    /// Absolute offset of the next byte returned by [`Self::read_into`].
+    #[inline]
+    pub(crate) fn position(&self) -> u64 {
+        self.pos - (self.buf_end - self.buf_start) as u64
+    }
+
+    #[inline]
+    pub(crate) fn crc(&self) -> u32 {
+        self.crc
+    }
+
+    fn refill(&mut self) -> Result<()> {
+        let n = (self.end - self.pos).min(self.buf.len() as u64) as usize;
+        if n == 0 {
+            return Err(corrupt(self.path, "sparse block index truncated"));
+        }
+        let at = self.pos;
+        self.file
+            .read_exact_at(&mut self.buf[..n], at)
+            .map_err(|error| {
+                map_spill_read_error(self.path, format_args!("reading index at {at}"), error)
+            })?;
+        self.pos += n as u64;
+        self.buf_start = 0;
+        self.buf_end = n;
+        Ok(())
+    }
+
+    /// Fill `out` from the stream, failing as corruption past the end of the body.
+    pub(crate) fn read_into(&mut self, mut out: &mut [u8]) -> Result<()> {
+        if (out.len() as u64) > self.remaining() {
+            return Err(corrupt(
+                self.path,
+                "sparse block index entry exceeds section bounds",
+            ));
+        }
+        while !out.is_empty() {
+            if self.buf_start == self.buf_end {
+                self.refill()?;
+            }
+            let n = out.len().min(self.buf_end - self.buf_start);
+            let src = &self.buf[self.buf_start..self.buf_start + n];
+            out[..n].copy_from_slice(src);
+            self.crc = crc32c_update(self.crc, src);
+            self.buf_start += n;
+            out = &mut out[n..];
+        }
+        Ok(())
+    }
+
+    /// Consume the rest of the body, returning the CRC32C over everything consumed.
+    pub(crate) fn checksum_rest(&mut self) -> Result<u32> {
+        loop {
+            if self.buf_start < self.buf_end {
+                self.crc = crc32c_update(self.crc, &self.buf[self.buf_start..self.buf_end]);
+                self.buf_start = self.buf_end;
+            }
+            if self.pos == self.end {
+                return Ok(self.crc);
+            }
+            self.refill()?;
+        }
+    }
+
+    /// Reuse this stream's scratch to read the body again from `start`.
+    pub(crate) fn restart(mut self, start: u64) -> Self {
+        self.pos = start;
+        self.buf_start = 0;
+        self.buf_end = 0;
+        self.crc = 0;
+        self
+    }
+
+    pub(crate) fn read_u32(&mut self) -> Result<u32> {
+        let mut b = [0u8; 4];
+        self.read_into(&mut b)?;
+        Ok(u32::from_le_bytes(b))
+    }
+
+    pub(crate) fn read_u64(&mut self) -> Result<u64> {
+        let mut b = [0u8; 8];
+        self.read_into(&mut b)?;
+        Ok(u64::from_le_bytes(b))
+    }
+
+    /// Read a `len`-byte key into `out`, growing it under `scratch` admission first.
+    pub(crate) fn read_key(
+        &mut self,
+        len: usize,
+        out: &mut Vec<u8>,
+        scratch: Option<&mut MemoryReservation>,
+    ) -> Result<()> {
+        if (len as u64) > self.remaining() {
+            return Err(corrupt(
+                self.path,
+                "sparse block index key exceeds section bounds",
+            ));
+        }
+        if len > out.capacity()
+            && let Some(scratch) = scratch
+        {
+            scratch.try_grow(len - out.capacity())?;
+        }
+        out.clear();
+        out.reserve_exact(len);
+        out.resize(len, 0);
+        self.read_into(out)
+    }
+}

@@ -875,7 +875,10 @@ pub(crate) struct WindowPartition {
     batches: Vec<StagedBatch>,
     staged_bytes: usize,
     template: MemoryReservation,
-    spill: Option<SequentialSpillRuns>,
+    /// Spill runs with their protected write workspace, funded before any slice is staged.
+    spill: SequentialSpillRuns,
+    /// Whether staged slices have moved to `spill`; later slices follow them (FIFO).
+    spilling: bool,
     cap: usize,
 }
 
@@ -885,7 +888,8 @@ impl WindowPartition {
             batches: Vec::new(),
             staged_bytes: 0,
             template: ctx.reserve_memory("window_part"),
-            spill: None,
+            spill: SequentialSpillRuns::default(),
+            spilling: false,
             cap: (ctx.memory_manager().spill_trigger_bytes() / 2).max(64 * 1024),
         }
     }
@@ -909,7 +913,17 @@ impl WindowPartition {
         if slice.is_empty() {
             return Ok(());
         }
-        if self.spill.is_none() {
+        // Mandatory: fund the write workspace for `slice` before retaining it. If staged
+        // slices hold the memory it needs, flush them under the workspace already held.
+        if !self.spill.ensure_for(&slice, ctx)? {
+            if !self.batches.is_empty() {
+                self.spill_staged(ctx)?;
+            }
+            if !self.spill.ensure_for(&slice, ctx)? {
+                return Err(self.spill.refusal(ctx));
+            }
+        }
+        if !self.spilling {
             match StagedBatch::prepare(
                 slice,
                 &self.template,
@@ -934,26 +948,25 @@ impl WindowPartition {
                     return Ok(());
                 }
                 PrepareStage::NeedCapacity { batch, .. } => {
+                    // The upstream owner keeps its charge while the slice is written.
                     slice = batch;
                 }
             }
         }
-        self.spill_staged(ctx)?
-            .writer_for_batch(&slice, "window_run_index", ctx)?
-            .append_bounded(&slice, None, ctx.stats)
+        self.spill_staged(ctx)?;
+        self.spill.append(&slice, "window_run_index", ctx)
     }
 
-    fn spill_staged(&mut self, ctx: &ExecContext<'_>) -> Result<&mut SequentialSpillRuns> {
-        let spill = self.spill.get_or_insert_with(SequentialSpillRuns::default);
+    fn spill_staged(&mut self, ctx: &ExecContext<'_>) -> Result<()> {
+        self.spilling = true;
         for existing in self.batches.drain(..) {
-            spill
-                .writer_for_batch(existing.batch(), "window_run_index", ctx)?
-                .append_bounded(existing.batch(), None, ctx.stats)?;
+            self.spill
+                .append(existing.batch(), "window_run_index", ctx)?;
             // Drops payload and its exact per-batch reservation together (`F-004`).
             drop(existing);
         }
         self.staged_bytes = 0;
-        Ok(spill)
+        Ok(())
     }
 
     pub(crate) fn emit_with(
@@ -962,11 +975,13 @@ impl WindowPartition {
         ctx: &ExecContext<'_>,
         emit: &mut impl FnMut(ExecBatch) -> Result<()>,
     ) -> Result<()> {
-        if self.spill.is_none() && !self.batches.is_empty() {
+        if !self.spilling && !self.batches.is_empty() {
             match eval.prepare_ram_window_staged(&self.batches, true, &[], ctx) {
                 Ok((batch, memory)) => {
                     self.batches.clear();
                     self.staged_bytes = 0;
+                    // Nothing is left to spill: release the protected write workspace.
+                    self.spill = SequentialSpillRuns::default();
                     return eval.emit_ram_window(batch, memory, ctx, emit);
                 }
                 Err(Error::MemoryLimitExceeded { .. }) => {
@@ -975,7 +990,9 @@ impl WindowPartition {
                 Err(error) => return Err(error),
             }
         }
-        if let Some(spill) = self.spill.take() {
+        let spill = std::mem::take(&mut self.spill);
+        if self.spilling {
+            self.spilling = false;
             let readers = spill.finish(ctx)?;
             eval.eval_and_emit_spilled_partition(&readers, ctx, emit)
         } else {
@@ -1265,8 +1282,8 @@ impl<'a> SpilledWindowRows<'a> {
             blocks.reserve_exact(count);
             let mut end = 0;
             for reader in readers {
-                for (block_idx, entry) in reader.index_entries().iter().enumerate() {
-                    end += entry.row_count as usize;
+                for block_idx in 0..reader.block_count() {
+                    end += reader.block_row_count(block_idx).unwrap_or_default() as usize;
                     blocks.push(WindowReplayBlock {
                         reader,
                         block_idx,
@@ -4727,8 +4744,7 @@ mod tests {
             for batch in batches.chunks(4) {
                 let mut run = SequentialSpillRuns::default();
                 for block in batch {
-                    run.writer_for_batch(block, "test_window_run", &ctx)?
-                        .append_bounded(block, None, &stats)?;
+                    run.append(block, "test_window_run", &ctx)?;
                 }
                 runs.extend(run.finish(&ctx)?);
             }

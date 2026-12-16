@@ -1541,7 +1541,7 @@ impl GraceSkewSingleChunk {
         // The hash table preserves run order. Only first qualifying matches need a lookup.
         let mut row = row + self.first.row as u32;
         for block in self.first.block..reader.block_count() {
-            let rows = reader.index_entries()[block].row_count;
+            let rows = reader.block_row_count(block).unwrap_or_default();
             if row < rows {
                 return SpilledSingleMatch { block, row };
             }
@@ -2962,7 +2962,7 @@ impl HashJoinProbeOp {
         probe: Option<&RunFileReader>,
         ctx: &ExecContext<'_>,
     ) -> Result<(HashJoinTable, MemoryReservation)> {
-        let rows = reader.index_entries()[position.block].row_count as usize;
+        let rows = reader.block_row_count(position.block).unwrap_or_default() as usize;
         let mut len = rows - position.row;
         loop {
             if ctx.is_cancelled() {
@@ -3048,12 +3048,8 @@ impl HashJoinProbeOp {
         let mut chunk_bytes = 0usize;
         let mut chunk_rows = 0usize;
         let mut count = 0;
-        for (index, entry) in build_reader
-            .index_entries()
-            .iter()
-            .enumerate()
-            .skip(position.block)
-        {
+        for index in position.block..build_reader.block_count() {
+            let row_count = build_reader.block_row_count(index).unwrap_or_default();
             if ctx.is_cancelled() {
                 return Err(Error::Cancelled);
             }
@@ -3062,7 +3058,7 @@ impl HashJoinProbeOp {
                     .retained_block_read_bytes(index)
                     .unwrap_or_default(),
             );
-            chunk_rows = chunk_rows.saturating_add(entry.row_count as usize);
+            chunk_rows = chunk_rows.saturating_add(row_count as usize);
             if count > 0
                 && estimate_hash_table_bytes(chunk_bytes, chunk_rows, self.state.right_keys.len())
                     > part_budget

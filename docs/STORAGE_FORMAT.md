@@ -24,7 +24,7 @@ first query spill. Nothing else belongs in the directory:
 | `data.pax` | The paged heap: meta page, catalog page, PAX leaves, B+ tree internals, overflow pages, free pages, and secondary index pages. | [§1](#1-common-page-header-32-bytes-offset-032)–[§6](#6-secondary-index-b-tree-pages-pagetypeindexinternal--6-pagetypeindexleaf--7) |
 | `wal.log` | Write-ahead log; the source of truth for both page state and logical deltas. Replaced atomically via transient `wal.checkpoint.<pid>.<id>` during truncating checkpoints ([`wal/manager.rs`](../src/wal/manager.rs)). | [§7](#7-write-ahead-log-wallog-framing) |
 | `cdc/` | Logical Z-set CDC log: `seg_<16-digit-id>.clog` segments plus `manifest.current` (atomically staged via `manifest.<seq>.tmp`). Frames are recorded when `cdc.enabled` is set or a durable slot or subscribed view watermark exists. | [§8](#8-logical-z-set-cdc-log-db_dircdc) |
-| `tmp_spill/` | Default namespace for ephemeral query spill files (`q_<query_id>_<seq>.run`) and their advisory lock (`.fdb-spill.lock`). `exec.spill_dir` selects a configured root instead. | [§8.5](#85-columnar-run-files-run--spine-fdbr-format-v1) |
+| `tmp_spill/` | Default namespace for ephemeral query spill files (`q_<query_id>_<seq>.run`), temporary paged run indexes (`x_<seq>.idx`) and their advisory lock (`.fdb-spill.lock`). `exec.spill_dir` selects a configured root instead. | [§8.5](#85-columnar-run-files-run--spine-fdbr-format-v1) |
 
 Only `data.pax`, `wal.log`, and `cdc/` carry durable state. See [`docs/CDC.md`](CDC.md) for how
 `wal.log` and `cdc/` stay mutually consistent.
@@ -653,7 +653,8 @@ spill. On Unix, new namespace directories use mode `0700` and new runs and lock 
 `0600`, subject to the process umask.
 
 The `.fdb-spill.lock` file provides exclusive namespace ownership for the spill manager and its
-live file handles. Open sweeps orphaned `.run` and `.spine` files only after acquiring that lock.
+live file handles. Open sweeps orphaned `.run`, `.spine` and temporary `x_<seq>.idx` index files
+only after acquiring that lock.
 For ephemeral runs, dropping the last `Arc<SpillRunFile>` unlinks the file; `.spine` files are
 re-opened on demand under a bounded reader FD cache so large spine trees do not exhaust OS file
 descriptors. Ephemeral spills are written without `fsync`; `SpineBacking::Directory` supports
@@ -671,7 +672,7 @@ flowchart LR
 - **File Header (64 B):** `magic ("FDBR")`, `version = 1u32`, `flags: u32` (`bit 0 = SORTED`, `bit 1 = HAS_WEIGHTS`, `bit 2 = HAS_BLOOM`, `bit 3 = RUN_FLAG_HAS_DESCRIPTOR_CRC` — mandatory), `block_count: u32`, `row_count: u64`, `index_offset: u64`, `bloom_offset: u64` (`0` if absent), `schema_offset: u64` (`64`), `schema_len: u32`, `schema_crc32c: u32` (`[52..56]`, CRC32C over `[64..64 + schema_len]`), `reserved: [u8; 4]` (`[56..60]`, zero), `header_crc32c: u32` (`[60..64]`, CRC32C over `[4..60]`).
 - **Schema, Sort, Bloom & Run-Stats Descriptor (at byte 64):** `col_count: u32`, per-column `(data_type: u8, nullable: u8, name_len: u32, name_utf8)`, `sort_key_count: u32`, per-key `flags: u8` (`bit 0 = asc`, `bit 1 = nulls_first`), `bloom_policy_tag: u8` (`0 = FullKey`, `1 = SortPrefix`, `2 = JoinPrefix`) and optional policy payload, followed by a fixed 41-byte run-stats trailer (`meta_flags: u8` [`bit 0 = has_split_pieces`, `bit 1 = has_distinct_prefixes`], `total_abs_weight: u128`, `max_key_abs_weight: u128`, `distinct_prefixes: u64`). All bytes `[64..64 + schema_len]` are covered by `schema_crc32c`.
 - **Data Blocks `0..M-1`:** Verbatim `ColumnarBlock` (`"FDBB"`) frames carrying `FLAG_HAS_KEYS` iff `SORTED` and `FLAG_HAS_WEIGHTS` iff `HAS_WEIGHTS`.
-- **Sparse Block Index (at `index_offset`):** `entry_count: u32`, per-block `(file_offset: u64, block_len: u32, row_count: u32, min_key_len: u32, min_key, max_key_len: u32, max_key)`, trailing `index_crc32c: u32`. Enables $O(\log B)$ block seek.
+- **Sparse Block Index (at `index_offset`):** `entry_count: u32`, per-block `(file_offset: u64, block_len: u32, row_count: u32, min_key_len: u32, min_key, max_key_len: u32, max_key)`, trailing `index_crc32c: u32` (over `entry_count` and every entry). Enables $O(\log B)$ block seek. The bytes are identical whether the writer kept the index in memory or paged it. A writer whose index exceeds its resident budget (`memory_limit_bytes / 64`, clamped to 16 KiB–1 MiB) streams finished entries to a temporary `x_<seq>.idx` file in the spill namespace, or to `<run path>.fidx` for an unmanaged writer. It copies them into this section at seal under an incremental CRC32C, and the temporary file is unlinked on seal or drop. Readers verify `index_crc32c` in a bounded streaming pass before parsing any entry, then validate every entry's offsets, lengths and fence order. An index over the resident budget is kept paged: per-block locations plus sampled anchors in memory, with fences read from the file on demand.
 - **Optional Blocked Bloom Filter (at `bloom_offset`, iff `HAS_BLOOM`):** `num_blocks: u32` (64-byte cache-line blocks), `hash_seed: u64`, `data: [u8; num_blocks * 64]`, trailing `bloom_crc32c: u32`.
 - **File Footer (16 B at EOF − 16):** `index_offset: u64`, `magic ("FDBR")`, `footer_crc32c: u32` (CRC32C over `[0..12]`).
 

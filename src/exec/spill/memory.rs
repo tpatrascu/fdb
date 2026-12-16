@@ -16,6 +16,9 @@ use crate::cdc::codec::EncodedKeys;
 use crate::error::{Error, Result};
 use crate::exec::ExecutionConfig;
 use crate::exec::batch::ExecBatch;
+use crate::exec::spill::workspace::{
+    AdmissionOutcome, AdmissionTrace, RefusalCause, borrow_from_active_loans,
+};
 
 /// Subsystem classification for a [`MemoryReservation`] under the shared [`MemoryManager`] cap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -113,6 +116,8 @@ pub struct MemoryManager {
     release_waiters: AtomicUsize,
     release_lock: Mutex<()>,
     release_cv: Condvar,
+    /// Bounded record of refusals, loans and fallbacks (A1.2 diagnostics).
+    trace: AdmissionTrace,
     #[cfg(test)]
     res_ops: AtomicUsize,
 }
@@ -139,9 +144,34 @@ impl MemoryManager {
             release_waiters: AtomicUsize::new(0),
             release_lock: Mutex::new(()),
             release_cv: Condvar::new(),
+            trace: AdmissionTrace::new(),
             #[cfg(test)]
             res_ops: AtomicUsize::new(0),
         }
+    }
+
+    /// The bounded admission trace shared by every reservation of this manager.
+    #[inline]
+    pub(crate) fn trace(&self) -> &AdmissionTrace {
+        &self.trace
+    }
+
+    /// Copy of the retained admission events (refusals, workspace loans, fallbacks and terminal
+    /// errors), oldest first. The trace holds at most
+    /// [`ADMISSION_TRACE_CAPACITY`](crate::exec::spill::workspace::ADMISSION_TRACE_CAPACITY)
+    /// events.
+    pub fn admission_trace(&self) -> Vec<crate::exec::spill::workspace::AdmissionEvent> {
+        self.trace.snapshot()
+    }
+
+    /// Number of admission events ever recorded with `outcome`.
+    pub fn admission_outcome_count(&self, outcome: AdmissionOutcome) -> u64 {
+        self.trace.count(outcome)
+    }
+
+    /// Forget every recorded admission event.
+    pub fn clear_admission_trace(&self) {
+        self.trace.clear();
     }
 
     /// Construct a `MemoryManager` from an [`ExecutionConfig`].
@@ -219,6 +249,8 @@ impl MemoryManager {
             label,
             kind,
             ceiling: usize::MAX,
+            lender: None,
+            debt: 0,
         }
     }
 
@@ -228,6 +260,34 @@ impl MemoryManager {
             ReservationKind::Olap => None,
             ReservationKind::Spine => Some(&self.spine_used_bytes),
             ReservationKind::ViewCdc => Some(&self.view_cdc_used_bytes),
+        }
+    }
+
+    /// Move `bytes` of existing charge between kinds and query accounts without touching the
+    /// global total.
+    fn rebook(
+        &self,
+        bytes: usize,
+        from: (ReservationKind, Option<&Arc<QueryMemoryAccount>>),
+        to: (ReservationKind, Option<&Arc<QueryMemoryAccount>>),
+    ) {
+        if bytes == 0 {
+            return;
+        }
+        if from.0 != to.0 {
+            self.sub_kind(from.0, bytes);
+            self.add_kind(to.0, bytes);
+        }
+        match (from.1, to.1) {
+            (Some(a), Some(b)) if Arc::ptr_eq(a, b) => {}
+            (src, dst) => {
+                if let Some(s) = src {
+                    s.sub(bytes);
+                }
+                if let Some(d) = dst {
+                    d.add(bytes);
+                }
+            }
         }
     }
 
@@ -260,7 +320,16 @@ impl MemoryManager {
     }
 
     /// Admit `delta` bytes if total usage stays within both the hard limit and `ceiling`.
-    fn try_alloc(&self, delta: usize, ceiling: usize) -> Result<MemoryPressure> {
+    ///
+    /// A refusal is recorded in the admission trace and always reports the database-wide hard
+    /// limit: a soft ceiling is a scheduling policy, never presented as the memory limit.
+    fn try_alloc(
+        &self,
+        delta: usize,
+        ceiling: usize,
+        label: &'static str,
+        kind: ReservationKind,
+    ) -> Result<MemoryPressure> {
         #[cfg(test)]
         self.res_ops.fetch_add(1, Ordering::Relaxed);
         if delta == 0 {
@@ -275,10 +344,25 @@ impl MemoryManager {
         loop {
             let next = match cur.checked_add(delta) {
                 Some(n) if n <= limit => n,
-                _ => {
+                total => {
+                    let cause = match total {
+                        None => RefusalCause::Overflow,
+                        Some(n) if n > self.limit_bytes => RefusalCause::HardLimit,
+                        Some(_) => RefusalCause::Ceiling,
+                    };
+                    self.trace.record(
+                        label,
+                        kind,
+                        delta,
+                        cur,
+                        limit,
+                        self.limit_bytes,
+                        AdmissionOutcome::Refused,
+                        cause,
+                    );
                     return Err(Error::MemoryLimitExceeded {
                         requested: cur.saturating_add(delta),
-                        limit,
+                        limit: self.limit_bytes,
                     });
                 }
             };
@@ -395,6 +479,10 @@ pub struct MemoryReservation {
     /// Total manager usage this reservation may grow into; `usize::MAX` means the hard limit.
     /// Inherited by siblings, so every admission derived from a staging template respects it.
     ceiling: usize,
+    /// Protected drain workspace that funded `debt` of `reserved`. Those bytes return to the
+    /// pool, not to the manager, when this reservation shrinks or drops.
+    lender: Option<Arc<LoanPool>>,
+    debt: usize,
 }
 
 impl MemoryReservation {
@@ -461,13 +549,102 @@ impl MemoryReservation {
     /// Returns [`Error::MemoryLimitExceeded`] without modifying the reservation if adding `delta`
     /// would exceed `mgr.limit_bytes()`.
     pub fn try_grow(&mut self, delta: usize) -> Result<MemoryPressure> {
-        let pressure = self.mgr.try_alloc(delta, self.ceiling)?;
-        self.reserved = self.reserved.saturating_add(delta);
-        self.mgr.add_kind(self.kind, delta);
-        if let Some(acct) = &self.query_account {
-            acct.add(delta);
+        match self
+            .mgr
+            .try_alloc(delta, self.ceiling, self.label, self.kind)
+        {
+            Ok(pressure) => {
+                self.reserved = self.reserved.saturating_add(delta);
+                self.mgr.add_kind(self.kind, delta);
+                if let Some(acct) = &self.query_account {
+                    acct.add(delta);
+                }
+                Ok(pressure)
+            }
+            Err(err) => match self.borrow_drain_loan(delta) {
+                Some(pressure) => Ok(pressure),
+                None => Err(err),
+            },
         }
-        Ok(pressure)
+    }
+
+    /// Attempt optional growth (larger chunks, speculative capacity, Bloom filters). Unlike
+    /// [`Self::try_grow`], a refusal never borrows from an active drain workspace, so optional
+    /// work cannot consume capacity protected for a mandatory drain step.
+    pub(crate) fn try_grow_optional(&mut self, delta: usize) -> Result<MemoryPressure> {
+        match self
+            .mgr
+            .try_alloc(delta, self.ceiling, self.label, self.kind)
+        {
+            Ok(pressure) => {
+                self.reserved = self.reserved.saturating_add(delta);
+                self.mgr.add_kind(self.kind, delta);
+                if let Some(acct) = &self.query_account {
+                    acct.add(delta);
+                }
+                Ok(pressure)
+            }
+            Err(err) => {
+                self.mgr.trace.record(
+                    self.label,
+                    self.kind,
+                    delta,
+                    self.mgr.used_bytes(),
+                    self.mgr.limit_bytes.min(self.ceiling),
+                    self.mgr.limit_bytes,
+                    AdmissionOutcome::OptionalRefused,
+                    RefusalCause::None,
+                );
+                Err(err)
+            }
+        }
+    }
+
+    /// Cover a refused request from the protected workspace of a drain running on this thread.
+    /// Staging reservations (those with an admission ceiling) never borrow.
+    fn borrow_drain_loan(&mut self, delta: usize) -> Option<MemoryPressure> {
+        if delta == 0 || self.ceiling != usize::MAX {
+            return None;
+        }
+        if self
+            .lender
+            .as_ref()
+            .is_some_and(|lender| self.debt > 0 && !lender.covers_manager(&self.mgr))
+        {
+            return None;
+        }
+        let pool = borrow_from_active_loans(&self.mgr, delta, self.label)?;
+        if let Some(existing) = &self.lender
+            && self.debt > 0
+            && !Arc::ptr_eq(existing, &pool)
+        {
+            // Debt to two pools cannot be tracked; return the loan untouched.
+            pool.give_back(delta);
+            return None;
+        }
+        self.mgr.rebook(
+            delta,
+            (pool.kind, pool.query_account.as_ref()),
+            (self.kind, self.query_account.as_ref()),
+        );
+        self.reserved = self.reserved.saturating_add(delta);
+        self.debt += delta;
+        self.lender = Some(pool);
+        self.mgr.trace.record(
+            self.label,
+            self.kind,
+            delta,
+            self.mgr.used_bytes(),
+            self.mgr.limit_bytes,
+            self.mgr.limit_bytes,
+            AdmissionOutcome::Loaned,
+            RefusalCause::None,
+        );
+        Some(if self.mgr.should_spill() {
+            MemoryPressure::ShouldSpill
+        } else {
+            MemoryPressure::Ok
+        })
     }
 
     /// Non-error soft admission check for spill-capable operators.
@@ -481,9 +658,29 @@ impl MemoryReservation {
 
     /// Release `delta` bytes (clamped to `self.reserved`).
     pub fn shrink(&mut self, delta: usize) {
-        let actual = delta.min(self.reserved);
+        let mut actual = delta.min(self.reserved);
         if actual == 0 {
             return;
+        }
+        if self.debt > 0 {
+            // Borrowed drain scratch goes back to its workspace before anything is freed.
+            let repay = actual.min(self.debt);
+            let lender = self.lender.as_ref().unwrap();
+            self.mgr.rebook(
+                repay,
+                (self.kind, self.query_account.as_ref()),
+                (lender.kind, lender.query_account.as_ref()),
+            );
+            self.reserved -= repay;
+            self.debt -= repay;
+            lender.give_back(repay);
+            if self.debt == 0 {
+                self.lender = None;
+            }
+            actual -= repay;
+            if actual == 0 {
+                return;
+            }
         }
         self.reserved -= actual;
         // Retire query and kind charges before another reservation can reuse this capacity.
@@ -512,8 +709,7 @@ impl MemoryReservation {
     pub(crate) fn split_off(&mut self, bytes: usize) -> Self {
         assert!(bytes <= self.reserved);
         let mut part = self.sibling(self.label);
-        self.reserved -= bytes;
-        part.reserved = bytes;
+        self.move_bytes_to_sibling(&mut part, bytes);
         part
     }
 
@@ -522,9 +718,26 @@ impl MemoryReservation {
     pub(crate) fn try_split_off(&mut self, bytes: usize, label: &'static str) -> Self {
         let actual = bytes.min(self.reserved);
         let mut part = self.sibling(label);
-        self.reserved -= actual;
-        part.reserved = actual;
+        self.move_bytes_to_sibling(&mut part, actual);
         part
+    }
+
+    /// Move `bytes` (at most `self.reserved`) to an empty sibling with the same kind and account.
+    /// Owned bytes move first; any remainder carries its workspace debt along.
+    fn move_bytes_to_sibling(&mut self, part: &mut MemoryReservation, bytes: usize) {
+        let owned = self.reserved - self.debt;
+        let moved_debt = bytes.saturating_sub(owned);
+        self.reserved -= bytes;
+        part.reserved = bytes;
+        if moved_debt > 0 {
+            self.debt -= moved_debt;
+            part.debt = moved_debt;
+            part.lender = if self.debt == 0 {
+                self.lender.take()
+            } else {
+                self.lender.clone()
+            };
+        }
     }
 
     /// Atomically move up to `bytes` from `self` into `dst` with zero global counter churn.
@@ -541,20 +754,34 @@ impl MemoryReservation {
             Arc::ptr_eq(&self.mgr, &dst.mgr),
             "cannot transfer a reservation to a different memory manager"
         );
+        let owned = self.reserved - self.debt;
+        let moved_debt = actual.saturating_sub(owned);
         self.reserved -= actual;
         dst.reserved = dst.reserved.saturating_add(actual);
-        if self.kind != dst.kind {
-            self.mgr.sub_kind(self.kind, actual);
-            dst.mgr.add_kind(dst.kind, actual);
-        }
-        match (&dst.query_account, &self.query_account) {
-            (Some(a), Some(b)) if Arc::ptr_eq(a, b) => {}
-            (dst_acct, src_acct) => {
-                if let Some(s) = src_acct {
-                    s.sub(actual);
+        self.mgr.rebook(
+            actual,
+            (self.kind, self.query_account.as_ref()),
+            (dst.kind, dst.query_account.as_ref()),
+        );
+        if moved_debt > 0 {
+            self.debt -= moved_debt;
+            let lender = if self.debt == 0 {
+                self.lender.take()
+            } else {
+                self.lender.clone()
+            };
+            match (&dst.lender, lender) {
+                (_, None) => {}
+                (Some(existing), Some(lender))
+                    if dst.debt > 0 && !Arc::ptr_eq(existing, &lender) =>
+                {
+                    // Debt to a second workspace is forgiven: the bytes stay charged to `dst`
+                    // and return to the manager when it drops; that workspace restores itself.
+                    lender.forgive(moved_debt);
                 }
-                if let Some(d) = dst_acct {
-                    d.add(actual);
+                (_, Some(lender)) => {
+                    dst.debt += moved_debt;
+                    dst.lender = Some(lender);
                 }
             }
         }
@@ -579,6 +806,140 @@ impl MemoryReservation {
 }
 
 impl Drop for MemoryReservation {
+    fn drop(&mut self) {
+        self.release_all();
+    }
+}
+
+/// Admitted bytes protected for one stage's drains (see [`crate::exec::spill::workspace`]).
+///
+/// The balance is charged to the manager like a reservation of `kind` and `query_account`.
+/// Bytes lent to a reservation keep their global charge and come back on repayment; only
+/// [`Self::release_all`], surplus above the target and `Drop` return bytes to the manager.
+#[derive(Debug)]
+pub(crate) struct LoanPool {
+    mgr: Arc<MemoryManager>,
+    query_account: Option<Arc<QueryMemoryAccount>>,
+    kind: ReservationKind,
+    label: &'static str,
+    balance: AtomicUsize,
+    target: AtomicUsize,
+}
+
+impl LoanPool {
+    pub(crate) fn new(template: &MemoryReservation, label: &'static str) -> Arc<Self> {
+        Arc::new(Self {
+            mgr: Arc::clone(&template.mgr),
+            query_account: template.query_account.clone(),
+            kind: template.kind,
+            label,
+            balance: AtomicUsize::new(0),
+            target: AtomicUsize::new(0),
+        })
+    }
+
+    #[inline]
+    pub(crate) fn manager(&self) -> &Arc<MemoryManager> {
+        &self.mgr
+    }
+
+    #[inline]
+    fn covers_manager(&self, mgr: &Arc<MemoryManager>) -> bool {
+        Arc::ptr_eq(&self.mgr, mgr)
+    }
+
+    #[inline]
+    pub(crate) fn balance(&self) -> usize {
+        self.balance.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn target(&self) -> usize {
+        self.target.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn raise_target(&self, required: usize) {
+        self.target.fetch_max(required, Ordering::AcqRel);
+    }
+
+    /// Take exactly `bytes` from the balance, or nothing.
+    pub(crate) fn try_take(&self, bytes: usize) -> bool {
+        let mut cur = self.balance.load(Ordering::Acquire);
+        loop {
+            if cur < bytes {
+                return false;
+            }
+            match self.balance.compare_exchange_weak(
+                cur,
+                cur - bytes,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    /// Return lent bytes (already rebooked to this pool's kind and account). Anything above the
+    /// target is surplus and goes back to the manager.
+    pub(crate) fn give_back(&self, bytes: usize) {
+        let after = self.balance.fetch_add(bytes, Ordering::AcqRel) + bytes;
+        let target = self.target();
+        if after > target {
+            self.release(after - target);
+        }
+    }
+
+    /// Drop the record of `bytes` lent: their charge now belongs to the borrower outright.
+    pub(crate) fn forgive(&self, _bytes: usize) {}
+
+    /// Admit `bytes` from the manager into the balance (no ceiling).
+    pub(crate) fn fund(&self, bytes: usize) -> Result<()> {
+        self.mgr
+            .try_alloc(bytes, usize::MAX, self.label, self.kind)?;
+        self.mgr.add_kind(self.kind, bytes);
+        if let Some(acct) = &self.query_account {
+            acct.add(bytes);
+        }
+        self.balance.fetch_add(bytes, Ordering::AcqRel);
+        Ok(())
+    }
+
+    /// Free up to `bytes` of the balance back to the manager.
+    fn release(&self, bytes: usize) {
+        let mut cur = self.balance.load(Ordering::Acquire);
+        let taken = loop {
+            let take = bytes.min(cur);
+            match self.balance.compare_exchange_weak(
+                cur,
+                cur - take,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break take,
+                Err(actual) => cur = actual,
+            }
+        };
+        if taken == 0 {
+            return;
+        }
+        if let Some(acct) = &self.query_account {
+            acct.sub(taken);
+        }
+        self.mgr.sub_kind(self.kind, taken);
+        self.mgr.free(taken);
+    }
+
+    /// Release the whole balance and the target. Outstanding loans return to the manager when
+    /// their borrowers drop.
+    pub(crate) fn release_all(&self) {
+        self.target.store(0, Ordering::Release);
+        self.release(usize::MAX);
+    }
+}
+
+impl Drop for LoanPool {
     fn drop(&mut self) {
         self.release_all();
     }
@@ -1176,12 +1537,19 @@ mod tests {
         assert_eq!(mgr.used_bytes(), CEILING);
         assert_eq!(mgr.peak_bytes(), CEILING);
 
-        // A refusal reports the ceiling and changes nothing; split-off parts keep the ceiling.
+        // A refusal reports the hard limit (never the soft ceiling), is traced as a ceiling
+        // refusal, and changes nothing; split-off parts keep the ceiling.
         let mut late = held[0].sibling("late");
         assert!(matches!(
             late.try_grow(1),
-            Err(Error::MemoryLimitExceeded { limit: CEILING, .. })
+            Err(Error::MemoryLimitExceeded {
+                limit: 1_048_576,
+                ..
+            })
         ));
+        let refusal = *mgr.admission_trace().last().unwrap();
+        assert_eq!(refusal.cause, RefusalCause::Ceiling);
+        assert_eq!((refusal.ceiling, refusal.hard_limit), (CEILING, 1_048_576));
         assert_eq!(late.reserved(), 0);
         assert_eq!(mgr.used_bytes(), CEILING);
 

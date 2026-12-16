@@ -1,0 +1,17 @@
+# A1.2 release benchmark harness. Builds against any fdb tree:
+#   FDB_TREE=/path/to/tree cargo run --release --manifest-path .../a1_2_bench/Cargo.toml -- <label>
+# The `fdb` dependency path is patched per tree by the run script (see run.sh).
+[package]
+name = "fdb-a1-2-bench"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+fdb = { path = "../../.." }
+
+[profile.release]
+debug = false
+
+# Standalone: never part of the repository's own workspace.
+[workspace]

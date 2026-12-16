@@ -37,6 +37,7 @@ use crate::exec::spill::run_file::{
     BloomKeyExtractor, DecodedRunBlock, RunFdPool, RunFileReader, RunFileWriter, RunWriteOptions,
     SortKeyDir, batch_reservation_overhead, retain_shared_batch_reservation,
 };
+use crate::exec::spill::workspace::SpillWorkspace;
 use crate::index::key::{
     encode_sort_key_columns_flat, encoded_sort_key_column_total_bytes, prefix_successor,
 };
@@ -1010,7 +1011,7 @@ impl SpineSnapshot {
                     }
                 }
                 SpineRun::OnDisk(reader) => {
-                    let Some(mut b_idx) = reader.seek_block(full_key) else {
+                    let Some(mut b_idx) = reader.seek_block(full_key)? else {
                         continue;
                     };
                     let block_count = reader.block_count();
@@ -1611,7 +1612,7 @@ impl SpineWeightProbe {
                         {
                             Some(c_idx)
                         } else {
-                            reader.seek_block(full_key)
+                            reader.seek_block(full_key)?
                         }
                     };
                     let Some(mut b_idx) = start_block else {
@@ -3416,34 +3417,65 @@ impl ColumnarSpine {
             })
             .max()
             .unwrap_or(0);
-        loop {
-            // Refill any exhausted run block BEFORE pre-reserving writer headroom so the
-            // positional read never overlaps with `write_headroom` or the prior output batch.
-            cursor.load_pending_run(cancelled)?;
-            let avail = self.memory.available_bytes();
-            // Leave room for at least one disk-block reload inside `cursor.next_batch` before
-            // pre-reserving writer headroom so `write_headroom` never starves `merge_disk_block`.
-            let after_read = avail.saturating_sub(max_read_block);
-            let batch_cap = (after_read / 4).min(max_block).max(1);
-            let mut write_headroom =
-                self.memory
-                    .reserve_with_kind("spine_write_headroom", ReservationKind::Spine, None);
-            let want = batch_cap.saturating_mul(2).min(after_read / 3);
-            let _ = write_headroom.try_grow(want);
-            cursor.set_output_limit(batch_cap.saturating_mul(2).min(after_read / 3).max(1));
-            let Some((batch, keys)) = cursor.next_batch(cancelled)? else {
-                break;
-            };
-            writer.with_workspace(&mut write_headroom, |w| {
-                w.append_bounded_opt(&batch, Some(&keys), None)
-            })?;
+        // Protect the next disk-block refill for the whole pass: output batches and writer
+        // scratch may take every free byte, but the refill borrows from this workspace and
+        // returns it when the block is consumed. A pass whose refill cannot be funded up front
+        // must not start.
+        let mut refill_workspace = SpillWorkspace::new(
+            &self
+                .memory
+                .reserve_with_kind("spine_merge_refill", ReservationKind::Spine, None),
+            "spine_merge_refill",
+        );
+        if !refill_workspace.ensure(max_read_block)? {
+            return Err(Error::MemoryLimitExceeded {
+                requested: self.memory.used_bytes().saturating_add(max_read_block),
+                limit: self.memory.limit_bytes(),
+            });
         }
+        let _scope = crate::exec::spill::workspace::admission_scope("spine", "merge");
+        loop {
+            let step = refill_workspace.drain_for(MERGE_REFILL_LABELS, || {
+                // Refill any exhausted run block BEFORE sizing writer headroom so the
+                // positional read never overlaps with `write_headroom` or the prior output.
+                cursor.load_pending_run(cancelled)?;
+                let avail = self.memory.available_bytes();
+                let batch_cap = (avail / 4).min(max_block).max(1);
+                let mut write_headroom = self.memory.reserve_with_kind(
+                    "spine_write_headroom",
+                    ReservationKind::Spine,
+                    None,
+                );
+                // Optional: a larger output batch and its encoding scratch. The writer and
+                // the cursor fall back to smaller units when it is refused.
+                let _ =
+                    write_headroom.try_grow_optional(batch_cap.saturating_mul(2).min(avail / 3));
+                cursor.set_output_limit(batch_cap.saturating_mul(2).min(avail / 3).max(1));
+                let Some((batch, keys)) = cursor.next_batch(cancelled)? else {
+                    return Ok(false);
+                };
+                writer.with_workspace(&mut write_headroom, |w| {
+                    w.append_bounded_opt(&batch, Some(&keys), None)
+                })?;
+                Ok::<_, Error>(true)
+            })?;
+            if !step {
+                break;
+            }
+        }
+        drop(refill_workspace);
         drop(cursor);
         drop(runs);
         let reader = writer.finish_with_sync(None, sync_data)?;
         Ok((reader.row_count() > 0).then_some(reader))
     }
 }
+
+/// Reservations a spine merge pass may fund from its protected workspace: the next disk-block
+/// refill and the mandatory part of an output batch (its wrappers, first row and final
+/// assembly). Optional output growth never borrows (see `MergeCursor`), so the refill stays
+/// covered whenever it is not itself held.
+const MERGE_REFILL_LABELS: &[&str] = &["merge_disk_block", "merge_spine_output"];
 
 fn binary_search_keys(keys: &EncodedKeys, target: &[u8]) -> usize {
     let mut lo = 0usize;

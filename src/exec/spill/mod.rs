@@ -19,7 +19,9 @@ pub mod manager;
 pub mod memory;
 pub mod merge;
 pub mod run_file;
+pub(crate) mod run_index;
 pub mod spine;
+pub mod workspace;
 
 pub use hash_part::{PartitionHasher, RadixPartitionWriter};
 pub use manager::{SpillFile, SpillManager, sweep_orphan_spill_files};
@@ -41,6 +43,7 @@ pub use spine::{
     SpineRunList, SpineRuns, SpineScanIter, SpineSnapshot, SpineStats,
 };
 pub(crate) use spine::{SpinePrefixCursor, SpineWeightProbe};
+pub use workspace::{ADMISSION_TRACE_CAPACITY, AdmissionEvent, AdmissionOutcome, RefusalCause};
 
 /// Shared bounded-execution context threaded across spillable storage, pipeline operators,
 /// and DBSP operators.

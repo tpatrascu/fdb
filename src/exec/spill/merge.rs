@@ -534,7 +534,7 @@ impl RunCursor {
                     self.exhaust_disk();
                     return Ok(());
                 }
-                if let Some(block_idx) = reader.seek_block(target_key) {
+                if let Some(block_idx) = reader.seek_block(target_key)? {
                     // Reuse the already-decoded block when consecutive sorted seeks land on it.
                     if *loaded_block_idx == Some(block_idx)
                         && let Some(keys) = &self.current_keys
@@ -945,7 +945,7 @@ impl MergeCursor {
                         || bloom_prefix.is_some_and(|pfx| !reader.may_contain_prefix(pfx));
                     !excluded
                         && loaded_block_idx.is_some()
-                        && *loaded_block_idx == reader.seek_block(target_key)
+                        && *loaded_block_idx == reader.seek_block(target_key)?
                 }
             };
             if !keep {
@@ -1168,7 +1168,13 @@ impl MergeCursor {
             {
                 break;
             }
-            if let Err(error) = output_memory.try_grow(row_bytes) {
+            // Only the first row is mandatory; later rows never borrow protected bytes.
+            let grown = if picks.is_empty() {
+                output_memory.try_grow(row_bytes)
+            } else {
+                output_memory.try_grow_optional(row_bytes)
+            };
+            if let Err(error) = grown {
                 if picks.is_empty() {
                     return Err(error);
                 }
@@ -1486,7 +1492,12 @@ impl MergeCursor {
                         self.spine_pending = Some(pending);
                         break;
                     }
-                    if let Err(err) = output_memory.try_grow(gather_copy_bytes) {
+                    let grown = if have_rows {
+                        output_memory.try_grow_optional(gather_copy_bytes)
+                    } else {
+                        output_memory.try_grow(gather_copy_bytes)
+                    };
+                    if let Err(err) = grown {
                         if matches!(err, Error::MemoryLimitExceeded { .. }) && have_rows {
                             self.spine_pending = Some(pending);
                             break;
@@ -1519,7 +1530,12 @@ impl MergeCursor {
                         {
                             break;
                         }
-                        if let Err(err) = output_memory.try_grow(gather_copy_bytes) {
+                        let grown = if weights.is_empty() {
+                            output_memory.try_grow(gather_copy_bytes)
+                        } else {
+                            output_memory.try_grow_optional(gather_copy_bytes)
+                        };
+                        if let Err(err) = grown {
                             if matches!(err, Error::MemoryLimitExceeded { .. })
                                 && !weights.is_empty()
                             {
@@ -1604,7 +1620,12 @@ impl MergeCursor {
             {
                 break;
             }
-            if let Err(err) = output_memory.try_grow(emit_row_bytes) {
+            let grown = if have_rows {
+                output_memory.try_grow_optional(emit_row_bytes)
+            } else {
+                output_memory.try_grow(emit_row_bytes)
+            };
+            if let Err(err) = grown {
                 if matches!(err, Error::MemoryLimitExceeded { .. }) && have_rows {
                     break;
                 }
@@ -1719,7 +1740,8 @@ impl MergeCursor {
                         {
                             break;
                         }
-                        if let Err(err) = output_memory.try_grow(emit_row_bytes) {
+                        // Optional: this branch only runs once rows are collected.
+                        if let Err(err) = output_memory.try_grow_optional(emit_row_bytes) {
                             if matches!(err, Error::MemoryLimitExceeded { .. }) {
                                 break;
                             }
@@ -1936,7 +1958,12 @@ impl MergeCursor {
                         batches.push(row.batch);
                         weights.push(piece);
                     } else {
-                        if let Err(err) = output_memory.try_grow(row.bytes) {
+                        let grown = if batches.is_empty() {
+                            output_memory.try_grow(row.bytes)
+                        } else {
+                            output_memory.try_grow_optional(row.bytes)
+                        };
+                        if let Err(err) = grown {
                             row.weight += i128::from(piece);
                             if matches!(err, Error::MemoryLimitExceeded { .. })
                                 && !batches.is_empty()
@@ -3642,7 +3669,7 @@ mod tests {
                 .open(disk_run.path())
                 .unwrap();
             for b_idx in [0usize, 2usize] {
-                let entry = &disk_run.index_entries()[b_idx];
+                let entry = disk_run.block_index_entry(b_idx).unwrap().unwrap();
                 f.seek(SeekFrom::Start(entry.file_offset + 12)).unwrap();
                 f.write_all(&[0xFF, 0xFF, 0xFF, 0xFF]).unwrap();
             }
@@ -3839,5 +3866,99 @@ mod tests {
         assert_eq!(mem.used_bytes(), baseline_used);
         drop(cursor);
         assert_eq!(mem.used_bytes(), 0);
+    }
+
+    /// A1.2.3 minimum two-way merge: with every free byte claimed by a competitor after the
+    /// pass starts, a protected workspace sized for one block refill still carries the merge
+    /// through every block boundary of both runs, emitting each row exactly once in order. The
+    /// same merge without the workspace (negative control) is refused at its first refill.
+    #[test]
+    fn two_way_disk_merge_progresses_from_its_protected_refill_workspace() {
+        use crate::exec::spill::workspace::{AdmissionOutcome, SpillWorkspace};
+        let schema: SchemaRef = Arc::new(Schema::new(vec![
+            Field::new("id", ArrowDataType::Int64, false),
+            Field::new("val", ArrowDataType::Utf8View, false),
+        ]));
+        for protected in [true, false] {
+            let spill = Arc::new(SpillManager::ephemeral());
+            let stats = AtomicExecutionStats::default();
+            let memory = Arc::new(MemoryManager::new(4 * 1024 * 1024, 0.75));
+            let pad = "m".repeat(200);
+            let mut readers = Vec::new();
+            for parity in 0..2i64 {
+                let opts = RunWriteOptions::sorted(
+                    vec![SortKeyDir {
+                        asc: true,
+                        nulls_first: false,
+                    }],
+                    false,
+                );
+                let mut w =
+                    RunFileWriter::create_spill(&spill, 1, Arc::clone(&schema), opts, &stats)
+                        .unwrap();
+                for block in 0..5i64 {
+                    let ids: Vec<i64> = (0..8).map(|i| (block * 8 + i) * 2 + parity).collect();
+                    let vals: Vec<&str> = ids.iter().map(|_| pad.as_str()).collect();
+                    let (eb, keys) = make_sorted_batch(&schema, &ids, &vals, None);
+                    w.append_block(&eb, Some(&keys), Some(&stats)).unwrap();
+                }
+                readers.push(w.finish(Some(&stats)).unwrap());
+            }
+            let max_block = readers
+                .iter()
+                .map(|r| r.max_retained_block_read_bytes())
+                .max()
+                .unwrap();
+            let template = memory.reserve("test_merge", None);
+            let mut workspace = SpillWorkspace::new(&template, "test_refill");
+            if protected {
+                // One refill plus the mandatory first output row and its wrappers.
+                assert!(workspace.ensure(max_block * 2 + 4096).unwrap());
+            }
+            let mut cursor = MergeCursor::new(
+                Arc::clone(&schema),
+                readers
+                    .iter()
+                    .map(|r| MergeRunSource::OnDisk(Arc::clone(r)))
+                    .collect(),
+                MergeMode::RawSort,
+                4,
+                template.sibling("test_cursor"),
+            )
+            .unwrap();
+            let mut competing = memory.reserve("test_competing", None);
+            competing.try_grow(memory.available_bytes()).unwrap();
+            let cancelled = AtomicBool::new(false);
+            let mut ids = Vec::new();
+            let labels: &[&str] = &["merge_disk_block", "merge_output"];
+            let result = workspace.drain_for(labels, || {
+                while let Some(batch) = cursor.next_payload_batch(&cancelled)? {
+                    let col = batch
+                        .batch
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .unwrap();
+                    ids.extend(col.values().iter().copied());
+                }
+                Ok::<_, Error>(())
+            });
+            if protected {
+                if let Err(err) = result {
+                    let trace = memory.admission_trace();
+                    panic!("{err:?} {:#?}", &trace[trace.len().saturating_sub(4)..]);
+                }
+                assert_eq!(ids, (0..80).collect::<Vec<_>>());
+                assert!(memory.peak_bytes() <= memory.limit_bytes());
+                assert!(memory.admission_outcome_count(AdmissionOutcome::Loaned) >= 10);
+            } else {
+                assert!(
+                    matches!(result, Err(Error::MemoryLimitExceeded { .. })),
+                    "{result:?}"
+                );
+            }
+            drop((cursor, competing, workspace, template));
+            assert_eq!(memory.used_bytes(), 0);
+        }
     }
 }

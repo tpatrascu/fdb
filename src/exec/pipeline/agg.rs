@@ -32,10 +32,12 @@ use crate::exec::batch::{
 use crate::exec::pipeline::join::{checked_row_count_u32, concat_record_batches};
 use crate::exec::pipeline::spool::SpoolBuffer;
 use crate::exec::pipeline::{ExecContext, PipelineSink};
+use crate::exec::spill::memory::ReservationKind;
 use crate::exec::spill::run_file::{
-    BlockIndexEntry, DecodedRunBlock, RunFileReader, spill_gather_row_bytes, spill_schema_bytes,
-    spill_write_row_headroom,
+    BlockIndexEntry, DecodedRunBlock, RunFileReader, spill_gather_max_row_bytes,
+    spill_gather_row_bytes, spill_schema_bytes, spill_write_row_headroom,
 };
+use crate::exec::spill::workspace::{AdmissionOutcome, RefusalCause, SpillWorkspace};
 use crate::exec::spill::{
     MemoryPressure, MemoryReservation, PartitionHasher, RadixPartitionWriter,
     choose_partition_count, exec_batch_memory_bytes, record_batch_memory_bytes,
@@ -1047,6 +1049,14 @@ fn build_seen_nulls(seen: &[bool]) -> Option<NullBuffer> {
 
 const MAX_AGG_SPILL_DEPTH: u32 = 4;
 const AGG_SPILL_CANCEL_ROWS: usize = 1024;
+/// Base DISTINCT progress credit funded at `init_local` (hash buckets, accumulator slots, key
+/// framing and the radix writer's first entry): `limit / 64`, clamped to 2–16 KiB. A batch
+/// whose widest row needs more (`4 x row + 1 KiB`) tops it up first. Measured single-row
+/// admissions in the A1.2.4 stress failures were 0.8–1.7 KiB.
+fn distinct_progress_base_bytes(ctx: &ExecContext<'_>) -> usize {
+    (ctx.memory_manager().limit_bytes() / 64).clamp(2 * 1024, 16 * 1024)
+}
+
 const AGG_REPLAY_ROWS: usize = 64;
 
 fn check_aggregate_spill_cancellation(ctx: &ExecContext<'_>) -> Result<()> {
@@ -1203,6 +1213,14 @@ fn replay_aggregate_partition(
     ctx: &ExecContext<'_>,
     mut apply: impl FnMut(&ExecBatch) -> Result<(usize, usize)>,
 ) -> Result<AggregateReplay> {
+    let _scope = crate::exec::spill::workspace::admission_scope("hash_agg", "replay");
+    let _partition = crate::exec::spill::workspace::partition_scope(
+        reader.row_count(),
+        match depth {
+            AggregateSpillDepth::Radix(depth) => depth,
+            AggregateSpillDepth::SingleKey => u32::MAX,
+        },
+    );
     let target = ctx.memory_manager().spill_trigger_bytes() / 2;
     for (block, decoded) in aggregate_spill_blocks(reader, 0, ctx).enumerate() {
         let result = decoded.and_then(|decoded| apply(&decoded.batch));
@@ -2497,6 +2515,11 @@ fn aggregate_distinct_schema() -> SchemaRef {
 pub struct HashAggLocal {
     table: HashAggTable,
     reservation: MemoryReservation,
+    /// This worker's protected progress credit for DISTINCT aggregation (A1.2.4): enough for a
+    /// single-row update and its drain. It is funded before the worker retains state and spent
+    /// only when a single row is refused after the local state has been drained, so another
+    /// worker holding the memory cannot starve this one. `None` until the first batch.
+    progress: Option<SpillWorkspace>,
 }
 
 /// Vectorized `HashAggregate` pipeline breaker with radix-partitioned partial-aggregate spill,
@@ -2797,14 +2820,102 @@ impl HashAggregateSink {
         self.spill_distinct_local(table, memory, ctx)
     }
 
+    /// Fund this worker's DISTINCT progress credit for `batch` before retaining anything from
+    /// it: a single-row update (group key, accumulators, the encoded DISTINCT key and bucket
+    /// growth) plus the radix write that drains it. When the local table holds the memory, it
+    /// is drained first. Refusal after that is terminal and nothing from `batch` is retained.
+    fn fund_distinct_progress(
+        &self,
+        batch: &ExecBatch,
+        local: &mut HashAggLocal,
+        ctx: &ExecContext<'_>,
+    ) -> Result<()> {
+        let max_row = spill_gather_max_row_bytes(&batch.batch);
+        let required = max_row
+            .saturating_mul(4)
+            .saturating_add(1024)
+            .max(distinct_progress_base_bytes(ctx));
+        let progress = local.progress.get_or_insert_with(|| {
+            SpillWorkspace::new(&local.reservation, "hash_agg_distinct_progress")
+        });
+        let target = required.max(progress.required_bytes());
+        if progress.protected_bytes() >= target || progress.ensure(target)? {
+            return Ok(());
+        }
+        if local.table.num_groups != 0 {
+            self.drain_distinct_local(local, ctx)?;
+            if local.progress.as_mut().unwrap().ensure(target)? {
+                return Ok(());
+            }
+        }
+        let mgr = ctx.memory_manager();
+        mgr.trace().record(
+            "hash_agg_distinct_progress",
+            ReservationKind::Olap,
+            target,
+            mgr.used_bytes(),
+            mgr.limit_bytes(),
+            mgr.limit_bytes(),
+            AdmissionOutcome::Terminal,
+            RefusalCause::HardLimit,
+        );
+        Err(Error::MemoryLimitExceeded {
+            requested: mgr.used_bytes().saturating_add(target),
+            limit: mgr.limit_bytes(),
+        })
+    }
+
+    /// Run `step` with this worker's progress credit lent to its refused admissions, then
+    /// restore the credit from free memory where possible (a debt still held is repaid when the
+    /// local state drains).
+    fn with_distinct_progress<T>(
+        local: &mut HashAggLocal,
+        ctx: &ExecContext<'_>,
+        step: impl FnOnce(&mut HashAggLocal) -> Result<T>,
+    ) -> Result<T> {
+        let Some(mut progress) = local.progress.take() else {
+            return step(local);
+        };
+        let loaned = ctx
+            .memory_manager()
+            .admission_outcome_count(AdmissionOutcome::Loaned);
+        let result = progress.drain(|| step(local));
+        if result.is_ok()
+            && ctx
+                .memory_manager()
+                .admission_outcome_count(AdmissionOutcome::Loaned)
+                > loaned
+        {
+            let mgr = ctx.memory_manager();
+            mgr.trace().record(
+                "hash_agg_distinct_progress",
+                ReservationKind::Olap,
+                0,
+                mgr.used_bytes(),
+                mgr.limit_bytes(),
+                mgr.limit_bytes(),
+                AdmissionOutcome::FallbackSucceeded,
+                RefusalCause::HardLimit,
+            );
+        }
+        let _ = progress.restore();
+        local.progress = Some(progress);
+        result
+    }
+
     fn consume_distinct_batch(
         &self,
         batch: &ExecBatch,
         local: &mut HashAggLocal,
         ctx: &ExecContext<'_>,
     ) -> Result<()> {
+        let _scope = crate::exec::spill::workspace::admission_scope("hash_agg", "distinct_consume");
+        self.fund_distinct_progress(batch, local, ctx)?;
         let mut start = 0;
         let mut chunk = AGG_REPLAY_ROWS;
+        // Set once a single row has been refused with nothing left to drain locally: the next
+        // attempt of that row runs on the protected progress credit.
+        let mut protected_retry = false;
         while start < batch.num_rows() {
             check_aggregate_spill_cancellation(ctx)?;
             let rows = chunk.min(batch.num_rows() - start);
@@ -2838,13 +2949,21 @@ impl HashAggregateSink {
                     Ok(Some(arg))
                 })
                 .collect::<Result<Vec<_>>>()?;
-            if let Err(error) = local.table.update_distinct_query(
-                &groups,
-                &mut args,
-                &self.aggs,
-                &mut local.reservation,
-                ctx,
-            ) {
+            let mut update = |local: &mut HashAggLocal| {
+                local.table.update_distinct_query(
+                    &groups,
+                    &mut args,
+                    &self.aggs,
+                    &mut local.reservation,
+                    ctx,
+                )
+            };
+            let updated = if protected_retry {
+                Self::with_distinct_progress(local, ctx, update)
+            } else {
+                update(local)
+            };
+            if let Err(error) = updated {
                 if !matches!(error, Error::MemoryLimitExceeded { .. }) {
                     return Err(error);
                 }
@@ -2852,11 +2971,14 @@ impl HashAggregateSink {
                     self.drain_distinct_local(local, ctx)?;
                 } else if rows > 1 {
                     chunk = rows.div_ceil(2);
+                } else if !protected_retry {
+                    protected_retry = true;
                 } else {
                     return Err(error);
                 }
                 continue;
             }
+            protected_retry = false;
             for (index, arg) in args.iter().enumerate() {
                 let Some(arg) = arg else {
                     continue;
@@ -2876,8 +2998,12 @@ impl HashAggregateSink {
                     match insert(local) {
                         Ok(true) => {}
                         Ok(false) | Err(Error::MemoryLimitExceeded { .. }) => {
-                            self.drain_distinct_local(local, ctx)?;
-                            let inserted = insert(local)?;
+                            // Drain, then insert the singleton on the protected credit: the
+                            // first key of an empty set must not depend on free memory.
+                            let inserted = Self::with_distinct_progress(local, ctx, |local| {
+                                self.drain_distinct_local(local, ctx)?;
+                                insert(local)
+                            })?;
                             debug_assert!(inserted, "an empty DISTINCT set accepts the first key");
                         }
                         Err(error) => return Err(error),
@@ -3240,9 +3366,26 @@ impl PipelineSink for HashAggregateSink {
 
     fn init_local(&self, ctx: &ExecContext<'_>) -> Result<Self::LocalState> {
         self.validate_config()?;
+        let reservation = ctx.reserve_memory("hash_agg_local");
+        // Fund the DISTINCT progress credit before any worker retains state, so a worker
+        // that starts late cannot find every byte already held by its siblings.
+        let progress = if self.has_distinct_keys() {
+            let mut progress = SpillWorkspace::new(&reservation, "hash_agg_distinct_progress");
+            let base = distinct_progress_base_bytes(ctx);
+            if !progress.ensure(base)? {
+                return Err(Error::MemoryLimitExceeded {
+                    requested: ctx.memory_manager().used_bytes().saturating_add(base),
+                    limit: ctx.memory_manager().limit_bytes(),
+                });
+            }
+            Some(progress)
+        } else {
+            None
+        };
         Ok(HashAggLocal {
             table: HashAggTable::new(&self.group_types, &self.aggs),
-            reservation: ctx.reserve_memory("hash_agg_local"),
+            reservation,
+            progress,
         })
     }
 
@@ -3260,6 +3403,7 @@ impl PipelineSink for HashAggregateSink {
                 "HashAggregateSink does not support weighted Z-set batches".into(),
             ));
         }
+        let _scope = crate::exec::spill::workspace::admission_scope("hash_agg", "consume");
         let n = batch.num_rows();
         if n == 0 {
             return Ok(true);
@@ -4316,6 +4460,107 @@ mod tests {
     use crate::exec::batch::{arrow_schema_from_types, rows_to_record_batch};
     use crate::types::OrdValue;
 
+    /// A1.2.4: a worker whose sibling holds every free byte before its first batch still makes
+    /// progress on its funded DISTINCT credit, one protected singleton at a time, and the result
+    /// is exact. Withholding the credit (negative control) reproduces the stress failure: a
+    /// single-row update refused with nothing left to drain locally.
+    #[test]
+    fn distinct_worker_progresses_on_its_credit_when_a_sibling_holds_all_memory() {
+        for protected in [true, false] {
+            let cfg = ExecutionConfig {
+                memory_limit_bytes: 256 * 1024,
+                ..ExecutionConfig::default()
+            };
+            let stats = AtomicExecutionStats::default();
+            let cancelled = AtomicBool::new(false);
+            let ctx = ExecContext::for_test(&[], &cfg, &stats, &cancelled);
+            let output = Arc::new(SpoolBuffer::new());
+            let input_schema = arrow_schema_from_types(&[
+                ("g", DataType::Int64, false),
+                ("v", DataType::Int64, false),
+            ]);
+            let column = |index: usize, name: &str| {
+                VecExpr::from_bound(&BoundExpr::ColumnRef {
+                    index,
+                    name: name.into(),
+                    data_type: DataType::Int64,
+                })
+            };
+            let mut sink = HashAggregateSink::new(
+                vec![column(0, "g")],
+                vec![DataType::Int64],
+                vec![VecAggSpec {
+                    kind: AggKind::Count,
+                    arg: Some(column(1, "v")),
+                    distinct: true,
+                    output_type: DataType::Int64,
+                }],
+                arrow_schema_from_types(&[
+                    ("g", DataType::Int64, false),
+                    ("n", DataType::Int64, false),
+                ]),
+                Arc::clone(&output),
+            );
+            sink.hasher = PartitionHasher::from_seed(41);
+            let mut local = sink.init_local(&ctx).unwrap();
+            if !protected {
+                local.progress = None;
+            }
+            let mem = Arc::clone(ctx.memory_manager());
+            let mut sibling = ctx.reserve_memory("test_sibling_worker");
+            sibling.try_grow(mem.available_bytes()).unwrap();
+            let rows = 96i64;
+            let batch = RecordBatch::try_new(
+                Arc::clone(&input_schema),
+                vec![
+                    Arc::new(Int64Array::from_iter_values((0..rows).map(|i| i % 4))),
+                    Arc::new(Int64Array::from_iter_values((0..rows).map(|i| i % 24))),
+                ],
+            )
+            .unwrap();
+            let result = sink.consume(ExecBatch::new(batch), &mut local, &ctx);
+            if !protected {
+                assert!(
+                    matches!(result, Err(Error::MemoryLimitExceeded { .. })),
+                    "{result:?}"
+                );
+                drop((local, sibling, sink, output));
+                assert_eq!(mem.used_bytes(), 0);
+                continue;
+            }
+            if let Err(err) = result {
+                let trace = mem.admission_trace();
+                panic!("{err:?} {:#?}", &trace[trace.len().saturating_sub(6)..]);
+            }
+            assert!(sink.spilled.load(AtomicOrdering::Acquire));
+            assert!(mem.admission_outcome_count(AdmissionOutcome::FallbackSucceeded) > 0);
+            assert!(mem.peak_bytes() <= mem.limit_bytes());
+            drop(sibling);
+            sink.combine(local, &ctx).unwrap();
+            sink.finalize(&ctx).unwrap();
+            let source = SpoolSource::new(output);
+            let mut input = source.init_local(&ctx).unwrap();
+            let mut out = Vec::new();
+            while let Some(batch) = source.next_batch(&mut input, &ctx).unwrap() {
+                batch.append_rows(&mut out).unwrap();
+            }
+            out.sort_by_key(|row| match row[0] {
+                Value::Int64(g) => g,
+                _ => unreachable!(),
+            });
+            // Group g holds v in {g, g + 4, ..., g + 20}: six distinct values each.
+            assert_eq!(
+                out,
+                (0..4)
+                    .map(|g| vec![Value::Int64(g), Value::Int64(6)])
+                    .collect::<Vec<_>>()
+            );
+            drop((input, source, sink));
+            assert_eq!(mem.used_bytes(), 0);
+            assert_eq!(ctx.spill_manager().active_file_count(), 0);
+        }
+    }
+
     #[test]
     fn distinct_aggregates_spill_when_worker_merge_cannot_admit_growth() {
         let cfg = ExecutionConfig {
@@ -4606,6 +4851,7 @@ mod tests {
         let HashAggLocal {
             mut table,
             mut reservation,
+            ..
         } = local;
         assert_eq!(table.num_groups, groups as usize);
         // Start from the state the spill converts: no key map, exact live charge.
@@ -7264,6 +7510,7 @@ mod tests {
             let empty_local = HashAggLocal {
                 table: HashAggTable::new(&[], &[]),
                 reservation: ctx.reserve_memory("test"),
+                progress: None,
             };
             assert!(matches!(
                 sink.combine(empty_local, &ctx),

@@ -280,6 +280,23 @@ impl SpillManager {
         Ok((handle, file))
     }
 
+    /// Create a temporary run-index file `<dir>/x_<seq>.idx` opened read+write. A writer pages
+    /// wide block-index entries into it before sealing; it unlinks when the handle drops and is
+    /// swept as an orphan after a crash.
+    pub(crate) fn create_index_file(&self) -> Result<(Arc<SpillFile>, File)> {
+        self.directory.acquire(true)?;
+        let seq = self.next_file_seq.fetch_add(1, Ordering::Relaxed);
+        let path = self.dir().join(format!("x_{seq}.idx"));
+        let file = private_file_options().create_new(true).open(&path)?;
+        self.directory.active_files.fetch_add(1, Ordering::Relaxed);
+        self.total_files_created.fetch_add(1, Ordering::Relaxed);
+        let handle = Arc::new(SpillFile {
+            path,
+            directory: Arc::clone(&self.directory),
+        });
+        Ok((handle, file))
+    }
+
     /// Record `bytes` written to spill storage in both manager and query telemetry.
     #[inline]
     pub fn record_bytes_spilled(&self, bytes: u64, stats: &AtomicExecutionStats) {
@@ -407,8 +424,8 @@ fn verify_file_identity(path: &Path, expected: &Metadata, file: &File) -> io::Re
     Ok(())
 }
 
-/// Remove orphaned regular `q_<query_id>_<seq>.run` and `s_<spine_id>_<run_id>.spine` files
-/// from `dir`.
+/// Remove orphaned regular `q_<query_id>_<seq>.run`, `s_<spine_id>_<run_id>.spine` and
+/// temporary run-index `x_<seq>.idx` files from `dir`.
 ///
 /// An existing directory is locked during cleanup. If a spill manager or file handle
 /// owns the lock, returns an I/O error with kind `WouldBlock`.
@@ -449,7 +466,11 @@ fn is_spill_file_name(name: &str) -> bool {
         .and_then(|name| name.strip_suffix(".spine"))
         .and_then(|name| name.split_once('_'))
         .is_some_and(|(spine, run)| [spine, run].into_iter().all(is_spill_number));
-    query_run || spine_run
+    let index_spool = name
+        .strip_prefix("x_")
+        .and_then(|name| name.strip_suffix(".idx"))
+        .is_some_and(is_spill_number);
+    query_run || spine_run || index_spool
 }
 
 fn is_spill_number(number: &str) -> bool {
@@ -506,10 +527,12 @@ mod tests {
         std::fs::create_dir_all(&tmp).unwrap();
         let orphan = tmp.join("q_999_1.run");
         let orphan_spine = tmp.join("s_7_3.spine");
+        let orphan_index = tmp.join("x_12.idx");
         let keep = tmp.join("keep.txt");
         let keep_dir = tmp.join("v_1");
         std::fs::write(&orphan, b"stale").unwrap();
         std::fs::write(&orphan_spine, b"stale spine").unwrap();
+        std::fs::write(&orphan_index, b"stale index").unwrap();
         std::fs::write(&keep, b"important").unwrap();
         std::fs::create_dir_all(&keep_dir).unwrap();
         let checkpoint_spine = keep_dir.join("run_1.spine");
@@ -520,6 +543,10 @@ mod tests {
         assert!(
             !orphan_spine.exists(),
             "orphan s_*.spine should be swept on open"
+        );
+        assert!(
+            !orphan_index.exists(),
+            "orphan x_*.idx should be swept on open"
         );
         assert!(keep.exists(), "unrelated file must not be touched");
         assert!(

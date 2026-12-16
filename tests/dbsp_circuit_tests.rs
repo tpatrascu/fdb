@@ -1669,7 +1669,13 @@ fn f006_memory_admission_wide_expander_linear_fallback_view_cdc_ring_and_async_b
             )
             .unwrap();
         }
-        last_ts = txn.commit().unwrap();
+        last_ts = match txn.commit() {
+            Ok(ts) => ts,
+            Err(err) => {
+                let trace = db.memory_manager().admission_trace();
+                panic!("{err:?}\n{:#?}", &trace[trace.len().saturating_sub(16)..]);
+            }
+        };
     }
 
     // Async view must catch up cleanly without OOM under the tight 768 KiB cap.

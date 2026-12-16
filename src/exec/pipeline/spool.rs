@@ -14,6 +14,11 @@ use crate::exec::batch::{
     zero_col_record_batch,
 };
 use crate::exec::pipeline::{ExecContext, PipelineSink, PipelineSource, VectorizedOp};
+use crate::exec::spill::memory::ReservationKind;
+use crate::exec::spill::run_file::{
+    spill_schema_bytes, spill_write_row_headroom, spool_max_row_bytes,
+};
+use crate::exec::spill::workspace::{AdmissionOutcome, RefusalCause, SpillWorkspace};
 use crate::exec::spill::{
     MemoryPressure, MemoryReservation, MergeCursor, MergeMode, MergeRunSource, RunFileReader,
     RunFileWriter, RunWriteOptions, SpillFile, memory::logical_array_bytes,
@@ -52,11 +57,12 @@ impl SpoolEntry {
 struct SpoolStaging {
     batches: Vec<SpoolEntry>,
     staged_bytes: usize,
-    spill: Option<SequentialSpillRuns>,
+    /// Spill runs and their protected write workspace. The workspace is funded before any
+    /// batch is staged, so moving staged data to disk never needs fresh headroom.
+    runs: SequentialSpillRuns,
+    /// Whether staged data has moved to `runs`; later batches follow it there (FIFO).
+    spilling: bool,
     spill_output: bool,
-    /// Write scratch admitted before producers stage data, lent to every flush. Staged batches
-    /// may fill the memory limit; without it, flushing them would need fresh headroom.
-    write_workspace: Option<MemoryReservation>,
 }
 
 impl SpoolStaging {
@@ -64,51 +70,82 @@ impl SpoolStaging {
         Self {
             batches: Vec::new(),
             staged_bytes: 0,
-            spill: None,
+            runs: SequentialSpillRuns::default(),
+            spilling: false,
             spill_output: false,
-            write_workspace: None,
         }
     }
 
-    /// Append `batch` to the open spill runs, borrowing the write workspace when one is held.
-    fn spill_append(&mut self, batch: &ExecBatch, ctx: &ExecContext<'_>) -> Result<()> {
-        let spill = self.spill.get_or_insert_with(SequentialSpillRuns::default);
-        match self.write_workspace.as_mut() {
-            Some(workspace) => spill
-                .writer_for_batch_with_workspace(
-                    batch,
-                    "spool_run_index",
-                    ctx,
-                    Some(&mut *workspace),
-                )?
-                .with_workspace(workspace, |w| w.append_spool_batch(batch, ctx.stats)),
-            None => spill
-                .writer_for_batch(batch, "spool_run_index", ctx)?
-                .append_spool_batch(batch, ctx.stats),
+    /// Move every staged batch to disk under the funded workspace, releasing each batch's
+    /// charge as soon as it is written.
+    fn flush_staged(&mut self, ctx: &ExecContext<'_>) -> Result<()> {
+        self.spilling = true;
+        for existing in std::mem::take(&mut self.batches) {
+            self.runs.append(existing.batch(), "spool_run_index", ctx)?;
+            // Drops payload and its exact per-batch reservation together (`F-004`, `F-012`).
+            drop(existing);
         }
+        self.staged_bytes = 0;
+        Ok(())
+    }
+
+    /// Fund the write workspace for `batch` before it is retained. When staged data holds the
+    /// memory the workspace needs, flush it first under the workspace already held (blocks
+    /// are bounded by that workspace) and retry once.
+    fn fund_for(&mut self, batch: &ExecBatch, ctx: &ExecContext<'_>) -> Result<()> {
+        if self.runs.ensure_for(batch, ctx)? {
+            return Ok(());
+        }
+        if !self.batches.is_empty() {
+            self.flush_staged(ctx)?;
+            if self.runs.ensure_for(batch, ctx)? {
+                return Ok(());
+            }
+        }
+        Err(self.runs.refusal(ctx))
     }
 }
 
-/// Upper bound on a spool's pre-admitted write workspace. It only has to guarantee progress:
-/// a block that needs more grows from free memory, or is written in smaller row ranges.
-const SPOOL_WRITE_WORKSPACE_MAX_BYTES: usize = 64 * 1024;
+/// Upper bound on one spool block, and so on the protected write workspace it needs. A row
+/// wider than this forms its own block, and the workspace grows to cover it.
+const SPOOL_WRITE_BLOCK_MAX_BYTES: usize = 64 * 1024;
 
-/// Pre-admitted spool write scratch: one encoded block (the writer targets `limit / 32`), its
-/// per-column slice and encoding overhead, the first run's fixed charge, and a few index entries.
+/// Encoded block bytes a sequential spill writer targets under `limit_bytes`.
+fn spool_block_target(limit_bytes: usize) -> usize {
+    (limit_bytes / 32).clamp(1024, SPOOL_WRITE_BLOCK_MAX_BYTES)
+}
+
+/// Protected write workspace for a sequential spill of `batch`: one encoded block (at least
+/// the widest row) with its per-column slices and codec scratch, the first run's fixed charges
+/// and its run-list slot, its schema scratch and the mandatory first index entry.
 pub(super) fn spool_write_workspace_bytes(batch: &ExecBatch, limit_bytes: usize) -> usize {
-    (limit_bytes / 32)
-        .min(SPOOL_WRITE_WORKSPACE_MAX_BYTES)
-        .saturating_add(batch.num_columns().saturating_mul(256 + 3))
-        .saturating_add(size_of::<RunFileReader>() + size_of::<SpillFile>())
+    let block = spool_block_target(limit_bytes).max(spool_max_row_bytes(batch));
+    spill_write_row_headroom(batch.num_columns(), block)
+        .saturating_add(batch.num_columns().saturating_mul(3))
+        .saturating_add(spill_schema_bytes(batch.batch.schema_ref()))
+        .saturating_add(SEQUENTIAL_RUN_FIXED_BYTES)
         .saturating_add(1024)
 }
 
+/// Charge a sequential run keeps with its reader after sealing, including its run-list slot.
+const SEQUENTIAL_RUN_FIXED_BYTES: usize =
+    size_of::<RunFileReader>() + size_of::<SpillFile>() + 4 * size_of::<Arc<RunFileReader>>();
+
 /// A sequence of unsorted runs whose combined replay preserves input batch order.
 /// Each run has one schema and weight mode, so changes start a new run.
+///
+/// The runs own one protected [`SpillWorkspace`] sized for the widest row seen so far. Every
+/// append, run start, index update and seal runs inside its drain, so a refused allocation on
+/// the writer path borrows protected bytes instead of failing. Persistent charges that borrow
+/// (index entries, fixed run charges) are re-admitted after the append; when that fails the
+/// next [`Self::ensure_for`] reports the shortfall instead of drawing the workspace down.
 #[derive(Default)]
 pub(super) struct SequentialSpillRuns {
     active: Option<ActiveSpillRun>,
     readers: Vec<Arc<RunFileReader>>,
+    workspace: Option<SpillWorkspace>,
+    /// Workspace bytes the current schema and widest row require.
+    required: usize,
 }
 
 struct ActiveSpillRun {
@@ -118,23 +155,84 @@ struct ActiveSpillRun {
 }
 
 impl SequentialSpillRuns {
-    pub(super) fn writer_for_batch(
-        &mut self,
-        batch: &ExecBatch,
-        index_label: &'static str,
-        ctx: &ExecContext<'_>,
-    ) -> Result<&mut RunFileWriter> {
-        self.writer_for_batch_with_workspace(batch, index_label, ctx, None)
+    /// Fund the protected workspace for appending `batch`, recomputing the requirement for a
+    /// wider row or a new schema. Refusal changes nothing and returns `Ok(false)`.
+    pub(super) fn ensure_for(&mut self, batch: &ExecBatch, ctx: &ExecContext<'_>) -> Result<bool> {
+        let required = spool_write_workspace_bytes(batch, ctx.memory_manager().limit_bytes());
+        let workspace = self.workspace.get_or_insert_with(|| {
+            SpillWorkspace::new(
+                &ctx.reserve_memory("sequential_spill_workspace"),
+                "sequential_spill_workspace",
+            )
+        });
+        let target = required.max(self.required);
+        if workspace.protected_bytes() >= target {
+            self.required = target;
+            return Ok(true);
+        }
+        if workspace.ensure(target)? {
+            self.required = target;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 
-    /// [`Self::writer_for_batch`], funding a new run's fixed charge and schema scratch from
-    /// `workspace` when free memory cannot cover them.
-    fn writer_for_batch_with_workspace(
+    /// The error for an unfunded workspace, recorded as a terminal admission.
+    pub(super) fn refusal(&self, ctx: &ExecContext<'_>) -> Error {
+        let mgr = ctx.memory_manager();
+        let missing = self.workspace.as_ref().map_or(self.required, |ws| {
+            ws.shortfall(self.required.max(ws.required_bytes()))
+        });
+        mgr.trace().record(
+            "sequential_spill_workspace",
+            ReservationKind::Olap,
+            missing,
+            mgr.used_bytes(),
+            mgr.limit_bytes(),
+            mgr.limit_bytes(),
+            AdmissionOutcome::Terminal,
+            RefusalCause::HardLimit,
+        );
+        Error::MemoryLimitExceeded {
+            requested: mgr.used_bytes().saturating_add(missing),
+            limit: mgr.limit_bytes(),
+        }
+    }
+
+    /// Append `batch` to the open run (starting a new run on a schema or weight-mode change) in
+    /// blocks the protected workspace covers. The workspace is funded first; when it cannot
+    /// be, nothing is written and the refusal is returned.
+    pub(super) fn append(
         &mut self,
         batch: &ExecBatch,
         index_label: &'static str,
         ctx: &ExecContext<'_>,
-        workspace: Option<&mut MemoryReservation>,
+    ) -> Result<()> {
+        let _scope =
+            crate::exec::spill::workspace::admission_scope("sequential_spill", index_label);
+        if !self.ensure_for(batch, ctx)? {
+            return Err(self.refusal(ctx));
+        }
+        let block_target = spool_block_target(ctx.memory_manager().limit_bytes());
+        let workspace = self.workspace.take().expect("funded above");
+        let result = workspace.drain(|| {
+            self.writer_for_batch(batch, index_label, ctx)?
+                .append_spool_blocks(batch, ctx.stats, block_target)
+        });
+        let mut workspace = workspace;
+        // Persistent charges that borrowed are re-admitted now, or reported by the next
+        // `ensure_for`; a failed restore never lets later drains overrun the cap.
+        let _ = workspace.restore()?;
+        self.workspace = Some(workspace);
+        result
+    }
+
+    fn writer_for_batch(
+        &mut self,
+        batch: &ExecBatch,
+        index_label: &'static str,
+        ctx: &ExecContext<'_>,
     ) -> Result<&mut RunFileWriter> {
         let schema = batch.batch.schema_ref();
         let has_weights = batch.weights.is_some();
@@ -147,40 +245,15 @@ impl SequentialSpillRuns {
             let mut reservation = ctx.reserve_memory(index_label);
             // Keep the charge with the reader after sealing, including its slot in the
             // run list. Block indexes and the spool lookup table are charged separately.
-            let fixed = size_of::<RunFileReader>()
-                + size_of::<SpillFile>()
-                + 4 * size_of::<Arc<RunFileReader>>();
-            let writer = match workspace {
-                Some(workspace) => {
-                    match reservation.try_grow(fixed) {
-                        Ok(_) => {}
-                        Err(Error::MemoryLimitExceeded { .. }) if workspace.reserved() >= fixed => {
-                            reservation.absorb(&mut workspace.split_off(fixed));
-                        }
-                        Err(err) => return Err(err),
-                    }
-                    RunFileWriter::create_budgeted_spill_with_workspace(
-                        ctx.spill_manager(),
-                        ctx.query_id(),
-                        Arc::clone(schema),
-                        RunWriteOptions::unsorted(has_weights),
-                        ctx.stats,
-                        reservation,
-                        workspace,
-                    )?
-                }
-                None => {
-                    reservation.try_grow(fixed)?;
-                    RunFileWriter::create_budgeted_spill(
-                        ctx.spill_manager(),
-                        ctx.query_id(),
-                        Arc::clone(schema),
-                        RunWriteOptions::unsorted(has_weights),
-                        ctx.stats,
-                        reservation,
-                    )?
-                }
-            };
+            reservation.try_grow(SEQUENTIAL_RUN_FIXED_BYTES)?;
+            let writer = RunFileWriter::create_budgeted_spill(
+                ctx.spill_manager(),
+                ctx.query_id(),
+                Arc::clone(schema),
+                RunWriteOptions::unsorted(has_weights),
+                ctx.stats,
+                reservation,
+            )?;
             self.active = Some(ActiveSpillRun {
                 schema: Arc::clone(schema),
                 has_weights,
@@ -199,9 +272,20 @@ impl SequentialSpillRuns {
         Ok(())
     }
 
+    /// Seal the open run under the workspace and release the workspace.
     pub(super) fn finish(mut self, ctx: &ExecContext<'_>) -> Result<Vec<Arc<RunFileReader>>> {
-        self.finish_active(ctx)?;
-        Ok(self.readers)
+        match self.workspace.take() {
+            Some(workspace) => workspace.drain(|| self.finish_active(ctx))?,
+            None => self.finish_active(ctx)?,
+        }
+        Ok(std::mem::take(&mut self.readers))
+    }
+
+    #[cfg(test)]
+    pub(super) fn protected_bytes(&self) -> usize {
+        self.workspace
+            .as_ref()
+            .map_or(0, SpillWorkspace::protected_bytes)
     }
 }
 
@@ -321,7 +405,7 @@ impl SpoolBuffer {
     /// Seal staged in-memory batches without spill checking.
     pub fn seal(&self) {
         let mut st = self.staged.lock().unwrap();
-        st.write_workspace = None;
+        st.runs = SequentialSpillRuns::default();
         let batches: Vec<ExecBatch> = std::mem::take(&mut st.batches)
             .into_iter()
             .map(SpoolEntry::into_exec_batch)
@@ -343,9 +427,11 @@ impl SpoolBuffer {
         }
         let mut batch = batch.compact_sparse_views()?;
         let mut st = self.staged.lock().unwrap();
+        // Mandatory: fund the write workspace before retaining `batch` in RAM or on disk.
+        st.fund_for(&batch, ctx)?;
 
-        if st.spill.is_some() {
-            return st.spill_append(&batch, ctx);
+        if st.spilling {
+            return st.runs.append(&batch, "spool_run_index", ctx);
         }
 
         if !st.spill_output {
@@ -370,34 +456,48 @@ impl SpoolBuffer {
                 PrepareStage::NeedCapacity {
                     batch: returned, ..
                 } => {
+                    // The upstream owner keeps its charge while the batch is written.
                     batch = returned;
                 }
             }
         }
 
-        st.spill = Some(SequentialSpillRuns::default());
-        for existing in std::mem::take(&mut st.batches) {
-            st.spill_append(existing.batch(), ctx)?;
-            // Drops payload and its exact per-batch reservation together (`F-004`, `F-012`).
-            drop(existing);
-        }
-        st.staged_bytes = 0;
-        st.spill_append(&batch, ctx)
+        st.flush_staged(ctx)?;
+        st.runs.append(&batch, "spool_run_index", ctx)
     }
 
-    /// Admit this spool's write workspace, sized for `batch`, if it has none yet. Call before
-    /// staging any data so later flushes never depend on headroom that staging used up. If the
-    /// memory is not free even now, flushes fall back to growing scratch on demand.
-    pub(crate) fn reserve_write_workspace(&self, batch: &ExecBatch, ctx: &ExecContext<'_>) {
+    /// Move every staged batch and then `batches` to disk, in order, releasing each charge as
+    /// soon as it is written. Later pushes follow them to disk (FIFO).
+    pub(crate) fn spill_batches(
+        &self,
+        batches: Vec<ExecBatch>,
+        ctx: &ExecContext<'_>,
+    ) -> Result<()> {
         let mut st = self.staged.lock().unwrap();
-        if st.write_workspace.is_some() || self.finalized.get().is_some() {
-            return;
+        for batch in batches {
+            if batch.is_empty() {
+                continue;
+            }
+            st.fund_for(&batch, ctx)?;
+            st.flush_staged(ctx)?;
+            st.runs.append(&batch, "spool_run_index", ctx)?;
         }
-        let mut workspace = ctx.reserve_memory("spool_write_workspace");
-        let bytes = spool_write_workspace_bytes(batch, ctx.memory_manager().limit_bytes());
-        // Best effort: a refusal leaves an empty workspace, which grows per write as before.
-        let _ = workspace.try_grow(bytes);
-        st.write_workspace = Some(workspace);
+        Ok(())
+    }
+
+    /// Fund this spool's write workspace for `batch` before a producer stages data elsewhere
+    /// (CTE worker-local staging), so later flushes never depend on headroom that staging used.
+    /// Refusal is an error: an unfunded spool must not retain spillable data.
+    pub(crate) fn reserve_write_workspace(
+        &self,
+        batch: &ExecBatch,
+        ctx: &ExecContext<'_>,
+    ) -> Result<()> {
+        let mut st = self.staged.lock().unwrap();
+        if self.finalized.get().is_some() {
+            return Ok(());
+        }
+        st.fund_for(batch, ctx)
     }
 
     /// Push a slice of batches under `ctx`'s memory budget.
@@ -415,11 +515,11 @@ impl SpoolBuffer {
     /// Finalize staged batches (finishing any open spill writer into `SpilledRuns`).
     pub fn seal_checked(&self, ctx: &ExecContext<'_>) -> Result<()> {
         let mut st = self.staged.lock().unwrap();
-        st.write_workspace = None;
-        if let Some(spill) = st.spill.take() {
+        let runs = std::mem::take(&mut st.runs);
+        if st.spilling {
             st.batches.clear();
             st.staged_bytes = 0;
-            let spilled = SpilledSpool::new(spill.finish(ctx)?).with_lookup(ctx)?;
+            let spilled = SpilledSpool::new(runs.finish(ctx)?).with_lookup(ctx)?;
             let _ = self.finalized.set(SealedSpool::SpilledRuns(spilled));
             return Ok(());
         }
@@ -451,8 +551,8 @@ impl SpoolBuffer {
             let mut st = self.staged.lock().unwrap();
             st.batches.clear();
             st.staged_bytes = 0;
-            st.spill = None;
-            st.write_workspace = None;
+            st.runs = SequentialSpillRuns::default();
+            st.spilling = false;
         }
         let _ = self.finalized.set(SealedSpool::SpilledRuns(spilled));
     }
@@ -469,8 +569,8 @@ impl SpoolBuffer {
             let mut st = self.staged.lock().unwrap();
             st.batches.clear();
             st.staged_bytes = 0;
-            st.spill = None;
-            st.write_workspace = None;
+            st.runs = SequentialSpillRuns::default();
+            st.spilling = false;
         }
         let runs: Vec<Arc<RunFileReader>> =
             runs.into_iter().filter(|r| r.row_count() > 0).collect();
@@ -545,7 +645,7 @@ impl PipelineSink for CteSpoolSink {
             return Ok(true);
         }
         if !local.workspace_requested {
-            self.buffer.reserve_write_workspace(&batch, ctx);
+            self.buffer.reserve_write_workspace(&batch, ctx)?;
             local.workspace_requested = true;
         }
         let cap = Some(ctx.memory_manager().spill_trigger_bytes());
@@ -583,6 +683,25 @@ impl PipelineSink for CteSpoolSink {
             }
         }
         Ok(true)
+    }
+
+    fn relieve_pressure(
+        &self,
+        local: &mut Self::LocalState,
+        ctx: &ExecContext<'_>,
+    ) -> Result<usize> {
+        if local.batches.is_empty() {
+            return Ok(0);
+        }
+        let released = local.staged_bytes;
+        let staged: Vec<ExecBatch> = std::mem::take(&mut local.batches)
+            .into_iter()
+            .map(StagedBatch::into_charged_batch)
+            .collect();
+        local.staged_bytes = 0;
+        // The shared spool spills under its funded workspace and releases each charge.
+        self.buffer.spill_batches(staged, ctx)?;
+        Ok(released)
     }
 
     fn combine(&self, mut local: Self::LocalState, ctx: &ExecContext<'_>) -> Result<()> {
@@ -1024,6 +1143,7 @@ impl VectorizedOp for ProjectOp {
             return emit(batch.into_projected(projected));
         }
 
+        let _scope = crate::exec::spill::workspace::admission_scope("project", "output");
         // Computed or widening projection: estimate new output bytes per row (probing 1 row for
         // computed varlen columns), chunk within `chunk_budget_bytes(4)`, pre-admit freshly
         // allocated columns, and preserve composable ownership for shared source columns.
@@ -1103,7 +1223,7 @@ impl VectorizedOp for ProjectOp {
                         chunk_rows = len;
                     }
                     Err(Error::MemoryLimitExceeded { .. }) => {
-                        grow_after_releases(&mut proj_res, est, ctx)?;
+                        admit_under_pressure(&mut proj_res, est, ctx)?;
                         break;
                     }
                     Err(err) => return Err(err),
@@ -1135,7 +1255,7 @@ impl VectorizedOp for ProjectOp {
             if actual_uncovered > proj_res.reserved() {
                 let more = actual_uncovered - proj_res.reserved();
                 if proj_res.try_grow(more).is_err() {
-                    grow_after_releases(&mut proj_res, more, ctx)?;
+                    admit_under_pressure(&mut proj_res, more, ctx)?;
                 }
             } else {
                 proj_res.shrink(proj_res.reserved() - actual_uncovered);
@@ -1150,11 +1270,47 @@ impl VectorizedOp for ProjectOp {
     }
 }
 
+/// Admit `bytes` into `res` after a refusal, through the pressure protocol: first ask this
+/// worker's sink to spill its local state (repeating while it releases memory), and only then
+/// wait for other workers' sinks to release memory as a bounded last resort.
+fn admit_under_pressure(
+    res: &mut MemoryReservation,
+    bytes: usize,
+    ctx: &ExecContext<'_>,
+) -> Result<()> {
+    let manager = ctx.memory_manager();
+    loop {
+        match res.try_grow(bytes) {
+            Ok(_) => return Ok(()),
+            Err(Error::MemoryLimitExceeded { .. }) => {}
+            Err(err) => return Err(err),
+        }
+        let released = crate::exec::pipeline::pressure::relieve_local_pressure()?;
+        if released == 0 {
+            break;
+        }
+        if res.try_grow(bytes).is_ok() {
+            manager.trace().record(
+                res.label(),
+                res.kind(),
+                bytes,
+                manager.used_bytes(),
+                manager.limit_bytes(),
+                manager.limit_bytes(),
+                AdmissionOutcome::FallbackSucceeded,
+                RefusalCause::HardLimit,
+            );
+            return Ok(());
+        }
+    }
+    grow_after_releases(res, bytes, ctx)
+}
+
 /// Admit `bytes` into `res` once other workers release memory, failing with
 /// `MemoryLimitExceeded` if nothing is released for a while.
 ///
-/// A stateless operator cannot spill, but the state filling memory usually belongs to sinks on
-/// other workers that are spilling it; waiting briefly avoids failing a query that would fit.
+/// Last resort of [`admit_under_pressure`]: the memory belongs to sinks on other workers,
+/// which spill when their own admissions are refused.
 fn grow_after_releases(
     res: &mut MemoryReservation,
     bytes: usize,
@@ -2143,10 +2299,385 @@ mod tests {
                 _ => unreachable!(),
             };
             assert_eq!(rows, 192);
-            assert!(buffer.staged.lock().unwrap().write_workspace.is_none());
+            assert_eq!(buffer.staged.lock().unwrap().runs.protected_bytes(), 0);
             drop(sink);
             drop(buffer);
             assert_eq!(ctx.memory_manager().used_bytes(), 0);
+        }
+    }
+
+    fn spill_ctx_parts(
+        limit: usize,
+    ) -> (
+        ExecutionConfig,
+        Arc<crate::exec::spill::MemoryManager>,
+        Arc<crate::exec::spill::SpillManager>,
+    ) {
+        let cfg = ExecutionConfig {
+            memory_limit_bytes: limit,
+            spill_trigger_ratio: 0.5,
+            worker_threads: 1,
+            ..ExecutionConfig::default()
+        };
+        let mem = Arc::new(crate::exec::spill::MemoryManager::from_config(&cfg));
+        (
+            cfg,
+            mem,
+            Arc::new(crate::exec::spill::SpillManager::ephemeral()),
+        )
+    }
+
+    /// Rows `start..start + n` with a `width`-byte payload, optionally weighted.
+    fn padded_batch(start: i64, n: i64, width: usize, weighted: bool) -> ExecBatch {
+        let schema: SchemaRef = Arc::new(arrow_schema::Schema::new(vec![
+            arrow_schema::Field::new("id", arrow_schema::DataType::Int64, false),
+            arrow_schema::Field::new("pad", arrow_schema::DataType::Utf8View, false),
+        ]));
+        let ids: Vec<i64> = (start..start + n).collect();
+        let pad = "w".repeat(width);
+        let pads: Vec<&str> = ids.iter().map(|_| pad.as_str()).collect();
+        let rb = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(ids)) as arrow_array::ArrayRef,
+                Arc::new(StringViewArray::from(pads)),
+            ],
+        )
+        .unwrap();
+        if weighted {
+            ExecBatch::with_weights(rb, Int64Array::from(vec![1i64; n as usize])).unwrap()
+        } else {
+            ExecBatch::new(rb)
+        }
+    }
+
+    fn sealed_ids(buffer: &Arc<SpoolBuffer>, ctx: &ExecContext<'_>) -> Vec<i64> {
+        let source = SpoolSource::new_ordered(Arc::clone(buffer));
+        let mut local = source.init_local(ctx).unwrap();
+        let mut ids = Vec::new();
+        while let Some(b) = source.next_batch(&mut local, ctx).unwrap() {
+            let a = b
+                .batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            ids.extend(a.values().iter().copied());
+        }
+        ids
+    }
+
+    /// A spool whose write workspace cannot be funded must refuse the batch before retaining
+    /// it, instead of staging with an empty workspace and failing at the first flush.
+    #[test]
+    fn spool_refuses_first_batch_when_its_write_workspace_cannot_be_funded() {
+        let (cfg, mem, spill) = spill_ctx_parts(256 * 1024);
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let ctx = ExecContext::for_test_with_spill(
+            &[],
+            &cfg,
+            &stats,
+            &cancelled,
+            Arc::clone(&mem),
+            Arc::clone(&spill),
+        );
+        let batch = padded_batch(0, 8, 64, false);
+        let need = spool_write_workspace_bytes(&batch, mem.limit_bytes());
+        let mut competing = ctx.reserve_memory("test_competing");
+        competing
+            .try_grow(mem.available_bytes() - need + 1)
+            .unwrap();
+        let before = mem.used_bytes();
+        for buffer in [Arc::new(SpoolBuffer::new()), {
+            let b = Arc::new(SpoolBuffer::new());
+            b.spill_output();
+            b
+        }] {
+            let err = buffer.push_batch_checked(batch.clone(), &ctx).unwrap_err();
+            assert!(matches!(err, Error::MemoryLimitExceeded { .. }), "{err:?}");
+            let st = buffer.staged.lock().unwrap();
+            assert!(st.batches.is_empty() && !st.spilling);
+            assert_eq!(st.runs.protected_bytes(), 0);
+            drop(st);
+            assert_eq!(mem.used_bytes(), before);
+            assert_eq!(spill.active_file_count(), 0);
+        }
+        assert_eq!(mem.admission_outcome_count(AdmissionOutcome::Terminal), 2);
+        // One byte more and the same batch is accepted, then sealed and replayed.
+        competing.shrink(1);
+        let buffer = Arc::new(SpoolBuffer::new());
+        buffer.spill_output();
+        buffer.push_batch_checked(batch.clone(), &ctx).unwrap();
+        drop(competing);
+        buffer.seal_checked(&ctx).unwrap();
+        assert!(buffer.is_spilled());
+        assert_eq!(sealed_ids(&buffer, &ctx), (0..8).collect::<Vec<_>>());
+        drop(buffer);
+        assert_eq!(mem.used_bytes(), 0);
+        assert_eq!(spill.active_file_count(), 0);
+    }
+
+    /// Wider rows and weight-mode changes recompute the workspace; staged and spilled batches
+    /// replay in FIFO order; dropping a spool mid-spill leaves no files or charges behind.
+    #[test]
+    fn spool_grows_its_workspace_for_wider_rows_and_keeps_fifo_across_ram_and_disk() {
+        let (cfg, mem, spill) = spill_ctx_parts(512 * 1024);
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let ctx = ExecContext::for_test_with_spill(
+            &[],
+            &cfg,
+            &stats,
+            &cancelled,
+            Arc::clone(&mem),
+            Arc::clone(&spill),
+        );
+        let buffer = Arc::new(SpoolBuffer::new());
+        let narrow = padded_batch(0, 16, 32, false);
+        buffer.push_batch_checked(narrow, &ctx).unwrap();
+        let narrow_ws = buffer.staged.lock().unwrap().runs.protected_bytes();
+        assert!(narrow_ws > 0);
+        assert!(!buffer.staged.lock().unwrap().spilling);
+        // A row wider than the block target needs a larger workspace.
+        let wide = padded_batch(16, 2, 96 * 1024, false);
+        buffer.push_batch_checked(wide, &ctx).unwrap();
+        let wide_ws = buffer.staged.lock().unwrap().runs.protected_bytes();
+        assert!(
+            wide_ws > narrow_ws && wide_ws > 96 * 1024,
+            "{wide_ws} vs {narrow_ws}"
+        );
+        // Fill RAM until the spool spills, switching weight mode midway.
+        let mut next = 18;
+        for i in 0..40 {
+            buffer
+                .push_batch_checked(padded_batch(next, 64, 256, i >= 20), &ctx)
+                .unwrap();
+            next += 64;
+        }
+        assert!(buffer.staged.lock().unwrap().spilling);
+        assert!(mem.peak_bytes() <= mem.limit_bytes());
+        buffer.seal_checked(&ctx).unwrap();
+        assert!(buffer.is_spilled());
+        assert!(
+            stats.snapshot().spill_files_created >= 2,
+            "weight change starts a run"
+        );
+        assert_eq!(sealed_ids(&buffer, &ctx), (0..next).collect::<Vec<_>>());
+        drop(buffer);
+        assert_eq!(mem.used_bytes(), 0);
+        assert_eq!(spill.active_file_count(), 0);
+
+        // Early drop while spilling.
+        let buffer = Arc::new(SpoolBuffer::new());
+        buffer.spill_output();
+        for i in 0..4 {
+            buffer
+                .push_batch_checked(padded_batch(i * 64, 64, 256, false), &ctx)
+                .unwrap();
+        }
+        assert!(spill.active_file_count() > 0);
+        drop(buffer);
+        assert_eq!(mem.used_bytes(), 0);
+        assert_eq!(spill.active_file_count(), 0);
+    }
+
+    /// With staged batches holding the memory a wider row's workspace needs, the spool flushes
+    /// them under the workspace it already holds and then funds the larger one.
+    #[test]
+    fn spool_flushes_staged_batches_to_fund_a_wider_workspace() {
+        let (cfg, mem, spill) = spill_ctx_parts(512 * 1024);
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let ctx = ExecContext::for_test_with_spill(
+            &[],
+            &cfg,
+            &stats,
+            &cancelled,
+            Arc::clone(&mem),
+            Arc::clone(&spill),
+        );
+        let buffer = Arc::new(SpoolBuffer::new());
+        for i in 0..8 {
+            buffer
+                .push_batch_checked(padded_batch(i * 16, 16, 512, false), &ctx)
+                .unwrap();
+        }
+        assert!(!buffer.staged.lock().unwrap().spilling);
+        let staged = buffer.staged.lock().unwrap().staged_bytes;
+        let mut competing = ctx.reserve_memory("test_competing");
+        competing.try_grow(mem.available_bytes()).unwrap();
+        // The wider workspace fits only once the staged bytes are released.
+        let wide = padded_batch(128, 1, staged / 2, false);
+        buffer.push_batch_checked(wide, &ctx).unwrap();
+        assert!(buffer.staged.lock().unwrap().spilling);
+        drop(competing);
+        buffer.seal_checked(&ctx).unwrap();
+        assert_eq!(sealed_ids(&buffer, &ctx), (0..129).collect::<Vec<_>>());
+        assert!(mem.peak_bytes() <= mem.limit_bytes());
+        drop(buffer);
+        assert_eq!(mem.used_bytes(), 0);
+        assert_eq!(spill.active_file_count(), 0);
+    }
+
+    /// A sink that retains every batch until asked to relieve pressure.
+    struct HoardingSink {
+        relieves: AtomicUsize,
+        rows: AtomicUsize,
+        relief: bool,
+    }
+
+    impl PipelineSink for HoardingSink {
+        type LocalState = Vec<ExecBatch>;
+
+        fn init_local(&self, _ctx: &ExecContext<'_>) -> Result<Self::LocalState> {
+            Ok(Vec::new())
+        }
+
+        fn consume(
+            &self,
+            batch: ExecBatch,
+            local: &mut Self::LocalState,
+            _ctx: &ExecContext<'_>,
+        ) -> Result<bool> {
+            assert!(batch.is_charged_or_pinned());
+            self.rows.fetch_add(batch.num_rows(), Ordering::Relaxed);
+            local.push(batch);
+            Ok(true)
+        }
+
+        fn combine(&self, _local: Self::LocalState, _ctx: &ExecContext<'_>) -> Result<()> {
+            Ok(())
+        }
+
+        fn finalize(&self, _ctx: &ExecContext<'_>) -> Result<()> {
+            Ok(())
+        }
+
+        fn relieve_pressure(
+            &self,
+            local: &mut Self::LocalState,
+            _ctx: &ExecContext<'_>,
+        ) -> Result<usize> {
+            if !self.relief || local.is_empty() {
+                return Ok(0);
+            }
+            self.relieves.fetch_add(1, Ordering::Relaxed);
+            let released = local
+                .iter()
+                .map(crate::exec::spill::exec_batch_memory_bytes)
+                .sum();
+            local.clear();
+            Ok(released)
+        }
+    }
+
+    /// A single-worker widening projection feeding a sink that holds memory: the projection
+    /// asks the sink to relieve pressure instead of waiting for a release that cannot come
+    /// from another worker. Without relief the same pipeline fails with the hard limit.
+    #[test]
+    fn single_worker_projection_relieves_its_full_sink_instead_of_waiting() {
+        let schema: SchemaRef =
+            Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+                "pad",
+                arrow_schema::DataType::Utf8View,
+                false,
+            )]));
+        let pad = "q".repeat(1024);
+        let batches: Vec<ExecBatch> = (0..8)
+            .map(|_| {
+                let pads: Vec<&str> = (0..64).map(|_| pad.as_str()).collect();
+                ExecBatch::new(
+                    RecordBatch::try_new(
+                        Arc::clone(&schema),
+                        vec![Arc::new(StringViewArray::from(pads)) as arrow_array::ArrayRef],
+                    )
+                    .unwrap(),
+                )
+            })
+            .collect();
+        for relief in [true, false] {
+            let cfg = ExecutionConfig {
+                memory_limit_bytes: 384 * 1024,
+                worker_threads: 1,
+                ..ExecutionConfig::default()
+            };
+            let stats = AtomicExecutionStats::default();
+            let cancelled = AtomicBool::new(false);
+            let ctx = ExecContext::for_test(&[], &cfg, &stats, &cancelled);
+            let column = BoundExpr::ColumnRef {
+                index: 0,
+                name: "pad".into(),
+                data_type: DataType::VarChar,
+            };
+            let doubled = VecExpr::from_bound(&BoundExpr::Binary {
+                left: Box::new(column.clone()),
+                op: BinaryOp::Concat,
+                right: Box::new(column),
+            });
+            let sink = Arc::new(HoardingSink {
+                relieves: AtomicUsize::new(0),
+                rows: AtomicUsize::new(0),
+                relief,
+            });
+            struct Shared(Arc<HoardingSink>);
+            impl PipelineSink for Shared {
+                type LocalState = Vec<ExecBatch>;
+                fn init_local(&self, ctx: &ExecContext<'_>) -> Result<Self::LocalState> {
+                    self.0.init_local(ctx)
+                }
+                fn consume(
+                    &self,
+                    batch: ExecBatch,
+                    local: &mut Self::LocalState,
+                    ctx: &ExecContext<'_>,
+                ) -> Result<bool> {
+                    self.0.consume(batch, local, ctx)
+                }
+                fn combine(&self, local: Self::LocalState, ctx: &ExecContext<'_>) -> Result<()> {
+                    self.0.combine(local, ctx)
+                }
+                fn finalize(&self, ctx: &ExecContext<'_>) -> Result<()> {
+                    self.0.finalize(ctx)
+                }
+                fn relieve_pressure(
+                    &self,
+                    local: &mut Self::LocalState,
+                    ctx: &ExecContext<'_>,
+                ) -> Result<usize> {
+                    self.0.relieve_pressure(local, ctx)
+                }
+            }
+            let pipe = Pipeline::new(
+                "project_into_full_sink",
+                BoxedSource::new(SpoolSource::from_batches(batches.clone())),
+                vec![BoxedOp::new(ProjectOp::new(
+                    vec![doubled],
+                    arrow_schema_from_types(&[("pad2", DataType::VarChar, false)]),
+                    vec![DataType::VarChar],
+                ))],
+                BoxedSink::new(Shared(Arc::clone(&sink))),
+            );
+            let started = std::time::Instant::now();
+            let result = execute_pipeline(&pipe, &ctx);
+            let mem = ctx.memory_manager();
+            if relief {
+                result.unwrap();
+                assert_eq!(sink.rows.load(Ordering::Relaxed), 8 * 64);
+                assert!(sink.relieves.load(Ordering::Relaxed) > 0);
+                assert!(mem.admission_outcome_count(AdmissionOutcome::FallbackSucceeded) > 0);
+                assert!(mem.peak_bytes() <= mem.limit_bytes());
+                // No timed wait: relief succeeds on the first refusal.
+                assert!(started.elapsed() < std::time::Duration::from_millis(900));
+            } else {
+                assert!(
+                    matches!(result, Err(Error::MemoryLimitExceeded { .. })),
+                    "{result:?}"
+                );
+                assert_eq!(sink.relieves.load(Ordering::Relaxed), 0);
+            }
+            drop(pipe);
+            assert_eq!(mem.used_bytes(), 0);
         }
     }
 }

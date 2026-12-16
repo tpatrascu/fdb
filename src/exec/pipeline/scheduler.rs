@@ -282,20 +282,52 @@ fn run_worker(
     for op in &pipeline.ops {
         op_locals.push(op.0.init_local_dyn(ctx)?);
     }
-    let mut sink_local = pipeline.sink.0.init_local_dyn(ctx)?;
+    let sink_local = std::cell::RefCell::new(pipeline.sink.0.init_local_dyn(ctx)?);
     let mut consume = |out: ExecBatch| {
         let Some(out) = out.into_nonzero_weights()? else {
             return Ok(true);
         };
-        let keep = pipeline.sink.0.consume_dyn(out, &mut sink_local, ctx)?;
+        let keep = pipeline
+            .sink
+            .0
+            .consume_dyn(out, &mut sink_local.borrow_mut(), ctx)?;
         if !keep {
             pipeline_stop.abort();
         }
         Ok(keep)
     };
+    // Operators refused memory on this worker may ask the sink to spill its local state.
+    // The sink is never mid-`consume` when an operator runs, so the borrow is free; a relief
+    // requested from inside `consume` finds it busy and releases nothing.
+    let relief = || match sink_local.try_borrow_mut() {
+        Ok(mut local) => pipeline.sink.0.relieve_pressure_dyn(&mut local, ctx),
+        Err(_) => Ok(0),
+    };
+    crate::exec::pipeline::pressure::with_relief(&relief, || {
+        drive_worker(
+            pipeline,
+            ctx,
+            pipeline_stop,
+            &mut src_local,
+            &mut op_locals,
+            &mut consume,
+        )
+    })?;
+    Ok(Some(sink_local.into_inner()))
+}
+
+fn drive_worker(
+    pipeline: &Pipeline,
+    ctx: &ExecContext<'_>,
+    pipeline_stop: &PipelineStop,
+    src_local: &mut LocalStateBox,
+    op_locals: &mut [LocalStateBox],
+    consume: &mut dyn FnMut(ExecBatch) -> Result<bool>,
+) -> Result<()> {
+    let shared_stop = Some(pipeline_stop);
 
     while stop_before(0, ctx, shared_stop).is_none() {
-        let Some(raw_batch) = pipeline.source.0.next_batch_dyn(&mut src_local, ctx)? else {
+        let Some(raw_batch) = pipeline.source.0.next_batch_dyn(src_local, ctx)? else {
             break;
         };
         if stop_before(0, ctx, shared_stop).is_some() {
@@ -308,11 +340,11 @@ fn run_worker(
         if let Some(stop) = push_through_ops(
             batch,
             &pipeline.ops,
-            &mut op_locals,
+            op_locals,
             0,
             ctx,
             shared_stop,
-            &mut consume,
+            consume,
         )? {
             pipeline_stop.record(stop);
             break;
@@ -322,14 +354,7 @@ fn run_worker(
     // Drain in upstream-to-downstream order, starting after any stopped operator.
     let mut op_idx = pipeline_stop.first_flush_op.load(Ordering::Relaxed);
     while op_idx < pipeline.ops.len() {
-        match flush_op(
-            &pipeline.ops,
-            &mut op_locals,
-            op_idx,
-            ctx,
-            shared_stop,
-            &mut consume,
-        )? {
+        match flush_op(&pipeline.ops, op_locals, op_idx, ctx, shared_stop, consume)? {
             FlushStep::More => {}
             FlushStep::Done => op_idx += 1,
             FlushStep::Stopped(stop) => {
@@ -338,8 +363,7 @@ fn run_worker(
             }
         }
     }
-
-    Ok(Some(sink_local))
+    Ok(())
 }
 
 /// Execute a single `Pipeline` to completion using inline single-thread execution when
@@ -389,9 +413,11 @@ pub fn execute_pipeline(pipeline: &Pipeline, ctx: &ExecContext<'_>) -> Result<()
             let mut handles = Vec::with_capacity(workers - 1);
             for idx in 1..workers {
                 let builder = std::thread::Builder::new().name(format!("fdb-pipe-{idx}"));
-                match builder.spawn_scoped(scope, || {
-                    let mut guard = StopOnDrop::new(&pipeline_stop);
-                    let res = run_worker(pipeline, ctx, &pipeline_stop);
+                let pipeline_stop = &pipeline_stop;
+                match builder.spawn_scoped(scope, move || {
+                    crate::exec::spill::workspace::set_trace_worker(idx as u32);
+                    let mut guard = StopOnDrop::new(pipeline_stop);
+                    let res = run_worker(pipeline, ctx, pipeline_stop);
                     if res.is_ok() {
                         guard.disarm();
                     }
@@ -403,6 +429,7 @@ pub fn execute_pipeline(pipeline: &Pipeline, ctx: &ExecContext<'_>) -> Result<()
             }
 
             let inline_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                crate::exec::spill::workspace::set_trace_worker(0);
                 let mut guard = StopOnDrop::new(&pipeline_stop);
                 let res = run_worker(pipeline, ctx, &pipeline_stop);
                 if res.is_ok() {
@@ -538,7 +565,11 @@ impl StageResources<'_> {
 struct StageOutputQueue {
     buffered: VecDeque<StagedBatch>,
     buffered_bytes: usize,
-    spilled_overflow: Option<SequentialSpillRuns>,
+    /// Overflow runs and their protected write workspace, funded before any output beyond the
+    /// head is retained.
+    overflow: SequentialSpillRuns,
+    /// Whether outputs currently go to `overflow`.
+    overflowing: bool,
     overflow_readers: VecDeque<(Arc<RunFileReader>, usize)>,
     template: Option<MemoryReservation>,
 }
@@ -554,8 +585,13 @@ impl StageOutputQueue {
 
     fn push(&mut self, out: ExecBatch, ctx: &ExecContext<'_>) -> Result<()> {
         // Once outputs overflow to disk, later ones follow them there to keep FIFO order.
-        if self.spilled_overflow.is_some() || !self.overflow_readers.is_empty() {
+        if self.overflowing || !self.overflow_readers.is_empty() {
             return self.spill(&out, ctx);
+        }
+        // Only the head may be retained without a funded way to drain it: every later output
+        // needs a protected write workspace before it is held in RAM or on disk.
+        if !self.buffered.is_empty() && !self.overflow.ensure_for(&out, ctx)? {
+            return Err(self.overflow.refusal(ctx));
         }
         let template = self
             .template
@@ -590,19 +626,24 @@ impl StageOutputQueue {
     }
 
     fn spill(&mut self, batch: &ExecBatch, ctx: &ExecContext<'_>) -> Result<()> {
-        self.spilled_overflow
-            .get_or_insert_with(SequentialSpillRuns::default)
-            .writer_for_batch(batch, "stage_stepper_overflow_index", ctx)?
-            .append_spool_batch(batch, ctx.stats)
+        self.overflowing = true;
+        self.overflow
+            .append(batch, "stage_stepper_overflow_index", ctx)
     }
 
     fn pop(&mut self, ctx: &ExecContext<'_>) -> Result<Option<ExecBatch>> {
         if let Some(staged) = self.buffered.pop_front() {
             self.buffered_bytes -= staged.reserved_bytes();
+            if self.buffered.is_empty() && !self.overflowing && self.overflow_readers.is_empty() {
+                // Drained without overflowing: release the protected write workspace.
+                self.overflow = SequentialSpillRuns::default();
+            }
             // The caller receives the batch together with its exact reservation.
             return Ok(Some(staged.into_charged_batch()));
         }
-        if let Some(spill) = self.spilled_overflow.take() {
+        if self.overflowing {
+            self.overflowing = false;
+            let spill = std::mem::take(&mut self.overflow);
             self.overflow_readers
                 .extend(spill.finish(ctx)?.into_iter().map(|reader| (reader, 0)));
         }
@@ -627,7 +668,7 @@ impl StageOutputQueue {
                 .iter()
                 .map(|(reader, next)| reader.block_count().saturating_sub(*next))
                 .sum::<usize>()
-            + usize::from(self.spilled_overflow.is_some())
+            + usize::from(self.overflowing)
     }
 
     /// Drop every queued batch, reservation and spill file.
@@ -1277,6 +1318,66 @@ mod tests {
 
     /// `F-010`: queued stage outputs are charged and byte-capped; overflow goes to disk, comes back
     /// in FIFO order, and clearing the queue releases its memory and spill files.
+    /// The queue head is handed over without a workspace, but a second output is retained only
+    /// once a protected overflow workspace is funded. A refusal leaves the queue unchanged, and
+    /// draining the queue releases the workspace.
+    #[test]
+    fn stage_output_queue_funds_overflow_before_retaining_beyond_the_head() {
+        let cfg = ExecutionConfig {
+            memory_limit_bytes: 256 * 1024,
+            target_batch_bytes: 32 * 1024,
+            ..ExecutionConfig::default()
+        };
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let ctx = ExecContext::for_test(&[], &cfg, &stats, &cancelled);
+        let make = |start: i64| {
+            let ids: Vec<i64> = (start..start + 16).collect();
+            ExecBatch::new(
+                arrow_array::RecordBatch::try_new(
+                    Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+                        "id",
+                        arrow_schema::DataType::Int64,
+                        false,
+                    )])),
+                    vec![Arc::new(Int64Array::from(ids)) as arrow_array::ArrayRef],
+                )
+                .unwrap(),
+            )
+        };
+        let mem = Arc::clone(ctx.memory_manager());
+        let mut queue = StageOutputQueue::default();
+        let mut competing = ctx.reserve_memory("test_competing");
+        competing.try_grow(mem.available_bytes() - 1024).unwrap();
+        queue.push(make(0), &ctx).unwrap();
+        let used = mem.used_bytes();
+        let err = queue.push(make(16), &ctx).unwrap_err();
+        assert!(matches!(err, Error::MemoryLimitExceeded { .. }), "{err:?}");
+        assert_eq!(queue.buffered.len(), 1);
+        assert!(!queue.overflowing);
+        assert_eq!(mem.used_bytes(), used);
+        assert_eq!(
+            mem.admission_outcome_count(crate::exec::spill::AdmissionOutcome::Terminal),
+            1
+        );
+        drop(competing);
+        queue.push(make(16), &ctx).unwrap();
+        assert!(queue.overflow.protected_bytes() > 0);
+        let mut ids = Vec::new();
+        while let Some(out) = queue.pop(&ctx).unwrap() {
+            let a = out
+                .batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            ids.extend(a.values().iter().copied());
+        }
+        assert_eq!(ids, (0..32).collect::<Vec<_>>());
+        assert_eq!(queue.overflow.protected_bytes(), 0);
+        assert_eq!(mem.used_bytes(), 0);
+    }
+
     #[test]
     fn stage_output_queue_spills_overflow_in_order_and_cleans_up() {
         let cfg = ExecutionConfig {
@@ -1317,7 +1418,7 @@ mod tests {
         let ops = ctx.memory_manager().reservation_ops();
         assert!(ops <= 32 * 16, "{ops} reservation ops for 32 pushes");
         assert_eq!(queue.len(), queue.buffered.len() + 1);
-        assert!(queue.spilled_overflow.is_some(), "32 batches must overflow");
+        assert!(queue.overflowing, "32 batches must overflow");
         assert!(queue.buffered_bytes <= cap + 16 * 1024);
         assert!(ctx.memory_manager().used_bytes() >= queue.buffered_bytes);
         assert!(ctx.spill_manager().active_file_count() > 0);

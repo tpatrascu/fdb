@@ -6,6 +6,7 @@
 pub mod agg;
 pub mod join;
 pub mod plan;
+pub(crate) mod pressure;
 pub mod scan;
 pub mod scheduler;
 pub mod sort;
@@ -369,6 +370,17 @@ pub trait PipelineSink: Send + Sync {
     fn supports_parallel(&self) -> bool {
         true
     }
+
+    /// Release memory this worker's `local` state retains (for example by spilling staged
+    /// batches), so an operator upstream on the same worker can admit its output. Returns the
+    /// bytes released. Called between `consume` calls, never during one. Default: none.
+    fn relieve_pressure(
+        &self,
+        _local: &mut Self::LocalState,
+        _ctx: &ExecContext<'_>,
+    ) -> Result<usize> {
+        Ok(0)
+    }
 }
 
 // =========================================================================
@@ -527,6 +539,11 @@ pub(crate) trait DynPipelineSink: Send + Sync {
     fn combine_dyn(&self, local: LocalStateBox, ctx: &ExecContext<'_>) -> Result<()>;
     fn finalize_dyn(&self, ctx: &ExecContext<'_>) -> Result<()>;
     fn supports_parallel_dyn(&self) -> bool;
+    fn relieve_pressure_dyn(
+        &self,
+        local: &mut LocalStateBox,
+        ctx: &ExecContext<'_>,
+    ) -> Result<usize>;
 }
 
 impl<T: PipelineSink> DynPipelineSink for T {
@@ -559,6 +576,17 @@ impl<T: PipelineSink> DynPipelineSink for T {
 
     fn supports_parallel_dyn(&self) -> bool {
         self.supports_parallel()
+    }
+
+    fn relieve_pressure_dyn(
+        &self,
+        local: &mut LocalStateBox,
+        ctx: &ExecContext<'_>,
+    ) -> Result<usize> {
+        let state = local
+            .downcast_mut::<T::LocalState>()
+            .ok_or_else(|| Error::SqlExec("PipelineSink LocalState type mismatch".into()))?;
+        self.relieve_pressure(state, ctx)
     }
 }
 

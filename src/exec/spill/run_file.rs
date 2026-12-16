@@ -54,6 +54,10 @@ use crate::exec::spill::manager::{SpillFile, SpillManager};
 use crate::exec::spill::memory::{
     MemoryManager, MemoryReservation, ReservationKind, exec_batch_memory_bytes,
 };
+use crate::exec::spill::run_index::{
+    self, AnchorSampler, BlockLocation, Fence, IndexSpool, IndexStream, PagedLoc, anchor_budget,
+    compare_fence, paged_index_bytes, resident_index_budget,
+};
 use crate::exec::spill::{map_spill_read_error, spill_corrupt as corrupt};
 use crate::index::key::{TAG_NON_NULL, TAG_NULL, TAG_NULL_FIRST, prefix_successor};
 use crate::types::{DataType, read_slice, read_u8, read_u32, read_u64};
@@ -1198,6 +1202,7 @@ fn keys_are_sorted(keys: &EncodedKeys) -> bool {
     (1..keys.len()).all(|i| keys.key_at(i - 1) <= keys.key_at(i))
 }
 
+#[cfg(test)]
 fn validate_index_entry(
     entry: &BlockIndexEntry,
     next_offset: u64,
@@ -1206,33 +1211,52 @@ fn validate_index_entry(
     sorted: bool,
     path: &Path,
 ) -> Result<u64> {
-    let end_offset = entry
-        .file_offset
-        .checked_add(u64::from(entry.block_len))
+    validate_index_fields(
+        (entry.file_offset, entry.block_len, entry.row_count),
+        &entry.min_key,
+        &entry.max_key,
+        next_offset,
+        index_offset,
+        previous_max,
+        sorted,
+        path,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_index_fields(
+    (file_offset, block_len, row_count): (u64, u32, u32),
+    min_key: &[u8],
+    max_key: &[u8],
+    next_offset: u64,
+    index_offset: u64,
+    previous_max: Option<&[u8]>,
+    sorted: bool,
+    path: &Path,
+) -> Result<u64> {
+    let end_offset = file_offset
+        .checked_add(u64::from(block_len))
         .ok_or_else(|| corrupt(path, "block end offset overflow"))?;
-    if entry.file_offset != next_offset
+    if file_offset != next_offset
         || end_offset > index_offset
-        || (entry.block_len as usize) < BLOCK_HEADER_LEN
-        || entry.row_count == 0
+        || (block_len as usize) < BLOCK_HEADER_LEN
+        || row_count == 0
     {
         return Err(corrupt(
             path,
             format!(
-                "invalid block range [{}..{end_offset}), expected a nonempty block at {next_offset} ending by {index_offset}",
-                entry.file_offset
+                "invalid block range [{file_offset}..{end_offset}), expected a nonempty block at {next_offset} ending by {index_offset}"
             ),
         ));
     }
     if sorted {
-        if entry.min_key > entry.max_key
-            || previous_max.is_some_and(|max| max > entry.min_key.as_slice())
-        {
+        if min_key > max_key || previous_max.is_some_and(|max| max > min_key) {
             return Err(corrupt(
                 path,
                 "sparse block index key fences are out of order",
             ));
         }
-    } else if !entry.min_key.is_empty() || !entry.max_key.is_empty() {
+    } else if !min_key.is_empty() || !max_key.is_empty() {
         return Err(corrupt(
             path,
             "unsorted run has sparse block index key fences",
@@ -1267,7 +1291,18 @@ pub struct RunFileWriter {
     max_key_abs_weight: u128,
     cur_key_abs_weight: u128,
     has_split_pieces: bool,
+    /// Resident full entries while they fit `index_budget`.
     index: Vec<BlockIndexEntry>,
+    /// Fence bytes held by `index`.
+    resident_key_bytes: usize,
+    /// Entries streamed to a temporary file once the resident budget is exceeded.
+    paged: Option<PagedWriterIndex>,
+    /// Exact maximum key of the previous block while paged (ordering and split-piece checks).
+    prev_max_key: Vec<u8>,
+    /// Bytes of `reservation` charged for the paged index.
+    index_charge: usize,
+    index_budget: usize,
+    anchor_budget: usize,
     compact_index: Option<Vec<BlockLocation>>,
     compact_in_memory_fences: bool,
     bloom: Option<BlockedBloomFilter>,
@@ -1275,6 +1310,14 @@ pub struct RunFileWriter {
     distinct_prefixes: Option<u64>,
     reservation: Option<MemoryReservation>,
     workspace: Option<MemoryReservation>,
+}
+
+/// Writer index state after paging: block locations, sampled anchors and the temporary file
+/// holding every serialized entry.
+struct PagedWriterIndex {
+    spool: IndexSpool,
+    locs: Vec<PagedLoc>,
+    sampler: AnchorSampler,
 }
 
 /// Fraction of the currently available memory a new run's Bloom filter may claim. The rest stays
@@ -1303,7 +1346,7 @@ fn admit_bloom_filter(
     if blocks == 0 {
         return Ok(None);
     }
-    match res.try_grow(blocks * BlockedBloomFilter::BLOCK_BYTES) {
+    match res.try_grow_optional(blocks * BlockedBloomFilter::BLOCK_BYTES) {
         Ok(_) => Ok(Some(BlockedBloomFilter::with_blocks(blocks, SEED))),
         // Lost a race for the headroom: fall back to a fence-only run.
         Err(Error::MemoryLimitExceeded { .. }) => Ok(None),
@@ -1579,6 +1622,8 @@ impl RunFileWriter {
         let identity = FileIdentity::of(&file)?;
         let file = standalone_handle.then_some(file);
         let is_sorted = options.sorted;
+        let limit = reservation.as_ref().map(MemoryReservation::limit_bytes);
+        let index_budget = resident_index_budget(limit);
         Ok(Self {
             spill_file,
             spill_mgr,
@@ -1601,6 +1646,12 @@ impl RunFileWriter {
             cur_key_abs_weight: 0,
             has_split_pieces: false,
             index: Vec::new(),
+            resident_key_bytes: 0,
+            paged: None,
+            prev_max_key: Vec::new(),
+            index_charge: 0,
+            index_budget,
+            anchor_budget: anchor_budget(limit),
             compact_index: None,
             compact_in_memory_fences: false,
             bloom,
@@ -1712,6 +1763,21 @@ impl RunFileWriter {
         stats: &AtomicExecutionStats,
     ) -> Result<()> {
         self.append_sized_blocks(batch, None, Some(stats), 32, spool_block_row_bytes)
+    }
+
+    /// Append `batch` in blocks of at most `block_target` encoded bytes (a single wider row
+    /// still forms its own block), so a caller-funded workspace covers every block.
+    pub(crate) fn append_spool_blocks(
+        &mut self,
+        batch: &ExecBatch,
+        stats: &AtomicExecutionStats,
+        block_target: usize,
+    ) -> Result<()> {
+        let divisor = self
+            .reservation
+            .as_ref()
+            .map_or(1, |r| (r.limit_bytes() / block_target.max(1)).max(1));
+        self.append_sized_blocks(batch, None, Some(stats), divisor, spool_block_row_bytes)
     }
 
     /// Encode a borrowed row without making a gathered Arrow copy first.
@@ -1881,6 +1947,208 @@ impl RunFileWriter {
         result
     }
 
+    /// Exact previous block maximum key (sorted runs), independent of optional anchors.
+    fn last_max_key(&self) -> Option<&[u8]> {
+        match &self.paged {
+            Some(_) => (self.row_count > 0).then_some(self.prev_max_key.as_slice()),
+            None => self.index.last().map(|entry| entry.max_key.as_slice()),
+        }
+    }
+
+    fn index_len(&self) -> usize {
+        match (&self.paged, &self.compact_index) {
+            (Some(paged), _) => paged.locs.len(),
+            (None, Some(locs)) => locs.len(),
+            (None, None) => self.index.len(),
+        }
+    }
+
+    /// Bytes charged for the resident index while it holds full entries.
+    fn resident_index_charge(&self) -> usize {
+        self.index
+            .capacity()
+            .saturating_mul(size_of::<BlockIndexEntry>())
+            .saturating_add(self.resident_key_bytes)
+    }
+
+    /// Admit index growth for one more block before any mutation. Returns the number of spare
+    /// entries to reserve. Paged growth beyond the next mandatory entry is optional.
+    fn admit_index_entry(&mut self, fence_bytes: usize, max_key_len: usize) -> Result<usize> {
+        if self.paged.is_none()
+            && self.compact_index.is_none()
+            && self
+                .resident_index_charge()
+                .saturating_add(fence_bytes)
+                .saturating_add(size_of::<BlockIndexEntry>())
+                > self.index_budget
+        {
+            self.page_index()?;
+        }
+        if let Some(paged) = &self.paged {
+            let len = paged.locs.len();
+            let capacity = paged.locs.capacity();
+            let key_growth = max_key_len.saturating_sub(self.prev_max_key.capacity());
+            let mut extra = if len == capacity { len.max(1) } else { 0 };
+            if self.reservation.is_some() {
+                let mut admit = |entries: usize| {
+                    let bytes =
+                        key_growth.saturating_add(entries.saturating_mul(size_of::<PagedLoc>()));
+                    let mut grant = if entries > 1 {
+                        let mut optional = self
+                            .reservation
+                            .as_ref()
+                            .unwrap()
+                            .sibling("spill_index_entry");
+                        optional.try_grow_optional(bytes)?;
+                        optional
+                    } else {
+                        self.reserve_write_scratch("spill_index_entry", bytes)?
+                            .unwrap()
+                    };
+                    self.reservation.as_mut().unwrap().absorb(&mut grant);
+                    Ok::<_, Error>(())
+                };
+                match admit(extra) {
+                    Err(Error::MemoryLimitExceeded { .. }) if extra > 1 => {
+                        admit(1)?;
+                        extra = 1;
+                    }
+                    result => result?,
+                }
+                self.index_charge = self
+                    .index_charge
+                    .saturating_add(key_growth)
+                    .saturating_add(extra.saturating_mul(size_of::<PagedLoc>()));
+            }
+            return Ok(extra);
+        }
+        let (index_len, index_capacity, entry_bytes) = self.compact_index.as_ref().map_or_else(
+            || {
+                (
+                    self.index.len(),
+                    self.index.capacity(),
+                    size_of::<BlockIndexEntry>(),
+                )
+            },
+            |index| (index.len(), index.capacity(), size_of::<BlockLocation>()),
+        );
+        let mut extra_entries = if index_len == index_capacity {
+            index_len.max(1)
+        } else {
+            0
+        };
+        if self.reservation.is_some() {
+            let mut admit = |entries: usize| {
+                let bytes = fence_bytes.saturating_add(entries.saturating_mul(entry_bytes));
+                let mut index_bytes = if entries > 1 {
+                    // A borrowed write workspace covers the required next index entry.
+                    // Optional capacity for future blocks must come from free headroom.
+                    let mut extra = self
+                        .reservation
+                        .as_ref()
+                        .unwrap()
+                        .sibling("spill_index_entry");
+                    extra.try_grow_optional(bytes)?;
+                    extra
+                } else {
+                    self.reserve_write_scratch("spill_index_entry", bytes)?
+                        .unwrap()
+                };
+                self.reservation.as_mut().unwrap().absorb(&mut index_bytes);
+                Ok::<_, Error>(())
+            };
+            let admission = admit(extra_entries);
+            match admission {
+                Err(Error::MemoryLimitExceeded { .. }) if extra_entries > 1 => {
+                    // Encoding already holds its scratch reservation. Only one more
+                    // index entry is required to publish this block.
+                    admit(1)?;
+                    extra_entries = 1;
+                }
+                result => {
+                    result?;
+                }
+            }
+        }
+        Ok(extra_entries)
+    }
+
+    /// Move the resident full entries to a temporary index file and keep only locations, the
+    /// exact previous maximum and budgeted anchors. Funds the new locations before releasing
+    /// the old entries, so old and new storage briefly coexist under admission.
+    fn page_index(&mut self) -> Result<()> {
+        let n = self.index.len();
+        let locs_bytes = n.saturating_add(1).saturating_mul(size_of::<PagedLoc>());
+        let last_max = self.index.last().map_or(0, |entry| entry.max_key.len());
+        let new_bytes = locs_bytes.saturating_add(last_max);
+        let mut grant = match &self.reservation {
+            Some(reservation) => {
+                let mut grant = reservation.sibling("spill_index_paging");
+                grant.try_grow(new_bytes)?;
+                Some(grant)
+            }
+            None => None,
+        };
+        let mut spool = IndexSpool::create(self.spill_mgr.as_ref(), &self.write_path)?;
+        let mut locs = Vec::with_capacity(n + 1);
+        for entry in &self.index {
+            let entry_offset = spool.append(
+                entry.file_offset,
+                entry.block_len,
+                entry.row_count,
+                &entry.min_key,
+                &entry.max_key,
+            )?;
+            locs.push(PagedLoc {
+                loc: BlockLocation {
+                    file_offset: entry.file_offset,
+                    block_len: entry.block_len,
+                    row_count: entry.row_count,
+                },
+                entry_offset,
+            });
+        }
+        let mut sampler = AnchorSampler::new(self.anchor_budget);
+        let old_charge = self.resident_index_charge();
+        let entries = std::mem::take(&mut self.index);
+        let mut prev_max = Vec::new();
+        let last = entries.len().saturating_sub(1);
+        for (block, entry) in entries.into_iter().enumerate() {
+            let BlockIndexEntry {
+                min_key, max_key, ..
+            } = entry;
+            if block == last {
+                prev_max = max_key.clone();
+            }
+            if self.options.sorted {
+                sampler.offer(block, &min_key, &max_key, || {
+                    (min_key.clone(), max_key.clone())
+                });
+            }
+        }
+        self.resident_key_bytes = 0;
+        self.prev_max_key = prev_max;
+        let paged = PagedWriterIndex {
+            spool,
+            locs,
+            sampler,
+        };
+        let live = paged_index_bytes(paged.locs.capacity(), &paged.sampler.anchors)
+            .saturating_add(self.prev_max_key.capacity());
+        if let (Some(reservation), Some(grant)) = (self.reservation.as_mut(), grant.as_mut()) {
+            reservation.absorb(grant);
+            let charged = old_charge.saturating_add(new_bytes);
+            if charged > live {
+                reservation.shrink(charged - live);
+            } else {
+                reservation.try_grow(live - charged)?;
+            }
+        }
+        self.index_charge = live;
+        self.paged = Some(paged);
+        Ok(())
+    }
+
     fn write_encoded_block(
         &mut self,
         scratch: Vec<u8>,
@@ -1891,12 +2159,7 @@ impl RunFileWriter {
     ) -> Result<()> {
         let (min_key, max_key) = if let Some(k) = keys {
             let min = k.key_at(0);
-            if !keys_are_sorted(k)
-                || self
-                    .index
-                    .last()
-                    .is_some_and(|prev| prev.max_key.as_slice() > min)
-            {
+            if !keys_are_sorted(k) || self.last_max_key().is_some_and(|prev| prev > min) {
                 return Err(Error::InvalidSchema(
                     "RunFileWriter keys must be appended in non-decreasing order".into(),
                 ));
@@ -1926,55 +2189,13 @@ impl RunFileWriter {
             .checked_add(u64::from(row_count_u32))
             .ok_or_else(|| Error::Unsupported("run file row count overflow".into()))?;
         let fence_bytes = min_key.len().saturating_add(max_key.len());
-        let (index_len, index_capacity, entry_bytes) = self.compact_index.as_ref().map_or_else(
-            || {
-                (
-                    self.index.len(),
-                    self.index.capacity(),
-                    size_of::<BlockIndexEntry>(),
-                )
-            },
-            |index| (index.len(), index.capacity(), size_of::<BlockLocation>()),
-        );
-        let mut extra_entries = if index_len == index_capacity {
-            index_len.max(1)
-        } else {
-            0
-        };
-        if self.reservation.is_some() {
-            let mut admit = |entries: usize| {
-                let bytes = fence_bytes.saturating_add(entries.saturating_mul(entry_bytes));
-                let mut index_bytes = if entries > 1 {
-                    // A borrowed write workspace covers the required next index entry.
-                    // Optional capacity for future blocks must come from free headroom.
-                    let mut extra = self
-                        .reservation
-                        .as_ref()
-                        .unwrap()
-                        .sibling("spill_index_entry");
-                    extra.try_grow(bytes)?;
-                    extra
-                } else {
-                    self.reserve_write_scratch("spill_index_entry", bytes)?
-                        .unwrap()
-                };
-                self.reservation.as_mut().unwrap().absorb(&mut index_bytes);
-                Ok::<_, Error>(())
-            };
-            let admission = admit(extra_entries);
-            match admission {
-                Err(Error::MemoryLimitExceeded { .. }) if extra_entries > 1 => {
-                    // Encoding already holds its scratch reservation. Only one more
-                    // index entry is required to publish this block.
-                    admit(1)?;
-                    extra_entries = 1;
-                }
-                result => {
-                    result?;
-                }
-            }
-        }
-        if let Some(index) = &mut self.compact_index {
+        let extra_entries = self.admit_index_entry(fence_bytes, max_key.len())?;
+        let paged = self.paged.is_some();
+        if let Some(index) = &mut self.paged {
+            index.locs.reserve_exact(extra_entries);
+            self.prev_max_key
+                .reserve_exact(max_key.len().saturating_sub(self.prev_max_key.len()));
+        } else if let Some(index) = &mut self.compact_index {
             index.reserve_exact(extra_entries);
         } else {
             self.index.reserve_exact(extra_entries);
@@ -1988,20 +2209,41 @@ impl RunFileWriter {
         };
         if let Err(error) = write {
             self.poisoned = true;
-            if let Some(reservation) = self.reservation.as_mut() {
+            if !paged && let Some(reservation) = self.reservation.as_mut() {
                 reservation.shrink(fence_bytes);
             }
             return Err(error.into());
         }
         drop(scratch);
+        let entry_offset = match &mut self.paged {
+            Some(index) => {
+                match index
+                    .spool
+                    .append(file_offset, block_len, row_count_u32, min_key, max_key)
+                {
+                    Ok(offset) => Some(offset),
+                    Err(error) => {
+                        self.poisoned = true;
+                        return Err(error);
+                    }
+                }
+            }
+            None => None,
+        };
         self.write_offset = next_offset;
         self.row_count = next_row_count;
         match keys {
             Some(keys) => {
                 // Track exact per-key weight bounds, split pieces, Bloom insertions, and distinct
                 // prefixes in one sequential pass over this block's sorted keys.
-                let mut prev_key: Option<&[u8]> =
-                    self.index.last().map(|entry| entry.max_key.as_slice());
+                let prev_max = if self.row_count == u64::from(row_count_u32) {
+                    None
+                } else if paged {
+                    Some(self.prev_max_key.as_slice())
+                } else {
+                    self.index.last().map(|entry| entry.max_key.as_slice())
+                };
+                let mut prev_key: Option<&[u8]> = prev_max;
                 let mut prev_prefix: Option<&[u8]> =
                     prev_key.and_then(|pk| self.options.bloom_extractor.extract_prefix(pk).ok());
                 let mut distinct = 0u64;
@@ -2040,13 +2282,60 @@ impl RunFileWriter {
                 self.distinct_prefixes = None;
             }
         }
-        if let Some(index) = &mut self.compact_index {
+        if let Some(index) = &mut self.paged {
+            let block = index.locs.len();
+            index.locs.push(PagedLoc {
+                loc: BlockLocation {
+                    file_offset,
+                    block_len,
+                    row_count: row_count_u32,
+                },
+                entry_offset: entry_offset.unwrap(),
+            });
+            self.prev_max_key.clear();
+            self.prev_max_key.extend_from_slice(max_key);
+            // Anchors are optional: keep one only when its bytes are independently affordable.
+            let before = index.sampler.bytes();
+            let cost = run_index::anchor_cost(min_key, max_key);
+            let funded = self.options.sorted
+                && match self.reservation.as_mut() {
+                    Some(reservation) => {
+                        let mut optional = reservation.sibling("spill_index_anchor");
+                        match optional.try_grow_optional(cost) {
+                            Ok(_) => {
+                                reservation.absorb(&mut optional);
+                                true
+                            }
+                            Err(Error::MemoryLimitExceeded { .. }) => false,
+                            Err(error) => return Err(error),
+                        }
+                    }
+                    None => true,
+                };
+            if funded {
+                index.sampler.offer(block, min_key, max_key, || {
+                    (min_key.to_vec(), max_key.to_vec())
+                });
+                let after = index.sampler.bytes();
+                // Return the funded cost when the anchor was skipped, and any bytes freed by
+                // a density reduction.
+                let released = before.saturating_add(cost).saturating_sub(after);
+                if let Some(reservation) = self.reservation.as_mut() {
+                    reservation.shrink(released);
+                }
+                self.index_charge = self
+                    .index_charge
+                    .saturating_add(after)
+                    .saturating_sub(before);
+            }
+        } else if let Some(index) = &mut self.compact_index {
             index.push(BlockLocation {
                 file_offset,
                 block_len,
                 row_count: row_count_u32,
             });
         } else {
+            self.resident_key_bytes = self.resident_key_bytes.saturating_add(fence_bytes);
             self.index.push(BlockIndexEntry {
                 file_offset,
                 block_len,
@@ -2091,10 +2380,7 @@ impl RunFileWriter {
                 "RunFileWriter is poisoned after a prior write error".into(),
             ));
         }
-        let entries = self
-            .compact_index
-            .as_ref()
-            .map_or(self.index.len(), Vec::len);
+        let entries = self.index_len();
         let block_count = u32::try_from(entries)
             .map_err(|_| Error::Unsupported("run file block count exceeds u32::MAX".into()))?;
 
@@ -2111,6 +2397,12 @@ impl RunFileWriter {
         let mut idx_crc = crc32c(&count);
         file.write_all(&count)?;
         self.write_offset += count.len() as u64;
+        if let Some(paged) = &self.paged {
+            // Copy the paged entries in their serialized order instead of rebuilding them.
+            idx_crc = paged.spool.copy_into(&file, self.write_offset, idx_crc)?;
+            self.write_offset += paged.spool.len();
+            file.seek(SeekFrom::Start(self.write_offset))?;
+        }
         let index = self
             .index
             .iter()
@@ -2238,7 +2530,30 @@ impl RunFileWriter {
         }
 
         let mut reservation = self.reservation;
-        let run_index = if let Some(locs) = self.compact_index {
+        let run_index = if let Some(paged) = self.paged {
+            let body = index_offset + 4;
+            let PagedWriterIndex {
+                spool,
+                mut locs,
+                sampler,
+            } = paged;
+            drop(spool);
+            for loc in &mut locs {
+                loc.entry_offset += body;
+            }
+            let anchors = sampler.finish();
+            let live = paged_index_bytes(locs.capacity(), &anchors);
+            if let Some(res) = reservation.as_mut() {
+                // `prev_max_key` and spare anchor capacity drop with the writer.
+                let charged = self.index_charge;
+                if charged > live {
+                    res.shrink(charged - live);
+                } else {
+                    res.try_grow(live - charged)?;
+                }
+            }
+            RunIndex::Paged { locs, anchors }
+        } else if let Some(locs) = self.compact_index {
             RunIndex::CompactSampled {
                 locs,
                 anchors: Vec::new(),
@@ -2276,13 +2591,6 @@ impl RunFileWriter {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-struct BlockLocation {
-    file_offset: u64,
-    block_len: u32,
-    row_count: u32,
-}
-
 /// Unified in-memory block index for [`RunFileReader`].
 #[derive(Debug)]
 enum RunIndex {
@@ -2294,6 +2602,12 @@ enum RunIndex {
     /// retaining O(B) unbounded fence memory.
     CompactSampled {
         locs: Vec<BlockLocation>,
+        anchors: Vec<(usize, Vec<u8>, Vec<u8>)>,
+    },
+    /// Large indexes: 24-byte locations carrying each entry's absolute offset in the sealed
+    /// index, plus budgeted anchors. Exact fences are read from the run file on demand.
+    Paged {
+        locs: Vec<PagedLoc>,
         anchors: Vec<(usize, Vec<u8>, Vec<u8>)>,
     },
 }
@@ -2363,6 +2677,7 @@ impl RunIndex {
         match self {
             RunIndex::FullFences(v) => v.len(),
             RunIndex::CompactSampled { locs, .. } => locs.len(),
+            RunIndex::Paged { locs, .. } => locs.len(),
         }
     }
 
@@ -2380,6 +2695,15 @@ impl RunIndex {
                 row_count: e.row_count,
             }),
             RunIndex::CompactSampled { locs, .. } => locs.get(block_idx).copied(),
+            RunIndex::Paged { locs, .. } => locs.get(block_idx).map(|paged| paged.loc),
+        }
+    }
+
+    #[inline]
+    fn anchors(&self) -> &[(usize, Vec<u8>, Vec<u8>)] {
+        match self {
+            RunIndex::FullFences(_) => &[],
+            RunIndex::CompactSampled { anchors, .. } | RunIndex::Paged { anchors, .. } => anchors,
         }
     }
 
@@ -2387,7 +2711,7 @@ impl RunIndex {
     fn min_key(&self) -> Option<&[u8]> {
         match self {
             RunIndex::FullFences(v) => v.first().map(|e| e.min_key.as_slice()),
-            RunIndex::CompactSampled { anchors, .. } => anchors
+            RunIndex::CompactSampled { anchors, .. } | RunIndex::Paged { anchors, .. } => anchors
                 .first()
                 .filter(|(b, _, _)| *b == 0)
                 .map(|(_, min_k, _)| min_k.as_slice()),
@@ -2402,11 +2726,34 @@ impl RunIndex {
                 .last()
                 .filter(|(b, _, _)| *b + 1 == locs.len())
                 .map(|(_, _, max_k)| max_k.as_slice()),
+            RunIndex::Paged { locs, anchors } => anchors
+                .last()
+                .filter(|(b, _, _)| *b + 1 == locs.len())
+                .map(|(_, _, max_k)| max_k.as_slice()),
         }
+    }
+
+    /// Anchor-narrowed candidate range `[lo, hi)` for the first block whose maximum is at least
+    /// `encoded_key`; `hi` itself is the answer when no block in the range qualifies.
+    fn anchor_seek_range(&self, encoded_key: &[u8]) -> (usize, usize) {
+        let anchors = self.anchors();
+        let a_pos = anchors.partition_point(|(_, _, max_k)| max_k.as_slice() < encoded_key);
+        let hi = anchors.get(a_pos).map_or(self.len(), |(blk, _, _)| *blk);
+        let lo = if a_pos == 0 {
+            0
+        } else {
+            anchors[a_pos - 1].0 + 1
+        };
+        (lo.min(hi), hi)
     }
 
     fn seek_block(&self, encoded_key: &[u8]) -> Option<usize> {
         match self {
+            RunIndex::Paged { .. } => {
+                // Conservative without file access: the earliest candidate block.
+                let (lo, hi) = self.anchor_seek_range(encoded_key);
+                (lo.min(hi) < self.len()).then_some(lo.min(hi))
+            }
             RunIndex::FullFences(v) => {
                 let idx = v.partition_point(|e| e.max_key.as_slice() < encoded_key);
                 (idx < v.len()).then_some(idx)
@@ -2439,7 +2786,7 @@ impl RunIndex {
     fn block_min_key_ge(&self, block_idx: usize, hi: &[u8]) -> bool {
         match self {
             RunIndex::FullFences(v) => v.get(block_idx).is_some_and(|e| e.min_key.as_slice() >= hi),
-            RunIndex::CompactSampled { anchors, .. } => {
+            RunIndex::CompactSampled { anchors, .. } | RunIndex::Paged { anchors, .. } => {
                 let pos = anchors.partition_point(|(b, _, _)| *b <= block_idx);
                 if pos == 0 {
                     return false;
@@ -2458,7 +2805,7 @@ impl RunIndex {
     fn block_min_key_gt(&self, block_idx: usize, key: &[u8]) -> bool {
         match self {
             RunIndex::FullFences(v) => v.get(block_idx).is_some_and(|e| e.min_key.as_slice() > key),
-            RunIndex::CompactSampled { anchors, .. } => {
+            RunIndex::CompactSampled { anchors, .. } | RunIndex::Paged { anchors, .. } => {
                 let pos = anchors.partition_point(|(b, _, _)| *b <= block_idx);
                 if pos == 0 {
                     return false;
@@ -2507,7 +2854,7 @@ impl RunIndex {
                     ));
                 }
             }
-            RunIndex::CompactSampled { anchors, .. } => {
+            RunIndex::CompactSampled { anchors, .. } | RunIndex::Paged { anchors, .. } => {
                 match anchors.binary_search_by_key(&block_idx, |(b, _, _)| *b) {
                     Ok(pos) => {
                         let (_, ref min_k, ref max_k) = anchors[pos];
@@ -2554,6 +2901,7 @@ impl RunIndex {
                 .max()
                 .unwrap_or(0),
             RunIndex::CompactSampled { locs, .. } => locs.iter().copied().map(f).max().unwrap_or(0),
+            RunIndex::Paged { locs, .. } => locs.iter().map(|p| f(p.loc)).max().unwrap_or(0),
         }
     }
 }
@@ -2897,19 +3245,25 @@ impl RunFileReader {
             ));
         }
 
-        // 4. Decode & validate Sparse Block Index (admitting metadata before decoding).
+        // 4. Stream and validate the Sparse Block Index through bounded scratch, building
+        // either full resident fences or a paged representation (locations plus anchors).
         let index_len = usize::try_from(index_end - index_offset)
             .map_err(|_| corrupt(&path, "index section length overflow"))?;
         if index_len < 8 {
             return Err(corrupt(&path, "sparse block index truncated"));
         }
+        let body_end = index_end - 4;
+        let limit = memory.map(|mem| mem.limit_bytes());
+        let chunk = index_len.min(64 * 1024);
         if let Some(ref mut sc) = scratch_res {
-            sc.resize(index_len)?;
+            sc.resize(chunk)?;
         }
-        let idx_raw = read_exact_at(&file, &path, index_offset, index_len)?;
-        let idx_body = &idx_raw[..idx_raw.len() - 4];
-        let expected_idx_crc = u32::from_le_bytes(idx_raw[idx_raw.len() - 4..].try_into().unwrap());
-        let actual_idx_crc = crc32c(idx_body);
+        // Verify the checksum first in a bounded pass, so damage is reported as a CRC failure
+        // before any entry is interpreted.
+        let crc_raw = read_exact_at(&file, &path, body_end, 4)?;
+        let expected_idx_crc = u32::from_le_bytes(crc_raw[..4].try_into().unwrap());
+        let mut stream = IndexStream::new(&file, &path, index_offset, body_end, chunk);
+        let actual_idx_crc = stream.checksum_rest()?;
         if actual_idx_crc != expected_idx_crc {
             return Err(corrupt(
                 &path,
@@ -2918,71 +3272,116 @@ impl RunFileReader {
                 ),
             ));
         }
-
-        let mut cur = idx_body;
-        let idx_count = read_u32(&mut cur).map_err(|e| corrupt(&path, e.to_string()))? as usize;
+        let mut stream = stream.restart(index_offset);
+        let idx_count = stream.read_u32()? as usize;
         if idx_count != block_count {
             return Err(corrupt(
                 &path,
                 format!("index entry_count ({idx_count}) != header block_count ({block_count})"),
             ));
         }
-        // Minimum bytes per entry: file_offset(8) + block_len(4) + row_count(4) + min_len(4) + max_len(4) = 24.
-        if idx_count > cur.len() / 24 {
+        if idx_count as u64 > stream.remaining() / run_index::MIN_ENTRY_LEN as u64 {
             return Err(corrupt(
                 &path,
                 format!("index entry_count {idx_count} exceeds section bounds"),
             ));
         }
+        // Same rule as the writer: page once full resident entries would exceed the budget.
+        let resident_estimate = idx_count
+            .saturating_mul(size_of::<BlockIndexEntry>())
+            .saturating_add(
+                (stream.remaining() as usize)
+                    .saturating_sub(idx_count.saturating_mul(run_index::MIN_ENTRY_LEN)),
+            );
+        let paged = resident_estimate > resident_index_budget(limit);
         if let Some(ref mut mr) = meta_res {
-            let est_index_bytes = idx_count
-                .saturating_mul(size_of::<BlockIndexEntry>())
-                .saturating_add(cur.len().saturating_sub(idx_count.saturating_mul(24)))
-                .saturating_add(size_of::<RunFileReader>());
+            let est_index_bytes = if paged {
+                idx_count
+                    .saturating_mul(size_of::<PagedLoc>())
+                    .saturating_add(anchor_budget(limit))
+            } else {
+                idx_count
+                    .saturating_mul(size_of::<BlockIndexEntry>())
+                    .saturating_add(
+                        (stream.remaining() as usize)
+                            .saturating_sub(idx_count.saturating_mul(run_index::MIN_ENTRY_LEN)),
+                    )
+            }
+            .saturating_add(size_of::<RunFileReader>());
             mr.try_grow(est_index_bytes)?;
         }
-        let mut index: Vec<BlockIndexEntry> = Vec::with_capacity(idx_count);
+        let mut index: Vec<BlockIndexEntry> = Vec::new();
+        let mut locs: Vec<PagedLoc> = Vec::new();
+        if paged {
+            locs.reserve_exact(idx_count);
+        } else {
+            index.reserve_exact(idx_count);
+        }
+        let mut sampler = AnchorSampler::new(anchor_budget(limit));
+        let mut min_buf = Vec::new();
+        let mut max_buf = Vec::new();
+        let mut prev_max = Vec::new();
         let mut total_rows_check = 0u64;
         let mut next_offset = data_start;
-        for _ in 0..idx_count {
-            let file_offset = read_u64(&mut cur).map_err(|e| corrupt(&path, e.to_string()))?;
-            let block_len = read_u32(&mut cur).map_err(|e| corrupt(&path, e.to_string()))?;
-            let b_rows = read_u32(&mut cur).map_err(|e| corrupt(&path, e.to_string()))?;
-            let min_len = read_u32(&mut cur).map_err(|e| corrupt(&path, e.to_string()))? as usize;
-            let min_key = read_slice(&mut cur, min_len)
-                .map_err(|e| corrupt(&path, e.to_string()))?
-                .to_vec();
-            let max_len = read_u32(&mut cur).map_err(|e| corrupt(&path, e.to_string()))? as usize;
-            let max_key = read_slice(&mut cur, max_len)
-                .map_err(|e| corrupt(&path, e.to_string()))?
-                .to_vec();
-            let entry = BlockIndexEntry {
-                file_offset,
-                block_len,
-                row_count: b_rows,
-                min_key,
-                max_key,
-            };
-            next_offset = validate_index_entry(
-                &entry,
+        for block in 0..idx_count {
+            let entry_offset = stream.position();
+            let file_offset = stream.read_u64()?;
+            let block_len = stream.read_u32()?;
+            let b_rows = stream.read_u32()?;
+            let min_len = stream.read_u32()? as usize;
+            stream.read_key(min_len, &mut min_buf, scratch_res.as_mut())?;
+            let max_len = stream.read_u32()? as usize;
+            stream.read_key(max_len, &mut max_buf, scratch_res.as_mut())?;
+            next_offset = validate_index_fields(
+                (file_offset, block_len, b_rows),
+                &min_buf,
+                &max_buf,
                 next_offset,
                 index_offset,
-                index.last().map(|previous| previous.max_key.as_slice()),
+                (block > 0).then_some(prev_max.as_slice()),
                 sorted,
                 &path,
             )?;
             total_rows_check = total_rows_check
                 .checked_add(u64::from(b_rows))
                 .ok_or_else(|| corrupt(&path, "row count sum overflow"))?;
-            index.push(entry);
+            if paged {
+                locs.push(PagedLoc {
+                    loc: BlockLocation {
+                        file_offset,
+                        block_len,
+                        row_count: b_rows,
+                    },
+                    entry_offset,
+                });
+                if sorted {
+                    sampler.offer(block, &min_buf, &max_buf, || {
+                        (min_buf.clone(), max_buf.clone())
+                    });
+                }
+            } else {
+                index.push(BlockIndexEntry {
+                    file_offset,
+                    block_len,
+                    row_count: b_rows,
+                    min_key: min_buf.clone(),
+                    max_key: max_buf.clone(),
+                });
+            }
+            std::mem::swap(&mut prev_max, &mut max_buf);
         }
-        if !cur.is_empty() {
+        if stream.remaining() != 0 {
             return Err(corrupt(
                 &path,
-                format!("sparse block index has {} trailing bytes", cur.len()),
+                format!(
+                    "sparse block index has {} trailing bytes",
+                    stream.remaining()
+                ),
             ));
         }
-        drop(idx_raw);
+        debug_assert_eq!(stream.crc(), expected_idx_crc);
+        drop(stream);
+        drop((min_buf, max_buf, prev_max));
         if let Some(ref mut sc) = scratch_res {
             sc.release_all();
         }
@@ -2998,6 +3397,14 @@ impl RunFileReader {
                 "indexed blocks do not fill the run data section",
             ));
         }
+        let run_index = if paged {
+            RunIndex::Paged {
+                locs,
+                anchors: sampler.finish(),
+            }
+        } else {
+            RunIndex::FullFences(index)
+        };
 
         // 5. Optional Blocked Bloom Filter (admitting before reading/allocating).
         let bloom = if has_bloom {
@@ -3023,13 +3430,17 @@ impl RunFileReader {
 
         // Shrink `meta_res` to exact live retained metadata footprint.
         if let Some(ref mut mr) = meta_res {
-            let index_live = index
-                .capacity()
-                .saturating_mul(size_of::<BlockIndexEntry>())
-                .saturating_add(index.iter().fold(0usize, |acc, e| {
-                    acc.saturating_add(e.min_key.capacity())
-                        .saturating_add(e.max_key.capacity())
-                }));
+            let index_live = match &run_index {
+                RunIndex::FullFences(index) => index
+                    .capacity()
+                    .saturating_mul(size_of::<BlockIndexEntry>())
+                    .saturating_add(index.iter().fold(0usize, |acc, e| {
+                        acc.saturating_add(e.min_key.capacity())
+                            .saturating_add(e.max_key.capacity())
+                    })),
+                RunIndex::Paged { locs, anchors } => paged_index_bytes(locs.capacity(), anchors),
+                RunIndex::CompactSampled { .. } => 0,
+            };
             let bloom_live = bloom.as_ref().map_or(0, |b| b.data.capacity());
             let live = index_live
                 .saturating_add(bloom_live)
@@ -3055,7 +3466,7 @@ impl RunFileReader {
             total_abs_weight: run_stats.total_abs_weight,
             max_key_abs_weight: run_stats.max_key_abs_weight,
             has_split_pieces: run_stats.has_split_pieces,
-            index: RunIndex::FullFences(index),
+            index: run_index,
             bloom,
             distinct_prefixes: run_stats.distinct_prefixes,
             blocks_decoded: AtomicU64::new(0),
@@ -3163,24 +3574,95 @@ impl RunFileReader {
             .map_or(0, MemoryReservation::reserved)
     }
 
+    /// Location of block `block_idx`: `(file_offset, block_len, row_count)`.
     #[inline]
-    pub fn index_entries(&self) -> &[BlockIndexEntry] {
+    pub fn block_location(&self, block_idx: usize) -> Option<(u64, u32, u32)> {
+        self.index
+            .loc(block_idx)
+            .map(|loc| (loc.file_offset, loc.block_len, loc.row_count))
+    }
+
+    /// Whether the block index is paged (exact fences read from the sealed index on demand).
+    #[inline]
+    pub fn has_paged_index(&self) -> bool {
+        matches!(self.index, RunIndex::Paged { .. })
+    }
+
+    /// Number of fence anchors kept resident for a compact or paged index.
+    #[inline]
+    pub fn resident_anchor_count(&self) -> usize {
+        self.index.anchors().len()
+    }
+
+    /// Read block `block_idx`'s exact index entry. Resident indexes answer from memory; paged
+    /// ones read the sealed index; compact indexes without retained fences return `None`.
+    pub fn block_index_entry(&self, block_idx: usize) -> Result<Option<BlockIndexEntry>> {
         match &self.index {
-            RunIndex::FullFences(v) => v,
-            RunIndex::CompactSampled { .. } => &[],
+            RunIndex::FullFences(v) => Ok(v.get(block_idx).cloned()),
+            RunIndex::CompactSampled { .. } => Ok(None),
+            RunIndex::Paged { locs, .. } => {
+                let Some(paged) = locs.get(block_idx) else {
+                    return Ok(None);
+                };
+                let file = self
+                    .fd_pool
+                    .get_or_open(self.run_uid, &self.path, self.identity)?;
+                let (min_at, min_len) =
+                    run_index::fence_span(&file, &self.path, paged.entry_offset, Fence::Min)?;
+                let (max_at, max_len) =
+                    run_index::fence_span(&file, &self.path, paged.entry_offset, Fence::Max)?;
+                Ok(Some(BlockIndexEntry {
+                    file_offset: paged.loc.file_offset,
+                    block_len: paged.loc.block_len,
+                    row_count: paged.loc.row_count,
+                    min_key: read_exact_at(&file, &self.path, min_at, min_len)?,
+                    max_key: read_exact_at(&file, &self.path, max_at, max_len)?,
+                }))
+            }
         }
     }
 
-    /// True when block `block_idx` is provably wholly `>= hi` from retained fence anchors.
-    #[inline]
-    pub(crate) fn block_min_key_ge(&self, block_idx: usize, hi: &[u8]) -> bool {
-        self.index.block_min_key_ge(block_idx, hi)
+    /// Compare block `block_idx`'s exact fence with `key` from the sealed index.
+    fn paged_fence_cmp(
+        &self,
+        locs: &[PagedLoc],
+        block_idx: usize,
+        fence: Fence,
+        key: &[u8],
+    ) -> Result<std::cmp::Ordering> {
+        let file = self
+            .fd_pool
+            .get_or_open(self.run_uid, &self.path, self.identity)?;
+        compare_fence(&file, &self.path, locs[block_idx].entry_offset, fence, key)
     }
 
-    /// True when block `block_idx` is provably wholly `> key` from retained fence anchors.
+    /// True when block `block_idx` is provably wholly `>= hi`. Paged indexes consult the exact
+    /// fence on disk; a read failure only loses the proof.
+    #[inline]
+    pub(crate) fn block_min_key_ge(&self, block_idx: usize, hi: &[u8]) -> bool {
+        if self.index.block_min_key_ge(block_idx, hi) {
+            return true;
+        }
+        match &self.index {
+            RunIndex::Paged { locs, .. } if block_idx < locs.len() => self
+                .paged_fence_cmp(locs, block_idx, Fence::Min, hi)
+                .is_ok_and(|ord| ord != std::cmp::Ordering::Less),
+            _ => false,
+        }
+    }
+
+    /// True when block `block_idx` is provably wholly `> key`.
     #[inline]
     pub(crate) fn block_min_key_gt(&self, block_idx: usize, key: &[u8]) -> bool {
-        self.index.block_min_key_gt(block_idx, key)
+        if self.index.block_min_key_gt(block_idx, key) {
+            return true;
+        }
+        match &self.index {
+            RunIndex::Paged { locs, .. } if block_idx < locs.len() => self
+                .paged_fence_cmp(locs, block_idx, Fence::Min, key)
+                .is_ok_and(|ord| ord == std::cmp::Ordering::Greater),
+            _ => false,
+        }
     }
 
     #[inline]
@@ -3400,8 +3882,10 @@ impl RunFileReader {
         if !self.is_sorted() || self.index.is_empty() {
             return false;
         }
-        let (min_k, max_k) = (self.min_key().unwrap(), self.max_key().unwrap());
-        if encoded_key < min_k || encoded_key > max_k {
+        // Compact and paged indexes may not retain the global fences; skip that test then.
+        if self.min_key().is_some_and(|min_k| encoded_key < min_k)
+            || self.max_key().is_some_and(|max_k| encoded_key > max_k)
+        {
             return false;
         }
         match &self.bloom {
@@ -3419,12 +3903,11 @@ impl RunFileReader {
         if !self.is_sorted() || self.index.is_empty() {
             return false;
         }
-        let (min_k, max_k) = (self.min_key().unwrap(), self.max_key().unwrap());
-        if max_k < prefix {
+        if self.max_key().is_some_and(|max_k| max_k < prefix) {
             return false;
         }
         if let Some(succ) = prefix_successor(prefix)
-            && min_k >= succ.as_slice()
+            && self.min_key().is_some_and(|min_k| min_k >= succ.as_slice())
         {
             return false;
         }
@@ -3444,12 +3927,27 @@ impl RunFileReader {
         }
     }
 
-    /// Binary search the block index for the first block whose `max_key >= encoded_key`.
-    pub fn seek_block(&self, encoded_key: &[u8]) -> Option<usize> {
+    /// Find the first block whose `max_key >= encoded_key`, including duplicates that span
+    /// blocks. Paged indexes narrow the search with anchors, then binary search the exact fences
+    /// in the sealed index; I/O and corruption errors are returned, distinct from `Ok(None)`.
+    pub fn seek_block(&self, encoded_key: &[u8]) -> Result<Option<usize>> {
         if !self.is_sorted() || self.index.is_empty() {
-            return None;
+            return Ok(None);
         }
-        self.index.seek_block(encoded_key)
+        let RunIndex::Paged { locs, .. } = &self.index else {
+            return Ok(self.index.seek_block(encoded_key));
+        };
+        let (mut lo, mut hi) = self.index.anchor_seek_range(encoded_key);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.paged_fence_cmp(locs, mid, Fence::Max, encoded_key)? == std::cmp::Ordering::Less
+            {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        Ok((lo < locs.len()).then_some(lo))
     }
 }
 
@@ -3483,6 +3981,101 @@ pub(crate) fn spill_schema_bytes(schema: &SchemaRef) -> usize {
 
 fn spill_gather_row_base_bytes(columns: usize) -> usize {
     columns.saturating_mul(32).saturating_add(8)
+}
+
+/// Largest [`spool_block_row_bytes`] over the rows of `batch`, computed in one pass over the
+/// byte-view lengths (the fixed part is the same for every row).
+pub(crate) fn spool_max_row_bytes(batch: &ExecBatch) -> usize {
+    if batch.num_rows() == 0 {
+        return 0;
+    }
+    let fixed = batch.batch.columns().iter().fold(
+        usize::from(batch.weights.is_some()) * size_of::<i64>(),
+        |total, column| {
+            total
+                .saturating_add(match column.data_type() {
+                    ArrowDataType::Boolean => 1,
+                    ArrowDataType::Utf8View | ArrowDataType::BinaryView => 20,
+                    data_type => data_type.primitive_width().unwrap_or(32),
+                })
+                .saturating_add(usize::from(column.null_count() > 0))
+        },
+    );
+    fixed
+        .saturating_add(max_view_row_payload_bytes(&batch.batch, None))
+        .max(1)
+}
+
+/// Largest [`spill_gather_row_bytes`] over the rows of `batch`, in one pass over the byte-view
+/// lengths.
+pub(crate) fn spill_gather_max_row_bytes(batch: &RecordBatch) -> usize {
+    if batch.num_rows() == 0 {
+        return 0;
+    }
+    spill_gather_row_base_bytes(batch.num_columns())
+        .saturating_add(max_view_row_payload_bytes(batch, None))
+}
+
+/// Largest per-row sum of byte-view payload lengths over `columns` (every column when `None`;
+/// a repeated index counts twice). Each column's views are extracted once, so the cost is one
+/// length load per row per byte-view column, and `O(columns)` for fixed-width batches. Up to
+/// eight byte-view columns are held inline, so sizing does not allocate.
+pub(crate) fn max_view_row_payload_bytes(batch: &RecordBatch, columns: Option<&[usize]>) -> usize {
+    type Views<'a> = (&'a [u128], Option<&'a NullBuffer>);
+    const INLINE: usize = 8;
+    let mut inline: [Option<Views<'_>>; INLINE] = [None; INLINE];
+    let mut count = 0usize;
+    let mut overflow = false;
+    let mut visit = |index: usize| {
+        let column = batch.column(index);
+        let views = if let Some(array) = column.as_any().downcast_ref::<StringViewArray>() {
+            (array.views().as_ref(), array.nulls())
+        } else if let Some(array) = column.as_any().downcast_ref::<BinaryViewArray>() {
+            (array.views().as_ref(), array.nulls())
+        } else {
+            return;
+        };
+        if count < INLINE {
+            inline[count] = Some(views);
+            count += 1;
+        } else {
+            overflow = true;
+        }
+    };
+    match columns {
+        Some(columns) => columns.iter().copied().for_each(&mut visit),
+        None => (0..batch.num_columns()).for_each(&mut visit),
+    }
+    if overflow {
+        // More than eight byte-view columns: fall back to the per-row scan.
+        let payload = |row: usize, index: usize| view_row_payload_bytes(batch.column(index), row);
+        return (0..batch.num_rows())
+            .map(|row| match columns {
+                Some(columns) => columns.iter().map(|&i| payload(row, i)).sum::<usize>(),
+                None => (0..batch.num_columns()).map(|i| payload(row, i)).sum(),
+            })
+            .max()
+            .unwrap_or(0);
+    }
+    if count == 0 {
+        return 0;
+    }
+    let views = &inline[..count];
+    (0..batch.num_rows())
+        .map(|row| {
+            views
+                .iter()
+                .flatten()
+                .fold(0usize, |total, &(views, nulls)| {
+                    if nulls.is_none_or(|nulls| nulls.is_valid(row)) {
+                        total.saturating_add((views[row] as u32) as usize)
+                    } else {
+                        total
+                    }
+                })
+        })
+        .max()
+        .unwrap_or(0)
 }
 
 fn spool_block_row_bytes(batch: &ExecBatch, row: usize) -> usize {
@@ -3533,6 +4126,71 @@ mod tests {
     use super::*;
     use crate::cdc::codec::{decode_exec_batch, decode_exec_batch_with_names};
     use crate::index::key::encode_sort_key_column;
+
+    #[test]
+    fn one_pass_row_sizing_matches_the_per_row_scans() {
+        let mut strings = StringViewBuilder::new();
+        let mut bytes = BinaryViewBuilder::new();
+        for row in 0..37usize {
+            if row % 5 == 3 {
+                strings.append_null();
+            } else {
+                strings.append_value("s".repeat(row * 7 % 50));
+            }
+            bytes.append_value(vec![0u8; (row * 13) % 41]);
+        }
+        let schema = Arc::new(arrow_schema::Schema::new(vec![
+            arrow_schema::Field::new("i", ArrowDataType::Int64, false),
+            arrow_schema::Field::new("s", ArrowDataType::Utf8View, true),
+            arrow_schema::Field::new("b", ArrowDataType::BinaryView, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(arrow_array::Int64Array::from_iter_values(0..37)),
+                Arc::new(strings.finish()),
+                Arc::new(bytes.finish()),
+            ],
+        )
+        .unwrap();
+        let rows = 0..batch.num_rows();
+        assert_eq!(
+            spill_gather_max_row_bytes(&batch),
+            rows.clone()
+                .map(|row| spill_gather_row_bytes(&batch, row))
+                .max()
+                .unwrap()
+        );
+        for weights in [false, true] {
+            let exec = if weights {
+                ExecBatch::with_weights(batch.clone(), Int64Array::from(vec![1i64; 37])).unwrap()
+            } else {
+                ExecBatch::new(batch.clone())
+            };
+            assert_eq!(
+                spool_max_row_bytes(&exec),
+                rows.clone()
+                    .map(|row| spool_block_row_bytes(&exec, row))
+                    .max()
+                    .unwrap()
+            );
+        }
+        let expected = rows
+            .map(|row| {
+                [1usize, 2, 1]
+                    .iter()
+                    .map(|&i| view_row_payload_bytes(batch.column(i), row))
+                    .sum::<usize>()
+            })
+            .max()
+            .unwrap();
+        assert_eq!(
+            max_view_row_payload_bytes(&batch, Some(&[1, 2, 1])),
+            expected
+        );
+        assert_eq!(max_view_row_payload_bytes(&batch, Some(&[0])), 0);
+        assert_eq!(spill_gather_max_row_bytes(&batch.slice(0, 0)), 0);
+    }
 
     #[test]
     fn managed_run_closes_handles_and_keeps_budget_with_weighted_view_slices() {
@@ -4091,11 +4749,11 @@ mod tests {
         for row in 0..batch.num_rows() {
             assert!(reader.may_contain_key(keys.key_at(row)));
         }
-        assert_eq!(reader.seek_block(keys.key_at(0)), Some(0));
-        assert_eq!(reader.seek_block(keys.key_at(1)), Some(0));
-        assert_eq!(reader.seek_block(keys.key_at(2)), Some(1));
+        assert_eq!(reader.seek_block(keys.key_at(0)).unwrap(), Some(0));
+        assert_eq!(reader.seek_block(keys.key_at(1)).unwrap(), Some(0));
+        assert_eq!(reader.seek_block(keys.key_at(2)).unwrap(), Some(1));
         assert!(!reader.may_contain_key(&[0xFF; 16]));
-        assert_eq!(reader.seek_block(&[0xFF; 16]), None);
+        assert_eq!(reader.seek_block(&[0xFF; 16]).unwrap(), None);
         for offset in 0..2 {
             let (decoded, decoded_keys) = reader.read_block(offset).unwrap();
             assert_eq!(decoded_keys, Some(keys.slice(offset, 2)));
@@ -4128,7 +4786,7 @@ mod tests {
         assert!(reader.sort_dirs().is_empty());
         assert_eq!(reader.block_count(), blocks.len());
         assert_eq!(reader.row_count(), 3);
-        assert_eq!(reader.seek_block(b"key"), None);
+        assert_eq!(reader.seek_block(b"key").unwrap(), None);
         for (index, expected) in blocks.iter().enumerate() {
             let (decoded, keys) = reader.read_block(index).unwrap();
             assert!(keys.is_none());
@@ -4289,7 +4947,7 @@ mod tests {
         writer.append_block(&batch, None, Some(&stats)).unwrap();
         let sealed = writer.finish(Some(&stats)).unwrap();
         let reader = RunFileReader::open_path(sealed.path().to_path_buf()).unwrap();
-        let entry = &reader.index_entries()[0];
+        let entry = reader.block_index_entry(0).unwrap().unwrap();
 
         // Simulate ordinary data loss after the reader has loaded the sparse index.
         OpenOptions::new()
@@ -4334,7 +4992,7 @@ mod tests {
         let reader = RunFileReader::open_path(sealed.path().to_path_buf()).unwrap();
         reader.read_block(0).unwrap();
         let orig_bytes = std::fs::read(reader.path()).unwrap();
-        let entry = &reader.index_entries()[0];
+        let entry = reader.block_index_entry(0).unwrap().unwrap();
         let block_start = usize::try_from(entry.file_offset).unwrap();
         let block_end = block_start + entry.block_len as usize;
         let index_start = u64::from_le_bytes(orig_bytes[24..32].try_into().unwrap()) as usize;
@@ -5233,5 +5891,363 @@ mod tests {
         drop(reopened);
         assert_eq!(mem.used_bytes(), 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod paged_index_tests {
+    use arrow_array::Int64Array;
+    use arrow_schema::{DataType as ArrowDataType, Field, Schema};
+
+    use super::*;
+    use crate::exec::spill::MemoryManager;
+
+    const MIB: usize = 1024 * 1024;
+
+    /// Key `i` with `width` bytes: eight ASCII digits, then zero bytes (embedded zeros), then a
+    /// trailing marker so equal-prefix keys still compare by their digits.
+    fn key(i: usize, width: usize) -> Vec<u8> {
+        let mut k = format!("{i:08}").into_bytes();
+        if width > 9 {
+            k.resize(width - 1, 0);
+            k.push(b'x');
+        }
+        k
+    }
+
+    fn keyed_block(schema: &SchemaRef, keys: &[Vec<u8>]) -> (ExecBatch, EncodedKeys) {
+        let n = keys.len();
+        let rb = RecordBatch::try_new(
+            Arc::clone(schema),
+            vec![Arc::new(Int64Array::from_iter_values(0..n as i64))],
+        )
+        .unwrap();
+        let batch = ExecBatch::with_weights(rb, Int64Array::from(vec![1i64; n])).unwrap();
+        let mut encoded = EncodedKeys::with_capacity(n, keys.iter().map(Vec::len).sum());
+        for k in keys {
+            encoded.push_key(k).unwrap();
+        }
+        (batch, encoded)
+    }
+
+    fn schema() -> SchemaRef {
+        Arc::new(Schema::new(vec![Field::new(
+            "v",
+            ArrowDataType::Int64,
+            false,
+        )]))
+    }
+
+    fn index_spool_files(mgr: &SpillManager) -> usize {
+        std::fs::read_dir(mgr.dir()).map_or(0, |dir| {
+            dir.filter_map(|e| e.ok())
+                .filter(|e| e.file_name().to_string_lossy().starts_with("x_"))
+                .count()
+        })
+    }
+
+    /// Blocks `b` hold keys `[K(b), K(b + 1)]`, so every interior fence is duplicated across
+    /// adjacent blocks. The first `narrow` blocks use 8-byte keys and the rest `width`-byte keys,
+    /// forcing the in-memory to paged transition on a later block.
+    fn fences(blocks: usize, narrow: usize, width: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+        (0..blocks)
+            .map(|b| {
+                let w = if b < narrow { 8 } else { width };
+                let w_next = if b + 1 < narrow { 8 } else { width };
+                (key(b, w), key(b + 1, w_next))
+            })
+            .collect()
+    }
+
+    fn expected_seek(fences: &[(Vec<u8>, Vec<u8>)], target: &[u8]) -> Option<usize> {
+        fences.iter().position(|(_, max)| max.as_slice() >= target)
+    }
+
+    #[test]
+    fn wide_sorted_run_pages_its_index_bounds_metadata_and_seeks_exactly() {
+        for enable_bloom in [false, true] {
+            let spill = Arc::new(SpillManager::ephemeral());
+            let memory = Arc::new(MemoryManager::new(MIB, 0.75));
+            let stats = AtomicExecutionStats::default();
+            let schema = schema();
+            let mut options = RunWriteOptions::sorted(vec![], true);
+            options.enable_bloom = enable_bloom;
+            options.expected_rows = 400;
+            let width = 2 * 1024;
+            let blocks = 200;
+            let fences = fences(blocks, 10, width);
+            let mut writer = RunFileWriter::create_budgeted_spill(
+                &spill,
+                1,
+                Arc::clone(&schema),
+                options,
+                &stats,
+                memory.reserve("test_index", None),
+            )
+            .unwrap();
+            let base = writer.reservation.as_ref().unwrap().reserved();
+            let mut peak_index = 0usize;
+            for (b, (min, max)) in fences.iter().enumerate() {
+                let (batch, keys) = keyed_block(&schema, &[min.clone(), max.clone()]);
+                writer
+                    .append_block(&batch, Some(&keys), Some(&stats))
+                    .unwrap();
+                peak_index = peak_index.max(writer.reservation.as_ref().unwrap().reserved() - base);
+                if b == 9 {
+                    assert!(writer.paged.is_none(), "narrow fences should stay resident");
+                }
+            }
+            assert!(writer.paged.is_some(), "wide fences must page the index");
+            assert_eq!(index_spool_files(&spill), 1);
+            // Full fences would hold ~800 KiB; the paged writer keeps locations, the previous
+            // maximum and at most the anchor budget.
+            let total_fences: usize = fences.iter().map(|(a, b)| a.len() + b.len()).sum();
+            assert!(total_fences > 700 * 1024);
+            let bound = resident_index_budget(Some(MIB))
+                + anchor_budget(Some(MIB))
+                + 2 * blocks * size_of::<PagedLoc>()
+                + 2 * width;
+            assert!(peak_index <= bound, "peak {peak_index} > bound {bound}");
+            let reader = writer.finish(Some(&stats)).unwrap();
+            assert_eq!(
+                index_spool_files(&spill),
+                0,
+                "seal must discard the index spool"
+            );
+            assert!(reader.has_paged_index());
+            assert!(reader.reserved_metadata_bytes() <= bound);
+            assert_eq!(reader.block_count(), blocks);
+
+            let reopened =
+                RunFileReader::open_managed(reader.path().to_path_buf(), &memory, spill.fd_pool())
+                    .unwrap();
+            assert!(reopened.has_paged_index());
+            assert!(reopened.reserved_metadata_bytes() <= bound);
+            for r in [&reader, &reopened] {
+                for (b, (min, max)) in fences.iter().enumerate() {
+                    let entry = r.block_index_entry(b).unwrap().unwrap();
+                    assert_eq!((&entry.min_key, &entry.max_key), (min, max));
+                    let (batch, keys) = r.read_block(b).unwrap();
+                    assert_eq!(batch.num_rows(), 2);
+                    assert_eq!(keys.unwrap().key_at(1), max.as_slice());
+                }
+                // Exact seeks: every fence, keys between fences, before all and after all.
+                let mut targets: Vec<Vec<u8>> = fences
+                    .iter()
+                    .flat_map(|(min, max)| [min.clone(), max.clone()])
+                    .collect();
+                targets.extend((0..=blocks + 1).map(|i| {
+                    let mut k = key(i, width);
+                    k.push(1);
+                    k
+                }));
+                targets.push(Vec::new());
+                targets.push(vec![0xFF; 16]);
+                for t in &targets {
+                    assert_eq!(r.seek_block(t).unwrap(), expected_seek(&fences, t), "{t:?}");
+                    if let Some(b) = expected_seek(&fences, t) {
+                        assert_eq!(
+                            r.block_min_key_gt(b, t),
+                            fences[b].0.as_slice() > t.as_slice()
+                        );
+                        assert_eq!(
+                            r.block_min_key_ge(b, t),
+                            fences[b].0.as_slice() >= t.as_slice()
+                        );
+                    }
+                }
+                for (min, max) in &fences {
+                    assert!(r.may_contain_key(min) && r.may_contain_key(max));
+                }
+            }
+            drop((reader, reopened));
+            assert_eq!(memory.used_bytes(), 0);
+            assert_eq!(spill.active_file_count(), 0);
+        }
+    }
+
+    #[test]
+    fn dropping_a_paged_writer_removes_its_index_spool_and_releases_memory() {
+        let spill = Arc::new(SpillManager::ephemeral());
+        let memory = Arc::new(MemoryManager::new(MIB, 0.75));
+        let stats = AtomicExecutionStats::default();
+        let schema = schema();
+        let mut writer = RunFileWriter::create_budgeted_spill(
+            &spill,
+            1,
+            Arc::clone(&schema),
+            RunWriteOptions::sorted(vec![], true),
+            &stats,
+            memory.reserve("test_index", None),
+        )
+        .unwrap();
+        for (min, max) in fences(40, 0, 4 * 1024) {
+            let (batch, keys) = keyed_block(&schema, &[min, max]);
+            writer
+                .append_block(&batch, Some(&keys), Some(&stats))
+                .unwrap();
+        }
+        assert!(writer.paged.is_some());
+        assert_eq!(index_spool_files(&spill), 1);
+        drop(writer);
+        assert_eq!(index_spool_files(&spill), 0);
+        assert_eq!(spill.active_file_count(), 0);
+        assert_eq!(memory.used_bytes(), 0);
+    }
+
+    #[test]
+    fn unmanaged_writer_pages_beside_its_file_and_reopens_standalone() {
+        let dir = std::env::temp_dir().join(format!("fdb_paged_unmanaged_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("standalone.run");
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        let schema = schema();
+        let mut writer = RunFileWriter::create_file(
+            path.clone(),
+            file,
+            Arc::clone(&schema),
+            RunWriteOptions::sorted(vec![], true),
+        )
+        .unwrap();
+        // The unmanaged budget is 1 MiB of full entries: 300 blocks of 4 KiB fences exceed it.
+        let fences = fences(300, 0, 2 * 1024);
+        for (min, max) in &fences {
+            let (batch, keys) = keyed_block(&schema, &[min.clone(), max.clone()]);
+            writer.append_block(&batch, Some(&keys), None).unwrap();
+        }
+        assert!(writer.paged.is_some());
+        let reader = writer.finish(None).unwrap();
+        let names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            names,
+            ["standalone.run"],
+            "no side files may outlive the seal"
+        );
+        drop(reader);
+        let reopened = RunFileReader::open_path(path.clone()).unwrap();
+        assert!(reopened.has_paged_index());
+        for b in [0, 1, 150, 299] {
+            assert_eq!(reopened.seek_block(&fences[b].1).unwrap(), Some(b));
+        }
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn paged_index_reopen_rejects_damaged_lengths_order_and_truncation() {
+        let spill = Arc::new(SpillManager::ephemeral());
+        let memory = Arc::new(MemoryManager::new(MIB, 0.75));
+        let stats = AtomicExecutionStats::default();
+        let schema = schema();
+        let mut writer = RunFileWriter::create_budgeted_spill(
+            &spill,
+            1,
+            Arc::clone(&schema),
+            RunWriteOptions::sorted(vec![], true),
+            &stats,
+            memory.reserve("test_index", None),
+        )
+        .unwrap();
+        let fences = fences(30, 0, 4 * 1024);
+        for (min, max) in &fences {
+            let (batch, keys) = keyed_block(&schema, &[min.clone(), max.clone()]);
+            writer
+                .append_block(&batch, Some(&keys), Some(&stats))
+                .unwrap();
+        }
+        let reader = writer.finish(Some(&stats)).unwrap();
+        assert!(reader.has_paged_index());
+        let orig = std::fs::read(reader.path()).unwrap();
+        let index_offset = u64::from_le_bytes(orig[24..32].try_into().unwrap()) as usize;
+        let footer_start = orig.len() - RUN_FOOTER_LEN;
+        let crc_at = footer_start - 4;
+        let reseal = |bytes: &mut Vec<u8>| {
+            let crc = crc32c(&bytes[index_offset..crc_at]);
+            bytes[crc_at..crc_at + 4].copy_from_slice(&crc.to_le_bytes());
+        };
+        let reopen = |bytes: &[u8]| {
+            let (handle, file) = spill.create_spill_file(1, &stats).unwrap();
+            drop(file);
+            std::fs::write(handle.path(), bytes).unwrap();
+            let result =
+                RunFileReader::open_managed(handle.path().to_path_buf(), &memory, spill.fd_pool());
+            (handle, result.map(|_| ()))
+        };
+        let first_entry = index_offset + 4;
+        let second_entry = first_entry + run_index::serialized_entry_len(4 * 1024, 4 * 1024);
+        let mut cases: Vec<(Vec<u8>, &str)> = Vec::new();
+        let mut flipped = orig.clone();
+        flipped[second_entry + 40] ^= 1;
+        cases.push((flipped, "sparse block index CRC32C mismatch"));
+        let mut long_len = orig.clone();
+        long_len[first_entry + 16..first_entry + 20].copy_from_slice(&u32::MAX.to_le_bytes());
+        reseal(&mut long_len);
+        cases.push((long_len, "exceeds section bounds"));
+        let mut disordered = orig.clone();
+        // Lower the second block's minimum below the first block's maximum.
+        disordered[second_entry + run_index::ENTRY_PREFIX_LEN] = b'/';
+        reseal(&mut disordered);
+        cases.push((disordered, "out of order"));
+        let mut truncated = orig.clone();
+        truncated.truncate(index_offset + 100);
+        cases.push((truncated, ""));
+        for (bytes, message) in cases {
+            let (_handle, result) = reopen(&bytes);
+            match result {
+                Err(Error::SpillCorrupt { reason, .. }) => {
+                    assert!(reason.contains(message), "{message}: {reason}")
+                }
+                other => panic!("expected corruption ({message}), got {other:?}"),
+            }
+            assert_eq!(memory.used_bytes(), reader.reserved_metadata_bytes());
+        }
+        drop(reader);
+        assert_eq!(memory.used_bytes(), 0);
+    }
+
+    #[test]
+    fn unsorted_location_index_pages_past_its_budget() {
+        let spill = Arc::new(SpillManager::ephemeral());
+        let memory = Arc::new(MemoryManager::new(MIB, 0.75));
+        let stats = AtomicExecutionStats::default();
+        let schema = schema();
+        let mut writer = RunFileWriter::create_budgeted_spill(
+            &spill,
+            1,
+            Arc::clone(&schema),
+            RunWriteOptions::unsorted(true),
+            &stats,
+            memory.reserve("test_index", None),
+        )
+        .unwrap();
+        let blocks = resident_index_budget(Some(MIB)) / size_of::<BlockIndexEntry>() + 10;
+        for _ in 0..blocks {
+            let (batch, _) = keyed_block(&schema, &[Vec::new()]);
+            writer.append_block(&batch, None, Some(&stats)).unwrap();
+        }
+        assert!(writer.paged.is_some());
+        let reader = writer.finish(Some(&stats)).unwrap();
+        assert!(reader.has_paged_index());
+        assert_eq!(reader.resident_anchor_count(), 0);
+        assert_eq!(reader.row_count(), blocks as u64);
+        for b in [0, blocks / 2, blocks - 1] {
+            assert_eq!(reader.read_block(b).unwrap().0.num_rows(), 1);
+        }
+        let reopened =
+            RunFileReader::open_managed(reader.path().to_path_buf(), &memory, spill.fd_pool())
+                .unwrap();
+        assert!(reopened.has_paged_index());
+        assert_eq!(reopened.block_count(), blocks);
+        drop((reader, reopened));
+        assert_eq!(memory.used_bytes(), 0);
     }
 }

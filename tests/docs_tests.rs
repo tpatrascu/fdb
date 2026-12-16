@@ -24,6 +24,11 @@ use std::path::Path;
 /// Describe a removed design in prose instead (see the banner in `docs/IMPLEMENTATION_PLAN.md`).
 const FORBIDDEN_IDENTIFIERS: &[(&str, &str)] = &[
     (
+        ".index_entries()",
+        "removed in A1.2.5: a run's sparse index may be paged, so readers expose \
+         block_location(idx) and the fallible block_index_entry(idx) instead of a resident slice",
+    ),
+    (
         "try_stage_into",
         "removed in A1.1: retaining sinks stage batches with StagedBatch::prepare, which keeps \
          the exact reservation with each staged batch",

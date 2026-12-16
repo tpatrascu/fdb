@@ -198,7 +198,45 @@ fn bulk_insert(db: &Database, table_name: &str, rows: impl IntoIterator<Item = V
     for row in rows {
         txn.insert(tid, row).unwrap();
     }
-    txn.commit().unwrap();
+    if let Err(error) = txn.commit() {
+        panic!(
+            "commit into `{table_name}` failed: {error}\n{}",
+            admission_trace_tail(db)
+        );
+    }
+}
+
+/// The most recent admission events, printed when a capped query or commit fails so the
+/// refused allocation, its phase and its cause are on record (A1.2 trace).
+fn admission_trace_tail(db: &Database) -> String {
+    let events = db.memory_manager().admission_trace();
+    let skip = events.len().saturating_sub(40);
+    let mut out = format!(
+        "admission trace (last {} of {} retained events):",
+        events.len() - skip,
+        events.len()
+    );
+    for e in &events[skip..] {
+        out.push_str(&format!(
+            "\n  #{} {:?}/{:?} op={} phase={} label={} kind={:?} worker={} part=({},{}) req={} used={} bound={} limit={} protected={}",
+            e.seq,
+            e.outcome,
+            e.cause,
+            e.operator,
+            e.phase,
+            e.label,
+            e.kind,
+            e.worker,
+            e.partition_seed,
+            e.partition_depth,
+            e.requested,
+            e.observed_used,
+            e.ceiling,
+            e.hard_limit,
+            e.protected
+        ));
+    }
+    out
 }
 
 /// 1. External Merge Sort & Large TopK fallback: 256 KiB limit vs 512 MiB RAM on wide payloads
@@ -1698,15 +1736,17 @@ fn sixteen_kib_rows_under_two_mib_cap_match_reference_across_operators() {
     assert!(db_cap.memory_manager().peak_bytes() <= SPILL_LIMIT);
 }
 
-/// Probe 4(a), DBSP leg: 64 commits maintain a filtered materialized view over 1 KiB rows under
-/// a 2 MiB cap with the default spine budget, and the view matches a 256 MiB reference.
-#[test]
-fn materialized_view_under_two_mib_cap_with_default_spine_budget_matches_reference() {
+/// Probe 4(a), DBSP leg (A1.2 wide-row gate): 64 commits of 64 rows maintain a filtered
+/// materialized view under a 2 MiB cap with the default spine budget, then a round of updates and
+/// retractions follows. Every commit's view contents match a 256 MiB reference exactly, the
+/// capped database spills and compacts its spine, and peak tracked memory stays under the cap.
+fn materialized_view_wide_rows_match_reference(width: usize) {
     let dir_ref = TestDir::new("mv_cap_ref");
     let dir_cap = TestDir::new("mv_cap_cap");
     let db_ref = open_db(dir_ref.path(), 256 * MIB, 2);
     let db_cap = open_db(dir_cap.path(), SPILL_LIMIT, 2);
-    let pad = "M".repeat(1_016);
+    let pad = "M".repeat(width - 8);
+    let spilled_before = db_cap.spill_manager().total_bytes_spilled();
     for db in [&db_ref, &db_cap] {
         SqlSession::new(Arc::clone(db))
             .execute_batch(
@@ -1733,6 +1773,145 @@ fn materialized_view_under_two_mib_cap_with_default_spine_budget_matches_referen
     let expected = query_rows(&mut SqlSession::new(Arc::clone(&db_ref)), sql);
     let actual = query_rows(&mut SqlSession::new(Arc::clone(&db_cap)), sql);
     assert_eq!(expected.len(), 2_048);
-    assert_rows_exact_unordered(&actual, &expected, "mv_src");
+    assert_rows_exact_unordered(&actual, &expected, "mv_src inserts");
+    // Updates move rows out of and into the filter, and deletes retract wide rows.
+    for stmt in [
+        "UPDATE src SET grp = grp + 32 WHERE id % 8 = 0",
+        "UPDATE src SET grp = grp - 32 WHERE id % 64 >= 32 AND id % 5 = 0",
+        "DELETE FROM src WHERE id % 7 = 3",
+    ] {
+        for db in [&db_ref, &db_cap] {
+            SqlSession::new(Arc::clone(db)).execute(stmt).unwrap();
+        }
+        let expected = query_rows(&mut SqlSession::new(Arc::clone(&db_ref)), sql);
+        let actual = query_rows(&mut SqlSession::new(Arc::clone(&db_cap)), sql);
+        assert_rows_exact_unordered(&actual, &expected, stmt);
+    }
+    assert!(
+        db_cap.spill_manager().total_bytes_spilled() > spilled_before,
+        "{width}-byte rows never spilled under the 2 MiB cap"
+    );
+    assert!(
+        db_cap.stats().spine_compactions > 0,
+        "{width}-byte rows never compacted a spine under the 2 MiB cap"
+    );
     assert!(db_cap.memory_manager().peak_bytes() <= SPILL_LIMIT);
+}
+
+#[test]
+fn materialized_view_under_two_mib_cap_with_default_spine_budget_matches_reference() {
+    materialized_view_wide_rows_match_reference(1024);
+}
+
+#[test]
+fn materialized_view_four_kib_rows_under_two_mib_cap_match_reference() {
+    materialized_view_wide_rows_match_reference(4 * 1024);
+}
+
+#[test]
+fn materialized_view_sixteen_kib_rows_under_two_mib_cap_match_reference() {
+    materialized_view_wide_rows_match_reference(16 * 1024);
+}
+
+/// Small deterministic generator for recorded stress seeds.
+struct XorShift(u64);
+
+impl XorShift {
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n.max(1)
+    }
+}
+
+/// A1.2.4: seeded stress for the reported aggregate DISTINCT failure (A1.1: 90 bytes over a
+/// 256 KiB cap, two workers). Each seed varies the group count, a hot group's share, tag
+/// cardinality, group-key width and insertion order, and runs the reported query plus a mixed
+/// ordinary/DISTINCT variant against a 512 MiB reference. A failure prints the seed and the
+/// admission trace. `FDB_DISTINCT_SEEDS` (default 24) and `FDB_DISTINCT_SEED0` (default
+/// 0xA1_2D15) select the seeds.
+#[test]
+#[ignore = "seeded stress; run explicitly (A1.2.4)"]
+fn aggregate_distinct_seeded_stress_under_256_kib_with_two_workers() {
+    let seeds: u64 = std::env::var("FDB_DISTINCT_SEEDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(24);
+    let seed0: u64 = std::env::var("FDB_DISTINCT_SEED0")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0xA1_2D15);
+    let dir_ram = TestDir::new("distinct_stress_ram");
+    let dir_spill = TestDir::new("distinct_stress_spill");
+    let db_ram = open_db(dir_ram.path(), 512 * 1024 * 1024, 2);
+    let db_spill = open_db(dir_spill.path(), 256 * 1024, 2);
+    let mut s_ram = SqlSession::new(Arc::clone(&db_ram));
+    let mut s_spill = SqlSession::new(Arc::clone(&db_spill));
+    for n in 0..seeds {
+        let seed = seed0.wrapping_add(n.wrapping_mul(0x9E37_79B9));
+        let mut rng = XorShift(seed | 1);
+        let groups = 200 + rng.below(3_000) as i64;
+        let hot_share = rng.below(60); // percent of rows in group 1
+        let tags = 2 + rng.below(40) as i32;
+        let width = 8 + rng.below(160) as usize;
+        let rows_n = 4_000 + rng.below(12_000) as usize;
+        let table = format!("events_{n}");
+        let cols = vec![
+            ColumnDef::new("grp", DataType::VarChar, true),
+            ColumnDef::new("tag", DataType::Int32, true),
+            ColumnDef::new("v", DataType::Int64, true),
+        ];
+        let mut rows = Vec::with_capacity(rows_n);
+        for i in 0..rows_n {
+            let g = if rng.below(100) < hot_share {
+                1
+            } else {
+                rng.below(groups as u64) as i64
+            };
+            let grp = if g == 0 {
+                Value::Null
+            } else {
+                Value::VarChar(format!("g{g:05}_{}", "k".repeat(width)))
+            };
+            let tag = if rng.below(50) == 0 {
+                Value::Null
+            } else {
+                Value::Int32(rng.below(tags as u64) as i32 - tags / 3)
+            };
+            rows.push(vec![grp, tag, Value::Int64(i as i64 - 7)]);
+        }
+        for db in [&db_ram, &db_spill] {
+            db.create_table(&table, cols.clone()).unwrap();
+            bulk_insert(db, &table, rows.clone());
+        }
+        let queries = [
+            format!(
+                "SELECT grp, COUNT(DISTINCT tag), SUM(DISTINCT tag), AVG(DISTINCT tag) FROM {table} GROUP BY grp"
+            ),
+            format!(
+                "SELECT grp, COUNT(*), SUM(v), COUNT(DISTINCT tag), MAX(tag) FROM {table} GROUP BY grp"
+            ),
+        ];
+        for q in &queries {
+            let expected = query_rows(&mut s_ram, q);
+            db_spill.memory_manager().clear_admission_trace();
+            let actual = match s_spill.execute(q) {
+                Ok(SqlResult::Query { rows, .. }) => rows,
+                Ok(other) => panic!("seed {seed:#x}: unexpected result {other:?}"),
+                Err(error) => panic!(
+                    "seed {seed:#x} (groups={groups} hot={hot_share}% tags={tags} width={width} rows={rows_n}) `{q}` failed: {error}\n{}",
+                    admission_trace_tail(&db_spill)
+                ),
+            };
+            assert_rows_exact_unordered(&actual, &expected, &format!("seed {seed:#x}: {q}"));
+            assert_clean_resources(&db_spill);
+        }
+    }
 }

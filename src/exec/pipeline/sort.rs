@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, LockResult, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Duration;
 
-use arrow_array::{BinaryViewArray, RecordBatch, StringViewArray, UInt32Array};
-use arrow_schema::SchemaRef;
+use arrow_array::{Array, BinaryViewArray, RecordBatch, StringViewArray, UInt32Array};
+use arrow_schema::{DataType as ArrowDataType, SchemaRef};
 
 use crate::cdc::codec::EncodedKeys;
 use crate::error::{Error, Result};
@@ -20,7 +20,12 @@ use crate::exec::pipeline::agg::encode_columnar_sort_key;
 use crate::exec::pipeline::join::{checked_row_count_u32, concat_exec_batches};
 use crate::exec::pipeline::spool::SpoolBuffer;
 use crate::exec::pipeline::{ExecContext, PipelineSink};
-use crate::exec::spill::run_file::{spill_gather_row_bytes, spill_schema_bytes};
+use crate::exec::spill::memory::ReservationKind;
+use crate::exec::spill::run_file::{
+    max_view_row_payload_bytes, spill_gather_max_row_bytes, spill_gather_row_bytes,
+    spill_schema_bytes,
+};
+use crate::exec::spill::workspace::{AdmissionOutcome, RefusalCause, SpillWorkspace};
 use crate::exec::spill::{
     MemoryPressure, MemoryReservation, MergeCursor, MergeMode, MergeRunSource, RunFileReader,
     RunFileWriter, RunWriteOptions, SortKeyDir, exec_batch_memory_bytes, logical_exec_batch_bytes,
@@ -1063,15 +1068,48 @@ pub(crate) fn external_sort_run_flush_threshold(ctx: &ExecContext<'_>) -> usize 
 
 /// Estimate hard-limit headroom for concatenating, sorting and gathering staged batches.
 #[inline]
-/// Scratch a direct flush needs to make progress: the flush halves its input on refusal, so
-/// covering one gathered row with its keys, encoding, and a new run's schema is enough.
-fn sort_single_row_flush_headroom(schema: &SchemaRef, batch: &ExecBatch) -> usize {
-    let max_row = (0..batch.num_rows())
-        .map(|row| spill_gather_row_bytes(&batch.batch, row))
-        .max()
-        .unwrap_or_default();
+/// Scratch a flush needs to make progress: the flush halves its input on refusal, so covering
+/// one gathered row with its keys, encoding, and a new run's schema is enough.
+///
+/// Measured peaks for a one-row flush (A1.2.3) are about `2 x row` with a narrow key and
+/// `8 x row` when the key is as wide as the row: the gather and block encoding scale with the
+/// row, while the encoded key, the writer's min/max fences, the previous maximum and the index
+/// entry scale with the key. The bound is `3 x row + 8 x key`, where `key` is the widest
+/// sort-key payload when every key is a column reference, and the whole row otherwise.
+fn sort_single_row_flush_headroom(
+    schema: &SchemaRef,
+    keys: &SortRunKeys<'_>,
+    batch: &ExecBatch,
+) -> usize {
+    let max_row = spill_gather_max_row_bytes(&batch.batch);
+    let key_columns: Option<Vec<usize>> = keys
+        .partition_by
+        .iter()
+        .chain(keys.order_by.iter().map(|spec| &spec.expr))
+        .map(|expr| match expr {
+            VecExpr::Column { index, .. } if *index < batch.num_columns() => Some(*index),
+            _ => None,
+        })
+        .collect();
+    // Per key column: 10 bytes of framing, plus its fixed width, or (byte views) one null
+    // marker byte and the largest per-row sum of view payloads, found in one pass.
+    let max_key = match key_columns {
+        Some(_) if batch.num_rows() == 0 => 0,
+        Some(columns) => columns
+            .iter()
+            .fold(0usize, |total, &column| {
+                let width = match batch.batch.column(column).data_type() {
+                    ArrowDataType::Utf8View | ArrowDataType::BinaryView => 1,
+                    data_type => data_type.primitive_width().unwrap_or(16),
+                };
+                total.saturating_add(width).saturating_add(10)
+            })
+            .saturating_add(max_view_row_payload_bytes(&batch.batch, Some(&columns))),
+        None => max_row,
+    };
     max_row
-        .saturating_mul(12)
+        .saturating_mul(3)
+        .saturating_add(max_key.saturating_mul(8))
         .saturating_add(batch.num_columns().saturating_add(1).saturating_mul(1024))
         .saturating_add(spill_schema_bytes(schema))
         .saturating_add(1024)
@@ -1091,15 +1129,124 @@ pub(crate) fn sort_workspace_exceeds_headroom(ctx: &ExecContext<'_>, staged_byte
 /// A worker whose strict direct-flush admission is refused while another worker holds such a
 /// charged pending batch yields the gate and waits for that worker's flush to release memory,
 /// instead of failing (or proceeding uncharged).
-#[derive(Debug, Default)]
+///
+/// The gate also owns the sink's protected flush workspace (A1.2.3): enough admitted scratch
+/// for a flush to make progress on one gathered row of the widest batch seen. Every flush runs
+/// inside [`SpillGate::drain`], so concat, key encoding, gather, writer startup and index growth
+/// borrow protected bytes when free memory is gone; the recursive split shrinks each request
+/// until it fits. The workspace is funded before a batch is retained.
+#[derive(Default)]
 pub(crate) struct SpillGate {
     lock: RwLock<()>,
     /// Workers holding an admitted batch while waiting for the write gate. Incremented under the
     /// read gate, so a writer observing `0` knows no admitted batch is waiting to be flushed.
     pending_charged: AtomicUsize,
+    workspace: Mutex<Option<SpillWorkspace>>,
+}
+
+impl std::fmt::Debug for SpillGate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SpillGate")
+            .field("pending_charged", &self.pending_charged)
+            .finish_non_exhaustive()
+    }
 }
 
 impl SpillGate {
+    /// Fund the flush workspace for `batch` before it is retained. Refusal changes nothing and
+    /// returns `Ok(false)`.
+    pub(crate) fn fund(
+        &self,
+        schema: &SchemaRef,
+        keys: &SortRunKeys<'_>,
+        batch: &ExecBatch,
+        ctx: &ExecContext<'_>,
+    ) -> Result<bool> {
+        let required = sort_single_row_flush_headroom(schema, keys, batch);
+        let mut guard = self.workspace.lock().unwrap();
+        let workspace = guard.get_or_insert_with(|| {
+            SpillWorkspace::new(
+                &ctx.reserve_memory("sort_flush_workspace"),
+                "sort_flush_workspace",
+            )
+        });
+        let target = required.max(workspace.required_bytes());
+        if workspace.protected_bytes() >= target {
+            return Ok(true);
+        }
+        workspace.ensure(target)
+    }
+
+    /// Run `flush` with the protected workspace lent to its refused admissions, then
+    /// re-admit any persistent charge that borrowed from it.
+    pub(crate) fn drain<T>(&self, flush: impl FnOnce() -> T) -> T {
+        let _scope = crate::exec::spill::workspace::admission_scope("sort", "flush");
+        let mut guard = self.workspace.lock().unwrap();
+        match guard.as_mut() {
+            Some(workspace) => {
+                let result = workspace.drain(flush);
+                // A failed restore is reported by the next `fund`.
+                let _ = workspace.restore();
+                result
+            }
+            None => flush(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn protected_bytes(&self) -> usize {
+        self.workspace
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map_or(0, SpillWorkspace::protected_bytes)
+    }
+
+    /// Release the protected workspace (after the last flush).
+    pub(crate) fn release(&self) {
+        *self.workspace.lock().unwrap() = None;
+    }
+
+    /// Fund the workspace for `batch`, first spilling `local`'s staged batches when they hold
+    /// the memory it needs. Fails with the hard limit when even that is not enough.
+    fn fund_or_relieve(
+        &self,
+        local: &mut SortLocal,
+        schema: &SchemaRef,
+        keys: &SortRunKeys<'_>,
+        batch: &ExecBatch,
+        ctx: &ExecContext<'_>,
+    ) -> Result<()> {
+        if self.fund(schema, keys, batch, ctx)? {
+            return Ok(());
+        }
+        // Another worker may be mid-flush with its input admitted: taking the write gate waits
+        // for that flush to finish and release its charge (no timed retry).
+        drop(self.write().unwrap());
+        if self.fund(schema, keys, batch, ctx)? {
+            return Ok(());
+        }
+        if local.relieve(schema, keys, self, ctx)? > 0 && self.fund(schema, keys, batch, ctx)? {
+            return Ok(());
+        }
+        let mgr = ctx.memory_manager();
+        let need = sort_single_row_flush_headroom(schema, keys, batch);
+        mgr.trace().record(
+            "sort_flush_workspace",
+            ReservationKind::Olap,
+            need,
+            mgr.used_bytes(),
+            mgr.limit_bytes(),
+            mgr.limit_bytes(),
+            AdmissionOutcome::Terminal,
+            RefusalCause::HardLimit,
+        );
+        Err(Error::MemoryLimitExceeded {
+            requested: mgr.used_bytes().saturating_add(need),
+            limit: mgr.limit_bytes(),
+        })
+    }
+
     pub(crate) fn read(&self) -> LockResult<RwLockReadGuard<'_, ()>> {
         self.lock.read()
     }
@@ -1164,6 +1311,8 @@ impl SortLocal {
         // `StagedBatch` with zero copy, dense `Uncharged` batches admit with zero copy, and
         // refusal returns the untouched original input. Every staged batch retains its exact
         // charge across spill handoff (`F-005`).
+        // Mandatory: protect the flush scratch for `batch` before retaining it.
+        spill_gate.fund_or_relieve(self, schema, keys, &batch, ctx)?;
         let threshold = external_sort_run_flush_threshold(ctx);
         let est_bytes = logical_exec_batch_bytes(&batch);
         let skip_stage = !self.spilled_runs.is_empty()
@@ -1207,7 +1356,9 @@ impl SortLocal {
             if !self.batches.is_empty() {
                 let staged = std::mem::take(&mut self.batches);
                 self.staged_bytes = 0;
-                flush_staged_runs_or_split(schema, keys, staged, &mut self.spilled_runs, ctx)?;
+                spill_gate.drain(|| {
+                    flush_staged_runs_or_split(schema, keys, staged, &mut self.spilled_runs, ctx)
+                })?;
             }
 
             if logical_exec_batch_bytes(&batch) < threshold {
@@ -1237,19 +1388,15 @@ impl SortLocal {
             }
 
             // Direct-flush path: borrow `batch` with zero extra copy. If `batch` is still
-            // uncharged, strictly admit its full live footprint before flushing (`F-005`),
-            // together with the headroom its flush needs to make progress; the headroom is
-            // returned just before flushing. If already charged or pinned, its bytes are
-            // already accounted in `MemoryManager`.
+            // uncharged, strictly admit its full live footprint before flushing (`F-005`). The
+            // flush scratch is already protected by the gate's workspace, which stays
+            // protected through the flush (no release-before-flush gap). If already charged
+            // or pinned, its bytes are already accounted in `MemoryManager`.
             let direct_res = if !batch.is_charged_or_pinned() {
                 let bytes = exec_batch_memory_bytes(&batch);
-                let headroom = sort_single_row_flush_headroom(schema, &batch);
                 let mut res = ctx.reserve_memory("sort_direct_flush");
-                match res.try_grow(bytes.saturating_add(headroom)) {
-                    Ok(_) => {
-                        res.shrink(headroom);
-                        Some(res)
-                    }
+                match res.try_grow(bytes) {
+                    Ok(_) => Some(res),
                     Err(Error::MemoryLimitExceeded { .. })
                         if spill_gate.has_pending_charged()
                             || release_waits < DIRECT_FLUSH_RELEASE_WAITS =>
@@ -1277,18 +1424,44 @@ impl SortLocal {
             } else {
                 None
             };
-            let result = flush_run_or_split(
-                schema,
-                keys,
-                std::slice::from_ref(&batch),
-                &mut self.spilled_runs,
-                ctx,
-            );
+            let result = spill_gate.drain(|| {
+                flush_run_or_split(
+                    schema,
+                    keys,
+                    std::slice::from_ref(&batch),
+                    &mut self.spilled_runs,
+                    ctx,
+                )
+            });
             drop(batch);
             drop(direct_res);
             drop(flush_guard);
             return result;
         }
+    }
+}
+
+impl SortLocal {
+    /// Spill every staged batch of this worker to sorted runs (same-worker pressure relief).
+    /// Returns the staged bytes released.
+    pub(crate) fn relieve(
+        &mut self,
+        schema: &SchemaRef,
+        keys: &SortRunKeys<'_>,
+        spill_gate: &SpillGate,
+        ctx: &ExecContext<'_>,
+    ) -> Result<usize> {
+        if self.batches.is_empty() {
+            return Ok(0);
+        }
+        let _flush = spill_gate.write().unwrap();
+        let released = self.staged_bytes;
+        let staged = std::mem::take(&mut self.batches);
+        self.staged_bytes = 0;
+        spill_gate.drain(|| {
+            flush_staged_runs_or_split(schema, keys, staged, &mut self.spilled_runs, ctx)
+        })?;
+        Ok(released)
     }
 }
 
@@ -1330,14 +1503,22 @@ impl SortShared {
             || ctx.memory_manager().should_spill()
         {
             let _flush = spill_gate.write().unwrap();
-            if !self.staged.is_empty() && self.staged_bytes >= local.staged_bytes {
-                self.flush(schema, keys, ctx)?;
-            }
-            flush_staged_runs_or_split(schema, keys, local.batches, &mut self.spilled_runs, ctx)?;
-            if !self.staged.is_empty() {
-                self.flush(schema, keys, ctx)?;
-            }
-            return Ok(());
+            return spill_gate.drain(|| {
+                if !self.staged.is_empty() && self.staged_bytes >= local.staged_bytes {
+                    self.flush(schema, keys, ctx)?;
+                }
+                flush_staged_runs_or_split(
+                    schema,
+                    keys,
+                    local.batches,
+                    &mut self.spilled_runs,
+                    ctx,
+                )?;
+                if !self.staged.is_empty() {
+                    self.flush(schema, keys, ctx)?;
+                }
+                Ok(())
+            });
         }
 
         self.staged_bytes = combined_bytes;
@@ -1432,6 +1613,14 @@ impl PipelineSink for SortSink {
         Ok(true)
     }
 
+    fn relieve_pressure(
+        &self,
+        local: &mut Self::LocalState,
+        ctx: &ExecContext<'_>,
+    ) -> Result<usize> {
+        local.relieve(&self.schema, &self.keys(), &self.spill_gate, ctx)
+    }
+
     fn combine(&self, local: Self::LocalState, ctx: &ExecContext<'_>) -> Result<()> {
         let mut shared = self.shared.lock().unwrap();
         if ctx.is_cancelled() {
@@ -1451,12 +1640,14 @@ impl PipelineSink for SortSink {
             return Err(Error::Cancelled);
         }
         if shared.staged.is_empty() && shared.spilled_runs.is_empty() {
+            self.spill_gate.release();
             self.output.seal_checked(ctx)?;
             return Ok(());
         }
 
         let keys = self.keys();
-        shared.flush_if_needed(&self.schema, &keys, ctx)?;
+        self.spill_gate
+            .drain(|| shared.flush_if_needed(&self.schema, &keys, ctx))?;
         if shared.spilled_runs.is_empty() {
             match prepare_ram_sort(
                 &self.schema,
@@ -1468,13 +1659,18 @@ impl PipelineSink for SortSink {
             ) {
                 Ok(charged) => {
                     shared.clear();
+                    self.spill_gate.release();
                     self.output.push_batches_checked(charged, ctx)?;
                     return self.output.seal_checked(ctx);
                 }
-                Err(Error::MemoryLimitExceeded { .. }) => shared.flush(&self.schema, &keys, ctx)?,
+                Err(Error::MemoryLimitExceeded { .. }) => self
+                    .spill_gate
+                    .drain(|| shared.flush(&self.schema, &keys, ctx))?,
                 Err(error) => return Err(error),
             }
         }
+        // Every run is written: the merge funds its own refills.
+        self.spill_gate.release();
         if !shared.spilled_runs.is_empty() {
             if ctx.is_cancelled() {
                 return Err(Error::Cancelled);
@@ -1668,7 +1864,9 @@ impl TopKLocal {
         self.sort.reservation.release_all();
         let staged = std::mem::take(&mut self.sort.batches);
         self.sort.staged_bytes = 0;
-        flush_staged_runs_or_split(schema, keys, staged, &mut self.sort.spilled_runs, ctx)?;
+        spill_gate.drain(|| {
+            flush_staged_runs_or_split(schema, keys, staged, &mut self.sort.spilled_runs, ctx)
+        })?;
         self.retained_rows = 0;
         self.full_sort = true;
         Ok(())
@@ -2011,7 +2209,8 @@ impl PipelineSink for TopKSink {
             return Ok(());
         }
 
-        sh.flush_if_needed(&self.schema, &self.keys(), ctx)?;
+        self.spill_gate
+            .drain(|| sh.flush_if_needed(&self.schema, &self.keys(), ctx))?;
         if sh.spilled_runs.is_empty() {
             match prepare_ram_sort(
                 &self.schema,
@@ -2023,15 +2222,17 @@ impl PipelineSink for TopKSink {
             ) {
                 Ok(charged) => {
                     sh.clear();
+                    self.spill_gate.release();
                     self.output.push_batches_checked(charged, ctx)?;
                     return self.output.seal_checked(ctx);
                 }
-                Err(Error::MemoryLimitExceeded { .. }) => {
-                    sh.flush(&self.schema, &self.keys(), ctx)?
-                }
+                Err(Error::MemoryLimitExceeded { .. }) => self
+                    .spill_gate
+                    .drain(|| sh.flush(&self.schema, &self.keys(), ctx))?,
                 Err(error) => return Err(error),
             }
         }
+        self.spill_gate.release();
         if !sh.spilled_runs.is_empty() {
             if self.order_by.is_empty() {
                 // Unordered LIMIT/OFFSET over spilled runs: stream via a bounded slice.
@@ -4037,7 +4238,10 @@ mod tests {
             )),
         );
         assert!(pipeline.effective_workers(&ctx) >= 2);
-        execute_pipeline(&pipeline, &ctx).unwrap();
+        if let Err(err) = execute_pipeline(&pipeline, &ctx) {
+            let trace = ctx.memory_manager().admission_trace();
+            panic!("{err:?}\n{:#?}", &trace[trace.len().saturating_sub(12)..]);
+        }
 
         let source = SpoolSource::new_ordered(Arc::clone(&out));
         let mut src_local = source.init_local(&ctx).unwrap();
@@ -4207,12 +4411,14 @@ mod tests {
         assert!(local.spilled_runs.is_empty());
         // Staged rows are charged once, by the sink.
         assert_eq!(local.staged_bytes, staged_total_bytes(&local.batches));
+        // Besides the staged rows, only the gate's protected flush workspace is charged.
         assert_eq!(
             ctx.memory_manager().used_bytes(),
-            local.staged_bytes,
+            local.staged_bytes + spill_gate.protected_bytes(),
             "staged batches must not keep their producer's charge alive"
         );
         drop(local);
+        spill_gate.release();
         assert_eq!(ctx.memory_manager().used_bytes(), 0);
     }
 
@@ -4326,9 +4532,13 @@ mod tests {
                     "SortLocal must not copy sole-owner Charged or dense Uncharged batches"
                 );
             }
-            assert_eq!(ctx.memory_manager().used_bytes(), total_bytes);
-            assert_eq!(ctx.memory_manager().peak_bytes(), total_bytes);
+            // The gate's flush workspace is funded once, before the first batch is retained.
+            let workspace = spill_gate.protected_bytes();
+            assert!(workspace > 0);
+            assert_eq!(ctx.memory_manager().used_bytes(), total_bytes + workspace);
+            assert_eq!(ctx.memory_manager().peak_bytes(), total_bytes + workspace);
             drop(local);
+            spill_gate.release();
             assert_eq!(ctx.memory_manager().used_bytes(), 0);
         }
 
@@ -4366,14 +4576,20 @@ mod tests {
             let ctx = ExecContext::for_test(&[], &config, &stats, &cancelled);
             let raw = make_batch(0, 16).compact_sparse_views().unwrap();
             let b = exec_batch_memory_bytes(&raw);
+            // The partition funds its spill workspace before staging; the batch itself is
+            // absorbed without a second charge.
+            let workspace = crate::exec::pipeline::spool::spool_write_workspace_bytes(
+                &raw,
+                ctx.memory_manager().limit_bytes(),
+            );
             let mut prod = ctx.reserve_memory("win_prod");
             prod.try_grow(b).unwrap();
             let charged =
                 crate::exec::spill::run_file::retain_batch_reservation(raw, prod).unwrap();
             let mut part = WindowPartition::new(&ctx);
             part.push(charged, &ctx).unwrap();
-            assert_eq!(ctx.memory_manager().used_bytes(), b);
-            assert_eq!(ctx.memory_manager().peak_bytes(), b);
+            assert_eq!(ctx.memory_manager().used_bytes(), b + workspace);
+            assert_eq!(ctx.memory_manager().peak_bytes(), b + workspace);
             drop(part);
             assert_eq!(ctx.memory_manager().used_bytes(), 0);
         }
@@ -4487,6 +4703,213 @@ mod tests {
             );
             drop(local);
             assert_eq!(ctx.memory_manager().used_bytes(), 0);
+        }
+    }
+
+    /// A1.2.3 checkpoint: pause after the flush workspace is funded, let a competitor claim
+    /// every free byte, then flush the staged batches. The protected workspace carries the
+    /// flush through recursive splits; the same flush without it (withheld-reservation
+    /// negative control) fails. Output order matches a RAM sort.
+    #[test]
+    /// A1.2 §4.1 items 3 and 5: a second drain under the same competitor finds a whole
+    /// workspace; cancellation and an injected writer failure at the flush boundary publish no
+    /// run, leave no spill file, restore the workspace and clean up to zero after owners drop.
+    fn sort_flush_drains_twice_and_cleans_up_after_cancellation_or_writer_failure() {
+        enum Case {
+            SecondDrain,
+            Cancelled,
+            WriterFailure,
+        }
+        for case in [Case::SecondDrain, Case::Cancelled, Case::WriterFailure] {
+            let (order_by, schema, make_batch, config) = retained_staging_fixture(1024 * 1024);
+            let stats = AtomicExecutionStats::default();
+            let cancelled = AtomicBool::new(false);
+            let spill_dir = std::env::temp_dir().join(format!(
+                "fdb_sort_flush_fault_{}_{}",
+                std::process::id(),
+                matches!(case, Case::WriterFailure) as u8
+            ));
+            let _ = std::fs::remove_dir_all(&spill_dir);
+            std::fs::create_dir_all(&spill_dir).unwrap();
+            let spill =
+                Arc::new(crate::exec::spill::SpillManager::open(spill_dir.clone(), false).unwrap());
+            let ctx = ExecContext::for_test_with_spill(
+                &[],
+                &config,
+                &stats,
+                &cancelled,
+                Arc::new(crate::exec::spill::MemoryManager::from_config(&config)),
+                Arc::clone(&spill),
+            );
+            let families = Mutex::new(SpillKeyFamilies::new(1));
+            let keys = SortRunKeys {
+                partition_by: &[],
+                order_by: &order_by,
+                order_families: &families,
+            };
+            let spill_gate = SpillGate::default();
+            let mut local = SortLocal::new(ctx.reserve_memory("test_local"));
+            for i in 0..4 {
+                local
+                    .consume(make_batch(i * 16, 16), &schema, &keys, &spill_gate, &ctx)
+                    .unwrap();
+            }
+            let mem = Arc::clone(ctx.memory_manager());
+            let protected = spill_gate.protected_bytes();
+            assert!(protected > 0);
+            let mut competing = ctx.reserve_memory("test_competing");
+            competing.try_grow(mem.available_bytes()).unwrap();
+            assert!(
+                competing.try_grow(1).is_err(),
+                "one further byte must be refused"
+            );
+            match case {
+                Case::SecondDrain => {
+                    assert!(local.relieve(&schema, &keys, &spill_gate, &ctx).unwrap() > 0);
+                    // Under full pressure the concat is refused and the flush splits.
+                    let first_runs = local.spilled_runs.len();
+                    assert!(first_runs >= 1 && local.batches.is_empty());
+                    // The competitor takes the bytes the first drain released, too.
+                    competing.try_grow(mem.available_bytes()).unwrap();
+                    drop(competing);
+                    for i in 4..8 {
+                        local
+                            .consume(make_batch(i * 16, 16), &schema, &keys, &spill_gate, &ctx)
+                            .unwrap();
+                    }
+                    let mut competing = ctx.reserve_memory("test_competing_again");
+                    competing.try_grow(mem.available_bytes()).unwrap();
+                    assert!(spill_gate.protected_bytes() >= protected);
+                    assert!(local.relieve(&schema, &keys, &spill_gate, &ctx).unwrap() > 0);
+                    assert!(local.spilled_runs.len() > first_runs && local.batches.is_empty());
+                    assert!(mem.peak_bytes() <= mem.limit_bytes());
+                    drop(competing);
+                    let mut ids = Vec::new();
+                    for run in &local.spilled_runs {
+                        for block in 0..run.block_count() {
+                            let (batch, _) = run.read_block(block).unwrap();
+                            let col = batch
+                                .batch
+                                .column(0)
+                                .as_any()
+                                .downcast_ref::<arrow_array::Int64Array>()
+                                .unwrap();
+                            ids.extend(col.values().iter().copied());
+                        }
+                    }
+                    ids.sort_unstable();
+                    assert_eq!(ids, (0..128).collect::<Vec<_>>(), "no loss or duplication");
+                }
+                Case::Cancelled => {
+                    cancelled.store(true, AtomicOrdering::Release);
+                    let result = local.relieve(&schema, &keys, &spill_gate, &ctx);
+                    assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+                    assert!(local.spilled_runs.is_empty(), "no run is published");
+                    assert_eq!(spill_gate.protected_bytes(), protected);
+                    drop(competing);
+                }
+                Case::WriterFailure => {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(&spill_dir, std::fs::Permissions::from_mode(0o500))
+                        .unwrap();
+                    if std::fs::File::create(spill_dir.join("probe")).is_ok() {
+                        // Running with privileges that bypass directory permissions.
+                        std::fs::set_permissions(
+                            &spill_dir,
+                            std::fs::Permissions::from_mode(0o700),
+                        )
+                        .unwrap();
+                        drop((local, competing));
+                        continue;
+                    }
+                    let result = local.relieve(&schema, &keys, &spill_gate, &ctx);
+                    std::fs::set_permissions(&spill_dir, std::fs::Permissions::from_mode(0o700))
+                        .unwrap();
+                    assert!(matches!(result, Err(Error::Io(_))), "{result:?}");
+                    assert!(local.spilled_runs.is_empty(), "no run is published");
+                    assert_eq!(spill_gate.protected_bytes(), protected);
+                    drop(competing);
+                }
+            }
+            drop(local);
+            spill_gate.release();
+            assert_eq!(mem.used_bytes(), 0);
+            assert_eq!(spill.active_file_count(), 0);
+            let leftovers: Vec<_> = std::fs::read_dir(&spill_dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name())
+                .filter(|n| n.to_string_lossy().ends_with(".run"))
+                .collect();
+            assert!(leftovers.is_empty(), "{leftovers:?}");
+            drop(spill);
+            let _ = std::fs::remove_dir_all(&spill_dir);
+        }
+    }
+
+    #[test]
+    fn sort_flush_completes_from_its_protected_workspace_when_memory_is_taken() {
+        for protected in [true, false] {
+            let (order_by, schema, make_batch, config) = retained_staging_fixture(1024 * 1024);
+            let stats = AtomicExecutionStats::default();
+            let cancelled = AtomicBool::new(false);
+            let ctx = ExecContext::for_test(&[], &config, &stats, &cancelled);
+            let families = Mutex::new(SpillKeyFamilies::new(1));
+            let keys = SortRunKeys {
+                partition_by: &[],
+                order_by: &order_by,
+                order_families: &families,
+            };
+            let spill_gate = SpillGate::default();
+            let mut local = SortLocal::new(ctx.reserve_memory("test_local"));
+            for i in 0..4 {
+                local
+                    .consume(make_batch(i * 16, 16), &schema, &keys, &spill_gate, &ctx)
+                    .unwrap();
+            }
+            assert_eq!(local.batches.len(), 4);
+            if !protected {
+                spill_gate.release();
+            }
+            let mem = Arc::clone(ctx.memory_manager());
+            let mut competing = ctx.reserve_memory("test_competing");
+            competing.try_grow(mem.available_bytes()).unwrap();
+            assert_eq!(mem.available_bytes(), 0);
+            let result = local.relieve(&schema, &keys, &spill_gate, &ctx);
+            if !protected {
+                assert!(
+                    matches!(result, Err(Error::MemoryLimitExceeded { .. })),
+                    "the control must need fresh scratch: {result:?}"
+                );
+                drop((local, competing));
+                assert_eq!(mem.used_bytes(), 0);
+                continue;
+            }
+            assert!(result.unwrap() > 0);
+            assert!(local.batches.is_empty() && !local.spilled_runs.is_empty());
+            assert!(mem.peak_bytes() <= mem.limit_bytes());
+            assert!(mem.admission_outcome_count(AdmissionOutcome::Loaned) > 0);
+            // The workspace is whole again once the flush returns its loans.
+            assert!(spill_gate.protected_bytes() > 0);
+            drop(competing);
+            let mut ids = Vec::new();
+            for run in &local.spilled_runs {
+                for block in 0..run.block_count() {
+                    let (batch, _) = run.read_block(block).unwrap();
+                    let col = batch
+                        .batch
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<arrow_array::Int64Array>()
+                        .unwrap();
+                    ids.extend(col.values().iter().copied());
+                }
+            }
+            ids.sort_unstable();
+            assert_eq!(ids, (0..64).collect::<Vec<_>>());
+            drop(local);
+            spill_gate.release();
+            assert_eq!(mem.used_bytes(), 0);
         }
     }
 }
