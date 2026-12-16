@@ -4,7 +4,7 @@ Plan: [architecture_review_plan_A1.2.md](architecture_review_plan_A1.2.md). The 
 
 ## Status
 
-A1.2 is **not signed off**.
+A1.2 is **closed with deferred items** (decision of 2026-12-16). The work below is complete and verified. Each item in [Deferred items](#deferred-items) carries an owning workstream and a follow-up milestone, as the plan's exit criteria require.
 
 **Completed:**
 - Steps A1.2.1 (admission primitives and trace), A1.2.2 (sequential writers, queue, window, projection relief) and A1.2.5 (paged run indexes) are implemented.
@@ -13,9 +13,9 @@ A1.2 is **not signed off**.
 - The wide-row DBSP cases pass under the 2 MiB cap with the default spine budget, at 1, 4 and 16 KiB rows.
 - Every §4.3 command passes on the final tree, including 60 consecutive loaded `spill_tests` runs. The A1.1 60-run loop never passed in full. The only exception is `cargo fmt --check`, which fails on seven files that were already unformatted and that this work does not touch. Details are in [Sign-off commands](#sign-off-commands).
 
-**Blocking sign-off:**
-- Several A1.2.3 and A1.2.4 operator paths, the async-progress gate and parts of the §4.2 matrix are not done. Each is listed with a proposed milestone in [Deferred items](#deferred-items). The plan asks for an owner on each, and none has been assigned yet.
-- Two places still end in a bounded timed wait rather than a funded drain:
+**Deferred to later milestones:**
+- Several A1.2.3 and A1.2.4 operator paths, the async-progress gate and parts of the §4.2 matrix. Each is listed in [Deferred items](#deferred-items) with its owner and milestone.
+- The two places that still end in a bounded timed wait rather than a funded drain move to A1.3:
   - `ProjectOp::grow_after_releases`, which is reached only after local relief fails;
   - the sort direct-flush input admission (`DIRECT_FLUSH_RELEASE_WAITS`).
 
@@ -329,20 +329,20 @@ All of these ran on the final tree, from the snapshot copy described in [Revisio
 
 ## Deferred items
 
-The plan asks for an owner and a follow-up milestone for each item. **No owner has been assigned yet**, so that column needs filling in before sign-off. The milestones are proposals.
+Owners are the workstreams responsible for the code each item changes, not individuals. [A1.3](architecture_review_plan_A1.3.md) is the follow-up milestone for the remaining A1.2 admission and progress work. A3 and Tier 2 follow the main plan.
 
-| Item | Plan step | Current behaviour | Proposed milestone |
-|---|---|---|---|
-| Cross-worker relief instead of the bounded waits in `ProjectOp::grow_after_releases` and the sort direct-flush input (`DIRECT_FLUSH_RELEASE_WAITS`) | §2.4, A1.2.2, A1.2.3 | Local relief first, then up to 50 × 20 ms waiting for releases | A1.3 |
-| Top-k candidate funding | A1.2.3 | Candidates are admitted against the hard limit. The spill switch and finalize are drained. | A1.3 |
-| Hash-join build and probe funding, and radix extension (`push_partition_batch`, recursive repartition) | A1.2.3 | A1.1 ceilings and staged-build spill. Trace scopes only. | A1.3 |
-| Fan-in selection under a workspace for `reduce_sorted_runs` and the raw sort merges | A1.2.3 | Fan-in from `available_bytes() / 2` | A1.3 |
-| Set and EXCEPT pre-admission, and an equivalent credit for them | A1.2.4 | A1.1 behaviour | A1.3 |
-| DBSP finalize and mutation funding beyond the merge refill | A1.2.4 | A1.1 behaviour, plus the merge refill workspace | A1.3 |
-| Async progress gate (first frame, lookahead, concat, subscriber changes) | §4.2 | Not started | A3 |
-| Paged location directory for very large block counts (the 24-byte location per block stays resident), and descriptor bounding | A1.2.5, Tier 2 | Linear in block count | Tier 2, after A3 |
-| §4.1 item 4 matrix (ownership kinds, 0.75 and 1.0 ratios, 128 KiB) and item 5 failure injection beyond the sort flush | §4.1 | Partial (see the §4.1 table) | A1.3 |
-| Top-k ~4% slower than `ff190ce` | §4.2 Performance | Unexplained | A1.3, with a profiler |
+| Item | Plan step | Current behaviour | Owner (workstream) | Milestone |
+|---|---|---|---|---|
+| Cross-worker relief instead of the bounded waits in `ProjectOp::grow_after_releases` and the sort direct-flush input (`DIRECT_FLUSH_RELEASE_WAITS`) | §2.4, A1.2.2, A1.2.3 | Local relief first, then up to 50 × 20 ms waiting for releases | Pipeline scheduling (`src/exec/pipeline/scheduler.rs`, `pressure.rs`, `sort.rs`) | A1.3 |
+| Top-k candidate funding | A1.2.3 | Candidates are admitted against the hard limit. The spill switch and finalize are drained. | Pipeline operators: sort and top-k (`src/exec/pipeline/sort.rs`) | A1.3 |
+| Hash-join build and probe funding, and radix extension (`push_partition_batch`, recursive repartition) | A1.2.3 | A1.1 ceilings and staged-build spill. Trace scopes only. | Pipeline operators: join, with the spill layer for radix (`src/exec/pipeline/join.rs`, `src/exec/spill/hash_part.rs`) | A1.3 |
+| Fan-in selection under a workspace for `reduce_sorted_runs` and the raw sort merges | A1.2.3 | Fan-in from `available_bytes() / 2` | Spill layer: merge (`src/exec/spill/merge.rs`) | A1.3 |
+| Set and EXCEPT pre-admission, and an equivalent credit for them | A1.2.4 | A1.1 behaviour | Pipeline operators: aggregate and set (`src/exec/pipeline/agg.rs`) | A1.3 |
+| DBSP finalize and mutation funding beyond the merge refill | A1.2.4 | A1.1 behaviour, plus the merge refill workspace | DBSP incremental views (`src/dbsp/`, `src/exec/spill/spine.rs`) | A1.3 |
+| Async progress gate (first frame, lookahead, concat, subscriber changes) | §4.2 | Not started | DBSP incremental views (`src/dbsp/`) | A3 |
+| Paged location directory for very large block counts (the 24-byte location per block stays resident), and descriptor bounding | A1.2.5, Tier 2 | Linear in block count | Spill layer: run files (`src/exec/spill/run_file.rs`, `run_index.rs`) | Tier 2, after A3 |
+| §4.1 item 4 matrix (ownership kinds, 0.75 and 1.0 ratios, 128 KiB) and item 5 failure injection beyond the sort flush | §4.1 | Partial (see the §4.1 table) | Each operator's workstream above, as part of its A1.3 item | A1.3 |
+| Top-k ~4% slower than `ff190ce` | §4.2 Performance | Unexplained | Pipeline operators: sort and top-k, with a profiler | A1.3 |
 
 ## Remaining risks
 

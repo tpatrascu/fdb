@@ -29,7 +29,7 @@ Remediation finding `N-001` (`SortLocal::consume` double-counting spool-retained
 
 **Implementation order** — `A1 → A2 → A1.1 → A1.2 → A3 → A4 → A5 → A6`
 
-A1 was implemented in `b5b2afc`, A2 in `e9749bf` and [A1.1](#a11) in `ff190ce`. **[A1.2](#a12) is the next milestone and blocks A3.** It owns the spill issues, incomplete probes and unfinished stress gate recorded in the [A1.1 results](architecture_review_plan_A1.1_results.md).
+A1 was implemented in `b5b2afc`, A2 in `e9749bf` and [A1.1](#a11) in `ff190ce`. [A1.2](#a12) is closed with deferred items: its gates pass, including the loaded 60-run gate, and the [A1.2 results](architecture_review_plan_A1.2_results.md) record the evidence. **A3 is the next milestone.** The remaining A1.2 admission and progress items are deferred to a follow-up milestone, [A1.3](architecture_review_plan_A1.3.md), which does not block A3. The [deferred-items table](architecture_review_plan_A1.2_results.md#deferred-items) lists each one with its owning workstream.
 
 | Introduced in [A1.1](#a11) | Later work that uses it |
 |---|---|
@@ -392,6 +392,8 @@ Run the A1 gates against production paths and retain A2’s spill and compaction
 <a id="a12"></a>
 
 ### Workstream A1.2 — Spill progress and bounded memory admission
+
+> **Closed with deferred items.** The [results](architecture_review_plan_A1.2_results.md) record the work, the verification gates and the items deferred to A1.3, A3 and Tier 2. The design below describes the full milestone.
 
 Follow the [detailed design, implementation steps and tests](architecture_review_plan_A1.2.md). Keep A1.1 ownership and rejection guarantees. A worker that stages input must also be able to drain it. A local byte cap, a snapshot of free bytes or a wait for another worker cannot provide that guarantee.
 
