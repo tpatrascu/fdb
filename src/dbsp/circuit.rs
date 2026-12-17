@@ -11,10 +11,8 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use arrow_array::{Array, ArrayRef, BooleanArray, Int64Array, RecordBatch, new_null_array};
-use arrow_buffer::BooleanBuffer;
+use arrow_array::{ArrayRef, Int64Array, RecordBatch, new_null_array};
 use arrow_schema::{DataType as ArrowDataType, Field, Schema, SchemaRef};
-use arrow_select::filter::{filter, filter_record_batch};
 
 use crate::dbsp::ops::agg::{PreparedGroupByStep, SpineGroupByOp};
 use crate::dbsp::ops::distinct::{PreparedDistinctStep, SpineDistinctOp};
@@ -27,8 +25,7 @@ use crate::dbsp::ops::window::{PreparedWindowStep, SpineWindowOp};
 use crate::dbsp::ops::{SpineFactory, align_batch_schema, with_uniform_weight};
 use crate::error::{Error, Result};
 use crate::exec::batch::{
-    BatchRowSizer, ExecBatch, compact_owned_byte_view_record_batch,
-    compact_sparse_byte_view_record_batch, rows_to_record_batch, uncovered_batch_bytes,
+    BatchRowSizer, ExecBatch, compact_owned_byte_view_record_batch, rows_to_record_batch,
     value_to_array, zero_col_record_batch,
 };
 use crate::exec::pipeline::agg::VecAggSpec;
@@ -37,12 +34,12 @@ use crate::exec::pipeline::window::VecWindowFunc;
 use crate::exec::spill::run_file::spill_gather_row_bytes;
 use crate::exec::spill::workspace::admission_scope;
 use crate::exec::spill::{
-    ColumnarSpine, MemoryManager, MemoryReservation, OpContext, PreparedSpineUpdate,
+    ColumnarSpine, MemoryManager, OpContext, PreparedSpineUpdate, ReservationKind,
     RetiredSpineResources, SpillManager, SpineKeySpec, SpineSnapshot, SpineStats,
     exec_batch_memory_bytes, logical_exec_batch_bytes, logical_record_batch_bytes,
     record_batch_memory_bytes,
 };
-use crate::exec::vec_expr::{ColumnarValue, VecExpr};
+use crate::exec::vec_expr::VecExpr;
 use crate::page::meta::ViewRefreshMode;
 use crate::sql::binder::{JoinKind, WindowFrameBoundSpec, WindowFrameUnits};
 use crate::sql::expr::eval_expr;
@@ -450,7 +447,40 @@ impl LinearCircuitEval {
         let mut streams: Vec<Vec<ExecBatch>> = vec![Vec::new(); self.ops.len()];
         let mut stream_bytes = vec![0usize; self.ops.len()];
         let mut live_bytes = 0usize;
+        let mut skip_project = false;
         for (idx, op) in self.ops.iter().enumerate() {
+            if skip_project {
+                skip_project = false;
+                continue;
+            }
+            // Only a private adjacent projection can consume the filter
+            // directly. Shared streams retain the original shape.
+            let mut projected = None;
+            if remaining_refs[idx] == 1
+                && StreamId(idx) != self.root
+                && matches!(
+                    op,
+                    LinearOpSpec::Scan {
+                        pushed_filter: Some(_),
+                        ..
+                    } | LinearOpSpec::Filter { .. }
+                )
+                && let Some(LinearOpSpec::Project {
+                    input,
+                    exprs,
+                    output_types,
+                    output_schema,
+                }) = self.ops.get(idx + 1)
+                && input.0 == idx
+                && let Some(cols) = crate::exec::selection::passthrough(exprs, output_types)
+            {
+                projected = Some((cols, output_schema));
+            }
+            #[cfg(test)]
+            if crate::exec::profile::reference() {
+                projected = None;
+            }
+            let projection = projected.as_ref().map(|(cols, s)| (cols.as_slice(), *s));
             let mut out: Vec<ExecBatch> = Vec::new();
             let mut out_bytes = 0usize;
             let mut push = |eb: ExecBatch| -> Result<()> {
@@ -480,7 +510,7 @@ impl LinearCircuitEval {
                             drop(chunk);
                             match pushed_filter {
                                 Some(pred) => eval_stateless_batch(
-                                    StatelessStep::Filter(pred),
+                                    StatelessStep::Filter(pred, projection),
                                     scanned,
                                     &op_ctx,
                                     &mut push,
@@ -492,7 +522,9 @@ impl LinearCircuitEval {
                     None
                 }
                 LinearOpSpec::Empty | LinearOpSpec::Values => None,
-                LinearOpSpec::Filter { predicate, .. } => Some(StatelessStep::Filter(predicate)),
+                LinearOpSpec::Filter { predicate, .. } => {
+                    Some(StatelessStep::Filter(predicate, projection))
+                }
                 LinearOpSpec::Project {
                     exprs,
                     output_types,
@@ -517,8 +549,10 @@ impl LinearCircuitEval {
             }
             drop(push);
             live_bytes = live_bytes.saturating_add(out_bytes);
-            streams[idx] = out;
-            stream_bytes[idx] = out_bytes;
+            skip_project = projection.is_some();
+            let dst = idx + usize::from(skip_project);
+            streams[dst] = out;
+            stream_bytes[dst] = out_bytes;
             for &c_sid in linear_op_inputs(op) {
                 if c_sid != self.root && remaining_refs[c_sid.0] > 0 {
                     remaining_refs[c_sid.0] -= 1;
@@ -634,7 +668,7 @@ fn eval_scan_batch(
 /// prepared steps, and empty-state initialization.
 #[derive(Clone, Copy)]
 enum StatelessStep<'a> {
-    Filter(&'a VecExpr),
+    Filter(&'a VecExpr, Option<(&'a [usize], &'a SchemaRef)>),
     Project {
         exprs: &'a [VecExpr],
         output_types: &'a [DataType],
@@ -643,55 +677,6 @@ enum StatelessStep<'a> {
     Negate,
     /// `UNION ALL` branch alignment to the union's output schema.
     Align(&'a SchemaRef),
-}
-
-/// Rows kept by `predicate` as a null-free mask, or `None` when no row is kept.
-fn filter_mask(eb: &ExecBatch, predicate: &VecExpr) -> Result<Option<BooleanArray>> {
-    let n = eb.num_rows();
-    let keep =
-        |f: &dyn Fn(usize) -> bool| BooleanArray::new(BooleanBuffer::collect_bool(n, f), None);
-    let mask = match predicate.eval(&eb.batch, &[])? {
-        ColumnarValue::Scalar(Value::Bool(true)) => keep(&|_| true),
-        ColumnarValue::Scalar(Value::Bool(false) | Value::Null) => return Ok(None),
-        ColumnarValue::Array(arr) => {
-            let bools = arr
-                .as_any()
-                .downcast_ref::<BooleanArray>()
-                .ok_or_else(|| Error::SqlExec("filter predicate must evaluate to BOOL".into()))?;
-            keep(&|i| !bools.is_null(i) && bools.value(i))
-        }
-        ColumnarValue::Dynamic(vals) => {
-            for v in &vals {
-                if !matches!(v, Value::Bool(_) | Value::Null) {
-                    return Err(Error::SqlExec(format!(
-                        "filter predicate evaluated to {}, expected BOOL",
-                        v.type_name()
-                    )));
-                }
-            }
-            keep(&|i| matches!(vals[i], Value::Bool(true)))
-        }
-        ColumnarValue::Scalar(other) => {
-            return Err(Error::SqlExec(format!(
-                "filter predicate evaluated to {}, expected BOOL",
-                other.type_name()
-            )));
-        }
-    };
-    Ok((mask.true_count() > 0).then_some(mask))
-}
-
-/// Charge the bytes of `rb` + `weights` that `parent` does not already own, then build the
-/// derived batch. `res` holds an earlier admission estimate and is resized to the exact amount.
-fn admit_derived(
-    rb: RecordBatch,
-    weights: Option<Int64Array>,
-    parent: &ExecBatch,
-    mut res: MemoryReservation,
-) -> Result<ExecBatch> {
-    let uncovered = uncovered_batch_bytes(&rb, weights.as_ref(), &parent.owner_groups());
-    res.resize(uncovered)?;
-    Ok(ExecBatch::from_derived(rb, weights, &[parent], Some(res)))
 }
 
 /// Evaluate one stateless step over `batch`, emitting bounded, charged outputs.
@@ -712,48 +697,18 @@ fn eval_stateless_batch(
         return Ok(());
     }
     match step {
-        StatelessStep::Filter(predicate) => {
-            let mut predicate_mem = op_ctx.reserve_spine("dbsp_filter_predicate");
-            predicate_mem.try_grow(n.div_ceil(8).saturating_mul(3).saturating_add(64))?;
-            let Some(mask) = filter_mask(&batch, predicate)? else {
-                return Ok(());
-            };
-            let kept = mask.true_count();
-            if kept == n {
-                drop(predicate_mem);
-                return emit(batch);
-            }
-            let weight_bytes = usize::from(batch.weights.is_some()) * size_of::<i64>();
-            let est = mask
-                .values()
-                .set_indices()
-                .fold(0usize, |total, row| {
-                    total
-                        .saturating_add(spill_gather_row_bytes(&batch.batch, row))
-                        .saturating_add(weight_bytes)
-                })
-                .max(64);
-            let mut res = op_ctx.reserve_spine("dbsp_filter");
-            res.try_grow(est)?;
-            let rb = if batch.num_columns() == 0 {
-                zero_col_record_batch(batch.schema(), kept)?
-            } else {
-                compact_sparse_byte_view_record_batch(filter_record_batch(&batch.batch, &mask)?)?
-            };
-            let weights = match &batch.weights {
-                Some(w) => Some(
-                    filter(w, &mask)?
-                        .as_any()
-                        .downcast_ref::<Int64Array>()
-                        .expect("filtered Int64 weights")
-                        .clone(),
-                ),
-                None => None,
-            };
-            let out = admit_derived(rb, weights, &batch, res)?;
-            drop(predicate_mem);
+        StatelessStep::Filter(predicate, projection) => {
+            let out = crate::exec::selection::filter_project(
+                &batch,
+                std::slice::from_ref(predicate),
+                projection,
+                &[],
+                op_ctx,
+                ReservationKind::Spine,
+                crate::exec::selection::FreshOutput::Charged,
+            )?;
             drop(batch);
-            emit(out)
+            if out.is_empty() { Ok(()) } else { emit(out) }
         }
         StatelessStep::Project {
             exprs,
@@ -875,7 +830,7 @@ fn stateless_step(op: &CircuitOp) -> Option<(StatelessStep<'_>, &[StreamId], &Sc
             predicate,
             output_schema,
         } => Some((
-            StatelessStep::Filter(predicate),
+            StatelessStep::Filter(predicate, None),
             std::slice::from_ref(input),
             output_schema,
         )),
@@ -981,11 +936,12 @@ fn push_scan_batch_chunked(
         let scanned = eval_scan_batch(&chunk, cols, output_schema)?;
         drop(chunk);
         match pushed_filter {
-            Some(pred) => {
-                eval_stateless_batch(StatelessStep::Filter(pred), scanned, op_ctx, &mut |out| {
-                    cons.push_batch(&out)
-                })
-            }
+            Some(pred) => eval_stateless_batch(
+                StatelessStep::Filter(pred, None),
+                scanned,
+                op_ctx,
+                &mut |out| cons.push_batch(&out),
+            ),
             None => cons.push_batch(&scanned),
         }
     })
@@ -3875,6 +3831,95 @@ mod tests {
             projected.values().copied().sum::<i64>(),
             expected.values().sum::<i64>()
         );
+    }
+
+    #[test]
+    fn linear_selected_projection_preserves_signed_weights() {
+        let (_dir, factory) = make_factory(8 << 20, 1 << 20);
+        let schema = crate::exec::arrow_schema_from_types(&[
+            ("k", DataType::Int64, false),
+            ("discard", DataType::VarChar, false),
+        ]);
+        let output_schema = crate::exec::arrow_schema_from_types(&[("k", DataType::Int64, false)]);
+        let rows: Vec<_> = [0, 3, 1, 4, 2, 5]
+            .into_iter()
+            .map(|k| {
+                (
+                    vec![Value::Int64(k), Value::VarChar("p".repeat(150))],
+                    k * 2 - 3,
+                )
+            })
+            .collect();
+        let table = TableId(42);
+        let deltas = HashMap::from([(table, make_batch(&schema, &rows))]);
+        let col = VecExpr::Column {
+            index: 0,
+            name: "k".into(),
+            data_type: DataType::Int64,
+        };
+        let eval = LinearCircuitEval {
+            ops: vec![
+                LinearOpSpec::Scan {
+                    table_id: table,
+                    cols: [DataType::Int64, DataType::VarChar]
+                        .into_iter()
+                        .enumerate()
+                        .map(|(col_idx, data_type)| ScanColSource::User {
+                            col_idx,
+                            default_val: Value::Null,
+                            data_type,
+                        })
+                        .collect(),
+                    output_schema: schema,
+                    pushed_filter: Some(
+                        VecExpr::Binary {
+                            left: Box::new(col.clone()),
+                            op: BinaryOp::Lt,
+                            right: Box::new(VecExpr::Literal(Value::Int64(3))),
+                        }
+                        .compile(),
+                    ),
+                },
+                LinearOpSpec::Project {
+                    input: StreamId(0),
+                    exprs: vec![col],
+                    output_types: vec![DataType::Int64],
+                    output_schema: output_schema.clone(),
+                },
+            ],
+            root: StreamId(1),
+            output_schema,
+            spill: factory.spill.clone(),
+            target_batch_size: 128,
+            target_batch_bytes: 16384,
+            optimistic_budget_bytes: 1 << 20,
+        };
+        for baseline in [true, false] {
+            let (out, p) = crate::exec::profile::measure(baseline, || {
+                eval.eval_table_deltas(&deltas, &factory.memory).unwrap()
+            });
+            let LinearEvalOutcome::Output(out) = out else {
+                panic!("expected linear output")
+            };
+            assert_eq!(out.weights_slice().unwrap(), [-3, -1, 1]);
+            assert_eq!(
+                out.batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .values(),
+                &[0, 1, 2]
+            );
+            eprintln!("linear reference={baseline} {p:?}");
+            assert_eq!(p.bytes["selected_output"], if baseline { 96 } else { 48 });
+            assert_eq!(
+                p.bytes.get("view_compact").copied().unwrap_or(0),
+                if baseline { 450 } else { 0 }
+            );
+            drop(out);
+            assert_eq!(factory.memory.used_bytes(), 0);
+        }
     }
 
     /// The optimistic linear path reports `NeedsExactFallback` (releasing everything it held)

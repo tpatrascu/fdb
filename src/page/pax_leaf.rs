@@ -956,6 +956,11 @@ impl<'a> PaxLeafRef<'a> {
                                 if selected(slot) {
                                     let data =
                                         overflow.read_overflow(vs.overflow_page(), vs.len())?;
+                                    #[cfg(test)]
+                                    crate::exec::profile::observe(|p| {
+                                        p.overflow_reads += 1;
+                                        *p.bytes.entry("overflow").or_default() += data.len();
+                                    });
                                     let buf_idx = bufs.len() as u32;
                                     bufs.push(Buffer::from_vec(data));
                                     views_vec.push(vs.with_buffer_index(buf_idx, 0).as_u128());

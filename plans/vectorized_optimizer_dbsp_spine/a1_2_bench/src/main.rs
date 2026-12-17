@@ -10,6 +10,8 @@
 //! - `dbsp`: three REFRESH SYNC views (group-by, join, filter/project) maintained over 40 commits
 //!   of 2,500 rows (total commit time); `dbsp_read` reads every view once afterwards.
 
+//! Set FDB_BENCH_VECTOR=1 to include the V0–V5 Arrow workloads on the same fixtures.
+
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -74,17 +76,29 @@ fn load_dim(db: &Database) {
     let tid = db.table_id("dim").unwrap();
     let mut txn = db.begin_txn();
     for i in 0..DIM_ROWS {
-        txn.insert(tid, vec![Value::Int64(i), Value::VarChar(format!("name_{i:04}"))])
-            .unwrap();
+        txn.insert(
+            tid,
+            vec![Value::Int64(i), Value::VarChar(format!("name_{i:04}"))],
+        )
+        .unwrap();
     }
     txn.commit().unwrap();
 }
 
 const QUERIES: &[(&str, &str)] = &[
-    ("scan_filter", "SELECT COUNT(*) FROM fact WHERE v % 7 = 3 AND grp < 500"),
-    ("scan_agg", "SELECT SUM(v), MIN(v), MAX(v), COUNT(*) FROM fact"),
+    (
+        "scan_filter",
+        "SELECT COUNT(*) FROM fact WHERE v % 7 = 3 AND grp < 500",
+    ),
+    (
+        "scan_agg",
+        "SELECT SUM(v), MIN(v), MAX(v), COUNT(*) FROM fact",
+    ),
     ("sort_full", "SELECT id, grp, v, s FROM fact ORDER BY s, id"),
-    ("topk", "SELECT id, v, s FROM fact ORDER BY v DESC, id LIMIT 100"),
+    (
+        "topk",
+        "SELECT id, v, s FROM fact ORDER BY v DESC, id LIMIT 100",
+    ),
     (
         "join_agg",
         "SELECT d.name, COUNT(*), SUM(f.v) FROM fact f JOIN dim d ON f.grp = d.id GROUP BY d.name",
@@ -102,6 +116,82 @@ const QUERIES: &[(&str, &str)] = &[
         "SELECT id % 100000, COUNT(*), SUM(v) FROM fact GROUP BY id % 100000",
     ),
 ];
+
+fn vector_queries(session: &mut SqlSession, label: &str, mode: &str, runs: usize) {
+    let mut measure = |name: &str, sql: &str| {
+        assert_eq!(exec(session, sql), 1);
+        for run in 0..runs {
+            let started = Instant::now();
+            assert_eq!(exec(session, sql), 1);
+            let ms = started.elapsed().as_secs_f64() * 1e3;
+            let st = session.last_exec_stats();
+            println!(
+                "{label}\t{mode}_{name}\t{run}\t{ms:.3}\t{}\t{}\t{}",
+                st.peak_memory_bytes, st.bytes_spilled, st.spill_files_created
+            );
+        }
+    };
+    for (width, expr) in [("narrow", "v"), ("wide", "length(s)")] {
+        measure(
+            &format!("{width}_dense"),
+            &format!("SELECT SUM({expr}) FROM fact"),
+        );
+        for pct in [0, 1, 25, 100] {
+            measure(
+                &format!("{width}_{pct}"),
+                &format!("SELECT SUM({expr}) FROM fact WHERE grp < {}", pct * 10),
+            );
+        }
+    }
+    measure(
+        "i64_join",
+        "SELECT SUM(f.v) FROM fact f JOIN dim d ON f.grp = d.id",
+    );
+    measure(
+        "i64_large",
+        "SELECT COUNT(*) FROM fact f JOIN fact g ON f.id = g.id",
+    );
+}
+
+// One insertion and one retraction for each source row, in separate commits.
+fn signed_deltas(session: &mut SqlSession, db: &Database, label: &str, mode: &str, runs: usize) {
+    exec(
+        session,
+        "CREATE TABLE changes (id BIGINT NOT NULL, v BIGINT NOT NULL)",
+    );
+    exec(
+        session,
+        "CREATE MATERIALIZED VIEW kept AS SELECT v FROM changes WHERE id < 250",
+    );
+    let table = db.table_id("changes").unwrap();
+    for run in 0..=runs {
+        let started = Instant::now();
+        for _ in 0..10 {
+            let mut txn = db.begin_txn();
+            let ids: Vec<_> = (0..1000)
+                .map(|i| {
+                    txn.insert(table, vec![Value::Int64(i), Value::Int64(i * 2)])
+                        .unwrap()
+                })
+                .collect();
+            txn.commit().unwrap();
+            let mut txn = db.begin_txn();
+            for id in ids {
+                assert!(txn.delete(table, id).unwrap());
+            }
+            txn.commit().unwrap();
+        }
+        let ms = started.elapsed().as_secs_f64() * 1e3;
+        assert_eq!(exec(session, "SELECT * FROM kept"), 0);
+        if run > 0 {
+            println!(
+                "{label}\t{mode}_signed\t{}\t{ms:.3}\t{}\t\t",
+                run - 1,
+                db.memory_manager().peak_bytes()
+            );
+        }
+    }
+}
 
 fn main() {
     let mut args = std::env::args().skip(1);
@@ -139,6 +229,12 @@ fn main() {
                         st.peak_memory_bytes, st.bytes_spilled, st.spill_files_created
                     );
                 }
+            }
+            if std::env::var_os("FDB_BENCH_VECTOR").is_some()
+                && only.as_deref().is_none_or(|o| o == "vector")
+            {
+                vector_queries(&mut session, &label, mode, runs);
+                signed_deltas(&mut session, &db, &label, mode, runs);
             }
             drop(session);
             drop(db);

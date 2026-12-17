@@ -1797,7 +1797,9 @@ fn materialized_view_wide_rows_match_reference(width: usize) {
         "DELETE FROM src WHERE id % 7 = 3",
     ] {
         for db in [&db_ref, &db_cap] {
-            SqlSession::new(Arc::clone(db)).execute(stmt).unwrap();
+            if let Err(error) = SqlSession::new(Arc::clone(db)).execute(stmt) {
+                panic!("{stmt} failed: {error}\n{}", admission_trace_tail(db));
+            }
         }
         let expected = query_rows(&mut SqlSession::new(Arc::clone(&db_ref)), sql);
         let actual = query_rows(&mut SqlSession::new(Arc::clone(&db_cap)), sql);

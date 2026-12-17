@@ -391,6 +391,11 @@ impl MemoryManager {
             ) {
                 Ok(_) => {
                     self.peak_bytes.fetch_max(next, Ordering::Relaxed);
+                    #[cfg(test)]
+                    crate::exec::profile::observe(|p| {
+                        p.reservations += 1;
+                        p.peak = p.peak.max(next);
+                    });
                     return Ok(if next > self.spill_trigger_bytes {
                         MemoryPressure::ShouldSpill
                     } else {

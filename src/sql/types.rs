@@ -747,6 +747,11 @@ impl<'a> ColumnReader<'a> {
 
 /// Extract all rows from an Arrow `RecordBatch` into `out` (appending).
 pub fn append_record_batch_rows(batch: &RecordBatch, out: &mut Vec<Vec<Value>>) -> Result<()> {
+    #[cfg(test)]
+    crate::exec::profile::observe(|p| {
+        *p.bytes.entry("row_conversion").or_default() +=
+            crate::exec::spill::logical_record_batch_bytes(batch)
+    });
     let n_rows = batch.num_rows();
     if n_rows == 0 {
         return Ok(());

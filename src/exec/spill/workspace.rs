@@ -483,6 +483,8 @@ impl SpillWorkspace {
             }
         }
         self.pool.raise_target(required);
+        #[cfg(test)]
+        crate::exec::profile::observe(|p| p.protected = p.protected.max(self.protected_bytes()));
         Ok(true)
     }
 

@@ -63,6 +63,7 @@ pub(crate) fn total_batch_copied_bytes() -> usize {
 fn record_batch_copy(bytes: usize) {
     TEST_TOTAL_COPY_COUNT.with(|c| c.set(c.get() + 1));
     TEST_COPIED_BYTES.with(|c| c.set(c.get() + bytes));
+    super::profile::event("detach", bytes);
 }
 
 /// One backing-allocation ownership group tracked on an [`ExecBatch`].
@@ -446,6 +447,14 @@ impl StagedBatch {
         #[cfg(test)]
         TEST_STAGE_DETACH_COUNT.fetch_add(1, Ordering::Relaxed);
         let detached = batch.detach_rows_direct(0, batch.num_rows())?;
+        #[cfg(test)]
+        super::profile::transfer(
+            "staging",
+            &batch.batch,
+            batch.weights.as_ref(),
+            &detached.batch,
+            detached.weights.as_ref(),
+        );
         // Drop source batch AFTER copy completes (releasing source groups) and BEFORE shrinking
         // `copy_res` to the exact detached footprint.
         drop(batch);
@@ -838,6 +847,14 @@ impl ExecBatch {
                 ownership: BatchOwnership::Uncharged,
             };
         }
+        #[cfg(test)]
+        super::profile::transfer(
+            "project",
+            &self.batch,
+            self.weights.as_ref(),
+            &projected,
+            self.weights.as_ref(),
+        );
         let (src_rb, weights, src_ownership) = self.into_parts_with_ownership();
         let (candidates, any_src_partial) =
             into_owner_groups(src_ownership, &src_rb, weights.as_ref());
@@ -1230,6 +1247,14 @@ impl ExecBatch {
             }
             None => None,
         };
+        #[cfg(test)]
+        super::profile::transfer(
+            "output_filter",
+            &self.batch,
+            self.weights.as_ref(),
+            &batch,
+            weights.as_ref(),
+        );
         // Retain source groups ONLY if actual backing buffers (e.g. out-of-line ByteView
         // data_buffers) are still referenced by `batch` (F-004).
         Ok(Self::from_derived(batch, weights, &[self], None))
@@ -1284,6 +1309,14 @@ impl ExecBatch {
             }
             None => None,
         };
+        #[cfg(test)]
+        super::profile::transfer(
+            "output_filter",
+            &self.batch,
+            self.weights.as_ref(),
+            &batch,
+            weights.as_ref(),
+        );
         let (src_rb, src_weights, src_ownership) = self.into_parts_with_ownership();
         let (candidates, any_src_partial) =
             into_owner_groups(src_ownership, &src_rb, src_weights.as_ref());
@@ -1727,6 +1760,8 @@ impl ExecBatchCoalescer {
                         s
                     }
                 };
+                #[cfg(test)]
+                super::profile::event("coalescer_input", take_bytes);
                 ac.push_batch(slice_rb)?;
                 let mut drained = false;
                 while let Some(done) = ac.next_completed_batch() {
@@ -1873,6 +1908,12 @@ impl ExecBatchCoalescer {
     pub fn next_completed(&mut self) -> Option<ExecBatch> {
         if matches!(self.state, CoalescerState::Failed(_)) {
             return None;
+        }
+        #[cfg(test)]
+        if let Some(out) = self.completed.front() {
+            super::profile::observe(|p| {
+                *p.bytes.entry("coalesced_output").or_default() += logical_exec_batch_bytes(out)
+            });
         }
         self.completed.pop_front()
     }
@@ -2473,7 +2514,7 @@ pub(crate) fn compact_sparse_byte_view_record_batch(batch: RecordBatch) -> Resul
     compact_byte_views(batch, false)
 }
 
-fn has_byte_view_columns(batch: &RecordBatch) -> bool {
+pub(crate) fn has_byte_view_columns(batch: &RecordBatch) -> bool {
     batch.schema_ref().fields().iter().any(|f| {
         matches!(
             f.data_type(),
@@ -2487,7 +2528,14 @@ fn compact_byte_views(batch: RecordBatch, force_payload: bool) -> Result<RecordB
         return Ok(batch);
     }
     let (schema, mut columns, row_count) = batch.into_parts();
+    // A projection may repeat the same view. Compact it only once and
+    // preserve that alias in the output.
+    let mut replaced: Vec<(ArrayRef, ArrayRef)> = Vec::new();
     for column in &mut columns {
+        if let Some((_, replacement)) = replaced.iter().find(|(old, _)| Arc::ptr_eq(old, column)) {
+            *column = Arc::clone(replacement);
+            continue;
+        }
         let compacted = match column.data_type() {
             ArrowDataType::Utf8View => compact_byte_view_array(
                 column.as_any().downcast_ref::<StringViewArray>().unwrap(),
@@ -2500,6 +2548,7 @@ fn compact_byte_views(batch: RecordBatch, force_payload: bool) -> Result<RecordB
             _ => None,
         };
         if let Some(compacted) = compacted {
+            replaced.push((Arc::clone(column), Arc::clone(&compacted)));
             *column = compacted;
         }
     }
@@ -2538,7 +2587,17 @@ fn compact_byte_view_array<T: ByteViewType>(
     let compacted = compact_payload.then(|| {
         let gc_arr = array.gc();
         #[cfg(test)]
-        record_batch_copy(gc_arr.get_array_memory_size());
+        {
+            record_batch_copy(gc_arr.get_array_memory_size());
+            super::profile::event(
+                if force_payload {
+                    "view_detach"
+                } else {
+                    "view_compact"
+                },
+                gc_arr.total_buffer_bytes_used(),
+            );
+        }
         gc_arr
     });
     let source = compacted.as_ref().unwrap_or(array);

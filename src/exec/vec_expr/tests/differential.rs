@@ -156,7 +156,32 @@ fn float32_nan_sign_and_payload_ordering_across_float_widths() {
     ];
     let narrow = narrow_bits.map(|bits| Value::Float32(f32::from_bits(bits)));
     let wide = wide_bits.map(|bits| Value::Float64(f64::from_bits(bits)));
+    for (dt, values) in [
+        (DataType::Float32, narrow.as_slice()),
+        (DataType::Float64, wide.as_slice()),
+    ] {
+        let mut rows: Vec<_> = values.iter().map(|x| vec![x.clone()]).collect();
+        rows.push(vec![Value::Null]);
+        for literal in values {
+            let col = col(0, "v", dt);
+            let lit = BoundExpr::Literal(literal.clone());
+            for op in COMPARISONS {
+                for expr in [
+                    binary(col.clone(), op, lit.clone()),
+                    binary(lit.clone(), op, col.clone()),
+                ] {
+                    assert_scalar_vec_equiv(&expr, &[("v", dt, true)], &rows, &[]);
+                }
+            }
+        }
+    }
     for (lhs_type, lhs, rhs_type, rhs) in [
+        (
+            DataType::Float64,
+            wide.as_slice(),
+            DataType::Float64,
+            wide.as_slice(),
+        ),
         (
             DataType::Float32,
             narrow.as_slice(),

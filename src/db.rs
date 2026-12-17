@@ -4291,6 +4291,7 @@ impl OwnedTransaction {
         &self,
         cursor: &mut OwnedPaxCursor,
         leaf_only: bool,
+        filter: Option<(&crate::exec::LeafFilter, &crate::exec::ExecContext<'_>)>,
     ) -> Result<Option<RecordBatch>> {
         cursor.poll_batch(
             &self.db.bp,
@@ -4298,6 +4299,7 @@ impl OwnedTransaction {
             &self.inner.snapshot,
             Some(&self.db.hint_sweeper),
             leaf_only,
+            filter,
         )
     }
 

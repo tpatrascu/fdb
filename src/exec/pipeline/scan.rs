@@ -201,6 +201,8 @@ pub struct PaxMorselSource {
     projection: Vec<usize>,
     include_row_id: bool,
     pushed_pred: Option<ColumnPredicate>,
+    leaf_filter: Option<crate::exec::LeafFilter>,
+    output: Option<(Vec<usize>, SchemaRef)>,
     residual_filters: Vec<VecExpr>,
     morsels: Vec<Range<RowId>>,
     next_morsel: AtomicUsize,
@@ -219,6 +221,38 @@ pub struct PaxMorselLocal {
 }
 
 impl PaxMorselSource {
+    /// Prune only once the predicate has its own leaf slot mapping. Restore
+    /// aliases, duplicate columns and arbitrary RowId placement after detach.
+    pub(super) fn project_leaf(&mut self, slots: &[usize], schema: &SchemaRef) -> bool {
+        if self.leaf_filter.is_none() {
+            return false;
+        }
+        let rid = self.include_row_id && slots.contains(&0);
+        let mut projection = Vec::new();
+        let mut output = Vec::with_capacity(slots.len());
+        for &i in slots {
+            if self.include_row_id && i == 0 {
+                output.push(0);
+                continue;
+            }
+            let Some(&col) = self.projection.get(i - usize::from(self.include_row_id)) else {
+                return false;
+            };
+            let j = projection
+                .iter()
+                .position(|&x| x == col)
+                .unwrap_or_else(|| {
+                    projection.push(col);
+                    projection.len() - 1
+                });
+            output.push(j + usize::from(rid));
+        }
+        self.projection = projection;
+        self.include_row_id = rid;
+        self.output = Some((output, schema.clone()));
+        true
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         table_id: TableId,
@@ -273,7 +307,15 @@ impl PaxMorselSource {
             }
         };
 
+        let leaf_filter = pushed_pred
+            .as_ref()
+            .filter(|_| residual_filters.is_empty() && limit_hint.is_none())
+            .and_then(|p| {
+                crate::exec::LeafFilter::bind(p, &projection, include_row_id, batch_col_types)
+            });
         Ok(Self {
+            leaf_filter,
+            output: None,
             table_id,
             projection,
             include_row_id,
@@ -333,14 +375,24 @@ impl PipelineSource for PaxMorselSource {
             }
 
             let cur = local.cursor.as_mut().unwrap();
-            let Some(rb) = txn.next_owned_pax_batch(cur, self.leaf_only)? else {
+            let Some(rb) = txn.next_owned_pax_batch(
+                cur,
+                self.leaf_only,
+                self.leaf_filter.as_ref().map(|f| (f, ctx)),
+            )?
+            else {
                 local.cursor = None;
                 continue;
             };
             let scanned_rows = rb.num_rows();
-            ctx.stats.add_rows_scanned(scanned_rows as u64);
-
-            let filtered_rb = match &self.pushed_pred {
+            if self.leaf_filter.is_none() {
+                ctx.stats.add_rows_scanned(rb.num_rows() as u64);
+            }
+            let filtered_rb = match self
+                .pushed_pred
+                .as_ref()
+                .filter(|_| self.leaf_filter.is_none())
+            {
                 Some(pred) => ArrowPaxBatch::new(rb).filter_with_predicate(pred)?,
                 None => rb,
             };
@@ -349,12 +401,26 @@ impl PipelineSource for PaxMorselSource {
             }
 
             let mut exec_batch = ExecBatch::new(filtered_rb);
-            for rf in &self.residual_filters {
-                let mask = rf.eval_bool_mask(&exec_batch.batch, ctx.params)?;
-                exec_batch = exec_batch.filter(&mask)?;
-                if exec_batch.is_empty() {
-                    break;
-                }
+            if let Some((cols, schema)) = &self.output {
+                let rb = if cols.is_empty() {
+                    crate::exec::zero_col_record_batch(schema.clone(), exec_batch.num_rows())?
+                } else {
+                    arrow_array::RecordBatch::try_new(
+                        schema.clone(),
+                        cols.iter()
+                            .map(|&i| exec_batch.batch.column(i).clone())
+                            .collect(),
+                    )?
+                };
+                exec_batch = exec_batch.into_projected(rb);
+            }
+            if !self.residual_filters.is_empty() {
+                exec_batch = crate::exec::selection::sql_filter_project(
+                    &exec_batch,
+                    &self.residual_filters,
+                    None,
+                    ctx,
+                )?;
             }
             if exec_batch.is_empty() {
                 continue;
@@ -598,12 +664,9 @@ impl IndexScanSource {
             let mut batch = ExecBatch::new(rows_to_record_batch(&self.output_schema, &rows)?);
             rows.clear();
             acc_bytes = 0;
-            for filter in &self.filters {
-                let mask = filter.eval_bool_mask(&batch.batch, ctx.params)?;
-                batch = batch.filter(&mask)?;
-                if batch.is_empty() {
-                    break;
-                }
+            if !self.filters.is_empty() {
+                batch =
+                    crate::exec::selection::sql_filter_project(&batch, &self.filters, None, ctx)?;
             }
             if batch.is_empty() {
                 continue;

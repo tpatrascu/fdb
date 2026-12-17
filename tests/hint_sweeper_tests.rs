@@ -828,3 +828,83 @@ fn view_seeding_does_not_attempt_inline_hint_stamps() {
     drop(db);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn filtered_leaf_and_coalescer_tails_release_pages_before_stamping_and_writes() {
+    for size in [17, 512] {
+        let dir = test_dir(&format!("filtered_{size}"));
+        let mut cfg = no_bg_config(true);
+        cfg.exec.worker_threads = 1;
+        cfg.exec.target_batch_size = size;
+        let db = Arc::new(Database::open(&dir, cfg).unwrap());
+        let tid = db
+            .create_table(
+                "t",
+                vec![
+                    ColumnDef::new("k", DataType::Int64, true),
+                    ColumnDef::new("v", DataType::VarChar, false),
+                ],
+            )
+            .unwrap();
+        let mut txn = db.begin_txn();
+        let mut ids = Vec::new();
+        for i in 0..400 {
+            ids.push(
+                txn.insert(
+                    tid,
+                    vec![
+                        if i % 7 == 0 {
+                            Value::Null
+                        } else {
+                            Value::Int64(i)
+                        },
+                        Value::VarChar(format!("payload longer than twelve bytes {i}")),
+                    ],
+                )
+                .unwrap(),
+            );
+        }
+        txn.commit().unwrap();
+        let before = db.stats();
+        let session = fdb::SqlSession::new(db.clone());
+        let mut stream = session
+            .execute_stream("SELECT v, v FROM t WHERE k >= 50")
+            .unwrap();
+        let retained: Vec<_> = stream.by_ref().map(Result::unwrap).collect();
+        assert_eq!(stream.stats().rows_scanned, 400);
+        drop(stream);
+        assert!(
+            db.stats().hint_sweeper.quiet_read_pages_hinted
+                > before.hint_sweeper.quiet_read_pages_hinted
+        );
+        let mut txn = db.begin_txn();
+        for &id in &ids {
+            txn.delete(tid, id).unwrap();
+        }
+        txn.commit().unwrap();
+        assert_eq!(
+            db.stats().buffer_pool.cow_clones,
+            before.buffer_pool.cow_clones
+        );
+        let mut actual = Vec::new();
+        for b in &retained {
+            assert_eq!(b.batch.column(0), b.batch.column(1));
+            let v = b
+                .batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<arrow_array::StringViewArray>()
+                .unwrap();
+            actual.extend(v.iter().map(|s| s.unwrap().to_string()));
+        }
+        let mut expected: Vec<_> = (50..400)
+            .filter(|i| i % 7 != 0)
+            .map(|i| format!("payload longer than twelve bytes {i}"))
+            .collect();
+        expected.sort();
+        actual.sort();
+        assert_eq!(actual, expected);
+        drop((retained, session, db));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

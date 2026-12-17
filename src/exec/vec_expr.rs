@@ -809,6 +809,106 @@ impl VecExpr {
         })
     }
 
+    pub(crate) fn requires_active_rows(&self) -> bool {
+        self.eval_properties().needs_predicate_selection()
+    }
+
+    /// Keep positional slots stable when a guarded expression demands only
+    /// part of a wide batch. Inactive slots carry bufferless Null arrays.
+    fn mark_operands(&self, used: &mut [bool]) {
+        match self {
+            Self::Compiled(c) => c.expr.mark_operands(used),
+            Self::Column { index, .. } => {
+                if let Some(slot) = used.get_mut(*index) {
+                    *slot = true
+                }
+            }
+            Self::Literal(_) | Self::Param { .. } => {}
+            Self::Unary { expr, .. }
+            | Self::Cast { expr, .. }
+            | Self::IsNull(expr)
+            | Self::IsNotNull(expr) => expr.mark_operands(used),
+            Self::Binary { left, right, .. }
+            | Self::Like {
+                expr: left,
+                pattern: right,
+                ..
+            } => {
+                left.mark_operands(used);
+                right.mark_operands(used);
+            }
+            Self::AndChain(args) | Self::OrChain(args) | Self::ScalarFunc { args, .. } => {
+                for a in args {
+                    a.mark_operands(used);
+                }
+            }
+            Self::Between {
+                expr, low, high, ..
+            } => {
+                expr.mark_operands(used);
+                low.mark_operands(used);
+                high.mark_operands(used);
+            }
+            Self::InList { expr, list, .. } => {
+                expr.mark_operands(used);
+                for e in list {
+                    e.mark_operands(used);
+                }
+            }
+            Self::Case {
+                operand,
+                when_then,
+                else_expr,
+            } => {
+                for e in operand.iter().chain(else_expr) {
+                    e.mark_operands(used);
+                }
+                for (w, t) in when_then {
+                    w.mark_operands(used);
+                    t.mark_operands(used);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn operand_bytes(&self, batch: &RecordBatch, len: usize) -> usize {
+        let mut used = vec![false; batch.num_columns()];
+        self.mark_operands(&mut used);
+        // Indices, plus at most a 16-byte view descriptor and one
+        // validity bit per gathered slot. Byte-view payload stays shared.
+        used.into_iter()
+            .filter(|x| *x)
+            .count()
+            .saturating_mul(len.saturating_mul(17).saturating_add(128))
+            .saturating_add(len.saturating_mul(4))
+            .saturating_add(64)
+    }
+
+    pub(crate) fn active_operands(
+        &self,
+        batch: &RecordBatch,
+        indices: &UInt32Array,
+    ) -> Result<RecordBatch> {
+        if batch.num_columns() == 0 {
+            return zero_col_record_batch(batch.schema(), indices.len());
+        }
+        let mut used = vec![false; batch.num_columns()];
+        self.mark_operands(&mut used);
+        let mut cols = Vec::with_capacity(batch.num_columns());
+        for (i, col) in batch.columns().iter().enumerate() {
+            let arr = if used[i] {
+                take::take(col, indices, None)?
+            } else {
+                Arc::new(NullArray::new(indices.len())) as ArrayRef
+            };
+            cols.push((batch.schema_ref().field(i).name(), arr));
+        }
+        let output = RecordBatch::try_from_iter(cols)?;
+        #[cfg(test)]
+        super::profile::transfer("operand_gather", batch, None, &output, None);
+        Ok(output)
+    }
+
     fn eval_properties(&self) -> ExprProperties {
         // Uncompiled composites remain supported. Use active rows conservatively, without
         // analyzing their subtrees during evaluation.
@@ -1334,12 +1434,15 @@ fn negated_type(dt: DataType) -> DataType {
     }
 }
 
-fn take_sub_batch(batch: &RecordBatch, indices: &[u32]) -> Result<RecordBatch> {
-    if batch.num_columns() == 0 {
-        return zero_col_record_batch(batch.schema(), indices.len());
+fn take_sub_batch(expr: &VecExpr, batch: &RecordBatch, indices: &[u32]) -> Result<RecordBatch> {
+    if let Some(&start) = indices.first()
+        && indices
+            .windows(2)
+            .all(|p| p[0].checked_add(1) == Some(p[1]))
+    {
+        return Ok(batch.slice(start as usize, indices.len()));
     }
-    let idx_arr = UInt32Array::from(indices.to_vec());
-    Ok(take::take_record_batch(batch, &idx_arr)?)
+    expr.active_operands(batch, &UInt32Array::from(indices.to_vec()))
 }
 
 // =========================================================================
@@ -1499,6 +1602,8 @@ fn eval_bool_chain<'a>(
 
         if resolved == 0 || !term.eval_properties().needs_predicate_selection() {
             let rhs = term.eval_non_empty(batch, params)?.into_bool_3vl(len)?;
+            #[cfg(test)]
+            super::profile::event("arrow_kleene", len.div_ceil(8));
             acc = if stop_value {
                 or_kleene(&acc, &rhs)?
             } else {
@@ -1514,12 +1619,13 @@ fn eval_bool_chain<'a>(
                 active.push(i as u32);
             }
         }
-        let sub = take_sub_batch(batch, &active)?;
+        let indices = UInt32Array::from(active);
+        let sub = term.active_operands(batch, &indices)?;
         let rhs = term
             .eval_non_empty(&sub, params)?
-            .into_bool_3vl(active.len())?;
+            .into_bool_3vl(indices.len())?;
         let mut merged: Vec<_> = acc.iter().collect();
-        for (orig, r) in active.into_iter().zip(rhs.iter()) {
+        for (&orig, r) in indices.values().iter().zip(rhs.iter()) {
             let l = &mut merged[orig as usize];
             if r == Some(stop_value) || l.is_some() {
                 *l = r;
@@ -1646,6 +1752,17 @@ fn eval_arith_datums(
         },
         _ => unreachable!(),
     };
+    #[cfg(test)]
+    if let Ok(arr) = &result {
+        super::profile::event(
+            if matches!(op, BinaryOp::Div | BinaryOp::Mod) {
+                "checked_div_rem"
+            } else {
+                "arrow_arith"
+            },
+            crate::exec::spill::memory::logical_array_bytes(arr),
+        );
+    }
     result.map_err(|err| match err {
         ArrowError::DivideByZero => {
             let message = if op == BinaryOp::Mod
@@ -1843,11 +1960,8 @@ fn eval_cmp_typed(
 ) -> Result<BooleanArray> {
     // 1. Same-type fast paths
     if lt == rt {
-        return match lt {
-            DataType::Float32 => eval_cmp_f32_total(lhs, op, rhs, len),
-            DataType::Float64 => eval_cmp_f64_total(lhs, op, rhs, len),
-            _ => eval_cmp_arrow_same_type(lhs, lt, op, rhs, len),
-        };
+        // Arrow 60's comparisons (including DISTINCT) implement IEEE totalOrder.
+        return eval_cmp_arrow_same_type(lhs, lt, op, rhs, len);
     }
 
     // 2. Int32 vs Int64: exact widening to Int64 + Arrow kernel
@@ -1862,6 +1976,8 @@ fn eval_cmp_typed(
 
     // 3. Cross-numeric exact SqlNumber slice comparison
     if is_numeric(lt) && is_numeric(rt) {
+        #[cfg(test)]
+        super::profile::event("exact_numeric", len.div_ceil(8));
         return eval_cmp_cross_numeric(lhs, lt, op, rhs, rt, len);
     }
 
@@ -1921,6 +2037,8 @@ fn apply_arrow_cmp(lhs: &dyn Datum, rhs: &dyn Datum, op: BinaryOp) -> Result<Boo
         BinaryOp::IsNotDistinctFrom => cmp::not_distinct(lhs, rhs)?,
         _ => unreachable!(),
     };
+    #[cfg(test)]
+    super::profile::event("arrow_cmp", res.len().div_ceil(8));
     Ok(res)
 }
 
@@ -1965,6 +2083,8 @@ fn eval_cmp_array_scalar_arrow(
         Value::Int32(v) => apply(&Int32Array::new_scalar(*v)),
         Value::Int64(v) => apply(&Int64Array::new_scalar(*v)),
         Value::UInt64(v) => apply(&UInt64Array::new_scalar(*v)),
+        Value::Float32(v) => apply(&Float32Array::new_scalar(*v)),
+        Value::Float64(v) => apply(&Float64Array::new_scalar(*v)),
         Value::Timestamp(v) => apply(&TimestampMicrosecondArray::new_scalar(*v)),
         Value::VarChar(v) => apply(&StringViewArray::new_scalar(v.as_str())),
         Value::VarBytes(v) => apply(&BinaryViewArray::new_scalar(v.as_slice())),
@@ -1972,158 +2092,6 @@ fn eval_cmp_array_scalar_arrow(
             "unexpected scalar {} in same-type Arrow comparison",
             other.type_name()
         ))),
-    }
-}
-
-fn eval_cmp_f32_total(
-    lhs: &ColumnarValue,
-    op: BinaryOp,
-    rhs: &ColumnarValue,
-    len: usize,
-) -> Result<BooleanArray> {
-    let is_null_safe = matches!(op, BinaryOp::IsDistinctFrom | BinaryOp::IsNotDistinctFrom);
-    match (lhs, rhs) {
-        (ColumnarValue::Array(la), ColumnarValue::Array(ra)) => {
-            let l = la.as_any().downcast_ref::<Float32Array>().unwrap();
-            let r = ra.as_any().downcast_ref::<Float32Array>().unwrap();
-            let lv = l.values();
-            let rv = r.values();
-            if is_null_safe {
-                let mut b = BooleanBufferBuilder::new(len);
-                let ne = op == BinaryOp::IsDistinctFrom;
-                for i in 0..len {
-                    let eq = match (l.is_null(i), r.is_null(i)) {
-                        (true, true) => true,
-                        (true, false) | (false, true) => false,
-                        (false, false) => lv[i].total_cmp(&rv[i]) == Ordering::Equal,
-                    };
-                    b.append(if ne { !eq } else { eq });
-                }
-                Ok(BooleanArray::new(b.finish(), None))
-            } else {
-                let nulls = NullBuffer::union(l.nulls(), r.nulls());
-                let mut b = BooleanBufferBuilder::new(len);
-                for i in 0..len {
-                    b.append(ordering_matches(lv[i].total_cmp(&rv[i]), op));
-                }
-                Ok(BooleanArray::new(b.finish(), nulls))
-            }
-        }
-        (ColumnarValue::Array(la), ColumnarValue::Scalar(Value::Float32(rv))) => {
-            let l = la.as_any().downcast_ref::<Float32Array>().unwrap();
-            let lv = l.values();
-            if is_null_safe {
-                let mut b = BooleanBufferBuilder::new(len);
-                let ne = op == BinaryOp::IsDistinctFrom;
-                for i in 0..len {
-                    let eq = !l.is_null(i) && lv[i].total_cmp(rv) == Ordering::Equal;
-                    b.append(if ne { !eq } else { eq });
-                }
-                Ok(BooleanArray::new(b.finish(), None))
-            } else {
-                let mut b = BooleanBufferBuilder::new(len);
-                for i in 0..len {
-                    b.append(ordering_matches(lv[i].total_cmp(rv), op));
-                }
-                Ok(BooleanArray::new(b.finish(), l.nulls().cloned()))
-            }
-        }
-        (ColumnarValue::Scalar(Value::Float32(lv)), ColumnarValue::Array(ra)) => {
-            let r = ra.as_any().downcast_ref::<Float32Array>().unwrap();
-            let rv = r.values();
-            if is_null_safe {
-                let mut b = BooleanBufferBuilder::new(len);
-                let ne = op == BinaryOp::IsDistinctFrom;
-                for i in 0..len {
-                    let eq = !r.is_null(i) && lv.total_cmp(&rv[i]) == Ordering::Equal;
-                    b.append(if ne { !eq } else { eq });
-                }
-                Ok(BooleanArray::new(b.finish(), None))
-            } else {
-                let mut b = BooleanBufferBuilder::new(len);
-                for i in 0..len {
-                    b.append(ordering_matches(lv.total_cmp(&rv[i]), op));
-                }
-                Ok(BooleanArray::new(b.finish(), r.nulls().cloned()))
-            }
-        }
-        _ => unreachable!("same-type f32 comparison covered above"),
-    }
-}
-
-fn eval_cmp_f64_total(
-    lhs: &ColumnarValue,
-    op: BinaryOp,
-    rhs: &ColumnarValue,
-    len: usize,
-) -> Result<BooleanArray> {
-    let is_null_safe = matches!(op, BinaryOp::IsDistinctFrom | BinaryOp::IsNotDistinctFrom);
-    match (lhs, rhs) {
-        (ColumnarValue::Array(la), ColumnarValue::Array(ra)) => {
-            let l = la.as_any().downcast_ref::<Float64Array>().unwrap();
-            let r = ra.as_any().downcast_ref::<Float64Array>().unwrap();
-            let lv = l.values();
-            let rv = r.values();
-            if is_null_safe {
-                let mut b = BooleanBufferBuilder::new(len);
-                let ne = op == BinaryOp::IsDistinctFrom;
-                for i in 0..len {
-                    let eq = match (l.is_null(i), r.is_null(i)) {
-                        (true, true) => true,
-                        (true, false) | (false, true) => false,
-                        (false, false) => lv[i].total_cmp(&rv[i]) == Ordering::Equal,
-                    };
-                    b.append(if ne { !eq } else { eq });
-                }
-                Ok(BooleanArray::new(b.finish(), None))
-            } else {
-                let nulls = NullBuffer::union(l.nulls(), r.nulls());
-                let mut b = BooleanBufferBuilder::new(len);
-                for i in 0..len {
-                    b.append(ordering_matches(lv[i].total_cmp(&rv[i]), op));
-                }
-                Ok(BooleanArray::new(b.finish(), nulls))
-            }
-        }
-        (ColumnarValue::Array(la), ColumnarValue::Scalar(Value::Float64(rv))) => {
-            let l = la.as_any().downcast_ref::<Float64Array>().unwrap();
-            let lv = l.values();
-            if is_null_safe {
-                let mut b = BooleanBufferBuilder::new(len);
-                let ne = op == BinaryOp::IsDistinctFrom;
-                for i in 0..len {
-                    let eq = !l.is_null(i) && lv[i].total_cmp(rv) == Ordering::Equal;
-                    b.append(if ne { !eq } else { eq });
-                }
-                Ok(BooleanArray::new(b.finish(), None))
-            } else {
-                let mut b = BooleanBufferBuilder::new(len);
-                for i in 0..len {
-                    b.append(ordering_matches(lv[i].total_cmp(rv), op));
-                }
-                Ok(BooleanArray::new(b.finish(), l.nulls().cloned()))
-            }
-        }
-        (ColumnarValue::Scalar(Value::Float64(lv)), ColumnarValue::Array(ra)) => {
-            let r = ra.as_any().downcast_ref::<Float64Array>().unwrap();
-            let rv = r.values();
-            if is_null_safe {
-                let mut b = BooleanBufferBuilder::new(len);
-                let ne = op == BinaryOp::IsDistinctFrom;
-                for i in 0..len {
-                    let eq = !r.is_null(i) && lv.total_cmp(&rv[i]) == Ordering::Equal;
-                    b.append(if ne { !eq } else { eq });
-                }
-                Ok(BooleanArray::new(b.finish(), None))
-            } else {
-                let mut b = BooleanBufferBuilder::new(len);
-                for i in 0..len {
-                    b.append(ordering_matches(lv.total_cmp(&rv[i]), op));
-                }
-                Ok(BooleanArray::new(b.finish(), r.nulls().cloned()))
-            }
-        }
-        _ => unreachable!("same-type f64 comparison covered above"),
     }
 }
 
@@ -2361,7 +2329,7 @@ fn eval_in_list(
                     active.push(i as u32);
                 }
             }
-            let sub_batch = take_sub_batch(batch, &active)?;
+            let sub_batch = take_sub_batch(item, batch, &active)?;
             let sub_lhs = take_columnar_value(&lhs, &active)?;
             let sub_rhs = item.eval_non_empty(&sub_batch, params)?;
             let eq = eval_binary_cmp(&sub_lhs, BinaryOp::Eq, &sub_rhs, active.len())?;
@@ -2693,7 +2661,7 @@ fn eval_case(
             None => properties.needs_predicate_selection(),
         };
         let sub = (remaining.len() < len && needs_selection)
-            .then(|| take_sub_batch(batch, &remaining))
+            .then(|| take_sub_batch(when_e, batch, &remaining))
             .transpose()?;
         let when_batch = sub.as_ref().unwrap_or(batch);
         let when_val = when_e.eval_non_empty(when_batch, params)?;
@@ -2724,7 +2692,7 @@ fn eval_case(
 
         if true_count == remaining.len() {
             let taken = std::mem::take(&mut remaining);
-            let result = eval_case_result(then_e, batch, params, &taken, sub.as_ref())?;
+            let result = eval_case_result(then_e, batch, params, &taken)?;
             segments.push((taken, result));
             break;
         }
@@ -2738,14 +2706,14 @@ fn eval_case(
                 next_remaining.push(orig);
             }
         }
-        let result = eval_case_result(then_e, batch, params, &matched, None)?;
+        let result = eval_case_result(then_e, batch, params, &matched)?;
         segments.push((matched, result));
         remaining = next_remaining;
     }
 
     if !remaining.is_empty() {
         let result = match else_expr {
-            Some(expr) => eval_case_result(expr, batch, params, &remaining, None)?,
+            Some(expr) => eval_case_result(expr, batch, params, &remaining)?,
             None => ColumnarValue::Scalar(Value::Null),
         };
         segments.push((remaining, result));
@@ -2759,17 +2727,16 @@ fn eval_case_result(
     batch: &RecordBatch,
     params: &[Value],
     matched: &[u32],
-    matched_batch: Option<&RecordBatch>,
 ) -> Result<ColumnarValue> {
     if matched.len() == batch.num_rows() {
         expr.eval_non_empty(batch, params)
     } else if !expr.eval_properties().needs_selection() {
         let result = expr.eval_non_empty(batch, params)?;
         take_columnar_value(&result, matched)
-    } else if let Some(sub) = matched_batch {
-        expr.eval_non_empty(sub, params)
     } else {
-        let sub = take_sub_batch(batch, matched)?;
+        // WHEN and THEN can reference different operands even when every
+        // remaining row matched. Gather the result's dependencies separately.
+        let sub = take_sub_batch(expr, batch, matched)?;
         expr.eval_non_empty(&sub, params)
     }
 }
@@ -3576,7 +3543,7 @@ fn eval_coalesce(
         }
         let rem_len = remaining.len();
         let sub = (rem_len < len && arg.eval_properties().needs_selection())
-            .then(|| take_sub_batch(batch, &remaining))
+            .then(|| take_sub_batch(arg, batch, &remaining))
             .transpose()?;
         let arg_batch = sub.as_ref().unwrap_or(batch);
         let arg_len = arg_batch.num_rows();
@@ -3947,7 +3914,7 @@ fn eval_substring(
     let start_sub = if active1.len() == len {
         args[1].eval_non_empty(batch, params)?
     } else {
-        let sub = take_sub_batch(batch, &active1)?;
+        let sub = take_sub_batch(&args[1], batch, &active1)?;
         args[1].eval_non_empty(&sub, params)?
     };
     let start_arr = start_sub.into_array(active1.len(), DataType::Int64)?;
@@ -3967,7 +3934,7 @@ fn eval_substring(
         let len_val = if active2_orig.len() == len {
             args[2].eval_non_empty(batch, params)?
         } else {
-            let sub = take_sub_batch(batch, &active2_orig)?;
+            let sub = take_sub_batch(&args[2], batch, &active2_orig)?;
             args[2].eval_non_empty(&sub, params)?
         };
         let arr = len_val.into_array(active2_orig.len(), DataType::Int64)?;

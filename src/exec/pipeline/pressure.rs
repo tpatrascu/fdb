@@ -635,6 +635,209 @@ mod tests {
         }
     }
 
+    /// A sparse view filter whose output needs a gather, and the rows it
+    /// keeps. A charged input makes the gather need its own admission.
+    fn sparse_view_input(
+        ctx: &ExecContext<'_>,
+        charged: bool,
+    ) -> (crate::exec::ExecBatch, crate::exec::VecExpr, Vec<String>) {
+        use arrow_array::{ArrayRef, BooleanArray, RecordBatch, StringViewArray};
+        let text: Vec<String> = (0..64)
+            .map(|i| format!("{i:03}_{}", "v".repeat(40)))
+            .collect();
+        let rb = RecordBatch::try_from_iter([
+            (
+                "keep",
+                std::sync::Arc::new(BooleanArray::from_iter(
+                    (0..64).map(|i: usize| Some(i.is_multiple_of(3))),
+                )) as ArrayRef,
+            ),
+            (
+                "s",
+                std::sync::Arc::new(StringViewArray::from_iter_values(&text)) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let pred = crate::exec::VecExpr::Column {
+            index: 0,
+            name: "keep".into(),
+            data_type: crate::types::DataType::Bool,
+        };
+        let kept = (0..64).step_by(3).map(|i| text[i].clone()).collect();
+        let mut input = crate::exec::ExecBatch::new(rb);
+        if charged {
+            let mut res = ctx.reserve_memory("charged_input");
+            res.try_grow(crate::exec::spill::exec_batch_memory_bytes(&input))
+                .unwrap();
+            input = input.attach_reservation(res);
+        }
+        (input, pred, kept)
+    }
+
+    fn with_selection_context(test: impl FnOnce(&ExecContext<'_>)) {
+        let config = crate::exec::ExecutionConfig {
+            worker_threads: 4,
+            memory_limit_bytes: 64 << 10,
+            ..Default::default()
+        };
+        let stats = crate::exec::AtomicExecutionStats::default();
+        let cancelled = std::sync::atomic::AtomicBool::new(false);
+        let ctx = ExecContext::for_test(&[], &config, &stats, &cancelled);
+        test(&ctx);
+        assert_eq!(ctx.memory_manager().used_bytes(), 0);
+    }
+
+    fn kept_strings(out: &crate::exec::ExecBatch) -> Vec<String> {
+        let col = out.batch.column(1).as_any();
+        let col = col.downcast_ref::<arrow_array::StringViewArray>().unwrap();
+        col.iter().map(|s| s.unwrap().to_string()).collect()
+    }
+
+    fn run_selection(
+        input: &crate::exec::ExecBatch,
+        pred: &crate::exec::VecExpr,
+        ctx: &ExecContext<'_>,
+    ) -> Result<crate::exec::ExecBatch> {
+        crate::exec::selection::sql_filter_project(input, std::slice::from_ref(pred), None, ctx)
+    }
+
+    /// V5: the SQL selection admission is retried after the thread's own
+    /// sink releases memory, and after a sibling worker releases memory.
+    #[test]
+    fn selection_admission_succeeds_after_local_and_sibling_relief() {
+        // Local: the hook on this thread frees everything it holds.
+        with_selection_context(|ctx| {
+            let (input, pred, kept) = sparse_view_input(ctx, true);
+            let held = RefCell::new(ctx.reserve_memory("local_sink"));
+            held.borrow_mut()
+                .try_grow(ctx.memory_manager().available_bytes())
+                .unwrap();
+            let drain = || {
+                let mut held = held.borrow_mut();
+                let bytes = held.reserved();
+                held.release_all();
+                Ok(bytes)
+            };
+            let out = with_relief(&drain, || run_selection(&input, &pred, ctx)).unwrap();
+            assert_eq!(kept_strings(&out), kept);
+            assert!(out.is_charged_or_pinned());
+            assert!(ctx.memory_manager().admission_trace().iter().any(|e| {
+                e.label == "selection" && e.outcome == AdmissionOutcome::FallbackSucceeded
+            }));
+        });
+        // Sibling: another worker drains after the request is posted.
+        with_selection_context(|ctx| {
+            let (input, pred, kept) = sparse_view_input(ctx, true);
+            std::thread::scope(|scope| {
+                let registry = ctx.relief_registry();
+                let requester = registry.register(0);
+                let hoarder = registry.register(1);
+                let _idle = (registry.register(2), registry.register(3));
+                let mut held = ctx.reserve_memory("hoarded");
+                held.try_grow(ctx.memory_manager().available_bytes())
+                    .unwrap();
+                hoarder.publish(held.reserved());
+                let held = RefCell::new(held);
+                scope.spawn(move || {
+                    wait_for_post(registry, 0, 1);
+                    let drain = || {
+                        let mut held = held.borrow_mut();
+                        let bytes = held.reserved();
+                        held.release_all();
+                        hoarder.publish(0);
+                        Ok(bytes)
+                    };
+                    with_worker(Some(&hoarder), || {
+                        with_relief(&drain, || hoarder.acknowledge(ctx).unwrap())
+                    });
+                });
+                let out =
+                    with_worker(Some(&requester), || run_selection(&input, &pred, ctx)).unwrap();
+                assert_eq!(kept_strings(&out), kept);
+                assert!(out.is_charged_or_pinned());
+                assert!(ctx.memory_manager().admission_trace().iter().any(|e| {
+                    e.label == "selection"
+                        && e.outcome == AdmissionOutcome::FallbackSucceeded
+                        && e.relief_acknowledged == 3
+                }));
+            })
+        });
+    }
+
+    /// V5: with nothing releasable the SQL selection is refused as no relief,
+    /// keeps the input intact and leaves no charge behind.
+    #[test]
+    fn selection_admission_reports_no_relief_without_partial_output() {
+        with_selection_context(|ctx| {
+            let (input, pred, _) = sparse_view_input(ctx, true);
+            std::thread::scope(|scope| {
+                let registry = ctx.relief_registry();
+                let primary = registry.register(0);
+                let secondary = registry.register(1);
+                let _idle = (registry.register(2), registry.register(3));
+                let mut held = ctx.reserve_memory("unreleasable_input");
+                held.try_grow(ctx.memory_manager().available_bytes())
+                    .unwrap();
+                let used = ctx.memory_manager().used_bytes();
+                primary.publish(1);
+                secondary.publish(1);
+                let secondary = scope.spawn(move || {
+                    wait_for_post(registry, 0, 1);
+                    let mut output = ctx.reserve_memory("secondary");
+                    assert!(matches!(
+                        with_worker(Some(&secondary), || request_relief(&mut output, 1, ctx)),
+                        Err(Error::MemoryLimitExceeded { .. })
+                    ));
+                });
+                let result = with_worker(Some(&primary), || run_selection(&input, &pred, ctx));
+                assert!(matches!(result, Err(Error::MemoryLimitExceeded { .. })));
+                secondary.join().unwrap();
+                assert_eq!(ctx.memory_manager().used_bytes(), used);
+                assert_eq!(input.num_rows(), 64);
+                assert!(ctx.memory_manager().admission_trace().iter().any(|e| {
+                    e.label == "selection"
+                        && e.cause == RefusalCause::NoRelief
+                        && e.relief_acknowledged == 3
+                }));
+            })
+        });
+    }
+
+    /// Regression for the seeded DISTINCT/EXCEPT sweep. `FilterOp` and scan
+    /// residuals never charged the output of a fresh source batch; the sink
+    /// charges it when it stages the rows. With only the selection mask
+    /// available, fresh SQL input still filters and its output stays
+    /// uncharged, while a charged input must admit its gather.
+    #[test]
+    fn fresh_sql_selection_output_stays_uncharged_like_filter_op() {
+        let mask_scratch = 64 * 5;
+        for charged in [false, true] {
+            with_selection_context(|ctx| {
+                let (input, pred, kept) = sparse_view_input(ctx, charged);
+                let mut held = ctx.reserve_memory("sink_staging");
+                held.try_grow(ctx.memory_manager().available_bytes() - mask_scratch)
+                    .unwrap();
+                let result = run_selection(&input, &pred, ctx);
+                if charged {
+                    assert!(matches!(result, Err(Error::MemoryLimitExceeded { .. })));
+                } else {
+                    let out = result.unwrap();
+                    assert_eq!(kept_strings(&out), kept);
+                    assert!(!out.is_charged_or_pinned());
+                }
+                assert_eq!(
+                    ctx.memory_manager().used_bytes(),
+                    held.reserved()
+                        + if charged {
+                            crate::exec::spill::exec_batch_memory_bytes(&input)
+                        } else {
+                            0
+                        }
+                );
+            });
+        }
+    }
+
     #[test]
     fn competing_query_is_a_hard_limit_refusal() {
         with_context(|ctx| {

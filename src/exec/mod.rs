@@ -2,7 +2,11 @@
 //! and universal columnar `ExecBatch` primitives.
 
 pub mod batch;
+mod keys;
 pub mod pipeline;
+#[cfg(test)]
+pub(crate) mod profile;
+pub(crate) mod selection;
 pub mod spill;
 pub mod vec_expr;
 
@@ -256,6 +260,8 @@ impl AtomicExecutionStats {
     #[inline]
     pub fn add_bytes_spilled(&self, bytes: u64) {
         self.bytes_spilled.fetch_add(bytes, Ordering::Relaxed);
+        #[cfg(test)]
+        profile::observe(|p| p.spilled += bytes);
     }
 
     #[inline]
@@ -351,7 +357,16 @@ impl ArrowPaxBatch {
     /// Apply a predicate to the MVCC-visible rows.
     pub fn filter_with_predicate(&self, pred: &ColumnPredicate) -> Result<RecordBatch> {
         let mask = pred.eval(&self.batch)?;
-        Ok(filter::filter_record_batch(&self.batch, &mask)?)
+        let out = filter::filter_record_batch(&self.batch, &mask)?;
+        #[cfg(test)]
+        {
+            profile::transfer("scan_filter", &self.batch, None, &out, None);
+            profile::observe(|p| {
+                p.input += self.batch.num_rows();
+                p.active += out.num_rows();
+            });
+        }
+        Ok(out)
     }
 }
 
@@ -497,7 +512,10 @@ fn extract_selected_rows(
         )?);
     }
     if selected == raw_batch.num_rows() {
-        return detach_full_batch(raw_batch);
+        let out = detach_full_batch(raw_batch)?;
+        #[cfg(test)]
+        profile::transfer("pax", raw_batch, None, &out, None);
+        return Ok(out);
     }
     let extracted = if let Some(arrow_mask) = mask
         && selected * 4 >= raw_batch.num_rows()
@@ -507,6 +525,8 @@ fn extract_selected_rows(
         let indices = UInt16Array::from(selection);
         take::take_record_batch(raw_batch, &indices)?
     };
+    #[cfg(test)]
+    profile::transfer("pax", raw_batch, None, &extracted, None);
     compact_byte_view_columns(extracted)
 }
 
@@ -686,6 +706,7 @@ impl PaxCursorCore {
         txn_mgr: &TxnManager,
         snap: &Snapshot,
         hint_sweeper: Option<&HintSweeper>,
+        filter: Option<(&LeafFilter, &ExecContext<'_>)>,
     ) -> Result<Option<RecordBatch>> {
         let ovf_reader = bp.overflow_store();
         if let Some(mut pending) = self.pending_leaf.take() {
@@ -736,6 +757,51 @@ impl PaxCursorCore {
                     vis.selection
                         .retain(|&slot| active_range.contains(&RowId(row_ids[usize::from(slot)])));
                 }
+                // Only an exact, total predicate can run over all physical slots.
+                // Keep TRUE in the visible range. Once the selection changes,
+                // the old visibility mask no longer describes it, so it is
+                // rebuilt from the selection before it drives extraction.
+                if let Some((bound, ctx)) = filter {
+                    ctx.op_context().check_cancelled()?;
+                    ctx.stats.add_rows_scanned(vis.selection.len() as u64);
+                    if !vis.selection.is_empty() {
+                        let mut scratch = ctx
+                            .op_context()
+                            .reserve_memory("leaf_predicate", spill::ReservationKind::Olap);
+                        let bitmap = leaf.slot_capacity().div_ceil(512) * 64;
+                        pipeline::pressure::request_relief(
+                            &mut scratch,
+                            bitmap * 2 * bound.mask_count,
+                            ctx,
+                        )?;
+                        let operands = leaf.to_arrow_record_batch_selected(
+                            &page_buf,
+                            &self.schema,
+                            Some(&bound.projection),
+                            bound.row_id,
+                            &ovf_reader,
+                            |_| false,
+                        )?;
+                        let result = bound.predicate.eval(&operands)?;
+                        #[cfg(test)]
+                        profile::event("leaf_predicate", result.len().div_ceil(8));
+                        let before = vis.selection.len();
+                        vis.selection
+                            .retain(|&s| result.is_valid(s as usize) && result.value(s as usize));
+                        if needs_range_trim || vis.selection.len() != before {
+                            let slots = vis.arrow_mask.len();
+                            let mut bits = arrow_buffer::BooleanBufferBuilder::new(slots);
+                            bits.append_n(slots, false);
+                            for &slot in &vis.selection {
+                                bits.set_bit(usize::from(slot), true);
+                            }
+                            vis.arrow_mask = BooleanArray::new(bits.finish(), None);
+                        }
+                    }
+                }
+                // With a bound filter the mask is exact again. Extraction can
+                // use it instead of searching the selection for every slot.
+                let needs_range_trim = needs_range_trim && filter.is_none();
                 if let Some((_, rows, leaves)) = &mut self.occupancy {
                     *rows += leaf.estimated_live_rows() as u64;
                     *leaves += 1;
@@ -818,6 +884,7 @@ impl PaxCursorCore {
         txn_mgr: &TxnManager,
         snap: &Snapshot,
         hint_sweeper: Option<&HintSweeper>,
+        filter: Option<(&LeafFilter, &ExecContext<'_>)>,
     ) -> Result<Option<RecordBatch>> {
         loop {
             if let Some(batch) = self.coalescer.next_completed() {
@@ -826,7 +893,7 @@ impl PaxCursorCore {
             if self.finished {
                 return Ok(None);
             }
-            match self.extract_next_leaf_batch(bp, table, txn_mgr, snap, hint_sweeper)? {
+            match self.extract_next_leaf_batch(bp, table, txn_mgr, snap, hint_sweeper, filter)? {
                 Some(leaf_batch) => {
                     self.coalescer.push(ExecBatch::new(leaf_batch))?;
                 }
@@ -838,6 +905,7 @@ impl PaxCursorCore {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn poll_batch(
         &mut self,
         bp: &BufferPool,
@@ -846,14 +914,15 @@ impl PaxCursorCore {
         snap: &Snapshot,
         hint_sweeper: Option<&HintSweeper>,
         leaf_only: bool,
+        filter: Option<(&LeafFilter, &ExecContext<'_>)>,
     ) -> Result<Option<RecordBatch>> {
         if self.failed {
             return Err(Error::ScanCursorFailed);
         }
         let result = if leaf_only {
-            self.extract_next_leaf_batch(bp, table, txn_mgr, snap, hint_sweeper)
+            self.extract_next_leaf_batch(bp, table, txn_mgr, snap, hint_sweeper, filter)
         } else {
-            self.coalesce_next_batch(bp, table, txn_mgr, snap, hint_sweeper)
+            self.coalesce_next_batch(bp, table, txn_mgr, snap, hint_sweeper, filter)
         };
         if result.is_err() {
             self.failed = true;
@@ -950,6 +1019,7 @@ impl<'a> PaxRangeCursor<'a> {
             self.snap,
             self.hint_sweeper,
             true,
+            None,
         );
         if matches!(result, Ok(None) | Err(_)) {
             self.history = None;
@@ -967,6 +1037,7 @@ impl<'a> PaxRangeCursor<'a> {
             self.snap,
             self.hint_sweeper,
             false,
+            None,
         );
         if self.core.finished || matches!(result, Ok(None) | Err(_)) {
             self.history = None;
@@ -1005,9 +1076,17 @@ impl OwnedPaxCursor {
         snap: &Snapshot,
         hint_sweeper: Option<&HintSweeper>,
         leaf_only: bool,
+        filter: Option<(&LeafFilter, &ExecContext<'_>)>,
     ) -> Result<Option<RecordBatch>> {
-        self.core
-            .poll_batch(bp, &self.table, txn_mgr, snap, hint_sweeper, leaf_only)
+        self.core.poll_batch(
+            bp,
+            &self.table,
+            txn_mgr,
+            snap,
+            hint_sweeper,
+            leaf_only,
+            filter,
+        )
     }
 }
 
@@ -1153,6 +1232,77 @@ pub enum ColumnPredicate {
     Or(Box<ColumnPredicate>, Box<ColumnPredicate>),
 }
 
+/// Bound for a single execution. Slots address just the fixed-width inputs
+/// needed by the complete predicate, independently of the payload projection.
+pub(crate) struct LeafFilter {
+    projection: Vec<usize>,
+    row_id: bool,
+    predicate: ColumnPredicate,
+    mask_count: usize,
+}
+
+impl LeafFilter {
+    pub(crate) fn bind(
+        pred: &ColumnPredicate,
+        columns: &[usize],
+        rid: bool,
+        types: &[crate::types::DataType],
+    ) -> Option<Self> {
+        use crate::types::DataType as SqlType;
+        #[cfg(test)]
+        if profile::reference() {
+            return None;
+        }
+        fn remap(
+            p: &mut ColumnPredicate,
+            slot: &mut impl FnMut(usize) -> Option<usize>,
+        ) -> Option<usize> {
+            use ColumnPredicate::*;
+            match p {
+                And(a, b) | Or(a, b) => Some(remap(a, slot)?.max(1 + remap(b, slot)?).max(3)),
+                Eq { col, .. }
+                | Ne { col, .. }
+                | Lt { col, .. }
+                | Le { col, .. }
+                | Gt { col, .. }
+                | Ge { col, .. }
+                | IsNull { col }
+                | IsNotNull { col } => {
+                    *col = slot(*col)?;
+                    Some(1)
+                }
+            }
+        }
+        let mut predicate = pred.clone();
+        let mut row_id = false;
+        remap(&mut predicate, &mut |i| {
+            if matches!(types.get(i)?, SqlType::VarChar | SqlType::VarBytes) {
+                return None;
+            }
+            row_id |= rid && i == 0;
+            Some(i)
+        })?;
+        let mut projection = Vec::new();
+        let mask_count = remap(&mut predicate, &mut |i| {
+            if rid && i == 0 {
+                return Some(0);
+            }
+            let c = *columns.get(i - usize::from(rid))?;
+            let j = projection.iter().position(|&x| x == c).unwrap_or_else(|| {
+                projection.push(c);
+                projection.len() - 1
+            });
+            Some(j + usize::from(row_id))
+        })?;
+        Some(Self {
+            projection,
+            row_id,
+            predicate,
+            mask_count,
+        })
+    }
+}
+
 impl ColumnPredicate {
     pub fn eval(&self, batch: &RecordBatch) -> Result<BooleanArray> {
         let column = |index: usize| {
@@ -1202,6 +1352,8 @@ enum CmpOp {
 fn eval_cmp(col: &Arc<dyn Array>, val: &Value, op: CmpOp) -> Result<BooleanArray> {
     let apply =
         |lhs: &dyn arrow_array::Datum, rhs: &dyn arrow_array::Datum| -> Result<BooleanArray> {
+            #[cfg(test)]
+            profile::event("arrow_cmp", col.len().div_ceil(8));
             let res = match op {
                 CmpOp::Eq => cmp::eq(lhs, rhs)?,
                 CmpOp::Ne => cmp::neq(lhs, rhs)?,

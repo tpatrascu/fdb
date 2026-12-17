@@ -23,6 +23,7 @@ use crate::exec::batch::{
     BatchRowSizer, ExecBatch, PrepareStage, StagedBatch, compact_sparse_byte_view_record_batch,
     rows_to_record_batch, uncovered_batch_bytes, zero_col_record_batch,
 };
+use crate::exec::keys::{JoinKeys, direct_i64};
 use crate::exec::pipeline::scan::coerce_index_eq_value;
 use crate::exec::pipeline::sort::{cloned_value_heap_bytes, owned_column_bytes};
 use crate::exec::pipeline::spool::SequentialSpillRuns;
@@ -143,11 +144,17 @@ fn encode_join_row_key(
             fams.push(key_family(&v));
         }
     }
+    #[cfg(test)]
+    crate::exec::profile::observe(|p| {
+        p.encoded_rows += 1;
+        *p.bytes.entry("encoded").or_default() += buf.len();
+    });
     Ok(true)
 }
 
 /// Concatenated build-side batch + flat-chain hash table (lock-free & `Sync` during probe).
 pub struct HashJoinTable {
+    strategy: JoinKeys,
     right_batch: RecordBatch,
     /// `right_batch` with its memory owner, so every escaping output aliasing build-side buffers
     /// (e.g., `Utf8View` data buffers shared by `take`) keeps that charge alive after the table's
@@ -182,7 +189,15 @@ impl HashJoinTable {
         null_safe: &[bool],
         ctx: &ExecContext<'_>,
     ) -> Result<Self> {
-        Self::build_with_workspace(right_schema, staged, right_keys, null_safe, ctx, None)
+        Self::build_with_workspace(
+            right_schema,
+            staged,
+            right_keys,
+            null_safe,
+            ctx,
+            None,
+            JoinKeys::Encoded,
+        )
     }
 
     fn build_with_workspace(
@@ -192,6 +207,7 @@ impl HashJoinTable {
         null_safe: &[bool],
         ctx: &ExecContext<'_>,
         mut workspace: Option<&mut MemoryReservation>,
+        strategy: JoinKeys,
     ) -> Result<Self> {
         if ctx.is_cancelled() {
             return Err(Error::Cancelled);
@@ -204,6 +220,10 @@ impl HashJoinTable {
             )));
         }
         let right_batch = concat_record_batches(right_schema, &staged)?;
+        #[cfg(test)]
+        if staged.len() > 1 {
+            crate::exec::profile::event("build_concat", record_batch_memory_bytes(&right_batch));
+        }
         drop(staged);
         if ctx.is_cancelled() {
             return Err(Error::Cancelled);
@@ -225,6 +245,56 @@ impl HashJoinTable {
                 Error::SqlExec(format!("hash join bucket capacity overflow for {n} rows"))
             })?;
 
+        if let JoinKeys::Int64 { build } = strategy {
+            let values = i64_keys(&right_batch, build)?;
+            if let Some(res) = workspace.as_deref_mut() {
+                res.try_grow_protected((bucket_cap * 2 + n) * size_of::<u32>())?;
+            }
+            let hash_builder = RandomState::new();
+            let mask = bucket_cap - 1;
+            let mut buckets = vec![EMPTY_SLOT; bucket_cap];
+            let mut tails = vec![EMPTY_SLOT; bucket_cap];
+            let mut next = vec![EMPTY_SLOT; n];
+            for (row, key) in values.iter().enumerate() {
+                if row & 1023 == 0 && ctx.is_cancelled() {
+                    return Err(Error::Cancelled);
+                }
+                let Some(key) = key else {
+                    continue;
+                };
+                let slot = i64_slot(&hash_builder, &buckets, values, key);
+                if buckets[slot] == EMPTY_SLOT {
+                    buckets[slot] = row as u32;
+                } else {
+                    next[tails[slot] as usize] = row as u32;
+                }
+                tails[slot] = row as u32;
+            }
+            drop(tails);
+            if let Some(res) = workspace {
+                res.shrink(bucket_cap * size_of::<u32>());
+            }
+            #[cfg(test)]
+            {
+                crate::exec::profile::event("typed_build", 0);
+                crate::exec::profile::observe(|p| p.typed_rows += n);
+            }
+            return Ok(Self {
+                strategy,
+                right_exec: ExecBatch::new(right_batch.clone()),
+                right_batch,
+                hash_builder,
+                buckets,
+                mask,
+                next,
+                key_bytes: Vec::new(),
+                key_spans: Vec::new(),
+                key_hashes: Vec::new(),
+                right_families: Vec::new(),
+                mixed_families: false,
+                right_key_cols: Vec::new(),
+            });
+        }
         let right_columns_bytes = right_keys
             .len()
             .saturating_mul(size_of::<ColumnarValue>() + 2 * size_of::<Option<KeyFamily>>());
@@ -362,6 +432,7 @@ impl HashJoinTable {
             memory.shrink(scratch);
         }
         Ok(Self {
+            strategy,
             right_exec: ExecBatch::new(right_batch.clone()),
             right_batch,
             hash_builder,
@@ -549,6 +620,26 @@ impl Iterator for HashJoinMatchIter<'_> {
     }
 }
 
+fn i64_keys(batch: &RecordBatch, index: usize) -> Result<&Int64Array> {
+    batch
+        .columns()
+        .get(index)
+        .and_then(|a| a.as_any().downcast_ref::<Int64Array>())
+        .ok_or_else(|| Error::InvalidSchema("Int64 join key does not match planned slot".into()))
+}
+
+// The table has at least twice as many slots as rows. Empty slots terminate
+// probing. Only non-null build rows can become a chain head.
+#[inline]
+fn i64_slot(hash: &RandomState, buckets: &[u32], values: &Int64Array, key: i64) -> usize {
+    let mask = buckets.len() - 1;
+    let mut slot = hash.hash_one(key) as usize & mask;
+    while buckets[slot] != EMPTY_SLOT && values.value(buckets[slot] as usize) != key {
+        slot = (slot + 1) & mask;
+    }
+    slot
+}
+
 #[inline]
 fn estimate_hash_table_bytes(raw_bytes: usize, rows: usize, num_keys: usize) -> usize {
     let bucket_cap = rows
@@ -695,6 +786,7 @@ fn grace_workspace_refusal(bytes: usize, ctx: &ExecContext<'_>) -> Error {
 
 /// Shared state connecting `HashJoinBuildSink` (build pipeline) and `HashJoinProbeOp` (probe pipeline).
 pub struct HashJoinState {
+    pub(super) strategy: JoinKeys,
     right_schema: SchemaRef,
     right_keys: Vec<VecExpr>,
     null_safe: Vec<bool>,
@@ -735,8 +827,24 @@ impl StagedBuild {
 }
 
 impl HashJoinState {
+    fn ram_bytes(&self, raw: usize, rows: usize, batches: usize) -> usize {
+        match self.strategy {
+            JoinKeys::Encoded => estimate_hash_table_bytes(raw, rows, self.right_keys.len()),
+            JoinKeys::Int64 { .. } => {
+                let cap = rows
+                    .saturating_mul(2)
+                    .max(16)
+                    .checked_next_power_of_two()
+                    .unwrap_or(usize::MAX);
+                raw.saturating_add(cap.saturating_mul(8))
+                    .saturating_add(rows.saturating_mul(4))
+                    .saturating_add(batches.saturating_mul(size_of::<RecordBatch>()))
+            }
+        }
+    }
     pub fn new(right_schema: SchemaRef, right_keys: Vec<VecExpr>, null_safe: Vec<bool>) -> Self {
         Self {
+            strategy: JoinKeys::Encoded,
             right_schema,
             right_keys,
             null_safe,
@@ -1078,11 +1186,9 @@ impl PipelineSink for HashJoinBuildSink {
                 PrepareStage::Ready { staged, pressure } => {
                     let next_bytes = shared.bytes.saturating_add(staged.reserved_bytes());
                     let next_rows = shared.rows.saturating_add(staged.num_rows());
-                    let est_ht = estimate_hash_table_bytes(
-                        next_bytes,
-                        next_rows,
-                        self.state.right_keys.len(),
-                    );
+                    let est_ht =
+                        self.state
+                            .ram_bytes(next_bytes, next_rows, shared.batches.len() + 1);
                     if pressure == MemoryPressure::Ok
                         && est_ht.saturating_sub(next_bytes) <= local.template.available_bytes()
                     {
@@ -1124,7 +1230,7 @@ impl PipelineSink for HashJoinBuildSink {
 
         let total_rows: usize = staged.iter().map(StagedBatch::num_rows).sum();
         let raw_bytes: usize = staged.iter().map(StagedBatch::reserved_bytes).sum();
-        let est_ht = estimate_hash_table_bytes(raw_bytes, total_rows, self.state.right_keys.len());
+        let est_ht = self.state.ram_bytes(raw_bytes, total_rows, staged.len());
         let already_spilled = self.state.spilled_flag.load(AtomicOrdering::Acquire);
         // A concatenation and its input can coexist. Keep the originals and the build
         // drain funded until the accounted table construction succeeds.
@@ -1164,6 +1270,7 @@ impl PipelineSink for HashJoinBuildSink {
                         &self.state.null_safe,
                         ctx,
                         Some(&mut table_res),
+                        self.state.strategy,
                     )?;
                     if concat_bytes > 0 {
                         concat_res.resize(record_batch_memory_bytes(&table.right_batch))?;
@@ -1852,6 +1959,58 @@ impl HashJoinProbeOp {
         checked_row_count_u32(n_left, "hash join probe")?;
         let right_batch = &tbl.right_exec;
         let chunk_size = ctx.target_batch_size().max(1);
+
+        if let JoinKeys::Int64 { build } = tbl.strategy {
+            let probe = direct_i64(&self.left_keys)
+                .ok_or_else(|| Error::InvalidSchema("missing Int64 probe slot".into()))?;
+            let keys = i64_keys(&left_batch.batch, probe)?;
+            let right = i64_keys(&right_batch.batch, build)?;
+            for offset in (0..n_left).step_by(chunk_size) {
+                if ctx.is_cancelled() {
+                    return Err(Error::Cancelled);
+                }
+                let len = (n_left - offset).min(chunk_size);
+                let sub = left_batch.slice(offset, len);
+                let mut eval = JoinStreamEvaluator::new(
+                    &sub,
+                    right_batch,
+                    self.kind,
+                    self.residual_on.as_ref(),
+                    &self.combined_schema,
+                    &self.output_schema,
+                    ctx,
+                )?;
+                #[cfg(test)]
+                {
+                    crate::exec::profile::event("typed_probe", 0);
+                    crate::exec::profile::observe(|p| p.typed_rows += len);
+                }
+                for (i, key) in keys.slice(offset, len).iter().enumerate() {
+                    if i & 1023 == 0 && ctx.is_cancelled() {
+                        return Err(Error::Cancelled);
+                    }
+                    let Some(key) = key else {
+                        continue;
+                    };
+                    let slot = i64_slot(&tbl.hash_builder, &tbl.buckets, right, key);
+                    let matches = HashJoinMatchIter {
+                        next: &tbl.next,
+                        cur: tbl.buckets[slot],
+                    };
+                    for r in matches {
+                        match eval.push_candidate(i as u32, r, emit)? {
+                            ProbeAction::Continue => {}
+                            ProbeAction::SkipLeftRow => break,
+                            ProbeAction::StopPipeline => return Ok(false),
+                        }
+                    }
+                }
+                if !eval.finish(emit)? {
+                    return Ok(false);
+                }
+            }
+            return Ok(true);
+        }
 
         let mut probe_cols = Vec::with_capacity(self.left_keys.len());
         let mut tmp_key = Vec::with_capacity(self.left_keys.len().saturating_mul(10));
@@ -3214,6 +3373,7 @@ impl HashJoinProbeOp {
             &self.state.null_safe,
             ctx,
             Some(&mut table_res),
+            JoinKeys::Encoded,
         )?;
         drop(read_charges);
         table_res.shrink(count.saturating_mul(size_of::<RecordBatch>()));
@@ -3276,6 +3436,7 @@ impl HashJoinProbeOp {
                     &self.state.null_safe,
                     ctx,
                     Some(&mut memory),
+                    JoinKeys::Encoded,
                 )?;
                 if len > 1
                     && let Some(max_bytes) = max_table_bytes
@@ -5991,15 +6152,38 @@ fn build_combined_batch_raw(
         return zero_col_record_batch(Arc::clone(combined_schema), n);
     }
     let mut cols = Vec::with_capacity(combined_schema.fields().len());
-    if left_batch.num_columns() > 0 {
-        let l_idx = UInt32Array::from(left_indices.to_vec());
-        let lt = take::take_record_batch(left_batch, &l_idx)?;
-        cols.extend_from_slice(lt.columns());
-    }
-    if right_batch.num_columns() > 0 {
-        let r_idx = UInt32Array::from(right_indices.to_vec());
-        let rt = take::take_record_batch(right_batch, &r_idx)?;
-        cols.extend_from_slice(rt.columns());
+    for (batch, indices) in [(left_batch, left_indices), (right_batch, right_indices)] {
+        if batch.num_columns() == 0 {
+            continue;
+        }
+        // Reuse a contiguous, dense range. Avoid pinning a large backing
+        // for a small match set. The escaping caller retains both owners.
+        if let Some(&start) = indices.first()
+            && n >= batch.num_rows().div_ceil(2)
+            && (start as usize).saturating_add(n) <= batch.num_rows()
+            && indices
+                .windows(2)
+                .all(|p| p[0].checked_add(1) == Some(p[1]))
+        {
+            let slice = batch.slice(start as usize, n);
+            let retained = record_batch_memory_bytes(&slice);
+            if retained <= 4096
+                || retained
+                    <= crate::exec::spill::logical_record_batch_bytes(&slice).saturating_mul(2)
+            {
+                cols.extend_from_slice(slice.columns());
+                #[cfg(test)]
+                crate::exec::profile::event("join_slice", 0);
+                continue;
+            }
+        }
+        {
+            let idx = UInt32Array::from(indices.to_vec());
+            let taken = take::take_record_batch(batch, &idx)?;
+            #[cfg(test)]
+            crate::exec::profile::transfer("join_gather", batch, None, &taken, None);
+            cols.extend_from_slice(taken.columns());
+        }
     }
     Ok(RecordBatch::try_new(Arc::clone(combined_schema), cols)?)
 }
@@ -6088,6 +6272,24 @@ fn build_single_join_batch(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn typed_slot_checks_equality_when_hash_buckets_collide() {
+        let hash = RandomState::new();
+        let mut buckets = [EMPTY_SLOT; 16];
+        let first = i64::MIN;
+        let slot = hash.hash_one(first) as usize & 15;
+        let second = (0i64..)
+            .find(|&v| hash.hash_one(v) as usize & 15 == slot)
+            .unwrap();
+        let values = Int64Array::from(vec![first, second]);
+        buckets[slot] = 0;
+        let next = i64_slot(&hash, &buckets, &values, second);
+        assert_eq!(next, (slot + 1) & 15);
+        buckets[next] = 1;
+        assert_eq!(i64_slot(&hash, &buckets, &values, first), slot);
+        assert_eq!(i64_slot(&hash, &buckets, &values, second), next);
+    }
+
     use std::sync::atomic::AtomicBool;
 
     use super::*;

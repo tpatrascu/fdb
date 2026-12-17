@@ -995,3 +995,186 @@ fn concurrent_bulk_scans_preserve_oltp_buffer_pool_hit_rate() {
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// V5 (V3 leaf predicates): parallel SQL scans whose single column predicate
+/// is bound inside the leaf cursor run while a writer splits leaves, rewrites
+/// overflow payloads and deletes rows. Every result must be one committed
+/// snapshot. The matching rows conserve their count and sum, and each payload
+/// encodes the id and value of the same row version.
+#[test]
+fn leaf_predicate_sql_scans_see_one_snapshot_during_splits_and_payload_rewrites() {
+    use fdb::{ExecutionConfig, SqlResult, SqlSession};
+    let dir = test_dir("leaf_predicate_splits");
+    let db = Arc::new(
+        Database::open(
+            &dir,
+            DbConfig {
+                page_size: 8192,
+                buffer_pool_pages: 96,
+                sync_on_commit: false,
+                exec: ExecutionConfig {
+                    worker_threads: 4,
+                    cursor_chunk_leaves: 2,
+                    target_batch_size: 64,
+                    ..ExecutionConfig::default()
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
+    let tid = db
+        .create_table(
+            "t",
+            vec![
+                ColumnDef::new("id", DataType::Int64, false),
+                ColumnDef::new("grp", DataType::Int64, false),
+                ColumnDef::new("v", DataType::Int64, false),
+                ColumnDef::new("payload", DataType::VarChar, false),
+            ],
+        )
+        .unwrap();
+    // Inline, short out-of-line and overflow-sized payloads.
+    let payload = |id: i64, v: i64, len: usize| format!("{id}:{v}:{}", "x".repeat(len));
+    let width = |id: i64, round: i64| [8, 300, 9_000][((id + round) % 3) as usize];
+    const MATCHING: i64 = 120;
+    let mut rids = Vec::new();
+    {
+        let mut txn = db.begin_txn();
+        for id in 0..2 * MATCHING {
+            let grp = id % 2;
+            rids.push(
+                txn.insert(
+                    tid,
+                    vec![
+                        Value::Int64(id),
+                        Value::Int64(grp),
+                        Value::Int64(id),
+                        Value::VarChar(payload(id, id, width(id, 0))),
+                    ],
+                )
+                .unwrap(),
+            );
+        }
+        txn.commit().unwrap();
+    }
+    let expected_sum: i64 = (0..2 * MATCHING).filter(|id| id % 2 == 1).sum();
+    let leaves = || {
+        db.split_table_morsels(tid, RowId(0)..RowId(u64::MAX), 1)
+            .unwrap()
+            .est_leaf_count
+    };
+    let leaves_before = leaves();
+    let check = |rows: Vec<Vec<Value>>| {
+        assert_eq!(rows.len() as i64, MATCHING, "matching row count changed");
+        let mut sum = 0;
+        for r in rows {
+            let (Value::Int64(id), Value::Int64(v), Value::VarChar(p)) = (&r[0], &r[1], &r[2])
+            else {
+                panic!("unexpected row {r:?}")
+            };
+            assert_eq!(id % 2, 1, "predicate admitted id {id}");
+            let prefix = format!("{id}:{v}:");
+            assert!(
+                p.starts_with(&prefix),
+                "payload of {id} is from another version"
+            );
+            assert!(p[prefix.len()..].bytes().all(|b| b == b'x'));
+            sum += v;
+        }
+        assert_eq!(sum, expected_sum, "sum not conserved");
+    };
+    let stop = AtomicBool::new(false);
+    let scans = AtomicUsize::new(0);
+    thread::scope(|scope| {
+        let writer = scope.spawn(|| {
+            let mut seed = 0xC0FFEEu64;
+            let mut rand = |n: u64| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed % n
+            };
+            let mut values: Vec<i64> = (0..2 * MATCHING).collect();
+            let mut next = 2 * MATCHING;
+            let mut extra = Vec::new();
+            for round in 1..=60i64 {
+                let mut txn = db.begin_txn();
+                // Move value between two matching rows and resize both payloads.
+                let a = 2 * rand(MATCHING as u64) as usize + 1;
+                let b = 2 * rand(MATCHING as u64) as usize + 1;
+                if a != b {
+                    let k = rand(1_000) as i64 - 500;
+                    for (i, delta) in [(a, k), (b, -k)] {
+                        values[i] += delta;
+                        let p = payload(i as i64, values[i], width(i as i64, round));
+                        assert!(
+                            txn.update(
+                                tid,
+                                rids[i],
+                                &[(2, Value::Int64(values[i])), (3, Value::VarChar(p))]
+                            )
+                            .unwrap()
+                        );
+                    }
+                }
+                // Grow non-matching rows in place to split leaves mid-table.
+                for _ in 0..4 {
+                    let i = 2 * rand(MATCHING as u64) as usize;
+                    let p = payload(i as i64, values[i], 9_000);
+                    txn.update(tid, rids[i], &[(3, Value::VarChar(p))]).unwrap();
+                }
+                // Append and retract non-matching rows.
+                for _ in 0..6 {
+                    let id = next;
+                    next += 1;
+                    let row = vec![
+                        Value::Int64(id),
+                        Value::Int64(0),
+                        Value::Int64(id),
+                        Value::VarChar(payload(id, id, width(id, round))),
+                    ];
+                    extra.push(txn.insert(tid, row).unwrap());
+                }
+                if extra.len() > 12 {
+                    let rid = extra.swap_remove(rand(extra.len() as u64) as usize);
+                    assert!(txn.delete(tid, rid).unwrap());
+                }
+                txn.commit().unwrap();
+            }
+            stop.store(true, Ordering::Release);
+        });
+        for _ in 0..2 {
+            scope.spawn(|| {
+                let mut s = SqlSession::new(Arc::clone(&db));
+                loop {
+                    let done = stop.load(Ordering::Acquire);
+                    match s
+                        .execute("SELECT id, v, payload FROM t WHERE grp = 1")
+                        .unwrap()
+                    {
+                        SqlResult::Query { rows, .. } => check(rows),
+                        other => panic!("expected rows, got {other:?}"),
+                    }
+                    scans.fetch_add(1, Ordering::Relaxed);
+                    if done {
+                        break;
+                    }
+                }
+            });
+        }
+        writer.join().unwrap();
+    });
+    assert!(scans.load(Ordering::Relaxed) >= 2);
+    let leaves_after = leaves();
+    eprintln!(
+        "leaf predicate splits: {leaves_before} -> {leaves_after} leaves, {} scans",
+        scans.load(Ordering::Relaxed)
+    );
+    assert!(
+        leaves_after > leaves_before,
+        "the writer never split a leaf"
+    );
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}

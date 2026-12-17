@@ -5,13 +5,14 @@ use std::mem::size_of;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use arrow_array::{Array, RecordBatch};
+#[cfg(test)]
+use arrow_array::Array;
+use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
 
 use crate::error::{Error, Result};
 use crate::exec::batch::{
-    BatchRowSizer, ExecBatch, PrepareStage, StagedBatch, uncovered_batch_bytes,
-    zero_col_record_batch,
+    ExecBatch, PrepareStage, StagedBatch, uncovered_batch_bytes, zero_col_record_batch,
 };
 use crate::exec::pipeline::{ExecContext, PipelineSink, PipelineSource, VectorizedOp};
 use crate::exec::spill::memory::ReservationKind;
@@ -1050,12 +1051,23 @@ impl PipelineSink for RowResultSink {
 
 /// Stateless vectorized `WHERE` / `HAVING` filter preserving Z-set `weights` in lockstep.
 pub struct FilterOp {
-    predicate: VecExpr,
+    predicates: Vec<VecExpr>,
+    projection: Option<(Vec<usize>, SchemaRef)>,
 }
 
 impl FilterOp {
     pub fn new(predicate: VecExpr) -> Self {
-        Self { predicate }
+        Self::chain(vec![predicate], None)
+    }
+
+    pub(super) fn chain(
+        predicates: Vec<VecExpr>,
+        projection: Option<(Vec<usize>, SchemaRef)>,
+    ) -> Self {
+        Self {
+            predicates,
+            projection,
+        }
     }
 }
 
@@ -1076,30 +1088,30 @@ impl VectorizedOp for FilterOp {
         if batch.is_empty() {
             return Ok(true);
         }
-        let mask = self.predicate.eval_bool_mask(&batch.batch, ctx.params)?;
-        let kept = mask.true_count();
-        if kept == 0 {
-            return Ok(true);
-        }
-        if kept == batch.num_rows() {
-            return emit(batch);
-        }
-        let filtered = if batch.is_charged_or_pinned() {
-            let sizer = BatchRowSizer::from_exec_batch(&batch);
-            let mut est = 0usize;
-            for r in 0..batch.num_rows() {
-                if mask.is_valid(r) && mask.value(r) {
-                    est = est.saturating_add(sizer.row_bytes(r));
+        #[cfg(test)]
+        if crate::exec::profile::reference() {
+            let mut dense = batch;
+            for pred in &self.predicates {
+                let mask = pred.eval_bool_mask(&dense.batch, ctx.params)?;
+                dense = dense.into_filtered(&mask)?.compact_sparse_views()?;
+                if dense.is_empty() {
+                    return Ok(true);
                 }
             }
-            let mut res = ctx.reserve_memory("filter_output");
-            res.try_grow(est)?;
-            batch
-                .into_filtered_with_reservation(&mask, Some(res))?
-                .compact_sparse_views()?
-        } else {
-            batch.into_filtered(&mask)?.compact_sparse_views()?
-        };
+            return emit(dense);
+        }
+        let filtered = crate::exec::selection::sql_filter_project(
+            &batch,
+            &self.predicates,
+            self.projection
+                .as_ref()
+                .map(|(cols, s)| (cols.as_slice(), s)),
+            ctx,
+        )?;
+        drop(batch);
+        if filtered.is_empty() {
+            return Ok(true);
+        }
         emit(filtered)
     }
 }

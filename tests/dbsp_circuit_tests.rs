@@ -1819,3 +1819,171 @@ fn explain_dbsp_keeps_values_row_count_after_initialization() {
         "missing VALUES rows:\n{plan}"
     );
 }
+
+/// V5: the fused DBSP filter and passthrough projection, including a repeated
+/// wide column and a guarded division, matches a Rust model after every
+/// transaction. Each view's signed delta is reconstructed from the
+/// transaction's own operations and compared with the change in the sync view
+/// and in the async view after a barrier.
+#[test]
+fn fused_filter_views_match_model_deltas_after_each_commit_sync_and_async() {
+    type Delta = BTreeMap<RowTuple, i64>;
+    let dir = TestDir::new("fused_filter_parity");
+    let db = Arc::new(
+        Database::open(
+            dir.path(),
+            DbConfig {
+                sync_on_commit: false,
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
+    let mut s = SqlSession::new(Arc::clone(&db));
+    s.execute("CREATE TABLE t (id BIGINT, grp BIGINT, d BIGINT, payload VARCHAR)")
+        .unwrap();
+    let wide = "SELECT id, payload, payload AS p2 FROM t WHERE grp < 3 AND id % 4 <> 1";
+    let guard = "SELECT id, d FROM t WHERE CASE WHEN d <> 0 THEN 100 / d > 10 ELSE false END";
+    let views = [
+        ("v_wide_sync", "", wide),
+        ("v_wide_async", "REFRESH ASYNC ", wide),
+        ("v_guard_sync", "", guard),
+        ("v_guard_async", "REFRESH ASYNC ", guard),
+    ];
+    for (name, mode, sql) in views {
+        s.execute(&format!("CREATE MATERIALIZED VIEW {name} {mode}AS {sql}"))
+            .unwrap();
+    }
+    // Rust model of each view's row for a base row, or None when filtered out.
+    type Row = (i64, i64, i64, Option<String>);
+    let project = |view: &str, r: &Row| -> Option<RowTuple> {
+        let (id, grp, d, payload) = r;
+        let p = payload.clone().map_or(Value::Null, Value::VarChar);
+        if view.starts_with("v_wide") {
+            (*grp < 3 && id % 4 != 1).then(|| values_to_tuple(&[Value::Int64(*id), p.clone(), p]))
+        } else {
+            (*d != 0 && 100 / d > 10)
+                .then(|| values_to_tuple(&[Value::Int64(*id), Value::Int64(*d)]))
+        }
+    };
+    let state = |s: &mut SqlSession, view: &str| -> Delta {
+        let mut m = Delta::new();
+        for r in query_rows(s.execute(&format!("SELECT * FROM {view}")).unwrap()) {
+            *m.entry(values_to_tuple(&r)).or_insert(0) += 1;
+        }
+        m
+    };
+    let tid = db.table_id("t").unwrap();
+    let mut live: Vec<(fdb::RowId, Row)> = Vec::new();
+    let mut prev: Vec<Delta> = views.iter().map(|_| Delta::new()).collect();
+    let mut seed = 0x5EED_F00Du64;
+    let mut rand = |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % n.max(1)
+    };
+    let mut next_id = 0i64;
+    for commit in 0..40 {
+        let mut txn = db.begin_txn();
+        let mut deltas: Vec<Delta> = views.iter().map(|_| Delta::new()).collect();
+        let mut apply = |row: &Row, w: i64| {
+            for (v, (name, ..)) in views.iter().enumerate() {
+                if let Some(t) = project(name, row) {
+                    *deltas[v].entry(t).or_insert(0) += w;
+                }
+            }
+        };
+        // Commit 7 is empty and commit 13 only touches filtered-out rows.
+        let ops = match commit {
+            7 => 0,
+            _ => 1 + rand(12),
+        };
+        for _ in 0..ops {
+            let pick = rand(10);
+            if commit == 13 || pick < 5 || live.is_empty() {
+                // Insert, sometimes duplicating a live row's values exactly.
+                let row: Row = if pick == 0 && !live.is_empty() && commit != 13 {
+                    live[rand(live.len() as u64) as usize].1.clone()
+                } else {
+                    let id = next_id;
+                    next_id += 1;
+                    let payload = match rand(4) {
+                        0 => None,
+                        1 => Some(format!("s{id}")),
+                        _ => Some(format!(
+                            "{id:06}_{}",
+                            "w".repeat(500 + 97 * rand(40) as usize)
+                        )),
+                    };
+                    let grp = if commit == 13 { 9 } else { rand(5) as i64 };
+                    (id, grp, rand(15) as i64 - 3, payload)
+                };
+                let rid = txn
+                    .insert(
+                        tid,
+                        vec![
+                            Value::Int64(row.0),
+                            Value::Int64(row.1),
+                            Value::Int64(row.2),
+                            row.3.clone().map_or(Value::Null, Value::VarChar),
+                        ],
+                    )
+                    .unwrap();
+                apply(&row, 1);
+                live.push((rid, row));
+            } else if pick < 8 {
+                // Move a row into or out of both filters, including d = 0.
+                let i = rand(live.len() as u64) as usize;
+                let old = live[i].1.clone();
+                let new = (old.0, rand(5) as i64, rand(15) as i64 - 3, old.3.clone());
+                assert!(
+                    txn.update(
+                        tid,
+                        live[i].0,
+                        &[(1, Value::Int64(new.1)), (2, Value::Int64(new.2))]
+                    )
+                    .unwrap()
+                );
+                apply(&old, -1);
+                apply(&new, 1);
+                live[i].1 = new;
+            } else {
+                let i = rand(live.len() as u64) as usize;
+                let (rid, old) = live.swap_remove(i);
+                assert!(txn.delete(tid, rid).unwrap());
+                apply(&old, -1);
+            }
+        }
+        let ts = txn.commit().unwrap();
+        for (v, (name, mode, _)) in views.iter().enumerate() {
+            if !mode.is_empty() {
+                assert!(
+                    db.wait_for_view_commit_ts(name, ts, Some(Duration::from_secs(10)))
+                        .unwrap(),
+                    "{name} did not reach commit {commit}"
+                );
+            }
+            let now = state(&mut s, name);
+            let mut observed = now.clone();
+            for (k, w) in &prev[v] {
+                *observed.entry(k.clone()).or_insert(0) -= w;
+            }
+            observed.retain(|_, w| *w != 0);
+            deltas[v].retain(|_, w| *w != 0);
+            assert_eq!(
+                observed, deltas[v],
+                "{name} delta diverged at commit {commit}"
+            );
+            prev[v] = now;
+        }
+        for (sync, asynch) in [(0, 1), (2, 3)] {
+            assert_eq!(
+                prev[sync], prev[asynch],
+                "sync/async state diverged at commit {commit}"
+            );
+        }
+    }
+    assert_view_matches_sql(&mut s, "v_wide_sync", wide);
+    assert_view_matches_sql(&mut s, "v_guard_async", guard);
+}

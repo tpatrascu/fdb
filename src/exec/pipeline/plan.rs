@@ -594,11 +594,19 @@ impl RuntimeState {
                     right_keys,
                     null_safe,
                 } => {
-                    hash_joins[*join_id] = Some(Arc::new(HashJoinState::new(
+                    let mut state = HashJoinState::new(
                         Arc::clone(right_schema),
                         right_keys.clone(),
                         null_safe.clone(),
-                    )));
+                    );
+                    state.strategy = crate::exec::keys::JoinKeys::choose(
+                        plan,
+                        *join_id,
+                        right_schema,
+                        right_keys,
+                        null_safe,
+                    );
+                    hash_joins[*join_id] = Some(Arc::new(state));
                 }
                 SinkDesc::NestedLoopJoinBuild {
                     nlj_id,
@@ -717,12 +725,18 @@ impl RuntimeState {
             StageLimits::Consuming(limits) => limits,
             StageLimits::ZeroLimit(op) => return Ok(empty_input(op)),
         };
-        let source = self.build_source(&desc.source, ctx)?;
-        let ops = self.build_ops(&desc.ops, limits);
+        let mut remaining = desc.ops.as_slice();
+        let source = self.build_source(&desc.source, ctx, &mut remaining)?;
+        let ops = self.build_ops(remaining, limits);
         Ok((source, ops))
     }
 
-    fn build_source(&self, desc: &SourceDesc, ctx: &ExecContext<'_>) -> Result<BoxedSource> {
+    fn build_source(
+        &self,
+        desc: &SourceDesc,
+        ctx: &ExecContext<'_>,
+        remaining: &mut &[OpDesc],
+    ) -> Result<BoxedSource> {
         Ok(match desc {
             SourceDesc::Empty => BoxedSource::new(EmptySource),
             SourceDesc::Values {
@@ -746,16 +760,29 @@ impl RuntimeState {
                 filters,
                 limit_hint,
                 ..
-            } => BoxedSource::new(PaxMorselSource::new(
-                *table_id,
-                projection.clone(),
-                *include_row_id,
-                batch_col_types,
-                row_id_bounds,
-                filters,
-                limit_hint.as_ref(),
-                ctx,
-            )?),
+            } => {
+                let mut source = PaxMorselSource::new(
+                    *table_id,
+                    projection.clone(),
+                    *include_row_id,
+                    batch_col_types,
+                    row_id_bounds,
+                    filters,
+                    limit_hint.as_ref(),
+                    ctx,
+                )?;
+                if let Some(OpDesc::Project {
+                    exprs,
+                    output_types,
+                    output_schema,
+                }) = remaining.first()
+                    && let Some(cols) = crate::exec::selection::passthrough(exprs, output_types)
+                    && source.project_leaf(&cols, output_schema)
+                {
+                    *remaining = &remaining[1..];
+                }
+                BoxedSource::new(source)
+            }
             SourceDesc::IndexScan {
                 table_id,
                 index_id,
@@ -813,9 +840,35 @@ impl RuntimeState {
 
     fn build_ops(&self, descs: &[OpDesc], mut limits: Vec<LimitOffsetOp>) -> Vec<BoxedOp> {
         let mut ops: Vec<BoxedOp> = Vec::with_capacity(descs.len());
-        for d in descs {
+        let mut descs = descs.iter().peekable();
+        while let Some(d) = descs.next() {
             let op: BoxedOp = match d {
-                OpDesc::Filter { predicate } => BoxedOp::new(FilterOp::new(predicate.clone())),
+                OpDesc::Filter { predicate } => {
+                    let mut predicates = vec![predicate.clone()];
+                    #[cfg(test)]
+                    let fuse = !crate::exec::profile::reference();
+                    #[cfg(not(test))]
+                    let fuse = true;
+                    let mut projection = None;
+                    if fuse {
+                        while let Some(OpDesc::Filter { predicate }) = descs.peek() {
+                            predicates.push(predicate.clone());
+                            descs.next();
+                        }
+                        if let Some(OpDesc::Project {
+                            exprs,
+                            output_schema,
+                            output_types,
+                        }) = descs.peek()
+                            && let Some(cols) =
+                                crate::exec::selection::passthrough(exprs, output_types)
+                        {
+                            projection = Some((cols, Arc::clone(output_schema)));
+                            descs.next();
+                        }
+                    }
+                    BoxedOp::new(FilterOp::chain(predicates, projection))
+                }
                 OpDesc::Project {
                     exprs,
                     output_schema,
@@ -1424,6 +1477,89 @@ mod tests {
     use crate::exec::{AtomicExecutionStats, ExecutionConfig};
     use crate::types::Value;
 
+    #[test]
+    fn selected_filter_chain_gathers_only_projected_values_and_guards_division() {
+        use crate::sql::expr::BinaryOp;
+        let col = VecExpr::Column {
+            index: 0,
+            name: "k".into(),
+            data_type: DataType::Int64,
+        };
+        let binary = |left, op, right| {
+            VecExpr::Binary {
+                left: Box::new(left),
+                op,
+                right: Box::new(right),
+            }
+            .compile()
+        };
+        let lit = |v| VecExpr::Literal(Value::Int64(v));
+        let schema = arrow_schema_from_types(&[
+            ("k", DataType::Int64, false),
+            ("s", DataType::VarChar, false),
+        ]);
+        let output_schema = arrow_schema_from_types(&[("k", DataType::Int64, false)]);
+        let rows = [0, 1, 0, 2, 3, 7, 9, 0]
+            .into_iter()
+            .map(|n| {
+                vec![
+                    BoundExpr::Literal(Value::Int64(n)),
+                    BoundExpr::Literal(Value::VarChar("x".repeat(4096))),
+                ]
+            })
+            .collect();
+        let plan = PipelinePlan {
+            num_spools: 0,
+            num_hash_joins: 0,
+            num_nljs: 0,
+            stages: vec![],
+            serial: true,
+            output_schema: output_schema.clone(),
+            final_stage: StreamingStageDesc {
+                source: SourceDesc::Values {
+                    rows,
+                    output_schema: schema,
+                },
+                ops: vec![
+                    OpDesc::Filter {
+                        predicate: binary(col.clone(), BinaryOp::Ne, lit(0)),
+                    },
+                    OpDesc::Filter {
+                        predicate: binary(
+                            binary(lit(6), BinaryOp::Div, col.clone()),
+                            BinaryOp::Gt,
+                            lit(1),
+                        ),
+                    },
+                    OpDesc::Project {
+                        exprs: vec![col],
+                        output_schema,
+                        output_types: vec![DataType::Int64],
+                    },
+                ],
+            },
+        };
+        let config = ExecutionConfig::default();
+        let stats = AtomicExecutionStats::default();
+        let cancel = AtomicBool::new(false);
+        let ctx = ExecContext::for_test(&[], &config, &stats, &cancel);
+        for baseline in [true, false] {
+            let (out, p) = crate::exec::profile::measure(baseline, || {
+                execute_pipeline_plan(&plan, &ctx).unwrap()
+            });
+            assert_eq!(batch_values(&out), [1, 2, 3]);
+            eprintln!("filter chain reference={baseline} {p:?}");
+            if baseline {
+                assert_eq!(p.calls["output_filter"], 2);
+            } else {
+                assert_eq!(p.calls["arrow_cmp"], 2);
+                assert_eq!(p.bytes["operand_gather"], 5 * 8);
+                assert_eq!(p.bytes["selected_output"], 3 * 8);
+                assert_eq!(p.calls["selected_output"], 1);
+            }
+        }
+    }
+
     /// Values of each independent breaker stage, with duplicates for `DISTINCT` to collapse.
     const STAGE_INPUTS: [[i64; 3]; 3] = [[1, 1, 2], [3, 4, 4], [5, 5, 6]];
 
@@ -1595,6 +1731,42 @@ mod tests {
             serial: false,
         };
         plan.validate().unwrap();
+        use crate::exec::keys::JoinKeys;
+        let choose = |keys: &[VecExpr], null_safe: &[bool]| {
+            JoinKeys::choose(&plan, 0, &schema, keys, null_safe)
+        };
+        assert_eq!(
+            choose(std::slice::from_ref(&key), &[true]),
+            JoinKeys::Encoded
+        );
+        assert_eq!(
+            choose(&[key.clone(), key.clone()], &[false, false]),
+            JoinKeys::Encoded
+        );
+        assert_eq!(
+            choose(&[VecExpr::Literal(Value::Int64(1))], &[false]),
+            JoinKeys::Encoded
+        );
+        // An apparent Int64 expression cannot override a different physical
+        // type in just one of the nested probe schemas.
+        let mut mixed = plan.clone();
+        let SourceDesc::Concat { branches } = &mut mixed.final_stage.source else {
+            unreachable!()
+        };
+        let OpDesc::HashJoinProbe {
+            combined_schema, ..
+        } = &mut branches[1].ops[0]
+        else {
+            unreachable!()
+        };
+        *combined_schema = arrow_schema_from_types(&[
+            ("left_k", DataType::Float64, false),
+            ("right_k", DataType::Int64, false),
+        ]);
+        assert_eq!(
+            JoinKeys::choose(&mixed, 0, &schema, std::slice::from_ref(&key), &[false]),
+            JoinKeys::Encoded
+        );
         let cfg = ExecutionConfig {
             memory_limit_bytes: 128 * 1024,
             worker_threads: 2,
@@ -1615,28 +1787,43 @@ mod tests {
                 };
                 left_keys[0] = VecExpr::Param { index: 0 };
             }
-            let rt = RuntimeState::new(&plan);
+            let candidate = RuntimeState::new(&plan);
+            assert_eq!(
+                candidate.hash_joins[0].as_ref().unwrap().strategy,
+                if uncertain {
+                    crate::exec::keys::JoinKeys::Encoded
+                } else {
+                    crate::exec::keys::JoinKeys::Int64 { build: 0 }
+                }
+            );
+            // The smaller typed table fits at 128 KiB. Force the original
+            // representation to keep the Grace replay coverage at this cap.
+            let (rt, _) = crate::exec::profile::measure(true, || RuntimeState::new(&plan));
             let (_source, _ops) = rt.prepare_final_stage(&plan, &ctx).unwrap();
             let build = rt.hash_joins[0].as_ref().unwrap();
             assert!(build.is_spilled());
             assert_eq!(build.has_ordered_build_run(), uncertain);
         }
-        let mut iter = open_pipeline_plan_stream(&plan, &ctx).unwrap();
-        assert!(ctx.spill_manager().active_file_count() > 0);
+        for encoded in [true, false] {
+            let (mut iter, _) = crate::exec::profile::measure(encoded, || {
+                open_pipeline_plan_stream(&plan, &ctx).unwrap()
+            });
+            assert_eq!(ctx.spill_manager().active_file_count() > 0, encoded);
 
-        let mut rows = Vec::new();
-        while let Some(batch) = iter.next_batch(&ctx).unwrap() {
-            batch.append_rows(&mut rows).unwrap();
+            let mut rows = Vec::new();
+            while let Some(batch) = iter.next_batch(&ctx).unwrap() {
+                batch.append_rows(&mut rows).unwrap();
+            }
+            assert_eq!(
+                rows,
+                [
+                    vec![Value::Int64(0), Value::Int64(0)],
+                    vec![Value::Int64(1), Value::Int64(1)],
+                ]
+            );
+            assert_eq!(ctx.memory_manager().used_bytes(), 0);
+            assert_eq!(ctx.spill_manager().active_file_count(), 0);
         }
-        assert_eq!(
-            rows,
-            [
-                vec![Value::Int64(0), Value::Int64(0)],
-                vec![Value::Int64(1), Value::Int64(1)],
-            ]
-        );
-        assert_eq!(ctx.memory_manager().used_bytes(), 0);
-        assert_eq!(ctx.spill_manager().active_file_count(), 0);
     }
 
     /// The descriptor-level marking pass must still discover all three breaker stages, and

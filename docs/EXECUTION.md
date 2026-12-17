@@ -11,6 +11,8 @@ For SQL parsing, logical IR, and cost-based optimization upstream of the executi
 
 ---
 
+**Maximize zero-copy Arrow execution and use Arrow kernels by default.** Reuse unchanged buffers with their owners, evaluate total predicates where the data lives and delay gathers until a consumer needs dense output. New values, validity masks, independent retention and page detachment can require allocation. Preserve SQL error order, MVCC visibility and signed weights when deciding where a kernel may run.
+
 ## Understand the Columnar Data Model (`ExecBatch` and Coalescing)
 
 ### `ExecBatch` and Z-Set Weight Columns ([batch.rs](../src/exec/batch.rs))
@@ -116,15 +118,15 @@ Uncompiled composite `VecExpr` trees remain valid; `eval_properties()` conservat
 
 ### Exact SQL Semantics in Vectorized Kernels
 
-- **3-valued Kleene boolean chains (`eval_bool_chain`)**: `AndChain` (stop value `false`) and `OrChain` (stop value `true`) evaluate terms left-to-right. When a term is infallible and boolean (`!needs_predicate_selection()`), it runs over the whole batch and combines via `arrow_arith::boolean::{and_kleene, or_kleene}`. When a term is fallible or batch-dependent and some rows are already resolved, `take_sub_batch` extracts only unresolved rows (`NULL` rows remain active in both `AND` and `OR`), evaluates the term on that sub-batch, and merges results back.
+- **3-valued Kleene boolean chains (`eval_bool_chain`)**: `AndChain` (stop value `false`) and `OrChain` (stop value `true`) evaluate terms left-to-right. When a term is infallible and boolean (`!needs_predicate_selection()`), it runs over the whole batch and combines via `arrow_arith::boolean::{and_kleene, or_kleene}`. When a term is fallible or batch-dependent and some rows are already resolved, `VecExpr::active_operands` gathers only referenced columns for unresolved rows (`NULL` rows remain active in both `AND` and `OR`), evaluates the term on that sub-batch, and merges results back.
 - **Short-circuiting `CASE`, `COALESCE`, `IN`, and `SUBSTRING`**:
   - `eval_case` and `eval_coalesce` track a `remaining: Vec<u32>` index list, evaluating fallible/batch-dependent `WHEN`/`THEN`/`ELSE`/argument expressions only on rows still active, then scattering typed segments into a single Arrow array (`scatter_typed_segments`) or `ColumnarValue::Dynamic`.
   - `eval_in_list` uses `ConstInSet` when applicable; otherwise it tracks `matched` and `saw_null` per row and sub-batches fallible list items for unresolved non-null left rows.
   - `eval_substring` evaluates `start` only where input string is non-null, and optional `length` only where both string and `start` are non-null.
 - **Checked arithmetic (`eval_binary_arith`, `eval_unary`, `eval_abs`)**: Uses Arrow's checked `add`/`sub`/`mul` kernels and `apply_checked_binary` with `ArrowNativeTypeOp::{div_checked, mod_checked}` (avoiding Arrow's wrapping `MIN % -1` and signed-zero float quirks). Integer overflow returns `Error::SqlExec("<TYPE> arithmetic overflow")`, division by zero returns `"division by zero"`, and integer modulo by zero returns `"modulo by zero"`. `UnaryOp::Neg` on `UInt64` produces `Int64` (checked).
 - **Comparisons (`eval_binary_cmp`)**:
-  - Same-type non-float columns use `arrow_ord::cmp` (`eq`, `neq`, `lt`, `lt_eq`, `gt`, `gt_eq`, `distinct`, `not_distinct`).
-  - `Float32` and `Float64` use custom loops over `f32::total_cmp` / `f64::total_cmp` (`-0.0 < +0.0`, NaN ordered by bit pattern), matching `fdb`'s storage and index ordering.
+  - Same-type columns and compatible scalar operands use `arrow_ord::cmp` (`eq`, `neq`, `lt`, `lt_eq`, `gt`, `gt_eq`, `distinct`, `not_distinct`).
+  - Like-type `Float32` and `Float64` comparisons use Arrow total order, including distinctness. Differential tests cover both scalar directions, signed zero, infinities and signed NaN payloads.
   - `Int32` vs `Int64` widens losslessly to `Int64`; other cross-numeric pairs compare exact `SqlNumber` values (`eval_cmp_cross_numeric`) without float rounding on large `i64`/`u64`.
   - `Timestamp` vs `VarChar` parses strings via `parse_timestamp_micros` on non-null pairs.
   - Incompatible types error only if at least one non-null pair exists.
@@ -301,7 +303,10 @@ All pipeline sources implement `PipelineSource` ([pipeline/mod.rs](../src/exec/p
    - `smo_lock.read()` is released before MVCC visibility mask generation, range trimming, Arrow extraction, detachment, and quiet hint-bit sweeper notification (`on_quiet_scan_leaf`).
    - Between chunks, if `table.smo_epoch()` is unchanged, traversal resumes directly at `cached_next_leaf`; after a concurrent split or compaction, it re-descends from the root using the fence key `next_cursor = last_max` and trims any overlapping `RowId`s.
 4. **Filtering and shared `limit_hint` cap**:
-   - Increments `stats.rows_scanned` with pre-filter visible rows, applies `pushed_pred` (`ArrowPaxBatch::filter_with_predicate`), then applies each residual `VecExpr` filter.
+   - When the full predicate lowers to fixed-width comparisons or null tests and there is no limit hint, `LeafFilter` maps its inputs separately from the output columns. An adjacent passthrough project can drop predicate-only columns and restore aliases, repeated columns and RowId order after extraction.
+   - After range trimming, count visible candidates once in `rows_scanned`. Evaluate the bound predicate on borrowed page arrays and retain only visible slots where the result is TRUE. Size chunks, fetch overflow values and resume a pending page from that filtered list. When the predicate or the range trim removed slots, rebuild the slot mask from the filtered list, so a single-chunk leaf is still extracted through the mask and never searches the list for each slot. The original visibility bitmap is never used once the list has changed. Physical occupancy still samples the whole leaf. Poll cancellation even on rejected leaves.
+   - Gathered primitive values can escape if owned. Detach remaining page aliases, including out-of-line views, before coalescing. Only cursor snapshots and a pending leaf retain pages across calls. Drop the final page reference before notifying the quiet hint sweeper.
+   - Other scans count detached candidates, apply `pushed_pred` through `ArrowPaxBatch::filter_with_predicate` and evaluate residuals through the shared selection path. Public low-level cursors retain their original semantics.
    - Applies `limit_hint` *after* all filters using a shared atomic `emitted_rows` counter so concurrent workers collectively emit at most `limit_hint` qualifying rows (truncating the straddling batch). Compacts sparse views if filtering or slicing reduced row count.
 
 ### `IndexScanSource`, `SpineScanSource`, `ValuesSource`, and `ConcatSource`
@@ -329,7 +334,10 @@ Streaming operators implement `VectorizedOp` ([pipeline/mod.rs](../src/exec/pipe
 
 ### `FilterOp`, `ProjectOp`, `NegateOp`, and `LimitOffsetOp` ([spool.rs](../src/exec/pipeline/spool.rs))
 
-- **`FilterOp`**: Evaluates `predicate.eval_bool_mask(&batch.batch, ctx.params)`. Drops empty batches, passes all-true batches through zero-copy, and filters + compacts sparse views on partial matches.
+- **`FilterOp`** uses [the shared selection evaluator](../src/exec/selection.rs). `RuntimeState::build_ops` combines adjacent filters and an optional passthrough project. Computed projects, limits, joins, fan-out and flush points end the chain. Both push and lazy execution receive a dense `ExecBatch` at emission.
+- A synchronous `BatchView` borrows the input. Identity and contiguous intervals use ranges. Other selections use physical bitmaps or increasing u32 positions. A total predicate may intersect its result with the physical mask. Fallible or batch-dependent expressions run on active rows only. A guarded gather leaves unused slots bufferless. UNKNOWN stays active within Kleene chains and drops at the completed predicate.
+- At emission, reuse ranges or apply an Arrow filter or take to each distinct demanded column and the optional signed weights. Keep aliased owner groups and compact sparse views at this boundary. A range slice keeps repeated projections aliased, so compaction copies each payload once. The gather reservation covers only the out-of-line payload of the selected rows. A bounded chunk of a large DBSP delta still shares the delta's whole data buffers, and charging those would refuse any update larger than the limit. Charged and pinned inputs always charge their output. For a fresh uncharged input the caller decides (`FreshOutput`). DBSP charges every derived delta, as its filter always has. SQL leaves a fresh source batch's filtered output uncharged, as `FilterOp` and scan residuals did, because the sink charges those rows when it stages them. Charging both would count the same rows twice and starve a 256 KiB DISTINCT/EXCEPT. Queues and breakers still stage independently. A SQL admission retry releases temporary selections first.
+- DBSP uses the same filter in linear evaluation, exact snapshots and initialization. Only an adjacent private passthrough project in a linear stream can fuse. Consolidation, shared streams, retained state and publication keep their existing boundaries.
 - **`ProjectOp`**: Evaluates each `(expr, output_type)` with `expr.eval_array`, handles 0-column projections with `zero_col_record_batch`, and forwards `batch.weights` unchanged.
 - **`NegateOp`**: Calls `batch.negate()`, converting unweighted batches to explicit `-1` weights for Z-set `EXCEPT`.
 - **`LimitOffsetOp`**: Fixed at construction into one of two modes:
@@ -369,9 +377,13 @@ Each key column also records its `KeyFamily` (`Numeric` or `Other(DataType)`). I
 
 ### In-Memory Hash Join (`HashJoinBuildSink`, `HashJoinTable`, `HashJoinProbeOp`)
 
-- **Build (`HashJoinBuildSink`)**: Workers compact sparse byte views and buffer right-side batches under `hash_join_build_local` reservations. Global spill pressure or insufficient hard-limit headroom for the estimated working set can transition the build to Grace spill mode. Finalization extends the staging reservation to cover the estimated table. If global usage remains at or below `spill_trigger_bytes` and the build has fewer than `u32::MAX` (`EMPTY_SLOT`) rows, `HashJoinTable::build` constructs a single immutable flat-chain hash table:
+[Join key selection](../src/exec/keys.rs) checks the build and every probe, including nested concat branches. A single direct Int64 column on both sides of an ordinary inner equijoin can use Arrow values and validity directly. NULL rows are skipped. Randomized hashing finds a bucket and typed equality resolves collisions. A forward chain preserves duplicate order. The owning batch keeps the array live. The table estimate includes buckets, temporary tails and links. Multiple build chunks also need concatenation space. A single batch reuses its columns. Contiguous dense matches can use slices and other matches use Arrow take.
+
+A spill switches the entire build and all probes to canonical encoded keys. The protected Grace drain stays funded during staging and table construction. Mixed, composite, computed and null-safe keys use the generic path throughout.
+
+- **Build (`HashJoinBuildSink`)**: Workers compact sparse byte views and buffer right-side batches under `hash_join_build_local` reservations. Global spill pressure or insufficient hard-limit headroom for the estimated working set can transition the build to Grace spill mode. Finalization extends the staging reservation to cover the estimated table. If global usage remains at or below `spill_trigger_bytes` and the build has fewer than `u32::MAX` (`EMPTY_SLOT`) rows, `HashJoinTable::build_with_workspace` constructs a single immutable flat-chain hash table:
   - Open-addressed `buckets: Vec<u32>` (size `next_power_of_two(max(2 * n, 16))`) using a per-table randomized `RandomState` hasher (HashDoS defense).
-  - Contiguous `key_bytes` storage with deduplicated `(start, len)` spans and forward singly-linked `next: Vec<u32>` chains appended at bucket tails so duplicate-key matches stream in build order with O(1) memory (`HashJoinMatchIter`).
+  - The encoded strategy uses contiguous `key_bytes` storage with deduplicated `(start, len)` spans and forward singly-linked `next: Vec<u32>` chains appended at bucket tails so duplicate-key matches stream in build order with O(1) memory (`HashJoinMatchIter`).
 - **Probe (`HashJoinProbeOp`)**: In `HashJoinMode::InMemory`, `supports_parallel()` is `true` and all probe workers concurrently read the immutable `HashJoinTable` lock-free.
 
 ### Out-of-Core Grace Hash Join, Recursive Re-Partitioning, and Skew Fallback
@@ -816,3 +828,10 @@ See [CONFIGURATION.md](CONFIGURATION.md) for full `DbConfig` tuning guidance and
 - [CONFIGURATION.md](CONFIGURATION.md) — Database and execution configuration reference.
 - [ERRORS.md](ERRORS.md) — Error variants, recovery, and operational handling.
 - [RUST_API.md](RUST_API.md) — Embedding `fdb` in Rust applications.
+
+
+## Measuring Arrow reuse
+
+[Test-only execution probes](../src/exec/profile.rs) observe one thread at a time. Run `cargo test --locked --lib vector_profile -- --nocapture --test-threads=1` for the inline SQL fixtures. They compare live allocation addresses, offsets and lengths for values, validity, view payloads and weights. The reference control disables selected SQL chains, leaf pushdown and typed lookups on that thread.
+
+The probes distinguish predicate dispatch, selection storage, operand and output gathers, sparse compaction, page detachment, staging, build concatenation, join gathers, key encoding and conversion to public rows. Reused allocations, logical coalescer volume, copied bytes and charged peak memory measure different things. Do not sum them. See the [implementation results](../plans/vectorized_optimizer_dbsp_spine/vectorization_drift_results.md) for controlled comparisons. Release timings exclude the probes.
