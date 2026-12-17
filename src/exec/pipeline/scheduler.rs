@@ -8,10 +8,10 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::error::{Error, Result};
 use crate::exec::batch::{BatchRowSizer, ExecBatch, PrepareStage, StagedBatch};
-use crate::exec::pipeline::spool::SequentialSpillRuns;
 use crate::exec::pipeline::{
     BoxedOp, BoxedSink, BoxedSource, DynPipelineSource, ExecContext, FlushStatus, LocalStateBox,
 };
+use crate::exec::pipeline::{pressure, spool::SequentialSpillRuns};
 use crate::exec::spill::memory::{MemoryPressure, MemoryReservation};
 use crate::exec::spill::run_file::RunFileReader;
 use std::sync::Arc;
@@ -272,6 +272,7 @@ fn run_worker(
     pipeline: &Pipeline,
     ctx: &ExecContext<'_>,
     pipeline_stop: &PipelineStop,
+    worker_index: Option<usize>,
 ) -> Result<Option<LocalStateBox>> {
     let shared_stop = Some(pipeline_stop);
     if stop_before(0, ctx, shared_stop).is_some() {
@@ -282,15 +283,25 @@ fn run_worker(
     for op in &pipeline.ops {
         op_locals.push(op.0.init_local_dyn(ctx)?);
     }
+    let worker = worker_index.map(|index| ctx.relief_registry().register(index));
     let sink_local = std::cell::RefCell::new(pipeline.sink.0.init_local_dyn(ctx)?);
+    let publish = |local: &LocalStateBox| {
+        if let Some(worker) = &worker {
+            worker.publish(pipeline.sink.0.relievable_bytes_dyn(local));
+        }
+    };
+    publish(&sink_local.borrow());
     let mut consume = |out: ExecBatch| {
         let Some(out) = out.into_nonzero_weights()? else {
             return Ok(true);
         };
-        let keep = pipeline
-            .sink
-            .0
-            .consume_dyn(out, &mut sink_local.borrow_mut(), ctx)?;
+        let mut local = sink_local.borrow_mut();
+        let keep = pipeline.sink.0.consume_dyn(out, &mut local, ctx)?;
+        publish(&local);
+        drop(local);
+        if let Some(worker) = &worker {
+            worker.acknowledge(ctx)?;
+        }
         if !keep {
             pipeline_stop.abort();
         }
@@ -300,18 +311,25 @@ fn run_worker(
     // The sink is never mid-`consume` when an operator runs, so the borrow is free; a relief
     // requested from inside `consume` finds it busy and releases nothing.
     let relief = || match sink_local.try_borrow_mut() {
-        Ok(mut local) => pipeline.sink.0.relieve_pressure_dyn(&mut local, ctx),
+        Ok(mut local) => {
+            let released = pipeline.sink.0.relieve_pressure_dyn(&mut local, ctx)?;
+            publish(&local);
+            Ok(released)
+        }
         Err(_) => Ok(0),
     };
-    crate::exec::pipeline::pressure::with_relief(&relief, || {
-        drive_worker(
-            pipeline,
-            ctx,
-            pipeline_stop,
-            &mut src_local,
-            &mut op_locals,
-            &mut consume,
-        )
+    pressure::with_worker(worker.as_ref(), || {
+        pressure::with_relief(&relief, || {
+            drive_worker(
+                pipeline,
+                ctx,
+                pipeline_stop,
+                &mut src_local,
+                &mut op_locals,
+                &mut consume,
+                worker.as_ref(),
+            )
+        })
     })?;
     Ok(Some(sink_local.into_inner()))
 }
@@ -323,10 +341,14 @@ fn drive_worker(
     src_local: &mut LocalStateBox,
     op_locals: &mut [LocalStateBox],
     consume: &mut dyn FnMut(ExecBatch) -> Result<bool>,
+    worker: Option<&pressure::Worker<'_>>,
 ) -> Result<()> {
     let shared_stop = Some(pipeline_stop);
 
     while stop_before(0, ctx, shared_stop).is_none() {
+        if let Some(worker) = worker {
+            worker.acknowledge(ctx)?;
+        }
         let Some(raw_batch) = pipeline.source.0.next_batch_dyn(src_local, ctx)? else {
             break;
         };
@@ -354,6 +376,9 @@ fn drive_worker(
     // Drain in upstream-to-downstream order, starting after any stopped operator.
     let mut op_idx = pipeline_stop.first_flush_op.load(Ordering::Relaxed);
     while op_idx < pipeline.ops.len() {
+        if let Some(worker) = worker {
+            worker.acknowledge(ctx)?;
+        }
         match flush_op(&pipeline.ops, op_locals, op_idx, ctx, shared_stop, consume)? {
             FlushStep::More => {}
             FlushStep::Done => op_idx += 1,
@@ -362,6 +387,9 @@ fn drive_worker(
                 op_idx = stop.first_flush_op(pipeline.ops.len());
             }
         }
+    }
+    if let Some(worker) = worker {
+        worker.acknowledge(ctx)?;
     }
     Ok(())
 }
@@ -387,7 +415,7 @@ pub fn execute_pipeline(pipeline: &Pipeline, ctx: &ExecContext<'_>) -> Result<()
 
     if workers <= 1 {
         let sink_local = if needs_input {
-            run_worker(pipeline, ctx, &pipeline_stop)?
+            run_worker(pipeline, ctx, &pipeline_stop, None)?
         } else {
             Some(pipeline.sink.0.init_local_dyn(ctx)?)
         };
@@ -417,7 +445,7 @@ pub fn execute_pipeline(pipeline: &Pipeline, ctx: &ExecContext<'_>) -> Result<()
                 match builder.spawn_scoped(scope, move || {
                     crate::exec::spill::workspace::set_trace_worker(idx as u32);
                     let mut guard = StopOnDrop::new(pipeline_stop);
-                    let res = run_worker(pipeline, ctx, pipeline_stop);
+                    let res = run_worker(pipeline, ctx, pipeline_stop, Some(idx));
                     if res.is_ok() {
                         guard.disarm();
                     }
@@ -431,7 +459,7 @@ pub fn execute_pipeline(pipeline: &Pipeline, ctx: &ExecContext<'_>) -> Result<()
             let inline_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 crate::exec::spill::workspace::set_trace_worker(0);
                 let mut guard = StopOnDrop::new(&pipeline_stop);
-                let res = run_worker(pipeline, ctx, &pipeline_stop);
+                let res = run_worker(pipeline, ctx, &pipeline_stop, Some(0));
                 if res.is_ok() {
                     guard.disarm();
                 }
@@ -591,7 +619,7 @@ impl StageOutputQueue {
         // Only the head may be retained without a funded way to drain it: every later output
         // needs a protected write workspace before it is held in RAM or on disk.
         if !self.buffered.is_empty() && !self.overflow.ensure_for(&out, ctx)? {
-            return Err(self.overflow.refusal(ctx));
+            return Err(self.overflow.refusal(&out, ctx));
         }
         let template = self
             .template
@@ -632,6 +660,7 @@ impl StageOutputQueue {
     }
 
     fn pop(&mut self, ctx: &ExecContext<'_>) -> Result<Option<ExecBatch>> {
+        pressure::acknowledge_current(ctx)?;
         if let Some(staged) = self.buffered.pop_front() {
             self.buffered_bytes -= staged.reserved_bytes();
             if self.buffered.is_empty() && !self.overflowing && self.overflow_readers.is_empty() {
@@ -3123,5 +3152,222 @@ mod tests {
             .collect();
         batch_sizes.sort_unstable();
         assert_eq!(batch_sizes, [1, 2]);
+    }
+
+    /// The blocking consumer where a worker owning relievable state answers a relief request.
+    #[derive(Clone, Copy, Debug)]
+    enum Consumer {
+        BetweenBatches,
+        StageQueue,
+        Spool,
+    }
+
+    /// A1.3.1 sweep: the requester, the owner of the relievable bytes and two bystanders take
+    /// every position among four workers, under trigger ratios 0.75 and 1.0. The owner answers
+    /// at each consumer where a worker blocks: between batches, the stage queue and a
+    /// `SpoolBuffer` consumer. One bystander is parked at the sort gate's independent-release
+    /// wait and the other exits; both are asked before they answer, so each must acknowledge
+    /// with zero. The owner answers last, inside the consumer call, and returns its consumer's
+    /// exact batch. When the owner's hook releases nothing, the requester fails with
+    /// `NoRelief` after all three acknowledgements.
+    #[test]
+    fn relief_ownership_and_trigger_ratio_sweep_across_queue_consumers() {
+        use std::sync::Barrier;
+
+        use crate::exec::pipeline::pressure::{
+            request_relief, wait_for_independent_release, with_relief, with_worker,
+        };
+        use crate::exec::pipeline::spool::SpoolSource;
+        use crate::exec::spill::{AdmissionOutcome, RefusalCause};
+
+        const HOARD: usize = 64 * 1024;
+        let schema = arrow_schema_from_types(&[("id", DataType::Int64, false)]);
+        let rows: Vec<Vec<Value>> = (0..16).map(|id| vec![Value::Int64(id)]).collect();
+        let mut runs = 0;
+        for ratio in [0.75, 1.0] {
+            for consumer in [
+                Consumer::BetweenBatches,
+                Consumer::StageQueue,
+                Consumer::Spool,
+            ] {
+                for release in [true, false] {
+                    for requester in 0..4 {
+                        for owner in (0..4).filter(|&owner| owner != requester) {
+                            let others: Vec<usize> = (0..4)
+                                .filter(|&worker| worker != requester && worker != owner)
+                                .collect();
+                            for (gate, exits) in [(others[0], others[1]), (others[1], others[0])] {
+                                let context = format!(
+                                    "ratio={ratio} {consumer:?} release={release} \
+                                     requester={requester} owner={owner} gate={gate}"
+                                );
+                                let config = ExecutionConfig {
+                                    memory_limit_bytes: 256 * 1024,
+                                    spill_trigger_ratio: ratio,
+                                    worker_threads: 4,
+                                    ..ExecutionConfig::default()
+                                };
+                                let stats = AtomicExecutionStats::default();
+                                let cancelled = AtomicBool::new(false);
+                                let ctx = ExecContext::for_test(&[], &config, &stats, &cancelled);
+                                let manager = Arc::clone(ctx.memory_manager());
+                                let batch = || {
+                                    ExecBatch::new(rows_to_record_batch(&schema, &rows).unwrap())
+                                };
+
+                                // The consumer's queued batch, charged before the competitor.
+                                let mut queue = StageOutputQueue::default();
+                                let spool = Arc::new(SpoolBuffer::new());
+                                match consumer {
+                                    Consumer::BetweenBatches => {}
+                                    Consumer::StageQueue => queue.push(batch(), &ctx).unwrap(),
+                                    Consumer::Spool => {
+                                        spool.push_batch_checked(batch(), &ctx).unwrap();
+                                        spool.seal_checked(&ctx).unwrap();
+                                    }
+                                }
+                                let source = SpoolSource::new(Arc::clone(&spool));
+                                let mut hoard = ctx.reserve_memory("test_hoard");
+                                hoard.try_grow(HOARD).unwrap();
+                                let mut competitor = ctx.reserve_memory("test_competitor");
+                                competitor.try_grow(manager.available_bytes()).unwrap();
+                                assert!(competitor.try_grow(1).is_err(), "{context}");
+
+                                let registry = ctx.relief_registry();
+                                let ready = Barrier::new(4);
+                                let exited = Barrier::new(2);
+                                let done = AtomicBool::new(false);
+                                let releases = AtomicUsize::new(0);
+                                let (admitted, consumed) = std::thread::scope(|scope| {
+                                    let (ctx, ready, exited, done, releases) =
+                                        (&ctx, &ready, &exited, &done, &releases);
+                                    let source = &source;
+                                    let owner_thread = scope.spawn(move || {
+                                        let worker = registry.register(owner);
+                                        worker.publish(HOARD);
+                                        let hoard = std::cell::RefCell::new(hoard);
+                                        let relief = || {
+                                            if !release {
+                                                return Ok(0);
+                                            }
+                                            let mut hoard = hoard.borrow_mut();
+                                            let released = hoard.reserved();
+                                            hoard.shrink(released);
+                                            releases.fetch_add(1, Ordering::Relaxed);
+                                            worker.publish(0);
+                                            Ok(released)
+                                        };
+                                        ready.wait();
+                                        registry.wait_for_posted_request();
+                                        exited.wait();
+                                        registry.wait_for_waiting_worker(gate);
+                                        assert_eq!(releases.load(Ordering::Relaxed), 0);
+                                        let consumed = with_worker(Some(&worker), || {
+                                            with_relief(&relief, || match consumer {
+                                                Consumer::BetweenBatches => {
+                                                    worker.acknowledge(ctx).map(|()| None)
+                                                }
+                                                Consumer::StageQueue => queue.pop(ctx),
+                                                Consumer::Spool => {
+                                                    let mut local = source.init_local(ctx)?;
+                                                    source.next_batch(&mut local, ctx)
+                                                }
+                                            })
+                                        })
+                                        .unwrap();
+                                        // The release happened inside the consumer call.
+                                        assert_eq!(
+                                            releases.load(Ordering::Relaxed),
+                                            usize::from(release)
+                                        );
+                                        // An unreleased hoard stays charged until the requester
+                                        // has its answer.
+                                        (consumed, hoard.into_inner())
+                                    });
+                                    scope.spawn(move || {
+                                        let worker = registry.register(gate);
+                                        worker.publish(1);
+                                        ready.wait();
+                                        registry.wait_for_posted_request();
+                                        with_worker(Some(&worker), || {
+                                            wait_for_independent_release(ctx, || {
+                                                !done.load(Ordering::Acquire)
+                                            })
+                                        })
+                                        .unwrap();
+                                    });
+                                    scope.spawn(move || {
+                                        let worker = registry.register(exits);
+                                        worker.publish(1);
+                                        ready.wait();
+                                        registry.wait_for_posted_request();
+                                        drop(worker);
+                                        exited.wait();
+                                    });
+                                    let worker = registry.register(requester);
+                                    ready.wait();
+                                    let mut wanted = ctx.reserve_memory("test_requester");
+                                    let nothing = || Ok(0);
+                                    let admitted = with_worker(Some(&worker), || {
+                                        with_relief(&nothing, || {
+                                            request_relief(&mut wanted, HOARD / 2, ctx)
+                                        })
+                                    })
+                                    .map(|()| wanted.reserved());
+                                    done.store(true, Ordering::Release);
+                                    registry.wake();
+                                    let (consumed, hoard) = owner_thread.join().unwrap();
+                                    assert_eq!(hoard.reserved(), if release { 0 } else { HOARD });
+                                    drop(worker);
+                                    (admitted, consumed)
+                                });
+
+                                let trace = manager.admission_trace();
+                                let answer = trace
+                                    .iter()
+                                    .rev()
+                                    .find(|event| event.label == "test_requester")
+                                    .unwrap_or_else(|| panic!("{context}: no relief event"));
+                                assert_eq!(
+                                    answer.relief_acknowledged, 3,
+                                    "{context}: {admitted:?}"
+                                );
+                                if release {
+                                    assert_eq!(admitted.unwrap(), HOARD / 2, "{context}");
+                                    assert_eq!(
+                                        answer.outcome,
+                                        AdmissionOutcome::FallbackSucceeded,
+                                        "{context}"
+                                    );
+                                } else {
+                                    assert!(
+                                        matches!(admitted, Err(Error::MemoryLimitExceeded { .. })),
+                                        "{context}: {admitted:?}"
+                                    );
+                                    assert_eq!(answer.outcome, AdmissionOutcome::Terminal);
+                                    assert_eq!(answer.cause, RefusalCause::NoRelief, "{context}");
+                                }
+                                let mut got = Vec::new();
+                                if let Some(batch) = &consumed {
+                                    batch.append_rows(&mut got).unwrap();
+                                }
+                                match consumer {
+                                    Consumer::BetweenBatches => assert!(got.is_empty()),
+                                    _ => assert_eq!(got, rows, "{context}"),
+                                }
+                                drop(consumed);
+                                drop(competitor);
+                                drop(source);
+                                drop(spool);
+                                assert_eq!(manager.used_bytes(), 0, "{context}");
+                                assert_eq!(ctx.spill_manager().active_file_count(), 0);
+                                runs += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(runs, 2 * 3 * 2 * 12 * 2);
     }
 }

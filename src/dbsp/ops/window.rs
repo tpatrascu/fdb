@@ -256,6 +256,12 @@ impl SpineWindowOp {
             factory
                 .memory
                 .reserve_with_kind("dbsp_window_pending", ReservationKind::Spine, None);
+        let _scope = crate::exec::spill::workspace::admission_scope("dbsp_window", "output");
+        let weight_workspace =
+            std::cell::RefCell::new(crate::exec::spill::workspace::SpillWorkspace::new(
+                &pending_template,
+                "dbsp_window_weight_workspace",
+            ));
         let schema = &self.output_schema;
         // Admit the uniform weight column for `rows` rows.
         let admit_weights = |rows: usize| -> Result<MemoryReservation> {
@@ -267,7 +273,8 @@ impl SpineWindowOp {
                              consolidator: &mut crate::dbsp::ops::DeltaConsolidator|
          -> Result<()> {
             let n = batch.num_rows();
-            let w_res = admit_weights(n)?;
+            let workspace = weight_workspace.borrow();
+            let w_res = workspace.drain_for(&["dbsp_window_weights"], || admit_weights(n))?;
             let weighted = ExecBatch::from_parts(
                 batch.batch,
                 Some(Int64Array::from(vec![sign; n])),
@@ -290,7 +297,7 @@ impl SpineWindowOp {
                 // Admit the concatenation and its weights next to the staged batches.
                 let mut concat_res = pending_template.sibling("dbsp_window_concat");
                 if concat_res
-                    .try_grow(held.saturating_add(n.saturating_mul(size_of::<i64>())))
+                    .try_grow_optional(held.saturating_add(n.saturating_mul(size_of::<i64>())))
                     .is_ok()
                 {
                     let rbs: Vec<_> = staged.iter().map(|s| s.batch().batch.clone()).collect();
@@ -316,6 +323,26 @@ impl SpineWindowOp {
         win_part.emit_with(&eval, &ctx, &mut |out_eb| {
             if out_eb.is_empty() {
                 return Ok(());
+            }
+            let needed = out_eb.num_rows().saturating_mul(size_of::<i64>());
+            let ensure_weights = || -> Result<bool> {
+                let mut workspace = weight_workspace.borrow_mut();
+                let target = needed.max(workspace.required_bytes());
+                workspace.ensure(target)
+            };
+            if !ensure_weights()? {
+                flush_pending(
+                    &mut pending,
+                    &mut pending_rows,
+                    &mut pending_bytes,
+                    consolidator,
+                )?;
+                if !ensure_weights()? {
+                    return Err(Error::MemoryLimitExceeded {
+                        requested: factory.memory.used_bytes().saturating_add(needed),
+                        limit: factory.memory.limit_bytes(),
+                    });
+                }
             }
             let compacted = out_eb.compact_sparse_views()?;
             match StagedBatch::prepare(
@@ -436,17 +463,20 @@ impl SpineWindowOp {
                     ReservationKind::Spine,
                     None,
                 );
+                let _scope =
+                    crate::exec::spill::workspace::admission_scope("dbsp_window", "prefix");
+                let mut previous_res = batch_prefix_res.sibling("dbsp_window_previous_prefix");
                 while let Some((eb, enc_keys)) = touched_iter.next_batch()? {
                     for row in 0..eb.num_rows() {
                         let prefix = self.bloom_extractor.extract_prefix(enc_keys.key_at(row))?;
                         if last_part_prefix.as_deref() == Some(prefix) {
                             continue;
                         }
-                        // The entry and the `last_part_prefix` copy.
+                        // The retained prefix and its Arrow/weight conversion.
                         let entry_bytes = prefix
                             .len()
                             .saturating_mul(2)
-                            .saturating_add(size_of::<Vec<u8>>());
+                            .saturating_add(size_of::<Vec<u8>>() + 96);
                         if !batch_prefixes.is_empty()
                             && batch_prefix_res.reserved().saturating_add(entry_bytes)
                                 > prefix_flush_cap
@@ -469,8 +499,10 @@ impl SpineWindowOp {
                             }
                             Err(err) => return Err(err),
                         }
+                        previous_res.try_grow(prefix.len())?;
                         let owned = prefix.to_vec();
                         last_part_prefix = Some(owned.clone());
+                        previous_res.resize(prefix.len())?;
                         batch_prefixes.push(owned);
                         if batch_prefixes.len() >= factory.target_batch_size
                             || batch_prefix_res.reserved() >= prefix_flush_cap

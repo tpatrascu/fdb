@@ -25,10 +25,13 @@ use crate::exec::batch::{
 };
 use crate::exec::pipeline::scan::coerce_index_eq_value;
 use crate::exec::pipeline::sort::{cloned_value_heap_bytes, owned_column_bytes};
+use crate::exec::pipeline::spool::SequentialSpillRuns;
 use crate::exec::pipeline::{ExecContext, FlushStatus, PipelineSink, VectorizedOp};
 use crate::exec::spill::run_file::{
-    spill_gather_row_bytes, spill_schema_bytes, spill_write_row_headroom,
+    spill_gather_max_row_bytes, spill_gather_row_bytes, spill_schema_bytes,
+    spill_write_row_headroom, spool_max_row_bytes,
 };
+use crate::exec::spill::workspace::{SpillWorkspace, admission_scope};
 use crate::exec::spill::{
     BlockIndexEntry, MemoryPressure, MemoryReservation, PartitionHasher, RadixPartitionWriter,
     RunFileReader, RunFileWriter, RunWriteOptions, choose_partition_count,
@@ -171,6 +174,7 @@ pub struct HashJoinTable {
 }
 
 impl HashJoinTable {
+    #[cfg(test)]
     fn build(
         right_schema: &SchemaRef,
         staged: Vec<RecordBatch>,
@@ -225,7 +229,7 @@ impl HashJoinTable {
             .len()
             .saturating_mul(size_of::<ColumnarValue>() + 2 * size_of::<Option<KeyFamily>>());
         if let Some(memory) = workspace.as_deref_mut() {
-            memory.try_grow(right_columns_bytes)?;
+            memory.try_grow_protected(right_columns_bytes)?;
         }
         let mut right_key_cols = Vec::with_capacity(right_keys.len());
         if n > 0 {
@@ -235,7 +239,7 @@ impl HashJoinTable {
                 }
                 let column = k.eval(&right_batch, ctx.params)?;
                 if let Some(memory) = workspace.as_deref_mut() {
-                    memory.try_grow(owned_column_bytes(&column, &right_batch))?;
+                    memory.try_grow_protected(owned_column_bytes(&column, &right_batch))?;
                 }
                 right_key_cols.push(column);
             }
@@ -246,7 +250,7 @@ impl HashJoinTable {
         let bucket_bytes = bucket_cap.saturating_mul(size_of::<u32>());
         let key_bytes_cap = n.min(1 << 20).saturating_mul(16);
         if let Some(memory) = workspace.as_deref_mut() {
-            memory.try_grow(
+            memory.try_grow_protected(
                 bucket_bytes
                     .saturating_mul(2)
                     .saturating_add(n.saturating_mul(
@@ -276,7 +280,7 @@ impl HashJoinTable {
             if let Some(memory) = workspace.as_deref_mut() {
                 let (bound, clone_bytes) = join_key_row_bound(&right_key_cols, r_idx);
                 grow_join_key_buffer(&mut tmp_key, bound, memory)?;
-                memory.try_grow(clone_bytes)?;
+                memory.try_grow_protected(clone_bytes)?;
                 let encoded = encode_join_row_key(
                     &right_key_cols,
                     null_safe,
@@ -495,13 +499,11 @@ fn grow_join_key_buffer(
     let old_cap = buffer.capacity();
     if needed > old_cap {
         let geometric = needed.max(old_cap.saturating_mul(2));
-        let capacity = match memory.try_grow(geometric) {
-            Ok(_) => geometric,
-            Err(Error::MemoryLimitExceeded { .. }) if geometric > needed => {
-                memory.try_grow(needed)?;
-                needed
-            }
-            Err(error) => return Err(error),
+        let capacity = if geometric > needed && memory.try_grow_optional(geometric).is_ok() {
+            geometric
+        } else {
+            memory.try_grow_protected(needed)?;
+            needed
         };
         buffer.reserve_exact(capacity - buffer.len());
         memory.shrink(old_cap);
@@ -637,6 +639,60 @@ enum HashJoinMode {
     },
 }
 
+/// A grace scatter needs routing scratch, one compacted row, its encoder, and the first
+/// index entry per partition. The ordered fallback writes its row in the same drain.
+pub(super) fn grace_write_bytes(batch: &RecordBatch, keys: usize, partitions: usize) -> usize {
+    let row = spill_gather_max_row_bytes(batch);
+    spill_write_row_headroom(batch.num_columns(), row)
+        .saturating_add(row.saturating_mul(2))
+        .saturating_add(keys.saturating_mul(96))
+        .saturating_add(batch.num_columns().saturating_add(1).saturating_mul(384))
+        .saturating_add(spill_schema_bytes(batch.schema_ref()))
+        .saturating_add(partitions.saturating_mul(size_of::<BlockIndexEntry>()))
+        .saturating_add(1024)
+}
+
+/// Points in a recursive probe repartition where a test can change memory pressure.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProbeRepartitionPoint {
+    /// The probe block is read and its routing and write workspace is not yet funded.
+    BeforeFunding,
+    /// The workspace is funded and the block is routed; output and scatter follow.
+    Funded,
+    /// The routed block was written to the child probe partitions.
+    Scattered,
+}
+
+#[cfg(test)]
+type ProbeRepartitionHook = Box<dyn FnMut(ProbeRepartitionPoint)>;
+
+#[cfg(test)]
+thread_local! {
+    static PROBE_REPARTITION_HOOK: std::cell::RefCell<Option<ProbeRepartitionHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Report a probe repartition point to the test hook. Compiles to nothing outside tests.
+macro_rules! probe_repartition_point {
+    ($point:expr) => {
+        #[cfg(test)]
+        PROBE_REPARTITION_HOOK.with(|slot| {
+            if let Some(hook) = slot.borrow_mut().as_mut() {
+                hook($point);
+            }
+        });
+    };
+}
+
+fn grace_workspace_refusal(bytes: usize, ctx: &ExecContext<'_>) -> Error {
+    let mem = ctx.memory_manager();
+    Error::MemoryLimitExceeded {
+        requested: mem.used_bytes().saturating_add(bytes),
+        limit: mem.limit_bytes(),
+    }
+}
+
 /// Shared state connecting `HashJoinBuildSink` (build pipeline) and `HashJoinProbeOp` (probe pipeline).
 pub struct HashJoinState {
     right_schema: SchemaRef,
@@ -655,6 +711,7 @@ pub struct HashJoinState {
 #[derive(Default)]
 struct StagedBuild {
     batches: Vec<StagedBatch>,
+    workspace: Option<SpillWorkspace>,
     bytes: usize,
     rows: usize,
 }
@@ -778,74 +835,96 @@ impl HashJoinState {
         let mut row_fams = Vec::with_capacity(self.right_keys.len());
 
         for rb in batches {
-            if ctx.is_cancelled() {
-                return Err(Error::Cancelled);
-            }
-            let n = rb.num_rows();
-            if n == 0 {
-                continue;
-            }
-            key_cols.clear();
-            for k in &self.right_keys {
-                key_cols.push(k.eval(rb, ctx.params)?);
-            }
-            let mut part_ids = if sp.mixed_families {
-                Vec::new()
-            } else {
-                vec![u16::MAX; n]
-            };
-            for (r_idx, pid) in part_ids.iter_mut().enumerate().take(n) {
-                row_fams.clear();
-                if !encode_join_row_key(
-                    &key_cols,
-                    &self.null_safe,
-                    r_idx,
-                    &mut tmp_key,
-                    Some(&mut row_fams),
-                )? {
-                    continue;
+            let mut start = 0;
+            let mut route = ctx.reserve_memory("hash_join_build_route");
+            let mut route_rows = 4096.min(rb.num_rows()).max(1);
+            let max_row = spill_gather_max_row_bytes(rb);
+            while start < rb.num_rows() {
+                if ctx.is_cancelled() {
+                    return Err(Error::Cancelled);
                 }
-                for (slot, fam_opt) in row_fams.iter().enumerate() {
-                    if let Some(fam) = *fam_opt {
-                        match sp.right_families[slot] {
-                            None => sp.right_families[slot] = Some(fam),
-                            Some(prev) if prev != fam => sp.mixed_families = true,
-                            _ => {}
+                let n = route_rows.min(rb.num_rows() - start);
+                let bytes = max_row
+                    .saturating_mul(2)
+                    .saturating_add(self.right_keys.len().saturating_mul(96))
+                    .saturating_add(n.saturating_mul(size_of::<u16>()));
+                let additional = bytes.saturating_sub(route.reserved());
+                let admission = if n > 1 {
+                    route.try_grow_optional(additional)
+                } else {
+                    route.try_grow(additional)
+                };
+                if let Err(error) = admission {
+                    if n > 1 && matches!(error, Error::MemoryLimitExceeded { .. }) {
+                        route_rows = n.div_ceil(2);
+                        continue;
+                    }
+                    return Err(error);
+                }
+                let rb = rb.slice(start, n);
+                key_cols.clear();
+                for k in &self.right_keys {
+                    key_cols.push(k.eval(&rb, ctx.params)?);
+                }
+                let mut part_ids = if sp.mixed_families {
+                    Vec::new()
+                } else {
+                    vec![u16::MAX; n]
+                };
+                for (r_idx, pid) in part_ids.iter_mut().enumerate().take(n) {
+                    row_fams.clear();
+                    if !encode_join_row_key(
+                        &key_cols,
+                        &self.null_safe,
+                        r_idx,
+                        &mut tmp_key,
+                        Some(&mut row_fams),
+                    )? {
+                        continue;
+                    }
+                    for (slot, fam_opt) in row_fams.iter().enumerate() {
+                        if let Some(fam) = *fam_opt {
+                            match sp.right_families[slot] {
+                                None => sp.right_families[slot] = Some(fam),
+                                Some(prev) if prev != fam => sp.mixed_families = true,
+                                _ => {}
+                            }
                         }
                     }
+                    if sp.mixed_families {
+                        break;
+                    }
+                    *pid = self.hasher.partition_of(&tmp_key, num_parts) as u16;
                 }
+                let eb = ExecBatch::new(rb);
                 if sp.mixed_families {
-                    break;
+                    // Every eligible probe row now uses comparison in build input order.
+                    sp.partitioner = None;
                 }
-                *pid = self.hasher.partition_of(&tmp_key, num_parts) as u16;
-            }
-            let eb = ExecBatch::new(rb.clone());
-            if sp.mixed_families {
-                // Every eligible probe row now uses comparison in build input order.
-                sp.partitioner = None;
-            }
-            if keep_build_order {
-                if sp.fallback_all_writer.is_none() {
-                    sp.fallback_all_writer = Some(RunFileWriter::create_budgeted_spill(
-                        ctx.spill_manager(),
-                        ctx.query_id(),
-                        Arc::clone(&self.right_schema),
-                        RunWriteOptions::unsorted(false),
-                        ctx.stats,
-                        ctx.reserve_memory("hash_join_build_fallback_run"),
-                    )?);
+                if keep_build_order {
+                    if sp.fallback_all_writer.is_none() {
+                        sp.fallback_all_writer = Some(RunFileWriter::create_budgeted_spill(
+                            ctx.spill_manager(),
+                            ctx.query_id(),
+                            Arc::clone(&self.right_schema),
+                            RunWriteOptions::unsorted(false),
+                            ctx.stats,
+                            ctx.reserve_memory("hash_join_build_fallback_run"),
+                        )?);
+                    }
+                    sp.fallback_all_writer
+                        .as_mut()
+                        .unwrap()
+                        .append_spool_batch(&eb, ctx.stats)?;
+                } else if sp.mixed_families {
+                    return Err(Error::InvalidSchema(
+                        "hash join build key evaluated outside its fixed family".into(),
+                    ));
                 }
-                sp.fallback_all_writer
-                    .as_mut()
-                    .unwrap()
-                    .append_spool_batch(&eb, ctx.stats)?;
-            } else if sp.mixed_families {
-                return Err(Error::InvalidSchema(
-                    "hash join build key evaluated outside its fixed family".into(),
-                ));
-            }
-            if let Some(partitioner) = &mut sp.partitioner {
-                partitioner.write_batch_by_partitions(&eb, &part_ids, ctx.stats)?;
+                if let Some(partitioner) = &mut sp.partitioner {
+                    partitioner.write_batch_by_partitions(&eb, &part_ids, ctx.stats)?;
+                }
+                start += n;
             }
         }
         self.spilled_flag.store(true, AtomicOrdering::Release);
@@ -893,12 +972,59 @@ impl HashJoinBuildSink {
 
     /// Spill staged batches one at a time, dropping each (and its exact reservation) only after
     /// it has been written, so no live build buffer is ever uncharged.
-    fn spill_staged(&self, staged: Vec<StagedBatch>, ctx: &ExecContext<'_>) -> Result<()> {
-        for existing in staged {
-            self.spill_build_batches(std::slice::from_ref(&existing.batch().batch), ctx)?;
-            drop(existing);
+    fn spill_staged(
+        &self,
+        shared: &mut StagedBuild,
+        incoming: Option<&RecordBatch>,
+        ctx: &ExecContext<'_>,
+    ) -> Result<()> {
+        let staged = shared.take();
+        if staged.is_empty() && incoming.is_none() {
+            return Ok(());
         }
-        Ok(())
+        let workspace = shared.workspace.as_mut().expect("build workspace funded");
+        let result = workspace.drain(|| {
+            for existing in staged {
+                self.spill_build_batches(std::slice::from_ref(&existing.batch().batch), ctx)?;
+                drop(existing);
+            }
+            if let Some(incoming) = incoming {
+                self.spill_build_batches(std::slice::from_ref(incoming), ctx)?;
+            }
+            Ok(())
+        });
+        let _ = workspace.restore()?;
+        result
+    }
+
+    fn fund_build(
+        &self,
+        shared: &mut StagedBuild,
+        batch: &RecordBatch,
+        ctx: &ExecContext<'_>,
+    ) -> Result<()> {
+        let required = grace_write_bytes(
+            batch,
+            self.state.right_keys.len(),
+            choose_partition_count(ctx.memory_manager().spill_trigger_bytes()),
+        );
+        let workspace = shared.workspace.get_or_insert_with(|| {
+            SpillWorkspace::new(
+                &ctx.reserve_memory("hash_join_build_workspace"),
+                "hash_join_build_workspace",
+            )
+        });
+        let target = required.max(workspace.required_bytes());
+        if workspace.ensure(target)? {
+            return Ok(());
+        }
+        self.spill_staged(shared, None, ctx)?;
+        let workspace = shared.workspace.as_mut().unwrap();
+        if workspace.ensure(target)? {
+            Ok(())
+        } else {
+            Err(grace_workspace_refusal(workspace.shortfall(target), ctx))
+        }
     }
 }
 
@@ -934,58 +1060,40 @@ impl PipelineSink for HashJoinBuildSink {
         if batch.is_empty() {
             return Ok(true);
         }
+        let _scope = admission_scope("hash_join", "build");
+        let mut shared = lock_staged(&self.state.staged, "HashJoinState::staged")?;
+        self.fund_build(&mut shared, &batch.batch, ctx)?;
         if self.state.spilled_flag.load(AtomicOrdering::Acquire) {
-            // Batches another worker staged just before the spill started go first.
-            let late = lock_staged(&self.state.staged, "HashJoinState::staged")?.take();
-            self.spill_staged(late, ctx)?;
-            self.spill_build_batches(std::slice::from_ref(&batch.batch), ctx)?;
+            self.spill_staged(&mut shared, Some(&batch.batch), ctx)?;
             return Ok(true);
         }
-
-        let current_bytes = lock_staged(&self.state.staged, "HashJoinState::staged")?.bytes;
         let trigger = ctx.memory_manager().spill_trigger_bytes();
         let incoming = record_batch_memory_bytes(&batch.batch);
-        // Global usage also covers batches another worker has taken out to spill.
-        let used = ctx.memory_manager().used_bytes();
-        if current_bytes.max(used).saturating_add(incoming) > trigger {
-            // Release the staged batches before this one is admitted: it stays with its
-            // upstream owner meanwhile, so the spill never starts above the trigger.
-            let staged = lock_staged(&self.state.staged, "HashJoinState::staged")?.take();
-            self.spill_staged(staged, ctx)?;
-            self.spill_build_batches(std::slice::from_ref(&batch.batch), ctx)?;
+        if ctx.memory_manager().used_bytes().saturating_add(incoming) > trigger {
+            self.spill_staged(&mut shared, Some(&batch.batch), ctx)?;
             return Ok(true);
         }
-        let cap = Some(trigger);
-        // Admission (and any copy it needs) runs outside the shared lock.
-        let pending_batch = match StagedBatch::prepare(batch, &local.template, current_bytes, cap)?
-        {
-            PrepareStage::Ready { staged, pressure } => {
-                let mut shared = lock_staged(&self.state.staged, "HashJoinState::staged")?;
-                let next_bytes = shared.bytes.saturating_add(staged.reserved_bytes());
-                let next_rows = shared.rows.saturating_add(staged.num_rows());
-                let est_ht =
-                    estimate_hash_table_bytes(next_bytes, next_rows, self.state.right_keys.len());
-                let fits = pressure == MemoryPressure::Ok
-                    && est_ht.saturating_sub(next_bytes) <= local.template.available_bytes()
-                    && !self.state.spilled_flag.load(AtomicOrdering::Acquire);
-                if fits {
-                    shared.push(staged);
-                    return Ok(true);
+        let pending_batch =
+            match StagedBatch::prepare(batch, &local.template, shared.bytes, Some(trigger))? {
+                PrepareStage::Ready { staged, pressure } => {
+                    let next_bytes = shared.bytes.saturating_add(staged.reserved_bytes());
+                    let next_rows = shared.rows.saturating_add(staged.num_rows());
+                    let est_ht = estimate_hash_table_bytes(
+                        next_bytes,
+                        next_rows,
+                        self.state.right_keys.len(),
+                    );
+                    if pressure == MemoryPressure::Ok
+                        && est_ht.saturating_sub(next_bytes) <= local.template.available_bytes()
+                    {
+                        shared.push(staged);
+                        return Ok(true);
+                    }
+                    staged.into_charged_batch()
                 }
-                drop(shared);
-                // Keep the admitted charge on the pending batch while it waits to spill.
-                staged.into_charged_batch()
-            }
-            PrepareStage::NeedCapacity {
-                batch: returned, ..
-            } => returned,
-        };
-        // Take every worker's staged batches so the spill can release all of them. The pending
-        // batch keeps its charge until it is written (`F-005`).
-        let staged = lock_staged(&self.state.staged, "HashJoinState::staged")?.take();
-        self.spill_staged(staged, ctx)?;
-        self.spill_build_batches(std::slice::from_ref(&pending_batch.batch), ctx)?;
-        drop(pending_batch);
+                PrepareStage::NeedCapacity { batch, .. } => batch,
+            };
+        self.spill_staged(&mut shared, Some(&pending_batch.batch), ctx)?;
         Ok(true)
     }
 
@@ -1010,96 +1118,137 @@ impl PipelineSink for HashJoinBuildSink {
             return Err(Error::SqlExec("HashJoinState already finalized".into()));
         }
 
-        let staged = lock_staged(&self.state.staged, "HashJoinState::staged")?.take();
+        let _scope = admission_scope("hash_join", "build_finalize");
+        let mut shared = lock_staged(&self.state.staged, "HashJoinState::staged")?;
+        let staged = &shared.batches;
 
         let total_rows: usize = staged.iter().map(StagedBatch::num_rows).sum();
         let raw_bytes: usize = staged.iter().map(StagedBatch::reserved_bytes).sum();
         let est_ht = estimate_hash_table_bytes(raw_bytes, total_rows, self.state.right_keys.len());
         let already_spilled = self.state.spilled_flag.load(AtomicOrdering::Acquire);
-        let mut ht_res = ctx.reserve_memory("hash_join_table");
-        // Multiple input batches coexist with their concatenation until the build drops them:
-        // admit that transient copy alongside the table overhead.
+        // A concatenation and its input can coexist. Keep the originals and the build
+        // drain funded until the accounted table construction succeeds.
         let concat_bytes = if staged.len() > 1 { raw_bytes } else { 0 };
-        let admitted = !already_spilled
+        let additional = est_ht
+            .saturating_sub(raw_bytes)
+            .saturating_add(concat_bytes);
+        let protected = shared
+            .workspace
+            .as_ref()
+            .map_or(0, SpillWorkspace::protected_bytes);
+        let manager = ctx.memory_manager();
+        if !already_spilled
             && total_rows < EMPTY_SLOT as usize
             && (total_rows == 0
-                || matches!(
-                    ht_res.try_grow(
-                        est_ht
-                            .saturating_sub(raw_bytes)
-                            .saturating_add(concat_bytes)
-                    ),
-                    Ok(MemoryPressure::Ok)
-                ));
-        if admitted {
-            let mut batches = Vec::with_capacity(staged.len());
-            for s in staged {
-                let (eb, _) = s.absorb_into(&mut ht_res);
-                batches.push(eb.batch);
+                || manager
+                    .used_bytes()
+                    .saturating_sub(protected)
+                    .saturating_add(additional)
+                    <= manager.spill_trigger_bytes())
+        {
+            let mut table_res = ctx.reserve_memory("hash_join_table");
+            let mut grant = SpillWorkspace::new(&table_res, "hash_join_table_workspace");
+            if grant.ensure(additional)? {
+                let mut concat_res = table_res.sibling("hash_join_build_concat");
+                let table = grant.drain_for(&["hash_join_table", "hash_join_build_concat"], || {
+                    concat_res.try_grow_protected(concat_bytes)?;
+                    let mut batch_list = table_res.sibling("hash_join_table");
+                    batch_list.try_grow_protected(
+                        staged.len().saturating_mul(size_of::<RecordBatch>()),
+                    )?;
+                    let batches = staged.iter().map(|s| s.batch().batch.clone()).collect();
+                    let table = HashJoinTable::build_with_workspace(
+                        &self.state.right_schema,
+                        batches,
+                        &self.state.right_keys,
+                        &self.state.null_safe,
+                        ctx,
+                        Some(&mut table_res),
+                    )?;
+                    if concat_bytes > 0 {
+                        concat_res.resize(record_batch_memory_bytes(&table.right_batch))?;
+                    }
+                    Ok::<_, Error>(table)
+                });
+                match table {
+                    Ok(mut table) => {
+                        let staged = shared.take();
+                        shared.workspace = None;
+                        if concat_bytes == 0 {
+                            for batch in staged {
+                                batch.absorb_into(&mut table_res);
+                            }
+                        } else {
+                            drop(staged);
+                            table_res.absorb(&mut concat_res);
+                        }
+                        if ctx.is_cancelled() {
+                            return Err(Error::Cancelled);
+                        }
+                        table.attach_right_reservation(&mut table_res);
+                        self.state
+                            .mode
+                            .set(HashJoinMode::InMemory {
+                                table: Box::new(table),
+                                _reservation: table_res,
+                            })
+                            .map_err(|_| {
+                                Error::SqlExec("HashJoinState already finalized".into())
+                            })?;
+                        return Ok(());
+                    }
+                    Err(Error::MemoryLimitExceeded { .. }) => {}
+                    Err(error) => return Err(error),
+                }
             }
-            let mut tbl = HashJoinTable::build(
-                &self.state.right_schema,
-                batches,
-                &self.state.right_keys,
-                &self.state.null_safe,
-                ctx,
-            )?;
-            // The staged originals are gone: retire the concatenation headroom.
-            ht_res.shrink(concat_bytes);
-            if ctx.is_cancelled() {
-                return Err(Error::Cancelled);
-            }
-            tbl.attach_right_reservation(&mut ht_res);
-            self.state
-                .mode
-                .set(HashJoinMode::InMemory {
-                    table: Box::new(tbl),
-                    _reservation: ht_res,
-                })
-                .map_err(|_| Error::SqlExec("HashJoinState already finalized".into()))?;
-            return Ok(());
         }
 
         // Grace Hash Join spilled build path: keep each batch charged until written & dropped.
-        drop(ht_res);
-        self.spill_staged(staged, ctx)?;
+        self.spill_staged(&mut shared, None, ctx)?;
+        let workspace = shared.workspace.take();
         let sp = lock_staged(&self.state.build_spill, "HashJoinState::build_spill")?.take();
-        let mode = match sp {
-            Some(s) => {
-                let fallback_all_rows = match s.fallback_all_writer {
-                    Some(w) => Some(w.finish(Some(ctx.stats))?),
-                    None => None,
-                };
-                let partitions = s
-                    .partitioner
-                    .map(|writer| writer.finish(ctx.stats))
-                    .transpose()?
-                    .unwrap_or_default();
-                HashJoinMode::Spilled {
+        let finish = || -> Result<HashJoinMode> {
+            Ok(match sp {
+                Some(s) => {
+                    let fallback_all_rows = match s.fallback_all_writer {
+                        Some(w) => Some(w.finish(Some(ctx.stats))?),
+                        None => None,
+                    };
+                    let partitions = s
+                        .partitioner
+                        .map(|writer| writer.finish(ctx.stats))
+                        .transpose()?
+                        .unwrap_or_default();
+                    HashJoinMode::Spilled {
+                        hasher: self.state.hasher,
+                        readers: GraceBuildReaderStorage::new(
+                            GraceBuildReaders {
+                                partitions,
+                                fallback_all_rows,
+                            },
+                            self.planned_probes,
+                        ),
+                        right_families: s.right_families,
+                        mixed_families: s.mixed_families,
+                    }
+                }
+                None => HashJoinMode::Spilled {
                     hasher: self.state.hasher,
                     readers: GraceBuildReaderStorage::new(
                         GraceBuildReaders {
-                            partitions,
-                            fallback_all_rows,
+                            partitions: vec![None, None],
+                            fallback_all_rows: None,
                         },
                         self.planned_probes,
                     ),
-                    right_families: s.right_families,
-                    mixed_families: s.mixed_families,
-                }
-            }
-            None => HashJoinMode::Spilled {
-                hasher: self.state.hasher,
-                readers: GraceBuildReaderStorage::new(
-                    GraceBuildReaders {
-                        partitions: vec![None, None],
-                        fallback_all_rows: None,
-                    },
-                    self.planned_probes,
-                ),
-                right_families: vec![None; self.state.right_keys.len()],
-                mixed_families: false,
-            },
+                    right_families: vec![None; self.state.right_keys.len()],
+                    mixed_families: false,
+                },
+            })
+        };
+        let mode = match workspace {
+            Some(workspace) => workspace.drain(finish)?,
+            None => finish()?,
         };
         if ctx.is_cancelled() {
             return Err(Error::Cancelled);
@@ -1445,12 +1594,15 @@ struct GraceRepartition {
 
 struct GraceRepartitionBlock {
     batch: ExecBatch,
+    workspace: SpillWorkspace,
+    _routing: MemoryReservation,
     partitions: Vec<u16>,
     unmatched: Vec<u32>,
     next_unmatched: usize,
 }
 
 struct GraceFallback {
+    workspace: Option<SpillWorkspace>,
     build_reader: Arc<RunFileReader>,
     probe_reader: Arc<RunFileReader>,
     input: GraceProbeInput,
@@ -1588,6 +1740,8 @@ fn bit_set(bits: &mut [u8], idx: usize) {
 }
 
 struct GraceProbeState {
+    write_workspace: Option<SpillWorkspace>,
+    fallback_workspace: Option<SpillWorkspace>,
     build_readers: Option<GraceBuildReaders>,
     probe_partitioner: Option<RadixPartitionWriter>,
     fallback_probe_writer: Option<RunFileWriter>,
@@ -1599,6 +1753,8 @@ struct GraceProbeState {
 impl GraceProbeState {
     fn new(build_readers: GraceBuildReaders) -> Self {
         Self {
+            write_workspace: None,
+            fallback_workspace: None,
             build_readers: Some(build_readers),
             probe_partitioner: None,
             fallback_probe_writer: None,
@@ -1609,6 +1765,8 @@ impl GraceProbeState {
     }
 
     fn clear_all(&mut self) {
+        self.write_workspace = None;
+        self.fallback_workspace = None;
         self.build_readers = None;
         self.probe_partitioner = None;
         self.fallback_probe_writer = None;
@@ -2241,18 +2399,33 @@ impl HashJoinProbeOp {
                 }
                 Err(error) => return Err(error),
             };
-            let n = eb.num_rows();
-            key_cols.clear();
-            for k in &self.state.right_keys {
-                key_cols.push(k.eval(&eb.batch, ctx.params)?);
+            let _scope = admission_scope("hash_join", "repartition_build");
+            let template = ctx.reserve_memory("grace_repartition_build_workspace");
+            let mut workspace = SpillWorkspace::new(&template, template.label());
+            let route = eb.num_rows().saturating_mul(size_of::<u16>());
+            let required = grace_write_bytes(&eb.batch, self.state.right_keys.len(), p_count)
+                .saturating_add(route);
+            if !workspace.ensure(required)? {
+                return Ok(None);
             }
-            let mut pids = vec![u16::MAX; n];
-            for (r, pid) in pids.iter_mut().enumerate().take(n) {
-                if encode_join_row_key(&key_cols, &self.state.null_safe, r, &mut tmp_key, None)? {
-                    *pid = sub_hasher.partition_of(&tmp_key, p_count) as u16;
+            workspace.drain(|| {
+                let mut routing = ctx.reserve_memory("grace_repartition_build_route");
+                routing.try_grow(route)?;
+                let n = eb.num_rows();
+                key_cols.clear();
+                for k in &self.state.right_keys {
+                    key_cols.push(k.eval(&eb.batch, ctx.params)?);
                 }
-            }
-            build_pw.write_batch_by_partitions(&eb, &pids, ctx.stats)?;
+                let mut pids = vec![u16::MAX; n];
+                for (r, pid) in pids.iter_mut().enumerate().take(n) {
+                    if encode_join_row_key(&key_cols, &self.state.null_safe, r, &mut tmp_key, None)?
+                    {
+                        *pid = sub_hasher.partition_of(&tmp_key, p_count) as u16;
+                    }
+                }
+                build_pw.write_batch_by_partitions(&eb, &pids, ctx.stats)?;
+                Ok::<_, Error>(())
+            })?;
         }
         let child_builds = build_pw.finish(ctx.stats)?;
         let max_child_rows = child_builds
@@ -2294,31 +2467,52 @@ impl HashJoinProbeOp {
         ctx: &ExecContext<'_>,
     ) -> Result<GraceRepartitionBlock> {
         checked_row_count_u32(batch.num_rows(), "Grace repartition probe")?;
-        let key_cols = self
-            .left_keys
-            .iter()
-            .map(|key| key.eval(&batch.batch, ctx.params))
-            .collect::<Result<Vec<_>>>()?;
-        let mut partitions = vec![u16::MAX; batch.num_rows()];
-        let mut unmatched = Vec::new();
-        let mut tmp_key = Vec::with_capacity(self.left_keys.len().saturating_mul(10));
-        for (row, pid) in partitions.iter_mut().enumerate() {
-            if encode_join_row_key(&key_cols, &self.state.null_safe, row, &mut tmp_key, None)? {
-                let p = task.hasher.partition_of(&tmp_key, task.child_builds.len());
-                if task.child_builds[p].is_some() {
-                    *pid = p as u16;
-                    continue;
+        probe_repartition_point!(ProbeRepartitionPoint::BeforeFunding);
+        let _scope = admission_scope("hash_join", "repartition_probe_route");
+        let template = ctx.reserve_memory("grace_repartition_probe_workspace");
+        let mut workspace = SpillWorkspace::new(&template, template.label());
+        let route = batch
+            .num_rows()
+            .saturating_mul(size_of::<u16>() + 2 * size_of::<u32>());
+        let required =
+            grace_write_bytes(&batch.batch, self.left_keys.len(), task.child_builds.len())
+                .saturating_add(route);
+        if !workspace.ensure(required)? {
+            return Err(grace_workspace_refusal(workspace.shortfall(required), ctx));
+        }
+        let (partitions, unmatched, routing) = workspace.drain(|| {
+            let mut routing = ctx.reserve_memory("grace_repartition_probe_route");
+            routing.try_grow(route)?;
+            let key_cols = self
+                .left_keys
+                .iter()
+                .map(|key| key.eval(&batch.batch, ctx.params))
+                .collect::<Result<Vec<_>>>()?;
+            let mut partitions = vec![u16::MAX; batch.num_rows()];
+            let mut unmatched = Vec::new();
+            let mut tmp_key = Vec::with_capacity(self.left_keys.len().saturating_mul(10));
+            for (row, pid) in partitions.iter_mut().enumerate() {
+                if encode_join_row_key(&key_cols, &self.state.null_safe, row, &mut tmp_key, None)? {
+                    let p = task.hasher.partition_of(&tmp_key, task.child_builds.len());
+                    if task.child_builds[p].is_some() {
+                        *pid = p as u16;
+                        continue;
+                    }
+                }
+                if !matches!(
+                    self.kind,
+                    JoinKind::Inner | JoinKind::Cross | JoinKind::Semi
+                ) {
+                    unmatched.push(row as u32);
                 }
             }
-            if !matches!(
-                self.kind,
-                JoinKind::Inner | JoinKind::Cross | JoinKind::Semi
-            ) {
-                unmatched.push(row as u32);
-            }
-        }
+            Ok::<_, Error>((partitions, unmatched, routing))
+        })?;
+        probe_repartition_point!(ProbeRepartitionPoint::Funded);
         Ok(GraceRepartitionBlock {
             batch,
+            workspace,
+            _routing: routing,
             partitions,
             unmatched,
             next_unmatched: 0,
@@ -2374,16 +2568,44 @@ impl HashJoinProbeOp {
         block.next_unmatched = end;
         if end == block.unmatched.len() {
             let block = task.block.take().expect("repartition probe block loaded");
-            task.probe_writer.write_batch_by_partitions(
-                &block.batch,
-                &block.partitions,
-                ctx.stats,
-            )?;
+            let _scope = admission_scope("hash_join", "repartition_probe_scatter");
+            block.workspace.drain(|| {
+                task.probe_writer.write_batch_by_partitions(
+                    &block.batch,
+                    &block.partitions,
+                    ctx.stats,
+                )
+            })?;
+            probe_repartition_point!(ProbeRepartitionPoint::Scattered);
         }
         Ok(FlushStatus::More)
     }
 
     fn step_grace_fallback(
+        &self,
+        task: &mut GraceFallback,
+        ctx: &ExecContext<'_>,
+        emit: &mut dyn FnMut(ExecBatch) -> Result<bool>,
+    ) -> Result<FlushStatus> {
+        let _scope = admission_scope("hash_join", "fallback");
+        let workspace = task
+            .workspace
+            .take()
+            .expect("fallback read workspace funded at seal");
+        let result = workspace.drain_for(
+            &[
+                "hash_join_fallback_probe_block",
+                "hash_join_fallback_build_block",
+                "hash_join_fallback_tile",
+                "hash_join_fallback_candidates",
+            ],
+            || self.step_grace_fallback_funded(task, ctx, emit),
+        );
+        task.workspace = Some(workspace);
+        result
+    }
+
+    fn step_grace_fallback_funded(
         &self,
         task: &mut GraceFallback,
         ctx: &ExecContext<'_>,
@@ -2766,102 +2988,161 @@ impl VectorizedOp for HashJoinProbeOp {
                 })?;
                 let num_partitions = build_readers.partitions.len();
 
-                let mut probe_cols = Vec::with_capacity(self.left_keys.len());
-                for k in &self.left_keys {
-                    probe_cols.push(k.eval(&batch.batch, ctx.params)?);
-                }
-                let mut tmp_key = Vec::with_capacity(self.left_keys.len().saturating_mul(10));
-                let mut probe_fams = Vec::with_capacity(self.left_keys.len());
-                let mut part_ids = vec![u16::MAX; n_left];
-                let mut unmatched_indices: Vec<u32> = Vec::new();
-                let mut fallback_indices: Vec<u32> = Vec::new();
-
-                for (l_idx, pid) in part_ids.iter_mut().enumerate().take(n_left) {
-                    probe_fams.clear();
-                    if !encode_join_row_key(
-                        &probe_cols,
-                        &self.state.null_safe,
-                        l_idx,
-                        &mut tmp_key,
-                        Some(&mut probe_fams),
-                    )? {
-                        unmatched_indices.push(l_idx as u32);
-                        continue;
+                let _scope = admission_scope("hash_join", "probe_route");
+                let template = ctx.reserve_memory("hash_join_probe_workspace");
+                let mut workspace = grace
+                    .write_workspace
+                    .take()
+                    .unwrap_or_else(|| SpillWorkspace::new(&template, template.label()));
+                let route = n_left.saturating_mul(size_of::<u16>() + 4 * size_of::<u32>());
+                let required =
+                    grace_write_bytes(&batch.batch, self.left_keys.len(), num_partitions)
+                        .saturating_add(route)
+                        .max(workspace.required_bytes());
+                if !workspace.ensure(required)? {
+                    if let Some(writer) = grace.probe_partitioner.as_mut() {
+                        writer.flush_all_staged(ctx.stats)?;
                     }
-                    if *mixed_families || !families_compatible(&probe_fams, right_families) {
-                        fallback_indices.push(l_idx as u32);
-                        continue;
-                    }
-                    let p = hasher.partition_of(&tmp_key, num_partitions);
-                    if build_readers.partitions[p].is_none() {
-                        unmatched_indices.push(l_idx as u32);
-                    } else {
-                        *pid = p as u16;
+                    if !workspace.ensure(required)? {
+                        return Err(grace_workspace_refusal(workspace.shortfall(required), ctx));
                     }
                 }
-
-                if !unmatched_indices.is_empty()
-                    && !emit_unmatched_left_rows(
-                        &batch,
-                        &unmatched_indices,
-                        self.kind,
-                        self.state.right_schema.fields().len(),
-                        &self.output_schema,
-                        ctx.target_batch_size().max(1),
-                        ctx,
-                        emit,
-                    )?
-                {
-                    grace.clear_all();
-                    return Ok(false);
-                }
-
-                if !fallback_indices.is_empty() {
-                    if build_readers.fallback_all_rows.is_none() {
-                        return Err(Error::InvalidSchema(
-                            "hash join probe key evaluated outside its fixed family".into(),
-                        ));
+                let result = workspace.drain(|| {
+                    let mut routing = ctx.reserve_memory("hash_join_probe_route");
+                    routing.try_grow(route)?;
+                    let mut probe_cols = Vec::with_capacity(self.left_keys.len());
+                    for k in &self.left_keys {
+                        probe_cols.push(k.eval(&batch.batch, ctx.params)?);
                     }
-                    if grace.fallback_probe_writer.is_none() {
-                        grace.fallback_probe_writer = Some(RunFileWriter::create_budgeted_spill(
-                            ctx.spill_manager(),
-                            ctx.query_id(),
-                            batch.schema(),
-                            RunWriteOptions::unsorted(false),
-                            ctx.stats,
-                            ctx.reserve_memory("hash_join_probe_fallback_run"),
-                        )?);
-                    }
-                    let writer = grace.fallback_probe_writer.as_mut().unwrap();
-                    if fallback_indices.len() == n_left {
-                        writer.append_spool_batch(&batch, ctx.stats)?;
-                    } else {
-                        for indices in fallback_indices.chunks(ctx.target_batch_size().max(1)) {
-                            if ctx.is_cancelled() {
-                                return Err(Error::Cancelled);
-                            }
-                            let indices = UInt32Array::from_iter_values(indices.iter().copied());
-                            writer.append_spool_batch(&batch.take(&indices)?, ctx.stats)?;
+                    let mut tmp_key = Vec::with_capacity(self.left_keys.len().saturating_mul(10));
+                    let mut probe_fams = Vec::with_capacity(self.left_keys.len());
+                    let mut part_ids = vec![u16::MAX; n_left];
+                    let mut unmatched_indices: Vec<u32> = Vec::new();
+                    let mut fallback_indices: Vec<u32> = Vec::new();
+
+                    for (l_idx, pid) in part_ids.iter_mut().enumerate().take(n_left) {
+                        probe_fams.clear();
+                        if !encode_join_row_key(
+                            &probe_cols,
+                            &self.state.null_safe,
+                            l_idx,
+                            &mut tmp_key,
+                            Some(&mut probe_fams),
+                        )? {
+                            unmatched_indices.push(l_idx as u32);
+                            continue;
+                        }
+                        if *mixed_families || !families_compatible(&probe_fams, right_families) {
+                            fallback_indices.push(l_idx as u32);
+                            continue;
+                        }
+                        let p = hasher.partition_of(&tmp_key, num_partitions);
+                        if build_readers.partitions[p].is_none() {
+                            unmatched_indices.push(l_idx as u32);
+                        } else {
+                            *pid = p as u16;
                         }
                     }
-                }
 
-                if part_ids.iter().any(|&pid| pid != u16::MAX) {
-                    let budget = ctx.memory_manager().spill_trigger_bytes();
-                    let pw = grace.probe_partitioner.get_or_insert_with(|| {
-                        RadixPartitionWriter::new(
-                            batch.schema(),
-                            false,
-                            num_partitions,
-                            ctx.query_id(),
-                            Arc::clone(ctx.spill_manager()),
-                            ctx.reserve_memory("hash_join_probe_part"),
-                            budget / 2,
-                        )
-                    });
-                    pw.write_batch_by_partitions(&batch, &part_ids, ctx.stats)?;
+                    if !fallback_indices.is_empty() {
+                        let build = build_readers.fallback_all_rows.as_ref().ok_or_else(|| {
+                            Error::InvalidSchema(
+                                "hash join probe key evaluated outside its fixed family".into(),
+                            )
+                        })?;
+                        // Reserve the fallback read working set before writing any probe row.
+                        // A block is bounded by the spool target, except for one wider row.
+                        let _phase = crate::exec::spill::workspace::phase_scope("fund_fallback");
+                        let block =
+                            (ctx.memory_manager().limit_bytes() / 32).clamp(1024, 64 * 1024);
+                        let row = spool_max_row_bytes(&batch);
+                        let probe_read = block
+                            .min(row.saturating_mul(fallback_indices.len()))
+                            .max(row)
+                            .saturating_mul(3)
+                            .saturating_add(batch.num_columns().saturating_mul(384));
+                        let required = build
+                            .max_retained_block_read_bytes()
+                            .saturating_add(probe_read)
+                            .saturating_add(4096);
+                        let work = grace.fallback_workspace.get_or_insert_with(|| {
+                            let template = ctx.reserve_memory("hash_join_fallback_workspace");
+                            SpillWorkspace::new(&template, template.label())
+                        });
+                        if !work.ensure(required.max(work.required_bytes()))? {
+                            return Err(grace_workspace_refusal(work.shortfall(required), ctx));
+                        }
+                    }
+
+                    if !unmatched_indices.is_empty()
+                        && !emit_unmatched_left_rows(
+                            &batch,
+                            &unmatched_indices,
+                            self.kind,
+                            self.state.right_schema.fields().len(),
+                            &self.output_schema,
+                            ctx.target_batch_size().max(1),
+                            ctx,
+                            emit,
+                        )?
+                    {
+                        return Ok(false);
+                    }
+
+                    if !fallback_indices.is_empty() {
+                        if grace.fallback_probe_writer.is_none() {
+                            grace.fallback_probe_writer =
+                                Some(RunFileWriter::create_budgeted_spill(
+                                    ctx.spill_manager(),
+                                    ctx.query_id(),
+                                    batch.schema(),
+                                    RunWriteOptions::unsorted(false),
+                                    ctx.stats,
+                                    ctx.reserve_memory("hash_join_probe_fallback_run"),
+                                )?);
+                        }
+                        let writer = grace.fallback_probe_writer.as_mut().unwrap();
+                        if fallback_indices.len() == n_left {
+                            writer.append_spool_batch(&batch, ctx.stats)?;
+                        } else {
+                            let mut write = ctx.reserve_memory("hash_join_probe_fallback_row");
+                            for row in fallback_indices {
+                                if ctx.is_cancelled() {
+                                    return Err(Error::Cancelled);
+                                }
+                                writer.append_borrowed_row(
+                                    &batch,
+                                    row as usize,
+                                    ctx.stats,
+                                    &mut write,
+                                )?;
+                            }
+                        }
+                    }
+
+                    if part_ids.iter().any(|&pid| pid != u16::MAX) {
+                        let budget = ctx.memory_manager().spill_trigger_bytes();
+                        let pw = grace.probe_partitioner.get_or_insert_with(|| {
+                            RadixPartitionWriter::new(
+                                batch.schema(),
+                                false,
+                                num_partitions,
+                                ctx.query_id(),
+                                Arc::clone(ctx.spill_manager()),
+                                ctx.reserve_memory("hash_join_probe_part"),
+                                budget / 2,
+                            )
+                        });
+                        pw.write_batch_by_partitions(&batch, &part_ids, ctx.stats)?;
+                    }
+                    Ok(true)
+                });
+                let _ = workspace.restore()?;
+                grace.write_workspace = Some(workspace);
+                if matches!(result, Ok(false)) {
+                    grace.clear_all();
                 }
-                Ok(true)
+                result
             }
         }
     }
@@ -3110,25 +3391,48 @@ impl HashJoinProbeOp {
 
         // 1. One-time finalization of probe partitioner & fallback writer at EOF.
         if let Some(build_readers) = grace.build_readers.take() {
-            let probe_parts = grace
-                .probe_partitioner
-                .take()
-                .map(|writer| writer.finish(ctx.stats))
-                .transpose()?;
-            if let Some(fw) = grace.fallback_probe_writer.take() {
-                let probe_reader = fw.finish(Some(ctx.stats))?;
-                if probe_reader.row_count() > 0 {
-                    let build_reader = build_readers
-                        .fallback_all_rows
-                        .expect("fallback routes require an ordered build run");
-                    grace.fallback_task =
-                        Some(ActiveGraceTask::CrossFamilyFallback(GraceFallback {
-                            build_reader,
-                            probe_reader,
-                            input: GraceProbeInput::default(),
-                            tile: None,
-                        }));
+            let mut finish = || -> Result<_> {
+                let probe_parts = grace
+                    .probe_partitioner
+                    .take()
+                    .map(|writer| writer.finish(ctx.stats))
+                    .transpose()?;
+                let probe_reader = grace
+                    .fallback_probe_writer
+                    .take()
+                    .map(|writer| writer.finish(Some(ctx.stats)))
+                    .transpose()?;
+                Ok((probe_parts, probe_reader))
+            };
+            let (probe_parts, probe_reader) = match grace.write_workspace.take() {
+                Some(workspace) => workspace.drain(finish)?,
+                None => finish()?,
+            };
+            if let Some(probe_reader) = probe_reader
+                && probe_reader.row_count() > 0
+            {
+                let build_reader = build_readers
+                    .fallback_all_rows
+                    .expect("fallback routes require an ordered build run");
+                let template = ctx.reserve_memory("hash_join_fallback_workspace");
+                let mut workspace = grace
+                    .fallback_workspace
+                    .take()
+                    .unwrap_or_else(|| SpillWorkspace::new(&template, template.label()));
+                let required = build_reader
+                    .max_retained_block_read_bytes()
+                    .saturating_add(probe_reader.max_retained_block_read_bytes())
+                    .saturating_add(4096);
+                if workspace.required_bytes() < required && !workspace.ensure(required)? {
+                    return Err(grace_workspace_refusal(workspace.shortfall(required), ctx));
                 }
+                grace.fallback_task = Some(ActiveGraceTask::CrossFamilyFallback(GraceFallback {
+                    workspace: Some(workspace),
+                    build_reader,
+                    probe_reader,
+                    input: GraceProbeInput::default(),
+                    tile: None,
+                }));
             }
             if let Some(probe_parts) = probe_parts {
                 for (b_opt, p_opt) in build_readers.partitions.into_iter().zip(probe_parts).rev() {
@@ -3424,7 +3728,7 @@ pub struct NestedLoopJoinState {
     /// Batches combined from workers, each holding its exact admitted reservation.
     staged: Mutex<Vec<StagedBatch>>,
     spilled_flag: AtomicBool,
-    spill_writer: Mutex<Option<RunFileWriter>>,
+    spill_runs: Mutex<SequentialSpillRuns>,
     mode: OnceLock<NestedLoopJoinMode>,
 }
 
@@ -3434,7 +3738,7 @@ impl NestedLoopJoinState {
             right_schema,
             staged: Mutex::new(Vec::new()),
             spilled_flag: AtomicBool::new(false),
-            spill_writer: Mutex::new(None),
+            spill_runs: Mutex::new(SequentialSpillRuns::default()),
             mode: OnceLock::new(),
         }
     }
@@ -3452,21 +3756,10 @@ impl NestedLoopJoinState {
         if batches.is_empty() {
             return Ok(());
         }
-        let mut guard = lock_staged(&self.spill_writer, "NestedLoopJoinState::spill_writer")?;
-        if guard.is_none() {
-            *guard = Some(RunFileWriter::create_budgeted_spill(
-                ctx.spill_manager(),
-                ctx.query_id(),
-                Arc::clone(&self.right_schema),
-                RunWriteOptions::unsorted(false),
-                ctx.stats,
-                ctx.reserve_memory("nlj_build_index"),
-            )?);
-        }
-        let w = guard.as_mut().unwrap();
+        let mut runs = lock_staged(&self.spill_runs, "NestedLoopJoinState::spill_runs")?;
         for rb in batches {
             if rb.num_rows() > 0 {
-                w.append_bounded(&ExecBatch::new(rb.clone()), None, ctx.stats)?;
+                runs.append(&ExecBatch::new(rb.clone()), "nlj_build_index", ctx)?;
             }
         }
         self.spilled_flag.store(true, AtomicOrdering::Release);
@@ -3483,10 +3776,15 @@ impl NestedLoopJoinState {
     }
 
     fn finish_spilled(&self, ctx: &ExecContext<'_>) -> Result<()> {
-        let w = lock_staged(&self.spill_writer, "NestedLoopJoinState::spill_writer")?
-            .take()
-            .ok_or_else(|| Error::SqlExec("nested loop join spill writer missing".into()))?;
-        let reader = w.finish(Some(ctx.stats))?;
+        let runs = std::mem::take(&mut *lock_staged(
+            &self.spill_runs,
+            "NestedLoopJoinState::spill_runs",
+        )?);
+        let mut readers = runs.finish(ctx)?;
+        debug_assert_eq!(readers.len(), 1);
+        let reader = readers
+            .pop()
+            .ok_or_else(|| Error::SqlExec("nested loop join spill run missing".into()))?;
         self.mode
             .set(NestedLoopJoinMode::Spilled(reader))
             .map_err(|_| Error::SqlExec("NestedLoopJoinState already finalized".into()))
@@ -3538,6 +3836,21 @@ impl PipelineSink for NestedLoopJoinBuildSink {
         if batch.is_empty() {
             return Ok(true);
         }
+        let _scope = admission_scope("nested_loop_join", "build");
+        let fund = || -> Result<bool> {
+            lock_staged(&self.state.spill_runs, "NestedLoopJoinState::spill_runs")?
+                .ensure_for(&batch, ctx)
+        };
+        if !fund()? {
+            self.relieve_pressure(local, ctx)?;
+            if !fund()? {
+                return Err(lock_staged(
+                    &self.state.spill_runs,
+                    "NestedLoopJoinState::spill_runs",
+                )?
+                .refusal(&batch, ctx));
+            }
+        }
         if self.state.spilled_flag.load(AtomicOrdering::Acquire) {
             self.state
                 .spill_staged(std::mem::take(&mut local.staged), ctx)?;
@@ -3586,6 +3899,21 @@ impl PipelineSink for NestedLoopJoinBuildSink {
             .spill_batches(std::slice::from_ref(&pending_batch.batch), ctx)?;
         drop(pending_batch);
         Ok(true)
+    }
+
+    fn relievable_bytes(&self, local: &Self::LocalState) -> usize {
+        local.staged_bytes
+    }
+
+    fn relieve_pressure(
+        &self,
+        local: &mut Self::LocalState,
+        ctx: &ExecContext<'_>,
+    ) -> Result<usize> {
+        let released = std::mem::take(&mut local.staged_bytes);
+        self.state
+            .spill_staged(std::mem::take(&mut local.staged), ctx)?;
+        Ok(released)
     }
 
     fn combine(&self, local: Self::LocalState, ctx: &ExecContext<'_>) -> Result<()> {
@@ -3661,6 +3989,8 @@ impl PipelineSink for NestedLoopJoinBuildSink {
         if ctx.is_cancelled() {
             return Err(Error::Cancelled);
         }
+        *lock_staged(&self.state.spill_runs, "NestedLoopJoinState::spill_runs")? =
+            SequentialSpillRuns::default();
         checked_row_count_u32(batch.num_rows(), "nested loop join build")?;
         self.state
             .mode
@@ -5841,6 +6171,144 @@ mod tests {
     }
 
     #[test]
+    fn funded_hash_build_releases_shared_staging_under_a_competitor() {
+        let schema = arrow_schema_from_types(&[
+            ("k", DataType::Int64, false),
+            ("payload", DataType::VarChar, false),
+        ]);
+        let expected: Vec<_> = (0..32)
+            .map(|key| {
+                vec![
+                    Value::Int64(key),
+                    Value::VarChar(format!("{key}{}", "x".repeat(256))),
+                ]
+            })
+            .collect();
+        let batch = ExecBatch::new(rows_to_record_batch(&schema, &expected).unwrap());
+        for (limit, ratio) in [(128 * 1024, 0.75), (256 * 1024, 1.0)] {
+            for funded in [true, false] {
+                let config = ExecutionConfig {
+                    memory_limit_bytes: limit,
+                    spill_trigger_ratio: ratio,
+                    ..ExecutionConfig::default()
+                };
+                let stats = AtomicExecutionStats::default();
+                let cancelled = AtomicBool::new(false);
+                let ctx = ExecContext::for_test(&[], &config, &stats, &cancelled);
+                let state = Arc::new(HashJoinState::new(
+                    Arc::clone(&schema),
+                    vec![grace_test_key(DataType::Int64)],
+                    vec![false],
+                ));
+                let sink = HashJoinBuildSink::new_for_plan(Arc::clone(&state), 1, false);
+                let mut local = sink.init_local(&ctx).unwrap();
+                let mut competitor = ctx.memory_manager().reserve("competitor", None);
+                if funded {
+                    sink.consume(batch.clone(), &mut local, &ctx).unwrap();
+                    assert_eq!(state.staged.lock().unwrap().rows, expected.len());
+                }
+                competitor.try_grow(competitor.available_bytes()).unwrap();
+                assert!(competitor.try_grow(1).is_err());
+                if funded {
+                    sink.combine(local, &ctx).unwrap();
+                    sink.finalize(&ctx).unwrap();
+                    assert!(state.is_spilled());
+                    let HashJoinMode::Spilled { readers, .. } = state.mode().unwrap() else {
+                        unreachable!()
+                    };
+                    drop(competitor);
+                    let mut actual = Vec::new();
+                    for run in readers.acquire().unwrap().partitions.into_iter().flatten() {
+                        for i in 0..run.block_count() {
+                            run.read_batch_retained(i, ctx.reserve_memory("test_build_read"))
+                                .unwrap()
+                                .append_rows(&mut actual)
+                                .unwrap();
+                        }
+                    }
+                    actual.sort_unstable_by_key(|row| match row[0] {
+                        Value::Int64(key) => key,
+                        _ => unreachable!(),
+                    });
+                    assert_eq!(actual, expected);
+                } else {
+                    assert!(matches!(
+                        sink.consume(batch.clone(), &mut local, &ctx),
+                        Err(Error::MemoryLimitExceeded { .. })
+                    ));
+                    assert!(state.staged.lock().unwrap().batches.is_empty());
+                    assert!(!state.spilled_flag.load(AtomicOrdering::Acquire));
+                    drop(competitor);
+                }
+                drop((sink, state));
+                assert_eq!(ctx.memory_manager().used_bytes(), 0);
+                assert_eq!(ctx.spill_manager().active_file_count(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn hash_build_spills_untouched_rows_when_actual_key_growth_is_refused() {
+        let config = ExecutionConfig {
+            memory_limit_bytes: 128 * 1024,
+            spill_trigger_ratio: 1.0,
+            ..ExecutionConfig::default()
+        };
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let ctx = ExecContext::for_test(&[], &config, &stats, &cancelled);
+        let schema = arrow_schema_from_types(&[("k", DataType::VarChar, false)]);
+        let rows: Vec<_> = (0..64)
+            .map(|key| vec![Value::VarChar(format!("{key:02}{}", "x".repeat(512)))])
+            .collect();
+        let batch = rows_to_record_batch(&schema, &rows).unwrap();
+        let state = Arc::new(HashJoinState::new(
+            Arc::clone(&schema),
+            vec![grace_test_key(DataType::VarChar)],
+            vec![false],
+        ));
+        let sink = HashJoinBuildSink::new_for_plan(Arc::clone(&state), 1, false);
+        let mut local = sink.init_local(&ctx).unwrap();
+        sink.consume(ExecBatch::new(batch), &mut local, &ctx)
+            .unwrap();
+        assert_eq!(state.staged.lock().unwrap().rows, rows.len());
+
+        let mut competitor = ctx.memory_manager().reserve("competitor", None);
+        competitor
+            .try_grow(competitor.available_bytes() - 12 * 1024)
+            .unwrap();
+        sink.combine(local, &ctx).unwrap();
+        sink.finalize(&ctx).unwrap();
+        assert!(ctx.memory_manager().admission_trace().iter().any(|e| {
+            e.label == "hash_join_table"
+                && e.outcome == crate::exec::spill::workspace::AdmissionOutcome::Refused
+        }));
+        let HashJoinMode::Spilled { readers, .. } = state.mode().unwrap() else {
+            panic!("expected Grace fallback")
+        };
+        drop(competitor);
+        let mut replayed = Vec::new();
+        for run in readers.acquire().unwrap().partitions.into_iter().flatten() {
+            for i in 0..run.block_count() {
+                run.read_batch_retained(i, ctx.reserve_memory("test_build_read"))
+                    .unwrap()
+                    .append_rows(&mut replayed)
+                    .unwrap();
+            }
+        }
+        replayed.sort_unstable_by(|a, b| {
+            let (Value::VarChar(a), Value::VarChar(b)) = (&a[0], &b[0]) else {
+                unreachable!()
+            };
+            a.cmp(b)
+        });
+        assert_eq!(replayed, rows);
+        drop((sink, state));
+        assert_eq!(ctx.memory_manager().used_bytes(), 0);
+        assert_eq!(ctx.spill_manager().active_file_count(), 0);
+    }
+
+    #[test]
     fn hash_join_build_admission_honors_competing_reservation() {
         let schema = arrow_schema_from_types(&[("k", DataType::Int64, false)]);
         let key = VecExpr::Column {
@@ -7598,6 +8066,617 @@ mod tests {
             assert_eq!(ctx.spill_manager().active_file_count(), 0);
             assert_eq!(ctx.memory_manager().used_bytes(), 0);
         }
+    }
+
+    #[test]
+    fn recursive_probe_repartition_writes_from_its_workspace_under_a_competitor() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let schema = arrow_schema_from_types(&[
+            ("k", DataType::Int64, false),
+            ("id", DataType::Int64, false),
+        ]);
+        let output = arrow_schema_from_types(&[
+            ("left_k", DataType::Int64, false),
+            ("left_id", DataType::Int64, false),
+            ("right_k", DataType::Int64, false),
+            ("right_id", DataType::Int64, false),
+        ]);
+        for withheld in [false, true] {
+            let stats = AtomicExecutionStats::default();
+            let cancelled = AtomicBool::new(false);
+            let config = ExecutionConfig {
+                target_batch_size: 64,
+                memory_limit_bytes: 128 * 1024,
+                ..ExecutionConfig::default()
+            };
+            let ctx = ExecContext::for_test(&[], &config, &stats, &cancelled);
+            let mut state = HashJoinState::new(
+                Arc::clone(&schema),
+                vec![grace_test_key(DataType::Int64)],
+                vec![false],
+            );
+            state.hasher = PartitionHasher::from_seed(23);
+            let sub_hasher = state.hasher.next_depth(1);
+            let part_count = choose_partition_count(ctx.memory_manager().spill_trigger_bytes());
+            let part_budget = (ctx.memory_manager().spill_trigger_bytes() * 3 / 4).max(64 * 1024);
+            let child_count = choose_partition_count(part_budget);
+            // Three keys in root partition 0 that open three different child partitions,
+            // the last without any build rows.
+            let mut keys = [None; 3];
+            let mut encoded = Vec::new();
+            for key in 0..10_000 {
+                encoded.clear();
+                encode_join_key_value(&Value::Int64(key), false, &mut encoded);
+                if state.hasher.partition_of(&encoded, part_count) == 0 {
+                    let child = sub_hasher.partition_of(&encoded, child_count);
+                    if let Some(slot) = keys.get_mut(child) {
+                        slot.get_or_insert(key);
+                    }
+                }
+                if keys.iter().all(Option::is_some) {
+                    break;
+                }
+            }
+            let [first, second, empty] = keys.map(Option::unwrap);
+            let state = Arc::new(state);
+            let build_rows: Vec<_> = [first, second]
+                .into_iter()
+                .flat_map(|key| (0..620).map(move |id| vec![Value::Int64(key), Value::Int64(id)]))
+                .collect();
+            let build = rows_to_record_batch(&schema, &build_rows).unwrap();
+            state.spill_build_batches(&[build], false, &ctx).unwrap();
+            HashJoinBuildSink::new(Arc::clone(&state))
+                .finalize(&ctx)
+                .unwrap();
+
+            let probe_rows: Vec<_> = [first, empty, second, first, second, empty]
+                .into_iter()
+                .enumerate()
+                .map(|(id, key)| vec![Value::Int64(key), Value::Int64(id as i64)])
+                .collect();
+            let mut expected: Vec<_> = probe_rows
+                .iter()
+                .flat_map(|probe| {
+                    build_rows
+                        .iter()
+                        .filter(move |build| build[0] == probe[0])
+                        .map(move |build| [probe.clone(), build.clone()].concat())
+                })
+                .collect();
+            let ints = |row: &Vec<Value>| -> Vec<i64> {
+                row.iter()
+                    .map(|value| match value {
+                        Value::Int64(value) => *value,
+                        other => panic!("unexpected {other:?}"),
+                    })
+                    .collect()
+            };
+            expected.sort_by_key(ints);
+            let probe = rows_to_record_batch(&schema, &probe_rows).unwrap();
+
+            let memory = Arc::clone(ctx.memory_manager());
+            let spill = Arc::clone(ctx.spill_manager());
+            let competitor = Rc::new(RefCell::new(memory.reserve("competitor", None)));
+            let events = Rc::new(RefCell::new(Vec::new()));
+            let spill_before_funding = Rc::new(RefCell::new(None));
+            let previous = PROBE_REPARTITION_HOOK.with(|slot| {
+                let (competitor, events, files, memory, spill) = (
+                    Rc::clone(&competitor),
+                    Rc::clone(&events),
+                    Rc::clone(&spill_before_funding),
+                    Arc::clone(&memory),
+                    Arc::clone(&spill),
+                );
+                slot.borrow_mut().replace(Box::new(move |point| {
+                    events.borrow_mut().push(point);
+                    let claim = match point {
+                        ProbeRepartitionPoint::BeforeFunding => withheld,
+                        ProbeRepartitionPoint::Funded => true,
+                        ProbeRepartitionPoint::Scattered => {
+                            competitor.borrow_mut().release_all();
+                            false
+                        }
+                    };
+                    if claim {
+                        *files.borrow_mut() =
+                            Some((spill.total_files_created(), spill.total_bytes_spilled()));
+                        let mut competitor = competitor.borrow_mut();
+                        competitor.try_grow(memory.available_bytes()).unwrap();
+                        assert!(competitor.try_grow(1).is_err());
+                    }
+                })
+                    as Box<dyn FnMut(ProbeRepartitionPoint)>)
+            });
+            assert!(previous.is_none());
+
+            let op = HashJoinProbeOp::new(
+                Arc::clone(&state),
+                JoinKind::Inner,
+                vec![grace_test_key(DataType::Int64)],
+                None,
+                Arc::clone(&output),
+                Arc::clone(&output),
+            );
+            let mut local = op.init_local(&ctx).unwrap();
+            let mut rows = Vec::new();
+            let mut emit = |batch: ExecBatch| {
+                batch.append_rows(&mut rows)?;
+                Ok(true)
+            };
+            let result = op
+                .process(ExecBatch::new(probe), &mut local, &ctx, &mut emit)
+                .and_then(|_| {
+                    while op.flush_next(&mut local, &ctx, &mut emit)? == FlushStatus::More {}
+                    Ok(())
+                });
+            PROBE_REPARTITION_HOOK.with(|slot| slot.borrow_mut().take());
+            let events = events.borrow().clone();
+            if withheld {
+                // The mandatory routing and write workspace is refused before the block is
+                // routed or any child probe file is opened.
+                assert!(
+                    matches!(result, Err(Error::MemoryLimitExceeded { .. })),
+                    "{result:?}"
+                );
+                assert_eq!(events, [ProbeRepartitionPoint::BeforeFunding]);
+                assert_eq!(
+                    Some((spill.total_files_created(), spill.total_bytes_spilled())),
+                    *spill_before_funding.borrow()
+                );
+                assert!(rows.is_empty());
+            } else {
+                result.unwrap();
+                assert!(!events.is_empty());
+                assert_eq!(
+                    events,
+                    events
+                        .chunks(3)
+                        .flat_map(|_| [
+                            ProbeRepartitionPoint::BeforeFunding,
+                            ProbeRepartitionPoint::Funded,
+                            ProbeRepartitionPoint::Scattered,
+                        ])
+                        .collect::<Vec<_>>()
+                );
+                rows.sort_by_key(ints);
+                assert_eq!(rows, expected);
+            }
+            drop((op, local, state, competitor));
+            assert_eq!(spill.active_file_count(), 0);
+            assert_eq!(memory.used_bytes(), 0);
+        }
+    }
+
+    /// Every sampled admission refusal and run-file write failure across the build sink,
+    /// the Grace partitions and the probe either leaves the exact join result or fails
+    /// cleanly: `MemoryLimitExceeded` or the write error, zero memory and zero files.
+    #[test]
+    fn hash_join_refusal_or_write_failure_at_each_boundary_is_exact_or_clean() {
+        use std::collections::BTreeMap;
+
+        use crate::exec::spill::memory::{
+            act_at_nth_admission, record_admission_labels, refuse_nth_admission,
+        };
+        use crate::exec::spill::run_file::{count_run_writes, fail_run_write_after};
+
+        let schema = arrow_schema_from_types(&[
+            ("k", DataType::Int64, false),
+            ("payload", DataType::VarChar, false),
+        ]);
+        let output = arrow_schema_from_types(&[
+            ("left_k", DataType::Int64, false),
+            ("left_payload", DataType::VarChar, false),
+            ("right_k", DataType::Int64, true),
+            ("right_payload", DataType::VarChar, true),
+        ]);
+        let row = |key: i64, tag: &str| {
+            vec![
+                Value::Int64(key),
+                Value::VarChar(format!("{tag}{key:05}{}", "x".repeat(180))),
+            ]
+        };
+        let build: Vec<_> = (0..1200)
+            .map(|i| row(i % 400, &format!("b{}", i / 400)))
+            .collect();
+        let probe: Vec<_> = (-60..540).map(|key| row(key, "p")).collect();
+        let batches = |rows: &[Vec<Value>]| -> Vec<ExecBatch> {
+            rows.chunks(100)
+                .map(|chunk| ExecBatch::new(rows_to_record_batch(&schema, chunk).unwrap()))
+                .collect()
+        };
+        let config = ExecutionConfig {
+            memory_limit_bytes: 128 * 1024,
+            target_batch_size: 64,
+            ..ExecutionConfig::default()
+        };
+        let run = |ctx: &ExecContext<'_>| -> Result<Vec<Vec<Value>>> {
+            let mut state = HashJoinState::new(
+                Arc::clone(&schema),
+                vec![grace_test_key(DataType::Int64)],
+                vec![false],
+            );
+            state.hasher = PartitionHasher::from_seed(41);
+            let state = Arc::new(state);
+            let sink = HashJoinBuildSink::new_for_plan(Arc::clone(&state), 1, false);
+            let mut local = sink.init_local(ctx)?;
+            for batch in batches(&build) {
+                sink.consume(batch, &mut local, ctx)?;
+            }
+            sink.combine(local, ctx)?;
+            sink.finalize(ctx)?;
+            let op = HashJoinProbeOp::new(
+                state,
+                JoinKind::Left,
+                vec![grace_test_key(DataType::Int64)],
+                None,
+                Arc::clone(&output),
+                Arc::clone(&output),
+            );
+            let mut local = op.init_local(ctx)?;
+            let mut rows = Vec::new();
+            let mut emit = |batch: ExecBatch| {
+                batch.append_rows(&mut rows)?;
+                Ok(true)
+            };
+            for batch in batches(&probe) {
+                op.process(batch, &mut local, ctx, &mut emit)?;
+            }
+            while op.flush_next(&mut local, ctx, &mut emit)? == FlushStatus::More {}
+            drop((op, local, sink));
+            rows.sort_by_key(|row| format!("{row:?}"));
+            Ok(rows)
+        };
+        let fresh = |check: &mut dyn FnMut(&ExecContext<'_>)| {
+            let stats = AtomicExecutionStats::default();
+            let cancelled = AtomicBool::new(false);
+            let ctx = ExecContext::for_test(&[], &config, &stats, &cancelled);
+            check(&ctx);
+            assert_eq!(ctx.memory_manager().used_bytes(), 0);
+            assert_eq!(ctx.spill_manager().active_file_count(), 0);
+        };
+
+        let mut expected = Vec::new();
+        let mut labels = Vec::new();
+        let mut writes = 0;
+        fresh(&mut |ctx| {
+            let ((rows, recorded), count) =
+                count_run_writes(|| record_admission_labels(|| run(ctx)));
+            expected = rows.unwrap();
+            labels = recorded;
+            writes = count;
+            assert!(
+                ctx.stats.snapshot().bytes_spilled > 0,
+                "the build must spill"
+            );
+        });
+        assert_eq!(expected.len(), 1200 + 200);
+
+        let mut occurrences: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+        for (nth, label) in labels.iter().enumerate() {
+            occurrences.entry(label).or_default().push(nth);
+        }
+        let mut selected: Vec<usize> = occurrences
+            .values()
+            .flat_map(|positions| {
+                let last = positions.len() - 1;
+                (0..8).map(move |step| positions[step * last / 7])
+            })
+            .collect();
+        selected.sort_unstable();
+        selected.dedup();
+        let mut outcomes: BTreeMap<&str, [usize; 2]> = BTreeMap::new();
+        for &nth in &selected {
+            fresh(&mut |ctx| {
+                let (result, fired) = refuse_nth_admission(nth, || run(ctx));
+                assert_eq!(fired, Some(labels[nth]), "admission {nth}");
+                let entry = outcomes.entry(labels[nth]).or_default();
+                match result {
+                    Ok(rows) => {
+                        entry[0] += 1;
+                        assert!(
+                            rows == expected,
+                            "admission {nth} ({}) changed rows",
+                            labels[nth]
+                        );
+                    }
+                    Err(Error::MemoryLimitExceeded { .. }) => entry[1] += 1,
+                    Err(error) => panic!("admission {nth} ({}): {error}", labels[nth]),
+                }
+            });
+        }
+        eprintln!("admissions={} outcomes={outcomes:?}", labels.len());
+
+        // Writes fail from the chosen one onwards, as on a failed device.
+        assert!(writes > 2);
+        let mut failed = 0;
+        for write in (0..writes)
+            .step_by(writes.div_ceil(24).max(1))
+            .chain([writes - 1])
+        {
+            fresh(&mut |ctx| match fail_run_write_after(write, || run(ctx)) {
+                Err(error) if error.to_string().contains("injected run write failure") => {
+                    failed += 1;
+                }
+                other => panic!("write {write}: {other:?}"),
+            });
+        }
+        eprintln!("writes={writes} failed={failed}");
+
+        // Cancellation just before each sampled admission ends the query with `Cancelled`
+        // and releases everything, or arrives after the last check and leaves exact rows.
+        let mut cancelled_runs = 0;
+        for &nth in &selected {
+            let stats = AtomicExecutionStats::default();
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let ctx = ExecContext::for_test(&[], &config, &stats, &cancelled);
+            let flag = Arc::clone(&cancelled);
+            let (result, fired) = act_at_nth_admission(
+                nth,
+                move || flag.store(true, AtomicOrdering::Release),
+                || run(&ctx),
+            );
+            assert_eq!(fired, Some(labels[nth]), "admission {nth}");
+            match result {
+                Ok(rows) => assert!(rows == expected, "cancel at {nth} changed rows"),
+                Err(Error::Cancelled) => cancelled_runs += 1,
+                Err(error) => panic!("cancel at {nth} ({}): {error}", labels[nth]),
+            }
+            assert_eq!(ctx.memory_manager().used_bytes(), 0, "cancel at {nth}");
+            assert_eq!(
+                ctx.spill_manager().active_file_count(),
+                0,
+                "cancel at {nth}"
+            );
+        }
+        eprintln!(
+            "cancellation points={} cancelled={cancelled_runs}",
+            selected.len()
+        );
+        assert!(cancelled_runs * 2 > selected.len());
+    }
+
+    /// A1.3.3 with four real build workers. Workers stage into one shared build under its
+    /// lock, so the one-worker sweep already reaches every admission; this adds contention.
+    /// Four threads start together, and one of them is refused at a sampled admission of its
+    /// own, fails from a sampled run write, or cancels the query there. Whatever the
+    /// interleaving, the join returns the exact rows or a clean error, every fired build
+    /// refusal recovers, and nothing is left charged or on disk.
+    #[test]
+    fn four_build_workers_refusal_write_failure_or_cancellation_is_exact_or_clean() {
+        use std::sync::Barrier;
+
+        use crate::exec::spill::memory::{
+            act_at_nth_admission, record_admission_labels, refuse_nth_admission,
+        };
+        use crate::exec::spill::run_file::{count_run_writes, fail_run_write_after};
+
+        #[derive(Clone, Copy, Debug)]
+        enum Fault {
+            Refuse(usize),
+            FailWrite(usize),
+            Cancel(usize),
+        }
+        const WORKERS: usize = 4;
+
+        let schema = arrow_schema_from_types(&[
+            ("k", DataType::Int64, false),
+            ("payload", DataType::VarChar, false),
+        ]);
+        let output = arrow_schema_from_types(&[
+            ("left_k", DataType::Int64, false),
+            ("left_payload", DataType::VarChar, false),
+            ("right_k", DataType::Int64, true),
+            ("right_payload", DataType::VarChar, true),
+        ]);
+        let row = |key: i64, tag: &str| {
+            vec![
+                Value::Int64(key),
+                Value::VarChar(format!("{tag}{key:05}{}", "x".repeat(180))),
+            ]
+        };
+        let build: Vec<_> = (0..1200)
+            .map(|i| row(i % 400, &format!("b{}", i / 400)))
+            .collect();
+        let probe: Vec<_> = (-60..540).map(|key| row(key, "p")).collect();
+        let batches = |rows: &[Vec<Value>], size: usize| -> Vec<ExecBatch> {
+            rows.chunks(size)
+                .map(|chunk| ExecBatch::new(rows_to_record_batch(&schema, chunk).unwrap()))
+                .collect()
+        };
+        let config = ExecutionConfig {
+            memory_limit_bytes: 128 * 1024,
+            target_batch_size: 64,
+            ..ExecutionConfig::default()
+        };
+        // Returns the rows, and per worker its admission labels, run writes and fired label.
+        type WorkerReport = (Vec<&'static str>, usize, Option<&'static str>);
+        let run = |ctx: &ExecContext<'_>,
+                   cancel: &Arc<AtomicBool>,
+                   target: usize,
+                   fault: Option<Fault>|
+         -> (Result<Vec<Vec<Value>>>, Vec<WorkerReport>) {
+            let mut state = HashJoinState::new(
+                Arc::clone(&schema),
+                vec![grace_test_key(DataType::Int64)],
+                vec![false],
+            );
+            state.hasher = PartitionHasher::from_seed(41);
+            let state = Arc::new(state);
+            let sink = HashJoinBuildSink::new_for_plan(Arc::clone(&state), 1, false);
+            let mut assigned: Vec<Vec<ExecBatch>> = (0..WORKERS).map(|_| Vec::new()).collect();
+            for (index, batch) in batches(&build, 25).into_iter().enumerate() {
+                assigned[index % WORKERS].push(batch);
+            }
+            let barrier = Barrier::new(WORKERS);
+            let (sink_ref, barrier) = (&sink, &barrier);
+            let joined: Vec<(Result<HashJoinBuildLocal>, WorkerReport)> =
+                std::thread::scope(|scope| {
+                    let handles: Vec<_> = assigned
+                        .into_iter()
+                        .enumerate()
+                        .map(|(worker, own)| {
+                            scope.spawn(move || {
+                                let consume = || -> Result<HashJoinBuildLocal> {
+                                    let mut local = sink_ref.init_local(ctx)?;
+                                    barrier.wait();
+                                    for batch in own {
+                                        sink_ref.consume(batch, &mut local, ctx)?;
+                                    }
+                                    Ok(local)
+                                };
+                                let (((result, labels), writes), fired) =
+                                    match (worker == target).then_some(fault).flatten() {
+                                        None => (
+                                            count_run_writes(|| record_admission_labels(consume)),
+                                            None,
+                                        ),
+                                        Some(Fault::Refuse(nth)) => {
+                                            let (value, fired) = refuse_nth_admission(nth, consume);
+                                            (((value, Vec::new()), 0), fired)
+                                        }
+                                        Some(Fault::FailWrite(write)) => (
+                                            ((fail_run_write_after(write, consume), Vec::new()), 0),
+                                            None,
+                                        ),
+                                        Some(Fault::Cancel(nth)) => {
+                                            let flag = Arc::clone(cancel);
+                                            let (value, fired) = act_at_nth_admission(
+                                                nth,
+                                                move || flag.store(true, AtomicOrdering::Release),
+                                                consume,
+                                            );
+                                            (((value, Vec::new()), 0), fired)
+                                        }
+                                    };
+                                (result, (labels, writes, fired))
+                            })
+                        })
+                        .collect();
+                    handles.into_iter().map(|h| h.join().unwrap()).collect()
+                });
+            let mut reports = Vec::with_capacity(WORKERS);
+            let mut locals = Vec::with_capacity(WORKERS);
+            let mut first_error = None;
+            for (result, report) in joined {
+                reports.push(report);
+                match result {
+                    Ok(local) => locals.push(local),
+                    Err(error) => {
+                        first_error.get_or_insert(error);
+                    }
+                }
+            }
+            let rows = (|| {
+                if let Some(error) = first_error {
+                    return Err(error);
+                }
+                for local in locals {
+                    sink.combine(local, ctx)?;
+                }
+                sink.finalize(ctx)?;
+                let op = HashJoinProbeOp::new(
+                    Arc::clone(&state),
+                    JoinKind::Left,
+                    vec![grace_test_key(DataType::Int64)],
+                    None,
+                    Arc::clone(&output),
+                    Arc::clone(&output),
+                );
+                let mut local = op.init_local(ctx)?;
+                let mut rows = Vec::new();
+                let mut emit = |batch: ExecBatch| {
+                    batch.append_rows(&mut rows)?;
+                    Ok(true)
+                };
+                for batch in batches(&probe, 100) {
+                    op.process(batch, &mut local, ctx, &mut emit)?;
+                }
+                while op.flush_next(&mut local, ctx, &mut emit)? == FlushStatus::More {}
+                drop((op, local));
+                rows.sort_by_key(|row| format!("{row:?}"));
+                Ok(rows)
+            })();
+            drop((sink, state));
+            (rows, reports)
+        };
+        let fresh = |fault: Option<(usize, Fault)>| {
+            let stats = AtomicExecutionStats::default();
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let ctx = ExecContext::for_test(&[], &config, &stats, &cancelled);
+            let (target, fault) = fault.map_or((usize::MAX, None), |(w, f)| (w, Some(f)));
+            let result = run(&ctx, &cancelled, target, fault);
+            assert_eq!(ctx.memory_manager().used_bytes(), 0, "{fault:?}");
+            assert_eq!(ctx.spill_manager().active_file_count(), 0, "{fault:?}");
+            assert!(ctx.stats.snapshot().bytes_spilled > 0 || fault.is_some());
+            result
+        };
+
+        let (rows, reports) = fresh(None);
+        let expected = rows.unwrap();
+        assert_eq!(expected.len(), 1200 + 200);
+        let sample = |count: usize| -> Vec<usize> {
+            let mut points: Vec<usize> = (0..8)
+                .map(|step| step * count.saturating_sub(1) / 7)
+                .collect();
+            points.dedup();
+            points
+        };
+        let (mut refused, mut recovered, mut failed_writes, mut cancelled_runs) = (0, 0, 0, 0);
+        let mut runs = 0;
+        for (worker, (labels, writes, _)) in reports.iter().enumerate() {
+            assert!(!labels.is_empty(), "worker {worker} admitted nothing");
+            for nth in sample(labels.len()) {
+                runs += 1;
+                let (result, reports) = fresh(Some((worker, Fault::Refuse(nth))));
+                let fired = reports[worker].2;
+                match result {
+                    Ok(rows) => {
+                        assert!(rows == expected, "refusal {nth} on worker {worker}");
+                        if fired.is_some() {
+                            refused += 1;
+                            recovered += 1;
+                        }
+                    }
+                    Err(error) => panic!(
+                        "worker {worker} refused at {nth} ({fired:?}) ended the query: {error}"
+                    ),
+                }
+            }
+            for write in sample(*writes).into_iter().filter(|_| *writes > 0) {
+                runs += 1;
+                match fresh(Some((worker, Fault::FailWrite(write)))).0 {
+                    Ok(rows) => assert!(rows == expected, "write {write} on worker {worker}"),
+                    // A sibling that next writes to the shared partition reports the poisoned
+                    // writer, which may be the error the query returns.
+                    Err(error)
+                        if error.to_string().contains("injected run write failure")
+                            || error
+                                .to_string()
+                                .contains("poisoned after a prior write error") =>
+                    {
+                        failed_writes += 1;
+                    }
+                    Err(error) => panic!("write {write} on worker {worker}: {error}"),
+                }
+            }
+            for nth in sample(labels.len()) {
+                runs += 1;
+                match fresh(Some((worker, Fault::Cancel(nth)))).0 {
+                    Ok(rows) => assert!(rows == expected, "cancel {nth} on worker {worker}"),
+                    Err(Error::Cancelled) => cancelled_runs += 1,
+                    Err(error) => panic!("cancel {nth} on worker {worker}: {error}"),
+                }
+            }
+        }
+        eprintln!(
+            "runs={runs} admissions={:?} writes={:?} refused={refused} recovered={recovered} \
+             failed_writes={failed_writes} cancelled={cancelled_runs}",
+            reports.iter().map(|r| r.0.len()).collect::<Vec<_>>(),
+            reports.iter().map(|r| r.1).collect::<Vec<_>>(),
+        );
+        assert!(refused > 0 && failed_writes > 0 && cancelled_runs > 0);
     }
 
     #[test]

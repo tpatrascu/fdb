@@ -6,7 +6,6 @@ use std::collections::BinaryHeap;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, LockResult, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
-use std::time::Duration;
 
 use arrow_array::{Array, BinaryViewArray, RecordBatch, StringViewArray, UInt32Array};
 use arrow_schema::{DataType as ArrowDataType, SchemaRef};
@@ -18,17 +17,21 @@ use crate::exec::batch::{
 };
 use crate::exec::pipeline::agg::encode_columnar_sort_key;
 use crate::exec::pipeline::join::{checked_row_count_u32, concat_exec_batches};
+use crate::exec::pipeline::pressure::{
+    ReliefRegistry, admit_with_relief, wait_for_independent_release,
+};
 use crate::exec::pipeline::spool::SpoolBuffer;
 use crate::exec::pipeline::{ExecContext, PipelineSink};
-use crate::exec::spill::memory::ReservationKind;
 use crate::exec::spill::run_file::{
     max_view_row_payload_bytes, spill_gather_max_row_bytes, spill_gather_row_bytes,
     spill_schema_bytes,
 };
-use crate::exec::spill::workspace::{AdmissionOutcome, RefusalCause, SpillWorkspace};
+#[cfg(test)]
+use crate::exec::spill::workspace::AdmissionOutcome;
+use crate::exec::spill::workspace::SpillWorkspace;
 use crate::exec::spill::{
-    MemoryPressure, MemoryReservation, MergeCursor, MergeMode, MergeRunSource, RunFileReader,
-    RunFileWriter, RunWriteOptions, SortKeyDir, exec_batch_memory_bytes, logical_exec_batch_bytes,
+    MemoryPressure, MemoryReservation, MergeCursor, MergeMode, RunFileReader, RunFileWriter,
+    RunWriteOptions, SortKeyDir, exec_batch_memory_bytes, logical_exec_batch_bytes,
     reduce_sorted_runs,
 };
 use crate::exec::vec_expr::{ColumnarValue, SortKeyType, VecExpr};
@@ -474,19 +477,30 @@ pub(crate) fn prepare_key_column(
 ) -> Result<usize> {
     let Some(memory) = memory else { return Ok(0) };
     let mut scratch = 0usize;
-    for (row, key) in keys.iter_mut().enumerate() {
+    let mut retained_growth = 0usize;
+    let mut peak_growth = 0usize;
+    // Admit the whole column once. While growing a key its old allocation can coexist
+    // with its replacement, but there is only one reallocation in flight.
+    for (row, key) in keys.iter().enumerate() {
         let payload = cloned_value_heap_bytes(column, row);
         let component = payload.saturating_mul(2).saturating_add(13);
         scratch = scratch.max(component.saturating_add(payload));
         let needed = key.len().saturating_add(component);
         let old_capacity = key.capacity();
         if needed > old_capacity {
-            memory.try_grow(needed)?;
-            key.reserve_exact(component);
-            memory.shrink(old_capacity);
+            peak_growth = peak_growth.max(retained_growth.saturating_add(needed));
+            retained_growth = retained_growth.saturating_add(needed - old_capacity);
         }
     }
-    memory.try_grow(scratch)?;
+    let peak = peak_growth.max(retained_growth.saturating_add(scratch));
+    memory.try_grow(peak)?;
+    for (row, key) in keys.iter_mut().enumerate() {
+        let component = cloned_value_heap_bytes(column, row)
+            .saturating_mul(2)
+            .saturating_add(13);
+        key.reserve_exact(component);
+    }
+    memory.shrink(peak.saturating_sub(retained_growth.saturating_add(scratch)));
     Ok(scratch)
 }
 
@@ -638,11 +652,9 @@ impl SortRunKeys<'_> {
         let Some(mut validator) = self.validator(ctx)? else {
             return Ok(());
         };
-        let sources = runs.iter().cloned().map(MergeRunSource::OnDisk).collect();
-        let mut cursor = MergeCursor::new(
+        let mut cursor = MergeCursor::new_raw_disk(
             Arc::clone(schema),
-            sources,
-            MergeMode::RawSort,
+            runs,
             ctx.target_batch_size(),
             ctx.reserve_memory("sort_validate_merge"),
         )?;
@@ -1115,10 +1127,6 @@ fn sort_single_row_flush_headroom(
         .saturating_add(1024)
 }
 
-/// Bounded waits (20 ms each) for other workers to release memory before a refused direct
-/// flush fails. Waiting is unbounded while another worker holds a charged pending batch.
-const DIRECT_FLUSH_RELEASE_WAITS: usize = 50;
-
 pub(crate) fn sort_workspace_exceeds_headroom(ctx: &ExecContext<'_>, staged_bytes: usize) -> bool {
     staged_bytes.saturating_mul(2) > ctx.memory_manager().available_bytes()
 }
@@ -1141,6 +1149,7 @@ pub(crate) struct SpillGate {
     /// Workers holding an admitted batch while waiting for the write gate. Incremented under the
     /// read gate, so a writer observing `0` knows no admitted batch is waiting to be flushed.
     pending_charged: AtomicUsize,
+    completed_pending: AtomicUsize,
     workspace: Mutex<Option<SpillWorkspace>>,
 }
 
@@ -1231,19 +1240,15 @@ impl SpillGate {
         }
         let mgr = ctx.memory_manager();
         let need = sort_single_row_flush_headroom(schema, keys, batch);
-        mgr.trace().record(
-            "sort_flush_workspace",
-            ReservationKind::Olap,
-            need,
-            mgr.used_bytes(),
-            mgr.limit_bytes(),
-            mgr.limit_bytes(),
-            AdmissionOutcome::Terminal,
-            RefusalCause::HardLimit,
-        );
-        Err(Error::MemoryLimitExceeded {
-            requested: mgr.used_bytes().saturating_add(need),
-            limit: mgr.limit_bytes(),
+        admit_with_relief(ctx, "sort_flush_workspace", need, || {
+            if self.fund(schema, keys, batch, ctx)? {
+                Ok(())
+            } else {
+                Err(Error::MemoryLimitExceeded {
+                    requested: mgr.used_bytes().saturating_add(need),
+                    limit: mgr.limit_bytes(),
+                })
+            }
         })
     }
 
@@ -1255,25 +1260,61 @@ impl SpillGate {
         self.lock.write()
     }
 
-    fn has_pending_charged(&self) -> bool {
-        self.pending_charged.load(AtomicOrdering::Acquire) > 0
+    fn admit_direct<'a>(
+        &'a self,
+        res: &mut MemoryReservation,
+        bytes: usize,
+        ctx: &ExecContext<'_>,
+    ) -> Result<RwLockWriteGuard<'a, ()>> {
+        admit_with_relief(ctx, res.label(), bytes, || {
+            loop {
+                let guard = self.write().unwrap();
+                match res.try_grow(bytes) {
+                    Ok(_) => return Ok(guard),
+                    Err(error @ Error::MemoryLimitExceeded { .. }) => {
+                        let generation = self.completed_pending.load(AtomicOrdering::Acquire);
+                        let pending = self.pending_charged.load(AtomicOrdering::Acquire);
+                        drop(guard);
+                        if pending == 0 {
+                            return Err(error);
+                        }
+                        // Those workers hold independently admitted input. Give them the gate
+                        // and let a completed flush signal when they release it.
+                        wait_for_independent_release(ctx, || {
+                            self.completed_pending.load(AtomicOrdering::Acquire) == generation
+                        })?;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        })
     }
 }
 
 /// RAII registration of a charged pending batch waiting on [`SpillGate::write`].
-struct PendingChargedGuard<'a>(&'a SpillGate);
+struct PendingChargedGuard<'a> {
+    gate: &'a SpillGate,
+    relief: &'a ReliefRegistry,
+}
 
 impl<'a> PendingChargedGuard<'a> {
     /// Register while the caller holds the read gate.
-    fn register(gate: &'a SpillGate) -> Self {
+    fn register(gate: &'a SpillGate, ctx: &'a ExecContext<'_>) -> Self {
+        let relief = ctx.relief_registry();
         gate.pending_charged.fetch_add(1, AtomicOrdering::AcqRel);
-        Self(gate)
+        Self { gate, relief }
     }
 }
 
 impl Drop for PendingChargedGuard<'_> {
     fn drop(&mut self) {
-        self.0.pending_charged.fetch_sub(1, AtomicOrdering::AcqRel);
+        self.gate
+            .pending_charged
+            .fetch_sub(1, AtomicOrdering::AcqRel);
+        self.gate
+            .completed_pending
+            .fetch_add(1, AtomicOrdering::Release);
+        self.relief.wake();
     }
 }
 
@@ -1338,7 +1379,7 @@ impl SortLocal {
                     // Preserve the admitted charge while earlier batches flush to disk, and
                     // register it (under the read gate) so a refused direct flush waits for us.
                     batch = staged.into_charged_batch();
-                    pending_guard = Some(PendingChargedGuard::register(spill_gate));
+                    pending_guard = Some(PendingChargedGuard::register(spill_gate, ctx));
                 }
                 PrepareStage::NeedCapacity {
                     batch: returned, ..
@@ -1348,96 +1389,79 @@ impl SortLocal {
             }
         }
 
-        let mut release_waits = 0usize;
-        loop {
-            let flush_guard = spill_gate.write().unwrap();
-            // Holding the write gate: no other worker can be waiting to flush behind us.
-            drop(pending_guard.take());
-            if !self.batches.is_empty() {
-                let staged = std::mem::take(&mut self.batches);
-                self.staged_bytes = 0;
-                spill_gate.drain(|| {
-                    flush_staged_runs_or_split(schema, keys, staged, &mut self.spilled_runs, ctx)
-                })?;
-            }
-
-            if logical_exec_batch_bytes(&batch) < threshold {
-                match StagedBatch::prepare(
-                    batch,
-                    &self.reservation,
-                    0,
-                    Some(threshold.saturating_sub(1)),
-                )? {
-                    PrepareStage::Ready { staged, pressure } => {
-                        let next_bytes = staged.reserved_bytes();
-                        if pressure == MemoryPressure::Ok
-                            && !sort_workspace_exceeds_headroom(ctx, next_bytes)
-                        {
-                            self.staged_bytes = next_bytes;
-                            self.batches.push(staged);
-                            return Ok(());
-                        }
-                        batch = staged.into_charged_batch();
-                    }
-                    PrepareStage::NeedCapacity {
-                        batch: returned, ..
-                    } => {
-                        batch = returned;
-                    }
-                }
-            }
-
-            // Direct-flush path: borrow `batch` with zero extra copy. If `batch` is still
-            // uncharged, strictly admit its full live footprint before flushing (`F-005`). The
-            // flush scratch is already protected by the gate's workspace, which stays
-            // protected through the flush (no release-before-flush gap). If already charged
-            // or pinned, its bytes are already accounted in `MemoryManager`.
-            let direct_res = if !batch.is_charged_or_pinned() {
-                let bytes = exec_batch_memory_bytes(&batch);
-                let mut res = ctx.reserve_memory("sort_direct_flush");
-                match res.try_grow(bytes) {
-                    Ok(_) => Some(res),
-                    Err(Error::MemoryLimitExceeded { .. })
-                        if spill_gate.has_pending_charged()
-                            || release_waits < DIRECT_FLUSH_RELEASE_WAITS =>
-                    {
-                        // Other workers hold the memory (a pending batch blocked on the gate,
-                        // or staged state they spill once their own admissions are refused):
-                        // yield the gate so they can flush, then retry.
-                        if !spill_gate.has_pending_charged() {
-                            release_waits += 1;
-                        }
-                        let observed = ctx.memory_manager().used_bytes().max(1);
-                        drop(flush_guard);
-                        ctx.memory_manager().wait_for_release(
-                            observed,
-                            Duration::from_millis(20),
-                            ctx.cancelled,
-                        );
-                        if ctx.is_cancelled() {
-                            return Err(Error::Cancelled);
-                        }
-                        continue;
-                    }
-                    Err(error) => return Err(error),
-                }
-            } else {
-                None
-            };
-            let result = spill_gate.drain(|| {
-                flush_run_or_split(
-                    schema,
-                    keys,
-                    std::slice::from_ref(&batch),
-                    &mut self.spilled_runs,
-                    ctx,
-                )
-            });
-            drop(batch);
-            drop(direct_res);
-            drop(flush_guard);
-            return result;
+        let mut flush_guard = spill_gate.write().unwrap();
+        if !self.batches.is_empty() {
+            let staged = std::mem::take(&mut self.batches);
+            self.staged_bytes = 0;
+            spill_gate.drain(|| {
+                flush_staged_runs_or_split(schema, keys, staged, &mut self.spilled_runs, ctx)
+            })?;
         }
+
+        if logical_exec_batch_bytes(&batch) < threshold {
+            match StagedBatch::prepare(
+                batch,
+                &self.reservation,
+                0,
+                Some(threshold.saturating_sub(1)),
+            )? {
+                PrepareStage::Ready { staged, pressure } => {
+                    let next_bytes = staged.reserved_bytes();
+                    if pending_guard.is_none()
+                        && pressure == MemoryPressure::Ok
+                        && !sort_workspace_exceeds_headroom(ctx, next_bytes)
+                    {
+                        self.staged_bytes = next_bytes;
+                        self.batches.push(staged);
+                        return Ok(());
+                    }
+                    batch = staged.into_charged_batch();
+                }
+                PrepareStage::NeedCapacity {
+                    batch: returned, ..
+                } => {
+                    batch = returned;
+                }
+            }
+        }
+
+        // Direct-flush path: borrow `batch` with zero extra copy. If `batch` is still
+        // uncharged, strictly admit its full live footprint before flushing (`F-005`). The
+        // flush scratch is already protected by the gate's workspace, which stays
+        // protected through the flush (no release-before-flush gap). If already charged
+        // or pinned, its bytes are already accounted in `MemoryManager`.
+        let direct_res = if !batch.is_charged_or_pinned() {
+            let bytes = exec_batch_memory_bytes(&batch);
+            let mut res = ctx.reserve_memory("sort_direct_flush");
+            if let Err(error) = res.try_grow(bytes) {
+                if !matches!(error, Error::MemoryLimitExceeded { .. }) {
+                    return Err(error);
+                }
+                // Yield the write gate before requesting relief. Workers with charged input
+                // already at the gate can flush independently, even while inside consume.
+                debug_assert!(pending_guard.is_none());
+                drop(flush_guard);
+                let _scope = crate::exec::spill::workspace::admission_scope("sort", "direct_flush");
+                flush_guard = spill_gate.admit_direct(&mut res, bytes, ctx)?;
+            }
+            Some(res)
+        } else {
+            None
+        };
+        let result = spill_gate.drain(|| {
+            flush_run_or_split(
+                schema,
+                keys,
+                std::slice::from_ref(&batch),
+                &mut self.spilled_runs,
+                ctx,
+            )
+        });
+        drop(batch);
+        drop(direct_res);
+        drop(flush_guard);
+        drop(pending_guard);
+        result
     }
 }
 
@@ -1613,6 +1637,10 @@ impl PipelineSink for SortSink {
         Ok(true)
     }
 
+    fn relievable_bytes(&self, local: &Self::LocalState) -> usize {
+        local.staged_bytes
+    }
+
     fn relieve_pressure(
         &self,
         local: &mut Self::LocalState,
@@ -1784,7 +1812,8 @@ impl TopKLocal {
                 .saturating_add(usize::from(batch.weights.is_some()))
                 .saturating_mul(384)
         });
-        memory.try_grow(
+        let _phase = crate::exec::spill::workspace::phase_scope("gather_survivors");
+        memory.try_grow_optional(
             concat
                 .saturating_add(selected)
                 .saturating_add(metadata)
@@ -1858,6 +1887,9 @@ impl TopKLocal {
         ctx: &ExecContext<'_>,
     ) -> Result<()> {
         let _flush = spill_gate.write().unwrap();
+        debug_assert!(
+            self.sort.batches.is_empty() || spill_gate.workspace.lock().unwrap().is_some()
+        );
         // Previously discarded rows already had at least K better rows. Dead rows
         // still present in retained batches can safely re-enter the external sort.
         self.heap = BinaryHeap::new();
@@ -1968,6 +2000,33 @@ impl TopKSink {
         }
     }
 
+    /// Switch using the workspace already held for retained rows, then hand the still
+    /// untouched candidate batch to the normal sort path exactly once.
+    fn consume_external(
+        &self,
+        batch: ExecBatch,
+        local: &mut TopKLocal,
+        ctx: &ExecContext<'_>,
+    ) -> Result<bool> {
+        let keys = self.keys();
+        if !local.full_sort {
+            if local.sort.batches.is_empty() {
+                self.spill_gate.fund_or_relieve(
+                    &mut local.sort,
+                    &self.schema,
+                    &keys,
+                    &batch,
+                    ctx,
+                )?;
+            }
+            local.switch_to_spilled_mode(&self.schema, &keys, &self.spill_gate, ctx)?;
+        }
+        local
+            .sort
+            .consume(batch, &self.schema, &keys, &self.spill_gate, ctx)?;
+        Ok(true)
+    }
+
     fn keys(&self) -> SortRunKeys<'_> {
         SortRunKeys {
             partition_by: &[],
@@ -1994,6 +2053,7 @@ impl PipelineSink for TopKSink {
         local: &mut Self::LocalState,
         ctx: &ExecContext<'_>,
     ) -> Result<bool> {
+        let _scope = crate::exec::spill::workspace::admission_scope("topk", "candidate");
         if ctx.is_cancelled() {
             return Err(Error::Cancelled);
         }
@@ -2007,10 +2067,7 @@ impl PipelineSink for TopKSink {
         let n_u32 = checked_row_count_u32(n, "top-k consume")?;
 
         if local.full_sort {
-            local
-                .sort
-                .consume(batch, &self.schema, &self.keys(), &self.spill_gate, ctx)?;
-            return Ok(true);
+            return self.consume_external(batch, local, ctx);
         }
 
         let stage = self.spill_gate.read().unwrap();
@@ -2028,11 +2085,7 @@ impl PipelineSink for TopKSink {
             Err(Error::MemoryLimitExceeded { .. }) => {
                 drop(key_memory);
                 drop(stage);
-                local.switch_to_spilled_mode(&self.schema, &self.keys(), &self.spill_gate, ctx)?;
-                local
-                    .sort
-                    .consume(batch, &self.schema, &self.keys(), &self.spill_gate, ctx)?;
-                return Ok(true);
+                return self.consume_external(batch, local, ctx);
             }
             Err(error) => return Err(error),
         };
@@ -2042,6 +2095,16 @@ impl PipelineSink for TopKSink {
         {
             return Ok(true);
         }
+        drop(stage);
+        let keys = self.keys();
+        // Candidate scratch is admitted above and a losing batch retains nothing. From
+        // here on fund the drain before taking ownership of the batch or growing the heap.
+        if !self.spill_gate.fund(&self.schema, &keys, &batch, ctx)? {
+            drop(row_keys);
+            drop(key_memory);
+            return self.consume_external(batch, local, ctx);
+        }
+        let stage = self.spill_gate.read().unwrap();
         let needed = self.heap_cap.min(local.heap.len().saturating_add(n));
         let old_capacity = local.heap.capacity();
         let grows_heap = needed > old_capacity;
@@ -2075,20 +2138,7 @@ impl PipelineSink for TopKSink {
                     drop(row_keys);
                     drop(key_memory);
                     drop(stage);
-                    local.switch_to_spilled_mode(
-                        &self.schema,
-                        &self.keys(),
-                        &self.spill_gate,
-                        ctx,
-                    )?;
-                    local.sort.consume(
-                        restored,
-                        &self.schema,
-                        &self.keys(),
-                        &self.spill_gate,
-                        ctx,
-                    )?;
-                    return Ok(true);
+                    return self.consume_external(restored, local, ctx);
                 }
                 Err(error) => return Err(error),
             },
@@ -2098,11 +2148,7 @@ impl PipelineSink for TopKSink {
                 drop(row_keys);
                 drop(key_memory);
                 drop(stage);
-                local.switch_to_spilled_mode(&self.schema, &self.keys(), &self.spill_gate, ctx)?;
-                local
-                    .sort
-                    .consume(returned, &self.schema, &self.keys(), &self.spill_gate, ctx)?;
-                return Ok(true);
+                return self.consume_external(returned, local, ctx);
             }
         };
         if grows_heap {
@@ -2164,6 +2210,25 @@ impl PipelineSink for TopKSink {
         }
 
         Ok(true)
+    }
+
+    fn relievable_bytes(&self, local: &Self::LocalState) -> usize {
+        local
+            .sort
+            .staged_bytes
+            .saturating_add(local.sort.reservation.reserved())
+    }
+
+    fn relieve_pressure(
+        &self,
+        local: &mut Self::LocalState,
+        ctx: &ExecContext<'_>,
+    ) -> Result<usize> {
+        let released = self.relievable_bytes(local);
+        if released > 0 {
+            local.switch_to_spilled_mode(&self.schema, &self.keys(), &self.spill_gate, ctx)?;
+        }
+        Ok(released)
     }
 
     fn combine(&self, mut local: Self::LocalState, ctx: &ExecContext<'_>) -> Result<()> {
@@ -4128,6 +4193,192 @@ mod tests {
     }
 
     #[test]
+    fn cancellation_wakes_sort_admission_waiting_for_a_charged_flush() {
+        use crate::exec::pipeline::pressure;
+
+        let config = ExecutionConfig {
+            memory_limit_bytes: 4096,
+            worker_threads: 2,
+            ..ExecutionConfig::default()
+        };
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let ctx = ExecContext::for_test(&[], &config, &stats, &cancelled);
+        let gate = SpillGate::default();
+        let read = gate.read().unwrap();
+        let pending = PendingChargedGuard::register(&gate, &ctx);
+        drop(read);
+        let mut charged = ctx.reserve_memory("pending_input");
+        charged.try_grow(charged.available_bytes()).unwrap();
+        std::thread::scope(|scope| {
+            let worker = ctx.relief_registry().register(0);
+            let ctx = &ctx;
+            let gate = &gate;
+            let request = scope.spawn(move || {
+                let mut reserve = ctx.reserve_memory("sort_direct_flush");
+                pressure::with_worker(Some(&worker), || {
+                    assert!(matches!(
+                        gate.admit_direct(&mut reserve, 1, ctx),
+                        Err(Error::Cancelled)
+                    ));
+                });
+            });
+            ctx.relief_registry().wait_for_waiting_worker(0);
+            ctx.cancel();
+            request.join().unwrap();
+            assert_eq!(gate.pending_charged.load(AtomicOrdering::Acquire), 1);
+        });
+        drop((pending, charged));
+        assert_eq!(gate.pending_charged.load(AtomicOrdering::Acquire), 0);
+        assert_eq!(ctx.memory_manager().used_bytes(), 0);
+    }
+
+    #[test]
+    fn refused_candidate_key_column_allocates_nothing() {
+        let config = ExecutionConfig {
+            memory_limit_bytes: 4096,
+            ..ExecutionConfig::default()
+        };
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let ctx = ExecContext::for_test(&[], &config, &stats, &cancelled);
+        let values = ColumnarValue::Scalar(Value::VarChar("x".repeat(128)));
+        let mut keys = vec![Vec::new(); 2];
+        let mut budget = ctx.reserve_memory("topk_candidate_keys");
+        let mut competitor = ctx.memory_manager().reserve("competitor", None);
+        competitor.try_grow(competitor.available_bytes()).unwrap();
+
+        let allocations = crate::test_alloc::AllocScope::start();
+        let result = prepare_key_column(&values, &mut keys, Some(&mut budget));
+        let metrics = allocations.snapshot();
+        drop(allocations);
+
+        assert!(matches!(result, Err(Error::MemoryLimitExceeded { .. })));
+        assert_eq!(metrics.alloc_count, 0, "{metrics:?}");
+        assert!(keys.iter().all(Vec::is_empty));
+        drop((competitor, budget));
+        assert_eq!(ctx.memory_manager().used_bytes(), 0);
+    }
+
+    #[test]
+    fn topk_spills_funded_input_once_when_candidates_or_combine_cannot_grow() {
+        let schema = arrow_schema_from_types(&[
+            ("k", DataType::Int64, false),
+            ("payload", DataType::VarChar, false),
+        ]);
+        // Each physical input owns enough payload to pay the index entries of its run
+        // after the first drain. Keep the same competitor for the second funded drain.
+        let payload = "overlap".repeat(256);
+        let config = ExecutionConfig {
+            memory_limit_bytes: 128 * 1024,
+            spill_trigger_ratio: 1.0,
+            target_batch_size: 16,
+            ..ExecutionConfig::default()
+        };
+        let keys = vec![SortKeySpec {
+            expr: VecExpr::Column {
+                index: 0,
+                name: "k".into(),
+                data_type: DataType::Int64,
+            },
+            asc: true,
+            nulls_first: false,
+        }];
+        let batches: Vec<_> = [[5, 1, 4, 3, 1], [6, 2, 4, 0, 3]]
+            .into_iter()
+            .map(|ids| {
+                let rows: Vec<_> = ids
+                    .into_iter()
+                    .map(|id| vec![Value::Int64(id), Value::VarChar(payload.clone())])
+                    .collect();
+                ExecBatch::new(rows_to_record_batch(&schema, &rows).unwrap())
+            })
+            .collect();
+
+        for boundary in ["unfunded", "first", "later", "combine", "finalize", "ram"] {
+            let stats = AtomicExecutionStats::default();
+            let cancelled = AtomicBool::new(false);
+            let ctx = ExecContext::for_test(&[], &config, &stats, &cancelled);
+            let output = Arc::new(SpoolBuffer::new());
+            let sink = TopKSink::new(Arc::clone(&schema), keys.clone(), 5, 2, Arc::clone(&output));
+            let mut local = sink.init_local(&ctx).unwrap();
+            let mut held = ctx.memory_manager().reserve("topk_competitor", None);
+            if boundary == "unfunded" {
+                held.try_grow(held.available_bytes()).unwrap();
+                assert!(matches!(
+                    sink.consume(batches[0].clone(), &mut local, &ctx),
+                    Err(Error::MemoryLimitExceeded { .. })
+                ));
+                assert!(local.heap.is_empty() && local.sort.batches.is_empty());
+                assert_eq!(ctx.spill_manager().active_file_count(), 0);
+                continue;
+            }
+
+            // The producer owns the batch charge before the competitor takes free memory.
+            let charged = |batch: &ExecBatch| {
+                let mut producer = ctx.reserve_memory("topk_producer");
+                producer.try_grow(exec_batch_memory_bytes(batch)).unwrap();
+                batch.clone().attach_reservation(producer)
+            };
+            let first = charged(&batches[0]);
+            let later = charged(&batches[1]);
+            assert!(
+                sink.spill_gate
+                    .fund(&schema, &sink.keys(), &first, &ctx)
+                    .unwrap()
+            );
+            if boundary == "first" {
+                held.try_grow(held.available_bytes()).unwrap();
+                assert!(held.try_grow(1).is_err());
+            }
+            sink.consume(first, &mut local, &ctx).unwrap();
+            if boundary == "later" {
+                held.try_grow(held.available_bytes()).unwrap();
+                assert!(held.try_grow(1).is_err());
+            }
+            sink.consume(later, &mut local, &ctx)
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "{boundary}: {error}; {:?}",
+                        ctx.memory_manager().admission_trace()
+                    )
+                });
+            if matches!(boundary, "first" | "later") {
+                assert!(local.full_sort);
+                held.release_all();
+            }
+            if boundary == "combine" {
+                held.try_grow(held.available_bytes()).unwrap();
+                assert!(held.try_grow(1).is_err());
+            }
+            sink.combine(local, &ctx).unwrap();
+            held.release_all();
+            if boundary == "finalize" {
+                held.try_grow(held.available_bytes()).unwrap();
+                assert!(held.try_grow(1).is_err());
+            }
+            // Finalize releases the candidate workspace on its way to sealing the lazy merge.
+            sink.finalize(&ctx).unwrap();
+            held.release_all();
+            assert_eq!(output.is_spilled(), boundary != "ram", "{boundary}");
+            let source = SpoolSource::new_ordered(output);
+            let mut reader = source.init_local(&ctx).unwrap();
+            let mut got = Vec::new();
+            while let Some(batch) = source.next_batch(&mut reader, &ctx).unwrap() {
+                batch.append_rows(&mut got).unwrap();
+            }
+            assert_eq!(
+                got,
+                [1, 2, 3, 3, 4].map(|id| vec![Value::Int64(id), Value::VarChar(payload.clone())]),
+                "{boundary}"
+            );
+            drop((reader, source, sink));
+            assert_eq!(ctx.memory_manager().used_bytes(), 0);
+            assert_eq!(ctx.spill_manager().active_file_count(), 0);
+        }
+    }
+
+    #[test]
     fn topk_charges_owned_long_keys_for_retained_rows() {
         let schema = arrow_schema_from_types(&[("k", DataType::VarChar, false)]);
         let rows: Vec<_> = (0..4)
@@ -4170,7 +4421,7 @@ mod tests {
         assert!(actual_retained_bytes <= retained_bytes);
         assert!(actual_retained_bytes >= 16_384);
         assert!(ctx.memory_manager().used_bytes() >= actual_retained_bytes + key_bytes);
-        drop(local);
+        drop((local, sink));
         assert_eq!(ctx.memory_manager().used_bytes(), 0);
     }
 
@@ -4559,12 +4810,14 @@ mod tests {
             let mut local = sink.init_local(&ctx).unwrap();
             sink.consume(charged, &mut local, &ctx).unwrap();
             assert_eq!(payload_ptr(local.sort.batches[0].batch()), ptr);
+            let workspace = sink.spill_gate.protected_bytes();
+            assert!(workspace > 0);
             assert!(
-                ctx.memory_manager().peak_bytes() < b + b / 2,
+                ctx.memory_manager().peak_bytes() < b + b / 2 + workspace,
                 "TopK peak {} must not double-count input {b}",
                 ctx.memory_manager().peak_bytes()
             );
-            drop(local);
+            drop((local, sink));
             assert_eq!(ctx.memory_manager().used_bytes(), 0);
         }
 
@@ -4601,6 +4854,13 @@ mod tests {
             let cancelled = AtomicBool::new(false);
             let ctx = ExecContext::for_test(&[], &config, &stats, &cancelled);
             let raw = make_batch(0, 16).compact_sparse_views().unwrap();
+            let workspace = crate::exec::pipeline::join::grace_write_bytes(
+                &raw.batch,
+                1,
+                crate::exec::spill::choose_partition_count(
+                    ctx.memory_manager().spill_trigger_bytes(),
+                ),
+            );
             let b = exec_batch_memory_bytes(&raw);
             let mut prod = ctx.reserve_memory("hj_prod");
             prod.try_grow(b).unwrap();
@@ -4618,8 +4878,8 @@ mod tests {
             let sink = HashJoinBuildSink::new(state);
             let mut local = sink.init_local(&ctx).unwrap();
             sink.consume(charged, &mut local, &ctx).unwrap();
-            assert_eq!(ctx.memory_manager().used_bytes(), b);
-            assert_eq!(ctx.memory_manager().peak_bytes(), b);
+            assert_eq!(ctx.memory_manager().used_bytes(), b + workspace);
+            assert_eq!(ctx.memory_manager().peak_bytes(), b + workspace);
             // Build batches are staged in the shared join state, which the sink owns.
             drop(local);
             drop(sink);
@@ -4633,6 +4893,10 @@ mod tests {
             let cancelled = AtomicBool::new(false);
             let ctx = ExecContext::for_test(&[], &config, &stats, &cancelled);
             let raw = make_batch(0, 16).compact_sparse_views().unwrap();
+            let workspace = crate::exec::pipeline::spool::spool_write_workspace_bytes(
+                &raw,
+                ctx.memory_manager().limit_bytes(),
+            );
             let b = exec_batch_memory_bytes(&raw);
             let mut prod = ctx.reserve_memory("nlj_prod");
             prod.try_grow(b).unwrap();
@@ -4642,9 +4906,9 @@ mod tests {
             let sink = NestedLoopJoinBuildSink::new(state);
             let mut local = sink.init_local(&ctx).unwrap();
             sink.consume(charged, &mut local, &ctx).unwrap();
-            assert_eq!(ctx.memory_manager().used_bytes(), b);
-            assert_eq!(ctx.memory_manager().peak_bytes(), b);
-            drop(local);
+            assert_eq!(ctx.memory_manager().used_bytes(), b + workspace);
+            assert_eq!(ctx.memory_manager().peak_bytes(), b + workspace);
+            drop((local, sink));
             assert_eq!(ctx.memory_manager().used_bytes(), 0);
         }
 
@@ -4686,6 +4950,7 @@ mod tests {
             let cancelled = AtomicBool::new(false);
             let ctx = ExecContext::for_test(&[], &config, &stats, &cancelled);
             let raw = make_batch(0, 16).compact_sparse_views().unwrap();
+            let original = payload_ptr(&raw);
             let b = exec_batch_memory_bytes(&raw);
             let mut prod = ctx.reserve_memory("distinct_prod");
             prod.try_grow(b).unwrap();
@@ -4694,13 +4959,8 @@ mod tests {
             let sink = DistinctSink::new(schema, Arc::new(SpoolBuffer::new()));
             let mut local = sink.init_local(&ctx).unwrap();
             sink.consume(charged, &mut local, &ctx).unwrap();
-            assert_eq!(
-                ctx.memory_manager().peak_bytes(),
-                ctx.memory_manager().used_bytes(),
-                "DistinctSink peak {} must equal live used {} (zero double-count of input {b})",
-                ctx.memory_manager().peak_bytes(),
-                ctx.memory_manager().used_bytes()
-            );
+            // The input stays zero-copy while the separately admitted key plan is transient.
+            assert!(local.retains_payload_at(original));
             drop(local);
             assert_eq!(ctx.memory_manager().used_bytes(), 0);
         }
@@ -4910,6 +5170,709 @@ mod tests {
             drop(local);
             spill_gate.release();
             assert_eq!(mem.used_bytes(), 0);
+        }
+    }
+
+    /// Ownership of an input batch when it reaches a sort or top-k sink.
+    #[derive(Clone, Copy, Debug)]
+    enum Ownership {
+        Fresh,
+        Charged,
+        Shared,
+        Partial,
+        Pinned,
+        Sparse,
+        Foreign,
+    }
+
+    const OWNERSHIPS: [Ownership; 7] = [
+        Ownership::Fresh,
+        Ownership::Charged,
+        Ownership::Shared,
+        Ownership::Partial,
+        Ownership::Pinned,
+        Ownership::Sparse,
+        Ownership::Foreign,
+    ];
+
+    /// Give `rows` the requested ownership. A shared batch keeps its producer's clone in
+    /// `kept`; a sparse batch is a slice of a charged batch with wider rows cut off.
+    fn owned_sort_input(
+        kind: Ownership,
+        schema: &SchemaRef,
+        rows: &[Vec<Value>],
+        ctx: &ExecContext<'_>,
+        foreign: &Arc<crate::exec::spill::MemoryManager>,
+        kept: &mut Vec<ExecBatch>,
+    ) -> ExecBatch {
+        let batch = ExecBatch::new(rows_to_record_batch(schema, rows).unwrap());
+        let producer = |mgr: &Arc<crate::exec::spill::MemoryManager>, batch: &ExecBatch| {
+            let mut res = mgr.reserve("test_producer", None);
+            res.try_grow(exec_batch_memory_bytes(batch)).unwrap();
+            res
+        };
+        let local = ctx.memory_manager();
+        match kind {
+            Ownership::Fresh => batch,
+            Ownership::Charged => {
+                let res = producer(local, &batch);
+                batch.attach_reservation(res)
+            }
+            Ownership::Shared => {
+                let res = producer(local, &batch);
+                let batch = batch.attach_reservation(res);
+                kept.push(batch.clone());
+                batch
+            }
+            Ownership::Partial => {
+                let res = Arc::new(producer(local, &batch));
+                batch.attach_shared_reservation(res, true)
+            }
+            Ownership::Pinned => {
+                let res = Arc::new(producer(local, &batch));
+                batch.into_pinned_external(res)
+            }
+            Ownership::Sparse => {
+                let mut wide = rows.to_vec();
+                wide.extend((0..8).map(|extra| {
+                    vec![
+                        Value::Int64(1_000 + extra),
+                        Value::VarChar("w".repeat(3_000)),
+                    ]
+                }));
+                let wide = ExecBatch::new(rows_to_record_batch(schema, &wide).unwrap());
+                let res = producer(local, &wide);
+                wide.attach_reservation(res).slice(0, rows.len())
+            }
+            Ownership::Foreign => {
+                let res = producer(foreign, &batch);
+                batch.attach_reservation(res)
+            }
+        }
+    }
+
+    type SortInput<'a> = Box<dyn FnOnce() -> ExecBatch + 'a>;
+
+    /// Drive `sink` through consume, combine and finalize. `inputs` lists `(worker, input)` in
+    /// consume order; each input closure runs just before its batch is consumed. At `boundary`
+    /// a competitor claims every free byte (and one more byte is refused) until the next
+    /// transfer: before the first batch (after funding it), before a later batch, before
+    /// combine or before finalize; `ram` adds no competitor.
+    fn drive_sort_sink<S: PipelineSink>(
+        sink: &S,
+        fund: &dyn Fn(&ExecBatch) -> bool,
+        output: Arc<SpoolBuffer>,
+        inputs: Vec<(usize, SortInput<'_>)>,
+        workers: usize,
+        boundary: &str,
+        ctx: &ExecContext<'_>,
+    ) -> std::result::Result<Vec<Vec<Value>>, String> {
+        let refused = |step: &str, error: Error| {
+            let trace = ctx.memory_manager().admission_trace();
+            let terminal = trace
+                .iter()
+                .rev()
+                .find(|event| event.outcome == AdmissionOutcome::Terminal)
+                .map(|event| (event.label, event.cause));
+            format!("{step}: {error}; terminal {terminal:?}")
+        };
+        let mut locals: Vec<_> = (0..workers)
+            .map(|_| sink.init_local(ctx).unwrap())
+            .collect();
+        let mut held = ctx.memory_manager().reserve("test_competitor", None);
+        let claim = |held: &mut MemoryReservation| {
+            held.try_grow(held.available_bytes()).unwrap();
+            assert!(held.try_grow(1).is_err());
+        };
+        for (position, (worker, input)) in inputs.into_iter().enumerate() {
+            let batch = input();
+            if position == 0 && boundary == "first" {
+                assert!(fund(&batch));
+                claim(&mut held);
+            }
+            if position == 1 && boundary == "later" {
+                claim(&mut held);
+            }
+            sink.consume(batch, &mut locals[worker], ctx)
+                .map_err(|error| refused(&format!("consume {position}"), error))?;
+        }
+        held.release_all();
+        if boundary == "combine" {
+            claim(&mut held);
+        }
+        for local in locals {
+            sink.combine(local, ctx)
+                .map_err(|error| refused("combine", error))?;
+        }
+        held.release_all();
+        if boundary == "finalize" {
+            claim(&mut held);
+        }
+        sink.finalize(ctx)
+            .map_err(|error| refused("finalize", error))?;
+        held.release_all();
+        let source = SpoolSource::new_ordered(output);
+        let mut reader = source.init_local(ctx).unwrap();
+        let mut got = Vec::new();
+        while let Some(batch) = source.next_batch(&mut reader, ctx).unwrap() {
+            batch.append_rows(&mut got).unwrap();
+        }
+        Ok(got)
+    }
+
+    /// The SQL contract for `ORDER BY k` with `OFFSET`/`LIMIT` over tied keys: the key sequence
+    /// equals the reference, and the rows are input rows (payloads still paired with their key)
+    /// with no row repeated more often than in the input. A full sort returns every input row.
+    fn assert_valid_sorted_window(
+        got: &[Vec<Value>],
+        input: &[Vec<Value>],
+        offset: usize,
+        limit: Option<usize>,
+        context: &str,
+    ) {
+        let key = |row: &Vec<Value>| match row[0] {
+            Value::Int64(key) => key,
+            _ => unreachable!(),
+        };
+        let mut sorted = input.to_vec();
+        sorted.sort_by_key(key);
+        let end = limit.map_or(sorted.len(), |limit| (offset + limit).min(sorted.len()));
+        let expected: Vec<i64> = sorted[offset.min(end)..end].iter().map(key).collect();
+        assert_eq!(
+            got.iter().map(key).collect::<Vec<_>>(),
+            expected,
+            "{context}"
+        );
+        let mut available: Vec<String> = input.iter().map(|row| format!("{row:?}")).collect();
+        for row in got {
+            let row = format!("{row:?}");
+            let found = available
+                .iter()
+                .position(|candidate| *candidate == row)
+                .unwrap_or_else(|| panic!("{context}: {row} is not an unused input row"));
+            available.swap_remove(found);
+        }
+    }
+
+    /// A1.3.2 matrix: every input ownership reaches a sort and a top-k sink at every transfer,
+    /// with one or two workers. The kinds are fresh, sole-owner charged, shared (the producer
+    /// keeps a clone), partial (a derived slice of a shared charge), pinned, sparse and charged
+    /// to a foreign manager. A competitor claims every byte at each boundary as in
+    /// `topk_spills_funded_input_once_when_candidates_or_combine_cannot_grow`. Output is the
+    /// exact sorted window, except where the transfer must admit bytes the query cannot provide,
+    /// which ends in a `HardLimit` refusal. Every charge returns to zero on both managers, and
+    /// no file remains.
+    #[test]
+    fn sort_and_topk_accept_every_input_ownership_at_every_transfer() {
+        let schema = arrow_schema_from_types(&[
+            ("k", DataType::Int64, false),
+            ("payload", DataType::VarChar, false),
+        ]);
+        let keys = vec![SortKeySpec {
+            expr: VecExpr::Column {
+                index: 0,
+                name: "k".into(),
+                data_type: DataType::Int64,
+            },
+            asc: true,
+            nulls_first: false,
+        }];
+        let config = ExecutionConfig {
+            memory_limit_bytes: 128 * 1024,
+            spill_trigger_ratio: 1.0,
+            target_batch_size: 16,
+            ..ExecutionConfig::default()
+        };
+        let pad = "overlap".repeat(256);
+        let rows: Vec<Vec<Vec<Value>>> = [[5, 1, 4, 3, 1], [6, 2, 4, 0, 3]]
+            .into_iter()
+            .enumerate()
+            .map(|(batch, ids)| {
+                ids.into_iter()
+                    .enumerate()
+                    .map(|(row, id)| {
+                        vec![
+                            Value::Int64(id),
+                            Value::VarChar(format!("{batch}.{row}.{pad}")),
+                        ]
+                    })
+                    .collect()
+            })
+            .collect();
+        let input: Vec<Vec<Value>> = rows.concat();
+        let mut cases = 0;
+        let mut failures = Vec::new();
+        for topk in [false, true] {
+            for kind in OWNERSHIPS {
+                for boundary in ["ram", "first", "later", "combine", "finalize"] {
+                    for workers in [1, 2] {
+                        let context = format!("topk={topk} {kind:?} {boundary} workers={workers}");
+                        let stats = AtomicExecutionStats::default();
+                        let cancelled = AtomicBool::new(false);
+                        let ctx = ExecContext::for_test(&[], &config, &stats, &cancelled);
+                        let foreign =
+                            Arc::new(crate::exec::spill::MemoryManager::new(1024 * 1024, 0.75));
+                        let output = Arc::new(SpoolBuffer::new());
+                        // Producers charge their batches before any competitor arrives.
+                        let mut kept = Vec::new();
+                        let inputs: Vec<(usize, SortInput<'_>)> = rows
+                            .iter()
+                            .enumerate()
+                            .map(|(index, rows)| {
+                                let batch = owned_sort_input(
+                                    kind, &schema, rows, &ctx, &foreign, &mut kept,
+                                );
+                                let input: SortInput<'_> = Box::new(move || batch);
+                                (index % workers, input)
+                            })
+                            .collect();
+                        let got = if topk {
+                            let sink = TopKSink::new(
+                                Arc::clone(&schema),
+                                keys.clone(),
+                                5,
+                                2,
+                                Arc::clone(&output),
+                            );
+                            let fund = |batch: &ExecBatch| {
+                                sink.spill_gate
+                                    .fund(&schema, &sink.keys(), batch, &ctx)
+                                    .unwrap()
+                            };
+                            drive_sort_sink(&sink, &fund, output, inputs, workers, boundary, &ctx)
+                        } else {
+                            let sink = SortSink::new(
+                                Arc::clone(&schema),
+                                keys.clone(),
+                                Arc::clone(&output),
+                            );
+                            let fund = |batch: &ExecBatch| {
+                                sink.spill_gate
+                                    .fund(&schema, &sink.keys(), batch, &ctx)
+                                    .unwrap()
+                            };
+                            drive_sort_sink(&sink, &fund, output, inputs, workers, boundary, &ctx)
+                        };
+                        let limit = topk.then_some(5);
+                        let offset = if topk { 2 } else { 0 };
+                        // A competitor (another query) that never releases makes a transfer fail
+                        // only when it must admit bytes nothing of this query can provide: an
+                        // uncharged input is charged in full before it is retained or flushed
+                        // (`F-005`), and after the first funded flush has spent the workspace on
+                        // its run index, input whose charge belongs to someone else cannot pay for
+                        // the next run.
+                        let hard_limit = matches!(
+                            (kind, boundary),
+                            (Ownership::Fresh, "first" | "later")
+                                | (Ownership::Shared | Ownership::Foreign, "first")
+                        );
+                        match got {
+                            Ok(got) if !hard_limit => {
+                                assert_valid_sorted_window(&got, &input, offset, limit, &context)
+                            }
+                            Err(error)
+                                if hard_limit
+                                    && error.contains("execution memory limit exceeded")
+                                    && error.contains("HardLimit") => {}
+                            Ok(_) => failures.push(format!("{context}: expected the hard limit")),
+                            Err(error) => failures.push(format!("{context}: {error}")),
+                        }
+                        drop(kept);
+                        assert_eq!(ctx.memory_manager().used_bytes(), 0, "{context}");
+                        assert_eq!(foreign.used_bytes(), 0, "{context}");
+                        assert_eq!(ctx.spill_manager().active_file_count(), 0, "{context}");
+                        cases += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(cases, 2 * 7 * 5 * 2);
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// A1.3.2 ties under changed worker order. Four batches over a five-key domain give every
+    /// key many rows with distinct payloads. Each of the 24 batch orders is consumed by one, two
+    /// or four workers, in memory and spilled, by a full sort and by top-k windows whose `OFFSET`
+    /// and `LIMIT` cut through tie groups. Which tied rows survive may change with the order;
+    /// each result has the reference key sequence, and every row is an unused input row with
+    /// its own payload.
+    #[test]
+    fn sort_and_topk_tie_payloads_are_valid_under_every_worker_order() {
+        let schema = arrow_schema_from_types(&[
+            ("k", DataType::Int64, false),
+            ("payload", DataType::VarChar, false),
+        ]);
+        let keys = vec![SortKeySpec {
+            expr: VecExpr::Column {
+                index: 0,
+                name: "k".into(),
+                data_type: DataType::Int64,
+            },
+            asc: true,
+            nulls_first: false,
+        }];
+        let pad = "t".repeat(700);
+        let batches: Vec<Vec<Vec<Value>>> = (0..4)
+            .map(|batch| {
+                (0..8)
+                    .map(|row| {
+                        vec![
+                            Value::Int64((batch * 3 + row * 7) % 5),
+                            Value::VarChar(format!("{batch}.{row}.{pad}")),
+                        ]
+                    })
+                    .collect()
+            })
+            .collect();
+        let input: Vec<Vec<Value>> = batches.concat();
+        // The check accepts a valid order and rejects a payload moved to another key or a
+        // repeated row.
+        let mut valid = input.clone();
+        valid.sort_by_key(|row| format!("{:?}", row[0]));
+        assert_valid_sorted_window(&valid, &input, 0, None, "valid");
+        let mut moved = valid.clone();
+        let last = moved.len() - 1;
+        let payload = moved[0][1].clone();
+        moved[0][1] = moved[last][1].clone();
+        moved[last][1] = payload;
+        let mut repeated = valid.clone();
+        repeated[1] = repeated[0].clone();
+        for corrupt in [moved, repeated] {
+            assert!(
+                std::panic::catch_unwind(|| {
+                    assert_valid_sorted_window(&corrupt, &input, 0, None, "corrupt")
+                })
+                .is_err()
+            );
+        }
+        let mut orders = vec![vec![0usize, 1, 2, 3]];
+        // Every permutation of the four batches (Heap's algorithm).
+        let mut order = orders[0].clone();
+        let mut counters = [0usize; 4];
+        let mut i = 1;
+        while i < 4 {
+            if counters[i] < i {
+                let swap = if i % 2 == 0 { 0 } else { counters[i] };
+                order.swap(swap, i);
+                orders.push(order.clone());
+                counters[i] += 1;
+                i = 1;
+            } else {
+                counters[i] = 0;
+                i += 1;
+            }
+        }
+        assert_eq!(orders.len(), 24);
+        let windows: [(usize, Option<usize>); 3] = [(0, None), (3, Some(7)), (13, Some(1))];
+        let mut runs = 0;
+        for spill in [false, true] {
+            let config = ExecutionConfig {
+                memory_limit_bytes: if spill { 40 * 1024 } else { 16 * 1024 * 1024 },
+                spill_trigger_ratio: 0.75,
+                target_batch_size: 8,
+                ..ExecutionConfig::default()
+            };
+            for (offset, limit) in windows {
+                for workers in [1, 2, 4] {
+                    for order in &orders {
+                        let context =
+                            format!("spill={spill} window={offset}+{limit:?} {workers} {order:?}");
+                        let stats = AtomicExecutionStats::default();
+                        let cancelled = AtomicBool::new(false);
+                        let ctx = ExecContext::for_test(&[], &config, &stats, &cancelled);
+                        let foreign = Arc::new(crate::exec::spill::MemoryManager::new(1024, 0.75));
+                        let output = Arc::new(SpoolBuffer::new());
+                        let inputs: Vec<(usize, SortInput<'_>)> = order
+                            .iter()
+                            .enumerate()
+                            .map(|(position, &batch)| {
+                                let (schema, ctx, foreign) = (&schema, &ctx, &foreign);
+                                let rows = &batches[batch];
+                                let input: SortInput<'_> = Box::new(move || {
+                                    owned_sort_input(
+                                        Ownership::Charged,
+                                        schema,
+                                        rows,
+                                        ctx,
+                                        foreign,
+                                        &mut Vec::new(),
+                                    )
+                                });
+                                (position % workers, input)
+                            })
+                            .collect();
+                        let got = match limit {
+                            Some(limit) => {
+                                let sink = TopKSink::new(
+                                    Arc::clone(&schema),
+                                    keys.clone(),
+                                    limit,
+                                    offset,
+                                    Arc::clone(&output),
+                                );
+                                drive_sort_sink(
+                                    &sink,
+                                    &|_| true,
+                                    output,
+                                    inputs,
+                                    workers,
+                                    "ram",
+                                    &ctx,
+                                )
+                            }
+                            None => {
+                                let sink = SortSink::new(
+                                    Arc::clone(&schema),
+                                    keys.clone(),
+                                    Arc::clone(&output),
+                                );
+                                drive_sort_sink(
+                                    &sink,
+                                    &|_| true,
+                                    output,
+                                    inputs,
+                                    workers,
+                                    "ram",
+                                    &ctx,
+                                )
+                            }
+                        }
+                        .unwrap_or_else(|error| panic!("{context}: {error}"));
+                        assert_valid_sorted_window(&got, &input, offset, limit, &context);
+                        // Top-k may fall back to a spilled full sort under the small limit.
+                        let spilled = stats.snapshot().bytes_spilled > 0;
+                        assert!(spill || !spilled, "{context}");
+                        assert!(spilled || !spill || limit.is_some(), "{context}");
+                        assert_eq!(ctx.memory_manager().used_bytes(), 0, "{context}");
+                        assert_eq!(ctx.spill_manager().active_file_count(), 0, "{context}");
+                        runs += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(runs, 2 * 3 * 3 * 24);
+    }
+
+    /// A1.3.1: the sort write gate held through long physical I/O. Worker A spills its staged
+    /// batches under the gate and stalls inside its first block write. Worker B, refused by a
+    /// competitor, posts a relief request; worker C holds staged batches, and its relief needs
+    /// the gate. The gate stays held for the whole stall, and B is not answered during it. Once
+    /// A's write completes, C flushes and releases, B is admitted, and the sort output is
+    /// exact. In the cancelled variant, cancellation during the stall wakes B with
+    /// `Cancelled` before A's write resumes, and nothing remains.
+    #[test]
+    fn sort_gate_held_through_long_physical_io_keeps_relief_and_cancellation_live() {
+        use std::sync::mpsc;
+
+        use crate::exec::pipeline::pressure::{request_relief, with_relief, with_worker};
+        use crate::exec::spill::run_file::pause_run_writes;
+
+        let schema = arrow_schema_from_types(&[
+            ("id", DataType::Int64, false),
+            ("pad", DataType::VarChar, false),
+        ]);
+        let keys = vec![SortKeySpec {
+            expr: VecExpr::Column {
+                index: 0,
+                name: "id".into(),
+                data_type: DataType::Int64,
+            },
+            asc: true,
+            nulls_first: false,
+        }];
+        let pad = "g".repeat(1024);
+        let rows = |first: i64| -> Vec<Vec<Value>> {
+            (first..first + 16)
+                .map(|id| {
+                    vec![
+                        Value::Int64((id * 37) % 64),
+                        Value::VarChar(format!("{id}{pad}")),
+                    ]
+                })
+                .collect()
+        };
+        for cancel in [false, true] {
+            let config = ExecutionConfig {
+                memory_limit_bytes: 1024 * 1024,
+                spill_trigger_ratio: 0.75,
+                worker_threads: 3,
+                target_batch_size: 16,
+                ..ExecutionConfig::default()
+            };
+            let stats = AtomicExecutionStats::default();
+            let cancelled = AtomicBool::new(false);
+            let ctx = ExecContext::for_test(&[], &config, &stats, &cancelled);
+            let manager = Arc::clone(ctx.memory_manager());
+            let output = Arc::new(SpoolBuffer::new());
+            let sink = SortSink::new(Arc::clone(&schema), keys.clone(), Arc::clone(&output));
+            let mut input = Vec::new();
+            let mut stage = |first: i64| {
+                let mut local = sink.init_local(&ctx).unwrap();
+                for first in [first, first + 16] {
+                    let rows = rows(first);
+                    let batch = ExecBatch::new(rows_to_record_batch(&schema, &rows).unwrap());
+                    sink.consume(batch, &mut local, &ctx).unwrap();
+                    input.extend(rows);
+                }
+                assert!(local.spilled_runs.is_empty());
+                local
+            };
+            let (local_a, local_c) = (stage(0), stage(32));
+            let (staged_a, staged_c) = (
+                sink.relievable_bytes(&local_a),
+                sink.relievable_bytes(&local_c),
+            );
+            assert!(staged_a > 0 && staged_c > 0);
+            let mut competitor = ctx.reserve_memory("test_competitor");
+            competitor.try_grow(manager.available_bytes()).unwrap();
+            assert!(competitor.try_grow(1).is_err());
+            // B fits only after both A's and C's staged batches are on disk.
+            let wanted = staged_a + staged_c / 2;
+
+            // Every worker is registered before any request can be posted.
+            let registry = ctx.relief_registry();
+            let (worker_a, worker_b, worker_c) = (
+                registry.register(0),
+                registry.register(1),
+                registry.register(2),
+            );
+            worker_a.publish(staged_a);
+            worker_c.publish(staged_c);
+            let (paused_tx, paused) = mpsc::channel::<()>();
+            let (resume, resume_rx) = mpsc::channel::<()>();
+            let resume_rx = Arc::new(Mutex::new(resume_rx));
+            let paused_tx = Mutex::new(paused_tx);
+            let entered = AtomicBool::new(false);
+            let b_done = AtomicBool::new(false);
+            let (local_a, local_c, admitted) = std::thread::scope(|scope| {
+                let (sink, ctx, entered, b_done) = (&sink, &ctx, &entered, &b_done);
+                let a = scope.spawn(move || {
+                    let worker = worker_a;
+                    let mut local = local_a;
+                    let stalled = Arc::new(AtomicBool::new(false));
+                    let pause = {
+                        let paused_tx = paused_tx.lock().unwrap().clone();
+                        let resume_rx = Arc::clone(&resume_rx);
+                        move || {
+                            if !stalled.swap(true, AtomicOrdering::AcqRel) {
+                                paused_tx.send(()).unwrap();
+                                resume_rx.lock().unwrap().recv().unwrap();
+                            }
+                        }
+                    };
+                    let released = with_worker(Some(&worker), || {
+                        pause_run_writes(pause, || sink.relieve_pressure(&mut local, ctx))
+                    });
+                    worker.publish(sink.relievable_bytes(&local));
+                    // A answers the request after its flush, as `run_worker` does after consume.
+                    let nothing = || Ok(0);
+                    with_worker(Some(&worker), || {
+                        with_relief(&nothing, || worker.acknowledge(ctx))
+                    })
+                    .unwrap_or_else(|error| assert!(cancel, "{error}"));
+                    (local, released)
+                });
+                paused.recv().unwrap();
+                // A holds the gate for the whole stalled write.
+                assert!(sink.spill_gate.lock.try_write().is_err());
+                let c = scope.spawn(move || {
+                    let worker = worker_c;
+                    let local = std::cell::RefCell::new(local_c);
+                    let relief = || {
+                        let mut local = local.borrow_mut();
+                        let released = sink.relieve_pressure(&mut local, ctx)?;
+                        worker.publish(sink.relievable_bytes(&local));
+                        Ok(released)
+                    };
+                    registry.wait_for_posted_request();
+                    entered.store(true, AtomicOrdering::Release);
+                    let acknowledged = with_worker(Some(&worker), || {
+                        with_relief(&relief, || worker.acknowledge(ctx))
+                    });
+                    drop(worker);
+                    (local.into_inner(), acknowledged)
+                });
+                let b_thread = scope.spawn(move || {
+                    let worker = worker_b;
+                    let mut reservation = ctx.reserve_memory("test_requester");
+                    let nothing = || Ok(0);
+                    let admitted = with_worker(Some(&worker), || {
+                        with_relief(&nothing, || request_relief(&mut reservation, wanted, ctx))
+                    })
+                    .map(|()| reservation.reserved());
+                    b_done.store(true, AtomicOrdering::Release);
+                    (admitted, reservation)
+                });
+                registry.wait_for_posted_request();
+                while !entered.load(AtomicOrdering::Acquire) {
+                    std::thread::yield_now();
+                }
+                assert!(sink.spill_gate.lock.try_write().is_err());
+                assert!(!b_done.load(AtomicOrdering::Acquire));
+                let b = if cancel {
+                    // Cancellation reaches the requester while A's write is still stalled.
+                    ctx.cancel();
+                    let b = b_thread.join().unwrap();
+                    assert!(sink.spill_gate.lock.try_write().is_err());
+                    Ok(b)
+                } else {
+                    Err(b_thread)
+                };
+                resume.send(()).unwrap();
+                let (local_a, released_a) = a.join().unwrap();
+                let (local_c, acknowledged) = c.join().unwrap();
+                if cancel {
+                    // The resumed flush and C's relief observe the cancellation.
+                    assert!(matches!(released_a, Ok(_) | Err(Error::Cancelled)));
+                    assert!(matches!(acknowledged, Ok(()) | Err(Error::Cancelled)));
+                } else {
+                    assert_eq!(released_a.unwrap(), staged_a);
+                    acknowledged.unwrap();
+                }
+                let (admitted, reservation) = b.unwrap_or_else(|thread| thread.join().unwrap());
+                drop(reservation);
+                (local_a, local_c, admitted)
+            });
+            if cancel {
+                assert!(matches!(admitted, Err(Error::Cancelled)), "{admitted:?}");
+                drop((local_a, local_c));
+            } else {
+                // C released its staged batches on B's request, after A's stalled write. B
+                // was admitted once that release arrived, whether or not A had answered yet.
+                assert_eq!(sink.relievable_bytes(&local_c), 0);
+                assert_eq!(admitted.unwrap(), wanted);
+                let trace = manager.admission_trace();
+                assert!(trace.iter().any(|event| event.label == "worker_relief"
+                    && event.requested == staged_c
+                    && event.outcome == AdmissionOutcome::FallbackSucceeded));
+                assert!(trace.iter().any(|event| event.label == "test_requester"
+                    && event.outcome == AdmissionOutcome::FallbackSucceeded
+                    && event.relief_acknowledged >= 1));
+                drop(competitor);
+                sink.combine(local_a, &ctx).unwrap();
+                sink.combine(local_c, &ctx).unwrap();
+                sink.finalize(&ctx).unwrap();
+                let source = SpoolSource::new(Arc::clone(&output));
+                let mut local = source.init_local(&ctx).unwrap();
+                let mut got = Vec::new();
+                while let Some(batch) = source.next_batch(&mut local, &ctx).unwrap() {
+                    batch.append_rows(&mut got).unwrap();
+                }
+                drop(local);
+                drop(source);
+                assert_valid_sorted_window(&got, &input, 0, None, "gate");
+                assert!(stats.snapshot().bytes_spilled > 0);
+                drop(sink);
+                drop(output);
+                assert_eq!(manager.used_bytes(), 0);
+                assert_eq!(ctx.spill_manager().active_file_count(), 0);
+                continue;
+            }
+            drop(competitor);
+            drop(sink);
+            drop(output);
+            assert_eq!(manager.used_bytes(), 0);
+            assert_eq!(ctx.spill_manager().active_file_count(), 0);
         }
     }
 }

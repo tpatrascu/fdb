@@ -24,6 +24,18 @@ use std::path::Path;
 /// Describe a removed design in prose instead (see the banner in `docs/IMPLEMENTATION_PLAN.md`).
 const FORBIDDEN_IDENTIFIERS: &[(&str, &str)] = &[
     (
+        "wait_for_release",
+        "removed in A1.3: query workers use generation-based relief",
+    ),
+    (
+        "grow_after_releases",
+        "removed in A1.3: query workers use generation-based relief",
+    ),
+    (
+        "DIRECT_FLUSH_RELEASE_WAITS",
+        "removed in A1.3: query workers use generation-based relief",
+    ),
+    (
         ".index_entries()",
         "removed in A1.2.5: a run's sparse index may be paged, so readers expose \
          block_location(idx) and the fallible block_index_entry(idx) instead of a resident slice",

@@ -14,8 +14,8 @@ pub mod spool;
 pub mod window;
 
 use std::any::Any;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use crate::db::{Database, OwnedTransaction};
 use crate::error::{Error, Result};
@@ -57,6 +57,7 @@ pub struct ExecContext<'a> {
     memory: Arc<MemoryManager>,
     spill: Arc<SpillManager>,
     query_id: u64,
+    relief: OnceLock<Arc<pressure::ReliefRegistry>>,
 }
 
 impl<'a> ExecContext<'a> {
@@ -95,6 +96,7 @@ impl<'a> ExecContext<'a> {
             memory,
             spill,
             query_id,
+            relief: OnceLock::new(),
         }
     }
 
@@ -118,6 +120,7 @@ impl<'a> ExecContext<'a> {
             memory,
             spill,
             query_id,
+            relief: OnceLock::new(),
         }
     }
 
@@ -142,6 +145,7 @@ impl<'a> ExecContext<'a> {
             memory,
             spill,
             query_id,
+            relief: OnceLock::new(),
         }
     }
 
@@ -166,6 +170,7 @@ impl<'a> ExecContext<'a> {
             memory,
             spill,
             query_id,
+            relief: OnceLock::new(),
         }
     }
 
@@ -207,12 +212,24 @@ impl<'a> ExecContext<'a> {
 
     #[inline]
     pub fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::Relaxed)
+        self.cancelled.load(Ordering::Acquire)
     }
 
     #[inline]
     pub fn cancel(&self) {
-        self.cancelled.store(true, Ordering::Relaxed);
+        self.cancelled.store(true, Ordering::Release);
+        if let Some(relief) = self.relief.get() {
+            relief.wake();
+        }
+    }
+
+    pub(crate) fn relief_registry(&self) -> &Arc<pressure::ReliefRegistry> {
+        self.relief
+            .get_or_init(|| Arc::new(pressure::ReliefRegistry::new(self.worker_threads())))
+    }
+
+    pub(crate) fn active_relief_registry(&self) -> Option<&pressure::ReliefRegistry> {
+        self.relief.get().map(Arc::as_ref)
     }
 
     #[inline]
@@ -369,6 +386,11 @@ pub trait PipelineSink: Send + Sync {
     /// Whether multiple workers may concurrently call `consume` with separate `LocalState`s (default: `true`).
     fn supports_parallel(&self) -> bool {
         true
+    }
+
+    /// Estimate independently releasable bytes in this local sink state.
+    fn relievable_bytes(&self, _local: &Self::LocalState) -> usize {
+        0
     }
 
     /// Release memory this worker's `local` state retains (for example by spilling staged
@@ -539,6 +561,7 @@ pub(crate) trait DynPipelineSink: Send + Sync {
     fn combine_dyn(&self, local: LocalStateBox, ctx: &ExecContext<'_>) -> Result<()>;
     fn finalize_dyn(&self, ctx: &ExecContext<'_>) -> Result<()>;
     fn supports_parallel_dyn(&self) -> bool;
+    fn relievable_bytes_dyn(&self, local: &LocalStateBox) -> usize;
     fn relieve_pressure_dyn(
         &self,
         local: &mut LocalStateBox,
@@ -576,6 +599,10 @@ impl<T: PipelineSink> DynPipelineSink for T {
 
     fn supports_parallel_dyn(&self) -> bool {
         self.supports_parallel()
+    }
+
+    fn relievable_bytes_dyn(&self, local: &LocalStateBox) -> usize {
+        self.relievable_bytes(local.downcast_ref::<T::LocalState>().unwrap())
     }
 
     fn relieve_pressure_dyn(

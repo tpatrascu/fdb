@@ -26,8 +26,9 @@ use crate::exec::spill::memory::{
 };
 use crate::exec::spill::run_file::{
     DecodedRunBlock, RunFileReader, RunFileWriter, RunWriteOptions, SortKeyDir,
-    spill_gather_row_bytes,
+    spill_gather_row_bytes, spill_schema_bytes, spill_write_row_headroom,
 };
+use crate::exec::spill::workspace::{SpillWorkspace, admission_scope};
 use crate::index::key::{
     TAG_NON_NULL, TAG_NULL, encode_ordered_bytes, encode_value, prefix_successor,
 };
@@ -460,7 +461,7 @@ impl RunCursor {
             batch,
             keys,
             reservation: charge,
-        } = reader.read_block_reserved(idx, reservation.sibling("merge_disk_block"))?;
+        } = reader.read_merge_head(idx, reservation.sibling("merge_disk_block"))?;
         let keys = keys.ok_or_else(|| Error::SpillCorrupt {
             path: reader.path().to_path_buf(),
             reason: format!("sorted merge block {idx} missing encoded keys"),
@@ -748,6 +749,7 @@ pub struct MergeCursor {
     bound_reservation: MemoryReservation,
     pending_run: Option<usize>,
     output_limit: usize,
+    workspace: Option<SpillWorkspace>,
     /// Whether any input run carries explicit Z-set weights (`weights = Some`).
     preserve_weights: bool,
     /// Intermediate `reduce_sorted_runs` passes split overflowed `ZSetConsolidate` weights into
@@ -784,6 +786,39 @@ impl MergeCursor {
             None,
             reservation,
         )
+    }
+
+    /// Fund a raw sort consumer before loading its first head. The refill and first
+    /// output remain protected across pulls.
+    pub(crate) fn new_raw_disk(
+        schema: SchemaRef,
+        readers: &[Arc<RunFileReader>],
+        target_batch_size: usize,
+        reservation: MemoryReservation,
+    ) -> Result<Self> {
+        let _scope = admission_scope("merge", "raw_open");
+        let budget = MergePassBudget::for_readers(readers);
+        let mut workspace = SpillWorkspace::new(&reservation, "merge_raw_workspace");
+        let required = budget.required(&schema, false, false);
+        if !workspace.ensure(required)? {
+            return Err(merge_refusal(&reservation, required));
+        }
+        let mut cursor = workspace.drain_for(MERGE_PASS_LABELS, || {
+            let sources = readers
+                .iter()
+                .cloned()
+                .map(MergeRunSource::OnDisk)
+                .collect();
+            Self::new(
+                schema,
+                sources,
+                MergeMode::RawSort,
+                target_batch_size,
+                reservation,
+            )
+        })?;
+        cursor.workspace = Some(workspace);
+        Ok(cursor)
     }
 
     /// Construct a merge cursor pre-seeked to `prefix` with exclusive upper bound
@@ -860,6 +895,7 @@ impl MergeCursor {
             bound_reservation,
             pending_run: None,
             output_limit: usize::MAX,
+            workspace: None,
             preserve_weights,
             split_zset_overflow: false,
             upper_bound,
@@ -1022,6 +1058,15 @@ impl MergeCursor {
         &mut self,
         cancelled: &AtomicBool,
     ) -> Result<Option<ExecBatch>> {
+        let _scope = admission_scope("merge", "payload");
+        if let Some(workspace) = self.workspace.take() {
+            let result = workspace.drain_for(MERGE_PASS_LABELS, || {
+                self.next_batch_raw(cancelled, None)
+                    .map(|batch| batch.map(|(batch, _)| batch))
+            });
+            self.workspace = Some(workspace);
+            return result;
+        }
         match self.mode {
             MergeMode::RawSort => self
                 .next_batch_raw(cancelled, None)
@@ -2291,6 +2336,151 @@ fn gather_interleaved(
     compact_owned_byte_view_record_batch(rb)
 }
 
+/// Mandatory admissions inside a merge. Optional rows and index growth are admitted
+/// against unprotected bytes by their existing callers.
+const MERGE_PASS_LABELS: &[&str] = &[
+    "merge_reduce",
+    "spool_sorted_merge",
+    "sort_validate_merge",
+    "merge_sources",
+    "merge_disk_block",
+    "merge_output",
+    "merge_spine_output",
+    "merge_spine_key",
+    "merge_zset_output",
+    "merge_zset_key",
+    "merge_zset_window",
+    "merge_zset_identity",
+    "merge_run_index",
+    "spill_encode",
+    "spill_write_slice",
+    "spill_index_entry",
+    "spill_index_paging",
+    "spill_schema",
+];
+
+#[derive(Clone, Copy, Default)]
+struct MergePassBudget {
+    runs: usize,
+    heads: usize,
+    io: usize,
+    row: usize,
+    key: usize,
+    weighted: bool,
+}
+
+impl MergePassBudget {
+    fn for_readers(readers: &[Arc<RunFileReader>]) -> Self {
+        let mut budget = Self::default();
+        for reader in readers {
+            budget.include(reader);
+        }
+        budget
+    }
+
+    fn include(&mut self, run: &RunFileReader) {
+        let (row, key) = run.merge_row_bounds();
+        self.runs += 1;
+        self.heads = self.heads.saturating_add(run.max_decoded_block_bytes());
+        self.io = self.io.max(run.max_block_bytes());
+        self.row = self.row.max(row);
+        self.key = self.key.max(key);
+        self.weighted |= run.has_weights();
+    }
+
+    fn required(self, schema: &SchemaRef, keyed: bool, write: bool) -> usize {
+        let gather = schema
+            .fields()
+            .len()
+            .saturating_mul(384)
+            .saturating_add(self.runs.saturating_mul(128))
+            .saturating_add(384)
+            .saturating_add(self.row)
+            .saturating_add(if keyed { self.key.saturating_mul(2) } else { 0 });
+        let writer = if write {
+            spill_write_row_headroom(schema.fields().len(), self.row.saturating_add(self.key))
+                .saturating_add(self.key.saturating_mul(3))
+                .saturating_add(spill_schema_bytes(schema))
+                .saturating_add(2048)
+        } else {
+            0
+        };
+        self.heads
+            .saturating_add(MergeCursor::run_overhead_bytes(self.runs))
+            .saturating_add(self.runs.saturating_mul(size_of::<MergeRunSource>()))
+            .saturating_add(self.io.max(gather.saturating_add(writer)))
+    }
+}
+
+/// Points in [`reduce_sorted_runs`] where a test can change memory pressure and
+/// observe fan-in selection.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MergeGroupEvent {
+    /// A reduction pass starts with `runs` inputs, before the final-read check.
+    PassStart { pass: usize, runs: usize },
+    /// Fan-in selection for one intermediate group is about to begin.
+    GroupStart { pass: usize, group: usize },
+    /// `runs` inputs were selected and their workspace is funded; the drain follows.
+    GroupSelected {
+        pass: usize,
+        group: usize,
+        runs: usize,
+    },
+}
+
+#[cfg(test)]
+type MergeGroupHook = Box<dyn FnMut(MergeGroupEvent)>;
+
+#[cfg(test)]
+thread_local! {
+    static MERGE_GROUP_HOOK: std::cell::RefCell<Option<MergeGroupHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn observe_merge_groups<T>(
+    hook: impl FnMut(MergeGroupEvent) + 'static,
+    run: impl FnOnce() -> T,
+) -> T {
+    struct Restore(Option<MergeGroupHook>);
+
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let previous = self.0.take();
+            MERGE_GROUP_HOOK.with(|slot| *slot.borrow_mut() = previous);
+        }
+    }
+
+    let previous = MERGE_GROUP_HOOK.with(|slot| slot.borrow_mut().replace(Box::new(hook)));
+    let _restore = Restore(previous);
+    run()
+}
+
+#[cfg(test)]
+fn merge_group_hook(event: MergeGroupEvent) {
+    MERGE_GROUP_HOOK.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().as_mut() {
+            hook(event);
+        }
+    });
+}
+
+/// Report a fan-in selection point to the test hook. Compiles to nothing outside tests.
+macro_rules! merge_group_event {
+    ($event:expr) => {
+        #[cfg(test)]
+        merge_group_hook($event);
+    };
+}
+
+fn merge_refusal(reservation: &MemoryReservation, bytes: usize) -> Error {
+    Error::MemoryLimitExceeded {
+        requested: reservation.manager().used_bytes().saturating_add(bytes),
+        limit: reservation.limit_bytes(),
+    }
+}
+
 /// Multi-pass fan-in reduction: repeatedly merges groups of at most `max_fanin` sorted runs
 /// into new sorted `.run` files (dropping consumed child runs immediately) until
 /// `runs.len() <= max_fanin`.
@@ -2309,126 +2499,136 @@ pub fn reduce_sorted_runs(
     cancelled: &AtomicBool,
 ) -> Result<Vec<Arc<RunFileReader>>> {
     let fanin = max_fanin.clamp(2, 64);
-    let read_budget = |run: &RunFileReader| {
-        run.max_retained_block_read_bytes()
-            .saturating_add(MergeCursor::run_overhead_bytes(1))
-            .saturating_add(size_of::<MergeRunSource>())
+    let _scope = admission_scope("merge", "reduce");
+    let template = memory.reserve(
+        "merge_reduce",
+        Some(Arc::clone(stats.query_memory_account())),
+    );
+    let pass_mode = match mode {
+        MergeMode::SpineConsolidate { .. } => MergeMode::SpineConsolidate {
+            split_overflow_pieces: true,
+        },
+        other => other,
     };
+    let mut _pass = 0usize;
     while runs.len() > 1 {
         if cancelled.load(AtomicOrdering::Relaxed) {
             return Err(Error::Cancelled);
         }
-        let total_read: usize = runs
-            .iter()
-            .map(|run| read_budget(run))
-            .fold(0, usize::saturating_add);
-        if runs.len() <= fanin && total_read <= memory.available_bytes() / 2 {
-            break;
+        merge_group_event!(MergeGroupEvent::PassStart {
+            pass: _pass,
+            runs: runs.len(),
+        });
+        // Verify the minimum final read budget by admission before returning a group for the
+        // downstream cursor. The raw spool acquires its own credit before opening the heads.
+        if runs.len() <= fanin {
+            let budget = MergePassBudget::for_readers(&runs);
+            let mut final_read = SpillWorkspace::new(&template, "merge_final_read");
+            let required = budget.required(schema, mode != MergeMode::RawSort, false);
+            // The final consumer needs space for its own state alongside the merge.
+            // Admit both shares for a larger final group. With only two runs, allow the
+            // minimum read footprint if the downstream share cannot fit.
+            if final_read.ensure(required.saturating_mul(2))?
+                || (runs.len() == 2 && final_read.ensure(required)?)
+            {
+                break;
+            }
         }
         let mut next_level = Vec::with_capacity(runs.len().div_ceil(fanin));
-        let previous_count = runs.len();
         let mut iter = runs.into_iter().peekable();
+        let mut _group = 0usize;
         while let Some(first) = iter.next() {
-            let available = memory.available_bytes();
-            let mut chunk_read = read_budget(&first);
+            if iter.peek().is_none() {
+                next_level.push(first);
+                break;
+            }
+            if cancelled.load(AtomicOrdering::Relaxed) {
+                return Err(Error::Cancelled);
+            }
+            merge_group_event!(MergeGroupEvent::GroupStart {
+                pass: _pass,
+                group: _group,
+            });
+            let mut workspace = SpillWorkspace::new(&template, "merge_pass_workspace");
+            let mut budget = MergePassBudget::default();
+            budget.include(&first);
             let mut chunk = vec![first];
-            while let Some(next) = iter.peek() {
-                let with_next = chunk_read.saturating_add(read_budget(next));
-                if (chunk.len() == fanin || with_next > available / 2)
-                    && (chunk.len() != 1 || with_next > available || previous_count == 2)
-                {
+            while chunk.len() < fanin {
+                let Some(next) = iter.peek() else { break };
+                let mut candidate = budget;
+                candidate.include(next);
+                let required = candidate.required(schema, true, true);
+                // Keep an ordinary batch budget next to a larger merge. A greedy group
+                // can fit its heads and still leave room only for singleton blocks, whose
+                // persistent index would choke the next group. Verify the extra room
+                // with a real reservation, then leave it free for the optional rows.
+                let mut batch_budget = template.sibling("merge_pass_batch_budget");
+                if chunk.len() > 1 && batch_budget.try_grow_optional(required).is_err() {
                     break;
                 }
-                chunk_read = with_next;
-                chunk.push(iter.next().unwrap());
-            }
-            if chunk.len() == 1 {
-                next_level.push(chunk.pop().unwrap());
-                continue;
-            }
-            let has_weights = matches!(
-                mode,
-                MergeMode::ZSetConsolidate | MergeMode::SpineConsolidate { .. }
-            ) || chunk.iter().any(|r| r.has_weights());
-            let sources: Vec<MergeRunSource> =
-                chunk.into_iter().map(MergeRunSource::OnDisk).collect();
-            let reservation = memory.reserve(
-                "merge_reduce",
-                Some(Arc::clone(stats.query_memory_account())),
-            );
-            // Intermediate fan-in passes ALWAYS split intermediate `i128` sums exceeding `i64`
-            // into signed `i64` pieces so cancellation with remaining runs is preserved (F-020).
-            let intermediate_mode = match mode {
-                MergeMode::RawSort => MergeMode::RawSort,
-                MergeMode::ZSetConsolidate => MergeMode::ZSetConsolidate,
-                MergeMode::SpineConsolidate { .. } => MergeMode::SpineConsolidate {
-                    split_overflow_pieces: true,
-                },
-            };
-            let mut cursor = MergeCursor::new(
-                Arc::clone(schema),
-                sources,
-                intermediate_mode,
-                target_batch_size,
-                reservation,
-            )?;
-            if matches!(mode, MergeMode::ZSetConsolidate) {
-                cursor.split_zset_overflow = true;
-            }
-            let opts = RunWriteOptions::sorted(sort_dirs.to_vec(), has_weights);
-            let mut writer = RunFileWriter::create_budgeted_spill(
-                spill,
-                query_id,
-                Arc::clone(schema),
-                opts,
-                stats,
-                memory.reserve(
-                    "merge_run_index",
-                    Some(Arc::clone(stats.query_memory_account())),
-                ),
-            )?;
-            loop {
-                // Finish reading the next head before budgeting the encoder and gather. Their
-                // scratch space cannot overlap this positional read.
-                cursor.load_pending_run(cancelled)?;
-                let available = memory.available_bytes();
-                let mut writer_headroom = memory.reserve(
-                    "merge_write_headroom",
-                    Some(Arc::clone(stats.query_memory_account())),
-                );
-                writer_headroom.try_grow((available / 4).min(memory.limit_bytes() / 16))?;
-                cursor.output_limit = available / 2;
-                let Some((batch, keys)) = cursor.next_batch(cancelled)? else {
+                if !workspace.ensure(required)? {
+                    if chunk.len() == 1 {
+                        return Err(merge_refusal(&template, workspace.shortfall(required)));
+                    }
                     break;
-                };
-                writer.with_workspace(&mut writer_headroom, |w| {
-                    w.append_bounded(&batch, Some(&keys), stats)
-                })?;
+                }
+                chunk.push(iter.next().unwrap());
+                budget = candidate;
             }
-            // Drop cursor (and its consumed child `Arc<RunFileReader>`s) before moving to next chunk.
-            drop(cursor);
-            let merged = writer.finish(Some(stats))?;
+            merge_group_event!(MergeGroupEvent::GroupSelected {
+                pass: _pass,
+                group: _group,
+                runs: chunk.len(),
+            });
+            _group += 1;
+            let merged = workspace.drain_for(MERGE_PASS_LABELS, || {
+                let sources = chunk.into_iter().map(MergeRunSource::OnDisk).collect();
+                let mut cursor = MergeCursor::new(
+                    Arc::clone(schema),
+                    sources,
+                    pass_mode,
+                    target_batch_size,
+                    template.sibling("merge_reduce"),
+                )?;
+                // Intermediate consolidations can split i128 totals. Downstream runs may
+                // contain canceling weights for the same key.
+                cursor.split_zset_overflow = matches!(mode, MergeMode::ZSetConsolidate);
+                let weighted = budget.weighted || mode != MergeMode::RawSort;
+                let mut writer = RunFileWriter::create_budgeted_spill(
+                    spill,
+                    query_id,
+                    Arc::clone(schema),
+                    RunWriteOptions::sorted(sort_dirs.to_vec(), weighted),
+                    stats,
+                    template.sibling("merge_run_index"),
+                )?;
+                loop {
+                    cursor.load_pending_run(cancelled)?;
+                    let available = memory.available_bytes();
+                    cursor.set_output_limit(available / 3);
+                    let Some((batch, keys)) = cursor.next_batch(cancelled)? else {
+                        break;
+                    };
+                    writer.append_bounded(&batch, Some(&keys), stats)?;
+                }
+                drop(cursor);
+                writer.finish(Some(stats))
+            })?;
             if merged.row_count() > 0 {
                 next_level.push(merged);
             }
         }
-        if next_level.len() == previous_count {
-            // A final reader can use the remaining hard budget without an output writer.
-            if previous_count <= fanin && total_read <= memory.available_bytes() {
-                return Ok(next_level);
-            }
-            return Err(Error::MemoryLimitExceeded {
-                requested: memory.used_bytes().saturating_add(total_read),
-                limit: memory.limit_bytes(),
-            });
-        }
         runs = next_level;
+        _pass += 1;
     }
     Ok(runs)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
     use arrow_array::{Int64Array, StringViewArray, UInt32Array};
     use arrow_schema::{DataType as ArrowDataType, Field, Schema};
 
@@ -2477,6 +2677,205 @@ mod tests {
         let mut w = RunFileWriter::create_spill(mgr, 1, Arc::clone(schema), opts, stats).unwrap();
         w.append_block(&eb, Some(&keys), Some(stats)).unwrap();
         w.finish(Some(stats)).unwrap()
+    }
+
+    /// A1.3.4 matrix: merge every pair of input kinds, and all seven together, as a raw sort
+    /// that carries signed weights. The kinds are fresh, charged, pinned, sparse (a slice whose
+    /// views address a larger buffer), foreign (charged to another manager), shared (an owner
+    /// kept by the cursor) and on-disk. With every byte claimed the first output is refused;
+    /// after that, before each output a competitor claims every byte except the cursor's
+    /// admitted headroom. Output order, payloads and signed weights are exact, every output is
+    /// charged to the query's manager while the foreign charge is untouched, and memory and
+    /// files return to zero.
+    #[test]
+    fn merge_input_kind_cross_product_is_exact_under_a_competitor() {
+        #[derive(Clone, Copy, Debug)]
+        enum Kind {
+            Fresh,
+            Charged,
+            Pinned,
+            Sparse,
+            Foreign,
+            Shared,
+            Disk,
+        }
+        const KINDS: [Kind; 7] = [
+            Kind::Fresh,
+            Kind::Charged,
+            Kind::Pinned,
+            Kind::Sparse,
+            Kind::Foreign,
+            Kind::Shared,
+            Kind::Disk,
+        ];
+        const ROWS: i64 = 6;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", ArrowDataType::Int64, false),
+            Field::new("v", ArrowDataType::Utf8View, false),
+        ]));
+        let value = |id: i64| format!("{id:04}{}", "v".repeat(200));
+        let weight = |id: i64| if id % 2 == 0 { id + 1 } else { -(id + 1) };
+        let mut combos: Vec<Vec<Kind>> = Vec::new();
+        for (i, a) in KINDS.iter().enumerate() {
+            for b in &KINDS[i..] {
+                combos.push(vec![*a, *b]);
+            }
+        }
+        combos.push(KINDS.to_vec());
+        let mut merges = 0;
+        // `next_raw_batch_headroom` describes raw output only. Z-set consolidation of disk
+        // runs is funded by `reduce_sorted_runs` and covered by its own tests.
+        for mode in [MergeMode::RawSort] {
+            for kinds in &combos {
+                let spill = Arc::new(SpillManager::ephemeral());
+                let memory = Arc::new(MemoryManager::new(256 * 1024, 0.75));
+                let foreign = Arc::new(MemoryManager::new(1024 * 1024, 0.75));
+                let stats = AtomicExecutionStats::default();
+                let cancelled = AtomicBool::new(false);
+                let runs = kinds.len() as i64;
+                let mut reservation = memory.reserve("test_merge", None);
+                let mut sources = Vec::new();
+                for (run, kind) in kinds.iter().enumerate() {
+                    // Keys interleave across every run.
+                    let ids: Vec<i64> = (0..ROWS).map(|row| row * runs + run as i64).collect();
+                    let values: Vec<String> = ids.iter().map(|&id| value(id)).collect();
+                    let vals: Vec<&str> = values.iter().map(String::as_str).collect();
+                    let weights: Vec<i64> = ids.iter().map(|&id| weight(id)).collect();
+                    let (batch, keys) = make_sorted_batch(&schema, &ids, &vals, Some(&weights));
+                    let charge = |mgr: &Arc<MemoryManager>, batch: &ExecBatch| {
+                        let mut res = mgr.reserve("test_input", None);
+                        res.try_grow(exec_batch_memory_bytes(batch)).unwrap();
+                        res
+                    };
+                    reservation.try_grow(keys.memory_bytes()).unwrap();
+                    sources.push(match kind {
+                        Kind::Fresh => {
+                            reservation
+                                .try_grow(exec_batch_memory_bytes(&batch))
+                                .unwrap();
+                            MergeRunSource::InMemory { batch, keys }
+                        }
+                        Kind::Charged => {
+                            let res = charge(&memory, &batch);
+                            MergeRunSource::InMemory {
+                                batch: batch.attach_reservation(res),
+                                keys,
+                            }
+                        }
+                        Kind::Pinned => {
+                            let res = Arc::new(charge(&memory, &batch));
+                            MergeRunSource::InMemory {
+                                batch: batch.into_pinned_external(res),
+                                keys,
+                            }
+                        }
+                        Kind::Sparse => {
+                            // The same sorted rows followed by wide rows the slice cuts off.
+                            let mut wide_ids = ids.clone();
+                            wide_ids.extend((0..12).map(|extra| 1_000_000 + extra));
+                            let mut wide_values = values.clone();
+                            wide_values.extend((0..12).map(|_| "w".repeat(2_000)));
+                            let wide_vals: Vec<&str> =
+                                wide_values.iter().map(String::as_str).collect();
+                            let mut wide_weights = weights.clone();
+                            wide_weights.extend(std::iter::repeat_n(1, 12));
+                            let (wide, _) = make_sorted_batch(
+                                &schema,
+                                &wide_ids,
+                                &wide_vals,
+                                Some(&wide_weights),
+                            );
+                            let res = charge(&memory, &wide);
+                            let sliced = wide.attach_reservation(res).slice(0, ROWS as usize);
+                            MergeRunSource::InMemory {
+                                batch: sliced,
+                                keys,
+                            }
+                        }
+                        Kind::Foreign => {
+                            let res = charge(&foreign, &batch);
+                            MergeRunSource::InMemory {
+                                batch: batch.attach_reservation(res),
+                                keys,
+                            }
+                        }
+                        Kind::Shared => {
+                            let owner = Arc::new(charge(&memory, &batch));
+                            MergeRunSource::InMemoryShared {
+                                batch,
+                                keys: Arc::new(keys),
+                                owner,
+                            }
+                        }
+                        Kind::Disk => {
+                            reservation.shrink(keys.memory_bytes());
+                            MergeRunSource::OnDisk(make_sorted_run(
+                                &spill,
+                                &stats,
+                                &schema,
+                                &ids,
+                                &vals,
+                                Some(&weights),
+                            ))
+                        }
+                    });
+                }
+                let foreign_charge = foreign.used_bytes();
+                let mut cursor =
+                    MergeCursor::new(Arc::clone(&schema), sources, mode, 4, reservation).unwrap();
+                let mut competing = memory.reserve("test_competing", None);
+                // With every byte claimed the first output is refused, and the retry below
+                // still produces every row exactly once.
+                competing.try_grow(memory.available_bytes()).unwrap();
+                assert!(memory.reserve("one_more_byte", None).try_grow(1).is_err());
+                assert!(
+                    matches!(
+                        cursor.next_payload_batch(&cancelled),
+                        Err(Error::MemoryLimitExceeded { .. })
+                    ),
+                    "{kinds:?}"
+                );
+                let mut actual = Vec::new();
+                loop {
+                    competing.release_all();
+                    let headroom = cursor.next_raw_batch_headroom();
+                    competing
+                        .try_grow(memory.available_bytes().saturating_sub(headroom))
+                        .unwrap();
+                    assert_eq!(memory.available_bytes(), headroom, "{kinds:?}");
+                    let next = cursor.next_payload_batch(&cancelled);
+                    let Some(batch) = next.unwrap_or_else(|error| {
+                        panic!("{kinds:?} after {} rows: {error}", actual.len())
+                    }) else {
+                        break;
+                    };
+                    assert!(batch.is_charged_or_pinned(), "{mode:?} {kinds:?}");
+                    assert_eq!(foreign.used_bytes(), foreign_charge, "{kinds:?}");
+                    batch.append_rows(&mut actual).unwrap();
+                    let weights = batch.weights.as_ref().expect("weights are preserved");
+                    let start = actual.len() - batch.num_rows();
+                    for (offset, row) in actual[start..].iter_mut().enumerate() {
+                        row.push(Value::Int64(weights.value(offset)));
+                    }
+                }
+                let expected: Vec<Vec<Value>> = (0..ROWS * runs)
+                    .map(|id| {
+                        vec![
+                            Value::Int64(id),
+                            Value::VarChar(value(id)),
+                            Value::Int64(weight(id)),
+                        ]
+                    })
+                    .collect();
+                assert!(actual == expected, "{mode:?} {kinds:?}");
+                drop((cursor, competing));
+                assert_eq!(memory.used_bytes(), 0, "{mode:?} {kinds:?}");
+                assert_eq!(foreign.used_bytes(), 0, "{mode:?} {kinds:?}");
+                assert_eq!(spill.active_file_count(), 0, "{mode:?} {kinds:?}");
+                merges += 1;
+            }
+        }
+        assert_eq!(merges, 28 + 1);
     }
 
     #[test]
@@ -3427,6 +3826,265 @@ mod tests {
             repeated_key.next_batch(&cancelled),
             Err(Error::Unsupported(message)) if message.contains("UInt32")
         ));
+    }
+
+    #[test]
+    fn raw_merge_keeps_two_heads_and_each_refill_funded_under_a_competitor() {
+        let spill = Arc::new(SpillManager::ephemeral());
+        let memory = Arc::new(MemoryManager::new(128 * 1024, 1.0));
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", ArrowDataType::Int64, false),
+            Field::new("v", ArrowDataType::Utf8View, false),
+        ]));
+        let width = "x".repeat(4096);
+        for funded in [false, true] {
+            let readers: Vec<_> = (0..2)
+                .map(|parity| {
+                    let mut writer = RunFileWriter::create_budgeted_spill(
+                        &spill,
+                        1,
+                        Arc::clone(&schema),
+                        RunWriteOptions::sorted(
+                            vec![SortKeyDir {
+                                asc: true,
+                                nulls_first: false,
+                            }],
+                            true,
+                        ),
+                        &stats,
+                        memory.reserve("test_index", None),
+                    )
+                    .unwrap();
+                    for id in (parity..8).step_by(2) {
+                        let (batch, keys) =
+                            make_sorted_batch(&schema, &[id], &[&width], Some(&[id - 5]));
+                        writer.append_block(&batch, Some(&keys), None).unwrap();
+                    }
+                    writer.finish(None).unwrap()
+                })
+                .collect();
+            let mut competitor = memory.reserve("competitor", None);
+            if !funded {
+                competitor.try_grow(memory.available_bytes()).unwrap();
+            }
+            let cursor = MergeCursor::new_raw_disk(
+                Arc::clone(&schema),
+                &readers,
+                64,
+                memory.reserve("spool_sorted_merge", None),
+            );
+            if funded {
+                let mut cursor = cursor.unwrap();
+                competitor.try_grow(memory.available_bytes()).unwrap();
+                assert!(competitor.try_grow(1).is_err());
+                let mut rows = Vec::new();
+                while let Some(batch) = cursor.next_payload_batch(&cancelled).unwrap() {
+                    let ids = batch
+                        .batch
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .unwrap();
+                    rows.extend(
+                        ids.values()
+                            .iter()
+                            .copied()
+                            .zip(batch.weights_slice().unwrap().iter().copied()),
+                    );
+                }
+                assert_eq!(rows, (0..8).map(|id| (id, id - 5)).collect::<Vec<_>>());
+            } else {
+                assert!(matches!(cursor, Err(Error::MemoryLimitExceeded { .. })));
+                assert!(readers.iter().all(|reader| reader.blocks_decoded() == 0));
+            }
+            drop((readers, competitor));
+            assert_eq!(memory.used_bytes(), 0);
+            assert_eq!(spill.active_file_count(), 0);
+        }
+    }
+
+    #[test]
+    fn intermediate_merge_write_error_removes_the_partial_run() {
+        let spill = Arc::new(SpillManager::ephemeral());
+        let memory = Arc::new(MemoryManager::new(128 * 1024, 0.75));
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", ArrowDataType::Int64, false),
+            Field::new("v", ArrowDataType::Utf8View, false),
+        ]));
+        let dirs = [SortKeyDir {
+            asc: true,
+            nulls_first: false,
+        }];
+        let runs = (0..3)
+            .map(|start| {
+                make_sorted_run(
+                    &spill,
+                    &stats,
+                    &schema,
+                    &[start, start + 3],
+                    &["a", "b"],
+                    Some(&[1, -2]),
+                )
+            })
+            .collect();
+        let before = stats.snapshot().bytes_spilled;
+        let result = crate::exec::spill::run_file::fail_run_write_after(1, || {
+            reduce_sorted_runs(
+                runs,
+                &schema,
+                &dirs,
+                MergeMode::RawSort,
+                2,
+                1,
+                1,
+                &memory,
+                &spill,
+                &stats,
+                &cancelled,
+            )
+        });
+        let error = result.unwrap_err();
+        assert!(
+            error.to_string().contains("injected run write failure"),
+            "{error}"
+        );
+        assert!(stats.snapshot().bytes_spilled > before);
+        assert_eq!(spill.active_file_count(), 0);
+        assert_eq!(memory.used_bytes(), 0);
+    }
+
+    #[test]
+    fn intermediate_fanin_shrinks_as_a_competitor_grows_between_groups() {
+        const RUNS: i64 = 16;
+        let spill = Arc::new(SpillManager::ephemeral());
+        let memory = Arc::new(MemoryManager::new(1024 * 1024, 1.0));
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", ArrowDataType::Int64, false),
+            Field::new("v", ArrowDataType::Utf8View, false),
+        ]));
+        let dirs = [SortKeyDir {
+            asc: true,
+            nulls_first: false,
+        }];
+        let width = "w".repeat(1024);
+        // Every run has the same shape, so a group's requirement depends only on its size.
+        // Weights are signed and distinct, and keys interleave across all runs.
+        let runs: Vec<_> = (0..RUNS)
+            .map(|run| {
+                make_sorted_run(
+                    &spill,
+                    &stats,
+                    &schema,
+                    &[run, run + RUNS],
+                    &[&width, &width],
+                    Some(&[run - 7, -(run + 1)]),
+                )
+            })
+            .collect();
+        let required =
+            |n: usize| MergePassBudget::for_readers(&runs[..n]).required(&schema, true, true);
+        let (two, three) = (required(2), required(3));
+        assert!(2 * three < 2 * required(4) && two < 2 * three);
+        assert!(required(8) * 2 < memory.available_bytes());
+
+        // Leave free exactly the bytes for a three-way group, then for a two-way group.
+        // A group of three or more holds its workspace and an equal batch allowance at
+        // once. The minimum two-way group needs only its workspace.
+        let competitor = Rc::new(RefCell::new(memory.reserve("competitor", None)));
+        let selected = Rc::new(RefCell::new(Vec::new()));
+        let hook = {
+            let (competitor, selected, memory) = (
+                Rc::clone(&competitor),
+                Rc::clone(&selected),
+                Arc::clone(&memory),
+            );
+            move |event| match event {
+                MergeGroupEvent::PassStart { pass: 1, .. } => {
+                    competitor.borrow_mut().release_all();
+                }
+                MergeGroupEvent::GroupStart { pass: 0, group } if group > 0 => {
+                    let free = if group == 1 { 2 * three } else { two };
+                    let mut competitor = competitor.borrow_mut();
+                    competitor.release_all();
+                    competitor
+                        .try_grow(memory.available_bytes() - free)
+                        .unwrap();
+                    assert_eq!(memory.available_bytes(), free);
+                }
+                MergeGroupEvent::GroupSelected { pass: 0, runs, .. } => {
+                    // The workspace covers the group. Claim every remaining byte so the
+                    // drain proceeds only on protected bytes, and one more byte is refused.
+                    let mut competitor = competitor.borrow_mut();
+                    competitor.try_grow(memory.available_bytes()).unwrap();
+                    assert!(competitor.try_grow(1).is_err());
+                    selected.borrow_mut().push(runs);
+                }
+                _ => {}
+            }
+        };
+        let reduced = observe_merge_groups(hook, || {
+            reduce_sorted_runs(
+                runs,
+                &schema,
+                &dirs,
+                MergeMode::RawSort,
+                8,
+                64,
+                1,
+                &memory,
+                &spill,
+                &stats,
+                &cancelled,
+            )
+        })
+        .unwrap();
+        // 16 runs: an unconstrained group of eight, then three, then two-way passes,
+        // and one run carried unchanged to the next level.
+        assert_eq!(*selected.borrow(), [8, 3, 2, 2]);
+        assert_eq!(reduced.len(), 5);
+        assert_eq!(spill.active_file_count(), reduced.len());
+
+        let mut cursor = MergeCursor::new(
+            Arc::clone(&schema),
+            reduced.into_iter().map(MergeRunSource::OnDisk).collect(),
+            MergeMode::RawSort,
+            100,
+            memory.reserve("final", None),
+        )
+        .unwrap();
+        let mut rows = Vec::new();
+        while let Some((batch, _)) = cursor.next_batch(&cancelled).unwrap() {
+            let keys = batch
+                .batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            let values = batch
+                .batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<StringViewArray>()
+                .unwrap();
+            for row in 0..batch.batch.num_rows() {
+                assert_eq!(values.value(row), width);
+                rows.push((keys.value(row), batch.weights_slice().unwrap()[row]));
+            }
+        }
+        let expected: Vec<_> = (0..RUNS)
+            .map(|key| (key, key - 7))
+            .chain((0..RUNS).map(|run| (run + RUNS, -(run + 1))))
+            .collect();
+        assert_eq!(rows, expected);
+        drop((cursor, competitor));
+        assert_eq!(memory.used_bytes(), 0);
+        assert_eq!(spill.active_file_count(), 0);
     }
 
     #[test]

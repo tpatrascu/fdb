@@ -35,6 +35,7 @@ use crate::exec::pipeline::agg::VecAggSpec;
 use crate::exec::pipeline::sort::SortKeySpec;
 use crate::exec::pipeline::window::VecWindowFunc;
 use crate::exec::spill::run_file::spill_gather_row_bytes;
+use crate::exec::spill::workspace::admission_scope;
 use crate::exec::spill::{
     ColumnarSpine, MemoryManager, MemoryReservation, OpContext, PreparedSpineUpdate,
     RetiredSpineResources, SpillManager, SpineKeySpec, SpineSnapshot, SpineStats,
@@ -564,6 +565,7 @@ fn concat_charged(
     output_schema: &SchemaRef,
     op_ctx: &OpContext<'_>,
 ) -> Result<ExecBatch> {
+    let _scope = admission_scope("dbsp_circuit", "linear_union");
     let total_rows: usize = chunks.iter().map(ExecBatch::num_rows).sum();
     let est = chunks
         .iter()
@@ -703,6 +705,7 @@ fn eval_stateless_batch(
     op_ctx: &OpContext<'_>,
     emit: &mut dyn FnMut(ExecBatch) -> Result<()>,
 ) -> Result<()> {
+    let _scope = admission_scope("dbsp_circuit", "stateless");
     op_ctx.check_cancelled()?;
     let n = batch.num_rows();
     if n == 0 {
@@ -710,11 +713,14 @@ fn eval_stateless_batch(
     }
     match step {
         StatelessStep::Filter(predicate) => {
+            let mut predicate_mem = op_ctx.reserve_spine("dbsp_filter_predicate");
+            predicate_mem.try_grow(n.div_ceil(8).saturating_mul(3).saturating_add(64))?;
             let Some(mask) = filter_mask(&batch, predicate)? else {
                 return Ok(());
             };
             let kept = mask.true_count();
             if kept == n {
+                drop(predicate_mem);
                 return emit(batch);
             }
             let weight_bytes = usize::from(batch.weights.is_some()) * size_of::<i64>();
@@ -745,6 +751,7 @@ fn eval_stateless_batch(
                 None => None,
             };
             let out = admit_derived(rb, weights, &batch, res)?;
+            drop(predicate_mem);
             drop(batch);
             emit(out)
         }
@@ -769,9 +776,16 @@ fn eval_stateless_batch(
                 return emit(batch.into_projected(rb));
             }
             // Computed columns: size bounded chunks from a one-row probe.
+            let mut probe_mem = op_ctx.reserve_spine("dbsp_project_probe");
+            probe_mem.try_grow(
+                spill_gather_row_bytes(&batch.batch, 0)
+                    .saturating_mul(2)
+                    .saturating_add(output_schema.fields().len().saturating_mul(128)),
+            )?;
             let probe = eval(&batch.batch.slice(0, 1))?;
             let per_row = logical_record_batch_bytes(&probe).max(8);
             drop(probe);
+            drop(probe_mem);
             let chunk_rows = (op_ctx.chunk_budget_bytes(4) / per_row).clamp(1, n);
             let mut start = 0usize;
             while start < n {
@@ -798,17 +812,32 @@ fn eval_stateless_batch(
             Ok(())
         }
         StatelessStep::Negate => {
-            let mut res = op_ctx.reserve_spine("dbsp_negate");
-            res.try_grow(n.saturating_mul(size_of::<i64>()))?;
-            emit(batch.negate_owned_with_reservation(Some(res))?)
+            let mut start = 0;
+            let mut rows = op_ctx.target_batch_size.max(1);
+            while start < n {
+                op_ctx.check_cancelled()?;
+                let count = rows.min(n - start);
+                let mut res = op_ctx.reserve_spine("dbsp_negate");
+                if let Err(error) = res.try_grow(count.saturating_mul(size_of::<i64>())) {
+                    if count > 1 {
+                        rows = count.div_ceil(2);
+                        continue;
+                    }
+                    return Err(error);
+                }
+                let slice = batch.slice(start, count);
+                emit(slice.negate_owned_with_reservation(Some(res))?)?;
+                start += count;
+            }
+            Ok(())
         }
         StatelessStep::Align(output_schema) => {
             if batch.batch.schema_ref() == output_schema {
                 return emit(batch);
             }
-            let aligned = align_batch_schema(batch.batch.clone(), output_schema)?;
             let mut res = op_ctx.reserve_spine("dbsp_union_align");
-            res.try_grow(batch.uncovered_output_bytes(&aligned, batch.weights.as_ref()))?;
+            res.try_grow(batch.uncovered_output_bytes(&batch.batch, batch.weights.as_ref()))?;
+            let aligned = align_batch_schema(batch.batch.clone(), output_schema)?;
             emit(batch.into_projected_with_reservation(aligned, Some(res)))
         }
     }
@@ -968,6 +997,17 @@ fn push_values_batch_chunked(
     factory: &SpineFactory,
     cons: &mut crate::dbsp::ops::DeltaConsolidator,
 ) -> Result<()> {
+    let _scope = admission_scope("dbsp_circuit", "values_weights");
+    let convert = |slice: RecordBatch, cons: &mut crate::dbsp::ops::DeltaConsolidator| {
+        let mut res = factory.memory.reserve_with_kind(
+            "dbsp_values_weights",
+            crate::exec::spill::ReservationKind::Spine,
+            None,
+        );
+        res.try_grow(slice.num_rows().saturating_mul(size_of::<i64>()))?;
+        let eb = with_uniform_weight(slice, 1)?;
+        cons.push_batch(&eb)
+    };
     let n = rb.num_rows();
     if n == 0 {
         return Ok(());
@@ -977,8 +1017,7 @@ fn push_values_batch_chunked(
         .clamp(32 * 1024, 512 * 1024)
         .min((factory.memory.limit_bytes() / 4).max(1));
     if n <= chunk_rows && record_batch_memory_bytes(&rb) <= chunk_byte_cap {
-        let eb = with_uniform_weight(rb, 1)?;
-        return cons.push_batch(&eb);
+        return convert(rb, cons);
     }
     let mut start = 0usize;
     while start < n {
@@ -992,9 +1031,7 @@ fn push_values_batch_chunked(
             acc_bytes = acc_bytes.saturating_add(row_bytes);
             len += 1;
         }
-        let slice = rb.slice(start, len);
-        let eb = with_uniform_weight(slice, 1)?;
-        cons.push_batch(&eb)?;
+        convert(rb.slice(start, len), cons)?;
         start += len;
     }
     Ok(())
@@ -2932,6 +2969,493 @@ mod tests {
         assert_eq!(inserted[4].0, Value::Int64(5));
         assert_eq!(inserted[5].0, Value::Int64(5));
         assert_eq!(inserted[6].0, Value::Float64(1.0));
+    }
+
+    fn assert_hard_denial<T>(
+        label: &'static str,
+        outcome: (Result<T>, Option<crate::exec::spill::memory::HardDenial>),
+    ) {
+        let (result, denial) = outcome;
+        let denial = denial.unwrap_or_else(|| panic!("{label} was never admitted"));
+        match result {
+            Err(Error::MemoryLimitExceeded { .. }) => {}
+            Err(error) => panic!("{label}: {error}"),
+            Ok(_) => panic!("{label}: admitted after a hard denial"),
+        }
+        assert!(denial.refusals >= 1, "{label}: {denial:?}");
+        assert_eq!(denial.allocations_after, 0, "{label}: {denial:?}");
+    }
+
+    /// A1.1 probe (c)(ii): a wide `MAX` transition refused at either finalize admission fails
+    /// without allocating, leaves no charge behind, and the same delta applies exactly later.
+    #[test]
+    fn refused_wide_max_transition_allocates_nothing_and_retries_exactly() {
+        use crate::exec::spill::memory::deny_from_label;
+
+        let in_schema = Arc::new(Schema::new(vec![
+            Field::new("g", ArrowDataType::Int64, false),
+            Field::new("v", ArrowDataType::Utf8View, true),
+        ]));
+        let out_schema = Arc::new(Schema::new(vec![
+            Field::new("g", ArrowDataType::Int64, false),
+            Field::new("max_v", ArrowDataType::Utf8View, true),
+        ]));
+        let make_op = |factory: &SpineFactory| {
+            SpineGroupByOp::new(
+                Arc::clone(&in_schema),
+                Arc::clone(&out_schema),
+                vec![VecExpr::Column {
+                    index: 0,
+                    name: "g".into(),
+                    data_type: DataType::Int64,
+                }],
+                vec![DataType::Int64],
+                vec![VecAggSpec {
+                    kind: AggKind::Max,
+                    arg: Some(VecExpr::Column {
+                        index: 1,
+                        name: "v".into(),
+                        data_type: DataType::VarChar,
+                    }),
+                    distinct: false,
+                    output_type: DataType::VarChar,
+                }],
+                factory,
+            )
+        };
+        let wide = |fill: char| Value::VarChar(fill.to_string().repeat(64 * 1024));
+        let seed = [(vec![Value::Int64(1), wide('a')], 1)];
+        // A strictly greater wide value replaces the cached extremum.
+        let delta = [(vec![Value::Int64(1), wide('b')], 1)];
+        for label in ["dbsp_agg_state_transition", "dbsp_agg_out_transition"] {
+            let (_dir, factory) = make_factory(8 * 1024 * 1024, 1024 * 1024);
+            let mut op = make_op(&factory);
+            let mut reference = make_op(&factory);
+            let d1 = batch_to_snap(&factory, &make_batch(&in_schema, &seed));
+            for op in [&mut op, &mut reference] {
+                let (out, retired) = op.apply_prepared(op.prepare_step(&d1, &factory).unwrap());
+                drop((out, retired));
+            }
+            drop(d1);
+            let d2 = batch_to_snap(&factory, &make_batch(&in_schema, &delta));
+            let expected = {
+                let (out, _) =
+                    reference.apply_prepared(reference.prepare_step(&d2, &factory).unwrap());
+                snap_to_multiset(&out)
+            };
+            assert_eq!(expected.len(), 2);
+
+            let used = factory.memory.used_bytes();
+            assert_hard_denial(
+                label,
+                deny_from_label(label, || op.prepare_step(&d2, &factory)),
+            );
+            assert_eq!(factory.memory.used_bytes(), used, "{label}");
+
+            let (out, retired) = op.apply_prepared(op.prepare_step(&d2, &factory).unwrap());
+            assert_eq!(snap_to_multiset(&out), expected, "{label}");
+            drop((out, retired, d2, op, reference));
+            assert_eq!(factory.memory.used_bytes(), 0, "{label}");
+        }
+    }
+
+    /// A refused old-state read releases the step's own buffered transitions and retries once.
+    /// Found by the 8 MiB DBSP benchmark, where the lookup was 5 KiB short while the group-by
+    /// held about 220 KiB of buffered transitions.
+    #[test]
+    fn refused_old_state_lookup_releases_buffered_transitions_and_retries() {
+        use crate::exec::spill::memory::{record_admission_sites, refuse_nth_admission};
+
+        let in_schema = Arc::new(Schema::new(vec![
+            Field::new("g", ArrowDataType::Int64, false),
+            Field::new("v", ArrowDataType::Utf8View, true),
+        ]));
+        let out_schema = Arc::new(Schema::new(vec![
+            Field::new("g", ArrowDataType::Int64, false),
+            Field::new("max_v", ArrowDataType::Utf8View, true),
+            Field::new("cnt", ArrowDataType::Int64, false),
+        ]));
+        let make_op = |factory: &SpineFactory| {
+            SpineGroupByOp::new(
+                Arc::clone(&in_schema),
+                Arc::clone(&out_schema),
+                vec![VecExpr::Column {
+                    index: 0,
+                    name: "g".into(),
+                    data_type: DataType::Int64,
+                }],
+                vec![DataType::Int64],
+                vec![
+                    VecAggSpec {
+                        kind: AggKind::Max,
+                        arg: Some(VecExpr::Column {
+                            index: 1,
+                            name: "v".into(),
+                            data_type: DataType::VarChar,
+                        }),
+                        distinct: false,
+                        output_type: DataType::VarChar,
+                    },
+                    VecAggSpec {
+                        kind: AggKind::CountStar,
+                        arg: None,
+                        distinct: false,
+                        output_type: DataType::Int64,
+                    },
+                ],
+                factory,
+            )
+        };
+        // Wide cached maxima make the persisted group states span several disk blocks.
+        let value =
+            |g: i64, tag: char| Value::VarChar(format!("{g:04}{}", tag.to_string().repeat(4096)));
+        let seed: Vec<_> = (0..64)
+            .map(|g| (vec![Value::Int64(g), value(g, 'a')], 1))
+            .collect();
+        let delta: Vec<_> = (0..64)
+            .map(|g| (vec![Value::Int64(g), value(g, 'b')], 1))
+            .collect();
+        let (_dir, factory) = make_factory(8 * 1024 * 1024, 64 * 1024);
+        let mut op = make_op(&factory);
+        let mut reference = make_op(&factory);
+        let d1 = batch_to_snap(&factory, &make_batch(&in_schema, &seed));
+        for op in [&mut op, &mut reference] {
+            drop(op.apply_prepared(op.prepare_step(&d1, &factory).unwrap()));
+            op.flush_to_disk(false).unwrap();
+        }
+        drop(d1);
+        let d2 = batch_to_snap(&factory, &make_batch(&in_schema, &delta));
+        let (step, sites) = record_admission_sites(|| reference.prepare_step(&d2, &factory));
+        let expected = snap_to_multiset(step.unwrap().out_delta());
+        assert_eq!(expected.len(), 128);
+        for phase in ["old_state_lookup", "extremum_probe"] {
+            let reads: Vec<usize> = sites
+                .iter()
+                .enumerate()
+                .filter(|(_, site)| site.label == "merge_disk_block" && site.phase == phase)
+                .map(|(nth, _)| nth)
+                .collect();
+            assert!(reads.len() > 1, "{phase}: {reads:?}");
+            // The last read follows groups that buffered their transitions.
+            let nth = *reads.last().unwrap();
+            let used = factory.memory.used_bytes();
+            let (step, fired) = refuse_nth_admission(nth, || op.prepare_step(&d2, &factory));
+            assert_eq!(fired, Some("merge_disk_block"), "{phase}");
+            let step = step.unwrap_or_else(|error| panic!("{phase}: {error}"));
+            assert_eq!(snap_to_multiset(step.out_delta()), expected, "{phase}");
+            drop(step);
+            assert_eq!(factory.memory.used_bytes(), used, "{phase}");
+        }
+        let (out, _) = op.apply_prepared(op.prepare_step(&d2, &factory).unwrap());
+        assert_eq!(snap_to_multiset(&out), expected);
+    }
+
+    /// A1.1 probe (c)(iii): a long window partition prefix refused while the touched prefixes
+    /// are collected, or while one is copied for replay, fails without allocating, and the
+    /// same delta applies exactly later.
+    #[test]
+    fn refused_long_window_prefix_allocates_nothing_and_retries_exactly() {
+        use crate::exec::spill::memory::deny_from_label;
+
+        let in_schema = Arc::new(Schema::new(vec![
+            Field::new("p", ArrowDataType::Utf8View, true),
+            Field::new("o", ArrowDataType::Int64, true),
+        ]));
+        let out_schema = Arc::new(Schema::new(vec![
+            Field::new("p", ArrowDataType::Utf8View, true),
+            Field::new("o", ArrowDataType::Int64, true),
+            Field::new("rn", ArrowDataType::Int64, true),
+        ]));
+        let make_op = |factory: &SpineFactory| {
+            SpineWindowOp::new(
+                Arc::clone(&in_schema),
+                Arc::clone(&out_schema),
+                vec![VecExpr::Column {
+                    index: 0,
+                    name: "p".into(),
+                    data_type: DataType::VarChar,
+                }],
+                vec![SortKeySpec {
+                    expr: VecExpr::Column {
+                        index: 1,
+                        name: "o".into(),
+                        data_type: DataType::Int64,
+                    },
+                    asc: true,
+                    nulls_first: false,
+                }],
+                vec![VecWindowFunc {
+                    func: WindowFuncKind::RowNumber,
+                    args: vec![],
+                    frame: WindowFrameSpec {
+                        units: WindowFrameUnits::Range,
+                        start: WindowFrameBoundSpec::UnboundedPreceding,
+                        end: WindowFrameBoundSpec::CurrentRow,
+                    },
+                    output_type: DataType::Int64,
+                }],
+                factory,
+            )
+            .unwrap()
+        };
+        let partition = |fill: char| Value::VarChar(fill.to_string().repeat(32 * 1024));
+        let seed: Vec<_> = ['a', 'b']
+            .into_iter()
+            .flat_map(|fill| (1..=3).map(move |o| (vec![partition(fill), Value::Int64(o)], 1)))
+            .collect();
+        // Touch both long partitions: one row moves every row number in `a`, one retracts in `b`.
+        let delta = [
+            (vec![partition('a'), Value::Int64(0)], 1),
+            (vec![partition('b'), Value::Int64(2)], -1),
+        ];
+        for label in ["dbsp_window_prefixes", "dbsp_window_part_prefix"] {
+            let (_dir, factory) = make_factory(8 * 1024 * 1024, 1024 * 1024);
+            let mut op = make_op(&factory);
+            let mut reference = make_op(&factory);
+            let d1 = batch_to_snap(&factory, &make_batch(&in_schema, &seed));
+            for op in [&mut op, &mut reference] {
+                let (out, retired) = op.apply_prepared(op.prepare_step(&d1, &factory).unwrap());
+                drop((out, retired));
+            }
+            drop(d1);
+            let d2 = batch_to_snap(&factory, &make_batch(&in_schema, &delta));
+            let expected = {
+                let (out, _) =
+                    reference.apply_prepared(reference.prepare_step(&d2, &factory).unwrap());
+                snap_to_multiset(&out)
+            };
+            assert!(expected.len() >= 8, "{expected:?}");
+
+            let used = factory.memory.used_bytes();
+            assert_hard_denial(
+                label,
+                deny_from_label(label, || op.prepare_step(&d2, &factory)),
+            );
+            assert_eq!(factory.memory.used_bytes(), used, "{label}");
+
+            let (out, retired) = op.apply_prepared(op.prepare_step(&d2, &factory).unwrap());
+            assert_eq!(snap_to_multiset(&out), expected, "{label}");
+            drop((out, retired, d2, op, reference));
+            assert_eq!(factory.memory.used_bytes(), 0, "{label}");
+        }
+    }
+
+    /// Refuse every finalize admission boundary of one operator step, once as a single
+    /// refusal and once as a hard denial from that point on. A step either produces the
+    /// reference delta or fails with its charge released; no attempt changes the operator,
+    /// so the final step still matches the reference.
+    #[allow(clippy::too_many_arguments)]
+    fn sweep_step_admission_boundaries<Op, Step>(
+        name: &str,
+        factory: &SpineFactory,
+        make_op: impl Fn(&SpineFactory) -> Op,
+        prepare: impl Fn(&mut Op, &SpineSnapshot, &SpineFactory) -> Result<Step>,
+        output: impl Fn(&Step) -> &SpineSnapshot,
+        apply: impl Fn(&mut Op, Step) -> SpineSnapshot,
+        seed: &ExecBatch,
+        delta: &ExecBatch,
+    ) -> BTreeMap<&'static str, [usize; 3]> {
+        use crate::exec::spill::memory::{
+            deny_from_label, record_admission_labels, refuse_nth_admission,
+        };
+
+        let mut op = make_op(factory);
+        let mut reference = make_op(factory);
+        let d1 = batch_to_snap(factory, seed);
+        for op in [&mut op, &mut reference] {
+            let step = prepare(op, &d1, factory).unwrap();
+            drop(apply(op, step));
+        }
+        drop(d1);
+        let d2 = batch_to_snap(factory, delta);
+        let (step, labels) = record_admission_labels(|| prepare(&mut reference, &d2, factory));
+        let expected = snap_to_multiset(&apply(&mut reference, step.unwrap()));
+        assert!(!expected.is_empty(), "{name}");
+
+        let used = factory.memory.used_bytes();
+        // Per label: recovered single refusals, refused single refusals, refused denials.
+        let mut outcomes: BTreeMap<&'static str, [usize; 3]> = BTreeMap::new();
+        let mut first_seen = BTreeMap::new();
+        for (nth, label) in labels.iter().enumerate() {
+            first_seen.entry(*label).or_insert(nth);
+        }
+        let mut check = |label: &'static str, result: Result<Step>, slot: Option<usize>| {
+            let entry = outcomes.entry(label).or_default();
+            match (result, slot) {
+                (Ok(step), Some(slot)) => {
+                    // Dropping the prepared step leaves the operator unchanged.
+                    entry[slot] += 1;
+                    assert_eq!(snap_to_multiset(output(&step)), expected, "{name}: {label}");
+                }
+                (Ok(_), None) => panic!("{name}: {label} admitted after a hard denial"),
+                (Err(Error::MemoryLimitExceeded { .. }), Some(_)) => entry[1] += 1,
+                (Err(Error::MemoryLimitExceeded { .. }), None) => entry[2] += 1,
+                (Err(error), _) => panic!("{name}: {label}: {error}"),
+            }
+            assert_eq!(factory.memory.used_bytes(), used, "{name}: {label}");
+        };
+        for (&label, &nth) in &first_seen {
+            let (result, fired) = refuse_nth_admission(nth, || prepare(&mut op, &d2, factory));
+            assert_eq!(fired, Some(label), "{name}: admission {nth}");
+            check(label, result, Some(0));
+            let (result, denial) = deny_from_label(label, || prepare(&mut op, &d2, factory));
+            assert!(denial.is_some(), "{name}: {label}");
+            check(label, result, None);
+        }
+        let step = prepare(&mut op, &d2, factory).unwrap();
+        assert_eq!(snap_to_multiset(&apply(&mut op, step)), expected, "{name}");
+        outcomes
+    }
+
+    /// A1.3.6: every admission boundary while a DBSP aggregate or window step finalizes,
+    /// for 1, 4 and 16 KiB rows.
+    #[test]
+    fn dbsp_finalize_refusal_at_each_boundary_keeps_operator_state() {
+        let agg_in = Arc::new(Schema::new(vec![
+            Field::new("g", ArrowDataType::Int64, false),
+            Field::new("v", ArrowDataType::Utf8View, true),
+            Field::new("n", ArrowDataType::Int64, true),
+        ]));
+        let agg_out = Arc::new(Schema::new(vec![
+            Field::new("g", ArrowDataType::Int64, false),
+            Field::new("max_v", ArrowDataType::Utf8View, true),
+            Field::new("sum_n", ArrowDataType::Int64, true),
+            Field::new("cnt", ArrowDataType::Int64, false),
+        ]));
+        let column = |index: usize, name: &str, data_type: DataType| VecExpr::Column {
+            index,
+            name: name.into(),
+            data_type,
+        };
+        let make_agg = |factory: &SpineFactory| {
+            SpineGroupByOp::new(
+                Arc::clone(&agg_in),
+                Arc::clone(&agg_out),
+                vec![column(0, "g", DataType::Int64)],
+                vec![DataType::Int64],
+                vec![
+                    VecAggSpec {
+                        kind: AggKind::Max,
+                        arg: Some(column(1, "v", DataType::VarChar)),
+                        distinct: false,
+                        output_type: DataType::VarChar,
+                    },
+                    VecAggSpec {
+                        kind: AggKind::Sum,
+                        arg: Some(column(2, "n", DataType::Int64)),
+                        distinct: false,
+                        output_type: DataType::Int64,
+                    },
+                    VecAggSpec {
+                        kind: AggKind::CountStar,
+                        arg: None,
+                        distinct: false,
+                        output_type: DataType::Int64,
+                    },
+                ],
+                factory,
+            )
+        };
+        let win_in = Arc::new(Schema::new(vec![
+            Field::new("p", ArrowDataType::Int64, true),
+            Field::new("o", ArrowDataType::Int64, true),
+            Field::new("pad", ArrowDataType::Utf8View, true),
+        ]));
+        let win_out = Arc::new(Schema::new(vec![
+            Field::new("p", ArrowDataType::Int64, true),
+            Field::new("o", ArrowDataType::Int64, true),
+            Field::new("pad", ArrowDataType::Utf8View, true),
+            Field::new("rn", ArrowDataType::Int64, true),
+        ]));
+        let make_window = |factory: &SpineFactory| {
+            SpineWindowOp::new(
+                Arc::clone(&win_in),
+                Arc::clone(&win_out),
+                vec![column(0, "p", DataType::Int64)],
+                vec![SortKeySpec {
+                    expr: column(1, "o", DataType::Int64),
+                    asc: true,
+                    nulls_first: false,
+                }],
+                vec![VecWindowFunc {
+                    func: WindowFuncKind::RowNumber,
+                    args: vec![],
+                    frame: WindowFrameSpec {
+                        units: WindowFrameUnits::Range,
+                        start: WindowFrameBoundSpec::UnboundedPreceding,
+                        end: WindowFrameBoundSpec::CurrentRow,
+                    },
+                    output_type: DataType::Int64,
+                }],
+                factory,
+            )
+            .unwrap()
+        };
+        for width in [1024, 4 * 1024, 16 * 1024] {
+            let pad = |id: i64| Value::VarChar(format!("{id:04}{}", "w".repeat(width - 4)));
+            let (_dir, factory) = make_factory(8 * 1024 * 1024, 1024 * 1024);
+            // Groups 0..4: one gains a new maximum, one loses its maximum, one cancels, and
+            // one appears. Signed weights reach the SUM and COUNT accumulators.
+            let seed: Vec<_> = (0..4)
+                .flat_map(|g| {
+                    (0..3).map(move |i| {
+                        (
+                            vec![Value::Int64(g), pad(g * 10 + i), Value::Int64(i - 1)],
+                            1,
+                        )
+                    })
+                })
+                .collect();
+            let delta = [
+                (vec![Value::Int64(0), pad(99), Value::Int64(7)], 1),
+                (vec![Value::Int64(1), pad(12), Value::Int64(1)], -1),
+                (vec![Value::Int64(2), pad(20), Value::Int64(-1)], -1),
+                (vec![Value::Int64(2), pad(21), Value::Int64(0)], -1),
+                (vec![Value::Int64(2), pad(22), Value::Int64(1)], -1),
+                (vec![Value::Int64(5), pad(50), Value::Int64(-4)], 2),
+            ];
+            let outcomes = sweep_step_admission_boundaries(
+                "aggregate",
+                &factory,
+                make_agg,
+                |op, delta, factory| op.prepare_step(delta, factory),
+                PreparedGroupByStep::out_delta,
+                |op, step| op.apply_prepared(step).0,
+                &make_batch(&agg_in, &seed),
+                &make_batch(&agg_in, &delta),
+            );
+            for label in ["dbsp_agg_state_transition", "dbsp_agg_out_transition"] {
+                assert!(outcomes.contains_key(label), "{width}: {outcomes:?}");
+            }
+            eprintln!("aggregate width={width} {outcomes:?}");
+
+            let seed: Vec<_> = (0..3)
+                .flat_map(|p| {
+                    (1..=3)
+                        .map(move |o| (vec![Value::Int64(p), Value::Int64(o), pad(p * 10 + o)], 1))
+                })
+                .collect();
+            let delta = [
+                (vec![Value::Int64(0), Value::Int64(0), pad(0)], 1),
+                (vec![Value::Int64(1), Value::Int64(2), pad(12)], -1),
+                (vec![Value::Int64(3), Value::Int64(1), pad(31)], 1),
+            ];
+            let outcomes = sweep_step_admission_boundaries(
+                "window",
+                &factory,
+                make_window,
+                |op, delta, factory| op.prepare_step(delta, factory),
+                PreparedWindowStep::out_delta,
+                |op, step| op.apply_prepared(step).0,
+                &make_batch(&win_in, &seed),
+                &make_batch(&win_in, &delta),
+            );
+            for label in ["dbsp_window_prefixes", "dbsp_window_part_prefix"] {
+                assert!(outcomes.contains_key(label), "{width}: {outcomes:?}");
+            }
+            eprintln!("window width={width} {outcomes:?}");
+            assert_eq!(factory.memory.used_bytes(), 0);
+        }
     }
 
     #[test]

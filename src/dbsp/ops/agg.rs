@@ -27,9 +27,9 @@ use crate::error::{Error, Result};
 use crate::exec::batch::{ExecBatch, extract_value_at, rows_to_record_batch};
 use crate::exec::pipeline::agg::{CANONICAL_NAN_BITS, RetractableFloatSum, VecAggSpec};
 use crate::exec::spill::{
-    BloomKeyExtractor, ColumnarSpine, MemoryPressure, MemoryReservation, PreparedSpineUpdate,
-    ReservationKind, RetiredSpineResources, SortKeyDir, SpineBacking, SpineKeySpec,
-    SpinePrefixCursor, SpineSnapshot, SpineStats, SpineWeightProbe,
+    BloomKeyExtractor, ColumnarSpine, MemoryReservation, PreparedSpineUpdate, ReservationKind,
+    RetiredSpineResources, SortKeyDir, SpineBacking, SpineKeySpec, SpinePrefixCursor,
+    SpineSnapshot, SpineStats, SpineWeightProbe,
 };
 use crate::exec::vec_expr::{ColumnarValue, VecExpr};
 use crate::index::key::{encode_row_key_columns, encode_value_ordered};
@@ -657,6 +657,14 @@ impl AggAccState {
     }
 }
 
+fn value_heap_bytes(value: &Value) -> usize {
+    match value {
+        Value::VarChar(value) => value.len(),
+        Value::VarBytes(value) => value.len(),
+        _ => 0,
+    }
+}
+
 #[derive(Debug, Clone)]
 struct GroupState {
     group_values: Vec<Value>,
@@ -677,8 +685,57 @@ impl GroupState {
         self.total_weight == 0 && self.aggs.iter().all(AggAccState::is_zero)
     }
 
+    fn output_bytes(&self) -> usize {
+        let heap = self.group_values.iter().fold(0usize, |bytes, value| {
+            bytes.saturating_add(value_heap_bytes(value))
+        });
+        self.aggs
+            .iter()
+            .fold(heap, |bytes, acc| {
+                if let AggAccState::Extremum {
+                    cached: Some((value, _)),
+                } = acc
+                {
+                    bytes.saturating_add(value_heap_bytes(&value.0))
+                } else {
+                    bytes
+                }
+            })
+            .saturating_add(
+                self.group_values
+                    .len()
+                    .saturating_add(self.aggs.len())
+                    .saturating_mul(size_of::<Value>()),
+            )
+            .saturating_add(size_of::<Vec<Value>>() + size_of::<i64>())
+    }
+
+    fn encode_bytes(&self) -> usize {
+        let keys = self.group_values.iter().fold(24usize, |bytes, value| {
+            bytes
+                .saturating_add(value_heap_bytes(value))
+                .saturating_add(9)
+        });
+        self.aggs.iter().fold(keys, |bytes, acc| {
+            let extra = match acc {
+                AggAccState::CountStar => 1,
+                AggAccState::Count { .. } => 17,
+                AggAccState::SumI64 { .. } | AggAccState::SumU64 { .. } => 49,
+                AggAccState::SumF64 { .. } | AggAccState::Avg { .. } => {
+                    // Three i128 counters, the canonical limb header and all possible limbs.
+                    55 + size_of::<RetractableFloatSum>()
+                }
+                AggAccState::Extremum { cached: None } => 2,
+                AggAccState::Extremum {
+                    cached: Some((value, _)),
+                } => 27usize.saturating_add(value_heap_bytes(&value.0)),
+            };
+            bytes.saturating_add(extra)
+        })
+    }
+
     fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(64);
+        let mut out = Vec::with_capacity(self.encode_bytes());
         out.extend_from_slice(&(self.group_values.len() as u32).to_le_bytes());
         for v in &self.group_values {
             v.encode(&mut out);
@@ -1269,8 +1326,8 @@ impl SpineGroupByOp {
                 return Ok(());
             }
             // The Arrow copy coexists with the buffered rows until they are cleared.
-            let mut convert_res = state_res.sibling("dbsp_agg_state_convert");
-            convert_res.try_grow(state_res.reserved())?;
+            let _phase = crate::exec::spill::workspace::phase_scope("state_conversion");
+            let convert_res = state_res.split_off(state_res.reserved() / 2);
             let eb = build_two_binary_batch(&state_schema, state_col0, state_col1, state_ws)?;
             state_col0.clear();
             state_col1.clear();
@@ -1291,8 +1348,8 @@ impl SpineGroupByOp {
                 return Ok(());
             }
             // The Arrow copy coexists with the buffered rows until they are cleared.
-            let mut convert_res = out_res.sibling("dbsp_agg_out_convert");
-            convert_res.try_grow(out_res.reserved())?;
+            let _phase = crate::exec::spill::workspace::phase_scope("output_conversion");
+            let convert_res = out_res.split_off(out_res.reserved() / 2);
             let rb = rows_to_record_batch(&self.output_schema, out_rows)?;
             out_rows.clear();
             let eb = ExecBatch::with_weights(rb, Int64Array::from(std::mem::take(out_ws)))?;
@@ -1415,10 +1472,26 @@ impl SpineGroupByOp {
                         if new_ext_cursors[i].is_none() {
                             new_ext_cursors[i] = Some(ext_snap.reusable_prefix_cursor(16)?);
                         }
-                        let (first_pos, skipped) = new_ext_cursors[i]
-                            .as_mut()
-                            .unwrap()
-                            .first_positive_under_prefix(&active.prefix_key)?;
+                        let _scope = crate::exec::spill::workspace::admission_scope(
+                            "dbsp_aggregate",
+                            "extremum_probe",
+                        );
+                        let cursor = new_ext_cursors[i].as_mut().unwrap();
+                        let (first_pos, skipped) =
+                            match cursor.first_positive_under_prefix(&active.prefix_key) {
+                                // As for the old-state read: release this step's buffered
+                                // transitions, then re-seek once.
+                                Err(Error::MemoryLimitExceeded { .. })
+                                    if !state_ws.is_empty() || !out_ws.is_empty() =>
+                                {
+                                    flush_state_buf(
+                                        state_col0, state_col1, state_ws, state_res, state_cons,
+                                    )?;
+                                    flush_out_buf(out_rows, out_ws, out_res, out_cons)?;
+                                    cursor.first_positive_under_prefix(&active.prefix_key)?
+                                }
+                                probe => probe?,
+                            };
                         if skipped >= EXTREMUM_TOMBSTONE_COMPACT_THRESHOLD {
                             ext_needs_compaction[i] = true;
                         }
@@ -1437,6 +1510,43 @@ impl SpineGroupByOp {
             let is_ungrouped = self.is_ungrouped();
             let old_emitted = is_ungrouped || active.old_state.total_weight > 0;
             let new_emitted = is_ungrouped || new_state.total_weight > 0;
+
+            let _scope =
+                crate::exec::spill::workspace::admission_scope("dbsp_aggregate", "finalize_group");
+            let state_bytes = active
+                .raw_key
+                .len()
+                .saturating_mul(2)
+                .saturating_add(active.old_blob.as_ref().map_or(0, Vec::len))
+                .saturating_add(new_state.encode_bytes())
+                .saturating_add(2 * (size_of::<i64>() + 2 * size_of::<Vec<u8>>()))
+                .saturating_add(768);
+            let output_bytes = usize::from(old_emitted)
+                .saturating_mul(active.old_state.output_bytes())
+                .saturating_add(usize::from(new_emitted).saturating_mul(new_state.output_bytes()))
+                .saturating_add(
+                    self.output_schema
+                        .fields()
+                        .len()
+                        .saturating_add(1)
+                        .saturating_mul(384),
+                );
+            let mut state_transition = state_res.sibling("dbsp_agg_state_transition");
+            let mut out_transition = out_res.sibling("dbsp_agg_out_transition");
+            if state_transition
+                .try_grow(state_bytes.saturating_mul(2))
+                .is_err()
+                || out_transition
+                    .try_grow(output_bytes.saturating_mul(2))
+                    .is_err()
+            {
+                state_transition.release_all();
+                out_transition.release_all();
+                flush_state_buf(state_col0, state_col1, state_ws, state_res, state_cons)?;
+                flush_out_buf(out_rows, out_ws, out_res, out_cons)?;
+                state_transition.try_grow(state_bytes.saturating_mul(2))?;
+                out_transition.try_grow(output_bytes.saturating_mul(2))?;
+            }
 
             let old_row = if old_emitted {
                 Some(active.old_state.finalize_row(&self.aggs)?)
@@ -1457,34 +1567,13 @@ impl SpineGroupByOp {
                 Some(new_state.encode())
             };
             if active.old_blob != new_blob_opt {
-                let mut added_bytes = 0usize;
-                if let Some(ref old_blob) = active.old_blob {
-                    added_bytes = added_bytes
-                        .saturating_add(active.raw_key.len())
-                        .saturating_add(old_blob.len())
-                        .saturating_add(size_of::<i64>() + 2 * size_of::<Vec<u8>>());
-                }
-                if let Some(ref new_blob) = new_blob_opt {
-                    added_bytes = added_bytes
-                        .saturating_add(active.raw_key.len())
-                        .saturating_add(new_blob.len())
-                        .saturating_add(size_of::<i64>() + 2 * size_of::<Vec<u8>>());
-                }
+                let retained = state_bytes.saturating_mul(2);
                 if !state_ws.is_empty()
-                    && state_res.reserved().saturating_add(added_bytes) > flush_bytes_cap
+                    && state_res.reserved().saturating_add(retained) > flush_bytes_cap
                 {
                     flush_state_buf(state_col0, state_col1, state_ws, state_res, state_cons)?;
                 }
-                // A refusal flushes the buffer and retries strictly; a refused transition with
-                // an empty buffer fails before anything is pushed (`F-006`).
-                let pressure = match state_res.try_grow(added_bytes) {
-                    Ok(p) => p,
-                    Err(Error::MemoryLimitExceeded { .. }) if !state_ws.is_empty() => {
-                        flush_state_buf(state_col0, state_col1, state_ws, state_res, state_cons)?;
-                        state_res.try_grow(added_bytes)?
-                    }
-                    Err(e) => return Err(e),
-                };
+                state_res.absorb(&mut state_transition);
                 if let Some(old_blob) = active.old_blob {
                     state_col0.push(active.raw_key.clone());
                     state_col1.push(old_blob);
@@ -1497,7 +1586,7 @@ impl SpineGroupByOp {
                 }
                 if state_ws.len() >= flush_chunk
                     || state_res.reserved() >= flush_bytes_cap
-                    || pressure == MemoryPressure::ShouldSpill
+                    || factory.memory.should_spill()
                 {
                     flush_state_buf(state_col0, state_col1, state_ws, state_res, state_cons)?;
                 }
@@ -1516,43 +1605,13 @@ impl SpineGroupByOp {
                 _ => false,
             };
             if !rows_identical {
-                let row_heap_bytes = |row: &[Value]| -> usize {
-                    row.iter()
-                        .map(|v| {
-                            let heap = match v {
-                                Value::VarChar(s) => s.len(),
-                                Value::VarBytes(b) => b.len(),
-                                _ => 0,
-                            };
-                            size_of::<Value>().saturating_add(heap)
-                        })
-                        .fold(
-                            size_of::<Vec<Value>>() + size_of::<i64>(),
-                            usize::saturating_add,
-                        )
-                };
-                let mut added_bytes = 0usize;
-                if let Some(ref r) = old_row {
-                    added_bytes = added_bytes.saturating_add(row_heap_bytes(r));
-                }
-                if let Some(ref r) = new_row {
-                    added_bytes = added_bytes.saturating_add(row_heap_bytes(r));
-                }
+                let retained = output_bytes.saturating_mul(2);
                 if !out_ws.is_empty()
-                    && out_res.reserved().saturating_add(added_bytes) > flush_bytes_cap
+                    && out_res.reserved().saturating_add(retained) > flush_bytes_cap
                 {
                     flush_out_buf(out_rows, out_ws, out_res, out_cons)?;
                 }
-                // A refusal flushes the buffer and retries strictly; a refused transition with
-                // an empty buffer fails before anything is pushed (`F-006`).
-                let pressure = match out_res.try_grow(added_bytes) {
-                    Ok(p) => p,
-                    Err(Error::MemoryLimitExceeded { .. }) if !out_ws.is_empty() => {
-                        flush_out_buf(out_rows, out_ws, out_res, out_cons)?;
-                        out_res.try_grow(added_bytes)?
-                    }
-                    Err(e) => return Err(e),
-                };
+                out_res.absorb(&mut out_transition);
                 if let Some(r) = old_row {
                     out_rows.push(r);
                     out_ws.push(-1);
@@ -1563,7 +1622,7 @@ impl SpineGroupByOp {
                 }
                 if out_ws.len() >= flush_chunk
                     || out_res.reserved() >= flush_bytes_cap
-                    || pressure == MemoryPressure::ShouldSpill
+                    || factory.memory.should_spill()
                 {
                     flush_out_buf(out_rows, out_ws, out_res, out_cons)?;
                 }
@@ -1623,15 +1682,44 @@ impl SpineGroupByOp {
                         )?;
                     }
                     let prefix_key = encode_group_key_prefix(&raw_key);
-                    let (old_blob, old_state) =
-                        match Self::lookup_old_state(&mut old_state_cursor, &prefix_key)? {
-                            Some((blob, st)) => (Some(blob), st),
-                            None => {
-                                let gvals =
-                                    extract_group_values_at(&group_evaled, &self.group_types, row)?;
-                                (None, GroupState::empty(gvals, &self.aggs))
+                    let found = {
+                        let _scope = crate::exec::spill::workspace::admission_scope(
+                            "dbsp_aggregate",
+                            "old_state_lookup",
+                        );
+                        match Self::lookup_old_state(&mut old_state_cursor, &prefix_key) {
+                            // The read is mandatory and has no workspace. Release this step's
+                            // own buffered transitions and retry once: the cursor re-seeks
+                            // from scratch. A second refusal is the hard limit.
+                            Err(Error::MemoryLimitExceeded { .. })
+                                if !state_w_buf.is_empty() || !out_w_buf.is_empty() =>
+                            {
+                                flush_state_buf(
+                                    &mut state_col0_buf,
+                                    &mut state_col1_buf,
+                                    &mut state_w_buf,
+                                    &mut state_buf_res,
+                                    &mut state_delta_consolidator,
+                                )?;
+                                flush_out_buf(
+                                    &mut out_rows_buf,
+                                    &mut out_w_buf,
+                                    &mut out_buf_res,
+                                    &mut out_delta_consolidator,
+                                )?;
+                                Self::lookup_old_state(&mut old_state_cursor, &prefix_key)?
                             }
-                        };
+                            found => found?,
+                        }
+                    };
+                    let (old_blob, old_state) = match found {
+                        Some((blob, st)) => (Some(blob), st),
+                        None => {
+                            let gvals =
+                                extract_group_values_at(&group_evaled, &self.group_types, row)?;
+                            (None, GroupState::empty(gvals, &self.aggs))
+                        }
+                    };
                     let new_state = old_state.clone();
                     active = Some(ActiveGroup {
                         raw_key,

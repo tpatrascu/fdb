@@ -3,8 +3,8 @@
 
 use std::cmp::Ordering;
 use std::collections::HashSet;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::{Arc, Mutex, Weak};
 
 use arrow_array::RecordBatch;
 use arrow_schema::{Field, Schema, SchemaRef};
@@ -28,6 +28,12 @@ use crate::sql::types::{ColumnMeta, coerce_value, format_value, row_id_compariso
 use crate::sql::views::{create_dbsp_materialized_view, view_columns};
 use crate::types::{DataType, IndexId, RowId, TableId, TableSchema, Value};
 
+#[derive(Default)]
+struct CancelState {
+    flag: AtomicBool,
+    registries: Mutex<Vec<Weak<crate::exec::pipeline::pressure::ReliefRegistry>>>,
+}
+
 /// Cloneable cancellation handle for a running query.
 ///
 /// A token owns one shared flag; cloning hands out another handle to the *same* flag, so a
@@ -40,7 +46,7 @@ use crate::types::{DataType, IndexId, RowId, TableId, TableSchema, Value};
 /// [`crate::sql::SqlSession::execute_stream_params_with_token`] to also cover the eager
 /// upstream-breaker phase that runs before the stream value exists.
 #[derive(Clone, Default)]
-pub struct CancelToken(Arc<AtomicBool>);
+pub struct CancelToken(Arc<CancelState>);
 
 impl CancelToken {
     /// Create a fresh token that has not been cancelled.
@@ -50,17 +56,31 @@ impl CancelToken {
 
     /// Request cancellation. Idempotent, and callable from any thread.
     pub fn cancel(&self) {
-        self.0.store(true, AtomicOrdering::Relaxed);
+        self.0.flag.store(true, AtomicOrdering::Release);
+        self.0.registries.lock().unwrap().retain(|registry| {
+            if let Some(registry) = registry.upgrade() {
+                registry.wake();
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    fn watch_relief(&self, ctx: &ExecContext<'_>) {
+        let mut registries = self.0.registries.lock().unwrap();
+        registries.retain(|registry| registry.strong_count() > 0);
+        registries.push(Arc::downgrade(ctx.relief_registry()));
     }
 
     /// Whether cancellation was requested through this token or any clone of it.
     pub fn is_cancelled(&self) -> bool {
-        self.0.load(AtomicOrdering::Relaxed)
+        self.0.flag.load(AtomicOrdering::Acquire)
     }
 
     /// Borrow the shared flag so it can be handed to [`ExecContext::new`].
     pub fn flag(&self) -> &AtomicBool {
-        &self.0
+        &self.0.flag
     }
 }
 
@@ -728,6 +748,7 @@ pub fn execute_plan_stream<'a>(
                     &stats,
                     cancel.flag(),
                 );
+                cancel.watch_relief(&ctx);
                 StreamInner::Pipeline {
                     iter: Box::new(open_pipeline_plan_stream(pipe_plan, &ctx)?),
                     query_id: ctx.query_id(),

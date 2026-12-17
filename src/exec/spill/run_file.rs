@@ -91,6 +91,61 @@ const META_FLAG_HAS_SPLIT_PIECES: u8 = 1 << 0;
 const META_FLAG_HAS_DISTINCT_PREFIXES: u8 = 1 << 1;
 const KNOWN_META_FLAGS: u8 = META_FLAG_HAS_SPLIT_PIECES | META_FLAG_HAS_DISTINCT_PREFIXES;
 
+#[cfg(test)]
+thread_local! {
+    static RUN_WRITES_BEFORE_FAILURE: std::cell::Cell<Option<usize>> = const {
+        std::cell::Cell::new(None)
+    };
+}
+
+#[cfg(test)]
+thread_local! {
+    static RUN_WRITE_PAUSE: std::cell::RefCell<Option<Box<dyn Fn()>>> = const {
+        std::cell::RefCell::new(None)
+    };
+}
+
+/// Run `run` with `pause` called before each run-file block write on this thread, standing in
+/// for slow physical I/O.
+#[cfg(test)]
+pub(crate) fn pause_run_writes<T>(pause: impl Fn() + 'static, run: impl FnOnce() -> T) -> T {
+    struct Restore(Option<Box<dyn Fn()>>);
+
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let previous = self.0.take();
+            RUN_WRITE_PAUSE.with(|slot| *slot.borrow_mut() = previous);
+        }
+    }
+
+    let _restore = Restore(RUN_WRITE_PAUSE.with(|slot| slot.replace(Some(Box::new(pause)))));
+    run()
+}
+
+#[cfg(test)]
+pub(crate) fn fail_run_write_after<T>(writes: usize, run: impl FnOnce() -> T) -> T {
+    struct Restore(Option<usize>);
+
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            RUN_WRITES_BEFORE_FAILURE.with(|counter| counter.set(self.0));
+        }
+    }
+
+    let _restore = Restore(RUN_WRITES_BEFORE_FAILURE.with(|counter| counter.replace(Some(writes))));
+    run()
+}
+
+/// Run `run` and count the run-file block writes it made on this thread.
+#[cfg(test)]
+pub(crate) fn count_run_writes<T>(run: impl FnOnce() -> T) -> (T, usize) {
+    fail_run_write_after(usize::MAX, || {
+        let value = run();
+        let left = RUN_WRITES_BEFORE_FAILURE.with(|counter| counter.get().unwrap());
+        (value, usize::MAX - left)
+    })
+}
+
 /// Default maximum number of concurrently cached open run file descriptors per [`RunFdPool`].
 pub const DEFAULT_MAX_OPEN_RUN_FDS: usize = 64;
 
@@ -1287,6 +1342,8 @@ pub struct RunFileWriter {
     schema_prefix_crc: u32,
     write_offset: u64,
     row_count: u64,
+    max_merge_row: usize,
+    max_merge_key: usize,
     total_abs_weight: u128,
     max_key_abs_weight: u128,
     cur_key_abs_weight: u128,
@@ -1641,6 +1698,8 @@ impl RunFileWriter {
             schema_prefix_crc,
             write_offset,
             row_count: 0,
+            max_merge_row: 0,
+            max_merge_key: 0,
             total_abs_weight: 0,
             max_key_abs_weight: 0,
             cur_key_abs_weight: 0,
@@ -1944,6 +2003,20 @@ impl RunFileWriter {
             self.write_encoded_block(scratch, keys, weights, n, stats)
         })();
         self.restore_write_scratch(&mut scratch_memory);
+        if result.is_ok()
+            && let Some(keys) = keys
+        {
+            self.max_merge_row = self
+                .max_merge_row
+                .max(spill_gather_max_row_bytes(&batch.batch));
+            self.max_merge_key = self.max_merge_key.max(
+                keys.offsets
+                    .windows(2)
+                    .map(|ends| (ends[1] - ends[0]) as usize)
+                    .max()
+                    .unwrap_or_default(),
+            );
+        }
         result
     }
 
@@ -2200,12 +2273,32 @@ impl RunFileWriter {
         } else {
             self.index.reserve_exact(extra_entries);
         }
-        let write = match &self.file {
+        let write = || match &self.file {
             Some(file) => file.write_all_at(&scratch, file_offset),
             None => self
                 .identity
                 .reopen(&self.write_path, true)
                 .and_then(|file| file.write_all_at(&scratch, file_offset)),
+        };
+        #[cfg(not(test))]
+        let write = write();
+        #[cfg(test)]
+        RUN_WRITE_PAUSE.with(|pause| {
+            if let Some(pause) = &*pause.borrow() {
+                pause();
+            }
+        });
+        #[cfg(test)]
+        let write = if RUN_WRITES_BEFORE_FAILURE.with(|counter| {
+            let Some(left) = counter.get() else {
+                return false;
+            };
+            counter.set(Some(left.saturating_sub(1)));
+            left == 0
+        }) {
+            Err(std::io::Error::other("injected run write failure"))
+        } else {
+            write()
         };
         if let Err(error) = write {
             self.poisoned = true;
@@ -2578,6 +2671,10 @@ impl RunFileWriter {
             bloom_extractor: self.options.bloom_extractor,
             flags,
             row_count: self.row_count,
+            merge_row_bounds: self
+                .options
+                .sorted
+                .then_some((self.max_merge_row, self.max_merge_key)),
             file_bytes: self.write_offset,
             total_abs_weight: self.total_abs_weight,
             max_key_abs_weight: self.max_key_abs_weight,
@@ -2919,6 +3016,7 @@ pub struct RunFileReader {
     bloom_extractor: BloomKeyExtractor,
     flags: u32,
     row_count: u64,
+    merge_row_bounds: Option<(usize, usize)>,
     file_bytes: u64,
     total_abs_weight: u128,
     max_key_abs_weight: u128,
@@ -3469,6 +3567,7 @@ impl RunFileReader {
             index: run_index,
             bloom,
             distinct_prefixes: run_stats.distinct_prefixes,
+            merge_row_bounds: None,
             blocks_decoded: AtomicU64::new(0),
             _reservation: meta_res,
         }))
@@ -3680,6 +3779,22 @@ impl RunFileReader {
         self.index.max_loc_metric(|loc| loc.block_len as usize)
     }
 
+    pub(crate) fn max_decoded_block_bytes(&self) -> usize {
+        self.index
+            .max_loc_metric(|loc| self.decoded_block_bound(loc))
+    }
+
+    /// Writers supply exact in-process row bounds. Reopened runs use the physical block bound.
+    pub(crate) fn merge_row_bounds(&self) -> (usize, usize) {
+        self.merge_row_bounds.unwrap_or_else(|| {
+            let block_bytes = self.max_block_bytes();
+            (
+                spill_gather_row_base_bytes(self.schema.fields().len()).saturating_add(block_bytes),
+                block_bytes,
+            )
+        })
+    }
+
     fn decoded_block_bound(&self, loc: BlockLocation) -> usize {
         // Fixed-width values, encoded keys, and exact-size view data total at most the encoded
         // length. Each view also builds 16 bytes per row and a validity bitmap. Arrow rounds
@@ -3783,6 +3898,25 @@ impl RunFileReader {
     ) -> Result<DecodedRunBlock> {
         let loc = self.block_loc(block_idx)?;
         reservation.try_grow(self.block_read_bound(loc))?;
+        self.read_admitted_block(block_idx, loc, reservation)
+    }
+
+    pub(crate) fn read_merge_head(
+        &self,
+        block_idx: usize,
+        mut reservation: MemoryReservation,
+    ) -> Result<DecodedRunBlock> {
+        let loc = self.block_loc(block_idx)?;
+        reservation.try_grow_protected(self.block_read_bound(loc))?;
+        self.read_admitted_block(block_idx, loc, reservation)
+    }
+
+    fn read_admitted_block(
+        &self,
+        block_idx: usize,
+        loc: BlockLocation,
+        mut reservation: MemoryReservation,
+    ) -> Result<DecodedRunBlock> {
         let (batch, keys) = self.read_block_loc(block_idx, loc)?;
         let live = exec_batch_memory_bytes(&batch)
             .saturating_add(keys.as_ref().map_or(0, EncodedKeys::memory_bytes));

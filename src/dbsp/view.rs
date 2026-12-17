@@ -1685,7 +1685,7 @@ fn async_view_worker_loop(
                     }
                     let wait_from = observed_used.min(view.memory.used_bytes()).max(1);
                     view.memory
-                        .wait_for_release(wait_from, Duration::from_millis(20), &stop);
+                        .wait_for_view_memory(wait_from, Duration::from_millis(20), &stop);
                     continue;
                 }
                 Err(err) => {
@@ -1888,7 +1888,7 @@ fn async_view_worker_loop(
                         view.record_async_error(&Error::MemoryLimitExceeded { requested, limit });
                         break;
                     }
-                    view.memory.wait_for_release(
+                    view.memory.wait_for_view_memory(
                         view.memory.used_bytes().max(1),
                         Duration::from_millis(20),
                         &stop,
@@ -1955,7 +1955,7 @@ fn async_view_worker_loop(
                     continue;
                 }
                 retried_single_after_flush = false;
-                view.memory.wait_for_release(
+                view.memory.wait_for_view_memory(
                     observed_used.min(view.memory.used_bytes()).max(1),
                     Duration::from_millis(20),
                     &stop,

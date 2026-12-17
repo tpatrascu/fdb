@@ -16,7 +16,8 @@ use crate::exec::spill::manager::SpillManager;
 use crate::exec::spill::memory::{MemoryReservation, exec_batch_memory_bytes};
 use crate::exec::spill::run_file::{
     BlockIndexEntry, RunFileReader, RunFileWriter, RunWriteOptions, hash_bytes_seeded,
-    spill_gather_row_bytes, spill_schema_bytes, spill_write_row_headroom, splitmix64,
+    spill_gather_max_row_bytes, spill_gather_row_bytes, spill_schema_bytes,
+    spill_write_row_headroom, splitmix64,
 };
 
 /// Deterministic seeded hash function mapping canonical key bytes to a partition in `0..P`.
@@ -201,13 +202,7 @@ impl RadixPartitionWriter {
                 self.num_partitions
             )));
         }
-        let max_row_bound = part_ids
-            .iter()
-            .enumerate()
-            .filter(|&(_, &pid)| pid != u16::MAX)
-            .map(|(row, _)| spill_gather_row_bytes(&batch.batch, row).saturating_add(8))
-            .max()
-            .unwrap_or_default();
+        let max_row_bound = spill_gather_max_row_bytes(&batch.batch).saturating_add(8);
         let one_row_write = spill_write_row_headroom(batch.num_columns(), max_row_bound)
             .max(spill_schema_bytes(&self.schema));
         let routing_index_margin = self
@@ -230,7 +225,8 @@ impl RadixPartitionWriter {
                         .try_grow(bytes.saturating_add(write_reserve))
                         .is_ok()
                 {
-                    routing.shrink(write_reserve);
+                    self.write_memory
+                        .absorb(&mut routing.split_off(write_reserve));
                     break;
                 }
                 if self.flush_largest_partition(stats)? {
@@ -246,26 +242,34 @@ impl RadixPartitionWriter {
                 offset += 1;
                 continue;
             }
-            let mut buckets: Vec<Vec<u32>> = vec![Vec::new(); self.num_partitions];
-            for idx in offset..offset + rows {
-                let pid = part_ids[idx as usize];
-                if pid != u16::MAX {
-                    buckets[pid as usize].push(idx);
+            let floor = self.write_memory_floor;
+            self.write_memory_floor = floor.max(one_row_write.saturating_add(routing_index_margin));
+            let result = (|| {
+                let mut buckets: Vec<Vec<u32>> = vec![Vec::new(); self.num_partitions];
+                for idx in offset..offset + rows {
+                    let pid = part_ids[idx as usize];
+                    if pid != u16::MAX {
+                        buckets[pid as usize].push(idx);
+                    }
                 }
-            }
-            let bucket_bytes = buckets.iter().fold(
-                buckets.capacity().saturating_mul(size_of::<Vec<u32>>()),
-                |bytes, indices| {
-                    bytes.saturating_add(indices.capacity().saturating_mul(size_of::<u32>()))
-                },
-            );
-            routing.resize(bucket_bytes)?;
-            for (p, indices) in buckets.into_iter().enumerate() {
-                self.gather_partition(batch, p, &indices, stats)?;
-                let bytes = indices.capacity().saturating_mul(size_of::<u32>());
-                drop(indices);
-                routing.shrink(bytes);
-            }
+                let bucket_bytes = buckets.iter().fold(
+                    buckets.capacity().saturating_mul(size_of::<Vec<u32>>()),
+                    |bytes, indices| {
+                        bytes.saturating_add(indices.capacity().saturating_mul(size_of::<u32>()))
+                    },
+                );
+                routing.resize(bucket_bytes)?;
+                for (p, indices) in buckets.into_iter().enumerate() {
+                    self.gather_partition(batch, p, &indices, stats)?;
+                    let bytes = indices.capacity().saturating_mul(size_of::<u32>());
+                    drop(indices);
+                    routing.shrink(bytes);
+                }
+                Ok::<_, Error>(())
+            })();
+            self.write_memory_floor = floor;
+            self.trim_write_memory();
+            result?;
             offset += rows;
         }
         Ok(())
@@ -314,23 +318,8 @@ impl RadixPartitionWriter {
                             continue;
                         }
                         if len == 1 {
-                            let created_writer = self.partitions[p].writer.is_none();
-                            self.ensure_writer(p, stats)?;
-                            let result = self.partitions[p]
-                                .writer
-                                .as_mut()
-                                .unwrap()
-                                .append_borrowed_row(
-                                    batch,
-                                    indices[0] as usize,
-                                    stats,
-                                    &mut self.write_memory,
-                                );
-                            if result.is_err() && created_writer {
-                                self.partitions[p].writer = None;
-                            }
+                            self.append_borrowed_row(p, batch, indices[0] as usize, stats)?;
                             self.trim_write_memory();
-                            result?;
                             break None;
                         }
                         let keep = len.div_ceil(2);
@@ -358,6 +347,26 @@ impl RadixPartitionWriter {
         Ok(())
     }
 
+    fn append_borrowed_row(
+        &mut self,
+        p: usize,
+        batch: &ExecBatch,
+        row: usize,
+        stats: &AtomicExecutionStats,
+    ) -> Result<()> {
+        let created_writer = self.partitions[p].writer.is_none();
+        self.ensure_writer(p, stats)?;
+        let result = self.partitions[p]
+            .writer
+            .as_mut()
+            .unwrap()
+            .append_borrowed_row(batch, row, stats, &mut self.write_memory);
+        if result.is_err() && created_writer {
+            self.partitions[p].writer = None;
+        }
+        result
+    }
+
     /// Append a pre-sliced batch directly to partition `p`, using transactional [`StagedBatch`]
     /// staging so incoming `Charged` batches transfer zero-copy without double-counting and
     /// shared/pinned/foreign-manager inputs admit independent copies cleanly (F-012).
@@ -373,60 +382,38 @@ impl RadixPartitionWriter {
         if p >= self.num_partitions {
             return Err(Error::InvalidSchema(format!("unknown radix partition {p}")));
         }
+        let _phase = crate::exec::spill::workspace::phase_scope("radix_push");
         let mut batch = self.normalize_partition_batch(batch)?;
-        let row_bound = (0..batch.num_rows())
-            .map(|row| spill_gather_row_bytes(&batch.batch, row).saturating_add(8))
-            .max()
-            .unwrap_or_default();
+        let row_bound = spill_gather_max_row_bytes(&batch.batch).saturating_add(8);
         let write_headroom = self.write_headroom(p, batch.num_columns(), row_bound);
-
-        // First stage `batch` (preserving original on refusal while flushing largest partitions).
         let staged = loop {
+            let additional = write_headroom.saturating_sub(self.write_memory.reserved());
+            match self.write_memory.try_grow(additional) {
+                Ok(_) => {}
+                Err(Error::MemoryLimitExceeded { .. })
+                    if self.flush_largest_partition(stats)? =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(error),
+            }
             match StagedBatch::prepare(batch, &self.reservation, self.total_staged_bytes(), None)? {
                 PrepareStage::Ready { staged, .. } => break staged,
                 PrepareStage::NeedCapacity {
-                    batch: returned,
-                    needed,
+                    batch: returned, ..
                 } => {
                     batch = returned;
                     if !self.flush_largest_partition(stats)? {
-                        return Err(Error::MemoryLimitExceeded {
-                            requested: self
-                                .reservation
-                                .manager()
-                                .used_bytes()
-                                .saturating_add(needed),
-                            limit: self.reservation.limit_bytes(),
-                        });
+                        // The caller still owns the original; a singleton encoder needs no copy.
+                        for row in 0..batch.num_rows() {
+                            self.append_borrowed_row(p, &batch, row, stats)?;
+                        }
+                        self.trim_write_memory();
+                        return Ok(());
                     }
                 }
             }
         };
-
-        // Ensure writer headroom is admitted while `staged` stays fully covered.
-        loop {
-            let additional = write_headroom.saturating_sub(self.write_memory.reserved());
-            if additional == 0 {
-                break;
-            }
-            match self.write_memory.try_grow(additional) {
-                Ok(_) => break,
-                Err(Error::MemoryLimitExceeded { .. }) => {
-                    if !self.flush_largest_partition(stats)? {
-                        // Drop `staged` automatically on error return (releasing its charge).
-                        return Err(Error::MemoryLimitExceeded {
-                            requested: self
-                                .reservation
-                                .manager()
-                                .used_bytes()
-                                .saturating_add(additional),
-                            limit: self.reservation.limit_bytes(),
-                        });
-                    }
-                }
-                Err(err) => return Err(err),
-            }
-        }
         self.stage_partition_batch(p, staged, write_headroom, stats)
     }
 

@@ -63,6 +63,8 @@ pub enum RefusalCause {
     Ceiling,
     /// The database-wide hard limit declined it.
     HardLimit,
+    /// All participating query workers answered the relief request.
+    NoRelief,
     /// The request overflowed `usize` arithmetic.
     Overflow,
     /// A protected workspace held fewer bytes than the loan requested.
@@ -92,6 +94,8 @@ pub struct AdmissionEvent {
     pub hard_limit: usize,
     /// Protected workspace bytes available to the thread at the time (0 outside a drain).
     pub protected: usize,
+    /// Workers that acknowledged this relief generation.
+    pub relief_acknowledged: u32,
     pub outcome: AdmissionOutcome,
     pub cause: RefusalCause,
 }
@@ -111,6 +115,7 @@ impl AdmissionEvent {
         ceiling: 0,
         hard_limit: 0,
         protected: 0,
+        relief_acknowledged: 0,
         outcome: AdmissionOutcome::Refused,
         cause: RefusalCause::None,
     };
@@ -194,6 +199,7 @@ impl AdmissionTrace {
             ceiling,
             hard_limit,
             protected: active_loan_balance(),
+            relief_acknowledged: ctx.relief_acknowledged,
             outcome,
             cause,
         };
@@ -243,6 +249,7 @@ struct TraceContext {
     worker: u32,
     partition_seed: u64,
     partition_depth: u32,
+    relief_acknowledged: u32,
 }
 
 thread_local! {
@@ -253,6 +260,7 @@ thread_local! {
             worker: u32::MAX,
             partition_seed: 0,
             partition_depth: 0,
+            relief_acknowledged: 0,
         })
     };
 }
@@ -282,6 +290,15 @@ pub(crate) fn admission_scope(operator: &'static str, phase: &'static str) -> Tr
     })
 }
 
+/// The operator and phase admissions on this thread are currently attributed to.
+#[cfg(test)]
+pub(crate) fn current_scope() -> (&'static str, &'static str) {
+    CONTEXT.with(|c| {
+        let context = c.get();
+        (context.operator, context.phase)
+    })
+}
+
 /// Attribute admission events on this thread to `phase` of the current operator.
 pub(crate) fn phase_scope(phase: &'static str) -> TraceScope {
     CONTEXT.with(|c| {
@@ -298,6 +315,17 @@ pub(crate) fn partition_scope(seed: u64, depth: u32) -> TraceScope {
         c.set(TraceContext {
             partition_seed: seed,
             partition_depth: depth,
+            ..prev
+        });
+        TraceScope { prev }
+    })
+}
+
+pub(crate) fn relief_scope(relief_acknowledged: u32) -> TraceScope {
+    CONTEXT.with(|c| {
+        let prev = c.get();
+        c.set(TraceContext {
+            relief_acknowledged,
             ..prev
         });
         TraceScope { prev }
@@ -458,6 +486,20 @@ impl SpillWorkspace {
         Ok(true)
     }
 
+    /// Raise the protected target to `required`, first moving bytes `source` already holds
+    /// (for example a table about to be dropped) and then admitting any remainder from free
+    /// memory. The moved bytes stay protected even when the remainder is refused, which
+    /// returns `Ok(false)`.
+    pub(crate) fn fund_from(
+        &mut self,
+        source: &mut MemoryReservation,
+        required: usize,
+    ) -> Result<bool> {
+        self.pool.deposit_from(source, self.shortfall(required));
+        self.pool.raise_target(required);
+        self.ensure(required)
+    }
+
     /// Run `drain` with this workspace lent to every refused admission on the current thread.
     pub(crate) fn drain<T>(&self, drain: impl FnOnce() -> T) -> T {
         let _loan = push_loan(&self.pool, None);
@@ -473,6 +515,12 @@ impl SpillWorkspace {
     ) -> T {
         let _loan = push_loan(&self.pool, Some(labels));
         drain()
+    }
+
+    /// Return the unlent balance to the manager now and stop protecting anything. Bytes still
+    /// lent go back to the manager when their borrowers drop, which may outlive this workspace.
+    pub(crate) fn release(self) {
+        self.pool.release_all();
     }
 
     /// Restore the protected target after a drain, admitting any shortfall from free memory.

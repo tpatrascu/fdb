@@ -124,10 +124,12 @@ fn assert_clean_resources(db: &Database) {
 
 #[track_caller]
 fn query_rows(session: &mut SqlSession, sql: &str) -> Vec<Vec<Value>> {
-    match session
-        .execute(sql)
-        .unwrap_or_else(|error| panic!("query `{sql}` failed: {error}"))
-    {
+    match session.execute(sql).unwrap_or_else(|error| {
+        panic!(
+            "query `{sql}` failed: {error}\n{}",
+            admission_trace_tail(session.db())
+        )
+    }) {
         SqlResult::Query { rows, .. } => rows,
         other => panic!("expected Query result for `{sql}`, got {other:?}"),
     }
@@ -218,7 +220,7 @@ fn admission_trace_tail(db: &Database) -> String {
     );
     for e in &events[skip..] {
         out.push_str(&format!(
-            "\n  #{} {:?}/{:?} op={} phase={} label={} kind={:?} worker={} part=({},{}) req={} used={} bound={} limit={} protected={}",
+            "\n  #{} {:?}/{:?} op={} phase={} label={} kind={:?} worker={} part=({},{}) req={} used={} bound={} limit={} protected={} acknowledgements={}",
             e.seq,
             e.outcome,
             e.cause,
@@ -233,7 +235,8 @@ fn admission_trace_tail(db: &Database) -> String {
             e.observed_used,
             e.ceiling,
             e.hard_limit,
-            e.protected
+            e.protected,
+            e.relief_acknowledged,
         ));
     }
     out
@@ -307,11 +310,20 @@ fn external_sort_and_large_topk_match_in_memory_byte_for_byte() {
 ///    and Spillable NestedLoopJoin under low memory.
 #[test]
 fn grace_hash_join_all_kinds_chained_streaming_and_nlj_match_in_memory() {
+    grace_join_fixture_matches_in_memory(128 * 1024);
+}
+
+#[test]
+fn grace_hash_join_all_kinds_chained_streaming_and_nlj_match_in_memory_at_256_kib() {
+    grace_join_fixture_matches_in_memory(256 * 1024);
+}
+
+fn grace_join_fixture_matches_in_memory(limit_bytes: usize) {
     let dir_ram = TestDir::new("join_ram");
     let dir_spill = TestDir::new("join_spill");
 
     let db_ram = open_db(dir_ram.path(), RAM_LIMIT, 2);
-    let db_spill = open_db(dir_spill.path(), 128 * 1024, 2);
+    let db_spill = open_db(dir_spill.path(), limit_bytes, 2);
 
     let cols_a = vec![
         ColumnDef::new("id", DataType::Int64, false),
@@ -401,10 +413,12 @@ fn grace_hash_join_all_kinds_chained_streaming_and_nlj_match_in_memory() {
         let actual = query_rows(&mut s_spill, q);
         assert_rows_exact_unordered(&actual, &expected, q);
         let st = s_spill.last_exec_stats();
-        assert!(
-            st.bytes_spilled > 0 && st.spill_files_created > 0,
-            "expected spill for `{q}`, got stats={st:?}"
-        );
+        if limit_bytes == 128 * 1024 {
+            assert!(
+                st.bytes_spilled > 0 && st.spill_files_created > 0,
+                "expected spill for `{q}`, got stats={st:?}"
+            );
+        }
         assert_clean_resources(&db_spill);
         assert_clean_resources(&db_ram);
     }
@@ -427,7 +441,9 @@ fn grace_hash_join_all_kinds_chained_streaming_and_nlj_match_in_memory() {
     let actual = query_rows(&mut s_spill, cross_sql);
     assert_eq!(actual.len(), 145 * 145);
     assert_rows_exact_unordered(&actual, &expected, cross_sql);
-    assert!(s_spill.last_exec_stats().bytes_spilled > 0);
+    if limit_bytes == 128 * 1024 {
+        assert!(s_spill.last_exec_stats().bytes_spilled > 0);
+    }
     assert_clean_resources(&db_spill);
     assert_clean_resources(&db_ram);
 
@@ -1787,6 +1803,42 @@ fn materialized_view_wide_rows_match_reference(width: usize) {
         let actual = query_rows(&mut SqlSession::new(Arc::clone(&db_cap)), sql);
         assert_rows_exact_unordered(&actual, &expected, stmt);
     }
+    let view = db_cap.get_view("mv_src").unwrap();
+    let watermark = view.applied_commit_ts();
+    let commit_ts = db_cap.latest_commit_ts();
+    let before = query_rows(&mut SqlSession::new(Arc::clone(&db_cap)), sql);
+    let insert = vec![
+        Value::Int64(50_000),
+        Value::Int64(1),
+        Value::VarChar(pad.clone()),
+    ];
+    let mut competitor = db_cap
+        .memory_manager()
+        .reserve("wide_view_competitor", None);
+    competitor
+        .try_grow(db_cap.memory_manager().available_bytes())
+        .unwrap();
+    assert!(competitor.try_grow(1).is_err());
+    let mut rejected = db_cap.begin_txn();
+    rejected
+        .insert(db_cap.table_id("src").unwrap(), insert.clone())
+        .unwrap();
+    assert!(matches!(
+        rejected.commit(),
+        Err(Error::MemoryLimitExceeded { .. })
+    ));
+    assert_eq!(db_cap.latest_commit_ts(), commit_ts);
+    assert_eq!(view.applied_commit_ts(), watermark);
+    drop(competitor);
+    let after = query_rows(&mut SqlSession::new(Arc::clone(&db_cap)), sql);
+    assert_rows_exact_unordered(&after, &before, "refused wide view commit");
+    for db in [&db_ref, &db_cap] {
+        bulk_insert(db, "src", [insert.clone()]);
+    }
+    assert!(view.applied_commit_ts() > watermark);
+    let expected = query_rows(&mut SqlSession::new(Arc::clone(&db_ref)), sql);
+    let actual = query_rows(&mut SqlSession::new(Arc::clone(&db_cap)), sql);
+    assert_rows_exact_unordered(&actual, &expected, "wide view retry");
     assert!(
         db_cap.spill_manager().total_bytes_spilled() > spilled_before,
         "{width}-byte rows never spilled under the 2 MiB cap"
@@ -1838,8 +1890,8 @@ impl XorShift {
 /// admission trace. `FDB_DISTINCT_SEEDS` (default 24) and `FDB_DISTINCT_SEED0` (default
 /// 0xA1_2D15) select the seeds.
 #[test]
-#[ignore = "seeded stress; run explicitly (A1.2.4)"]
-fn aggregate_distinct_seeded_stress_under_256_kib_with_two_workers() {
+#[ignore = "seeded DISTINCT and EXCEPT stress; run explicitly"]
+fn distinct_and_except_seeded_stress_under_256_kib_with_two_workers() {
     let seeds: u64 = std::env::var("FDB_DISTINCT_SEEDS")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -1897,6 +1949,10 @@ fn aggregate_distinct_seeded_stress_under_256_kib_with_two_workers() {
             ),
             format!(
                 "SELECT grp, COUNT(*), SUM(v), COUNT(DISTINCT tag), MAX(tag) FROM {table} GROUP BY grp"
+            ),
+            format!("SELECT DISTINCT grp, tag FROM {table}"),
+            format!(
+                "SELECT grp, tag FROM {table} WHERE v % 2 = 0 EXCEPT SELECT grp, tag FROM {table} WHERE v % 3 = 0"
             ),
         ];
         for q in &queries {

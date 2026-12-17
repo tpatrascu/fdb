@@ -171,6 +171,19 @@ impl DistinctAggregateKeys {
         )
     }
 
+    /// Drop the keys and return every byte charged for them, drain headroom included.
+    pub(super) fn into_memory(self, ctx: &ExecContext<'_>) -> MemoryReservation {
+        let mut spill_memory = self.spill_memory;
+        let mut memory = self
+            .memory
+            .unwrap_or_else(|| ctx.reserve_memory("hash_agg_distinct_keys"));
+        drop(self.keys);
+        if let Some(spill_memory) = spill_memory.as_mut() {
+            memory.absorb(spill_memory);
+        }
+        memory
+    }
+
     pub(super) fn iter(&self) -> impl Iterator<Item = &[u8]> {
         self.keys.iter().map(Vec::as_slice)
     }

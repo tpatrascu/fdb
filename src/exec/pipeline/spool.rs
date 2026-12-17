@@ -20,8 +20,8 @@ use crate::exec::spill::run_file::{
 };
 use crate::exec::spill::workspace::{AdmissionOutcome, RefusalCause, SpillWorkspace};
 use crate::exec::spill::{
-    MemoryPressure, MemoryReservation, MergeCursor, MergeMode, MergeRunSource, RunFileReader,
-    RunFileWriter, RunWriteOptions, SpillFile, memory::logical_array_bytes,
+    MemoryPressure, MemoryReservation, MergeCursor, RunFileReader, RunFileWriter, RunWriteOptions,
+    SpillFile, memory::logical_array_bytes,
 };
 use crate::exec::vec_expr::VecExpr;
 use crate::sql::types::append_record_batch_rows;
@@ -102,7 +102,7 @@ impl SpoolStaging {
                 return Ok(());
             }
         }
-        Err(self.runs.refusal(ctx))
+        Err(self.runs.refusal(batch, ctx))
     }
 }
 
@@ -179,11 +179,15 @@ impl SequentialSpillRuns {
     }
 
     /// The error for an unfunded workspace, recorded as a terminal admission.
-    pub(super) fn refusal(&self, ctx: &ExecContext<'_>) -> Error {
+    pub(super) fn refusal(&self, batch: &ExecBatch, ctx: &ExecContext<'_>) -> Error {
         let mgr = ctx.memory_manager();
-        let missing = self.workspace.as_ref().map_or(self.required, |ws| {
-            ws.shortfall(self.required.max(ws.required_bytes()))
-        });
+        let target = self
+            .required
+            .max(spool_write_workspace_bytes(batch, mgr.limit_bytes()));
+        let missing = self
+            .workspace
+            .as_ref()
+            .map_or(target, |ws| ws.shortfall(target));
         mgr.trace().record(
             "sequential_spill_workspace",
             ReservationKind::Olap,
@@ -212,7 +216,7 @@ impl SequentialSpillRuns {
         let _scope =
             crate::exec::spill::workspace::admission_scope("sequential_spill", index_label);
         if !self.ensure_for(batch, ctx)? {
-            return Err(self.refusal(ctx));
+            return Err(self.refusal(batch, ctx));
         }
         let block_target = spool_block_target(ctx.memory_manager().limit_bytes());
         let workspace = self.workspace.take().expect("funded above");
@@ -388,6 +392,12 @@ impl SpoolBuffer {
             staged: Mutex::new(SpoolStaging::new()),
             finalized: OnceLock::new(),
         }
+    }
+
+    /// Whether a producer has published the spool's final contents.
+    #[cfg(test)]
+    pub(crate) fn is_sealed(&self) -> bool {
+        self.finalized.get().is_some()
     }
 
     /// Push in-memory batches without spill checking (retained for unit tests / small fast paths).
@@ -685,6 +695,10 @@ impl PipelineSink for CteSpoolSink {
         Ok(true)
     }
 
+    fn relievable_bytes(&self, local: &Self::LocalState) -> usize {
+        local.staged_bytes
+    }
+
     fn relieve_pressure(
         &self,
         local: &mut Self::LocalState,
@@ -783,14 +797,9 @@ impl PipelineSource for SpoolSource {
                         take_remaining: Some(0),
                     });
                 }
-                let sources = runs
-                    .iter()
-                    .map(|r| MergeRunSource::OnDisk(Arc::clone(r)))
-                    .collect();
-                let cursor = MergeCursor::new(
+                let cursor = MergeCursor::new_raw_disk(
                     Arc::clone(schema),
-                    sources,
-                    MergeMode::RawSort,
+                    runs,
                     ctx.target_batch_size(),
                     ctx.reserve_memory("spool_sorted_merge"),
                 )?;
@@ -812,6 +821,7 @@ impl PipelineSource for SpoolSource {
         if ctx.is_cancelled() {
             return Err(Error::Cancelled);
         }
+        crate::exec::pipeline::pressure::acknowledge_current(ctx)?;
         match (self.buffer.finalized.get(), local) {
             (None, _) => Ok(None),
             (Some(SealedSpool::InMemory { batches, .. }), _) => {
@@ -1223,7 +1233,7 @@ impl VectorizedOp for ProjectOp {
                         chunk_rows = len;
                     }
                     Err(Error::MemoryLimitExceeded { .. }) => {
-                        admit_under_pressure(&mut proj_res, est, ctx)?;
+                        crate::exec::pipeline::pressure::request_relief(&mut proj_res, est, ctx)?;
                         break;
                     }
                     Err(err) => return Err(err),
@@ -1255,7 +1265,7 @@ impl VectorizedOp for ProjectOp {
             if actual_uncovered > proj_res.reserved() {
                 let more = actual_uncovered - proj_res.reserved();
                 if proj_res.try_grow(more).is_err() {
-                    admit_under_pressure(&mut proj_res, more, ctx)?;
+                    crate::exec::pipeline::pressure::request_relief(&mut proj_res, more, ctx)?;
                 }
             } else {
                 proj_res.shrink(proj_res.reserved() - actual_uncovered);
@@ -1268,77 +1278,6 @@ impl VectorizedOp for ProjectOp {
         }
         Ok(true)
     }
-}
-
-/// Admit `bytes` into `res` after a refusal, through the pressure protocol: first ask this
-/// worker's sink to spill its local state (repeating while it releases memory), and only then
-/// wait for other workers' sinks to release memory as a bounded last resort.
-fn admit_under_pressure(
-    res: &mut MemoryReservation,
-    bytes: usize,
-    ctx: &ExecContext<'_>,
-) -> Result<()> {
-    let manager = ctx.memory_manager();
-    loop {
-        match res.try_grow(bytes) {
-            Ok(_) => return Ok(()),
-            Err(Error::MemoryLimitExceeded { .. }) => {}
-            Err(err) => return Err(err),
-        }
-        let released = crate::exec::pipeline::pressure::relieve_local_pressure()?;
-        if released == 0 {
-            break;
-        }
-        if res.try_grow(bytes).is_ok() {
-            manager.trace().record(
-                res.label(),
-                res.kind(),
-                bytes,
-                manager.used_bytes(),
-                manager.limit_bytes(),
-                manager.limit_bytes(),
-                AdmissionOutcome::FallbackSucceeded,
-                RefusalCause::HardLimit,
-            );
-            return Ok(());
-        }
-    }
-    grow_after_releases(res, bytes, ctx)
-}
-
-/// Admit `bytes` into `res` once other workers release memory, failing with
-/// `MemoryLimitExceeded` if nothing is released for a while.
-///
-/// Last resort of [`admit_under_pressure`]: the memory belongs to sinks on other workers,
-/// which spill when their own admissions are refused.
-fn grow_after_releases(
-    res: &mut MemoryReservation,
-    bytes: usize,
-    ctx: &ExecContext<'_>,
-) -> Result<()> {
-    const ATTEMPTS: usize = 50;
-    let manager = ctx.memory_manager();
-    let mut last = Error::MemoryLimitExceeded {
-        requested: manager.used_bytes().saturating_add(bytes),
-        limit: manager.limit_bytes(),
-    };
-    for _ in 0..ATTEMPTS {
-        if ctx.is_cancelled() {
-            return Err(Error::Cancelled);
-        }
-        let observed = manager.used_bytes();
-        match res.try_grow(bytes) {
-            Ok(_) => return Ok(()),
-            Err(err @ Error::MemoryLimitExceeded { .. }) => last = err,
-            Err(err) => return Err(err),
-        }
-        manager.wait_for_release(
-            observed,
-            std::time::Duration::from_millis(20),
-            ctx.cancelled,
-        );
-    }
-    Err(last)
 }
 
 /// Stateless Z-set negation operator (`-A`, flipping weights to `-1` or `-w`).
@@ -2679,5 +2618,172 @@ mod tests {
             drop(pipe);
             assert_eq!(mem.used_bytes(), 0);
         }
+    }
+
+    #[test]
+    fn four_worker_projection_relieves_a_siblings_sink() {
+        use std::sync::{Barrier, Condvar};
+
+        let schema = arrow_schema_from_types(&[("pad", DataType::VarChar, false)]);
+        let make_batch = |byte: &str, count: usize| {
+            let values = [vec![Value::VarChar(byte.repeat(count))]];
+            ExecBatch::new(rows_to_record_batch(&schema, &values).unwrap())
+        };
+        let input = [make_batch("x", 32 * 1024), make_batch("y", 4096)];
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let releases = Arc::new(AtomicUsize::new(0));
+
+        struct Source {
+            scheduler: AtomicUsize,
+            ready: Barrier,
+            charged: (Mutex<Option<MemoryReservation>>, Condvar),
+            input: [ExecBatch; 2],
+        }
+
+        impl PipelineSource for Source {
+            type LocalState = (usize, bool);
+
+            fn init_local(&self, _ctx: &ExecContext<'_>) -> Result<Self::LocalState> {
+                Ok((self.scheduler.fetch_add(1, Ordering::Relaxed), false))
+            }
+
+            fn next_batch(
+                &self,
+                local: &mut Self::LocalState,
+                ctx: &ExecContext<'_>,
+            ) -> Result<Option<ExecBatch>> {
+                let (worker, emitted) = local;
+                if !*emitted {
+                    self.ready.wait();
+                    *emitted = true;
+                    if *worker == 0 {
+                        return Ok(Some(self.input[0].clone()));
+                    }
+                    if *worker == 1 {
+                        let lock = self.charged.0.lock().unwrap();
+                        let lock = self
+                            .charged
+                            .1
+                            .wait_while(lock, |held| held.is_none())
+                            .unwrap();
+                        assert!(lock.as_ref().unwrap().reserved() > 0);
+                        return Ok(Some(self.input[1].clone()));
+                    }
+                } else if *worker == 0 {
+                    let mut held = ctx.memory_manager().reserve("competitor", None);
+                    held.try_grow(held.available_bytes())?;
+                    assert!(held.try_grow(1).is_err());
+                    *self.charged.0.lock().unwrap() = Some(held);
+                    self.charged.1.notify_one();
+                    ctx.relief_registry().wait_for_posted_request();
+                }
+                Ok(None)
+            }
+
+            fn max_parallelism(&self, _ctx: &ExecContext<'_>) -> usize {
+                4
+            }
+        }
+
+        struct Sink {
+            output: Arc<Mutex<Vec<Vec<Value>>>>,
+            releases: Arc<AtomicUsize>,
+        }
+
+        impl PipelineSink for Sink {
+            type LocalState = Vec<ExecBatch>;
+
+            fn init_local(&self, _ctx: &ExecContext<'_>) -> Result<Self::LocalState> {
+                Ok(Vec::new())
+            }
+
+            fn consume(
+                &self,
+                batch: ExecBatch,
+                local: &mut Self::LocalState,
+                _: &ExecContext<'_>,
+            ) -> Result<bool> {
+                batch.append_rows(&mut self.output.lock().unwrap())?;
+                local.push(batch);
+                Ok(true)
+            }
+
+            fn combine(&self, _: Self::LocalState, _: &ExecContext<'_>) -> Result<()> {
+                Ok(())
+            }
+
+            fn finalize(&self, _: &ExecContext<'_>) -> Result<()> {
+                Ok(())
+            }
+
+            fn relievable_bytes(&self, local: &Self::LocalState) -> usize {
+                local
+                    .iter()
+                    .map(crate::exec::spill::exec_batch_memory_bytes)
+                    .sum()
+            }
+
+            fn relieve_pressure(
+                &self,
+                local: &mut Self::LocalState,
+                _: &ExecContext<'_>,
+            ) -> Result<usize> {
+                let bytes = self.relievable_bytes(local);
+                if bytes > 0 {
+                    self.releases.fetch_add(1, Ordering::Relaxed);
+                    local.clear();
+                }
+                Ok(bytes)
+            }
+        }
+
+        let config = ExecutionConfig {
+            memory_limit_bytes: 256 * 1024,
+            worker_threads: 4,
+            ..ExecutionConfig::default()
+        };
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let ctx = ExecContext::for_test(&[], &config, &stats, &cancelled);
+        let column = BoundExpr::ColumnRef {
+            index: 0,
+            name: "pad".into(),
+            data_type: DataType::VarChar,
+        };
+        let doubled = VecExpr::from_bound(&BoundExpr::Binary {
+            left: Box::new(column.clone()),
+            op: BinaryOp::Concat,
+            right: Box::new(column),
+        });
+        let pipeline = Pipeline::new(
+            "projection_sibling_relief",
+            BoxedSource::new(Source {
+                scheduler: AtomicUsize::new(0),
+                ready: Barrier::new(4),
+                charged: (Mutex::new(None), Condvar::new()),
+                input,
+            }),
+            vec![BoxedOp::new(ProjectOp::new(
+                vec![doubled],
+                schema,
+                vec![DataType::VarChar],
+            ))],
+            BoxedSink::new(Sink {
+                output: Arc::clone(&output),
+                releases: Arc::clone(&releases),
+            }),
+        );
+        execute_pipeline(&pipeline, &ctx).unwrap();
+        let rows = output.lock().unwrap();
+        assert_eq!(
+            rows.as_slice(),
+            [
+                vec![Value::VarChar("x".repeat(64 * 1024))],
+                vec![Value::VarChar("y".repeat(8192))],
+            ]
+        );
+        assert_eq!(releases.load(Ordering::Relaxed), 1);
+        drop(pipeline);
+        assert_eq!(ctx.memory_manager().used_bytes(), 0);
     }
 }

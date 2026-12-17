@@ -111,6 +111,11 @@ pub(crate) mod test_alloc {
         }
     }
 
+    /// Allocations counted so far on this thread while any [`AllocScope`] was alive.
+    pub(crate) fn thread_alloc_count() -> u64 {
+        COUNT.with(Cell::get)
+    }
+
     /// Snapshot of thread-local allocation activity recorded inside an [`AllocScope`].
     #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
     pub(crate) struct AllocMetrics {

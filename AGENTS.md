@@ -29,6 +29,9 @@ Use Rust’s built-in `#[test]` harness. Put end-to-end cases in the matching `t
 
 The current history contains one short subject, `storage`, so there is no established commit prefix. Use a concise, descriptive subject such as `Fix WAL replay after a page split`. In pull requests, describe the behavior change and list the checks you ran. Link a relevant issue when one exists, and call out any on-disk format or compatibility changes.
 
+## Performance and stress testing
+
+Do not exhaust this machine's memory and disk space resources.
 
 ## Security vulnerability remediation
 

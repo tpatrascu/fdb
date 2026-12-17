@@ -21,7 +21,8 @@ use crate::error::{Error, Result};
 use crate::exec::batch::{
     ExecBatch, arrow_type_to_fdb, compact_owned_byte_view_record_batch, zero_col_record_batch,
 };
-use crate::exec::spill::run_file::spill_gather_row_bytes;
+use crate::exec::spill::run_file::{spill_gather_max_row_bytes, spill_gather_row_bytes};
+use crate::exec::spill::workspace::{SpillWorkspace, admission_scope};
 use crate::exec::spill::{
     BloomKeyExtractor, ColumnarSpine, MemSpineRun, MemoryManager, MemoryReservation, MergeCursor,
     MergeMode, MergeRunSource, OpContext, OwnedEncodedKeys, ReservationKind, RunFileReader,
@@ -530,6 +531,7 @@ impl DeltaConsolidator {
         if batch.is_empty() {
             return Ok(());
         }
+        self.spine.insert_delta(batch)?;
         self.pushed_any = true;
         self.record_staged_rows(batch.num_rows() as u64);
         if let Some(ws) = batch.weights_slice() {
@@ -543,12 +545,13 @@ impl DeltaConsolidator {
                 .total_abs_weight
                 .saturating_add(batch.num_rows() as u128);
         }
-        self.spine.insert_delta(batch)
+        Ok(())
     }
 
     /// Push a [`WideWeightedBatch`] whose rows carry exact `i128` weights.
     pub fn push_wide_batch(&mut self, batch: WideWeightedBatch) -> Result<()> {
-        self.push_wide_weighted_batch(batch.batch.batch, &batch.weights_i128)
+        // Keep the input owner alive across all conversion chunks.
+        self.push_wide_weighted_batch(batch.batch.batch.clone(), &batch.weights_i128)
     }
 
     /// Push a single weighted `RecordBatch` whose rows carry exact `i128` weights.
@@ -567,6 +570,54 @@ impl DeltaConsolidator {
                 weights.len()
             )));
         }
+        let _scope = admission_scope("delta_consolidator", "wide_conversion");
+        // Sorted row keys (including escaping), positions, exact weight columns and the
+        // encoded output can coexist. Reserve before constructing any of these builders.
+        let template = self.memory.reserve_with_kind(
+            "consolidator_wide_conversion",
+            ReservationKind::Spine,
+            None,
+        );
+        let mut workspace = SpillWorkspace::new(&template, "consolidator_wide_workspace");
+        let row_bytes = spill_gather_max_row_bytes(&rb)
+            .saturating_mul(8)
+            .saturating_add(192);
+        let budget = (self.memory.limit_bytes() / 8).min(self.target_batch_bytes);
+        let mut rows = (budget / row_bytes.max(1))
+            .clamp(1, n)
+            .min(self.target_batch_size.max(1));
+        let metadata = rb.num_columns().saturating_add(3).saturating_mul(384);
+        let mut start = 0;
+        while start < n {
+            let count = rows.min(n - start);
+            let convert = row_bytes.saturating_mul(count).saturating_add(metadata);
+            // The converted chunk and its sort/gather or encode can overlap.
+            let required = convert.saturating_add(row_bytes).saturating_add(metadata);
+            if !workspace.ensure(required)? {
+                if count > 1 {
+                    rows = count.div_ceil(2);
+                    continue;
+                }
+                return Err(Error::MemoryLimitExceeded {
+                    requested: self
+                        .memory
+                        .used_bytes()
+                        .saturating_add(workspace.shortfall(required)),
+                    limit: self.memory.limit_bytes(),
+                });
+            }
+            workspace.drain(|| {
+                let mut conversion = template.sibling("consolidator_wide_conversion");
+                conversion.try_grow(convert)?;
+                self.push_wide_chunk(rb.slice(start, count), &weights[start..start + count])
+            })?;
+            start += count;
+        }
+        Ok(())
+    }
+
+    fn push_wide_chunk(&mut self, rb: RecordBatch, weights: &[i128]) -> Result<()> {
+        let n = rb.num_rows();
         let mut fast_all_fit = true;
         for &w in weights {
             if w != 0 && i64::try_from(w).is_err() {
@@ -709,8 +760,7 @@ impl DeltaConsolidator {
         let wide_rb = RecordBatch::try_new(Arc::clone(&wide_schema), cols)?;
         let keys = EncodedKeys::from_row_keys(sorted_keys)?;
         let wide_eb = ExecBatch::new(wide_rb);
-        self.record_staged_rows(wide_eb.num_rows() as u64);
-
+        let n = wide_eb.num_rows() as u64;
         let run_bytes = exec_batch_memory_bytes(&wide_eb).saturating_add(keys.memory_bytes());
         if self.wide_mem_bytes.saturating_add(run_bytes) <= self.mem_budget_bytes
             && !self.memory.should_spill()
@@ -722,6 +772,7 @@ impl DeltaConsolidator {
                 keys: Arc::new(keys),
                 res: Arc::new(stage_res),
             });
+            self.record_staged_rows(n);
             return Ok(());
         }
 
@@ -750,6 +801,7 @@ impl DeltaConsolidator {
         drop(wide_eb);
         drop(stage_res);
         self.wide_runs.push(WideRun::OnDisk(reader));
+        self.record_staged_rows(n);
         Ok(())
     }
 
@@ -1525,6 +1577,43 @@ mod tests {
         )
         .unwrap();
         ExecBatch::with_weights(rb, Int64Array::from(vec![weight])).unwrap()
+    }
+
+    #[test]
+    fn wide_weight_conversion_refusal_preserves_the_unpublished_delta() {
+        let memory = Arc::new(MemoryManager::new(256 * 1024, 0.75));
+        let spill = Arc::new(SpillManager::ephemeral());
+        let factory =
+            SpineFactory::ephemeral(Arc::clone(&memory), Arc::clone(&spill), 32 * 1024, 64, None);
+        let row = wide_weighted_row(4096, 1);
+        let mut delta = factory.create_temp_consolidator(row.schema());
+        let mut competitor = memory.reserve("wide_conversion_competitor", None);
+        competitor.try_grow(memory.available_bytes()).unwrap();
+        assert!(competitor.try_grow(1).is_err());
+        let weight = i128::from(i64::MAX) + 1;
+        assert!(matches!(
+            delta.push_wide_weighted_batch(row.batch.clone(), &[weight]),
+            Err(Error::MemoryLimitExceeded { .. })
+        ));
+        assert!(!delta.pushed_any);
+        assert_eq!(delta.staged_rows_written(), 0);
+        assert_eq!(spill.active_file_count(), 0);
+        drop(competitor);
+
+        delta
+            .push_wide_weighted_batch(row.batch.clone(), &[weight])
+            .unwrap();
+        delta
+            .push_wide_weighted_batch(row.batch, &[-weight])
+            .unwrap();
+        let snapshot = delta.finish().unwrap();
+        let cancelled = AtomicBool::new(false);
+        let mut reader = snapshot.scan_all(&cancelled).unwrap();
+        assert!(reader.next_payload_batch().unwrap().is_none());
+        drop(reader);
+        drop(snapshot);
+        assert_eq!(memory.used_bytes(), 0);
+        assert_eq!(spill.active_file_count(), 0);
     }
 
     /// `F-006`: a weight-2 row whose single expansion cannot be admitted fails with

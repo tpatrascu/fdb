@@ -1122,6 +1122,17 @@ fn concurrent_htap_group_commit_lock_free_reads_and_memory_pressure() {
     assert_view_matches_sql(&mut setup, "mv_agg", agg_sql);
 
     // Force hard-cap exhaustion during commit preparation -> verify clean pre-WAL failure & retry!
+    let before: Vec<_> = ["mv_lin", "mv_agg"]
+        .into_iter()
+        .map(|name| {
+            let view = db.get_view(name).unwrap();
+            (
+                name,
+                view.applied_commit_ts(),
+                snapshot_to_zset(&view.snapshot_output()),
+            )
+        })
+        .collect();
     let ts_before = db.latest_commit_ts();
     let avail = db
         .memory_manager()
@@ -1157,6 +1168,11 @@ fn concurrent_htap_group_commit_lock_free_reads_and_memory_pressure() {
 
     // Release memory pressure -> verify views were untouched by failed commit & retry succeeds!
     drop(hog);
+    for (name, watermark, rows) in before {
+        let view = db.get_view(name).unwrap();
+        assert_eq!(view.applied_commit_ts(), watermark);
+        assert_eq!(snapshot_to_zset(&view.snapshot_output()), rows);
+    }
     assert_view_matches_sql(&mut setup, "mv_lin", lin_sql);
     assert_view_matches_sql(&mut setup, "mv_agg", agg_sql);
 

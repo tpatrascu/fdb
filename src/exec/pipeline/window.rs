@@ -920,7 +920,7 @@ impl WindowPartition {
                 self.spill_staged(ctx)?;
             }
             if !self.spill.ensure_for(&slice, ctx)? {
-                return Err(self.spill.refusal(ctx));
+                return Err(self.spill.refusal(&slice, ctx));
             }
         }
         if !self.spilling {

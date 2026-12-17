@@ -111,7 +111,7 @@ pub struct MemoryManager {
     peak_bytes: AtomicUsize,
     spine_used_bytes: AtomicUsize,
     view_cdc_used_bytes: AtomicUsize,
-    /// Number of threads currently waiting in [`Self::wait_for_release`].
+    /// Number of threads currently waiting in [`Self::wait_for_view_memory`].
     /// When 0 (the common case), [`Self::free`] takes zero locks.
     release_waiters: AtomicUsize,
     release_lock: Mutex<()>,
@@ -341,6 +341,23 @@ impl MemoryManager {
         }
         let limit = self.limit_bytes.min(ceiling);
         let mut cur = self.used_bytes.load(Ordering::Acquire);
+        #[cfg(test)]
+        if injected_refusal(label) {
+            self.trace.record(
+                label,
+                kind,
+                delta,
+                cur,
+                limit,
+                self.limit_bytes,
+                AdmissionOutcome::Refused,
+                RefusalCause::HardLimit,
+            );
+            return Err(Error::MemoryLimitExceeded {
+                requested: cur.saturating_add(delta),
+                limit: self.limit_bytes,
+            });
+        }
         loop {
             let next = match cur.checked_add(delta) {
                 Some(n) if n <= limit => n,
@@ -410,15 +427,16 @@ impl MemoryManager {
         }
     }
 
-    /// Wake any threads parked in [`Self::wait_for_release`] (e.g., on cancellation/DROP).
+    /// Wake any threads parked in [`Self::wait_for_view_memory`] (e.g., on cancellation/DROP).
     pub(crate) fn notify_waiters(&self) {
         let _guard = self.release_lock.lock().unwrap();
         self.release_cv.notify_all();
     }
 
+    /// Async view catch-up can wait for capacity held by a different query (A3).
     /// Block until tracked usage drops below `observed_used`, `stop` becomes true, or `timeout`
     /// expires. Returns `true` if usage dropped below `observed_used`.
-    pub(crate) fn wait_for_release(
+    pub(crate) fn wait_for_view_memory(
         &self,
         observed_used: usize,
         timeout: Duration,
@@ -565,6 +583,16 @@ impl MemoryReservation {
                 Some(pressure) => Ok(pressure),
                 None => Err(err),
             },
+        }
+    }
+
+    /// Consume already-funded headroom before asking the manager for additional capacity.
+    /// Merge heads use this when the pass has admitted their full simultaneous footprint.
+    pub(crate) fn try_grow_protected(&mut self, bytes: usize) -> Result<MemoryPressure> {
+        if let Some(pressure) = self.borrow_drain_loan(bytes) {
+            Ok(pressure)
+        } else {
+            self.try_grow(bytes)
         }
     }
 
@@ -894,6 +922,28 @@ impl LoanPool {
     /// Drop the record of `bytes` lent: their charge now belongs to the borrower outright.
     pub(crate) fn forgive(&self, _bytes: usize) {}
 
+    /// Move up to `bytes` that `source` owns outright (not borrowed workspace debt) into the
+    /// balance with no global churn: the charge never returns to the manager in between, so no
+    /// competitor can take it. Returns the bytes moved.
+    pub(crate) fn deposit_from(&self, source: &mut MemoryReservation, bytes: usize) -> usize {
+        let moved = bytes.min(source.reserved - source.debt);
+        if moved == 0 {
+            return 0;
+        }
+        assert!(
+            self.covers_manager(&source.mgr),
+            "cannot deposit a reservation of a different memory manager"
+        );
+        source.reserved -= moved;
+        self.mgr.rebook(
+            moved,
+            (source.kind, source.query_account.as_ref()),
+            (self.kind, self.query_account.as_ref()),
+        );
+        self.balance.fetch_add(moved, Ordering::AcqRel);
+        moved
+    }
+
     /// Admit `bytes` from the manager into the balance (no ceiling).
     pub(crate) fn fund(&self, bytes: usize) -> Result<()> {
         self.mgr
@@ -1132,6 +1182,198 @@ pub fn exec_batch_memory_bytes(batch: &ExecBatch) -> usize {
         total = total.saturating_add(add_array_memory_dedup(w, &mut seen_bases));
     }
     total
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct AdmissionInjection {
+    /// Nonzero admissions on this thread still to pass before the injected refusal.
+    remaining: Option<usize>,
+    /// The label of the refused admission, once it fired.
+    fired: Option<&'static str>,
+    /// Every nonzero admission on this thread, when recording.
+    sites: Option<Vec<AdmissionSite>>,
+    /// Refuse every admission from the first one with this label onwards.
+    deny_from: Option<&'static str>,
+    /// The thread's allocation count when the denial started.
+    denied_at: Option<u64>,
+    /// Admissions refused by the denial.
+    denied: usize,
+    /// Run an action, such as a cancellation, just before this zero-based nonzero admission.
+    act_at: Option<(usize, Box<dyn FnOnce()>)>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static ADMISSION_INJECTION: std::cell::RefCell<AdmissionInjection> =
+        std::cell::RefCell::new(AdmissionInjection::default());
+}
+
+#[cfg(test)]
+fn injected_refusal(label: &'static str) -> bool {
+    let action = ADMISSION_INJECTION.with(|slot| {
+        let mut state = slot.borrow_mut();
+        match state.act_at.as_mut() {
+            Some((0, _)) => state.act_at.take().map(|(_, action)| (label, action)),
+            Some((remaining, _)) => {
+                *remaining -= 1;
+                None
+            }
+            None => None,
+        }
+    });
+    if let Some((label, action)) = action {
+        ADMISSION_INJECTION.with(|slot| slot.borrow_mut().fired = Some(label));
+        action();
+    }
+    ADMISSION_INJECTION.with(|slot| {
+        let mut state = slot.borrow_mut();
+        if let Some(sites) = state.sites.as_mut() {
+            let (operator, phase) = crate::exec::spill::workspace::current_scope();
+            sites.push(AdmissionSite {
+                label,
+                operator,
+                phase,
+            });
+        }
+        if state.denied_at.is_none() && state.deny_from == Some(label) {
+            state.denied_at = Some(crate::test_alloc::thread_alloc_count());
+            state.fired = Some(label);
+        }
+        if state.denied_at.is_some() {
+            state.denied += 1;
+            return true;
+        }
+        match state.remaining {
+            Some(0) => {
+                state.remaining = None;
+                state.fired = Some(label);
+                true
+            }
+            Some(remaining) => {
+                state.remaining = Some(remaining - 1);
+                false
+            }
+            None => false,
+        }
+    })
+}
+
+#[cfg(test)]
+fn with_admission_injection<T>(
+    injection: AdmissionInjection,
+    run: impl FnOnce() -> T,
+) -> (T, AdmissionInjection) {
+    struct Restore(Option<AdmissionInjection>);
+
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            if let Some(previous) = self.0.take() {
+                ADMISSION_INJECTION.with(|slot| *slot.borrow_mut() = previous);
+            }
+        }
+    }
+
+    let mut restore = Restore(Some(
+        ADMISSION_INJECTION.with(|slot| slot.replace(injection)),
+    ));
+    let value = run();
+    let previous = restore.0.take().unwrap();
+    let state = ADMISSION_INJECTION.with(|slot| slot.replace(previous));
+    (value, state)
+}
+
+/// Run `run` with the `nth` (zero-based) nonzero admission on this thread refused, as if
+/// another reservation held every free byte at that instant. Returns the label it refused,
+/// or `None` when `run` made fewer admissions. Workspace loans still apply to the refusal.
+#[cfg(test)]
+pub(crate) fn refuse_nth_admission<T>(
+    nth: usize,
+    run: impl FnOnce() -> T,
+) -> (T, Option<&'static str>) {
+    let injection = AdmissionInjection {
+        remaining: Some(nth),
+        ..AdmissionInjection::default()
+    };
+    let (value, state) = with_admission_injection(injection, run);
+    (value, state.fired)
+}
+
+/// Outcome of [`deny_from_label`].
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HardDenial {
+    /// Admissions refused from the first labelled one onwards.
+    pub(crate) refusals: usize,
+    /// Heap allocations this thread made between the first refusal and the end of `run`.
+    pub(crate) allocations_after: u64,
+}
+
+/// Run `run` as if every byte became unavailable at its first nonzero admission labelled
+/// `label`: that admission and all later ones on this thread are refused. Returns `None`
+/// when no such admission happened. Workspace loans still apply to the refusals.
+#[cfg(test)]
+pub(crate) fn deny_from_label<T>(
+    label: &'static str,
+    run: impl FnOnce() -> T,
+) -> (T, Option<HardDenial>) {
+    let injection = AdmissionInjection {
+        deny_from: Some(label),
+        ..AdmissionInjection::default()
+    };
+    let allocations = crate::test_alloc::AllocScope::start();
+    let (value, state) = with_admission_injection(injection, run);
+    let end = crate::test_alloc::thread_alloc_count();
+    drop(allocations);
+    let denial = state.denied_at.map(|start| HardDenial {
+        refusals: state.denied,
+        allocations_after: end - start,
+    });
+    (value, denial)
+}
+
+/// Run `run`, calling `action` just before its `nth` (zero-based) nonzero admission on this
+/// thread. The admission itself proceeds. Returns the label of that admission, or `None`
+/// when `run` made fewer admissions.
+#[cfg(test)]
+pub(crate) fn act_at_nth_admission<T>(
+    nth: usize,
+    action: impl FnOnce() + 'static,
+    run: impl FnOnce() -> T,
+) -> (T, Option<&'static str>) {
+    let injection = AdmissionInjection {
+        act_at: Some((nth, Box::new(action))),
+        ..AdmissionInjection::default()
+    };
+    let (value, state) = with_admission_injection(injection, run);
+    (value, state.fired)
+}
+
+/// One recorded admission: its reservation label and the scope it ran in.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AdmissionSite {
+    pub(crate) label: &'static str,
+    pub(crate) operator: &'static str,
+    pub(crate) phase: &'static str,
+}
+
+/// Run `run` and return its nonzero admissions on this thread, in order.
+#[cfg(test)]
+pub(crate) fn record_admission_sites<T>(run: impl FnOnce() -> T) -> (T, Vec<AdmissionSite>) {
+    let injection = AdmissionInjection {
+        sites: Some(Vec::new()),
+        ..AdmissionInjection::default()
+    };
+    let (value, state) = with_admission_injection(injection, run);
+    (value, state.sites.unwrap_or_default())
+}
+
+/// Run `run` and return the labels of its nonzero admissions on this thread, in order.
+#[cfg(test)]
+pub(crate) fn record_admission_labels<T>(run: impl FnOnce() -> T) -> (T, Vec<&'static str>) {
+    let (value, sites) = record_admission_sites(run);
+    (value, sites.into_iter().map(|site| site.label).collect())
 }
 
 /// Independent live backing-allocation report constructed directly from Arrow `Buffer` and
