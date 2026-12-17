@@ -681,8 +681,12 @@ impl StageOutputQueue {
                 self.overflow_readers.pop_front();
                 continue;
             }
-            let block = reader
-                .read_batch_retained(*next, ctx.reserve_memory("stage_stepper_overflow_block"))?;
+            let block = pressure::read_block_with_relief(
+                reader,
+                *next,
+                "stage_stepper_overflow_block",
+                ctx,
+            )?;
             *next += 1;
             return Ok(Some(block));
         }
@@ -3369,5 +3373,176 @@ mod tests {
             }
         }
         assert_eq!(runs, 2 * 3 * 2 * 12 * 2);
+    }
+
+    /// The spilled block reads of a pipeline source, a sealed `SpoolBuffer` and the stage output
+    /// queue's overflow, ask for relief when refused. A competitor holds every free byte, and a
+    /// sibling worker holds a hoard that it releases on request; the read then returns its
+    /// exact batch. When the sibling releases nothing the read fails with `NoRelief`. Without
+    /// relief at these reads, the seeded EXCEPT stress failed on a `spool_read_block` refusal
+    /// while the other worker held relievable DISTINCT state.
+    #[test]
+    fn spilled_source_block_reads_ask_a_sibling_for_relief() {
+        use crate::exec::pipeline::pressure::{with_relief, with_worker};
+        use crate::exec::pipeline::spool::SpoolSource;
+        use crate::exec::spill::{AdmissionOutcome, RefusalCause};
+
+        const HOARD: usize = 96 * 1024;
+        let schema = arrow_schema_from_types(&[
+            ("id", DataType::Int64, false),
+            ("pad", DataType::VarChar, false),
+        ]);
+        let pad = "s".repeat(512);
+        let rows = |first: i64| -> Vec<Vec<Value>> {
+            (first..first + 16)
+                .map(|id| vec![Value::Int64(id), Value::VarChar(format!("{id}{pad}"))])
+                .collect()
+        };
+        for spool_reader in [true, false] {
+            for release in [true, false] {
+                let label = if spool_reader {
+                    "spool_read_block"
+                } else {
+                    "stage_stepper_overflow_block"
+                };
+                let context = format!("{label} release={release}");
+                let config = ExecutionConfig {
+                    memory_limit_bytes: 512 * 1024,
+                    spill_trigger_ratio: 0.75,
+                    worker_threads: 2,
+                    ..ExecutionConfig::default()
+                };
+                let stats = AtomicExecutionStats::default();
+                let cancelled = AtomicBool::new(false);
+                let ctx = ExecContext::for_test(&[], &config, &stats, &cancelled);
+                let manager = Arc::clone(ctx.memory_manager());
+                let batch = |first: i64| {
+                    ExecBatch::new(rows_to_record_batch(&schema, &rows(first)).unwrap())
+                };
+
+                // A spilled source whose next read comes from disk.
+                let spool = Arc::new(SpoolBuffer::new());
+                let source = SpoolSource::new(Arc::clone(&spool));
+                let mut source_local = None;
+                let mut queue = StageOutputQueue::default();
+                let expected: Vec<Vec<Value>>;
+                if spool_reader {
+                    spool.spill_output();
+                    for first in [0, 16, 32] {
+                        spool.push_batch_checked(batch(first), &ctx).unwrap();
+                    }
+                    spool.seal_checked(&ctx).unwrap();
+                    assert!(spool.is_spilled(), "{context}");
+                    source_local = Some(source.init_local(&ctx).unwrap());
+                    expected = rows(0);
+                } else {
+                    let mut first = 0;
+                    while !queue.overflowing {
+                        queue.push(batch(first), &ctx).unwrap();
+                        first += 16;
+                    }
+                    for _ in 0..2 {
+                        queue.push(batch(first), &ctx).unwrap();
+                        first += 16;
+                    }
+                    // Drain RAM and the first overflow block: finishing the overflow writer
+                    // releases its write workspace, so only a later block read meets the
+                    // competitor.
+                    let mut next = 0;
+                    while !queue.buffered.is_empty() || queue.overflowing {
+                        let out = queue.pop(&ctx).unwrap().unwrap();
+                        let mut got = Vec::new();
+                        out.append_rows(&mut got).unwrap();
+                        assert_eq!(got, rows(next), "{context}");
+                        next += 16;
+                    }
+                    expected = rows(next);
+                }
+                let mut hoard = ctx.reserve_memory("test_hoard");
+                hoard.try_grow(HOARD).unwrap();
+                let mut competitor = ctx.reserve_memory("test_competitor");
+                competitor.try_grow(manager.available_bytes()).unwrap();
+                assert!(competitor.try_grow(1).is_err(), "{context}");
+
+                let registry = ctx.relief_registry();
+                let (reader_worker, owner) = (registry.register(0), registry.register(1));
+                owner.publish(HOARD);
+                let done = AtomicBool::new(false);
+                let (read, hoard) = std::thread::scope(|scope| {
+                    let (ctx, done) = (&ctx, &done);
+                    let owner_thread = scope.spawn(move || {
+                        let hoard = std::cell::RefCell::new(hoard);
+                        let relief = || {
+                            if !release {
+                                return Ok(0);
+                            }
+                            let mut hoard = hoard.borrow_mut();
+                            let released = hoard.reserved();
+                            hoard.shrink(released);
+                            owner.publish(0);
+                            Ok(released)
+                        };
+                        // The sibling answers between batches, as `drive_worker` does.
+                        with_worker(Some(&owner), || {
+                            with_relief(&relief, || {
+                                while !done.load(Ordering::Acquire) {
+                                    owner.acknowledge(ctx).unwrap();
+                                    std::thread::yield_now();
+                                }
+                            })
+                        });
+                        drop(owner);
+                        hoard.into_inner()
+                    });
+                    let nothing = || Ok(0);
+                    let read = with_worker(Some(&reader_worker), || {
+                        with_relief(&nothing, || {
+                            if spool_reader {
+                                source.next_batch(source_local.as_mut().unwrap(), ctx)
+                            } else {
+                                queue.pop(ctx)
+                            }
+                        })
+                    });
+                    done.store(true, Ordering::Release);
+                    (read, owner_thread.join().unwrap())
+                });
+                drop(reader_worker);
+                let trace = manager.admission_trace();
+                let answer = trace
+                    .iter()
+                    .rev()
+                    .find(|event| {
+                        event.label == label && event.outcome != AdmissionOutcome::Refused
+                    })
+                    .unwrap_or_else(|| panic!("{context}: no relief outcome"));
+                assert_eq!(answer.relief_acknowledged, 1, "{context}");
+                if release {
+                    let read = read.unwrap().unwrap();
+                    assert!(read.is_charged_or_pinned(), "{context}");
+                    let mut got = Vec::new();
+                    read.append_rows(&mut got).unwrap();
+                    assert_eq!(got, expected, "{context}");
+                    assert_eq!(answer.outcome, AdmissionOutcome::FallbackSucceeded);
+                    assert_eq!(hoard.reserved(), 0);
+                } else {
+                    assert!(
+                        matches!(read, Err(Error::MemoryLimitExceeded { .. })),
+                        "{context}: {read:?}"
+                    );
+                    assert_eq!(answer.outcome, AdmissionOutcome::Terminal, "{context}");
+                    assert_eq!(answer.cause, RefusalCause::NoRelief, "{context}");
+                    assert_eq!(hoard.reserved(), HOARD);
+                }
+                drop(hoard);
+                drop(competitor);
+                queue.clear();
+                drop(source_local);
+                drop(source);
+                drop(spool);
+                assert_eq!(manager.used_bytes(), 0, "{context}");
+                assert_eq!(ctx.spill_manager().active_file_count(), 0, "{context}");
+            }
+        }
     }
 }

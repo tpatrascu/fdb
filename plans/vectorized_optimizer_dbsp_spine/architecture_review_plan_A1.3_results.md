@@ -4,7 +4,15 @@
 
 ## Status
 
-**Final gates passed on 2026-12-17** (fingerprint `6d1f76dd…`, base `3a79696`; see [Final run](#final-run-every-gate-and-benchmark-passed)). The final sequential runs found and fixed two A1.3 regressions, one DBSP and one SQL. Implementation and verification remain uncommitted on the working tree. A1.2 is at `5cb33ab`, and the historical performance reference is `ff190ce`. The exit criteria are met except for the cells in [Remaining cells](#remaining-cells-after-the-resumed-session). Each has a proposed owner, but none has a milestone. Assigning milestones, or funding the cells, is the remaining exit decision.
+**A1.3 declared done by the user on 2026-12-17** (see [Closure](#closure)). All six
+cells that were still open are complete. A stress failure found by gate run 4
+was fixed at the root (source block reads now take part in relief), with a
+regression test. The last gate run was stopped at the user's request, after
+the benchmarks, the support gate and 3 of 5 paired rounds had passed on the
+final tree. Stress and loaded did not run on that tree. The user's decisions
+are recorded: 30 loaded rounds instead of 60, and stopping the final run. The
+final tree is `885709c` plus the uncommitted source-read fix. A1.2 is at
+`5cb33ab`, and the historical performance reference is `ff190ce`.
 
 ## Environment
 
@@ -574,4 +582,124 @@ with **30 loaded rounds (the user's decision)**. Run 3's logs are archived in
 `verified2/run-3/`. The benchmark tree was refreshed from the working tree, and
 the benchmark binary rebuilt.
 
-Status: running.
+The three benchmarks ran first and all passed, with no failed run of any
+revision: top-k 3 of 3 rounds, SQL 2 of 2, DBSP 5 of 5. At 12:12, while they
+ran, the working tree was committed as `885709c implement A1.3`. The gate
+script requires HEAD to be the base `3a79696`, so support, paired, stress and
+loaded refused to start (exit 1, empty logs, archived in `verified2/run-4-start/`).
+Nothing failed. The commit holds exactly the fingerprinted content:
+`git diff --binary 3a79696 885709c -- src tests docs Cargo.toml Cargo.lock README.md`
+hashes to `f3b89a8e…`, and the working tree is clean against it. The base was
+moved to `885709c`, with the fingerprint of an empty diff against it. The
+remaining gates then started in scope `fdb-a13-gates-4b` at 12:23. The benchmark
+steps resumed from their completed round counts and did not run again.
+
+Results on `885709c` (scope `fdb-a13-gates-4b`, 12:23–14:46):
+
+| Gate | Result |
+| --- | --- |
+| support (build, clippy, all tests, concurrency, docs, CDC) | exit 0 |
+| paired | 5 of 5 rounds |
+| **stress** | **ranges 1–5 passed; range 6 failed (exit 101); ranges 7–10 not run** |
+| loaded | 30 of 30 rounds (the user's reduced count) |
+| top-k / SQL / DBSP benchmarks | 3 of 3, 2 of 2, 5 of 5 (run before the commit, same content) |
+
+### Stress range 6: source block reads had no relief
+
+**Failure.** Range 6 (`FDB_DISTINCT_SEED0=10610351`), seed `0x62ecca7e9` (index
+10): `SELECT grp, tag … WHERE v % 2 = 0 EXCEPT SELECT grp, tag … WHERE v % 3 = 0`
+under 256 KiB with two workers failed with `MemoryLimitExceeded`. The last
+trace event was a `Refused/HardLimit` `spool_read_block` of 3,692 bytes, with
+260,746 bytes in use, no admission scope and no relief.
+
+**Reproduction.** The seed alone passed 30 of 30 runs. The whole range, rerun
+12 times on the same tree, failed once, at a different seed (`0x6cd0421a2`,
+index 11) with the same signature: a 969-byte `spool_read_block` refusal at
+261,277 bytes. Worker 0 was admitting into its DISTINCT table immediately before.
+
+**Root cause.** EXCEPT runs as three pipelines. Two DISTINCT pipelines spool
+their outputs. A third reads both spools (`ConcatSource` of two
+`SpoolSource`s, the right one negated) into the EXCEPT DISTINCT sink. A
+spilled spool's block read in `SpoolSource::next_batch` was a plain
+`reserve_memory("spool_read_block")`. When it was refused while the sibling
+worker held DISTINCT table state, the read failed outright. It never asked its
+own sink, or the sibling through the registry, to release anything, although
+both DISTINCT sinks can relieve. Whether it failed depended on the two workers'
+interleaving. The stage output queue's overflow read
+(`stage_stepper_overflow_block`) had the same gap. Neither read is new in
+A1.3; the stress harness found the gap.
+
+**Fix.** `pressure::read_block_with_relief` admits both reads through
+`admit_with_relief`, under an admission scope `source/block_read`. It asks the
+local sink first, then the query's registry, using the block's encoded length
+as the request estimate. A refused read retains nothing, so it is retried as is.
+`docs/EXECUTION.md` lists these reads among the relief callers.
+
+**Regression test.** `scheduler::tests::spilled_source_block_reads_ask_a_sibling_for_relief`
+covers a sealed spilled `SpoolBuffer` and the stage queue's second overflow
+block. (The first overflow `pop` finishes the writer and frees its workspace,
+so it does not meet the competitor.) A competitor holds every free byte, and a
+sibling worker holds a 96 KiB hoard. With release: exact rows, a charged
+batch, and `FallbackSucceeded` with one acknowledgement. Without release:
+`Terminal`/`NoRelief` and the hoard unchanged. Afterwards: zero memory and zero
+files. Negative control: with the two plain reservations restored, the test
+fails at once with no relief outcome. The library suite is 569 tests, all
+passing. Clippy reports no warning on any line changed since `3a79696`. Format:
+only the seven pre-existing files.
+
+With the fix, range 6 passed 24 of 24 full reruns, against 2 failures in 13
+runs without it (the gate run plus 12 reruns). At a failure rate near 1 in 12,
+24 clean runs would still happen by chance about 12% of the time. The root
+cause and the deterministic regression test are therefore the main evidence;
+the reruns are consistent with them.
+
+### Gate run 5
+
+Scope `fdb-a13-gates-5`, base `885709c` plus the uncommitted fix, fingerprint
+`3c7f0e60a891e43e589669970144be370ea1c3b8abf54171047042743fdb366b`. Every gate
+and benchmark runs again, with 30 loaded rounds (the user's decision). The
+benchmark tree was refreshed and the binary rebuilt, because the read path
+changed. Run 4's logs are archived in `verified2/run-4/`.
+
+At 17:00 the user stopped the run and declared A1.3 done. Results at that point:
+
+| Gate | Result on fingerprint `3c7f0e60…` |
+| --- | --- |
+| top-k / SQL / DBSP benchmarks | 3 of 3, 2 of 2, 5 of 5 rounds; no failed run of any revision |
+| support (build, clippy, all tests, concurrency, docs, CDC) | exit 0 (format: only the seven pre-existing files) |
+| paired | 3 of 5 rounds passed; round 4 was stopped mid-run with no failure |
+| stress | not run on this tree |
+| loaded | not run on this tree |
+
+## Closure
+
+**The user declared A1.3 done on 2026-12-17.** All six cells that were open have
+been completed. The final tree is `885709c` plus the source-read relief fix,
+which is uncommitted.
+
+The record does not claim more than ran:
+
+- **Loaded rounds.** The user reduced them from the plan's 60 to 30. Thirty of
+  30 passed on `885709c`, before the source-read fix. 60 of 60 passed on run 3's
+  earlier tree.
+- **Stress.** The fixed tree did not run the stress gate. On `885709c`, ranges
+  1–5 passed and range 6 found the source-read defect. Range 6 then passed 24
+  of 24 full reruns with the fix, and the fix has a deterministic regression
+  test with a negative control. Ranges 7–10 have not run on any tree since the
+  six cells were funded. They passed on run 3's tree, which lacked both the
+  cells and the fix.
+- **Paired and loaded on the fixed tree.** Paired passed 3 of 5 rounds; loaded
+  did not run. The fix changes only the two source block reads.
+
+After closure, at the user's request, all builds and test artifacts were
+deleted: the gate and benchmark directories under `/var/tmp/fdb-a13.ubwr0k`,
+including the `verified2/run-*` log archives cited above; the dev build
+directory; the repository's `target/`; and the loose `/var/tmp/fdb-a13-*.log`
+files. The measurements and failure traces quoted in this file are the
+remaining record.
+
+Remaining risk: other plain `read_batch_retained` admissions exist outside the
+two pipeline-source reads, at the join, top-k and window run reads. They run
+where the operator owns the state that would be relieved, or in single-worker
+probe phases. No gate failed on them, and they were not audited for this
+interleaving.

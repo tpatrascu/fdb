@@ -833,8 +833,13 @@ impl PipelineSource for SpoolSource {
                 let Some((run, block_idx)) = spilled.block(flat) else {
                     return Ok(None);
                 };
-                run.read_batch_retained(block_idx, ctx.reserve_memory("spool_read_block"))
-                    .map(Some)
+                crate::exec::pipeline::pressure::read_block_with_relief(
+                    run,
+                    block_idx,
+                    "spool_read_block",
+                    ctx,
+                )
+                .map(Some)
             }
             (
                 Some(SealedSpool::SortedMerge { .. }),

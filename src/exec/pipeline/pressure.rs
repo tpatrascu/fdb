@@ -372,6 +372,24 @@ fn current_worker<'a>(ctx: &'a ExecContext<'_>) -> Option<std::mem::ManuallyDrop
     std::ptr::eq(ptr, registry).then(|| std::mem::ManuallyDrop::new(Worker { registry, index }))
 }
 
+/// Read a spilled block for a pipeline source, asking this worker's sink and then its sibling
+/// workers for relief when the read's admission is refused. A refused read retains nothing, so
+/// it is retried as is. The request estimate is the block's encoded length.
+pub(crate) fn read_block_with_relief(
+    reader: &crate::exec::spill::RunFileReader,
+    block_idx: usize,
+    label: &'static str,
+    ctx: &ExecContext<'_>,
+) -> Result<crate::exec::batch::ExecBatch> {
+    let _scope = crate::exec::spill::workspace::admission_scope("source", "block_read");
+    let bytes = reader
+        .block_location(block_idx)
+        .map_or(1, |(_, len, _)| (len as usize).max(1));
+    admit_with_relief(ctx, label, bytes, || {
+        reader.read_batch_retained(block_idx, ctx.reserve_memory(label))
+    })
+}
+
 /// Park while an identified, already admitted drain is in progress. This worker has
 /// relinquished the gate and answers other relief requests with zero until it can continue.
 pub(crate) fn wait_for_independent_release(
