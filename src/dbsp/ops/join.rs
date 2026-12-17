@@ -4,7 +4,7 @@
 //! - [`SpineSemiJoinOp`] (`JoinKind::Semi`, `JoinKind::Anti`)
 //!
 //! All join operators share canonical join-key encoding with OLAP `HashJoin`
-//! ([`crate::exec::pipeline::join::encode_join_key_value`]), persist prefix Bloom policies via
+//! ([`crate::exec::join_core::encode_join_key_value`]), persist prefix Bloom policies via
 //! [`BloomKeyExtractor::JoinPrefix`], stream in bounded batches through [`ColumnarSpine`] /
 //! [`SpineSnapshot`], and stage all spine updates before WAL publication.
 
@@ -13,9 +13,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use arrow_array::builder::BinaryViewBuilder;
-use arrow_array::{
-    Array, ArrayRef, BooleanArray, Int64Array, RecordBatch, UInt32Array, new_null_array,
-};
+use arrow_array::{ArrayRef, Int64Array, RecordBatch, UInt32Array, new_null_array};
 use arrow_schema::{DataType as ArrowDataType, Field, Schema, SchemaRef};
 use arrow_select::take::take_record_batch;
 
@@ -23,7 +21,8 @@ use crate::cdc::codec::EncodedKeys;
 use crate::dbsp::ops::{DeltaConsolidator, SpineFactory, take_rows_compact};
 use crate::error::{Error, Result};
 use crate::exec::batch::{ExecBatch, compact_owned_byte_view_record_batch, zero_col_record_batch};
-use crate::exec::pipeline::join::encode_join_key_value;
+use crate::exec::join_core::conjuncts;
+use crate::exec::keys::JoinLayout;
 use crate::exec::spill::run_file::spill_gather_row_bytes;
 use crate::exec::spill::{
     BloomKeyExtractor, ColumnarSpine, JOIN_NULL_SENTINEL, LEVEL_FANOUT, MemoryManager,
@@ -33,8 +32,8 @@ use crate::exec::spill::{
 use crate::exec::vec_expr::{ColumnarValue, VecExpr};
 use crate::index::key::{TAG_NON_NULL, encode_ordered_bytes, encode_row_key_columns};
 use crate::sql::binder::JoinKind;
-use crate::sql::types::parse_timestamp_micros;
-use crate::types::{DataType, Value};
+
+use crate::types::DataType;
 
 /// Pre-resolved equi-join key specification for one side of a join.
 #[derive(Debug, Clone)]
@@ -44,9 +43,6 @@ pub struct JoinKeySpec {
     pub null_safe: Vec<bool>,
     /// Canonical Bloom key types (`None` if dynamic/untyped -> fall back to `BloomKeyExtractor::FullKey`).
     pub bloom_types: Option<Vec<DataType>>,
-    /// Per-key flag: cast `VarChar` value to `Timestamp` via `parse_timestamp_micros`.
-    pub left_cast_to_ts: Vec<bool>,
-    pub right_cast_to_ts: Vec<bool>,
 }
 
 impl JoinKeySpec {
@@ -56,8 +52,6 @@ impl JoinKeySpec {
             right_exprs: Vec::new(),
             null_safe: Vec::new(),
             bloom_types: None,
-            left_cast_to_ts: Vec::new(),
-            right_cast_to_ts: Vec::new(),
         }
     }
 
@@ -130,11 +124,23 @@ fn scan_dynamic_join_prefix(full_key: &[u8], num_keys: usize) -> Result<&[u8]> {
                 pos += 8;
             }
             0x20 => {
-                // `encode_value` writes TAG_NON_NULL followed by payload. Since dynamic types
-                // shouldn't occur for valid SQL columns (all columns are typed), reject cleanly.
-                return Err(Error::InvalidSchema(
-                    "untyped non-numeric join key prefix cannot be scanned".into(),
-                ));
+                let ty = DataType::from_u8(
+                    *full_key
+                        .get(pos)
+                        .ok_or_else(|| Error::InvalidSchema("missing dynamic key type".into()))?,
+                )?;
+                pos += 1;
+                if full_key.get(pos) != Some(&TAG_NON_NULL) {
+                    return Err(Error::InvalidSchema(
+                        "invalid dynamic join component".into(),
+                    ));
+                }
+                pos = crate::exec::spill::run_file::scan_ordered_payload(
+                    full_key,
+                    pos + 1,
+                    ty,
+                    true,
+                )?;
             }
             other => {
                 return Err(Error::InvalidSchema(format!(
@@ -144,41 +150,6 @@ fn scan_dynamic_join_prefix(full_key: &[u8], num_keys: usize) -> Result<&[u8]> {
         }
     }
     Ok(&full_key[..pos])
-}
-
-/// Check join key compatibility between two optional inferred SQL types and return
-/// `(canonical_bloom_type, left_cast_to_ts, right_cast_to_ts)`.
-pub fn resolve_join_key_pair(
-    left_ty: Option<DataType>,
-    right_ty: Option<DataType>,
-) -> Result<(Option<DataType>, bool, bool)> {
-    let is_num = |dt: DataType| {
-        matches!(
-            dt,
-            DataType::Int32
-                | DataType::Int64
-                | DataType::UInt64
-                | DataType::Float32
-                | DataType::Float64
-        )
-    };
-    match (left_ty, right_ty) {
-        (Some(l), Some(r)) if is_num(l) && is_num(r) => Ok((Some(DataType::Float64), false, false)),
-        (Some(DataType::Timestamp), Some(DataType::VarChar)) => {
-            Ok((Some(DataType::Timestamp), false, true))
-        }
-        (Some(DataType::VarChar), Some(DataType::Timestamp)) => {
-            Ok((Some(DataType::Timestamp), true, false))
-        }
-        (Some(l), Some(r)) if l == r => Ok((Some(l), false, false)),
-        (Some(l), None) | (None, Some(l)) => Ok((Some(l), false, false)),
-        (None, None) => Ok((Some(DataType::Int64), false, false)),
-        (Some(l), Some(r)) => Err(Error::SqlExec(format!(
-            "cannot compare {} and {}",
-            l.name(),
-            r.name()
-        ))),
-    }
 }
 
 /// Evaluate join equi-keys on `batch` and build `(filtered_batch, EncodedKeys)` where each key is
@@ -191,10 +162,10 @@ pub(crate) fn encode_join_side_keys(
     batch: &ExecBatch,
     key_exprs: &[VecExpr],
     null_safe: &[bool],
-    cast_to_ts: &[bool],
     expected_types: Option<&[DataType]>,
     keep_null_sentinel: bool,
 ) -> Result<Option<(ExecBatch, EncodedKeys)>> {
+    let layout = JoinLayout::spine(key_exprs.len(), null_safe, expected_types)?;
     let n = batch.num_rows();
     if n == 0 {
         return Ok(None);
@@ -216,27 +187,8 @@ pub(crate) fn encode_join_side_keys(
     let mut prefix_buf = Vec::with_capacity(32);
 
     for (row, tie) in row_ties.iter().enumerate().take(n) {
-        prefix_buf.clear();
-        let mut is_null_non_matching = false;
-        for k in 0..evaled.len() {
-            let mut val = evaled[k].value_at(row)?;
-            if cast_to_ts.get(k).copied().unwrap_or(false)
-                && let Value::VarChar(ref s) = val
-            {
-                val = Value::Timestamp(parse_timestamp_micros(s)?);
-            }
-            if let Some(types) = expected_types
-                && !matches!(val, Value::Null)
-            {
-                validate_join_key_runtime_type(&val, types[k])?;
-            }
-            let ns = null_safe.get(k).copied().unwrap_or(false);
-            if !encode_join_key_value(&val, ns, &mut prefix_buf) {
-                is_null_non_matching = true;
-                break;
-            }
-        }
-        if is_null_non_matching {
+        let matches = layout.encode(&evaled, row, &mut prefix_buf, None)?;
+        if !matches {
             if keep_null_sentinel {
                 let mut full = Vec::with_capacity(1 + tie.len());
                 full.push(JOIN_NULL_SENTINEL);
@@ -268,48 +220,6 @@ pub(crate) fn encode_join_side_keys(
     Ok(Some((out_batch, keys)))
 }
 
-fn validate_join_key_runtime_type(val: &Value, expected: DataType) -> Result<()> {
-    let is_num_dt = |dt: DataType| {
-        matches!(
-            dt,
-            DataType::Int32
-                | DataType::Int64
-                | DataType::UInt64
-                | DataType::Float32
-                | DataType::Float64
-        )
-    };
-    let is_num_val = matches!(
-        val,
-        Value::Int32(_)
-            | Value::Int64(_)
-            | Value::UInt64(_)
-            | Value::Float32(_)
-            | Value::Float64(_)
-    );
-    if is_num_dt(expected) {
-        if is_num_val {
-            return Ok(());
-        }
-    } else {
-        let matches = matches!(
-            (expected, val),
-            (DataType::Bool, Value::Bool(_))
-                | (DataType::Timestamp, Value::Timestamp(_))
-                | (DataType::VarChar, Value::VarChar(_))
-                | (DataType::VarBytes, Value::VarBytes(_))
-        );
-        if matches {
-            return Ok(());
-        }
-    }
-    Err(Error::SqlExec(format!(
-        "cannot compare {} and {}",
-        val.type_name(),
-        expected.name()
-    )))
-}
-
 pub(crate) fn concat_schemas(left: &SchemaRef, right: &SchemaRef) -> SchemaRef {
     let mut fields: Vec<Field> = Vec::with_capacity(left.fields().len() + right.fields().len());
     for f in left.fields() {
@@ -324,59 +234,19 @@ pub(crate) fn concat_schemas(left: &SchemaRef, right: &SchemaRef) -> SchemaRef {
 /// Evaluate optional residual predicates on a joined `RecordBatch`, returning matching row indices
 /// (or `None` if all rows match when `residual.is_empty()`).
 fn eval_residual_mask(batch: &RecordBatch, residual: &[VecExpr]) -> Result<Option<Vec<u32>>> {
-    if residual.is_empty() || batch.num_rows() == 0 {
-        return Ok(None);
-    }
-    let n = batch.num_rows();
-    let mut keep = vec![true; n];
-    for pred in residual {
-        let cv = pred.eval(batch, &[])?;
-        match cv {
-            ColumnarValue::Scalar(Value::Bool(true)) => {}
-            ColumnarValue::Scalar(Value::Bool(false) | Value::Null) => {
-                return Ok(Some(Vec::new()));
-            }
-            ColumnarValue::Array(arr) => {
-                let bools = arr.as_any().downcast_ref::<BooleanArray>().ok_or_else(|| {
-                    Error::SqlExec("join residual predicate must evaluate to BOOL".into())
-                })?;
-                for (i, slot) in keep.iter_mut().enumerate() {
-                    if *slot && (bools.is_null(i) || !bools.value(i)) {
-                        *slot = false;
-                    }
-                }
-            }
-            ColumnarValue::Dynamic(vals) => {
-                for (i, slot) in keep.iter_mut().enumerate() {
-                    if *slot {
-                        match vals[i] {
-                            Value::Bool(true) => {}
-                            Value::Bool(false) | Value::Null => *slot = false,
-                            ref other => {
-                                return Err(Error::SqlExec(format!(
-                                    "join residual predicate evaluated to {}, expected BOOL",
-                                    other.type_name()
-                                )));
-                            }
-                        }
-                    }
-                }
-            }
-            ColumnarValue::Scalar(other) => {
-                return Err(Error::SqlExec(format!(
-                    "join residual predicate evaluated to {}, expected BOOL",
-                    other.type_name()
-                )));
-            }
+    let chain;
+    let pred = match residual {
+        [] => return Ok(None),
+        [one] => one,
+        many => {
+            chain = conjuncts(many.to_vec()).unwrap();
+            &chain
         }
-    }
-    let mut indices = Vec::new();
-    for (i, &k) in keep.iter().enumerate() {
-        if k {
-            indices.push(i as u32);
-        }
-    }
-    Ok(Some(indices))
+    };
+    let mask = pred.eval_bool_mask(batch, &[])?;
+    Ok(Some(
+        mask.values().set_indices().map(|i| i as u32).collect(),
+    ))
 }
 
 /// Build a joined `RecordBatch` from `left_rb[left_indices]` and `right_rb[right_indices]`.
@@ -436,6 +306,58 @@ fn build_left_null_padded_batch(
 /// Stream a tiled inner/cross join of `probe_snap` against `build_snap` into `consolidator`.
 ///
 /// Rows whose prefix equals `[JOIN_NULL_SENTINEL]` are skipped automatically.
+#[allow(clippy::too_many_arguments)]
+fn emit_bilinear(
+    dl: &SpineSnapshot,
+    old_r: &SpineSnapshot,
+    dr: &SpineSnapshot,
+    new_l: &SpineSnapshot,
+    keys: &JoinKeySpec,
+    residual: &[VecExpr],
+    schema: &SchemaRef,
+    factory: &SpineFactory,
+    out: &mut DeltaConsolidator,
+) -> Result<()> {
+    // When both inputs change a transient pair may appear with opposite
+    // signs. Consolidate complete joined rows, before any lossy projection.
+    let defer = !dl.is_physically_empty() && !dr.is_physically_empty() && !residual.is_empty();
+    let mut pending = defer.then(|| factory.create_temp_consolidator(Arc::clone(schema)));
+    let target = pending.as_mut().unwrap_or(out);
+    let early = if defer { &[][..] } else { residual };
+    emit_inner_join_probe(
+        dl,
+        old_r,
+        true,
+        keys,
+        early,
+        schema,
+        factory.target_batch_size,
+        &factory.memory,
+        target,
+    )?;
+    emit_inner_join_probe(
+        dr,
+        new_l,
+        false,
+        keys,
+        early,
+        schema,
+        factory.target_batch_size,
+        &factory.memory,
+        target,
+    )?;
+    if let Some(pending) = pending {
+        let cancelled = AtomicBool::new(false);
+        let pred = conjuncts(residual.to_vec()).unwrap();
+        let snap = pending.finish_candidates(&pred)?;
+        let mut iter = snap.scan_all(&cancelled)?;
+        while let Some(eb) = iter.next_payload_batch()? {
+            crate::dbsp::circuit::filter_into(&eb, &pred, &factory.op_context(&cancelled), out)?;
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_inner_join_probe(
     probe_snap: &SpineSnapshot,
@@ -1227,25 +1149,11 @@ impl SpineBilinearJoinOp {
         let expected = keys.bloom_types.as_deref();
         let (staged_left_runs, staged_left_snap) =
             self.left_spine.stage_snapshot_with_keys(d_left, |eb| {
-                encode_join_side_keys(
-                    eb,
-                    &keys.left_exprs,
-                    &keys.null_safe,
-                    &keys.left_cast_to_ts,
-                    expected,
-                    false,
-                )
+                encode_join_side_keys(eb, &keys.left_exprs, &keys.null_safe, expected, false)
             })?;
         let (staged_right_runs, staged_right_snap) =
             self.right_spine.stage_snapshot_with_keys(d_right, |eb| {
-                encode_join_side_keys(
-                    eb,
-                    &keys.right_exprs,
-                    &keys.null_safe,
-                    &keys.right_cast_to_ts,
-                    expected,
-                    false,
-                )
+                encode_join_side_keys(eb, &keys.right_exprs, &keys.null_safe, expected, false)
             })?;
 
         let old_right_snap = self.right_spine.snapshot();
@@ -1258,31 +1166,17 @@ impl SpineBilinearJoinOp {
         let new_left_snap = left_update.snapshot();
 
         let mut consolidator = factory.create_temp_consolidator(Arc::clone(&self.output_schema));
-        // Term 1: ΔA ⋈ I(B)_{t-1}
-        emit_inner_join_probe(
+        emit_bilinear(
             &staged_left_snap,
             &old_right_snap,
-            true,
-            &self.keys,
-            &self.residual,
-            &self.output_schema,
-            factory.target_batch_size,
-            &factory.memory,
-            &mut consolidator,
-        )?;
-        // Term 2: I(A)_t ⋈ ΔB = (I(A)_{t-1} + ΔA) ⋈ ΔB
-        emit_inner_join_probe(
             &staged_right_snap,
             &new_left_snap,
-            false,
             &self.keys,
             &self.residual,
             &self.output_schema,
-            factory.target_batch_size,
-            &factory.memory,
+            factory,
             &mut consolidator,
         )?;
-
         let out_delta = consolidator.finish()?;
         Ok(PreparedJoinStep {
             left_update,
@@ -1400,27 +1294,13 @@ fn prepare_match_transition_join(
 
     let expected = keys.bloom_types.as_deref();
     // Left side retains NULL-key rows under `JOIN_NULL_SENTINEL` so Left/Anti emit exact unmatched rows.
-    let (staged_left_runs, staged_left_snap) =
-        left_spine.stage_snapshot_with_keys(d_left, |eb| {
-            encode_join_side_keys(
-                eb,
-                &keys.left_exprs,
-                &keys.null_safe,
-                &keys.left_cast_to_ts,
-                expected,
-                true,
-            )
+    let (staged_left_runs, staged_left_snap) = left_spine
+        .stage_snapshot_with_keys(d_left, |eb| {
+            encode_join_side_keys(eb, &keys.left_exprs, &keys.null_safe, expected, true)
         })?;
-    let (staged_right_runs, staged_right_snap) =
-        right_spine.stage_snapshot_with_keys(d_right, |eb| {
-            encode_join_side_keys(
-                eb,
-                &keys.right_exprs,
-                &keys.null_safe,
-                &keys.right_cast_to_ts,
-                expected,
-                false,
-            )
+    let (staged_right_runs, staged_right_snap) = right_spine
+        .stage_snapshot_with_keys(d_right, |eb| {
+            encode_join_side_keys(eb, &keys.right_exprs, &keys.null_safe, expected, false)
         })?;
 
     let old_left_snap = left_spine.snapshot();
@@ -1451,26 +1331,15 @@ fn prepare_match_transition_join(
 
     // For LeftOuter, emit exact inner bilinear pairs first.
     if mode == LeftTransitionMode::LeftOuter {
-        emit_inner_join_probe(
+        emit_bilinear(
             &staged_left_snap,
             &old_right_snap,
-            true,
-            keys,
-            residual,
-            output_schema,
-            factory.target_batch_size,
-            &factory.memory,
-            &mut consolidator,
-        )?;
-        emit_inner_join_probe(
             &staged_right_snap,
             &new_left_snap,
-            false,
             keys,
             residual,
             output_schema,
-            factory.target_batch_size,
-            &factory.memory,
+            factory,
             &mut consolidator,
         )?;
     }
@@ -1833,7 +1702,14 @@ impl SpineOuterJoinOp {
         residual: Vec<VecExpr>,
         factory: &SpineFactory,
     ) -> Self {
-        let output_schema = concat_schemas(&left_schema, &right_schema);
+        let nullable = Arc::new(Schema::new(
+            right_schema
+                .fields()
+                .iter()
+                .map(|f| f.as_ref().clone().with_nullable(true))
+                .collect::<Vec<_>>(),
+        ));
+        let output_schema = concat_schemas(&left_schema, &nullable);
         let key_spec = keys.spine_key_spec();
         let left_spine = factory
             .create_spine(left_schema, key_spec.clone())
@@ -2117,5 +1993,25 @@ mod tests {
         drop(consolidator);
         assert_eq!(mem.used_bytes(), 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn tagged_join_prefix_round_trips_mixed_families_without_consuming_the_tie() {
+    use crate::types::Value;
+    let layout = JoinLayout::spine(3, &[true, false, false], None).unwrap();
+    let mut bytes = Vec::new();
+    for val in [
+        Value::VarChar("a\0b".into()),
+        Value::VarBytes(vec![0, 255]),
+        Value::Timestamp(42),
+        Value::Int32(-1),
+    ] {
+        let keys = [Value::Null, val, Value::UInt64(u64::MAX)].map(ColumnarValue::Scalar);
+        assert!(layout.encode(&keys, 0, &mut bytes, None).unwrap());
+        let n = bytes.len();
+        bytes.extend([0x20, 0xff, 0x01]);
+        assert_eq!(scan_dynamic_join_prefix(&bytes, 3).unwrap(), &bytes[..n]);
+        assert!(scan_dynamic_join_prefix(&bytes[..n - 1], 3).is_err());
     }
 }

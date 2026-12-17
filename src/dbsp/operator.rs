@@ -7,7 +7,15 @@
 
 use std::collections::BTreeMap;
 
+use crate::exec::pipeline::agg::RetractableFloatSum;
 use arrow_buffer::i256;
+
+pub(super) fn integer_as_float(n: i256) -> f64 {
+    match n.to_i128() {
+        Some(x) => x as f64,
+        None => n.to_string().parse().expect("a decimal i256 fits in f64"),
+    }
+}
 
 use crate::dbsp::AbelianGroup;
 use crate::dbsp::zset::{IndexedZSet, ZSet};
@@ -301,12 +309,12 @@ enum AggAcc {
     },
     SumF64 {
         col: usize,
-        sum: f64,
+        sum: RetractableFloatSum,
     },
     AvgF64 {
         col: usize,
         int_sum: i256,
-        float_sum: f64,
+        float_sum: RetractableFloatSum,
         non_null_weight: i128,
     },
     Min {
@@ -328,11 +336,14 @@ impl AggAcc {
                 col,
                 sum: i256::ZERO,
             },
-            AggSpec::SumF64 { col } => AggAcc::SumF64 { col, sum: 0.0 },
+            AggSpec::SumF64 { col } => AggAcc::SumF64 {
+                col,
+                sum: RetractableFloatSum::default(),
+            },
             AggSpec::AvgF64 { col } => AggAcc::AvgF64 {
                 col,
                 int_sum: i256::ZERO,
-                float_sum: 0.0,
+                float_sum: RetractableFloatSum::default(),
                 non_null_weight: 0,
             },
             AggSpec::Min { col } => AggAcc::Min {
@@ -349,11 +360,15 @@ impl AggAcc {
     fn has_checked_output(&self) -> bool {
         matches!(
             self,
-            Self::Count(_) | Self::CountNonNull { .. } | Self::SumI64 { .. }
+            Self::Count(_)
+                | Self::CountNonNull { .. }
+                | Self::SumI64 { .. }
+                | Self::SumF64 { .. }
+                | Self::AvgF64 { .. }
         )
     }
 
-    fn apply(&mut self, row: &RowTuple, weight: i128) {
+    fn apply(&mut self, row: &RowTuple, weight: i128) -> Result<()> {
         match self {
             AggAcc::Count(c) => *c += weight,
             AggAcc::CountNonNull { col, count } => {
@@ -367,13 +382,15 @@ impl AggAcc {
                 _ => {}
             },
             AggAcc::SumF64 { col, sum } => {
-                if let Value::Float64(v) = row[*col].0 {
-                    *sum += v * (weight as f64);
-                } else if let Value::Float32(v) = row[*col].0 {
-                    *sum += (v as f64) * (weight as f64);
-                } else if let Value::Int64(v) = row[*col].0 {
-                    *sum += (v as f64) * (weight as f64);
-                }
+                let v = match row[*col].0 {
+                    Value::Float64(v) => v,
+                    Value::Float32(v) => f64::from(v),
+                    Value::Int64(v) => v as f64,
+                    Value::Int32(v) => f64::from(v),
+                    Value::UInt64(v) => v as f64,
+                    _ => return Ok(()),
+                };
+                sum.add_weighted(v, weight)?;
             }
             AggAcc::AvgF64 {
                 col,
@@ -387,9 +404,9 @@ impl AggAcc {
                     Value::Int32(v) => *int_sum += i256::from(v) * i256::from(weight),
                     Value::Int64(v) => *int_sum += i256::from(v) * i256::from(weight),
                     Value::UInt64(v) => *int_sum += i256::from(i128::from(v)) * i256::from(weight),
-                    Value::Float32(v) => *float_sum += f64::from(v) * weight as f64,
-                    Value::Float64(v) => *float_sum += v * weight as f64,
-                    _ => return,
+                    Value::Float32(v) => float_sum.add_weighted(f64::from(v), weight)?,
+                    Value::Float64(v) => float_sum.add_weighted(v, weight)?,
+                    _ => return Ok(()),
                 }
                 *non_null_weight += weight;
             }
@@ -405,6 +422,7 @@ impl AggAcc {
                 }
             }
         }
+        Ok(())
     }
 
     fn value(&self) -> Result<AggValue> {
@@ -417,7 +435,9 @@ impl AggAcc {
                     .and_then(|sum| i64::try_from(sum).ok())
                     .ok_or_else(|| Error::SqlExec("SUM(INT64) overflow".into()))?,
             ),
-            AggAcc::SumF64 { sum, .. } => AggValue::SumF64(OrdValue(Value::Float64(*sum))),
+            AggAcc::SumF64 { sum, .. } => {
+                AggValue::SumF64(OrdValue(Value::Float64(sum.finalize())))
+            }
             AggAcc::AvgF64 {
                 int_sum,
                 float_sum,
@@ -427,15 +447,9 @@ impl AggAcc {
                 if *non_null_weight <= 0 {
                     AggValue::AvgF64(None)
                 } else {
-                    let int_sum = match int_sum.to_i128() {
-                        Some(sum) => sum as f64,
-                        None => int_sum
-                            .to_string()
-                            .parse::<f64>()
-                            .expect("a decimal i256 fits in f64"),
-                    };
+                    let int_sum = integer_as_float(*int_sum);
                     AggValue::AvgF64(Some(OrdValue(Value::Float64(
-                        (int_sum + *float_sum) / *non_null_weight as f64,
+                        (int_sum + float_sum.finalize()) / *non_null_weight as f64,
                     ))))
                 }
             }
@@ -543,7 +557,7 @@ impl IncrementalGroupBy {
                         .filter(|group| group.total_weight > 0)
                         .map(GroupEntry::current_values),
                 );
-                // Only COUNT and integer SUM can fail output validation. Copy their small
+                // Validate counts and weighted sums before publication. Copy their
                 // accumulators and leave the large MIN/MAX multisets in the published state.
                 let accs = match existing {
                     Some(group) => group
@@ -566,7 +580,7 @@ impl IncrementalGroupBy {
             });
             candidate.total_weight += weight;
             for acc in &mut candidate.accs {
-                acc.apply(row, weight);
+                acc.apply(row, weight)?;
             }
         }
         for candidate in candidates.values().filter(|group| group.total_weight > 0) {
@@ -591,7 +605,7 @@ impl IncrementalGroupBy {
                 .or_insert_with(|| GroupEntry::new(&self.specs));
             entry.total_weight += weight;
             for acc in &mut entry.accs {
-                acc.apply(row, weight);
+                acc.apply(row, weight).expect("validated in prepare_step");
             }
         }
 
@@ -636,11 +650,38 @@ mod tests {
         vec![OrdValue(Value::Int64(value))]
     }
 
+    #[test]
+    fn exact_float_accumulators_recover_small_values_and_retract_infinity() {
+        let mut sum = AggAcc::from_spec(&AggSpec::SumF64 { col: 0 });
+        let mut avg = AggAcc::from_spec(&AggSpec::AvgF64 { col: 0 });
+        for (v, w) in [
+            (1e16, 1),
+            (1.0, 1),
+            (-1e16, 1),
+            (f64::INFINITY, 1),
+            (f64::INFINITY, -1),
+        ] {
+            let row = vec![OrdValue(Value::Float64(v))];
+            sum.apply(&row, w).unwrap();
+            avg.apply(&row, w).unwrap();
+        }
+        assert_eq!(
+            sum.value().unwrap(),
+            AggValue::SumF64(OrdValue(Value::Float64(1.0)))
+        );
+        assert_eq!(
+            avg.value().unwrap(),
+            AggValue::AvgF64(Some(OrdValue(Value::Float64(1.0 / 3.0))))
+        );
+    }
+
     fn avg_of(int_sum: i256, float_sum: f64, non_null_weight: i128) -> f64 {
+        let mut exact = RetractableFloatSum::default();
+        exact.add_weighted(float_sum, 1).unwrap();
         let acc = AggAcc::AvgF64 {
             col: 0,
             int_sum,
-            float_sum,
+            float_sum: exact,
             non_null_weight,
         };
         match acc.value() {
@@ -687,15 +728,15 @@ mod tests {
     #[test]
     fn count_accumulator_overflows_only_after_crossing_i64_max() {
         let mut acc = AggAcc::from_spec(&AggSpec::Count);
-        acc.apply(&row(1), i128::from(i64::MAX));
+        acc.apply(&row(1), i128::from(i64::MAX)).unwrap();
         assert_eq!(acc.value().unwrap(), AggValue::Count(i64::MAX));
-        acc.apply(&row(1), 1);
+        acc.apply(&row(1), 1).unwrap();
         match acc.value() {
             Err(Error::SqlExec(message)) => assert_eq!(message, "COUNT overflow"),
             other => panic!("expected COUNT overflow, got {other:?}"),
         }
         // The accumulator is retraction-safe: coming back inside the range republishes.
-        acc.apply(&row(1), -2);
+        acc.apply(&row(1), -2).unwrap();
         assert_eq!(acc.value().unwrap(), AggValue::Count(i64::MAX - 1));
     }
 
@@ -772,7 +813,7 @@ mod tests {
         // Reached through `apply`, not just by construction: a single Int64 row at
         // weight i128::MAX puts ~2^129 in the numerator.
         let mut acc = AggAcc::from_spec(&AggSpec::AvgF64 { col: 0 });
-        acc.apply(&row(4), i128::MAX);
+        acc.apply(&row(4), i128::MAX).unwrap();
         let AggAcc::AvgF64 { int_sum, .. } = &acc else {
             panic!("expected an AvgF64 accumulator");
         };

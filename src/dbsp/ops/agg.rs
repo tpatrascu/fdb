@@ -6,8 +6,8 @@
 //! empty-table ungrouped SQL semantics).
 //!
 //! Uses:
-//! - `state_spine`: keyed by `group_key` (`SortPrefix([(VarBytes, ASC)])`), storing canonical
-//!   per-group accumulator state (`I256` integer sums, [`RetractableFloatSum`] exact signed
+//! - `state_spine`: keyed by `group_key` (typed, ordered prefix), storing canonical
+//!   per-group accumulator state (`i256` integer sums, [`RetractableFloatSum`] exact signed
 //!   binary64 subtotals, `i128` weights/counts).
 //! - `extremum_spines`: per-`Min`/`Max` sorted spine keyed by `(group_key ASC, val ASC|DESC)`
 //!   for O(log B) `first_positive_under_prefix` lookups after retractions.
@@ -25,11 +25,11 @@ use crate::cdc::codec::EncodedKeys;
 use crate::dbsp::ops::{DeltaConsolidator, SpineFactory};
 use crate::error::{Error, Result};
 use crate::exec::batch::{ExecBatch, extract_value_at, rows_to_record_batch};
+use crate::exec::keys::OrderedPrefix;
 use crate::exec::pipeline::agg::{CANONICAL_NAN_BITS, RetractableFloatSum, VecAggSpec};
 use crate::exec::spill::{
-    BloomKeyExtractor, ColumnarSpine, MemoryReservation, PreparedSpineUpdate, ReservationKind,
-    RetiredSpineResources, SortKeyDir, SpineBacking, SpineKeySpec, SpinePrefixCursor,
-    SpineSnapshot, SpineStats, SpineWeightProbe,
+    ColumnarSpine, MemoryReservation, PreparedSpineUpdate, ReservationKind, RetiredSpineResources,
+    SortKeyDir, SpineBacking, SpinePrefixCursor, SpineSnapshot, SpineStats, SpineWeightProbe,
 };
 use crate::exec::vec_expr::{ColumnarValue, VecExpr};
 use crate::index::key::{encode_row_key_columns, encode_value_ordered};
@@ -41,223 +41,9 @@ use crate::types::{DataType, OrdValue, Value};
 /// `SpineGroupByOp` proactively compacts `extremum_spines[i]` before Stage 3 (`F-022`).
 const EXTREMUM_TOMBSTONE_COMPACT_THRESHOLD: u64 = 64;
 
-// ============================================================================
-// Exact 256-bit signed integer (`I256`) for retractable integer sums & AVG
-// ============================================================================
+use crate::dbsp::operator::integer_as_float;
+use arrow_buffer::i256;
 
-/// Exact two's-complement 256-bit signed integer stored in little-endian `u64` limbs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) struct I256([u64; 4]);
-
-impl I256 {
-    pub(crate) const ZERO: Self = Self([0, 0, 0, 0]);
-
-    #[inline]
-    pub(crate) fn is_zero(self) -> bool {
-        self.0 == [0, 0, 0, 0]
-    }
-
-    #[inline]
-    pub(crate) fn is_negative(self) -> bool {
-        (self.0[3] as i64) < 0
-    }
-
-    pub(crate) fn checked_neg(self) -> Option<Self> {
-        // Only -2^255 overflows negation.
-        if self.0 == [0, 0, 0, 1u64 << 63] {
-            return None;
-        }
-        let mut out = [0u64; 4];
-        let mut carry = 1u128;
-        for i in 0..4 {
-            let sum = u128::from(!self.0[i]) + carry;
-            out[i] = sum as u64;
-            carry = sum >> 64;
-        }
-        Some(Self(out))
-    }
-
-    pub(crate) fn checked_add(self, rhs: Self) -> Option<Self> {
-        let a_neg = self.is_negative();
-        let b_neg = rhs.is_negative();
-        let mut out = [0u64; 4];
-        let mut carry = 0u128;
-        for i in 0..4 {
-            let sum = u128::from(self.0[i]) + u128::from(rhs.0[i]) + carry;
-            out[i] = sum as u64;
-            carry = sum >> 64;
-        }
-        let res = Self(out);
-        if a_neg == b_neg && res.is_negative() != a_neg {
-            None
-        } else {
-            Some(res)
-        }
-    }
-
-    /// Compute `self + (val * weight)` with exact 256-bit signed arithmetic.
-    pub(crate) fn checked_add_mul_i64(self, val: i64, weight: i128) -> Option<Self> {
-        if val == 0 || weight == 0 {
-            return Some(self);
-        }
-        let neg = (val < 0) ^ (weight < 0);
-        let mag = mul_u64_u128(val.unsigned_abs(), weight.unsigned_abs());
-        let term = if neg { mag.checked_neg()? } else { mag };
-        self.checked_add(term)
-    }
-
-    /// Compute `self + (val * weight)` where `val: u64` and `weight: i128`.
-    pub(crate) fn checked_add_mul_u64(self, val: u64, weight: i128) -> Option<Self> {
-        if val == 0 || weight == 0 {
-            return Some(self);
-        }
-        let neg = weight < 0;
-        let mag = mul_u64_u128(val, weight.unsigned_abs());
-        let term = if neg { mag.checked_neg()? } else { mag };
-        self.checked_add(term)
-    }
-
-    pub(crate) fn to_i64(self) -> Option<i64> {
-        let low = self.0[0] as i64;
-        let expected_ext = if low < 0 { u64::MAX } else { 0 };
-        if self.0[1] == expected_ext && self.0[2] == expected_ext && self.0[3] == expected_ext {
-            Some(low)
-        } else {
-            None
-        }
-    }
-
-    pub(crate) fn to_u64(self) -> Option<u64> {
-        if self.0[1] == 0 && self.0[2] == 0 && self.0[3] == 0 {
-            Some(self.0[0])
-        } else {
-            None
-        }
-    }
-
-    /// Convert to `f64`, matching `i128 as f64` exactly for values fitting in `i128` and
-    /// rounding cleanly for larger magnitudes.
-    pub(crate) fn to_f64(self) -> f64 {
-        if self.is_zero() {
-            return 0.0;
-        }
-        // Fast exact path when fitting in `i128`.
-        let low_i128 = ((u128::from(self.0[1]) << 64) | u128::from(self.0[0])) as i128;
-        let ext = if low_i128 < 0 { u64::MAX } else { 0 };
-        if self.0[2] == ext && self.0[3] == ext {
-            return low_i128 as f64;
-        }
-        let neg = self.is_negative();
-        let abs = if neg {
-            match self.checked_neg() {
-                Some(v) => v.0,
-                None => {
-                    // Exact -2^255.
-                    return -(2.0f64.powi(255));
-                }
-            }
-        } else {
-            self.0
-        };
-        // Round-to-nearest-even from 256-bit unsigned integer to binary64.
-        let top_idx = (0..4).rev().find(|&i| abs[i] != 0).unwrap();
-        let top_word = abs[top_idx];
-        let msb = top_idx * 64 + (63 - top_word.leading_zeros() as usize);
-        if msb < 53 {
-            let val = abs[0] as f64;
-            return if neg { -val } else { val };
-        }
-        let shift = msb - 52;
-        let mut sig = extract_u64_at_bit(&abs, shift);
-        let half = bit_is_set(&abs, shift - 1);
-        let sticky = any_bit_below(&abs, shift - 1);
-        if half && (sticky || (sig & 1) != 0) {
-            sig += 1;
-            if sig == (1u64 << 53) {
-                sig >>= 1;
-                let exp = (msb + 1) as i32;
-                let f = build_f64_from_sig_exp(neg, sig, exp);
-                return f;
-            }
-        }
-        build_f64_from_sig_exp(neg, sig, msb as i32)
-    }
-
-    pub(crate) fn to_le_bytes(self) -> [u8; 32] {
-        let mut out = [0u8; 32];
-        for (i, &w) in self.0.iter().enumerate() {
-            out[i * 8..(i + 1) * 8].copy_from_slice(&w.to_le_bytes());
-        }
-        out
-    }
-
-    pub(crate) fn from_le_bytes(bytes: &[u8]) -> Result<Self> {
-        if bytes.len() != 32 {
-            return Err(Error::InvalidSchema("invalid I256 byte length".into()));
-        }
-        let mut limbs = [0u64; 4];
-        for (i, limb) in limbs.iter_mut().enumerate() {
-            *limb = u64::from_le_bytes(bytes[i * 8..(i + 1) * 8].try_into().unwrap());
-        }
-        Ok(Self(limbs))
-    }
-}
-
-fn mul_u64_u128(a: u64, b: u128) -> I256 {
-    let b_lo = b as u64;
-    let b_hi = (b >> 64) as u64;
-    let p0 = u128::from(a) * u128::from(b_lo);
-    let p1 = u128::from(a) * u128::from(b_hi);
-    let w0 = p0 as u64;
-    let mid = (p0 >> 64) + (p1 & u128::from(u64::MAX));
-    let w1 = mid as u64;
-    let w2 = ((p1 >> 64) + (mid >> 64)) as u64;
-    // Max value: (2^64 - 1) * (2^128 - 1) < 2^192 < 2^255, so limb 3 is always 0.
-    I256([w0, w1, w2, 0])
-}
-
-fn extract_u64_at_bit(limbs: &[u64; 4], bit: usize) -> u64 {
-    let word = bit / 64;
-    let off = bit % 64;
-    let lo = limbs.get(word).copied().unwrap_or(0) >> off;
-    let hi = if off == 0 {
-        0
-    } else {
-        limbs.get(word + 1).copied().unwrap_or(0) << (64 - off)
-    };
-    lo | hi
-}
-
-fn bit_is_set(limbs: &[u64; 4], bit: usize) -> bool {
-    let word = bit / 64;
-    let off = bit % 64;
-    (limbs.get(word).copied().unwrap_or(0) >> off) & 1 != 0
-}
-
-fn any_bit_below(limbs: &[u64; 4], bit: usize) -> bool {
-    let word = bit / 64;
-    let off = bit % 64;
-    for limb in limbs.iter().take(word) {
-        if *limb != 0 {
-            return true;
-        }
-    }
-    if off > 0 && word < 4 {
-        let mask = (1u64 << off) - 1;
-        if (limbs[word] & mask) != 0 {
-            return true;
-        }
-    }
-    false
-}
-
-fn build_f64_from_sig_exp(neg: bool, sig: u64, exp: i32) -> f64 {
-    let biased = (exp + 1023) as u64;
-    let bits = (u64::from(neg) << 63) | (biased << 52) | (sig & ((1u64 << 52) - 1));
-    f64::from_bits(bits)
-}
-
-// ============================================================================
 // Per-Group Accumulator State & Canonical Codec
 // ============================================================================
 
@@ -268,11 +54,11 @@ enum AggAccState {
         non_null: i128,
     },
     SumI64 {
-        sum: I256,
+        sum: i256,
         non_null: i128,
     },
     SumU64 {
-        sum: I256,
+        sum: i256,
         non_null: i128,
     },
     SumF64 {
@@ -280,7 +66,7 @@ enum AggAccState {
         non_null: i128,
     },
     Avg {
-        int_sum: I256,
+        int_sum: i256,
         float_sum: RetractableFloatSum,
         non_null: i128,
     },
@@ -302,16 +88,16 @@ impl AggAccState {
                     non_null: 0,
                 },
                 DataType::UInt64 => Self::SumU64 {
-                    sum: I256::ZERO,
+                    sum: i256::ZERO,
                     non_null: 0,
                 },
                 _ => Self::SumI64 {
-                    sum: I256::ZERO,
+                    sum: i256::ZERO,
                     non_null: 0,
                 },
             },
             AggKind::Avg => Self::Avg {
-                int_sum: I256::ZERO,
+                int_sum: i256::ZERO,
                 float_sum: RetractableFloatSum::default(),
                 non_null: 0,
             },
@@ -325,7 +111,7 @@ impl AggAccState {
             Self::Extremum { cached } => cached.is_none(),
             Self::Count { non_null } => *non_null == 0,
             Self::SumI64 { sum, non_null } | Self::SumU64 { sum, non_null } => {
-                *non_null == 0 && sum.is_zero()
+                *non_null == 0 && *sum == i256::ZERO
             }
             Self::SumF64 { sum, non_null } => {
                 *non_null == 0 && *sum == RetractableFloatSum::default()
@@ -335,7 +121,9 @@ impl AggAccState {
                 float_sum,
                 non_null,
             } => {
-                *non_null == 0 && int_sum.is_zero() && *float_sum == RetractableFloatSum::default()
+                *non_null == 0
+                    && *int_sum == i256::ZERO
+                    && *float_sum == RetractableFloatSum::default()
             }
         }
     }
@@ -365,7 +153,7 @@ impl AggAccState {
                     ));
                 };
                 *sum = sum
-                    .checked_add_mul_i64(x, weight)
+                    .checked_add(i256::from(i128::from(x)) * i256::from(weight))
                     .ok_or_else(|| Error::SqlExec("SUM(INT64) overflow".into()))?;
                 *non_null = non_null
                     .checked_add(weight)
@@ -380,7 +168,7 @@ impl AggAccState {
                     ));
                 };
                 *sum = sum
-                    .checked_add_mul_u64(x, weight)
+                    .checked_add(i256::from(i128::from(x)) * i256::from(weight))
                     .ok_or_else(|| Error::SqlExec("SUM(UINT64) overflow".into()))?;
                 *non_null = non_null
                     .checked_add(weight)
@@ -408,20 +196,24 @@ impl AggAccState {
                 match val {
                     Value::Int32(x) => {
                         *int_sum = int_sum
-                            .checked_add_mul_i64(i64::from(*x), weight)
+                            .checked_add(i256::from(i128::from(*x)) * i256::from(weight))
                             .ok_or_else(|| {
                                 Error::SqlExec("AVG integer subtotal overflow".into())
                             })?;
                     }
                     Value::Int64(x) => {
-                        *int_sum = int_sum.checked_add_mul_i64(*x, weight).ok_or_else(|| {
-                            Error::SqlExec("AVG integer subtotal overflow".into())
-                        })?;
+                        *int_sum = int_sum
+                            .checked_add(i256::from(i128::from(*x)) * i256::from(weight))
+                            .ok_or_else(|| {
+                                Error::SqlExec("AVG integer subtotal overflow".into())
+                            })?;
                     }
                     Value::UInt64(x) => {
-                        *int_sum = int_sum.checked_add_mul_u64(*x, weight).ok_or_else(|| {
-                            Error::SqlExec("AVG integer subtotal overflow".into())
-                        })?;
+                        *int_sum = int_sum
+                            .checked_add(i256::from(i128::from(*x)) * i256::from(weight))
+                            .ok_or_else(|| {
+                                Error::SqlExec("AVG integer subtotal overflow".into())
+                            })?;
                     }
                     Value::Float32(x) => {
                         float_sum.add_weighted(f64::from(*x), weight)?;
@@ -467,7 +259,8 @@ impl AggAccState {
                     return Ok(Value::Null);
                 }
                 let s = sum
-                    .to_i64()
+                    .to_i128()
+                    .and_then(|v| i64::try_from(v).ok())
                     .ok_or_else(|| Error::SqlExec("SUM(INT64) overflow".into()))?;
                 Ok(Value::Int64(s))
             }
@@ -476,7 +269,8 @@ impl AggAccState {
                     return Ok(Value::Null);
                 }
                 let s = sum
-                    .to_u64()
+                    .to_i128()
+                    .and_then(|v| u64::try_from(v).ok())
                     .ok_or_else(|| Error::SqlExec("SUM(UINT64) overflow".into()))?;
                 Ok(Value::UInt64(s))
             }
@@ -500,7 +294,7 @@ impl AggAccState {
                 if f.is_nan() {
                     return Ok(Value::Float64(f64::from_bits(CANONICAL_NAN_BITS)));
                 }
-                let res = (int_sum.to_f64() + f) / (count_u64 as f64);
+                let res = (integer_as_float(*int_sum) + f) / (count_u64 as f64);
                 let out = if res.is_nan() {
                     f64::from_bits(CANONICAL_NAN_BITS)
                 } else {
@@ -585,7 +379,7 @@ impl AggAccState {
                 let c = bytes.get(*pos..*pos + 16).ok_or_else(invalid)?;
                 *pos += 16;
                 Ok(Self::SumI64 {
-                    sum: I256::from_le_bytes(s)?,
+                    sum: i256::from_le_bytes(s.try_into().unwrap()),
                     non_null: i128::from_le_bytes(c.try_into().unwrap()),
                 })
             }
@@ -595,7 +389,7 @@ impl AggAccState {
                 let c = bytes.get(*pos..*pos + 16).ok_or_else(invalid)?;
                 *pos += 16;
                 Ok(Self::SumU64 {
-                    sum: I256::from_le_bytes(s)?,
+                    sum: i256::from_le_bytes(s.try_into().unwrap()),
                     non_null: i128::from_le_bytes(c.try_into().unwrap()),
                 })
             }
@@ -623,7 +417,7 @@ impl AggAccState {
                 let fslice = bytes.get(*pos..*pos + len).ok_or_else(invalid)?;
                 *pos += len;
                 Ok(Self::Avg {
-                    int_sum: I256::from_le_bytes(is)?,
+                    int_sum: i256::from_le_bytes(is.try_into().unwrap()),
                     float_sum: RetractableFloatSum::decode_canonical(fslice)?,
                     non_null: i128::from_le_bytes(c.try_into().unwrap()),
                 })
@@ -814,10 +608,27 @@ fn extremum_spine_schema(dt: DataType) -> SchemaRef {
     ]))
 }
 
-fn encode_group_key_prefix(group_key: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(group_key.len() + 4);
-    encode_value_ordered(&Value::VarBytes(group_key.to_vec()), true, false, &mut out);
-    out
+/// The first payload column already holds a self-delimiting key for all
+/// group columns. The final state / DISTINCT blob occupies the remainder
+/// of the key and needs no escaping or duplicate group tie-breaker.
+fn binary_state_keys(batch: &RecordBatch) -> Result<EncodedKeys> {
+    let binary = |i| {
+        batch
+            .column(i)
+            .as_any()
+            .downcast_ref::<BinaryViewArray>()
+            .ok_or_else(|| Error::InvalidSchema("expected group state bytes".into()))
+    };
+    let (groups, values) = (binary(0)?, binary(1)?);
+    let mut keys = EncodedKeys::new();
+    let mut key = Vec::new();
+    for row in 0..batch.num_rows() {
+        key.clear();
+        key.extend_from_slice(groups.value(row));
+        key.extend_from_slice(values.value(row));
+        keys.push_key(&key)?;
+    }
+    Ok(keys)
 }
 
 fn encode_group_keys_for_batch(
@@ -959,16 +770,15 @@ impl SpineGroupByOp {
         group_types: Vec<DataType>,
         aggs: Vec<VecAggSpec>,
         factory: &SpineFactory,
-    ) -> Self {
+    ) -> Result<Self> {
+        if group_by.len() != group_types.len() {
+            return Err(Error::InvalidSchema(
+                "group expression/type arity mismatch".into(),
+            ));
+        }
         let state_schema = state_spine_schema();
-        let state_key_spec = SpineKeySpec::SortPrefix {
-            prefix_cols: vec![(0, SortKeyDir::asc())],
-            prefix_types: vec![DataType::VarBytes],
-            append_row_tiebreaker: true,
-        };
-        let state_spine = factory
-            .create_spine(state_schema, state_key_spec)
-            .expect("state_spine SpineKeySpec is always valid");
+        let prefix = OrderedPrefix::group(&group_types);
+        let state_spine = factory.create_spine(state_schema, prefix.spine([SortKeyDir::asc()]))?;
 
         let mut extremum_spines = Vec::with_capacity(aggs.len());
         let mut distinct_spines = Vec::with_capacity(aggs.len());
@@ -977,38 +787,18 @@ impl SpineGroupByOp {
                 AggKind::Min | AggKind::Max => {
                     let is_min = spec.kind == AggKind::Min;
                     let ext_schema = extremum_spine_schema(spec.output_type);
-                    let ext_key_spec = SpineKeySpec::External {
-                        sort_dirs: vec![
-                            SortKeyDir::asc(),
-                            SortKeyDir {
-                                asc: is_min,
-                                nulls_first: false,
-                            },
-                        ],
-                        bloom_extractor: BloomKeyExtractor::SortPrefix(vec![(
-                            DataType::VarBytes,
-                            SortKeyDir::asc(),
-                        )]),
-                    };
-                    extremum_spines.push(Some(
-                        factory
-                            .create_spine(ext_schema, ext_key_spec)
-                            .expect("extremum_spine SpineKeySpec is always valid"),
-                    ));
+                    let ext_key_spec = prefix.spine([SortKeyDir {
+                        asc: is_min,
+                        nulls_first: false,
+                    }]);
+                    extremum_spines.push(Some(factory.create_spine(ext_schema, ext_key_spec)?));
                     distinct_spines.push(None);
                 }
                 AggKind::Count | AggKind::Sum | AggKind::Avg if spec.distinct => {
                     extremum_spines.push(None);
                     let dist_schema = distinct_spine_schema();
-                    let dist_key_spec = SpineKeySpec::SortPrefix {
-                        prefix_cols: vec![(0, SortKeyDir::asc())],
-                        prefix_types: vec![DataType::VarBytes],
-                        append_row_tiebreaker: true,
-                    };
                     distinct_spines.push(Some(
-                        factory
-                            .create_spine(dist_schema, dist_key_spec)
-                            .expect("distinct_spine SpineKeySpec is always valid"),
+                        factory.create_spine(dist_schema, prefix.spine([SortKeyDir::asc()]))?,
                     ));
                 }
                 _ => {
@@ -1018,7 +808,7 @@ impl SpineGroupByOp {
             }
         }
 
-        Self {
+        Ok(Self {
             input_schema,
             output_schema,
             group_by,
@@ -1027,7 +817,7 @@ impl SpineGroupByOp {
             state_spine,
             extremum_spines,
             distinct_spines,
-        }
+        })
     }
 
     #[inline]
@@ -1081,6 +871,15 @@ impl SpineGroupByOp {
         delta: &SpineSnapshot,
         factory: &SpineFactory,
     ) -> Result<PreparedGroupByStep> {
+        self.prepare_group_step(delta, factory, false)
+    }
+
+    pub(crate) fn prepare_group_step(
+        &self,
+        delta: &SpineSnapshot,
+        factory: &SpineFactory,
+        bootstrap: bool,
+    ) -> Result<PreparedGroupByStep> {
         if delta.is_physically_empty() {
             let state_update = self
                 .state_spine
@@ -1107,153 +906,20 @@ impl SpineGroupByOp {
                 state_update,
                 extremum_updates,
                 distinct_updates,
-                out_delta: factory.empty_snapshot(Arc::clone(&self.output_schema)),
+                out_delta: if bootstrap && self.is_ungrouped() {
+                    self.initial_empty_output(factory)?.unwrap()
+                } else {
+                    factory.empty_snapshot(Arc::clone(&self.output_schema))
+                },
             });
         }
 
-        // 1. Stage all extremum_spines and distinct_spines in bounded memory without mutating live spines.
-        let mut new_ext_snaps: Vec<Option<SpineSnapshot>> = Vec::with_capacity(self.aggs.len());
-        let mut extremum_updates: Vec<Option<PreparedSpineUpdate>> =
-            Vec::with_capacity(self.aggs.len());
-
-        let mut old_dist_snaps: Vec<Option<SpineSnapshot>> = Vec::with_capacity(self.aggs.len());
-        let mut staged_dist_snaps: Vec<Option<SpineSnapshot>> = Vec::with_capacity(self.aggs.len());
-        let mut distinct_updates: Vec<Option<PreparedSpineUpdate>> =
-            Vec::with_capacity(self.aggs.len());
-
-        for (i, spec) in self.aggs.iter().enumerate() {
-            if let Some(ext_spine) = &self.extremum_spines[i] {
-                let is_min = spec.kind == AggKind::Min;
-                let arg_expr = spec
-                    .arg
-                    .as_ref()
-                    .ok_or_else(|| Error::InvalidSchema("MIN/MAX requires an argument".into()))?;
-                let out_ty = spec.output_type;
-                let ext_schema = Arc::clone(ext_spine.schema());
-                let group_by = &self.group_by;
-                let group_types = &self.group_types;
-
-                let (staged_runs, _) = ext_spine.stage_snapshot_with_keys(delta, |eb| {
-                    let n = eb.num_rows();
-                    if n == 0 {
-                        return Ok(None);
-                    }
-                    let (gkeys, _) = encode_group_keys_for_batch(&eb.batch, group_by, group_types)?;
-                    let arg_cv = arg_expr.eval(&eb.batch, &[])?;
-                    let ws = eb.weights_slice();
-                    let mut kept_gkeys: Vec<Value> = Vec::new();
-                    let mut kept_vals: Vec<Value> = Vec::new();
-                    let mut kept_ws: Vec<i64> = Vec::new();
-                    let mut enc_keys: Vec<Vec<u8>> = Vec::new();
-                    for (row, gkey) in gkeys.into_iter().enumerate().take(n) {
-                        let w = ws.map_or(1i64, |s| s[row]);
-                        if w == 0 {
-                            continue;
-                        }
-                        let raw_val = arg_cv.value_at(row)?;
-                        if matches!(raw_val, Value::Null) {
-                            continue;
-                        }
-                        let coerced = coerce_value(raw_val, out_ty)?;
-                        let mut kbuf = Vec::with_capacity(gkey.len() + 16);
-                        let gk_val = Value::VarBytes(gkey);
-                        encode_value_ordered(&gk_val, true, false, &mut kbuf);
-                        encode_value_ordered(&coerced, is_min, false, &mut kbuf);
-                        kept_gkeys.push(gk_val);
-                        kept_vals.push(coerced);
-                        kept_ws.push(w);
-                        enc_keys.push(kbuf);
-                    }
-                    if kept_ws.is_empty() {
-                        return Ok(None);
-                    }
-                    let rows: Vec<Vec<Value>> = kept_gkeys
-                        .into_iter()
-                        .zip(kept_vals)
-                        .map(|(g, v)| vec![g, v])
-                        .collect();
-                    let rb = rows_to_record_batch(&ext_schema, &rows)?;
-                    let out_eb = ExecBatch::with_weights(rb, Int64Array::from(kept_ws))?;
-                    let keys = EncodedKeys::from_row_keys(&enc_keys)?;
-                    Ok(Some((out_eb, keys)))
-                })?;
-
-                let upd = ext_spine.prepare_from_staged_runs_inner(staged_runs, true)?;
-                new_ext_snaps.push(Some(upd.snapshot()));
-                extremum_updates.push(Some(upd));
-            } else {
-                new_ext_snaps.push(None);
-                extremum_updates.push(None);
-            }
-
-            if let Some(dist_spine) = &self.distinct_spines[i] {
-                let arg_expr = spec.arg.as_ref().ok_or_else(|| {
-                    Error::InvalidSchema("DISTINCT aggregate requires an argument".into())
-                })?;
-                let dist_schema = Arc::clone(dist_spine.schema());
-                let group_by = &self.group_by;
-                let group_types = &self.group_types;
-                let dist_key_spec = dist_spine.key_spec().clone();
-
-                let (staged_runs, staged_snap) =
-                    dist_spine.stage_snapshot_with_keys(delta, |eb| {
-                        let n = eb.num_rows();
-                        if n == 0 {
-                            return Ok(None);
-                        }
-                        let (gkeys, _) =
-                            encode_group_keys_for_batch(&eb.batch, group_by, group_types)?;
-                        let arg_cv = arg_expr.eval(&eb.batch, &[])?;
-                        let ws = eb.weights_slice();
-                        let mut col0: Vec<Vec<u8>> = Vec::new();
-                        let mut col1: Vec<Vec<u8>> = Vec::new();
-                        let mut out_ws: Vec<i64> = Vec::new();
-                        for (row, gkey) in gkeys.into_iter().enumerate().take(n) {
-                            let w = ws.map_or(1i64, |s| s[row]);
-                            if w == 0 {
-                                continue;
-                            }
-                            let raw_val = arg_cv.value_at(row)?;
-                            if matches!(raw_val, Value::Null) {
-                                continue;
-                            }
-                            let norm = normalize_distinct_arg(raw_val, spec)?;
-                            let mut vbuf = Vec::new();
-                            norm.encode(&mut vbuf);
-                            col0.push(gkey);
-                            col1.push(vbuf);
-                            out_ws.push(w);
-                        }
-                        if out_ws.is_empty() {
-                            return Ok(None);
-                        }
-                        let out_eb = build_two_binary_batch(&dist_schema, &col0, &col1, &out_ws)?;
-                        let keys = dist_key_spec.encode_keys(&out_eb.batch)?;
-                        Ok(Some((out_eb, keys)))
-                    })?;
-
-                old_dist_snaps.push(Some(dist_spine.snapshot()));
-                staged_dist_snaps.push(Some(staged_snap));
-                let upd = dist_spine.prepare_from_staged_runs_inner(staged_runs, true)?;
-                distinct_updates.push(Some(upd));
-            } else {
-                old_dist_snaps.push(None);
-                staged_dist_snaps.push(None);
-                distinct_updates.push(None);
-            }
-        }
-
-        // 2. Sort incoming `delta` by `encoded_group_key || full_row` in a bounded ephemeral spine
+        let prefix = OrderedPrefix::group(&self.group_types);
+        // 1. Sort incoming `delta` by `encoded_group_key || full_row` in a bounded ephemeral spine
         //    so we stream one group at a time in O(1) RAM regardless of group cardinality.
         let mut temp_sort_spine = ColumnarSpine::new(
             Arc::clone(&self.input_schema),
-            SpineKeySpec::External {
-                sort_dirs: vec![SortKeyDir::asc()],
-                bloom_extractor: BloomKeyExtractor::SortPrefix(vec![(
-                    DataType::VarBytes,
-                    SortKeyDir::asc(),
-                )]),
-            },
+            prefix.spine([SortKeyDir::asc()]),
             factory.mem_budget_bytes,
             Arc::clone(&factory.memory),
             SpineBacking::ephemeral(Arc::clone(&factory.spill)),
@@ -1272,14 +938,142 @@ impl SpineGroupByOp {
             let row_ties = encode_row_key_columns(&eb.batch)?;
             let mut full_keys = Vec::with_capacity(n);
             for (gkey, tie) in gkeys.into_iter().zip(row_ties) {
-                let mut kbuf = Vec::with_capacity(gkey.len() + tie.len() + 4);
-                encode_value_ordered(&Value::VarBytes(gkey), true, false, &mut kbuf);
+                let mut kbuf = gkey;
                 kbuf.extend_from_slice(&tie);
                 full_keys.push(kbuf);
             }
             let enc = EncodedKeys::from_row_keys(&full_keys)?;
             Ok(Some((eb.clone(), enc)))
         })?;
+
+        // 2. Stage all extremum_spines and distinct_spines in bounded memory without mutating live spines.
+        let mut new_ext_snaps: Vec<Option<SpineSnapshot>> = Vec::with_capacity(self.aggs.len());
+        let mut extremum_updates: Vec<Option<PreparedSpineUpdate>> =
+            Vec::with_capacity(self.aggs.len());
+
+        let mut old_dist_snaps: Vec<Option<SpineSnapshot>> = Vec::with_capacity(self.aggs.len());
+        let mut staged_dist_snaps: Vec<Option<SpineSnapshot>> = Vec::with_capacity(self.aggs.len());
+        let mut distinct_updates: Vec<Option<PreparedSpineUpdate>> =
+            Vec::with_capacity(self.aggs.len());
+
+        for (i, spec) in self.aggs.iter().enumerate() {
+            if let Some(ext_spine) = &self.extremum_spines[i] {
+                let is_min = spec.kind == AggKind::Min;
+                let arg_expr = spec
+                    .arg
+                    .as_ref()
+                    .ok_or_else(|| Error::InvalidSchema("MIN/MAX requires an argument".into()))?;
+                let out_ty = spec.output_type;
+                let ext_schema = Arc::clone(ext_spine.schema());
+
+                let (staged_runs, _) =
+                    ext_spine.stage_snapshot(&grouped_delta_snap, true, |eb, keys| {
+                        let n = eb.num_rows();
+                        if n == 0 {
+                            return Ok(None);
+                        }
+                        let source = keys.expect("grouped input keys");
+                        let arg_cv = arg_expr.eval(&eb.batch, &[])?;
+                        let ws = eb.weights_slice();
+                        let mut kept_gkeys: Vec<Value> = Vec::new();
+                        let mut kept_vals: Vec<Value> = Vec::new();
+                        let mut kept_ws: Vec<i64> = Vec::new();
+                        let mut enc_keys: Vec<Vec<u8>> = Vec::new();
+                        for row in 0..n {
+                            let gkey = prefix.extract(source.key_at(row))?;
+                            let w = ws.map_or(1i64, |s| s[row]);
+                            if w == 0 {
+                                continue;
+                            }
+                            let raw_val = arg_cv.value_at(row)?;
+                            if matches!(raw_val, Value::Null) {
+                                continue;
+                            }
+                            let coerced = coerce_value(raw_val, out_ty)?;
+                            let mut kbuf = Vec::with_capacity(gkey.len() + 16);
+                            let gk_val = Value::VarBytes(gkey.to_vec());
+                            kbuf.extend_from_slice(gkey);
+                            encode_value_ordered(&coerced, is_min, false, &mut kbuf);
+                            kept_gkeys.push(gk_val);
+                            kept_vals.push(coerced);
+                            kept_ws.push(w);
+                            enc_keys.push(kbuf);
+                        }
+                        if kept_ws.is_empty() {
+                            return Ok(None);
+                        }
+                        let rows: Vec<Vec<Value>> = kept_gkeys
+                            .into_iter()
+                            .zip(kept_vals)
+                            .map(|(g, v)| vec![g, v])
+                            .collect();
+                        let rb = rows_to_record_batch(&ext_schema, &rows)?;
+                        let out_eb = ExecBatch::with_weights(rb, Int64Array::from(kept_ws))?;
+                        let keys = EncodedKeys::from_row_keys(&enc_keys)?;
+                        Ok(Some((out_eb, keys)))
+                    })?;
+
+                let upd = ext_spine.prepare_from_staged_runs_inner(staged_runs, true)?;
+                new_ext_snaps.push(Some(upd.snapshot()));
+                extremum_updates.push(Some(upd));
+            } else {
+                new_ext_snaps.push(None);
+                extremum_updates.push(None);
+            }
+
+            if let Some(dist_spine) = &self.distinct_spines[i] {
+                let arg_expr = spec.arg.as_ref().ok_or_else(|| {
+                    Error::InvalidSchema("DISTINCT aggregate requires an argument".into())
+                })?;
+                let dist_schema = Arc::clone(dist_spine.schema());
+
+                let (staged_runs, staged_snap) =
+                    dist_spine.stage_snapshot(&grouped_delta_snap, true, |eb, keys| {
+                        let n = eb.num_rows();
+                        if n == 0 {
+                            return Ok(None);
+                        }
+                        let source = keys.expect("grouped input keys");
+                        let arg_cv = arg_expr.eval(&eb.batch, &[])?;
+                        let ws = eb.weights_slice();
+                        let mut col0: Vec<Vec<u8>> = Vec::new();
+                        let mut col1: Vec<Vec<u8>> = Vec::new();
+                        let mut out_ws: Vec<i64> = Vec::new();
+                        for row in 0..n {
+                            let gkey = prefix.extract(source.key_at(row))?;
+                            let w = ws.map_or(1i64, |s| s[row]);
+                            if w == 0 {
+                                continue;
+                            }
+                            let raw_val = arg_cv.value_at(row)?;
+                            if matches!(raw_val, Value::Null) {
+                                continue;
+                            }
+                            let norm = normalize_distinct_arg(raw_val, spec)?;
+                            let mut vbuf = Vec::new();
+                            norm.encode(&mut vbuf);
+                            col0.push(gkey.to_vec());
+                            col1.push(vbuf);
+                            out_ws.push(w);
+                        }
+                        if out_ws.is_empty() {
+                            return Ok(None);
+                        }
+                        let out_eb = build_two_binary_batch(&dist_schema, &col0, &col1, &out_ws)?;
+                        let keys = binary_state_keys(&out_eb.batch)?;
+                        Ok(Some((out_eb, keys)))
+                    })?;
+
+                old_dist_snaps.push(Some(dist_spine.snapshot()));
+                staged_dist_snaps.push(Some(staged_snap));
+                let upd = dist_spine.prepare_from_staged_runs_inner(staged_runs, true)?;
+                distinct_updates.push(Some(upd));
+            } else {
+                old_dist_snaps.push(None);
+                staged_dist_snaps.push(None);
+                distinct_updates.push(None);
+            }
+        }
 
         // 3. Stream `grouped_delta_snap` group-by-group, updating states & emitting exact output deltas.
         let old_state_snap = self.state_spine.snapshot();
@@ -1371,7 +1165,7 @@ impl SpineGroupByOp {
 
         struct ActiveGroup {
             raw_key: Vec<u8>,
-            prefix_key: Vec<u8>,
+
             old_blob: Option<Vec<u8>>,
             old_state: GroupState,
             new_state: GroupState,
@@ -1401,8 +1195,7 @@ impl SpineGroupByOp {
                     (&mut old_dist_probes[i], &staged_dist_snaps[i])
                 {
                     let cancelled = AtomicBool::new(false);
-                    let mut d_iter =
-                        staged_dist.seek_prefix_iter(&active.prefix_key, &cancelled)?;
+                    let mut d_iter = staged_dist.seek_prefix_iter(&active.raw_key, &cancelled)?;
                     while let Some((deb, dkeys)) = d_iter.next_batch()? {
                         let dws = deb.weights_slice();
                         let val_col = deb
@@ -1478,7 +1271,7 @@ impl SpineGroupByOp {
                         );
                         let cursor = new_ext_cursors[i].as_mut().unwrap();
                         let (first_pos, skipped) =
-                            match cursor.first_positive_under_prefix(&active.prefix_key) {
+                            match cursor.first_positive_under_prefix(&active.raw_key) {
                                 // As for the old-state read: release this step's buffered
                                 // transitions, then re-seek once.
                                 Err(Error::MemoryLimitExceeded { .. })
@@ -1488,7 +1281,7 @@ impl SpineGroupByOp {
                                         state_col0, state_col1, state_ws, state_res, state_cons,
                                     )?;
                                     flush_out_buf(out_rows, out_ws, out_res, out_cons)?;
-                                    cursor.first_positive_under_prefix(&active.prefix_key)?
+                                    cursor.first_positive_under_prefix(&active.raw_key)?
                                 }
                                 probe => probe?,
                             };
@@ -1508,7 +1301,7 @@ impl SpineGroupByOp {
             }
 
             let is_ungrouped = self.is_ungrouped();
-            let old_emitted = is_ungrouped || active.old_state.total_weight > 0;
+            let old_emitted = !bootstrap && (is_ungrouped || active.old_state.total_weight > 0);
             let new_emitted = is_ungrouped || new_state.total_weight > 0;
 
             let _scope =
@@ -1634,13 +1427,16 @@ impl SpineGroupByOp {
         let mut iter = grouped_delta_snap.scan_all(&cancelled)?;
         let mut active: Option<ActiveGroup> = None;
 
-        while let Some(eb) = iter.next_payload_batch()? {
+        while let Some((eb, keys)) = iter.next_batch()? {
             let n = eb.num_rows();
             if n == 0 {
                 continue;
             }
-            let (raw_gkeys, group_evaled) =
-                encode_group_keys_for_batch(&eb.batch, &self.group_by, &self.group_types)?;
+            let group_evaled = self
+                .group_by
+                .iter()
+                .map(|e| e.eval(&eb.batch, &[]))
+                .collect::<Result<Vec<_>>>()?;
             // Evaluate non-distinct aggregate arguments once per batch (including MIN/MAX so
             // cached extremum fast-path checks see exact coerced delta values).
             let mut arg_evals: Vec<Option<ColumnarValue>> = Vec::with_capacity(self.aggs.len());
@@ -1655,14 +1451,15 @@ impl SpineGroupByOp {
             }
             let ws = eb.weights_slice();
 
-            for (row, raw_key) in raw_gkeys.into_iter().enumerate().take(n) {
+            for row in 0..n {
+                let raw_key = prefix.extract(keys.key_at(row))?;
                 let w = i128::from(ws.map_or(1i64, |s| s[row]));
                 if w == 0 {
                     continue;
                 }
                 let switched = active
                     .as_ref()
-                    .is_none_or(|g| g.raw_key.as_slice() != raw_key.as_slice());
+                    .is_none_or(|g| g.raw_key.as_slice() != raw_key);
                 if switched {
                     if let Some(prev) = active.take() {
                         finalize_group(
@@ -1681,13 +1478,13 @@ impl SpineGroupByOp {
                             &mut out_delta_consolidator,
                         )?;
                     }
-                    let prefix_key = encode_group_key_prefix(&raw_key);
+
                     let found = {
                         let _scope = crate::exec::spill::workspace::admission_scope(
                             "dbsp_aggregate",
                             "old_state_lookup",
                         );
-                        match Self::lookup_old_state(&mut old_state_cursor, &prefix_key) {
+                        match Self::lookup_old_state(&mut old_state_cursor, raw_key) {
                             // The read is mandatory and has no workspace. Release this step's
                             // own buffered transitions and retry once: the cursor re-seeks
                             // from scratch. A second refusal is the hard limit.
@@ -1707,7 +1504,7 @@ impl SpineGroupByOp {
                                     &mut out_buf_res,
                                     &mut out_delta_consolidator,
                                 )?;
-                                Self::lookup_old_state(&mut old_state_cursor, &prefix_key)?
+                                Self::lookup_old_state(&mut old_state_cursor, raw_key)?
                             }
                             found => found?,
                         }
@@ -1722,8 +1519,7 @@ impl SpineGroupByOp {
                     };
                     let new_state = old_state.clone();
                     active = Some(ActiveGroup {
-                        raw_key,
-                        prefix_key,
+                        raw_key: raw_key.to_vec(),
                         old_blob,
                         old_state,
                         new_state,
@@ -1831,9 +1627,14 @@ impl SpineGroupByOp {
         drop(out_buf_res);
 
         let state_delta_snap = state_delta_consolidator.finish()?;
+        let (runs, _) = self
+            .state_spine
+            .stage_snapshot_with_keys(&state_delta_snap, |eb| {
+                Ok(Some((eb.clone(), binary_state_keys(&eb.batch)?)))
+            })?;
         let state_update = self
             .state_spine
-            .prepare_delta_snapshot(&state_delta_snap, true)?;
+            .prepare_from_staged_runs_inner(runs, true)?;
         let out_delta = out_delta_consolidator.finish()?;
 
         Ok(PreparedGroupByStep {

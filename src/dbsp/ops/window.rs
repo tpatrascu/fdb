@@ -2,7 +2,7 @@
 //!
 //! Stores input rows in a [`ColumnarSpine`] keyed by
 //! `encoded_partition_key || encoded_order_key || full_row_tiebreaker` with
-//! [`BloomKeyExtractor::SortPrefix`] on the partition key. On each delta, enumerates only the
+//! [`crate::exec::spill::BloomKeyExtractor::SortPrefix`] on the partition key. On each delta, enumerates only the
 //! touched partitions in key order, evaluates old and new partition states through the shared
 //! OLAP [`WindowPartition`] / [`WindowPartitionEvaluator`] (spilling oversized partitions
 //! automatically), and consolidates `new - old` via [`DeltaConsolidator`].
@@ -18,18 +18,18 @@ use crate::dbsp::ops::{PositiveWeightExpander, SpineFactory, with_uniform_weight
 use crate::error::{Error, Result};
 use crate::exec::AtomicExecutionStats;
 use crate::exec::batch::{ExecBatch, PrepareStage, StagedBatch};
+use crate::exec::keys::OrderedPrefix;
 use crate::exec::pipeline::ExecContext;
 use crate::exec::pipeline::sort::{SortKeySpec, encode_order_keys, encode_partition_keys};
 use crate::exec::pipeline::window::{
     VecWindowFunc, WindowPartition, WindowPartitionEvaluator, validate_window_funcs,
 };
 use crate::exec::spill::{
-    BloomKeyExtractor, ColumnarSpine, MemoryPressure, MemoryReservation, PreparedSpineUpdate,
-    ReservationKind, RetiredSpineResources, SortKeyDir, SpineKeySpec, SpineSnapshot, SpineStats,
+    ColumnarSpine, MemoryPressure, MemoryReservation, PreparedSpineUpdate, ReservationKind,
+    RetiredSpineResources, SortKeyDir, SpineSnapshot, SpineStats,
 };
 use crate::exec::vec_expr::VecExpr;
-use crate::index::key::{encode_row_key_columns, encode_value_ordered};
-use crate::types::{DataType, Value};
+use crate::index::key::encode_row_key_columns;
 
 pub struct PreparedWindowStep {
     spine_update: PreparedSpineUpdate,
@@ -54,7 +54,7 @@ pub struct SpineWindowOp {
     partition_by: Vec<VecExpr>,
     order_by: Vec<SortKeySpec>,
     funcs: Vec<VecWindowFunc>,
-    bloom_extractor: BloomKeyExtractor,
+    prefix: OrderedPrefix,
     spine: ColumnarSpine,
     /// Runs once at the start of the next partition replay (`eval_partition_snapshot`), before
     /// the replay's first cancellation check.
@@ -73,26 +73,11 @@ impl SpineWindowOp {
     ) -> Result<Self> {
         validate_window_funcs(&input_schema, &output_schema, &funcs)?;
 
-        let bloom_extractor = if partition_by.is_empty() {
-            BloomKeyExtractor::FullKey
-        } else {
-            BloomKeyExtractor::SortPrefix(vec![(DataType::VarBytes, SortKeyDir::asc())])
-        };
-
-        let mut sort_dirs = Vec::new();
-        if !partition_by.is_empty() {
-            sort_dirs.push(SortKeyDir::asc());
-        }
-        for ob in &order_by {
-            sort_dirs.push(SortKeyDir {
-                asc: ob.asc,
-                nulls_first: ob.nulls_first,
-            });
-        }
-        let key_spec = SpineKeySpec::External {
-            sort_dirs,
-            bloom_extractor: bloom_extractor.clone(),
-        };
+        let prefix = OrderedPrefix::partition(&partition_by, &[]);
+        let key_spec = prefix.spine(order_by.iter().map(|ob| SortKeyDir {
+            asc: ob.asc,
+            nulls_first: ob.nulls_first,
+        }));
         let spine = factory.create_spine(Arc::clone(&input_schema), key_spec)?;
 
         Ok(Self {
@@ -101,7 +86,7 @@ impl SpineWindowOp {
             partition_by,
             order_by,
             funcs,
-            bloom_extractor,
+            prefix,
             spine,
             #[cfg(test)]
             test_replay_hook: std::sync::Mutex::new(None),
@@ -139,7 +124,7 @@ impl SpineWindowOp {
         for (row, tie) in row_ties.iter().enumerate().take(n) {
             let mut buf = Vec::with_capacity(tie.len() + 32);
             if let Some(ref pks) = part_keys {
-                encode_value_ordered(&Value::VarBytes(pks[row].clone()), true, false, &mut buf);
+                buf.extend_from_slice(&pks[row]);
             }
             if let Some(ref oks) = order_keys {
                 buf.extend_from_slice(&oks[row]);
@@ -468,7 +453,7 @@ impl SpineWindowOp {
                 let mut previous_res = batch_prefix_res.sibling("dbsp_window_previous_prefix");
                 while let Some((eb, enc_keys)) = touched_iter.next_batch()? {
                     for row in 0..eb.num_rows() {
-                        let prefix = self.bloom_extractor.extract_prefix(enc_keys.key_at(row))?;
+                        let prefix = self.prefix.extract(enc_keys.key_at(row))?;
                         if last_part_prefix.as_deref() == Some(prefix) {
                             continue;
                         }

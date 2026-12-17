@@ -12,8 +12,9 @@ use crate::error::{Error, Result};
 use crate::page::meta::ViewRefreshMode;
 use crate::sql::expr::{BinaryOp, BoundExpr, ScalarFunc, UnaryOp, eval_expr, fold_balanced_bound};
 use crate::sql::types::{
-    ColumnMeta, coerce_value, normalize_ident, normalize_object_name, promote_numeric_type,
-    sql_data_type_to_fdb, value_data_type,
+    ColumnMeta, coerce_value, infer_binary_type, infer_unary_type, normalize_ident,
+    normalize_object_name, promote_numeric_type, sql_data_type_to_fdb, unify_branch_types,
+    value_data_type,
 };
 use crate::sql::views::view_columns;
 use crate::types::{ColumnDef, DataType, IndexDef, IndexId, TableId, TableSchema, Value};
@@ -388,30 +389,10 @@ impl HirExpr {
             HirExpr::ColumnRef { data_type, .. } => Some(*data_type),
             HirExpr::Param { .. } => None,
             HirExpr::Literal(v) => value_data_type(v),
-            HirExpr::Unary {
-                op: UnaryOp::Not, ..
-            } => Some(DataType::Bool),
-            HirExpr::Unary { expr, .. } => expr.inferred_type(),
-            HirExpr::Binary { op, left, right } => match op {
-                BinaryOp::Eq
-                | BinaryOp::Ne
-                | BinaryOp::Lt
-                | BinaryOp::Le
-                | BinaryOp::Gt
-                | BinaryOp::Ge
-                | BinaryOp::IsDistinctFrom
-                | BinaryOp::IsNotDistinctFrom
-                | BinaryOp::And
-                | BinaryOp::Or => Some(DataType::Bool),
-                BinaryOp::Concat => Some(DataType::VarChar),
-                BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
-                    match (left.inferred_type(), right.inferred_type()) {
-                        (Some(a), Some(b)) => promote_numeric_type(a, b),
-                        (Some(t), None) | (None, Some(t)) => Some(t),
-                        (None, None) => None,
-                    }
-                }
-            },
+            HirExpr::Unary { op, expr } => infer_unary_type(*op, || expr.inferred_type()),
+            HirExpr::Binary { op, left, right } => {
+                infer_binary_type(*op, || (left.inferred_type(), right.inferred_type()))
+            }
             HirExpr::IsNull(_)
             | HirExpr::IsNotNull(_)
             | HirExpr::Between { .. }
@@ -423,27 +404,17 @@ impl HirExpr {
                 when_then,
                 else_expr,
                 ..
-            } => {
-                for (_, then_e) in when_then {
-                    if let Some(t) = then_e.inferred_type() {
-                        return Some(t);
-                    }
-                }
-                else_expr.as_deref().and_then(HirExpr::inferred_type)
-            }
+            } => unify_branch_types(
+                when_then
+                    .iter()
+                    .map(|(_, e)| e)
+                    .chain(else_expr.as_deref())
+                    .map(|e| e.inferred_type()),
+            ),
             HirExpr::Cast { target, .. } => Some(*target),
-            HirExpr::ScalarFunc { func, args } => match func {
-                ScalarFunc::Lower
-                | ScalarFunc::Upper
-                | ScalarFunc::Substring
-                | ScalarFunc::Trim
-                | ScalarFunc::Concat => Some(DataType::VarChar),
-                ScalarFunc::Length => Some(DataType::Int64),
-                ScalarFunc::Coalesce => args.iter().find_map(HirExpr::inferred_type),
-                ScalarFunc::NullIf | ScalarFunc::Abs => {
-                    args.first().and_then(HirExpr::inferred_type)
-                }
-            },
+            HirExpr::ScalarFunc { func, args } => {
+                func.inferred_type(args.iter().map(|e| e.inferred_type()))
+            }
             HirExpr::ScalarSubquery(q) => q.output_columns.first().map(|c| c.data_type),
             HirExpr::Window(w) => Some(w.output_type),
         }
@@ -928,7 +899,7 @@ pub struct BoundReturning {
 /// Parse a SQL string into a single `BoundStatement`.
 pub fn parse_and_bind(db: &Database, sql: &str) -> Result<BoundStatement> {
     let dialect = PostgreSqlDialect {};
-    let tokens = Tokenizer::new(&dialect, sql.trim())
+    let tokens = Tokenizer::new(&dialect, sql)
         .tokenize_with_location()
         .map_err(|e| Error::SqlParse(e.to_string()))?;
     let significant: Vec<&Token> = tokens
@@ -1010,7 +981,8 @@ pub fn parse_and_bind(db: &Database, sql: &str) -> Result<BoundStatement> {
             rest_tokens,
             "EXPLAIN DBSP requires a SQL statement",
             "expected a single SQL statement after EXPLAIN DBSP",
-        )?;
+        )
+        .map_err(view_bind_error)?;
         return Ok(BoundStatement::Explain {
             mode: ExplainMode::Dbsp,
             statement: Box::new(inner),
@@ -1110,9 +1082,8 @@ fn preprocess_create_mv_tokens(
     let sig_indices: Vec<usize> = tokens
         .iter()
         .enumerate()
-        .filter_map(|(idx, twl)| {
-            (!matches!(twl.token, Token::Whitespace(_) | Token::SemiColon)).then_some(idx)
-        })
+        .filter_map(|(idx, twl)| (!matches!(twl.token, Token::Whitespace(_))).then_some(idx))
+        .skip_while(|&idx| matches!(tokens[idx].token, Token::SemiColon))
         .collect();
     if sig_indices.len() < 4
         || !is_unquoted_kw(&tokens[sig_indices[0]].token, "create")
@@ -1140,6 +1111,22 @@ fn preprocess_create_mv_tokens(
         k += 2;
     }
 
+    if k < sig_indices.len() && matches!(tokens[sig_indices[k]].token, Token::LParen) {
+        let mut depth = 0;
+        while k < sig_indices.len() {
+            match tokens[sig_indices[k]].token {
+                Token::LParen => depth += 1,
+                Token::RParen => depth -= 1,
+                Token::SemiColon => break,
+                _ => {}
+            }
+            k += 1;
+            if depth == 0 {
+                break;
+            }
+        }
+    }
+
     let mut refresh_mode = ViewRefreshMode::Sync;
     let mut remove_range: Option<(usize, usize)> = None;
     if k < sig_indices.len() && is_unquoted_kw(&tokens[sig_indices[k]].token, "refresh") {
@@ -1165,7 +1152,12 @@ fn preprocess_create_mv_tokens(
     let sql_definition =
         if k < sig_indices.len() && is_unquoted_kw(&tokens[sig_indices[k]].token, "as") {
             let as_end = location_to_byte_offset(sql, tokens[sig_indices[k]].span.end);
-            sql[as_end..]
+            let end = tokens
+                .iter()
+                .skip(sig_indices[k] + 1)
+                .find(|t| matches!(t.token, Token::SemiColon))
+                .map_or(sql.len(), |t| location_to_byte_offset(sql, t.span.start));
+            sql[as_end..end]
                 .trim()
                 .trim_end_matches(';')
                 .trim()
@@ -1316,7 +1308,15 @@ pub fn bind_statement(db: &Database, stmt: AstStmt) -> Result<BoundStatement> {
                 ));
             }
             let name = normalize_object_name(&cv.name)?;
-            let query = bind_query(db, *cv.query)?;
+            let mut query = bind_query(db, *cv.query).map_err(view_bind_error)?;
+            if cv.columns.len() > query.output_columns.len() {
+                return Err(Error::SqlPlan(
+                    "too many materialized view column aliases".into(),
+                ));
+            }
+            for (col, alias) in query.output_columns.iter_mut().zip(cv.columns) {
+                col.name = normalize_ident(&alias.name);
+            }
             Ok(BoundStatement::CreateMaterializedView {
                 name,
                 sql_definition: String::new(),
@@ -4728,6 +4728,16 @@ fn try_bind_aggregate(
     }))
 }
 
+const NUMERIC_RANGE: &str =
+    "RANGE window frames with numeric/interval offsets are scheduled for Phase 7";
+
+pub(crate) fn view_bind_error(error: Error) -> Error {
+    match error {
+        Error::SqlPlan(msg) if msg == NUMERIC_RANGE => Error::ViewNotIncremental(msg),
+        other => other,
+    }
+}
+
 fn bind_window_frame(
     frame: Option<&ast::WindowFrame>,
     has_order_by: bool,
@@ -4765,10 +4775,7 @@ fn bind_window_frame(
             ast::WindowFrameBound::Following(None) => Ok(WindowFrameBoundSpec::UnboundedFollowing),
             ast::WindowFrameBound::Preceding(Some(e)) => {
                 if units == WindowFrameUnits::Range {
-                    return Err(Error::SqlPlan(
-                        "RANGE window frames with numeric/interval offsets are scheduled for Phase 7"
-                            .into(),
-                    ));
+                    return Err(Error::SqlPlan(NUMERIC_RANGE.into()));
                 }
                 let bound = bind_expr_no_scope(e)?;
                 let val = eval_expr(&bound, &[], &[])?;
@@ -4784,10 +4791,7 @@ fn bind_window_frame(
             }
             ast::WindowFrameBound::Following(Some(e)) => {
                 if units == WindowFrameUnits::Range {
-                    return Err(Error::SqlPlan(
-                        "RANGE window frames with numeric/interval offsets are scheduled for Phase 7"
-                            .into(),
-                    ));
+                    return Err(Error::SqlPlan(NUMERIC_RANGE.into()));
                 }
                 let bound = bind_expr_no_scope(e)?;
                 let val = eval_expr(&bound, &[], &[])?;

@@ -8,8 +8,8 @@ use std::fmt;
 use crate::error::{Error, Result};
 use crate::exec::ColumnPredicate;
 use crate::sql::types::{
-    SqlNumber, coerce_value, format_value, numeric_comparison_pivot, promote_numeric_type,
-    value_data_type,
+    SqlNumber, coerce_value, format_value, infer_binary_type, infer_unary_type,
+    numeric_comparison_pivot, promote_numeric_type, unify_branch_types, value_data_type,
 };
 use crate::types::{DataType, TableSchema, Value};
 
@@ -25,16 +25,6 @@ pub enum UnaryOp {
 }
 
 impl UnaryOp {
-    pub(crate) fn inferred_type(
-        self,
-        operand: impl FnOnce() -> Option<DataType>,
-    ) -> Option<DataType> {
-        match self {
-            Self::Not => Some(DataType::Bool),
-            Self::Neg | Self::Pos => operand(),
-        }
-    }
-
     pub(crate) fn format(
         self,
         f: &mut fmt::Formatter<'_>,
@@ -69,29 +59,6 @@ pub enum BinaryOp {
 }
 
 impl BinaryOp {
-    pub(crate) fn inferred_type(
-        self,
-        operands: impl FnOnce() -> (Option<DataType>, Option<DataType>),
-    ) -> Option<DataType> {
-        match self {
-            Self::Add | Self::Sub | Self::Mul | Self::Div | Self::Mod => match operands() {
-                (Some(a), Some(b)) => promote_numeric_type(a, b),
-                (a, b) => a.or(b),
-            },
-            Self::Concat => Some(DataType::VarChar),
-            Self::Eq
-            | Self::Ne
-            | Self::Lt
-            | Self::Le
-            | Self::Gt
-            | Self::Ge
-            | Self::IsDistinctFrom
-            | Self::IsNotDistinctFrom
-            | Self::And
-            | Self::Or => Some(DataType::Bool),
-        }
-    }
-
     pub(crate) fn symbol(self) -> &'static str {
         match self {
             Self::Add => "+",
@@ -137,7 +104,7 @@ impl ScalarFunc {
                 Some(DataType::VarChar)
             }
             Self::Length => Some(DataType::Int64),
-            Self::Coalesce => args.flatten().next(),
+            Self::Coalesce => unify_branch_types(args),
             Self::NullIf | Self::Abs => args.next().flatten(),
         }
     }
@@ -205,9 +172,9 @@ impl BoundExpr {
             BoundExpr::ColumnRef { data_type, .. } => Some(*data_type),
             BoundExpr::Param { .. } => None,
             BoundExpr::Literal(v) => value_data_type(v),
-            BoundExpr::Unary { op, expr } => op.inferred_type(|| expr.inferred_type()),
+            BoundExpr::Unary { op, expr } => infer_unary_type(*op, || expr.inferred_type()),
             BoundExpr::Binary { op, left, right } => {
-                op.inferred_type(|| (left.inferred_type(), right.inferred_type()))
+                infer_binary_type(*op, || (left.inferred_type(), right.inferred_type()))
             }
             BoundExpr::IsNull(_)
             | BoundExpr::IsNotNull(_)
@@ -218,14 +185,13 @@ impl BoundExpr {
                 when_then,
                 else_expr,
                 ..
-            } => {
-                for (_, then_e) in when_then {
-                    if let Some(t) = then_e.inferred_type() {
-                        return Some(t);
-                    }
-                }
-                else_expr.as_deref().and_then(BoundExpr::inferred_type)
-            }
+            } => unify_branch_types(
+                when_then
+                    .iter()
+                    .map(|(_, e)| e)
+                    .chain(else_expr.as_deref())
+                    .map(|e| e.inferred_type()),
+            ),
             BoundExpr::Cast { target, .. } => Some(*target),
             BoundExpr::ScalarFunc { func, args } => {
                 func.inferred_type(args.iter().map(BoundExpr::inferred_type))

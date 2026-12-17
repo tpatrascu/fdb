@@ -653,7 +653,12 @@ impl BloomKeyExtractor {
     }
 }
 
-fn scan_ordered_payload(buf: &[u8], mut pos: usize, dt: DataType, asc: bool) -> Result<usize> {
+pub(crate) fn scan_ordered_payload(
+    buf: &[u8],
+    mut pos: usize,
+    dt: DataType,
+    asc: bool,
+) -> Result<usize> {
     match dt {
         DataType::Bool => {
             let b = *buf
@@ -4113,7 +4118,7 @@ pub(crate) fn spill_schema_bytes(schema: &SchemaRef) -> usize {
         })
 }
 
-fn spill_gather_row_base_bytes(columns: usize) -> usize {
+pub(crate) fn spill_gather_row_base_bytes(columns: usize) -> usize {
     columns.saturating_mul(32).saturating_add(8)
 }
 

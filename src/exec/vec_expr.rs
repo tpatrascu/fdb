@@ -43,8 +43,9 @@ use crate::sql::expr::{
 };
 use crate::sql::ir::{ColId, ColInfo, MirExpr, collect_mir_chain};
 use crate::sql::types::{
-    ColumnReader, SqlNumber, coerce_value, float_to_integer, format_value, parse_timestamp_micros,
-    promote_numeric_type, value_data_type,
+    ColumnReader, SqlNumber, coerce_value, float_to_integer, format_value, infer_binary_type,
+    infer_unary_type, lossless_common_type, parse_timestamp_micros, promote_numeric_type,
+    unify_branch_types, value_data_type,
 };
 use crate::types::{DataType, Value};
 
@@ -469,16 +470,29 @@ impl ExprProperties {
         self.needs_selection() || !lhs_type.comparison_is_infallible(self.runtime_type)
     }
 
-    fn with_branch(mut self, other: Self) -> Self {
-        self.inferred_type = self.inferred_type.or(other.inferred_type);
-        self.fallible |= other.fallible;
-        self.batch_dependent |= other.batch_dependent || self.runtime_type != other.runtime_type;
-        self.runtime_type = match (self.runtime_type, other.runtime_type) {
-            (RuntimeType::Null, t) | (t, RuntimeType::Null) => t,
-            (a, b) if a == b => a,
-            _ => RuntimeType::Unknown,
-        };
-        self
+    /// Keep a conflict within this list terminal while ignoring children
+    /// without a declared type, just as the HIR and MIR do. The runtime
+    /// check remains conservative even when inference can give a hint.
+    fn branches(mut items: impl Iterator<Item = Self>) -> Self {
+        let mut result = items.next().unwrap_or(Self::NULL);
+        let mut conflict = false;
+        for other in items {
+            if !conflict {
+                let ty = unify_branch_types([result.inferred_type, other.inferred_type]);
+                conflict =
+                    ty.is_none() && result.inferred_type.is_some() && other.inferred_type.is_some();
+                result.inferred_type = ty;
+            }
+            result.fallible |= other.fallible;
+            result.batch_dependent |=
+                other.batch_dependent || result.runtime_type != other.runtime_type;
+            result.runtime_type = match (result.runtime_type, other.runtime_type) {
+                (RuntimeType::Null, t) | (t, RuntimeType::Null) => t,
+                (a, b) if a == b => a,
+                _ => RuntimeType::Unknown,
+            };
+        }
+        result
     }
 }
 
@@ -722,6 +736,14 @@ impl VecExpr {
         self.properties().inferred_type
     }
 
+    /// Only a fixed runtime type can justify skipping active-row coercion checks.
+    pub(crate) fn runtime_type(&self) -> Option<DataType> {
+        match self.properties().runtime_type {
+            RuntimeType::Fixed(dt) => Some(dt),
+            _ => None,
+        }
+    }
+
     pub(crate) fn sort_key_type(&self, params: &[Value]) -> SortKeyType {
         use SortKeyType::*;
 
@@ -943,7 +965,7 @@ impl VecExpr {
             Self::Unary { op, expr } => {
                 let arg = child(expr);
                 let rt = arg.runtime_type;
-                let inferred = op.inferred_type(|| arg.inferred_type);
+                let inferred = infer_unary_type(*op, || arg.inferred_type);
                 match op {
                     UnaryOp::Not => (
                         inferred,
@@ -953,9 +975,9 @@ impl VecExpr {
                     UnaryOp::Pos => (inferred, rt, !rt.accepts(is_numeric)),
                     UnaryOp::Neg => (
                         // The vectorized result type reflects the signed result of UINT64 negation.
-                        inferred.map(negated_type),
+                        inferred,
                         match rt {
-                            Fixed(dt) => Fixed(negated_type(dt)),
+                            Fixed(dt) => infer_unary_type(*op, || Some(dt)).map_or(Unknown, Fixed),
                             other => other,
                         },
                         !rt.accepts(|dt| matches!(dt, DataType::Float32 | DataType::Float64)),
@@ -974,7 +996,7 @@ impl VecExpr {
                 let l = child(left);
                 let r = child(right);
                 let (lt, rt) = (l.runtime_type, r.runtime_type);
-                let inferred = op.inferred_type(|| (l.inferred_type, r.inferred_type));
+                let inferred = infer_binary_type(*op, || (l.inferred_type, r.inferred_type));
                 let (runtime, fallible) = match op {
                     BinaryOp::Add
                     | BinaryOp::Sub
@@ -1049,20 +1071,20 @@ impl VecExpr {
             } => {
                 let operand_type = operand.as_deref().map(|op| child(op).runtime_type);
                 let mut condition_can_fail = false;
-                let mut result: Option<ExprProperties> = None;
-                for (when, then) in when_then {
+                for (when, _) in when_then {
                     let when_type = child(when).runtime_type;
                     condition_can_fail |= match operand_type {
                         Some(lhs) => !lhs.comparison_is_infallible(when_type),
                         None => !when_type.accepts(|dt| dt == DataType::Bool),
                     };
-                    let then = child(then);
-                    result = Some(result.map_or(then, |prev| prev.with_branch(then)));
                 }
-                let fallback = else_expr
-                    .as_deref()
-                    .map_or(ExprProperties::NULL, &mut child);
-                let result = result.map_or(fallback, |prev| prev.with_branch(fallback));
+                let result = ExprProperties::branches(
+                    when_then
+                        .iter()
+                        .map(|(_, then)| then)
+                        .chain(else_expr.as_deref())
+                        .map(&mut child),
+                );
                 batch_dependent = result.batch_dependent;
                 (
                     result.inferred_type,
@@ -1082,10 +1104,7 @@ impl VecExpr {
                 func: ScalarFunc::Coalesce,
                 args,
             } => {
-                let result = args
-                    .iter()
-                    .map(&mut child)
-                    .fold(ExprProperties::NULL, ExprProperties::with_branch);
+                let result = ExprProperties::branches(args.iter().map(&mut child));
                 batch_dependent = result.batch_dependent;
                 (result.inferred_type, result.runtime_type, false)
             }
@@ -1425,13 +1444,6 @@ fn is_numeric(dt: DataType) -> bool {
             | DataType::Float32
             | DataType::Float64
     )
-}
-
-fn negated_type(dt: DataType) -> DataType {
-    match dt {
-        DataType::UInt64 => DataType::Int64,
-        other => other,
-    }
 }
 
 fn take_sub_batch(expr: &VecExpr, batch: &RecordBatch, indices: &[u32]) -> Result<RecordBatch> {
@@ -2738,27 +2750,6 @@ fn eval_case_result(
         // remaining row matched. Gather the result's dependencies separately.
         let sub = take_sub_batch(expr, batch, matched)?;
         expr.eval_non_empty(&sub, params)
-    }
-}
-
-/// Determine if two concrete `DataType`s can be losslessly unified into a single Arrow type
-/// without losing precision on `Int64`/`UInt64` or breaking `SqlNumber` equality.
-#[inline]
-fn lossless_common_type(a: DataType, b: DataType) -> Option<DataType> {
-    if a == b {
-        return Some(a);
-    }
-    match (a, b) {
-        (DataType::Int32, DataType::Int64) | (DataType::Int64, DataType::Int32) => {
-            Some(DataType::Int64)
-        }
-        (DataType::Float32, DataType::Float64) | (DataType::Float64, DataType::Float32) => {
-            Some(DataType::Float64)
-        }
-        (DataType::Int32, DataType::Float64) | (DataType::Float64, DataType::Int32) => {
-            Some(DataType::Float64)
-        }
-        _ => None,
     }
 }
 
@@ -4942,7 +4933,8 @@ mod tests {
         let mir = MirExpr::from_bound_expr_no_cols(&expr).unwrap();
         let schema = arrow_schema_from_types(&[]);
         let batch = zero_col_record_batch(schema, 1).unwrap();
-        assert_eq!(expr.inferred_type(), Some(DataType::UInt64));
+        assert_eq!(expr.inferred_type(), Some(DataType::Int64));
+        assert_eq!(mir.inferred_type(&[]), Some(DataType::Int64));
         assert_eq!(eval_expr(&expr, &[], &[]).unwrap(), Value::Int64(-5));
         for vector in [
             VecExpr::from_bound(&expr),

@@ -3,6 +3,10 @@
 //! `FIRST_VALUE`, `LAST_VALUE`, `COUNT(*)`, `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`) with
 //! O(N) prefix fast paths for `UNBOUNDED PRECEDING` frames.
 
+mod frame;
+use super::agg::RetractableFloatSum;
+use frame::ReplayFrame;
+
 use std::cmp::Ordering;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -13,7 +17,7 @@ use arrow_array::{
     Int64Array, RecordBatch, StringViewArray, TimestampMicrosecondArray, UInt32Array, UInt64Array,
     new_null_array,
 };
-use arrow_buffer::{BooleanBufferBuilder, NullBuffer, ScalarBuffer};
+use arrow_buffer::ScalarBuffer;
 use arrow_schema::{DataType as ArrowDataType, SchemaRef};
 use arrow_select::take;
 
@@ -376,17 +380,17 @@ impl WindowPartitionEvaluator<'_> {
             return Ok(());
         }
 
+        let mut state_memory = ctx.reserve_memory("window_stream_states");
+        state_memory.try_grow(
+            self.funcs
+                .len()
+                .saturating_mul(size_of::<StreamingWinState>()),
+        )?;
         let mut states: Vec<StreamingWinState> = Vec::with_capacity(self.funcs.len());
         for wf in self.funcs {
             let st = StreamingWinState::try_new(wf, !self.order_by.is_empty(), ctx);
-            let Some(st) = st else {
-                return Err(Error::MemoryLimitExceeded {
-                    requested: readers.iter().fold(0usize, |total, reader| {
-                        total.saturating_add(reader.file_bytes() as usize)
-                    }),
-                    limit: ctx.memory_manager().limit_bytes(),
-                });
-            };
+            let st =
+                st.ok_or_else(|| Error::InvalidSchema("invalid window aggregate or frame".into()))?;
             states.push(st);
         }
         self.eval_and_emit_spilled_runs(readers, &mut states, ctx, emit)
@@ -404,20 +408,11 @@ impl WindowPartitionEvaluator<'_> {
                 (0..reader.block_count()).map(move |block_idx| (reader, block_idx))
             })
         };
-        let needs_peer_group_buffering = self.funcs.iter().any(|wf| {
+        let needs_peer_group_buffering = self.funcs.iter().zip(states.iter()).any(|(wf, state)| {
             wf.frame.units == WindowFrameUnits::Range
-                && wf.frame.start == WindowFrameBoundSpec::UnboundedPreceding
-                && wf.frame.end == WindowFrameBoundSpec::CurrentRow
-                && !self.order_by.is_empty()
                 && matches!(
-                    wf.func,
-                    WindowFuncKind::CountStar
-                        | WindowFuncKind::Count
-                        | WindowFuncKind::Sum
-                        | WindowFuncKind::Avg
-                        | WindowFuncKind::Min
-                        | WindowFuncKind::Max
-                        | WindowFuncKind::LastValue
+                    state,
+                    StreamingWinState::PrefixRange(_) | StreamingWinState::Replay(_)
                 )
         });
 
@@ -614,6 +609,7 @@ impl WindowPartitionEvaluator<'_> {
                 }
             }
         }
+        replay.peer = peer.clone();
         let mut pos = peer.start;
         while pos < peer.end {
             if ctx.is_cancelled() {
@@ -754,6 +750,12 @@ impl WindowSink {
 
         // With no sort keys, all rows are a single unsorted partition.
         if keys.is_empty() {
+            let mut state_memory = ctx.reserve_memory("window_whole_states");
+            state_memory.try_grow(
+                self.funcs
+                    .len()
+                    .saturating_mul(size_of::<StreamingWinState>()),
+            )?;
             if let Some(mut states) = self
                 .funcs
                 .iter()
@@ -764,6 +766,7 @@ impl WindowSink {
                 self.eval_and_emit_spilled_runs(&runs, &mut states, ctx)?;
                 return self.output.seal_checked(ctx);
             }
+            drop(state_memory);
             let mut partition = WindowPartition::new(ctx);
             for r in runs {
                 for b_idx in 0..r.block_count() {
@@ -804,43 +807,58 @@ impl WindowSink {
             ctx.reserve_memory("window_merge"),
         )?;
 
+        // Only consume the prefix from this WindowSink's own sort runs.
+        // Both sides use the same expression order, runtime types and
+        // NULLS FIRST policy. Never include ORDER BY or row tie bytes.
+        let prefix = crate::exec::keys::OrderedPrefix::partition(&self.partition_by, ctx.params);
+        let mut retained_key = ctx.reserve_memory("window_partition_boundary");
         let mut key_validator = keys.validator(ctx)?;
         let mut cur_part_key: Option<Vec<u8>> = None;
         let mut partition = WindowPartition::new(ctx);
 
         loop {
             partition.spill_before_read(cursor.next_raw_batch_headroom(), ctx)?;
-            let Some(eb) = cursor.next_payload_batch(ctx.cancelled)? else {
-                break;
+            let (eb, encoded) = if self.partition_by.is_empty() || key_validator.is_some() {
+                let Some(eb) = cursor.next_payload_batch(ctx.cancelled)? else {
+                    break;
+                };
+                (eb, None)
+            } else {
+                let Some((eb, k)) = cursor.next_batch(ctx.cancelled)? else {
+                    break;
+                };
+                (eb, Some(k))
             };
             let n = eb.num_rows();
             if n == 0 {
                 continue;
             }
             let mut partition_key_memory = ctx.reserve_memory("window_partition_keys");
-            let part_keys = if self.partition_by.is_empty() {
-                None
-            } else {
+            let fallback = if !self.partition_by.is_empty() && encoded.is_none() {
                 Some(encode_partition_keys(
                     &eb.batch,
                     &self.partition_by,
                     ctx.params,
                     Some(&mut partition_key_memory),
                 )?)
+            } else {
+                None
             };
             if let Some(validator) = key_validator.as_mut() {
-                validator.validate(&eb.batch, &self.order_by, part_keys.as_deref(), ctx)?;
+                validator.validate(&eb.batch, &self.order_by, fallback.as_deref(), ctx)?;
             }
-            let Some(part_keys) = part_keys else {
+            if self.partition_by.is_empty() {
                 partition.push(eb, ctx)?;
                 continue;
-            };
-
-            let mut start = 0usize;
-            for (i, part_key) in part_keys.iter().enumerate().take(n) {
-                let changed = cur_part_key
-                    .as_deref()
-                    .is_some_and(|pk| pk != part_key.as_slice());
+            }
+            let mut start = 0;
+            for i in 0..n {
+                let part_key = if let Some(keys) = &encoded {
+                    prefix.extract(keys.key_at(i))?
+                } else {
+                    fallback.as_ref().unwrap()[i].as_slice()
+                };
+                let changed = cur_part_key.as_deref().is_some_and(|pk| pk != part_key);
                 if changed {
                     if i > start {
                         let sl = eb.slice(start, i - start).compact_sparse_views()?;
@@ -848,9 +866,11 @@ impl WindowSink {
                     }
                     partition.emit(self, ctx)?;
                     start = i;
-                    cur_part_key = Some(part_key.clone());
+                    retained_key.resize(part_key.len())?;
+                    cur_part_key = Some(part_key.to_vec());
                 } else if cur_part_key.is_none() {
-                    cur_part_key = Some(part_key.clone());
+                    retained_key.resize(part_key.len())?;
+                    cur_part_key = Some(part_key.to_vec());
                 }
             }
             if start < n {
@@ -1042,20 +1062,20 @@ enum StreamAggAcc {
     Count(i64),
     SumI64 {
         sum: i128,
-        seen: bool,
+        seen: i64,
     },
     SumU64 {
-        sum: u64,
-        seen: bool,
+        sum: i128,
+        seen: i64,
     },
     SumF64 {
-        sum: f64,
-        seen: bool,
+        sum: RetractableFloatSum,
+        seen: i64,
     },
     Avg {
         int_sum: i128,
-        float_sum: f64,
-        count: u64,
+        float_sum: RetractableFloatSum,
+        count: i64,
     },
     Min(Option<Value>),
     Max(Option<Value>),
@@ -1072,23 +1092,17 @@ impl StreamAggAcc {
             WindowFuncKind::CountStar => Self::CountStar(0),
             WindowFuncKind::Count => Self::Count(0),
             WindowFuncKind::Sum => match output_type {
-                DataType::Int64 => Self::SumI64 {
-                    sum: 0,
-                    seen: false,
-                },
-                DataType::UInt64 => Self::SumU64 {
-                    sum: 0,
-                    seen: false,
-                },
-                DataType::Float64 => Self::SumF64 {
-                    sum: 0.0,
-                    seen: false,
+                DataType::Int32 | DataType::Int64 => Self::SumI64 { sum: 0, seen: 0 },
+                DataType::UInt64 => Self::SumU64 { sum: 0, seen: 0 },
+                DataType::Float32 | DataType::Float64 => Self::SumF64 {
+                    sum: RetractableFloatSum::default(),
+                    seen: 0,
                 },
                 _ => return None,
             },
             WindowFuncKind::Avg => Self::Avg {
                 int_sum: 0,
-                float_sum: 0.0,
+                float_sum: RetractableFloatSum::default(),
                 count: 0,
             },
             WindowFuncKind::Min => Self::Min(None),
@@ -1102,12 +1116,26 @@ impl StreamAggAcc {
         })
     }
 
-    fn update(&mut self, v: Value, output_type: DataType) -> Result<()> {
+    fn payload_bytes(&self) -> usize {
         match self {
-            Self::CountStar(c) => *c += 1,
+            Self::Min(Some(v))
+            | Self::Max(Some(v))
+            | Self::FirstValue { val: Some(v), .. }
+            | Self::LastValue(Some(v)) => value_payload_bytes(v),
+            _ => 0,
+        }
+    }
+
+    fn update(&mut self, v: Value, output_type: DataType) -> Result<()> {
+        self.apply(v, output_type, 1)
+    }
+
+    fn apply(&mut self, v: Value, output_type: DataType, sign: i64) -> Result<()> {
+        match self {
+            Self::CountStar(c) => *c += sign,
             Self::Count(c) => {
                 if !matches!(v, Value::Null) {
-                    *c += 1;
+                    *c += sign;
                 }
             }
             Self::SumI64 { sum, seen } => {
@@ -1116,9 +1144,9 @@ impl StreamAggAcc {
                         unreachable!()
                     };
                     *sum = sum
-                        .checked_add(i128::from(x))
+                        .checked_add(i128::from(x) * i128::from(sign))
                         .ok_or_else(|| Error::SqlExec("SUM(INT64) overflow".into()))?;
-                    *seen = true;
+                    *seen += sign;
                 }
             }
             Self::SumU64 { sum, seen } => {
@@ -1127,9 +1155,9 @@ impl StreamAggAcc {
                         unreachable!()
                     };
                     *sum = sum
-                        .checked_add(x)
+                        .checked_add(i128::from(x) * i128::from(sign))
                         .ok_or_else(|| Error::SqlExec("SUM(UINT64) overflow".into()))?;
-                    *seen = true;
+                    *seen += sign;
                 }
             }
             Self::SumF64 { sum, seen } => {
@@ -1137,8 +1165,8 @@ impl StreamAggAcc {
                     let Value::Float64(x) = coerce_value(v, DataType::Float64)? else {
                         unreachable!()
                     };
-                    *sum += x;
-                    *seen = true;
+                    sum.add_weighted(x, i128::from(sign))?;
+                    *seen += sign;
                 }
             }
             Self::Avg {
@@ -1148,23 +1176,23 @@ impl StreamAggAcc {
             } => match v {
                 Value::Null => {}
                 Value::Int32(x) => {
-                    *int_sum += i128::from(x);
-                    *count += 1;
+                    *int_sum += i128::from(x) * i128::from(sign);
+                    *count += sign;
                 }
                 Value::Int64(x) => {
-                    *int_sum += i128::from(x);
-                    *count += 1;
+                    *int_sum += i128::from(x) * i128::from(sign);
+                    *count += sign;
                 }
                 Value::UInt64(x) => {
-                    *int_sum += i128::from(x);
-                    *count += 1;
+                    *int_sum += i128::from(x) * i128::from(sign);
+                    *count += sign;
                 }
                 other => {
                     let Value::Float64(x) = coerce_value(other, DataType::Float64)? else {
                         unreachable!()
                     };
-                    *float_sum += x;
-                    *count += 1;
+                    float_sum.add_weighted(x, i128::from(sign))?;
+                    *count += sign;
                 }
             },
             Self::Min(cur) => {
@@ -1206,7 +1234,7 @@ impl StreamAggAcc {
         Ok(match self {
             Self::CountStar(c) | Self::Count(c) => Value::Int64(*c),
             Self::SumI64 { sum, seen } => {
-                if *seen {
+                if *seen > 0 {
                     Value::Int64(
                         i64::try_from(*sum)
                             .map_err(|_| Error::SqlExec("SUM(INT64) overflow".into()))?,
@@ -1216,15 +1244,18 @@ impl StreamAggAcc {
                 }
             }
             Self::SumU64 { sum, seen } => {
-                if *seen {
-                    Value::UInt64(*sum)
+                if *seen > 0 {
+                    Value::UInt64(
+                        u64::try_from(*sum)
+                            .map_err(|_| Error::SqlExec("SUM(UINT64) overflow".into()))?,
+                    )
                 } else {
                     Value::Null
                 }
             }
             Self::SumF64 { sum, seen } => {
-                if *seen {
-                    Value::Float64(*sum)
+                if *seen > 0 {
+                    Value::Float64(sum.finalize())
                 } else {
                     Value::Null
                 }
@@ -1237,7 +1268,7 @@ impl StreamAggAcc {
                 if *count == 0 {
                     Value::Null
                 } else {
-                    Value::Float64((*int_sum as f64 + *float_sum) / (*count as f64))
+                    Value::Float64((*int_sum as f64 + float_sum.finalize()) / (*count as f64))
                 }
             }
             Self::Min(v) | Self::Max(v) | Self::LastValue(v) => v.clone().unwrap_or(Value::Null),
@@ -1256,6 +1287,7 @@ struct WindowReplayBlock<'a> {
 /// decoded block across rows and across runs. Unused rows between the output and the target
 /// do not have to remain resident.
 struct SpilledWindowRows<'a> {
+    peer: std::ops::Range<usize>,
     len: usize,
     blocks: Vec<WindowReplayBlock<'a>>,
     cache: Option<(usize, DecodedRunBlock)>,
@@ -1294,6 +1326,7 @@ impl<'a> SpilledWindowRows<'a> {
         }
         Ok(Self {
             len,
+            peer: 0..len,
             blocks,
             cache: None,
             _memory: memory,
@@ -1330,6 +1363,10 @@ impl<'a> SpilledWindowRows<'a> {
         {
             return Ok((current, local));
         }
+        self.block_at(pos, ctx)
+    }
+
+    fn block_at(&mut self, pos: usize, ctx: &ExecContext<'_>) -> Result<(&RecordBatch, usize)> {
         let block = self.blocks.partition_point(|entry| entry.end <= pos);
         if self.cache.as_ref().is_none_or(|(i, _)| *i != block) {
             self.clear_cache();
@@ -1647,6 +1684,7 @@ enum StreamingWinState {
     WholePartition(StreamAggAcc),
     Offset,
     BoundedRows(Option<SlidingWindowRows>),
+    Replay(ReplayFrame),
 }
 
 impl StreamingWinState {
@@ -1702,12 +1740,12 @@ impl StreamingWinState {
                     needs_values.then(|| SlidingWindowRows::new(ctx)),
                 ))
             }
-            _ => None,
+            _ => Some(Self::Replay(ReplayFrame::new(acc, ctx))),
         }
     }
 
     fn needs_row_access(&self, func: WindowFuncKind) -> bool {
-        matches!(self, Self::Offset)
+        matches!(self, Self::Offset | Self::Replay(_))
             || (matches!(self, Self::BoundedRows(_)) && func != WindowFuncKind::CountStar)
     }
 
@@ -1862,6 +1900,9 @@ impl StreamingWinState {
                     }
                     window_values_to_array(&vals, wf.output_type, output_memory)
                 }
+            }
+            Self::Replay(frame) => {
+                frame.emit(wf, global_pos..global_pos + n, replay, ctx, output_memory)
             }
             Self::Offset => emit_spilled_offset(wf, batch, global_pos, replay, ctx, output_memory),
             Self::BoundedRows(sliding) => {
@@ -2247,7 +2288,7 @@ fn expr_array_may_fail(expr: &VecExpr, target_type: DataType) -> bool {
     expr.is_fallible()
         || (!matches!(expr, VecExpr::Literal(Value::Null))
             && !expr
-                .inferred_type()
+                .runtime_type()
                 .is_some_and(|dt| coercion_is_infallible(dt, target_type)))
 }
 
@@ -2733,257 +2774,35 @@ fn eval_window_sum(
     params: &[Value],
 ) -> Result<ArrayRef> {
     let n = sorted_batch.num_rows();
-    let is_unbounded_prefix = matches!(wf.frame.start, WindowFrameBoundSpec::UnboundedPreceding);
-    let eval_sum_arg = |target_type: DataType| -> Result<ArrayRef> {
-        if expr_array_may_fail(&wf.args[0], target_type) {
-            let active = frame_active_rows(wf.frame, n, partitions, peer_start, peer_end);
-            eval_array_active_mask(&wf.args[0], sorted_batch, &active, params, target_type)
-        } else {
-            wf.args[0].eval_array(sorted_batch, params, target_type)
-        }
+    let target = match wf.output_type {
+        DataType::Float32 | DataType::Float64 => DataType::Float64,
+        DataType::Int32 | DataType::Int64 => DataType::Int64,
+        DataType::UInt64 => DataType::UInt64,
+        _ => return Err(Error::InvalidSchema("non-numeric SUM window".into())),
     };
-
-    match wf.output_type {
-        DataType::Float64 | DataType::Float32 => {
-            let arr = eval_sum_arg(DataType::Float64)?;
-            let a = arr.as_any().downcast_ref::<Float64Array>().unwrap();
-            let av = a.values();
-            let mut vals = vec![0.0f64; n];
-            let mut valid = BooleanBufferBuilder::new(n);
-            valid.append_n(n, false);
-            let mut has_null = false;
-
-            for span in partitions {
-                let part_len = span.end - span.start;
-                if is_unbounded_prefix {
-                    let mut running = 0.0f64;
-                    let mut saw = false;
-                    let mut cursor = 0usize;
-                    for pos in 0..part_len {
-                        let g = span.start + pos;
-                        let Some((_, hi_u)) = resolve_frame_bounds(
-                            wf.frame,
-                            pos,
-                            part_len,
-                            peer_start[g],
-                            peer_end[g],
-                        ) else {
-                            has_null = true;
-                            continue;
-                        };
-                        while cursor <= hi_u {
-                            let cg = span.start + cursor;
-                            if !a.is_null(cg) {
-                                running += av[cg];
-                                saw = true;
-                            }
-                            cursor += 1;
-                        }
-                        if saw {
-                            vals[g] = running;
-                            valid.set_bit(g, true);
-                        } else {
-                            has_null = true;
-                        }
-                    }
+    let arr = if expr_array_may_fail(&wf.args[0], target) {
+        let active = frame_active_rows(wf.frame, n, partitions, peer_start, peer_end);
+        eval_array_active_mask(&wf.args[0], sorted_batch, &active, params, target)?
+    } else {
+        wf.args[0].eval_array(sorted_batch, params, target)?
+    };
+    // Bind the typed array once, outside both frame cursors.
+    macro_rules! typed_sum {
+        ($array:ty,$variant:ident) => {{
+            let a = arr.as_any().downcast_ref::<$array>().unwrap();
+            rolling_numeric(wf, n, partitions, peer_start, peer_end, |i| {
+                Ok(if a.is_null(i) {
+                    Value::Null
                 } else {
-                    for pos in 0..part_len {
-                        let g = span.start + pos;
-                        let Some((lo_u, hi_u)) = resolve_frame_bounds(
-                            wf.frame,
-                            pos,
-                            part_len,
-                            peer_start[g],
-                            peer_end[g],
-                        ) else {
-                            has_null = true;
-                            continue;
-                        };
-                        let mut sum = 0.0f64;
-                        let mut saw = false;
-                        for p in lo_u..=hi_u {
-                            let pg = span.start + p;
-                            if !a.is_null(pg) {
-                                sum += av[pg];
-                                saw = true;
-                            }
-                        }
-                        if saw {
-                            vals[g] = sum;
-                            valid.set_bit(g, true);
-                        } else {
-                            has_null = true;
-                        }
-                    }
-                }
-            }
-            let nulls = has_null.then(|| NullBuffer::new(valid.finish()));
-            Ok(Arc::new(Float64Array::new(ScalarBuffer::from(vals), nulls)))
-        }
-
-        DataType::UInt64 => {
-            let arr = eval_sum_arg(DataType::UInt64)?;
-            let a = arr.as_any().downcast_ref::<UInt64Array>().unwrap();
-            let av = a.values();
-            let mut vals = vec![0u64; n];
-            let mut valid = BooleanBufferBuilder::new(n);
-            valid.append_n(n, false);
-            let mut has_null = false;
-
-            for span in partitions {
-                let part_len = span.end - span.start;
-                if is_unbounded_prefix {
-                    let mut running = 0u64;
-                    let mut saw = false;
-                    let mut cursor = 0usize;
-                    for pos in 0..part_len {
-                        let g = span.start + pos;
-                        let Some((_, hi_u)) = resolve_frame_bounds(
-                            wf.frame,
-                            pos,
-                            part_len,
-                            peer_start[g],
-                            peer_end[g],
-                        ) else {
-                            has_null = true;
-                            continue;
-                        };
-                        while cursor <= hi_u {
-                            let cg = span.start + cursor;
-                            if !a.is_null(cg) {
-                                running = running
-                                    .checked_add(av[cg])
-                                    .ok_or_else(|| Error::SqlExec("SUM(UINT64) overflow".into()))?;
-                                saw = true;
-                            }
-                            cursor += 1;
-                        }
-                        if saw {
-                            vals[g] = running;
-                            valid.set_bit(g, true);
-                        } else {
-                            has_null = true;
-                        }
-                    }
-                } else {
-                    for pos in 0..part_len {
-                        let g = span.start + pos;
-                        let Some((lo_u, hi_u)) = resolve_frame_bounds(
-                            wf.frame,
-                            pos,
-                            part_len,
-                            peer_start[g],
-                            peer_end[g],
-                        ) else {
-                            has_null = true;
-                            continue;
-                        };
-                        let mut sum = 0u64;
-                        let mut saw = false;
-                        for p in lo_u..=hi_u {
-                            let pg = span.start + p;
-                            if !a.is_null(pg) {
-                                sum = sum
-                                    .checked_add(av[pg])
-                                    .ok_or_else(|| Error::SqlExec("SUM(UINT64) overflow".into()))?;
-                                saw = true;
-                            }
-                        }
-                        if saw {
-                            vals[g] = sum;
-                            valid.set_bit(g, true);
-                        } else {
-                            has_null = true;
-                        }
-                    }
-                }
-            }
-            let nulls = has_null.then(|| NullBuffer::new(valid.finish()));
-            Ok(Arc::new(UInt64Array::new(ScalarBuffer::from(vals), nulls)))
-        }
-
-        _ => {
-            let arr = eval_sum_arg(DataType::Int64)?;
-            let a = arr.as_any().downcast_ref::<Int64Array>().unwrap();
-            let av = a.values();
-            let mut vals = vec![0i64; n];
-            let mut valid = BooleanBufferBuilder::new(n);
-            valid.append_n(n, false);
-            let mut has_null = false;
-
-            for span in partitions {
-                let part_len = span.end - span.start;
-                if is_unbounded_prefix {
-                    let mut running = 0i128;
-                    let mut saw = false;
-                    let mut cursor = 0usize;
-                    for pos in 0..part_len {
-                        let g = span.start + pos;
-                        let Some((_, hi_u)) = resolve_frame_bounds(
-                            wf.frame,
-                            pos,
-                            part_len,
-                            peer_start[g],
-                            peer_end[g],
-                        ) else {
-                            has_null = true;
-                            continue;
-                        };
-                        while cursor <= hi_u {
-                            let cg = span.start + cursor;
-                            if !a.is_null(cg) {
-                                running = running
-                                    .checked_add(i128::from(av[cg]))
-                                    .ok_or_else(|| Error::SqlExec("SUM(INT64) overflow".into()))?;
-                                saw = true;
-                            }
-                            cursor += 1;
-                        }
-                        if saw {
-                            vals[g] = i64::try_from(running)
-                                .map_err(|_| Error::SqlExec("SUM(INT64) overflow".into()))?;
-                            valid.set_bit(g, true);
-                        } else {
-                            has_null = true;
-                        }
-                    }
-                } else {
-                    for pos in 0..part_len {
-                        let g = span.start + pos;
-                        let Some((lo_u, hi_u)) = resolve_frame_bounds(
-                            wf.frame,
-                            pos,
-                            part_len,
-                            peer_start[g],
-                            peer_end[g],
-                        ) else {
-                            has_null = true;
-                            continue;
-                        };
-                        let mut sum = 0i128;
-                        let mut saw = false;
-                        for p in lo_u..=hi_u {
-                            let pg = span.start + p;
-                            if !a.is_null(pg) {
-                                sum = sum
-                                    .checked_add(i128::from(av[pg]))
-                                    .ok_or_else(|| Error::SqlExec("SUM(INT64) overflow".into()))?;
-                                saw = true;
-                            }
-                        }
-                        if saw {
-                            vals[g] = i64::try_from(sum)
-                                .map_err(|_| Error::SqlExec("SUM(INT64) overflow".into()))?;
-                            valid.set_bit(g, true);
-                        } else {
-                            has_null = true;
-                        }
-                    }
-                }
-            }
-            let nulls = has_null.then(|| NullBuffer::new(valid.finish()));
-            Ok(Arc::new(Int64Array::new(ScalarBuffer::from(vals), nulls)))
-        }
+                    Value::$variant(a.value(i))
+                })
+            })
+        }};
+    }
+    match target {
+        DataType::Float64 => typed_sum!(Float64Array, Float64),
+        DataType::UInt64 => typed_sum!(UInt64Array, UInt64),
+        _ => typed_sum!(Int64Array, Int64),
     }
 }
 
@@ -2999,7 +2818,7 @@ fn eval_window_avg(
     let avg_may_fail = wf.args[0].is_fallible()
         || (!matches!(wf.args[0], VecExpr::Literal(Value::Null))
             && !matches!(
-                wf.args[0].inferred_type(),
+                wf.args[0].runtime_type(),
                 Some(
                     DataType::Int32
                         | DataType::Int64
@@ -3014,105 +2833,70 @@ fn eval_window_avg(
     } else {
         wf.args[0].eval(sorted_batch, params)?
     };
-    let is_unbounded_prefix = matches!(wf.frame.start, WindowFrameBoundSpec::UnboundedPreceding);
+    rolling_numeric(wf, n, partitions, peer_start, peer_end, |i| cv.value_at(i))
+}
 
-    // Pre-extract `(is_valid, int_val, float_val)` so exact integer i128 accumulation is preserved!
-    let mut is_valid = vec![false; n];
-    let mut int_vals = vec![0i128; n];
-    let mut float_vals = vec![0.0f64; n];
-    for i in 0..n {
-        match cv.value_at(i)? {
-            Value::Null => {}
-            Value::Int32(x) => {
-                is_valid[i] = true;
-                int_vals[i] = i128::from(x);
-            }
-            Value::Int64(x) => {
-                is_valid[i] = true;
-                int_vals[i] = i128::from(x);
-            }
-            Value::UInt64(x) => {
-                is_valid[i] = true;
-                int_vals[i] = i128::from(x);
-            }
-            other => {
-                let Value::Float64(x) = coerce_value(other, DataType::Float64)? else {
-                    unreachable!()
-                };
-                is_valid[i] = true;
-                float_vals[i] = x;
-            }
-        }
-    }
-
-    let mut vals = vec![0.0f64; n];
-    let mut valid = BooleanBufferBuilder::new(n);
-    valid.append_n(n, false);
-    let mut has_null = false;
-
-    for span in partitions {
-        let part_len = span.end - span.start;
-        if is_unbounded_prefix {
-            let mut int_sum = 0i128;
-            let mut float_sum = 0.0f64;
-            let mut cnt = 0u64;
-            let mut cursor = 0usize;
-            for pos in 0..part_len {
+/// Both frame endpoints advance monotonically within each partition. Each
+/// input enters and leaves at most once. Skip gaps entirely, so an excluded
+/// row can never cause a conversion or arithmetic failure.
+fn rolling_numeric(
+    wf: &VecWindowFunc,
+    n: usize,
+    partitions: &[PartitionSpan],
+    peer_start: &[usize],
+    peer_end: &[usize],
+    value: impl Fn(usize) -> Result<Value>,
+) -> Result<ArrayRef> {
+    use arrow_array::builder::{Float64Builder, Int64Builder, UInt64Builder};
+    fn sweep(
+        wf: &VecWindowFunc,
+        partitions: &[PartitionSpan],
+        peer_start: &[usize],
+        peer_end: &[usize],
+        value: impl Fn(usize) -> Result<Value>,
+        mut emit: impl FnMut(Value),
+    ) -> Result<()> {
+        for span in partitions {
+            let len = span.end - span.start;
+            let mut acc = StreamAggAcc::new(wf.func, wf.output_type)
+                .ok_or_else(|| Error::InvalidSchema("invalid numeric window".into()))?;
+            let (mut start, mut end) = (0, 0);
+            for pos in 0..len {
                 let g = span.start + pos;
-                let Some((_, hi_u)) =
-                    resolve_frame_bounds(wf.frame, pos, part_len, peer_start[g], peer_end[g])
+                let Some((lo, hi)) =
+                    resolve_frame_bounds(wf.frame, pos, len, peer_start[g], peer_end[g])
                 else {
-                    has_null = true;
+                    emit(Value::Null);
                     continue;
                 };
-                while cursor <= hi_u {
-                    let cg = span.start + cursor;
-                    if is_valid[cg] {
-                        int_sum += int_vals[cg];
-                        float_sum += float_vals[cg];
-                        cnt += 1;
-                    }
-                    cursor += 1;
+                for i in start..lo.min(end) {
+                    acc.apply(value(span.start + i)?, wf.output_type, -1)?;
                 }
-                if cnt > 0 {
-                    vals[g] = (int_sum as f64 + float_sum) / cnt as f64;
-                    valid.set_bit(g, true);
-                } else {
-                    has_null = true;
+                for i in end.max(lo)..=hi {
+                    acc.update(value(span.start + i)?, wf.output_type)?;
                 }
-            }
-        } else {
-            for pos in 0..part_len {
-                let g = span.start + pos;
-                let Some((lo_u, hi_u)) =
-                    resolve_frame_bounds(wf.frame, pos, part_len, peer_start[g], peer_end[g])
-                else {
-                    has_null = true;
-                    continue;
-                };
-                let mut int_sum = 0i128;
-                let mut float_sum = 0.0f64;
-                let mut cnt = 0u64;
-                for p in lo_u..=hi_u {
-                    let pg = span.start + p;
-                    if is_valid[pg] {
-                        int_sum += int_vals[pg];
-                        float_sum += float_vals[pg];
-                        cnt += 1;
-                    }
-                }
-                if cnt > 0 {
-                    vals[g] = (int_sum as f64 + float_sum) / cnt as f64;
-                    valid.set_bit(g, true);
-                } else {
-                    has_null = true;
-                }
+                (start, end) = (lo, hi + 1);
+                emit(acc.current_value()?);
             }
         }
+        Ok(())
     }
-
-    let nulls = has_null.then(|| NullBuffer::new(valid.finish()));
-    Ok(Arc::new(Float64Array::new(ScalarBuffer::from(vals), nulls)))
+    macro_rules! collect {
+        ($builder:ty,$variant:ident) => {{
+            let mut out = <$builder>::with_capacity(n);
+            sweep(wf, partitions, peer_start, peer_end, value, |v| match v {
+                Value::$variant(x) => out.append_value(x),
+                Value::Null => out.append_null(),
+                _ => unreachable!("numeric window output must match its accumulator"),
+            })?;
+            Ok(Arc::new(out.finish()))
+        }};
+    }
+    match wf.output_type {
+        DataType::Float32 | DataType::Float64 => collect!(Float64Builder, Float64),
+        DataType::UInt64 => collect!(UInt64Builder, UInt64),
+        _ => collect!(Int64Builder, Int64),
+    }
 }
 
 fn eval_window_min_max(
@@ -3329,6 +3113,85 @@ fn values_to_typed_array(vals: &[Value], target: DataType) -> Result<ArrayRef> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a3_delayed_prefix_suffix_and_peer_frames_match_ram_across_runs() {
+        use WindowFrameBoundSpec::*;
+        use WindowFuncKind::*;
+        let batches = replay_window_batches(
+            641,
+            &[
+                ("k", DataType::Int64, false),
+                ("x", DataType::Float64, true),
+            ],
+            |i| {
+                vec![
+                    Value::Int64((i / 173) as i64),
+                    match i % 5 {
+                        0 => Value::Float64(1.0e16),
+                        1 => Value::Float64(1.0),
+                        2 => Value::Float64(-1.0e16),
+                        3 => Value::Null,
+                        _ => Value::Float64(2.0),
+                    },
+                ]
+            },
+        );
+        let order = vec![SortKeySpec {
+            expr: window_col(0, DataType::Int64),
+            asc: true,
+            nulls_first: false,
+        }];
+        for frame in [
+            window_rows_frame(UnboundedPreceding, Preceding(1)),
+            window_rows_frame(UnboundedPreceding, Following(19)),
+            window_rows_frame(Preceding(5), UnboundedFollowing),
+            window_rows_frame(CurrentRow, UnboundedFollowing),
+            window_rows_frame(Following(8), UnboundedFollowing),
+            WindowFrameSpec {
+                units: WindowFrameUnits::Range,
+                start: CurrentRow,
+                end: CurrentRow,
+            },
+            WindowFrameSpec {
+                units: WindowFrameUnits::Range,
+                start: CurrentRow,
+                end: UnboundedFollowing,
+            },
+        ] {
+            let funcs = [Sum, Avg, Min, Max, FirstValue, LastValue, Count, CountStar]
+                .into_iter()
+                .map(|func| VecWindowFunc {
+                    func,
+                    frame,
+                    args: if func == CountStar {
+                        vec![]
+                    } else {
+                        vec![window_col(1, DataType::Float64)]
+                    },
+                    output_type: if matches!(func, Count | CountStar) {
+                        DataType::Int64
+                    } else {
+                        DataType::Float64
+                    },
+                })
+                .collect::<Vec<_>>();
+            let ram = replay_window_test(
+                &batches,
+                funcs.clone(),
+                order.clone(),
+                8 * 1024 * 1024,
+                false,
+            )
+            .unwrap();
+            let spill =
+                replay_window_test(&batches, funcs, order.clone(), 256 * 1024, true).unwrap();
+            if frame.end == Preceding(1) {
+                assert_eq!(spill[3].0[2], Value::Float64(1.0));
+            }
+            assert_eq!(spill, ram, "{frame:?}");
+        }
+    }
+
     use std::sync::atomic::AtomicBool;
 
     use super::*;

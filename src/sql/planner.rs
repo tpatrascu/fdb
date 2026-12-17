@@ -1494,15 +1494,11 @@ impl<'a> PhysicalLowerer<'a> {
                 right_keys.push(VecExpr::from_mir(&k.right, &r_slots, &self.graph.cols)?);
                 null_safe.push(k.null_safe);
             }
-            let mut res_exprs = residual
+            let res_exprs = residual
                 .iter()
                 .map(|r| VecExpr::from_mir(r, &combined_slots, &self.graph.cols))
                 .collect::<Result<Vec<_>>>()?;
-            let residual_on = match res_exprs.len() {
-                0 => None,
-                1 => res_exprs.pop(),
-                _ => Some(VecExpr::AndChain(res_exprs).compile()),
-            };
+            let residual_on = crate::exec::join_core::conjuncts(res_exprs);
             let join_id = self.alloc_hash_join();
             self.stages.push(PipelineStageDesc {
                 name: format!("hash_join_build_{join_id}"),

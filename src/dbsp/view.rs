@@ -682,6 +682,8 @@ struct ViewProgress {
 
 #[cfg(test)]
 pub(crate) type AsyncStepHook = Box<dyn FnOnce(usize) + Send>;
+#[cfg(test)]
+type PressurePause = (&'static str, std::sync::mpsc::Sender<()>);
 
 struct AsyncWorkerHandle {
     stop: Arc<AtomicBool>,
@@ -734,6 +736,8 @@ pub struct MaterializedView {
     /// Runs once in the async worker right before reserving concat workspace for a >1-frame burst.
     #[cfg(test)]
     test_async_before_concat_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    test_pressure: Mutex<Option<std::sync::mpsc::Sender<PressurePause>>>,
     /// Number of multi-commit coalesced steps applied by this view's async worker.
     async_coalesced_steps: AtomicUsize,
 }
@@ -807,7 +811,26 @@ impl MaterializedView {
             test_async_after_lookahead_hook: Mutex::new(None),
             #[cfg(test)]
             test_async_before_concat_hook: Mutex::new(None),
+            #[cfg(test)]
+            test_pressure: Mutex::new(None),
             async_coalesced_steps: AtomicUsize::new(0),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn observe_pressure(&self) -> std::sync::mpsc::Receiver<PressurePause> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        *self.test_pressure.lock().unwrap() = Some(tx);
+        rx
+    }
+
+    #[cfg(test)]
+    fn notify_pressure(&self, phase: &'static str) {
+        if let Some(tx) = self.test_pressure.lock().unwrap().take() {
+            let (resume, rx) = std::sync::mpsc::channel();
+            if tx.send((phase, resume)).is_ok() {
+                let _ = rx.recv_timeout(Duration::from_secs(10));
+            }
         }
     }
 
@@ -1079,24 +1102,6 @@ impl MaterializedView {
     /// subscriptions on this view (`max_batches` and `max_bytes`, both clamped to `>= 1`).
     pub fn set_cdc_buffer_limits(&self, max_batches: usize, max_bytes: usize) {
         self.cdc_hub.set_limits(max_batches, max_bytes);
-    }
-
-    /// Feed one bounded seeding chunk during `CREATE MATERIALIZED VIEW` before registration.
-    pub(crate) fn seed_batch(
-        &self,
-        table_deltas: &HashMap<TableId, ExecBatch>,
-        view_deltas: &HashMap<ViewId, SpineSnapshot>,
-    ) -> Result<()> {
-        let mut st = self.circuit.lock().unwrap();
-        let step = st.circuit.prepare_step(table_deltas, view_deltas)?;
-        let (_out_delta, retired) = st.circuit.apply_prepared(step);
-        st.max_abs_weight_upper_bound = st.circuit.output_spine().key_weight_bound();
-        let snap = st.circuit.snapshot_output();
-        drop(st);
-        let old_snap = std::mem::replace(&mut *self.output_snapshot.write().unwrap(), snap);
-        drop(old_snap);
-        drop(retired);
-        Ok(())
     }
 
     /// Finalize seeding: reset `steps = 0` and `last_delta = None`, and record `seed_ts`.
@@ -1676,11 +1681,18 @@ fn async_view_worker_loop(
                     if needed <= view.memory.available_bytes() {
                         continue;
                     }
+                    #[cfg(test)]
+                    view.notify_pressure("first");
                     if is_only_own_memory(own_spine) {
-                        view.record_async_error(&Error::MemoryLimitExceeded {
-                            requested: view.memory.used_bytes().saturating_add(needed),
-                            limit: view.memory.limit_bytes(),
-                        });
+                        // A competitor may have released its reservation after the
+                        // availability check. Recheck the total before declaring
+                        // a permanent failure, using the same sample for the error.
+                        let requested = view.memory.used_bytes().saturating_add(needed);
+                        let limit = view.memory.limit_bytes();
+                        if requested <= limit {
+                            continue;
+                        }
+                        view.record_async_error(&Error::MemoryLimitExceeded { requested, limit });
                         break;
                     }
                     let wait_from = observed_used.min(view.memory.used_bytes()).max(1);
@@ -1853,6 +1865,8 @@ fn async_view_worker_loop(
                         burst.truncate(keep);
                         pending_frames.clear();
                         reader.rewind_to(tail_first_ts);
+                        #[cfg(test)]
+                        view.notify_pressure("concat");
                     }
                     Err(err) => {
                         drop(res);

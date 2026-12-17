@@ -7,17 +7,81 @@ use crate::db::Database;
 use crate::dbsp::circuit::lower_plan_graph_to_circuit;
 use crate::dbsp::ops::SpineFactory;
 use crate::dbsp::view::MaterializedView;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::exec::AtomicExecutionStats;
 use crate::page::meta::ViewRefreshMode;
 use crate::sql::binder::BoundQuery;
 use crate::sql::ir::lower::lower_query;
+use crate::sql::ir::{PlanGraph, RelNode};
 use crate::sql::opt::{self, OptimizeConfig, stats};
 use crate::sql::types::ColumnMeta;
+use crate::types::{TableId, ViewId};
+use std::collections::BTreeMap;
 
 /// Inspect the SQL output columns of any registered DBSP materialized view.
 pub fn view_columns(view: &MaterializedView) -> Vec<ColumnMeta> {
     view.output_columns().to_vec()
+}
+
+/// Capture references before simplification can erase a scan (e.g. LIMIT 0).
+pub(crate) struct BoundViewPlan {
+    pub graph: PlanGraph,
+    pub tables: BTreeMap<TableId, u32>,
+    pub views: BTreeMap<ViewId, u64>,
+}
+
+impl BoundViewPlan {
+    pub fn bind(db: &Database, query: &BoundQuery, mode: ViewRefreshMode) -> Result<Self> {
+        let raw = lower_query(query)?;
+        let mut tables = BTreeMap::new();
+        let mut views = BTreeMap::new();
+        for id in raw.topological_order()? {
+            match raw.node(id) {
+                RelNode::Scan {
+                    table_id,
+                    schema_version,
+                    ..
+                } => {
+                    tables.insert(*table_id, *schema_version);
+                }
+                RelNode::ViewScan {
+                    view_name,
+                    registration_id,
+                    ..
+                } => {
+                    let v = db
+                        .get_view(view_name)
+                        .filter(|v| v.registration_id() == *registration_id)
+                        .ok_or_else(|| {
+                            Error::SqlPlan(format!("stale view reference '{view_name}'"))
+                        })?;
+                    if mode == ViewRefreshMode::Sync && v.refresh_mode() == ViewRefreshMode::Async {
+                        return Err(Error::ViewNotIncremental(format!(
+                            "SYNC materialized view cannot depend on ASYNC view '{view_name}'"
+                        )));
+                    }
+                    views.insert(v.view_id(), *registration_id);
+                }
+                _ => {}
+            }
+        }
+        let mut graph = opt::optimize_with_config(
+            raw,
+            db,
+            &OptimizeConfig {
+                enable_access_paths: false,
+                ..Default::default()
+            },
+        )?;
+        for (c, meta) in graph.output_cols.iter().zip(&query.output_columns) {
+            graph.cols[c.0 as usize].name.clone_from(&meta.name);
+        }
+        Ok(Self {
+            graph,
+            tables,
+            views,
+        })
+    }
 }
 
 /// Compile, validate, seed, and register a SQL `CREATE MATERIALIZED VIEW` using the unified
@@ -31,19 +95,11 @@ pub fn create_dbsp_materialized_view(
     if_not_exists: bool,
     stats: Option<&AtomicExecutionStats>,
 ) -> Result<()> {
-    let raw = lower_query(query)?;
-    let graph = opt::optimize_with_config(
-        raw,
-        db,
-        &OptimizeConfig {
-            enable_access_paths: false,
-            ..Default::default()
-        },
-    )?;
+    let plan = BoundViewPlan::bind(db, query, refresh_mode)?;
     let _ = db.create_materialized_view_from_graph(
         name,
         sql_definition,
-        graph,
+        plan,
         refresh_mode,
         if_not_exists,
         stats,
@@ -58,17 +114,10 @@ pub fn explain_dbsp_query(
     query: &BoundQuery,
     refresh_mode: ViewRefreshMode,
 ) -> Result<String> {
-    let raw = lower_query(query)?;
-    let graph = opt::optimize_with_config(
-        raw,
-        db,
-        &OptimizeConfig {
-            enable_access_paths: false,
-            ..Default::default()
-        },
-    )?;
+    let plan = BoundViewPlan::bind(db, query, refresh_mode)?;
+    let graph = plan.graph;
     let graph = if refresh_mode == ViewRefreshMode::Async {
-        db.inline_async_view_scans(graph)?.0
+        db.inline_async_view_scans(graph)?
     } else {
         graph
     };

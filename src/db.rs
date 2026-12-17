@@ -1,7 +1,7 @@
 //! Top-level `Database` and `Transaction` orchestration uniting the Arrow CoW BufferPool,
 //! clustered PAX B+ trees, MVCC, WAL + Checkpointing, and DBSP Materialized Views.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::Read;
 use std::ops::Range;
@@ -27,7 +27,7 @@ use crate::cdc::{
 use crate::dbsp::circuit::{
     CircuitCatalog, ViewLookupInfo, lower_plan_graph_to_circuit, validate_dbsp_plan,
 };
-use crate::dbsp::ops::{SpineFactory, with_uniform_weight};
+use crate::dbsp::ops::SpineFactory;
 use crate::dbsp::view::{
     MaterializedView, RetiredViewResources, ViewRegistry, spawn_async_view_worker,
 };
@@ -65,6 +65,7 @@ use crate::sql::ir::{
     ApplyKind, ColId, IndexAccessPath, JoinEqKey, MirExpr, MirRowIdBounds, NodeId, PlanGraph,
     RelNode,
 };
+use crate::sql::views::BoundViewPlan;
 use crate::storage::buffer_pool::{BufferPool, BufferPoolStats};
 use crate::storage::disk::DiskManager;
 use crate::types::{
@@ -1563,7 +1564,8 @@ impl Database {
         sql_query: &str,
         refresh_mode: ViewRefreshMode,
     ) -> Result<Arc<MaterializedView>> {
-        let stmt = crate::sql::binder::parse_and_bind(self, sql_query)?;
+        let stmt = crate::sql::binder::parse_and_bind(self, sql_query)
+            .map_err(crate::sql::binder::view_bind_error)?;
         let query = match stmt {
             crate::sql::binder::BoundStatement::Query(q) => q,
             _ => {
@@ -1572,15 +1574,7 @@ impl Database {
                 ));
             }
         };
-        let raw = crate::sql::ir::lower::lower_query(&query)?;
-        let graph = crate::sql::opt::optimize_with_config(
-            raw,
-            self,
-            &crate::sql::opt::OptimizeConfig {
-                enable_access_paths: false,
-                ..Default::default()
-            },
-        )?;
+        let graph = BoundViewPlan::bind(self, &query, refresh_mode)?;
         self.create_materialized_view_from_graph(
             name,
             sql_query.trim().trim_end_matches(';').trim().to_string(),
@@ -1683,65 +1677,88 @@ impl Database {
         Ok((CdcReader::from_view_subscription(sub), snap))
     }
 
-    /// Inline all `RelNode::ViewScan` nodes in `graph` recursively (minting fresh `ColId`s) so an
-    /// `Async` materialized view tails base tables directly while still returning its direct
-    /// upstream `source_view_ids` for `DROP MATERIALIZED VIEW` protection.
-    pub(crate) fn inline_async_view_scans(
-        &self,
-        mut graph: PlanGraph,
-    ) -> Result<(PlanGraph, Vec<ViewId>)> {
-        let mut direct_source_views: BTreeSet<ViewId> = BTreeSet::new();
-        let topo = graph.topological_order()?;
-        for &nid in &topo {
-            if let RelNode::ViewScan { view_name, .. } = graph.node(nid) {
-                let v = self.views.get_view(view_name).ok_or_else(|| {
-                    Error::SqlPlan(format!(
-                        "materialized view '{view_name}' is no longer available"
-                    ))
-                })?;
-                direct_source_views.insert(v.view_id());
-            }
-        }
-        if direct_source_views.is_empty() {
-            return Ok((graph, Vec::new()));
-        }
-
-        // Iteratively expand any reachable `ViewScan` (handles transitive Sync/Async chains).
-        let mut expansions = 0usize;
-        loop {
-            let topo = graph.topological_order()?;
-            let next_vs = topo.into_iter().find_map(|nid| match graph.node(nid) {
-                RelNode::ViewScan {
-                    view_name, cols, ..
-                } => Some((nid, view_name.clone(), cols.clone())),
-                _ => None,
-            });
-            let Some((target_nid, view_name, vs_cols)) = next_vs else {
-                break;
+    /// Clone each upstream DAG once. Each reference has a separate projection
+    /// onto its own column ids. The stack holds the actual dependency path.
+    pub(crate) fn inline_async_view_scans(&self, mut graph: PlanGraph) -> Result<PlanGraph> {
+        let mut work = graph
+            .topological_order()?
+            .into_iter()
+            .map(|id| (id, 0usize))
+            .collect::<Vec<_>>();
+        let mut roots = HashMap::new();
+        let mut aliases = HashSet::new();
+        while let Some((id, depth)) = work.pop() {
+            let RelNode::ViewScan {
+                view_name,
+                cols,
+                registration_id,
+            } = graph.node(id)
+            else {
+                continue;
             };
-            expansions += 1;
-            if expansions > 128 {
+            let cols = cols.clone();
+            let upstream = self
+                .views
+                .get_view(view_name)
+                .filter(|v| v.registration_id() == *registration_id)
+                .ok_or_else(|| Error::SqlPlan(format!("stale view reference '{view_name}'")))?;
+            let (root, outputs) = match roots.entry(upstream.view_id()) {
+                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    if depth >= 128 {
+                        return Err(Error::SqlPlan(
+                            "materialized view dependency chain exceeds maximum inline depth"
+                                .into(),
+                        ));
+                    }
+                    let first = graph.nodes.len();
+                    let expanded = inline_single_view_scan(&mut graph, upstream.optimized_graph())?;
+                    work.extend((first..graph.nodes.len()).map(|i| (NodeId(i as u32), depth + 1)));
+                    e.insert(expanded)
+                }
+            };
+            let exprs = cols
+                .into_iter()
+                .map(|(i, c)| {
+                    let col = outputs
+                        .get(i)
+                        .ok_or_else(|| Error::SqlPlan(format!("invalid upstream column {i}")))?;
+                    Ok((c, MirExpr::Col(*col)))
+                })
+                .collect::<Result<_>>()?;
+            aliases.insert(id);
+            *graph.node_mut(id) = RelNode::Project {
+                input: *root,
+                exprs,
+            };
+        }
+        // A memoized subtree may also be reached by a longer path. Count
+        // reference projections on the longest path through the final DAG.
+        let mut depths = vec![0usize; graph.nodes.len()];
+        for id in graph.topological_order()? {
+            let depth = graph
+                .node(id)
+                .children()
+                .into_iter()
+                .map(|c| depths[c.0 as usize])
+                .max()
+                .unwrap_or(0)
+                + usize::from(aliases.contains(&id));
+            if depth > 128 {
                 return Err(Error::SqlPlan(
                     "materialized view dependency chain exceeds maximum inline depth".into(),
                 ));
             }
-            let upstream = self.views.get_view(&view_name).ok_or_else(|| {
-                Error::SqlPlan(format!(
-                    "materialized view '{view_name}' is no longer available"
-                ))
-            })?;
-            let up_graph = upstream.optimized_graph();
-            inline_single_view_scan(&mut graph, target_nid, &vs_cols, up_graph)?;
+            depths[id.0 as usize] = depth;
         }
-
-        Ok((graph, direct_source_views.into_iter().collect()))
+        Ok(graph)
     }
 
     pub(crate) fn create_materialized_view_from_graph(
         &self,
         name: &str,
         sql_definition: String,
-        graph: PlanGraph,
+        plan: BoundViewPlan,
         refresh_mode: ViewRefreshMode,
         if_not_exists: bool,
         stats: Option<&AtomicExecutionStats>,
@@ -1763,26 +1780,28 @@ impl Database {
             )));
         }
 
-        // For Async views referencing other views, inline ViewScans into base-table Scans so the
-        // async worker tails `CdcReader` directly while preserving direct `source_view_ids` for
-        // `DROP MATERIALIZED VIEW` protection.
-        let (effective_graph, direct_source_view_ids) = if refresh_mode == ViewRefreshMode::Async {
-            self.inline_async_view_scans(graph)?
-        } else {
-            let mut direct_views = BTreeSet::new();
-            for nid in graph.topological_order()? {
-                if let RelNode::ViewScan { view_name, .. } = graph.node(nid) {
-                    let v = self.views.get_view(view_name).ok_or_else(|| {
-                        Error::SqlPlan(format!(
-                            "materialized view '{view_name}' is no longer available"
-                        ))
-                    })?;
-                    direct_views.insert(v.view_id());
-                }
+        for (&id, &version) in &plan.tables {
+            if self.table_schema_version(id)? != version {
+                return Err(Error::SqlPlan(
+                    "stale materialized view table schema".into(),
+                ));
             }
-            (graph, direct_views.into_iter().collect())
+        }
+        for (&id, &registration) in &plan.views {
+            if self
+                .views
+                .get_view_by_id(id)
+                .is_none_or(|v| v.registration_id() != registration)
+            {
+                return Err(Error::SqlPlan("stale upstream materialized view".into()));
+            }
+        }
+        let direct_source_view_ids = plan.views.into_keys().collect::<Vec<_>>();
+        let effective_graph = if refresh_mode == ViewRefreshMode::Async {
+            self.inline_async_view_scans(plan.graph)?
+        } else {
+            plan.graph
         };
-
         let meta = crate::sql::opt::stats::compute_meta(&effective_graph, self)?;
         validate_dbsp_plan(&effective_graph, &meta, self, refresh_mode)?;
 
@@ -1794,8 +1813,46 @@ impl Database {
             Some(Arc::clone(&self.spine_compactions)),
         )
         .with_target_batch_bytes(self.config.exec.target_batch_bytes);
-        let circuit =
+        let mut circuit =
             lower_plan_graph_to_circuit(&effective_graph, &meta, self, refresh_mode, factory)?;
+
+        circuit.retain_dependencies(plan.tables.into_keys());
+        let seed_ts = self.latest_commit_ts();
+        let mut upstream = HashMap::new();
+        if refresh_mode == ViewRefreshMode::Sync {
+            for id in circuit.source_view_ids() {
+                let v = self
+                    .views
+                    .get_view_by_id(*id)
+                    .ok_or_else(|| Error::SqlPlan("missing upstream materialized view".into()))?;
+                upstream.insert(*id, v.snapshot_output());
+            }
+        }
+        {
+            let snap = self.txn_mgr.snapshot_at(seed_ts);
+            circuit.bootstrap_from_snapshot(
+                |id, projection, emit| {
+                    let handle = self.get_table_handle(id)?;
+                    scan_arrow_batches_streaming_with_sweeper(
+                        &self.bp,
+                        &self.txn_mgr,
+                        &handle,
+                        RowId(0)..RowId(u64::MAX),
+                        Some(projection),
+                        false,
+                        &snap,
+                        None,
+                        self.config.exec.pax_scan_config(),
+                        None,
+                        |pax| {
+                            emit(pax.filter_visible()?)?;
+                            Ok(true)
+                        },
+                    )
+                },
+                &upstream,
+            )?;
+        }
 
         let view_id = {
             let mut cat = self.catalog.write().unwrap();
@@ -1818,53 +1875,6 @@ impl Database {
             self.config.exec.target_batch_size,
         ));
 
-        // Seed from consistent MVCC snapshot at `seed_ts` in bounded chunks.
-        let seed_ts = self.latest_commit_ts();
-        if seed_ts > 0 {
-            let snap = self.txn_mgr.snapshot_at(seed_ts);
-            let scan_cfg = self.config.exec.pax_scan_config();
-            for &table_id in view.source_table_ids() {
-                let handle = self.get_table_handle(table_id)?;
-                scan_arrow_batches_streaming_with_sweeper(
-                    &self.bp,
-                    &self.txn_mgr,
-                    &handle,
-                    RowId(0)..RowId(u64::MAX),
-                    None,
-                    false,
-                    &snap,
-                    None,
-                    scan_cfg,
-                    None,
-                    |pax_batch| {
-                        let visible = pax_batch.filter_visible()?;
-                        if visible.num_rows() == 0 {
-                            return Ok(true);
-                        }
-                        let eb = with_uniform_weight(visible, 1)?;
-                        let mut td = HashMap::with_capacity(1);
-                        td.insert(table_id, eb);
-                        view.seed_batch(&td, &HashMap::new())?;
-                        Ok(true)
-                    },
-                )?;
-            }
-        }
-        // Seed direct upstream `Sync` views (for cascading `Sync -> Sync`), unconditionally
-        // because an upstream view can already hold rows at `seed_ts == 0` (e.g. `VALUES` or
-        // ungrouped `COUNT(*)` over an empty table).
-        if refresh_mode == ViewRefreshMode::Sync {
-            for &up_vid in view.source_view_ids() {
-                if let Some(up_view) = self.views.get_view_by_id(up_vid) {
-                    let up_snap = up_view.snapshot_output();
-                    if !up_snap.is_physically_empty() {
-                        let mut vd = HashMap::with_capacity(1);
-                        vd.insert(up_vid, up_snap);
-                        view.seed_batch(&HashMap::new(), &vd)?;
-                    }
-                }
-            }
-        }
         view.finish_seeding(seed_ts);
         if let Some(st) = stats {
             st.add_spine_compactions(view.spine_stats().compactions);
@@ -2569,14 +2579,11 @@ impl CircuitCatalog for Database {
     }
 }
 
-/// Replace `target_nid` (a `RelNode::ViewScan`) in `dst` with a freshly remapped copy of
-/// `up_graph` bridged via a `RelNode::Project` onto `vs_cols`.
+/// Return the remapped upstream root and the columns for reference-specific projections.
 fn inline_single_view_scan(
     dst: &mut PlanGraph,
-    target_nid: NodeId,
-    vs_cols: &[(usize, ColId)],
     up_graph: &PlanGraph,
-) -> Result<()> {
+) -> Result<(NodeId, Vec<ColId>)> {
     let mut col_map: BTreeMap<ColId, ColId> = BTreeMap::new();
     for (idx, ci) in up_graph.cols.iter().enumerate() {
         let mapped = dst.mint_col(ci.name.clone(), ci.data_type, ci.nullable);
@@ -2772,21 +2779,10 @@ fn inline_single_view_scan(
         node_map.insert(up_nid, new_nid);
     }
 
-    let inlined_root = node_map[&up_graph.root];
-    let mut exprs = Vec::with_capacity(vs_cols.len());
-    for &(out_pos, target_col) in vs_cols {
-        let up_col = *up_graph.output_cols.get(out_pos).ok_or_else(|| {
-            Error::SqlPlan(format!(
-                "view output column index {out_pos} out of bounds during async view inlining"
-            ))
-        })?;
-        exprs.push((target_col, MirExpr::Col(map_col(up_col))));
-    }
-    *dst.node_mut(target_nid) = RelNode::Project {
-        input: inlined_root,
-        exprs,
-    };
-    Ok(())
+    Ok((
+        node_map[&up_graph.root],
+        up_graph.output_cols.iter().copied().map(map_col).collect(),
+    ))
 }
 
 /// What the 3-stage commit pipeline reports once the WAL commit itself did not fail outright.
@@ -7709,6 +7705,16 @@ mod tests {
     /// reporting without advancing past the oversized commit.
     #[test]
     fn async_view_recovers_from_first_frame_lookahead_and_concat_pressure() {
+        // Worker publication wakes waiters just before the CDC pin is advanced.
+        // Observe both sides, allowing that short interval but never a skipped commit.
+        let check_progress = |db: &Database, v: &MaterializedView, ts: u64| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while db.cdc.test_view_watermark(v.view_id()) != Some(ts) && Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+            assert_eq!(db.cdc.test_view_watermark(v.view_id()), Some(ts));
+            assert_eq!(v.applied_commit_ts(), ts);
+        };
         // --- Case 1: Deny first-frame admission, verify enrollment is unblocked, release, send 3rd commit ---
         {
             let dir = stage3_test_dir("a11_async_first_frame");
@@ -7755,10 +7761,13 @@ mod tests {
             let mut blocker = db.memory_manager().reserve("olap_blocker", None);
             let fill = db.memory_manager().available_bytes().saturating_sub(2048);
             blocker.try_grow(fill).unwrap();
+            let pressure = view.observe_pressure();
             release_start_tx.send(()).unwrap();
 
-            // Give the worker time to attempt first-frame admission and park outside CoalesceGuard.
-            std::thread::sleep(Duration::from_millis(60));
+            let (phase, resume) = pressure.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert_eq!(phase, "first");
+            check_progress(&db, &view, seed_ts);
+            assert!(view.snapshot_output().is_physically_empty());
             assert_eq!(view.applied_commit_ts(), seed_ts);
             assert!(
                 view.last_error().is_none(),
@@ -7773,9 +7782,13 @@ mod tests {
             blocker.shrink(sub_headroom);
             let mut sub = db.open_view_cdc_reader("v").unwrap();
             assert_eq!(sub.position(), seed_ts);
+            view.set_cdc_buffer_limits(1, 64 * 1024 * 1024);
+            let mut slow = db.open_view_cdc_reader("v").unwrap();
+            check_progress(&db, &view, seed_ts);
 
-            // Release competing pressure and send a 3rd commit.
+            // Release between the capacity and owner checks.
             drop(blocker);
+            resume.send(()).unwrap();
             let mut tx3 = db.begin_txn();
             tx3.insert(t, vec![Value::Int64(3), Value::VarChar(big.clone())])
                 .unwrap();
@@ -7806,6 +7819,12 @@ mod tests {
                 seen_ts.push(ev.commit_ts);
             }
             assert_eq!(seen_ts, vec![ts1, ts2, ts3]);
+            check_progress(&db, &view, ts3);
+            assert!(matches!(
+                slow.next_batch(),
+                Err(Error::CdcSlotExpired { .. })
+            ));
+            drop(slow);
 
             let mut rows = view.materialize_rows().unwrap();
             rows.sort_by_key(|r| match r[0] {
@@ -7916,12 +7935,22 @@ mod tests {
                 db.wait_for_view_commit_ts("v", ts1, Some(Duration::from_secs(10)))
                     .unwrap()
             );
+            check_progress(&db, &view, ts1);
+            // Change the schema while frame 2 is still unadmitted. Replay
+            // must project both widths onto the original view schema.
+            db.alter_table_add_column(t, ColumnDef::new("extra", crate::DataType::Int64, true))
+                .unwrap();
+            check_progress(&db, &view, ts1);
             // Release blocker, send commit 3, and verify all 3 commits apply in order.
             drop(blocker);
             let mut tx3 = db.begin_txn();
             tx3.insert(
                 t,
-                vec![Value::Int64(30), Value::VarChar("m".repeat(4 * 1024))],
+                vec![
+                    Value::Int64(30),
+                    Value::VarChar("m".repeat(4 * 1024)),
+                    Value::Int64(99),
+                ],
             )
             .unwrap();
             let ts3 = tx3.commit().unwrap();
@@ -7949,6 +7978,7 @@ mod tests {
                 .collect();
             ids.sort_unstable();
             assert_eq!(ids, vec![10, 20, 30]);
+            check_progress(&db, &view, ts3);
             drop((view, db));
             std::fs::remove_dir_all(dir).unwrap();
         }
@@ -8016,11 +8046,14 @@ mod tests {
             let mut blocker = db.memory_manager().reserve("concat_blocker", None);
             let steal = db.memory_manager().available_bytes().saturating_sub(1024);
             blocker.try_grow(steal).unwrap();
+            let pressure = view.observe_pressure();
+            let seed = view.applied_commit_ts();
             resume_concat_tx.send(()).unwrap();
 
-            // Give worker a moment to reject concat, drop+rewind commit 2, and keep waiting/running
-            // without recording any terminal error.
-            std::thread::sleep(Duration::from_millis(60));
+            let (phase, resume) = pressure.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert_eq!(phase, "concat");
+            check_progress(&db, &view, seed);
+            resume.send(()).unwrap();
             assert!(
                 view.last_error().is_none(),
                 "F-001: concat refusal must never terminate async refresh: {:?}",
@@ -8061,6 +8094,7 @@ mod tests {
                 .collect();
             ids.sort_unstable();
             assert_eq!(ids, vec![1, 2, 3]);
+            check_progress(&db, &view, ts3);
             assert_eq!(db.memory_manager().view_cdc_used_bytes(), 0);
             drop((view, db));
             std::fs::remove_dir_all(dir).unwrap();
@@ -8100,8 +8134,11 @@ mod tests {
                 vec![Value::Int64(1), Value::VarChar("z".repeat(8 * 1024))],
             )
             .unwrap();
+            let pressure = view_cancel.observe_pressure();
             let _ts1 = tx1.commit().unwrap();
-            std::thread::sleep(Duration::from_millis(40));
+            let (phase, resume) = pressure.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert_eq!(phase, "first");
+            resume.send(()).unwrap();
             let t0 = Instant::now();
             assert!(db.drop_view("v_cancel").unwrap());
             assert!(
@@ -8135,6 +8172,7 @@ mod tests {
                     panic!("expected typed MemoryLimitExceeded for oversized frame, got {other:?}")
                 }
             }
+            check_progress(&db, &view_over, seed_ts);
             assert_eq!(
                 view_over.applied_commit_ts(),
                 seed_ts,

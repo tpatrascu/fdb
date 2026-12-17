@@ -119,7 +119,7 @@ impl SpineTopKOp {
         delta: &SpineSnapshot,
         factory: &SpineFactory,
     ) -> Result<PreparedTopKStep> {
-        if delta.is_physically_empty() {
+        if self.limit == 0 || delta.is_physically_empty() {
             return Ok(PreparedTopKStep {
                 spine_update: self
                     .spine
@@ -136,13 +136,6 @@ impl SpineTopKOp {
             .spine
             .prepare_from_staged_runs_inner(staged_runs, true)?;
         let new_snap = spine_update.snapshot();
-
-        if self.limit == 0 {
-            return Ok(PreparedTopKStep {
-                spine_update,
-                out_delta: factory.empty_snapshot(Arc::clone(&self.schema)),
-            });
-        }
 
         let cancelled = AtomicBool::new(false);
         let mut consolidator = factory.create_temp_consolidator(Arc::clone(&self.schema));

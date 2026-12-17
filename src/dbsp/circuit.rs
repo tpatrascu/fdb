@@ -18,7 +18,6 @@ use crate::dbsp::ops::agg::{PreparedGroupByStep, SpineGroupByOp};
 use crate::dbsp::ops::distinct::{PreparedDistinctStep, SpineDistinctOp};
 use crate::dbsp::ops::join::{
     JoinKeySpec, PreparedJoinStep, SpineBilinearJoinOp, SpineOuterJoinOp, SpineSemiJoinOp,
-    resolve_join_key_pair,
 };
 use crate::dbsp::ops::topk::{PreparedTopKStep, SpineTopKOp};
 use crate::dbsp::ops::window::{PreparedWindowStep, SpineWindowOp};
@@ -28,6 +27,7 @@ use crate::exec::batch::{
     BatchRowSizer, ExecBatch, compact_owned_byte_view_record_batch, rows_to_record_batch,
     value_to_array, zero_col_record_batch,
 };
+use crate::exec::join_core::{Comparison, conjuncts, resolve_join_key_pair};
 use crate::exec::pipeline::agg::VecAggSpec;
 use crate::exec::pipeline::sort::SortKeySpec;
 use crate::exec::pipeline::window::VecWindowFunc;
@@ -37,7 +37,6 @@ use crate::exec::spill::{
     ColumnarSpine, MemoryManager, OpContext, PreparedSpineUpdate, ReservationKind,
     RetiredSpineResources, SpillManager, SpineKeySpec, SpineSnapshot, SpineStats,
     exec_batch_memory_bytes, logical_exec_batch_bytes, logical_record_batch_bytes,
-    record_batch_memory_bytes,
 };
 use crate::exec::vec_expr::VecExpr;
 use crate::page::meta::ViewRefreshMode;
@@ -244,9 +243,6 @@ pub fn validate_dbsp_plan<C: CircuitCatalog + ?Sized>(
                 for k in eq_keys {
                     mir_expr_reject_params(&k.left)?;
                     mir_expr_reject_params(&k.right)?;
-                    let lt = k.left.inferred_type(&graph.cols);
-                    let rt = k.right.inferred_type(&graph.cols);
-                    let _ = resolve_join_key_pair(lt, rt)?;
                 }
                 for r in residual {
                     mir_expr_reject_params(r)?;
@@ -947,48 +943,70 @@ fn push_scan_batch_chunked(
     })
 }
 
-/// Push an unweighted `RecordBatch` into `cons` with uniform weight `+1` in byte-bounded chunks.
-fn push_values_batch_chunked(
-    rb: RecordBatch,
+pub(crate) fn filter_into(
+    batch: &ExecBatch,
+    pred: &VecExpr,
+    ctx: &OpContext<'_>,
+    cons: &mut crate::dbsp::ops::DeltaConsolidator,
+) -> Result<()> {
+    for_each_bounded_slice(batch, ctx, |chunk| {
+        eval_stateless_batch(StatelessStep::Filter(pred, None), chunk, ctx, &mut |out| {
+            cons.push_batch(&out)
+        })
+    })
+}
+
+/// Evaluate VALUES only at the snapshot boundary. Admit row storage,
+/// Arrow conversion and the weight buffer together before staging a chunk.
+fn push_values_rows(
+    rows: &[Vec<crate::sql::expr::BoundExpr>],
+    schema: &SchemaRef,
     factory: &SpineFactory,
     cons: &mut crate::dbsp::ops::DeltaConsolidator,
 ) -> Result<()> {
     let _scope = admission_scope("dbsp_circuit", "values_weights");
-    let convert = |slice: RecordBatch, cons: &mut crate::dbsp::ops::DeltaConsolidator| {
-        let mut res = factory.memory.reserve_with_kind(
-            "dbsp_values_weights",
-            crate::exec::spill::ReservationKind::Spine,
-            None,
-        );
-        res.try_grow(slice.num_rows().saturating_mul(size_of::<i64>()))?;
-        let eb = with_uniform_weight(slice, 1)?;
-        cons.push_batch(&eb)
-    };
-    let n = rb.num_rows();
-    if n == 0 {
-        return Ok(());
-    }
-    let chunk_rows = factory.target_batch_size.max(1);
-    let chunk_byte_cap = (factory.memory.limit_bytes() / 8)
-        .clamp(32 * 1024, 512 * 1024)
-        .min((factory.memory.limit_bytes() / 4).max(1));
-    if n <= chunk_rows && record_batch_memory_bytes(&rb) <= chunk_byte_cap {
-        return convert(rb, cons);
-    }
-    let mut start = 0usize;
-    while start < n {
-        let mut len = 0usize;
-        let mut acc_bytes = 0usize;
-        while start + len < n && len < chunk_rows {
-            let row_bytes = spill_gather_row_bytes(&rb, start + len).max(8);
-            if len > 0 && acc_bytes.saturating_add(row_bytes) > chunk_byte_cap {
+    let byte_cap = factory
+        .target_batch_bytes
+        .min((factory.memory.limit_bytes() / 8).max(1));
+    let mut rows = rows.iter().peekable();
+    while rows.peek().is_some() {
+        let mut memory =
+            factory
+                .memory
+                .reserve_with_kind("dbsp_values_weights", ReservationKind::Spine, None);
+        let mut values = Vec::new();
+        let mut bytes = 0usize;
+        for row in rows.by_ref().take(factory.target_batch_size.max(1)) {
+            let fixed = size_of::<Vec<Value>>()
+                .saturating_add(size_of::<i64>())
+                .saturating_add(row.len().saturating_mul(size_of::<Value>() + 32));
+            memory.try_grow(fixed)?;
+            bytes = bytes.saturating_add(fixed);
+            let mut vals = Vec::with_capacity(row.len());
+            for (expr, field) in row.iter().zip(schema.fields()) {
+                let v = crate::sql::types::coerce_value(
+                    eval_expr(expr, &[], &[])?,
+                    crate::exec::batch::arrow_type_to_fdb(field.data_type())?,
+                )?;
+                let payload = match &v {
+                    Value::VarChar(s) => s.capacity(),
+                    Value::VarBytes(b) => b.capacity(),
+                    _ => 0,
+                }
+                .saturating_mul(2);
+                memory.try_grow(payload)?;
+                bytes = bytes.saturating_add(payload);
+                vals.push(v);
+            }
+            values.push(vals);
+            if bytes >= byte_cap {
                 break;
             }
-            acc_bytes = acc_bytes.saturating_add(row_bytes);
-            len += 1;
         }
-        convert(rb.slice(start, len), cons)?;
-        start += len;
+        let batch = with_uniform_weight(rows_to_record_batch(schema, &values)?, 1)?
+            .attach_reservation(memory);
+        drop(values);
+        cons.push_batch(&batch)?;
     }
     Ok(())
 }
@@ -1013,8 +1031,8 @@ enum CircuitOp {
         is_full_identity: bool,
     },
     Values {
-        init_batch: RecordBatch,
-        /// Constant row count kept for `EXPLAIN DBSP` after `init_batch` is consumed (`F-015`).
+        init_rows: Vec<Vec<crate::sql::expr::BoundExpr>>,
+        /// Constant row count kept for `EXPLAIN DBSP` after `init_rows` is consumed (`F-015`).
         init_row_count: usize,
         output_schema: SchemaRef,
     },
@@ -1172,6 +1190,7 @@ impl RetiredCircuitResources {
 
 /// Composable topological DBSP circuit maintaining a SQL materialized view incrementally.
 pub struct DbspCircuit {
+    bootstrapped: bool,
     ops: Vec<CircuitOp>,
     ref_counts: Vec<u32>,
     root: StreamId,
@@ -1197,6 +1216,12 @@ impl DbspCircuit {
     }
 
     #[inline]
+    pub(crate) fn retain_dependencies(&mut self, ids: impl Iterator<Item = TableId>) {
+        self.source_table_ids.extend(ids);
+        self.source_table_ids.sort_unstable();
+        self.source_table_ids.dedup();
+    }
+
     pub fn source_table_ids(&self) -> &[TableId] {
         &self.source_table_ids
     }
@@ -1262,6 +1287,21 @@ impl DbspCircuit {
         view_deltas: &HashMap<ViewId, SpineSnapshot>,
         cancelled: &AtomicBool,
     ) -> Result<PreparedCircuitStep> {
+        if !self.bootstrapped {
+            return Err(Error::InvalidSchema(
+                "DBSP circuit requires snapshot bootstrap before its first delta".into(),
+            ));
+        }
+        self.prepare_inputs(table_deltas, view_deltas, cancelled, None)
+    }
+
+    fn prepare_inputs(
+        &self,
+        table_deltas: &HashMap<TableId, ExecBatch>,
+        view_deltas: &HashMap<ViewId, SpineSnapshot>,
+        cancelled: &AtomicBool,
+        mut bootstrap: Option<HashMap<usize, SpineSnapshot>>,
+    ) -> Result<PreparedCircuitStep> {
         let mut remaining_refs = vec![0u32; self.ops.len()];
         for op in &self.ops {
             for_each_op_input_stream(op, |s| remaining_refs[s.0] += 1);
@@ -1275,6 +1315,9 @@ impl DbspCircuit {
             }
             let sid = StreamId(idx);
             let out_snap = match op {
+                CircuitOp::Scan { .. } if let Some(inputs) = bootstrap.as_mut() => {
+                    inputs.remove(&idx).expect("staged snapshot scan")
+                }
                 CircuitOp::Scan {
                     table_id,
                     cols,
@@ -1327,8 +1370,18 @@ impl DbspCircuit {
                     }
                     _ => self.factory.empty_snapshot(Arc::clone(output_schema)),
                 },
+                CircuitOp::Values {
+                    init_rows,
+                    output_schema,
+                    ..
+                } if bootstrap.is_some() => {
+                    let mut cons = self
+                        .factory
+                        .create_temp_consolidator(Arc::clone(output_schema));
+                    push_values_rows(init_rows, output_schema, &self.factory, &mut cons)?;
+                    cons.finish()?
+                }
                 CircuitOp::Values { output_schema, .. } | CircuitOp::Empty { output_schema } => {
-                    // Constant `Values` only emits once during `initialize_empty_state()`.
                     self.factory.empty_snapshot(Arc::clone(output_schema))
                 }
                 CircuitOp::Filter { .. }
@@ -1383,7 +1436,11 @@ impl DbspCircuit {
                     out
                 }
                 CircuitOp::GroupBy { input, op } => {
-                    let step = op.prepare_step(&stream_deltas[input.0], &self.factory)?;
+                    let step = op.prepare_group_step(
+                        &stream_deltas[input.0],
+                        &self.factory,
+                        bootstrap.is_some(),
+                    )?;
                     let out = step.out_delta().clone();
                     op_steps.push(PreparedOpStep::GroupBy(sid, step));
                     out
@@ -1498,155 +1555,99 @@ impl DbspCircuit {
         )
     }
 
-    /// Initialize constant `Values` and empty-table ungrouped `Aggregate` states into the circuit
-    /// and `output_spine` before seeding any base tables.
-    fn initialize_empty_state(&mut self) -> Result<()> {
-        let needs_init = self.ops.iter().any(|op| match op {
-            CircuitOp::Values { init_batch, .. } => init_batch.num_rows() > 0,
-            CircuitOp::GroupBy { op, .. } => op.is_ungrouped(),
-            _ => false,
-        });
-        if !needs_init {
-            return Ok(());
-        }
-
-        let mut remaining_refs = vec![0u32; self.ops.len()];
-        for op in &self.ops {
-            for_each_op_input_stream(op, |s| remaining_refs[s.0] += 1);
-        }
-        let mut stream_deltas: Vec<SpineSnapshot> = Vec::with_capacity(self.ops.len());
+    /// Scan each base table once. The sorted union of original slots defines the
+    /// PAX projection. Per-scan maps preserve order, repeated slots and empty
+    /// projections. CDC uses the original slots against full-width deltas.
+    /// Only spillable, consolidated inputs cross the snapshot boundary.
+    /// Call once after lowering, before submitting any live deltas. A failed
+    /// preparation leaves the uninitialized circuit available for retry.
+    pub fn bootstrap_from_snapshot(
+        &mut self,
+        mut scan: impl FnMut(TableId, &[usize], &mut dyn FnMut(RecordBatch) -> Result<()>) -> Result<()>,
+        views: &HashMap<ViewId, SpineSnapshot>,
+    ) -> Result<()> {
         let cancelled = AtomicBool::new(false);
-
-        for idx in 0..self.ops.len() {
-            let out_snap = match &mut self.ops[idx] {
-                CircuitOp::Scan { output_schema, .. }
-                | CircuitOp::ViewScan { output_schema, .. }
-                | CircuitOp::Empty { output_schema } => {
-                    self.factory.empty_snapshot(Arc::clone(output_schema))
-                }
-                CircuitOp::Values {
-                    init_batch,
-                    output_schema,
-                    ..
-                } => {
-                    // Consume the constant `Values` batch once so it does not stay pinned in RAM
-                    // for the lifetime of the view.
-                    let taken = std::mem::replace(
-                        init_batch,
-                        RecordBatch::new_empty(Arc::clone(output_schema)),
-                    );
-                    if taken.num_rows() == 0 {
-                        self.factory.empty_snapshot(Arc::clone(output_schema))
-                    } else {
-                        let mut cons = self
-                            .factory
-                            .create_temp_consolidator(Arc::clone(output_schema));
-                        push_values_batch_chunked(taken, &self.factory, &mut cons)?;
-                        cons.finish()?
-                    }
-                }
-                op @ (CircuitOp::Filter { .. }
-                | CircuitOp::Project { .. }
-                | CircuitOp::UnionAll { .. }
-                | CircuitOp::Negate { .. }) => {
-                    let (step, inputs, output_schema) =
-                        stateless_step(op).expect("stateless circuit operator");
-                    eval_stateless_op_snapshot(
-                        step,
-                        inputs,
-                        output_schema,
-                        &stream_deltas,
-                        &self.factory,
-                        &cancelled,
-                    )?
-                }
-                CircuitOp::Distinct { input, op } => {
-                    let step = op.prepare_step(&stream_deltas[input.0], &self.factory)?;
-                    let (out, _retired) = op.apply_prepared(step);
-                    out
-                }
-                CircuitOp::BilinearJoin { left, right, op } => {
-                    let step = op.prepare_step(
-                        &stream_deltas[left.0],
-                        &stream_deltas[right.0],
-                        &self.factory,
-                    )?;
-                    let (out, _retired) = op.apply_prepared(step);
-                    out
-                }
-                CircuitOp::OuterJoin { left, right, op } => {
-                    let step = op.prepare_step(
-                        &stream_deltas[left.0],
-                        &stream_deltas[right.0],
-                        &self.factory,
-                    )?;
-                    let (out, _retired) = op.apply_prepared(step);
-                    out
-                }
-                CircuitOp::SemiJoin { left, right, op } => {
-                    let step = op.prepare_step(
-                        &stream_deltas[left.0],
-                        &stream_deltas[right.0],
-                        &self.factory,
-                    )?;
-                    let (out, _retired) = op.apply_prepared(step);
-                    out
-                }
-                CircuitOp::GroupBy { input, op } => {
-                    let inp = &stream_deltas[input.0];
-                    if op.is_ungrouped() {
-                        let empty_row_snap = op.initial_empty_output(&self.factory)?.unwrap();
-                        if inp.is_physically_empty() {
-                            empty_row_snap
-                        } else {
-                            // Combine initial empty row (+1) with the delta from `Values` (-1 empty + +1 actual).
-                            let step = op.prepare_step(inp, &self.factory)?;
-                            let (step_delta, _retired) = op.apply_prepared(step);
-                            let schema = Arc::clone(empty_row_snap.schema());
-                            let mut cons = self.factory.create_temp_consolidator(schema);
-                            for snap in [&empty_row_snap, &step_delta] {
-                                let mut iter = snap.scan_all(&cancelled)?;
-                                while let Some(eb) = iter.next_payload_batch()? {
-                                    cons.push_batch(&eb)?;
-                                }
-                            }
-                            cons.finish()?
-                        }
-                    } else {
-                        let step = op.prepare_step(inp, &self.factory)?;
-                        let (out, _retired) = op.apply_prepared(step);
-                        out
-                    }
-                }
-                CircuitOp::Window { input, op } => {
-                    let step = op.prepare_step(&stream_deltas[input.0], &self.factory)?;
-                    let (out, _retired) = op.apply_prepared(step);
-                    out
-                }
-                CircuitOp::TopK { input, op } => {
-                    let step = op.prepare_step(&stream_deltas[input.0], &self.factory)?;
-                    let (out, _retired) = op.apply_prepared(step);
-                    out
-                }
-            };
-            stream_deltas.push(out_snap);
-            for_each_op_input_stream(&self.ops[idx], |c_sid| {
-                if c_sid != self.root && remaining_refs[c_sid.0] > 0 {
-                    remaining_refs[c_sid.0] -= 1;
-                    if remaining_refs[c_sid.0] == 0 {
-                        let empty = self
-                            .factory
-                            .empty_snapshot(Arc::clone(stream_deltas[c_sid.0].schema()));
-                        stream_deltas[c_sid.0] = empty;
-                    }
-                }
-            });
+        if self.bootstrapped {
+            return Err(Error::InvalidSchema(
+                "DBSP circuit already bootstrapped".into(),
+            ));
         }
-
-        let root_init = &stream_deltas[self.root.0];
-        if !root_init.is_physically_empty() {
-            let upd = self.output_spine.prepare_delta_snapshot(root_init, true)?;
-            let _retired = self.output_spine.apply_prepared(upd);
+        let mut inputs = HashMap::new();
+        for &id in &self.source_table_ids {
+            let mut projection = BTreeSet::new();
+            let mut consumers = Vec::new();
+            for (idx, op) in self.ops.iter().enumerate() {
+                if let CircuitOp::Scan {
+                    table_id,
+                    cols,
+                    output_schema,
+                    pushed_filter,
+                    ..
+                } = op
+                    && *table_id == id
+                {
+                    for col in cols {
+                        if let ScanColSource::User { col_idx, .. } = col {
+                            projection.insert(*col_idx);
+                        }
+                    }
+                    consumers.push((
+                        idx,
+                        cols.clone(),
+                        output_schema,
+                        pushed_filter.as_ref(),
+                        self.factory
+                            .create_temp_consolidator(Arc::clone(output_schema)),
+                    ));
+                }
+            }
+            if consumers.is_empty() {
+                continue;
+            }
+            let projection: Vec<_> = projection.into_iter().collect();
+            for (_, cols, ..) in &mut consumers {
+                for col in cols {
+                    if let ScanColSource::User { col_idx, .. } = col {
+                        *col_idx = projection
+                            .binary_search(col_idx)
+                            .expect("slot in projection union");
+                    }
+                }
+            }
+            scan(id, &projection, &mut |batch| {
+                if batch.num_rows() == 0 {
+                    return Ok(());
+                }
+                let mut weights = self.factory.memory.reserve_with_kind(
+                    "bootstrap_weights",
+                    ReservationKind::Spine,
+                    None,
+                );
+                weights.try_grow(batch.num_rows().saturating_mul(size_of::<i64>()))?;
+                let input = with_uniform_weight(batch, 1)?.attach_reservation(weights);
+                for (_, cols, schema, filter, cons) in &mut consumers {
+                    push_scan_batch_chunked(
+                        &input,
+                        cols,
+                        schema,
+                        *filter,
+                        &self.factory.op_context(&cancelled),
+                        cons,
+                    )?;
+                }
+                Ok(())
+            })?;
+            for (idx, _, _, _, cons) in consumers {
+                inputs.insert(idx, cons.finish()?);
+            }
+        }
+        let step = self.prepare_inputs(&HashMap::new(), views, &cancelled, Some(inputs))?;
+        self.apply_prepared(step);
+        self.bootstrapped = true;
+        for op in &mut self.ops {
+            if let CircuitOp::Values { init_rows, .. } = op {
+                *init_rows = Vec::new();
+            }
         }
         Ok(())
     }
@@ -1877,7 +1878,9 @@ fn types_for_cols(graph: &PlanGraph, cols: &[ColId]) -> Vec<DataType> {
         .collect()
 }
 
-/// Lower a validated [`PlanGraph`] into an executable [`DbspCircuit`].
+/// Lower a validated [`PlanGraph`] structurally. Inspect it immediately with
+/// [`DbspCircuit::explain_dbsp`] or call [`DbspCircuit::bootstrap_from_snapshot`]
+/// once to activate it for incremental updates.
 pub fn lower_plan_graph_to_circuit<C: CircuitCatalog + ?Sized>(
     graph: &PlanGraph,
     meta: &PlanMeta,
@@ -1994,33 +1997,20 @@ pub fn lower_plan_graph_to_circuit<C: CircuitCatalog + ?Sized>(
             RelNode::Values { cols, rows } => {
                 let output_schema = schema_for_cols(graph, cols);
                 let empty_slots = BTreeMap::new();
-                let mut eval_rows = Vec::with_capacity(rows.len());
-                for r in rows {
-                    let mut vals = Vec::with_capacity(r.len());
-                    for (col_idx, e) in r.iter().enumerate() {
-                        let bound = e.to_bound_expr(&empty_slots, &graph.cols)?;
-                        let v = eval_expr(&bound, &[], &[])?;
-                        let dt = graph.col_info(cols[col_idx]).data_type;
-                        let coerced = if matches!(v, Value::Null) {
-                            Value::Null
-                        } else {
-                            crate::sql::types::coerce_value(v, dt)?
-                        };
-                        vals.push(coerced);
-                    }
-                    eval_rows.push(vals);
-                }
-                let init_batch = if eval_rows.is_empty() {
-                    RecordBatch::new_empty(Arc::clone(&output_schema))
-                } else {
-                    rows_to_record_batch(&output_schema, &eval_rows)?
-                };
+                let init_rows = rows
+                    .iter()
+                    .map(|r| {
+                        r.iter()
+                            .map(|e| e.to_bound_expr(&empty_slots, &graph.cols))
+                            .collect::<Result<Vec<_>>>()
+                    })
+                    .collect::<Result<Vec<_>>>()?;
                 if is_pure_linear {
                     linear_ops.push(LinearOpSpec::Values);
                 }
                 ops.push(CircuitOp::Values {
-                    init_row_count: init_batch.num_rows(),
-                    init_batch,
+                    init_row_count: init_rows.len(),
+                    init_rows,
                     output_schema,
                 });
                 stream_cols.push(cols.clone());
@@ -2155,41 +2145,94 @@ pub fn lower_plan_graph_to_circuit<C: CircuitCatalog + ?Sized>(
                 let mut null_safe = Vec::with_capacity(eq_keys.len());
                 let mut bloom_types = Vec::with_capacity(eq_keys.len());
                 let mut all_typed = true;
-                let mut left_cast_to_ts = Vec::with_capacity(eq_keys.len());
-                let mut right_cast_to_ts = Vec::with_capacity(eq_keys.len());
-
-                for k in eq_keys {
-                    let lt = k.left.inferred_type(&graph.cols);
-                    let rt = k.right.inferred_type(&graph.cols);
-                    let (bt, l_ts, r_ts) = resolve_join_key_pair(lt, rt)?;
-                    match bt {
-                        Some(dt) => bloom_types.push(dt),
-                        None => all_typed = false,
+                let keys = eq_keys
+                    .iter()
+                    .map(|k| {
+                        let left = VecExpr::from_mir(&k.left, &l_slots, &graph.cols)?;
+                        let right = VecExpr::from_mir(&k.right, &r_slots, &graph.cols)?;
+                        let mode = resolve_join_key_pair(left.runtime_type(), right.runtime_type());
+                        Ok((left, right, mode))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                // Truly mixed families may require parsing or a comparison
+                // error even when their bytes differ. Pure numeric dynamic
+                // keys can still use exact tagged lookup.
+                let deferred = keys.iter().any(|(l, r, mode)| {
+                    *mode == Comparison::Deferred
+                        || (*mode == Comparison::Tagged
+                            && [l, r].iter().any(|e| {
+                                matches!(
+                                    e.sort_key_type(&[]),
+                                    crate::exec::vec_expr::SortKeyType::Unknown
+                                )
+                            }))
+                });
+                let mut preds = Vec::new();
+                for (k, (left, right, mode)) in eq_keys.iter().zip(keys) {
+                    if mode == Comparison::Tagged {
+                        all_typed = false;
                     }
-                    left_cast_to_ts.push(l_ts);
-                    right_cast_to_ts.push(r_ts);
-                    left_exprs.push(VecExpr::from_mir(&k.left, &l_slots, &graph.cols)?);
-                    right_exprs.push(VecExpr::from_mir(&k.right, &r_slots, &graph.cols)?);
+                    if deferred {
+                        // Only the NULL gate is safe to index. Preserve the order of
+                        // comparisons, including a preceding mismatching component.
+                        let gate = |e: VecExpr| {
+                            if k.null_safe {
+                                VecExpr::Literal(Value::Bool(true))
+                            } else {
+                                VecExpr::Case {
+                                    operand: None,
+                                    when_then: vec![(
+                                        VecExpr::IsNotNull(Box::new(e)),
+                                        VecExpr::Literal(Value::Bool(true)),
+                                    )],
+                                    else_expr: None,
+                                }
+                                .compile()
+                            }
+                        };
+                        left_exprs.push(gate(left));
+                        right_exprs.push(gate(right));
+                        bloom_types.push(DataType::Bool);
+                        use crate::sql::expr::BinaryOp;
+                        preds.push(
+                            VecExpr::Binary {
+                                left: Box::new(VecExpr::from_mir(
+                                    &k.left,
+                                    &joined_slots,
+                                    &graph.cols,
+                                )?),
+                                op: if k.null_safe {
+                                    BinaryOp::IsNotDistinctFrom
+                                } else {
+                                    BinaryOp::Eq
+                                },
+                                right: Box::new(VecExpr::from_mir(
+                                    &k.right,
+                                    &joined_slots,
+                                    &graph.cols,
+                                )?),
+                            }
+                            .compile(),
+                        );
+                    } else {
+                        if let Comparison::Fixed(t) = mode {
+                            bloom_types.push(t);
+                        }
+                        left_exprs.push(left);
+                        right_exprs.push(right);
+                    }
                     null_safe.push(k.null_safe);
                 }
-
                 let key_spec = JoinKeySpec {
                     left_exprs,
                     right_exprs,
                     null_safe,
-                    bloom_types: if all_typed && !eq_keys.is_empty() {
-                        Some(bloom_types)
-                    } else {
-                        None
-                    },
-                    left_cast_to_ts,
-                    right_cast_to_ts,
+                    bloom_types: (all_typed && !eq_keys.is_empty()).then_some(bloom_types),
                 };
-                let vec_residual = residual
-                    .iter()
-                    .map(|r| VecExpr::from_mir(r, &joined_slots, &graph.cols))
-                    .collect::<Result<Vec<_>>>()?;
-
+                for r in residual {
+                    preds.push(VecExpr::from_mir(r, &joined_slots, &graph.cols)?);
+                }
+                let vec_residual = conjuncts(preds).into_iter().collect();
                 match kind {
                     JoinKind::Inner | JoinKind::Cross => {
                         let op = SpineBilinearJoinOp::new(
@@ -2284,7 +2327,7 @@ pub fn lower_plan_graph_to_circuit<C: CircuitCatalog + ?Sized>(
                     group_types,
                     vec_aggs,
                     &spine_factory,
-                );
+                )?;
                 ops.push(CircuitOp::GroupBy { input: inp_sid, op });
                 stream_cols.push(out_cids);
             }
@@ -2452,7 +2495,8 @@ pub fn lower_plan_graph_to_circuit<C: CircuitCatalog + ?Sized>(
         (CircuitCommitMode::ExactFallback, None)
     };
 
-    let mut circuit = DbspCircuit {
+    let circuit = DbspCircuit {
+        bootstrapped: false,
         ops,
         ref_counts,
         root: root_sid,
@@ -2465,7 +2509,7 @@ pub fn lower_plan_graph_to_circuit<C: CircuitCatalog + ?Sized>(
         factory: spine_factory,
         output_spine,
     };
-    circuit.initialize_empty_state()?;
+
     Ok(circuit)
 }
 
@@ -2545,6 +2589,86 @@ mod tests {
         let mut cons = factory.create_temp_consolidator(eb.schema());
         cons.push_batch(eb).unwrap();
         cons.finish().unwrap()
+    }
+
+    #[test]
+    fn a3_operator_inputs_and_zero_limit_respect_their_contracts() {
+        use crate::exec::spill::SortKeyDir;
+        let (_dir, factory) = make_factory(8 << 20, 1 << 20);
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "x",
+            ArrowDataType::Int64,
+            false,
+        )]));
+        let input = make_batch(
+            &schema,
+            &[(vec![Value::Int64(4)], 1), (vec![Value::Int64(9)], 1)],
+        );
+        let mut sorted = factory
+            .create_spine(
+                schema.clone(),
+                SpineKeySpec::SortPrefix {
+                    prefix_cols: vec![(
+                        0,
+                        SortKeyDir {
+                            asc: false,
+                            nulls_first: true,
+                        },
+                    )],
+                    prefix_types: vec![DataType::Int64],
+                    append_row_tiebreaker: true,
+                },
+            )
+            .unwrap();
+        sorted.insert_delta(&input).unwrap();
+        let delta = sorted.snapshot();
+        let mut distinct = SpineDistinctOp::new(schema.clone(), &factory);
+        for expected in [2, 0] {
+            let step = distinct.prepare_step(&delta, &factory).unwrap();
+            let (out, _) = distinct.apply_prepared(step);
+            assert_eq!(snap_to_multiset(&out).len(), expected);
+        }
+        let mut outer = SpineOuterJoinOp::new(
+            schema.clone(),
+            schema.clone(),
+            JoinKeySpec::empty(),
+            vec![],
+            &factory,
+        );
+        let empty = batch_to_snap(&factory, &ExecBatch::empty(schema.clone()));
+        let step = outer.prepare_step(&delta, &empty, &factory).unwrap();
+        let (out, _) = outer.apply_prepared(step);
+        assert!(out.schema().field(1).is_nullable());
+        assert_eq!(snap_to_multiset(&out).len(), 2);
+        assert!(matches!(
+            SpineGroupByOp::new(
+                schema.clone(),
+                schema.clone(),
+                vec![],
+                vec![DataType::Int64],
+                vec![],
+                &factory
+            ),
+            Err(Error::InvalidSchema(_))
+        ));
+        let expr = VecExpr::Binary {
+            left: Box::new(VecExpr::Literal(Value::Int64(1))),
+            op: BinaryOp::Div,
+            right: Box::new(VecExpr::Literal(Value::Int64(0))),
+        };
+        let mut top = SpineTopKOp::new(
+            schema,
+            vec![SortKeySpec {
+                expr,
+                asc: true,
+                nulls_first: false,
+            }],
+            0,
+            5,
+            &factory,
+        );
+        let step = top.prepare_step(&delta, &factory).unwrap();
+        assert!(top.apply_prepared(step).0.is_physically_empty());
     }
 
     #[test]
@@ -2637,8 +2761,6 @@ mod tests {
             }],
             null_safe: vec![false],
             bloom_types: Some(vec![DataType::Int64]),
-            left_cast_to_ts: vec![false],
-            right_cast_to_ts: vec![false],
         };
         // Residual: lv < rv (cols 1 and 3 in joined schema)
         let residual = vec![VecExpr::Binary {
@@ -2849,7 +2971,8 @@ mod tests {
                 },
             ],
             &factory,
-        );
+        )
+        .unwrap();
 
         // Insert 1e300, 1.0, NaN, and duplicate x=5 -> then retract 1e300 & NaN -> exact 1.0 recovered!
         let d1 = batch_to_snap(
@@ -2978,6 +3101,7 @@ mod tests {
                 }],
                 factory,
             )
+            .unwrap()
         };
         let wide = |fill: char| Value::VarChar(fill.to_string().repeat(64 * 1024));
         let seed = [(vec![Value::Int64(1), wide('a')], 1)];
@@ -3061,6 +3185,7 @@ mod tests {
                 ],
                 factory,
             )
+            .unwrap()
         };
         // Wide cached maxima make the persisted group states span several disk blocks.
         let value =
@@ -3311,6 +3436,7 @@ mod tests {
                 ],
                 factory,
             )
+            .unwrap()
         };
         let win_in = Arc::new(Schema::new(vec![
             Field::new("p", ArrowDataType::Int64, true),
@@ -3700,6 +3826,9 @@ mod tests {
             lower_plan_graph_to_circuit(&g, &meta, &catalog, ViewRefreshMode::Sync, factory)
                 .unwrap();
 
+        circuit
+            .bootstrap_from_snapshot(|_, _, _| Ok(()), &HashMap::new())
+            .unwrap();
         // Empty table initially has 1 row: (0, NULL)!
         assert_eq!(
             snap_to_multiset(&circuit.snapshot_output()),
@@ -4011,8 +4140,6 @@ mod tests {
             }],
             null_safe: vec![false],
             bloom_types: Some(vec![DataType::Int64]),
-            left_cast_to_ts: vec![false],
-            right_cast_to_ts: vec![false],
         };
         let mut op = SpineBilinearJoinOp::new(
             JoinKind::Inner,
@@ -4058,6 +4185,19 @@ mod tests {
                 &[(vec![Value::Int64(1), Value::Int64(10)], -w_right)],
             ),
         );
+        // A wide, non-cancelling candidate rejected by the predicate has
+        // no observable i64 weight and must not raise an overflow.
+        let filtered = SpineBilinearJoinOp::new(
+            JoinKind::Inner,
+            left_schema.clone(),
+            right_schema.clone(),
+            JoinKeySpec::empty(),
+            vec![VecExpr::Literal(Value::Bool(false))],
+            &factory,
+        )
+        .unwrap();
+        let step = filtered.prepare_step(&d_left, &seed_r, &factory).unwrap();
+        assert!(step.out_delta().is_physically_empty());
         factory.reset_consolidator_staged_rows();
         let s1 = op.prepare_step(&d_left, &d_right, &factory).unwrap();
         let staged_rows = factory.consolidator_staged_rows();
@@ -4152,7 +4292,8 @@ mod tests {
                     },
                 ],
                 &factory,
-            );
+            )
+            .unwrap();
 
             let pad = "P".repeat(120);
             let fmt_val = |i: usize| format!("k{i:06}_{pad}");
@@ -4259,8 +4400,6 @@ mod tests {
             }],
             null_safe: vec![false],
             bloom_types: Some(vec![DataType::Int64]),
-            left_cast_to_ts: vec![false],
-            right_cast_to_ts: vec![false],
         };
         let rpad = "R".repeat(128);
         let right_10k_rows: Vec<(Vec<Value>, i64)> = (0..10_000i64)

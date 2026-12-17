@@ -4,7 +4,6 @@
 //! - `NestedLoopJoinBuildSink` + `NestedLoopJoinProbeOp` (tiled vectorized non-equi / cross joins)
 //! - `IndexNestedLoopJoinOp` (streaming secondary-index probe fast path)
 
-use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
@@ -39,10 +38,9 @@ use crate::exec::spill::{
     record_batch_memory_bytes,
 };
 use crate::exec::vec_expr::{ColumnarValue, VecExpr};
-use crate::index::key::{encode_scan_bounds, encode_value};
+use crate::index::key::encode_scan_bounds;
 use crate::sql::binder::JoinKind;
-use crate::sql::expr::sql_compare;
-use crate::sql::types::{SqlNumber, value_data_type};
+
 use crate::types::{DataType, IndexId, RowId, TableId, Value};
 
 const EMPTY_SLOT: u32 = u32::MAX;
@@ -66,92 +64,11 @@ pub(crate) fn checked_row_count_u32(n: usize, ctx: &str) -> Result<u32> {
     })
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum KeyFamily {
-    Numeric,
-    Other(DataType),
+use crate::exec::join_core::{KeyFamily, encode_join_row_key, fallback_keys_equal};
+#[cfg(test)]
+fn encode_join_key_value(v: &Value, null_safe: bool, out: &mut Vec<u8>) -> bool {
+    crate::exec::join_core::encode_join_key_value(v, null_safe, out, false)
 }
-
-#[inline]
-fn key_family(value: &Value) -> Option<KeyFamily> {
-    match value {
-        Value::Null => None,
-        Value::Int32(_)
-        | Value::Int64(_)
-        | Value::UInt64(_)
-        | Value::Float32(_)
-        | Value::Float64(_) => Some(KeyFamily::Numeric),
-        other => value_data_type(other).map(KeyFamily::Other),
-    }
-}
-
-/// Encode a single canonical join-key component into `out`:
-/// - `NULL` -> returns `false` if `!null_safe`, else pushes `0x00` and returns `true`.
-/// - Any numeric (`Int32`, `Int64`, `UInt64`, `Float32`, `Float64`) -> normalized via
-///   `SqlNumber::canonical_value()` so cross-numeric keys hash identically while preserving
-///   exact `total_cmp` identity for `-0.0`, `+0.0`, `NaN`, and `u64::MAX`!
-/// - Non-numeric -> tag `0x20` + `encode_value`.
-#[inline]
-pub(crate) fn encode_join_key_value(val: &Value, null_safe: bool, out: &mut Vec<u8>) -> bool {
-    if matches!(val, Value::Null) {
-        if null_safe {
-            out.push(0x00);
-            return true;
-        }
-        return false;
-    }
-    if let Some(num) = SqlNumber::from_value(val) {
-        match num.canonical_value() {
-            Value::Int64(n) => {
-                out.push(0x10);
-                out.extend_from_slice(&n.to_be_bytes());
-            }
-            Value::UInt64(n) => {
-                out.push(0x11);
-                out.extend_from_slice(&n.to_be_bytes());
-            }
-            Value::Float64(f) => {
-                out.push(0x12);
-                out.extend_from_slice(&f.to_bits().to_be_bytes());
-            }
-            _ => unreachable!(),
-        }
-    } else {
-        out.push(0x20);
-        encode_value(val, out);
-    }
-    true
-}
-
-/// Encode row `row_idx` across evaluated `key_cols` into `buf`.
-/// Returns `Ok(false)` if any non-`null_safe` key is `NULL` (row cannot match via equi-key).
-fn encode_join_row_key(
-    key_cols: &[ColumnarValue],
-    null_safe: &[bool],
-    row_idx: usize,
-    buf: &mut Vec<u8>,
-    families_out: Option<&mut Vec<Option<KeyFamily>>>,
-) -> Result<bool> {
-    buf.clear();
-    let mut fam_out = families_out;
-    for (k, col) in key_cols.iter().enumerate() {
-        let v = col.value_at(row_idx)?;
-        let ns = null_safe.get(k).copied().unwrap_or(false);
-        if !encode_join_key_value(&v, ns, buf) {
-            return Ok(false);
-        }
-        if let Some(fams) = fam_out.as_deref_mut() {
-            fams.push(key_family(&v));
-        }
-    }
-    #[cfg(test)]
-    crate::exec::profile::observe(|p| {
-        p.encoded_rows += 1;
-        *p.bytes.entry("encoded").or_default() += buf.len();
-    });
-    Ok(true)
-}
-
 /// Concatenated build-side batch + flat-chain hash table (lock-free & `Sync` during probe).
 pub struct HashJoinTable {
     strategy: JoinKeys,
@@ -580,24 +497,6 @@ fn grow_join_key_buffer(
         memory.shrink(old_cap);
     }
     Ok(())
-}
-
-fn fallback_keys_equal(
-    probe: &[Value],
-    build: &[ColumnarValue],
-    row: usize,
-    null_safe: &[bool],
-) -> Result<bool> {
-    for (k, pv) in probe.iter().enumerate() {
-        let rv = build[k].value_at(row)?;
-        match (pv, &rv) {
-            (Value::Null, Value::Null) if null_safe[k] => {}
-            (Value::Null, _) | (_, Value::Null) => return Ok(false),
-            (l, r) if sql_compare(l, r)? != Some(Ordering::Equal) => return Ok(false),
-            _ => {}
-        }
-    }
-    Ok(true)
 }
 
 struct HashJoinMatchIter<'a> {
@@ -6272,6 +6171,8 @@ fn build_single_join_batch(
 
 #[cfg(test)]
 mod tests {
+    use crate::sql::expr::sql_compare;
+    use std::cmp::Ordering;
     #[test]
     fn typed_slot_checks_equality_when_hash_buckets_collide() {
         let hash = RandomState::new();
@@ -7891,7 +7792,7 @@ mod tests {
     }
 
     #[test]
-    fn grace_cross_family_join_orders_composite_comparison_and_probe_null_gate() {
+    fn grace_cross_family_join_gates_both_sides_before_composite_comparison() {
         let left_schema = arrow_schema_from_types(&[
             ("ts", DataType::Timestamp, false),
             ("left_id", DataType::Int64, true),
@@ -7914,8 +7815,8 @@ mod tests {
         let valid = Value::VarChar("1970-01-01 00:00:00".into());
         let invalid = Value::VarChar("not a timestamp".into());
 
-        // For an eligible probe, comparing the first key can fail before the
-        // second key's NULL rules out a build row.
+        // A later ordinary NULL excludes this build row even when the probe
+        // is eligible. An invalid timestamp on an eligible row still fails.
         let build: Vec<_> = [
             vec![invalid.clone(), Value::Null],
             vec![valid.clone(), Value::Int64(1)],
@@ -7926,9 +7827,9 @@ mod tests {
         let probe =
             rows_to_record_batch(&left_schema, &[vec![Value::Timestamp(0), Value::Int64(1)]])
                 .unwrap();
-        let run = |spill| {
+        let run = |build: &[RecordBatch], spill| {
             run_hash_join(
-                &build,
+                build,
                 &probe,
                 vec![grace_test_key(DataType::VarChar), id_key.clone()],
                 vec![grace_test_key(DataType::Timestamp), id_key.clone()],
@@ -7941,8 +7842,23 @@ mod tests {
                 1,
             )
         };
-        let ram_error = run(false).unwrap_err();
-        assert_eq!(run(true).unwrap_err().to_string(), ram_error.to_string());
+        let eligible =
+            [
+                rows_to_record_batch(&right_schema, &[vec![invalid.clone(), Value::Int64(1)]])
+                    .unwrap(),
+            ];
+        for spill in [false, true] {
+            assert_eq!(
+                run(&build, spill).unwrap(),
+                vec![vec![
+                    Value::Timestamp(0),
+                    Value::Int64(1),
+                    valid.clone(),
+                    Value::Int64(1)
+                ]]
+            );
+            assert!(run(&eligible, spill).is_err());
+        }
 
         // A probe that fails the NULL gate is excluded even when another
         // probe row in its batch needs the cross-family comparison.

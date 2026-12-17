@@ -1,0 +1,260 @@
+//! Replay for monotone frame endpoints outside the running and bounded ROWS paths.
+use super::*;
+
+/// A positional cursor over admitted spill blocks replaces an N-row delay
+/// queue. Only rows in an actual frame are evaluated, even for huge offsets.
+pub(super) struct ReplayFrame {
+    acc: StreamAggAcc,
+    cursor: usize,
+    initialized: bool,
+    extrema: Option<Box<SuffixExtrema>>,
+    memory: MemoryReservation,
+}
+
+impl ReplayFrame {
+    pub(super) fn new(acc: StreamAggAcc, ctx: &ExecContext<'_>) -> Self {
+        Self {
+            acc,
+            cursor: 0,
+            initialized: false,
+            extrema: None,
+            memory: ctx.reserve_memory("window_frame_state"),
+        }
+    }
+
+    fn reduce(
+        &mut self,
+        wf: &VecWindowFunc,
+        range: std::ops::Range<usize>,
+        sign: i64,
+        replay: &mut SpilledWindowRows<'_>,
+        ctx: &ExecContext<'_>,
+    ) -> Result<()> {
+        let mut start = range.start;
+        while start < range.end {
+            if ctx.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            let (batch, local) = replay.block_at(start, ctx)?;
+            let n = (range.end - start).min(batch.num_rows() - local);
+            let slice = batch.slice(local, n);
+            let cv = eval_window_aggregate_arg(wf, &slice, ctx.params)?;
+            let mut work = ctx.reserve_memory("window_replay_arg");
+            work.try_grow(super::super::sort::owned_column_bytes(&cv, &slice))?;
+            for i in 0..n {
+                self.acc.apply(cv.value_at(i)?, wf.output_type, sign)?;
+            }
+            self.memory.resize(self.acc.payload_bytes())?;
+            start += n;
+        }
+        Ok(())
+    }
+
+    fn value(
+        &mut self,
+        wf: &VecWindowFunc,
+        pos: usize,
+        replay: &mut SpilledWindowRows<'_>,
+        ctx: &ExecContext<'_>,
+    ) -> Result<Value> {
+        use WindowFrameBoundSpec::*;
+        use WindowFuncKind::*;
+        let Some((lo, hi)) = resolve_frame_bounds(
+            wf.frame,
+            pos,
+            replay.len,
+            replay.peer.start,
+            replay.peer.end.saturating_sub(1),
+        ) else {
+            return Ok(if matches!(wf.func, CountStar | Count) {
+                Value::Int64(0)
+            } else {
+                Value::Null
+            });
+        };
+        match wf.func {
+            CountStar => return Ok(Value::Int64((hi - lo + 1) as i64)),
+            FirstValue | LastValue => {
+                let target = if wf.func == FirstValue { lo } else { hi };
+                let (batch, row) = replay.block_at(target, ctx)?;
+                return eval_window_row(wf, batch, row, ctx.params);
+            }
+            Min | Max if wf.frame.end == UnboundedFollowing => {
+                if self.extrema.is_none() {
+                    self.memory.try_grow(size_of::<SuffixExtrema>())?;
+                    self.extrema = Some(Box::new(SuffixExtrema::build(wf, lo, replay, ctx)?));
+                }
+                return self.extrema.as_mut().unwrap().get(wf, lo, replay, ctx);
+            }
+            _ => {}
+        }
+        if wf.frame.end == UnboundedFollowing {
+            // The first nonempty frame contains the entire active suffix.
+            // Subtract each departing row exactly once, including NaN and infinity.
+            if !self.initialized {
+                self.reduce(wf, lo..hi + 1, 1, replay, ctx)?;
+            } else {
+                self.reduce(wf, self.cursor..lo, -1, replay, ctx)?;
+            }
+            self.cursor = lo;
+        } else if wf.frame.start == UnboundedPreceding {
+            self.reduce(wf, self.cursor..hi + 1, 1, replay, ctx)?;
+            self.cursor = hi + 1;
+        } else if !self.initialized || self.cursor != lo {
+            // RANGE CURRENT ROW .. CURRENT ROW, with peers spanning any
+            // number of blocks. Every row of the peer sees the same result.
+            self.acc = StreamAggAcc::new(wf.func, wf.output_type).unwrap();
+            self.reduce(wf, lo..hi + 1, 1, replay, ctx)?;
+            self.cursor = lo;
+        }
+        self.initialized = true;
+        self.acc.current_value()
+    }
+
+    pub(super) fn emit(
+        &mut self,
+        wf: &VecWindowFunc,
+        range: std::ops::Range<usize>,
+        replay: &mut SpilledWindowRows<'_>,
+        ctx: &ExecContext<'_>,
+        output: &mut MemoryReservation,
+    ) -> Result<ArrayRef> {
+        let mut work = ctx.reserve_memory("window_replay_values");
+        work.try_grow(range.len().saturating_mul(size_of::<Value>()))?;
+        let mut values = Vec::with_capacity(range.len());
+        for pos in range {
+            if ctx.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            let value = self.value(wf, pos, replay, ctx)?;
+            work.try_grow(value_payload_bytes(&value))?;
+            values.push(value);
+        }
+        window_values_to_array(&values, wf.output_type, output)
+    }
+}
+
+/// Reverse sweep stores only the *position* of the winning row beyond
+/// each block. Reconstruct the local suffix positions one block at a time.
+/// Repeated long strings never multiply with the number of frame endpoints.
+struct SuffixExtrema {
+    after: Vec<Option<usize>>,
+    block: Option<usize>,
+    winners: Vec<Option<usize>>,
+    memory: MemoryReservation,
+}
+
+impl SuffixExtrema {
+    fn build(
+        wf: &VecWindowFunc,
+        first: usize,
+        replay: &mut SpilledWindowRows<'_>,
+        ctx: &ExecContext<'_>,
+    ) -> Result<Self> {
+        let mut memory = ctx.reserve_memory("window_reverse_index");
+        let count = replay.blocks.len();
+        memory.try_grow(count.saturating_mul(size_of::<Option<usize>>()))?;
+        let mut after = vec![None; count];
+        let mut best = None;
+        let mut payload = ctx.reserve_memory("window_reverse_winner");
+        for block in (0..count).rev() {
+            let end = replay.blocks[block].end;
+            if end <= first {
+                break;
+            }
+            after[block] = best.as_ref().map(|(i, _)| *i);
+            let begin = if block == 0 {
+                0
+            } else {
+                replay.blocks[block - 1].end
+            };
+            Self::sweep(
+                wf,
+                begin.max(first)..end,
+                replay,
+                ctx,
+                &mut best,
+                &mut payload,
+                |_| {},
+            )?;
+        }
+        Ok(Self {
+            after,
+            block: None,
+            winners: Vec::new(),
+            memory,
+        })
+    }
+
+    fn sweep(
+        wf: &VecWindowFunc,
+        range: std::ops::Range<usize>,
+        replay: &mut SpilledWindowRows<'_>,
+        ctx: &ExecContext<'_>,
+        best: &mut Option<(usize, OrdValue)>,
+        payload: &mut MemoryReservation,
+        mut emit: impl FnMut(Option<usize>),
+    ) -> Result<()> {
+        if ctx.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let (batch, start) = replay.block_at(range.start, ctx)?;
+        let slice = batch.slice(start, range.len());
+        let args = eval_window_aggregate_arg(wf, &slice, ctx.params)?;
+        let mut work = ctx.reserve_memory("window_reverse_args");
+        work.try_grow(super::super::sort::owned_column_bytes(&args, &slice))?;
+        for (i, pos) in range.enumerate().rev() {
+            let v = OrdValue(args.value_at(i)?);
+            if !matches!(v.0, Value::Null)
+                && best.as_ref().is_none_or(|(_, old)| {
+                    if wf.func == WindowFuncKind::Min {
+                        v < *old
+                    } else {
+                        v > *old
+                    }
+                })
+            {
+                payload.resize(value_payload_bytes(&v.0))?;
+                *best = Some((pos, v));
+            }
+            emit(best.as_ref().map(|(pos, _)| *pos));
+        }
+        Ok(())
+    }
+
+    fn get(
+        &mut self,
+        wf: &VecWindowFunc,
+        lo: usize,
+        replay: &mut SpilledWindowRows<'_>,
+        ctx: &ExecContext<'_>,
+    ) -> Result<Value> {
+        let block = replay.blocks.partition_point(|entry| entry.end <= lo);
+        let end = replay.blocks[block].end;
+        if self.block != Some(block) {
+            self.winners = Vec::new();
+            self.memory
+                .resize((self.after.len() + end - lo).saturating_mul(size_of::<Option<usize>>()))?;
+            self.winners.reserve_exact(end - lo);
+            let mut payload = ctx.reserve_memory("window_reverse_winner");
+            let mut best = if let Some(pos) = self.after[block] {
+                let (batch, row) = replay.block_at(pos, ctx)?;
+                let v = eval_window_row(wf, batch, row, ctx.params)?;
+                payload.try_grow(value_payload_bytes(&v))?;
+                Some((pos, OrdValue(v)))
+            } else {
+                None
+            };
+            Self::sweep(wf, lo..end, replay, ctx, &mut best, &mut payload, |v| {
+                self.winners.push(v)
+            })?;
+            self.block = Some(block);
+        }
+        if let Some(target) = self.winners[end - lo - 1] {
+            let (batch, row) = replay.block_at(target, ctx)?;
+            eval_window_row(wf, batch, row, ctx.params)
+        } else {
+            Ok(Value::Null)
+        }
+    }
+}

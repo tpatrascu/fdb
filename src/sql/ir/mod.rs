@@ -11,7 +11,9 @@ use crate::sql::binder::{AggKind, JoinKind, WindowFrameSpec, WindowFuncKind};
 use crate::sql::expr::{
     BinaryOp, BoundExpr, ScalarFunc, UnaryOp, collect_bound_chain, fold_balanced_bound,
 };
-use crate::sql::types::{format_value, promote_numeric_type, value_data_type};
+use crate::sql::types::{
+    format_value, infer_binary_type, infer_unary_type, unify_branch_types, value_data_type,
+};
 use crate::types::{DataType, IndexId, TableId, Value};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -264,30 +266,10 @@ impl MirExpr {
             MirExpr::Col(c) => cols.get(c.0 as usize).map(|ci| ci.data_type),
             MirExpr::Param { .. } => None,
             MirExpr::Literal(v) => value_data_type(v),
-            MirExpr::Unary {
-                op: UnaryOp::Not, ..
-            } => Some(DataType::Bool),
-            MirExpr::Unary { expr, .. } => expr.inferred_type(cols),
-            MirExpr::Binary { op, left, right } => match op {
-                BinaryOp::Eq
-                | BinaryOp::Ne
-                | BinaryOp::Lt
-                | BinaryOp::Le
-                | BinaryOp::Gt
-                | BinaryOp::Ge
-                | BinaryOp::IsDistinctFrom
-                | BinaryOp::IsNotDistinctFrom
-                | BinaryOp::And
-                | BinaryOp::Or => Some(DataType::Bool),
-                BinaryOp::Concat => Some(DataType::VarChar),
-                BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
-                    match (left.inferred_type(cols), right.inferred_type(cols)) {
-                        (Some(a), Some(b)) => promote_numeric_type(a, b),
-                        (Some(t), None) | (None, Some(t)) => Some(t),
-                        (None, None) => None,
-                    }
-                }
-            },
+            MirExpr::Unary { op, expr } => infer_unary_type(*op, || expr.inferred_type(cols)),
+            MirExpr::Binary { op, left, right } => infer_binary_type(*op, || {
+                (left.inferred_type(cols), right.inferred_type(cols))
+            }),
             MirExpr::IsNull(_)
             | MirExpr::IsNotNull(_)
             | MirExpr::Between { .. }
@@ -297,27 +279,17 @@ impl MirExpr {
                 when_then,
                 else_expr,
                 ..
-            } => {
-                for (_, then_e) in when_then {
-                    if let Some(t) = then_e.inferred_type(cols) {
-                        return Some(t);
-                    }
-                }
-                else_expr.as_deref().and_then(|e| e.inferred_type(cols))
-            }
+            } => unify_branch_types(
+                when_then
+                    .iter()
+                    .map(|(_, e)| e)
+                    .chain(else_expr.as_deref())
+                    .map(|e| e.inferred_type(cols)),
+            ),
             MirExpr::Cast { target, .. } => Some(*target),
-            MirExpr::ScalarFunc { func, args } => match func {
-                ScalarFunc::Lower
-                | ScalarFunc::Upper
-                | ScalarFunc::Substring
-                | ScalarFunc::Trim
-                | ScalarFunc::Concat => Some(DataType::VarChar),
-                ScalarFunc::Length => Some(DataType::Int64),
-                ScalarFunc::Coalesce => args.iter().find_map(|a| a.inferred_type(cols)),
-                ScalarFunc::NullIf | ScalarFunc::Abs => {
-                    args.first().and_then(|a| a.inferred_type(cols))
-                }
-            },
+            MirExpr::ScalarFunc { func, args } => {
+                func.inferred_type(args.iter().map(|e| e.inferred_type(cols)))
+            }
         }
     }
 

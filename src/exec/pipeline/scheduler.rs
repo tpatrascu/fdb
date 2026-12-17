@@ -266,13 +266,41 @@ fn panic_payload_message(payload: &(dyn Any + Send)) -> &str {
     }
 }
 
+/// No worker may fill the query budget until every sink has funded its
+/// minimum drain workspace. Each planned worker owns one ticket. Dropping
+/// unstarted tickets also counts down on spawn failure, cancellation or panic.
+struct StartupTicket<'a>(&'a (std::sync::Mutex<usize>, std::sync::Condvar));
+
+impl StartupTicket<'_> {
+    fn ready(self) {
+        let (remaining, ready) = self.0;
+        drop(self);
+        drop(
+            ready
+                .wait_while(remaining.lock().unwrap(), |n| *n != 0)
+                .unwrap(),
+        );
+    }
+}
+
+impl Drop for StartupTicket<'_> {
+    fn drop(&mut self) {
+        let (remaining, ready) = self.0;
+        let mut count = remaining.lock().unwrap();
+        *count -= 1;
+        if *count == 0 {
+            ready.notify_all();
+        }
+    }
+}
+
 /// Run one worker's pull-push loop until source exhaustion, pipeline early-stop, or query cancel.
 /// Returns `Ok(None)` if the pipeline was already stopped or cancelled before local state init.
 fn run_worker(
     pipeline: &Pipeline,
     ctx: &ExecContext<'_>,
     pipeline_stop: &PipelineStop,
-    worker_index: Option<usize>,
+    startup: Option<(usize, StartupTicket<'_>)>,
 ) -> Result<Option<LocalStateBox>> {
     let shared_stop = Some(pipeline_stop);
     if stop_before(0, ctx, shared_stop).is_some() {
@@ -283,8 +311,13 @@ fn run_worker(
     for op in &pipeline.ops {
         op_locals.push(op.0.init_local_dyn(ctx)?);
     }
-    let worker = worker_index.map(|index| ctx.relief_registry().register(index));
+    let worker = startup
+        .as_ref()
+        .map(|(index, _)| ctx.relief_registry().register(*index));
     let sink_local = std::cell::RefCell::new(pipeline.sink.0.init_local_dyn(ctx)?);
+    if let Some((_, ticket)) = startup {
+        ticket.ready();
+    }
     let publish = |local: &LocalStateBox| {
         if let Some(worker) = &worker {
             worker.publish(pipeline.sink.0.relievable_bytes_dyn(local));
@@ -436,16 +469,22 @@ pub fn execute_pipeline(pipeline: &Pipeline, ctx: &ExecContext<'_>) -> Result<()
     // and execute worker 0 inline on the calling thread.
     type WorkerOutcome = Result<Option<LocalStateBox>>;
     type PanicPayload = Box<dyn Any + Send>;
+    let startup = (std::sync::Mutex::new(workers), std::sync::Condvar::new());
     let (results, panicked): (Vec<WorkerOutcome>, Option<PanicPayload>) =
         std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(workers - 1);
-            for idx in 1..workers {
+            let mut tickets = (0..workers)
+                .map(|idx| (idx, StartupTicket(&startup)))
+                .collect::<Vec<_>>()
+                .into_iter();
+            let inline_ticket = tickets.next();
+            for (idx, ticket) in tickets {
                 let builder = std::thread::Builder::new().name(format!("fdb-pipe-{idx}"));
                 let pipeline_stop = &pipeline_stop;
                 match builder.spawn_scoped(scope, move || {
                     crate::exec::spill::workspace::set_trace_worker(idx as u32);
                     let mut guard = StopOnDrop::new(pipeline_stop);
-                    let res = run_worker(pipeline, ctx, pipeline_stop, Some(idx));
+                    let res = run_worker(pipeline, ctx, pipeline_stop, Some((idx, ticket)));
                     if res.is_ok() {
                         guard.disarm();
                     }
@@ -459,7 +498,7 @@ pub fn execute_pipeline(pipeline: &Pipeline, ctx: &ExecContext<'_>) -> Result<()
             let inline_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 crate::exec::spill::workspace::set_trace_worker(0);
                 let mut guard = StopOnDrop::new(&pipeline_stop);
-                let res = run_worker(pipeline, ctx, &pipeline_stop, Some(0));
+                let res = run_worker(pipeline, ctx, &pipeline_stop, inline_ticket);
                 if res.is_ok() {
                     guard.disarm();
                 }
@@ -2473,6 +2512,7 @@ mod tests {
         let coord_tid = std::thread::current().id();
 
         struct BarrierSource {
+            initialized: Arc<Mutex<HashSet<ThreadId>>>,
             barrier: Arc<Barrier>,
             batches: Vec<ExecBatch>,
             next_idx: AtomicUsize,
@@ -2488,8 +2528,12 @@ mod tests {
                 _ctx: &ExecContext<'_>,
             ) -> Result<Option<ExecBatch>> {
                 if !*waited {
+                    // Observe before the source barrier. Even the earliest pull must see
+                    // every sink's startup reservations already acquired.
+                    let initialized = self.initialized.lock().unwrap().len();
                     *waited = true;
                     self.barrier.wait();
+                    assert_eq!(initialized, 4);
                 }
                 let idx = self.next_idx.fetch_add(1, Ordering::Relaxed);
                 Ok(self.batches.get(idx).cloned())
@@ -2545,6 +2589,7 @@ mod tests {
         let p_bar = Pipeline::new(
             "barrier_4",
             BoxedSource::new(BarrierSource {
+                initialized: Arc::clone(&worker_threads_seen),
                 barrier,
                 batches: make_batches(&schema, 8, 2),
                 next_idx: AtomicUsize::new(0),

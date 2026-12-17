@@ -63,8 +63,8 @@ Every operator in [`operator.rs`](../src/dbsp/operator.rs) and live view wrapper
 | `Count` | `i128` | $O(1)$ (16 B) | $O(1)$ (`*c += w`) | `AggValue::Count(i64)` — checked `i64::try_from`, errors with `COUNT overflow` if out of `i64` range. |
 | `CountNonNull { col }` | `i128` | $O(1)$ (16 B) | $O(1)$ (skips `Value::Null`) | `AggValue::Count(i64)` — checked `i64::try_from`. |
 | `SumI64 { col }` | `arrow_buffer::i256` | $O(1)$ (32 B) | $O(1)$ (`Int32`/`Int64`: `*sum += v * w`) | `AggValue::SumI64(i64)` — exact `i256` intermediate, checked `i64` output (`SUM(INT64) overflow`). **Note:** does not track non-null count, so a live group whose rows all have `NULL` yields `0` rather than `NULL`. |
-| `SumF64 { col }` | `f64` | $O(1)$ (8 B) | $O(1)$ (`Float64`/`Float32`/`Int64`: `*sum += v * w`) | `AggValue::SumF64(OrdValue(Float64))` — yields `0.0` on all-`NULL` groups. **Retraction caveat:** floating-point addition/subtraction is non-associative, so adding and later retracting large values can leave IEEE-754 rounding drift, and adding/retracting `NaN` or `±Inf` produces `NaN`. |
-| `AvgF64 { col }` | `int_sum: i256`, `float_sum: f64`, `non_null_weight: i128` | $O(1)$ (56 B) | $O(1)$ (`Int32`/`Int64`/`UInt64` → `int_sum`; `Float32`/`Float64` → `float_sum`) | `AggValue::AvgF64(Option<OrdValue>)` — returns `None` (`NULL`) when `non_null_weight <= 0`, else `(int_sum + float_sum) / non_null_weight`. Integer columns are exact under retraction. |
+| `SumF64 { col }` | `RetractableFloatSum` | Fixed size | Add the weighted value exactly | Round at output. Retracting a NaN or infinity removes its contribution. |
+| `AvgF64 { col }` | `i256` integer sum, `RetractableFloatSum` and `i128` count | Fixed size | Track integer and floating inputs separately | Return NULL for nonpositive weight. Otherwise divide the combined sum by the count. |
 | `Min { col }` | `multiset: BTreeMap<OrdValue, i128>` | $O(\|U_g\|)$ | $O(\log \|U_g\|)$ (ignores `NULL`; removes entry at `0`) | `AggValue::Min(Option<OrdValue>)` — first entry with `weight > 0` ($O(1)$ amortized when all weights $> 0$, $O(\|U_g\|)$ worst case if negative weights exist); `None` (`NULL`) if none. |
 | `Max { col }` | `multiset: BTreeMap<OrdValue, i128>` | $O(\|U_g\|)$ | $O(\log \|U_g\|)$ (ignores `NULL`; removes entry at `0`) | `AggValue::Max(Option<OrdValue>)` — last entry with `weight > 0` (`iter().rev().find(...)`); `None` (`NULL`) if none. |
 
@@ -76,10 +76,14 @@ Live materialized views compile any incrementalizable optimizer `PlanGraph` into
 | --- | --- | --- |
 | `SpineDistinctOp` | `FullRow` | Tracks exact `i64` input multiplicities across L0..Lk runs and emits $\Delta \in \{-1, 0, +1\}$ on $0 \leftrightarrow >0$ transitions. |
 | `SpineBilinearJoinOp` / `SpineOuterJoinOp` / `SpineSemiJoinOp` | `JoinPrefix` (encoded join key + full-row tiebreaker, Bloom-indexed on key prefix) | Supports `Inner`, `Cross`, `Left`, `Semi`, and `Anti` joins with NULL sentinels, `IS NOT DISTINCT FROM`, residual predicates, simultaneous left+right mutations, and bounded block-pair tiling. |
-| `SpineGroupByOp` | `SortPrefix` on group key (+ `DISTINCT` / `MIN`/`MAX` secondary spines) | Supports all SQL aggregates (`COUNT(*)`, `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `DISTINCT`), checked `I256` integer overflow pre-WAL, retraction-exact `RetractableFloatSum` (exact cancellation + `NaN`/`±Inf` recovery), and empty-table ungrouped SQL semantics. |
-| `SpineWindowOp` | `PartitionOrder` (`VarBytes` partition prefix + order keys + full-row tiebreaker) | Re-evaluates only partitions touched by $\Delta$ using the shared `WindowPartition` / `WindowPartitionEvaluator` (with spilled partition replay under tight memory caps). |
+| `SpineGroupByOp` | `SortPrefix` on group key (+ `DISTINCT` / `MIN`/`MAX` secondary spines) | Supports all SQL aggregates (`COUNT(*)`, `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `DISTINCT`), checked `arrow_buffer::i256` integer overflow pre-WAL, retraction-exact `RetractableFloatSum` (exact cancellation + `NaN`/`±Inf` recovery), and empty-table ungrouped SQL semantics. |
+| `SpineWindowOp` | Self-delimiting partition prefix + order keys + full-row tiebreaker | Re-evaluates only partitions touched by $\Delta$ using the shared `WindowPartition` / `WindowPartitionEvaluator` (with spilled partition replay under tight memory caps). |
 | `SpineTopKOp` | `OrderKey` + full-row tiebreaker | Maintains the full sorted multiset spine and diffs `positive_range_iter(offset, limit)` across old and new snapshots. |
 | `MaterializedView` | Output `FullRow` `ColumnarSpine` + immutable `SpineSnapshot` | Lock-free `snapshot_output()` / `SpineScanSource` reads, Tier-1 lock-free optimistic group-commit path for non-cascading `OptimisticLinear` views, Tier-2 exact topological pre-WAL preparation (`ViewRegistry::commit_deltas_with_publish`) with retired file drops strictly outside `commit_publish_state`, `REFRESH ASYNC` background workers, and bounded `open_view_cdc_reader` fan-out (`ViewCdcHub`). |
+
+`EXPLAIN DBSP` inspects the lowered graph without evaluating it. View creation calls `bootstrap_from_snapshot` once. Each table supplies the union of required columns to all its scans. Each scan maps those slots to its own schema, including the zero-column case, and stages spillable input. Aggregates finalize only after the full snapshot has been staged. Live deltas and async CDC replay use the original table slots. Bound table versions and view registrations survive optimization, even if `LIMIT 0` removes the scan.
+
+Join keys use the [shared comparison rules](../src/exec/join_core.rs). Ordinary NULL components exclude candidates before timestamp parsing. The two bilinear terms consolidate simultaneous changes before a fallible residual runs. An empty TopK limit skips key evaluation and staging.
 
 ---
 
@@ -102,7 +106,7 @@ The diagram below traces a view from registration through commit-time maintenanc
 
 ```mermaid
 flowchart TB
-    CREATE["Create & Populate\nDatabase::create_materialized_view / CREATE MATERIALIZED VIEW\n1. Acquire checkpoint_gate.read() + commit_ddl_gate.write()\n2. Optimize PlanGraph -> validate_dbsp_plan -> lower_plan_graph_to_circuit\n   (Async views over views inline upstream ViewScans to base tables)\n3. Seed from MVCC snapshot at seed_ts in bounded chunks\n4. Arm monotonic delta_recording_armed latch\n5. For Async: pin view_watermark and spawn background worker tailing CdcReader\n6. Register Arc<MaterializedView> in topological ViewRegistry"]
+    CREATE["Create & Populate\nDatabase::create_materialized_view / CREATE MATERIALIZED VIEW\n1. Acquire checkpoint_gate.read() + commit_ddl_gate.write()\n2. Optimize PlanGraph -> validate_dbsp_plan -> lower_plan_graph_to_circuit\n   (Async views over views inline upstream ViewScans to base tables)\n3. Stage projected MVCC inputs at seed_ts and bootstrap once\n4. Arm monotonic delta_recording_armed latch\n5. For Async: pin view_watermark and spawn background worker tailing CdcReader\n6. Register Arc<MaterializedView> in topological ViewRegistry"]
 
     LIVE["Live Spine-Backed State in ViewRegistry\nQueryable lock-free via SELECT ... FROM view_name (SpineScanSource)\nStreamable via open_view_cdc_reader[_with_snapshot]\nProtected from DROP TABLE and dependent DROP VIEW (Error::SqlExec);\nALTER TABLE ADD COLUMN allowed"]
 
@@ -193,7 +197,7 @@ Key `Database` methods ([`db.rs`](../src/db.rs)):
 
 ### Accepted and rejected SQL shapes ([`views.rs`](../src/sql/views.rs), [`circuit.rs`](../src/dbsp/circuit.rs))
 
-`CREATE MATERIALIZED VIEW [IF NOT EXISTS] <name> [REFRESH SYNC | ASYNC] AS <query>` must run outside an explicit `BEGIN` transaction block. Any query whose optimized `PlanGraph` contains no `DbspCompat::BatchOnly` nodes is accepted (including projections, filters, expressions, `DISTINCT`, multi-way `INNER`/`CROSS`/`LEFT`/`SEMI`/`ANTI` joins, `GROUP BY` + `HAVING` + all aggregates including `DISTINCT` and `SUM(UINT64)`, `WINDOW` functions, `ORDER BY ... LIMIT K [OFFSET M]`, `UNION`/`UNION ALL`/`INTERSECT`/`EXCEPT`, `WITH` CTEs, and views over views).
+`CREATE MATERIALIZED VIEW [IF NOT EXISTS] <name> [(column, ...)] [REFRESH SYNC | ASYNC] AS <query>` must run outside an explicit `BEGIN` transaction block. Any query whose optimized `PlanGraph` contains no `DbspCompat::BatchOnly` nodes is accepted (including projections, filters, expressions, `DISTINCT`, multi-way `INNER`/`CROSS`/`LEFT`/`SEMI`/`ANTI` joins, `GROUP BY` + `HAVING` + all aggregates including `DISTINCT` and `SUM(UINT64)`, `WINDOW` functions, `ORDER BY ... LIMIT K [OFFSET M]`, `UNION`/`UNION ALL`/`INTERSECT`/`EXCEPT`, `WITH` CTEs, and views over views).
 
 Non-incremental shapes are rejected with `Error::ViewNotIncremental`:
 - Unbounded `ORDER BY` without `LIMIT`, or `OFFSET` without `LIMIT`

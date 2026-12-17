@@ -12,6 +12,83 @@ use sqlparser::ast;
 use crate::error::{Error, Result};
 use crate::types::{DataType, Value};
 
+use super::expr::{BinaryOp, UnaryOp};
+
+pub(crate) fn infer_unary_type(
+    op: UnaryOp,
+    operand: impl FnOnce() -> Option<DataType>,
+) -> Option<DataType> {
+    match op {
+        UnaryOp::Not => Some(DataType::Bool),
+        UnaryOp::Pos => operand(),
+        UnaryOp::Neg => operand().map(|dt| {
+            if dt == DataType::UInt64 {
+                DataType::Int64
+            } else {
+                dt
+            }
+        }),
+    }
+}
+
+pub(crate) fn infer_binary_type(
+    op: BinaryOp,
+    operands: impl FnOnce() -> (Option<DataType>, Option<DataType>),
+) -> Option<DataType> {
+    match op {
+        BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
+            match operands() {
+                (Some(a), Some(b)) => promote_numeric_type(a, b),
+                (a, b) => a.or(b),
+            }
+        }
+        BinaryOp::Concat => Some(DataType::VarChar),
+        BinaryOp::Eq
+        | BinaryOp::Ne
+        | BinaryOp::Lt
+        | BinaryOp::Le
+        | BinaryOp::Gt
+        | BinaryOp::Ge
+        | BinaryOp::IsDistinctFrom
+        | BinaryOp::IsNotDistinctFrom
+        | BinaryOp::And
+        | BinaryOp::Or => Some(DataType::Bool),
+    }
+}
+
+/// Determine if two concrete `DataType`s can be losslessly unified into a single Arrow type
+/// without losing precision on `Int64`/`UInt64` or breaking `SqlNumber` equality.
+#[inline]
+pub(crate) fn lossless_common_type(a: DataType, b: DataType) -> Option<DataType> {
+    if a == b {
+        return Some(a);
+    }
+    match (a, b) {
+        (DataType::Int32, DataType::Int64) | (DataType::Int64, DataType::Int32) => {
+            Some(DataType::Int64)
+        }
+        (DataType::Float32, DataType::Float64) | (DataType::Float64, DataType::Float32) => {
+            Some(DataType::Float64)
+        }
+        (DataType::Int32, DataType::Float64) | (DataType::Float64, DataType::Int32) => {
+            Some(DataType::Float64)
+        }
+        (DataType::Int32, DataType::Float32) | (DataType::Float32, DataType::Int32) => {
+            Some(DataType::Float64)
+        }
+        _ => None,
+    }
+}
+
+/// Ignore untyped NULLs. A conflict is terminal even if a later arm has a known type.
+pub(crate) fn unify_branch_types(
+    types: impl IntoIterator<Item = Option<DataType>>,
+) -> Option<DataType> {
+    let mut arms = types.into_iter().flatten();
+    let first = arms.next()?;
+    arms.try_fold(first, lossless_common_type)
+}
+
 /// Metadata describing one output column of a SQL query result.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ColumnMeta {
@@ -770,4 +847,26 @@ pub fn append_record_batch_rows(batch: &RecordBatch, out: &mut Vec<Vec<Value>>) 
         out.push(row);
     }
     Ok(())
+}
+
+#[test]
+fn branch_lattice_preserves_conflicts_and_lossless_promotions() {
+    use DataType::*;
+    for (l, r, expected) in [
+        (Int32, Float32, Some(Float64)),
+        (Int32, Int64, Some(Int64)),
+        (Int64, Float64, None),
+        (UInt64, Int64, None),
+        (VarChar, Int64, None),
+    ] {
+        assert_eq!(
+            unify_branch_types([None, Some(l), Some(r), Some(l)]),
+            expected
+        );
+        assert_eq!(
+            unify_branch_types([Some(r), None, Some(l), Some(r)]),
+            expected
+        );
+    }
+    assert_eq!(unify_branch_types([None, None]), None);
 }

@@ -1049,6 +1049,11 @@ impl CdcLog {
         self.lock_inner().manifest.slots.clone()
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_view_watermark(&self, id: ViewId) -> Option<u64> {
+        self.lock_inner().view_watermarks.get(&id).copied()
+    }
+
     /// Register or advance an in-memory view checkpoint watermark.
     pub fn update_view_watermark(&self, view_id: ViewId, commit_ts: u64) {
         let mut guard = self.lock_inner();

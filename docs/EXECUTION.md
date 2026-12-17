@@ -538,13 +538,14 @@ Both sinks sort using order-preserving byte keys (`encode_columnar_sort_key`, re
 - **Active-row evaluation**: For fallible expressions (or coercions that may fail), `frame_active_rows` computes the exact union of rows referenced by any non-empty frame (using a difference array in O(N)), and `eval_array_active_mask` / `eval_cv_active_mask` evaluate the argument only on active rows so errors in unreferenced rows are never triggered. `LAG`/`LEAD` similarly mask value and default expressions to referenced rows only.
 - **In-memory O(N) fast paths**:
   - `COUNT(expr)` builds a per-partition prefix sum (`prefix[hi + 1] - prefix[lo]`) to answer *any* frame in O(1) per row.
-  - `SUM`, `AVG`, `MIN`, and `MAX` use a monotonic forward cursor for `UNBOUNDED PRECEDING` frames (`O(N)` per partition).
+  - `SUM` and `AVG` advance both endpoints monotonically. Each active row enters and leaves at most once. RAM and spill share the checked integer accumulator and exact retractable float sum.
+  - `MIN` and `MAX` use a forward cursor for `UNBOUNDED PRECEDING` frames.
   - `FIRST_VALUE`, `LAST_VALUE`, `MIN`, `MAX`, and default-less `LAG`/`LEAD` gather outputs in a single Arrow `take::take`.
 - **External sort & partition-at-a-time streaming (`finalize_spilled`)**:
-  - Uses the same global pressure and hard-limit headroom checks as `SortSink` and spills sorted `.run` files keyed by `(partition_by [ASC, NULLS LAST], order_by)`.
-  - Reduces runs via `reduce_sorted_runs` (`max_fanin = 64`), streams through `MergeCursor`, and splits partition boundaries. Marks `output.spill_output()` so completed output batches go straight to disk while the merge reader is active.
+  - Uses the same global pressure and hard-limit headroom checks as `SortSink` and spills sorted `.run` files keyed by `(partition_by [ASC, NULLS FIRST], order_by)`.
+  - Reduces runs via `reduce_sorted_runs` (`max_fanin = 64`), streams through `MergeCursor`, and reuses the admitted partition prefix up to the first order column. Dynamic ordering keeps its comparison validation. Marks `output.spill_output()` so completed output batches go straight to disk while the merge reader is active.
   - Partitions that fit under `partition_cap = (spill_trigger_bytes / 2).max(64 KiB)` are evaluated via `eval_and_emit_single_partition`.
-  - **Oversized spilled partitions (`eval_and_emit_spilled_partition` / `StreamingWinState`)**: When a single partition exceeds `partition_cap` (such as an unpartitioned `OVER (ORDER BY x)` over a huge table), it spills to a temporary partition `.run` file and streams block-by-block if every window function in the stage is streamable:
+  - **Oversized spilled partitions (`eval_and_emit_spilled_partition` / `StreamingWinState`)**: When a single partition exceeds `partition_cap` (such as an unpartitioned `OVER (ORDER BY x)` over a huge table), it spills to a temporary partition `.run` file and streams block by block.
 
 | Streamable over oversized spilled partition | Strategy |
 | :--- | :--- |
@@ -554,6 +555,9 @@ Both sinks sort using order-preserving byte keys (`encode_columnar_sort_key`, re
 | Same aggregates / `FIRST_VALUE` / `LAST_VALUE` with `RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW` (with `ORDER BY`) | Compare peers across block boundaries and reduce each peer group before emitting its results. `FIRST_VALUE` uses the partition's first row. |
 | `LAG` and `LEAD`, including row-dependent offsets and defaults | Read the selected rows through a retained spill-block cache. Evaluate the default on rows that need it. A NULL offset yields NULL. |
 | Bounded `ROWS` frames such as `BETWEEN N PRECEDING AND M FOLLOWING` | Retain active aggregate inputs under a memory reservation and release them as the frame advances. `FIRST_VALUE` and `LAST_VALUE` read only the selected endpoint. |
+| `UNBOUNDED PRECEDING` through an offset | A cursor over admitted spill blocks advances to the delayed endpoint. Memory usage is independent of the offset. |
+| Frames ending at `UNBOUNDED FOLLOWING` | Reduce the first active suffix and retract outgoing rows for counts, sums and averages. For extrema, sweep backwards, retaining a winner position per block and local positions for one block. Value functions read the selected endpoint. |
+| `RANGE BETWEEN CURRENT ROW AND CURRENT ROW` | Reduce each peer group once, including peers that span runs. |
 
 ### `CteSpoolSink`, `SpoolBuffer`, and Recursive CTE Status ([spool.rs](../src/exec/pipeline/spool.rs))
 
@@ -690,7 +694,7 @@ flowchart LR
     SPILL --> FLUSH["Flush staged data to\nRunFileWriter / RadixPartitionWriter"]
     FLUSH --> REL["reservation.release_all()\nFree RAM immediately"]
     REL --> RETRY["Retry or continue\nin spilled mode"]
-    RETRY -->|"Cannot spill (e.g. non-streamable\noversized window or ungrouped agg)"| OOM["Error::MemoryLimitExceeded"]
+    RETRY -->|"Cannot spill (e.g. insufficient block headroom)"| OOM["Error::MemoryLimitExceeded"]
 ```
 
 **Batch sizing and buffer-attached reservations**:

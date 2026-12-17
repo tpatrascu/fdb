@@ -24,6 +24,23 @@ use std::path::Path;
 /// Describe a removed design in prose instead (see the banner in `docs/IMPLEMENTATION_PLAN.md`).
 const FORBIDDEN_IDENTIFIERS: &[(&str, &str)] = &[
     (
+        "I256",
+        "A3 uses arrow_buffer::i256 for exact integer accumulation",
+    ),
+    (
+        "left_cast_to_ts",
+        "A3 defers timestamp parsing to eligible pairs",
+    ),
+    (
+        "right_cast_to_ts",
+        "A3 defers timestamp parsing to eligible pairs",
+    ),
+    ("initialize_empty_state", "A3 lowers the graph structurally"),
+    (
+        "seed_batch",
+        "A3 bootstraps the complete snapshot in one step",
+    ),
+    (
         "wait_for_release",
         "removed in A1.3: query workers use generation-based relief",
     ),

@@ -2109,6 +2109,21 @@ impl ColumnarSpine {
     where
         F: FnMut(&ExecBatch) -> Result<Option<(ExecBatch, EncodedKeys)>>,
     {
+        self.stage_snapshot(delta, false, |eb, _| encode_fn(eb))
+    }
+
+    /// Keep a source key owner alive only while a compatible prefix is
+    /// borrowed by the downstream encoder. Payload-only consumers continue
+    /// to skip merge-key materialization.
+    pub(crate) fn stage_snapshot<F>(
+        &self,
+        delta: &SpineSnapshot,
+        with_keys: bool,
+        mut encode_fn: F,
+    ) -> Result<(Vec<SpineRun>, SpineSnapshot)>
+    where
+        F: FnMut(&ExecBatch, Option<&EncodedKeys>) -> Result<Option<(ExecBatch, EncodedKeys)>>,
+    {
         if delta.is_physically_empty() {
             return Ok((
                 Vec::new(),
@@ -2125,13 +2140,25 @@ impl ColumnarSpine {
         let mut disk_runs: Vec<SpineRun> = Vec::new();
         let mut staged_mem_bytes = 0usize;
 
-        while let Some(eb) = iter.next_payload_batch()? {
+        loop {
+            let (eb, source) = if with_keys {
+                let Some((eb, keys)) = iter.next_batch()? else {
+                    break;
+                };
+                (eb, Some(keys))
+            } else {
+                let Some(eb) = iter.next_payload_batch()? else {
+                    break;
+                };
+                (eb, None)
+            };
             if eb.is_empty() {
                 continue;
             }
-            let Some((keyed_eb, keys)) = encode_fn(&eb)? else {
+            let Some((keyed_eb, keys)) = encode_fn(&eb, source.as_deref())? else {
                 continue;
             };
+            drop(source);
             if keyed_eb.is_empty() {
                 continue;
             }

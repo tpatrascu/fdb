@@ -62,11 +62,24 @@ impl SpineDistinctOp {
                 out_delta: factory.empty_snapshot(Arc::clone(&self.schema)),
             });
         }
+        // The input can be sorted on an unrelated prefix. Probe and publish
+        // exactly the same consolidated FullRow keys, in monotone order.
+        if delta.schema() != &self.schema {
+            return Err(Error::InvalidSchema(
+                "DISTINCT input schema mismatch".into(),
+            ));
+        }
+        let (staged, normalized) = self.spine.stage_snapshot_with_keys(delta, |eb| {
+            Ok(Some((
+                eb.clone(),
+                SpineKeySpec::FullRow.encode_keys(&eb.batch)?,
+            )))
+        })?;
         let old_snap = self.spine.snapshot();
         let mut old_probe = old_snap.weight_probe();
         let mut consolidator = factory.create_temp_consolidator(Arc::clone(&self.schema));
         let cancelled = AtomicBool::new(false);
-        let mut iter = delta.scan_all(&cancelled)?;
+        let mut iter = normalized.scan_all(&cancelled)?;
 
         while let Some((eb, keys)) = iter.next_batch()? {
             let n = eb.num_rows();
@@ -125,7 +138,7 @@ impl SpineDistinctOp {
 
         drop(old_probe);
         drop(iter);
-        let spine_update = self.spine.prepare_delta_snapshot(delta, false)?;
+        let spine_update = self.spine.prepare_from_staged_runs_inner(staged, false)?;
         let out_delta = consolidator.finish()?;
         Ok(PreparedDistinctStep {
             spine_update,

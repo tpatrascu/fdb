@@ -8,6 +8,10 @@ Integration tests live in `tests/`. The `pax-inspect`, `pax-bench`, and `fdb-sql
 
 `tests/docs_tests.rs` gates `README.md`, `AGENTS.md`, and `docs/*.md` against identifiers that have been deleted from `src/`. When you remove a public name, add it to `FORBIDDEN_IDENTIFIERS` there and fix the prose the failure names.
 
+## Backwards compatibility policy
+
+This project is in the research and development state, do not preserve backwards compatibility of on disk file formats, memory formats, ABIs, APIs across iterations. All should be version V1 and you should update that version.
+
 ## Build and Development Commands
 
 - `cargo build --locked` builds the library and binaries using `Cargo.lock`.

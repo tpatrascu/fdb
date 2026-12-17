@@ -2,7 +2,8 @@
 //! and universal columnar `ExecBatch` primitives.
 
 pub mod batch;
-mod keys;
+pub(crate) mod join_core;
+pub(crate) mod keys;
 pub mod pipeline;
 #[cfg(test)]
 pub(crate) mod profile;

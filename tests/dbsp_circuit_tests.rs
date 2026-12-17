@@ -1987,3 +1987,249 @@ fn fused_filter_views_match_model_deltas_after_each_commit_sync_and_async() {
     assert_view_matches_sql(&mut s, "v_wide_sync", wide);
     assert_view_matches_sql(&mut s, "v_guard_async", guard);
 }
+
+#[test]
+fn a3_bootstrap_finalizes_once_and_keeps_scan_slots_across_live_deltas() {
+    let dir = TestDir::new("a3_seed");
+    let db = Arc::new(
+        Database::open(
+            dir.path(),
+            DbConfig {
+                sync_on_commit: false,
+                exec: ExecutionConfig {
+                    target_batch_size: 2,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
+    let mut s = SqlSession::new(db.clone());
+    s.execute("CREATE TABLE t(id BIGINT, unused VARCHAR, v BIGINT)")
+        .unwrap();
+    let t = db.table_id("t").unwrap();
+    let mut tx = db.begin_txn();
+    for i in 0..300 {
+        let v = match i {
+            0 => i64::MAX,
+            1 => 7,
+            299 => -7,
+            _ => 0,
+        };
+        tx.insert(
+            t,
+            vec![
+                Value::Int64(i),
+                Value::VarChar("x".repeat(512)),
+                Value::Int64(v),
+            ],
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+    let sql = "SELECT 10 / COUNT(*) AS ratio, SUM(v) AS total FROM t";
+    s.execute(&format!("EXPLAIN DBSP {sql}")).unwrap();
+    s.execute(&format!("CREATE MATERIALIZED VIEW seeded AS {sql}"))
+        .unwrap();
+    assert_eq!(
+        query_rows(s.execute("SELECT * FROM seeded").unwrap()),
+        vec![vec![Value::Int64(0), Value::Int64(i64::MAX)]]
+    );
+    let projections = "SELECT id FROM t UNION ALL SELECT v FROM t UNION ALL SELECT COUNT(*) FROM t";
+    for (name, mode) in [("vs", "SYNC"), ("va", "ASYNC")] {
+        s.execute(&format!(
+            "CREATE MATERIALIZED VIEW {name} REFRESH {mode} AS {projections}"
+        ))
+        .unwrap();
+        assert_view_matches_sql(&mut s, name, projections);
+    }
+    s.execute("INSERT INTO t VALUES (301,'extra',-3)").unwrap();
+    assert!(
+        db.wait_for_view_commit_ts("va", db.latest_commit_ts(), Some(Duration::from_secs(10)))
+            .unwrap()
+    );
+    for name in ["vs", "va"] {
+        assert_view_matches_sql(&mut s, name, projections);
+    }
+}
+
+#[test]
+fn a3_view_headers_dependencies_and_range_diagnostics() {
+    let dir = TestDir::new("a3_ddl");
+    let db = Arc::new(Database::open(dir.path(), DbConfig::default()).unwrap());
+    let mut s = SqlSession::new(db.clone());
+    s.execute("CREATE TABLE t(i BIGINT)").unwrap();
+    s.execute("  /* élève */\n CREATE MATERIALIZED VIEW v (x) REFRESH ASYNC AS SELECT i FROM t LIMIT 0; -- end").unwrap();
+    assert_eq!(
+        db.get_view("v").unwrap().sql_definition(),
+        "SELECT i FROM t LIMIT 0"
+    );
+    s.execute("SELECT x FROM v").unwrap();
+    assert!(s.execute("DROP TABLE t").is_err());
+    assert!(matches!(
+        s.execute("CREATE MATERIALIZED VIEW bad AS SELECT x FROM v LIMIT 0"),
+        Err(Error::ViewNotIncremental(_))
+    ));
+    assert!(
+        s.execute("CREATE MATERIALIZED VIEW bad REFRESH ; ASYNC AS SELECT 1")
+            .is_err()
+    );
+    for prefix in ["CREATE MATERIALIZED VIEW bad AS", "EXPLAIN DBSP"] {
+        assert!(matches!(s.execute(&format!("{prefix} SELECT SUM(i) OVER (ORDER BY i RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t")), Err(Error::ViewNotIncremental(_))));
+    }
+    let branch = vec!["SELECT x FROM v"; 20].join(" UNION ALL ");
+    let wide = vec![format!("({branch})"); 10].join(" UNION ALL ");
+    s.execute(&format!(
+        "CREATE MATERIALIZED VIEW shallow REFRESH ASYNC AS {wide}"
+    ))
+    .unwrap();
+    assert!(s.execute("DROP MATERIALIZED VIEW v").is_err());
+}
+
+#[test]
+fn a3_join_defers_timestamp_and_cancels_transient_pairs_before_residuals() {
+    let dir = TestDir::new("a3_join");
+    let db = Arc::new(Database::open(dir.path(), DbConfig::default()).unwrap());
+    let mut s = SqlSession::new(db.clone());
+    s.execute_batch(
+        "CREATE TABLE a(i BIGINT,s VARCHAR); CREATE TABLE b(i BIGINT,t TIMESTAMP);
+    INSERT INTO a VALUES (NULL,'bad'),(1,'bad')",
+    )
+    .unwrap();
+    let ts = "SELECT a.i FROM a JOIN b ON a.s=b.t AND a.i=b.i";
+    s.execute(&format!("CREATE MATERIALIZED VIEW timestamps AS {ts}"))
+        .unwrap();
+    assert_view_matches_sql(&mut s, "timestamps", ts);
+    s.execute("DELETE FROM a WHERE i=1").unwrap();
+    s.execute("INSERT INTO b VALUES(1,'2024-01-01')").unwrap();
+    assert_view_matches_sql(&mut s, "timestamps", ts);
+    assert!(s.execute("INSERT INTO a VALUES (1,'bad')").is_err());
+    s.execute("DROP MATERIALIZED VIEW timestamps").unwrap();
+    s.execute("INSERT INTO a VALUES (1,'z')").unwrap();
+    let mixed = "SELECT a.i FROM a JOIN b ON CASE WHEN a.i=0 THEN 7 ELSE a.s END = CASE WHEN b.i=0 THEN 7 ELSE 'z' END";
+    s.execute(&format!("CREATE MATERIALIZED VIEW mixed AS {mixed}"))
+        .unwrap();
+    assert_view_matches_sql(&mut s, "mixed", mixed);
+    s.execute("DROP MATERIALIZED VIEW mixed").unwrap();
+    let dynamic_ts =
+        "SELECT a.i FROM a JOIN b ON a.i=b.i AND CASE WHEN a.i=1 THEN '2024-01-01' ELSE 7 END=b.t";
+    s.execute(&format!(
+        "CREATE MATERIALIZED VIEW dynamic_ts AS {dynamic_ts}"
+    ))
+    .unwrap();
+    assert_view_matches_sql(&mut s, "dynamic_ts", dynamic_ts);
+    s.execute("DROP MATERIALIZED VIEW dynamic_ts").unwrap();
+    let both = "SELECT a.i FROM a JOIN b ON a.i=b.i AND CASE WHEN a.i=0 THEN 7 ELSE a.s END=CASE WHEN b.i=0 THEN 7 ELSE 'z' END";
+    s.execute(&format!("CREATE MATERIALIZED VIEW both_keys AS {both}"))
+        .unwrap();
+    s.execute_batch(
+        "BEGIN; INSERT INTO a VALUES (0,'unused'); INSERT INTO b VALUES (0,'2024-01-01'); COMMIT",
+    )
+    .unwrap();
+    assert_view_matches_sql(&mut s, "both_keys", both);
+    assert_eq!(
+        query_rows(s.execute("SELECT COUNT(*) FROM both_keys").unwrap()),
+        vec![vec![Value::Int64(2)]]
+    );
+    s.execute("DROP MATERIALIZED VIEW both_keys").unwrap();
+    let guarded = "SELECT a.i FROM a JOIN b ON a.i=b.i AND a.i>b.i AND 10/(a.i-b.i)>0";
+    s.execute(&format!("CREATE MATERIALIZED VIEW guarded AS {guarded}"))
+        .unwrap();
+    assert_view_matches_sql(&mut s, "guarded", guarded);
+    s.execute("DELETE FROM a").unwrap();
+    let transient = "SELECT a.i FROM a JOIN b ON a.i=b.i AND 10/(a.i-b.i)>0";
+    s.execute(&format!(
+        "CREATE MATERIALIZED VIEW transient AS {transient}"
+    ))
+    .unwrap();
+    let mut sub = db.open_view_cdc_reader("transient").unwrap();
+    s.execute_batch("BEGIN; INSERT INTO a VALUES(1,'z'); DELETE FROM b; COMMIT")
+        .unwrap();
+    assert_view_matches_sql(&mut s, "transient", transient);
+    assert!(sub.next_batch().unwrap().is_none());
+}
+
+#[test]
+fn a3_exact_window_frames_agree_in_ram_spill_and_incremental_replay() {
+    let ram_dir = TestDir::new("a3_window_ram");
+    let spill_dir = TestDir::new("a3_window_spill");
+    let open = |dir: &TestDir, limit| {
+        Arc::new(
+            Database::open(
+                dir.path(),
+                DbConfig {
+                    sync_on_commit: false,
+                    exec: ExecutionConfig {
+                        memory_limit_bytes: limit,
+                        spine_mem_budget_bytes: 64 * 1024,
+                        target_batch_size: 128,
+                        worker_threads: 1,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        )
+    };
+    let ram = open(&ram_dir, 64 * 1024 * 1024);
+    let spill = open(&spill_dir, 768 * 1024);
+    for db in [&ram, &spill] {
+        let mut s = SqlSession::new(db.clone());
+        s.execute("CREATE TABLE t(id INT, k INT, x FLOAT32, y FLOAT64, pad VARCHAR)")
+            .unwrap();
+        let id = db.table_id("t").unwrap();
+        let mut tx = db.begin_txn();
+        for i in 0..1200 {
+            let v = [1e16, 1.0, -1e16][i % 3];
+            tx.insert(
+                id,
+                vec![
+                    Value::Int32(i as i32),
+                    Value::Int32((i / 6) as i32),
+                    Value::Float32(v as f32),
+                    Value::Float64(v),
+                    Value::VarChar("x".repeat(680)),
+                ],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    let mut rs = SqlSession::new(ram);
+    let mut ss = SqlSession::new(spill.clone());
+    for (order, frame) in [
+        ("id", "ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING"),
+        ("id", "ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING"),
+        ("k", "RANGE BETWEEN CURRENT ROW AND CURRENT ROW"),
+        ("k", "RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING"),
+    ] {
+        let over = format!("OVER (ORDER BY {order} {frame})");
+        let sql = format!(
+            "SELECT id,pad,SUM(id) {over} AS a,SUM(x) {over} AS b,SUM(y) {over} AS c,AVG(CASE WHEN id%2=0 THEN x ELSE y END) {over} AS d,MIN(y) {over} AS e,MAX(y) {over} AS f FROM t"
+        );
+        let expected = query_rows(rs.execute(&sql).unwrap());
+        assert_eq!(rs.last_exec_stats().bytes_spilled, 0);
+        let actual = query_rows(ss.execute(&sql).unwrap());
+        assert!(ss.last_exec_stats().bytes_spilled > 0);
+        let expected = rows_to_multiset(expected);
+        assert!(rows_to_multiset(actual) == expected, "spill {frame}");
+        ss.execute(&format!("CREATE MATERIALIZED VIEW w AS {sql}"))
+            .unwrap();
+        assert!(spill.get_view("w").unwrap().spine_stats().total_disk_bytes > 0);
+        assert!(
+            rows_to_multiset(query_rows(ss.execute("SELECT * FROM w").unwrap())) == expected,
+            "seed {frame}"
+        );
+        for session in [&mut rs, &mut ss] {
+            session.execute("UPDATE t SET y=y+2 WHERE id=1").unwrap();
+        }
+        let live = query_rows(ss.execute("SELECT * FROM w").unwrap());
+        assert!(
+            rows_to_multiset(live) == rows_to_multiset(query_rows(rs.execute(&sql).unwrap())),
+            "live {frame}"
+        );
+        ss.execute("DROP MATERIALIZED VIEW w").unwrap();
+    }
+}

@@ -805,12 +805,25 @@ impl DeltaConsolidator {
         Ok(())
     }
 
-    fn finish_with_wide_runs(mut self) -> Result<SpineSnapshot> {
+    /// Only surviving join candidates need a representable output weight.
+    /// Keep normal rows on the vector filter path. For a potential overflow,
+    /// compare the fully consolidated candidate before reporting an error.
+    fn finish_candidates(
+        self,
+        predicate: &crate::exec::vec_expr::VecExpr,
+    ) -> Result<SpineSnapshot> {
+        if self.total_abs_weight <= i64::MAX as u128 && self.wide_runs.is_empty() {
+            return self.finish();
+        }
+        self.finish_with_wide_runs(Some(predicate))
+    }
+
+    fn finish_with_wide_runs(
+        mut self,
+        overflow_filter: Option<&crate::exec::vec_expr::VecExpr>,
+    ) -> Result<SpineSnapshot> {
         let cancelled = AtomicBool::new(false);
-        let wide_schema = self
-            .wide_schema
-            .take()
-            .expect("wide_runs non-empty implies wide_schema exists");
+        let wide_schema = self.wide_schema();
         let payload_cols = self.schema.fields().len();
 
         // Stream A: narrow `self.spine` (if non-empty), keeping split pieces unvalidated so
@@ -1036,8 +1049,20 @@ impl DeltaConsolidator {
             if sum == 0 {
                 continue;
             }
-            let final_w = i64::try_from(sum)
-                .map_err(|_| Error::SqlExec(format!("Z-set delta weight overflow: {sum}")))?;
+            let final_w = match i64::try_from(sum) {
+                Ok(weight) => weight,
+                Err(_)
+                    if let Some(pred) = overflow_filter
+                        && !pred.eval_bool_mask(&rep_slice, &[])?.value(0) =>
+                {
+                    continue;
+                }
+                Err(_) => {
+                    return Err(Error::SqlExec(format!(
+                        "Z-set delta weight overflow: {sum}"
+                    )));
+                }
+            };
 
             let row_bytes = spill_gather_row_bytes(&rep_slice, 0)
                 .saturating_add(min_key.len())
@@ -1122,7 +1147,7 @@ impl DeltaConsolidator {
             ));
         }
         if !self.wide_runs.is_empty() {
-            return self.finish_with_wide_runs();
+            return self.finish_with_wide_runs(None);
         }
         let snap = self.spine.snapshot();
         if snap.is_physically_empty() {

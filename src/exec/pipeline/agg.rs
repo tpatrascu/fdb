@@ -1062,11 +1062,12 @@ fn distinct_progress_base_bytes(ctx: &ExecContext<'_>) -> usize {
 fn init_distinct_progress(
     template: &MemoryReservation,
     label: &'static str,
+    minimum: usize,
     ctx: &ExecContext<'_>,
 ) -> Result<SpillWorkspace> {
     let _phase = crate::exec::spill::workspace::phase_scope("distinct_progress_init");
     let mut progress = SpillWorkspace::new(template, label);
-    let base = distinct_progress_base_bytes(ctx);
+    let base = distinct_progress_base_bytes(ctx).max(minimum);
     if !progress.ensure(base)? {
         return Err(distinct_progress_refusal(label, base, ctx));
     }
@@ -1088,6 +1089,17 @@ fn distinct_progress_refusal(label: &'static str, bytes: usize, ctx: &ExecContex
     Error::MemoryLimitExceeded {
         requested: manager.used_bytes().saturating_add(bytes),
         limit: manager.limit_bytes(),
+    }
+}
+
+/// Keep whichever credit protects more bytes. Dropping the other releases it.
+fn keep_larger_progress(slot: &mut Option<SpillWorkspace>, progress: Option<SpillWorkspace>) {
+    if let Some(progress) = progress
+        && slot
+            .as_ref()
+            .is_none_or(|held| held.required_bytes() < progress.required_bytes())
+    {
+        *slot = Some(progress);
     }
 }
 
@@ -1537,7 +1549,7 @@ fn build_partial_agg_schema(group_types: &[DataType], aggs: &[VecAggSpec]) -> Sc
                 ));
             }
             AggKind::Sum => match spec.output_type {
-                DataType::Int64 => {
+                DataType::Int32 | DataType::Int64 => {
                     fields.push(Field::new(
                         format!("a{i}_shi"),
                         DataType::Int64.to_arrow_type(),
@@ -1556,7 +1568,7 @@ fn build_partial_agg_schema(group_types: &[DataType], aggs: &[VecAggSpec]) -> Sc
                         true,
                     ));
                 }
-                DataType::Float64 => {
+                DataType::Float32 | DataType::Float64 => {
                     fields.push(Field::new(
                         format!("a{i}_sf64"),
                         DataType::VarBytes.to_arrow_type(),
@@ -2990,14 +3002,19 @@ impl HashAggregateSink {
         self.write_ordinary_partials(table, memory, ctx)
     }
 
+    /// Spill this worker's table on its protected progress credit. Every
+    /// mandatory drain can start at the hard limit, so its first key chunk
+    /// must not depend on free memory.
     fn drain_distinct_local(&self, local: &mut HashAggLocal, ctx: &ExecContext<'_>) -> Result<()> {
-        let table = std::mem::replace(
-            &mut local.table,
-            HashAggTable::new(&self.group_types, &self.aggs),
-        );
-        let memory =
-            std::mem::replace(&mut local.reservation, ctx.reserve_memory("hash_agg_local"));
-        self.spill_distinct_local(table, memory, ctx)
+        Self::with_distinct_progress(local, ctx, |local| {
+            let table = std::mem::replace(
+                &mut local.table,
+                HashAggTable::new(&self.group_types, &self.aggs),
+            );
+            let memory =
+                std::mem::replace(&mut local.reservation, ctx.reserve_memory("hash_agg_local"));
+            self.spill_distinct_local(table, memory, ctx)
+        })
     }
 
     /// Fund this worker's DISTINCT progress credit for `batch` before retaining anything from
@@ -3525,6 +3542,7 @@ impl PipelineSink for HashAggregateSink {
             Some(init_distinct_progress(
                 &reservation,
                 "hash_agg_distinct_progress",
+                0,
                 ctx,
             )?)
         } else {
@@ -4317,31 +4335,80 @@ impl DistinctSink {
         }
     }
 
+    fn row_progress(&self, row_bytes: usize) -> usize {
+        row_bytes
+            .saturating_mul(7)
+            .saturating_add(
+                self.schema
+                    .fields()
+                    .len()
+                    .saturating_add(1)
+                    .saturating_mul(384),
+            )
+            .saturating_add(2048)
+    }
+
+    /// Radix staging can still own a loan from the previous drain. Flush
+    /// that staging before rejecting the next row, even on an empty local.
+    fn restore_progress(
+        &self,
+        progress: &mut SpillWorkspace,
+        target: usize,
+        ctx: &ExecContext<'_>,
+    ) -> Result<()> {
+        if progress.ensure(target)? {
+            return Ok(());
+        }
+        check_aggregate_spill_cancellation(ctx)?;
+        if let Some(writer) = self.partitioner.lock().unwrap().as_mut() {
+            writer.flush_all_staged(ctx.stats)?;
+        }
+        let missing = progress.shortfall(target);
+        super::pressure::admit_with_relief(ctx, "set_distinct_progress", missing, || {
+            if progress.ensure(target)? {
+                Ok(())
+            } else {
+                let manager = ctx.memory_manager();
+                Err(Error::MemoryLimitExceeded {
+                    requested: manager
+                        .used_bytes()
+                        .saturating_add(progress.shortfall(target)),
+                    limit: manager.limit_bytes(),
+                })
+            }
+        })
+    }
+
     fn drain_local(&self, local: &mut DistinctLocal, ctx: &ExecContext<'_>) -> Result<()> {
         let mut progress = local.progress.take().expect("set worker credit");
         let drained = std::mem::replace(
             local,
             DistinctLocal::new(Some(ctx.reserve_memory("distinct_local"))),
         );
-        let result = use_distinct_progress(&mut progress, "set_distinct_progress", ctx, || {
-            self.spill_local_to_partitioner(drained, ctx)
-        });
+        let result = self.spill_local_to_partitioner(drained, Some(&mut progress), ctx);
         local.progress = Some(progress);
         result
     }
 
+    /// Spill `local` on `progress`. The caller keeps the credit for later drains.
     fn spill_local_to_partitioner(
         &self,
-        mut local: DistinctLocal,
+        local: DistinctLocal,
+        progress: Option<&mut SpillWorkspace>,
         ctx: &ExecContext<'_>,
     ) -> Result<()> {
-        if let Some(mut progress) = local.progress.take() {
-            use_distinct_progress(&mut progress, "set_distinct_progress", ctx, || {
+        match progress {
+            Some(progress) => use_distinct_progress(progress, "set_distinct_progress", ctx, || {
                 self.write_partitioned(local, ctx)
-            })
-        } else {
-            self.write_partitioned(local, ctx)
+            }),
+            None => self.write_partitioned(local, ctx),
         }
+    }
+
+    /// A finished worker hands its credit to the global table. Finalize spends
+    /// the largest one to spill that table and emit every replayed partition.
+    fn retain_progress(&self, progress: Option<SpillWorkspace>) {
+        keep_larger_progress(&mut self.global.lock().unwrap().progress, progress);
     }
 
     fn write_partitioned(&self, local: DistinctLocal, ctx: &ExecContext<'_>) -> Result<()> {
@@ -4371,7 +4438,19 @@ impl PipelineSink for DistinctSink {
 
     fn init_local(&self, ctx: &ExecContext<'_>) -> Result<Self::LocalState> {
         let reservation = ctx.reserve_memory("distinct_local");
-        let progress = init_distinct_progress(&reservation, "set_distinct_progress", ctx)?;
+        // The set writer needs more than the hash aggregate on the first
+        // row. Fund fixed framing plus a bounded byte-view allowance before
+        // workers start reading. Wider rows can request sibling relief.
+        let columns = self.schema.fields();
+        let variable = columns.iter().any(|f| {
+            matches!(
+                f.data_type(),
+                arrow_schema::DataType::Utf8View | arrow_schema::DataType::BinaryView
+            )
+        });
+        let base = crate::exec::spill::run_file::spill_gather_row_base_bytes(columns.len());
+        let minimum = self.row_progress(base.saturating_add(if variable { 256 } else { 0 }));
+        let progress = init_distinct_progress(&reservation, "set_distinct_progress", minimum, ctx)?;
         let mut local = DistinctLocal::new(Some(reservation));
         local.progress = Some(progress);
         Ok(local)
@@ -4388,23 +4467,17 @@ impl PipelineSink for DistinctSink {
         if batch.is_empty() {
             return Ok(true);
         }
-        let required = spill_gather_max_row_bytes(&batch.batch)
-            .saturating_mul(7)
-            .saturating_add(batch.num_columns().saturating_add(1).saturating_mul(384))
-            .saturating_add(2048)
+        // The high-water mark may include a wider previous batch or
+        // startup headroom still lent to the radix writer's index. Only
+        // this batch's drain credit is mandatory. Restore surplus lazily.
+        let target = self
+            .row_progress(spill_gather_max_row_bytes(&batch.batch))
             .max(distinct_progress_base_bytes(ctx));
-        let target = required.max(local.progress.as_ref().unwrap().required_bytes());
         if !local.progress.as_mut().unwrap().ensure(target)? {
             if !local.order.is_empty() {
                 self.drain_local(local, ctx)?;
             }
-            if !local.progress.as_mut().unwrap().ensure(target)? {
-                return Err(distinct_progress_refusal(
-                    "set_distinct_progress",
-                    target,
-                    ctx,
-                ));
-            }
+            self.restore_progress(local.progress.as_mut().unwrap(), target, ctx)?;
         }
 
         let n = batch.num_rows();
@@ -4437,6 +4510,7 @@ impl PipelineSink for DistinctSink {
                         }
                         continue;
                     }
+                    self.restore_progress(local.progress.as_mut().unwrap(), target, ctx)?;
                     let mut progress = local.progress.take().unwrap();
                     let admitted =
                         use_distinct_progress(&mut progress, "set_distinct_progress", ctx, || {
@@ -4499,10 +4573,13 @@ impl PipelineSink for DistinctSink {
             return Err(Error::Cancelled);
         }
         if local.order.is_empty() {
+            self.retain_progress(local.progress.take());
             return Ok(());
         }
         if self.spilled.load(AtomicOrdering::Acquire) {
-            return self.drain_local(&mut local, ctx);
+            self.drain_local(&mut local, ctx)?;
+            self.retain_progress(local.progress.take());
+            return Ok(());
         }
 
         let mut global = self.global.lock().unwrap();
@@ -4523,7 +4600,9 @@ impl PipelineSink for DistinctSink {
         if !matches!(concat_res.try_grow(required), Ok(MemoryPressure::Ok)) {
             drop(concat_res);
             drop(global);
-            return self.drain_local(&mut local, ctx);
+            self.drain_local(&mut local, ctx)?;
+            self.retain_progress(local.progress.take());
+            return Ok(());
         }
         let DistinctLocal {
             map: local_map,
@@ -4533,14 +4612,7 @@ impl PipelineSink for DistinctSink {
             progress,
             ..
         } = local;
-        if let Some(progress) = progress
-            && global
-                .progress
-                .as_ref()
-                .is_none_or(|held| held.required_bytes() < progress.required_bytes())
-        {
-            global.progress = Some(progress);
-        }
+        keep_larger_progress(&mut global.progress, progress);
         let local_rb = concat_record_batches(&self.schema, &local_kept_batches)?;
         drop(local_kept_batches);
         if let Some(res) = local_res.as_mut() {
@@ -4617,9 +4689,12 @@ impl PipelineSink for DistinctSink {
             Ok(MemoryPressure::ShouldSpill) | Err(_) => true,
         };
         if over_budget && !global.order.is_empty() {
-            let drained = std::mem::replace(&mut *global, DistinctLocal::new(None));
+            let mut drained = std::mem::replace(&mut *global, DistinctLocal::new(None));
             drop(global);
-            self.spill_local_to_partitioner(drained, ctx)?;
+            let mut progress = drained.progress.take();
+            let spilled = self.spill_local_to_partitioner(drained, progress.as_mut(), ctx);
+            self.retain_progress(progress);
+            spilled?;
         }
         Ok(())
     }
@@ -4637,8 +4712,12 @@ impl PipelineSink for DistinctSink {
             // Keep completed spill output off the memory budget of downstream set
             // breakers, whose replay reads and radix indexes can still need that space.
             self.output.spill_output();
+            // Workers handed their credits to the global table. Keep one until the
+            // last replayed partition reaches the spool.
+            let mut global = global;
+            let mut progress = global.progress.take();
             if !global.order.is_empty() {
-                self.spill_local_to_partitioner(global, ctx)?;
+                self.spill_local_to_partitioner(global, progress.as_mut(), ctx)?;
             } else {
                 drop(global);
             }
@@ -4687,8 +4766,16 @@ impl PipelineSink for DistinctSink {
                 }
 
                 drop(reader);
-                part_tbl.emit_positive_to_spool(&self.schema, &self.output, ctx)?;
+                match progress.as_mut() {
+                    Some(progress) => {
+                        use_distinct_progress(progress, "set_distinct_progress", ctx, || {
+                            part_tbl.emit_positive_to_spool(&self.schema, &self.output, ctx)
+                        })?
+                    }
+                    None => part_tbl.emit_positive_to_spool(&self.schema, &self.output, ctx)?,
+                }
             }
+            drop(progress);
 
             check_aggregate_spill_cancellation(ctx)?;
             self.output.seal_checked(ctx)?;
@@ -4842,6 +4929,93 @@ mod tests {
             assert_eq!(mem.used_bytes(), 0);
             assert_eq!(ctx.spill_manager().active_file_count(), 0);
         }
+    }
+
+    #[test]
+    fn distinct_aggregate_relief_at_the_hard_limit_drains_on_the_worker_credit() {
+        let cfg = ExecutionConfig {
+            memory_limit_bytes: 256 * 1024,
+            ..ExecutionConfig::default()
+        };
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let ctx = ExecContext::for_test(&[], &cfg, &stats, &cancelled);
+        let output = Arc::new(SpoolBuffer::new());
+        let input_schema = arrow_schema_from_types(&[
+            ("g", DataType::VarChar, false),
+            ("v", DataType::Int64, false),
+        ]);
+        let column = |index: usize, name: &str, data_type| {
+            VecExpr::from_bound(&BoundExpr::ColumnRef {
+                index,
+                name: name.into(),
+                data_type,
+            })
+        };
+        let mut sink = HashAggregateSink::new(
+            vec![column(0, "g", DataType::VarChar)],
+            vec![DataType::VarChar],
+            vec![VecAggSpec {
+                kind: AggKind::Count,
+                arg: Some(column(1, "v", DataType::Int64)),
+                distinct: true,
+                output_type: DataType::Int64,
+            }],
+            arrow_schema_from_types(&[
+                ("g", DataType::VarChar, false),
+                ("n", DataType::Int64, false),
+            ]),
+            Arc::clone(&output),
+        );
+        sink.hasher = PartitionHasher::from_seed(41);
+        let group = |i: i64| format!("g{:02}_{}", i % 8, "k".repeat(96));
+        let mut local = sink.init_local(&ctx).unwrap();
+        let rows = 64i64;
+        let batch = RecordBatch::try_new(
+            Arc::clone(&input_schema),
+            vec![
+                Arc::new(StringViewArray::from_iter_values((0..rows).map(group))),
+                Arc::new(Int64Array::from_iter_values((0..rows).map(|i| i % 16))),
+            ],
+        )
+        .unwrap();
+        sink.consume(ExecBatch::new(batch), &mut local, &ctx)
+            .unwrap();
+        assert!(!sink.spilled.load(AtomicOrdering::Acquire));
+        assert!(local.table.num_groups > 0);
+        // A sibling takes every free byte. Relief must still drain this
+        // worker, from its first key chunk through the radix writer setup.
+        let mem = Arc::clone(ctx.memory_manager());
+        let mut sibling = ctx.reserve_memory("test_sibling_worker");
+        sibling.try_grow(mem.available_bytes()).unwrap();
+        if let Err(err) = sink.relieve_pressure(&mut local, &ctx) {
+            let trace = mem.admission_trace();
+            panic!("{err:?} {:#?}", &trace[trace.len().saturating_sub(6)..]);
+        }
+        assert!(sink.spilled.load(AtomicOrdering::Acquire));
+        assert!(mem.admission_trace().iter().any(|e| {
+            e.label == "hash_agg_distinct_progress"
+                && e.outcome == AdmissionOutcome::FallbackSucceeded
+        }));
+        assert!(mem.peak_bytes() <= mem.limit_bytes());
+        drop(sibling);
+        sink.combine(local, &ctx).unwrap();
+        sink.finalize(&ctx).unwrap();
+        let source = SpoolSource::new(output);
+        let mut input = source.init_local(&ctx).unwrap();
+        let mut out = Vec::new();
+        while let Some(batch) = source.next_batch(&mut input, &ctx).unwrap() {
+            batch.append_rows(&mut out).unwrap();
+        }
+        out.sort_by(|a, b| format!("{:?}", a[0]).cmp(&format!("{:?}", b[0])));
+        // Group i % 8 sees v in {i % 16}: two distinct values each.
+        let expected: Vec<_> = (0..8)
+            .map(|g| vec![Value::VarChar(group(g)), Value::Int64(2)])
+            .collect();
+        assert_eq!(out, expected);
+        drop((input, source, sink));
+        assert_eq!(mem.used_bytes(), 0);
+        assert_eq!(ctx.spill_manager().active_file_count(), 0);
     }
 
     #[test]
@@ -6061,6 +6235,133 @@ mod tests {
                 })
             ));
         }
+        assert_eq!(ctx.memory_manager().used_bytes(), 0);
+        assert_eq!(ctx.spill_manager().active_file_count(), 0);
+    }
+
+    #[test]
+    fn set_worker_funds_byte_view_rows_before_the_first_pull_and_reuses_the_credit() {
+        let cfg = ExecutionConfig {
+            memory_limit_bytes: 256 * 1024,
+            spill_trigger_ratio: 1.0,
+            worker_threads: 2,
+            ..Default::default()
+        };
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let ctx = ExecContext::for_test(&[], &cfg, &stats, &cancelled);
+        let schema = arrow_schema_from_types(&[
+            ("grp", DataType::VarChar, true),
+            ("tag", DataType::Int32, true),
+        ]);
+        let rb = rows_to_record_batch(
+            &schema,
+            &[vec![Value::VarChar("a".repeat(168)), Value::Int32(1)]],
+        )
+        .unwrap();
+        let sink = DistinctSink::new(schema, Arc::new(SpoolBuffer::new()));
+        let mut local = sink.init_local(&ctx).unwrap();
+        let mut competitor = ctx.reserve_memory("competing_worker");
+        competitor.try_grow(competitor.available_bytes()).unwrap();
+        for sign in [1, -1] {
+            let input = ExecBatch::with_weights(rb.clone(), Int64Array::from(vec![sign])).unwrap();
+            sink.consume(input, &mut local, &ctx).unwrap_or_else(|e| {
+                panic!(
+                    "sign {sign}: {e}; {:?}",
+                    ctx.memory_manager().admission_trace()
+                )
+            });
+        }
+        drop((competitor, local, sink));
+        assert_eq!(ctx.memory_manager().used_bytes(), 0);
+        assert_eq!(ctx.spill_manager().active_file_count(), 0);
+    }
+
+    #[test]
+    fn spilled_set_finalize_emits_each_partition_on_a_retained_worker_credit() {
+        use crate::exec::pipeline::PipelineSource;
+        use crate::exec::pipeline::spool::SpoolSource;
+        use crate::exec::spill::memory::{record_admission_labels, refuse_nth_admission};
+
+        let cfg = ExecutionConfig {
+            memory_limit_bytes: 256 * 1024,
+            worker_threads: 2,
+            ..ExecutionConfig::default()
+        };
+        let schema = arrow_schema_from_types(&[("k", DataType::Int64, false)]);
+        let batch = |keys: std::ops::Range<i64>, weight: i64| {
+            let n = keys.end - keys.start;
+            ExecBatch::with_weights(
+                RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![Arc::new(Int64Array::from_iter_values(keys))],
+                )
+                .unwrap(),
+                Int64Array::from(vec![weight; n as usize]),
+            )
+            .unwrap()
+        };
+        // Both workers spill before combine. Finalize then replays partitions
+        // and emits each through a fresh row-gather reservation.
+        let consumed = |ctx: &ExecContext<'_>, sink: &DistinctSink| {
+            let mut locals = [sink.init_local(ctx).unwrap(), sink.init_local(ctx).unwrap()];
+            sink.consume(batch(0..40, 1), &mut locals[0], ctx).unwrap();
+            sink.consume(batch(20..60, -1), &mut locals[1], ctx)
+                .unwrap();
+            for local in &mut locals {
+                sink.drain_local(local, ctx).unwrap();
+            }
+            assert!(sink.spilled.load(AtomicOrdering::Acquire));
+            for local in locals {
+                sink.combine(local, ctx).unwrap();
+            }
+            assert!(sink.global.lock().unwrap().progress.is_some());
+        };
+        let fresh = |ctx: &ExecContext<'_>| {
+            let output = Arc::new(SpoolBuffer::new());
+            let mut sink = DistinctSink::new(Arc::clone(&schema), Arc::clone(&output));
+            sink.hasher = PartitionHasher::from_seed(0x5e7);
+            consumed(ctx, &sink);
+            (sink, output)
+        };
+        let first_gather = {
+            let stats = AtomicExecutionStats::default();
+            let cancelled = AtomicBool::new(false);
+            let ctx = ExecContext::for_test(&[], &cfg, &stats, &cancelled);
+            let (sink, _output) = fresh(&ctx);
+            let (result, labels) = record_admission_labels(|| sink.finalize(&ctx));
+            result.unwrap();
+            labels
+                .iter()
+                .position(|label| *label == "distinct_gather")
+                .expect("partition emit gathers rows")
+        };
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let ctx = ExecContext::for_test(&[], &cfg, &stats, &cancelled);
+        let (sink, output) = fresh(&ctx);
+        let (result, fired) = refuse_nth_admission(first_gather, || sink.finalize(&ctx));
+        assert_eq!(fired, Some("distinct_gather"));
+        result.unwrap_or_else(|e| panic!("{e}; {:?}", ctx.memory_manager().admission_trace()));
+        assert!(
+            ctx.memory_manager()
+                .admission_trace()
+                .iter()
+                .any(|e| { e.label == "distinct_gather" && e.outcome == AdmissionOutcome::Loaned })
+        );
+        let source = SpoolSource::new_ordered(Arc::clone(&output));
+        let mut reader = source.init_local(&ctx).unwrap();
+        let mut got = Vec::new();
+        while let Some(batch) = source.next_batch(&mut reader, &ctx).unwrap() {
+            batch.append_rows(&mut got).unwrap();
+        }
+        got.sort_by_key(|row| match row[0] {
+            Value::Int64(key) => key,
+            _ => unreachable!(),
+        });
+        let expected: Vec<_> = (0..20).map(|key| vec![Value::Int64(key)]).collect();
+        assert_eq!(got, expected);
+        drop((reader, source, sink, output));
         assert_eq!(ctx.memory_manager().used_bytes(), 0);
         assert_eq!(ctx.spill_manager().active_file_count(), 0);
     }

@@ -187,8 +187,9 @@ SELECT
   - Equal types stay as-is; distinct numeric types promote via `promote_numeric_type`; `TIMESTAMP` + `VARCHAR` unifies to `TIMESTAMP`.
   - Any other pair fails at bind time with `Error::SqlPlan`. If all rows in a `VALUES` column are untyped `NULL`, its column type defaults to `VARCHAR`.
 - **`CASE` and `COALESCE`:**
-  - At bind time (`inferred_type`), the static type is the first branch/argument with a known type.
-  - At vectorized runtime (`assemble_segments` / `lossless_common_type`, [`src/exec/vec_expr.rs`](../src/exec/vec_expr.rs)), mixed branch types unify into a single Arrow array only when lossless (`INT32`+`INT64` → `INT64`, `FLOAT32`+`FLOAT64` → `FLOAT64`, `INT32`+`FLOAT64` → `FLOAT64`); otherwise values are carried as `ColumnarValue::Dynamic` without precision loss until output/coercion.
+  - Binding, logical planning and vector evaluation share the [branch rules](../src/sql/types.rs). Untyped NULLs do not constrain the result. Equal types stay unchanged. `INT32` and `INT64` widen to `INT64`. A float paired with `INT32` or a different float type widens to `FLOAT64`.
+  - A lossy pair such as `INT64` and `FLOAT64`, or a mix of text and numbers, has no single static type. Runtime values keep their original types until an explicit output conversion. Only active arms are evaluated.
+  - Unary negation of `UINT64` has checked `INT64` output.
 
 ### 4.5 NULL Semantics & Three-Valued Logic (3VL)
 
@@ -486,9 +487,9 @@ All scalar expressions are bound in [`src/sql/binder.rs`](../src/sql/binder.rs) 
 
 | Construct | Syntax | Return Type | NULL Behavior | Notes |
 | :--- | :--- | :--- | :--- | :--- |
-| Searched `CASE` | `CASE WHEN cond1 THEN r1 [WHEN ...] [ELSE r_else] END` | First non-untyped branch type (see [§4.4](#44-set-operation-values-case--coalesce-type-unification)) | `NULL` conditions do not match; omitted `ELSE` returns `NULL` | Short-circuits: `THEN` and later `WHEN` branches evaluate only for active unmatched rows |
+| Searched `CASE` | `CASE WHEN cond1 THEN r1 [WHEN ...] [ELSE r_else] END` | Lossless common branch type or dynamic (see [§4.4](#44-set-operation-values-case--coalesce-type-unification)) | `NULL` conditions do not match; omitted `ELSE` returns `NULL` | Short-circuits: `THEN` and later `WHEN` branches evaluate only for active unmatched rows |
 | Simple `CASE` | `CASE op WHEN v1 THEN r1 [WHEN ...] [ELSE r_else] END` | Same as searched `CASE` | Compares `op = v_i` with `sql_compare` (`NULL = NULL` does **not** match) | Short-circuits matching rows |
-| `COALESCE` | `COALESCE(e1 [, e2, ...])` (≥ 1 arg) | First non-untyped argument type | Returns first non-`NULL` argument, or `NULL` if all are `NULL` | Short-circuits: remaining args are evaluated only for still-`NULL` rows |
+| `COALESCE` | `COALESCE(e1 [, e2, ...])` (≥ 1 arg) | Lossless common argument type or dynamic | Returns first non-`NULL` argument, or `NULL` if all are `NULL` | Short-circuits: remaining args are evaluated only for still-`NULL` rows |
 | `NULLIF` | `NULLIF(a, b)` | Type of `a` | Returns `NULL` if `a = b` (`sql_compare` returns `Equal`); otherwise returns `a` (if `a` is `NULL` returns `NULL`; if `b` is `NULL` returns `a`) | Cross-numeric comparison works (`NULLIF(1, 1.0)` → `NULL`) |
 
 ### 6.4 Date & Time Support
