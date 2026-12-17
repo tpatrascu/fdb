@@ -8,6 +8,10 @@
 
 ## 1. Executive Summary & Design Principles
 
+**Primary execution goal — maximize zero-copy Apache Arrow execution and use Arrow compute kernels by default.** Keep data in Arrow arrays from scan through OLAP and DBSP to columnar output. Pass existing buffers, validity and weights by reference or transfer their ownership. Allocate only the changed columns, masks or state that the next operation actually needs. Every payload copy and custom kernel needs a specific reason and a test (§4.4).
+
+**Post-A1.3 design.** Phases 1–5 have implementations. The [architecture review](../plans/vectorized_optimizer_dbsp_spine/architecture_review_plan.md) tracks remaining work before Phase 6. The [vectorization plan](../plans/vectorized_optimizer_dbsp_spine/vectorization_drift_plan.md) implements the next changes in §§3–8. These sections describe the target where the plan identifies a gap. [Execution documentation](../docs/EXECUTION.md) and [storage layouts](../docs/STORAGE_FORMAT.md) describe the running engine and persisted formats.
+
 `fdb` is built around an Arrow-native mutable PAX B+ tree with a 64B-aligned CoW `BufferPool`, append-only in-page MVCC, group-commit WAL, secondary B+ tree indexes, and a synchronous `sqlparser`-based SQL layer (`src/sql/`).
 
 Previously, `fdb` stored per-slot DBSP Z-set weights (`weights: [i64; N]`) directly inside every PAX B+ tree leaf and derived historical DBSP catch-up deltas via full-table MVCC scans (`diff_zset`). That conflated two incompatible models: a `RowId`-clustered B+ tree cannot perform key-based weight consolidation or zero-weight elimination, SQL base tables always have implicit weight `+1`, and pinning OLTP `VACUUM` to lagging views degrades base-table storage.
@@ -19,7 +23,7 @@ This specification defines a **clean three-layer, 100% synchronous architecture*
 - **Layer 3 — Unified Vectorized OLAP & Out-of-Core DBSP (`PlanGraph`, Push Pipelines, `ColumnarSpine`):**
   - **One SQL Frontend & Semantics:** Built solely on `sqlparser 0.64` (IEEE-754 `total_cmp` floats, checked integer overflow, strict 3-valued SQL NULL logic, `_row_id` virtual column on base tables, PostgreSQL identifier folding).
   - **One Arena-Based Logical DAG IR (`PlanGraph`):** Decouples relational/Z-set algebra from physical execution. One optimizer optimizes OLTP, OLAP, and DBSP materialized views simultaneously.
-  - **One Columnar Data Unit (`ExecBatch`) & Push-Pipeline Model:** Vectorized Arrow operators (`Filter`, `Project`, `UnionAll`, `Negate`, `VecExpr`) are shared verbatim between batch OLAP queries (`weights = None`) and incremental DBSP circuits (`weights = Some`).
+  - **Shared vector execution:** Dense Arrow `ExecBatch`es cross ownership boundaries. Within a synchronous chain, operators compose row selections and share typed expression kernels across batch queries and signed DBSP deltas. Only consumers that need dense rows pay for gathering them.
   - **One Shared Columnar Block Format & LSM-Spine:** Immutable checksummed columnar blocks power **all three** out-of-core subsystems: OLAP spill (`.run`), DBSP `ColumnarSpine` traces (`.spine`), and logical Z-set CDC segments (`.clog`).
   - **Sync-by-Default, Async-Optional DBSP Views:** Materialized views update synchronously on commit by default (preserving read-your-writes consistency), with an optional asynchronous mode tailing `CdcReader` on a background worker.
   - **Optional Future Wire Protocol:** Arrow Flight SQL (`arrow-flight = "60"`, feature-gated) can stream `ExecBatch`es (both query results and Z-set CDC streams) without pulling in DataFusion.
@@ -40,7 +44,7 @@ flowchart TB
     OPT -- "CREATE MATERIALIZED VIEW" --> DBSP["5c. Composable DBSP Circuits (src/dbsp/circuit.rs)\nSync (commit) or Optional Async (CDC tail) over ExecBatch (weights = Some)"]
 
     subgraph SharedExec["Shared Vectorized & Out-of-Core Core"]
-        VEC["VecExpr & Arrow Kernels (src/exec/vec_expr.rs)\narrow-arith / arrow-ord / arrow-select"]
+        VEC["Zero-copy Arrow views & compute kernels (src/exec/vec_expr.rs)\narrow-arith / arrow-ord / arrow-select"]
         MEM["MemoryManager & SpillManager (src/exec/spill/)"]
         HASH["Partitioned Spillable Hash Table\n(Grace HashJoin, Spilling HashAggregate)"]
         SPINE["Sorted Columnar Runs & LSM-Spine (src/exec/spill/spine.rs)\nExternal Sort, Window, SMJ + Durable DBSP Traces"]
@@ -52,7 +56,7 @@ flowchart TB
     end
 
     subgraph Storage["Layer 1: Pure Relational PAX B+ Tree (Format v1, No weights[])"]
-        SCAN["Cursor-Chunked PAX Scanner & Morsel Splitter\nShort smo_lock, Vectorized Take, Coalesced 4K-8K Batches"]
+        SCAN["Cursor-Chunked PAX Scanner & Morsel Splitter\nShort smo_lock, leaf predicates, detached row/byte chunks"]
         BP["Arrow CoW BufferPool\nUnlocked Disk I/O + Scan-Resistant Eviction"]
         WAL["Physical WAL + LogicalDeltaChunk + TxnCommit\n(Single commit authority, 1 group fdatasync)"]
         MVCC["MVCC TxnManager (VACUUM tracks active snapshots only)"]
@@ -107,8 +111,14 @@ flowchart TB
 ### 3.3 Internal-Node Morsel Partitioning — *Implemented*
 - `split_table_morsels(bp, table, range, target_morsels) -> TableMorselPlan` walks internal nodes only (zero leaf I/O) to produce disjoint `Range<RowId>` morsels and approximate row-count statistics for the optimizer.
 
-### 3.4 Vectorized Leaf Extraction & Batch Coalescing — *Implemented*
-- Uses Arrow `filter_record_batch` / `take_record_batch`, compacts `StringViewArray`/`BinaryViewArray` views so detached batches never pin buffer-pool frames, and coalesces PAX leaves into 4,096–8,192 row `ExecBatch`es.
+### 3.4 Leaf-local filtering and late materialization
+
+A PAX leaf is a unit of storage. The worker forms vectors across leaves, bounded by both row and byte targets (§8.1). Partial vectors, selective limits and wide single rows are normal.
+
+1. After releasing the structural lock, intersect MVCC visibility and the active half-open RowId range. Preserve slot order. Fences bound RowIds, while bitmap allocation permits holes and unordered slots.
+2. On eligible scans, read just the predicate columns on those slots. Evaluate an exact, safe predicate (§6), intersect SQL TRUE with the candidates, then size and extract the surviving payload and residual inputs. Recompute any dense mask after trimming. Fetch overflow payload only for demanded slots. Preserve schema defaults, nulls and virtual RowIds.
+3. A leaf lends zero-copy Arrow slices to eligible synchronous filters, projections and reductions. Aim for zero payload copies for leaf-local work and one direct transfer of surviving values into detached Arrow storage when materialization is required. Only the bounded cursor snapshot queue and a pending split leaf may keep page references between polls. Detach **all** output buffers, including validity, view descriptors and payload, before coalescer retention or downstream emission. Release the last cursor reference before notifying the quiet hint sweeper. A direct append must prove detachment even for full, sliced, partial and single-input batches.
+4. Keep checked descriptor, bounds and UTF-8 validation. A checksum alone cannot establish Arrow invariants. Fused partial reductions may consume visible slots locally when they satisfy §4.2. Cross-operator borrowing from storage is reserved for independently owned immutable runs (§14).
 
 ### 3.5 Format v1 Storage Cleanup (Pure Relational PAX B+ Tree, Zero Legacy Compat)
 All persisted Z-set weight hacks and legacy format compatibility paths are deleted in a single clean-slate **Format v1** (`FORMAT_VERSION = 1`, `file_magic = "PAXDB002"`, `wal_magic = "WAL2"`):
@@ -132,30 +142,50 @@ All persisted Z-set weight hacks and legacy format compatibility paths are delet
 
 ---
 
-## 4. Universal Data Unit (`ExecBatch`) & Vectorized Expressions
+## 4. Dense batches, active rows and vectorized expressions
 
-### 4.1 `ExecBatch`
+### 4.1 Dense `ExecBatch` at boundaries
 ```rust
 #[derive(Debug, Clone)]
 pub struct ExecBatch {
     /// Columnar Arrow 60 batch matching the operator's output schema.
     pub batch: RecordBatch,
     /// `None` => implicit weight +1 for every row (base-table scans & OLAP pipelines).
-    /// `Some(w)` => signed DBSP Z-set multiplicity per row (`w.len() == batch.num_rows()`),
-    ///              used exclusively by the CDC Z-set log, DBSP circuits, and `ColumnarSpine`.
+    /// `Some(w)` => signed Z-set multiplicity per row (`w.len() == batch.num_rows()`),
+    ///              used by signed set operations, CDC, DBSP and ColumnarSpine.
     pub weights: Option<Int64Array>,
+    pub(crate) ownership: BatchOwnership,
 }
 ```
 - **Invariant:** When `weights` is `Some(w)`, `w` has zero nulls; rows with `w[i] == 0` are eliminated before writing to `cdc/`, entering stateful DBSP operators, or emitting from `ColumnarSpine`.
 - **Arrow Type Mapping:** Uses `fdb`'s 1-to-1 mapping ([`DataType::to_arrow_type`](../src/types.rs)): `Boolean`, `Int32`, `Int64`, `UInt64`, `Float32`, `Float64`, `Timestamp(Microsecond, None)`, `Utf8View`, `BinaryView`.
 
-### 4.2 Vectorized Expression Evaluator (`VecExpr`)
-No bytecode VM is used. `MirExpr` lowers into `VecExpr` whose `eval(&self, batch: &RecordBatch, params: &[Value])` operates column-at-a-time over 4,096–8,192 rows per call:
-- **Arithmetic (`+`, `-`, `*`, `/`, `%`, unary `-`):** Checked integer overflow and division-by-zero return `Error::SqlExec`.
-- **Comparisons (`=`, `!=`, `<`, `<=`, `>`, `>=`):** Integer/Timestamp/Bool/`Utf8View`/`BinaryView` use `arrow_ord::cmp`; `Float32`/`Float64` use typed `f32::total_cmp` / `f64::total_cmp` loops (`-0.0 < +0.0`, NaN ordered by bit pattern).
-- **Boolean logic (`AND`, `OR`, `NOT`):** `arrow_arith::boolean::{and_kleene, or_kleene, not}` for exact 3-valued SQL truth tables.
-- **`CASE WHEN`, `COALESCE`, `NULLIF`, `IS [NOT] NULL`, `BETWEEN`, `IN (...)`, `LIKE`/`ILIKE`, `CAST`, Scalar Functions:** Vectorized over Arrow buffers without per-row heap allocations.
-- **OLTP scalar fast path:** Point operators (`PointGet`, `PointUpdate`, `ValuesInsert`) continue using scalar evaluation over `Value`.
+### 4.2 Kernel contract
+
+Lower expressions to `VecExpr`. Dispatch once per vector or typed column, process arrays and validity in bulk, and keep literals and parameters scalar until a consumer requires expansion. Use Arrow kernels whenever they satisfy the contract in §4.4. Verify equivalence to the scalar reference for every dispatch path. Keep an explicit fallback for dynamic or unsupported expressions. Point operations retain scalar evaluation.
+
+- Apply checked arithmetic, division and modulo rules only to active operands. Preserve expression order and the observable error class. Exact mixed numeric comparison uses `SqlNumber` semantics without rounding large integers to floats. Float order and equality follow `total_cmp`, including signed zeros and NaN bits.
+- Carry SQL UNKNOWN through Boolean evaluation. Only a completed filter discards UNKNOWN. In `AND`, FALSE stops evaluation and in `OR`, TRUE stops it. Evaluate fallible or batch-dependent children only on unresolved lanes, including in `CASE`, `COALESCE` and `IN`. Empty selections evaluate nothing. Preserve exact child types and lossless root coercion.
+- Aggregate, parallel combine, window replay, spill and retraction use the same wide integer and exact float states (`ExactFloatSum` or its retractable equivalent for floating SUM/AVG). Finalize at the logical boundary. A change in batch width, run order or SIMD width cannot change rounding, overflow or cancellation.
+
+### 4.3 Active row contract
+
+Within a synchronous call, a `BatchView` borrows a dense input and carries a column mapping and a `Selection`. Identity needs no index allocation. A range or strictly increasing, unique, in-bounds indices map logical positions to the original physical rows. A bitmap may implement the same contract. Check widths and split before narrowing. A filter composes into that mapping, never a chain of indirections. Duplicating or reordering rows requires an explicit gather or a separate join output.
+
+Use logical length for evaluation, limits and zero-column cardinality. Resolve every referenced column, null bit and optional weight through the same mapping. A computed vector over selected rows is indexed by logical position. Projecting a reference only changes metadata. Future dictionary vectors must preserve validity and compare values across dictionaries. Keep encoding choices internal.
+
+Selections and scratch expire before the next input, suspension, worker transfer or retained fan-out. A consumer either processes the view synchronously or materializes bounded dense output (§7.1). Encoders, public iterators and storage never need to interpret selections.
+
+### 4.4 Zero-copy Arrow and kernel selection
+
+Apply the following order to each operator, including scans, joins, aggregates, sorting, windows, CDC and DBSP.
+
+1. **Reuse.** Forward an identity batch, project existing `ArrayRef`s, slice contiguous ranges with their original offsets and validity, pass scalar `Datum`s, and transfer owned results. Keep non-contiguous rows as an Arrow bitmap or indices for as long as possible. Dense describes row layout. Dense output can share buffers.
+2. **Compute in Arrow.** Prefer `arrow_ord::cmp` for like-typed comparisons, `arrow_arith` for Kleene logic, checked arithmetic and compatible reductions, and Arrow validity operations for nulls. Reuse an existing mask across columns. A computed result may need a new buffer. Its unchanged inputs should never be copied merely to invoke a kernel.
+3. **Gather only on demand.** Prefer Arrow `filter`, `take` or `interleave` on just the required arrays. For sparse fallible expressions restrict the operands first. Share byte-view payloads where lifetime and admission permit. Fuse gathering, right-sizing and page detachment when a single owned output can satisfy all three. Avoid concatenate-then-take and unconditional view compaction.
+4. **Justify exceptions.** Use a typed kernel directly over Arrow buffers when a library operation lacks the required semantics, violates lifetime or memory bounds, or a measured alternative avoids materialization. Examples include exact float accumulation, mixed numeric comparisons and typed hash probes. Keep row conversion at explicit row APIs, point paths or demonstrably necessary dynamic fallbacks. Document each exception and test it against a reference. Recheck on Arrow upgrades.
+
+Count bytes actually moved separately from newly computed values and metadata. Verify shared backing and offsets through the last consumer, observe which kernels ran and benchmark dense as well as sparse workloads. A call to an Arrow API alone proves neither zero-copy behavior nor semantic parity.
 
 ---
 
@@ -240,6 +270,8 @@ Four deterministic passes over `PlanGraph`:
 3. **Phase 3 — Statistics & Cost-Based Join Ordering (`stats.rs`, `join_order.rs`):** B+ tree internal-node cardinality estimates, DPccp for ≤ 10 relations (greedy fallback for > 10), smaller side oriented as `HashJoin` build side, equi-key extraction.
 4. **Phase 4 — Access-Path Extraction & Target Lowering (`access_path.rs`, `planner.rs`):** `_row_id` bounds and secondary index selection, branching cleanly into OLTP fast paths, OLAP push pipelines, or DBSP circuits.
 
+**Physical scan contract.** Carry separate mappings for predicate inputs, residual inputs and outputs through pruning and lowering. A leaf predicate must be equivalent under §4.2 and safe to move across preceding expressions, including UNKNOWN and errors. Keep uncertain terms in their ordered residual. A partial pruning test always needs a recheck. Apply limit hints only after qualification. Index scans retain MVCC and predicate rechecks. Cost PAX scan and coalescing against index traversal plus projected row fetches using selectivity, distinct counts, width and confidence when available. Preserve point lookups and a deterministic fallback for missing statistics.
+
 ---
 
 ## 7. Synchronous Morsel-Driven Vectorized Executor (`src/exec/pipeline/`)
@@ -249,18 +281,24 @@ Four deterministic passes over `PlanGraph`:
 - Zero `tokio`: synchronous `std::thread` worker pool (`worker_threads == 1` or small tables run inline on caller's thread).
 - Traits: `PipelineSource`, `VectorizedOp`, `PipelineSink` (with per-worker `LocalState`, `combine`, and `finalize`).
 
+Compile adjacent eligible stateless operations into a synchronous chain (§4.3) behind these traits. Sources may use the same kernels locally. A filter followed by a passthrough project must avoid copying discarded columns. Extend the chain through consumers that can finish within the call, such as a partial COUNT over a mask or a probe over selected Arrow keys. An operator that retains only its own aggregate state can borrow its inputs. Retained queues, spools, builds, runs, result buffers and stateful DBSP inputs accept only dense, independently admissible data. A dense-only kernel may gather the referenced inputs once for a bounded chunk. Record why a fallback ran. Preserve cancellation, flush, early stop and limit accounting in eager and lazy execution.
+
 ### 7.2 Physical Operators (In-Memory & Spillable)
 
 | Operator | In-Memory Fast Path | Out-of-Core Spill Behavior |
 | :--- | :--- | :--- |
-| **`PaxMorselSource`** | Claims `Range<RowId>` morsels from `split_table_morsels`, scans via `PaxRangeCursor`, coalesces 4K–8K unweighted `ExecBatch`es | Streaming — O(1) memory per worker |
+| **`PaxMorselSource`** | Claims `Range<RowId>` morsels from `split_table_morsels`, applies §3.4 through the shared cursor core, coalesces detached rows | Streaming — O(1) memory per worker |
 | **`SpineScanSource`** | Streams consolidated `ExecBatch`es directly from a DBSP `ColumnarSpine` via `MergeCursor` | Streaming — O(active levels) memory |
-| **`FilterOp` / `ProjectOp`** | Runs `VecExpr` + `filter_record_batch` (preserving `weights` in lockstep when `Some`) | Stateless — O(batch size) memory |
-| **`HashJoin` (`Inner`/`Left`/`Semi`/`Anti`)** | Open-addressed hash table over normalized equi-keys + columnar payload chunks | **Grace Hash Join:** Radix-partition build & probe into $P$ (e.g., 64) `.run` spill files; join one partition at a time (recursively re-partitioning skewed partitions) |
-| **`HashAggregate` & `Distinct`** | Thread-local pre-aggregation into compact group table (`total_cmp` `Min`/`Max`, checked `i64` sum) | **Partitioned Hash Agg:** Spill overflow groups into $P$ radix hash partitions as partial-aggregate batches; merge per partition |
-| **`Sort` / `TopK`** | Bounded heap for `LIMIT k`; encoded-key sort in RAM for unbounded `ORDER BY` | **External Merge Sort:** Flush sorted `.run` files at memory cap; stream output via k-way `MergeCursor` |
+| **`FilterOp` / `ProjectOp`** | Composes selections and projections, computes only required active values, keeps weights aligned | Stateless — O(batch size) memory |
+| **`HashJoin` (`Inner`/`Left`/`Semi`/`Anti`)** | Typed or generic hash table over normalized equi-keys with columnar payload chunks | **Grace Hash Join:** Radix-partition build & probe into $P$ (e.g., 64) `.run` spill files; join one partition at a time (recursively re-partitioning skewed partitions) |
+| **`HashAggregate` & `Distinct`** | Typed ungrouped reductions or local group tables with exact states (§4.2) | **Partitioned Hash Agg:** Spill overflow groups into $P$ radix hash partitions as partial-aggregate batches; merge per partition |
+| **`Sort` / `TopK`** | Bounded heap for `LIMIT k`; typed or encoded sort in RAM for unbounded `ORDER BY` | **External Merge Sort:** Flush sorted `.run` files at memory cap; stream output via k-way `MergeCursor` |
 | **`Window`** | Group/sort by `(PARTITION BY, ORDER BY)` and evaluate window functions vectorially | Same sorted `.run` + k-way `MergeCursor`, evaluating one partition at a time |
-| **`CteSpoolSink`** | Stores `Vec<ExecBatch>` in RAM for `ref_count > 1` CTEs | Spills sequential chunks to `.run` file under `MemoryManager` |
+| **`CteSpoolSink`** | Shares immutable admitted Arrow batches among readers of reused CTEs | Spills sequential chunks to `.run` file under `MemoryManager` |
+
+**Key semantics and representation.** Define equality, ordering, null treatment, coercion and compatible partition hashing per operation. Group NULLs together, apply the join’s ordinary or null-safe policy, and honor direction, null placement and tie rules in ordered operators. Dispatch homogeneous fixed-width keys directly over typed Arrow arrays without per-row serialization. Use a generic path for composite, dynamic and variable-width keys. Require equal keys to land in the same partition across workers, build/probe, spill and replay for a given seed. Verify equality on collisions.
+
+Canonical bytes are required where the consumer needs them, including ordered run fences, seeks and persisted key channels. Convert at that boundary, reuse only compatible prefixes and account for encoded buffers separately. A payload-only scan can omit keys. Index, hash and ordering contracts may require distinct encodings.
 
 ### 7.3 MVCC Snapshot & Cancellation Safety
 - One `OwnedTransaction` owns the query's `Snapshot` across all pipelines, guarded by a RAII `ReadOnlyGuard` so `LIMIT` early stops, runtime errors, or dropped `SqlBatchStream` iterators never leak `oldest_active_read_ts()`.
@@ -278,7 +316,10 @@ pub struct MemoryManager {
     peak_bytes: AtomicUsize,
 }
 ```
-- Every pipeline breaker and DBSP `ColumnarSpine` holds RAII `MemoryReservation` guards (`try_grow`/`shrink`). Reaching `spill_trigger_bytes` flushes the largest partition or L0 run to disk; exceeding `limit_bytes` for non-spillable allocations returns `Error::MemoryLimitExceeded`.
+- Bound vectors by `target_batch_size` (4,096), `target_batch_bytes` (4 MiB) and available operator workspace. A singleton may exceed a target only if its entire working set fits. Logical size guides chunking. Physical capacity governs admission.
+- A transient selection can reference a large parent without compaction. Preserve every owner through the last alias. Admit additional masks, indices, computed buffers, key storage and scratch before allocation. Count shared backing once, including weights, and preserve bufferless anchors. Fresh scan buffers remain bounded under their source contract.
+- Reuse immutable admitted Arrow owners for read-only consumers. For independent retention use transactional staging. Transfer eligible exclusive dense input. Right-size sparse input under the existing retained-capacity test (over both 4 KiB and twice logical bytes) and byte-view rules. Pre-admit the overlapping copy peak for shared, pinned or foreign input. On refusal preserve the original input and charges for retry.
+- Protect enough workspace to drain an independent unit before accepting spillable state. The spill trigger is advisory. Split, drain or request cooperative worker relief on pressure. Hard refusal permits no allocation against that request. Return `Error::MemoryLimitExceeded` when progress is impossible. Cancellation releases all reservations and temporary files.
 
 ### 8.2 Shared Columnar Block & Sorted Run Format (`.run` / `.spine` / `.clog`)
 **One shared, checksummed columnar block encoding** powers OLAP spills (`.run`), DBSP `ColumnarSpine` runs (`.spine`), and CDC Z-set frames (`.clog`):
@@ -302,16 +343,18 @@ Columnar Data Block (shared across .run, .spine, and .clog):
 ```
 
 Sorted run files (`.run` / `.spine`) wrap blocks with a 64B header (`"FDBR"`), schema + sort order descriptor, `Data Block 0..M-1` (with `min_key`/`max_key`), a **Sparse Block Index**, an optional **Blocked Bloom Filter** (for DBSP point/join seeks), and a 16B checksummed footer.
-- **Exact `fdb` key order:** Reuses [`src/index/key.rs`](../src/index/key.rs) order-preserving encoding (extended with `DESC` bitwise inversion and `NULLS FIRST` / `NULLS LAST`), matching `total_cmp` SQL order identically.
+- **Exact key order:** Encoded sort keys use order-preserving primitives with direction and null placement, matching §7.2. Only dense data and format-defined keys enter blocks. Selections, typed hash tables and process-local dictionary IDs stay in memory.
 - **Directory layout:**
   - Ephemeral OLAP spills: `<db_dir>/tmp_spill/q_<query_id>_<seq>.run` (deleted on drop, swept on `Database::open`).
   - Durable CDC log: `<db_dir>/cdc/seg_<seg_id>.clog` + `<db_dir>/cdc/manifest.current`.
   - Durable DBSP spines: `<db_dir>/views/v_<view_id>/run_<run_id>.spine` + `manifest.current`.
 
+On read, reuse validated, aligned immutable block buffers as Arrow arrays when layout, endianness and lifetime allow. Keep their reservation with the last alias. Otherwise decode once into owned Arrow buffers. On write, encode directly from the demanded arrays. Avoid copying a temporary dense slice before encoding.
+
 ### 8.3 Streaming `MergeCursor`
-A reusable $K$-way merging cursor over any mix of in-memory sorted `ExecBatch` runs and on-disk `.run`/`.spine` readers:
+A reusable $K$-way merging cursor handles a mix of in-memory sorted `ExecBatch` runs and on-disk `.run`/`.spine` readers. Forward a contiguous winning range as an owned Arrow slice when no consolidation or right-sizing is needed. Otherwise gather selected rows once with Arrow interleave. Skip key output for payload-only readers.
 - **Raw Sort Mode (`weights = None`):** Emits every row in sorted order (OLAP `ExternalSort`, `Window`, `SortMergeJoin`).
-- **Z-Set Consolidate Mode (`weights = Some`):** Sums `i64` weights of adjacent equal `(key, payload)` entries (`checked_add`), **dropping entries whose net weight reaches `0`** (DBSP compaction and reads).
+- **Z-Set Consolidate Mode (`weights = Some`):** Combines adjacent equal `(key, payload)` entries with checked wide accumulation, drops net zeros and narrows to `i64` only at logical emission (DBSP compaction and reads).
 - Supports `seek(encoded_key)` via Sparse Block Index + Bloom Filter in $O(\log B)$.
 
 ### 8.4 LSM-Spine (`ColumnarSpine`)
@@ -367,7 +410,7 @@ pub enum CdcDdlEvent {
     DropTable   { table_id: TableId },
 }
 ```
-- **Schema evolution safety:** `AddColumn` is append-only with an immutable default value. When replaying an older `ZSetDelta` (`schema_version < current`), trailing columns are filled with their `ColumnDef.default` (or `NULL`), while views bound to an older projection only read columns `0..k`.
+- **Schema evolution and buffer reuse.** `AddColumn` is append-only with an immutable default. Reuse unchanged Arrow columns and weights by reference. Map each bound projection explicitly and synthesize only demanded missing columns from their defaults or NULL. Never emit a pruned base-table image to a full-width CDC subscriber.
 - **Uniformity across base tables and views:** Materialized view step outputs have the exact same `ExecBatch` (`weights = Some`) Z-set type, allowing downstream subscribers to tail either base tables or materialized views through one interface.
 
 ### 9.2 Segmented On-Disk Layout (`<db_dir>/cdc/`)
@@ -403,7 +446,7 @@ pub enum CdcDdlEvent {
    - **Stage 3 (`commit_publish_state`, strict `commit_ts` order):**
      1. Publish `TxnStatus::Committed` in `TxnManager`.
      2. Append the committed `CdcBatch` to `CdcLog` (strictly monotonic `commit_ts`; aborted transactions never enter `cdc/`) and notify waiting `CdcReader`s via `Condvar`.
-     3. Step synchronous `DbspCircuit`s (async views are woken via the same `CdcLog` `Condvar`).
+     3. Publish prepared synchronous view updates (§10.2). Wake async views via the same `CdcLog` `Condvar`.
 2. **Database Checkpoint Ordering (`Database::checkpoint()`):**
    1. Flush & `fsync` `CdcLog` up to `latest_commit_ts` and persist `cdc/manifest.current`.
    2. Flush dirty pages to `data.pax` and persist `CatalogPage`.
@@ -455,24 +498,26 @@ Walking the optimized `PlanGraph` in topological order constructs a general DAG 
 | `PlanGraph` Node | DBSP Circuit Operator | State Storage | Delta Rule |
 | :--- | :--- | :--- | :--- |
 | `Scan(t)` | Input subscription on `TableId` | None | Receives `CdcEntry::ZSetDelta` (`ExecBatch`, `weights = Some`) |
-| `Filter`, `Project` | Reuses **`VecExpr` + `FilterOp`/`ProjectOp`** verbatim | None (stateless) | $\Delta(\sigma(A)) = \sigma(\Delta A)$ |
+| `Filter`, `Project` | Shares active-row kernels (§4) with OLAP through the DBSP stateless evaluator | None (stateless) | $\Delta(\sigma(A)) = \sigma(\Delta A)$ |
 | `UnionAll` | Concatenate / stream sum | None (stateless) | $\Delta(A + B) = \Delta A + \Delta B$ |
 | `Negate` | Negate `weights` array (`-w`) | None (stateless) | $\Delta(-A) = -\Delta A$ |
 | `Distinct` | `SpineDistinctOp` | 1 `ColumnarSpine` (key = full row) | Emit `+1` on `old <= 0 && new > 0`; `-1` on `old > 0 && new <= 0` |
 | `Join(Inner)` | `SpineBilinearJoinOp` | 2 `ColumnarSpine`s (`I(A)` & `I(B)` keyed by `eq_keys`) | $\Delta A \bowtie \Delta B + I(A)_{t-1} \bowtie \Delta B + \Delta A \bowtie I(B)_{t-1}$ |
 | `Join(Left / Semi / Anti)` | `SpineOuterJoinOp` / `SpineSemiJoinOp` | 2 `ColumnarSpine`s + match count per left key | Retracts NULL-padded row when match count goes $0 \to >0$ (and vice versa) |
-| `Aggregate` | `SpineGroupByOp` | 1 `ColumnarSpine` per group (`Count`, checked `SumI64`, `SumF64`, `Avg`) + optional sorted `ColumnarSpine` for retraction-safe `Min`/`Max` | Retracts old group row (`-1`), inserts new group row (`+1`); deletes group when `count == 0` |
+| `Aggregate` | `SpineGroupByOp` | Group state in a `ColumnarSpine` with §4.2 arithmetic + optional sorted `ColumnarSpine` for retraction-safe `Min`/`Max` | Retracts old group row (`-1`), inserts new group row (`+1`); deletes group when `count == 0` |
 | `TopK` / `Window` | `SpineWindowOp` | 1 `ColumnarSpine` ordered by `(PARTITION BY, ORDER BY)` | Recomputes only partitions touched by keys in $\Delta$, diffing old vs. new partition output |
-| Shared `NodeId` (`ref_count > 1`) | Multi-consumer stream fan-out | None | Passes `ExecBatch::clone()` (O(1) Arrow `Arc` refcount bump) |
+| Shared `NodeId` (`ref_count > 1`) | Multi-consumer stream fan-out | None | Shares admitted immutable dense batches or snapshots until the final reader drops |
+
+A linear chain may carry active rows within one synchronous step. Preserve consolidation before fallible work on cancelling deltas, signed weight alignment and one publication per logical step. Consolidation, shared snapshots, replayable bursts and publication end borrowed lifetimes. Prepare all conversions and reservations before Stage 3.
 
 ### 10.2 Maintenance Modes: Synchronous Default, Asynchronous Optional
 Every `CREATE MATERIALIZED VIEW` supports a `ViewRefreshMode`:
 - **`ViewRefreshMode::Sync` (Default — `CREATE MATERIALIZED VIEW v AS SELECT ...`):**
   - Pre-commit validation (Stage 1): checks `i64` sum overflow headroom before appending `TxnCommit` (or validates against internal `i128` accumulators).
-  - Stage 3 publication: steps the circuit in strict `commit_ts` order before `txn.commit()` returns. `SELECT * FROM v` immediately reflects the committed transaction (**read-your-writes consistency**).
+  - Stage 3 publishes prepared state in strict `commit_ts` order before `txn.commit()` returns. `SELECT * FROM v` immediately reflects the committed transaction (**read-your-writes consistency**).
 - **`ViewRefreshMode::Async` (Optional — `CREATE MATERIALIZED VIEW v REFRESH ASYNC AS SELECT ...`):**
   - Decouples heavy multi-way join / window view maintenance from OLTP commit latency.
-  - A lightweight synchronous background worker tails `CdcReader` from `view.applied_commit_ts + 1` in coalesced batches, stepping `DbspCircuit` and advancing `view.applied_commit_ts`.
+  - A lightweight synchronous background worker tails `CdcReader` from `view.applied_commit_ts + 1` in bounded groups of Arrow batches, sharing immutable buffers where possible, stepping `DbspCircuit` and advancing `view.applied_commit_ts`.
   - Exposes `db.view_applied_commit_ts(name)` and `db.wait_for_view_commit_ts(name, target_ts, timeout)` for callers that need causal read-after-write barriers.
 - **Lock-free view reads (both modes):** Querying `SELECT ... FROM my_view` snapshots the output `ColumnarSpine`'s immutable `Vec<Arc<SpineRun>>` (**O(1), lock-free during scan**), so long OLAP queries over a view never block commits or async catch-up.
 
@@ -484,7 +529,7 @@ Because every `DbspCircuit::step(commit_ts, deltas)` produces an output `ExecBat
 ### 10.4 Durable View Definitions, Checkpoints & $O(|\Delta|)$ Log-Based Crash Recovery
 1. **Catalog persistence (Format v1):**
    - `CatalogPage` stores `ViewCatalogEntry { view_id, name, sql_definition, refresh_mode, source_table_ids, created_at_commit_ts }`.
-   - `CREATE MATERIALIZED VIEW` seeds the circuit from a consistent MVCC snapshot at `seed_ts = latest_commit_ts()` via `PaxMorselSource` (implicit `+1`), writes its initial checkpoint manifest at `seed_ts`, and registers it atomically under `commit_ddl_gate.write()`.
+   - `CREATE MATERIALIZED VIEW` seeds the circuit from a consistent MVCC snapshot at `seed_ts = latest_commit_ts()` using projected PAX scans (implicit `+1`). Pin history and CDC, stage bounded dense inputs off the DDL gate and bootstrap once for the complete snapshot. Persist only canonical state at `seed_ts`. Revalidate dependencies, close the sync tail or arrange async replay, and register atomically under the gate. Reseeding follows the same contract.
 2. **Atomic View Checkpoint (triggered on `Database::checkpoint()`, periodic delta threshold, or `db.checkpoint_view(name)`):**
    - Under a brief snapshot lock at `applied_ts`, flush each operator's in-memory L0/L1 runs to immutable `.spine` files in `<db_dir>/views/v_<view_id>/` and `fsync` them.
    - Write `<db_dir>/views/v_<view_id>/manifest.<applied_ts>.tmp` (`{ view_id, checkpoint_commit_ts: applied_ts, operator_run_ids }`), `fsync`, atomic `rename` to `manifest.current`, `fsync` directory.
@@ -516,6 +561,8 @@ pub struct ExecutionConfig {
     pub worker_threads: usize,
     /// Target rows per coalesced `ExecBatch` (default: 4096).
     pub target_batch_size: usize,
+    /// Target logical bytes per batch (default 4 MiB, minimum 16 KiB).
+    pub target_batch_bytes: usize,
     /// PAX leaves scanned per `smo_lock.read()` chunk (default: 64).
     pub cursor_chunk_leaves: usize,
     /// Per-DBSP-Spine in-memory run budget before flushing L2+ to disk (default: 32 MiB).
@@ -552,21 +599,24 @@ pub struct CdcConfig {
 - `EXPLAIN DBSP <sql>` — lowered `DbspCircuit` topology (`Stateless` vs. `ColumnarSpine`, `Sync` vs. `Async`).
 - `ExecutionStats` / `DatabaseStats`: `rows_scanned`, `batches_processed`, `peak_memory_bytes`, `bytes_spilled`, `spill_files_created`, `spine_compactions`, `cdc_segments`, `cdc_bytes_retained`, `cdc_last_commit_ts`, `cdc_min_pinned_ts`.
 
+Track logical and physical rows, selected rows, Arrow kernel dispatches, reused buffers, payload gathers and bytes by reason, leaf overflow reads, typed versus encoded key rows, fallback reasons and peak selection scratch. Collect detailed counters in tests or profiling builds, outside per-row synchronization.
+
 ---
 
 ## 12. Phased Implementation Plan & Verification Strategy
 
-Each phase is self-contained and must keep `cargo test --locked --all-targets`, `cargo clippy --locked --all-targets`, and `cargo fmt --all -- --check` green before advancing.
+Check each phase with `cargo test --locked --all-targets`, `cargo clippy --locked --all-targets` and `cargo fmt --all -- --check`. The [review gates](../plans/vectorized_optimizer_dbsp_spine/architecture_review_plan.md#part-vi--verification-commands--milestone-sign-off) track existing formatting and lint debt through A6. Require buffer reuse and Arrow kernel evidence for every new execution path.
 
 | Phase | Status | Deliverables | Key Verification & Regression Tests |
 | :---: | :---: | :--- | :--- |
 | **1. Storage Scan Upgrades** | Done | `PaxRangeCursor`, unlocked `BufferPool::pin_frame` I/O, `FetchHint::BulkScan`, `split_table_morsels`, vectorized extraction & coalescing | `tests/concurrency_tests.rs` (`--release`): concurrent full-table scans + splitting writers |
 | **2. `PlanGraph` IR & Stratified Optimizer** | Done | `src/sql/ir/`, HIR extensions (CTEs, set ops, subqueries, windows), `src/sql/opt/` (`Apply` decorrelation, CNF pushdown, `ColId` pruning, DPccp join order) | Pass unit tests + `validate()`, `EXPLAIN LOGICAL`, optimized vs. unoptimized equivalence tests |
 | **3. In-Memory Vectorized Push Pipelines** | Done | `ExecBatch`, `VecExpr`, synchronous push-pipeline scheduler, vectorized `Filter`/`Project`/`HashJoin`/`HashAggregate`/`Distinct`/`Sort`/`TopK`/`Window`/`CteSpool`, `execute_stream` | All SQL tests + scalar vs. vectorized differential tests (`-0.0`, `+0.0`, `NaN`, overflow, `NULL`, long `Utf8View`) |
-| **4A. Format v1 Cleanup & Logical Z-Set CDC Log** | **Next** | Reset `FORMAT_VERSION = 1`; strip `PaxLeaf::weights[]`, legacy `UpdateInPlace`/`LeafSplit`/`UpdateWeight`, `insert_weighted`/`add_weight`/`_weight`/`diff_zset`; add `WalRecord::LogicalDeltaChunk`, `CatalogData::views`, `src/cdc/` (`CdcLog`, `.clog` segments + sparse index, atomic manifest, `CdcReader`, durable slots, retention GC), Stage 1/3 commit + checkpoint + crash tail projection | New `tests/cdc_tests.rs` + `tests/recovery_tests.rs`: crash before `TxnCommit` (discarded), crash after `TxnCommit` before `cdc/` append (tail-projected cleanly), torn `.clog` tail truncation, `checkpoint()` WAL truncation safety, segment rotation & GC decoupled from `VACUUM`, `AddColumn` replay, gap-free snapshot+tail bootstrap, `pax-inspect verify` on Format v1 |
-| **4B. `MemoryManager` & Spill-to-Disk** | Planned | `MemoryManager`, `SpillManager`, `.run` sorted columnar file format (shared block codec), `MergeCursor`, Grace `HashJoin`, partitioned `HashAggregate`, external `Sort` & `Window`, `CteSpool` spill | Low-memory stress tests (`memory_limit_bytes = 2 MiB` on 50+ MiB joins/skew/agg/sort/window); byte-exact equality vs. RAM; zero leaked `tmp_spill/` files |
-| **5. `ColumnarSpine` & Composable DBSP Circuits** | Planned | `ColumnarSpine` (size-tiered RAM + `.spine` runs, weight-summing compaction, bloom/index seek), `PlanGraph → DbspCircuit` lowering replacing legacy views, `ViewRefreshMode::Sync` (default) + `ViewRefreshMode::Async` (CDC-tailed worker), `open_view_cdc_reader` | DBSP algebraic property tests (`I(D(s)) == s`, `snapshot(t) == circuit(t)` across inserts/updates/deletes/rollbacks); tiny `spine_mem_budget_bytes` out-of-core test; concurrent OLTP commits + view queries; async view lag & barrier tests |
-| **6. Durable View Checkpoints & Log-Based Recovery** | Planned | Durable `ViewCatalogEntry` in Format v1 catalog, atomic `views/v_<id>/manifest.current` checkpoints, $O(|\Delta|)$ `CdcReader` catch-up on `Database::open`, CDC GC watermark integration | Crash/reopen tests in `tests/recovery_tests.rs`: checkpoint view → commit more txns → vacuum base table → reopen without view checkpoint → verify exact view state via CDC catch-up with zero base-table scan; torn `.tmp` manifest cleanup; forced-eviction re-seed fallback |
+| **4A. Format v1 Cleanup & Logical Z-Set CDC Log** | Implemented | Reset `FORMAT_VERSION = 1`; strip `PaxLeaf::weights[]`, legacy `UpdateInPlace`/`LeafSplit`/`UpdateWeight`, `insert_weighted`/`add_weight`/`_weight`/`diff_zset`; add `WalRecord::LogicalDeltaChunk`, `CatalogData::views`, `src/cdc/` (`CdcLog`, `.clog` segments + sparse index, atomic manifest, `CdcReader`, durable slots, retention GC), Stage 1/3 commit + checkpoint + crash tail projection | New `tests/cdc_tests.rs` + `tests/recovery_tests.rs`: crash before `TxnCommit` (discarded), crash after `TxnCommit` before `cdc/` append (tail-projected cleanly), torn `.clog` tail truncation, `checkpoint()` WAL truncation safety, segment rotation & GC decoupled from `VACUUM`, `AddColumn` replay, gap-free snapshot+tail bootstrap, `pax-inspect verify` on Format v1 |
+| **4B. `MemoryManager` & Spill-to-Disk** | Implemented | `MemoryManager`, `SpillManager`, `.run` sorted columnar file format (shared block codec), `MergeCursor`, Grace `HashJoin`, partitioned `HashAggregate`, external `Sort` & `Window`, `CteSpool` spill | Low-memory stress tests (`memory_limit_bytes = 2 MiB` on 50+ MiB joins/skew/agg/sort/window); byte-exact equality vs. RAM; zero leaked `tmp_spill/` files |
+| **5. `ColumnarSpine` & Composable DBSP Circuits** | Implemented, under review | `ColumnarSpine` (size-tiered RAM + `.spine` runs, weight-summing compaction, bloom/index seek), `PlanGraph → DbspCircuit` lowering replacing legacy views, `ViewRefreshMode::Sync` (default) + `ViewRefreshMode::Async` (CDC-tailed worker), `open_view_cdc_reader` | DBSP algebraic property tests (`I(D(s)) == s`, `snapshot(t) == circuit(t)` across inserts/updates/deletes/rollbacks); tiny `spine_mem_budget_bytes` out-of-core test; concurrent OLTP commits + view queries; async view lag & barrier tests |
+| **Post-5 architecture review** | A1.3 closed | [Vectorization plan](../plans/vectorized_optimizer_dbsp_spine/vectorization_drift_plan.md) before A3, then A3–A6 | Prove Arrow buffer reuse and kernel dispatch, delayed gathers, page release, typed key dispatch, exact semantics and funded spill under contention |
+| **6. Durable View Checkpoints & Log-Based Recovery** | Planned | Durable `ViewCatalogEntry` in Format v1 catalog, atomic `views/v_<id>/manifest.current` checkpoints, $O(\lvert\Delta\rvert)$ `CdcReader` catch-up on `Database::open`, CDC GC watermark integration | Crash/reopen tests in `tests/recovery_tests.rs`: checkpoint view → commit more txns → vacuum base table → reopen without view checkpoint → verify exact view state via CDC catch-up with zero base-table scan; torn `.tmp` manifest cleanup; forced-eviction re-seed fallback |
 | **7. Recursive SQL, Rolling Time-Window & ASOF Joins** | Planned | Additive layer (§13): `INTERVAL` arithmetic, `RecursiveCte` + semi-naive OLAP & nested DBSP `FixedPointOp`, `(equi_key, ts)` `ColumnarSpine` range/band joins, `ASOF JOIN`, rolling `RANGE BETWEEN` windows, watermark temporal GC | Cyclic/acyclic reachability + retraction tests; rolling band-join & `ASOF JOIN` differential tests; watermark GC bounded-disk/RAM test |
 
 ---
@@ -574,6 +624,8 @@ Each phase is self-contained and must keep `cargo test --locked --all-targets`, 
 ## 13. Phase 7 Detail: Recursive SQL, Rolling Time-Window & ASOF Joins (Additive Layer)
 
 Phase 7 builds directly on Phases 1–6 with **no breaking changes** to `PlanGraph`'s acyclic DAG invariants, the push-pipeline traits, the shared `.run`/`.spine`/`.clog` columnar block format, or Phases 1–6's operators.
+
+Recursive feedback, window replay and temporal joins use the same active-row and key contracts. Materialize admitted dense deltas at iteration and state boundaries. Encode seek bounds once per probe range, process matching blocks in vectors and verify RAM, spill and incremental equivalence.
 
 ### 13.1 `INTERVAL` Duration Arithmetic
 - Extend [`src/sql/expr.rs`](../src/sql/expr.rs) and `VecExpr` with microsecond `Interval` literals (e.g., `INTERVAL '1 hour'`, `INTERVAL '30 seconds'`, `INTERVAL '7 days'`) and checked `Timestamp ± Interval` / `Timestamp - Timestamp` arithmetic (durations lower to checked `i64` microsecond offsets; no new on-disk PAX `DataType`).
@@ -615,5 +667,5 @@ Phase 7 builds directly on Phases 1–6 with **no breaking changes** to `PlanGra
 2. **Parallel Range-Split Final Merge Sort:** Partition sorted `.run` files using $N - 1$ quantile splitters so $N$ workers run `MergeCursor` in parallel during multi-GB `ORDER BY`.
 3. **Deep NVMe Prefetching (`fadvise` / Optional `io_uring`):** Issue `posix_fadvise(WILLNEED)` ahead on leaf chunks, `.spine` blocks, and `.clog` segments while keeping the query engine 100% synchronous.
 4. **Feature-Gated Arrow Flight SQL (`features = ["flight-sql"]`):** Thin `arrow-flight = "60"` service streaming both `SqlSession::execute_stream()` and `CdcReader` Z-set streams over gRPC via `spawn_blocking`.
-5. **Per-Leaf Column Zone Maps:** Optional min/max column bounds in PAX leaf headers to skip non-matching leaves in `PaxRangeCursor`.
+5. **PAX metadata decision before format freeze.** Keep the current 56-byte header and page-wide overflow count for the vectorization work. Measure mixed overflow columns and leaf pruning potential. Evaluate per-column overflow bits separately from optional conservative min/max/null summaries. Include all potentially visible versions and added-column defaults. Unknown metadata always requires a scan. Any persisted change needs a distinct format identity, write and recovery maintenance, inspection and reopen tests under the [format policy](../plans/vectorized_optimizer_dbsp_spine/architecture_review_plan.md#backward-compatibility-policy).
 6. **Cold Analytical Spine Tier:** Freezing old read-only `RowId` ranges below `oldest_active_read_ts()` into compressed immutable `.spine` runs for append-heavy time-series tables while keeping hot mutations in PAX B+ tree leaves.

@@ -1,8 +1,8 @@
 # A1.3 — Funded progress for the remaining operators
 
-**Status:** Planned.
+**Closed 2026-12-17.** See the [results and final-run limits](architecture_review_plan_A1.3_results.md#closure). The original plan follows. The [vectorization plan](vectorization_drift_plan.md) now precedes A3.
 
-[A1.2](architecture_review_plan_A1.2.md) is closed with deferred items. Its [results](architecture_review_plan_A1.2_results.md) record the shared admission primitives and the paths they already protect. A1.3 takes over every [deferred item](architecture_review_plan_A1.2_results.md#deferred-items) whose milestone is A1.3. It does not block A3 (see the [main plan](architecture_review_plan.md)). Items touching code that A3 rewrites should land first, or move with that code.
+[A1.2](architecture_review_plan_A1.2.md) is closed with deferred items. Its [results](architecture_review_plan_A1.2_results.md) record the shared admission primitives and the paths they already protect. A1.3 takes over every [deferred item](architecture_review_plan_A1.2_results.md#deferred-items) whose milestone is A1.3.
 
 **Decision:** Finish the A1.2 contract for every operator that retains spillable state.
 - A stage funds the bytes needed to release an independently owned unit of its state before it retains that state.

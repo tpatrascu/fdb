@@ -16,7 +16,9 @@
 
 ## Executive Summary
 
-Remediation finding `N-001` (`SortLocal::consume` double-counting spool-retained batches and forcing an unconditional `detach_staged_batch` copy on every input batch) is not an isolated bug. Reviewing the current tree (`8386ae1`, ~130k LOC) alongside all **15 historical audits** in `review/` (`a209c47` through `e2f07bf`) reveals **six structural fault lines** that regenerate High-severity reliability bugs and performance regressions every time a new phase or operator is added:
+**Execution goal — maximize zero-copy Arrow and use Arrow compute kernels by default.** Across OLAP, spill, CDC and DBSP, share or transfer existing buffers, compute only changed columns and gather only at a consumer that requires it. Follow the [specification](../../specs/vectorized_optimizer_dbsp_spine_spec.md) §4.4. Every workstream must identify any copy or custom kernel it adds, explain the constraint and verify the actual path.
+
+Remediation finding `N-001` (`SortLocal::consume` double-counting spool-retained batches and forcing an unconditional `detach_staged_batch` copy on every input batch) is not an isolated bug. Reviewing the original baseline (`8386ae1`, ~130k LOC) alongside all **15 historical audits** in `review/` (`a209c47` through `e2f07bf`) reveals **six structural fault lines** that regenerate High-severity reliability bugs and performance regressions every time a new phase or operator is added:
 
 1. **Split-brain memory accounting & Arrow 60.2.0 shared-buffer friction:** The engine mixes invisible buffer-embedded reservations (`Buffer::from_custom_allocation` in `retain_shared_batch_reservation`) with opt-in operator-local `MemoryReservation`s, with no handoff contract between them. Every retaining sink (`Sort`, `Window`, `TopK`, `HashJoin`, `NLJ`, `CteSpool`, `Distinct`, `ColumnarSpine`) either double-counts, permanently nests custom allocations (`compact_runs_to_mem`), drops charges silently (0-column / `NullArray` / `DistinctPrefixIter`), leaks uncharged windows before spilling, or pays defensive double-copies (`detach_staged_batch`).
 2. **Four divergent implementations of SQL execution semantics & six key codecs:** Scalar (`src/sql/expr.rs`), RAM OLAP (`src/exec/pipeline/*.rs`), Spilled OLAP (fallback branches inside `pipeline/*.rs`), and Incremental DBSP (`src/dbsp/`) separately re-implement type inference (`CASE`/`COALESCE` first-branch bug), join key coercion/NULL gating, residual short-circuiting (`AndChain`), exact float summation, window frames, `i128`/`i256` accumulation, and key encoding (including DBSP double-encoding `VarBytes`). This pattern recurred in **10 of 15 audits**.
@@ -27,9 +29,11 @@ Remediation finding `N-001` (`SortLocal::consume` double-counting spool-retained
 
 ### Strategic Decision: Refactor Now, Absorb `review/e2f07bf` `B9`–`B21` Cleanly
 
-**Implementation order** — `A1 → A2 → A1.1 → A1.2 → A3 → A4 → A5 → A6`
+**Implementation order** — `A1 → A2 → A1.1 → A1.2 → A1.3 → V → A3 → A4 → A5 → A6`
 
-A1 was implemented in `b5b2afc`, A2 in `e9749bf` and [A1.1](#a11) in `ff190ce`. [A1.2](#a12) is closed with deferred items: its gates pass, including the loaded 60-run gate, and the [A1.2 results](architecture_review_plan_A1.2_results.md) record the evidence. **A3 is the next milestone.** The remaining A1.2 admission and progress items are deferred to a follow-up milestone, [A1.3](architecture_review_plan_A1.3.md), which does not block A3. The [deferred-items table](architecture_review_plan_A1.2_results.md#deferred-items) lists each one with its owning workstream.
+**Next milestone — [V, vectorized execution before A3](vectorization_drift_plan.md).** Keep the A1 ownership and spill guarantees. Prove that a synchronous operator chain can delay gathering rows, that a PAX scan can skip rejected payload, and that a fixed-width join can run without key serialization. A3 builds on these paths.
+
+A1 landed in `b5b2afc`, A2 in `e9749bf`, [A1.1](#a11) in `ff190ce` and [A1.2](#a12) in `5cb33ab`. [A1.3](architecture_review_plan_A1.3.md) closed on 2026-12-17. Use `cb99a76` including the source-read fix as the V baseline. The [closure record](architecture_review_plan_A1.3_results.md#closure) distinguishes completed checks from the partial final run. The [A1.2 deferrals](architecture_review_plan_A1.2_results.md#deferred-items) still assign async progress to A3 and paged locations and descriptor bounds to Tier 2 after A3.
 
 | Introduced in [A1.1](#a11) | Later work that uses it |
 |---|---|
@@ -54,7 +58,7 @@ Verified against `HEAD` (`8386ae1`) and `arrow-buffer`/`arrow-array`/`arrow-sele
 | **Hidden buffer-level charges (`unsafe` custom alloc)** | `src/exec/spill/run_file.rs:1888-1962` (`retain_batch_reservation`, `retain_shared_batch_reservation`) | Operators cannot inspect, unwrap, or absorb a producer's charge. Adds `512 B/col` synthetic wrapper overhead; disables `Buffer::shrink_to_fit`; hides parent slack capacity (`buffer.len()` vs inner `_buffer.capacity()`); slicing 1 row or projecting 1 column pins 100% of upstream batch + `EncodedKeys`. |
 | **Silent charge drop on 0-col / `NullArray` batches** | `src/exec/spill/run_file.rs:1953-1954` | When `columns.is_empty()` and `weights.is_none()`, `reservation` is attached to nothing and drops immediately. |
 | **Permanent 2× double-count + nested custom alloc** | `src/exec/spill/spine.rs:2136-2189` (`compact_runs_to_mem` -> `MemSpineRun::new_charged`) | `MergeCursor` attaches `"merge_spine_output"` to `eb.batch`. Loop charges `acc_res` simultaneously. When `batches.len() == 1`, `MemSpineRun::new_charged` wraps the already-wrapped buffers in a **second** `Buffer::from_custom_allocation` holding `"spine_l1_mem_run"`, permanently double-counting (and stacking on later compactions). |
-| **N-001 class across ALL retaining sinks** | `sort.rs:1067,1734`, `spool.rs:245,425`, `join.rs:884,2202,3475`, `agg.rs:3236,3687`, `window.rs:702,741,839`, `dbsp/ops/window.rs:203` | Every sink retaining batches from `SpoolSource(SpilledRuns|SortedMerge)`, `MergeCursor`, `RunFileReader::read_batch_retained`, or `SpineScanSource` double-counts unless it copies. `SortLocal::consume` now copies *every* batch (including uncharged PAX scans and direct-flush batches) via `detach_staged_batch` (`sort.rs:1067,1143`). |
+| **N-001 class across ALL retaining sinks** | `sort.rs:1067,1734`, `spool.rs:245,425`, `join.rs:884,2202,3475`, `agg.rs:3236,3687`, `window.rs:702,741,839`, `dbsp/ops/window.rs:203` | Every sink retaining batches from `SpoolSource(SpilledRuns\|SortedMerge)`, `MergeCursor`, `RunFileReader::read_batch_retained`, or `SpineScanSource` double-counts unless it copies. `SortLocal::consume` now copies *every* batch (including uncharged PAX scans and direct-flush batches) via `detach_staged_batch` (`sort.rs:1067,1143`). |
 | **`EncodedKeys` bundled onto `ExecBatch` reservation** | `merge.rs:820,1075,1186`; `dbsp/ops/join.rs:614-621` (`DistinctPrefixIter::next_prefix`) | `DistinctPrefixIter` drops `eb` while keeping `enc`, dropping `enc`'s charge while `enc` stays live. Conversely, every `(eb, _)` caller (`SpoolSource`, `SpineScanSource`, `WindowSink`, `SpineGroupByOp`, `SpineTopKOp`, `SpineWindowOp`) pays for dead `EncodedKeys` bytes until `eb` drops. |
 | **Finalize-to-`SpoolBuffer` double-counting** | `sort.rs:1352,1859`, `window.rs:876,1918`, `agg.rs:3173` | Sinks hold `_output_memory` / `global_res` alive while calling `output.push_batches_checked(...)`, charging outputs twice and triggering spurious spool spills. |
 | **Release-before-spill uncharged race windows** | `spool.rs:433,443`, `agg.rs:2950,3685`, `join.rs:912,3479`, `spine.rs:1231,1760,2318`, `merge.rs:1578` | Sinks call `reservation.release_all()` (or `drop(admission)`) before passing live batches to spill/concat/build; concurrent threads can claim the freed headroom and fail the live allocation. |
@@ -99,8 +103,9 @@ Twelve files account for **66,017 LOC** (>50% of `src/`): `join.rs` (10,199), `d
 
 ```mermaid
 flowchart TB
-    subgraph Ownership["1. Unified Ownership & Memory Admission (A1, A1.1, A1.2)"]
-        EB["ExecBatch ownership\nShared allocation groups + newly owned buffers"]
+    subgraph Ownership["1. Unified Ownership & Memory Admission (A1 through A1.3)"]
+        VIEW["V: zero-copy Arrow views + kernels\nLeaf or detached input, bounded scratch"]
+        EB["Dense ExecBatch ownership\nShared allocation groups + newly owned buffers"]
         KEYS["OwnedEncodedKeys { keys, res }\nDecoupled from ExecBatch"]
         STAGE["StagedBatch\nTransfer to sink or writer with continuous admission"]
         WORK["SpillWorkspace (A1.2)\nProtected scratch and mandatory metadata through the next release"]
@@ -123,7 +128,7 @@ flowchart TB
 
     subgraph Semantics["3. Single-Source SQL / OLAP / Spill / DBSP Core (A3)"]
         TY["Unified Type Lattice (sql/types.rs)\nExact branch unification + Unary::Neg(UInt64)->Int64"]
-        KC["Unified Key Codec (exec/keys.rs)\nNo DBSP VarBytes double-encode; preserved Sort->Window keys"]
+        KC["Key semantics (exec/keys.rs)\nTyped hot paths and canonical encoders"]
         JC["Shared Join Core (exec/join_core.rs)\nComposite NULL gate + Dynamic/Timestamp coercion + AndChain"]
         WE["Unified Window & Exact Agg Core\nExactFloatSum/RetractableFloatSum + full RAM==Spill frames + arrow_buffer::i256"]
     end
@@ -135,6 +140,8 @@ flowchart TB
         POOL["ExecThreadPool (A5)"]
     end
 
+    VIEW -->|dense output| EB
+    VIEW -->|admitted scratch| MEM
     EB --> STAGE --> MEM
     STAGE --> WORK --> MEM
     WORK --> MRG
@@ -145,6 +152,7 @@ flowchart TB
     RAII --> RUN
     TY --> JC
     TY --> WE
+    KC --> VIEW
     KC --> JC
     KC --> MRG
     PUB --> SEED
@@ -165,14 +173,19 @@ flowchart TB
 5. **One Semantic Truth Across Four Paths:** For any SQL query `Q`, `RAM OLAP(Q) == Forced-Spill OLAP(Q) == Sync DBSP(Q) == Async DBSP(Q) == ViewCDC Reconstruction(Q)` — including errors (`div-by-zero`, overflow, cast), `-0.0`/`+0.0`/`NaN`, mixed `CASE`/`COALESCE`, composite `NULL` join keys, guarded/transient residuals, all window frames, and `LIMIT 0`.
 6. **Provably Allocation-Free & Contention-Bounded Stage 3:** Stage-3 publication uses statically sized pre-allocated handoff slots (no `debug_assert!`-only release fallbacks), never performs `fsync` or `unlink` under publication locks, never runs view creation scans under `commit_ddl_gate.write()`, and propagates `OpContext::cancelled` through every operator and spine loop.
 7. **Spill progress under contention.** Before accepting spillable state, protect the capacity needed to release an independently owned unit even if competitors claim every remaining byte. Include input refills, conversion, writing and mandatory metadata. Keep scratch reserved through use and charge retained indexes until their last reader drops. The trigger starts spilling early. It provides no guaranteed capacity.
+8. **Separate selection from retention.** Compose row mappings on borrowed input. Admit scratch, preserve the full physical owners and gather only demanded columns at a dense boundary. Page aliases stay inside the cursor. Every new operator specifies its active-row behavior and where it materializes.
+9. **Share semantics across representations.** Dispatch typed kernels once per batch. Canonical encoding is a consumer requirement for specific storage, ordering and generic paths. Measure fallback, copies and encoding alongside memory and throughput. Keep error order, exact arithmetic and signed weights independent of representation.
+10. **Prefer Arrow compute on existing buffers.** Verify identity, projection and contiguous slicing by backing allocation and offset. Count output allocation separately from input copies. Prefer Arrow comparison, Boolean, arithmetic, reduction and selection kernels. Justify a custom loop by semantic tests, admission constraints or measured copy and throughput evidence. Keep it columnar.
 
 ---
 
-## Part III — Phased Refactoring Plan (A1 → A2 → A1.1 → A1.2 → A3 → A4 → A5 → A6)
+## Part III — Phased Refactoring Plan (A1 → A2 → A1.1 → A1.2 → A1.3 → V → A3 → A4 → A5 → A6)
 
 Each workstream must be independently shippable and pass the [sign-off checks](#part-vi--verification-commands--milestone-sign-off) before advancing. Require clean formatting on touched files and repo-wide after A6.
 
 ---
+
+The A1 through A1.3 sections record earlier designs. For current staging use A1.1’s composable ownership and `StagedBatch::prepare`, with A1.2 and A1.3 funding and relief. V defines the transient execution contract.
 
 ### Workstream A1: Unified `ExecBatch` Ownership, `OwnedEncodedKeys` & Zero-Copy Memory Admission
 
@@ -416,9 +429,24 @@ Follow the [detailed design, implementation steps and tests](architecture_review
 
 ---
 
-### Workstream A3: Single-Source SQL / OLAP / Spill / DBSP Semantic Core & Unified Key Codec
+### Workstream A1.3 — Funded progress and worker relief
 
-**Entry gate** — Complete [A1.2](#a12-gate), including the outstanding A1.1 evidence. Apply the spill contract to bootstrap runs, shared keys and window replay, including any new frame buffers.
+Closed. Preserve the [drain and relief contracts](architecture_review_plan_A1.3.md) for all new operator paths. Extend the deterministic sibling-relief test to any new mandatory input refill. Check the [remaining run-read risk](architecture_review_plan_A1.3_results.md#closure) when changing join, top-k or window reads.
+
+### Workstream V — Vectorized execution before A3
+
+Follow the [implementation sequence and exit criteria](vectorization_drift_plan.md). See §§3.4, 4, 6–8 and 10 of the [specification](../../specs/vectorized_optimizer_dbsp_spine_spec.md) for the contract.
+
+| Before A3 | Later expansion |
+|---|---|
+| Zero-copy Arrow selections and shared Arrow filter/project kernels in SQL and weighted DBSP | A3 extends exact semantics and uses the same kernel for bootstrap and residuals |
+| Leaf-local safe predicates, late payload extraction, independent page release | A4 reuses projected seed scans. A5 tunes coalescing, scan choice and reductions |
+| One typed Int64 RAM join and a tested Grace fallback | A3 generalizes key semantics. A5 expands fixed-width coverage and optimizes generic encoding |
+| Counters and independent parity, progress and performance checks | A6 incorporates the cases into the permanent matrix |
+
+### Workstream A3: Shared SQL, OLAP, spill and DBSP semantics
+
+**Entry gate** — Require the [V sign-off](vectorization_drift_plan.md#v5) on top of A1.3. Apply the spill contract to bootstrap runs, shared keys and window replay, including any new frame buffers.
 
 **Solves structurally:** `F-010`, `F-012`, `F-013`, `F-015`, `F-021` (operators), `F-027`, `F-028`, `F-029`, `F-032`, and eliminates the 4-way semantic divergence that recurred in 10 of 15 audits.
 
@@ -428,14 +456,16 @@ Follow the [detailed design, implementation steps and tests](architecture_review
    - Introduce `unify_branch_types`, `infer_unary_type`, and `infer_binary_type` in `src/sql/types.rs`, called by ALL three layers (`HirExpr::inferred_type`, `MirExpr::inferred_type`, `VecExpr::analyze`):
      - `CASE` / `COALESCE`: unify all non-`None` branches with lossless rules; return `None` (`RuntimeType::Unknown` / dynamic) whenever branches span different families (e.g. `Int64` + `VarChar`) or lossy numeric pairs (`Int64` + `Float64`).
      - `UnaryOp::Neg(UInt64)` -> `Some(DataType::Int64)` identically in HIR, MIR, and `VecExpr`.
+   - Make active-row evaluation part of the type and fallibility contract. Preserve scalar constants, exact child types, SQL UNKNOWN and evaluation order through selection composition. Check the locked Arrow kernels first against an independent scalar oracle, including same-type float comparisons. Reuse passing kernels in scans, expressions and DBSP. Retain typed Arrow-buffer fallbacks for uncovered semantics.
    - Update `window.rs` (`expr_array_may_fail`, `eval_window_avg`) to consult `VecExpr::runtime_type()` instead of `inferred_type()`.
 
-2. **Unified Key Codec Module (`[NEW] src/exec/keys.rs`)**:
-   - Consolidate all 6 key encodings (`index/key.rs` order-preserving primitives, `SortKey` / `PartitionKey` from `sort.rs:262`, `JoinKey` from `join.rs:90`, `FullRowKey` from `spine.rs:119`, `DistinctKey` from `agg/distinct_keys.rs`) into one module `src/exec/keys.rs` with typed codecs and shared validation.
+2. **Key semantics, dispatch and canonical encoders (`src/exec/keys.rs`)**
+   - Extend V’s strategy descriptor with operation-specific equality, coercion, NULL policy, order, partition hash and encoding capabilities. Choose matching typed or generic implementations for the entire operator at lowering or binding. Retain the typed RAM join. Keep index order, grouping, DISTINCT, join and full-row spine semantics explicit and independently tested.
+   - Use shared primitives for compatible encodings. Require canonical bytes for ordered fences, persisted keys and generic consumers. Fund conversion at the boundary. Keep identical partition routing across participating paths and validate equality on collisions.
    - **Eliminate DBSP `VarBytes` double-encoding:** `SpineGroupByOp` (`ops/agg.rs:723`) and `SpineWindowOp` (`ops/window.rs:110`) encode directly into self-delimiting multi-column `SortPrefix` keys (`group_cols || row_tiebreaker`, `partition_cols || order_cols || row_tiebreaker`) instead of wrapping encoded bytes in `Value::VarBytes` and encoding a second time.
    - **Preserve keys across stages:**
-     - `SortSink` -> `WindowSink`: pass `EncodedKeys` prefix directly so `WindowSink` slices `partition_by` boundaries straight off the sort keys instead of discarding keys and re-encoding `partition_by` and `order_by` twice!
-     - `SpineGroupByOp`: encode group keys **once** per input delta batch and reuse the encoded slice across `state_spine`, all `extremum_spines`, and all `distinct_spines`.
+     - `SortSink` -> `WindowSink`: reuse a compatible typed ordering or an already admitted encoded prefix. Check column order, types, nulls, direction and tie boundaries before reuse.
+     - `SpineGroupByOp`: encode only required spine prefixes and share compatible slices with their owners across state, extremum and DISTINCT spines.
 
 3. **Shared Join Key & Residual Engine (`[NEW] src/exec/join_core.rs`) (`F-012`, `F-013`, `F-021`)**:
    - Extract canonical join-key normalization, composite NULL gating, mixed-family / `Timestamp`-vs-`VarChar` dynamic comparison, and `VecExpr::AndChain` residual evaluation from `src/exec/pipeline/join.rs` into `src/exec/join_core.rs`.
@@ -455,10 +485,10 @@ Follow the [detailed design, implementation steps and tests](architecture_review
 
 5. **Unified Aggregate Arithmetic, Structural `EXPLAIN DBSP`, Single-Snapshot Seeding & SQL DDL Hygiene (`F-010`, `F-027`, `F-028`, `F-029`, `F-032`)**:
    - Replace hand-rolled 208-LOC `I256` (`src/dbsp/ops/agg.rs:45-253`) with `arrow_buffer::i256`.
-   - Apply the unified expression semantics through the shared `eval_stateless_op` introduced in A1.1. Verify identical rows and error classes across linear, exact and initialization paths.
+   - Use V’s shared kernels in `eval_stateless_batch` and `eval_stateless_op_snapshot`. Verify identical rows and error classes across linear, exact and initialization paths.
    - **Structural `EXPLAIN DBSP` & Single-Boundary Seeding (`F-010`)**:
      - `EXPLAIN DBSP` compiles and inspects the circuit DAG structurally without running `initialize_empty_state` over synthetic zero counts.
-     - View creation stages all base-table snapshot batches into bounded (spillable) input runs and executes **one** logical `bootstrap_from_snapshot` step over the complete snapshot (with `i128` accumulation finalized once at the snapshot boundary), avoiding both artificial `10 / COUNT(*)` errors and per-batch `i64` prefix overflows!
+     - Collect the union of needed columns per source across consumers, preserve an explicit original-to-projected slot map for each scan and adapt full-width CDC input to the same schema. View creation stages projected snapshot batches into bounded (spillable) input runs and executes **one** logical `bootstrap_from_snapshot` step over the complete snapshot (with `i128` accumulation finalized once at the snapshot boundary), avoiding both artificial `10 / COUNT(*)` errors and per-batch `i64` prefix overflows!
    - Short-circuit `SpineTopKOp::prepare_step` when `self.limit == 0` **before** key encoding or spine staging (`F-029`).
    - Update `IncrementalGroupBy` (`src/dbsp/operator.rs`) to use `RetractableFloatSum` for exact float semantics.
    - **SQL Binder & Dependency Hygiene (`F-027`, `F-028`, `F-032`)**:
@@ -468,6 +498,8 @@ Follow the [detailed design, implementation steps and tests](architecture_review
      - Track actual recursion stack depth (and memoize shared `ViewScan` expansions) in `inline_async_view_scans` instead of counting total expansions against `128` (`F-027`).
 
 #### Verification Gate (A3)
+- Repeat V’s selection, typed/generic key, alias and forced-spill tests. Verify cancelled pairs never evaluate guarded residuals. Compare seed, live and replay for multiple projections of the same table, including an empty projection.
+- Complete the [deferred async progress gate](architecture_review_plan_A1.2_results.md#deferred-items) for first frame, lookahead, concat refusal and subscriber changes. Verify watermark and publication boundaries on retry.
 - Differential tests for `F-010` (`10 / COUNT(*)` on populated table; `SUM` with overflowing prefix and representable total across multiple PAX leaves).
 - Differential tests for `F-012` / `F-013` (composite NULL + invalid timestamp, empty opposite input, mixed numeric/text `CASE` keys, `AndChain`-guarded div-by-zero residual, simultaneous left insert + right delete transient pair).
 - Forced-RAM vs forced-spill vs DBSP differential tests for `F-015` covering ALL window frames (`UNBOUNDED PRECEDING..1 PRECEDING`, `CURRENT ROW..UNBOUNDED FOLLOWING`, `RANGE CURRENT ROW..CURRENT ROW`, `Int32`/`Float32`/`Float64` compensated sums, mixed `CASE` expressions).
@@ -491,7 +523,7 @@ Follow the [detailed design, implementation steps and tests](architecture_review
    - **Revalidate all bound stamps under `commit_ddl_gate.write()` (`F-011`):** Both `create_materialized_view_from_graph` and `inline_async_view_scans` verify every `RelNode::Scan` (`table_id`, `schema_version`) and every `RelNode::ViewScan` (`view_name`, `registration_id`) under the DDL guard, returning a stale-registration error if any source was altered or dropped+recreated since binding. Propagate `registration_id` validation into `src/sql/planner.rs:925` as well.
    - **Two-Phase Non-Blocking View Seeding (eliminates OLTP stalls!):**
      1. *Phase A (brief `commit_ddl_gate.write()`):* Validate stamps, reserve `view_id`, arm delta recording (`arm_delta_recording()`), capture `seed_ts = latest_commit_ts()`, pin MVCC history (`txn_mgr.retain_history(seed_ts)`), and pin a temporary `CdcLog` watermark at `seed_ts` (cleaned up via RAII guard on failure). **Release `commit_ddl_gate.write()` immediately.**
-     2. *Phase B (unlocked, OLTP runs at full speed!):* Scan base tables at `seed_ts` into bounded spillable staging and run single-boundary `bootstrap_from_snapshot` (`F-010`). For `Sync` views, catch up committed CDC deltas `(seed_ts, cur_ts]` iteratively outside the DDL lock until the remaining tail is tiny (e.g., `<= 16` commits).
+     2. *Phase B (unlocked, OLTP runs at full speed!):* Use A3’s projected source maps and V’s page release rules at `seed_ts` to scan into bounded dense spillable staging and run single-boundary `bootstrap_from_snapshot` (`F-010`). For `Sync` views, catch up committed CDC deltas `(seed_ts, cur_ts]` iteratively outside the DDL lock until the remaining tail is tiny (e.g., `<= 16` commits).
      3. *Phase C (brief `commit_ddl_gate.write()`):* Re-check name collision & dependency stamps (aborting cleanly if a source table/view was dropped/altered during Phase B), apply the tiny final CDC tail `(cur_ts, latest_ts]` for `Sync` views (or start async worker at `seed_ts + 1` for `Async`), and register the view atomically.
 
 3. **Per-Component Tier-2 Serialization (`src/db.rs`, `src/dbsp/view.rs`)**:
@@ -512,6 +544,7 @@ Follow the [detailed design, implementation steps and tests](architecture_review
    - Check `ctx.is_cancelled()` at every batch/prefix/block boundary so `drop_view()` and `Database::drop()` cancel in-flight joins, aggregations, compactions, TopK, and window replays promptly.
 
 #### Verification Gate (A4)
+- Cancel during a split leaf, selection evaluation and dense handoff. Verify page references, scratch, history and CDC pins are released, with no partial state or watermark movement. Verify that publication never gathers, encodes or allocates.
 - `F-011` race test: bind a view query, swap an identically-typed upstream view/table before `create_materialized_view_from_graph` acquires `commit_ddl_gate.write()`; assert stale-registration error for both `Sync` and `Async`.
 - Off-gate seeding concurrency test: start creating a view over 50k rows while an OLTP writer thread commits transactions continuously; verify OLTP commits proceed concurrently *during* seeding and final view rows equal SQL oracle after seeding finishes.
 - `F-025` flush concurrency test: pause a Tier-2 commit in WAL sync, invoke `flush_all_spines_to_disk`, resume commit; assert no flushed runs are lost, old `MemSpineRun` reservations drop immediately after flush, and committed view matches SQL.
@@ -522,9 +555,9 @@ Follow the [detailed design, implementation steps and tests](architecture_review
 
 ---
 
-### Workstream A5: Vectorized Execution & Runtime Performance Polish
+### Workstream A5: Expand vectorized execution and tune the runtime
 
-**Goal:** Remove the remaining structural CPU, copy, synchronization, and thread-spawning bottlenecks once ownership and bounded execution (`A1`, `A1.1`, `A1.2`), storage (`A2`), semantics (`A3`), and concurrency (`A4`) are clean.
+**Goal:** Remove the remaining structural CPU, copy, synchronization, and thread-spawning bottlenecks once ownership and bounded execution (A1 through A1.3 and V), storage (`A2`), semantics (`A3`), and concurrency (`A4`) are clean.
 
 #### Concrete Changes
 
@@ -533,19 +566,26 @@ Follow the [detailed design, implementation steps and tests](architecture_review
    - Uses scoped work submission (mutex + condvar + panic propagation matching current `execute_pipeline` semantics) so multi-stage OLAP queries incur zero OS thread-creation overhead while keeping `worker_threads == 1` / single-morsel inline execution untouched.
 
 2. **Eliminate Redundant Copies & Allocations in Hot Paths**:
-   - **PAX Scan -> Coalescer (`src/exec/mod.rs`, `src/exec/batch.rs`):** Skip unconditional `.gc()` in `extract_selected_rows` when feeding directly into `PaxCursorCore::coalescer` (which already copies byte-view payloads into freshly owned coalesced buffers), keeping `.gc()` only for uncoalesced `next_leaf_batch` / standalone callers.
+   - **PAX scan and coalescing** — Benchmark direct append of selected rows into admitted owned output. Remove a copy only after proving that no coalescer tail, full-batch fast path, view buffer or validity bitmap pins a mutable page. Preserve uncoalesced detachment. Compare mixed-overflow descriptor work with a checked per-column scan before the format decision in Part V.
+   - **Selection-aware consumers** — Extend V’s synchronous chains to aggregate updates and join probes that can borrow Arrow input without retaining it. Prove a filtered COUNT scans a bitmap without gathering payload. Reuse contiguous winners during merge and validate immutable buffer sharing on run and CDC reads. Keep one admitted decode where the layout requires conversion.
    - **`TopKSink::gather_entries_into_batch` (`src/exec/pipeline/sort.rs:1553-1608`):** Use `arrow_select::interleave::interleave` over the surviving `(batch_idx, row_idx)` entries directly instead of concatenating ALL staged batches (including evicted rows!) and then calling `take`.
    - **`HashAggregateSink` & `DistinctSink` (`src/exec/pipeline/agg.rs`):**
-     - Replace duplicated `Vec<u8>` keys stored in both `key_map` and `key_bytes_order` (and `DistinctLocal` `map` + `order`) with a flat key arena (`key_buf: Vec<u8>` + `Vec<(u32, u32)>` slices) — halving key heap allocations and cutting RAM ~25–40% for string/wide group keys!
+     - Expand V’s typed dispatch to single Int32, Int64 and UInt64 groups, DISTINCT and joins. Measure direct indexing only for bounded dense domains with admitted capacity. For generic keys, replace duplicate owned bytes with a single admitted arena and checked offsets.
+     - Use Arrow validity and aggregate kernels for ungrouped COUNT and MIN/MAX where equivalent. Use checked wide partials for integer SUM and exact float state. Compare selected and dense input, including a fused leaf partial when legal. Require parity before enabling SIMD.
      - Tune the size of the aggregate growth reservations introduced in A1.2. Return optional excess under pressure while retaining the workspace needed to drain.
    - **`ColumnarSpine::write_single_mem_run_to_disk` (`src/exec/spill/spine.rs:2019-2055`):** Encode slice `[off..off+len]` directly into `ColumnarBlock` bytes without calling `compact_sparse_views()` on a throwaway slice that is dropped two lines later.
    - **`SpineGroupByOp` (`src/dbsp/ops/agg.rs`):** Construct throwaway `temp_sort_spine` with `enable_bloom = false` (saving pointless Bloom hashing/allocation on a linear-scan sort), and write `state_delta` directly in `SortPrefix` order (eliminating the `FullRow` `DeltaConsolidator` -> `SortPrefix` re-encode round trip).
-   - **`HashJoin` Grace repartition (`src/exec/pipeline/join.rs`):** Persist precomputed canonical join keys in the run file's key channel during Grace spill so recursive repartitioning and partition hash-table builds avoid re-evaluating `VecExpr`s and re-encoding keys at every depth.
+   - **`HashJoin` Grace repartition (`src/exec/pipeline/join.rs`):** Reuse canonical keys when already needed and compatible with the run descriptor. For fixed-width keys, benchmark typed repartitioning directly from payload. Never force encoding at RAM build time to anticipate a possible spill.
 
 3. **Tune the A1.1 batch targets**
    - Benchmark the shared chunker on narrow and skewed wide rows. Tune estimates and reuse admitted scratch while preserving A1.1 hard limits, A1.2 spill progress, cancellation points and ordered output. Re-run both wide-column and contention gates after tuning.
 
+4. **Pruning and scan selection**
+   - In `sql/opt/{stats,access_path}.rs`, compare projected PAX scan cost with index traversal, visibility rechecks and row fetches using selectivity and NDV estimates. Explain choices and retain a deterministic fallback when statistics are absent or stale.
+   - Replace all-column `ScanUpdate` and `ScanDelete` input in `sql/planner.rs` and `sql/executor.rs` with mapped projections. Include RowId, predicates, assignments and RETURNING dependencies. Preserve old and new row images for indexes, constraints and CDC through the mutation path. Preserve conflict handling and mutation order.
+
 #### Verification Gate (A5)
+- For each new specialization compare with the equivalent Arrow kernel where available. Repeat V’s buffer identity, dispatch, copy and performance checks. Exercise low and high selectivity, stale estimates, nullable keys, extreme domains, grouped skew, DML RETURNING and CDC reconstruction. Record the PAX metadata decision before freezing the format.
 - Run `cargo run --release --bin pax-bench` before and after `A1`–`A5` and record throughput/latency deltas (point reads, scans, `ORDER BY`, `GROUP BY`, `HashJoin`, concurrent HTAP sync/async view commits, spilled multi-stage OLAP).
 - Wide-column stress test (`4096` rows × `16 KiB` `VarChar` = 64 MiB logical table under `2 MiB` `memory_limit_bytes`): succeeds cleanly with byte-bounded chunks across scan, join, aggregate, window, and DBSP view maintenance.
 - `ExecThreadPool` panic-safety & clean `Database::drop` thread-leak test (assert active thread count returns to baseline after drop).
@@ -584,6 +624,7 @@ Follow the [detailed design, implementation steps and tests](architecture_review
      4. `ViewRefreshMode::Async` DBSP materialized view (after causal barrier)
      5. Independent reconstruction from `open_view_cdc_reader_with_snapshot` (snapshot + per-commit signed deltas)
      - Asserts exact multiset equality (and exact error-class parity) **after every single transaction** (never only at the end, never self-referential!), covering 20,000+ rows, high-cardinality `GROUP BY`, 3-table joins, residual-free `LEFT`, non-nullable `NOT IN`, spilled `AVG`/peer/offset/all window frames, `-0.0`/`+0.0`/`NaN`, `i64::MAX` cancellations, and mixed `CASE` keys (`F-031`).
+     - Run eligible cases through selected and dense execution, typed and generic keys, with counters proving the intended paths. Vary chunk boundaries and require the same result and error class. Gate zero-copy paths on buffer identity, copy counts and Arrow kernel use.
    - **HTAP, Post-Admission & Fault-Injection Suite (`F-030`):**
      - Isolate linear-only writers (asserting actual Tier-1 optimistic success + reordered publication) and exact writers alongside active OLAP spill (asserting `ExecutionStats.bytes_spilled > 0`).
      - Pause after pre-WAL view admission, fill remaining `MemoryManager` headroom with an OLAP reservation, permit WAL sync, and assert **0 heap allocations** and **0 spill I/O** during Stage-3 publication.
@@ -669,6 +710,7 @@ This table covers [the original remediation backlog](../../review/e2f07bf/REMEDI
 
 Apply the [backward compatibility policy](#backward-compatibility-policy) to PAX pages, WAL records, CDC frames and manifests, and spill and spine files. When a layout changes, update its identifier as needed to distinguish unsupported data. Change the encoder, decoder, inspection tools, tests and `docs/STORAGE_FORMAT.md` together.
 
+- **PAX decision before format freeze.** V leaves Format v1 unchanged. A5 records the decision for per-column overflow metadata and optional conservative zone maps using the [storage criteria](vectorization_drift_plan.md#format). Apply the same review earlier if the format freezes sooner. No page flags, reserved bytes or unchecked Arrow constructors are implicit in the scan optimization.
 - **A2 run and spine descriptors.** Include `total_abs_weight: u128`, `max_key_abs_weight: u128`, `has_split_pieces: bool` and `distinct_prefixes: u64` in the checksummed `FDBR` descriptor. Verify these values after reopening a run written by the current implementation.
 - **A1.2 run indexes.** Preserve the current checksummed `FDBR` layout. Stream full entries while bounding resident metadata. Temporary index storage belongs to the spill manager and may be discarded after its last user releases it. A sealed run must reopen independently.
 - **A4 CDC manifest.** Encode `recording_complete_since` in the checksummed `cdc/manifest.current` layout. Use zero for an unset floor. Verify both unset and armed states across reopen in `tests/cdc_tests.rs`.
@@ -705,6 +747,7 @@ cargo test --locked --test docs_tests
 Additional workstream-specific gates:
 - **After each of `A1`, `A2`, `A1.1` and `A1.2`** run five rounds of `spill_tests` and `dbsp_circuit_tests` with `--test-threads=8`.
 - **A1.2 sign-off** requires the [verification matrix and commands](architecture_review_plan_A1.2.md#verification), including CDC, all outstanding [A1.1 probes](#a11-gate), 60 consecutive loaded spill runs and the benchmark comparison. Run all gates on the same final revision. Keep the historical [A1.1 results](architecture_review_plan_A1.1_results.md) intact.
+- **At V** run the [V verification gates](vectorization_drift_plan.md#v5). Carry the structural counters and regression cases through A3–A6.
 - **After `A3` & `A4`:** `cargo test --locked --test dbsp_circuit_tests --test cdc_tests --test recovery_tests --test group_commit_tests --test sql_query_tests --test vectorized_exec_tests`.
 - **After `A5`:** `cargo run --release --bin pax-bench` (record before/after numbers) and `cargo run --locked --bin pax-inspect -- <db_dir> verify`.
 - **After `A6`:** Repo-wide `cargo fmt --all -- --check` and `cargo clippy --locked --all-targets -- -D warnings`, plus the new four-way `differential_matrix_tests` suite.
