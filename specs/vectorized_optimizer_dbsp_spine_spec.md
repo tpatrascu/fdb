@@ -1,7 +1,8 @@
 # Specification: Unified Synchronous Vectorized Executor, Optimizer, Z-Set CDC Log, and LSM-Spine Engine for `fdb`
 
 **Status:** Architecture & Implementation Specification (Format v1 Clean-Slate)  
-**Scope:** Format v1 Storage Cleanup, Pure Z-Set Logical CDC Log (`src/cdc/`), SQL IR (`PlanGraph`), Stratified Optimizer, Vectorized Push-Pipeline Executor, Bounded-Memory Spill-to-Disk, Storage Scan Concurrency Upgrades, and Composable Out-of-Core DBSP Circuits  
+**Scope** — Format v1 storage, the Z-set CDC log and scoped base-table and materialized view replication slots, SQL IR and optimization, vectorized pipelines, bounded spill, concurrent scans, DBSP circuits and durable view recovery.
+
 **Target Crate:** `fdb` (Rust 2024, `arrow-* 60`, `sqlparser 0.64`, zero `tokio` in core library)
 
 ---
@@ -10,7 +11,7 @@
 
 **Primary execution goal — maximize zero-copy Apache Arrow execution and use Arrow compute kernels by default.** Keep data in Arrow arrays from scan through OLAP and DBSP to columnar output. Pass existing buffers, validity and weights by reference or transfer their ownership. Allocate only the changed columns, masks or state that the next operation actually needs. Every payload copy and custom kernel needs a specific reason and a test (§4.4).
 
-**Post-A1.3 design.** Phases 1–5 have implementations. The [architecture review](../plans/vectorized_optimizer_dbsp_spine/architecture_review_plan.md) tracks remaining work before Phase 6. The [vectorization plan](../plans/vectorized_optimizer_dbsp_spine/vectorization_drift_plan.md) implements the next changes in §§3–8. These sections describe the target where the plan identifies a gap. [Execution documentation](../docs/EXECUTION.md) and [storage layouts](../docs/STORAGE_FORMAT.md) describe the running engine and persisted formats.
+**Implementation status.** Phases 1–5 are implemented and the [architecture review through A6](../plans/vectorized_optimizer_dbsp_spine/architecture_review_plan_A6_results.md) is complete. [Phase 6A](../plans/vectorized_optimizer_dbsp_spine/phase6a_plan.md) adds scoped CDC replication slots. [Phase 6B](../plans/vectorized_optimizer_dbsp_spine/phase6b_plan.md) adds durable view checkpoints and recovery. [Phase 6C](../plans/vectorized_optimizer_dbsp_spine/phase6c_plan.md) adds resumable replication of materialized view output. Sections 9–12 describe the target for these phases. See [execution](../docs/EXECUTION.md), [CDC](../docs/CDC.md) and [storage layouts](../docs/STORAGE_FORMAT.md) for the running engine.
 
 `fdb` is built around an Arrow-native mutable PAX B+ tree with a 64B-aligned CoW `BufferPool`, append-only in-page MVCC, group-commit WAL, secondary B+ tree indexes, and a synchronous `sqlparser`-based SQL layer (`src/sql/`).
 
@@ -19,13 +20,14 @@ Previously, `fdb` stored per-slot DBSP Z-set weights (`weights: [i64; N]`) direc
 This specification defines a **clean three-layer, 100% synchronous architecture**—without Apache DataFusion or an async runtime—and resets the on-disk format to a clean **Format v1** (removing all legacy compatibility paths):
 
 - **Layer 1 — Pure Relational MVCC Storage (`data.pax` + `wal.log`, Format v1):** Base tables remain in `fdb`'s transactional PAX B+ tree (preserving ~1.4 µs point reads, ~3.5 µs in-place MVCC updates, First-Updater-Wins conflict detection, and `UNIQUE`/`PRIMARY KEY` indexes) with **no on-disk Z-set weights** (`weights[]` removed from `PaxLeaf`, reclaiming 8 B/slot, and all legacy WAL/format compatibility code deleted).
-- **Layer 2 — Pure Z-Set Logical CDC Log (`src/cdc/`, enabled by default):** Every committed base-table mutation emits a compact, columnar **Z-set delta** (`ExecBatch` with `weights: Some(Int64Array)` — `+1` insert, `-1` delete, `-1`/`+1` update) recorded atomically via `wal.log` in **one group `fdatasync`**, then projected in strict `commit_ts` order into a segmented, independently retained `cdc/` log. Both external Z-set CDC subscribers and internal DBSP circuits (live, async, and crash recovery) consume this exact same stream—completely decoupling OLTP `VACUUM` from lagging views and CDC consumers.
+- **Layer 2 — Shared Z-set CDC log (`src/cdc/`).** When recording is active, each committed transaction logs its complete consolidated base-table deltas with the physical WAL in one group sync. Stage 3 projects the deltas in commit order into the segmented `cdc/` log. Base slots select tables and rows on read. View slots consume derived output (§10.5). Sync maintenance uses prepared transaction deltas directly. Async maintenance and crash replay consume the complete history for their source tables. Lagging readers pin CDC history independently of OLTP `VACUUM`.
 - **Layer 3 — Unified Vectorized OLAP & Out-of-Core DBSP (`PlanGraph`, Push Pipelines, `ColumnarSpine`):**
   - **One SQL Frontend & Semantics:** Built solely on `sqlparser 0.64` (IEEE-754 `total_cmp` floats, checked integer overflow, strict 3-valued SQL NULL logic, `_row_id` virtual column on base tables, PostgreSQL identifier folding).
   - **One Arena-Based Logical DAG IR (`PlanGraph`):** Decouples relational/Z-set algebra from physical execution. One optimizer optimizes OLTP, OLAP, and DBSP materialized views simultaneously.
   - **Shared vector execution:** Dense Arrow `ExecBatch`es cross ownership boundaries. Within a synchronous chain, operators compose row selections and share typed expression kernels across batch queries and signed DBSP deltas. Only consumers that need dense rows pay for gathering them.
-  - **One Shared Columnar Block Format & LSM-Spine:** Immutable checksummed columnar blocks power **all three** out-of-core subsystems: OLAP spill (`.run`), DBSP `ColumnarSpine` traces (`.spine`), and logical Z-set CDC segments (`.clog`).
+  - **One Shared Columnar Block Format & LSM-Spine:** Immutable checksummed columnar blocks power **all three** out-of-core subsystems: OLAP spill (`.run`), DBSP `ColumnarSpine` traces (`.spine`), and logical Z-set CDC segments (`.clog` and `.vclog`).
   - **Sync-by-Default, Async-Optional DBSP Views:** Materialized views update synchronously on commit by default (preserving read-your-writes consistency), with an optional asynchronous mode tailing `CdcReader` on a background worker.
+  - **Durable view output.** A subscribed materialized view has one independently retained log of its signed output changes. Slots can resume after disconnect or restart without receiving base rows. Keep this derived history separate from base CDC and from the view’s checkpoint (§10.5).
   - **Optional Future Wire Protocol:** Arrow Flight SQL (`arrow-flight = "60"`, feature-gated) can stream `ExecBatch`es (both query results and Z-set CDC streams) without pulling in DataFusion.
 
 ---
@@ -35,24 +37,28 @@ This specification defines a **clean three-layer, 100% synchronous architecture*
 ```mermaid
 flowchart TB
     SQL["SQL String + Params ($1, $2, ...)"] --> PARSE["1. sqlparser 0.64 (PostgreSqlDialect)"]
-    PARSE --> HIR["2. Binder / HIR (src/sql/binder.rs)\nCatalog/Scope/Type Resolution + Invalidation Stamps"]
+    PARSE --> HIR["2. Binder / HIR (src/sql/binder/mod.rs)\nCatalog/Scope/Type Resolution + Invalidation Stamps"]
     HIR --> IR["3. Logical IR: PlanGraph (src/sql/ir/)\nArena DAG (NodeId, ColId) + Z-Set Algebra"]
     IR --> OPT["4. Stratified Optimizer (src/sql/opt/)\nDecorrelate Apply, CNF Pushdown, ColId Pruning, Join Order"]
 
     OPT -- "Point / Selective Index" --> OLTP["5a. OLTP Fast Paths\nPointGet, IndexScan, IndexNLJ, DML"]
     OPT -- "Ad-hoc SELECT" --> OLAP["5b. Vectorized Push Pipelines (src/exec/pipeline/)\nMorsel-driven over ExecBatch (weights = None)"]
-    OPT -- "CREATE MATERIALIZED VIEW" --> DBSP["5c. Composable DBSP Circuits (src/dbsp/circuit.rs)\nSync (commit) or Optional Async (CDC tail) over ExecBatch (weights = Some)"]
+    OPT -- "CREATE MATERIALIZED VIEW" --> DBSP["5c. Composable DBSP Circuits (src/dbsp/circuit/mod.rs)\nSync (commit) or Optional Async (CDC tail) over ExecBatch (weights = Some)"]
 
     subgraph SharedExec["Shared Vectorized & Out-of-Core Core"]
-        VEC["Zero-copy Arrow views & compute kernels (src/exec/vec_expr.rs)\narrow-arith / arrow-ord / arrow-select"]
+        VEC["Zero-copy Arrow views & compute kernels (src/exec/vec_expr/mod.rs)\narrow-arith / arrow-ord / arrow-select"]
         MEM["MemoryManager & SpillManager (src/exec/spill/)"]
         HASH["Partitioned Spillable Hash Table\n(Grace HashJoin, Spilling HashAggregate)"]
-        SPINE["Sorted Columnar Runs & LSM-Spine (src/exec/spill/spine.rs)\nExternal Sort, Window, SMJ + Durable DBSP Traces"]
+        SPINE["Sorted Columnar Runs & LSM-Spine (src/exec/spill/spine/mod.rs)\nExternal Sort, Window, SMJ + Durable DBSP Traces"]
     end
 
-    subgraph CdcLayer["Layer 2: Logical Z-Set CDC Log (src/cdc/, enabled by default)"]
+    subgraph CdcLayer["Layer 2: Logical Z-Set CDC Log (src/cdc/, active with consumers)"]
         CDCLOG["Segmented CDC Log (cdc/seg_NNNNNNNNNNNNNNNN.clog + manifest)\nStrict commit_ts order • Committed txns only • Independent GC"]
-        CDCAPI["Public Z-Set CDC Interface\nCdcReader (poll/blocking tail) + Durable Slots\n(Base Tables & Materialized Views)"]
+        SCOPE["6A. External replication slots\nTable scope + row predicates"]
+        CDCAPI["Scoped snapshot + signed batches + progress"]
+        VIEWAPI["Live view CDC subscribers"]
+        VLOG["6C. Shared output log per subscribed view\nDurable through a verified commit boundary"]
+        VSLOT["View-only slots\nIndependent filters, progress and acknowledgements"]
     end
 
     subgraph Storage["Layer 1: Pure Relational PAX B+ Tree (Format v1, No weights[])"]
@@ -73,9 +79,17 @@ flowchart TB
     OLTP --> MVCC
     OLTP --> WAL
     WAL -- "Stage 3 publish &\ncrash tail projection" --> CDCLOG
-    CDCLOG --> CDCAPI
-    CDCLOG -- "Live / Async tail &\nO(|Δ|) Recovery Catch-up" --> DBSP
-    DBSP -- "View Z-set deltas" --> CDCAPI
+    CDCLOG --> SCOPE
+    SCAN -- "MVCC snapshot" --> SCOPE
+    SCOPE --> VEC
+    SCOPE --> CDCAPI
+    OLTP -- "Prepared sync deltas" --> DBSP
+    CDCLOG -- "Async maintenance and 6B recovery" --> DBSP
+    DBSP -- "View Z-set deltas" --> VIEWAPI
+    DBSP -- "Published output and replay repair" --> VLOG
+    VLOG --> VSLOT
+    VSLOT --> VEC
+    VSLOT --> CDCAPI
     OLAP --> SCAN
     SCAN --> BP
     SCAN --> MVCC
@@ -86,12 +100,13 @@ flowchart TB
 | Module | Status | Responsibility |
 | :--- | :---: | :--- |
 | `src/storage/buffer_pool.rs`, `src/btree/mod.rs`, `src/exec/mod.rs` | Done (Ph. 1) | Unlocked `BufferPool` disk I/O, scan-resistant eviction, fence-key cursor scans, internal-node morsel splitting |
-| `src/sql/binder.rs`, `src/sql/ir/`, `src/sql/opt/`, `src/sql/planner.rs` | Done (Ph. 2) | HIR extensions, Arena DAG `PlanGraph` (`NodeId`, `ColId`), validator, stratified optimizer, target lowering |
-| `src/exec/batch.rs`, `src/exec/vec_expr.rs`, `src/exec/pipeline/` | Done (Ph. 3) | `ExecBatch`, `VecExpr`, synchronous morsel-driven push pipelines and all in-memory vectorized operators |
-| `src/page/pax_leaf.rs`, `src/page/meta.rs`, `src/wal/`, `src/btree/`, `src/db.rs` | **Phase 4A** | **Format v1 clean-slate:** strip `PaxLeaf::weights[]`, remove legacy WAL/format compat & weighted-table APIs, add `WalRecord::LogicalDeltaChunk` & durable `ViewCatalogEntry` |
-| `src/cdc/` (`mod.rs`, `log.rs`, `segment.rs`, `manifest.rs`, `reader.rs`, `slot.rs`) | **Phase 4A** | Pure Z-set logical CDC log (`cdc/seg_*.clog`), atomic manifest, WAL-to-CDC crash projection, durable replication slots, `CdcReader` |
-| `src/exec/spill/` (`memory.rs`, `manager.rs`, `hash_part.rs`, `run_file.rs`, `merge.rs`, `spine.rs`) | **Phase 4B / 5** | `MemoryManager`, `SpillManager`, partitioned hash spill, shared columnar block/run format, k-way `MergeCursor`, and `ColumnarSpine` |
-| `src/dbsp/circuit.rs`, `src/dbsp/checkpoint.rs` | **Phase 5 / 6** | Composable DBSP circuit DAG lowered from `PlanGraph`, `ColumnarSpine`-backed ops, sync (default) + async CDC-tailed modes, atomic manifests & `CdcLog` crash catch-up |
+| `src/sql/binder/mod.rs`, `src/sql/ir/`, `src/sql/opt/`, `src/sql/planner.rs` | Done (Ph. 2) | HIR extensions, Arena DAG `PlanGraph` (`NodeId`, `ColId`), validator, stratified optimizer, target lowering |
+| `src/exec/batch.rs`, `src/exec/vec_expr/mod.rs`, `src/exec/pipeline/` | Done (Ph. 3) | `ExecBatch`, `VecExpr`, synchronous morsel-driven push pipelines and all in-memory vectorized operators |
+| `src/page/pax_leaf.rs`, `src/page/meta.rs`, `src/wal/`, `src/btree/`, `src/db/mod.rs` | **Phase 4A** | **Format v1 clean-slate:** strip `PaxLeaf::weights[]`, remove legacy WAL/format compat & weighted-table APIs, add `WalRecord::LogicalDeltaChunk` & durable `ViewCatalogEntry` |
+| `src/cdc/`, `src/db/cdc.rs` | **Phase 4A / 6A** | Shared logical log, WAL projection, scoped replication slots, filtered snapshot and tail, durable progress and retention |
+| `src/cdc/view_log/`, `src/db/view_replication.rs`, `src/dbsp/view.rs` | **Phase 6C** | Durable per-view output logs, view-only slots, checkpoint coordination and missing output repair |
+| `src/exec/spill/` (`memory.rs`, `manager.rs`, `hash_part.rs`, `run_file/`, `merge/`, `spine/`) | **Phase 4B / 5** | `MemoryManager`, `SpillManager`, partitioned hash spill, shared columnar block/run format, k-way `MergeCursor`, and `ColumnarSpine` |
+| `src/dbsp/circuit/mod.rs`, `src/dbsp/checkpoint.rs` | **Phase 5 / 6B** | Composable DBSP circuit DAG lowered from `PlanGraph`, `ColumnarSpine`-backed ops, sync (default) + async CDC-tailed modes, atomic manifests & `CdcLog` crash catch-up |
 
 ---
 
@@ -134,8 +149,8 @@ All persisted Z-set weight hacks and legacy format compatibility paths are delet
 3. **WAL Records & Recovery ([`src/wal/record.rs`](../src/wal/record.rs), [`src/wal/recovery.rs`](../src/wal/recovery.rs)):**
    - **Remove legacy records completely:** delete `WalRecord::UpdateInPlace` (superseded by `UpdateColumns`), `WalRecord::LeafSplit` (superseded by `TreeSplit`), and `WalRecord::UpdateWeight`.
    - **Remove `weight` from `WalRecord::InsertSlot`.**
-   - **Add `WalRecord::LogicalDeltaChunk { txn_id: TxnId, seq: u32, payload: Vec<u8> }`** (columnar Z-set delta chunk for crash-atomic CDC projection) and **`cdc_flushed_commit_ts: u64`** on `WalRecord::Checkpoint`.
-   - Renumber `WalRecordType` contiguously starting at `1` (`InsertSlot`, `UpdateColumns`, `MarkDeleted`, `ClearSlot`, `PageImage`, `LeafCompaction`, `TreeSplit`, `DropTable`, `IndexInsert`, `IndexDelete`, `IndexTreeSplit`, `DropIndex`, `IndexBuildBegin`, `LogicalDeltaChunk`, `TxnCommit`, `TxnAbort`, `Checkpoint`).
+   - **Add `WalRecord::LogicalDeltaChunk { seq: u32, is_last: bool, payload: Vec<u8> }`** (columnar Z-set delta chunk for crash-atomic CDC projection) and **`cdc_flushed_commit_ts: u64`** on `WalRecord::Checkpoint`.
+   - Renumber `WalRecordType` contiguously starting at `1` (`InsertSlot`, `UpdateColumns`, `MarkDeleted`, `ClearSlot`, `PageImage`, `LeafCompaction`, `TreeSplit`, `DropTable`, `IndexInsert`, `IndexDelete`, `IndexTreeSplit`, `DropIndex`, `IndexBuildBegin`, `LogicalDeltaChunk`, `LogicalDdl`, `TxnCommit`, `TxnAbort`, `Checkpoint`).
 4. **B+ Tree, MVCC, Database & SQL Surface Cleanup:**
    - Remove `insert_weighted`, `add_weight`, `WeightUpdateOutcome`, `Row::weight`, `TableColRef::Weight`, the `_weight` virtual column on base tables, `include_weight` plumbing across `src/exec/` and `src/sql/`, `TxnManager::build_diff_weights`, `diff_zset_batches`, and weighted `snapshot_zset` base-table APIs.
    - Z-set types (`ExecBatch.weights`, `ArrowZSetBatch`, `ZSet`, `IndexedZSet`) remain exclusively in `src/exec/batch.rs`, `src/cdc/`, and `src/dbsp/`.
@@ -192,7 +207,7 @@ Count bytes actually moved separately from newly computed values and metadata. V
 ## 5. Logical IR (`PlanGraph`)
 
 ### 5.1 Two-Level Design
-- **HIR (`BoundStatement` / `BoundQuery` in `src/sql/binder.rs`):** Retains SQL-level constructs (`SELECT *`, `HAVING`, `ORDER BY` aliases/ordinals, `WITH` CTEs, derived tables, `UNION`/`INTERSECT`/`EXCEPT`, subqueries, `OVER` windows, `ON CONFLICT`, `RETURNING`, DML, `CREATE MATERIALIZED VIEW [REFRESH SYNC | ASYNC]`).
+- **HIR (`BoundStatement` / `BoundQuery` in `src/sql/binder/hir.rs`):** Retains SQL-level constructs (`SELECT *`, `HAVING`, `ORDER BY` aliases/ordinals, `WITH` CTEs, derived tables, `UNION`/`INTERSECT`/`EXCEPT`, subqueries, `OVER` windows, `ON CONFLICT`, `RETURNING`, DML, `CREATE MATERIALIZED VIEW [REFRESH SYNC | ASYNC]`).
 - **Core Logical IR (`PlanGraph` in `src/sql/ir/`):** Pure normalized **Relational + Z-Set Algebra** stored in a flat arena with globally unique `ColId`s so rewrites never remap positional indices.
 
 ### 5.2 Core Types & `RelNode`
@@ -321,11 +336,11 @@ pub struct MemoryManager {
 - Reuse immutable admitted Arrow owners for read-only consumers. For independent retention use transactional staging. Transfer eligible exclusive dense input. Right-size sparse input under the existing retained-capacity test (over both 4 KiB and twice logical bytes) and byte-view rules. Pre-admit the overlapping copy peak for shared, pinned or foreign input. On refusal preserve the original input and charges for retry.
 - Protect enough workspace to drain an independent unit before accepting spillable state. The spill trigger is advisory. Split, drain or request cooperative worker relief on pressure. Hard refusal permits no allocation against that request. Return `Error::MemoryLimitExceeded` when progress is impossible. Cancellation releases all reservations and temporary files.
 
-### 8.2 Shared Columnar Block & Sorted Run Format (`.run` / `.spine` / `.clog`)
-**One shared, checksummed columnar block encoding** powers OLAP spills (`.run`), DBSP `ColumnarSpine` runs (`.spine`), and CDC Z-set frames (`.clog`):
+### 8.2 Shared Columnar Block & Sorted Run Format (`.run` / `.spine` / `.clog` / `.vclog`)
+**One shared, checksummed columnar block encoding** powers OLAP spills (`.run`), DBSP `ColumnarSpine` runs (`.spine`), and base and view CDC Z-set frames (`.clog` and `.vclog`).
 
 ```text
-Columnar Data Block (shared across .run, .spine, and .clog):
+Columnar Data Block (shared across .run, .spine, .clog and .vclog):
   - Block Header (24 B): magic ("FDBB"), row_count: u32, col_count: u32,
                   flags: u32 (has_weights | has_keys [reserved for .run / .spine]),
                   payload_len: u32,
@@ -348,6 +363,7 @@ Sorted run files (`.run` / `.spine`) wrap blocks with a 64B header (`"FDBR"`), s
   - Ephemeral OLAP spills: `<db_dir>/tmp_spill/q_<query_id>_<seq>.run` (deleted on drop, swept on `Database::open`).
   - Durable CDC log: `<db_dir>/cdc/seg_<seg_id>.clog` + `<db_dir>/cdc/manifest.current`.
   - Durable DBSP spines: `<db_dir>/views/v_<view_id>/run_<run_id>.spine` + `manifest.current`.
+  - Durable view deltas use weighted `FDBB` blocks in `<db_dir>/views/v_<view_id>/cdc/e_<epoch>/seg_<id>.vclog` with a separate output manifest (§10.5).
 
 On read, reuse validated, aligned immutable block buffers as Arrow arrays when layout, endianness and lifetime allow. Keep their reservation with the last alias. Otherwise decode once into owned Arrow buffers. On write, encode directly from the demanded arrays. Avoid copying a temporary dense slice before encoding.
 
@@ -377,7 +393,7 @@ pub struct ColumnarSpine {
 
 ## 9. Pure Z-Set Logical CDC Log & Public CDC Interface (`src/cdc/`)
 
-Enabled by default (`CdcConfig::enabled = true`). Provides a **single, Feldera-style pure Z-set change stream** for both external subscribers and the DBSP engine.
+`CdcConfig::enabled` defaults to `false`. A durable slot, active seed pin, async consumer or durable view forces recording. Store every table's complete committed deltas while recording, even when all subscribed predicates reject them. Never evaluate external predicates in transaction preparation, WAL projection, Stage 3 or DBSP recovery. Keep the existing consumer enrollment gate and `CdcConsumerRaced` protection for transactions that omitted deltas before recording began.
 
 ### 9.1 Pure Z-Set Data Model
 No classical Debezium `Insert`/`Update`/`Delete` envelopes and no `row_ids` column: every base-table mutation is differentiated directly into Z-set weights (`INSERT → +1`, `DELETE → -1`, `UPDATE → (-1, old) + (+1, new)`), and identical tuples within a transaction consolidate before logging (`(+1, v) + (-1, v) = 0`):
@@ -392,7 +408,7 @@ pub struct CdcBatch {
 
 #[derive(Debug, Clone)]
 pub enum CdcEntry {
-    /// Columnar Z-set delta for a base table (or a derived materialized view).
+    /// Columnar Z-set delta for a base table.
     ZSetDelta {
         table_id: TableId,
         schema_version: u32,
@@ -401,6 +417,8 @@ pub enum CdcEntry {
     },
     /// Schema/lifecycle boundary recorded in commit order.
     Ddl(CdcDdlEvent),
+    /// Live and durable view delivery. Never encoded into base-table frames.
+    ViewZSetDelta { view_id: ViewId, view_name: String, delta: SpineSnapshot },
 }
 
 #[derive(Debug, Clone)]
@@ -411,10 +429,10 @@ pub enum CdcDdlEvent {
 }
 ```
 - **Schema evolution and buffer reuse.** `AddColumn` is append-only with an immutable default. Reuse unchanged Arrow columns and weights by reference. Map each bound projection explicitly and synthesize only demanded missing columns from their defaults or NULL. Never emit a pruned base-table image to a full-width CDC subscriber.
-- **Uniformity across base tables and views:** Materialized view step outputs have the exact same `ExecBatch` (`weights = Some`) Z-set type, allowing downstream subscribers to tail either base tables or materialized views through one interface.
+- **Live view output.** A separate `open_view_cdc_reader` delivers weighted view deltas via immutable spine snapshots (§10.3). Phase 6A slots subscribe to base tables. Phase 6C slots use a separate durable source for a single view (§10.5).
 
 ### 9.2 Segmented On-Disk Layout (`<db_dir>/cdc/`)
-- **Segment files (`cdc/seg_0000000001.clog`, rotating at `segment_size_bytes`, default 64 MiB):**
+- **Segment files (`cdc/seg_0000000000000001.clog`, rotating at `segment_size_bytes`, default 64 MiB):**
   ```text
   ┌─────────────────────────────────────────────────────────────────────┐
   │ Segment Header (32 B): magic ("FDBC"), version=1, seg_id: u64,      │
@@ -426,7 +444,7 @@ pub enum CdcDdlEvent {
   │   - Payload: entry_count + encoded CdcEntry items (reusing §8.2     │
   │              columnar block encoding for ZSetDelta ExecBatches)     │
   ├─────────────────────────────────────────────────────────────────────┤
-  │ [Written on segment seal] Sparse Timestamp Index + Footer (24 B):   │
+  │ [Written on segment seal] Sparse Timestamp Index + Footer (36 B):   │
   │   - [(commit_ts: u64, file_offset: u64)] (every ~64 KiB)            │
   │   - Footer: index_offset, min_commit_ts, max_commit_ts,             │
   │             frame_count, magic ("FDBC"), footer_crc32c              │
@@ -434,59 +452,95 @@ pub enum CdcDdlEvent {
   ```
 - **Atomic Manifest (`cdc/manifest.current`):**
   - Written via `manifest.<seq>.tmp` → `fsync` → atomic `rename` → directory `fsync`.
-  - Records `{ segments: Vec<CdcSegmentMeta>, flushed_commit_ts: u64, slots: Vec<CdcSlotMeta> }`.
+  - The checksummed Format v1 manifest records segments, the flushed timestamp, continuity and retention bounds, a monotonic slot generation allocator and each slot's durable definition, bootstrap state and acknowledgement (§9.4). Update the v1 layout in place and reject incompatible encodings. Per-slot filtering leaves WAL delta chunks and `.clog` payloads unchanged.
   - Sparse segment footers allow seeking directly to any `from_commit_ts` in $O(\log S + \log B)$.
 
 ### 9.3 Two-Log Atomicity with `wal.log` (Zero Split-Brain, Zero Extra Commit `fdatasync`)
 `wal.log` remains the **single commit authority**; `cdc/` is a durable, strictly commit-ordered projection of committed transactions:
 
-1. **Commit Path (3-Stage Pipeline in [`src/db.rs`](../src/db.rs)):**
-   - **Stage 1 (`commit_assign_lock`):** Reserve monotonic `commit_ts`. When CDC logging is active (`cdc.enabled` or any durable view/slot exists) and the transaction has non-empty consolidated deltas (or DDL), append bounded `WalRecord::LogicalDeltaChunk { txn_id, seq, payload }` frame(s) (chunked at e.g. 4,096 rows) followed by `WalRecord::TxnCommit { txn_id, commit_ts }` into `wal.log`. Release `commit_assign_lock` (under group commit).
-   - **Stage 2 (unlocked):** Single group `wal.flush_up_to(commit_lsn)` (`fdatasync`). **Both physical page writes and logical Z-set deltas become durable atomically in ONE fsync.**
+1. **Commit Path (3-Stage Pipeline in [`src/db/mod.rs`](../src/db/mod.rs)):**
+   - **Stage 1 (`commit_assign_lock`).** Reserve a monotonic `commit_ts`. When recording, append bounded `LogicalDeltaChunk` records for nonempty consolidated deltas followed by `TxnCommit` in one WAL batch. For table DDL, pair `LogicalDdl` with its committing catalog image or drop record. Release the assignment lock before group sync.
+   - **Stage 2 (unlocked).** One group `wal.flush_up_to(commit_lsn)` covers physical changes and logical deltas. With commit sync enabled, a single `fdatasync` makes both durable.
    - **Stage 3 (`commit_publish_state`, strict `commit_ts` order):**
      1. Publish `TxnStatus::Committed` in `TxnManager`.
-     2. Append the committed `CdcBatch` to `CdcLog` (strictly monotonic `commit_ts`; aborted transactions never enter `cdc/`) and notify waiting `CdcReader`s via `Condvar`.
+     2. Append any recorded frame in strict commit order and notify waiting readers. Record verified empty progress separately. Aborted transactions never enter `cdc/`.
      3. Publish prepared synchronous view updates (§10.2). Wake async views via the same `CdcLog` `Condvar`.
-2. **Database Checkpoint Ordering (`Database::checkpoint()`):**
-   1. Flush & `fsync` `CdcLog` up to `latest_commit_ts` and persist `cdc/manifest.current`.
-   2. Flush dirty pages to `data.pax` and persist `CatalogPage`.
-   3. Write `WalRecord::Checkpoint { ..., cdc_flushed_commit_ts: latest_commit_ts }`, update `MetaPage`, and truncate `wal.log`.
-   - **Invariant:** `wal.log` is **never** truncated past `cdc_flushed_commit_ts`, so no committed delta can be lost before reaching `cdc/`.
-3. **Crash Recovery (`Database::open()`):**
-   1. **Open & sanitize `CdcLog`:** Scan the active tail `.clog` segment, verify CRC32C per frame, truncate any torn trailing bytes after the last complete committed frame → yields `cdc_last_ts`.
-   2. **Run physical WAL recovery:** Restores `data.pax` and `TxnManager` to `wal_latest_commit_ts` while collecting `WalRecord::LogicalDeltaChunk` payloads for **committed** transactions with `commit_ts > cdc_last_ts` (aborted/uncommitted chunks are discarded).
-   3. **Project missing tail into `CdcLog`:** Write recovered committed transactions `(cdc_last_ts, wal_latest_commit_ts]` into `CdcLog` in strict `commit_ts` order, `fsync`, and update `cdc/manifest.current`.
-   4. **Recover DBSP views** (see §10.4).
+2. **Database checkpoint.** Complete the 6B view pass (§10.4). Under the physical checkpoint gate, sync CDC segments and manifest before flushing the catalog and dirty pages. Persist the actual `cdc_flushed_commit_ts` and the committed database head separately. Preserve the WAL tail while retryable projection failures or active transactions prevent reset. A slot acknowledgement or view checkpoint alone cannot authorize WAL truncation.
+3. **Crash recovery.** Sanitize the CDC tail, recover physical WAL and the catalog, and retain slot pins. In 6B defer any recording-floor reset and install provisional recovery pins for cataloged views before projection can trigger GC. Project missing committed chunks and paired DDL above the surviving CDC position, then sync. Verify history through the recovered head, including commits without frames. A gap must remain observable across repeated crashes. Restore slot metadata under §9.4, validate any 6C output histories before replay, and coordinate view recovery (§10.4) with output repair (§10.5). Never infer complete coverage from the highest frame alone.
 
-### 9.4 Public Synchronous CDC Interface
+### 9.4 Scoped external replication slots (6A base tables, 6C view output)
+
+See the [6A implementation plan](../plans/vectorized_optimizer_dbsp_spine/phase6a_plan.md). Each durable slot owns one immutable subscription and a generation that survives restart. Replacing a subscription creates a fresh generation and requires a new bootstrap. Changing the predicate does not generate source deltas for rows whose membership changes.
+
 ```rust
-/// Durable consumer bookmark pinned in `cdc/manifest.current`.
+pub enum CdcSubscription {
+    AllTables,
+    Tables(Vec<CdcTableSubscription>),
+    /// Phase 6C. The engine resolves the name once and persists the stable ID.
+    View { view_id: ViewId, predicate: Option<String> },
+}
+
+pub struct CdcTableSubscription {
+    pub table_id: TableId,
+    pub predicate: Option<String>,
+}
+
 pub struct CdcSlot {
     pub name: String,
+    pub generation: u64,
     pub acked_commit_ts: u64,
-    pub table_filter: Option<Vec<TableId>>,
+    pub subscription: CdcSubscription,
+    pub bootstrap_pending: bool,
+    // Persist the binding metadata alongside the public fields.
 }
 
-/// Synchronous, zero-tokio cursor streaming committed Z-set deltas.
-pub struct CdcReader { /* ... */ }
-
-impl CdcReader {
-    /// Non-blocking read of the next committed `CdcBatch`.
-    pub fn next_batch(&mut self) -> Result<Option<CdcBatch>>;
-    /// Blocking tail wait using `CdcLog`'s `Condvar` (returns `Ok(None)` on timeout or DB close).
-    pub fn next_batch_blocking(&mut self, timeout: Option<Duration>) -> Result<Option<CdcBatch>>;
-    /// Current `commit_ts` position of this reader.
-    pub fn position(&self) -> u64;
+pub enum CdcReadEvent {
+    Batch(CdcBatch),
+    Progress { through_commit_ts: u64 },
 }
 ```
-- **Gap-free Snapshot + Tail Bootstrap:** `db.create_cdc_slot_with_snapshot(name, table_filter) -> Result<(CdcSlot, OwnedTransaction)>` pins the durable slot at `snap_ts = latest_commit_ts()` and returns a consistent read-only `OwnedTransaction` at `snap_ts`. The caller scans initial base-table rows via normal SQL / `PaxMorselSource` (`+1`) and then opens `db.open_cdc_slot(name)` starting at `snap_ts + 1` with zero gaps or duplicates.
-- **Lifecycle APIs on `Database`:** `create_cdc_slot`, `open_cdc_reader(from_commit_ts, table_filter)`, `open_cdc_slot(name)`, `ack_cdc_slot(name, commit_ts)`, `drop_cdc_slot(name)`, and `open_view_cdc_reader(view_name)` (for subscribing to a materialized view's live Z-set output stream).
 
-### 9.5 Segment Retention & GC (Decoupled from `VACUUM`)
-- `min_pinned_ts = min(all durable CDC slot acked_commit_ts, all durable DBSP view checkpoint_commit_ts)`.
-- Any sealed segment with `max_commit_ts <= min_pinned_ts` (and exceeding optional `min_retention_segments`) is unlinked in $O(1)$.
-- If total retained `cdc/` bytes exceed `CdcConfig::max_retention_bytes`, oldest segments are evicted and any slot whose `acked_commit_ts` was evicted receives `Error::CdcSlotExpired` on next read (requiring re-bootstrap).
-- **OLTP `VACUUM` isolation:** `Database::vacuum` inspects `TxnManager::oldest_active_read_ts()` **only** — lagging views and external CDC consumers never retain dead slots in `data.pax` or secondary indexes.
+The two base variants select only base tables. A `View` subscription names exactly one durable materialized view. The slot directory in `cdc/manifest.current` records the source tag, identity and applicable output epoch. Slot names and generations share one namespace. Dispatch `open_cdc_slot`, acknowledgements, completion and DROP by the persisted source. Keep per-source retention and row evaluation separate.
+
+**Base-table and row semantics**
+
+- `AllTables` includes future base tables. An explicit list must be nonempty and contain unique, existing `TableId` values. Omitted tables contribute neither rows nor DDL. An absent predicate includes all rows of that table. Independent slots can overlap freely.
+- Parse one deterministic SQL Boolean expression against each selected table. Support comparisons, ranges, constant `IN`, null tests, Boolean combinations and supported deterministic scalar expressions using §§4.2–4.4. Reject parameters, `_row_id`, other relations, subqueries, aggregates, windows and volatile functions. Only SQL TRUE qualifies. A failure to bind or evaluate must never widen the scope or skip unprocessed data.
+- Persist SQL and stable column bindings, types, schema versions and required defaults. Recompile with the shared binder and `VecExpr` after restart. Evaluate compatible historical frames with validated append-only defaults or NULL for missing predicate inputs. Preserve full recorded rows, schema versions and signed weights on output. Fail explicitly when history cannot be interpreted safely.
+- Deliver selected `CreateTable`, `AddColumn` and `DropTable` events in commit order independently of row matches. DROP ends that table identity without synthesizing retractions. A same-name replacement has a new ID and requires explicit enrollment for a fixed subscription.
+
+For a fixed predicate `P`, filtering commutes with differentiation, `filter_P(ΔT) = Δ(filter_P(T))`. Test both signed images of each update independently after transaction consolidation. Preserve multiplicities and omit empty entries.
+
+| Old row qualifies | New row qualifies | Replicated change for one update |
+| --- | --- | --- |
+| Yes | Yes | Retract old and insert new, subject to net cancellation |
+| Yes | No | Retract old |
+| No | Yes | Insert new |
+| No | No | No row change |
+
+**Synchronous API and consistency**
+
+| Operation | Contract |
+| --- | --- |
+| `create_cdc_slot(name, from_commit_ts, subscription)` | For base tables, start at an inclusive covered timestamp with an existing compatible destination baseline. Validate history and persist the initial bookmark. |
+| `create_cdc_slot_with_snapshot(name, subscription)` | For base tables, atomically pin the slot at published cut `S` and return a scoped read-only snapshot. Stream only selected tables and qualifying rows at weight +1. Freeze the schema at `S`. After a complete scan, release the MVCC transaction and mark the generation ready only after the destination durably installs the snapshot. An interrupted bootstrap must restart with a fresh generation. |
+| `create_view_cdc_slot_with_snapshot(name, view_name)` | Enroll at one applied view cut and stream its consolidated weighted snapshot. The filtered form binds an optional predicate to the output schema. See §10.5 for historical starts. |
+| `open_cdc_slot(name)` | Return a generation-bound `CdcSlotReader` at `acked_commit_ts + 1`. Its `next_event()` and `next_event_blocking(timeout)` yield batches or progress. Preserve one complete, ordered batch of matching entries per matching commit, including the original timestamp and transaction ID. |
+| `reader.ack(through_commit_ts)` | Persist monotonic acknowledgements only through a boundary this reader delivered, after destination durability. Validate the generation atomically with the update. Reject stale or future acknowledgements. |
+| `list_cdc_slots()`, `drop_cdc_slot(name, generation)` | Inspect durable scope, progress and bootstrap status. Remove only the named generation and invalidate its outstanding handles. |
+
+Snapshot and tail must use the same bound predicate. For base subscriptions at any covered head `H`, the filtered snapshot at `S` plus filtered signed changes in `(S, H]` equals the filtered table at `H`, accounting for ordered schema changes. Preserve at-least-once delivery with destination receipts keyed by slot, generation and commit. A reader position alone never acknowledges data.
+
+A progress event covers consecutive fully examined commits without matches and proven frameless intervals. Emit it even under continuously unmatched traffic so a blocking consumer can release history. Never advance through an unreturned batch, a failed frame or an unverified gap. Keep non-durable `open_cdc_reader(from_commit_ts, table_filter)`, internal admitted readers and live view subscriptions separate from slot events. Public batch readers retain `next_batch()`, `next_batch_blocking(timeout)` and `position()`.
+
+For base slots use the shared admitted decoder to skip unrelated table blocks and evaluate predicates on Arrow batches. Reuse an identity selection, gather qualifying rows and weights together when necessary, and account for retained memory and scratch. A scoped external export must exclude unselected backing bytes, including byte-view payloads. Privileged raw database access remains outside the slot interface. Separate authorization is required if slots enforce tenant isolation.
+
+### 9.5 Base CDC segment retention and GC
+
+- Compute the minimum of durable **base-table** slot acknowledgements, active seed pins, async consumption positions and, in 6B, **durable view checkpoint cuts**. An async worker advancing its live position cannot move its recovery pin. With no pins, use the durable flushed boundary.
+- Collect whole sealed segments ending at or below that minimum. Persist the new manifest before unlinking. Filtering saves delivery bandwidth. Base slots share retention costs and can pin segments containing unrelated data. View-slot acknowledgements govern only their view’s output log (§10.5). Base retention still protects 6B checkpoints until output repair is safe.
+- The hard byte cap can evict sealed history across pins. For an acknowledged or checkpointed cut `C`, compare the first **required** commit `C + 1` with the inclusive available floor. Equality is safe. Report `CdcSlotExpired` for lost required history and re-bootstrap the external destination. Affected views follow §10.4. Check for loss again during consumption.
+- Only a live snapshot retains MVCC history. Finish or release it promptly. Slot lag, view lag and checkpoint age never extend the base-table vacuum horizon.
 
 ---
 
@@ -518,30 +572,43 @@ Every `CREATE MATERIALIZED VIEW` supports a `ViewRefreshMode`:
 - **`ViewRefreshMode::Async` (Optional — `CREATE MATERIALIZED VIEW v REFRESH ASYNC AS SELECT ...`):**
   - Decouples heavy multi-way join / window view maintenance from OLTP commit latency.
   - A lightweight synchronous background worker tails `CdcReader` from `view.applied_commit_ts + 1` in bounded groups of Arrow batches, sharing immutable buffers where possible, stepping `DbspCircuit` and advancing `view.applied_commit_ts`.
+  - While a durable view slot is enrolling or active, preserve individual commits even when the reader disconnects. An applied barrier does not guarantee durable output through that cut (§10.5).
   - Exposes `db.view_applied_commit_ts(name)` and `db.wait_for_view_commit_ts(name, target_ts, timeout)` for callers that need causal read-after-write barriers.
 - **Lock-free view reads (both modes):** Querying `SELECT ... FROM my_view` snapshots the output `ColumnarSpine`'s immutable `Vec<Arc<SpineRun>>` (**O(1), lock-free during scan**), so long OLAP queries over a view never block commits or async catch-up.
 
-### 10.3 View Output Z-Set Streaming
-Because every `DbspCircuit::step(commit_ts, deltas)` produces an output `ExecBatch` (`weights = Some`), materialized views naturally act as Z-set producers:
+### 10.3 Live view output Z-set streaming
+Each applied circuit step produces a signed output delta. Live subscribers receive immutable snapshots of these weighted batches. The bounded live queue can expire. Durable subscribers resume independently through §10.5.
 - Optional downstream consumers can subscribe via `db.open_view_cdc_reader(view_name)` to receive the exact same `CdcBatch` Z-set stream emitted by the view.
 - Views referencing other views (`ViewScan`) either compose directly in a single `DbspCircuit` or cascade cleanly across circuit outputs.
 
-### 10.4 Durable View Definitions, Checkpoints & $O(|\Delta|)$ Log-Based Crash Recovery
-1. **Catalog persistence (Format v1):**
-   - `CatalogPage` stores `ViewCatalogEntry { view_id, name, sql_definition, refresh_mode, source_table_ids, created_at_commit_ts }`.
-   - `CREATE MATERIALIZED VIEW` seeds the circuit from a consistent MVCC snapshot at `seed_ts = latest_commit_ts()` using projected PAX scans (implicit `+1`). Pin history and CDC, stage bounded dense inputs off the DDL gate and bootstrap once for the complete snapshot. Persist only canonical state at `seed_ts`. Revalidate dependencies, close the sync tail or arrange async replay, and register atomically under the gate. Reseeding follows the same contract.
-2. **Atomic View Checkpoint (triggered on `Database::checkpoint()`, periodic delta threshold, or `db.checkpoint_view(name)`):**
-   - Under a brief snapshot lock at `applied_ts`, flush each operator's in-memory L0/L1 runs to immutable `.spine` files in `<db_dir>/views/v_<view_id>/` and `fsync` them.
-   - Write `<db_dir>/views/v_<view_id>/manifest.<applied_ts>.tmp` (`{ view_id, checkpoint_commit_ts: applied_ts, operator_run_ids }`), `fsync`, atomic `rename` to `manifest.current`, `fsync` directory.
-   - Delete unreferenced `.spine` files from older manifests and notify `CdcLog` so newly unpinned `.clog` segments can be garbage-collected.
-3. **Instant Restart & $O(|\Delta|)$ Log-Based Crash Recovery (`Database::open`):**
-   - After `CdcLog` tail projection completes at `wal_latest_commit_ts` (§9.3):
-     - Re-parse & lower each persisted `ViewCatalogEntry.sql_definition` into its `DbspCircuit`.
-     - Load `manifest.current` (restoring all `ColumnarSpine`s in milliseconds with zero base-table reads).
-     - If `checkpoint_commit_ts < wal_latest_commit_ts`:
-       - **Sync views:** open a `CdcReader` on `(checkpoint_commit_ts, wal_latest_commit_ts]` and step the circuit in $O(|\Delta|)$ before `Database::open` returns!
-       - **Async views:** start their background worker from `checkpoint_commit_ts + 1` (or catch up immediately if configured).
-     - If no checkpoint manifest exists yet (e.g., crash before first manifest) or `checkpoint_commit_ts` precedes `CdcLog::min_available_commit_ts()` (e.g., after forced retention eviction): re-seed cleanly from the recovered MVCC snapshot at `wal_latest_commit_ts`.
+### 10.4 Durable view checkpoints and log-based recovery (Phase 6B)
+
+See the [6B implementation plan](../plans/vectorized_optimizer_dbsp_spine/phase6b_plan.md). Reuse 6A's verified history and admitted reader. Internal readers may prune unrelated tables by dependency. External predicates, slot generations and destination acknowledgements never determine the inputs or replay position of a view. For an active 6C stream, synchronize the output log before publishing a newer checkpoint (§10.5).
+
+1. **Catalog and seeding.** Persist CREATE and DROP via WAL-backed Format v1 catalog images. Each `ViewCatalogEntry` retains ID, name, query SQL, mode, source table IDs, creation timestamp, output names and binding metadata for direct table and view dependencies. Capture a consistent MVCC seed at `S` with CDC protection. Stage projected PAX scans with unit weights off the DDL gate and bootstrap once for the complete snapshot. Persist only canonical state. Revalidate dependencies, close the sync tail or arrange async replay, and register atomically. Keep a recovery pin through the first checkpoint.
+2. **Capture.** Trigger a checkpoint on `Database::checkpoint()`, the periodic delta threshold or `db.checkpoint_view(name)`. Briefly capture immutable snapshots of every operator trace and the output at one applied cut per circuit. For a sync parent, include its sync dependents at the same cut and publish children first. This maintains `C_parent <= C_child` across interrupted passes. Async views inline their dependencies and use their actual applied position.
+3. **Publication.** Outside commit locks, make WAL durable through the cut and export immutable `views/v_<view_id>/run_<run_id>.spine` files. Sync runs and directory entries before writing a checksummed manifest containing identity, definition, layout, cut and operator-to-run mapping. Sync `manifest.<applied_ts>.tmp`, rename to `manifest.current`, then sync the directory. Only then advance that view's recovery pin and notify GC. Retain old files until all pending publications and live readers release them.
+4. **Restart.** After §9.3 projection, rebind and lower catalog entries in dependency order. Validate manifests and attach all runs through managed readers. With a valid checkpoint and covered suffix, perform zero base-table scans for view recovery. Pay for metadata and work induced by the tail. Replay sync circuits through recovered committed head `H` before open returns, using each view's interval `(C, H]` and same-commit upstream deltas. Start async workers at `C + 1` with the existing causal barriers. Recovery may repair missing durable output at its original commit identity (§10.5). Never publish duplicate output or expose recovery steps as new live changes.
+5. **Fallback.** Ignore abandoned temporary manifests. For a missing first checkpoint or unavailable required history (§9.5), first apply §10.5’s output continuity and expiry checks for subscribed views. Rebuild affected views from one recovered snapshot at `H` and establish new checkpoints. Report corrupt current manifests or referenced runs explicitly. Preserve unrelated slot acknowledgements and surface slot expiry independently.
+
+### 10.5 Durable materialized view Z-set replication slots (Phase 6C)
+
+The [6C implementation plan](../plans/vectorized_optimizer_dbsp_spine/phase6c_plan.md) combines 6A’s slot lifecycle with 6B’s replayable circuit state. Support sync and async views, including aggregates, joins, windows and cascades. Maintain one ordered, unfiltered output log per subscribed view, shared by independent slot generations. Views without durable subscribers retain their existing live path.
+
+**Subscription contract**
+
+- `create_view_cdc_slot_with_snapshot(name, view_name)` returns a pending slot and a scoped snapshot at the view’s applied cut `S`. Preserve consolidated multiplicities. Offer an optional output predicate via `create_filtered_view_cdc_slot_with_snapshot`. Use the 6A completion protocol and start after `S`. `create_view_cdc_slot(name, view_name, from_commit_ts, predicate)` accepts a compatible existing baseline only when the current output epoch covers the requested interval.
+- `open_cdc_slot(name)` resumes strictly after the durable acknowledgement. Each matching commit yields one `CdcReadEvent::Batch` with the original `commit_ts`, `txn_id` and exactly one `ViewZSetDelta`. Omit base rows, source DDL, intermediate traces and changes from other views. Use `Progress` for verified intervals without matching output. Never synthesize a snapshot as an ordinary delta.
+- Apply the same deterministic predicate to the weighted snapshot and both signs of the view delta. A change in an aggregate from 100 to 150 for tenant 42 emits `-(42,100)` and `+(42,150)`. A slot with `total >= 125` sees only `+(42,150)`. Snapshot plus tail through any delivered cut must equal the corresponding filtered view at that cut.
+- Bind by immutable view ID, definition and output schema. Reject dropping a view while any named slot still references it. Dropping or expiring the last usable slot ends the output epoch. Expired names remain reserved until explicit DROP. Reusing the view or slot name never reattaches old history.
+
+**Durability and recovery**
+
+1. Preserve one logical step per source commit while a durable subscription is enrolling or active, including when all consumers disconnect. Finish any in-flight async coalesced step before choosing the initial boundary. Serialize changes only from published steps. Keep view publication in Stage 3 allocation-free and free of output file I/O. Use bounded handoff, background group sync and 6B replay to repair missed handoffs. No additional mandatory OLTP commit sync.
+2. Use a separate checksummed Format v1 output manifest and segmented `.vclog` files. Large or spilled deltas may span many bounded weighted blocks. Publish only complete commits after the source WAL is durable, the output data is synced and the manifest is durably replaced. Keep `ViewZSetDelta` out of base `.clog` files. Readers must never see an incomplete transaction.
+3. Let `C` be the view checkpoint cut and `D` the durable output boundary including verified empty progress. Establish a replayable checkpoint at the first subscription cut. While the epoch is active, require **`C <= D`** before replacing a checkpoint or releasing its recovery protection. A destination may acknowledge at most its delivered boundary, which cannot exceed `D`. Checkpoint advancement never waits for destination acknowledgements.
+4. Validate the output manifest and discard unpublished suffixes before 6B replay. Restore circuit state through `D` without appending already covered output. Regenerate only missing changes after `D` in original order. Preserve existing durable receipts and acknowledgements. A current-state reseed cannot prove historical transitions. If required history is irretrievably lost, expire affected generations before proceeding and require a new bootstrap. Report corruption and retryable failures explicitly. Preserve recovery assets on retryable failure and defer reseeding if output continuity remains unproven.
+5. Reclaim output segments per view from the minimum nonexpired slot cut, including pending bootstraps. Apply a separate per-view retention cap. Persist expiry and retention decisions before unlinking, honor open readers and report `CdcSlotExpired` on loss. Disconnected consumers never pin base MVCC history. Reuse 6A generation checks and at-least-once destination receipts.
 
 ---
 
@@ -567,17 +634,21 @@ pub struct ExecutionConfig {
     pub cursor_chunk_leaves: usize,
     /// Per-DBSP-Spine in-memory run budget before flushing L2+ to disk (default: 32 MiB).
     pub spine_mem_budget_bytes: usize,
+    /// New logical log bytes per automatic view pass (64 MiB by default, zero disables it).
+    pub view_checkpoint_delta_bytes: u64,
 }
 
 #[derive(Debug, Clone)]
 pub struct CdcConfig {
-    /// Enable the logical Z-set CDC log by default (default: `true`).
+    /// Record even when there are no consumers (default false).
     /// Always forced active when any durable materialized view or CDC slot exists.
     pub enabled: bool,
     /// Target size per `.clog` segment before rotation (default: 64 MiB).
     pub segment_size_bytes: usize,
     /// Hard cap on retained `cdc/` disk usage before evicting oldest segments (default: 4 GiB).
     pub max_retention_bytes: usize,
+    /// Phase 6C cap on retained output history per subscribed view (default 4 GiB).
+    pub view_max_retention_bytes: usize,
     /// Maximum rows per `WalRecord::LogicalDeltaChunk` frame (default: 4096).
     pub wal_chunk_rows: usize,
     /// If `true`, `fdatasync` each `.clog` append in Stage 3; default `false` because
@@ -591,6 +662,8 @@ pub struct CdcConfig {
 - `Error::SpillCorrupt { path: PathBuf, reason: String }`
 - `Error::CdcCorrupt { path: PathBuf, offset: u64, reason: String }`
 - `Error::CdcSlotExpired { slot: String, requested_ts: u64, min_available_ts: u64 }`
+- Distinguish invalid slot definitions, incomplete bootstrap, stale generations and acknowledgements outside the delivered range from corruption, expiry and transient resource failures.
+- Report view output corruption with view ID, path and offset. Distinguish an unavailable producer from an expired slot and a view still referenced by slots.
 - `Error::ViewNotIncremental(String)` (e.g., unbounded `ORDER BY` without `LIMIT`, `_row_id` reference, or volatile functions)
 
 ### 11.3 `EXPLAIN` & Runtime Telemetry
@@ -599,13 +672,15 @@ pub struct CdcConfig {
 - `EXPLAIN DBSP <sql>` — lowered `DbspCircuit` topology (`Stateless` vs. `ColumnarSpine`, `Sync` vs. `Async`).
 - `ExecutionStats` / `DatabaseStats`: `rows_scanned`, `batches_processed`, `peak_memory_bytes`, `bytes_spilled`, `spill_files_created`, `spine_compactions`, `cdc_segments`, `cdc_bytes_retained`, `cdc_last_commit_ts`, `cdc_min_pinned_ts`.
 
+Track slot generations, durable and delivered positions, frames examined, rows selected, progress events and expiry. Report view checkpoint cuts separately from applied cuts, plus replay, reseed and recovery scan counts. For each replicated view distinguish applied, output-durable and oldest acknowledged cuts. Track output bytes, replay repairs, producer errors and retention expiry separately from base CDC. Keep individual predicates out of aggregate metrics.
+
 Track logical and physical rows, selected rows, Arrow kernel dispatches, reused buffers, payload gathers and bytes by reason, leaf overflow reads, typed versus encoded key rows, fallback reasons and peak selection scratch. Collect detailed counters in tests or profiling builds, outside per-row synchronization.
 
 ---
 
 ## 12. Phased Implementation Plan & Verification Strategy
 
-Check each phase with `cargo test --locked --all-targets`, `cargo clippy --locked --all-targets` and `cargo fmt --all -- --check`. The [review gates](../plans/vectorized_optimizer_dbsp_spine/architecture_review_plan.md#part-vi--verification-commands--milestone-sign-off) track existing formatting and lint debt through A6. Require buffer reuse and Arrow kernel evidence for every new execution path.
+Check each phase with `cargo test --locked --all-targets`, `cargo clippy --locked --all-targets` and `cargo fmt --all -- --check`. Maintain the [A6 verification baseline](../plans/vectorized_optimizer_dbsp_spine/architecture_review_plan_A6_results.md), including strict Clippy and release concurrency tests. Require buffer reuse and Arrow kernel evidence for every new execution path.
 
 | Phase | Status | Deliverables | Key Verification & Regression Tests |
 | :---: | :---: | :--- | :--- |
@@ -614,16 +689,18 @@ Check each phase with `cargo test --locked --all-targets`, `cargo clippy --locke
 | **3. In-Memory Vectorized Push Pipelines** | Done | `ExecBatch`, `VecExpr`, synchronous push-pipeline scheduler, vectorized `Filter`/`Project`/`HashJoin`/`HashAggregate`/`Distinct`/`Sort`/`TopK`/`Window`/`CteSpool`, `execute_stream` | All SQL tests + scalar vs. vectorized differential tests (`-0.0`, `+0.0`, `NaN`, overflow, `NULL`, long `Utf8View`) |
 | **4A. Format v1 Cleanup & Logical Z-Set CDC Log** | Implemented | Reset `FORMAT_VERSION = 1`; strip `PaxLeaf::weights[]`, legacy `UpdateInPlace`/`LeafSplit`/`UpdateWeight`, `insert_weighted`/`add_weight`/`_weight`/`diff_zset`; add `WalRecord::LogicalDeltaChunk`, `CatalogData::views`, `src/cdc/` (`CdcLog`, `.clog` segments + sparse index, atomic manifest, `CdcReader`, durable slots, retention GC), Stage 1/3 commit + checkpoint + crash tail projection | New `tests/cdc_tests.rs` + `tests/recovery_tests.rs`: crash before `TxnCommit` (discarded), crash after `TxnCommit` before `cdc/` append (tail-projected cleanly), torn `.clog` tail truncation, `checkpoint()` WAL truncation safety, segment rotation & GC decoupled from `VACUUM`, `AddColumn` replay, gap-free snapshot+tail bootstrap, `pax-inspect verify` on Format v1 |
 | **4B. `MemoryManager` & Spill-to-Disk** | Implemented | `MemoryManager`, `SpillManager`, `.run` sorted columnar file format (shared block codec), `MergeCursor`, Grace `HashJoin`, partitioned `HashAggregate`, external `Sort` & `Window`, `CteSpool` spill | Low-memory stress tests (`memory_limit_bytes = 2 MiB` on 50+ MiB joins/skew/agg/sort/window); byte-exact equality vs. RAM; zero leaked `tmp_spill/` files |
-| **5. `ColumnarSpine` & Composable DBSP Circuits** | Implemented, under review | `ColumnarSpine` (size-tiered RAM + `.spine` runs, weight-summing compaction, bloom/index seek), `PlanGraph → DbspCircuit` lowering replacing legacy views, `ViewRefreshMode::Sync` (default) + `ViewRefreshMode::Async` (CDC-tailed worker), `open_view_cdc_reader` | DBSP algebraic property tests (`I(D(s)) == s`, `snapshot(t) == circuit(t)` across inserts/updates/deletes/rollbacks); tiny `spine_mem_budget_bytes` out-of-core test; concurrent OLTP commits + view queries; async view lag & barrier tests |
-| **Post-5 architecture review** | A1.3 closed | [Vectorization plan](../plans/vectorized_optimizer_dbsp_spine/vectorization_drift_plan.md) before A3, then A3–A6 | Prove Arrow buffer reuse and kernel dispatch, delayed gathers, page release, typed key dispatch, exact semantics and funded spill under contention |
-| **6. Durable View Checkpoints & Log-Based Recovery** | Planned | Durable `ViewCatalogEntry` in Format v1 catalog, atomic `views/v_<id>/manifest.current` checkpoints, $O(\lvert\Delta\rvert)$ `CdcReader` catch-up on `Database::open`, CDC GC watermark integration | Crash/reopen tests in `tests/recovery_tests.rs`: checkpoint view → commit more txns → vacuum base table → reopen without view checkpoint → verify exact view state via CDC catch-up with zero base-table scan; torn `.tmp` manifest cleanup; forced-eviction re-seed fallback |
+| **5. `ColumnarSpine` & Composable DBSP Circuits** | Implemented | `ColumnarSpine` (size-tiered RAM + `.spine` runs, weight-summing compaction, bloom/index seek), `PlanGraph → DbspCircuit` lowering replacing legacy views, `ViewRefreshMode::Sync` (default) + `ViewRefreshMode::Async` (CDC-tailed worker), `open_view_cdc_reader` | DBSP algebraic property tests (`I(D(s)) == s`, `snapshot(t) == circuit(t)` across inserts/updates/deletes/rollbacks); tiny `spine_mem_budget_bytes` out-of-core test; concurrent OLTP commits + view queries; async view lag & barrier tests |
+| **Post-5 architecture review** | A6 verified | [Vectorization plan](../plans/vectorized_optimizer_dbsp_spine/vectorization_drift_plan.md) before A3, then A3–A6 | Prove Arrow buffer reuse and kernel dispatch, delayed gathers, page release, typed key dispatch, exact semantics and funded spill under contention |
+| [**6A. Scoped CDC replication slots**](../plans/vectorized_optimizer_dbsp_spine/phase6a_plan.md) | Planned | Durable table scopes and SQL predicates, filtered snapshot and signed tail, generation-bound progress, acknowledgements and retention | Compare snapshot plus tail with filtered SQL across predicate crossings, NULLs, DDL and crashes. Verify no-match progress, stale handles, GC, expiry and unchanged shared history. |
+| [**6B. Durable view checkpoints and recovery**](../plans/vectorized_optimizer_dbsp_spine/phase6b_plan.md) | Planned after 6A | Durable definitions, atomic operator and output manifests, independent recovery pins, internal CDC replay and reseeding | Checkpoint, commit, vacuum and reopen without a second checkpoint. Verify exact state with zero view seed scans, interrupted publication, forced eviction and complete DBSP inputs alongside restrictive slots. |
+| [**6C. Durable materialized view Z-set replication slots**](../plans/vectorized_optimizer_dbsp_spine/phase6c_plan.md) | Planned after 6B | One derived log per subscribed view, weighted snapshot and tail, optional output predicates, independent acknowledgements and recovery | Verify view-only results, async commit boundaries, disconnect, replay across interrupted writes, large spilled deltas, multiple slots, GC and expiry. |
 | **7. Recursive SQL, Rolling Time-Window & ASOF Joins** | Planned | Additive layer (§13): `INTERVAL` arithmetic, `RecursiveCte` + semi-naive OLAP & nested DBSP `FixedPointOp`, `(equi_key, ts)` `ColumnarSpine` range/band joins, `ASOF JOIN`, rolling `RANGE BETWEEN` windows, watermark temporal GC | Cyclic/acyclic reachability + retraction tests; rolling band-join & `ASOF JOIN` differential tests; watermark GC bounded-disk/RAM test |
 
 ---
 
 ## 13. Phase 7 Detail: Recursive SQL, Rolling Time-Window & ASOF Joins (Additive Layer)
 
-Phase 7 builds directly on Phases 1–6 with **no breaking changes** to `PlanGraph`'s acyclic DAG invariants, the push-pipeline traits, the shared `.run`/`.spine`/`.clog` columnar block format, or Phases 1–6's operators.
+Phase 7 builds directly on Phases 1–6C with **no breaking changes** to `PlanGraph`'s acyclic DAG invariants, the push-pipeline traits, the shared `.run`/`.spine`/`.clog`/`.vclog` columnar block format, or operators through Phase 6C.
 
 Recursive feedback, window replay and temporal joins use the same active-row and key contracts. Materialize admitted dense deltas at iteration and state boundaries. Encode seek bounds once per probe range, process matching blocks in vectors and verify RAM, spill and incremental equivalence.
 
@@ -666,6 +743,6 @@ Recursive feedback, window replay and temporal joins use the same active-row and
 1. **Sharded `BufferPool` Page Table (32+ Core Scaling):** Replace the single `Mutex<PoolState>` page-table lookup in [`src/storage/buffer_pool.rs`](../src/storage/buffer_pool.rs) with 64 striped locks.
 2. **Parallel Range-Split Final Merge Sort:** Partition sorted `.run` files using $N - 1$ quantile splitters so $N$ workers run `MergeCursor` in parallel during multi-GB `ORDER BY`.
 3. **Deep NVMe Prefetching (`fadvise` / Optional `io_uring`):** Issue `posix_fadvise(WILLNEED)` ahead on leaf chunks, `.spine` blocks, and `.clog` segments while keeping the query engine 100% synchronous.
-4. **Feature-Gated Arrow Flight SQL (`features = ["flight-sql"]`):** Thin `arrow-flight = "60"` service streaming both `SqlSession::execute_stream()` and `CdcReader` Z-set streams over gRPC via `spawn_blocking`.
+4. **Feature-Gated Arrow Flight SQL (`features = ["flight-sql"]`):** Thin `arrow-flight = "60"` service streaming `SqlSession::execute_stream()` and authorized CDC streams (including scoped slot events) over gRPC via `spawn_blocking`.
 5. **PAX metadata decision before format freeze.** Keep the current 56-byte header and page-wide overflow count for the vectorization work. Measure mixed overflow columns and leaf pruning potential. Evaluate per-column overflow bits separately from optional conservative min/max/null summaries. Include all potentially visible versions and added-column defaults. Unknown metadata always requires a scan. Any persisted change needs a distinct format identity, write and recovery maintenance, inspection and reopen tests under the [format policy](../plans/vectorized_optimizer_dbsp_spine/architecture_review_plan.md#backward-compatibility-policy).
 6. **Cold Analytical Spine Tier:** Freezing old read-only `RowId` ranges below `oldest_active_read_ts()` into compressed immutable `.spine` runs for append-heavy time-series tables while keeping hot mutations in PAX B+ tree leaves.
