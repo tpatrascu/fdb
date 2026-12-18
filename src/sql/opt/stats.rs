@@ -123,6 +123,30 @@ impl TableStatsProvider for Database {
     }
 }
 
+/// Statistics for plans that a later process has to rebuild exactly: durable view circuits and
+/// `EXPLAIN DBSP`.
+///
+/// Only column types come from the catalog. Row counts and indexes change without touching the
+/// view, and either could reorder a join or drop a `DISTINCT` and so change the shape of the
+/// saved circuit state. An index-derived key would not even be sound, since the index may be
+/// dropped while the view lives on.
+pub struct CatalogStats<'a>(pub &'a Database);
+
+impl TableStatsProvider for CatalogStats<'_> {
+    fn table_stats(&self, table_id: TableId) -> Option<TableStats> {
+        let schema = self.0.table_schema(table_id).ok()?;
+        Some(TableStats {
+            est_rows: 1000.0,
+            est_leaves: 1.0,
+            cached_share: 1.0,
+            avg_row_bytes: 64,
+            indexes: Vec::new(),
+            col_types: schema.columns.iter().map(|c| c.data_type).collect(),
+            col_nullable: schema.columns.iter().map(|c| c.nullable).collect(),
+        })
+    }
+}
+
 /// Static in-memory stats provider for deterministic unit tests.
 #[derive(Debug, Default, Clone)]
 pub struct StaticStatsProvider {

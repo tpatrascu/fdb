@@ -3,14 +3,14 @@ use super::*;
 /// Storage backing for on-disk L2+ runs of a [`ColumnarSpine`].
 #[derive(Clone)]
 pub enum SpineBacking {
-    /// Phase 5 default: ephemeral `.spine` files managed by [`SpillManager`] (unlink-on-drop,
+    /// Live spines: ephemeral `.spine` files managed by [`SpillManager`] (unlink-on-drop,
     /// swept on database open).
     Ephemeral {
         spill: Arc<SpillManager>,
         spine_id: u64,
         next_run_id: Arc<AtomicU64>,
     },
-    /// Phase 6 ready: durable directory `<db_dir>/views/v_<id>/run_<run_id>.spine`.
+    /// View checkpoints: `<db_dir>/views/v_<id>/run_<run_id>.spine`.
     Directory {
         dir: PathBuf,
         next_run_id: Arc<AtomicU64>,

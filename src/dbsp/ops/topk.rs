@@ -9,7 +9,7 @@ use std::sync::Arc;
 use arrow_schema::SchemaRef;
 
 use crate::cdc::codec::EncodedKeys;
-use crate::dbsp::ops::SpineFactory;
+use crate::dbsp::ops::{SlotRole, SpineFactory, StateSlots};
 use crate::error::Result;
 use crate::exec::batch::ExecBatch;
 use crate::exec::pipeline::sort::{SortKeySpec, encode_order_keys};
@@ -42,6 +42,16 @@ pub struct SpineTopKOp {
     limit: usize,
     offset: usize,
     spine: ColumnarSpine,
+}
+
+impl StateSlots for SpineTopKOp {
+    fn slots(&self) -> Vec<(SlotRole, Option<u32>, &ColumnarSpine)> {
+        vec![(SlotRole::TopK, None, &self.spine)]
+    }
+
+    fn slots_mut(&mut self) -> Vec<(SlotRole, Option<u32>, &mut ColumnarSpine)> {
+        vec![(SlotRole::TopK, None, &mut self.spine)]
+    }
 }
 
 impl SpineTopKOp {

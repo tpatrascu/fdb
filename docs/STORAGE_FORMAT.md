@@ -23,10 +23,11 @@ first query spill. Nothing else belongs in the directory:
 | `fdb.lock` | Advisory exclusive open lock (`File::try_lock`). Acquired first; a second process opening the same directory fails with `WouldBlock` rather than corrupting it. Holds no payload (0 bytes). | — |
 | `data.pax` | The paged heap: meta page, catalog page, PAX leaves, B+ tree internals, overflow pages, free pages, and secondary index pages. | [§1](#1-common-page-header-32-bytes-offset-032)–[§6](#6-secondary-index-b-tree-pages-pagetypeindexinternal--6-pagetypeindexleaf--7) |
 | `wal.log` | Write-ahead log; the source of truth for both page state and logical deltas. Replaced atomically via transient `wal.checkpoint.<pid>.<id>` during truncating checkpoints ([`wal/manager.rs`](../src/wal/manager.rs)). | [§7](#7-write-ahead-log-wallog-framing) |
-| `cdc/` | Logical Z-set CDC log: `seg_<16-digit-id>.clog` segments plus `generation.floor` and `manifest.current` (atomically staged via `manifest.<seq>.tmp`). Frames are recorded when `cdc.enabled` is set or a durable slot or subscribed view watermark exists. | [§8](#8-logical-z-set-cdc-log-db_dircdc) |
+| `cdc/` | Logical Z-set CDC log: `seg_<16-digit-id>.clog` segments plus `generation.floor` and `manifest.current` (atomically staged via `manifest.<seq>.tmp`). Frames are recorded when `cdc.enabled` is set or a durable slot or materialized view exists. | [§8](#8-logical-z-set-cdc-log-db_dircdc) |
+| `views/` | Checkpoints of materialized views: one directory `v_<view_id>/` each, with `manifest.current` and the `.spine` runs it names. | [§8.6](#86-view-checkpoints-viewsv_id) |
 | `tmp_spill/` | Default namespace for ephemeral query spill files (`q_<query_id>_<seq>.run`), temporary paged run indexes (`x_<seq>.idx`) and their advisory lock (`.fdb-spill.lock`). `exec.spill_dir` selects a configured root instead. | [§8.5](#85-columnar-run-files-run--spine-fdbr-format-v1) |
 
-Only `data.pax`, `wal.log`, and `cdc/` carry durable state. See [`docs/CDC.md`](CDC.md) for how
+Only `data.pax`, `wal.log`, `cdc/`, and `views/` carry durable state. See [`docs/CDC.md`](CDC.md) for how
 `wal.log` and `cdc/` stay mutually consistent.
 
 ### Annotated Hex Dump Reference Database
@@ -184,10 +185,12 @@ and `IndexDef::encode` in [`types.rs`](../src/types.rs):
      - `TableSchema`: `table_id: u32`, `version: u32`, `name` (`u32` len + UTF-8), `col_count: u16`, per-column `ColumnDef` (`name`, `data_type: u8`, `nullable: u8`, `has_default: u8`, optional encoded `Value`).
   2. `index_count: u32`, followed by `IndexCatalogEntry` records (`IndexDef`, `root_page_id: u32`)
      - `IndexDef`: `index_id: u32`, `table_id: u32`, `name` (`u32` len + UTF-8), `col_count: u16`, `[col_idx: u16; col_count]`, `unique: u8`, `is_primary: u8`.
-  3. `view_count: u32`, followed by `ViewCatalogEntry` records (`view_id: u32`, `name_len: u32` + `name` UTF-8 bytes, `sql_definition_len: u32` + `sql_definition` UTF-8 bytes, `refresh_mode: u8` [`0 = Sync`, `1 = Async`], `source_table_count: u32` followed by that many `table_id: u32`, `created_at_commit_ts: u64`)
+  3. `view_count: u32`, followed by `ViewCatalogEntry` records (`view_id: u32`, `name_len: u32` + `name` UTF-8 bytes, `sql_definition_len: u32` + `sql_definition` UTF-8 bytes, `refresh_mode: u8` [`0 = Sync`, `1 = Async`], `source_table_count: u32` followed by that many `table_id: u32`, `created_at_commit_ts: u64`, `output_count: u32` followed by that many output column names (`u32` len + UTF-8), `source_view_count: u32` followed by that many `view_id: u32`, `binding_count: u32` followed by that many `(table_id: u32, schema_version: u32, visible_columns: u32)`)
      - `created_at_commit_ts` is the `commit_ts` at which the view was **created**; it is not a refresh or checkpoint watermark.
-     - The catalog preserves any reserved view records across rewrites. Live registrations belong to `ViewRegistry` and do not populate this section. Sync views publish at commit, and Async workers consume the CDC log. Both can spill state to ephemeral `.spine` files. Reopening recovers base tables and CDC history only. Durable view registration and recovery are deferred to Phase 6.
-     - `table_count`, `index_count`, `view_count`, and `source_table_count` are all bounded against the bytes remaining before anything is reserved for them, so a corrupt count reports `Error::CorruptPage` (top-level counts) or `Error::InvalidSchema` (`source_table_count`) instead of attempting a huge allocation.
+     - `source_table_ids` are the tables whose changes the view consumes, including those reached through inlined upstream views. `source_view_ids` are the views its text names. The bindings record each table the text reads with the schema version and the number of leading columns it was bound against, so `ADD COLUMN` never changes a reloaded definition. All three lists are ascending without duplicates.
+  4. `next_view_id: u32`, one past the highest `ViewId` ever assigned, or `0` if there never was a view. The copy in MetaPage is only written by checkpoints. This one is logged with every CREATE and DROP, so the ID of a dropped view is not assigned again after a crash.
+     - The catalog alone decides which views exist. CREATE and DROP log its page image before they return. The saved state is in [`views/`](#86-view-checkpoints-viewsv_id).
+     - `table_count`, `index_count`, `view_count`, and the counts inside a view record are all bounded against the bytes remaining before anything is reserved for them, so a corrupt count reports `Error::CorruptPage` (top-level counts) or `Error::InvalidSchema` (counts inside a view record) instead of attempting a huge allocation.
 
 ---
 
@@ -665,8 +668,8 @@ live file handles. Open sweeps orphaned `.run`, `.spine` and temporary `x_<seq>.
 only after acquiring that lock.
 For ephemeral runs, dropping the last `Arc<SpillRunFile>` unlinks the file; `.spine` files are
 re-opened on demand under a bounded reader FD cache so large spine trees do not exhaust OS file
-descriptors. Ephemeral spills are written without `fsync`; `SpineBacking::Directory` supports
-optional `sync_data` on flush for Phase 6 durable view checkpoints.
+descriptors. Ephemeral spills are written without `fsync`. The runs of a view checkpoint have the
+same format, live in [`views/`](#86-view-checkpoints-viewsv_id) and are synced.
 
 ```mermaid
 flowchart LR
@@ -689,6 +692,57 @@ descriptor (rejecting pre-Phase 5 standalone runs without `RUN_FLAG_HAS_DESCRIPT
 `Error::SpillCorrupt`). Format and codec violations — including premature EOF — return
 `Error::SpillCorrupt` with the file path; other filesystem I/O failures propagate as `Error::Io`.
 
+### 8.6 View checkpoints (`views/v_<id>/`)
+
+Each materialized view has a directory `views/v_<view_id>/` holding its last durable state
+([`src/dbsp/checkpoint.rs`](../src/dbsp/checkpoint.rs)):
+
+| File | Contents |
+| --- | --- |
+| `manifest.current` | The view's one checkpoint. Replaced atomically. |
+| `run_<id>.spine` | One [`FDBR`](#85-columnar-run-files-run--spine-fdbr-format-v1) run with the consolidated contents of one spine of the circuit. Immutable, and shared by consecutive manifests while that spine does not change. |
+| `manifest.<seq>.tmp`, `run_<id>.spine.tmp` | Staged files. Never read. Deleted at the next open. |
+
+A directory or manifest never creates a view. At open, directories of views missing from the catalog
+are emptied of the files named above. Files with other names, and directories that contain them, are
+left alone.
+
+`manifest.current` is little-endian:
+
+| Offset | Size | Field |
+| :--- | :--- | :--- |
+| `0..4` | 4 | `magic ("FDBV")` |
+| `4..8` | 4 | `version: u32` (`1`) |
+| `8..16` | 8 | `length: u64`, the whole file including the checksum |
+| `16..20` | 4 | `view_id: u32` |
+| `20..28` | 8 | `created_at_commit_ts: u64` |
+| `28..36` | 8 | `checkpoint_ts: u64`. The state contains every commit up to this one and none after it. |
+| `36..` | var | `definition_len: u64` + the view's `ViewCatalogEntry` record from the [catalog page](#catalog-page-pageid1-pagetypecatalog) |
+| | var | `layout_len: u64` + a canonical description of the optimized plan, its operators and the state format of each |
+| | 4 | `slot_count: u32` |
+| | var | per slot, in ascending order: `op: u32`, `role: u8`, `has_agg: u8`, `agg: u32` (`0` without one), `run_count: u32` (`0` for an empty spine, else `1`), then per run `run_id: u64`, `file_len: u64`, `row_count: u64` |
+| last 4 | 4 | `crc32c: u32` over everything before it |
+
+Roles: `0` output, `1` distinct input, `2` join left, `3` join right, `4` join right match count,
+`5` group state, `6` `MIN`/`MAX` values, `7` `DISTINCT` aggregate values, `8` window input,
+`9` top-k input. `agg` is the aggregate's position for roles `6` and `7`.
+
+Publication order:
+
+1. Sync `wal.log` up to the copied state, so a manifest is never ahead of the log.
+2. Write and sync each new run under its temporary name, rename it, then sync the directory.
+3. Write and sync `manifest.<seq>.tmp`.
+4. Rename it to `manifest.current` and sync the directory.
+5. Delete runs that only the previous manifest named. A run that a reader still uses is deleted when
+   the reader closes.
+
+A crash at any step leaves one complete checkpoint. If the sync in step 4 fails, either manifest may
+be the durable one, so the runs of both are kept.
+
+Opening compares the definition and the layout byte for byte with what the current build derives from
+the catalog, and checks each run's length, row count, schema and checksummed metadata. Any difference
+is `Error::ViewCheckpointCorrupt`. Data blocks are checked when they are first read.
+
 ---
 
 ## 9. Format versions and compatibility
@@ -700,7 +754,7 @@ database between versions.
 
 | Version | Scope |
 |--------:|-------|
-| 1 | Clean-slate Format v1: relational Arrow-native PAX leaves (no per-slot `weights[]`), secondary B+ trees with IEEE-754 `total_cmp` float keys, `CatalogData` tables + indexes + views, WAL records `1..=18` with `LogicalDeltaChunk` and `LogicalDdl`, and the `<db_dir>/cdc/` Z-set CDC log. |
+| 1 | Clean-slate Format v1: relational Arrow-native PAX leaves (no per-slot `weights[]`), secondary B+ trees with IEEE-754 `total_cmp` float keys, `CatalogData` tables + indexes + views, WAL records `1..=18` with `LogicalDeltaChunk` and `LogicalDdl`, the `<db_dir>/cdc/` Z-set CDC log, and the `<db_dir>/views/` view checkpoints. |
 
 Opening a database whose `MetaPage::format_version` differs from `1` fails immediately with
 `Error::UnsupportedFormatVersion { found, expected }` without modifying `data.pax` or `wal.log`

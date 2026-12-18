@@ -10,7 +10,7 @@ use sqlparser::tokenizer::{Location, Token, Tokenizer};
 
 use crate::db::Database;
 use crate::error::{Error, Result};
-use crate::page::meta::ViewRefreshMode;
+use crate::page::meta::{ViewCatalogEntry, ViewRefreshMode, ViewTableBinding};
 use crate::sql::expr::{BinaryOp, BoundExpr, ScalarFunc, UnaryOp, eval_expr, fold_balanced_bound};
 use crate::sql::types::{
     ColumnMeta, coerce_value, infer_binary_type, infer_unary_type, normalize_ident,
@@ -18,7 +18,7 @@ use crate::sql::types::{
     value_data_type,
 };
 use crate::sql::views::view_columns;
-use crate::types::{ColumnDef, DataType, IndexDef, IndexId, TableId, TableSchema, Value};
+use crate::types::{ColumnDef, DataType, IndexDef, IndexId, TableId, TableSchema, Value, ViewId};
 
 pub fn bind_statement(db: &Database, stmt: AstStmt) -> Result<BoundStatement> {
     match stmt {
@@ -135,6 +135,8 @@ pub fn bind_statement(db: &Database, stmt: AstStmt) -> Result<BoundStatement> {
     }
 }
 
+mod catalog;
+pub(crate) use catalog::*;
 mod hir;
 pub use hir::*;
 mod preprocess;

@@ -1233,7 +1233,7 @@ fn async_refresh_mode_cdc_watermarks_barriers_and_error_propagation() {
     // Even with cdc.enabled == false, async views MUST pin CDC watermarks!
     assert!(
         db.cdc_stats().min_pinned_commit_ts.is_some(),
-        "async views must pin CdcLog view_watermarks"
+        "async views must pin the CDC log"
     );
 
     // Burst of commits + unrelated table commits + empty read-only commit
@@ -1323,10 +1323,13 @@ fn async_refresh_mode_cdc_watermarks_barriers_and_error_propagation() {
     s.execute("DROP MATERIALIZED VIEW mv_async_over_sync")
         .unwrap();
     s.execute("DROP MATERIALIZED VIEW mv_async_join").unwrap();
-    assert!(
-        db.cdc_stats().min_pinned_commit_ts.is_none(),
-        "dropping all async views must unpin CdcLog watermarks"
+    assert_eq!(
+        db.cdc_stats().min_pinned_commit_ts,
+        db.view_checkpoint_commit_ts("mv_sync_base").unwrap(),
+        "only the checkpoint of the remaining sync view may pin the log"
     );
+    s.execute("DROP MATERIALIZED VIEW mv_sync_base").unwrap();
+    assert_eq!(db.cdc_stats().min_pinned_commit_ts, None);
 }
 
 // ============================================================================

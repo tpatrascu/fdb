@@ -387,7 +387,7 @@ impl ColumnarSpine {
         }
         self.published_runs = Arc::new(SpineRuns::default());
         self.total_mem_bytes = 0;
-        self.compact_runs_to_disk_inner(all_runs, false, split_overflow_pieces)
+        self.compact_runs_to_disk_inner(all_runs, false, split_overflow_pieces, None)
     }
 
     pub(crate) fn compact_runs_to_disk(
@@ -395,14 +395,16 @@ impl ColumnarSpine {
         runs: Vec<SpineRun>,
         sync_data: bool,
     ) -> Result<Option<Arc<RunFileReader>>> {
-        self.compact_runs_to_disk_inner(runs, sync_data, true)
+        self.compact_runs_to_disk_inner(runs, sync_data, true, None)
     }
 
-    fn compact_runs_to_disk_inner(
+    /// `final_backing` receives the last pass only; earlier passes stay in this spine's backing.
+    pub(super) fn compact_runs_to_disk_inner(
         &self,
         mut runs: Vec<SpineRun>,
         sync_data: bool,
         split_overflow_pieces: bool,
+        final_backing: Option<&SpineBacking>,
     ) -> Result<Option<Arc<RunFileReader>>> {
         runs.retain(|r| !r.is_empty());
         if runs.is_empty() {
@@ -444,7 +446,7 @@ impl ColumnarSpine {
                 if chunk.len() == 1 {
                     next_runs.push(chunk.pop().unwrap());
                 } else if let Some(merged) =
-                    self.merge_chunk_to_disk(chunk, false, &cancelled, true)?
+                    self.merge_chunk_to_disk(chunk, false, &cancelled, true, &self.backing)?
                 {
                     next_runs.push(SpineRun::OnDisk(merged));
                 }
@@ -459,7 +461,13 @@ impl ColumnarSpine {
         if runs.is_empty() {
             return Ok(None);
         }
-        self.merge_chunk_to_disk(runs, sync_data, &cancelled, split_overflow_pieces)
+        self.merge_chunk_to_disk(
+            runs,
+            sync_data,
+            &cancelled,
+            split_overflow_pieces,
+            final_backing.unwrap_or(&self.backing),
+        )
     }
 
     fn merge_chunk_to_disk(
@@ -468,6 +476,7 @@ impl ColumnarSpine {
         sync_data: bool,
         cancelled: &AtomicBool,
         split_overflow_pieces: bool,
+        backing: &SpineBacking,
     ) -> Result<Option<Arc<RunFileReader>>> {
         let est_keys = self.bloom_key_bound(&runs);
         let sources: Vec<MergeRunSource> = runs.iter().map(SpineRun::to_merge_source).collect();
@@ -487,7 +496,7 @@ impl ColumnarSpine {
         opts.expected_rows = est_keys;
         opts.bloom_extractor = self.key_spec.bloom_extractor();
 
-        let mut writer = self.backing.create_writer(
+        let mut writer = backing.create_writer(
             Arc::clone(&self.schema),
             opts,
             self.memory
@@ -556,7 +565,14 @@ impl ColumnarSpine {
         drop(cursor);
         drop(runs);
         let reader = writer.finish_with_sync(None, sync_data)?;
-        Ok((reader.row_count() > 0).then_some(reader))
+        if reader.row_count() == 0 {
+            // An ephemeral file goes with its reader; a directory run needs telling.
+            if matches!(backing, SpineBacking::Directory { .. }) {
+                reader.unlink_on_drop();
+            }
+            return Ok(None);
+        }
+        Ok(Some(reader))
     }
 }
 

@@ -1,0 +1,1619 @@
+//! Durable materialized views: definitions, checkpoints and recovery across reopen.
+//!
+//! Every comparison after a reopen is followed by further changes, including the removal of rows
+//! from before the checkpoint. A view whose output was restored but whose operator state was not
+//! would still pass the first comparison.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use fdb::{
+    ColumnDef, DataType, Database, DbConfig, Error, RowTuple, SqlResult, SqlSession, Value,
+    ViewRecoveryStats, values_to_tuple,
+};
+
+struct TestDir(PathBuf);
+
+impl TestDir {
+    fn new(name: &str) -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("fdb_viewrec_{name}_{}_{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        Self(dir)
+    }
+}
+
+impl std::ops::Deref for TestDir {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// CDC stays disabled, so everything the log holds is there because of the views.
+fn config() -> DbConfig {
+    let mut config = DbConfig {
+        page_size: 8192,
+        ..Default::default()
+    };
+    config.exec.view_checkpoint_delta_bytes = 0;
+    config
+}
+
+fn open(dir: &Path) -> SqlSession {
+    open_with(dir, config())
+}
+
+fn open_with(dir: &Path, config: DbConfig) -> SqlSession {
+    SqlSession::new(Arc::new(Database::open(dir, config).unwrap()))
+}
+
+fn close(s: SqlSession) {
+    let db = Arc::clone(s.db());
+    drop(s);
+    assert!(
+        Arc::into_inner(db).is_some(),
+        "the database is still shared"
+    );
+}
+
+/// What a crash right now would leave: the files as they are, with no destructor run.
+fn crash_copy(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            crash_copy(&entry.path(), &target);
+        } else if entry.file_name() != "fdb.lock" {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+fn bag(s: &mut SqlSession, sql: &str) -> BTreeMap<RowTuple, usize> {
+    let SqlResult::Query { rows, .. } = s.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"))
+    else {
+        panic!("not a query: {sql}")
+    };
+    let mut bag = BTreeMap::new();
+    for row in rows {
+        *bag.entry(values_to_tuple(&row)).or_insert(0) += 1;
+    }
+    bag
+}
+
+/// Compare a view with its defining query at the latest commit.
+fn check(s: &mut SqlSession, view: &str, sql: &str, when: &str) {
+    let head = s.db().latest_commit_ts();
+    assert!(
+        s.db()
+            .wait_for_view_commit_ts(view, head, Some(Duration::from_secs(30)))
+            .unwrap_or_else(|e| panic!("{view} {when}: {e}")),
+        "{view} {when}: timed out"
+    );
+    let saved = bag(s, &format!("SELECT * FROM {view}"));
+    assert_eq!(saved, bag(s, sql), "{view} {when}: {sql}");
+}
+
+fn recovery(s: &SqlSession) -> ViewRecoveryStats {
+    s.db().stats().view_recovery
+}
+
+fn durable(s: &SqlSession, view: &str) -> u64 {
+    s.db().view_checkpoint_commit_ts(view).unwrap().unwrap()
+}
+
+fn assert_no_reseed(stats: ViewRecoveryStats, restored: u64) {
+    assert_eq!(
+        stats,
+        ViewRecoveryStats {
+            restored,
+            replayed_frames: stats.replayed_frames,
+            replayed_bytes: stats.replayed_bytes,
+            replay_steps: stats.replay_steps,
+            ..Default::default()
+        }
+    );
+}
+
+const TABLES: &str = "
+    CREATE TABLE a (id INT, k INT, v BIGINT, f FLOAT64, t VARCHAR);
+    CREATE TABLE b (k INT, w BIGINT);
+    INSERT INTO a VALUES
+        (1, 1, 10, 1.5, 'x'), (2, 1, 20, -0.0, 'y'), (3, 2, 30, 0.0, NULL),
+        (4, 2, 30, 2.5, 'a string long enough to live outside the view header'),
+        (5, NULL, 5, NULL, 'z'), (6, 3, 7, 1.0, ''), (6, 3, 7, 1.0, '');
+    INSERT INTO b VALUES (1, 100), (1, 101), (2, 200), (NULL, 0), (4, 400);";
+
+/// One query per stateful operator and per stateless shape.
+const QUERIES: &[(&str, &str)] = &[
+    ("linear", "SELECT id, v * 2 AS d, t FROM a WHERE v > 5"),
+    (
+        "constants",
+        "SELECT 1 AS x UNION ALL SELECT 1 UNION ALL SELECT k FROM b",
+    ),
+    (
+        "values_only",
+        "SELECT * FROM (VALUES (1, 'p'), (2, 'q')) AS q(x, y)",
+    ),
+    ("empty", "SELECT id, v FROM a LIMIT 0"),
+    ("distinct_rows", "SELECT DISTINCT k, v FROM a"),
+    (
+        "inner_join",
+        "SELECT a.id, a.v, b.w FROM a JOIN b ON a.k = b.k",
+    ),
+    ("cross_join", "SELECT a.id, b.w FROM a CROSS JOIN b"),
+    (
+        "left_join",
+        "SELECT a.id, b.w FROM a LEFT JOIN b ON a.k = b.k",
+    ),
+    (
+        "left_residual",
+        "SELECT a.id, b.w FROM a LEFT JOIN b ON a.k = b.k AND a.v * 10 > b.w",
+    ),
+    (
+        "semi",
+        "SELECT id FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.k = a.k)",
+    ),
+    (
+        "anti",
+        "SELECT id FROM a WHERE NOT EXISTS (SELECT 1 FROM b WHERE b.k = a.k)",
+    ),
+    (
+        "grouped",
+        "SELECT k, COUNT(*) AS n, SUM(v) AS s, AVG(f) AS m, MIN(v) AS lo, MAX(t) AS hi, \
+         COUNT(DISTINCT v) AS d FROM a GROUP BY k",
+    ),
+    (
+        "global",
+        "SELECT COUNT(*) AS n, SUM(v) AS s, MAX(v) AS hi FROM a WHERE v > 1000",
+    ),
+    (
+        "windowed",
+        "SELECT id, k, ROW_NUMBER() OVER (PARTITION BY k ORDER BY v, id, t) AS rn, \
+         SUM(v) OVER (PARTITION BY k ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS s \
+         FROM a",
+    ),
+    (
+        "top",
+        "SELECT id, v FROM a ORDER BY v DESC, id LIMIT 3 OFFSET 1",
+    ),
+    (
+        "shared",
+        "WITH g AS (SELECT k, SUM(v) AS s FROM a GROUP BY k) \
+         SELECT x.k, y.s FROM g x JOIN g y ON x.s < y.s",
+    ),
+];
+
+/// Changes after the checkpoint: new and repeated rows, updates, the last copy of a duplicate,
+/// a transaction over both tables, and one rolled back.
+const TAIL: &str = "
+    INSERT INTO a VALUES (7, 1, 99, 3.5, 'x'), (8, 4, 1, 0.5, 'new');
+    UPDATE a SET v = 31 WHERE id = 3;
+    DELETE FROM a WHERE id = 6;
+    BEGIN; INSERT INTO b VALUES (3, 300); DELETE FROM a WHERE id = 2; COMMIT;
+    BEGIN; INSERT INTO a VALUES (1000, 1, 5000, 0.0, 'rolled back'); ROLLBACK;
+    DELETE FROM b WHERE w = 101;";
+
+/// Remove rows from before the checkpoint, extrema and join partners among them.
+const RETRACT: &str = "
+    DELETE FROM a WHERE id = 1;
+    DELETE FROM b WHERE k = 1;
+    DELETE FROM a WHERE id = 7;
+    INSERT INTO b VALUES (2, 200);
+    UPDATE a SET k = 2 WHERE id = 5;";
+
+/// `tight` gives the spines so little memory that their runs go to disk while the test runs.
+/// The number of groups stays small: `shared` compares every group with every other one.
+fn every_operator_survives(mode: &str, replayed: bool, tight: bool) {
+    let dir = TestDir::new(&format!("operators_{}_{tight}", mode.to_lowercase()));
+    let views = QUERIES.len() as u64;
+    let mut cfg = config();
+    if tight {
+        cfg.exec.spine_mem_budget_bytes = 1024;
+        cfg.exec.target_batch_size = 16;
+    }
+    let open = |dir: &Path| open_with(dir, cfg.clone());
+    let mut s = open(&dir);
+    s.execute_batch(TABLES).unwrap();
+    if tight {
+        let a = s.db().table_id("a").unwrap();
+        let mut txn = s.db().begin_txn();
+        for i in 0..600 {
+            txn.insert(
+                a,
+                vec![
+                    Value::Int32(100 + i),
+                    Value::Int32(100 + i % 40),
+                    Value::Int64(i64::from(i * 7919 % 1009)),
+                    Value::Float64(f64::from(i)),
+                    Value::VarChar(format!("a value that is too long to inline {}", i % 90)),
+                ],
+            )
+            .unwrap();
+        }
+        txn.commit().unwrap();
+    }
+    for (name, sql) in QUERIES {
+        s.execute(&format!(
+            "CREATE MATERIALIZED VIEW {name} REFRESH {mode} AS {sql}"
+        ))
+        .unwrap_or_else(|e| panic!("{name}: {e}"));
+    }
+    s.execute("INSERT INTO a VALUES (9, 2, 8, 9.0, 'before')")
+        .unwrap();
+    for (name, sql) in QUERIES {
+        check(&mut s, name, sql, "before the checkpoint");
+    }
+    if tight {
+        for name in ["linear", "inner_join", "grouped", "windowed", "shared"] {
+            let stats = s.db().get_view(name).unwrap().spine_stats();
+            assert!(stats.disk_runs > 0, "{name} did not spill: {stats:?}");
+        }
+    }
+    s.db().checkpoint().unwrap();
+    let cut = s.db().latest_commit_ts();
+    for (name, _) in QUERIES {
+        assert_eq!(durable(&s, name), cut, "{name}");
+    }
+    s.execute_batch(TAIL).unwrap();
+    let head = s.db().latest_commit_ts();
+    for table in ["a", "b"] {
+        let id = s.db().table_id(table).unwrap();
+        assert!(s.db().vacuum(id).unwrap().slots_reclaimed > 0, "{table}");
+    }
+    let ids: Vec<_> = QUERIES
+        .iter()
+        .map(|(name, _)| s.db().get_view(name).unwrap().view_id())
+        .collect();
+    close(s);
+
+    for round in ["first reopen", "second reopen"] {
+        let mut s = open(&dir);
+        let stats = recovery(&s);
+        assert_no_reseed(stats, views);
+        assert_eq!(stats.replayed_frames > 0, replayed, "{round}: {stats:?}");
+        assert!(s.db().latest_commit_ts() >= head, "{round}");
+        for ((name, sql), id) in QUERIES.iter().zip(&ids) {
+            let view = s.db().get_view(name).unwrap();
+            assert_eq!(view.view_id(), *id);
+            assert_eq!(view.sql_definition(), *sql);
+            drop(view);
+            assert_eq!(durable(&s, name), cut, "{name}: replay is not a checkpoint");
+            check(&mut s, name, sql, round);
+        }
+        if round == "first reopen" {
+            s.execute_batch(RETRACT).unwrap();
+            for (name, sql) in QUERIES {
+                check(&mut s, name, sql, "after retracting old rows");
+            }
+        }
+        close(s);
+    }
+}
+
+#[test]
+fn every_operator_survives_a_checkpoint_and_replay_in_sync_views() {
+    every_operator_survives("SYNC", true, false);
+}
+
+#[test]
+fn every_operator_survives_with_spilled_spines_in_sync_views() {
+    every_operator_survives("SYNC", true, true);
+}
+
+#[test]
+fn every_operator_survives_with_spilled_spines_in_async_views() {
+    every_operator_survives("ASYNC", false, true);
+}
+
+/// Async workers read the tail themselves, after the open.
+#[test]
+fn every_operator_survives_a_checkpoint_and_replay_in_async_views() {
+    every_operator_survives("ASYNC", false, false);
+}
+
+/// The acceptance scenario of Phase 6B.
+#[test]
+fn view_checkpoint_replays_vacuumed_tail_without_base_scans() {
+    let dir = TestDir::new("acceptance");
+    let copy = TestDir::new("acceptance_crash");
+    let join = "SELECT a.id, b.w FROM a JOIN b ON a.k = b.k";
+    let sums = "SELECT k, SUM(v) AS s, COUNT(*) AS n FROM a GROUP BY k";
+    let mut s = open(&dir);
+    s.execute_batch(TABLES).unwrap();
+    s.execute(&format!("CREATE MATERIALIZED VIEW j AS {join}"))
+        .unwrap();
+    s.execute(&format!("CREATE MATERIALIZED VIEW g AS {sums}"))
+        .unwrap();
+    let cut = s.db().checkpoint_view("j").unwrap();
+    assert_eq!(s.db().checkpoint_view("g").unwrap(), cut);
+    let before = s.db().cdc_stats().total_batches_appended;
+    s.execute_batch(TAIL).unwrap();
+    let tail = s.db().cdc_stats().total_batches_appended - before;
+    for table in ["a", "b"] {
+        let id = s.db().table_id(table).unwrap();
+        assert!(s.db().vacuum(id).unwrap().slots_reclaimed > 0);
+    }
+    crash_copy(&dir, &copy);
+    close(s);
+
+    let mut s = open(&copy);
+    let stats = recovery(&s);
+    assert_no_reseed(stats, 2);
+    assert_eq!(stats.replayed_frames, tail, "only commits after {cut}");
+    assert_eq!((durable(&s, "j"), durable(&s, "g")), (cut, cut));
+    check(&mut s, "j", join, "after the crash");
+    check(&mut s, "g", sums, "after the crash");
+    s.execute_batch(RETRACT).unwrap();
+    check(&mut s, "j", join, "after retractions");
+    check(&mut s, "g", sums, "after retractions");
+    close(s);
+    let mut s = open(&copy);
+    assert_no_reseed(recovery(&s), 2);
+    check(&mut s, "j", join, "after the second open");
+    check(&mut s, "g", sums, "after the second open");
+    close(s);
+}
+
+/// CREATE and DROP are durable by themselves, without a database checkpoint, and IDs are not
+/// handed out twice.
+#[test]
+fn view_ddl_is_durable_without_a_database_checkpoint() {
+    let dir = TestDir::new("ddl");
+    let mut s = open(&dir);
+    s.execute_batch(TABLES).unwrap();
+    s.execute("CREATE MATERIALIZED VIEW \"Odd Name\"(\"The Key\", total) AS SELECT k, SUM(v) FROM a GROUP BY k")
+        .unwrap();
+    s.execute("CREATE MATERIALIZED VIEW child AS SELECT \"The Key\" AS q FROM \"Odd Name\" WHERE total > 20")
+        .unwrap();
+    s.execute("CREATE MATERIALIZED VIEW gone AS SELECT id FROM a")
+        .unwrap();
+    let gone = s.db().get_view("gone").unwrap().view_id();
+    s.execute("DROP MATERIALIZED VIEW gone").unwrap();
+    assert!(!dir.join(format!("views/v_{}", gone.0)).exists());
+    close(s);
+
+    let mut s = open(&dir);
+    assert_eq!(s.db().list_views(), ["Odd Name", "child"]);
+    let columns: Vec<_> = s
+        .db()
+        .get_view("Odd Name")
+        .unwrap()
+        .output_columns()
+        .to_vec();
+    assert_eq!((&*columns[0].name, &*columns[1].name), ("The Key", "total"));
+    check(
+        &mut s,
+        "child",
+        "SELECT k FROM a GROUP BY k HAVING SUM(v) > 20",
+        "after reopen",
+    );
+    // Still a dependency, and still one namespace with tables.
+    assert!(s.execute("DROP MATERIALIZED VIEW \"Odd Name\"").is_err());
+    assert!(s.execute("DROP TABLE a").is_err());
+    let columns = vec![ColumnDef::new("x", DataType::Int64, false)];
+    assert!(s.db().create_table("child", columns.clone()).is_err());
+    assert!(
+        s.db()
+            .create_table_with_indexes("child", columns, vec![])
+            .is_err()
+    );
+    s.execute("CREATE MATERIALIZED VIEW gone AS SELECT v FROM a")
+        .unwrap();
+    assert!(s.db().get_view("gone").unwrap().view_id() > gone);
+    s.execute("DROP MATERIALIZED VIEW gone").unwrap();
+    s.execute("DROP MATERIALIZED VIEW child").unwrap();
+    s.execute("DROP MATERIALIZED VIEW \"Odd Name\"").unwrap();
+    assert_eq!(s.db().cdc_stats().min_pinned_commit_ts, None);
+    close(s);
+
+    let s = open(&dir);
+    assert!(s.db().list_views().is_empty());
+    assert_eq!(std::fs::read_dir(dir.join("views")).unwrap().count(), 0);
+    assert_eq!(recovery(&s), ViewRecoveryStats::default());
+}
+
+/// Views over views, at unequal cuts, with one transaction reaching a child over three paths.
+#[test]
+fn chains_and_diamonds_recover_from_unequal_cuts() {
+    let dir = TestDir::new("diamond");
+    let views = [
+        ("p1", "SYNC", "SELECT k, SUM(v) AS s FROM a GROUP BY k"),
+        ("p2", "SYNC", "SELECT k, COUNT(*) AS n FROM b GROUP BY k"),
+        (
+            "c",
+            "SYNC",
+            "SELECT p1.k, p1.s, p2.n, b.w FROM p1 JOIN p2 ON p1.k = p2.k JOIN b ON b.k = p1.k",
+        ),
+        (
+            "d",
+            "SYNC",
+            "SELECT COUNT(*) AS rows, SUM(s) AS total FROM c",
+        ),
+        ("over", "ASYNC", "SELECT k, s + n AS x FROM c"),
+    ];
+    let mut s = open(&dir);
+    s.execute_batch(TABLES).unwrap();
+    for (name, mode, sql) in views {
+        s.execute(&format!(
+            "CREATE MATERIALIZED VIEW {name} REFRESH {mode} AS {sql}"
+        ))
+        .unwrap();
+    }
+    s.execute("INSERT INTO a VALUES (20, 2, 1, 0.0, 'm')")
+        .unwrap();
+    // Takes `c` and `d` along. `p1` stays behind, then goes ahead together with them.
+    let first = s.db().checkpoint_view("p2").unwrap();
+    assert_eq!(durable(&s, "c"), first);
+    assert_eq!(durable(&s, "d"), first);
+    assert!(durable(&s, "p1") < first);
+    s.execute("INSERT INTO b VALUES (2, 7)").unwrap();
+    let second = s.db().checkpoint_view("d").unwrap();
+    assert_eq!(durable(&s, "c"), first);
+    assert!(second > first);
+    for sql in [
+        "INSERT INTO a VALUES (21, 1, 3, 0.0, 'n')",
+        "BEGIN; INSERT INTO a VALUES (22, 4, 4, 0.0, 'n'); DELETE FROM b WHERE w = 100; \
+         INSERT INTO b VALUES (4, 1); COMMIT",
+        "DELETE FROM a WHERE k = 2",
+    ] {
+        s.execute_batch(sql).unwrap();
+    }
+    close(s);
+    for round in 0..2 {
+        let mut s = open(&dir);
+        assert_no_reseed(recovery(&s), 5);
+        for (name, _, sql) in views {
+            check(&mut s, name, sql, "after reopen");
+        }
+        s.execute_batch(
+            "BEGIN; DELETE FROM a WHERE id = 1; INSERT INTO b VALUES (1, 9); COMMIT;
+             INSERT INTO a VALUES (23, 2, 2, 0.0, 'o');",
+        )
+        .unwrap();
+        for (name, _, sql) in views {
+            check(&mut s, name, sql, "after more changes");
+        }
+        if round == 0 {
+            s.db().checkpoint().unwrap();
+        }
+        close(s);
+    }
+}
+
+/// A view keeps the columns its definition was bound to, whatever its tables grow since.
+#[test]
+fn added_columns_do_not_change_a_reloaded_definition() {
+    let dir = TestDir::new("add_column");
+    let mut s = open(&dir);
+    s.execute_batch(
+        "CREATE TABLE a (k INT, v BIGINT); CREATE TABLE b (k INT, w BIGINT);
+         INSERT INTO a VALUES (1, 10), (2, 20); INSERT INTO b VALUES (1, 5), (2, 6);",
+    )
+    .unwrap();
+    s.execute("CREATE MATERIALIZED VIEW star AS SELECT * FROM a")
+        .unwrap();
+    // `w` becomes ambiguous once `a` has one, and the hidden row ID moves.
+    s.execute("CREATE MATERIALIZED VIEW j AS SELECT v, w FROM a JOIN b ON a.k = b.k")
+        .unwrap();
+    s.execute(
+        "CREATE MATERIALIZED VIEW agg REFRESH ASYNC AS SELECT k, SUM(v) AS s FROM a GROUP BY k",
+    )
+    .unwrap();
+    s.execute("INSERT INTO a VALUES (2, 21)").unwrap();
+    s.db().checkpoint().unwrap();
+    s.execute("INSERT INTO a VALUES (1, 11)").unwrap();
+    s.execute("ALTER TABLE a ADD COLUMN w BIGINT DEFAULT 77")
+        .unwrap();
+    s.execute("CREATE MATERIALIZED VIEW wide AS SELECT * FROM a")
+        .unwrap();
+    s.execute("INSERT INTO a VALUES (2, 22, 1)").unwrap();
+    s.execute("DELETE FROM a WHERE v = 10").unwrap();
+    let expected = [
+        ("star", "SELECT k, v FROM a"),
+        ("j", "SELECT a.v, b.w FROM a JOIN b ON a.k = b.k"),
+        ("agg", "SELECT k, SUM(v) AS s FROM a GROUP BY k"),
+        ("wide", "SELECT k, v, w FROM a"),
+    ];
+    for (name, sql) in expected {
+        check(&mut s, name, sql, "live");
+    }
+    close(s);
+    let mut s = open(&dir);
+    assert_no_reseed(recovery(&s), 4);
+    for (name, sql) in expected {
+        check(&mut s, name, sql, "after reopen");
+    }
+    s.execute("UPDATE a SET w = 2, v = 23 WHERE v = 11")
+        .unwrap();
+    for (name, sql) in expected {
+        check(&mut s, name, sql, "after an update");
+    }
+}
+
+/// Planning must not depend on how many rows or which indexes the tables have by now.
+#[test]
+fn a_reloaded_plan_ignores_changed_cardinalities_and_indexes() {
+    let dir = TestDir::new("stable_plan");
+    let sql = "SELECT a.id, b.w, c.z FROM a JOIN b ON a.k = b.k JOIN c ON c.k = b.k AND c.z > a.id";
+    let mut s = open(&dir);
+    s.execute_batch(TABLES).unwrap();
+    s.execute_batch("CREATE TABLE c (k INT, z INT); INSERT INTO c VALUES (1, 5), (2, 9);")
+        .unwrap();
+    s.execute(&format!("CREATE MATERIALIZED VIEW j AS {sql}"))
+        .unwrap();
+    for i in 0..400 {
+        s.execute(&format!("INSERT INTO c VALUES ({}, {i})", 10 + i))
+            .unwrap();
+    }
+    s.execute("CREATE UNIQUE INDEX c_z ON c (z, k)").unwrap();
+    s.execute("CREATE INDEX a_k ON a (k)").unwrap();
+    s.execute("DELETE FROM b WHERE w = 100").unwrap();
+    close(s);
+    let mut s = open(&dir);
+    assert_no_reseed(recovery(&s), 1);
+    check(&mut s, "j", sql, "after reopen");
+}
+
+/// A staged manifest is never used, whether it is whole or torn.
+#[test]
+fn torn_view_manifest_tmp_keeps_current() {
+    let dir = TestDir::new("torn_tmp");
+    let sql = "SELECT k, SUM(v) AS s FROM a GROUP BY k";
+    let mut s = open(&dir);
+    s.execute_batch(TABLES).unwrap();
+    s.execute(&format!("CREATE MATERIALIZED VIEW g AS {sql}"))
+        .unwrap();
+    let cut = s.db().checkpoint_view("g").unwrap();
+    let id = s.db().get_view("g").unwrap().view_id().0;
+    let views = dir.join(format!("views/v_{id}"));
+    let current = std::fs::read(views.join("manifest.current")).unwrap();
+    s.execute_batch(TAIL).unwrap();
+    close(s);
+    std::fs::write(
+        views.join("manifest.900.tmp"),
+        &current[..current.len() / 2],
+    )
+    .unwrap();
+    std::fs::write(views.join("manifest.901.tmp"), &current).unwrap();
+    std::fs::write(views.join("run_77.spine.tmp"), b"partial").unwrap();
+    std::fs::write(views.join("run_78.spine"), b"never named by a manifest").unwrap();
+    std::fs::write(views.join("notes.txt"), b"not ours").unwrap();
+
+    let mut s = open(&dir);
+    assert_no_reseed(recovery(&s), 1);
+    assert_eq!(durable(&s, "g"), cut);
+    check(&mut s, "g", sql, "after reopen");
+    let mut left: Vec<_> = std::fs::read_dir(&views)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| !n.starts_with("run_"))
+        .collect();
+    left.sort();
+    assert_eq!(left, ["manifest.current", "notes.txt"]);
+    assert!(!views.join("run_77.spine.tmp").exists());
+    assert!(!views.join("run_78.spine").exists());
+    // Names of removed runs are not used again.
+    s.db().checkpoint_view("g").unwrap();
+    assert!(views.join("run_79.spine").exists());
+}
+
+#[test]
+fn missing_first_manifest_reseeds_once() {
+    let dir = TestDir::new("no_manifest");
+    let sql = "SELECT a.id, b.w FROM a LEFT JOIN b ON a.k = b.k";
+    let mut s = open(&dir);
+    s.execute_batch(TABLES).unwrap();
+    s.execute(&format!("CREATE MATERIALIZED VIEW j AS {sql}"))
+        .unwrap();
+    s.execute("CREATE MATERIALIZED VIEW c AS SELECT w, COUNT(*) AS n FROM j GROUP BY w")
+        .unwrap();
+    s.execute_batch(TAIL).unwrap();
+    let id = s.db().get_view("j").unwrap().view_id().0;
+    close(s);
+    let manifest = dir.join(format!("views/v_{id}/manifest.current"));
+    // A whole manifest under its staged name does not count either.
+    std::fs::rename(&manifest, manifest.with_file_name("manifest.5.tmp")).unwrap();
+
+    let mut s = open(&dir);
+    let stats = recovery(&s);
+    assert_eq!(stats.reseeded_no_checkpoint, 1);
+    // The child's checkpoint is older than its parent's new state.
+    assert_eq!(stats.reseeded_upstream, 1);
+    assert_eq!(stats.restored, 0);
+    assert_eq!(stats.base_scans, 2);
+    assert!(stats.base_rows > 0);
+    let child = "SELECT w, COUNT(*) AS n FROM (SELECT a.id, b.w FROM a LEFT JOIN b ON a.k = b.k) q GROUP BY w";
+    check(&mut s, "j", sql, "after reseeding");
+    check(&mut s, "c", child, "after reseeding");
+    let head = s.db().latest_commit_ts();
+    assert_eq!((durable(&s, "j"), durable(&s, "c")), (head, head));
+    s.execute_batch(RETRACT).unwrap();
+    close(s);
+    let mut s = open(&dir);
+    assert_no_reseed(recovery(&s), 2);
+    check(&mut s, "j", sql, "after the second open");
+    check(&mut s, "c", child, "after the second open");
+}
+
+/// Small segments and a hard retention cap below what the old checkpoint needs.
+#[test]
+fn forced_eviction_reseeds_only_affected_views() {
+    let dir = TestDir::new("eviction");
+    let mut cfg = config();
+    cfg.cdc.segment_size_bytes = 4096;
+    cfg.cdc.max_retention_bytes = 16 * 1024;
+    let old = "SELECT k, SUM(v) AS s FROM a GROUP BY k";
+    let new = "SELECT k, COUNT(*) AS n FROM a GROUP BY k";
+    let mut s = open_with(&dir, cfg.clone());
+    s.execute_batch(TABLES).unwrap();
+    s.execute(&format!("CREATE MATERIALIZED VIEW old AS {old}"))
+        .unwrap();
+    s.execute(&format!("CREATE MATERIALIZED VIEW new AS {new}"))
+        .unwrap();
+    let text = "p".repeat(500);
+    for i in 0..60 {
+        s.execute(&format!(
+            "INSERT INTO a VALUES ({i}, {}, {i}, 0.0, '{text}')",
+            i % 5
+        ))
+        .unwrap();
+    }
+    let cut = s.db().checkpoint_view("new").unwrap();
+    s.execute("INSERT INTO a VALUES (99, 1, 1, 0.0, '')")
+        .unwrap();
+    let floor = s.db().cdc_stats().min_available_commit_ts;
+    assert!(durable(&s, "old") + 1 < floor && floor <= cut + 1);
+    close(s);
+    let mut s = open_with(&dir, cfg.clone());
+    let stats = recovery(&s);
+    assert_eq!((stats.restored, stats.reseeded_missing_history), (1, 1));
+    assert_eq!(stats.base_scans, 1);
+    check(&mut s, "old", old, "after reseeding");
+    check(&mut s, "new", new, "after replay");
+    close(s);
+    let mut s = open_with(&dir, cfg);
+    assert_no_reseed(recovery(&s), 2);
+    check(&mut s, "old", old, "after the second open");
+}
+
+/// Garbage collection may remove the segment that ends exactly at the checkpoint.
+#[test]
+fn a_floor_right_after_the_checkpoint_is_enough() {
+    let dir = TestDir::new("floor_boundary");
+    let mut cfg = config();
+    cfg.cdc.segment_size_bytes = 4096;
+    let sql = "SELECT k, SUM(v) AS s FROM a GROUP BY k";
+    let mut s = open_with(&dir, cfg.clone());
+    s.execute_batch(TABLES).unwrap();
+    s.execute(&format!("CREATE MATERIALIZED VIEW g AS {sql}"))
+        .unwrap();
+    // Every commit fills a segment, so the next one seals it.
+    let big = "p".repeat(4000);
+    let insert = |s: &mut SqlSession, i: i32| {
+        s.execute(&format!("INSERT INTO a VALUES ({i}, 1, {i}, 0.0, '{big}')"))
+            .unwrap();
+    };
+    for i in 0..5 {
+        insert(&mut s, i);
+    }
+    assert!(
+        s.db().cdc_stats().segments >= 5,
+        "the first checkpoint pins them"
+    );
+    let cut = s.db().checkpoint_view("g").unwrap();
+    insert(&mut s, 5);
+    insert(&mut s, 6);
+    s.db().checkpoint().unwrap();
+    let cut = cut + 2;
+    assert_eq!(durable(&s, "g"), cut);
+    insert(&mut s, 7);
+    insert(&mut s, 8);
+    assert_eq!(s.db().cdc_stats().min_available_commit_ts, cut + 1);
+    close(s);
+    let mut s = open_with(&dir, cfg);
+    let stats = recovery(&s);
+    assert_no_reseed(stats, 1);
+    assert_eq!(stats.replayed_frames, 2);
+    check(&mut s, "g", sql, "after reopen");
+}
+
+/// Damage to the current checkpoint is reported with its place, and nothing is deleted.
+#[test]
+fn a_damaged_checkpoint_fails_the_open_and_keeps_its_files() {
+    let dir = TestDir::new("damage");
+    let mut s = open(&dir);
+    s.execute_batch(TABLES).unwrap();
+    s.execute("CREATE MATERIALIZED VIEW g AS SELECT k, SUM(v) AS s FROM a GROUP BY k")
+        .unwrap();
+    s.execute("CREATE MATERIALIZED VIEW h AS SELECT k, MAX(v) AS s FROM a GROUP BY k")
+        .unwrap();
+    s.db().checkpoint().unwrap();
+    let [g, h] = ["g", "h"].map(|v| {
+        dir.join(format!(
+            "views/v_{}",
+            s.db().get_view(v).unwrap().view_id().0
+        ))
+    });
+    close(s);
+    let run = std::fs::read_dir(&g)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().is_some_and(|e| e == "spine"))
+        .unwrap();
+    let manifest = g.join("manifest.current");
+    let listing = || {
+        let mut names: Vec<_> = std::fs::read_dir(&g)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        names.sort();
+        names
+    };
+    let files = listing();
+    let expect = |path: &Path, bytes: Option<Vec<u8>>, reason: &str| {
+        let original = std::fs::read(path).unwrap();
+        match bytes {
+            Some(bytes) => std::fs::write(path, bytes).unwrap(),
+            None => std::fs::remove_file(path).unwrap(),
+        }
+        let before = listing();
+        let err = Database::open(&*dir, config()).err().expect(reason);
+        let Error::ViewCheckpointCorrupt { view, path: at, .. } = &err else {
+            panic!("{reason}: {err:?}")
+        };
+        assert_eq!(view, "g");
+        assert_eq!(at, path);
+        assert!(err.to_string().contains(reason), "{reason}: {err}");
+        assert_eq!(listing(), before);
+        std::fs::write(path, original).unwrap();
+    };
+    let current = std::fs::read(&manifest).unwrap();
+    let mut flipped = current.clone();
+    flipped[40] ^= 1;
+    expect(&manifest, Some(flipped), "CRC32C mismatch");
+    expect(&manifest, Some(current[..20].to_vec()), "only 20 bytes");
+    let mut long = current.clone();
+    long.push(0);
+    expect(&manifest, Some(long), "records");
+    let other = std::fs::read(h.join("manifest.current")).unwrap();
+    expect(&manifest, Some(other), "belongs to view ID");
+    expect(&run, None, "missing");
+    let bytes = std::fs::read(&run).unwrap();
+    expect(
+        &run,
+        Some(bytes[..bytes.len() - 1].to_vec()),
+        "manifest records",
+    );
+    let mut bad_footer = bytes.clone();
+    let at = bytes.len() - 10;
+    bad_footer[at] ^= 0xff;
+    expect(&run, Some(bad_footer), "footer CRC32C mismatch");
+
+    assert_eq!(listing(), files);
+    let s = open(&dir);
+    assert_no_reseed(recovery(&s), 2);
+}
+
+/// The saved state of one view never stands in for another definition under the same ID.
+#[test]
+fn a_manifest_for_another_definition_is_refused() {
+    let dir = TestDir::new("swapped");
+    let other = TestDir::new("swapped_other");
+    for (dir, f) in [(&dir, "SUM"), (&other, "MAX")] {
+        let mut s = open(dir);
+        s.execute_batch(TABLES).unwrap();
+        s.execute(&format!(
+            "CREATE MATERIALIZED VIEW g AS SELECT k, {f}(v) AS s FROM a GROUP BY k"
+        ))
+        .unwrap();
+        close(s);
+    }
+    std::fs::remove_dir_all(dir.join("views")).unwrap();
+    crash_copy(&other.join("views"), &dir.join("views"));
+    let err = Database::open(&*dir, config()).err().unwrap();
+    assert!(err.to_string().contains("another definition"), "{err}");
+}
+
+/// A reopen after a WAL reset, where the log of changes lives in the CDC segments alone.
+#[test]
+fn replay_works_across_wal_truncation_and_frames_still_in_the_wal() {
+    let dir = TestDir::new("wal_reset");
+    let copy = TestDir::new("wal_reset_crash");
+    let sql = "SELECT a.k, SUM(b.w) AS s FROM a JOIN b ON a.k = b.k GROUP BY a.k";
+    let mut s = open(&dir);
+    s.execute_batch(TABLES).unwrap();
+    s.execute(&format!("CREATE MATERIALIZED VIEW g AS {sql}"))
+        .unwrap();
+    s.execute("INSERT INTO b VALUES (2, 1)").unwrap();
+    s.db().checkpoint().unwrap();
+    s.execute_batch(TAIL).unwrap();
+    s.execute("CREATE TABLE unrelated (x INT)").unwrap();
+    s.execute("INSERT INTO unrelated VALUES (1)").unwrap();
+    crash_copy(&dir, &copy);
+    close(s);
+    // Commits are durable in the WAL before their frames are. Lose the whole CDC tail.
+    let mut segments: Vec<_> = std::fs::read_dir(copy.join("cdc"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e == "clog"))
+        .collect();
+    segments.sort();
+    let last = segments.last().unwrap();
+    let full = std::fs::metadata(last).unwrap().len();
+    for keep in [full, full - 3, full / 2] {
+        let dir = TestDir::new("wal_reset_cut");
+        crash_copy(&copy, &dir);
+        let name = last.file_name().unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(dir.join("cdc").join(name))
+            .unwrap()
+            .set_len(keep)
+            .unwrap();
+        let mut s = open(&dir);
+        assert_no_reseed(recovery(&s), 1);
+        check(&mut s, "g", sql, &format!("with {keep} of {full} bytes"));
+        s.execute_batch(RETRACT).unwrap();
+        check(&mut s, "g", sql, "after retractions");
+    }
+}
+
+/// The background trigger, and the async view that only catches up once traffic has stopped.
+#[test]
+fn enough_new_changes_start_a_background_checkpoint() {
+    let dir = TestDir::new("threshold");
+    let mut cfg = config();
+    cfg.exec.view_checkpoint_delta_bytes = 4096;
+    let mut s = open_with(&dir, cfg);
+    s.execute_batch(TABLES).unwrap();
+    s.execute("CREATE MATERIALIZED VIEW g AS SELECT k, SUM(v) AS s FROM a GROUP BY k")
+        .unwrap();
+    s.execute(
+        "CREATE MATERIALIZED VIEW h REFRESH ASYNC AS SELECT k, MAX(v) AS m FROM a GROUP BY k",
+    )
+    .unwrap();
+    let start = durable(&s, "g");
+    let text = "p".repeat(1000);
+    for i in 0..10 {
+        s.execute(&format!(
+            "INSERT INTO a VALUES ({i}, 1, {i}, 0.0, '{text}')"
+        ))
+        .unwrap();
+    }
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while durable(&s, "g") == start || durable(&s, "h") == start {
+        assert!(Instant::now() < deadline, "{:?}", s.db().stats());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let stats = s.db().stats().view_checkpoints;
+    assert!(stats.published >= 4 && stats.failures == 0, "{stats:?}");
+    assert_eq!(stats.last_background_error, None);
+}
+
+/// A checkpoint whose spines did not change names the same files again.
+#[test]
+fn unchanged_state_is_not_written_twice() {
+    let dir = TestDir::new("reuse");
+    let mut s = open(&dir);
+    s.execute_batch(TABLES).unwrap();
+    s.execute("CREATE MATERIALIZED VIEW j AS SELECT a.id, b.w FROM a JOIN b ON a.k = b.k")
+        .unwrap();
+    let written = |s: &SqlSession| {
+        let c = s.db().stats().view_checkpoints;
+        (c.runs_written, c.runs_reused)
+    };
+    assert_eq!(written(&s), (3, 0));
+    // Only the left side: no partner, so neither the right side nor the output changes.
+    s.execute("INSERT INTO a VALUES (50, 50, 1, 0.0, '')")
+        .unwrap();
+    s.db().checkpoint_view("j").unwrap();
+    assert_eq!(written(&s), (4, 2));
+    s.db().checkpoint_view("j").unwrap();
+    assert_eq!(written(&s), (4, 2), "nothing happened since");
+    s.execute("CREATE TABLE unrelated (x INT)").unwrap();
+    s.execute("INSERT INTO unrelated VALUES (1)").unwrap();
+    close(s);
+    let mut s = open(&dir);
+    assert_no_reseed(recovery(&s), 1);
+    let cut = s.db().checkpoint_view("j").unwrap();
+    assert_eq!(cut, s.db().latest_commit_ts());
+    assert_eq!(written(&s), (0, 3), "restored runs are the current ones");
+    s.execute("INSERT INTO b VALUES (50, 1)").unwrap();
+    s.db().checkpoint_view("j").unwrap();
+    assert_eq!(written(&s), (2, 4));
+    close(s);
+    let mut s = open(&dir);
+    check(
+        &mut s,
+        "j",
+        "SELECT a.id, b.w FROM a JOIN b ON a.k = b.k",
+        "after reopen",
+    );
+}
+
+/// A snapshot outlives the checkpoint files it reads from: a replacement, a DROP and the
+/// database handle.
+#[test]
+fn a_snapshot_of_restored_runs_outlives_replacement_and_drop() {
+    let dir = TestDir::new("snapshot");
+    let mut s = open(&dir);
+    s.execute_batch(TABLES).unwrap();
+    s.execute("CREATE MATERIALIZED VIEW l AS SELECT id, t FROM a")
+        .unwrap();
+    s.db().checkpoint().unwrap();
+    close(s);
+    for drop_view in [false, true] {
+        let mut s = open(&dir);
+        let view = s.db().get_view("l").unwrap();
+        let snapshot = view.snapshot_output();
+        let views = dir.join(format!("views/v_{}", view.view_id().0));
+        let rows = view.materialize_rows().unwrap().len();
+        drop(view);
+        s.execute("INSERT INTO a VALUES (70, 1, 1, 0.0, 'later')")
+            .unwrap();
+        if drop_view {
+            s.execute("DROP MATERIALIZED VIEW l").unwrap();
+            assert!(views.exists(), "the snapshot still reads from it");
+        } else {
+            s.db().checkpoint_view("l").unwrap();
+        }
+        close(s);
+        // The files are still in use, so nobody may open the directory and sweep them.
+        assert!(Database::open(&*dir, config()).is_err());
+        let mut left = 0;
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let mut scan = snapshot.scan_all(&cancel).unwrap();
+        while let Some((batch, _)) = scan.next_batch().unwrap() {
+            left += batch
+                .weights
+                .unwrap()
+                .values()
+                .iter()
+                .map(|w| *w as usize)
+                .sum::<usize>();
+        }
+        assert_eq!(left, rows);
+        drop(scan);
+        drop(snapshot);
+        assert_eq!(views.exists(), !drop_view);
+    }
+    assert!(open(&dir).db().list_views().is_empty());
+}
+
+/// Commits that carry no frame for the view, and commits without any frame, still count as seen.
+#[test]
+fn frameless_commits_after_the_checkpoint_need_no_history() {
+    let dir = TestDir::new("frameless");
+    let sql = "SELECT k, SUM(v) AS s FROM a GROUP BY k";
+    let mut s = open(&dir);
+    s.execute_batch(TABLES).unwrap();
+    for (name, mode) in [("g", "SYNC"), ("h", "ASYNC")] {
+        s.execute(&format!(
+            "CREATE MATERIALIZED VIEW {name} REFRESH {mode} AS {sql}"
+        ))
+        .unwrap();
+    }
+    // A row that comes and goes in one transaction leaves an empty delta.
+    s.execute_batch(
+        "BEGIN; INSERT INTO a VALUES (80, 1, 1, 0.0, ''); DELETE FROM a WHERE id = 80; COMMIT;",
+    )
+    .unwrap();
+    s.execute("CREATE TABLE last (x INT)").unwrap();
+    let head = s.db().latest_commit_ts();
+    close(s);
+    let mut s = open(&dir);
+    assert_eq!(s.db().latest_commit_ts(), head);
+    let stats = recovery(&s);
+    assert_no_reseed(stats, 2);
+    assert_eq!(stats.replay_steps, 0);
+    check(&mut s, "g", sql, "after reopen");
+    check(&mut s, "h", sql, "after reopen");
+}
+
+/// An external slot and a view share the log but not their fate.
+#[test]
+fn an_expired_slot_does_not_reseed_a_covered_view() {
+    let dir = TestDir::new("slot_and_view");
+    let mut cfg = config();
+    cfg.cdc.segment_size_bytes = 4096;
+    cfg.cdc.max_retention_bytes = 12 * 1024;
+    let sql = "SELECT k, SUM(v) AS s FROM a GROUP BY k";
+    let mut s = open_with(&dir, cfg.clone());
+    s.execute_batch(TABLES).unwrap();
+    s.execute(&format!("CREATE MATERIALIZED VIEW g AS {sql}"))
+        .unwrap();
+    let next = s.db().latest_commit_ts() + 1;
+    s.db()
+        .create_cdc_slot("outside", next, fdb::CdcSubscription::AllTables)
+        .unwrap();
+    let text = "p".repeat(900);
+    for i in 0..40 {
+        s.execute(&format!(
+            "INSERT INTO a VALUES ({i}, 1, {i}, 0.0, '{text}')"
+        ))
+        .unwrap();
+        if i == 35 {
+            s.db().checkpoint_view("g").unwrap();
+        }
+    }
+    close(s);
+    let mut s = open_with(&dir, cfg);
+    assert_no_reseed(recovery(&s), 1);
+    check(&mut s, "g", sql, "after reopen");
+    let expired = s
+        .db()
+        .open_cdc_slot("outside")
+        .and_then(|mut slot| slot.next_event().map(|_| ()));
+    assert!(
+        matches!(expired, Err(Error::CdcSlotExpired { .. })),
+        "{expired:?}"
+    );
+}
+
+/// A catalog without room for the view refuses it and keeps nothing.
+#[test]
+fn a_full_catalog_page_rejects_the_view_without_a_trace() {
+    let dir = TestDir::new("page_full");
+    let mut s = open(&dir);
+    s.execute_batch(TABLES).unwrap();
+    let padding = "p".repeat(9000);
+    let err = s
+        .execute(&format!(
+            "CREATE MATERIALIZED VIEW big AS SELECT v AS x FROM a WHERE t <> '{padding}'"
+        ))
+        .unwrap_err();
+    assert!(matches!(err, Error::PageFull { .. }), "{err:?}");
+    assert!(s.db().list_views().is_empty());
+    assert_eq!(s.db().cdc_stats().min_pinned_commit_ts, None);
+    s.execute("CREATE MATERIALIZED VIEW small AS SELECT v AS x FROM a")
+        .unwrap();
+    close(s);
+    let mut s = open(&dir);
+    assert_eq!(s.db().list_views(), ["small"]);
+    check(&mut s, "small", "SELECT v FROM a", "after reopen");
+}
+
+#[test]
+fn checkpoint_view_reports_a_view_it_cannot_save() {
+    let dir = TestDir::new("errors");
+    let mut s = open(&dir);
+    s.execute_batch("CREATE TABLE o (k INT, x BIGINT);")
+        .unwrap();
+    let missing = s.db().checkpoint_view("nope").unwrap_err();
+    assert!(missing.to_string().contains("not found"), "{missing}");
+    s.execute("INSERT INTO o VALUES (1, 9223372036854775807)")
+        .unwrap();
+    s.execute(
+        "CREATE MATERIALIZED VIEW sums REFRESH ASYNC AS SELECT k, SUM(x) AS s FROM o GROUP BY k",
+    )
+    .unwrap();
+    s.execute("INSERT INTO o VALUES (1, 1)").unwrap();
+    let head = s.db().latest_commit_ts();
+    s.db()
+        .wait_for_view_commit_ts("sums", head, Some(Duration::from_secs(10)))
+        .unwrap_err();
+    let err = s.db().checkpoint_view("sums").unwrap_err();
+    assert!(err.to_string().contains("overflow"), "{err}");
+    // It keeps its checkpoint and history, and does not stop the database checkpoint.
+    let cut = durable(&s, "sums");
+    s.db().checkpoint().unwrap();
+    assert_eq!(s.db().cdc_stats().min_pinned_commit_ts, Some(cut));
+    close(s);
+    let mut s = open(&dir);
+    assert_no_reseed(recovery(&s), 1);
+    assert!(
+        s.db()
+            .wait_for_view_commit_ts("sums", head, Some(Duration::from_secs(10)))
+            .is_err(),
+        "the same change fails again"
+    );
+    s.execute("DROP MATERIALIZED VIEW sums").unwrap();
+}
+
+/// Commits, checkpoints and view DDL until the parent kills the process.
+#[test]
+#[ignore = "child process of a_killed_process_leaves_recoverable_views"]
+fn crash_child() {
+    let Some(dir) = std::env::var_os("FDB_VIEW_CRASH_DIR") else {
+        return;
+    };
+    let mut cfg = config();
+    cfg.cdc.segment_size_bytes = 8192;
+    cfg.exec.view_checkpoint_delta_bytes = 4096;
+    let mut s = open_with(Path::new(&dir), cfg);
+    println!("ready");
+    for i in 0.. {
+        s.execute(&format!(
+            "INSERT INTO a VALUES ({i}, {}, {i}, 0.5, 'row {i}')",
+            i % 7
+        ))
+        .unwrap();
+        match i % 8 {
+            1 => s.execute(&format!("DELETE FROM a WHERE v = {}", i / 2)),
+            3 => s.execute(&format!("INSERT INTO b VALUES ({}, {i})", i % 7)),
+            5 => s.execute("CREATE MATERIALIZED VIEW temp AS SELECT k FROM g"),
+            7 => s.execute("DROP MATERIALIZED VIEW temp"),
+            _ => continue,
+        }
+        .unwrap();
+        match i % 12 {
+            2 => drop(s.db().checkpoint().unwrap()),
+            4 => drop(s.db().checkpoint_view("g").unwrap()),
+            9 => drop(s.db().checkpoint_view("h").unwrap()),
+            _ => {}
+        }
+        if s.db().get_view("temp").is_some() && i % 8 == 7 {
+            unreachable!();
+        }
+    }
+}
+
+/// Kill a busy process at arbitrary points, over and over on the same directory.
+#[test]
+fn a_killed_process_leaves_recoverable_views() {
+    use std::io::{BufRead, BufReader};
+    let dir = TestDir::new("killed");
+    let views = [
+        (
+            "g",
+            "SYNC",
+            "SELECT k, SUM(v) AS s, COUNT(*) AS n FROM a GROUP BY k",
+        ),
+        (
+            "over",
+            "SYNC",
+            "SELECT g.k, g.s, b.w FROM g JOIN b ON g.k = b.k",
+        ),
+        (
+            "h",
+            "ASYNC",
+            "SELECT k, MAX(v) AS m, COUNT(DISTINCT v) AS d FROM a GROUP BY k",
+        ),
+    ];
+    let mut s = open(&dir);
+    s.execute_batch(TABLES).unwrap();
+    for (name, mode, sql) in views {
+        s.execute(&format!(
+            "CREATE MATERIALIZED VIEW {name} REFRESH {mode} AS {sql}"
+        ))
+        .unwrap();
+    }
+    close(s);
+    let mut replayed = 0;
+    for round in 0..12u64 {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "crash_child", "--ignored", "--nocapture"])
+            .env("FDB_VIEW_CRASH_DIR", &*dir)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        assert!(
+            lines.any(|line| line.unwrap().contains("ready")),
+            "the child did not start in round {round}"
+        );
+        std::thread::sleep(Duration::from_millis(40 + round * 37 % 250));
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "the child stopped by itself"
+        );
+        child.kill().unwrap();
+        child.wait().unwrap();
+
+        let mut s = open(&dir);
+        let stats = recovery(&s);
+        assert_eq!(stats.base_scans, 0, "round {round}: {stats:?}");
+        replayed += stats.replayed_frames;
+        for (name, _, sql) in views {
+            check(&mut s, name, sql, &format!("after kill {round}"));
+        }
+        if s.db().get_view("temp").is_some() {
+            check(&mut s, "temp", "SELECT DISTINCT k FROM a", "after a kill");
+            s.execute("DROP MATERIALIZED VIEW temp").unwrap();
+        }
+        s.execute("DELETE FROM a WHERE v < 3").unwrap();
+        for (name, _, sql) in views {
+            check(&mut s, name, sql, "after further changes");
+        }
+        close(s);
+    }
+    assert!(replayed > 0, "no kill left a tail to replay");
+}
+
+/// Opening a database whose views are up to date reads file metadata only, and none of the
+/// saved state stays in memory.
+#[test]
+fn a_clean_restore_decodes_no_saved_rows() {
+    let dir = TestDir::new("lazy");
+    let mut s = open(&dir);
+    s.execute_batch(TABLES).unwrap();
+    for (name, sql) in QUERIES {
+        s.execute(&format!("CREATE MATERIALIZED VIEW {name} AS {sql}"))
+            .unwrap();
+    }
+    close(s);
+    let mut s = open(&dir);
+    assert_no_reseed(recovery(&s), QUERIES.len() as u64);
+    assert_eq!(recovery(&s).replayed_frames, 0);
+    assert_eq!(s.db().run_fd_pool().stats().blocks_decoded, 0);
+    for (name, _) in QUERIES {
+        let stats = s.db().get_view(name).unwrap().spine_stats();
+        assert_eq!(stats.mem_runs, 0, "{name}");
+    }
+    check(&mut s, "grouped", QUERIES[11].1, "after reopen");
+    assert!(s.db().run_fd_pool().stats().blocks_decoded > 0);
+}
+
+/// A subscription opened after a reopen starts there. Replayed changes are not sent again.
+#[test]
+fn subscriptions_after_a_reopen_see_only_new_changes() {
+    let dir = TestDir::new("subscribe");
+    let mut s = open(&dir);
+    s.execute_batch(TABLES).unwrap();
+    for mode in ["SYNC", "ASYNC"] {
+        s.execute(&format!(
+            "CREATE MATERIALIZED VIEW {mode}_v REFRESH {mode} AS SELECT k, SUM(v) AS s FROM a GROUP BY k"
+        ))
+        .unwrap();
+    }
+    s.execute_batch(TAIL).unwrap();
+    close(s);
+    let mut s = open(&dir);
+    for view in s.db().list_views() {
+        let head = s.db().latest_commit_ts();
+        s.db().wait_for_view_commit_ts(&view, head, None).unwrap();
+        let mut reader = s.db().open_view_cdc_reader(&view).unwrap();
+        assert!(reader.next_batch().unwrap().is_none(), "{view}");
+        s.execute("INSERT INTO a VALUES (90, 1, 1, 0.0, '')")
+            .unwrap();
+        let head = s.db().latest_commit_ts();
+        s.db().wait_for_view_commit_ts(&view, head, None).unwrap();
+        assert_eq!(reader.next_batch().unwrap().unwrap().commit_ts, head);
+        assert!(reader.next_batch().unwrap().is_none(), "{view}");
+    }
+}
+
+/// Two overlapping scoped slots and two views over the same tables. Each resumes from its own
+/// position, and the history of whichever is furthest behind stays.
+#[test]
+fn scoped_slots_and_views_resume_independently() {
+    use fdb::{CdcEntry, CdcReadEvent, CdcSubscription, CdcTableSubscription};
+    let dir = TestDir::new("scoped_slots");
+    let sums = "SELECT k, SUM(v) AS s FROM a GROUP BY k";
+    let views = [
+        ("all_rows", "SYNC", "SELECT id, k, v FROM a"),
+        ("sums", "ASYNC", sums),
+    ];
+    let mut s = open(&dir);
+    s.execute_batch(TABLES).unwrap();
+    let a = s.db().table_id("a").unwrap();
+    let next = s.db().latest_commit_ts() + 1;
+    let predicates = [("low", "k <= 2"), ("high", "k >= 2")];
+    for (slot, predicate) in predicates {
+        let scope = CdcSubscription::Tables(vec![CdcTableSubscription {
+            table_id: a,
+            predicate: Some(predicate.into()),
+        }]);
+        s.db().create_cdc_slot(slot, next, scope).unwrap();
+    }
+    for (name, mode, sql) in views {
+        s.execute(&format!(
+            "CREATE MATERIALIZED VIEW {name} REFRESH {mode} AS {sql}"
+        ))
+        .unwrap();
+    }
+    let read = |s: &SqlSession, slot: &str| {
+        let mut reader = s.db().open_cdc_slot(slot).unwrap();
+        let mut rows = Vec::new();
+        while let Some(event) = reader.next_event().unwrap() {
+            let CdcReadEvent::Batch(batch) = event else {
+                continue;
+            };
+            for entry in batch.entries {
+                if let CdcEntry::ZSetDelta { delta, .. } = entry {
+                    rows.push((
+                        batch.commit_ts,
+                        delta.weights.unwrap().values().iter().sum::<i64>(),
+                    ));
+                }
+            }
+        }
+        (rows, reader)
+    };
+    // Leaves the scope of one slot and enters the other's, then a row in neither scope.
+    s.execute("UPDATE a SET k = 3 WHERE id = 1").unwrap();
+    let crossing = s.db().latest_commit_ts();
+    let (low, reader) = read(&s, "low");
+    assert_eq!(low, [(crossing, -1)]);
+    reader.ack(crossing).unwrap();
+    drop(reader);
+    for (name, ..) in views {
+        s.db()
+            .wait_for_view_commit_ts(name, crossing, None)
+            .unwrap();
+    }
+    s.db().checkpoint().unwrap();
+    s.execute("UPDATE a SET v = 6 WHERE id = 5").unwrap();
+    assert_eq!(
+        s.db().cdc_stats().min_pinned_commit_ts,
+        Some(next - 1),
+        "the slot that never acknowledged anything is furthest behind"
+    );
+    close(s);
+
+    let mut s = open(&dir);
+    assert_no_reseed(recovery(&s), 2);
+    for (name, _, sql) in views {
+        check(&mut s, name, sql, "after reopen");
+    }
+    assert_eq!(read(&s, "low").0, []);
+    let (high, reader) = read(&s, "high");
+    assert_eq!(high, [(crossing, 1)]);
+    reader.ack(s.db().latest_commit_ts()).unwrap();
+    drop(reader);
+    // A view's progress never acknowledges a slot, and the other way around.
+    assert_eq!(s.db().cdc_stats().min_pinned_commit_ts, Some(crossing));
+}
+
+/// What a restart costs: `cargo test --locked --release --test view_recovery_tests
+/// restart_costs -- --ignored --nocapture`.
+#[test]
+#[ignore = "timing sample"]
+fn restart_costs() {
+    const VIEWS: [(&str, &str); 2] = [
+        ("j", "SELECT a.id, b.w FROM a JOIN b ON a.k = b.k"),
+        (
+            "g",
+            "SELECT k, SUM(v) AS s, COUNT(*) AS n FROM a GROUP BY k",
+        ),
+    ];
+    const GROUPS: i32 = 2000;
+    let load = |s: &SqlSession, from: i32, rows: i32, per_txn: i32| {
+        let a = s.db().table_id("a").unwrap();
+        let mut at = from;
+        while at < from + rows {
+            let mut txn = s.db().begin_txn();
+            for i in at..(at + per_txn).min(from + rows) {
+                txn.insert(
+                    a,
+                    vec![
+                        Value::Int32(i),
+                        Value::Int32(i % GROUPS),
+                        Value::Int64(i64::from(i)),
+                    ],
+                )
+                .unwrap();
+            }
+            txn.commit().unwrap();
+            at += per_txn;
+        }
+    };
+    println!(
+        "| base rows | tail commits | open | open w/o views | restored | reseeded | frames | CDC bytes | steps | scanned rows | blocks decoded | peak memory | checkpoint bytes |"
+    );
+    for (base, tail) in [
+        (20_000, 0),
+        (200_000, 0),
+        (200_000, 100),
+        (200_000, 1000),
+        (20_000, 1000),
+    ] {
+        let dir = TestDir::new("costs");
+        let s = {
+            let mut s = open(&dir);
+            s.execute_batch(
+                "CREATE TABLE a (id INT, k INT, v BIGINT); CREATE TABLE b (k INT, w BIGINT);",
+            )
+            .unwrap();
+            let b = s.db().table_id("b").unwrap();
+            let mut txn = s.db().begin_txn();
+            for k in 0..GROUPS {
+                txn.insert(b, vec![Value::Int32(k), Value::Int64(i64::from(k) * 10)])
+                    .unwrap();
+            }
+            txn.commit().unwrap();
+            load(&s, 0, base, 10_000);
+            s
+        };
+        s.db().checkpoint().unwrap();
+        close(s);
+        let time = |expect_restored: u64| {
+            let mut times = Vec::new();
+            for _ in 0..5 {
+                let start = Instant::now();
+                let s = open(&dir);
+                times.push(start.elapsed());
+                assert_eq!(recovery(&s).restored, expect_restored);
+                close(s);
+            }
+            times.sort();
+            times[2]
+        };
+        let plain = time(0);
+        let mut s = open(&dir);
+        for (name, sql) in VIEWS {
+            s.execute(&format!("CREATE MATERIALIZED VIEW {name} AS {sql}"))
+                .unwrap();
+        }
+        let bytes = s.db().stats().view_checkpoints.bytes_written;
+        s.db().checkpoint().unwrap();
+        load(&s, base, tail * 10, 10);
+        close(s);
+        let restored = time(2);
+        let row = |s: &SqlSession, open: Duration, bytes: u64| {
+            let r = recovery(s);
+            let reseeded = r.reseeded_no_checkpoint;
+            println!(
+                "| {base} | {tail} | {:.1} ms | {:.1} ms | {} | {reseeded} | {} | {} | {} | {} | {} | {} | {bytes} |",
+                open.as_secs_f64() * 1e3,
+                plain.as_secs_f64() * 1e3,
+                r.restored,
+                r.replayed_frames,
+                r.replayed_bytes,
+                r.replay_steps,
+                r.base_rows,
+                s.db().run_fd_pool().stats().blocks_decoded,
+                s.db().memory_manager().peak_bytes(),
+            );
+        };
+        let s = open(&dir);
+        row(&s, restored, bytes);
+        let views: Vec<_> = VIEWS
+            .iter()
+            .map(|(v, _)| s.db().get_view(v).unwrap().view_id().0)
+            .collect();
+        close(s);
+        // The same database with its checkpoints gone.
+        for id in views {
+            std::fs::remove_file(dir.join(format!("views/v_{id}/manifest.current"))).unwrap();
+        }
+        let start = Instant::now();
+        let s = open(&dir);
+        let reseeded = start.elapsed();
+        assert_eq!(recovery(&s).restored, 0);
+        row(&s, reseeded, s.db().stats().view_checkpoints.bytes_written);
+        close(s);
+        if tail == 0 {
+            // Every reopen leaves the spines on disk, where a lookup decodes whole blocks.
+            let s = open(&dir);
+            let mut times = Vec::new();
+            for i in 0..200 {
+                let mut txn = s.db().begin_txn();
+                let a = s.db().table_id("a").unwrap();
+                for k in 0..10 {
+                    let id = base + i * 10 + k;
+                    txn.insert(
+                        a,
+                        vec![Value::Int32(id), Value::Int32(id % GROUPS), Value::Int64(1)],
+                    )
+                    .unwrap();
+                }
+                let start = Instant::now();
+                txn.commit().unwrap();
+                times.push(start.elapsed());
+            }
+            times.sort();
+            println!(
+                "commits of 10 rows after a restart, {base} base rows: p50 {:.2} ms, {} blocks decoded",
+                times[100].as_secs_f64() * 1e3,
+                s.db().run_fd_pool().stats().blocks_decoded,
+            );
+            close(s);
+        }
+    }
+}
+
+/// What checkpoints cost the commits next to them.
+#[test]
+#[ignore = "timing sample"]
+fn commit_latency_during_checkpoints() {
+    println!("| checkpoints | commits | p50 | p99 | max | published |");
+    for threshold in [0, 64 * 1024, 64 * 1024 * 1024] {
+        let dir = TestDir::new("latency");
+        let mut cfg = config();
+        cfg.exec.view_checkpoint_delta_bytes = threshold;
+        let mut s = open_with(&dir, cfg);
+        s.execute_batch(TABLES).unwrap();
+        let a = s.db().table_id("a").unwrap();
+        let row = |i: i32| {
+            vec![
+                Value::Int32(i),
+                Value::Int32(i % 5000),
+                Value::Int64(i64::from(i)),
+                Value::Float64(0.5),
+                Value::VarChar(format!("row number {i} of the sample")),
+            ]
+        };
+        let mut txn = s.db().begin_txn();
+        for i in 0..100_000 {
+            txn.insert(a, row(i)).unwrap();
+        }
+        txn.commit().unwrap();
+        s.execute(
+            "CREATE MATERIALIZED VIEW g AS SELECT k, SUM(v) AS s, MAX(t) AS m FROM a GROUP BY k",
+        )
+        .unwrap();
+        s.execute("CREATE MATERIALIZED VIEW j AS SELECT a.id, b.w FROM a JOIN b ON a.k = b.k")
+            .unwrap();
+        let before = s.db().stats().view_checkpoints.published;
+        let mut times = Vec::new();
+        let end = Instant::now() + Duration::from_secs(6);
+        for i in 0.. {
+            if Instant::now() > end {
+                break;
+            }
+            let mut txn = s.db().begin_txn();
+            for k in 0..10 {
+                txn.insert(a, row(100_000 + i * 10 + k)).unwrap();
+            }
+            let start = Instant::now();
+            txn.commit().unwrap();
+            times.push(start.elapsed());
+        }
+        times.sort();
+        let at = |q: f64| times[((times.len() - 1) as f64 * q) as usize].as_secs_f64() * 1e3;
+        println!(
+            "| {threshold} | {} | {:.3} ms | {:.3} ms | {:.3} ms | {} |",
+            times.len(),
+            at(0.5),
+            at(0.99),
+            at(1.0),
+            s.db().stats().view_checkpoints.published - before,
+        );
+        assert_eq!(s.db().stats().view_checkpoints.failures, 0);
+    }
+}
+
+/// An open that lacks memory for the replay says so. It neither scans the tables instead nor
+/// gives up the checkpoint, and the next open with enough memory uses it. Spill files live
+/// elsewhere meanwhile, so nothing may depend on renaming across the two directories.
+#[test]
+fn an_open_without_memory_for_the_replay_changes_nothing() {
+    let dir = TestDir::new("no_memory");
+    let spill = TestDir::new("no_memory_spill");
+    std::fs::create_dir_all(&*spill).unwrap();
+    let sql = "SELECT k, SUM(v) AS s FROM a GROUP BY k";
+    let mut cfg = config();
+    cfg.exec.spill_dir = Some(spill.to_path_buf());
+    let mut s = open_with(&dir, cfg.clone());
+    s.execute_batch(TABLES).unwrap();
+    s.execute(&format!("CREATE MATERIALIZED VIEW g AS {sql}"))
+        .unwrap();
+    let cut = s.db().checkpoint_view("g").unwrap();
+    let a = s.db().table_id("a").unwrap();
+    let mut txn = s.db().begin_txn();
+    for i in 0..20_000 {
+        let row = [Value::Int32(i), Value::Int32(i % 50), Value::Int64(1)];
+        let rest = [Value::Null, Value::VarChar("p".repeat(40))];
+        txn.insert(a, row.into_iter().chain(rest).collect())
+            .unwrap();
+    }
+    txn.commit().unwrap();
+    close(s);
+
+    let mut small = cfg.clone();
+    small.exec.memory_limit_bytes = 512 * 1024;
+    for _ in 0..2 {
+        let err = Database::open(&*dir, small.clone()).err().unwrap();
+        assert!(matches!(err, Error::MemoryLimitExceeded { .. }), "{err:?}");
+    }
+    let mut s = open_with(&dir, cfg);
+    assert_no_reseed(recovery(&s), 1);
+    assert_eq!(durable(&s, "g"), cut);
+    check(&mut s, "g", sql, "after the failed opens");
+}

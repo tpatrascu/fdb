@@ -17,6 +17,7 @@ impl Database {
                 return Err(Error::TableAlreadyExists(name));
             }
         }
+        self.check_no_view_named(&name)?;
 
         let table_id = {
             let mut cat = self.catalog.write().unwrap();
@@ -83,6 +84,17 @@ impl Database {
         Ok(table_id)
     }
 
+    /// Tables and views share one namespace. Call with `catalog_persist_lock` held, which keeps
+    /// a view of that name from being registered meanwhile.
+    fn check_no_view_named(&self, name: &str) -> Result<()> {
+        if self.views.get_view(name).is_some() {
+            return Err(Error::SqlPlan(format!(
+                "cannot create table '{name}': a materialized view with that name already exists"
+            )));
+        }
+        Ok(())
+    }
+
     /// Create a new table along with initial secondary / primary-key / unique indexes atomically.
     /// Each index spec is `(name, column_indices, unique, is_primary)`.
     pub fn create_table_with_indexes(
@@ -108,6 +120,7 @@ impl Database {
                 }
             }
         }
+        self.check_no_view_named(&name)?;
 
         // Reserve the table and index identities before any page of the build is allocated or
         // logged, and keep the reservations even if creation fails (see `create_index_with_kind`).
@@ -837,7 +850,26 @@ impl Database {
         extra_tables: &[Arc<TableHandle>],
         extra_indexes: &[Arc<IndexHandle>],
     ) -> Result<PageBuf> {
-        let (entries, index_entries, view_entries) = {
+        self.catalog_page_for(
+            excluding_table,
+            excluding_index,
+            extra_tables,
+            extra_indexes,
+            None,
+            None,
+        )
+    }
+
+    fn catalog_page_for(
+        &self,
+        excluding_table: Option<TableId>,
+        excluding_index: Option<IndexId>,
+        extra_tables: &[Arc<TableHandle>],
+        extra_indexes: &[Arc<IndexHandle>],
+        added_view: Option<&ViewCatalogEntry>,
+        removed_view: Option<ViewId>,
+    ) -> Result<PageBuf> {
+        let (entries, index_entries, view_entries, next_view_id) = {
             let cat = self.catalog.read().unwrap();
             let mut v = Vec::with_capacity(cat.tables_by_id.len() + extra_tables.len());
             for handle in cat
@@ -879,20 +911,36 @@ impl Database {
                 });
             }
             idx.sort_by_key(|e| e.def.index_id.0);
-            let mut views = cat.views_catalog.clone();
+            let mut views: Vec<ViewCatalogEntry> = cat
+                .views_catalog
+                .iter()
+                .filter(|v| Some(v.view_id) != removed_view)
+                .chain(added_view)
+                .cloned()
+                .collect();
             views.sort_by_key(|e| e.view_id.0);
-            (v, idx, views)
+            (v, idx, views, cat.next_view_id)
         };
 
         let cat_data = CatalogData {
             tables: entries,
             indexes: index_entries,
             views: view_entries,
+            next_view_id,
             lsn: Lsn::ZERO,
         };
         let mut buf = PageBuf::new(self.config.page_size);
         buf.with_mut(|b| cat_data.write_to(b))?;
         Ok(buf)
+    }
+
+    /// Serialize the catalog as it will be once `added` is in it and `removed` is not.
+    pub(super) fn catalog_page_with_views(
+        &self,
+        added: Option<&ViewCatalogEntry>,
+        removed: Option<ViewId>,
+    ) -> Result<PageBuf> {
+        self.catalog_page_for(None, None, &[], &[], added, removed)
     }
 
     fn persist_catalog_locked(&self) -> Result<Lsn> {
@@ -945,7 +993,7 @@ impl Database {
     /// Install a logged catalog image into the buffer pool and make its frame durable. Any
     /// error here is an *uncertain* outcome: the image is already in the log, so recovery may
     /// still install it and the caller must keep its publication.
-    fn install_logged_catalog_image(&self, buf: PageBuf, lsn: Lsn) -> Result<()> {
+    pub(super) fn install_logged_catalog_image(&self, buf: PageBuf, lsn: Lsn) -> Result<()> {
         self.install_catalog_page(buf, lsn)?;
         self.wal.flush_up_to(lsn)
     }

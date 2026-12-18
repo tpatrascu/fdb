@@ -20,6 +20,32 @@ use crate::cdc::{CdcConfig, CdcDegradation, CdcSlot, CdcStats};
 use crate::error::{Error, Result};
 use crate::types::{TableId, TableSchema, TxnId, ViewId};
 
+/// History that materialized views need, by what it is needed for. Each entry keeps every frame
+/// after its `commit_ts`. The kinds advance independently, so that an async worker reading
+/// ahead does not give up the frames a restart would replay.
+#[derive(Debug, Default)]
+struct ViewPins {
+    /// Snapshot cut of a view under construction.
+    seeds: HashMap<ViewId, u64>,
+    /// Position of an async worker.
+    positions: HashMap<ViewId, u64>,
+    /// Cut of the durable checkpoint a reopen would restore.
+    checkpoints: HashMap<ViewId, u64>,
+}
+
+impl ViewPins {
+    fn min(&self) -> Option<u64> {
+        [&self.seeds, &self.positions, &self.checkpoints]
+            .into_iter()
+            .flat_map(|pins| pins.values().copied())
+            .min()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.seeds.is_empty() && self.positions.is_empty() && self.checkpoints.is_empty()
+    }
+}
+
 struct CdcLogInner {
     manifest: CdcManifest,
     active_writer: Option<SegmentWriter>,
@@ -65,8 +91,8 @@ struct CdcLogInner {
     /// stays consistent (nothing references them) but the bytes are leaked, so the count has to
     /// be observable rather than silently folded into `segments_gc_deleted`.
     segments_gc_unlink_failures: u64,
-    /// In-memory view checkpoint watermarks (reserved for Phase 6 async/durable views).
-    view_watermarks: HashMap<ViewId, u64>,
+    /// In memory only: a reopen installs them again from the catalog and the view manifests.
+    view_pins: ViewPins,
     /// Table column names keyed by `TableId` for readable Arrow schemas during CDC decode.
     table_column_names: HashMap<TableId, Vec<String>>,
     /// First (and only recorded) reason the logical stream is no longer known to be complete.
@@ -485,13 +511,9 @@ impl CdcLog {
         } else {
             seg_max_ts.max(manifest.flushed_commit_ts)
         };
-        // View watermarks are in-memory only, so at open only the configuration and durable
-        // slots can keep recording on. With neither, commits of this session may carry deltas
-        // without frames, so a floor left by an earlier session no longer holds.
-        if manifest.recording_complete_from != 0 && !config.enabled && manifest.slots.is_empty() {
-            manifest.recording_complete_from = 0;
-            manifest_dirty = true;
-        }
+        // A recording floor left by an earlier session stays for now. Durable views keep
+        // recording on as well, and only the recovered catalog says whether there are any:
+        // `discard_after` clears the floor when nothing records.
         if manifest_dirty {
             manifest.flushed_commit_ts = last_commit_ts;
             write_manifest_atomic(&cdc_dir, &mut manifest)?;
@@ -512,7 +534,7 @@ impl CdcLog {
                 total_bytes_appended: 0,
                 segments_gc_deleted: 0,
                 segments_gc_unlink_failures: 0,
-                view_watermarks: HashMap::new(),
+                view_pins: ViewPins::default(),
                 table_column_names: HashMap::new(),
                 degradation,
                 appends_blocked,
@@ -600,7 +622,7 @@ impl CdcLog {
     }
 
     fn should_record_locked(&self, guard: &CdcLogInner) -> bool {
-        self.config.enabled || !guard.manifest.slots.is_empty() || !guard.view_watermarks.is_empty()
+        self.config.enabled || !guard.manifest.slots.is_empty() || !guard.view_pins.is_empty()
     }
 
     /// Clear the arming floor once nothing makes commits record frames any more, and persist
@@ -674,7 +696,7 @@ impl CdcLog {
         m.min_available_commit_ts = m.min_available_commit_ts.min(head.saturating_add(1));
         m.recording_complete_from = m.recording_complete_from.min(head.saturating_add(1));
         m.reseed_through = m.reseed_through.min(head);
-        if !self.config.enabled && m.slots.is_empty() && guard.view_watermarks.is_empty() {
+        if !self.config.enabled && m.slots.is_empty() && guard.view_pins.is_empty() {
             m.recording_complete_from = 0;
         }
 
@@ -1356,7 +1378,7 @@ impl CdcLog {
             .find(|s| s.generation == handle.generation)
             .unwrap()
             .acked_commit_ts = commit_ts;
-        let plan = self.plan_gc(candidate, &guard.view_watermarks);
+        let plan = self.plan_gc(candidate, &guard.view_pins);
         self.commit_gc_plan_locked(&mut guard, plan)
     }
 
@@ -1372,10 +1394,10 @@ impl CdcLog {
             return Err(Error::CdcStaleGeneration(name.into()));
         }
         candidate.slots.remove(pos);
-        if !self.config.enabled && candidate.slots.is_empty() && guard.view_watermarks.is_empty() {
+        if !self.config.enabled && candidate.slots.is_empty() && guard.view_pins.is_empty() {
             candidate.recording_complete_from = 0;
         }
-        let plan = self.plan_gc(candidate, &guard.view_watermarks);
+        let plan = self.plan_gc(candidate, &guard.view_pins);
         let result = self.commit_gc_plan_locked(&mut guard, plan);
         self.notify_cv.notify_all();
         result
@@ -1448,21 +1470,73 @@ impl CdcLog {
 
     #[cfg(test)]
     pub(crate) fn test_view_watermark(&self, id: ViewId) -> Option<u64> {
-        self.lock_inner().view_watermarks.get(&id).copied()
+        self.lock_inner().view_pins.positions.get(&id).copied()
     }
 
-    /// Register or advance an in-memory view checkpoint watermark.
+    /// Where the next rotation creates its segment.
+    #[cfg(test)]
+    pub(crate) fn test_next_segment_path(&self) -> PathBuf {
+        let next = self.lock_inner().manifest.next_seg_id;
+        self.cdc_dir.join(segment_filename(next))
+    }
+
+    /// `(seed, checkpoint)` pins of `id`.
+    #[cfg(test)]
+    pub(crate) fn test_view_pins(&self, id: ViewId) -> (Option<u64>, Option<u64>) {
+        let guard = self.lock_inner();
+        let pins = &guard.view_pins;
+        (
+            pins.seeds.get(&id).copied(),
+            pins.checkpoints.get(&id).copied(),
+        )
+    }
+
+    /// Keep everything after `commit_ts` while a view seeded there is under construction.
+    pub(crate) fn pin_view_seed(&self, view_id: ViewId, commit_ts: u64) {
+        self.lock_inner().view_pins.seeds.insert(view_id, commit_ts);
+    }
+
+    pub(crate) fn release_view_seed(&self, view_id: ViewId) {
+        let mut guard = self.lock_inner();
+        guard.view_pins.seeds.remove(&view_id);
+        let _ = self.reset_recording_floor_if_idle_locked(&mut guard);
+    }
+
+    /// Keep everything after `commit_ts`, the cut a reopen restores `view_id` at. Zero keeps
+    /// everything, for a view whose checkpoint has not been read yet.
+    pub(crate) fn pin_view_checkpoint(&self, view_id: ViewId, commit_ts: u64) {
+        self.lock_inner()
+            .view_pins
+            .checkpoints
+            .insert(view_id, commit_ts);
+    }
+
+    /// Delete sealed segments that no consumer needs any more, as a rotation does. On failure
+    /// the history stays and the next rotation, flush or acknowledgement tries again.
+    pub(crate) fn collect_garbage(&self) -> Result<()> {
+        let mut guard = self.lock_inner();
+        let plan = self.plan_gc_locked(&guard);
+        if plan.to_unlink.is_empty() {
+            return Ok(());
+        }
+        self.commit_gc_plan_locked(&mut guard, plan)
+    }
+
+    /// Register or advance how far an async view has consumed the log.
     pub fn update_view_watermark(&self, view_id: ViewId, commit_ts: u64) {
         let mut guard = self.lock_inner();
         // Deliberately does not touch `observed_commit_ts`: a watermark (a new view's seed, or
         // a worker's progress) is not commit activity, and raising the observed head from it
         // would let another async worker skip a lost frame below it (F-002).
-        guard.view_watermarks.insert(view_id, commit_ts);
+        guard.view_pins.positions.insert(view_id, commit_ts);
     }
 
-    pub fn remove_view_watermark(&self, view_id: ViewId) {
+    /// Release everything kept for `view_id`.
+    pub(crate) fn release_view(&self, view_id: ViewId) {
         let mut guard = self.lock_inner();
-        guard.view_watermarks.remove(&view_id);
+        guard.view_pins.seeds.remove(&view_id);
+        guard.view_pins.positions.remove(&view_id);
+        guard.view_pins.checkpoints.remove(&view_id);
         // A failed write leaves the cleared floor in the in-memory manifest, which the next
         // successful manifest write persists.
         let _ = self.reset_recording_floor_if_idle_locked(&mut guard);
@@ -1554,7 +1628,7 @@ impl CdcLog {
     pub fn stats(&self) -> CdcStats {
         let guard = self.lock_inner();
         let bytes_retained: u64 = guard.manifest.segments.iter().map(|s| s.byte_len).sum();
-        let min_pinned_commit_ts = Self::pinned_commit_ts(&guard.manifest, &guard.view_watermarks);
+        let min_pinned_commit_ts = Self::pinned_commit_ts(&guard.manifest, &guard.view_pins);
         CdcStats {
             segments: guard.manifest.segments.len(),
             bytes_retained,
@@ -1589,15 +1663,12 @@ impl CdcLog {
     /// [`CdcStats::min_pinned_commit_ts`]: with no consumer, no `commit_ts` is protected at all.
     /// An ad-hoc [`crate::cdc::CdcReader`] (`Database::open_cdc_reader`) deliberately pins
     /// nothing -- that is what durable slots are for -- so it does not appear here.
-    fn pinned_commit_ts(
-        manifest: &CdcManifest,
-        view_watermarks: &HashMap<ViewId, u64>,
-    ) -> Option<u64> {
+    fn pinned_commit_ts(manifest: &CdcManifest, view_pins: &ViewPins) -> Option<u64> {
         manifest
             .slots
             .iter()
             .map(|s| s.acked_commit_ts)
-            .chain(view_watermarks.values().copied())
+            .chain(view_pins.min())
             .min()
     }
 
@@ -1660,10 +1731,10 @@ impl CdcLog {
     /// exactly "everything at or below this is gone", which is what
     /// `create_slot` / [`CdcLog::segment_for_commit_ts`]'s `CdcSlotExpired` check needs. It is also monotonic (`max`), so a
     /// later eviction can never lower it. The plan's text is the stale side here.
-    fn plan_gc(&self, mut manifest: CdcManifest, view_watermarks: &HashMap<ViewId, u64>) -> GcPlan {
+    fn plan_gc(&self, mut manifest: CdcManifest, view_pins: &ViewPins) -> GcPlan {
         let mut to_unlink = Vec::new();
 
-        // 1. Delete sealed segments fully acked by every pinned slot / view watermark.
+        // 1. Delete sealed segments that neither a slot nor a view needs any more.
         //
         // With no consumer at all, everything durably flushed is eligible: `CdcConfig::enabled`
         // defaults to `true`, so skipping this phase entirely (the old behaviour when
@@ -1671,8 +1742,8 @@ impl CdcLog {
         // `max_retention_bytes` cap on *every* database even though nothing read them (F-022).
         // The trade-off is deliberate: sealed history is reclaimed eagerly unless a durable slot
         // or a subscribed view pins it.
-        let min_pinned = Self::pinned_commit_ts(&manifest, view_watermarks)
-            .unwrap_or(manifest.flushed_commit_ts);
+        let min_pinned =
+            Self::pinned_commit_ts(&manifest, view_pins).unwrap_or(manifest.flushed_commit_ts);
         while let Some(first) = manifest.segments.first() {
             if first.sealed && first.max_commit_ts <= min_pinned {
                 let removed = manifest.segments.remove(0);
@@ -1718,7 +1789,7 @@ impl CdcLog {
 
     /// Plan GC against the live manifest exactly as it stands.
     fn plan_gc_locked(&self, guard: &CdcLogInner) -> GcPlan {
-        self.plan_gc(guard.manifest.clone(), &guard.view_watermarks)
+        self.plan_gc(guard.manifest.clone(), &guard.view_pins)
     }
 
     /// Persist a [`GcPlan`], then -- and only then -- make it visible and unlink its segments.
@@ -2647,8 +2718,8 @@ mod tests {
         assert_eq!(log.min_available_commit_ts(), 6);
         drop(log);
 
-        // With recording off and no slots, a reopen clears the floor: this session's commits
-        // may carry deltas without frames.
+        // With recording off, no slots and no views, recovery clears the floor: this session's
+        // commits may carry deltas without frames. A durable view keeps it.
         let off = CdcConfig {
             enabled: false,
             ..CdcConfig::default()
@@ -2659,6 +2730,36 @@ mod tests {
             log.note_recording_armed_at(3).unwrap();
         }
         let log = CdcLog::open(dir2.clone(), off).unwrap();
+        log.pin_view_checkpoint(ViewId(1), 0);
+        log.discard_after(3).unwrap();
+        assert_eq!(log.test_recording_floor(), 4);
+        log.pin_view_seed(ViewId(1), 3);
+        log.update_view_watermark(ViewId(1), 3);
+        log.release_view_seed(ViewId(1));
+        assert_eq!(log.test_recording_floor(), 4);
+        log.release_view(ViewId(1));
+        assert_eq!(log.test_recording_floor(), 0);
+        drop(log);
+        {
+            let log = CdcLog::open(
+                dir2.clone(),
+                CdcConfig {
+                    enabled: true,
+                    ..CdcConfig::default()
+                },
+            )
+            .unwrap();
+            log.note_recording_armed_at(3).unwrap();
+        }
+        let log = CdcLog::open(
+            dir2.clone(),
+            CdcConfig {
+                enabled: false,
+                ..CdcConfig::default()
+            },
+        )
+        .unwrap();
+        log.discard_after(3).unwrap();
         assert_eq!(log.test_recording_floor(), 0);
         drop(log);
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());

@@ -18,7 +18,7 @@ use arrow_schema::{DataType as ArrowDataType, Field, Schema, SchemaRef};
 use arrow_select::take::take_record_batch;
 
 use crate::cdc::codec::EncodedKeys;
-use crate::dbsp::ops::{DeltaConsolidator, SpineFactory, take_rows_compact};
+use crate::dbsp::ops::{DeltaConsolidator, SlotRole, SpineFactory, StateSlots, take_rows_compact};
 use crate::dbsp::retire::RetireSlots;
 use crate::error::{Error, Result};
 use crate::exec::batch::{ExecBatch, compact_owned_byte_view_record_batch, zero_col_record_batch};
@@ -1097,6 +1097,22 @@ pub struct SpineBilinearJoinOp {
     right_spine: ColumnarSpine,
 }
 
+impl StateSlots for SpineBilinearJoinOp {
+    fn slots(&self) -> Vec<(SlotRole, Option<u32>, &ColumnarSpine)> {
+        vec![
+            (SlotRole::JoinLeft, None, &self.left_spine),
+            (SlotRole::JoinRight, None, &self.right_spine),
+        ]
+    }
+
+    fn slots_mut(&mut self) -> Vec<(SlotRole, Option<u32>, &mut ColumnarSpine)> {
+        vec![
+            (SlotRole::JoinLeft, None, &mut self.left_spine),
+            (SlotRole::JoinRight, None, &mut self.right_spine),
+        ]
+    }
+}
+
 impl SpineBilinearJoinOp {
     pub(crate) fn new(
         kind: JoinKind,
@@ -1704,6 +1720,34 @@ pub struct SpineOuterJoinOp {
     right_count_spine: Option<ColumnarSpine>,
 }
 
+impl StateSlots for SpineOuterJoinOp {
+    fn slots(&self) -> Vec<(SlotRole, Option<u32>, &ColumnarSpine)> {
+        let mut out = vec![
+            (SlotRole::JoinLeft, None, &self.left_spine),
+            (SlotRole::JoinRight, None, &self.right_spine),
+        ];
+        out.extend(
+            self.right_count_spine
+                .iter()
+                .map(|s| (SlotRole::JoinRightCount, None, s)),
+        );
+        out
+    }
+
+    fn slots_mut(&mut self) -> Vec<(SlotRole, Option<u32>, &mut ColumnarSpine)> {
+        let mut out = vec![
+            (SlotRole::JoinLeft, None, &mut self.left_spine),
+            (SlotRole::JoinRight, None, &mut self.right_spine),
+        ];
+        out.extend(
+            self.right_count_spine
+                .iter_mut()
+                .map(|s| (SlotRole::JoinRightCount, None, s)),
+        );
+        out
+    }
+}
+
 impl SpineOuterJoinOp {
     pub(crate) fn new(
         left_schema: SchemaRef,
@@ -1825,6 +1869,34 @@ pub struct SpineSemiJoinOp {
     right_spine: ColumnarSpine,
     /// Per-join-key-prefix net right-side weight spine (present whenever `residual.is_empty()`).
     right_count_spine: Option<ColumnarSpine>,
+}
+
+impl StateSlots for SpineSemiJoinOp {
+    fn slots(&self) -> Vec<(SlotRole, Option<u32>, &ColumnarSpine)> {
+        let mut out = vec![
+            (SlotRole::JoinLeft, None, &self.left_spine),
+            (SlotRole::JoinRight, None, &self.right_spine),
+        ];
+        out.extend(
+            self.right_count_spine
+                .iter()
+                .map(|s| (SlotRole::JoinRightCount, None, s)),
+        );
+        out
+    }
+
+    fn slots_mut(&mut self) -> Vec<(SlotRole, Option<u32>, &mut ColumnarSpine)> {
+        let mut out = vec![
+            (SlotRole::JoinLeft, None, &mut self.left_spine),
+            (SlotRole::JoinRight, None, &mut self.right_spine),
+        ];
+        out.extend(
+            self.right_count_spine
+                .iter_mut()
+                .map(|s| (SlotRole::JoinRightCount, None, s)),
+        );
+        out
+    }
 }
 
 impl SpineSemiJoinOp {

@@ -746,13 +746,18 @@ impl DbspCircuit {
             self.prepare_inputs(&HashMap::new(), views, &cancelled, Some(inputs))
         })?;
         self.apply_prepared(step);
+        self.finish_bootstrap();
+        Ok(())
+    }
+
+    /// Accept deltas from now on. The constant rows are part of the state just installed.
+    fn finish_bootstrap(&mut self) {
         self.bootstrapped = true;
         for op in &mut self.ops {
             if let CircuitOp::Values { init_rows, .. } = op {
                 *init_rows = Vec::new();
             }
         }
-        Ok(())
     }
 
     /// Return aggregated spine memory/disk/compaction telemetry across all spines in this circuit.
@@ -803,7 +808,7 @@ impl DbspCircuit {
         stats
     }
 
-    /// Flush all in-memory runs across every spine in this circuit to disk (Phase 6 checkpoint hook).
+    /// Flush all in-memory runs across every spine in this circuit to disk, to free memory.
     pub fn flush_all_spines_to_disk(&mut self, sync_data: bool) -> Result<()> {
         for op in &mut self.ops {
             match op {
@@ -934,6 +939,8 @@ impl DbspCircuit {
     }
 }
 
+mod checkpoint;
+pub(crate) use checkpoint::SlotId;
 mod validate;
 pub use validate::*;
 mod linear;

@@ -76,6 +76,9 @@ pub const DEFAULT_SPILL_TRIGGER_RATIO: f64 = 0.75;
 /// Default per-DBSP-Spine in-memory run budget before flushing L2+ to disk (32 MiB).
 pub const DEFAULT_SPINE_MEM_BUDGET_BYTES: usize = 32 * 1024 * 1024;
 
+/// Default amount of new CDC data between background checkpoints of materialized views (64 MiB).
+pub const DEFAULT_VIEW_CHECKPOINT_DELTA_BYTES: u64 = 64 * 1024 * 1024;
+
 /// Maximum allowed parallel pipeline worker threads per query execution.
 pub const MAX_WORKER_THREADS: usize = 256;
 
@@ -101,6 +104,11 @@ pub struct ExecutionConfig {
     pub cursor_chunk_leaves: usize,
     /// Per-DBSP-Spine in-memory run budget before flushing L2+ to disk (default: 32 MiB).
     pub spine_mem_budget_bytes: usize,
+    /// Bytes appended to the CDC log after which every materialized view is checkpointed in the
+    /// background (default: 64 MiB). This bounds what an open has to replay. Zero turns the
+    /// trigger off. Explicit and database checkpoints, and the first one of a new view, still
+    /// run.
+    pub view_checkpoint_delta_bytes: u64,
 }
 
 impl Default for ExecutionConfig {
@@ -118,6 +126,7 @@ impl Default for ExecutionConfig {
             target_batch_bytes: DEFAULT_TARGET_BATCH_BYTES,
             cursor_chunk_leaves: DEFAULT_CURSOR_CHUNK_LEAVES,
             spine_mem_budget_bytes: DEFAULT_SPINE_MEM_BUDGET_BYTES,
+            view_checkpoint_delta_bytes: DEFAULT_VIEW_CHECKPOINT_DELTA_BYTES,
         }
     }
 }

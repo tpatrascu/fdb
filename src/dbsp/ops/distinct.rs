@@ -9,7 +9,7 @@ use std::sync::Arc;
 use arrow_array::Int64Array;
 use arrow_schema::SchemaRef;
 
-use crate::dbsp::ops::{SpineFactory, take_rows_compact};
+use crate::dbsp::ops::{SlotRole, SpineFactory, StateSlots, take_rows_compact};
 use crate::error::{Error, Result};
 use crate::exec::batch::ExecBatch;
 use crate::exec::spill::run_file::spill_gather_row_bytes;
@@ -38,6 +38,16 @@ impl PreparedDistinctStep {
 pub struct SpineDistinctOp {
     schema: SchemaRef,
     spine: ColumnarSpine,
+}
+
+impl StateSlots for SpineDistinctOp {
+    fn slots(&self) -> Vec<(SlotRole, Option<u32>, &ColumnarSpine)> {
+        vec![(SlotRole::Distinct, None, &self.spine)]
+    }
+
+    fn slots_mut(&mut self) -> Vec<(SlotRole, Option<u32>, &mut ColumnarSpine)> {
+        vec![(SlotRole::Distinct, None, &mut self.spine)]
+    }
 }
 
 impl SpineDistinctOp {

@@ -609,6 +609,7 @@ pub fn recover(
     for &index_id in &surviving_indexes {
         next_index_id = next_index_id.max(index_id.0.saturating_add(1));
     }
+    next_view_id = next_view_id.max(catalog.next_view_id);
     for view in &catalog.views {
         next_view_id = next_view_id.max(view.view_id.0.saturating_add(1));
     }

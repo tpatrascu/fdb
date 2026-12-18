@@ -10,7 +10,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -20,6 +20,7 @@ use arrow_schema::SchemaRef;
 use crate::cdc::log::CdcLog;
 use crate::cdc::reader::{AdmittedCdcBatch, AdmittedReadOutcome};
 use crate::cdc::{CdcBatch, CdcEntry, CdcReader};
+use crate::dbsp::checkpoint::{ViewCapture, ViewStore};
 use crate::dbsp::circuit::{
     CircuitCommitMode, DbspCircuit, LinearCircuitEval, LinearEvalOutcome, PreparedCircuitStep,
     RetiredCircuitResources, ViewSpineStats,
@@ -813,6 +814,8 @@ pub struct MaterializedView {
     progress_cv: Condvar,
     cdc_hub: Arc<ViewCdcHub>,
     async_worker: Mutex<Option<AsyncWorkerHandle>>,
+    /// Durable state of this view. Unset for a view that only lives in memory, as in tests.
+    store: OnceLock<Arc<ViewStore>>,
     /// Runs once inside the next publication boundary, after the snapshot swap and before the
     /// progress update and CDC enqueue.
     #[cfg(test)]
@@ -902,6 +905,7 @@ impl MaterializedView {
             progress_cv: Condvar::new(),
             cdc_hub,
             async_worker: Mutex::new(None),
+            store: OnceLock::new(),
             #[cfg(test)]
             test_publication_hook: Mutex::new(None),
             #[cfg(test)]
@@ -1139,7 +1143,7 @@ impl MaterializedView {
         self.circuit.lock().unwrap().circuit.spine_stats()
     }
 
-    /// Flush all internal and output spines to disk (Phase 6 checkpoint hook).
+    /// Flush all internal and output spines to disk, to free memory.
     ///
     /// Coordinated with commits (F-025): waits until no optimistic reservation is in flight
     /// and no exact step sits between preparation and publication, and keeps new steps out
@@ -1322,12 +1326,57 @@ impl MaterializedView {
         self.cdc_hub.set_limits(max_batches, max_bytes);
     }
 
+    pub(crate) fn attach_store(&self, store: Arc<ViewStore>) {
+        let _ = self.store.set(store);
+    }
+
+    pub(crate) fn store(&self) -> Option<&Arc<ViewStore>> {
+        self.store.get()
+    }
+
+    /// Seed, restore or replay into the circuit of a view that nothing else can step yet.
+    /// [`Self::finish_seeding`] publishes the result.
+    pub(crate) fn with_private_circuit<T>(&self, f: impl FnOnce(&mut DbspCircuit) -> T) -> T {
+        f(&mut self.circuit.lock().unwrap().circuit)
+    }
+
+    /// Copy the view's state together with the cut it reflects. A `Sync` view is copied at
+    /// `sync_cut`, the latest commit, which the caller holds still with `commit_ddl_gate`. An
+    /// `Async` view is copied at whatever its worker has applied.
+    pub(crate) fn capture(&self, sync_cut: u64) -> Result<ViewCapture> {
+        // Publication changes the circuit and the progress under this lock. The worker's empty
+        // advances change only the progress, and mean the circuit is already current there.
+        let st = self.circuit.lock().unwrap();
+        let checkpoint_ts = {
+            let progress = self.progress.lock().unwrap();
+            if progress.dropped || self.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            if let Some(err) = &progress.last_error {
+                return Err(err.to_error(&self.name));
+            }
+            match self.refresh_mode {
+                ViewRefreshMode::Sync => sync_cut,
+                ViewRefreshMode::Async => progress.applied_commit_ts,
+            }
+        };
+        Ok(ViewCapture {
+            checkpoint_ts,
+            slots: st.circuit.capture_slots()?,
+        })
+    }
+
+    pub(crate) fn has_failed(&self) -> bool {
+        self.progress.lock().unwrap().last_error.is_some()
+    }
+
     /// Finalize seeding: reset `steps = 0` and `last_delta = None`, and record `seed_ts`.
     pub(crate) fn finish_seeding(&self, seed_ts: u64) {
         {
             let mut st = self.circuit.lock().unwrap();
             st.steps = 0;
             st.last_delta = None;
+            st.max_abs_weight_upper_bound = st.circuit.output_spine().key_weight_bound();
             let snap = st.circuit.snapshot_output();
             *self.output_snapshot.write().unwrap() = snap;
         }
@@ -1877,25 +1926,50 @@ impl Drop for AsyncPause<'_> {
     }
 }
 
-pub(crate) fn spawn_async_view_worker(
+/// A worker thread that exists but has not started. Dropping this without
+/// [`Self::start`] makes the thread exit, with nothing read and nothing to join.
+pub(crate) struct ParkedAsyncWorker {
+    view: Arc<MaterializedView>,
+    thread: JoinHandle<()>,
+    start: std::sync::mpsc::SyncSender<()>,
+}
+
+impl ParkedAsyncWorker {
+    /// Let the worker run. From here on the view must be stopped with
+    /// [`MaterializedView::stop_and_join_async_worker`].
+    pub(crate) fn start(self) {
+        self.view
+            .attach_async_worker(Arc::clone(&self.view.cancel), self.thread);
+        let _ = self.start.send(());
+    }
+}
+
+/// Create the worker thread of `view`, parked. Thread creation is the part that can fail, so
+/// it happens before the view is published.
+pub(crate) fn park_async_view_worker(
     view: Arc<MaterializedView>,
     cdc: Arc<CdcLog>,
     reader: CdcReader,
     gate: Arc<AsyncStepGate>,
-) -> Result<()> {
+) -> Result<ParkedAsyncWorker> {
     // The worker's stop flag is the view's cancellation token, so stopping the worker also
     // cancels any step it is preparing.
-    let stop = Arc::clone(&view.cancel);
-    let stop_worker = Arc::clone(&stop);
+    let stop_worker = Arc::clone(&view.cancel);
+    let (start, started) = std::sync::mpsc::sync_channel(1);
     let view_worker = Arc::clone(&view);
     let thread_name = format!("fdb-view-{}", view.name());
     let handle = std::thread::Builder::new()
         .name(thread_name)
         .spawn(move || {
-            async_view_worker_loop(view_worker, cdc, reader, stop_worker, &gate);
+            if started.recv().is_ok() {
+                async_view_worker_loop(view_worker, cdc, reader, stop_worker, &gate);
+            }
         })?;
-    view.attach_async_worker(stop, handle);
-    Ok(())
+    Ok(ParkedAsyncWorker {
+        view,
+        thread: handle,
+        start,
+    })
 }
 
 fn async_view_worker_loop(
@@ -1909,7 +1983,7 @@ fn async_view_worker_loop(
     let mut step: Option<AsyncStep<'_>> = None;
     // Pending admitted frames retain their exact `MemoryReservation`s alongside commit boundaries.
     // On pressure, unapplied frames are dropped and `reader` rewinds to the first unapplied
-    // `commit_ts` (protected from Phase-1 GC by `cdc.view_watermarks[view_id]`).
+    // `commit_ts` (protected from GC by this view's position in the log).
     let mut pending_frames: VecDeque<AdmittedCdcBatch> = VecDeque::new();
     let mut force_single_frame_next = false;
     let mut retried_single_after_flush = false;
@@ -2633,6 +2707,17 @@ impl ViewRegistry {
     /// either map, so a failed registration leaves the registry unchanged (F-034). Also rejects
     /// a view over an upstream view that [`Self::begin_drop`] has committed to dropping.
     pub fn register(&self, view: Arc<MaterializedView>) -> Result<()> {
+        self.register_with(view, || Ok(()))
+    }
+
+    /// [`Self::register`], with `publish` run once every check has passed and before the view
+    /// becomes visible. Registration cannot fail after `publish` returns `Ok`, so a catalog
+    /// record it queues and the live registration always agree.
+    pub(crate) fn register_with<T>(
+        &self,
+        view: Arc<MaterializedView>,
+        publish: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
         let mut guard = self.inner.write().unwrap();
         if view.dropping.load(Ordering::Acquire) {
             return Err(Error::Cancelled);
@@ -2660,12 +2745,13 @@ impl ViewRegistry {
                 existing.name()
             )));
         }
+        let published = publish()?;
         guard
             .views
             .insert(view.name().to_string(), Arc::clone(&view));
         guard.views_by_id.insert(view.view_id(), view);
         guard.rebuild_topo_order();
-        Ok(())
+        Ok(published)
     }
 
     pub fn get_view(&self, name: &str) -> Option<Arc<MaterializedView>> {
@@ -2676,21 +2762,84 @@ impl ViewRegistry {
     /// view depends on it, otherwise cancel it. From here on [`Self::register`] refuses
     /// dependents, so the drop cannot fail any more, and commits skip the cancelled view
     /// instead of waiting for, or failing on, its in-flight step. `Ok(None)` if no such view.
-    pub(crate) fn begin_drop(&self, name: &str) -> Result<Option<Arc<MaterializedView>>> {
-        // A read lock suffices: it excludes `register`, which checks for cancelled upstreams
-        // under the write lock.
-        let guard = self.inner.read().unwrap();
+    ///
+    /// `publish` queues the catalog record of the drop. It runs before the cancellation, which
+    /// cannot be undone: if it fails, the view stays maintained.
+    #[expect(
+        clippy::readonly_write_lock,
+        reason = "only one caller at a time may find the view not dropping and log its drop"
+    )]
+    pub(crate) fn begin_drop<T>(
+        &self,
+        name: &str,
+        publish: impl FnOnce(&Arc<MaterializedView>) -> Result<T>,
+    ) -> Result<Option<(Arc<MaterializedView>, T)>> {
+        let guard = self.inner.write().unwrap();
         let Some(target) = guard.views.get(name) else {
             return Ok(None);
         };
+        if target.dropping.load(Ordering::Acquire) {
+            return Ok(None);
+        }
         guard.check_no_dependents(name, target.view_id())?;
+        let published = publish(target)?;
         target.dropping.store(true, Ordering::Release);
         target.cancel();
-        Ok(Some(Arc::clone(target)))
+        Ok(Some((Arc::clone(target), published)))
     }
 
     pub fn get_view_by_id(&self, id: ViewId) -> Option<Arc<MaterializedView>> {
         self.inner.read().unwrap().views_by_id.get(&id).cloned()
+    }
+
+    /// Whether `view` itself, not a later view of the same name, is registered and not being
+    /// dropped.
+    pub(crate) fn is_registered(&self, view: &Arc<MaterializedView>) -> bool {
+        self.get_view_by_id(view.view_id())
+            .is_some_and(|v| Arc::ptr_eq(&v, view))
+            && !view.dropping.load(Ordering::Acquire)
+    }
+
+    /// `Sync` views that read `id` directly and are not being dropped.
+    pub(crate) fn sync_children(&self, id: ViewId) -> Vec<Arc<MaterializedView>> {
+        let guard = self.inner.read().unwrap();
+        guard
+            .views_by_id
+            .values()
+            .filter(|v| {
+                v.refresh_mode() == ViewRefreshMode::Sync
+                    && v.source_view_ids().contains(&id)
+                    && !v.dropping.load(Ordering::Acquire)
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// The `Sync` views among `wanted` and all `Sync` views downstream of them, in order.
+    pub(crate) fn sync_closure(&self, wanted: &HashSet<ViewId>) -> Vec<Arc<MaterializedView>> {
+        let mut reached = wanted.clone();
+        self.views_in_order()
+            .into_iter()
+            .filter(|v| {
+                let hit = v.refresh_mode() == ViewRefreshMode::Sync
+                    && (reached.contains(&v.view_id())
+                        || v.source_view_ids().iter().any(|u| reached.contains(u)));
+                if hit {
+                    reached.insert(v.view_id());
+                }
+                hit
+            })
+            .collect()
+    }
+
+    /// Every registered view, upstream before downstream.
+    pub(crate) fn views_in_order(&self) -> Vec<Arc<MaterializedView>> {
+        let guard = self.inner.read().unwrap();
+        guard
+            .topo_order
+            .iter()
+            .map(|id| Arc::clone(&guard.views_by_id[id]))
+            .collect()
     }
 
     pub fn list_views(&self) -> Vec<String> {

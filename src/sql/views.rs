@@ -13,6 +13,7 @@ use crate::page::meta::ViewRefreshMode;
 use crate::sql::binder::BoundQuery;
 use crate::sql::ir::lower::lower_query;
 use crate::sql::ir::{PlanGraph, RelNode};
+use crate::sql::opt::stats::CatalogStats;
 use crate::sql::opt::{self, OptimizeConfig, stats};
 use crate::sql::types::ColumnMeta;
 use crate::types::{TableId, ViewId};
@@ -67,7 +68,7 @@ impl BoundViewPlan {
         }
         let mut graph = opt::optimize_with_config(
             raw,
-            db,
+            &CatalogStats(db),
             &OptimizeConfig {
                 enable_access_paths: false,
                 ..Default::default()
@@ -121,7 +122,7 @@ pub fn explain_dbsp_query(
     } else {
         graph
     };
-    let meta = stats::compute_meta(&graph, db)?;
+    let meta = stats::compute_meta(&graph, &CatalogStats(db))?;
     let cfg = &db.config().exec;
     let factory = SpineFactory::ephemeral(
         Arc::clone(db.memory_manager()),

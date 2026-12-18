@@ -36,8 +36,9 @@ const MIN_ENCODED_INDEX_ENTRY_LEN: usize = 16 + 4;
 
 /// Smallest on-disk size of one encoded `ViewCatalogEntry`: `view_id` (u32) + empty `name` and
 /// `sql_definition` (their u32 length prefixes) + `refresh_mode` (u8) + `source_table_ids` u32
-/// count + `created_at_commit_ts` (u64).
-const MIN_ENCODED_VIEW_ENTRY_LEN: usize = 4 + 4 + 4 + 1 + 4 + 8;
+/// count + `created_at_commit_ts` (u64) + the u32 counts of `output_names`, `source_view_ids`
+/// and `table_bindings`.
+const MIN_ENCODED_VIEW_ENTRY_LEN: usize = 4 + 4 + 4 + 1 + 4 + 8 + 4 + 4 + 4;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MetaPageData {
@@ -191,15 +192,58 @@ impl ViewRefreshMode {
     }
 }
 
+/// The part of a base table a view definition was bound against.
+///
+/// `ALTER TABLE ... ADD COLUMN` only appends columns, so the first `visible_columns` columns of
+/// the current schema are exactly the ones the definition saw.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ViewTableBinding {
+    pub table_id: TableId,
+    pub schema_version: u32,
+    pub visible_columns: u32,
+}
+
 /// Persistent catalog entry for one durable DBSP materialized view.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ViewCatalogEntry {
     pub view_id: ViewId,
     pub name: String,
+    /// The defining query alone, without `CREATE MATERIALIZED VIEW ... AS`.
     pub sql_definition: String,
     pub refresh_mode: ViewRefreshMode,
+    /// Base tables the circuit reads or must be protected for, ascending and unique. An async
+    /// view includes the tables of the async views inlined into it.
     pub source_table_ids: Vec<TableId>,
+    /// The cut the view was first seeded at. Never advanced.
     pub created_at_commit_ts: u64,
+    /// Resolved output names. `sql_definition` does not carry `CREATE ... v(a, b)` aliases.
+    pub output_names: Vec<String>,
+    /// Views the query names directly, ascending and unique.
+    pub source_view_ids: Vec<ViewId>,
+    /// Tables the query names directly, ascending by table and unique.
+    pub table_bindings: Vec<ViewTableBinding>,
+}
+
+/// Read a `u32` count of items that each take at least `min_len` bytes, rejecting one the rest
+/// of `input` cannot hold before anything is allocated for it.
+fn read_bounded_count(input: &mut &[u8], min_len: usize, what: &str) -> Result<usize> {
+    let count = read_u32(input)? as usize;
+    if count > input.len() / min_len {
+        return Err(Error::InvalidSchema(format!(
+            "view {what} count {count} exceeds the {} bytes remaining",
+            input.len()
+        )));
+    }
+    Ok(count)
+}
+
+fn check_ascending<T: Ord>(items: &[T], what: &str) -> Result<()> {
+    if items.windows(2).any(|w| w[0] >= w[1]) {
+        return Err(Error::InvalidSchema(format!(
+            "view {what} are not ascending and unique"
+        )));
+    }
+    Ok(())
 }
 
 impl ViewCatalogEntry {
@@ -213,6 +257,20 @@ impl ViewCatalogEntry {
             out.extend_from_slice(&tid.0.to_le_bytes());
         }
         out.extend_from_slice(&self.created_at_commit_ts.to_le_bytes());
+        out.extend_from_slice(&(self.output_names.len() as u32).to_le_bytes());
+        for name in &self.output_names {
+            encode_str(name, out);
+        }
+        out.extend_from_slice(&(self.source_view_ids.len() as u32).to_le_bytes());
+        for vid in &self.source_view_ids {
+            out.extend_from_slice(&vid.0.to_le_bytes());
+        }
+        out.extend_from_slice(&(self.table_bindings.len() as u32).to_le_bytes());
+        for b in &self.table_bindings {
+            out.extend_from_slice(&b.table_id.0.to_le_bytes());
+            out.extend_from_slice(&b.schema_version.to_le_bytes());
+            out.extend_from_slice(&b.visible_columns.to_le_bytes());
+        }
     }
 
     pub fn decode(input: &mut &[u8]) -> Result<Self> {
@@ -220,21 +278,41 @@ impl ViewCatalogEntry {
         let name = decode_str(input)?;
         let sql_definition = decode_str(input)?;
         let refresh_mode = ViewRefreshMode::from_u8(read_u8(input)?)?;
-        let src_count = read_u32(input)? as usize;
-        // Bound the untrusted count against the bytes that remain before reserving for it: each
-        // source id is a `u32` read inside the loop below, so a `u32::MAX` count would request
-        // 16 GiB and abort the process instead of reporting corruption.
-        if src_count > input.len() / 4 {
-            return Err(Error::InvalidSchema(format!(
-                "view source_table_ids count {src_count} exceeds the {} bytes remaining",
-                input.len()
-            )));
-        }
-        let mut source_table_ids = Vec::with_capacity(src_count);
-        for _ in 0..src_count {
+        let count = read_bounded_count(input, 4, "source_table_ids")?;
+        let mut source_table_ids = Vec::with_capacity(count);
+        for _ in 0..count {
             source_table_ids.push(TableId(read_u32(input)?));
         }
+        check_ascending(&source_table_ids, "source_table_ids")?;
         let created_at_commit_ts = read_u64(input)?;
+        let count = read_bounded_count(input, 4, "output_names")?;
+        let mut output_names = Vec::with_capacity(count);
+        for _ in 0..count {
+            output_names.push(decode_str(input)?);
+        }
+        let count = read_bounded_count(input, 4, "source_view_ids")?;
+        let mut source_view_ids = Vec::with_capacity(count);
+        for _ in 0..count {
+            source_view_ids.push(ViewId(read_u32(input)?));
+        }
+        check_ascending(&source_view_ids, "source_view_ids")?;
+        let count = read_bounded_count(input, 12, "table_bindings")?;
+        let mut table_bindings = Vec::with_capacity(count);
+        for _ in 0..count {
+            table_bindings.push(ViewTableBinding {
+                table_id: TableId(read_u32(input)?),
+                schema_version: read_u32(input)?,
+                visible_columns: read_u32(input)?,
+            });
+        }
+        if table_bindings
+            .windows(2)
+            .any(|w| w[0].table_id >= w[1].table_id)
+        {
+            return Err(Error::InvalidSchema(
+                "view table_bindings are not ascending and unique".into(),
+            ));
+        }
         Ok(Self {
             view_id,
             name,
@@ -242,6 +320,9 @@ impl ViewCatalogEntry {
             refresh_mode,
             source_table_ids,
             created_at_commit_ts,
+            output_names,
+            source_view_ids,
+            table_bindings,
         })
     }
 }
@@ -251,6 +332,9 @@ pub struct CatalogData {
     pub tables: Vec<TableCatalogEntry>,
     pub indexes: Vec<IndexCatalogEntry>,
     pub views: Vec<ViewCatalogEntry>,
+    /// One past the highest view ID ever assigned, so a dropped view's ID stays retired even
+    /// when no checkpoint wrote the meta page since. Zero in a catalog that never had a view.
+    pub next_view_id: u32,
     pub lsn: Lsn,
 }
 
@@ -273,6 +357,7 @@ impl CatalogData {
         for entry in &self.views {
             entry.encode(&mut payload);
         }
+        payload.extend_from_slice(&self.next_view_id.to_le_bytes());
         let max_payload = buf.len() - PAGE_HEADER_SIZE - 4;
         if payload.len() > max_payload {
             return Err(Error::PageFull {
@@ -378,10 +463,28 @@ impl CatalogData {
         for _ in 0..view_count {
             views.push(ViewCatalogEntry::decode(&mut slice)?);
         }
+        let next_view_id = read_u32(&mut slice)?;
+        let corrupt = |reason: String| Error::CorruptPage {
+            page_id: PageId::CATALOG,
+            reason,
+        };
+        if !slice.is_empty() {
+            return Err(corrupt(format!(
+                "{} unexpected bytes after the catalog payload",
+                slice.len()
+            )));
+        }
+        if let Some(view) = views.iter().find(|v| v.view_id.0 >= next_view_id) {
+            return Err(corrupt(format!(
+                "view ID {} is not below the recorded high-water mark {next_view_id}",
+                view.view_id.0
+            )));
+        }
         Ok(Self {
             tables,
             indexes,
             views,
+            next_view_id,
             lsn: hdr.lsn,
         })
     }
@@ -469,6 +572,7 @@ mod tests {
             }],
             indexes: Vec::new(),
             views: Vec::new(),
+            next_view_id: 7,
             lsn: Lsn(3),
         };
         let mut buf = vec![0u8; 4096];
@@ -476,5 +580,85 @@ mod tests {
         let back = CatalogData::read_from(&buf).unwrap();
         assert_eq!(back.tables.len(), 1);
         assert_eq!(back.tables[0].schema.name, "t");
+        assert_eq!(back.next_view_id, 7);
+    }
+
+    fn view_entry(id: u32, mode: ViewRefreshMode) -> ViewCatalogEntry {
+        ViewCatalogEntry {
+            view_id: ViewId(id),
+            name: format!("v \"{id}\""),
+            sql_definition: "SELECT a AS \"A b\" FROM t".into(),
+            refresh_mode: mode,
+            source_table_ids: vec![TableId(1), TableId(4)],
+            created_at_commit_ts: 42,
+            output_names: vec!["A b".into(), String::new()],
+            source_view_ids: vec![ViewId(2)],
+            table_bindings: vec![ViewTableBinding {
+                table_id: TableId(1),
+                schema_version: 3,
+                visible_columns: 2,
+            }],
+        }
+    }
+
+    #[test]
+    fn view_entries_and_the_id_high_water_mark_round_trip() {
+        let mut empty = view_entry(6, ViewRefreshMode::Sync);
+        empty.source_table_ids.clear();
+        empty.source_view_ids.clear();
+        empty.table_bindings.clear();
+        let cat = CatalogData {
+            views: vec![
+                view_entry(3, ViewRefreshMode::Sync),
+                view_entry(5, ViewRefreshMode::Async),
+                empty,
+            ],
+            next_view_id: 9,
+            ..Default::default()
+        };
+        let mut buf = vec![0u8; 4096];
+        cat.write_to(&mut buf).unwrap();
+        let back = CatalogData::read_from(&buf).unwrap();
+        assert_eq!(back.views, cat.views);
+        assert_eq!(back.next_view_id, 9);
+    }
+
+    #[test]
+    fn malformed_view_catalog_payloads_are_rejected() {
+        let write = |cat: &CatalogData| {
+            let mut buf = vec![0u8; 4096];
+            cat.write_to(&mut buf).unwrap();
+            buf
+        };
+        let mut cat = CatalogData {
+            views: vec![view_entry(3, ViewRefreshMode::Sync)],
+            next_view_id: 4,
+            ..Default::default()
+        };
+        // Trailing bytes inside the declared payload.
+        let mut buf = write(&cat);
+        let len = u32::from_le_bytes(buf[32..36].try_into().unwrap());
+        buf[32..36].copy_from_slice(&(len + 1).to_le_bytes());
+        stamp_page_checksum(&mut buf);
+        let err = CatalogData::read_from(&buf).unwrap_err().to_string();
+        assert!(err.contains("1 unexpected bytes"), "{err}");
+
+        cat.next_view_id = 3;
+        let err = CatalogData::read_from(&write(&cat)).unwrap_err();
+        assert!(err.to_string().contains("high-water mark 3"), "{err}");
+
+        let mut entry = view_entry(3, ViewRefreshMode::Sync);
+        entry.source_table_ids = vec![TableId(4), TableId(4)];
+        let mut bytes = Vec::new();
+        entry.encode(&mut bytes);
+        let err = ViewCatalogEntry::decode(&mut bytes.as_slice()).unwrap_err();
+        assert!(err.to_string().contains("source_table_ids"), "{err}");
+
+        // Every truncation of a valid entry is an error, never a panic or a short entry.
+        let mut bytes = Vec::new();
+        view_entry(3, ViewRefreshMode::Async).encode(&mut bytes);
+        for len in 0..bytes.len() {
+            assert!(ViewCatalogEntry::decode(&mut &bytes[..len]).is_err());
+        }
     }
 }

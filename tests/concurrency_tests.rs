@@ -1539,3 +1539,133 @@ fn scoped_replicas_stay_exact_under_rotation_gc_checkpoints_and_slot_churn() {
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// All three checkpoint triggers, view DDL, dependents, a lagging async view and vacuum next to
+/// writers, with small segments. Afterwards the views are right, live and after a reopen that
+/// does not read a base table.
+#[test]
+fn view_checkpoints_race_commits_ddl_and_vacuum() {
+    const COMMITS: i64 = 150;
+    let dir = test_dir("view_checkpoint_races");
+    let mut cfg = DbConfig::default();
+    cfg.cdc.segment_size_bytes = 8192;
+    cfg.exec.view_checkpoint_delta_bytes = 16 * 1024;
+    let db = Arc::new(Database::open(&dir, cfg.clone()).unwrap());
+    let t = db
+        .create_table(
+            "t",
+            vec![
+                ColumnDef::new("k", DataType::Int64, false),
+                ColumnDef::new("v", DataType::Int64, false),
+            ],
+        )
+        .unwrap();
+    let views = [
+        (
+            "sums",
+            "SELECT k, SUM(v) AS s, COUNT(*) AS n FROM t GROUP BY k",
+            ViewRefreshMode::Sync,
+        ),
+        (
+            "child",
+            "SELECT x.k, x.s, y.v FROM sums x JOIN t y ON x.k = y.k",
+            ViewRefreshMode::Sync,
+        ),
+        (
+            "lazy",
+            "SELECT k, MIN(v) AS lo FROM t GROUP BY k",
+            ViewRefreshMode::Async,
+        ),
+    ];
+    for (name, sql, mode) in views {
+        db.create_materialized_view(name, sql, mode).unwrap();
+    }
+    let done = AtomicBool::new(false);
+    thread::scope(|s| {
+        let writers: Vec<_> = (0..3i64)
+            .map(|w| {
+                let db = &db;
+                s.spawn(move || {
+                    let mut rows = Vec::new();
+                    for i in 0..COMMITS {
+                        let mut tx = db.begin_txn();
+                        let row = vec![Value::Int64(i % 11), Value::Int64(w * 1000 + i)];
+                        rows.push(tx.insert(t, row).unwrap());
+                        if i % 3 == 1 {
+                            let moved = rows[(i as usize * 7) % rows.len()];
+                            tx.update(t, moved, &[(0, Value::Int64((i + w) % 11))])
+                                .unwrap();
+                        }
+                        if i % 4 == 3 {
+                            let gone = rows.swap_remove((i as usize * 5) % rows.len());
+                            tx.delete(t, gone).unwrap();
+                        }
+                        tx.commit().unwrap();
+                    }
+                })
+            })
+            .collect();
+        s.spawn(|| {
+            while !done.load(Ordering::Acquire) {
+                db.checkpoint().unwrap();
+                db.vacuum(t).unwrap();
+            }
+        });
+        s.spawn(|| {
+            let mut last = [0; 3];
+            while !done.load(Ordering::Acquire) {
+                for ((name, ..), last) in views.iter().zip(&mut last) {
+                    let cut = db.checkpoint_view(name).unwrap();
+                    assert!(cut >= *last, "{name} went back from {last} to {cut}");
+                    *last = cut;
+                }
+            }
+        });
+        s.spawn(|| {
+            for round in 0.. {
+                if done.load(Ordering::Acquire) {
+                    break;
+                }
+                let mode = [ViewRefreshMode::Sync, ViewRefreshMode::Async][round % 2];
+                db.create_materialized_view(
+                    "temp",
+                    "SELECT s, COUNT(*) AS c FROM sums GROUP BY s",
+                    mode,
+                )
+                .unwrap();
+                // A checkpoint of the view may find it gone. Nothing else may go wrong.
+                let _ = db.checkpoint_view("temp");
+                assert!(db.drop_view("temp").unwrap());
+            }
+        });
+        for w in writers {
+            w.join().unwrap();
+        }
+        done.store(true, Ordering::Release);
+    });
+    let check = |db: &Arc<Database>, when: &str| {
+        let head = db.latest_commit_ts();
+        for (name, sql, _) in views {
+            assert!(db.wait_for_view_commit_ts(name, head, None).unwrap());
+            let view = db.get_view(name).unwrap();
+            assert_eq!(view_zset(&view), sql_oracle_zset(db, sql), "{name} {when}");
+        }
+    };
+    check(&db, "live");
+    assert_eq!(db.stats().view_checkpoints.failures, 0);
+    drop(Arc::into_inner(db).unwrap());
+    for when in ["after a reopen", "after another"] {
+        let db = Arc::new(Database::open(&dir, cfg.clone()).unwrap());
+        let recovery = db.stats().view_recovery;
+        assert_eq!((recovery.restored, recovery.base_scans), (3, 0));
+        assert_eq!(db.list_views().len(), 3);
+        check(&db, when);
+        let mut tx = db.begin_txn();
+        tx.insert(t, vec![Value::Int64(3), Value::Int64(-5)])
+            .unwrap();
+        tx.commit().unwrap();
+        check(&db, when);
+        drop(Arc::into_inner(db).unwrap());
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}

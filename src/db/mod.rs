@@ -33,7 +33,7 @@ use crate::dbsp::ops::SpineFactory;
 use crate::dbsp::view::{
     MaterializedView, RetiredViewResources, ViewCdcSubscription, ViewRegistry,
     build_burst_table_deltas, cdc_burst_byte_cap, count_cdc_batch_rows,
-    estimate_burst_concat_bytes, spawn_async_view_worker,
+    estimate_burst_concat_bytes, park_async_view_worker,
 };
 use crate::error::{Error, Result};
 use crate::exec::batch::ExecBatch;
@@ -67,6 +67,7 @@ use crate::page::{
     DEFAULT_PAGE_SIZE, PageBuf, PageHeader, PageType, stamp_page_checksum, validate_page_size,
 };
 use crate::sql::ir::{MirExpr, NodeId, PlanGraph, RelNode};
+use crate::sql::opt::stats::{CatalogStats, compute_meta};
 use crate::sql::views::BoundViewPlan;
 use crate::storage::buffer_pool::{BufferPool, BufferPoolStats};
 use crate::storage::disk::DiskManager;
@@ -182,6 +183,8 @@ pub struct DatabaseStats {
     pub cdc: CdcStats,
     pub spine_compactions: u64,
     pub view_seeds: ViewSeedStats,
+    pub view_recovery: ViewRecoveryStats,
+    pub view_checkpoints: ViewCheckpointStats,
 }
 
 struct CommitPublishState {
@@ -198,8 +201,8 @@ struct CatalogState {
     indexes_by_id: HashMap<IndexId, Arc<IndexHandle>>,
     index_ids_by_name: HashMap<String, IndexId>,
     table_indexes: HashMap<TableId, Vec<IndexId>>,
-    // Preserve reserved Phase 6 catalog entries when rewriting the catalog. Live views
-    // belong to ViewRegistry and are neither registered here nor recovered from these entries.
+    /// The durable definition of every registered view. An entry joins or leaves together with
+    /// its registration, right after the catalog image that says so was queued in the WAL.
     views_catalog: Vec<ViewCatalogEntry>,
 }
 
@@ -222,7 +225,7 @@ pub struct Database {
     checkpoint_gate: Arc<RwLock<()>>,
     /// Shared read lock held by concurrent commits; exclusive write lock held by DDL and view
     /// registration/drop to drain in-flight commits cleanly.
-    commit_ddl_gate: RwLock<()>,
+    commit_ddl_gate: Arc<RwLock<()>>,
     seed_admission: Mutex<SeedAdmission>,
     seed_changed: Condvar,
     view_seeds: Mutex<ViewSeedStats>,
@@ -237,10 +240,12 @@ pub struct Database {
     /// barrier never waits behind an in-progress Stage 3.
     published_frontier: Mutex<u64>,
     published_frontier_cv: Condvar,
-    views: ViewRegistry,
+    views: Arc<ViewRegistry>,
+    view_checkpoints: Arc<ViewCheckpointer>,
+    view_recovery: Mutex<ViewRecoveryStats>,
     spine_compactions: Arc<AtomicU64>,
     /// Monotonic latch: `true` once anything in this process could ever consume logical Z-set
-    /// deltas (`cdc.enabled`, a durable slot, a CDC view watermark or a registered materialized
+    /// deltas (`cdc.enabled`, a durable slot, or a registered materialized
     /// view). Transactions that begin while it is `false` skip buffering `pending_deltas`
     /// entirely, which is what keeps a bulk load from holding a second copy of every mutated
     /// row for a consumer that does not exist.
@@ -317,13 +322,16 @@ pub struct Database {
     test_stage3_view_allocs: std::sync::atomic::AtomicU64,
     #[cfg(test)]
     test_stage3_view_applies: std::sync::atomic::AtomicU64,
-    _directory_lock: File,
+    /// Shared with the readers of restored view state, see `ViewStore::open_runs`.
+    directory_lock: Arc<File>,
 }
 
 impl Drop for Database {
     fn drop(&mut self) {
         self.cdc.close();
+        // Cancels every view, which also ends a checkpoint being written.
         self.views.stop_all_async_workers(&self.cdc);
+        self.view_checkpoints.stop();
         self.wake_view_barriers();
         self.exec_pool.shutdown();
     }
@@ -383,13 +391,13 @@ struct SeedAdmission {
 }
 
 /// History a view under construction pins while it seeds without `commit_ddl_gate`: the
-/// read-only MVCC transaction its snapshot belongs to, and the CDC view watermark that keeps
+/// read-only MVCC transaction its snapshot belongs to, and the CDC seed pin that keeps
 /// the tail after `seed_ts` recorded and readable. Releases whatever is still held on drop, so
 /// every failure path unpins.
 struct ViewSeedPin<'a> {
     db: &'a Database,
     txn: Option<TxnId>,
-    watermark: Option<ViewId>,
+    view_id: ViewId,
 }
 
 impl ViewSeedPin<'_> {
@@ -406,9 +414,7 @@ impl ViewSeedPin<'_> {
 impl Drop for ViewSeedPin<'_> {
     fn drop(&mut self) {
         self.finish_txn();
-        if let Some(view_id) = self.watermark.take() {
-            self.db.cdc.remove_view_watermark(view_id);
-        }
+        self.db.cdc.release_view_seed(self.view_id);
     }
 }
 
@@ -479,6 +485,11 @@ impl Database {
             let cat = CatalogData::read_from(&disk.read_page(PageId::CATALOG)?)?;
             for entry in &cat.tables {
                 cdc.register_table_schema(&entry.schema);
+            }
+            // Before anything can rotate or collect a segment: views of either mode keep their
+            // history and recording on. Their real cuts replace the zeros in `recover_views`.
+            for view in &cat.views {
+                cdc.pin_view_checkpoint(view.view_id, 0);
             }
             cdc.discard_after(rec.committed_head)?;
             cdc.resolve_history(rec.committed_head, rec.cdc_flushed_commit_ts)?;
@@ -594,12 +605,11 @@ impl Database {
         let mut max_iid = recovery_opt
             .as_ref()
             .map_or(meta.next_index_id, |recovery| recovery.next_index_id);
-        let mut max_vid = recovery_opt
+        // Decoding the catalog checked that every view ID is below its high-water mark.
+        let max_vid = recovery_opt
             .as_ref()
-            .map_or(meta.next_view_id, |recovery| recovery.next_view_id);
-        for v in &catalog_data.views {
-            max_vid = max_vid.max(v.view_id.0 + 1);
-        }
+            .map_or(meta.next_view_id, |recovery| recovery.next_view_id)
+            .max(catalog_data.next_view_id);
 
         for entry in catalog_data.tables {
             let tid = entry.schema.table_id;
@@ -651,15 +661,23 @@ impl Database {
             cdc.note_recording_armed_at(txn_mgr.latest_commit_ts())?;
         }
 
-        // `CdcLog::should_record()` already covers `cdc.enabled`, the persisted manifest slots
-        // and the in-memory view watermarks; the registry is freshly built here, but check it
-        // anyway so the initialisation stays correct if views are ever re-registered during
-        // `open`.
-        let views = ViewRegistry::new();
-        let delta_recording_armed = AtomicBool::new(cdc.should_record() || views.has_any_views());
+        // Covers `cdc.enabled`, the durable slots and, through their pins, the catalog's views.
+        let delta_recording_armed = AtomicBool::new(cdc.should_record());
+        let views = Arc::new(ViewRegistry::new());
+        let commit_ddl_gate = Arc::new(RwLock::new(()));
+        let view_checkpoints = Arc::new(ViewCheckpointer::new(
+            Arc::clone(&views),
+            Arc::clone(&cdc),
+            Arc::clone(&wal),
+            Arc::clone(&spill_mgr),
+            Arc::clone(&txn_mgr),
+            Arc::clone(&checkpoint_gate),
+            Arc::clone(&commit_ddl_gate),
+            config.exec.view_checkpoint_delta_bytes,
+        ));
         let exec_pool = Arc::new(ExecThreadPool::new(config.exec.worker_threads));
 
-        Ok(Self {
+        let db = Self {
             hint_sweeper,
             dir,
             config,
@@ -681,13 +699,11 @@ impl Database {
                 indexes_by_id,
                 index_ids_by_name,
                 table_indexes,
-                // Preserve reserved Phase 6 catalog entries when rewriting the catalog. Live views
-                // belong to ViewRegistry and are neither registered here nor recovered from these entries.
                 views_catalog: catalog_data.views,
             }),
             catalog_persist_lock: Mutex::new(()),
             checkpoint_gate,
-            commit_ddl_gate: RwLock::new(()),
+            commit_ddl_gate,
             seed_admission: Mutex::new(SeedAdmission::default()),
             seed_changed: Condvar::new(),
             view_seeds: Mutex::default(),
@@ -697,6 +713,8 @@ impl Database {
             published_frontier: Mutex::new(committed_head),
             published_frontier_cv: Condvar::new(),
             views,
+            view_checkpoints,
+            view_recovery: Mutex::default(),
             spine_compactions: Arc::new(AtomicU64::new(0)),
             delta_recording_armed,
             last_recovery: recovery_opt,
@@ -728,8 +746,10 @@ impl Database {
             test_stage3_view_allocs: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             test_stage3_view_applies: std::sync::atomic::AtomicU64::new(0),
-            _directory_lock: directory_lock,
-        })
+            directory_lock: Arc::new(directory_lock),
+        };
+        db.recover_views()?;
+        Ok(db)
     }
 
     pub fn dir(&self) -> &Path {
@@ -864,6 +884,8 @@ impl Database {
             cdc: self.cdc.stats(),
             spine_compactions: self.spine_compactions.load(AtomicOrdering::Relaxed),
             view_seeds: *self.view_seeds.lock().unwrap(),
+            view_recovery: *self.view_recovery.lock().unwrap(),
+            view_checkpoints: self.view_checkpoints.stats(),
         }
     }
 }
@@ -976,6 +998,11 @@ mod cdc;
 use cdc::*;
 mod catalog;
 mod commit;
+mod view_checkpoint;
+pub use view_checkpoint::ViewCheckpointStats;
+use view_checkpoint::ViewCheckpointer;
+mod view_recovery;
+pub use view_recovery::ViewRecoveryStats;
 mod views;
 use commit::*;
 mod txn;

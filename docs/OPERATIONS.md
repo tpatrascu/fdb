@@ -51,7 +51,7 @@ Embedded Rust applications inspect the full telemetry surface through [`Database
 
 | Entry point | Return type | Scope |
 | --- | --- | --- |
-| `Database::stats()` | [`DatabaseStats`](../src/db/mod.rs) | Database high-water marks, `BufferPoolStats`, MVCC visibility fast/slow counts, `HintSweeperStats`, `WalStats`, and `CdcStats`. |
+| `Database::stats()` | [`DatabaseStats`](../src/db/mod.rs) | Database high-water marks, `BufferPoolStats`, MVCC visibility fast/slow counts, `HintSweeperStats`, `WalStats`, `CdcStats`, `ViewRecoveryStats` (what this open did for the views), and `ViewCheckpointStats`. |
 | `Database::wal_stats()` | [`WalStats`](../src/wal/manager.rs) | WAL append volume, write flushes, group-commit sync epochs, piggybacking, and sync errors. |
 | `Database::cdc_stats()` | [`CdcStats`](../src/cdc/mod.rs) | Retained `.clog` segments/bytes, watermark floors, GC deletions/unlink failures, and degradation flags. |
 | `Database::cdc_degradation()` | `Option<CdcDegradation>` ([`cdc/mod.rs`](../src/cdc/mod.rs)) | First degradation reason, `at_commit_ts`, and whether it is `retryable`. |
@@ -163,13 +163,14 @@ with `Database::sweep_hints(table_id)` or `Database::sweep_all_hints()` without 
 
 ## Plan disk space
 
-An `fdb` database directory contains four storage areas with distinct growth and reclamation rules.
+An `fdb` database directory contains five storage areas with distinct growth and reclamation rules.
 
 | Path | Durable? | Growth driver | Reclamation / Shrink behavior |
 | --- | --- | --- | --- |
 | `data.pax` | Yes | Allocated pages (`MetaPage`, `CatalogPage`, `PaxLeaf`, `BTreeInternal`, `IndexLeaf`, `IndexInternal`, `Overflow`). File size is `next_page_id * page_size`. | **Never shrinks on disk.** [`DiskManager`](../src/storage/disk.rs) never truncates `data.pax`. Freed pages (`DROP TABLE`, `DROP INDEX`, and abandoned `Overflow` chains freed by `LeafCompaction` / `VACUUM`) are linked onto `free_list_head` (`PageType::Free`) and reused by future `allocate_page()` calls. |
 | `wal.log` | Yes | Every write mutation, full `PageImage` on splits/compactions/catalog updates, `LogicalDeltaChunk`s when CDC recording is armed, and `TxnCommit`/`TxnAbort`/`Checkpoint` frames. | Replaced (shrunk to 2 frames: `Checkpoint` + `PageImage(META)`) **only** when `Database::checkpoint()` runs with no active transactions and `!cdc_retryably_degraded`. While replacing, `wal.checkpoint.<pid>.<id>` briefly exists alongside `wal.log` before atomic rename. |
-| `cdc/` (`seg_*.clog`, `manifest.current`) | Yes | Committed logical Z-set deltas + DDL events when `cdc.enabled == true` (disabled by default) or a durable slot or subscribed view watermark exists. Segments rotate at `cdc.segment_size_bytes` (default 64 MiB). | **Unpinned log:** sealed segments are deleted immediately on rotation or `checkpoint()`/`flush_and_sync()`, keeping steady-state size near ~1 active segment (`<= 64 MiB`). **Pinned by slot/view:** retained until all slots/views ack past `max_commit_ts`, capped at `cdc.max_retention_bytes` (default 4 GiB) via oldest-first eviction of sealed segments (active segment is never evicted). |
+| `cdc/` (`seg_*.clog`, `manifest.current`) | Yes | Committed logical Z-set deltas + DDL events when `cdc.enabled == true` (disabled by default) or a durable slot or materialized view exists. Segments rotate at `cdc.segment_size_bytes` (default 64 MiB). | **Unpinned log:** sealed segments are deleted immediately on rotation or `checkpoint()`/`flush_and_sync()`, keeping steady-state size near ~1 active segment (`<= 64 MiB`). **Pinned by slot/view:** retained until all slots have acknowledged, and all view checkpoints cover, `max_commit_ts`, capped at `cdc.max_retention_bytes` (default 4 GiB) via oldest-first eviction of sealed segments (active segment is never evicted). |
+| `views/` | Yes | One checkpoint per materialized view: its output and all operator state, about the size of that state after compaction. | The files of the previous checkpoint are deleted once a new one is current, so both exist for a moment. `DROP MATERIALIZED VIEW` deletes the directory. Files still being read go when the reader closes. |
 | `tmp_spill/` (or `<exec.spill_dir>/fdb-spill-<hash>/`) | No | Queries whose sort, hash join, hash aggregate, or window operator exceeds `memory_limit_bytes * spill_trigger_ratio`. Files named `q_<query_id>_<seq>.run`. | Created lazily on first spill (Unix mode `0700` dir, `0600` files, locked via `.fdb-spill.lock`). Unlinked immediately when the last `Arc<SpillFile>` drops (including on early `LIMIT`, cancel, error, or panic). Crash orphans are swept on next `Database::open`. Never `fsync`ed. |
 | `fdb.lock` | No | 0-byte advisory exclusive lock file. | Remains on disk (0 bytes) after clean close. Never delete it while a process may hold it. |
 
@@ -522,7 +523,8 @@ flowchart TD
     PSIZE --> CDCOPEN["CdcLog::open(cdc/)\nAdopt manifest.*.tmp or rebuild from .clog;\ntruncate torn active .clog tail"]
     CDCOPEN --> RECOV["wal::recovery::recover()\nReject foreign magic/version before touching WAL;\ntruncate torn WAL tail; Analysis -> Redo -> Undo"]
     RECOV --> PROJ["Project committed WAL logical tail\n(commit_ts > cdc.last_commit_ts) into cdc/\nand cdc.flush_and_sync()"]
-    PROJ --> READY["Database online\n(inspect Database::last_recovery() & cdc_degradation())"]
+    PROJ --> VIEWS["Restore materialized views from views/\nand replay the CDC frames after their checkpoints"]
+    VIEWS --> READY["Database online\n(inspect Database::last_recovery() & cdc_degradation())"]
 ```
 
 Recommended operator workflow after a crash:
@@ -533,6 +535,28 @@ Recommended operator workflow after a crash:
 3. Run `CHECKPOINT;` to flush recovered pages and replace `wal.log`.
 4. Close the handle / exit `fdb-sql`.
 5. Run `pax-inspect <db_dir> verify` and confirm `Verification PASSED.` with no `[WARN]` lines.
+
+### Restore or rebuild a materialized view
+
+`Database::open` restores views by itself. How long that takes depends on the changes since the last
+view checkpoint, not on the size of the base tables. `Sync` views replay them commit by commit, so
+many tiny commits take longer than a few large ones with the same rows. To keep it short, run `CHECKPOINT;` before a
+planned shutdown, or lower `exec.view_checkpoint_delta_bytes`.
+
+`db.stats().view_recovery` shows what the open did. A nonzero `base_scans` means views were computed
+from their tables again, and the `reseeded_*` counters say why. If `reseeded_missing_history` keeps
+growing, checkpoints are too rare for `cdc.max_retention_bytes`.
+
+`db.stats().view_checkpoints` shows `failures` and `last_background_error`. While checkpoints fail,
+the CDC log cannot release history, up to `cdc.max_retention_bytes`.
+
+If open fails with `Error::ViewCheckpointCorrupt`, the error names the view and the file, and
+nothing was changed or deleted. With every process that uses the database stopped:
+
+1. Copy `<db_dir>` and check the disk. The base tables are not affected.
+2. Restore the named file from a copy of the same checkpoint, if there is one.
+3. Otherwise move `views/v_<id>/manifest.current` of that view out of the directory. The next open
+   computes the view from its base tables. Sync views that read from it may be computed again too.
 
 ---
 
@@ -558,6 +582,8 @@ Recommended operator workflow after a crash:
 | `Error::CdcSlotExpired { slot, requested_ts, min_available_ts }` | Required history was evicted, interrupted or lost. | Inspect `list_cdc_slots()`, drop the affected generation and bootstrap again. Persist receipts keyed by slot, generation and commit. Call `reader.ack(ts)` after durable application, including verified progress. |
 | `Error::CdcBootstrapPending` | Snapshot installation has not been confirmed. | Complete after durable destination installation. After an interrupted scan drop the pending generation and restart with a fresh snapshot. |
 | `Error::CdcRepairRequired` | A CDC append failed after its commit. The changes are only in `wal.log`, which checkpoints keep until the repair. | Fix the disk or filesystem issue and reopen the database. Slots continue from their last acknowledgement. |
+| `Error::ViewCheckpointCorrupt { view, path, reason }` on `Database::open` | The current checkpoint of a materialized view is damaged, incomplete or belongs to another definition or build. | See [Restore or rebuild a materialized view](#restore-or-rebuild-a-materialized-view). |
+| `Error::InvalidSchema("cannot reload materialized view ...")` on `Database::open` | The definition in the catalog cannot be planned by this build, or the catalog is inconsistent. | Open the database with the build that created the view, drop it there, and create it again. |
 | A slot is missing and `cdc_degradation()` says `wal.log recovered only through` an earlier commit | WAL bytes that were already synced were lost, and the slot's destination had applied commits that the database no longer has. | Investigate the storage. Rebuild the destination from a new snapshot. |
 | `cdc.segments_gc_unlink_failures > 0` | GC removed obsolete segments from `manifest.current`, but `std::fs::remove_file` failed ([`cdc/log.rs`](../src/cdc/log.rs)). Disk space is leaking. | Check filesystem mount status and permissions on `<db_dir>/cdc/`. Once writable, reopen the database (or manually remove unreferenced `.clog` files reported by `pax-inspect verify` while the DB is closed). |
 | `Error::Unsupported` during bulk write or commit mentioning CDC frame / delta limits | A single transaction exceeded `cdc.max_txn_delta_rows` (default 8 Mi), `cdc.max_txn_delta_bytes` (default 1 GiB), or `cdc.max_txn_frame_bytes` (default 256 MiB, hard max `MAX_FRAME_PAYLOAD_LEN`). | Split the bulk write into smaller committed batches. Raising `max_txn_delta_*` helps only if consolidation cancels rows below `max_txn_frame_bytes`. |

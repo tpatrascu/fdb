@@ -23,6 +23,10 @@ pub struct RunFileReader {
     /// Persisted distinct Bloom keys under [`Self::bloom_extractor`] (`None` for unsorted runs).
     pub(super) distinct_prefixes: Option<u64>,
     pub(super) blocks_decoded: AtomicU64,
+    pub(super) unlink_on_drop: AtomicBool,
+    /// With `unlink_on_drop`, also remove the directory if that leaves it empty.
+    pub(super) remove_dir_on_drop: AtomicBool,
+    pub(super) lease: OnceLock<Arc<File>>,
     pub(super) _reservation: Option<MemoryReservation>,
 }
 
@@ -30,6 +34,15 @@ impl Drop for RunFileReader {
     fn drop(&mut self) {
         // Evict cached descriptor before `_spill_file` drops and unlinks ephemeral runs.
         self.fd_pool.evict(self.run_uid);
+        if *self.unlink_on_drop.get_mut() {
+            // Best effort: a file left behind is an orphan that the next open removes.
+            let _ = std::fs::remove_file(&self.path);
+            if *self.remove_dir_on_drop.get_mut()
+                && let Some(dir) = self.path.parent()
+            {
+                let _ = std::fs::remove_dir(dir);
+            }
+        }
     }
 }
 
@@ -577,8 +590,29 @@ impl RunFileReader {
             distinct_prefixes: run_stats.distinct_prefixes,
             merge_row_bounds: None,
             blocks_decoded: AtomicU64::new(0),
+            unlink_on_drop: AtomicBool::new(false),
+            remove_dir_on_drop: AtomicBool::new(false),
+            lease: OnceLock::new(),
             _reservation: meta_res,
         }))
+    }
+
+    /// Delete the file when the last owner of this reader lets go. For durable runs that no
+    /// manifest names any more: the descriptor pool reopens runs by path, so the file has to
+    /// outlive every snapshot and cursor that may still read it.
+    pub(crate) fn unlink_on_drop(&self) {
+        self.unlink_on_drop.store(true, Ordering::Release);
+    }
+
+    /// Keep `lease` open until this reader and everything that shares it is dropped.
+    pub(crate) fn hold_lease(&self, lease: Arc<File>) {
+        let _ = self.lease.set(lease);
+    }
+
+    /// [`Self::unlink_on_drop`] for a dropped view, whose directory goes with its last run.
+    pub(crate) fn unlink_with_dir_on_drop(&self) {
+        self.remove_dir_on_drop.store(true, Ordering::Release);
+        self.unlink_on_drop();
     }
 
     #[inline]

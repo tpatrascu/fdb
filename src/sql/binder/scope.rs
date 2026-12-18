@@ -7,7 +7,7 @@ pub(super) struct CteEntry {
 }
 
 pub(super) struct BinderCtx<'db> {
-    db: &'db Database,
+    db: &'db dyn RelationCatalog,
     pub(super) cte_scopes: Vec<HashMap<String, CteEntry>>,
     next_cte_id: u32,
     /// Expression levels open on the current path, see [`MAX_PATH_EXPR_DEPTH`].
@@ -15,7 +15,7 @@ pub(super) struct BinderCtx<'db> {
 }
 
 impl<'db> BinderCtx<'db> {
-    pub(super) fn new(db: &'db Database) -> Self {
+    pub(super) fn new(db: &'db dyn RelationCatalog) -> Self {
         Self {
             db,
             cte_scopes: Vec::new(),
@@ -78,7 +78,7 @@ fn apply_column_aliases(
 }
 
 pub(super) fn bind_relation(
-    db: &Database,
+    db: &dyn RelationCatalog,
     name: &str,
     alias: Option<&ast::Ident>,
     offset: usize,
@@ -87,8 +87,12 @@ pub(super) fn bind_relation(
         .map(normalize_ident)
         .unwrap_or_else(|| name.to_string());
 
-    if let Ok(table_id) = db.table_id(name) {
-        let schema = db.table_schema(table_id)?;
+    if let Some(RelationTable {
+        table_id,
+        schema,
+        indexes,
+    }) = db.relation_table(name)?
+    {
         let user_col_count = schema.columns.len();
         let mut columns = Vec::with_capacity(user_col_count + 1);
         for c in &schema.columns {
@@ -106,7 +110,6 @@ pub(super) fn bind_relation(
             is_system: true,
         });
         let width = columns.len();
-        let indexes = db.list_indexes(table_id)?;
         return Ok(BoundRelation {
             source: BoundSource::Table(table_id),
             name: schema.name,
@@ -120,8 +123,8 @@ pub(super) fn bind_relation(
         });
     }
 
-    if let Some(view) = db.get_view(name) {
-        let cols = view_columns(&view);
+    if let Some(view) = db.relation_view(name) {
+        let cols = view.columns;
         let user_col_count = cols.len();
         let columns: Vec<ScopeColumn> = cols
             .into_iter()
@@ -135,7 +138,7 @@ pub(super) fn bind_relation(
         let width = columns.len();
         return Ok(BoundRelation {
             source: BoundSource::View {
-                registration_id: view.registration_id(),
+                registration_id: view.registration_id,
             },
             name: name.to_string(),
             alias: rel_alias,

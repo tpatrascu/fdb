@@ -34,13 +34,59 @@ use crate::exec::vec_expr::ColumnarValue;
 use crate::exec::{AtomicExecutionStats, ExecutionConfig};
 use crate::index::key::encode_row_key_columns;
 
+/// What one spine of a circuit holds. The tags are persisted in view manifests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
+pub(crate) enum SlotRole {
+    Output = 0,
+    Distinct = 1,
+    JoinLeft = 2,
+    JoinRight = 3,
+    /// Net right-side weight per join key of a left, semi or anti join without a residual.
+    JoinRightCount = 4,
+    GroupState = 5,
+    /// Values under a `MIN` or `MAX`.
+    Extremum = 6,
+    /// Values under a `DISTINCT` aggregate.
+    DistinctArg = 7,
+    Window = 8,
+    TopK = 9,
+}
+
+impl SlotRole {
+    pub(crate) fn from_u8(tag: u8) -> Option<Self> {
+        Some(match tag {
+            0 => Self::Output,
+            1 => Self::Distinct,
+            2 => Self::JoinLeft,
+            3 => Self::JoinRight,
+            4 => Self::JoinRightCount,
+            5 => Self::GroupState,
+            6 => Self::Extremum,
+            7 => Self::DistinctArg,
+            8 => Self::Window,
+            9 => Self::TopK,
+            _ => return None,
+        })
+    }
+}
+
+/// Every spine an operator keeps state in, with the aggregate ordinal where there is one spine
+/// per aggregate. An operator has no other state that outlives a step, so a checkpoint of these
+/// spines is a checkpoint of the operator.
+pub(crate) trait StateSlots {
+    fn slots(&self) -> Vec<(SlotRole, Option<u32>, &ColumnarSpine)>;
+    fn slots_mut(&mut self) -> Vec<(SlotRole, Option<u32>, &mut ColumnarSpine)>;
+}
+
 /// Factory creating [`ColumnarSpine`]s and bounded temporary [`DeltaConsolidator`]s with
 /// shared memory/spill management and global compaction telemetry.
 #[derive(Clone)]
 pub struct SpineFactory {
     pub memory: Arc<MemoryManager>,
     pub spill: Arc<SpillManager>,
-    /// Optional durable checkpoint directory root (Phase 6 hook; `None` in Phase 5).
+    /// Keep live spines in directories below this one instead of the spill namespace. Views do
+    /// not use it: a checkpoint writes its own copy.
     pub dir_root: Option<PathBuf>,
     pub mem_budget_bytes: usize,
     pub target_batch_size: usize,
@@ -296,6 +342,7 @@ impl SpineFactory {
                 .max(crate::exec::MIN_TARGET_BATCH_BYTES),
             cursor_chunk_leaves: 64,
             spine_mem_budget_bytes: self.mem_budget_bytes,
+            view_checkpoint_delta_bytes: 0,
         }
     }
 }

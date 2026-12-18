@@ -22,7 +22,7 @@ use arrow_array::{Array, ArrayRef, BinaryViewArray, Int64Array, RecordBatch};
 use arrow_schema::{DataType as ArrowDataType, Field, Schema, SchemaRef};
 
 use crate::cdc::codec::EncodedKeys;
-use crate::dbsp::ops::{DeltaConsolidator, SpineFactory};
+use crate::dbsp::ops::{DeltaConsolidator, SlotRole, SpineFactory, StateSlots};
 use crate::dbsp::retire::RetireSlots;
 use crate::error::{Error, Result};
 use crate::exec::batch::{ExecBatch, extract_value_at, rows_to_record_batch};
@@ -762,6 +762,38 @@ pub struct SpineGroupByOp {
     state_spine: ColumnarSpine,
     extremum_spines: Vec<Option<ColumnarSpine>>,
     distinct_spines: Vec<Option<ColumnarSpine>>,
+}
+
+impl StateSlots for SpineGroupByOp {
+    fn slots(&self) -> Vec<(SlotRole, Option<u32>, &ColumnarSpine)> {
+        let mut out = vec![(SlotRole::GroupState, None, &self.state_spine)];
+        for (role, spines) in [
+            (SlotRole::Extremum, &self.extremum_spines),
+            (SlotRole::DistinctArg, &self.distinct_spines),
+        ] {
+            out.extend(
+                (0u32..)
+                    .zip(spines)
+                    .filter_map(|(i, s)| Some((role, Some(i), s.as_ref()?))),
+            );
+        }
+        out
+    }
+
+    fn slots_mut(&mut self) -> Vec<(SlotRole, Option<u32>, &mut ColumnarSpine)> {
+        let mut out = vec![(SlotRole::GroupState, None, &mut self.state_spine)];
+        for (role, spines) in [
+            (SlotRole::Extremum, &mut self.extremum_spines),
+            (SlotRole::DistinctArg, &mut self.distinct_spines),
+        ] {
+            out.extend(
+                (0u32..)
+                    .zip(spines)
+                    .filter_map(|(i, s)| Some((role, Some(i), s.as_mut()?))),
+            );
+        }
+        out
+    }
 }
 
 impl SpineGroupByOp {

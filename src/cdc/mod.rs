@@ -53,10 +53,10 @@ pub const DEFAULT_CDC_MAX_TXN_DELTA_BYTES: usize = 1024 * 1024 * 1024;
 pub struct CdcConfig {
     /// Emit logical Z-set deltas into `<db_dir>/cdc/` on every commit (default: `false`).
     ///
-    /// When disabled, a durable slot or subscribed view watermark still enables CDC recording.
-    /// Live materialized views receive deltas directly and do not require the CDC log. When
-    /// recording is enabled, sealed segments are retained only while a durable slot or view
-    /// watermark pins them; otherwise GC reclaims them after flushing. A consumer that needs
+    /// When disabled, a durable slot or materialized view still enables CDC recording. A `Sync`
+    /// view receives deltas directly, but a restart replays the log on top of its checkpoint.
+    /// Sealed segments are retained only while a durable slot or view needs them; otherwise GC
+    /// reclaims them after flushing. A consumer that needs
     /// history must create a durable slot -- an ad-hoc `Database::open_cdc_reader` pins nothing.
     pub enabled: bool,
     /// Target byte size before rotating and sealing a `.clog` segment (default: 64 MiB).

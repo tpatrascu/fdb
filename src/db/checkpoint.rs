@@ -95,7 +95,13 @@ impl Database {
 
     /// Flush dirty pages to `data.pax`, record a durable WAL `Checkpoint`, update `MetaPage`,
     /// and truncate old WAL frames when no active transactions are in-flight.
+    ///
+    /// Checkpoints every materialized view first, while commits continue. If that fails, the
+    /// WAL is left alone and the error is returned.
     pub fn checkpoint(&self) -> Result<Lsn> {
+        // Held to the end, so that view checkpoints and this one take turns at the WAL.
+        let pass = self.view_checkpoints.lock_pass();
+        self.view_checkpoints.checkpoint_all(&pass)?;
         let _checkpoint = self.checkpoint_gate.write().unwrap();
         {
             let catalog = self.catalog.read().unwrap();

@@ -89,14 +89,14 @@ Join keys use the [shared comparison rules](../src/exec/join_core.rs). Ordinary 
 
 ## Check spine and durable run status
 
-Live materialized views are backed by **out-of-core `ColumnarSpine`s** ([`src/exec/spill/spine/mod.rs`](../src/exec/spill/spine/mod.rs)) writing checksummed `"FDBR"` Format v1 `.spine` runs (with mandatory `RUN_FLAG_HAS_DESCRIPTOR_CRC`, `schema_crc32c`, persisted Bloom policies, and bounded FD caching) under `<db_dir>/tmp_spill/`.
+Live materialized views are backed by **out-of-core `ColumnarSpine`s** ([`src/exec/spill/spine/mod.rs`](../src/exec/spill/spine/mod.rs)) writing checksummed `"FDBR"` Format v1 `.spine` runs (with mandatory `RUN_FLAG_HAS_DESCRIPTOR_CRC`, `schema_crc32c`, persisted Bloom policies, and bounded FD caching) under `<db_dir>/tmp_spill/`. Checkpoints copy that state to `<db_dir>/views/`.
 
 | Component | Location | Current status in `fdb` |
 | --- | --- | --- |
 | `ColumnarSpine`, `SpineSnapshot`, `ExecutionConfig::spine_mem_budget_bytes` & `DatabaseStats::spine_compactions` | [`spine.rs`](../src/exec/spill/spine/mod.rs), [`db.rs`](../src/db/mod.rs) | Active for all materialized views: L0–Lk size-tiered compaction, prefix-bounded `MergeMode::SpineConsolidate`, Bloom prefix pruning, and orphan `.spine` sweeping on open. |
 | `ColumnarBlock` (`FLAG_HAS_WEIGHTS`, `FLAG_HAS_KEYS`) & `"FDBR"` Format v1 `RunFileWriter` / `RunFileReader` | [`codec.rs`](../src/cdc/codec.rs), [`run_file.rs`](../src/exec/spill/run_file/mod.rs) | Active for both `.run` spills and `.spine` runs with mandatory `RUN_FLAG_HAS_DESCRIPTOR_CRC` and persisted `BloomKeyExtractor` policies. |
-| `ViewRefreshMode::{Sync, Async}` & `CdcLog::update_view_watermark` | [`view.rs`](../src/dbsp/view.rs), [`log.rs`](../src/cdc/log.rs) | Active: `REFRESH ASYNC` spawns a background worker tailing `CdcReader` and pinning `CdcLog` view watermarks even when `CdcConfig::enabled == false`. |
-| Durable `CatalogData::views` & `views/v_<id>/manifest.current` checkpoints | [`meta.rs`](../src/page/meta.rs), [`spine.rs`](../src/exec/spill/spine/mod.rs) | Phase 6 hooks (`SpineBacking::Directory`, `flush_all_spines_to_disk`, `view_id`, `sql_definition`, `refresh_mode`) are in place; durable persistence & reload across `Database::open` remain Phase 6. |
+| `ViewRefreshMode::{Sync, Async}` & `CdcLog::update_view_watermark` | [`view.rs`](../src/dbsp/view.rs), [`log.rs`](../src/cdc/log.rs) | Active: `REFRESH ASYNC` spawns a background worker tailing `CdcReader` and pinning its position in the `CdcLog` even when `CdcConfig::enabled == false`. |
+| Durable `CatalogData::views` & `views/v_<id>/manifest.current` checkpoints | [`meta.rs`](../src/page/meta.rs), [`checkpoint.rs`](../src/dbsp/checkpoint.rs), [`view_recovery.rs`](../src/db/view_recovery.rs) | Active: see [Keep views across restarts](#keep-views-across-restarts). |
 
 ---
 
@@ -106,19 +106,19 @@ The diagram below traces a view from registration through commit-time maintenanc
 
 ```mermaid
 flowchart TB
-    CREATE["Create and populate a materialized view\nPhase A under the write gate validates stamps, pins a snapshot and CDC watermark,\nand enrolls Sync upstream subscriptions at that cut.\nPhase B scans and replays bounded CDC bursts outside the gate.\nPhase C rechecks continuity and stamps, starts any Async worker and registers."]
+    CREATE["Create and populate a materialized view\nPhase A under the write gate validates stamps, pins a snapshot and CDC watermark,\nand enrolls Sync upstream subscriptions at that cut.\nPhase B scans and replays bounded CDC bursts outside the gate.\nPhase B also writes the first checkpoint.\nPhase C rechecks continuity and stamps, logs the catalog, starts any Async worker and registers."]
 
     LIVE["Live Spine-Backed State in ViewRegistry\nQueryable lock-free via SELECT ... FROM view_name (SpineScanSource)\nStreamable via open_view_cdc_reader[_with_snapshot]\nProtected from DROP TABLE and dependent DROP VIEW (Error::SqlExec);\nALTER TABLE ADD COLUMN allowed"]
 
     COMMIT["Maintain on Commit (TxnState::commit)\n1. Consolidate pending_deltas -> ExecBatch per TableId\n2. Tier-1 fast path (group commit + non-cascading OptimisticLinear):\n   ViewRegistry::prepare_for_group_commit reserves L0/weight headroom lock-free\n   Tier-2 exact path (stateful/cascading/tight headroom): per-view fallback_locks +\n   ViewRegistry::commit_deltas_with_publish prepares & spills pre-WAL\n3. Stage 3 (commit_publish_state, strict commit_ts order):\n   publish_commit -> cdc.append_committed -> infallible swap (apply_views)\n   Drop commit_publish_state BEFORE dropping retired spine runs/files"]
 
-    ASYNC["Async Refresh Worker (ViewRefreshMode::Async)\nTails CdcReader (coalescing bursts when no view CDC subscriber),\nprepares & swaps circuit off the OLTP commit path, advances view_watermarks"]
+    ASYNC["Async Refresh Worker (ViewRefreshMode::Async)\nTails CdcReader (coalescing bursts when no view CDC subscriber),\nprepares & swaps circuit off the OLTP commit path, advances its CDC position"]
 
     ABORT["Transaction Abort / Rollback\nDrops prepared/reserved view steps; view state is never mutated"]
 
-    DROP["Drop\nDROP MATERIALIZED VIEW [IF EXISTS] / Database::drop_view\nChecks dependent views, removes from ViewRegistry under commit_ddl_gate.write(),\nstops & joins async worker outside locks, unlinks ephemeral .spine files on drop"]
+    DROP["Drop\nDROP MATERIALIZED VIEW [IF EXISTS] / Database::drop_view\nChecks dependent views, logs the new catalog, removes from ViewRegistry under commit_ddl_gate.write(),\nstops & joins async worker outside locks, deletes spilled runs and the checkpoint"]
 
-    REOPEN["Close & Reopen Database\nPhase 5: ViewRegistry starts empty & sweeps orphan .spine files;\ndurable view reload arrives in Phase 6"]
+    REOPEN["Close & Reopen Database\nReplan each view in the catalog, open its checkpoint runs,\nreplay the CDC frames after the checkpoint"]
 
     CREATE --> LIVE
     LIVE -- "committed write (Sync)" --> COMMIT
@@ -129,6 +129,7 @@ flowchart TB
     ABORT --> LIVE
     LIVE --> DROP
     LIVE --> REOPEN
+    REOPEN --> LIVE
 ```
 
 Key behavioral details verified in [`db.rs`](../src/db/mod.rs) and [`view.rs`](../src/dbsp/view.rs):
@@ -146,6 +147,38 @@ A synchronous seed samples the publication frontier after all synchronous swaps,
 If an upstream queue expires, history is lost or the gated replay is refused memory, a healthy log allows one fresh off-gate snapshot. Persistent discontinuity, repeated refusal, degraded recording or insufficient space for upstream enrollment can still force a **full scan under the write gate**. Writers can stall for that scan. The seed retains direct dependencies and rechecks registration identities before publication.
 
 A flush queues with exact writers before waiting for existing reservations. New optimistic writers cannot overtake the queue. DROP binds removal intent to a single registration after checking dependents. Commit preparation may skip that registration. Other cancellation errors propagate before WAL.
+
+## Keep views across restarts
+
+`CREATE MATERIALIZED VIEW` and `DROP MATERIALIZED VIEW` are durable when they return, without a database checkpoint. The catalog stores the text, the output names, and the schema version and column count of every table it reads.
+
+A **checkpoint** holds the contents of every spine in the view's circuit at one commit: the output and all operator state. The first one is written while the view is created. Later ones come from:
+
+- `Database::checkpoint_view(name)`, for one view. It returns the commit the checkpoint covers. An async view is saved at what its worker has applied, without waiting for the latest commit.
+- `Database::checkpoint()` and SQL `CHECKPOINT`, for all views, before the WAL is reset. If a view cannot be saved, the call fails and the WAL stays as it was.
+- A background thread, once the CDC log has grown by `ExecutionConfig::view_checkpoint_delta_bytes` (64 MiB by default, `0` disables it).
+
+Commits stop only while the immutable run lists are copied. Writing the files happens outside all commit locks. A checkpoint writes the full contents of every spine that changed since the last one and reuses the files of the others. For a large view with constant small changes the threshold therefore sets the write amplification. Closing the database does not checkpoint.
+
+**Dependent views.** Checkpointing a sync view includes all sync views that read from it, at the same commit. They are published children first, so a parent's checkpoint is never newer than a child's. Async views read only base tables and are saved on their own.
+
+**Opening.** `Database::open` plans each view again from its saved text and columns. Statistics, indexes and columns added since do not affect the plan. It opens the checkpoint's runs, which reads only their metadata, and applies the CDC frames after the checkpoint:
+
+- Sync views are up to date when `open` returns. The replay happens inside `open`, one commit at a time. In a local sample with two views it took about 1 ms per commit of 10 rows, so a long tail of small commits can take longer than computing the views again. Checkpoint more often if that matters.
+- Async workers read their frames in the background. Use `wait_for_view_commit_ts` as usual.
+
+The base tables are not read, so vacuuming them does not matter. The CDC log keeps what each checkpoint needs, also with `CdcConfig::enabled = false`. This is the cost of an old checkpoint: the log cannot release the history after it. Subscriptions opened with `open_view_cdc_reader` after a restart start there and never report replayed changes.
+
+A view is computed from its tables again, at the latest commit, when
+
+- it has no checkpoint yet, because the process ended before the first one was written
+- the history after the checkpoint was evicted by `CdcConfig::max_retention_bytes` or lost
+- committed changes in the WAL could not be moved to the CDC log during this open
+- a sync view it reads from was computed again at a later commit than its own checkpoint
+
+`DatabaseStats::view_recovery` counts restored views, replayed frames, these four reasons and the rows scanned for them. A damaged checkpoint is not one of the reasons: `open` fails with `Error::ViewCheckpointCorrupt` and changes nothing. See [Operations](OPERATIONS.md#restore-or-rebuild-a-materialized-view).
+
+An async view whose worker failed, for example on integer overflow, keeps its last checkpoint and fails again at the same commit after a reopen. Until it is dropped, it holds back CDC retention.
 
 ## Use materialized views from Rust and SQL
 

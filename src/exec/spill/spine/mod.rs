@@ -399,6 +399,8 @@ pub struct ColumnarSpine {
     /// Cancellation token of the owning operation (a materialized view's circuit), polled by
     /// staging, validation, compaction and flush scans. Never set for a standalone spine.
     cancel: Arc<AtomicBool>,
+    /// See [`Self::content_version`].
+    content_version: u64,
 }
 
 impl ColumnarSpine {
@@ -431,6 +433,7 @@ impl ColumnarSpine {
             global_compactions,
             exec_stats: None,
             cancel: Arc::new(AtomicBool::new(false)),
+            content_version: 0,
         })
     }
 
@@ -632,6 +635,7 @@ impl ColumnarSpine {
         next_runs_res: MemoryReservation,
     ) -> RetiredSpineResources {
         debug_assert!(self.levels[0].len() < self.levels[0].capacity());
+        self.content_version += 1;
         self.total_mem_bytes = self.total_mem_bytes.saturating_add(run.mem_bytes);
         self.levels[0].push(SpineRun::InMemory(run));
         let total: usize = self.levels.iter().map(Vec::len).sum();
@@ -965,6 +969,7 @@ impl ColumnarSpine {
         if update.is_noop {
             return RetiredSpineResources::default();
         }
+        self.content_version += 1;
         let old_levels = std::mem::replace(&mut self.levels, update.next_levels);
         let old_runs = std::mem::replace(&mut self.published_runs, update.next_runs);
         self.total_mem_bytes = update.next_mem_bytes;
@@ -997,8 +1002,9 @@ impl ColumnarSpine {
         Ok(())
     }
 
-    /// Phase 6 checkpoint hook: flush all in-memory and on-disk runs into durable `.spine`
-    /// files, optionally calling `fdatasync`.
+    /// Move all runs into one on-disk run of this spine's own backing, optionally calling
+    /// `fdatasync`. The contents do not change. This frees memory; a view checkpoint copies
+    /// the state instead and leaves the live spine alone (see [`SpineCapture::export`]).
     pub fn flush_all_to_disk(&mut self, sync_data: bool) -> Result<Vec<Arc<RunFileReader>>> {
         let mut all_runs: Vec<SpineRun> = Vec::new();
         for level in &self.levels {
@@ -1025,6 +1031,7 @@ impl ColumnarSpine {
             next_levels[2].clone(),
             next_runs_reservation,
         ));
+        let version = self.content_version;
         let _retired = self.apply_prepared(PreparedSpineUpdate {
             is_noop: false,
             next_levels,
@@ -1035,6 +1042,7 @@ impl ColumnarSpine {
             memory: Arc::clone(&self.memory),
             target_batch_size: self.target_batch_size,
         });
+        self.content_version = version;
         Ok(out)
     }
 
@@ -1326,6 +1334,8 @@ mod probe;
 pub(crate) use probe::*;
 mod stager;
 pub(crate) use stager::*;
+mod checkpoint;
+pub(crate) use checkpoint::*;
 mod compact;
 use compact::*;
 #[cfg(test)]

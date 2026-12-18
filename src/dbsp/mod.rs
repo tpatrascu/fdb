@@ -1,6 +1,7 @@
 //! DBSP (Database Stream Processor) Z-sets, Arrow columnar Z-set batches,
 //! incremental algebraic operators, and live materialized views.
 
+pub(crate) mod checkpoint;
 pub mod circuit;
 pub mod operator;
 pub mod ops;

@@ -1,4 +1,39 @@
 use super::*;
+use crate::dbsp::checkpoint::{ViewCapture, ViewStore};
+use crate::dbsp::view::ParkedAsyncWorker;
+
+/// The store of a view that is not registered yet. Its files go with it unless it is kept.
+struct DraftStore {
+    store: Arc<ViewStore>,
+    kept: bool,
+}
+
+/// A view that is cancelled and out of the durable catalog, but still registered.
+pub(super) struct PendingViewDrop {
+    pub(super) view: Arc<MaterializedView>,
+    lsn: Lsn,
+    /// Whether the catalog image reached the page and the log. The drop happens either way.
+    installed: Result<()>,
+}
+
+impl DraftStore {
+    fn new(store: Arc<ViewStore>) -> Self {
+        Self { store, kept: false }
+    }
+
+    fn keep(mut self) -> Arc<ViewStore> {
+        self.kept = true;
+        Arc::clone(&self.store)
+    }
+}
+
+impl Drop for DraftStore {
+    fn drop(&mut self) {
+        if !self.kept {
+            self.store.destroy();
+        }
+    }
+}
 
 impl Database {
     pub fn get_view(&self, name: &str) -> Option<Arc<MaterializedView>> {
@@ -15,28 +50,69 @@ impl Database {
     /// another materialized view depends on it. Stops and joins any background `Async` worker
     /// outside DDL and registry locks.
     pub fn drop_view(&self, name: &str) -> Result<bool> {
+        match self.begin_view_drop(name)? {
+            Some(pending) => self.finish_view_drop(pending),
+            None => Ok(false),
+        }
+    }
+
+    /// Commit to dropping `name`. `None` if there is no such view or it is being dropped.
+    ///
+    /// The catalog without the view is queued in the WAL before anything else changes, under
+    /// the same registry lock. If that fails, nothing has happened. Once it is queued, recovery
+    /// may apply it, so the drop goes through whatever happens next.
+    pub(super) fn begin_view_drop(&self, name: &str) -> Result<Option<PendingViewDrop>> {
+        let _checkpoint = self.checkpoint_gate.read().unwrap();
+        let _persist = self.catalog_persist_lock.lock().unwrap();
+        let logged = self.views.begin_drop(name, |view| {
+            let id = view.view_id();
+            let image = self.catalog_page_with_views(None, Some(id))?;
+            let lsn = self.log_catalog_image(&image)?;
+            let mut cat = self.catalog.write().unwrap();
+            cat.views_catalog.retain(|e| e.view_id != id);
+            Ok((image, lsn))
+        })?;
+        Ok(logged.map(|(view, (image, lsn))| PendingViewDrop {
+            view,
+            lsn,
+            installed: self.install_logged_catalog_image(image, lsn),
+        }))
+    }
+
+    pub(super) fn finish_view_drop(&self, pending: PendingViewDrop) -> Result<bool> {
+        let PendingViewDrop {
+            view: target,
+            lsn,
+            installed,
+        } = pending;
         // A `Sync` view steps inside commits that hold `commit_ddl_gate.read()`, and an `Async`
-        // worker may be deep in a step. Commit to the drop and cancel the view first, so the
-        // exclusive gate below does not wait for a long step: in-flight commits skip the view
-        // and the worker abandons its step unpublished.
-        let Some(target) = self.views.begin_drop(name)? else {
-            return Ok(false);
-        };
+        // worker may be deep in a step. The view is cancelled by now, so the exclusive gate
+        // does not wait for a long step: in-flight commits skip the view and the worker
+        // abandons its step unpublished.
         let removed = {
             let _commit_order = self.commit_ddl_gate.write().unwrap();
             self.views.finish_drop(&target)?
         };
-        if let Some(view) = removed {
-            view.mark_dropped_and_close_cdc();
-            self.wake_view_barriers();
-            view.stop_and_join_async_worker(&self.cdc);
-            if view.refresh_mode() == ViewRefreshMode::Async {
-                self.cdc.remove_view_watermark(view.view_id());
-            }
-            Ok(true)
-        } else {
-            Ok(false)
+        let Some(view) = removed else {
+            return Ok(false);
+        };
+        view.mark_dropped_and_close_cdc();
+        self.wake_view_barriers();
+        view.stop_and_join_async_worker(&self.cdc);
+        // Until the drop is certain to survive a crash, a reopen may bring the view back and
+        // need its files and history. An error here leaves both in place.
+        installed.and_then(|()| self.wal.sync_up_to(lsn))?;
+        {
+            // A checkpoint of this view either pinned its history before this, or sees that the
+            // view is gone.
+            let _publish = self.view_checkpoints.lock_publish();
+            self.cdc.release_view(view.view_id());
         }
+        let _ = self.cdc.collect_garbage();
+        if let Some(store) = view.store() {
+            store.destroy();
+        }
+        Ok(true)
     }
 
     /// Create, seed, and register a live spine-backed DBSP materialized view from a SQL query.
@@ -240,14 +316,15 @@ impl Database {
     ///
     /// * **Phase A** (`commit_ddl_gate.write()`, brief): validate the name and plan stamps, lower
     ///   the circuit, arm delta recording, open a read-only MVCC transaction at the latest
-    ///   published commit `seed_ts` (it pins MVCC history until the scan ends), and pin the CDC log at `seed_ts` with a view watermark, so
+    ///   published commit `seed_ts` (it pins MVCC history until the scan ends), and pin the CDC log at `seed_ts`, so
     ///   every later commit over a source table records a frame that GC cannot reclaim.
-    /// * **Phase B** (no gate): bootstrap once per snapshot, replaying complete
-    ///   commits through a sampled publication frontier for Sync views.
+    /// * **Phase B** (no gate): bootstrap once per snapshot and checkpoint the result, then
+    ///   replay complete commits through a sampled publication frontier for Sync views.
     /// * **Phase C** (`commit_ddl_gate.write()`): recheck the name, stamps and
     ///   continuity. A new tail sends us back to B. On lost history, retry
     ///   one fresh snapshot if healthy, then reseed under the gate. Async
-    ///   views start their worker from `seed_ts + 1` before registration.
+    ///   views start their worker from `seed_ts + 1`. [`Self::publish_view`] makes the view
+    ///   durable and visible on every path.
     ///
     /// Chained Sync inputs enroll snapshot-plus-delta readers at the same cut.
     pub(crate) fn create_materialized_view_from_graph(
@@ -283,11 +360,32 @@ impl Database {
         } else {
             graph
         };
-        let meta = crate::sql::opt::stats::compute_meta(&effective_graph, self)?;
+        let meta = compute_meta(&effective_graph, &CatalogStats(self))?;
         validate_dbsp_plan(&effective_graph, &meta, self, refresh_mode)?;
+        let view_id = self.allocate_view_id()?;
+        let mut entry = self.draft_view_entry(
+            view_id,
+            name,
+            &sql_definition,
+            refresh_mode,
+            &effective_graph,
+            &table_stamps,
+            &view_stamps,
+        )?;
+        // Plan the stored form as a reopen would, and refuse a view it could not bring back.
+        let reloaded = self.plan_saved_view(&entry)?;
         let mut circuit =
             self.lower_view_circuit(&effective_graph, &meta, refresh_mode, &table_stamps)?;
-        let view_id = self.allocate_view_id()?;
+        let layout = circuit.describe_layout(&effective_graph)?;
+        if reloaded.layout != layout {
+            return Err(Error::SqlPlan(format!(
+                "materialized view '{name}' cannot be reloaded from its definition"
+            )));
+        }
+        drop(reloaded);
+        entry.source_table_ids = circuit.source_table_ids().to_vec();
+        // Find out that the catalog page is full before the scan rather than after it.
+        self.catalog_page_with_views(Some(&entry), None)?;
 
         let mut retries = 0;
         let mut gates = (checkpoint, commit_lock);
@@ -305,7 +403,9 @@ impl Database {
                     Err(Error::MemoryLimitExceeded { .. }) => {
                         drop((upstream, subscriptions));
                         self.view_seeds.lock().unwrap().gated_enrollment_failures += 1;
-                        let seed_ts = self.seed_view_circuit_locked(&mut circuit)?;
+                        let seed_ts = self.seed_view_circuit_locked(&mut circuit, false)?;
+                        entry.created_at_commit_ts = seed_ts;
+                        let store = DraftStore::new(self.view_store(&entry, layout));
                         let view = self.new_materialized_view(
                             view_id,
                             name,
@@ -318,7 +418,7 @@ impl Database {
                             stats,
                         );
                         self.arm_delta_recording();
-                        self.views.register(Arc::clone(&view))?;
+                        self.publish_view(&view, entry, store, None)?;
                         return Ok(view);
                     }
                     Err(err) => return Err(err),
@@ -340,9 +440,9 @@ impl Database {
             let mut pin = ViewSeedPin {
                 db: self,
                 txn: Some(snapshot.own_txn_id),
-                watermark: Some(view_id),
+                view_id,
             };
-            self.cdc.update_view_watermark(view_id, seed_ts);
+            self.cdc.pin_view_seed(view_id, seed_ts);
             let mut applied_bytes = self.cdc.bytes_appended();
             // `commit_ddl_gate.write()` is held and `seed_ts` is the latest published commit, so a
             // frameless commit right after the seed is not lost history (F-003).
@@ -368,9 +468,20 @@ impl Database {
                     hook();
                 }
             }
-            self.bootstrap_view_circuit(&mut circuit, &snapshot, &upstream)?;
+            self.bootstrap_view_circuit(&mut circuit, &snapshot, &upstream, false)?;
             drop(upstream);
             pin.finish_txn();
+            entry.created_at_commit_ts = seed_ts;
+            let store = DraftStore::new(self.view_store(&entry, layout.clone()));
+            let capture = ViewCapture {
+                checkpoint_ts: seed_ts,
+                slots: circuit.capture_slots()?,
+            };
+            match self.view_checkpoints.write_initial(&store.store, capture) {
+                // Registration asks the maintenance thread for a first checkpoint instead.
+                Ok(()) | Err(Error::MemoryLimitExceeded { .. }) => {}
+                Err(err) => return Err(err),
+            }
             let mut complete = true;
             let (mut rounds, mut stalled, mut pressure_rounds) = (0, 0, 0);
             let mut last_lag = u64::MAX;
@@ -468,27 +579,17 @@ impl Database {
                         seed_ts,
                         stats,
                     );
-                    // The watermark pinned at `seed_ts` now belongs to the worker.
-                    pin.watermark = None;
                     #[cfg(test)]
                     if let Some(hook) = self.test_async_worker_start_hook.lock().unwrap().take() {
                         view.set_test_async_start_hook(hook);
                     }
-                    if let Err(e) = spawn_async_view_worker(
+                    let worker = park_async_view_worker(
                         Arc::clone(&view),
                         Arc::clone(&self.cdc),
                         reader,
                         Arc::clone(self.views.async_gate()),
-                    ) {
-                        self.cdc.remove_view_watermark(view_id);
-                        return Err(e);
-                    }
-                    if let Err(e) = self.views.register(Arc::clone(&view)) {
-                        view.mark_dropped_and_close_cdc();
-                        view.stop_and_join_async_worker(&self.cdc);
-                        self.cdc.remove_view_watermark(view_id);
-                        return Err(e);
-                    }
+                    )?;
+                    self.publish_view(&view, entry, store, Some(worker))?;
                     return Ok(view);
                 }
 
@@ -545,11 +646,12 @@ impl Database {
                     && caught_up >= latest
                     && !self.cdc.is_degraded();
                 drop((reader, subscriptions));
-                let seeded_at = if complete {
-                    latest
+                let (seeded_at, store) = if complete {
+                    (latest, store)
                 } else {
                     drop(circuit);
                     drop(pin);
+                    drop(store);
                     if retries == 0 && !self.cdc.is_degraded() {
                         retries += 1;
                         drop(_commit_lock);
@@ -581,7 +683,9 @@ impl Database {
                         refresh_mode,
                         &table_stamps,
                     )?;
-                    self.seed_view_circuit_locked(&mut circuit)?
+                    let seed_ts = self.seed_view_circuit_locked(&mut circuit, false)?;
+                    entry.created_at_commit_ts = seed_ts;
+                    (seed_ts, DraftStore::new(self.view_store(&entry, layout)))
                 };
                 let view = self.new_materialized_view(
                     view_id,
@@ -594,10 +698,72 @@ impl Database {
                     seeded_at,
                     stats,
                 );
-                self.views.register(Arc::clone(&view))?;
+                self.publish_view(&view, entry, store, None)?;
                 return Ok(view);
             }
         }
+    }
+
+    /// Make a seeded view durable and visible. Every path of CREATE ends here, with
+    /// `checkpoint_gate.read()` and `commit_ddl_gate.write()` held.
+    ///
+    /// Everything that can fail cleanly comes before the catalog image is queued. An error after
+    /// that leaves the outcome to recovery: the image may or may not survive a crash, so the
+    /// view stays registered with its files and history, and the error is reported.
+    fn publish_view(
+        &self,
+        view: &Arc<MaterializedView>,
+        entry: ViewCatalogEntry,
+        store: DraftStore,
+        worker: Option<ParkedAsyncWorker>,
+    ) -> Result<()> {
+        let id = view.view_id();
+        let seeded_at = view.applied_commit_ts();
+        self.view_checkpoints.ensure_running()?;
+        view.attach_store(Arc::clone(&store.store));
+        let publish = self.view_checkpoints.lock_publish();
+        // An upstream view may have been checkpointed past this view's seed meanwhile. Replay
+        // from there could not produce the changes in between, so start over with a checkpoint
+        // of the state now.
+        let overtaken = view.refresh_mode() == ViewRefreshMode::Sync
+            && view.source_view_ids().iter().any(|id| {
+                self.views
+                    .get_view_by_id(*id)
+                    .and_then(|upstream| upstream.store()?.durable_ts())
+                    > store.store.durable_ts()
+            });
+        if overtaken {
+            store.store.discard();
+        }
+        self.cdc
+            .pin_view_checkpoint(id, store.store.durable_ts().unwrap_or(seeded_at));
+        if view.refresh_mode() == ViewRefreshMode::Async {
+            self.cdc.update_view_watermark(id, seeded_at);
+        }
+        let _persist = self.catalog_persist_lock.lock().unwrap();
+        let logged = self.views.register_with(Arc::clone(view), || {
+            let image = self.catalog_page_with_views(Some(&entry), None)?;
+            let lsn = self.log_catalog_image(&image)?;
+            self.catalog.write().unwrap().views_catalog.push(entry);
+            Ok((image, lsn))
+        });
+        drop(publish);
+        let (image, lsn) = match logged {
+            Ok(logged) => logged,
+            Err(err) => {
+                self.cdc.release_view(id);
+                return Err(err);
+            }
+        };
+        let store = store.keep();
+        if let Some(worker) = worker {
+            worker.start();
+        }
+        if store.durable_ts().is_none() {
+            self.view_checkpoints.poke();
+        }
+        self.install_logged_catalog_image(image, lsn)?;
+        self.wal.sync_up_to(lsn)
     }
 
     /// `Some(existing)` when `if_not_exists` and a view named `name` already exists; an error
@@ -647,7 +813,7 @@ impl Database {
         Ok(())
     }
 
-    fn lower_view_circuit(
+    pub(super) fn lower_view_circuit(
         &self,
         graph: &PlanGraph,
         meta: &crate::sql::ir::PlanMeta,
@@ -689,7 +855,11 @@ impl Database {
 
     /// Seed `circuit` at the latest commit with `commit_ddl_gate.write()` held by the caller,
     /// reading upstream `Sync` views' published outputs. Returns the seed `commit_ts`.
-    fn seed_view_circuit_locked(&self, circuit: &mut DbspCircuit) -> Result<u64> {
+    pub(super) fn seed_view_circuit_locked(
+        &self,
+        circuit: &mut DbspCircuit,
+        recovering: bool,
+    ) -> Result<u64> {
         let seed_ts = self.latest_commit_ts();
         let mut upstream = HashMap::new();
         for id in circuit.source_view_ids() {
@@ -700,19 +870,24 @@ impl Database {
             upstream.insert(*id, v.snapshot_output());
         }
         let snap = self.txn_mgr.snapshot_at(seed_ts);
-        self.bootstrap_view_circuit(circuit, &snap, &upstream)?;
+        self.bootstrap_view_circuit(circuit, &snap, &upstream, recovering)?;
         Ok(seed_ts)
     }
 
+    /// The only place that reads base tables for a view.
     fn bootstrap_view_circuit(
         &self,
         circuit: &mut DbspCircuit,
         snap: &Snapshot,
         upstream: &HashMap<ViewId, SpineSnapshot>,
+        recovering: bool,
     ) -> Result<()> {
         circuit.bootstrap_from_snapshot(
             |id, projection, emit| {
                 let handle = self.get_table_handle(id)?;
+                if recovering {
+                    self.view_recovery.lock().unwrap().base_scans += 1;
+                }
                 scan_arrow_batches_streaming_with_sweeper(
                     &self.bp,
                     &self.txn_mgr,
@@ -725,7 +900,11 @@ impl Database {
                     self.config.exec.pax_scan_config(),
                     None,
                     |pax| {
-                        emit(pax.filter_visible()?)?;
+                        let batch = pax.filter_visible()?;
+                        if recovering {
+                            self.view_recovery.lock().unwrap().base_rows += batch.num_rows() as u64;
+                        }
+                        emit(batch)?;
                         Ok(true)
                     },
                 )

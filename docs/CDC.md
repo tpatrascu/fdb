@@ -13,7 +13,7 @@ flowchart LR
     L2 --> L3B
 ```
 
-**Why weights do not live in base-table storage.** Layer 1 PAX leaf pages store purely relational row versions (`row_ids`, `xmin`, `xmax`, user columns) with zero per-slot multiplicity overhead. `VACUUM` reclaims dead MVCC row versions whenever the active snapshot horizon allows, independent of CDC consumer lag. Z-set multiplicities exist only in the CDC stream (where retention is pinned explicitly by durable slots or view watermarks) and in snapshot readers that wrap relational `RecordBatch`es with unit `+1` weights via `ArrowZSetBatch::from_unweighted` ([`zset.rs`](../src/dbsp/zset.rs)).
+**Why weights do not live in base-table storage.** Layer 1 PAX leaf pages store purely relational row versions (`row_ids`, `xmin`, `xmax`, user columns) with zero per-slot multiplicity overhead. `VACUUM` reclaims dead MVCC row versions whenever the active snapshot horizon allows, independent of CDC consumer lag. Z-set multiplicities exist only in the CDC stream (where retention is pinned explicitly by durable slots or materialized views) and in snapshot readers that wrap relational `RecordBatch`es with unit `+1` weights via `ArrowZSetBatch::from_unweighted` ([`zset.rs`](../src/dbsp/zset.rs)).
 
 - Algebraic Z-sets, operators, and materialized views: [DBSP_ZSETS.md](DBSP_ZSETS.md).
 - Exact `.clog` segment, frame, trailer, `manifest.current`, and WAL byte layouts: [STORAGE_FORMAT.md](STORAGE_FORMAT.md).
@@ -24,7 +24,7 @@ flowchart LR
 
 ## Follow a write through the commit and CDC pipeline
 
-Every read/write transaction latches `record_deltas` once when it begins (`TxnState::new` in [`db.rs`](../src/db/mod.rs)) from the database-wide monotonic atomic latch `Database::delta_recording_armed`. With the default `CdcConfig::enabled = false`, that latch starts `false` unless a durable slot exists in `cdc/manifest.current`, a view watermark is registered, or a live materialized view is registered; creating a slot or view arms the latch permanently for the lifetime of the `Database` handle.
+Every read/write transaction latches `record_deltas` once when it begins (`TxnState::new` in [`db.rs`](../src/db/mod.rs)) from the database-wide monotonic atomic latch `Database::delta_recording_armed`. With the default `CdcConfig::enabled = false`, that latch starts `false` unless a durable slot exists in `cdc/manifest.current` or the catalog has a materialized view; creating a slot or view arms the latch permanently for the lifetime of the `Database` handle.
 
 While a transaction runs:
 
@@ -461,11 +461,11 @@ stateDiagram-v2
 
 ### How two-phase GC and retention work ([`log.rs`](../src/cdc/log.rs))
 
-`CdcLog::plan_gc` runs on segment rotation (`rotate_active_segment_locked`), `flush_and_sync` (during `checkpoint()` and post-recovery projection), `reader.ack`, and `drop_cdc_slot`:
+`CdcLog::plan_gc` runs on segment rotation (`rotate_active_segment_locked`), `flush_and_sync` (during `checkpoint()` and post-recovery projection), `reader.ack`, `drop_cdc_slot`, and after a view checkpoint or `DROP MATERIALIZED VIEW`:
 
-1. **Phase 1 — Consumer-acked reclamation:** Computes `min_pinned = CdcLog::pinned_commit_ts()` across all durable `CdcSlot::acked_commit_ts` values and any in-memory `view_watermarks`.
+1. **Phase 1 — Consumer-acked reclamation:** Computes `min_pinned = CdcLog::pinned_commit_ts()` across all durable `CdcSlot::acked_commit_ts` values and the materialized views. A view pins the commit of its last durable checkpoint, which a restart replays from. An async view also pins its worker's position, and a view being created pins its snapshot. The oldest of these counts. Open installs the pins before anything can be reclaimed.
    - **When nothing pins the log (`min_pinned_commit_ts == None`)**, Phase 1 falls back to `manifest.flushed_commit_ts`. Every sealed segment whose `max_commit_ts <= flushed_commit_ts` is immediately eligible for reclamation. When recording is explicitly enabled without slots, the steady-state disk footprint is roughly **one active segment** (`segment_size_bytes`, 64 MiB), not `max_retention_bytes` (4 GiB).
-   - **When one or more slots pin the log**, sealed segments from the front of `manifest.segments` are removed while `first.sealed && first.max_commit_ts <= min_pinned`.
+   - **When one or more slots or views pin the log**, sealed segments from the front of `manifest.segments` are removed while `first.sealed && first.max_commit_ts <= min_pinned`.
 2. **Phase 2 — Hard retention cap (`max_retention_bytes`):** While total `byte_len` across all manifest segments exceeds `max_retention_bytes`, evicts oldest **sealed** segments from the front. Phase 2 never evicts an unsealed segment (and `CdcLog::open` proactively seals any non-final unsealed segment left by an earlier failed rotation so Phase 2 can never stall permanently).
 3. **Monotonic availability floor:** Whenever either phase drops a segment with `max_commit_ts > 0`, `manifest.min_available_commit_ts` advances to `max(min_available_commit_ts, removed.max_commit_ts + 1)`. On first append (or open of an existing log), `min_available_commit_ts` is initialized from the oldest present frame so consumers requesting history from before `cdc.enabled` was turned on receive `CdcSlotExpired` instead of silently starting late.
 4. **Transactional manifest-before-unlink (`commit_gc_plan_locked`):** GC computes a candidate `GcPlan` without mutating live memory, persists the new `manifest.current` atomically (`manifest.<seq>.tmp` → `sync_all` → `rename` → `sync_dir`), and **only then** swaps the in-memory manifest and calls `remove_file`. If `write_manifest_atomic` fails, live state is untouched and nothing is unlinked. If `remove_file` fails after the manifest succeeds, the log stays consistent, `segments_gc_unlink_failures` increments, and the unreferenced bytes remain on disk until cleaned up.
@@ -481,7 +481,7 @@ stateDiagram-v2
 
 | Field | Default | Validation constraint | Purpose |
 | --- | --- | --- | --- |
-| `enabled` | `false` | — | When `true`, emit logical Z-set deltas and DDL events on commits. With the default `false`, a durable slot still enables CDC logging, while registering a materialized view arms delta buffering for direct view updates. |
+| `enabled` | `false` | — | When `true`, emit logical Z-set deltas and DDL events on commits. With the default `false`, a durable slot or a materialized view still enables CDC logging. |
 | `segment_size_bytes` | `64 MiB` (`DEFAULT_CDC_SEGMENT_SIZE_BYTES`) | `>= 512` | Target size before rotating and sealing the active `.clog` segment (with a sparse timestamp index sampled every `64 KiB`, `SPARSE_INDEX_STRIDE_BYTES`). |
 | `max_retention_bytes` | `4 GiB` (`DEFAULT_CDC_MAX_RETENTION_BYTES`) | `>= segment_size_bytes` | Hard ceiling across all retained `.clog` segments before Phase 2 evicts oldest sealed segments. Backstop for lagging or abandoned slots. |
 | `wal_chunk_rows` | `4096` (`DEFAULT_CDC_WAL_CHUNK_ROWS`) | `> 0` | Maximum consolidated rows per `WalRecord::LogicalDeltaChunk`. Enforced alongside `wal_chunk_bytes`; whichever binds first wins. |
@@ -499,7 +499,7 @@ stateDiagram-v2
 | `bytes_retained` | `u64` | Sum of `byte_len` across all manifest-referenced segments. |
 | `last_commit_ts` | `u64` | Highest `commit_ts` appended to `CdcLog`. |
 | `min_available_commit_ts` | `u64` | Inclusive lower bound of history the log can serve (`0` if no frames have ever been appended). Reads below this return `Error::CdcSlotExpired`. |
-| `min_pinned_commit_ts` | `Option<u64>` | Lowest `acked_commit_ts` across all durable slots and view watermarks, or `None` when nothing pins the log. |
+| `min_pinned_commit_ts` | `Option<u64>` | Lowest `acked_commit_ts` across all durable slots, and the commits that materialized views still need history after, or `None` when nothing pins the log. |
 | `total_batches_appended` | `u64` | Batches appended during this `Database` session (resets to `0` on reopen). |
 | `total_bytes_appended` | `u64` | Frame bytes, headers included, appended during this session. Retention does not reduce it. |
 | `segments_gc_deleted` | `u64` | Segments dropped from the manifest whose files were unlinked (or already absent) during this session. |
@@ -520,6 +520,7 @@ stateDiagram-v2
    - Cuts `cdc/` back to the recovered committed head (`CdcLog::discard_after`). With `sync_on_commit = false`, a rotation or checkpoint can sync `.clog` frames before the WAL records of the same commits, so a power loss can leave frames for commits the database no longer has. Their timestamps are handed out again. A slot acknowledged past the recovered head is removed and named in `cdc_degradation()`, because its destination holds commits that no longer exist. Readers sync the WAL before delivery, so this requires losing WAL bytes that were already synced.
    - Projects every `RecoveredCdcFrame` with `commit_ts > cdc_last_ts` into `CdcLog` via `append_recovered`, then calls `cdc.flush_and_sync()` if at least one frame was projected.
 3. **Checkpoint interlock (`Database::checkpoint` in [`db.rs`](../src/db/mod.rs)):**
+   - Saves all materialized views first. If one cannot be saved, the checkpoint fails before it touches the WAL.
    - Calls `self.cdc.flush_and_sync()` **before** resetting/truncating `wal.log`, recording the returned `cdc_flushed_commit_ts` into both `WalRecord::Checkpoint` and `MetaPageData`.
    - Takes the **non-truncating** WAL checkpoint branch whenever live appends are blocked (`CdcLog::requires_wal_repair`) or transactions are active, preserving unprojected logical WAL records until reopen heals the stream.
 

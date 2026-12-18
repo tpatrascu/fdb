@@ -14,7 +14,9 @@ use arrow_array::Int64Array;
 use arrow_schema::SchemaRef;
 
 use crate::cdc::codec::EncodedKeys;
-use crate::dbsp::ops::{PositiveWeightExpander, SpineFactory, with_uniform_weight};
+use crate::dbsp::ops::{
+    PositiveWeightExpander, SlotRole, SpineFactory, StateSlots, with_uniform_weight,
+};
 use crate::error::{Error, Result};
 use crate::exec::AtomicExecutionStats;
 use crate::exec::batch::{ExecBatch, PrepareStage, StagedBatch};
@@ -60,6 +62,16 @@ pub struct SpineWindowOp {
     /// the replay's first cancellation check.
     #[cfg(test)]
     test_replay_hook: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl StateSlots for SpineWindowOp {
+    fn slots(&self) -> Vec<(SlotRole, Option<u32>, &ColumnarSpine)> {
+        vec![(SlotRole::Window, None, &self.spine)]
+    }
+
+    fn slots_mut(&mut self) -> Vec<(SlotRole, Option<u32>, &mut ColumnarSpine)> {
+        vec![(SlotRole::Window, None, &mut self.spine)]
+    }
 }
 
 impl SpineWindowOp {

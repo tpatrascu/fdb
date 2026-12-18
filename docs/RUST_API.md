@@ -22,7 +22,7 @@ The crate root [lib.rs](../src/lib.rs) re-exports the engine surface across nine
 
 | Area | Root re-exports (`fdb::*`) | Source module |
 | --- | --- | --- |
-| Database & transactions | `Database`, `DbConfig`, `DatabaseStats`, `Transaction`, `OwnedTransaction` | [db.rs](../src/db/mod.rs) |
+| Database & transactions | `Database`, `DbConfig`, `DatabaseStats`, `ViewCheckpointStats`, `ViewRecoveryStats`, `Transaction`, `OwnedTransaction` | [db.rs](../src/db/mod.rs) |
 | Schema & values | `TableId`, `IndexId`, `ViewId`, `RowId`, `TxnId`, `PageId`, `Lsn`, `Weight`, `DataType`, `ColumnDef`, `TableSchema`, `IndexDef`, `Value`, `OrdValue`, `Row`, `RowTuple`, `values_to_tuple` | [types.rs](../src/types.rs) |
 | Errors | `Error`, `Result` | [error.rs](../src/error.rs) |
 | Storage, WAL & hints | `DEFAULT_PAGE_SIZE`, `BufferPoolStats`, `FetchHint`, `GroupCommitConfig`, `WalStats`, `HintSweeperConfig`, `HintSweeperStats`, `HintSweepResult`, `VacuumStats`, `TableMorselPlan`, `ViewRefreshMode` | [page/mod.rs](../src/page/mod.rs), [buffer_pool.rs](../src/storage/buffer_pool.rs), [manager.rs](../src/wal/manager.rs), [hint_sweeper.rs](../src/mvcc/hint_sweeper.rs), [btree/mod.rs](../src/btree/mod.rs), [meta.rs](../src/page/meta.rs) |
@@ -87,7 +87,7 @@ Key behaviors of `Database::open`:
 | `sync_on_commit` | `bool` | `true` | Whether durable WAL commits call `fdatasync`. |
 | `hint_sweeper` | `HintSweeperConfig` | `enabled: true`, `quiet_read_stamping: true`, `sweep_interval_ms: 100`, `max_queue_len: 4096`, `batch_pages_per_tick: 32` | Controls lazy inline quiet-read hint stamping and the background hint-sweeper thread. |
 | `group_commit` | `GroupCommitConfig` | `enabled: true`, `max_delay_us: 0`, `max_batch_size: 64`, `auto_flush_bytes: 1 MiB` | Epoch-based WAL `fdatasync` coalescing when `sync_on_commit` is `true`. |
-| `exec` | `ExecutionConfig` | `memory_limit_bytes: 512 MiB`, `spill_trigger_ratio: 0.75`, `spill_dir: None`, `worker_threads: available_parallelism`, `target_batch_size: 4096`, `cursor_chunk_leaves: 64`, `spine_mem_budget_bytes: 32 MiB` | Parallel pipeline workers, scan batching, memory limits, and spill configuration. |
+| `exec` | `ExecutionConfig` | `memory_limit_bytes: 512 MiB`, `spill_trigger_ratio: 0.75`, `spill_dir: None`, `worker_threads: available_parallelism`, `target_batch_size: 4096`, `cursor_chunk_leaves: 64`, `spine_mem_budget_bytes: 32 MiB`, `view_checkpoint_delta_bytes: 64 MiB` | Parallel pipeline workers, scan batching, memory limits, and spill configuration. |
 | `cdc` | `CdcConfig` | `enabled: false`, `segment_size_bytes: 64 MiB`, `max_retention_bytes: 4 GiB`, `wal_chunk_rows: 4096`, `wal_chunk_bytes: 8 MiB`, `max_txn_frame_bytes: 256 MiB`, `max_txn_delta_rows: 8 Mi`, `max_txn_delta_bytes: 1 GiB`, `sync_on_append: false` | Logical Z-set CDC segment sizing, retention backstop, WAL chunking, and per-transaction delta limits. |
 
 See [CONFIGURATION.md](CONFIGURATION.md) for validation rules and workload tuning guidance.
@@ -127,12 +127,14 @@ See [CONFIGURATION.md](CONFIGURATION.md) for validation rules and workload tunin
 | `hint_sweeper` | `HintSweeperStats` | `pages_inspected`, `pages_hinted`, `slots_hinted`, `quiet_read_pages_hinted`, `vacuum_pages_hinted`, `bg_pages_hinted`, `explicit_pages_hinted`, `skipped_busy_pages` ([hint_sweeper.rs](../src/mvcc/hint_sweeper.rs)). |
 | `wal` | `WalStats` | `records_appended`, `bytes_written`, `write_flushes`, `sync_epochs`, `sync_epoch_errors`, `synced_commits`, `max_commits_per_sync`, `synced_waiters`, `piggybacked_waiters`, `fast_path_syncs`, `max_waiters_per_sync` ([manager.rs](../src/wal/manager.rs)). |
 | `cdc` | `CdcStats` | `segments`, `bytes_retained`, `last_commit_ts`, `min_available_commit_ts`, `min_pinned_commit_ts`, `total_batches_appended`, `total_bytes_appended`, `segments_gc_deleted`, `segments_gc_unlink_failures`, `degraded`, `degraded_retryable` ([cdc/mod.rs](../src/cdc/mod.rs)). |
+| `view_recovery` | `ViewRecoveryStats` | What this open did for the views: `restored`, `replayed_frames`, `replayed_bytes`, `replay_steps`, `reseeded_no_checkpoint`, `reseeded_missing_history`, `reseeded_unprojected_wal`, `reseeded_upstream`, `base_scans`, `base_rows` ([view_recovery.rs](../src/db/view_recovery.rs)). |
+| `view_checkpoints` | `ViewCheckpointStats` | Since open: `attempts`, `published`, `failures`, `bytes_written`, `runs_written`, `runs_reused`, `last_background_error`, `deferred_unlinks` ([view_checkpoint.rs](../src/db/view_checkpoint.rs)). |
 
 #### Maintenance APIs ([db.rs](../src/db/mod.rs))
 
 | Method | Signature | Behavior |
 | --- | --- | --- |
-| `checkpoint` | `(&self) -> Result<Lsn>` | Acquires `checkpoint_gate.write()`, flushes and fsyncs `<dir>/cdc/`, persists the catalog, flushes WAL and all dirty buffer pool pages, writes `WalRecord::Checkpoint` + `MetaPage`. **Truncates `wal.log` only when no transactions are active and CDC is not retryably degraded**; otherwise appends a non-truncating checkpoint so active transactions and unprojected WAL CDC frames remain safe. |
+| `checkpoint` | `(&self) -> Result<Lsn>` | Saves all materialized views, and fails if one cannot be saved. Then acquires `checkpoint_gate.write()`, flushes and fsyncs `<dir>/cdc/`, persists the catalog, flushes WAL and all dirty buffer pool pages, writes `WalRecord::Checkpoint` + `MetaPage`. **Truncates `wal.log` only when no transactions are active and CDC is not retryably degraded**; otherwise appends a non-truncating checkpoint so active transactions and unprojected WAL CDC frames remain safe. |
 | `vacuum` | `(&self, table_id: TableId) -> Result<VacuumStats>` | Reclaims dead MVCC row versions older than `oldest_active_read_ts()`, compacts fragmented PAX leaves, stamps hint bits, and prunes dead entries from all secondary indexes on `table_id` in bounded batches of 256. Returns `VacuumStats` (`pages_scanned`, `slots_reclaimed`, `pages_compacted`, `overflow_chains_freed`, `index_entries_reclaimed`, `pages_hinted`, `hints_stamped`). |
 | `sweep_hints` | `(&self, table_id: TableId) -> Result<HintSweepResult>` | Synchronously stamps `xmin_committed_hint` and leaf `max_commit_ts` on all PAX leaves of `table_id` without writing WAL records. Returns `HintSweepResult` (`pages_scanned`, `pages_hinted`, `slots_hinted`). |
 | `sweep_all_hints` | `(&self) -> Result<HintSweepResult>` | Runs `sweep_hints` across every table currently in the catalog and sums the results. |
@@ -674,11 +676,13 @@ committed snapshot, and arms logical delta recording.
 
 | Method | Signature | Description |
 | --- | --- | --- |
-| `create_materialized_view` | `(&self, name: &str, sql_query: &str, refresh_mode: ViewRefreshMode) -> Result<Arc<MaterializedView>>` | Parse, optimize, validate, seed, and register a spine-backed DBSP materialized view (`Sync` or `Async`). |
+| `create_materialized_view` | `(&self, name: &str, sql_query: &str, refresh_mode: ViewRefreshMode) -> Result<Arc<MaterializedView>>` | Parse, optimize, validate, seed, save, and register a spine-backed DBSP materialized view (`Sync` or `Async`). Durable when it returns. |
 | `get_view` | `(&self, name: &str) -> Option<Arc<MaterializedView>>` | Look up a registered view by name. |
 | `list_views` | `(&self) -> Vec<String>` | Sorted list of registered view names. |
-| `drop_view` | `(&self, name: &str) -> Result<bool>` | Unregisters `name` (stopping any `Async` worker outside locks); fails with `Error::SqlExec` if dependent views exist. |
+| `drop_view` | `(&self, name: &str) -> Result<bool>` | Durably removes `name` and deletes its checkpoint (stopping any `Async` worker outside locks); fails with `Error::SqlExec` if dependent views exist. |
 | `view_applied_commit_ts` | `(&self, name: &str) -> Result<u64>` | Highest `commit_ts` applied to `name`. |
+| `checkpoint_view` | `(&self, name: &str) -> Result<u64>` | Save `name` and the `Sync` views that read from it. Returns the commit its checkpoint covers. Never resets the WAL. Fails with the worker's error if an `Async` view has stopped. |
+| `view_checkpoint_commit_ts` | `(&self, name: &str) -> Result<Option<u64>>` | Commit that the durable checkpoint of `name` covers, or `None` before the first one. |
 | `wait_for_view_commit_ts` | `(&self, name: &str, target_ts: u64, timeout: Option<Duration>) -> Result<bool>` | Block until `name` catches up to `target_ts` (or propagate async worker failure). |
 | `open_view_cdc_reader` | `(&self, name: &str) -> Result<CdcReader>` | Stream future `CdcEntry::ViewZSetDelta` changes emitted by `name`. |
 | `open_view_cdc_reader_with_snapshot` | `(&self, name: &str) -> Result<(CdcReader, SpineSnapshot)>` | Atomically capture `name`'s current `SpineSnapshot` and subscribe a `CdcReader` at the exact same published commit boundary. |
@@ -690,7 +694,7 @@ committed snapshot, and arms logical delta recording.
 
 Important lifecycle notes verified in [db.rs](../src/db/mod.rs) and [view.rs](../src/dbsp/view.rs):
 
-- **Session-scoped registry (Phase 5):** Views registered through `create_materialized_view` (and SQL `CREATE MATERIALIZED VIEW`) spill out-of-core to `tmp_spill/*.spine` during execution, but are not yet restored across `Database::open` (durable view catalog & checkpoints arrive in Phase 6). Drop any external `Arc<MaterializedView>` handles before dropping and reopening `Database` on the same directory so the spill namespace lock is released.
+- **Durable across restarts:** `Database::open` restores every view from its checkpoint and the CDC log. See [Keep views across restarts](DBSP_ZSETS.md#keep-views-across-restarts). `registration_id()` is new in every session, `view_id()` stays. A `SpineSnapshot` or `Arc<MaterializedView>` that outlives the `Database` keeps the directory locked, because it may still read the files. Drop it before opening the same directory again.
 - **Table & view drop protection:** `Database::drop_table` fails with `Error::SqlExec` while any registered view references that table, and `Database::drop_view` fails with `Error::SqlExec` while another view depends on it.
 - **Unique view names:** `create_materialized_view` rejects names that collide with an existing table or materialized view.
 - **Standalone DBSP operators:** You can also drive `ZSet<K>`, `IndexedZSet<K, V>`, `ArrowZSetBatch` (including `ArrowZSetBatch::from_unweighted`), `Delay`, `Integrate`, `Differentiate`, `IncrementalFilter`, `IncrementalMap`, `IncrementalDistinct`, `IncrementalGroupBy`, `IncrementalJoin`, and `ColumnarSpine` directly outside `Database`. See [DBSP_ZSETS.md](DBSP_ZSETS.md).

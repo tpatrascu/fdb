@@ -44,6 +44,13 @@ pub enum Error {
         offset: u64,
         reason: String,
     },
+    /// Saved state of a materialized view is damaged or belongs to something else. The files are
+    /// left as they were found.
+    ViewCheckpointCorrupt {
+        view: String,
+        path: PathBuf,
+        reason: String,
+    },
     CdcSlotExpired {
         slot: String,
         requested_ts: u64,
@@ -177,6 +184,11 @@ impl fmt::Display for Error {
             } => write!(
                 f,
                 "corrupt CDC file '{}' at offset {offset}: {reason}",
+                path.display()
+            ),
+            Error::ViewCheckpointCorrupt { view, path, reason } => write!(
+                f,
+                "corrupt checkpoint of materialized view '{view}' in '{}': {reason}",
                 path.display()
             ),
             Error::CdcSlotExpired {

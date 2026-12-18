@@ -1,5 +1,6 @@
 use super::*;
 mod adversarial;
+mod view_checkpoint;
 
 #[test]
 fn historical_cursor_retains_overflow_versions_between_chunks() {
@@ -4913,8 +4914,9 @@ fn cancellation_without_drop_aborts_before_wal_and_stale_drop_cannot_remove_repl
     assert!(matches!(txn.commit(), Err(Error::Cancelled)));
     assert_eq!(db.latest_commit_ts(), before);
     assert_eq!(snapshot_weight_total(&view.snapshot_output()), 40);
-    let pending = db.views.begin_drop("v").unwrap().unwrap();
-    assert!(db.drop_view("v").unwrap());
+    let pending = db.begin_view_drop("v").unwrap().unwrap().view;
+    assert!(!db.drop_view("v").unwrap());
+    assert!(db.views.finish_drop(&pending).unwrap().is_some());
     let next = db
         .create_materialized_view("v", "SELECT k FROM a", ViewRefreshMode::Sync)
         .unwrap();
@@ -5514,13 +5516,13 @@ fn a_view_being_dropped_accepts_no_dependents() {
     let u = db
         .create_materialized_view("u", "SELECT k, v FROM a", ViewRefreshMode::Sync)
         .unwrap();
-    db.views.begin_drop("u").unwrap().unwrap();
+    let pending = db.begin_view_drop("u").unwrap().unwrap();
     let err = db
         .create_materialized_view("w", "SELECT k FROM u", ViewRefreshMode::Sync)
         .err()
         .expect("a dependent of a view being dropped was registered");
     assert!(err.to_string().contains("being dropped"), "{err}");
-    assert!(db.drop_view("u").unwrap());
+    assert!(db.finish_view_drop(pending).unwrap());
     drop(u);
     a4_cleanup(dir, db);
 }

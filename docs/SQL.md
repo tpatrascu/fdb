@@ -296,6 +296,7 @@ DROP [MATERIALIZED] VIEW [IF EXISTS] view_name;
 ```
 
 - Compiles any incrementalizable SQL query through the optimizer (`PlanGraph -> DbspCircuit`) into a unified out-of-core spine-backed `MaterializedView` (`REFRESH SYNC` by default; `REFRESH ASYNC` spawns a background worker tailing CDC). See [§9](#9-sql--live-dbsp-materialized-views) for the exact supported constructs and `Error::ViewNotIncremental` rules.
+- Both statements are durable when they return. The view's text is stored in the catalog page, which all tables, indexes and views share. If it does not fit, the statement fails with `Error::PageFull`.
 - `DROP VIEW` is accepted as an alias for `DROP MATERIALIZED VIEW`. Dropping a view referenced by another view fails with `Error::SqlExec`.
 
 #### Introspection & Maintenance
@@ -717,12 +718,12 @@ See [TRANSACTIONS.md](TRANSACTIONS.md) and [ERRORS.md](ERRORS.md) for isolation 
 - **Aggregates & `HAVING`:** `GROUP BY` (including arbitrary expressions), ungrouped global aggregates (exact SQL empty-table row semantics), `HAVING`, `COUNT(*)`, `COUNT(expr)`, `SUM` (`Int32`/`Int64`/`UInt64`/`Float32`/`Float64` with checked integer overflow and retraction-exact float sums), `AVG`, `MIN`, `MAX`, and `DISTINCT` inside aggregates (`COUNT(DISTINCT x)`, `SUM(DISTINCT x)`, etc.).
 - **Window functions:** `ROW_NUMBER`, `RANK`, `DENSE_RANK`, `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE`, and running `SUM`/`COUNT`/`AVG`/`MIN`/`MAX` over `ROWS` or standard `RANGE` frames (including out-of-core spilled partition replay).
 - **Bounded Top-K & CTEs:** `ORDER BY ... LIMIT K [OFFSET M]`, multi-reference non-recursive `WITH` CTEs, and derived tables.
-- **Cascading & Async views:** `REFRESH SYNC` views can depend on other `REFRESH SYNC` views (maintained in strict topological order at commit Stage 3); `REFRESH ASYNC` views spawn a background worker tailing `CdcReader` (pinning CDC watermarks even when `CdcConfig::enabled == false`) and can depend on any existing view.
+- **Cascading & Async views:** `REFRESH SYNC` views can depend on other `REFRESH SYNC` views (maintained in strict topological order at commit Stage 3); `REFRESH ASYNC` views spawn a background worker tailing `CdcReader` (pinning the CDC log even when `CdcConfig::enabled == false`) and can depend on any existing view.
 - **Inspection & streaming:** Inspect plans with `EXPLAIN DBSP <sql>`, query lock-free via `SELECT ... FROM view_name` (`SpineScanSource`), inspect metadata via `SHOW TABLES` / `DESCRIBE`, wait on async catch-up via `Database::wait_for_view_commit_ts`, and subscribe to view deltas via `Database::open_view_cdc_reader` / `open_view_cdc_reader_with_snapshot`.
 
 Constructs that cannot be maintained incrementally (unbounded `ORDER BY` without `LIMIT`, `OFFSET` without `LIMIT`, `_row_id`, query parameters `$1`, scalar subqueries `Join(Single)`, expression-position `Join(Mark)`, numeric `RANGE` window frames, and `REFRESH SYNC` depending on `REFRESH ASYNC`) are rejected upfront with `Error::ViewNotIncremental`.
 
-**Session lifecycle (Phase 5):** Registering a view seeds it from a consistent MVCC snapshot at the current `commit_ts` and maintains it out-of-core via `ColumnarSpine` runs in `tmp_spill/`, but view definitions and durable checkpoints are not yet persisted across `Database::open` (scheduled for Phase 6). A view's output columns are fixed at creation: `ALTER TABLE ADD COLUMN` on a source table preserves existing view bindings and continues maintaining them cleanly.
+**Lifecycle:** Creating a view seeds it from a consistent MVCC snapshot at the current `commit_ts`. The view and its contents survive restarts, including crashes. `CHECKPOINT` also saves the state of all views, which shortens the next open. See [Keep views across restarts](DBSP_ZSETS.md#keep-views-across-restarts). A view's output columns are fixed at creation: `ALTER TABLE ADD COLUMN` on a source table preserves existing view bindings and continues maintaining them cleanly.
 
 ---
 

@@ -24,6 +24,14 @@ use std::path::Path;
 /// Describe a removed design in prose instead (see the banner in `docs/IMPLEMENTATION_PLAN.md`).
 const FORBIDDEN_IDENTIFIERS: &[(&str, &str)] = &[
     (
+        "remove_view_watermark",
+        "a view's history is released by DROP MATERIALIZED VIEW alone",
+    ),
+    (
+        "view_watermarks",
+        "seeds, worker positions and checkpoints pin the log separately",
+    ),
+    (
         "ack_cdc_slot",
         "durable acknowledgement requires CdcSlotReader::ack",
     ),

@@ -68,9 +68,28 @@ struct Matrix {
     spill: SqlSession,
     dbs: [Arc<Database>; 2],
     cases: Vec<Case>,
-    _temp: Temp,
+    changes: usize,
+    temp: Temp,
 }
 impl Matrix {
+    fn config(spill: bool) -> DbConfig {
+        DbConfig {
+            // The views of the RAM database are reopened, so its commits have to be durable.
+            sync_on_commit: !spill,
+            exec: ExecutionConfig {
+                worker_threads: 1,
+                memory_limit_bytes: if spill { 256 * 1024 } else { 128 * 1024 * 1024 },
+                target_batch_size: if spill { 64 } else { 509 },
+                target_batch_bytes: if spill { 16 * 1024 } else { 512 * 1024 },
+                spill_trigger_ratio: if spill { 0.4 } else { 0.8 },
+                spine_mem_budget_bytes: 64 * 1024,
+                view_checkpoint_delta_bytes: 0,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
     fn new(label: &str, setup: &str, queries: &[&str]) -> Self {
         let temp =
             Temp(std::env::temp_dir().join(format!("fdb_matrix_{label}_{}", std::process::id())));
@@ -79,19 +98,7 @@ impl Matrix {
             let db = Arc::new(
                 Database::open(
                     temp.0.join(if spill { "spill" } else { "ram" }),
-                    DbConfig {
-                        sync_on_commit: false,
-                        exec: ExecutionConfig {
-                            worker_threads: 1,
-                            memory_limit_bytes: if spill { 256 * 1024 } else { 128 * 1024 * 1024 },
-                            target_batch_size: if spill { 64 } else { 509 },
-                            target_batch_bytes: if spill { 16 * 1024 } else { 512 * 1024 },
-                            spill_trigger_ratio: if spill { 0.4 } else { 0.8 },
-                            spine_mem_budget_bytes: 64 * 1024,
-                            ..Default::default()
-                        },
-                        ..Default::default()
-                    },
+                    Self::config(spill),
                 )
                 .unwrap(),
             );
@@ -127,17 +134,63 @@ impl Matrix {
             spill: SqlSession::new(dbs[1].clone()),
             dbs,
             cases,
-            _temp: temp,
+            changes: 0,
+            temp,
         };
         m.check();
         m
     }
 
     fn change(&mut self, mut change: impl FnMut(&Arc<Database>)) {
+        // Every other change is replayed on top of an older checkpoint.
+        if self.changes.is_multiple_of(2) {
+            self.dbs[0].checkpoint().unwrap();
+        }
+        self.changes += 1;
         for db in &self.dbs {
             change(db);
         }
         self.check();
+        self.reopen();
+        self.check();
+    }
+
+    /// Close and open the RAM database. Its views come back without a base scan, with the state
+    /// they had, and new subscriptions see nothing of the past.
+    fn reopen(&mut self) {
+        let placeholder = self.dbs[1].clone();
+        self.ram = SqlSession::new(placeholder.clone());
+        let states: Vec<Vec<Bag>> = self
+            .cases
+            .iter_mut()
+            .map(|case| std::mem::take(&mut case.tails))
+            .map(|tails| tails.into_iter().map(|tail| tail.state).collect())
+            .collect();
+        let old = std::mem::replace(&mut self.dbs[0], placeholder);
+        drop(Arc::into_inner(old).expect("the database is still shared"));
+        let db = Arc::new(Database::open(self.temp.0.join("ram"), Self::config(false)).unwrap());
+        let recovery = db.stats().view_recovery;
+        assert_eq!(recovery.base_scans, 0, "{recovery:?}");
+        assert_eq!(recovery.restored as usize, 2 * self.cases.len());
+        let head = db.latest_commit_ts();
+        for (i, (case, states)) in self.cases.iter_mut().zip(states).enumerate() {
+            for (suffix, expected) in ["s", "a"].into_iter().zip(states) {
+                let name = format!("m{i}_{suffix}");
+                assert!(db.wait_for_view_commit_ts(&name, head, None).unwrap());
+                let (reader, snap) = db.open_view_cdc_reader_with_snapshot(&name).unwrap();
+                let mut state = Bag::new();
+                apply(&snap, &mut state);
+                assert!(state == expected, "{name} after reopen, {}", case.sql);
+                case.tails.push(Tail {
+                    name,
+                    reader,
+                    state,
+                    through: head,
+                });
+            }
+        }
+        self.ram = SqlSession::new(db.clone());
+        self.dbs[0] = db;
     }
 
     fn check(&mut self) {

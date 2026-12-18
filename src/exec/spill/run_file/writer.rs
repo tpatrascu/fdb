@@ -203,7 +203,7 @@ impl RunFileWriter {
         )
     }
 
-    /// Create a durable `.spine` writer inside a checkpoint directory (Phase 6 hook),
+    /// Create a durable `.spine` writer inside a checkpoint directory,
     /// staged via `<path>.tmp` with RAII cleanup and atomic `rename` on seal.
     pub fn create_directory_spine(
         path: PathBuf,
@@ -1257,7 +1257,7 @@ impl RunFileWriter {
         self.finish_with_sync(stats, false)
     }
 
-    /// Finalize the run file and optionally `fdatasync` it (used by Phase 6 durable checkpoints).
+    /// Finalize the run file and optionally `fdatasync` it (used by view checkpoints).
     pub fn finish_with_sync(
         self,
         stats: Option<&AtomicExecutionStats>,
@@ -1494,6 +1494,9 @@ impl RunFileWriter {
             bloom: self.bloom,
             distinct_prefixes: self.distinct_prefixes,
             blocks_decoded: AtomicU64::new(0),
+            unlink_on_drop: AtomicBool::new(false),
+            remove_dir_on_drop: AtomicBool::new(false),
+            lease: OnceLock::new(),
             _reservation: reservation,
         }))
     }

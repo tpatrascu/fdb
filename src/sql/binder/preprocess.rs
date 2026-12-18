@@ -289,25 +289,9 @@ fn parse_and_bind_tokens(
     empty_msg: &str,
     multi_msg: &str,
 ) -> Result<BoundStatement> {
-    let dialect = PostgreSqlDialect {};
     let (clean_tokens, mv_meta) = preprocess_create_mv_tokens(sql, tokens)?;
-    let depth = check_token_budget(clean_tokens.iter().map(|t| &t.token))?;
-    // sqlparser grows the stack itself, but its debug frames can cross the 128 KiB
-    // it keeps free. Reserve the stack up front, and bind inside so that the AST
-    // is dropped there as well.
-    let mut bound = crate::stack::with_syntax_headroom(depth.recursive, depth.levels, || {
-        let mut stmts = Parser::new(&dialect)
-            .with_recursion_limit(384)
-            .with_tokens_with_locations(clean_tokens)
-            .parse_statements()
-            .map_err(|e| Error::SqlParse(e.to_string()))?;
-        if stmts.is_empty() {
-            return Err(Error::SqlParse(empty_msg.into()));
-        }
-        if stmts.len() > 1 {
-            return Err(Error::SqlParse(multi_msg.into()));
-        }
-        bind_statement(db, stmts.remove(0))
+    let mut bound = parse_single_statement(clean_tokens, empty_msg, multi_msg, |stmt| {
+        bind_statement(db, stmt)
     })?;
     if let (
         BoundStatement::CreateMaterializedView {
@@ -322,6 +306,34 @@ fn parse_and_bind_tokens(
         *sql_definition = def;
     }
     Ok(bound)
+}
+
+/// Parse exactly one statement and bind it, within the token and recursion limits of every
+/// SQL entry point.
+pub(super) fn parse_single_statement<T>(
+    tokens: Vec<sqlparser::tokenizer::TokenWithSpan>,
+    empty_msg: &str,
+    multi_msg: &str,
+    bind: impl FnOnce(AstStmt) -> Result<T>,
+) -> Result<T> {
+    let depth = check_token_budget(tokens.iter().map(|t| &t.token))?;
+    // sqlparser grows the stack itself, but its debug frames can cross the 128 KiB
+    // it keeps free. Reserve the stack up front, and bind inside so that the AST
+    // is dropped there as well.
+    crate::stack::with_syntax_headroom(depth.recursive, depth.levels, || {
+        let mut stmts = Parser::new(&PostgreSqlDialect {})
+            .with_recursion_limit(384)
+            .with_tokens_with_locations(tokens)
+            .parse_statements()
+            .map_err(|e| Error::SqlParse(e.to_string()))?;
+        if stmts.is_empty() {
+            return Err(Error::SqlParse(empty_msg.into()));
+        }
+        if stmts.len() > 1 {
+            return Err(Error::SqlParse(multi_msg.into()));
+        }
+        bind(stmts.remove(0))
+    })
 }
 
 /// Split a SQL script into statement text for sequential execution.

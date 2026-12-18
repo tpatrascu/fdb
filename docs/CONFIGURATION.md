@@ -128,6 +128,7 @@ Defined in [`exec/mod.rs`](../src/exec/mod.rs) and re-exported as `fdb::Executio
 | `target_batch_size` | `usize` | `4096` (`DEFAULT_TARGET_BATCH_SIZE`) | Must be `> 0`. Otherwise `Error::InvalidConfig("exec.target_batch_size must be > 0")`. | Per-open |
 | `cursor_chunk_leaves` | `usize` | `64` (`DEFAULT_CURSOR_CHUNK_LEAVES`) | Must be `> 0`. Otherwise `Error::InvalidConfig("exec.cursor_chunk_leaves must be > 0")`. | Per-open |
 | `spine_mem_budget_bytes` | `usize` | `33_554_432` (`DEFAULT_SPINE_MEM_BUDGET_BYTES`, 32 MiB) | Must be `> 0`. Otherwise `Error::InvalidConfig("exec.spine_mem_budget_bytes must be > 0")`. In-RAM run budget of each DBSP `ColumnarSpine`; runs past it, or past the global spill trigger, are compacted into `.spine` files. | Per-open |
+| `view_checkpoint_delta_bytes` | `u64` | `67_108_864` (64 MiB) | Any value. `0` disables the trigger. Growth of the CDC log after which a background thread checkpoints all materialized views. Smaller values shorten the replay at open and the history the log keeps, and rewrite changed view state more often. See [view checkpoints](DBSP_ZSETS.md#keep-views-across-restarts). | Per-open |
 
 ### Behavioral Details and Tuning
 
@@ -169,7 +170,7 @@ Durable base subscriptions force recording even for predicates that never match.
 
 | Field | Type | Default (Constant) | Exact Validation (`CdcConfig::validate`) & Limits | Scope |
 | --- | --- | --- | --- | --- |
-| `enabled` | `bool` | `false` | Any `bool`. No validation error. | Per-open (persisted durable slots or subscribed view watermarks still enable recording; see below) |
+| `enabled` | `bool` | `false` | Any `bool`. No validation error. | Per-open (persisted durable slots and materialized views still enable recording; see below) |
 | `segment_size_bytes` | `usize` | `67_108_864` (`DEFAULT_CDC_SEGMENT_SIZE_BYTES`, 64 MiB) | Must be `>= 512`. Otherwise `Error::InvalidConfig("cdc.segment_size_bytes must be >= 512")`. | Per-open |
 | `max_retention_bytes` | `usize` | `4_294_967_296` (`DEFAULT_CDC_MAX_RETENTION_BYTES`, 4 GiB) | Must be `>= segment_size_bytes`. Otherwise `Error::InvalidConfig("cdc.max_retention_bytes must be >= cdc.segment_size_bytes")`. | Per-open |
 | `wal_chunk_rows` | `usize` | `4096` (`DEFAULT_CDC_WAL_CHUNK_ROWS`) | Must be `> 0`. Otherwise `Error::InvalidConfig("cdc.wal_chunk_rows must be > 0")`. | Per-open |
@@ -182,7 +183,7 @@ Durable base subscriptions force recording even for predicates that never match.
 ### Behavioral Details and Tuning
 
 - **`enabled` vs. durable slots and materialized views**:
-  - `CdcLog::should_record()` ([`cdc/log.rs`](../src/cdc/log.rs)) returns `true` when `cdc.enabled` is `true` **or** when any durable slot (persisted in `cdc/manifest.current`) or subscribed view watermark exists.
+  - `CdcLog::should_record()` ([`cdc/log.rs`](../src/cdc/log.rs)) returns `true` when `cdc.enabled` is `true` **or** when any durable slot (persisted in `cdc/manifest.current`) or materialized view exists.
   - By default, `cdc.enabled = false`; with no slots or materialized views, `Database::delta_recording_armed` starts `false`, so transactions skip buffering `pending_deltas` entirely—eliminating the per-mutation copy during bulk loads.
   - Arming `delta_recording_armed` is monotonic for the lifetime of the `Database` handle: creating a durable slot or registering a materialized view arms it permanently until reopen, and any in-flight transaction that had already dropped its deltas fails closed at commit with `Error::CdcConsumerRaced`.
   - Even with `cdc.enabled = true`, sealed `.clog` segments with no pinning slot or view are reclaimed immediately on flush/GC, so steady-state disk usage stays near one active segment (`segment_size_bytes`), not `max_retention_bytes`.

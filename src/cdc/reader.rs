@@ -142,6 +142,14 @@ impl CdcReader {
             )),
         }
     }
+
+    /// Payload length in the log of the frame last returned. Zero for a view subscription.
+    pub(crate) fn last_frame_bytes(&self) -> u64 {
+        match &self.inner {
+            CdcReaderInner::Log(r) => r.frame_bytes as u64,
+            CdcReaderInner::View(_) => 0,
+        }
+    }
 }
 
 struct LogCdcReader {

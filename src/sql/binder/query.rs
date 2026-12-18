@@ -30,7 +30,7 @@ impl ExprFlags {
     };
 }
 
-pub(super) fn bind_query(db: &Database, query: &ast::Query) -> Result<BoundQuery> {
+pub(super) fn bind_query(db: &dyn RelationCatalog, query: &ast::Query) -> Result<BoundQuery> {
     check_ast_query_budget(query)?;
     let mut ctx = BinderCtx::new(db);
     bind_query_ctx(&mut ctx, query, &[])
