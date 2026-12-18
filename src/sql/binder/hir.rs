@@ -1,0 +1,878 @@
+use super::*;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExplainMode {
+    Physical,
+    Logical,
+    Dbsp,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct CteId(pub u32);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoundTableIndexSpec {
+    pub name: String,
+    pub column_indices: Vec<usize>,
+    pub unique: bool,
+    pub is_primary: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum BoundStatement {
+    Query(BoundQuery),
+    CreateTable {
+        name: String,
+        columns: Vec<ColumnDef>,
+        indexes: Vec<BoundTableIndexSpec>,
+        if_not_exists: bool,
+    },
+    AlterTableAddColumn {
+        table_name: String,
+        table_id: TableId,
+        schema_version: u32,
+        column: ColumnDef,
+    },
+    DropTable {
+        name: String,
+        if_exists: bool,
+    },
+    CreateIndex {
+        name: String,
+        table_name: String,
+        table_id: TableId,
+        schema_version: u32,
+        column_indices: Vec<usize>,
+        unique: bool,
+        if_not_exists: bool,
+    },
+    DropIndex {
+        name: String,
+        if_exists: bool,
+    },
+    ShowIndexes {
+        table_name: Option<String>,
+    },
+    CreateMaterializedView {
+        name: String,
+        sql_definition: String,
+        query: BoundQuery,
+        refresh_mode: ViewRefreshMode,
+        if_not_exists: bool,
+    },
+    DropMaterializedView {
+        name: String,
+        if_exists: bool,
+    },
+    Insert(BoundInsert),
+    Update(BoundUpdate),
+    Delete(BoundDelete),
+    BeginTxn,
+    CommitTxn,
+    RollbackTxn,
+    ShowTables,
+    DescribeTable {
+        name: String,
+    },
+    Vacuum {
+        table_name: Option<String>,
+    },
+    Checkpoint,
+    Explain {
+        mode: ExplainMode,
+        statement: Box<BoundStatement>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum BoundSource {
+    Table(TableId),
+    View { registration_id: u64 },
+    Cte(CteId),
+    Derived(Box<BoundQuery>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BoundRelation {
+    pub source: BoundSource,
+    pub name: String,
+    pub alias: String,
+    /// Column offset in the combined `FROM` row.
+    pub offset: usize,
+    /// Total slot width in the combined `FROM` row (for base tables: `user_cols + 1` for `_row_id`).
+    pub width: usize,
+    pub user_col_count: usize,
+    pub columns: Vec<ScopeColumn>,
+    pub schema_version: Option<u32>,
+    pub indexes: Vec<IndexDef>,
+}
+
+impl BoundRelation {
+    /// Returns `true` if `qualifier` matches this relation's visible SQL qualifier.
+    ///
+    /// In SQL, an explicit table alias hides the underlying base table/CTE/view name,
+    /// while an un-aliased table/CTE/view uses its own name as `alias`. Un-aliased
+    /// derived tables have an empty `alias` and cannot be referenced by a qualifier.
+    pub(crate) fn matches_qualifier(&self, qualifier: &str) -> bool {
+        !self.alias.is_empty() && self.alias == qualifier
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScopeColumn {
+    pub name: String,
+    pub data_type: DataType,
+    pub nullable: bool,
+    pub is_system: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JoinKind {
+    Inner,
+    Left,
+    Semi,
+    Anti,
+    Cross,
+    Single,
+    Mark { is_in: bool },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BoundJoin {
+    pub kind: JoinKind,
+    pub right: BoundRelation,
+    pub on: Option<HirExpr>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BoundFrom {
+    pub base: BoundRelation,
+    pub joins: Vec<BoundJoin>,
+}
+
+impl BoundFrom {
+    pub fn relations(&self) -> impl Iterator<Item = &BoundRelation> {
+        std::iter::once(&self.base).chain(self.joins.iter().map(|j| &j.right))
+    }
+
+    pub fn total_width(&self) -> usize {
+        self.base.width + self.joins.iter().map(|j| j.right.width).sum::<usize>()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AggKind {
+    CountStar,
+    Count,
+    Sum,
+    Avg,
+    Min,
+    Max,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BoundAggregate {
+    pub kind: AggKind,
+    pub arg: Option<BoundExpr>,
+    pub distinct: bool,
+    pub output_type: DataType,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct HirAggregate {
+    pub kind: AggKind,
+    pub arg: Option<HirExpr>,
+    pub distinct: bool,
+    pub output_type: DataType,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WindowFuncKind {
+    RowNumber,
+    Rank,
+    DenseRank,
+    Lag,
+    Lead,
+    FirstValue,
+    LastValue,
+    CountStar,
+    Count,
+    Sum,
+    Avg,
+    Min,
+    Max,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WindowFrameUnits {
+    Rows,
+    Range,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WindowFrameBoundSpec {
+    UnboundedPreceding,
+    Preceding(u64),
+    CurrentRow,
+    Following(u64),
+    UnboundedFollowing,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct WindowFrameSpec {
+    pub units: WindowFrameUnits,
+    pub start: WindowFrameBoundSpec,
+    pub end: WindowFrameBoundSpec,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct HirOrderBy {
+    pub expr: HirExpr,
+    pub asc: bool,
+    pub nulls_first: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BoundOrderBy {
+    pub expr: BoundExpr,
+    pub asc: bool,
+    pub nulls_first: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct HirWindowExpr {
+    pub func: WindowFuncKind,
+    pub args: Vec<HirExpr>,
+    pub partition_by: Vec<HirExpr>,
+    pub order_by: Vec<HirOrderBy>,
+    pub frame: WindowFrameSpec,
+    pub output_type: DataType,
+    pub nullable: bool,
+}
+
+/// High-level IR expression bound against lexical query scopes (supports correlated outer refs,
+/// scalar/EXISTS/IN subqueries, and window functions before lowering to `PlanGraph`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum HirExpr {
+    ColumnRef {
+        /// `0` = current query scope; `>= 1` = enclosing outer query scope depth.
+        depth: usize,
+        index: usize,
+        name: String,
+        data_type: DataType,
+    },
+    Param {
+        index: usize,
+    },
+    Literal(Value),
+    Unary {
+        op: UnaryOp,
+        expr: Box<HirExpr>,
+    },
+    Binary {
+        left: Box<HirExpr>,
+        op: BinaryOp,
+        right: Box<HirExpr>,
+    },
+    IsNull(Box<HirExpr>),
+    IsNotNull(Box<HirExpr>),
+    Between {
+        expr: Box<HirExpr>,
+        low: Box<HirExpr>,
+        high: Box<HirExpr>,
+        negated: bool,
+    },
+    InList {
+        expr: Box<HirExpr>,
+        list: Vec<HirExpr>,
+        negated: bool,
+    },
+    Like {
+        expr: Box<HirExpr>,
+        pattern: Box<HirExpr>,
+        negated: bool,
+        case_insensitive: bool,
+    },
+    Case {
+        operand: Option<Box<HirExpr>>,
+        when_then: Vec<(HirExpr, HirExpr)>,
+        else_expr: Option<Box<HirExpr>>,
+    },
+    Cast {
+        expr: Box<HirExpr>,
+        target: DataType,
+    },
+    ScalarFunc {
+        func: ScalarFunc,
+        args: Vec<HirExpr>,
+    },
+    ScalarSubquery(Box<BoundQuery>),
+    Exists {
+        subquery: Box<BoundQuery>,
+        negated: bool,
+    },
+    InSubquery {
+        expr: Box<HirExpr>,
+        subquery: Box<BoundQuery>,
+        negated: bool,
+    },
+    Window(Box<HirWindowExpr>),
+}
+
+/// Iteratively collect all contiguous operands of a `BinaryOp::And` or `BinaryOp::Or` tree
+/// in exact left-to-right order.
+pub(crate) fn collect_hir_chain<'a>(
+    left: &'a HirExpr,
+    right: &'a HirExpr,
+    target: BinaryOp,
+) -> Vec<&'a HirExpr> {
+    let mut out = Vec::new();
+    let mut stack = vec![right, left];
+    while let Some(cur) = stack.pop() {
+        if let HirExpr::Binary { left, op, right } = cur
+            && *op == target
+        {
+            stack.push(right);
+            stack.push(left);
+        } else {
+            out.push(cur);
+        }
+    }
+    out
+}
+
+/// Fold a non-empty list of `HirExpr`s into a balanced binary tree of `op` nodes
+/// (height `ceil(log2(N))`), preserving exact left-to-right leaf order with zero recursion.
+pub(crate) fn fold_balanced_hir(mut items: Vec<HirExpr>, op: BinaryOp) -> HirExpr {
+    debug_assert!(!items.is_empty());
+    while items.len() > 1 {
+        let mut next = Vec::with_capacity(items.len().div_ceil(2));
+        let mut iter = items.into_iter();
+        while let Some(left) = iter.next() {
+            if let Some(right) = iter.next() {
+                next.push(HirExpr::Binary {
+                    left: Box::new(left),
+                    op,
+                    right: Box::new(right),
+                });
+            } else {
+                next.push(left);
+            }
+        }
+        items = next;
+    }
+    items.pop().unwrap()
+}
+
+impl HirExpr {
+    pub fn inferred_type(&self) -> Option<DataType> {
+        match self {
+            HirExpr::ColumnRef { data_type, .. } => Some(*data_type),
+            HirExpr::Param { .. } => None,
+            HirExpr::Literal(v) => value_data_type(v),
+            HirExpr::Unary { op, expr } => infer_unary_type(*op, || expr.inferred_type()),
+            HirExpr::Binary { op, left, right } => {
+                infer_binary_type(*op, || (left.inferred_type(), right.inferred_type()))
+            }
+            HirExpr::IsNull(_)
+            | HirExpr::IsNotNull(_)
+            | HirExpr::Between { .. }
+            | HirExpr::InList { .. }
+            | HirExpr::Like { .. }
+            | HirExpr::Exists { .. }
+            | HirExpr::InSubquery { .. } => Some(DataType::Bool),
+            HirExpr::Case {
+                when_then,
+                else_expr,
+                ..
+            } => unify_branch_types(
+                when_then
+                    .iter()
+                    .map(|(_, e)| e)
+                    .chain(else_expr.as_deref())
+                    .map(|e| e.inferred_type()),
+            ),
+            HirExpr::Cast { target, .. } => Some(*target),
+            HirExpr::ScalarFunc { func, args } => {
+                func.inferred_type(args.iter().map(|e| e.inferred_type()))
+            }
+            HirExpr::ScalarSubquery(q) => q.output_columns.first().map(|c| c.data_type),
+            HirExpr::Window(w) => Some(w.output_type),
+        }
+    }
+
+    pub fn has_local_col_refs(&self) -> bool {
+        match self {
+            HirExpr::ColumnRef { depth, .. } => *depth == 0,
+            HirExpr::Param { .. } | HirExpr::Literal(_) => false,
+            HirExpr::Unary { expr, .. }
+            | HirExpr::IsNull(expr)
+            | HirExpr::IsNotNull(expr)
+            | HirExpr::Cast { expr, .. } => expr.has_local_col_refs(),
+            HirExpr::Binary {
+                left,
+                op: op @ (BinaryOp::And | BinaryOp::Or),
+                right,
+            } => collect_hir_chain(left, right, *op)
+                .into_iter()
+                .any(HirExpr::has_local_col_refs),
+            HirExpr::Binary { left, right, .. } => {
+                left.has_local_col_refs() || right.has_local_col_refs()
+            }
+            HirExpr::Between {
+                expr, low, high, ..
+            } => expr.has_local_col_refs() || low.has_local_col_refs() || high.has_local_col_refs(),
+            HirExpr::InList { expr, list, .. } => {
+                expr.has_local_col_refs() || list.iter().any(HirExpr::has_local_col_refs)
+            }
+            HirExpr::Like { expr, pattern, .. } => {
+                expr.has_local_col_refs() || pattern.has_local_col_refs()
+            }
+            HirExpr::Case {
+                operand,
+                when_then,
+                else_expr,
+            } => {
+                operand.as_deref().is_some_and(HirExpr::has_local_col_refs)
+                    || when_then
+                        .iter()
+                        .any(|(w, t)| w.has_local_col_refs() || t.has_local_col_refs())
+                    || else_expr
+                        .as_deref()
+                        .is_some_and(HirExpr::has_local_col_refs)
+            }
+            HirExpr::ScalarFunc { args, .. } => args.iter().any(HirExpr::has_local_col_refs),
+            HirExpr::ScalarSubquery(q) | HirExpr::Exists { subquery: q, .. } => {
+                q.references_outer_depth(1)
+            }
+            HirExpr::InSubquery { expr, subquery, .. } => {
+                expr.has_local_col_refs() || subquery.references_outer_depth(1)
+            }
+            HirExpr::Window(w) => {
+                w.args.iter().any(HirExpr::has_local_col_refs)
+                    || w.partition_by.iter().any(HirExpr::has_local_col_refs)
+                    || w.order_by.iter().any(|o| o.expr.has_local_col_refs())
+            }
+        }
+    }
+
+    pub fn references_outer_depth(&self, target_depth: usize) -> bool {
+        match self {
+            HirExpr::ColumnRef { depth, .. } => *depth == target_depth,
+            HirExpr::Param { .. } | HirExpr::Literal(_) => false,
+            HirExpr::Unary { expr, .. }
+            | HirExpr::IsNull(expr)
+            | HirExpr::IsNotNull(expr)
+            | HirExpr::Cast { expr, .. } => expr.references_outer_depth(target_depth),
+            HirExpr::Binary {
+                left,
+                op: op @ (BinaryOp::And | BinaryOp::Or),
+                right,
+            } => collect_hir_chain(left, right, *op)
+                .into_iter()
+                .any(|e| e.references_outer_depth(target_depth)),
+            HirExpr::Binary { left, right, .. } => {
+                left.references_outer_depth(target_depth)
+                    || right.references_outer_depth(target_depth)
+            }
+            HirExpr::Between {
+                expr, low, high, ..
+            } => {
+                expr.references_outer_depth(target_depth)
+                    || low.references_outer_depth(target_depth)
+                    || high.references_outer_depth(target_depth)
+            }
+            HirExpr::InList { expr, list, .. } => {
+                expr.references_outer_depth(target_depth)
+                    || list.iter().any(|e| e.references_outer_depth(target_depth))
+            }
+            HirExpr::Like { expr, pattern, .. } => {
+                expr.references_outer_depth(target_depth)
+                    || pattern.references_outer_depth(target_depth)
+            }
+            HirExpr::Case {
+                operand,
+                when_then,
+                else_expr,
+            } => {
+                operand
+                    .as_deref()
+                    .is_some_and(|e| e.references_outer_depth(target_depth))
+                    || when_then.iter().any(|(w, t)| {
+                        w.references_outer_depth(target_depth)
+                            || t.references_outer_depth(target_depth)
+                    })
+                    || else_expr
+                        .as_deref()
+                        .is_some_and(|e| e.references_outer_depth(target_depth))
+            }
+            HirExpr::ScalarFunc { args, .. } => {
+                args.iter().any(|a| a.references_outer_depth(target_depth))
+            }
+            HirExpr::ScalarSubquery(q) | HirExpr::Exists { subquery: q, .. } => {
+                q.references_outer_depth(target_depth + 1)
+            }
+            HirExpr::InSubquery { expr, subquery, .. } => {
+                expr.references_outer_depth(target_depth)
+                    || subquery.references_outer_depth(target_depth + 1)
+            }
+            HirExpr::Window(w) => {
+                w.args
+                    .iter()
+                    .any(|a| a.references_outer_depth(target_depth))
+                    || w.partition_by
+                        .iter()
+                        .any(|p| p.references_outer_depth(target_depth))
+                    || w.order_by
+                        .iter()
+                        .any(|o| o.expr.references_outer_depth(target_depth))
+            }
+        }
+    }
+
+    /// Convert a pure scalar, depth-0 `HirExpr` (no subqueries or windows) to `BoundExpr`.
+    pub fn to_bound_expr(&self) -> Result<BoundExpr> {
+        Ok(match self {
+            HirExpr::ColumnRef {
+                depth: 0,
+                index,
+                name,
+                data_type,
+            } => BoundExpr::ColumnRef {
+                index: *index,
+                name: name.clone(),
+                data_type: *data_type,
+            },
+            HirExpr::ColumnRef { depth, .. } => {
+                return Err(Error::SqlPlan(format!(
+                    "correlated outer column reference (depth {depth}) is not allowed in this context"
+                )));
+            }
+            HirExpr::Param { index } => BoundExpr::Param { index: *index },
+            HirExpr::Literal(v) => BoundExpr::Literal(v.clone()),
+            HirExpr::Unary { op, expr } => BoundExpr::Unary {
+                op: *op,
+                expr: Box::new(expr.to_bound_expr()?),
+            },
+            HirExpr::Binary {
+                left,
+                op: op @ (BinaryOp::And | BinaryOp::Or),
+                right,
+            } => {
+                let chain = collect_hir_chain(left, right, *op);
+                let mut bound = Vec::with_capacity(chain.len());
+                for item in chain {
+                    bound.push(item.to_bound_expr()?);
+                }
+                fold_balanced_bound(bound, *op)
+            }
+            HirExpr::Binary { left, op, right } => BoundExpr::Binary {
+                left: Box::new(left.to_bound_expr()?),
+                op: *op,
+                right: Box::new(right.to_bound_expr()?),
+            },
+            HirExpr::IsNull(e) => BoundExpr::IsNull(Box::new(e.to_bound_expr()?)),
+            HirExpr::IsNotNull(e) => BoundExpr::IsNotNull(Box::new(e.to_bound_expr()?)),
+            HirExpr::Between {
+                expr,
+                low,
+                high,
+                negated,
+            } => BoundExpr::Between {
+                expr: Box::new(expr.to_bound_expr()?),
+                low: Box::new(low.to_bound_expr()?),
+                high: Box::new(high.to_bound_expr()?),
+                negated: *negated,
+            },
+            HirExpr::InList {
+                expr,
+                list,
+                negated,
+            } => {
+                let mut out = Vec::with_capacity(list.len());
+                for item in list {
+                    out.push(item.to_bound_expr()?);
+                }
+                BoundExpr::InList {
+                    expr: Box::new(expr.to_bound_expr()?),
+                    list: out,
+                    negated: *negated,
+                }
+            }
+            HirExpr::Like {
+                expr,
+                pattern,
+                negated,
+                case_insensitive,
+            } => BoundExpr::Like {
+                expr: Box::new(expr.to_bound_expr()?),
+                pattern: Box::new(pattern.to_bound_expr()?),
+                negated: *negated,
+                case_insensitive: *case_insensitive,
+            },
+            HirExpr::Case {
+                operand,
+                when_then,
+                else_expr,
+            } => {
+                let operand = operand
+                    .as_ref()
+                    .map(|o| o.to_bound_expr().map(Box::new))
+                    .transpose()?;
+                let mut wt = Vec::with_capacity(when_then.len());
+                for (w, t) in when_then {
+                    wt.push((w.to_bound_expr()?, t.to_bound_expr()?));
+                }
+                let else_expr = else_expr
+                    .as_ref()
+                    .map(|e| e.to_bound_expr().map(Box::new))
+                    .transpose()?;
+                BoundExpr::Case {
+                    operand,
+                    when_then: wt,
+                    else_expr,
+                }
+            }
+            HirExpr::Cast { expr, target } => BoundExpr::Cast {
+                expr: Box::new(expr.to_bound_expr()?),
+                target: *target,
+            },
+            HirExpr::ScalarFunc { func, args } => {
+                let mut out = Vec::with_capacity(args.len());
+                for a in args {
+                    out.push(a.to_bound_expr()?);
+                }
+                BoundExpr::ScalarFunc {
+                    func: *func,
+                    args: out,
+                }
+            }
+            HirExpr::ScalarSubquery(_) | HirExpr::Exists { .. } | HirExpr::InSubquery { .. } => {
+                return Err(Error::SqlPlan(
+                    "subqueries are not allowed in this expression context".into(),
+                ));
+            }
+            HirExpr::Window(_) => {
+                return Err(Error::SqlPlan(
+                    "window functions are not allowed in this expression context".into(),
+                ));
+            }
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetOpKind {
+    Union,
+    Intersect,
+    Except,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BoundCte {
+    pub id: CteId,
+    pub name: String,
+    pub query: BoundQuery,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BoundSelect {
+    pub from: Option<BoundFrom>,
+    pub filter: Option<HirExpr>,
+    pub distinct: bool,
+    pub group_by: Vec<HirExpr>,
+    pub aggregates: Vec<HirAggregate>,
+    pub has_aggregates: bool,
+    pub having: Option<HirExpr>,
+    /// Output projection expressions (`0..output_columns.len()`) followed by any hidden
+    /// `ORDER BY` expressions. When `has_aggregates || !group_by.is_empty()`, depth-0 column
+    /// references index `[group_by..., aggregates...]`; otherwise they index the `FROM` scope.
+    pub select_exprs: Vec<HirExpr>,
+    pub output_columns: Vec<ColumnMeta>,
+}
+
+impl BoundSelect {
+    pub fn is_grouped(&self) -> bool {
+        self.has_aggregates || !self.group_by.is_empty()
+    }
+
+    pub fn references_outer_depth(&self, depth: usize) -> bool {
+        if let Some(ref from) = self.from {
+            for rel in from.relations() {
+                if let BoundSource::Derived(sub) = &rel.source
+                    && sub.references_outer_depth(depth)
+                {
+                    return true;
+                }
+            }
+            for j in &from.joins {
+                if j.on
+                    .as_ref()
+                    .is_some_and(|e| e.references_outer_depth(depth))
+                {
+                    return true;
+                }
+            }
+        }
+        self.filter
+            .as_ref()
+            .is_some_and(|e| e.references_outer_depth(depth))
+            || self
+                .group_by
+                .iter()
+                .any(|e| e.references_outer_depth(depth))
+            || self.aggregates.iter().any(|a| {
+                a.arg
+                    .as_ref()
+                    .is_some_and(|e| e.references_outer_depth(depth))
+            })
+            || self
+                .having
+                .as_ref()
+                .is_some_and(|e| e.references_outer_depth(depth))
+            || self
+                .select_exprs
+                .iter()
+                .any(|e| e.references_outer_depth(depth))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum BoundSetExpr {
+    Select(Box<BoundSelect>),
+    SetOperation {
+        op: SetOpKind,
+        all: bool,
+        left: Box<BoundSetExpr>,
+        right: Box<BoundSetExpr>,
+        output_columns: Vec<ColumnMeta>,
+    },
+    Values {
+        rows: Vec<Vec<HirExpr>>,
+        output_columns: Vec<ColumnMeta>,
+    },
+    Query(Box<BoundQuery>),
+}
+
+impl BoundSetExpr {
+    pub fn output_columns(&self) -> &[ColumnMeta] {
+        match self {
+            BoundSetExpr::Select(s) => &s.output_columns,
+            BoundSetExpr::SetOperation { output_columns, .. }
+            | BoundSetExpr::Values { output_columns, .. } => output_columns,
+            BoundSetExpr::Query(q) => &q.output_columns,
+        }
+    }
+
+    pub fn references_outer_depth(&self, depth: usize) -> bool {
+        match self {
+            BoundSetExpr::Select(s) => s.references_outer_depth(depth),
+            BoundSetExpr::SetOperation { left, right, .. } => {
+                left.references_outer_depth(depth) || right.references_outer_depth(depth)
+            }
+            BoundSetExpr::Values { rows, .. } => rows
+                .iter()
+                .any(|r| r.iter().any(|e| e.references_outer_depth(depth))),
+            BoundSetExpr::Query(q) => q.references_outer_depth(depth),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BoundQuery {
+    pub ctes: Vec<BoundCte>,
+    pub body: BoundSetExpr,
+    /// Always bound against the body's projected slots (`0..select_exprs.len()` for `Select`,
+    /// or `0..output_columns.len()` for set operations / values / nested query).
+    pub order_by: Vec<HirOrderBy>,
+    pub limit: Option<BoundExpr>,
+    pub offset: Option<BoundExpr>,
+    pub output_columns: Vec<ColumnMeta>,
+}
+
+impl BoundQuery {
+    pub fn references_outer_depth(&self, depth: usize) -> bool {
+        self.ctes
+            .iter()
+            .any(|c| c.query.references_outer_depth(depth))
+            || self.body.references_outer_depth(depth)
+            || self
+                .order_by
+                .iter()
+                .any(|o| o.expr.references_outer_depth(depth))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum BoundInsertSource {
+    Values(Vec<Vec<BoundExpr>>),
+    Query(Box<BoundQuery>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum BoundConflictTarget {
+    /// Matches a conflict on any unique/primary-key index of the table (`DO NOTHING` only).
+    AnyUnique,
+    /// Matches a conflict on a specific unique/primary-key index resolved at bind time.
+    Index {
+        index_id: IndexId,
+        column_indices: Vec<usize>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum BoundConflictAction {
+    DoNothing,
+    DoUpdate {
+        /// `(target_user_col_idx, rhs_expr)` bound against `[target_cols..., _row_id, excluded_cols...]`.
+        assignments: Vec<(usize, BoundExpr)>,
+        /// Optional `WHERE` predicate bound against the same combined row.
+        selection: Option<BoundExpr>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BoundOnConflict {
+    pub target: BoundConflictTarget,
+    pub action: BoundConflictAction,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BoundInsert {
+    pub table_id: TableId,
+    pub table_name: String,
+    pub schema: TableSchema,
+    /// For each target table column `0..schema.columns.len()`, either `Some(src_pos)` or `None` (use default/null).
+    pub col_mapping: Vec<Option<usize>>,
+    pub source: BoundInsertSource,
+    pub on_conflict: Option<BoundOnConflict>,
+    pub returning: Option<BoundReturning>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BoundUpdate {
+    pub table_id: TableId,
+    pub table_name: String,
+    pub schema: TableSchema,
+    pub relation: BoundRelation,
+    /// `(target_user_col_idx, rhs_expr)` where `rhs_expr` is bound against `relation`.
+    pub assignments: Vec<(usize, BoundExpr)>,
+    pub filter: Option<BoundExpr>,
+    pub returning: Option<BoundReturning>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BoundDelete {
+    pub table_id: TableId,
+    pub table_name: String,
+    pub schema: TableSchema,
+    pub relation: BoundRelation,
+    pub filter: Option<BoundExpr>,
+    pub returning: Option<BoundReturning>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BoundReturning {
+    pub columns: Vec<ColumnMeta>,
+    pub exprs: Vec<BoundExpr>,
+}

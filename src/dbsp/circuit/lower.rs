@@ -1,0 +1,683 @@
+use super::*;
+
+pub(super) fn project_view_batch(
+    batch: &RecordBatch,
+    projection: &[usize],
+    output_schema: &SchemaRef,
+) -> Result<RecordBatch> {
+    let n = batch.num_rows();
+    if output_schema.fields().is_empty() {
+        return zero_col_record_batch(Arc::clone(output_schema), n);
+    }
+    let mut cols: Vec<ArrayRef> = Vec::with_capacity(projection.len());
+    for &idx in projection {
+        let col = batch.columns().get(idx).ok_or_else(|| {
+            Error::InvalidSchema(format!(
+                "ViewScan projection index {idx} out of bounds (width {})",
+                batch.num_columns()
+            ))
+        })?;
+        cols.push(Arc::clone(col));
+    }
+    RecordBatch::try_new(Arc::clone(output_schema), cols).map_err(Into::into)
+}
+
+// ============================================================================
+// Lowering (`PlanGraph -> DbspCircuit`)
+// ============================================================================
+
+fn cols_to_slot_map(cols: &[ColId]) -> BTreeMap<ColId, usize> {
+    cols.iter().enumerate().map(|(i, &c)| (c, i)).collect()
+}
+
+fn schema_for_cols(graph: &PlanGraph, cols: &[ColId]) -> SchemaRef {
+    let fields: Vec<Field> = cols
+        .iter()
+        .map(|&cid| {
+            let info = graph.col_info(cid);
+            Field::new(&info.name, info.data_type.to_arrow_type(), true)
+        })
+        .collect();
+    Arc::new(Schema::new(fields))
+}
+
+fn types_for_cols(graph: &PlanGraph, cols: &[ColId]) -> Vec<DataType> {
+    cols.iter()
+        .map(|&cid| graph.col_info(cid).data_type)
+        .collect()
+}
+
+/// Lower a validated [`PlanGraph`] structurally. Inspect it immediately with
+/// [`DbspCircuit::explain_dbsp`] or call [`DbspCircuit::bootstrap_from_snapshot`]
+/// once to activate it for incremental updates.
+pub fn lower_plan_graph_to_circuit<C: CircuitCatalog + ?Sized>(
+    graph: &PlanGraph,
+    meta: &PlanMeta,
+    catalog: &C,
+    refresh_mode: ViewRefreshMode,
+    spine_factory: SpineFactory,
+) -> Result<DbspCircuit> {
+    validate_dbsp_plan(graph, meta, catalog, refresh_mode)?;
+
+    let topo = graph.topological_order()?;
+    let mut node_to_stream: HashMap<NodeId, StreamId> = HashMap::with_capacity(topo.len());
+    let mut stream_cols: Vec<Vec<ColId>> = Vec::with_capacity(topo.len() + 1);
+    let mut ops: Vec<CircuitOp> = Vec::with_capacity(topo.len() + 1);
+    let mut ref_counts: Vec<u32> = Vec::with_capacity(topo.len() + 1);
+    let mut source_tables: BTreeSet<TableId> = BTreeSet::new();
+    let mut source_views: BTreeSet<ViewId> = BTreeSet::new();
+
+    let mut is_pure_linear = true;
+    let mut linear_ops: Vec<LinearOpSpec> = Vec::new();
+
+    for node_id in topo {
+        let rc = meta
+            .ref_counts
+            .get(node_id.0 as usize)
+            .copied()
+            .unwrap_or(1);
+        let sid = StreamId(ops.len());
+
+        match graph.node(node_id) {
+            RelNode::Scan {
+                table_id,
+                table_name,
+                cols,
+                pushed_filters,
+                ..
+            } => {
+                source_tables.insert(*table_id);
+                let table_schema = catalog.lookup_table_schema(*table_id)?;
+                let mut scan_sources = Vec::with_capacity(cols.len());
+                let mut out_cids = Vec::with_capacity(cols.len());
+                for &(tcr, cid) in cols {
+                    out_cids.push(cid);
+                    match tcr {
+                        TableColRef::User(u) => {
+                            let col_def = table_schema.columns.get(u).ok_or_else(|| {
+                                Error::InvalidSchema(format!(
+                                    "Scan column index {u} out of bounds for table '{table_name}'"
+                                ))
+                            })?;
+                            scan_sources.push(ScanColSource::User {
+                                col_idx: u,
+                                default_val: col_def.default.clone().unwrap_or(Value::Null),
+                                data_type: col_def.data_type,
+                            });
+                        }
+                        TableColRef::RowId => {
+                            scan_sources.push(ScanColSource::UnusedRowId);
+                        }
+                    }
+                }
+                let output_schema = schema_for_cols(graph, &out_cids);
+                let slots = cols_to_slot_map(&out_cids);
+                let mut vec_preds = pushed_filters
+                    .iter()
+                    .map(|f| VecExpr::from_mir(f, &slots, &graph.cols))
+                    .collect::<Result<Vec<_>>>()?;
+                let pushed_filter = match vec_preds.len() {
+                    0 => None,
+                    1 => Some(vec_preds.pop().unwrap()),
+                    _ => Some(VecExpr::AndChain(vec_preds).compile()),
+                };
+                if is_pure_linear {
+                    linear_ops.push(LinearOpSpec::Scan {
+                        table_id: *table_id,
+                        cols: scan_sources.clone(),
+                        output_schema: Arc::clone(&output_schema),
+                        pushed_filter: pushed_filter.clone(),
+                    });
+                }
+                ops.push(CircuitOp::Scan {
+                    table_id: *table_id,
+                    table_name: table_name.clone(),
+                    cols: scan_sources,
+                    output_schema,
+                    pushed_filter,
+                });
+                stream_cols.push(out_cids);
+            }
+            RelNode::ViewScan {
+                view_name, cols, ..
+            } => {
+                is_pure_linear = false;
+                let info = catalog.lookup_view_info(view_name).ok_or_else(|| {
+                    Error::SqlPlan(format!(
+                        "materialized view '{view_name}' is no longer available"
+                    ))
+                })?;
+                source_views.insert(info.view_id);
+                let projection: Vec<usize> = cols.iter().map(|&(v_idx, _)| v_idx).collect();
+                let out_cids: Vec<ColId> = cols.iter().map(|&(_, cid)| cid).collect();
+                let full_width = info.output_schema.fields().len();
+                let is_full_identity = projection.len() == full_width
+                    && projection.iter().enumerate().all(|(i, &p)| i == p);
+                let output_schema = schema_for_cols(graph, &out_cids);
+                ops.push(CircuitOp::ViewScan {
+                    view_id: info.view_id,
+                    view_name: view_name.clone(),
+                    projection,
+                    output_schema,
+                    is_full_identity,
+                });
+                stream_cols.push(out_cids);
+            }
+            RelNode::Values { cols, rows } => {
+                let output_schema = schema_for_cols(graph, cols);
+                let empty_slots = BTreeMap::new();
+                let init_rows = rows
+                    .iter()
+                    .map(|r| {
+                        r.iter()
+                            .map(|e| e.to_bound_expr(&empty_slots, &graph.cols))
+                            .collect::<Result<Vec<_>>>()
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                if is_pure_linear {
+                    linear_ops.push(LinearOpSpec::Values);
+                }
+                ops.push(CircuitOp::Values {
+                    init_row_count: init_rows.len(),
+                    init_rows,
+                    output_schema,
+                });
+                stream_cols.push(cols.clone());
+            }
+            RelNode::Empty { cols } => {
+                let output_schema = schema_for_cols(graph, cols);
+                if is_pure_linear {
+                    linear_ops.push(LinearOpSpec::Empty);
+                }
+                ops.push(CircuitOp::Empty { output_schema });
+                stream_cols.push(cols.clone());
+            }
+            RelNode::Filter { input, predicates } => {
+                let inp_sid = node_to_stream[input];
+                let in_cols = stream_cols[inp_sid.0].clone();
+                let output_schema = schema_for_cols(graph, &in_cols);
+                let slots = cols_to_slot_map(&in_cols);
+                let mut vec_preds = predicates
+                    .iter()
+                    .map(|p| VecExpr::from_mir(p, &slots, &graph.cols))
+                    .collect::<Result<Vec<_>>>()?;
+                let predicate = match vec_preds.len() {
+                    0 => VecExpr::Literal(Value::Bool(true)),
+                    1 => vec_preds.pop().unwrap(),
+                    _ => VecExpr::AndChain(vec_preds).compile(),
+                };
+                if is_pure_linear {
+                    linear_ops.push(LinearOpSpec::Filter {
+                        input: inp_sid,
+                        predicate: predicate.clone(),
+                    });
+                }
+                ops.push(CircuitOp::Filter {
+                    input: inp_sid,
+                    predicate,
+                    output_schema,
+                });
+                stream_cols.push(in_cols);
+            }
+            RelNode::Project { input, exprs } => {
+                let inp_sid = node_to_stream[input];
+                let in_cols = &stream_cols[inp_sid.0];
+                let slots = cols_to_slot_map(in_cols);
+                let mut vec_exprs = Vec::with_capacity(exprs.len());
+                let mut out_cids = Vec::with_capacity(exprs.len());
+                for (cid, e) in exprs {
+                    vec_exprs.push(VecExpr::from_mir(e, &slots, &graph.cols)?);
+                    out_cids.push(*cid);
+                }
+                let output_schema = schema_for_cols(graph, &out_cids);
+                let output_types = types_for_cols(graph, &out_cids);
+                if is_pure_linear {
+                    linear_ops.push(LinearOpSpec::Project {
+                        input: inp_sid,
+                        exprs: vec_exprs.clone(),
+                        output_types: output_types.clone(),
+                        output_schema: Arc::clone(&output_schema),
+                    });
+                }
+                ops.push(CircuitOp::Project {
+                    input: inp_sid,
+                    exprs: vec_exprs,
+                    output_types,
+                    output_schema,
+                });
+                stream_cols.push(out_cids);
+            }
+            RelNode::UnionAll {
+                inputs,
+                output_cols,
+            } => {
+                let input_sids: Vec<StreamId> = inputs.iter().map(|n| node_to_stream[n]).collect();
+                let output_schema = schema_for_cols(graph, output_cols);
+                if is_pure_linear {
+                    linear_ops.push(LinearOpSpec::UnionAll {
+                        inputs: input_sids.clone(),
+                        output_schema: Arc::clone(&output_schema),
+                    });
+                }
+                ops.push(CircuitOp::UnionAll {
+                    inputs: input_sids,
+                    output_schema,
+                });
+                stream_cols.push(output_cols.clone());
+            }
+            RelNode::Negate { input } => {
+                let inp_sid = node_to_stream[input];
+                let in_cols = stream_cols[inp_sid.0].clone();
+                let output_schema = schema_for_cols(graph, &in_cols);
+                if is_pure_linear {
+                    linear_ops.push(LinearOpSpec::Negate { input: inp_sid });
+                }
+                ops.push(CircuitOp::Negate {
+                    input: inp_sid,
+                    output_schema,
+                });
+                stream_cols.push(in_cols);
+            }
+            RelNode::Distinct { input } => {
+                is_pure_linear = false;
+                let inp_sid = node_to_stream[input];
+                let in_cols = stream_cols[inp_sid.0].clone();
+                let schema = schema_for_cols(graph, &in_cols);
+                let op = SpineDistinctOp::new(schema, &spine_factory);
+                ops.push(CircuitOp::Distinct { input: inp_sid, op });
+                stream_cols.push(in_cols);
+            }
+            RelNode::Join {
+                left,
+                right,
+                kind,
+                eq_keys,
+                residual,
+                ..
+            } => {
+                is_pure_linear = false;
+                let l_sid = node_to_stream[left];
+                let r_sid = node_to_stream[right];
+                let l_cols = stream_cols[l_sid.0].clone();
+                let r_cols = stream_cols[r_sid.0].clone();
+                let l_schema = schema_for_cols(graph, &l_cols);
+                let r_schema = schema_for_cols(graph, &r_cols);
+                let l_slots = cols_to_slot_map(&l_cols);
+                let r_slots = cols_to_slot_map(&r_cols);
+
+                let mut joined_cols = l_cols.clone();
+                joined_cols.extend_from_slice(&r_cols);
+                let joined_slots = cols_to_slot_map(&joined_cols);
+
+                let mut left_exprs = Vec::with_capacity(eq_keys.len());
+                let mut right_exprs = Vec::with_capacity(eq_keys.len());
+                let mut null_safe = Vec::with_capacity(eq_keys.len());
+                let mut bloom_types = Vec::with_capacity(eq_keys.len());
+                let mut all_typed = true;
+                let keys = eq_keys
+                    .iter()
+                    .map(|k| {
+                        let left = VecExpr::from_mir(&k.left, &l_slots, &graph.cols)?;
+                        let right = VecExpr::from_mir(&k.right, &r_slots, &graph.cols)?;
+                        let mode = resolve_join_key_pair(left.runtime_type(), right.runtime_type());
+                        Ok((left, right, mode))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                // Truly mixed families may require parsing or a comparison
+                // error even when their bytes differ. Pure numeric dynamic
+                // keys can still use exact tagged lookup.
+                let deferred = keys.iter().any(|(l, r, mode)| {
+                    *mode == Comparison::Deferred
+                        || (*mode == Comparison::Tagged
+                            && [l, r].iter().any(|e| {
+                                matches!(
+                                    e.sort_key_type(&[]),
+                                    crate::exec::vec_expr::SortKeyType::Unknown
+                                )
+                            }))
+                });
+                let mut preds = Vec::new();
+                for (k, (left, right, mode)) in eq_keys.iter().zip(keys) {
+                    if mode == Comparison::Tagged {
+                        all_typed = false;
+                    }
+                    if deferred {
+                        // Only the NULL gate is safe to index. Preserve the order of
+                        // comparisons, including a preceding mismatching component.
+                        let gate = |e: VecExpr| {
+                            if k.null_safe {
+                                VecExpr::Literal(Value::Bool(true))
+                            } else {
+                                VecExpr::Case {
+                                    operand: None,
+                                    when_then: vec![(
+                                        VecExpr::IsNotNull(Box::new(e)),
+                                        VecExpr::Literal(Value::Bool(true)),
+                                    )],
+                                    else_expr: None,
+                                }
+                                .compile()
+                            }
+                        };
+                        left_exprs.push(gate(left));
+                        right_exprs.push(gate(right));
+                        bloom_types.push(DataType::Bool);
+                        use crate::sql::expr::BinaryOp;
+                        preds.push(
+                            VecExpr::Binary {
+                                left: Box::new(VecExpr::from_mir(
+                                    &k.left,
+                                    &joined_slots,
+                                    &graph.cols,
+                                )?),
+                                op: if k.null_safe {
+                                    BinaryOp::IsNotDistinctFrom
+                                } else {
+                                    BinaryOp::Eq
+                                },
+                                right: Box::new(VecExpr::from_mir(
+                                    &k.right,
+                                    &joined_slots,
+                                    &graph.cols,
+                                )?),
+                            }
+                            .compile(),
+                        );
+                    } else {
+                        if let Comparison::Fixed(t) = mode {
+                            bloom_types.push(t);
+                        }
+                        left_exprs.push(left);
+                        right_exprs.push(right);
+                    }
+                    null_safe.push(k.null_safe);
+                }
+                let key_spec = JoinKeySpec {
+                    left_exprs,
+                    right_exprs,
+                    null_safe,
+                    bloom_types: (all_typed && !eq_keys.is_empty()).then_some(bloom_types),
+                };
+                for r in residual {
+                    preds.push(VecExpr::from_mir(r, &joined_slots, &graph.cols)?);
+                }
+                let vec_residual = conjuncts(preds).into_iter().collect();
+                match kind {
+                    JoinKind::Inner | JoinKind::Cross => {
+                        let op = SpineBilinearJoinOp::new(
+                            *kind,
+                            l_schema,
+                            r_schema,
+                            key_spec,
+                            vec_residual,
+                            &spine_factory,
+                        )?;
+                        ops.push(CircuitOp::BilinearJoin {
+                            left: l_sid,
+                            right: r_sid,
+                            op,
+                        });
+                        stream_cols.push(joined_cols);
+                    }
+                    JoinKind::Left => {
+                        let op = SpineOuterJoinOp::new(
+                            l_schema,
+                            r_schema,
+                            key_spec,
+                            vec_residual,
+                            &spine_factory,
+                        );
+                        ops.push(CircuitOp::OuterJoin {
+                            left: l_sid,
+                            right: r_sid,
+                            op,
+                        });
+                        stream_cols.push(joined_cols);
+                    }
+                    JoinKind::Semi | JoinKind::Anti => {
+                        let op = SpineSemiJoinOp::new(
+                            *kind,
+                            l_schema,
+                            r_schema,
+                            key_spec,
+                            vec_residual,
+                            &spine_factory,
+                        )?;
+                        ops.push(CircuitOp::SemiJoin {
+                            left: l_sid,
+                            right: r_sid,
+                            op,
+                        });
+                        stream_cols.push(l_cols);
+                    }
+                    other => {
+                        return Err(Error::ViewNotIncremental(format!("Join({other:?})")));
+                    }
+                }
+            }
+            RelNode::Aggregate {
+                input,
+                group_by,
+                aggs,
+            } => {
+                is_pure_linear = false;
+                let inp_sid = node_to_stream[input];
+                let in_cols = &stream_cols[inp_sid.0];
+                let input_schema = schema_for_cols(graph, in_cols);
+                let slots = cols_to_slot_map(in_cols);
+
+                let vec_gb = group_by
+                    .iter()
+                    .map(|&c| VecExpr::from_mir(&MirExpr::Col(c), &slots, &graph.cols))
+                    .collect::<Result<Vec<_>>>()?;
+                let group_types = types_for_cols(graph, group_by);
+
+                let mut vec_aggs = Vec::with_capacity(aggs.len());
+                let mut out_cids = group_by.clone();
+                for (cid, a) in aggs {
+                    let arg = a
+                        .arg
+                        .as_ref()
+                        .map(|e| VecExpr::from_mir(e, &slots, &graph.cols))
+                        .transpose()?;
+                    vec_aggs.push(VecAggSpec {
+                        kind: a.kind,
+                        arg,
+                        distinct: a.distinct,
+                        output_type: a.output_type,
+                    });
+                    out_cids.push(*cid);
+                }
+                let output_schema = schema_for_cols(graph, &out_cids);
+                let op = SpineGroupByOp::new(
+                    input_schema,
+                    output_schema,
+                    vec_gb,
+                    group_types,
+                    vec_aggs,
+                    &spine_factory,
+                )?;
+                ops.push(CircuitOp::GroupBy { input: inp_sid, op });
+                stream_cols.push(out_cids);
+            }
+            RelNode::Window {
+                input,
+                partition_by,
+                order_by,
+                funcs,
+            } => {
+                is_pure_linear = false;
+                let inp_sid = node_to_stream[input];
+                let in_cols = stream_cols[inp_sid.0].clone();
+                let input_schema = schema_for_cols(graph, &in_cols);
+                let slots = cols_to_slot_map(&in_cols);
+
+                let vec_part = partition_by
+                    .iter()
+                    .map(|p| VecExpr::from_mir(p, &slots, &graph.cols))
+                    .collect::<Result<Vec<_>>>()?;
+                let vec_ord = order_by
+                    .iter()
+                    .map(|o| {
+                        Ok::<_, Error>(SortKeySpec {
+                            expr: VecExpr::from_mir(&o.expr, &slots, &graph.cols)?,
+                            asc: o.asc,
+                            nulls_first: o.nulls_first,
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let mut out_cids = in_cols;
+                let mut vec_funcs = Vec::with_capacity(funcs.len());
+                for (cid, f) in funcs {
+                    let args = f
+                        .args
+                        .iter()
+                        .map(|a| VecExpr::from_mir(a, &slots, &graph.cols))
+                        .collect::<Result<Vec<_>>>()?;
+                    vec_funcs.push(VecWindowFunc {
+                        func: f.func,
+                        args,
+                        frame: f.frame,
+                        output_type: f.output_type,
+                    });
+                    out_cids.push(*cid);
+                }
+                let output_schema = schema_for_cols(graph, &out_cids);
+                let op = SpineWindowOp::new(
+                    input_schema,
+                    output_schema,
+                    vec_part,
+                    vec_ord,
+                    vec_funcs,
+                    &spine_factory,
+                )?;
+                ops.push(CircuitOp::Window { input: inp_sid, op });
+                stream_cols.push(out_cids);
+            }
+            RelNode::TopK {
+                input,
+                order_by,
+                limit,
+                offset,
+            } => {
+                is_pure_linear = false;
+                let inp_sid = node_to_stream[input];
+                let in_cols = stream_cols[inp_sid.0].clone();
+                let schema = schema_for_cols(graph, &in_cols);
+                let slots = cols_to_slot_map(&in_cols);
+                let sort_keys = order_by
+                    .iter()
+                    .map(|o| {
+                        Ok::<_, Error>(SortKeySpec {
+                            expr: VecExpr::from_mir(&o.expr, &slots, &graph.cols)?,
+                            asc: o.asc,
+                            nulls_first: o.nulls_first,
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let lim_val = eval_const_nonneg_usize(
+                    limit
+                        .as_ref()
+                        .ok_or_else(|| Error::ViewNotIncremental("TopK without LIMIT".into()))?,
+                    &graph.cols,
+                    "LIMIT",
+                )?;
+                let off_val = match offset {
+                    Some(o) => eval_const_nonneg_usize(o, &graph.cols, "OFFSET")?,
+                    None => 0,
+                };
+                let op = SpineTopKOp::new(schema, sort_keys, lim_val, off_val, &spine_factory);
+                ops.push(CircuitOp::TopK { input: inp_sid, op });
+                stream_cols.push(in_cols);
+            }
+            RelNode::Apply { .. } => {
+                return Err(Error::ViewNotIncremental(
+                    "correlated subquery (Apply) could not be decorrelated".into(),
+                ));
+            }
+        }
+
+        node_to_stream.insert(node_id, sid);
+        ref_counts.push(rc);
+    }
+
+    let mut root_sid = node_to_stream[&graph.root];
+    let root_cols = &stream_cols[root_sid.0];
+
+    // Align final output layout/names to `graph.output_cols` if order or subset differs.
+    if root_cols != &graph.output_cols {
+        let slots = cols_to_slot_map(root_cols);
+        let exprs = graph
+            .output_cols
+            .iter()
+            .map(|&c| VecExpr::from_mir(&MirExpr::Col(c), &slots, &graph.cols))
+            .collect::<Result<Vec<_>>>()?;
+        let output_schema = schema_for_cols(graph, &graph.output_cols);
+        let output_types = types_for_cols(graph, &graph.output_cols);
+        let new_sid = StreamId(ops.len());
+        if is_pure_linear {
+            linear_ops.push(LinearOpSpec::Project {
+                input: root_sid,
+                exprs: exprs.clone(),
+                output_types: output_types.clone(),
+                output_schema: Arc::clone(&output_schema),
+            });
+        }
+        ops.push(CircuitOp::Project {
+            input: root_sid,
+            exprs,
+            output_types,
+            output_schema,
+        });
+        ref_counts.push(1);
+        root_sid = new_sid;
+    }
+
+    let output_columns: Vec<ColumnMeta> = graph
+        .output_cols
+        .iter()
+        .map(|&cid| {
+            let info = graph.col_info(cid);
+            ColumnMeta::new(info.name.clone(), info.data_type, info.nullable)
+        })
+        .collect();
+    let output_schema = schema_for_cols(graph, &graph.output_cols);
+    let mut output_spine =
+        spine_factory.create_spine(Arc::clone(&output_schema), SpineKeySpec::FullRow)?;
+    // `output_spine` is only scanned sequentially (never point-queried), so skip Bloom RAM.
+    output_spine.set_enable_bloom(false);
+
+    let (commit_mode, linear_eval) = if is_pure_linear && source_views.is_empty() {
+        (
+            CircuitCommitMode::OptimisticLinear,
+            Some(Arc::new(LinearCircuitEval {
+                ops: linear_ops,
+                root: root_sid,
+                output_schema: Arc::clone(&output_schema),
+                spill: Arc::clone(&spine_factory.spill),
+                target_batch_size: spine_factory.target_batch_size,
+                target_batch_bytes: spine_factory.target_batch_bytes,
+                optimistic_budget_bytes: spine_factory.mem_budget_bytes,
+            })),
+        )
+    } else {
+        (CircuitCommitMode::ExactFallback, None)
+    };
+
+    let circuit = DbspCircuit {
+        bootstrapped: false,
+        ops,
+        ref_counts,
+        root: root_sid,
+        output_columns,
+        output_schema,
+        source_table_ids: source_tables.into_iter().collect(),
+        source_view_ids: source_views.into_iter().collect(),
+        commit_mode,
+        linear_eval,
+        factory: spine_factory,
+        output_spine,
+    };
+
+    Ok(circuit)
+}

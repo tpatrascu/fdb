@@ -1,0 +1,207 @@
+use super::*;
+/// Return the remapped upstream root and the columns for reference-specific projections.
+pub(crate) fn inline_single_view_scan(
+    dst: &mut PlanGraph,
+    up_graph: &PlanGraph,
+) -> Result<(NodeId, Vec<ColId>)> {
+    let mut col_map: BTreeMap<ColId, ColId> = BTreeMap::new();
+    for (idx, ci) in up_graph.cols.iter().enumerate() {
+        let mapped = dst.mint_col(ci.name.clone(), ci.data_type, ci.nullable);
+        col_map.insert(ColId(idx as u32), mapped);
+    }
+    let map_col = |c: ColId| -> ColId { col_map.get(&c).copied().unwrap_or(c) };
+
+    let mut node_map: BTreeMap<NodeId, NodeId> = BTreeMap::new();
+    let up_topo = up_graph.topological_order()?;
+    for up_nid in up_topo {
+        let cloned = match up_graph.node(up_nid) {
+            RelNode::Scan {
+                table_id,
+                table_name,
+                schema_version,
+                cols,
+                row_id_range,
+                pushed_filters,
+                index_hint,
+            } => RelNode::Scan {
+                table_id: *table_id,
+                table_name: table_name.clone(),
+                schema_version: *schema_version,
+                cols: cols.iter().map(|&(r, c)| (r, map_col(c))).collect(),
+                row_id_range: row_id_range.as_ref().map(|b| {
+                    Box::new(MirRowIdBounds {
+                        lower: b
+                            .lower
+                            .as_ref()
+                            .map(|(e, inc)| (e.remap_cols(&col_map), *inc)),
+                        upper: b
+                            .upper
+                            .as_ref()
+                            .map(|(e, inc)| (e.remap_cols(&col_map), *inc)),
+                    })
+                }),
+                pushed_filters: pushed_filters
+                    .iter()
+                    .map(|f| f.remap_cols(&col_map))
+                    .collect(),
+                index_hint: index_hint.as_ref().map(|h| {
+                    Box::new(IndexAccessPath {
+                        index_id: h.index_id,
+                        index_name: h.index_name.clone(),
+                        is_unique: h.is_unique,
+                        key_col_types: h.key_col_types.clone(),
+                        eq_prefix: h.eq_prefix.iter().map(|e| e.remap_cols(&col_map)).collect(),
+                        range_lower: h
+                            .range_lower
+                            .as_ref()
+                            .map(|(e, inc)| (e.remap_cols(&col_map), *inc)),
+                        range_upper: h
+                            .range_upper
+                            .as_ref()
+                            .map(|(e, inc)| (e.remap_cols(&col_map), *inc)),
+                        cost: h.cost,
+                    })
+                }),
+            },
+            RelNode::ViewScan {
+                view_name,
+                registration_id,
+                cols,
+            } => RelNode::ViewScan {
+                view_name: view_name.clone(),
+                registration_id: *registration_id,
+                cols: cols.iter().map(|&(pos, c)| (pos, map_col(c))).collect(),
+            },
+            RelNode::Values { cols, rows } => RelNode::Values {
+                cols: cols.iter().map(|&c| map_col(c)).collect(),
+                rows: rows
+                    .iter()
+                    .map(|row| row.iter().map(|e| e.remap_cols(&col_map)).collect())
+                    .collect(),
+            },
+            RelNode::Empty { cols } => RelNode::Empty {
+                cols: cols.iter().map(|&c| map_col(c)).collect(),
+            },
+            RelNode::Filter { input, predicates } => RelNode::Filter {
+                input: node_map[input],
+                predicates: predicates.iter().map(|p| p.remap_cols(&col_map)).collect(),
+            },
+            RelNode::Project { input, exprs } => RelNode::Project {
+                input: node_map[input],
+                exprs: exprs
+                    .iter()
+                    .map(|(c, e)| (map_col(*c), e.remap_cols(&col_map)))
+                    .collect(),
+            },
+            RelNode::UnionAll {
+                inputs,
+                output_cols,
+            } => RelNode::UnionAll {
+                inputs: inputs.iter().map(|n| node_map[n]).collect(),
+                output_cols: output_cols.iter().map(|&c| map_col(c)).collect(),
+            },
+            RelNode::Negate { input } => RelNode::Negate {
+                input: node_map[input],
+            },
+            RelNode::Join {
+                left,
+                right,
+                kind,
+                mark_col,
+                eq_keys,
+                residual,
+            } => RelNode::Join {
+                left: node_map[left],
+                right: node_map[right],
+                kind: *kind,
+                mark_col: mark_col.map(&map_col),
+                eq_keys: eq_keys
+                    .iter()
+                    .map(|k| JoinEqKey {
+                        left: k.left.remap_cols(&col_map),
+                        right: k.right.remap_cols(&col_map),
+                        null_safe: k.null_safe,
+                    })
+                    .collect(),
+                residual: residual.iter().map(|r| r.remap_cols(&col_map)).collect(),
+            },
+            RelNode::Aggregate {
+                input,
+                group_by,
+                aggs,
+            } => RelNode::Aggregate {
+                input: node_map[input],
+                group_by: group_by.iter().map(|&c| map_col(c)).collect(),
+                aggs: aggs
+                    .iter()
+                    .map(|(c, a)| (map_col(*c), a.remap_cols(&col_map)))
+                    .collect(),
+            },
+            RelNode::Distinct { input } => RelNode::Distinct {
+                input: node_map[input],
+            },
+            RelNode::Window {
+                input,
+                partition_by,
+                order_by,
+                funcs,
+            } => RelNode::Window {
+                input: node_map[input],
+                partition_by: partition_by
+                    .iter()
+                    .map(|e| e.remap_cols(&col_map))
+                    .collect(),
+                order_by: order_by.iter().map(|o| o.remap_cols(&col_map)).collect(),
+                funcs: funcs
+                    .iter()
+                    .map(|(c, w)| (map_col(*c), w.remap_cols(&col_map)))
+                    .collect(),
+            },
+            RelNode::TopK {
+                input,
+                order_by,
+                limit,
+                offset,
+            } => RelNode::TopK {
+                input: node_map[input],
+                order_by: order_by.iter().map(|o| o.remap_cols(&col_map)).collect(),
+                limit: limit.as_ref().map(|e| e.remap_cols(&col_map)),
+                offset: offset.as_ref().map(|e| e.remap_cols(&col_map)),
+            },
+            RelNode::Apply {
+                outer,
+                inner,
+                kind,
+                correlated_cols,
+            } => RelNode::Apply {
+                outer: node_map[outer],
+                inner: node_map[inner],
+                kind: match kind {
+                    ApplyKind::Semi => ApplyKind::Semi,
+                    ApplyKind::Anti => ApplyKind::Anti,
+                    ApplyKind::Left => ApplyKind::Left,
+                    ApplyKind::Single { out_col } => ApplyKind::Single {
+                        out_col: map_col(*out_col),
+                    },
+                    ApplyKind::Mark {
+                        out_col,
+                        is_in,
+                        predicate,
+                    } => ApplyKind::Mark {
+                        out_col: map_col(*out_col),
+                        is_in: *is_in,
+                        predicate: predicate.as_ref().map(|p| p.remap_cols(&col_map)),
+                    },
+                },
+                correlated_cols: correlated_cols.iter().map(|&c| map_col(c)).collect(),
+            },
+        };
+        let new_nid = dst.add_node(cloned);
+        node_map.insert(up_nid, new_nid);
+    }
+
+    Ok((
+        node_map[&up_graph.root],
+        up_graph.output_cols.iter().copied().map(map_col).collect(),
+    ))
+}

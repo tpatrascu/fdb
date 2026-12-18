@@ -1,0 +1,427 @@
+use super::*;
+
+struct InlineColumnConstraint {
+    name: Option<String>,
+    unique: bool,
+    is_primary: bool,
+}
+
+/// Identifiers fdb refuses to accept as *user-supplied* column names (R24).
+///
+/// `_row_id` is also a readable virtual column on base-table scans. `_weight` is **not** a
+/// column at all: the Phase 4A cutover removed the virtual weight column and Z-set weights now
+/// travel out of band in the CDC weights array. It stays reserved here so a `CREATE TABLE` /
+/// `ALTER TABLE ADD COLUMN` cannot mint an ordinary user column whose name a CDC consumer
+/// keying on `_weight` would mistake for the Z-set weight. Reserving the *name* deliberately
+/// does not resurrect it as something readable -- `SELECT _weight` remains an unknown column.
+///
+/// This list is only consulted where a *new* name is being introduced. The sites that resolve
+/// an identifier against an existing schema (`CREATE INDEX`, `INSERT` target list, `UPDATE` /
+/// `ON CONFLICT DO UPDATE` assignment targets) keep testing `_row_id` alone: that one really is
+/// a system column there, whereas `_weight` names nothing, so those sites correctly fall
+/// through to their "unknown column" error rather than claiming `_weight` is a system column.
+const RESERVED_COLUMN_NAMES: [&str; 2] = ["_row_id", "_weight"];
+
+fn bind_column_def(c: ast::ColumnDef) -> Result<(ColumnDef, Vec<InlineColumnConstraint>)> {
+    let name = normalize_ident(&c.name);
+    if RESERVED_COLUMN_NAMES.contains(&name.as_str()) {
+        return Err(Error::SqlPlan(format!(
+            "column name '{name}' is reserved for fdb system columns"
+        )));
+    }
+    let data_type = sql_data_type_to_fdb(&c.data_type)?;
+    let mut nullable = true;
+    let mut default = None;
+    let mut col_constraints = Vec::new();
+    for opt in c.options {
+        let opt_name = opt.name.as_ref().map(normalize_ident);
+        match opt.option {
+            ast::ColumnOption::NotNull => nullable = false,
+            ast::ColumnOption::Null => nullable = true,
+            ast::ColumnOption::Default(expr) => {
+                let bound = bind_expr_no_scope(&expr)?;
+                let raw = eval_expr(&bound, &[], &[])?;
+                default = Some(coerce_value(raw, data_type)?);
+            }
+            ast::ColumnOption::PrimaryKey(pk) => {
+                check_constraint_characteristics("PRIMARY KEY", pk.characteristics.as_ref())?;
+                check_index_type(pk.index_type.as_ref(), &pk.index_options)?;
+                check_constraint_include("PRIMARY KEY", &pk.include)?;
+                nullable = false;
+                let cname = opt_name.or_else(|| pk.name.as_ref().map(normalize_ident));
+                col_constraints.push(InlineColumnConstraint {
+                    name: cname,
+                    unique: true,
+                    is_primary: true,
+                });
+            }
+            ast::ColumnOption::Unique(u) => {
+                if matches!(u.nulls_distinct, ast::NullsDistinctOption::NotDistinct) {
+                    return Err(Error::SqlPlan(
+                        "UNIQUE NULLS NOT DISTINCT is not supported".into(),
+                    ));
+                }
+                check_constraint_characteristics("UNIQUE", u.characteristics.as_ref())?;
+                check_index_type(u.index_type.as_ref(), &u.index_options)?;
+                check_constraint_include("UNIQUE", &u.include)?;
+                let cname = opt_name.or_else(|| u.name.as_ref().map(normalize_ident));
+                col_constraints.push(InlineColumnConstraint {
+                    name: cname,
+                    unique: true,
+                    is_primary: false,
+                });
+            }
+            _ => {}
+        }
+    }
+    let mut def = ColumnDef::new(name, data_type, nullable);
+    if let Some(v) = default {
+        def = def.with_default(v);
+    }
+    Ok((def, col_constraints))
+}
+
+/// Reject `PRIMARY KEY` / `UNIQUE` clauses that `sqlparser` accepts but this engine does not
+/// implement, instead of parsing them and silently building something else.
+///
+/// Constraint validation here is immediate on every write, so reporting success for
+/// `DEFERRABLE INITIALLY DEFERRED` (or `NOT ENFORCED`) would promise a guarantee the engine
+/// never provides. `NOT DEFERRABLE` and `INITIALLY IMMEDIATE` describe what the engine already
+/// does and are accepted.
+fn check_constraint_characteristics(
+    kind: &str,
+    characteristics: Option<&ast::ConstraintCharacteristics>,
+) -> Result<()> {
+    let Some(characteristics) = characteristics else {
+        return Ok(());
+    };
+    if characteristics.deferrable == Some(true)
+        || matches!(
+            characteristics.initially,
+            Some(ast::DeferrableInitial::Deferred)
+        )
+    {
+        return Err(Error::SqlPlan(format!(
+            "deferred {kind} constraints are not supported: {kind} is validated immediately on \
+             every write"
+        )));
+    }
+    if characteristics.enforced == Some(false) {
+        return Err(Error::SqlPlan(format!(
+            "NOT ENFORCED {kind} constraints are not supported"
+        )));
+    }
+    Ok(())
+}
+
+/// Reject index access methods other than the B+ tree, which is the only structure `fdb`
+/// builds. Accepting `USING HASH` would create a B+ tree under a name that promises otherwise.
+///
+/// `sqlparser` records `USING` in *two* places depending on where it appears in the statement:
+/// the dedicated `index_type` / `using` field when it precedes the column list, and
+/// `index_options` when it follows. Both have to be checked, or the trailing spelling
+/// (`CREATE INDEX i ON t (a) USING HASH`) slips through.
+fn check_index_type(
+    index_type: Option<&ast::IndexType>,
+    index_options: &[ast::IndexOption],
+) -> Result<()> {
+    let trailing = index_options.iter().filter_map(|opt| match opt {
+        ast::IndexOption::Using(index_type) => Some(index_type),
+        _ => None,
+    });
+    for index_type in index_type.into_iter().chain(trailing) {
+        if !matches!(index_type, ast::IndexType::BTree) {
+            return Err(Error::SqlPlan(format!(
+                "index method {index_type} is not supported: every fdb index is a B+ tree"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Reject an `INCLUDE` list on a `PRIMARY KEY` / `UNIQUE` constraint. `CREATE INDEX ... INCLUDE`
+/// is already rejected, and silently dropping the covered columns here would be the same defect.
+fn check_constraint_include(kind: &str, include: &[ast::Ident]) -> Result<()> {
+    if include.is_empty() {
+        return Ok(());
+    }
+    Err(Error::SqlPlan(format!(
+        "{kind} ... INCLUDE is not supported"
+    )))
+}
+
+fn extract_index_column_name(ic: &ast::IndexColumn) -> Result<String> {
+    if matches!(ic.column.options.sort, Some(ast::OrderBySort::Desc)) {
+        return Err(Error::SqlPlan(
+            "DESC index key ordering is not yet supported".into(),
+        ));
+    }
+    if ic.column.options.nulls_first == Some(true) {
+        return Err(Error::SqlPlan(
+            "NULLS FIRST index ordering is not supported (indexes use NULLS LAST)".into(),
+        ));
+    }
+    if ic.operator_class.is_some() {
+        return Err(Error::SqlPlan(
+            "index operator classes are not supported".into(),
+        ));
+    }
+    match &ic.column.expr {
+        AstExpr::Identifier(ident) => Ok(normalize_ident(ident)),
+        other => Err(Error::SqlPlan(format!(
+            "expression index '{other}' is not supported; specify plain column names"
+        ))),
+    }
+}
+
+pub(super) fn bind_create_table(ct: ast::CreateTable) -> Result<BoundStatement> {
+    let name = normalize_object_name(&ct.name)?;
+    let mut columns = Vec::with_capacity(ct.columns.len());
+    let mut indexes: Vec<BoundTableIndexSpec> = Vec::new();
+    let mut has_primary = false;
+
+    for col in ct.columns {
+        let col_idx = columns.len();
+        let (col_def, col_constraints) = bind_column_def(col)?;
+        let col_name = col_def.name.clone();
+        columns.push(col_def);
+        for InlineColumnConstraint {
+            name: opt_name,
+            unique,
+            is_primary,
+        } in col_constraints
+        {
+            if is_primary {
+                if has_primary {
+                    return Err(Error::SqlPlan(format!(
+                        "multiple primary keys are not allowed on table '{name}'"
+                    )));
+                }
+                has_primary = true;
+            }
+            let idx_name = opt_name.unwrap_or_else(|| {
+                if is_primary {
+                    format!("{name}_pkey")
+                } else {
+                    format!("{name}_{col_name}_key")
+                }
+            });
+            indexes.push(BoundTableIndexSpec {
+                name: idx_name,
+                column_indices: vec![col_idx],
+                unique,
+                is_primary,
+            });
+        }
+    }
+
+    for constraint in ct.constraints {
+        match constraint {
+            ast::TableConstraint::PrimaryKey(pk) => {
+                check_constraint_characteristics("PRIMARY KEY", pk.characteristics.as_ref())?;
+                check_index_type(pk.index_type.as_ref(), &pk.index_options)?;
+                check_constraint_include("PRIMARY KEY", &pk.include)?;
+                if has_primary {
+                    return Err(Error::SqlPlan(format!(
+                        "multiple primary keys are not allowed on table '{name}'"
+                    )));
+                }
+                has_primary = true;
+                if pk.columns.is_empty() {
+                    return Err(Error::SqlPlan(
+                        "PRIMARY KEY constraint must specify at least one column".into(),
+                    ));
+                }
+                let mut col_indices = Vec::with_capacity(pk.columns.len());
+                for ic in &pk.columns {
+                    let cname = extract_index_column_name(ic)?;
+                    let idx = columns
+                        .iter()
+                        .position(|c| c.name == cname)
+                        .ok_or_else(|| {
+                            Error::SqlPlan(format!(
+                                "PRIMARY KEY references unknown column '{cname}' in table '{name}'"
+                            ))
+                        })?;
+                    if col_indices.contains(&idx) {
+                        return Err(Error::SqlPlan(format!(
+                            "duplicate column '{cname}' in PRIMARY KEY"
+                        )));
+                    }
+                    columns[idx].nullable = false;
+                    col_indices.push(idx);
+                }
+                let idx_name = pk
+                    .name
+                    .as_ref()
+                    .or(pk.index_name.as_ref())
+                    .map(normalize_ident)
+                    .unwrap_or_else(|| format!("{name}_pkey"));
+                indexes.push(BoundTableIndexSpec {
+                    name: idx_name,
+                    column_indices: col_indices,
+                    unique: true,
+                    is_primary: true,
+                });
+            }
+            ast::TableConstraint::Unique(u) => {
+                if matches!(u.nulls_distinct, ast::NullsDistinctOption::NotDistinct) {
+                    return Err(Error::SqlPlan(
+                        "UNIQUE NULLS NOT DISTINCT is not supported".into(),
+                    ));
+                }
+                check_constraint_characteristics("UNIQUE", u.characteristics.as_ref())?;
+                check_index_type(u.index_type.as_ref(), &u.index_options)?;
+                check_constraint_include("UNIQUE", &u.include)?;
+                if u.columns.is_empty() {
+                    return Err(Error::SqlPlan(
+                        "UNIQUE constraint must specify at least one column".into(),
+                    ));
+                }
+                let mut col_indices = Vec::with_capacity(u.columns.len());
+                let mut col_names = Vec::with_capacity(u.columns.len());
+                for ic in &u.columns {
+                    let cname = extract_index_column_name(ic)?;
+                    let idx = columns
+                        .iter()
+                        .position(|c| c.name == cname)
+                        .ok_or_else(|| {
+                            Error::SqlPlan(format!(
+                                "UNIQUE references unknown column '{cname}' in table '{name}'"
+                            ))
+                        })?;
+                    if col_indices.contains(&idx) {
+                        return Err(Error::SqlPlan(format!(
+                            "duplicate column '{cname}' in UNIQUE constraint"
+                        )));
+                    }
+                    col_indices.push(idx);
+                    col_names.push(cname);
+                }
+                let idx_name = u
+                    .name
+                    .as_ref()
+                    .or(u.index_name.as_ref())
+                    .map(normalize_ident)
+                    .unwrap_or_else(|| format!("{name}_{}_key", col_names.join("_")));
+                indexes.push(BoundTableIndexSpec {
+                    name: idx_name,
+                    column_indices: col_indices,
+                    unique: true,
+                    is_primary: false,
+                });
+            }
+            other => {
+                return Err(Error::SqlPlan(format!(
+                    "unsupported table constraint: {other}"
+                )));
+            }
+        }
+    }
+
+    Ok(BoundStatement::CreateTable {
+        name,
+        columns,
+        indexes,
+        if_not_exists: ct.if_not_exists,
+    })
+}
+
+pub(super) fn bind_create_index(db: &Database, ci: ast::CreateIndex) -> Result<BoundStatement> {
+    if ci.predicate.is_some() {
+        return Err(Error::SqlPlan(
+            "partial indexes (CREATE INDEX ... WHERE) are not supported".into(),
+        ));
+    }
+    if !ci.include.is_empty() {
+        return Err(Error::SqlPlan(
+            "CREATE INDEX ... INCLUDE is not supported".into(),
+        ));
+    }
+    if ci.nulls_distinct == Some(false) {
+        return Err(Error::SqlPlan(
+            "NULLS NOT DISTINCT indexes are not supported".into(),
+        ));
+    }
+    check_index_type(ci.using.as_ref(), &ci.index_options)?;
+    if ci.concurrently {
+        return Err(Error::SqlPlan(
+            "CREATE INDEX CONCURRENTLY is not supported: index builds take the table's DDL lock"
+                .into(),
+        ));
+    }
+    let table_name = normalize_object_name(&ci.table_name)?;
+    let table_id = db.table_id(&table_name)?;
+    let schema = db.table_schema(table_id)?;
+    if ci.columns.is_empty() {
+        return Err(Error::SqlPlan(
+            "CREATE INDEX must specify at least one column".into(),
+        ));
+    }
+    let mut column_indices = Vec::with_capacity(ci.columns.len());
+    let mut col_names = Vec::with_capacity(ci.columns.len());
+    for ic in &ci.columns {
+        let cname = extract_index_column_name(ic)?;
+        if cname == "_row_id" {
+            return Err(Error::SqlPlan(format!(
+                "cannot create secondary index on system column '{cname}'"
+            )));
+        }
+        let idx = schema.column_index(&cname).ok_or_else(|| {
+            Error::SqlPlan(format!(
+                "unknown column '{cname}' in table '{}'",
+                schema.name
+            ))
+        })?;
+        if column_indices.contains(&idx) {
+            return Err(Error::SqlPlan(format!(
+                "duplicate column '{cname}' in CREATE INDEX"
+            )));
+        }
+        column_indices.push(idx);
+        col_names.push(cname);
+    }
+    let name = match ci.name {
+        Some(obj) => normalize_object_name(&obj)?,
+        None => format!("{table_name}_{}_idx", col_names.join("_")),
+    };
+    Ok(BoundStatement::CreateIndex {
+        name,
+        table_name,
+        table_id,
+        schema_version: schema.version,
+        column_indices,
+        unique: ci.unique,
+        if_not_exists: ci.if_not_exists,
+    })
+}
+
+pub(super) fn bind_alter_table(db: &Database, at: ast::AlterTable) -> Result<BoundStatement> {
+    let table_name = normalize_object_name(&at.name)?;
+    let table_id = db.table_id(&table_name)?;
+    let schema_version = db.table_schema(table_id)?.version;
+    if at.operations.len() != 1 {
+        return Err(Error::SqlPlan(
+            "ALTER TABLE supports one operation per statement".into(),
+        ));
+    }
+    match at.operations.into_iter().next().unwrap() {
+        ast::AlterTableOperation::AddColumn { column_def, .. } => {
+            let (column, col_constraints) = bind_column_def(column_def)?;
+            if !col_constraints.is_empty() {
+                return Err(Error::SqlPlan(
+                    "PRIMARY KEY / UNIQUE constraints in ALTER TABLE ADD COLUMN are not supported; use CREATE UNIQUE INDEX".into(),
+                ));
+            }
+            Ok(BoundStatement::AlterTableAddColumn {
+                table_name,
+                table_id,
+                schema_version,
+                column,
+            })
+        }
+        other => Err(Error::SqlPlan(format!(
+            "unsupported ALTER TABLE operation: {other}"
+        ))),
+    }
+}

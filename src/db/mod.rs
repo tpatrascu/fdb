@@ -1,0 +1,973 @@
+//! Top-level `Database` and `Transaction` orchestration uniting the Arrow CoW BufferPool,
+//! clustered PAX B+ trees, MVCC, WAL + Checkpointing, and DBSP Materialized Views.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::{File, OpenOptions};
+use std::io::Read;
+use std::ops::Range;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
+use std::time::{Duration, Instant};
+
+use arrow_array::RecordBatch;
+
+use crate::btree::{
+    TableHandle, TableMorselPlan, UniqueCheckOutcome, VacuumStats, check_row_unique_conflict,
+    collect_leaves_in_range, collect_table_pages, delete_row, init_empty_table_root, insert_row,
+    point_get, point_get_with_sweeper, row_has_live_key, split_table_morsels, sweep_table_hints,
+    undo_row, update_row, vacuum_table_with_sweeper,
+};
+use crate::cdc::codec::{encode_cdc_entry, pack_frame_entries};
+use crate::cdc::log::CdcAppendTicket;
+use crate::cdc::reader::{AdmittedCdcBatch, AdmittedReadOutcome};
+use crate::cdc::{
+    CdcConfig, CdcDdlEvent, CdcDegradation, CdcEntry, CdcLog, CdcReader, CdcSlot, CdcStats,
+    MAX_FRAME_PAYLOAD_LEN, consolidate_pending_deltas,
+};
+use crate::dbsp::circuit::{
+    CircuitCatalog, DbspCircuit, ViewLookupInfo, lower_plan_graph_to_circuit, validate_dbsp_plan,
+};
+use crate::dbsp::ops::SpineFactory;
+use crate::dbsp::view::{
+    MaterializedView, RetiredViewResources, ViewCdcSubscription, ViewRegistry,
+    build_burst_table_deltas, cdc_burst_byte_cap, count_cdc_batch_rows,
+    estimate_burst_concat_bytes, spawn_async_view_worker,
+};
+use crate::error::{Error, Result};
+use crate::exec::batch::ExecBatch;
+use crate::exec::pipeline::ExecThreadPool;
+use crate::exec::spill::{ReservationKind, RunFdPool, SpineSnapshot};
+use crate::exec::{
+    ArrowPaxBatch, AtomicExecutionStats, ExecutionConfig, MemoryManager, OwnedPaxCursor,
+    PaxCursorTable, PaxRangeCursor, PaxScanConfig, SpillManager,
+    scan_arrow_batches_streaming_with_sweeper, scan_arrow_batches_with_sweeper,
+};
+use crate::index::key::{
+    decode_entry_row_id, encode_index_entry, encode_key_prefix, encode_row_index_entry,
+    encode_row_key_prefix, row_key_has_null, strip_row_id,
+};
+use crate::index::{
+    IndexHandle, IndexRangeCursor, begin_index_build, collect_index_leaf_pages,
+    collect_index_pages, estimate_prefix_ndv, estimate_range_entries, index_delete, index_insert,
+    index_lookup_prefix, index_scan_range, prune_index_entries, snapshot_index_leaf_entries,
+};
+use crate::mvcc::hint_sweeper::{
+    HintSweepResult, HintSweeper, HintSweeperConfig, HintSweeperStats,
+};
+use crate::mvcc::txn::{Snapshot, TxnManager};
+use crate::page::btree_internal::BTreeInternalRef;
+use crate::page::meta::{
+    CatalogData, IndexCatalogEntry, MetaPageData, TableCatalogEntry, ViewCatalogEntry,
+    ViewRefreshMode,
+};
+use crate::page::pax_leaf::{DEFAULT_AVG_VARLEN_BUDGET, PaxLeafRef};
+use crate::page::{
+    DEFAULT_PAGE_SIZE, PageBuf, PageHeader, PageType, stamp_page_checksum, validate_page_size,
+};
+use crate::sql::ir::{MirExpr, NodeId, PlanGraph, RelNode};
+use crate::sql::views::BoundViewPlan;
+use crate::storage::buffer_pool::{BufferPool, BufferPoolStats};
+use crate::storage::disk::DiskManager;
+use crate::types::{
+    ColumnDef, DataType, IndexDef, IndexId, Lsn, PageId, Row, RowId, TableId, TableSchema, TxnId,
+    Value, ViewId, Weight,
+};
+use crate::wal::manager::{GroupCommitConfig, WalManager, WalStats};
+use crate::wal::record::WalRecord;
+use crate::wal::recovery::{RecoveredCdcFrame, RecoveryResult, checkpoint_meta, recover};
+
+/// Database open settings.
+///
+/// ```
+/// use fdb::DbConfig;
+///
+/// let config = DbConfig {
+///     buffer_pool_pages: 256,
+///     ..DbConfig::default()
+/// };
+/// assert_eq!(config.exec.cursor_chunk_leaves, 64);
+/// assert_eq!(config.exec.target_batch_size, 4096);
+/// ```
+#[derive(Debug, Clone)]
+pub struct DbConfig {
+    /// Page size in bytes (power of 2 in `8192..=65536`; default 32 KB).
+    pub page_size: usize,
+    /// Number of 64-byte aligned Arrow buffer frames in the buffer pool.
+    pub buffer_pool_pages: usize,
+    /// Default estimated local heap bytes reserved per varlen column per slot.
+    pub avg_varlen_budget: u32,
+    /// Whether WAL flushes call `fdatasync` on commit.
+    pub sync_on_commit: bool,
+    /// Configuration for lazy quiet-read and background MVCC hint-bit sweeping.
+    pub hint_sweeper: HintSweeperConfig,
+    /// Configuration for epoch-based WAL group commit batching when `sync_on_commit` is enabled.
+    pub group_commit: GroupCommitConfig,
+    /// Unified execution configuration (vectorized batch sizing, scan chunking, parallel workers, memory & spill budgets).
+    pub exec: ExecutionConfig,
+    /// Logical Z-set CDC log configuration (`<db_dir>/cdc/`). Disabled by default.
+    pub cdc: CdcConfig,
+}
+
+impl Default for DbConfig {
+    fn default() -> Self {
+        Self {
+            page_size: DEFAULT_PAGE_SIZE,
+            buffer_pool_pages: 512,
+            avg_varlen_budget: DEFAULT_AVG_VARLEN_BUDGET,
+            sync_on_commit: true,
+            hint_sweeper: HintSweeperConfig::default(),
+            group_commit: GroupCommitConfig::default(),
+            exec: ExecutionConfig::default(),
+            cdc: CdcConfig::default(),
+        }
+    }
+}
+
+/// Cumulative view creation work on this database handle. Times are summed
+/// across attempts, so concurrent scans may overlap. Replay bytes count the
+/// admitted frames and metadata consumed, including work on discarded seeds.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ViewSeedStats {
+    pub gate_time: Duration,
+    /// Longest single hold of the write gate, and so the longest stall a writer can see.
+    pub max_gate_time: Duration,
+    pub off_gate_time: Duration,
+    pub max_commit_lag: u64,
+    /// Most CDC frame bytes appended but not yet replayed when a catch-up round began.
+    pub max_lag_bytes: u64,
+    pub replay_bytes: usize,
+    pub replay_frames: usize,
+    pub pressure_retries: u64,
+    pub fresh_snapshots: u64,
+    /// Tails replayed under the gate: short ones, and ones that writers kept from shrinking.
+    pub gated_tail_replays: u64,
+    pub gated_enrollment_failures: u64,
+    pub gated_history_gaps: u64,
+    pub gated_long_tails: u64,
+}
+
+struct SeedTimer<'a> {
+    stats: &'a Mutex<ViewSeedStats>,
+    start: Instant,
+    gated: bool,
+}
+
+impl Drop for SeedTimer<'_> {
+    fn drop(&mut self) {
+        let elapsed = self.start.elapsed();
+        let mut stats = self.stats.lock().unwrap();
+        if self.gated {
+            stats.gate_time += elapsed;
+            stats.max_gate_time = stats.max_gate_time.max(elapsed);
+        } else {
+            stats.off_gate_time += elapsed;
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DatabaseStats {
+    pub page_size: usize,
+    pub total_pages_allocated: u32,
+    pub table_count: usize,
+    pub latest_commit_ts: u64,
+    pub current_lsn: Lsn,
+    pub buffer_pool: BufferPoolStats,
+    pub visibility_fast_path_hits: u64,
+    pub visibility_slow_path_scans: u64,
+    pub hint_sweeper: HintSweeperStats,
+    pub wal: WalStats,
+    pub cdc: CdcStats,
+    pub spine_compactions: u64,
+    pub view_seeds: ViewSeedStats,
+}
+
+struct CommitPublishState {
+    next_publish_ts: u64,
+}
+
+struct CatalogState {
+    next_table_id: u32,
+    next_index_id: u32,
+    next_view_id: u32,
+    incomplete_drop: Option<TableId>,
+    tables_by_id: HashMap<TableId, Arc<TableHandle>>,
+    table_ids_by_name: HashMap<String, TableId>,
+    indexes_by_id: HashMap<IndexId, Arc<IndexHandle>>,
+    index_ids_by_name: HashMap<String, IndexId>,
+    table_indexes: HashMap<TableId, Vec<IndexId>>,
+    views_catalog: Vec<ViewCatalogEntry>,
+}
+
+pub struct Database {
+    // Dropped first so the background sweeper thread exits before storage handles close.
+    hint_sweeper: HintSweeper,
+    dir: PathBuf,
+    config: DbConfig,
+    disk: Arc<DiskManager>,
+    wal: Arc<WalManager>,
+    cdc: Arc<CdcLog>,
+    bp: Arc<BufferPool>,
+    memory_mgr: Arc<MemoryManager>,
+    spill_mgr: Arc<SpillManager>,
+    /// Helper threads shared by every query's parallel stages. Joined by `Drop`.
+    exec_pool: Arc<ExecThreadPool>,
+    txn_mgr: Arc<TxnManager>,
+    catalog: RwLock<CatalogState>,
+    catalog_persist_lock: Mutex<()>,
+    checkpoint_gate: Arc<RwLock<()>>,
+    /// Shared read lock held by concurrent commits; exclusive write lock held by DDL and view
+    /// registration/drop to drain in-flight commits cleanly.
+    commit_ddl_gate: RwLock<()>,
+    seed_admission: Mutex<SeedAdmission>,
+    seed_changed: Condvar,
+    view_seeds: Mutex<ViewSeedStats>,
+    /// Stage 1 lock: assigns monotonic `commit_ts` and appends `WalRecord::TxnCommit` in order.
+    commit_assign_lock: Mutex<()>,
+    /// Stage 3 sequencer: publishes `TxnStatus::Committed` and applies DBSP views in strict `commit_ts` order.
+    commit_publish_state: Mutex<CommitPublishState>,
+    commit_publish_cv: Condvar,
+    /// Highest `commit_ts` whose Stage 3 publication (MVCC, CDC and every synchronous view swap)
+    /// has completed. Updated under `commit_publish_state` (lock order: `commit_publish_state`
+    /// then `published_frontier`) and read by view barriers without the sequencer lock, so a
+    /// barrier never waits behind an in-progress Stage 3.
+    published_frontier: Mutex<u64>,
+    published_frontier_cv: Condvar,
+    views: ViewRegistry,
+    spine_compactions: Arc<AtomicU64>,
+    /// Monotonic latch: `true` once anything in this process could ever consume logical Z-set
+    /// deltas (`cdc.enabled`, a durable slot, a CDC view watermark or a registered materialized
+    /// view). Transactions that begin while it is `false` skip buffering `pending_deltas`
+    /// entirely, which is what keeps a bulk load from holding a second copy of every mutated
+    /// row for a consumer that does not exist.
+    ///
+    /// **Never cleared.** Dropping the last slot or view only reverts to the unconditional
+    /// always-record behaviour, which is always safe; clearing it would reintroduce the skip for
+    /// transactions that may still race a *new* consumer.
+    ///
+    /// Armed strictly *before* the new consumer becomes visible, and read once per transaction
+    /// at `begin`. `SeqCst` on both sides: the orderings that matter here are against the
+    /// mutex-protected consumer registries (`CdcLog::inner`, `ViewRegistry::inner`), not against
+    /// this flag alone, and a commit-path flag whose cost is one uncontended atomic load per
+    /// transaction has no reason to trade reasoning clarity for a weaker ordering.
+    ///
+    /// Arming before publishing the consumer is necessary but not sufficient: a transaction that
+    /// began earlier has already latched `false`. `TxnState::commit` closes that window by
+    /// failing such a transaction closed with [`Error::CdcConsumerRaced`] -- see
+    /// [`Database::create_cdc_slot_with_snapshot`].
+    delta_recording_armed: AtomicBool,
+    last_recovery: Option<RecoveryResult>,
+    /// One-shot test hook fired inside `vacuum`'s index maintenance exclusion, between the
+    /// liveness decision for an index and the prune that acts on it. Mirrors
+    /// `WalManager::test_write_hook`: private, so the deterministic regression test for that
+    /// window lives in this module's `tests` submodule, and compiled out of release builds.
+    #[cfg(test)]
+    test_vacuum_prune_hook: Mutex<Option<VacuumPruneHook>>,
+    #[cfg(test)]
+    test_apply_views_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// One-shot test hook handed to the next async materialized view created, which its worker
+    /// runs once before its first CDC read (see `MaterializedView::set_test_async_start_hook`).
+    #[cfg(test)]
+    test_async_worker_start_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Runs once in the next view creation, after Phase A released `commit_ddl_gate` and before
+    /// the snapshot scan.
+    #[cfg(test)]
+    test_view_seed_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Called by each seed just before it takes the gates to register, with the zero-based
+    /// call number.
+    #[cfg(test)]
+    #[allow(clippy::type_complexity)]
+    test_seed_register_hook: Mutex<Option<Box<dyn FnMut(usize) + Send>>>,
+    #[cfg(test)]
+    test_seed_register_calls: std::sync::atomic::AtomicUsize,
+    /// Cancellation flag of the last circuit lowered for a view.
+    #[cfg(test)]
+    test_seed_cancel: Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>,
+    /// Runs once before the next DDL CDC append with `(published_frontier, ddl_ts)`.
+    #[cfg(test)]
+    test_before_ddl_cdc_append_hook: Mutex<Option<BeforeDdlCdcAppendHook>>,
+    /// Operator step hooks attached to every view circuit lowered from now on.
+    #[cfg(test)]
+    test_op_hooks: Mutex<Option<Arc<crate::dbsp::ops::TestOpHooks>>>,
+    /// One-shot test hook fired in Stage 3 right before `cdc.append_committed`.
+    ///
+    /// * `Ok(false)` skips the CDC append without degrading the log (simulating a crash between
+    ///   the durable WAL `TxnCommit` and the Stage 3 CDC write).
+    /// * `Err(_)` takes the real append-failure path, degrading the log exactly as a failing
+    ///   `CdcLog::append_committed` would.
+    #[cfg(test)]
+    test_before_cdc_append_hook: Mutex<Option<BeforeCdcAppendHook>>,
+    /// One-shot test hook fired with the reserved `commit_ts` once Stage 2's durable WAL sync has
+    /// succeeded and before Stage 3 publishes anything. Parking a committing thread here
+    /// reproduces the exact window in which a `commit_ts` is reserved, durable and still
+    /// unpublished, which is what slot creation has to drain (F-004).
+    #[cfg(test)]
+    test_before_publish_hook: Mutex<Option<BeforePublishHook>>,
+    /// One-shot test hook fired on the committing thread after its views are prepared (Tier-1
+    /// reservations admitted / Tier-2 steps prepared) and before Stage 1 or WAL sync starts.
+    #[cfg(test)]
+    test_after_view_prepare_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Allocations observed on committing threads inside Stage-3 `apply_views` (F-005), and
+    /// the number of such applies.
+    #[cfg(test)]
+    test_stage3_view_allocs: std::sync::atomic::AtomicU64,
+    #[cfg(test)]
+    test_stage3_view_applies: std::sync::atomic::AtomicU64,
+    _directory_lock: File,
+}
+
+impl Drop for Database {
+    fn drop(&mut self) {
+        self.cdc.close();
+        self.views.stop_all_async_workers(&self.cdc);
+        self.wake_view_barriers();
+        self.exec_pool.shutdown();
+    }
+}
+
+#[cfg(test)]
+type VacuumPruneHook = Box<dyn Fn() + Send + Sync>;
+
+/// A commit's encoded CDC frame with the segment space `CdcLog::prepare_append` promised it.
+#[derive(Clone, Copy)]
+struct CdcFrameRef<'a> {
+    payload: &'a [u8],
+    ticket: &'a CdcAppendTicket<'a>,
+}
+
+#[cfg(test)]
+type BeforeCdcAppendHook = Box<dyn FnOnce(u64) -> Result<bool> + Send>;
+
+#[cfg(test)]
+type BeforePublishHook = Box<dyn FnOnce(u64) + Send>;
+
+/// Receives `(published_frontier, ddl_ts)`.
+#[cfg(test)]
+type BeforeDdlCdcAppendHook = Box<dyn FnOnce(u64, u64) + Send>;
+
+/// A DDL event whose `commit_ts` is reserved and visible in MVCC but whose CDC frame is not yet
+/// appended. `published_frontier` moves past `ddl_ts` only when this drops: after the WAL write
+/// and the CDC append, or on any error path. A view barrier or catch-up reader that observes
+/// the frontier therefore never runs ahead of the frame.
+struct PendingDdlFrame<'a> {
+    db: &'a Database,
+    ddl_ts: u64,
+    payload: Vec<u8>,
+}
+
+impl Drop for PendingDdlFrame<'_> {
+    fn drop(&mut self) {
+        self.db
+            .advance_published_frontier(self.ddl_ts.saturating_add(1));
+    }
+}
+
+/// Limit unlocked retries under memory pressure per snapshot.
+const VIEW_SEED_PRESSURE_ROUNDS: usize = 8;
+/// Unlocked catch-up rounds that may fail to shrink the lag by a quarter before the rest of
+/// the tail is replayed under the gate. Rounds that do shrink it are free for writers.
+const VIEW_SEED_STALLED_ROUNDS: usize = 2;
+/// Every unlocked catch-up round of one snapshot, shrinking or not.
+const VIEW_SEED_CATCH_UP_ROUNDS: usize = 64;
+/// Frames coalesced into one seeding replay step.
+const VIEW_SEED_STEP_FRAMES: usize = 256;
+
+#[derive(Default)]
+struct SeedAdmission {
+    pins: HashSet<TxnId>,
+    waiting_ddl: usize,
+}
+
+/// History a view under construction pins while it seeds without `commit_ddl_gate`: the
+/// read-only MVCC transaction its snapshot belongs to, and the CDC view watermark that keeps
+/// the tail after `seed_ts` recorded and readable. Releases whatever is still held on drop, so
+/// every failure path unpins.
+struct ViewSeedPin<'a> {
+    db: &'a Database,
+    txn: Option<TxnId>,
+    watermark: Option<ViewId>,
+}
+
+impl ViewSeedPin<'_> {
+    fn finish_txn(&mut self) {
+        if let Some(txn) = self.txn.take() {
+            let mut admission = self.db.seed_admission.lock().unwrap();
+            self.db.txn_mgr.finish_readonly(txn);
+            admission.pins.remove(&txn);
+            self.db.seed_changed.notify_all();
+        }
+    }
+}
+
+impl Drop for ViewSeedPin<'_> {
+    fn drop(&mut self) {
+        self.finish_txn();
+        if let Some(view_id) = self.watermark.take() {
+            self.db.cdc.remove_view_watermark(view_id);
+        }
+    }
+}
+
+struct PreparedCommitDeltas {
+    view_deltas: HashMap<TableId, ExecBatch>,
+    wal_chunks: Vec<WalRecord>,
+    cdc_frame: Option<Vec<u8>>,
+}
+
+impl Database {
+    /// Open an existing database directory (running crash recovery) or create a new one.
+    pub fn open(dir: impl AsRef<Path>, mut config: DbConfig) -> Result<Self> {
+        validate_page_size(config.page_size)?;
+        config.exec.validate()?;
+        config.cdc.validate()?;
+        let dir = dir.as_ref().to_path_buf();
+        std::fs::create_dir_all(&dir)?;
+        let directory_lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join("fdb.lock"))?;
+        acquire_directory_lock(&directory_lock)?;
+
+        let memory_mgr = Arc::new(MemoryManager::from_config(&config.exec));
+        let spill_mgr = Arc::new(SpillManager::open_for_database(
+            &dir,
+            config.exec.spill_dir.as_deref(),
+        )?);
+
+        let data_path = dir.join("data.pax");
+        let wal_path = dir.join("wal.log");
+
+        if data_path.exists() && std::fs::metadata(&data_path)?.len() > 0 {
+            config.page_size = stored_page_size(&data_path, &wal_path)?;
+        }
+
+        // Open and sanitize `<db_dir>/cdc/` before WAL recovery so any torn `.clog` tail
+        // is truncated cleanly prior to projecting the WAL logical tail.
+        let cdc = Arc::new(CdcLog::open(dir.join("cdc"), config.cdc.clone())?);
+        let cdc_last_ts = cdc.last_commit_ts();
+
+        let (disk_raw, created) = DiskManager::open_or_create(&data_path, config.page_size)?;
+        let disk = Arc::new(disk_raw);
+        let wal = Arc::new(WalManager::open_or_create_with_config(
+            &wal_path,
+            config.sync_on_commit,
+            config.group_commit,
+        )?);
+
+        let (recovery_opt, meta, catalog_data) = if created {
+            let meta = MetaPageData::new(config.page_size);
+            let mut meta_buf = PageBuf::new(config.page_size);
+            meta_buf.with_mut(|b| meta.write_to(b));
+            disk.write_page_prechecksummed(PageId::META, &meta_buf)?;
+
+            let cat = CatalogData::default();
+            let mut cat_buf = PageBuf::new(config.page_size);
+            cat_buf.with_mut(|b| cat.write_to(b))?;
+            disk.write_page_prechecksummed(PageId::CATALOG, &cat_buf)?;
+            disk.sync()?;
+            File::open(&dir)?.sync_all()?;
+            (None, meta, cat)
+        } else {
+            let rec = recover(&disk, &wal, cdc_last_ts)?;
+            let meta = MetaPageData::read_from(&disk.read_page(PageId::META)?)?;
+            let cat = CatalogData::read_from(&disk.read_page(PageId::CATALOG)?)?;
+            for entry in &cat.tables {
+                cdc.register_table_schema(&entry.schema);
+            }
+            // Project the WAL logical tail `(cdc_last_ts, wal_latest_ts]` into `CdcLog`.
+            //
+            // A projection failure must never escape `open()`: the transactions involved are
+            // already durably committed, so propagating the error would make the database
+            // permanently unopenable (no checkpoint can run to truncate the offending WAL
+            // records, and disabling CDC would not help). Instead the CDC log is marked
+            // degraded and the failure is classified:
+            //   * `Error::Io` is retryable (e.g. ENOSPC): stop projecting so the remaining
+            //     frames stay in `wal.log` for a later reopen to pick up.
+            //   * anything else is a permanent per-frame defect: skip that one frame and keep
+            //     projecting the later ones (their `commit_ts` are strictly larger, so
+            //     `append_recovered`'s monotonicity requirement still holds). The loop therefore
+            //     uses `append_recovered`, which -- unlike the live commit path's
+            //     `append_committed` -- does not refuse once the log is degraded.
+            let mut projected = false;
+            for frame in &rec.recovered_cdc_frames {
+                let (commit_ts, outcome) = match frame {
+                    RecoveredCdcFrame::Txn {
+                        commit_ts,
+                        txn_id,
+                        chunks,
+                    } => {
+                        if *commit_ts <= cdc_last_ts {
+                            continue;
+                        }
+                        let outcome = pack_frame_entries(chunks).and_then(|payload| {
+                            check_cdc_frame_fits(&config.cdc, payload.len())?;
+                            cdc.append_recovered(*commit_ts, *txn_id, &payload)
+                        });
+                        (*commit_ts, outcome)
+                    }
+                    RecoveredCdcFrame::Ddl { commit_ts, payload } => {
+                        if *commit_ts <= cdc_last_ts {
+                            continue;
+                        }
+                        let outcome = pack_frame_entries(std::slice::from_ref(payload)).and_then(
+                            |frame_payload| {
+                                check_cdc_frame_fits(&config.cdc, frame_payload.len())?;
+                                cdc.append_recovered(*commit_ts, TxnId::NONE, &frame_payload)
+                            },
+                        );
+                        (*commit_ts, outcome)
+                    }
+                };
+                match outcome {
+                    Ok(()) => projected = true,
+                    Err(err) => {
+                        let retryable = matches!(err, Error::Io(_));
+                        // Block later live appends only while frames are still waiting in
+                        // `wal.log` for a reopen to re-project -- i.e. for the retryable case
+                        // that stops the loop below. A permanently skipped frame is an
+                        // acknowledged gap that later frames have already been appended past,
+                        // so refusing every subsequent commit would wedge writes for the rest
+                        // of the session without protecting anything.
+                        cdc.mark_degraded_with_blocking(
+                            CdcDegradation {
+                                reason: format!(
+                                    "WAL logical tail projection failed at commit_ts \
+                                     {commit_ts}: {err}"
+                                ),
+                                at_commit_ts: commit_ts,
+                                retryable,
+                            },
+                            retryable,
+                        );
+                        if retryable {
+                            break;
+                        }
+                    }
+                }
+            }
+            if projected {
+                cdc.flush_and_sync()?;
+            }
+            (Some(rec), meta, cat)
+        };
+
+        let bp = Arc::new(BufferPool::new(
+            config.buffer_pool_pages,
+            Arc::clone(&disk),
+            Arc::clone(&wal),
+        ));
+
+        let txn_mgr = match &recovery_opt {
+            Some(rec) => Arc::new(TxnManager::new_for_database(
+                rec.next_txn_id,
+                rec.next_commit_ts,
+                rec.txn_statuses.clone(),
+            )),
+            None => Arc::new(TxnManager::new_for_database(
+                meta.next_txn_id,
+                meta.next_commit_ts,
+                HashMap::new(),
+            )),
+        };
+
+        let mut tables_by_id = HashMap::new();
+        let mut table_ids_by_name = HashMap::new();
+        let mut indexes_by_id = HashMap::new();
+        let mut index_ids_by_name = HashMap::new();
+        let mut table_indexes: HashMap<TableId, Vec<IndexId>> = HashMap::new();
+        let mut max_tid = recovery_opt
+            .as_ref()
+            .map_or(meta.next_table_id, |recovery| recovery.next_table_id);
+        let mut max_iid = recovery_opt
+            .as_ref()
+            .map_or(meta.next_index_id, |recovery| recovery.next_index_id);
+        let mut max_vid = recovery_opt
+            .as_ref()
+            .map_or(meta.next_view_id, |recovery| recovery.next_view_id);
+        for v in &catalog_data.views {
+            max_vid = max_vid.max(v.view_id.0 + 1);
+        }
+
+        for entry in catalog_data.tables {
+            let tid = entry.schema.table_id;
+            max_tid = max_tid.max(tid.0 + 1);
+            // Recover exact max RowId from the rightmost leaf so RowIds never collide after crash.
+            let max_existing = find_max_row_id_in_tree(&bp, entry.root_page_id).unwrap_or(0);
+            let next_row_id = RowId(entry.next_row_id.0.max(max_existing + 1).max(1));
+            let name = entry.schema.name.clone();
+            let handle = Arc::new(TableHandle::new(
+                entry.schema,
+                entry.root_page_id,
+                next_row_id,
+                entry.avg_varlen_budget,
+            ));
+            tables_by_id.insert(tid, handle);
+            table_ids_by_name.insert(name, tid);
+        }
+
+        for entry in catalog_data.indexes {
+            let iid = entry.def.index_id;
+            let tid = entry.def.table_id;
+            max_iid = max_iid.max(iid.0 + 1);
+            let name = entry.def.name.clone();
+            let handle = Arc::new(IndexHandle::new(entry.def, entry.root_page_id));
+            indexes_by_id.insert(iid, handle);
+            index_ids_by_name.insert(name, iid);
+            table_indexes.entry(tid).or_default().push(iid);
+        }
+        for ids in table_indexes.values_mut() {
+            ids.sort_unstable();
+        }
+
+        let checkpoint_gate = Arc::new(RwLock::new(()));
+        let hint_sweeper = HintSweeper::start(
+            config.hint_sweeper,
+            Arc::clone(&bp),
+            Arc::clone(&txn_mgr),
+            Arc::clone(&checkpoint_gate),
+        )?;
+
+        let next_publish_ts = txn_mgr.watermarks().1;
+
+        // Every commit of this session records a frame when recording is on at open (the
+        // configuration or a durable slot). If the log has never recorded one, history is
+        // therefore complete from the next commit, which a slot created later relies on (F-003).
+        if cdc.should_record() {
+            cdc.note_recording_armed_at(txn_mgr.latest_commit_ts())?;
+        }
+
+        // `CdcLog::should_record()` already covers `cdc.enabled`, the persisted manifest slots
+        // and the in-memory view watermarks; the registry is freshly built here, but check it
+        // anyway so the initialisation stays correct if views are ever re-registered during
+        // `open`.
+        let views = ViewRegistry::new();
+        let delta_recording_armed = AtomicBool::new(cdc.should_record() || views.has_any_views());
+        let exec_pool = Arc::new(ExecThreadPool::new(config.exec.worker_threads));
+
+        Ok(Self {
+            hint_sweeper,
+            dir,
+            config,
+            disk,
+            wal,
+            cdc,
+            bp,
+            memory_mgr,
+            spill_mgr,
+            exec_pool,
+            txn_mgr,
+            catalog: RwLock::new(CatalogState {
+                next_table_id: max_tid.max(1),
+                next_index_id: max_iid.max(1),
+                next_view_id: max_vid.max(1),
+                incomplete_drop: None,
+                tables_by_id,
+                table_ids_by_name,
+                indexes_by_id,
+                index_ids_by_name,
+                table_indexes,
+                views_catalog: catalog_data.views,
+            }),
+            catalog_persist_lock: Mutex::new(()),
+            checkpoint_gate,
+            commit_ddl_gate: RwLock::new(()),
+            seed_admission: Mutex::new(SeedAdmission::default()),
+            seed_changed: Condvar::new(),
+            view_seeds: Mutex::default(),
+            commit_assign_lock: Mutex::new(()),
+            commit_publish_state: Mutex::new(CommitPublishState { next_publish_ts }),
+            commit_publish_cv: Condvar::new(),
+            published_frontier: Mutex::new(next_publish_ts.saturating_sub(1)),
+            published_frontier_cv: Condvar::new(),
+            views,
+            spine_compactions: Arc::new(AtomicU64::new(0)),
+            delta_recording_armed,
+            last_recovery: recovery_opt,
+            #[cfg(test)]
+            test_vacuum_prune_hook: Mutex::new(None),
+            #[cfg(test)]
+            test_apply_views_hook: Mutex::new(None),
+            #[cfg(test)]
+            test_async_worker_start_hook: Mutex::new(None),
+            #[cfg(test)]
+            test_view_seed_hook: Mutex::new(None),
+            #[cfg(test)]
+            test_seed_register_hook: Mutex::new(None),
+            #[cfg(test)]
+            test_seed_register_calls: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            test_seed_cancel: Mutex::new(None),
+            #[cfg(test)]
+            test_before_ddl_cdc_append_hook: Mutex::new(None),
+            #[cfg(test)]
+            test_op_hooks: Mutex::new(None),
+            #[cfg(test)]
+            test_before_cdc_append_hook: Mutex::new(None),
+            #[cfg(test)]
+            test_before_publish_hook: Mutex::new(None),
+            #[cfg(test)]
+            test_after_view_prepare_hook: Mutex::new(None),
+            #[cfg(test)]
+            test_stage3_view_allocs: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            test_stage3_view_applies: std::sync::atomic::AtomicU64::new(0),
+            _directory_lock: directory_lock,
+        })
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    pub fn config(&self) -> &DbConfig {
+        &self.config
+    }
+
+    pub fn memory_manager(&self) -> &Arc<MemoryManager> {
+        &self.memory_mgr
+    }
+
+    pub fn spill_manager(&self) -> &Arc<SpillManager> {
+        &self.spill_mgr
+    }
+
+    /// Helper threads shared by every query's parallel stages.
+    pub fn exec_pool(&self) -> &Arc<ExecThreadPool> {
+        &self.exec_pool
+    }
+
+    pub fn run_fd_pool(&self) -> &Arc<RunFdPool> {
+        self.spill_mgr.fd_pool()
+    }
+
+    pub fn last_recovery(&self) -> Option<&RecoveryResult> {
+        self.last_recovery.as_ref()
+    }
+
+    pub fn latest_commit_ts(&self) -> u64 {
+        self.txn_mgr.latest_commit_ts()
+    }
+
+    /// Highest `commit_ts` whose Stage 3 publication, including every synchronous view swap, has
+    /// completed. Every lower commit has also completed because Stage 3 runs in `commit_ts`
+    /// order.
+    fn published_view_frontier(&self) -> u64 {
+        *self
+            .published_frontier
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Record a sequencer advance. Called with `commit_publish_state` held, after the slot's
+    /// views have been applied.
+    fn advance_published_frontier(&self, next_publish_ts: u64) {
+        let mut frontier = self
+            .published_frontier
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let published = next_publish_ts.saturating_sub(1);
+        if published > *frontier {
+            *frontier = published;
+            self.published_frontier_cv.notify_all();
+        }
+    }
+
+    /// Wake synchronous view barriers so they observe a dropped view.
+    fn wake_view_barriers(&self) {
+        let _frontier = self
+            .published_frontier
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.published_frontier_cv.notify_all();
+    }
+
+    pub fn hint_sweeper_stats(&self) -> HintSweeperStats {
+        self.hint_sweeper.stats()
+    }
+
+    pub fn wal_stats(&self) -> WalStats {
+        self.wal.stats()
+    }
+}
+
+impl Database {
+    /// Partition `range` on `table_id` into disjoint `RowId` morsels by walking strictly internal
+    /// B+ tree nodes (zero leaf I/O for trees of height >= 2), along with size estimates.
+    pub fn split_table_morsels(
+        &self,
+        table_id: TableId,
+        range: Range<RowId>,
+        target_morsels: usize,
+    ) -> Result<TableMorselPlan> {
+        let _checkpoint = self.checkpoint_gate.read().unwrap();
+        let handle = self.get_table_handle(table_id)?;
+        split_table_morsels(&self.bp, &handle, range, target_morsels)
+    }
+
+    /// Estimate the index entries in `[lower, upper)`. See [`estimate_range_entries`].
+    pub(crate) fn estimate_index_range(
+        &self,
+        index_id: IndexId,
+        lower: &[u8],
+        upper: Option<&[u8]>,
+    ) -> Result<f64> {
+        let _checkpoint = self.checkpoint_gate.read().unwrap();
+        let index = self.get_index_handle(index_id)?;
+        estimate_range_entries(&self.bp, &index, lower, upper)
+    }
+
+    /// Estimate an index's entries and the distinct values of its leading key columns, whose
+    /// types are `types`. See [`estimate_prefix_ndv`].
+    pub(crate) fn estimate_index_ndv(
+        &self,
+        index_id: IndexId,
+        types: &[DataType],
+    ) -> Result<(f64, f64)> {
+        let _checkpoint = self.checkpoint_gate.read().unwrap();
+        let index = self.get_index_handle(index_id)?;
+        estimate_prefix_ndv(&self.bp, &index, types)
+    }
+
+    pub fn stats(&self) -> DatabaseStats {
+        let (next_page_id, _) = self.disk.alloc_state();
+        let table_count = self.catalog.read().unwrap().tables_by_id.len();
+        let (visibility_fast_path_hits, visibility_slow_path_scans) =
+            self.txn_mgr.visibility_stats();
+        DatabaseStats {
+            page_size: self.config.page_size,
+            total_pages_allocated: next_page_id,
+            table_count,
+            latest_commit_ts: self.txn_mgr.latest_commit_ts(),
+            current_lsn: self.wal.current_lsn(),
+            buffer_pool: self.bp.stats(),
+            visibility_fast_path_hits,
+            visibility_slow_path_scans,
+            hint_sweeper: self.hint_sweeper.stats(),
+            wal: self.wal.stats(),
+            cdc: self.cdc.stats(),
+            spine_compactions: self.spine_compactions.load(AtomicOrdering::Relaxed),
+            view_seeds: *self.view_seeds.lock().unwrap(),
+        }
+    }
+}
+
+/// Take the exclusive advisory lock that makes one database directory single-writer.
+///
+/// A bare `try_lock` is not enough: the lock belongs to the open file *description*, and `fork`
+/// duplicates that description into the child. If the host process spawns a subprocess while a
+/// `Database` is open, the child holds a copy of the lock until it reaches `exec` and
+/// `O_CLOEXEC` closes it. A `Database::open` landing in that window sees the previous handle's
+/// lock still held and fails with `WouldBlock` even though no other database handle exists.
+///
+/// Retry briefly so an unrelated `fork`/`exec` elsewhere in the process cannot turn a valid open
+/// into a spurious error, while a genuinely concurrent handle still fails fast and with the same
+/// error it always did.
+fn acquire_directory_lock(lock_file: &File) -> Result<()> {
+    const ATTEMPTS: u32 = 50;
+    const BACKOFF: Duration = Duration::from_millis(10);
+
+    let mut last = None;
+    for attempt in 0..ATTEMPTS {
+        match lock_file.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                let err = std::io::Error::from(err);
+                let contended = err.kind() == std::io::ErrorKind::WouldBlock;
+                last = Some(err);
+                if !contended {
+                    break;
+                }
+                if attempt + 1 < ATTEMPTS {
+                    std::thread::sleep(BACKOFF);
+                }
+            }
+        }
+    }
+    Err(Error::Io(last.unwrap_or_else(|| {
+        std::io::Error::from(std::io::ErrorKind::WouldBlock)
+    })))
+}
+
+fn stored_page_size(data: &Path, wal: &Path) -> Result<usize> {
+    let read_disk_meta = || -> Result<usize> {
+        let mut file = File::open(data)?;
+        let mut prefix = [0; 88];
+        file.read_exact(&mut prefix)?;
+        let page_size = u32::from_le_bytes(prefix[44..48].try_into().unwrap()) as usize;
+        validate_page_size(page_size)?;
+        let mut page = vec![0; page_size];
+        page[..prefix.len()].copy_from_slice(&prefix);
+        file.read_exact(&mut page[prefix.len()..])?;
+        MetaPageData::read_from(&page)?;
+        Ok(page_size)
+    };
+    match read_disk_meta() {
+        Ok(size) => Ok(size),
+        Err(disk_error) => {
+            // A checkpointed WAL carries a page-0 image that can stand in for an unreadable
+            // meta page. When it cannot, report why the meta page itself was rejected: an
+            // invented "no checkpoint backup" reason would hide a real diagnosis such as
+            // `UnsupportedFormatVersion`.
+            let Ok((frames, _)) = WalManager::inspect_file(wal) else {
+                return Err(disk_error);
+            };
+            checkpoint_meta(&frames)?
+                .map(|(_, meta)| meta.page_size as usize)
+                .ok_or(disk_error)
+        }
+    }
+}
+
+/// Descend to the rightmost leaf of a B+ tree to recover the highest existing `RowId`.
+fn find_max_row_id_in_tree(bp: &BufferPool, root: PageId) -> Result<u64> {
+    let mut cur = root;
+    loop {
+        let guard = bp.fetch_read(cur)?;
+        let hdr = PageHeader::read_from(&guard, Some(cur))?;
+        match hdr.page_type {
+            PageType::PaxLeaf => {
+                let leaf = PaxLeafRef::new(&guard)?;
+                let occ = leaf.occupancy_bitmap();
+                let rids = leaf.row_ids();
+                let cap = leaf.slot_capacity();
+                let mut mx = 0u64;
+                for (wi, &w) in occ.iter().enumerate() {
+                    let mut word = w;
+                    let base = wi * 64;
+                    while word != 0 {
+                        let s = base + word.trailing_zeros() as usize;
+                        if s < cap && rids[s] > mx {
+                            mx = rids[s];
+                        }
+                        word &= word - 1;
+                    }
+                }
+                return Ok(mx);
+            }
+            PageType::BTreeInternal => {
+                let internal = BTreeInternalRef::new(&guard)?;
+                let next = internal.find_child(RowId(u64::MAX));
+                drop(guard);
+                cur = next;
+            }
+            _ => return Ok(0),
+        }
+    }
+}
+
+mod cdc;
+use cdc::*;
+mod catalog;
+mod commit;
+mod views;
+use commit::*;
+mod txn;
+pub use txn::*;
+mod checkpoint;
+use crate::sql::ir::inline::inline_single_view_scan;
+#[cfg(test)]
+mod tests;

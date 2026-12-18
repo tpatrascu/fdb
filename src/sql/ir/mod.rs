@@ -1,5 +1,6 @@
 //! Arena-based Logical DAG IR (`PlanGraph`) with globally unique `ColId`s and Z-set algebra.
 
+pub(crate) mod inline;
 pub mod lower;
 pub mod validate;
 

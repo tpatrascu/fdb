@@ -1,0 +1,892 @@
+use super::*;
+
+fn push_or_find_agg(aggregates: &mut Vec<HirAggregate>, agg: HirAggregate) -> usize {
+    if let Some(pos) = aggregates.iter().position(|existing| existing == &agg) {
+        pos
+    } else {
+        let pos = aggregates.len();
+        aggregates.push(agg);
+        pos
+    }
+}
+
+/// Rewrite depth-1 references inside a subquery bound inside `HAVING` or grouped `SELECT`
+/// from `FROM` scope indices into post-agg `[group_by...]` slot indices.
+fn remap_post_agg_subquery_depth1(
+    q: &mut BoundQuery,
+    group_by: &[HirExpr],
+    target_depth: usize,
+) -> Result<()> {
+    for cte in &mut q.ctes {
+        remap_post_agg_subquery_depth1(&mut cte.query, group_by, target_depth)?;
+    }
+    remap_post_agg_set_expr(&mut q.body, group_by, target_depth)?;
+    for ob in &mut q.order_by {
+        remap_post_agg_hir_expr(&mut ob.expr, group_by, target_depth)?;
+    }
+    Ok(())
+}
+
+fn remap_post_agg_set_expr(
+    se: &mut BoundSetExpr,
+    group_by: &[HirExpr],
+    target_depth: usize,
+) -> Result<()> {
+    match se {
+        BoundSetExpr::Select(s) => {
+            if let Some(ref mut from) = s.from {
+                if let BoundSource::Derived(ref mut sub) = from.base.source {
+                    remap_post_agg_subquery_depth1(sub, group_by, target_depth)?;
+                }
+                for j in &mut from.joins {
+                    if let BoundSource::Derived(ref mut sub) = j.right.source {
+                        remap_post_agg_subquery_depth1(sub, group_by, target_depth)?;
+                    }
+                    if let Some(ref mut on) = j.on {
+                        remap_post_agg_hir_expr(on, group_by, target_depth)?;
+                    }
+                }
+            }
+            if let Some(ref mut f) = s.filter {
+                remap_post_agg_hir_expr(f, group_by, target_depth)?;
+            }
+            for g in &mut s.group_by {
+                remap_post_agg_hir_expr(g, group_by, target_depth)?;
+            }
+            for a in &mut s.aggregates {
+                if let Some(ref mut arg) = a.arg {
+                    remap_post_agg_hir_expr(arg, group_by, target_depth)?;
+                }
+            }
+            if let Some(ref mut h) = s.having {
+                remap_post_agg_hir_expr(h, group_by, target_depth)?;
+            }
+            for e in &mut s.select_exprs {
+                remap_post_agg_hir_expr(e, group_by, target_depth)?;
+            }
+            Ok(())
+        }
+        BoundSetExpr::SetOperation { left, right, .. } => {
+            remap_post_agg_set_expr(left, group_by, target_depth)?;
+            remap_post_agg_set_expr(right, group_by, target_depth)
+        }
+        BoundSetExpr::Values { rows, .. } => {
+            for r in rows {
+                for e in r {
+                    remap_post_agg_hir_expr(e, group_by, target_depth)?;
+                }
+            }
+            Ok(())
+        }
+        BoundSetExpr::Query(q) => remap_post_agg_subquery_depth1(q, group_by, target_depth),
+    }
+}
+
+/// Returns `true` if `inner` (evaluated inside a subquery nested `target_depth` levels
+/// beneath a grouped query) is structurally identical to `outer_group` (a `GROUP BY`
+/// expression of that grouped query).
+///
+/// Depth mapping:
+/// - `inner` depth `< target_depth`: inner-only column, never matches `outer_group`.
+/// - `inner` depth `== target_depth`: maps to `outer_group` depth `0` (grouped query's `FROM`).
+/// - `inner` depth `> target_depth`: maps to `outer_group` depth `d - target_depth`.
+fn hir_expr_eq_at_depth(inner: &HirExpr, outer_group: &HirExpr, target_depth: usize) -> bool {
+    match (inner, outer_group) {
+        (
+            HirExpr::ColumnRef {
+                depth: id,
+                index: ii,
+                data_type: it,
+                ..
+            },
+            HirExpr::ColumnRef {
+                depth: od,
+                index: oi,
+                data_type: ot,
+                ..
+            },
+        ) => id.checked_sub(target_depth) == Some(*od) && ii == oi && it == ot,
+        (HirExpr::Param { index: a }, HirExpr::Param { index: b }) => a == b,
+        (HirExpr::Literal(a), HirExpr::Literal(b)) => a == b,
+        (HirExpr::Unary { op: op1, expr: e1 }, HirExpr::Unary { op: op2, expr: e2 }) => {
+            op1 == op2 && hir_expr_eq_at_depth(e1, e2, target_depth)
+        }
+        (
+            HirExpr::Binary {
+                left: l1,
+                op: op1,
+                right: r1,
+            },
+            HirExpr::Binary {
+                left: l2,
+                op: op2,
+                right: r2,
+            },
+        ) => {
+            op1 == op2
+                && hir_expr_eq_at_depth(l1, l2, target_depth)
+                && hir_expr_eq_at_depth(r1, r2, target_depth)
+        }
+        (HirExpr::IsNull(a), HirExpr::IsNull(b))
+        | (HirExpr::IsNotNull(a), HirExpr::IsNotNull(b)) => {
+            hir_expr_eq_at_depth(a, b, target_depth)
+        }
+        (
+            HirExpr::Between {
+                expr: e1,
+                low: l1,
+                high: h1,
+                negated: n1,
+            },
+            HirExpr::Between {
+                expr: e2,
+                low: l2,
+                high: h2,
+                negated: n2,
+            },
+        ) => {
+            n1 == n2
+                && hir_expr_eq_at_depth(e1, e2, target_depth)
+                && hir_expr_eq_at_depth(l1, l2, target_depth)
+                && hir_expr_eq_at_depth(h1, h2, target_depth)
+        }
+        (
+            HirExpr::InList {
+                expr: e1,
+                list: ls1,
+                negated: n1,
+            },
+            HirExpr::InList {
+                expr: e2,
+                list: ls2,
+                negated: n2,
+            },
+        ) => {
+            n1 == n2
+                && ls1.len() == ls2.len()
+                && hir_expr_eq_at_depth(e1, e2, target_depth)
+                && ls1
+                    .iter()
+                    .zip(ls2.iter())
+                    .all(|(a, b)| hir_expr_eq_at_depth(a, b, target_depth))
+        }
+        (
+            HirExpr::Like {
+                expr: e1,
+                pattern: p1,
+                negated: n1,
+                case_insensitive: ci1,
+            },
+            HirExpr::Like {
+                expr: e2,
+                pattern: p2,
+                negated: n2,
+                case_insensitive: ci2,
+            },
+        ) => {
+            n1 == n2
+                && ci1 == ci2
+                && hir_expr_eq_at_depth(e1, e2, target_depth)
+                && hir_expr_eq_at_depth(p1, p2, target_depth)
+        }
+        (
+            HirExpr::Case {
+                operand: o1,
+                when_then: wt1,
+                else_expr: el1,
+            },
+            HirExpr::Case {
+                operand: o2,
+                when_then: wt2,
+                else_expr: el2,
+            },
+        ) => {
+            let op_eq = match (o1, o2) {
+                (Some(a), Some(b)) => hir_expr_eq_at_depth(a, b, target_depth),
+                (None, None) => true,
+                _ => false,
+            };
+            let el_eq = match (el1, el2) {
+                (Some(a), Some(b)) => hir_expr_eq_at_depth(a, b, target_depth),
+                (None, None) => true,
+                _ => false,
+            };
+            op_eq
+                && el_eq
+                && wt1.len() == wt2.len()
+                && wt1.iter().zip(wt2.iter()).all(|((w1, t1), (w2, t2))| {
+                    hir_expr_eq_at_depth(w1, w2, target_depth)
+                        && hir_expr_eq_at_depth(t1, t2, target_depth)
+                })
+        }
+        (
+            HirExpr::Cast {
+                expr: e1,
+                target: t1,
+            },
+            HirExpr::Cast {
+                expr: e2,
+                target: t2,
+            },
+        ) => t1 == t2 && hir_expr_eq_at_depth(e1, e2, target_depth),
+        (
+            HirExpr::ScalarFunc { func: f1, args: a1 },
+            HirExpr::ScalarFunc { func: f2, args: a2 },
+        ) => {
+            f1 == f2
+                && a1.len() == a2.len()
+                && a1
+                    .iter()
+                    .zip(a2.iter())
+                    .all(|(x, y)| hir_expr_eq_at_depth(x, y, target_depth))
+        }
+        _ => false,
+    }
+}
+
+fn remap_post_agg_hir_expr(
+    expr: &mut HirExpr,
+    group_by: &[HirExpr],
+    target_depth: usize,
+) -> Result<()> {
+    if expr.references_outer_depth(target_depth)
+        && let Some(gpos) = group_by
+            .iter()
+            .position(|g| hir_expr_eq_at_depth(expr, g, target_depth))
+    {
+        let name = match expr {
+            HirExpr::ColumnRef { name, .. } => name.clone(),
+            _ => format!("__grp_{gpos}"),
+        };
+        let data_type = expr.inferred_type().unwrap_or(DataType::VarChar);
+        *expr = HirExpr::ColumnRef {
+            depth: target_depth,
+            index: gpos,
+            name,
+            data_type,
+        };
+        return Ok(());
+    }
+    match expr {
+        HirExpr::ColumnRef { depth, name, .. } if *depth == target_depth => Err(Error::SqlPlan(
+            format!("correlated column '{name}' in subquery must appear in GROUP BY"),
+        )),
+        HirExpr::ColumnRef { .. } | HirExpr::Param { .. } | HirExpr::Literal(_) => Ok(()),
+        HirExpr::Unary { expr: e, .. }
+        | HirExpr::IsNull(e)
+        | HirExpr::IsNotNull(e)
+        | HirExpr::Cast { expr: e, .. } => remap_post_agg_hir_expr(e, group_by, target_depth),
+        HirExpr::Binary {
+            left,
+            op: op @ (BinaryOp::And | BinaryOp::Or),
+            right,
+        } => {
+            let target_op = *op;
+            let mut stack: Vec<&mut HirExpr> = vec![right.as_mut(), left.as_mut()];
+            while let Some(cur) = stack.pop() {
+                let unwind = matches!(cur, HirExpr::Binary { op: cop, .. } if *cop == target_op)
+                    && !(cur.references_outer_depth(target_depth)
+                        && group_by
+                            .iter()
+                            .any(|g| hir_expr_eq_at_depth(cur, g, target_depth)));
+                if unwind {
+                    if let HirExpr::Binary {
+                        left: l, right: r, ..
+                    } = cur
+                    {
+                        stack.push(r.as_mut());
+                        stack.push(l.as_mut());
+                    }
+                } else {
+                    remap_post_agg_hir_expr(cur, group_by, target_depth)?;
+                }
+            }
+            Ok(())
+        }
+        HirExpr::Binary { left, right, .. } => {
+            remap_post_agg_hir_expr(left, group_by, target_depth)?;
+            remap_post_agg_hir_expr(right, group_by, target_depth)
+        }
+        HirExpr::Between {
+            expr: e, low, high, ..
+        } => {
+            remap_post_agg_hir_expr(e, group_by, target_depth)?;
+            remap_post_agg_hir_expr(low, group_by, target_depth)?;
+            remap_post_agg_hir_expr(high, group_by, target_depth)
+        }
+        HirExpr::InList { expr: e, list, .. } => {
+            remap_post_agg_hir_expr(e, group_by, target_depth)?;
+            for item in list {
+                remap_post_agg_hir_expr(item, group_by, target_depth)?;
+            }
+            Ok(())
+        }
+        HirExpr::Like {
+            expr: e, pattern, ..
+        } => {
+            remap_post_agg_hir_expr(e, group_by, target_depth)?;
+            remap_post_agg_hir_expr(pattern, group_by, target_depth)
+        }
+        HirExpr::Case {
+            operand,
+            when_then,
+            else_expr,
+        } => {
+            if let Some(op) = operand {
+                remap_post_agg_hir_expr(op, group_by, target_depth)?;
+            }
+            for (w, t) in when_then {
+                remap_post_agg_hir_expr(w, group_by, target_depth)?;
+                remap_post_agg_hir_expr(t, group_by, target_depth)?;
+            }
+            if let Some(el) = else_expr {
+                remap_post_agg_hir_expr(el, group_by, target_depth)?;
+            }
+            Ok(())
+        }
+        HirExpr::ScalarFunc { args, .. } => {
+            for a in args {
+                remap_post_agg_hir_expr(a, group_by, target_depth)?;
+            }
+            Ok(())
+        }
+        HirExpr::ScalarSubquery(q) | HirExpr::Exists { subquery: q, .. } => {
+            remap_post_agg_subquery_depth1(q, group_by, target_depth + 1)
+        }
+        HirExpr::InSubquery {
+            expr: e, subquery, ..
+        } => {
+            remap_post_agg_hir_expr(e, group_by, target_depth)?;
+            remap_post_agg_subquery_depth1(subquery, group_by, target_depth + 1)
+        }
+        HirExpr::Window(w) => {
+            for a in &mut w.args {
+                remap_post_agg_hir_expr(a, group_by, target_depth)?;
+            }
+            for p in &mut w.partition_by {
+                remap_post_agg_hir_expr(p, group_by, target_depth)?;
+            }
+            for o in &mut w.order_by {
+                remap_post_agg_hir_expr(&mut o.expr, group_by, target_depth)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn bind_post_agg_expr(
+    ctx: &mut BinderCtx<'_>,
+    expr: &AstExpr,
+    scope: &Scope<'_>,
+    outer_scopes: &[&Scope<'_>],
+    group_by: &[HirExpr],
+    aggregates: &mut Vec<HirAggregate>,
+    allow_windows: bool,
+) -> Result<HirExpr> {
+    check_ast_expr_budget(expr)?;
+    bind_post_agg_expr_inner(
+        ctx,
+        expr,
+        scope,
+        outer_scopes,
+        group_by,
+        aggregates,
+        allow_windows,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bind_post_agg_expr_inner(
+    ctx: &mut BinderCtx<'_>,
+    expr: &AstExpr,
+    scope: &Scope<'_>,
+    outer_scopes: &[&Scope<'_>],
+    group_by: &[HirExpr],
+    aggregates: &mut Vec<HirAggregate>,
+    allow_windows: bool,
+) -> Result<HirExpr> {
+    // Window function over post-aggregate expressions (e.g., `RANK() OVER (ORDER BY SUM(x) DESC)`).
+    if let AstExpr::Function(f) = expr
+        && f.over.is_some()
+    {
+        if !allow_windows {
+            return Err(Error::SqlPlan(
+                "window functions are not allowed in HAVING or nested inside another window function"
+                    .into(),
+            ));
+        }
+        return bind_window_function_post_agg(ctx, f, scope, outer_scopes, group_by, aggregates);
+    }
+
+    if let Some(agg) = try_bind_aggregate(ctx, expr, scope, outer_scopes)? {
+        let ty = agg.output_type;
+        let idx = push_or_find_agg(aggregates, agg);
+        return Ok(HirExpr::ColumnRef {
+            depth: 0,
+            index: group_by.len() + idx,
+            name: format!("__agg_{idx}"),
+            data_type: ty,
+        });
+    }
+
+    // Check if this whole subexpression matches a GROUP BY expression or has no local column refs
+    // (constants, parameters, or correlated outer column refs).
+    if !expr_contains_aggregate(expr)
+        && !expr_contains_window(expr)
+        && !expr_contains_subquery(expr)
+        && let Ok(bound) = {
+            let mut opt_ctx = Some(&mut *ctx);
+            bind_hir_expr_inner(
+                &mut opt_ctx,
+                expr,
+                scope,
+                outer_scopes,
+                ExprFlags::SCALAR_ONLY,
+            )
+        }
+    {
+        if let Some(gpos) = group_by.iter().position(|g| g == &bound) {
+            let ty = bound.inferred_type().unwrap_or(DataType::VarChar);
+            return Ok(HirExpr::ColumnRef {
+                depth: 0,
+                index: gpos,
+                name: format!("__grp_{gpos}"),
+                data_type: ty,
+            });
+        }
+        if !bound.has_local_col_refs() {
+            return Ok(bound);
+        }
+    }
+
+    // Recurse structurally on compound expressions over group keys & aggregates.
+    match expr {
+        AstExpr::Nested(inner) => bind_post_agg_expr_inner(
+            ctx,
+            inner,
+            scope,
+            outer_scopes,
+            group_by,
+            aggregates,
+            allow_windows,
+        ),
+        AstExpr::UnaryOp { op, expr: inner } => Ok(HirExpr::Unary {
+            op: map_unary_op(op)?,
+            expr: Box::new(bind_post_agg_expr_inner(
+                ctx,
+                inner,
+                scope,
+                outer_scopes,
+                group_by,
+                aggregates,
+                allow_windows,
+            )?),
+        }),
+        AstExpr::BinaryOp {
+            left,
+            op: op @ (ast::BinaryOperator::And | ast::BinaryOperator::Or),
+            right,
+        } => {
+            let mapped = map_binary_op(op)?;
+            let chain = collect_ast_chain(left, right, op);
+            let mut bound_items = Vec::with_capacity(chain.len());
+            for item in chain {
+                bound_items.push(bind_post_agg_expr_inner(
+                    ctx,
+                    item,
+                    scope,
+                    outer_scopes,
+                    group_by,
+                    aggregates,
+                    allow_windows,
+                )?);
+            }
+            Ok(fold_balanced_hir(bound_items, mapped))
+        }
+        AstExpr::BinaryOp { left, op, right } => Ok(HirExpr::Binary {
+            left: Box::new(bind_post_agg_expr_inner(
+                ctx,
+                left,
+                scope,
+                outer_scopes,
+                group_by,
+                aggregates,
+                allow_windows,
+            )?),
+            op: map_binary_op(op)?,
+            right: Box::new(bind_post_agg_expr_inner(
+                ctx,
+                right,
+                scope,
+                outer_scopes,
+                group_by,
+                aggregates,
+                allow_windows,
+            )?),
+        }),
+        AstExpr::IsNull(e) => Ok(HirExpr::IsNull(Box::new(bind_post_agg_expr_inner(
+            ctx,
+            e,
+            scope,
+            outer_scopes,
+            group_by,
+            aggregates,
+            allow_windows,
+        )?))),
+        AstExpr::IsNotNull(e) => Ok(HirExpr::IsNotNull(Box::new(bind_post_agg_expr_inner(
+            ctx,
+            e,
+            scope,
+            outer_scopes,
+            group_by,
+            aggregates,
+            allow_windows,
+        )?))),
+        AstExpr::IsDistinctFrom(l, r) => Ok(HirExpr::Binary {
+            left: Box::new(bind_post_agg_expr_inner(
+                ctx,
+                l,
+                scope,
+                outer_scopes,
+                group_by,
+                aggregates,
+                allow_windows,
+            )?),
+            op: BinaryOp::IsDistinctFrom,
+            right: Box::new(bind_post_agg_expr_inner(
+                ctx,
+                r,
+                scope,
+                outer_scopes,
+                group_by,
+                aggregates,
+                allow_windows,
+            )?),
+        }),
+        AstExpr::IsNotDistinctFrom(l, r) => Ok(HirExpr::Binary {
+            left: Box::new(bind_post_agg_expr_inner(
+                ctx,
+                l,
+                scope,
+                outer_scopes,
+                group_by,
+                aggregates,
+                allow_windows,
+            )?),
+            op: BinaryOp::IsNotDistinctFrom,
+            right: Box::new(bind_post_agg_expr_inner(
+                ctx,
+                r,
+                scope,
+                outer_scopes,
+                group_by,
+                aggregates,
+                allow_windows,
+            )?),
+        }),
+        AstExpr::Between {
+            expr: e,
+            negated,
+            low,
+            high,
+        } => Ok(HirExpr::Between {
+            expr: Box::new(bind_post_agg_expr_inner(
+                ctx,
+                e,
+                scope,
+                outer_scopes,
+                group_by,
+                aggregates,
+                allow_windows,
+            )?),
+            low: Box::new(bind_post_agg_expr_inner(
+                ctx,
+                low,
+                scope,
+                outer_scopes,
+                group_by,
+                aggregates,
+                allow_windows,
+            )?),
+            high: Box::new(bind_post_agg_expr_inner(
+                ctx,
+                high,
+                scope,
+                outer_scopes,
+                group_by,
+                aggregates,
+                allow_windows,
+            )?),
+            negated: *negated,
+        }),
+        AstExpr::In {
+            expr: e,
+            target,
+            negated,
+            ..
+        } => {
+            let lhs = bind_post_agg_expr_inner(
+                ctx,
+                e,
+                scope,
+                outer_scopes,
+                group_by,
+                aggregates,
+                allow_windows,
+            )?;
+            match target {
+                ast::InTarget::List(list) => {
+                    let mut out = Vec::with_capacity(list.len());
+                    for item in list {
+                        out.push(bind_post_agg_expr_inner(
+                            ctx,
+                            item,
+                            scope,
+                            outer_scopes,
+                            group_by,
+                            aggregates,
+                            allow_windows,
+                        )?);
+                    }
+                    Ok(HirExpr::InList {
+                        expr: Box::new(lhs),
+                        list: out,
+                        negated: *negated,
+                    })
+                }
+                ast::InTarget::Subquery(sub) => {
+                    let mut child_outers = outer_scopes.to_vec();
+                    child_outers.push(scope);
+                    let mut bound_sub = bind_query_ctx(ctx, (**sub).clone(), &child_outers)?;
+                    if bound_sub.output_columns.len() != 1 {
+                        return Err(Error::SqlPlan(format!(
+                            "IN subquery must return exactly 1 column, got {}",
+                            bound_sub.output_columns.len()
+                        )));
+                    }
+                    remap_post_agg_subquery_depth1(&mut bound_sub, group_by, 1)?;
+                    Ok(HirExpr::InSubquery {
+                        expr: Box::new(lhs),
+                        subquery: Box::new(bound_sub),
+                        negated: *negated,
+                    })
+                }
+                other => Err(Error::SqlPlan(format!("unsupported IN target: {other}"))),
+            }
+        }
+        AstExpr::Exists { subquery, negated } => {
+            let mut child_outers = outer_scopes.to_vec();
+            child_outers.push(scope);
+            let mut bound_sub = bind_query_ctx(ctx, (**subquery).clone(), &child_outers)?;
+            remap_post_agg_subquery_depth1(&mut bound_sub, group_by, 1)?;
+            Ok(HirExpr::Exists {
+                subquery: Box::new(bound_sub),
+                negated: *negated,
+            })
+        }
+        AstExpr::Subquery(sub) => {
+            let mut child_outers = outer_scopes.to_vec();
+            child_outers.push(scope);
+            let mut bound_sub = bind_query_ctx(ctx, (**sub).clone(), &child_outers)?;
+            if bound_sub.output_columns.len() != 1 {
+                return Err(Error::SqlPlan(format!(
+                    "scalar subquery must return exactly 1 column, got {}",
+                    bound_sub.output_columns.len()
+                )));
+            }
+            remap_post_agg_subquery_depth1(&mut bound_sub, group_by, 1)?;
+            Ok(HirExpr::ScalarSubquery(Box::new(bound_sub)))
+        }
+        AstExpr::Cast {
+            expr: inner,
+            data_type,
+            ..
+        } => Ok(HirExpr::Cast {
+            expr: Box::new(bind_post_agg_expr_inner(
+                ctx,
+                inner,
+                scope,
+                outer_scopes,
+                group_by,
+                aggregates,
+                allow_windows,
+            )?),
+            target: sql_data_type_to_fdb(data_type)?,
+        }),
+        AstExpr::Case {
+            operand,
+            conditions,
+            else_result,
+            ..
+        } => {
+            let op = operand
+                .as_ref()
+                .map(|o| {
+                    bind_post_agg_expr_inner(
+                        ctx,
+                        o,
+                        scope,
+                        outer_scopes,
+                        group_by,
+                        aggregates,
+                        allow_windows,
+                    )
+                    .map(Box::new)
+                })
+                .transpose()?;
+            let mut wt = Vec::with_capacity(conditions.len());
+            for cw in conditions {
+                wt.push((
+                    bind_post_agg_expr_inner(
+                        ctx,
+                        &cw.condition,
+                        scope,
+                        outer_scopes,
+                        group_by,
+                        aggregates,
+                        allow_windows,
+                    )?,
+                    bind_post_agg_expr_inner(
+                        ctx,
+                        &cw.result,
+                        scope,
+                        outer_scopes,
+                        group_by,
+                        aggregates,
+                        allow_windows,
+                    )?,
+                ));
+            }
+            let el = else_result
+                .as_ref()
+                .map(|e| {
+                    bind_post_agg_expr_inner(
+                        ctx,
+                        e,
+                        scope,
+                        outer_scopes,
+                        group_by,
+                        aggregates,
+                        allow_windows,
+                    )
+                    .map(Box::new)
+                })
+                .transpose()?;
+            Ok(HirExpr::Case {
+                operand: op,
+                when_then: wt,
+                else_expr: el,
+            })
+        }
+        AstExpr::Function(f) => {
+            let func = resolve_scalar_func(f)?;
+            let raw_args = extract_function_args(&f.args)?;
+            let mut args = Vec::with_capacity(raw_args.len());
+            for a in raw_args {
+                args.push(bind_post_agg_expr_inner(
+                    ctx,
+                    &a,
+                    scope,
+                    outer_scopes,
+                    group_by,
+                    aggregates,
+                    allow_windows,
+                )?);
+            }
+            validate_scalar_arity(func, args.len())?;
+            Ok(HirExpr::ScalarFunc { func, args })
+        }
+        other => Err(Error::SqlPlan(format!(
+            "column or expression '{other}' must appear in GROUP BY or be used in an aggregate function"
+        ))),
+    }
+}
+
+fn try_bind_aggregate(
+    ctx: &mut BinderCtx<'_>,
+    expr: &AstExpr,
+    scope: &Scope<'_>,
+    outer_scopes: &[&Scope<'_>],
+) -> Result<Option<HirAggregate>> {
+    let AstExpr::Function(f) = expr else {
+        return Ok(None);
+    };
+    if f.over.is_some() {
+        return Ok(None);
+    }
+    let name = normalize_object_name(&f.name)?;
+    if !matches!(name.as_str(), "count" | "sum" | "avg" | "min" | "max") {
+        return Ok(None);
+    }
+    if f.filter.is_some() {
+        return Err(Error::SqlPlan(
+            "aggregate FILTER (WHERE ...) is not yet supported".into(),
+        ));
+    }
+    let ast::FunctionArguments::List(list) = &f.args else {
+        return Err(Error::SqlPlan(format!(
+            "aggregate {name} requires an argument list"
+        )));
+    };
+    let distinct = matches!(
+        list.duplicate_treatment,
+        Some(ast::DuplicateTreatment::Distinct)
+    );
+    if list.args.len() != 1 {
+        return Err(Error::SqlPlan(format!(
+            "aggregate {name} expects 1 argument, got {}",
+            list.args.len()
+        )));
+    }
+    let arg_expr = match &list.args[0] {
+        ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Wildcard) => {
+            if name != "count" {
+                return Err(Error::SqlPlan(format!(
+                    "aggregate {name}(*) is not valid; only COUNT(*) supports wildcard"
+                )));
+            }
+            if distinct {
+                return Err(Error::SqlPlan("COUNT(DISTINCT *) is not valid".into()));
+            }
+            return Ok(Some(HirAggregate {
+                kind: AggKind::CountStar,
+                arg: None,
+                distinct: false,
+                output_type: DataType::Int64,
+            }));
+        }
+        ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(e)) => {
+            bind_hir_expr(ctx, e, scope, outer_scopes, ExprFlags::FILTER)?
+        }
+        other => {
+            return Err(Error::SqlPlan(format!(
+                "unsupported argument in aggregate {name}: {other}"
+            )));
+        }
+    };
+
+    let arg_ty = arg_expr.inferred_type();
+    let (kind, output_type) = match name.as_str() {
+        "count" => (AggKind::Count, DataType::Int64),
+        "sum" => {
+            let out_ty = match arg_ty {
+                Some(DataType::Float32 | DataType::Float64) => DataType::Float64,
+                Some(DataType::UInt64) => DataType::UInt64,
+                _ => DataType::Int64,
+            };
+            (AggKind::Sum, out_ty)
+        }
+        "avg" => (AggKind::Avg, DataType::Float64),
+        "min" => (AggKind::Min, arg_ty.unwrap_or(DataType::VarChar)),
+        "max" => (AggKind::Max, arg_ty.unwrap_or(DataType::VarChar)),
+        _ => unreachable!(),
+    };
+
+    Ok(Some(HirAggregate {
+        kind,
+        arg: Some(arg_expr),
+        distinct,
+        output_type,
+    }))
+}
