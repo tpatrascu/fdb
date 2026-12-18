@@ -1,7 +1,7 @@
-use fdb::sql::binder::{parse_and_bind, BoundStatement};
-use fdb::sql::ir::{lower, validate::validate, PlanGraph};
-use fdb::sql::opt::{optimize_with_config, OptimizeConfig};
+use fdb::sql::binder::{BoundStatement, parse_and_bind};
+use fdb::sql::ir::{PlanGraph, lower, validate::validate};
 use fdb::sql::opt::stats::TableStatsProvider;
+use fdb::sql::opt::{OptimizeConfig, optimize_with_config};
 use fdb::{Database, DbConfig, SqlSession};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -64,7 +64,10 @@ fn raw_lowered_plans() {
 #[test]
 fn release_mode_no_validate() {
     let (db, _d) = setup("norel");
-    let cfg = OptimizeConfig { validate_each_pass: false, ..Default::default() };
+    let cfg = OptimizeConfig {
+        validate_each_pass: false,
+        ..Default::default()
+    };
     let provider: &dyn TableStatsProvider = &*db;
     for sql in [
         "SELECT k, (SELECT t1.k FROM t2 LIMIT 1) FROM t1",

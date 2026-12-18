@@ -62,7 +62,8 @@ fn crash_recovery_redo_committed_and_undo_uncommitted_with_splits() {
         // Update row 0 and delete row 1 in a committed txn
         {
             let mut txn = db.begin_txn();
-            txn.update(tid, rids[0], &[(0, Value::Int64(999_999))]).unwrap();
+            txn.update(tid, rids[0], &[(0, Value::Int64(999_999))])
+                .unwrap();
             txn.delete(tid, rids[1]).unwrap();
             txn.commit().unwrap();
         }
@@ -86,7 +87,10 @@ fn crash_recovery_redo_committed_and_undo_uncommitted_with_splits() {
             flusher
                 .insert(
                     tid,
-                    vec![Value::Int64(500), Value::VarChar("flusher-committed".into())],
+                    vec![
+                        Value::Int64(500),
+                        Value::VarChar("flusher-committed".into()),
+                    ],
                 )
                 .unwrap();
             flusher.commit().unwrap();
@@ -103,15 +107,23 @@ fn crash_recovery_redo_committed_and_undo_uncommitted_with_splits() {
             .append(true)
             .open(dir.join("wal.log"))
             .unwrap();
-        wal_file.write_all(&[0x32, 0x4C, 0x41, 0x57, 0xDE, 0xAD, 0xBE, 0xEF, 0x01]).unwrap();
+        wal_file
+            .write_all(&[0x32, 0x4C, 0x41, 0x57, 0xDE, 0xAD, 0xBE, 0xEF, 0x01])
+            .unwrap();
         wal_file.sync_data().unwrap();
     }
 
     // Reopen and verify full crash recovery!
     let db2 = Database::open(&dir, cfg.clone()).unwrap();
     let rec = db2.last_recovery().expect("recovery must have run");
-    assert!(rec.truncated_corrupt_tail, "torn WAL tail should be detected & truncated");
-    assert_eq!(rec.undone_txns, 1, "leaked uncommitted txn should be undone");
+    assert!(
+        rec.truncated_corrupt_tail,
+        "torn WAL tail should be detected & truncated"
+    );
+    assert_eq!(
+        rec.undone_txns, 1,
+        "leaked uncommitted txn should be undone"
+    );
 
     let txn = db2.begin_txn();
     assert_eq!(
@@ -151,14 +163,20 @@ fn crash_recovery_redo_committed_and_undo_uncommitted_with_splits() {
     // Now test checkpoint + WAL truncation + subsequent writes + reopen!
     db2.checkpoint().unwrap();
     let wal_len_after_ck = std::fs::metadata(dir.join("wal.log")).unwrap().len();
-    assert!(wal_len_after_ck < 64 * 1024, "WAL should be truncated on checkpoint");
+    assert!(
+        wal_len_after_ck < 64 * 1024,
+        "WAL should be truncated on checkpoint"
+    );
 
     let post_ck_rid = {
         let mut txn = db2.begin_txn();
         let rid = txn
             .insert(
                 tid,
-                vec![Value::Int64(2000), Value::VarChar("after-checkpoint".into())],
+                vec![
+                    Value::Int64(2000),
+                    Value::VarChar("after-checkpoint".into()),
+                ],
             )
             .unwrap();
         txn.commit().unwrap();

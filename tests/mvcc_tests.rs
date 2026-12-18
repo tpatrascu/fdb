@@ -13,7 +13,14 @@ fn test_dir(name: &str) -> std::path::PathBuf {
 #[test]
 fn snapshot_isolation_and_write_conflicts() {
     let dir = test_dir("mvcc_si");
-    let db = Database::open(&dir, DbConfig { sync_on_commit: false, ..Default::default() }).unwrap();
+    let db = Database::open(
+        &dir,
+        DbConfig {
+            sync_on_commit: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
     let tid = db
         .create_table(
             "accounts",
@@ -99,7 +106,14 @@ fn snapshot_isolation_and_write_conflicts() {
 #[test]
 fn aborted_txn_cleans_up_immediately_and_unblocks_writers() {
     let dir = test_dir("mvcc_abort");
-    let db = Database::open(&dir, DbConfig { sync_on_commit: false, ..Default::default() }).unwrap();
+    let db = Database::open(
+        &dir,
+        DbConfig {
+            sync_on_commit: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
     let tid = db
         .create_table("kv", vec![ColumnDef::new("v", DataType::Int64, false)])
         .unwrap();
@@ -118,13 +132,19 @@ fn aborted_txn_cleans_up_immediately_and_unblocks_writers() {
 
     // T3 should see r1 intact, NOT see r2, and be able to update r1 with no conflict!
     let mut t3 = db.begin_txn();
-    assert_eq!(t3.get(tid, r1).unwrap().unwrap().values[0], Value::Int64(10));
+    assert_eq!(
+        t3.get(tid, r1).unwrap().unwrap().values[0],
+        Value::Int64(10)
+    );
     assert!(t3.get(tid, r2).unwrap().is_none());
     assert!(t3.update(tid, r1, &[(0, Value::Int64(99))]).unwrap());
     t3.commit().unwrap();
 
     let t4 = db.begin_txn();
-    assert_eq!(t4.get(tid, r1).unwrap().unwrap().values[0], Value::Int64(99));
+    assert_eq!(
+        t4.get(tid, r1).unwrap().unwrap().values[0],
+        Value::Int64(99)
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

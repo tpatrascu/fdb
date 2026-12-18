@@ -72,10 +72,7 @@ fn run(db_dir: &Path, cmd: &str, rest: &[String]) -> fdb::Result<()> {
             cmd_tree(db_dir, table_name)
         }
         "page" => {
-            let pid: u32 = rest
-                .first()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0);
+            let pid: u32 = rest.first().and_then(|s| s.parse().ok()).unwrap_or(0);
             cmd_page(db_dir, PageId(pid))
         }
         "wal" => cmd_wal(db_dir),
@@ -92,12 +89,12 @@ fn cmd_summary(db_dir: &Path) -> fdb::Result<()> {
     println!("=== fdb Database Summary: {} ===", db_dir.display());
     // Printed so an operator can tell which build can open a file before swapping binaries;
     // `MetaPageData::read_from` only accepts an exact match, so reaching here proves equality.
-    println!(
-        "Format Version   : {}",
-        fdb::page::meta::FORMAT_VERSION
-    );
+    println!("Format Version   : {}", fdb::page::meta::FORMAT_VERSION);
     println!("Page Size        : {} bytes", meta.page_size);
-    println!("Pages on Disk    : {} (next_page_id={})", total_pages, meta.next_page_id);
+    println!(
+        "Pages on Disk    : {} (next_page_id={})",
+        total_pages, meta.next_page_id
+    );
     println!("Free List Head   : {}", meta.free_list_head.0);
     println!("Checkpoint LSN   : {}", meta.checkpoint_lsn.0);
     println!("Next TxnId       : {}", meta.next_txn_id.0);
@@ -332,10 +329,7 @@ fn print_index_tree_node(disk: &DiskManager, page_id: PageId, indent: usize) -> 
             );
             print_index_tree_node(disk, internal.leftmost_child(), indent + 1)?;
             for i in 0..internal.entry_count() {
-                println!(
-                    "{pad}  -- sep[{i}] ({}B) -->",
-                    internal.key_at(i).len()
-                );
+                println!("{pad}  -- sep[{i}] ({}B) -->", internal.key_at(i).len());
                 print_index_tree_node(disk, internal.child_at(i), indent + 1)?;
             }
         }
@@ -350,7 +344,8 @@ fn print_index_tree_node(disk: &DiskManager, page_id: PageId, indent: usize) -> 
                 leaf.dead_bytes(),
                 leaf.prev_leaf().0,
                 leaf.next_leaf().0,
-                leaf.high_key().map_or_else(|| "+inf".to_string(), |hk| format!("{}B", hk.len()))
+                leaf.high_key()
+                    .map_or_else(|| "+inf".to_string(), |hk| format!("{}B", hk.len()))
             );
         }
         other => println!("{pad}[Unexpected {:?} Page {}]", other, page_id.0),
@@ -408,7 +403,10 @@ fn cmd_page(db_dir: &Path, page_id: PageId) -> fdb::Result<()> {
         Err(_) => "INVALID CRC32C",
     };
     let hdr = PageHeader::read_from(&buf, None)?;
-    println!("=== Page {} ({:?}) | CRC32C: {} ===", page_id.0, hdr.page_type, crc_status);
+    println!(
+        "=== Page {} ({:?}) | CRC32C: {} ===",
+        page_id.0, hdr.page_type, crc_status
+    );
     println!(
         "LSN={} | table_id={} | schema_version={} | flags=0x{:04x}",
         hdr.lsn.0, hdr.table_id.0, hdr.schema_version, hdr.flags
@@ -571,10 +569,17 @@ fn cmd_page(db_dir: &Path, page_id: PageId) -> fdb::Result<()> {
         }
         PageType::Overflow => {
             let (next, data) = read_overflow_page(&buf, page_id)?;
-            println!("Overflow: next_page={} data_len={} bytes", next.0, data.len());
+            println!(
+                "Overflow: next_page={} data_len={} bytes",
+                next.0,
+                data.len()
+            );
         }
         PageType::Free => {
-            println!("Free page -> next_free=Page {}", read_free_page_next(&buf).0);
+            println!(
+                "Free page -> next_free=Page {}",
+                read_free_page_next(&buf).0
+            );
         }
         _ => {}
     }
@@ -584,9 +589,18 @@ fn cmd_page(db_dir: &Path, page_id: PageId) -> fdb::Result<()> {
 fn cmd_wal(db_dir: &Path) -> fdb::Result<()> {
     let wal_path = db_dir.join("wal.log");
     let (frames, tail_err) = WalManager::inspect_file(&wal_path)?;
-    println!("=== WAL Dump: {} ({} valid frames) ===", wal_path.display(), frames.len());
+    println!(
+        "=== WAL Dump: {} ({} valid frames) ===",
+        wal_path.display(),
+        frames.len()
+    );
     for f in &frames {
-        println!("  LSN={:<6} txn={:<5} type={}", f.lsn.0, f.txn_id.0, f.record.type_name());
+        println!(
+            "  LSN={:<6} txn={:<5} type={}",
+            f.lsn.0,
+            f.txn_id.0,
+            f.record.type_name()
+        );
     }
     if let Some((off, msg)) = tail_err {
         println!("  [TAIL WARNING] offset {off}: {msg}");
@@ -618,16 +632,35 @@ fn cmd_verify(db_dir: &Path) -> fdb::Result<()> {
         for i in 0..leaves.len() {
             let (pid, prev, next, min_k, max_k) = leaves[i];
             if i == 0 {
-                assert!(prev.is_none(), "first leaf {} has non-zero prev {}", pid.0, prev.0);
+                assert!(
+                    prev.is_none(),
+                    "first leaf {} has non-zero prev {}",
+                    pid.0,
+                    prev.0
+                );
             } else {
                 let (prev_pid, _, _, _, prev_max) = leaves[i - 1];
                 assert_eq!(prev, prev_pid, "broken prev_leaf pointer at leaf {}", pid.0);
-                assert_eq!(min_k, prev_max, "gap/overlap between leaves {} and {}", prev_pid.0, pid.0);
+                assert_eq!(
+                    min_k, prev_max,
+                    "gap/overlap between leaves {} and {}",
+                    prev_pid.0, pid.0
+                );
             }
             if i + 1 < leaves.len() {
-                assert_eq!(next, leaves[i + 1].0, "broken next_leaf pointer at leaf {}", pid.0);
+                assert_eq!(
+                    next,
+                    leaves[i + 1].0,
+                    "broken next_leaf pointer at leaf {}",
+                    pid.0
+                );
             } else {
-                assert!(next.is_none(), "last leaf {} has non-zero next {}", pid.0, next.0);
+                assert!(
+                    next.is_none(),
+                    "last leaf {} has non-zero next {}",
+                    pid.0,
+                    next.0
+                );
                 assert_eq!(max_k, RowId(u64::MAX));
             }
         }
@@ -668,17 +701,44 @@ fn cmd_verify(db_dir: &Path) -> fdb::Result<()> {
         for i in 0..leaves.len() {
             let (pid, prev, next, high_key) = &leaves[i];
             if i == 0 {
-                assert!(prev.is_none(), "first index leaf {} has non-zero prev {}", pid.0, prev.0);
+                assert!(
+                    prev.is_none(),
+                    "first index leaf {} has non-zero prev {}",
+                    pid.0,
+                    prev.0
+                );
             } else {
                 let (prev_pid, _, _, _) = &leaves[i - 1];
-                assert_eq!(prev, prev_pid, "broken prev_leaf pointer at index leaf {}", pid.0);
+                assert_eq!(
+                    prev, prev_pid,
+                    "broken prev_leaf pointer at index leaf {}",
+                    pid.0
+                );
             }
             if i + 1 < leaves.len() {
-                assert_eq!(*next, leaves[i + 1].0, "broken next_leaf pointer at index leaf {}", pid.0);
-                assert!(high_key.is_some(), "non-rightmost index leaf {} missing high_key", pid.0);
+                assert_eq!(
+                    *next,
+                    leaves[i + 1].0,
+                    "broken next_leaf pointer at index leaf {}",
+                    pid.0
+                );
+                assert!(
+                    high_key.is_some(),
+                    "non-rightmost index leaf {} missing high_key",
+                    pid.0
+                );
             } else {
-                assert!(next.is_none(), "last index leaf {} has non-zero next {}", pid.0, next.0);
-                assert!(high_key.is_none(), "last index leaf {} has unexpected high_key", pid.0);
+                assert!(
+                    next.is_none(),
+                    "last index leaf {} has non-zero next {}",
+                    pid.0,
+                    next.0
+                );
+                assert!(
+                    high_key.is_none(),
+                    "last index leaf {} has unexpected high_key",
+                    pid.0
+                );
             }
         }
         println!(
@@ -719,9 +779,17 @@ fn cmd_verify(db_dir: &Path) -> fdb::Result<()> {
         let (frames, tail_err) = WalManager::inspect_file(&wal_path)?;
         unreplayed_frames = frames.iter().filter(|f| f.lsn > meta.lsn).count();
         if let Some((off, err)) = tail_err {
-            println!("  [WARN] WAL has {} valid frames + corrupt tail at {}: {}", frames.len(), off, err);
+            println!(
+                "  [WARN] WAL has {} valid frames + corrupt tail at {}: {}",
+                frames.len(),
+                off,
+                err
+            );
         } else {
-            println!("  [OK] WAL verified ({} frames, all CRC32C valid).", frames.len());
+            println!(
+                "  [OK] WAL verified ({} frames, all CRC32C valid).",
+                frames.len()
+            );
         }
     }
 
@@ -1153,8 +1221,17 @@ fn verify_tree_node(
                     });
                 }
             }
-            let first_upper = entries.first().map(|e| RowId(e.key)).unwrap_or(expected_max);
-            verify_tree_node(disk, internal.leftmost_child(), expected_min, first_upper, leaves)?;
+            let first_upper = entries
+                .first()
+                .map(|e| RowId(e.key))
+                .unwrap_or(expected_max);
+            verify_tree_node(
+                disk,
+                internal.leftmost_child(),
+                expected_min,
+                first_upper,
+                leaves,
+            )?;
             for (i, e) in entries.iter().enumerate() {
                 let upper = entries
                     .get(i + 1)
@@ -1324,7 +1401,10 @@ fn verify_index_tree_node(
         other => {
             return Err(fdb::Error::CorruptPage {
                 page_id,
-                reason: format!("unexpected page type {:?} in secondary index B+ tree", other),
+                reason: format!(
+                    "unexpected page type {:?} in secondary index B+ tree",
+                    other
+                ),
             });
         }
     }

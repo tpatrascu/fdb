@@ -1,8 +1,8 @@
-use fdb::sql::binder::{parse_and_bind, BoundStatement};
+use fdb::sql::binder::{BoundStatement, parse_and_bind};
 use fdb::sql::ir::lower;
 use fdb::sql::ir::validate::validate;
 use fdb::sql::opt::stats::TableStatsProvider;
-use fdb::sql::opt::{optimize_with_config, OptimizeConfig};
+use fdb::sql::opt::{OptimizeConfig, optimize_with_config};
 use fdb::{Database, DbConfig, SqlSession};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -15,7 +15,8 @@ fn setup(tag: &str) -> Arc<Database> {
     let mut s = SqlSession::new(db.clone());
     s.execute("CREATE TABLE t1(k INT PRIMARY KEY, g INT, v INT, w TEXT)")
         .unwrap();
-    s.execute("INSERT INTO t1 VALUES (1,1,10,'p'),(2,1,20,'q')").unwrap();
+    s.execute("INSERT INTO t1 VALUES (1,1,10,'p'),(2,1,20,'q')")
+        .unwrap();
     db
 }
 
@@ -23,31 +24,48 @@ fn setup(tag: &str) -> Arc<Database> {
 #[test]
 fn stage_recursion_one_shot() {
     let stage = std::env::var("STAGE").unwrap_or_else(|_| "lower".into());
-    let n: usize = std::env::var("N").map(|v| v.parse().unwrap()).unwrap_or(100);
+    let n: usize = std::env::var("N")
+        .map(|v| v.parse().unwrap())
+        .unwrap_or(100);
     let op = std::env::var("OP").unwrap_or_else(|_| "AND".into());
-    let stack: usize = std::env::var("STACK").map(|v| v.parse().unwrap()).unwrap_or(1 << 20);
+    let stack: usize = std::env::var("STACK")
+        .map(|v| v.parse().unwrap())
+        .unwrap_or(1 << 20);
     let db = setup("oneshot");
     let db2 = db.clone();
     let sql = match op.as_str() {
         "OR" => format!(
             "SELECT k FROM t1 WHERE {}",
-            (0..n).map(|i| format!("k = {i}")).collect::<Vec<_>>().join(" OR ")
+            (0..n)
+                .map(|i| format!("k = {i}"))
+                .collect::<Vec<_>>()
+                .join(" OR ")
         ),
         "PLUS" => format!(
             "SELECT {} FROM t1",
-            (0..n).map(|i| format!("{i}")).collect::<Vec<_>>().join(" + ")
+            (0..n)
+                .map(|i| format!("{i}"))
+                .collect::<Vec<_>>()
+                .join(" + ")
         ),
         "UNION" => union_all_chain(n),
         "MIXED" => {
-            let levels: usize = std::env::var("LEVELS").map(|v| v.parse().unwrap()).unwrap_or(1);
-            let branches: usize = std::env::var("BRANCHES").map(|v| v.parse().unwrap()).unwrap_or(1);
+            let levels: usize = std::env::var("LEVELS")
+                .map(|v| v.parse().unwrap())
+                .unwrap_or(1);
+            let branches: usize = std::env::var("BRANCHES")
+                .map(|v| v.parse().unwrap())
+                .unwrap_or(1);
             nested_wrapping_union(levels, branches)
         }
         "SUBQ" => in_subquery_chain(n),
         "DERIVED" => derived_nesting(n),
         _ => format!(
             "SELECT k FROM t1 WHERE {}",
-            (0..n).map(|i| format!("k <> {i}")).collect::<Vec<_>>().join(" AND ")
+            (0..n)
+                .map(|i| format!("k <> {i}"))
+                .collect::<Vec<_>>()
+                .join(" AND ")
         ),
     };
     if stage == "execute" {
@@ -58,7 +76,10 @@ fn stage_recursion_one_shot() {
             .unwrap()
             .join()
             .unwrap();
-        println!("OK stage=execute n={n} op={op} stack={stack} ok={}", r.is_ok());
+        println!(
+            "OK stage=execute n={n} op={op} stack={stack} ok={}",
+            r.is_ok()
+        );
         if let Err(e) = r {
             println!("ERRMSG {e}");
         }
@@ -69,12 +90,25 @@ fn stage_recursion_one_shot() {
         .stack_size(stack)
         .spawn(move || {
             let bs = parse_and_bind(&db2, &sql).unwrap();
-            if stage2 == "bind" { return; }
-            let q = match bs { BoundStatement::Query(q) => q, _ => panic!() };
+            if stage2 == "bind" {
+                return;
+            }
+            let q = match bs {
+                BoundStatement::Query(q) => q,
+                _ => panic!(),
+            };
             let g = lower::lower_query(&q).unwrap();
-            if stage2 == "lower" { return; }
-            if stage2 == "validate" { validate(&g, true).unwrap(); return; }
-            let cfg = OptimizeConfig { validate_each_pass: false, ..Default::default() };
+            if stage2 == "lower" {
+                return;
+            }
+            if stage2 == "validate" {
+                validate(&g, true).unwrap();
+                return;
+            }
+            let cfg = OptimizeConfig {
+                validate_each_pass: false,
+                ..Default::default()
+            };
             let p: &dyn TableStatsProvider = &*db2;
             let _ = optimize_with_config(g, p, &cfg).unwrap();
         })
@@ -220,8 +254,12 @@ fn relational_nesting_past_its_budget_is_rejected_instead_of_overflowing_the_sta
 
     // Well past sqlparser's own ~24-level subquery cap, either guard may fire first; what is
     // pinned is that it stays a clean error rather than a process abort.
-    let err = run_on_stack("very_deep_nesting", derived_nesting(60), MIN_SUPPORTED_STACK)
-        .expect_err("very deep nesting must be an error, not an abort");
+    let err = run_on_stack(
+        "very_deep_nesting",
+        derived_nesting(60),
+        MIN_SUPPORTED_STACK,
+    )
+    .expect_err("very deep nesting must be an error, not an abort");
     let message = err.to_string();
     assert!(
         message.contains("query nesting too deep") || message.contains("recursion limit exceeded"),

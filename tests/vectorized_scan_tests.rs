@@ -113,7 +113,11 @@ fn vectorized_arrow_scans_predicates_aggregations_and_range_trim() {
     for b in &all_hosts {
         let dense = b.filter_with_predicate(&host_pred).unwrap();
         if dense.num_rows() > 0 {
-            let sv = dense.column(0).as_any().downcast_ref::<StringViewArray>().unwrap();
+            let sv = dense
+                .column(0)
+                .as_any()
+                .downcast_ref::<StringViewArray>()
+                .unwrap();
             assert_eq!(sv.value(0), "prod-us-east-node-0123");
             matched += dense.num_rows();
         }
@@ -126,7 +130,10 @@ fn vectorized_arrow_scans_predicates_aggregations_and_range_trim() {
 #[test]
 fn schema_evolution_add_column_reads_old_and_new_pax_pages() {
     let dir = test_dir("schema_evo");
-    let cfg = DbConfig { sync_on_commit: false, ..Default::default() };
+    let cfg = DbConfig {
+        sync_on_commit: false,
+        ..Default::default()
+    };
     let db = Database::open(&dir, cfg.clone()).unwrap();
 
     let tid = db
@@ -176,9 +183,15 @@ fn schema_evolution_add_column_reads_old_and_new_pax_pages() {
             ]
         );
         // Also via zero-copy Arrow scan!
-        let batches = txn.scan_arrow(tid, RowId(0)..RowId(u64::MAX), None, false).unwrap();
+        let batches = txn
+            .scan_arrow(tid, RowId(0)..RowId(u64::MAX), None, false)
+            .unwrap();
         let dense = batches[0].filter_visible().unwrap();
-        let tiers = dense.column(2).as_any().downcast_ref::<Int64Array>().unwrap();
+        let tiers = dense
+            .column(2)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
         assert_eq!(tiers.value(0), 7);
         assert!(dense.column(3).is_null(0));
     }
@@ -269,9 +282,7 @@ fn scans_materialize_only_the_requested_visible_rows() {
         text.value(0).len()
     );
 
-    let empty_projection = reader
-        .scan_arrow(tid, range, Some(&[]), false)
-        .unwrap();
+    let empty_projection = reader.scan_arrow(tid, range, Some(&[]), false).unwrap();
     let batch = empty_projection[0].filter_visible().unwrap();
     assert_eq!((batch.num_rows(), batch.num_columns()), (1, 0));
     drop(reader);
@@ -336,9 +347,7 @@ fn transaction_pax_cursors_keep_the_range_projection_and_snapshot() {
     let mut coalesced_cursor = owned
         .pax_cursor(tid, range.clone(), Some(&[1]), true)
         .unwrap();
-    let mut count_cursor = borrowed
-        .pax_cursor(tid, range, Some(&[]), false)
-        .unwrap();
+    let mut count_cursor = borrowed.pax_cursor(tid, range, Some(&[]), false).unwrap();
 
     let read = |batch: RecordBatch| -> Vec<_> {
         let schema = batch.schema();
@@ -441,9 +450,7 @@ fn morsel_partitions_cover_ranges_and_preserve_every_scan_row() {
                 assert_eq!(morsel.start, end);
                 assert!(morsel.start < morsel.end);
                 end = morsel.end;
-                let mut cursor = reader
-                    .pax_cursor(tid, morsel, Some(&[]), true)
-                    .unwrap();
+                let mut cursor = reader.pax_cursor(tid, morsel, Some(&[]), true).unwrap();
                 while let Some(batch) = cursor.next_batch().unwrap() {
                     let ids = batch
                         .column(0)

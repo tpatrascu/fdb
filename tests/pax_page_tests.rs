@@ -2,13 +2,9 @@
 //! Arrow validity bitmaps, 3-tier 16-byte ByteView VarSlots, zero-copy RecordBatch projection,
 //! CoW PageBuf snapshots, compaction, adaptive slot capacity, and leaf splits.
 
-use arrow_array::{
-    Array, BooleanArray, Float64Array, Int32Array, StringViewArray, UInt64Array,
-};
+use arrow_array::{Array, BooleanArray, Float64Array, Int32Array, StringViewArray, UInt64Array};
 
-use fdb::page::pax_leaf::{
-    NoOverflowReader, NoOverflowWriter, PaxLayout, PaxLeafMut, PaxLeafRef,
-};
+use fdb::page::pax_leaf::{NoOverflowReader, NoOverflowWriter, PaxLayout, PaxLeafMut, PaxLeafRef};
 use fdb::page::varlen::{VarKind, overflow_threshold};
 use fdb::page::{PageBuf, stamp_page_checksum, verify_page_checksum};
 use fdb::{
@@ -76,7 +72,9 @@ fn pax_layout_alignment_and_zero_copy_arrow_projection() {
                     Value::Int32(42),
                     Value::Float64(19.99),
                     Value::VarChar("SHORT-12BYTE".into()),
-                    Value::VarChar("this string is definitely stored in the in-page Arrow heap".into()),
+                    Value::VarChar(
+                        "this string is definitely stored in the in-page Arrow heap".into(),
+                    ),
                 ],
                 &mut no_ovf,
             )
@@ -108,40 +106,58 @@ fn pax_layout_alignment_and_zero_copy_arrow_projection() {
         assert_eq!(leaf_ref.var_slots(4)[0].kind(), VarKind::Heap);
 
         let batch = leaf_ref
-            .to_arrow_record_batch(
-                &arrow_buf,
-                &schema,
-                None,
-                true,
-                &NoOverflowReader,
-            )
+            .to_arrow_record_batch(&arrow_buf, &schema, None, true, &NoOverflowReader)
             .unwrap();
 
         for col in batch.columns() {
             col.to_data().validate_full().unwrap();
         }
 
-        let rids = batch.column(0).as_any().downcast_ref::<UInt64Array>().unwrap();
+        let rids = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .unwrap();
         assert_eq!(rids.value(0), 10);
         assert_eq!(rids.value(1), 20);
 
-        let flags = batch.column(1).as_any().downcast_ref::<BooleanArray>().unwrap();
+        let flags = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<BooleanArray>()
+            .unwrap();
         assert!(flags.is_valid(0) && flags.value(0));
         assert!(flags.is_null(1));
 
-        let qtys = batch.column(2).as_any().downcast_ref::<Int32Array>().unwrap();
+        let qtys = batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap();
         assert_eq!(qtys.value(0), 42);
         assert_eq!(qtys.value(1), -7);
 
-        let prices = batch.column(3).as_any().downcast_ref::<Float64Array>().unwrap();
+        let prices = batch
+            .column(3)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap();
         assert!((prices.value(0) - 19.99).abs() < 1e-12);
         assert!(prices.is_null(1));
 
-        let codes = batch.column(4).as_any().downcast_ref::<StringViewArray>().unwrap();
+        let codes = batch
+            .column(4)
+            .as_any()
+            .downcast_ref::<StringViewArray>()
+            .unwrap();
         assert_eq!(codes.value(0), "SHORT-12BYTE");
         assert_eq!(codes.value(1), "OK");
 
-        let descs = batch.column(5).as_any().downcast_ref::<StringViewArray>().unwrap();
+        let descs = batch
+            .column(5)
+            .as_any()
+            .downcast_ref::<StringViewArray>()
+            .unwrap();
         assert_eq!(
             descs.value(0),
             "this string is definitely stored in the in-page Arrow heap"
@@ -165,13 +181,20 @@ fn cow_page_buf_mutates_inplace_when_unique_and_clones_when_shared() {
     let snap = buf.arrow_buffer();
     let (_, did_cow2) = buf.with_mut_tracked(|b| b[0] = 0xBB);
     assert!(did_cow2, "expected CoW clone while snapshot is alive");
-    assert_eq!(snap.as_slice()[0], 0xAA, "reader snapshot must remain immutable");
+    assert_eq!(
+        snap.as_slice()[0],
+        0xAA,
+        "reader snapshot must remain immutable"
+    );
     assert_eq!(buf[0], 0xBB, "writer sees mutated copy");
 
     // Once snapshot is dropped, next mutation is in-place again!
     drop(snap);
     let (_, did_cow3) = buf.with_mut_tracked(|b| b[0] = 0xCC);
-    assert!(!did_cow3, "expected in-place mutation after snapshot dropped");
+    assert!(
+        !did_cow3,
+        "expected in-place mutation after snapshot dropped"
+    );
     assert_eq!(buf[0], 0xCC);
 }
 
@@ -220,7 +243,10 @@ fn overflow_values_compaction_and_splits_end_to_end() {
                 )
             };
             let rid = txn
-                .insert(tid, vec![Value::Int64(i as i64), Value::VarChar(label), payload])
+                .insert(
+                    tid,
+                    vec![Value::Int64(i as i64), Value::VarChar(label), payload],
+                )
                 .unwrap();
             row_ids.push(rid);
         }
