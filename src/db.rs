@@ -35,6 +35,7 @@ use crate::dbsp::view::{
 };
 use crate::error::{Error, Result};
 use crate::exec::batch::ExecBatch;
+use crate::exec::pipeline::ExecThreadPool;
 use crate::exec::spill::{RunFdPool, SpineSnapshot};
 use crate::exec::{
     ArrowPaxBatch, AtomicExecutionStats, ExecutionConfig, MemoryManager, OwnedPaxCursor,
@@ -47,8 +48,8 @@ use crate::index::key::{
 };
 use crate::index::{
     IndexHandle, IndexRangeCursor, begin_index_build, collect_index_leaf_pages,
-    collect_index_pages, index_delete, index_insert, index_lookup_prefix, index_scan_range,
-    prune_index_entries, snapshot_index_leaf_entries,
+    collect_index_pages, estimate_prefix_ndv, estimate_range_entries, index_delete, index_insert,
+    index_lookup_prefix, index_scan_range, prune_index_entries, snapshot_index_leaf_entries,
 };
 use crate::mvcc::hint_sweeper::{
     HintSweepResult, HintSweeper, HintSweeperConfig, HintSweeperStats,
@@ -71,8 +72,8 @@ use crate::sql::views::BoundViewPlan;
 use crate::storage::buffer_pool::{BufferPool, BufferPoolStats};
 use crate::storage::disk::DiskManager;
 use crate::types::{
-    ColumnDef, IndexDef, IndexId, Lsn, PageId, Row, RowId, TableId, TableSchema, TxnId, Value,
-    ViewId, Weight,
+    ColumnDef, DataType, IndexDef, IndexId, Lsn, PageId, Row, RowId, TableId, TableSchema, TxnId,
+    Value, ViewId, Weight,
 };
 use crate::wal::manager::{GroupCommitConfig, WalManager, WalStats};
 use crate::wal::record::WalRecord;
@@ -169,6 +170,8 @@ pub struct Database {
     bp: Arc<BufferPool>,
     memory_mgr: Arc<MemoryManager>,
     spill_mgr: Arc<SpillManager>,
+    /// Helper threads shared by every query's parallel stages. Joined by `Drop`.
+    exec_pool: Arc<ExecThreadPool>,
     txn_mgr: Arc<TxnManager>,
     catalog: RwLock<CatalogState>,
     catalog_persist_lock: Mutex<()>,
@@ -265,6 +268,7 @@ impl Drop for Database {
         self.cdc.close();
         self.views.stop_all_async_workers(&self.cdc);
         self.wake_view_barriers();
+        self.exec_pool.shutdown();
     }
 }
 
@@ -577,6 +581,7 @@ impl Database {
         // `open`.
         let views = ViewRegistry::new();
         let delta_recording_armed = AtomicBool::new(cdc.should_record() || views.has_any_views());
+        let exec_pool = Arc::new(ExecThreadPool::new(config.exec.worker_threads));
 
         Ok(Self {
             hint_sweeper,
@@ -588,6 +593,7 @@ impl Database {
             bp,
             memory_mgr,
             spill_mgr,
+            exec_pool,
             txn_mgr,
             catalog: RwLock::new(CatalogState {
                 next_table_id: max_tid.max(1),
@@ -653,6 +659,11 @@ impl Database {
 
     pub fn spill_manager(&self) -> &Arc<SpillManager> {
         &self.spill_mgr
+    }
+
+    /// Helper threads shared by every query's parallel stages.
+    pub fn exec_pool(&self) -> &Arc<ExecThreadPool> {
+        &self.exec_pool
     }
 
     pub fn run_fd_pool(&self) -> &Arc<RunFdPool> {
@@ -894,6 +905,30 @@ impl Database {
         let _checkpoint = self.checkpoint_gate.read().unwrap();
         let handle = self.get_table_handle(table_id)?;
         split_table_morsels(&self.bp, &handle, range, target_morsels)
+    }
+
+    /// Estimate the index entries in `[lower, upper)`. See [`estimate_range_entries`].
+    pub(crate) fn estimate_index_range(
+        &self,
+        index_id: IndexId,
+        lower: &[u8],
+        upper: Option<&[u8]>,
+    ) -> Result<f64> {
+        let _checkpoint = self.checkpoint_gate.read().unwrap();
+        let index = self.get_index_handle(index_id)?;
+        estimate_range_entries(&self.bp, &index, lower, upper)
+    }
+
+    /// Estimate an index's entries and the distinct values of its leading key columns, whose
+    /// types are `types`. See [`estimate_prefix_ndv`].
+    pub(crate) fn estimate_index_ndv(
+        &self,
+        index_id: IndexId,
+        types: &[DataType],
+    ) -> Result<(f64, f64)> {
+        let _checkpoint = self.checkpoint_gate.read().unwrap();
+        let index = self.get_index_handle(index_id)?;
+        estimate_prefix_ndv(&self.bp, &index, types)
     }
 
     pub fn stats(&self) -> DatabaseStats {
@@ -3008,6 +3043,7 @@ fn inline_single_view_scan(
                             .range_upper
                             .as_ref()
                             .map(|(e, inc)| (e.remap_cols(&col_map), *inc)),
+                        cost: h.cost,
                     })
                 }),
             },

@@ -2155,9 +2155,7 @@ impl ColumnarSpine {
         }
         let cancelled = Arc::clone(&self.cancel);
         let mut iter = delta.scan_all(&cancelled)?;
-        let mut mem_runs: Vec<SpineRun> = Vec::new();
-        let mut disk_runs: Vec<SpineRun> = Vec::new();
-        let mut staged_mem_bytes = 0usize;
+        let mut stager = self.run_stager();
 
         loop {
             let (eb, source) = if with_keys {
@@ -2181,66 +2179,11 @@ impl ColumnarSpine {
             if keyed_eb.is_empty() {
                 continue;
             }
-            let Some(run) = self.stage_incoming_keyed_batch(&keyed_eb, &keys)? else {
-                continue;
-            };
-            drop((eb, keyed_eb, keys));
-            match &run {
-                SpineRun::InMemory(m) => {
-                    staged_mem_bytes = staged_mem_bytes.saturating_add(m.mem_bytes);
-                    mem_runs.push(run);
-                    if staged_mem_bytes > self.mem_budget_bytes
-                        || self.memory.should_spill()
-                        || mem_runs.len() >= LEVEL_FANOUT
-                    {
-                        let to_spill = std::mem::take(&mut mem_runs);
-                        staged_mem_bytes = 0;
-                        if let Some(d) = self.compact_runs_to_disk(to_spill, false)? {
-                            disk_runs.push(SpineRun::OnDisk(d));
-                        }
-                    }
-                }
-                SpineRun::OnDisk(_) => {
-                    disk_runs.push(run);
-                }
-            }
-            if disk_runs.len() >= LEVEL_FANOUT * 2 {
-                let to_merge = std::mem::take(&mut disk_runs);
-                if let Some(d) = self.compact_runs_to_disk(to_merge, false)? {
-                    disk_runs.push(SpineRun::OnDisk(d));
-                }
-            }
+            stager.push(&keyed_eb, &keys)?;
         }
 
         drop(iter);
-
-        let mut all_staged = Vec::new();
-        if !disk_runs.is_empty() {
-            if !mem_runs.is_empty() {
-                disk_runs.extend(mem_runs);
-            }
-            if let Some(merged) = self.compact_runs_to_disk(disk_runs, false)? {
-                all_staged.push(SpineRun::OnDisk(merged));
-            }
-        } else if mem_runs.len() == 1 {
-            all_staged.push(mem_runs.pop().unwrap());
-        } else if mem_runs.len() > 1 {
-            match self.compact_runs_to_mem(&mem_runs) {
-                Ok(Some(m))
-                    if m.mem_bytes <= self.mem_budget_bytes && !self.memory.should_spill() =>
-                {
-                    all_staged.push(SpineRun::InMemory(m));
-                }
-                Ok(None) => {}
-                Ok(Some(_)) | Err(Error::MemoryLimitExceeded { .. }) => {
-                    if let Some(d) = self.compact_runs_to_disk(mem_runs, false)? {
-                        all_staged.push(SpineRun::OnDisk(d));
-                    }
-                }
-                Err(e) => return Err(e),
-            }
-        }
-
+        let all_staged = stager.finish()?;
         let staged_snap = SpineSnapshot::from_runs(
             Arc::clone(&self.schema),
             all_staged.clone(),
@@ -2248,6 +2191,16 @@ impl ColumnarSpine {
             self.target_batch_size,
         );
         Ok((all_staged, staged_snap))
+    }
+
+    /// Collect keyed batches into bounded runs in this spine's key order.
+    pub(crate) fn run_stager(&self) -> SpineRunStager<'_> {
+        SpineRunStager {
+            spine: self,
+            mem_runs: Vec::new(),
+            disk_runs: Vec::new(),
+            staged_mem_bytes: 0,
+        }
     }
 
     /// Prepare a spine update directly from already-staged sorted runs (using this spine's key spec).
@@ -2750,6 +2703,78 @@ impl ColumnarSpine {
     }
 }
 
+/// Runs of one delta on their way into a [`ColumnarSpine`]. Staged RAM stays within the spine's
+/// budget: runs past it, or under memory pressure, are merged to disk.
+pub(crate) struct SpineRunStager<'a> {
+    spine: &'a ColumnarSpine,
+    mem_runs: Vec<SpineRun>,
+    disk_runs: Vec<SpineRun>,
+    staged_mem_bytes: usize,
+}
+
+impl SpineRunStager<'_> {
+    pub(crate) fn push(&mut self, batch: &ExecBatch, keys: &EncodedKeys) -> Result<()> {
+        let Some(run) = self.spine.stage_incoming_keyed_batch(batch, keys)? else {
+            return Ok(());
+        };
+        match &run {
+            SpineRun::InMemory(m) => {
+                self.staged_mem_bytes = self.staged_mem_bytes.saturating_add(m.mem_bytes);
+                self.mem_runs.push(run);
+                if self.staged_mem_bytes > self.spine.mem_budget_bytes
+                    || self.spine.memory.should_spill()
+                    || self.mem_runs.len() >= LEVEL_FANOUT
+                {
+                    let to_spill = std::mem::take(&mut self.mem_runs);
+                    self.staged_mem_bytes = 0;
+                    if let Some(d) = self.spine.compact_runs_to_disk(to_spill, false)? {
+                        self.disk_runs.push(SpineRun::OnDisk(d));
+                    }
+                }
+            }
+            SpineRun::OnDisk(_) => self.disk_runs.push(run),
+        }
+        if self.disk_runs.len() >= LEVEL_FANOUT * 2 {
+            let to_merge = std::mem::take(&mut self.disk_runs);
+            if let Some(d) = self.spine.compact_runs_to_disk(to_merge, false)? {
+                self.disk_runs.push(SpineRun::OnDisk(d));
+            }
+        }
+        Ok(())
+    }
+
+    /// The staged delta as at most one consolidated run.
+    pub(crate) fn finish(self) -> Result<Vec<SpineRun>> {
+        let Self {
+            spine,
+            mut mem_runs,
+            mut disk_runs,
+            ..
+        } = self;
+        if !disk_runs.is_empty() {
+            disk_runs.extend(mem_runs);
+            let merged = spine.compact_runs_to_disk(disk_runs, false)?;
+            return Ok(merged.map(SpineRun::OnDisk).into_iter().collect());
+        }
+        if mem_runs.len() <= 1 {
+            return Ok(mem_runs.pop().into_iter().collect());
+        }
+        match spine.compact_runs_to_mem(&mem_runs) {
+            Ok(Some(m))
+                if m.mem_bytes <= spine.mem_budget_bytes && !spine.memory.should_spill() =>
+            {
+                Ok(vec![SpineRun::InMemory(m)])
+            }
+            Ok(None) => Ok(Vec::new()),
+            Ok(Some(_)) | Err(Error::MemoryLimitExceeded { .. }) => {
+                let merged = spine.compact_runs_to_disk(mem_runs, false)?;
+                Ok(merged.map(SpineRun::OnDisk).into_iter().collect())
+            }
+            Err(e) => Err(e),
+        }
+    }
+}
+
 /// Key source for chunked staging of an oversized batch.
 enum ChunkKeys<'a> {
     /// Caller-encoded keys covering every row of the batch.
@@ -3026,21 +3051,7 @@ impl ColumnarSpine {
                 acc_bytes = acc_bytes.saturating_add(rb);
                 len += 1;
             }
-            if off == 0 && len == n {
-                writer.append_bounded_opt(&mem_run.batch, Some(mem_run.keys.as_ref()), None)?;
-            } else {
-                let mut slice_res = self.memory.reserve_with_kind(
-                    "spine_disk_block_slice",
-                    ReservationKind::Spine,
-                    None,
-                );
-                let key_slice_bytes = mem_run.keys.slice_memory_bytes(off, len);
-                let sub_compact_bound = mem_run.batch.exact_detached_peak_bytes(off, len);
-                slice_res.try_grow(key_slice_bytes.saturating_add(sub_compact_bound))?;
-                let sub_batch = mem_run.batch.slice(off, len).compact_sparse_views()?;
-                let sub_keys = mem_run.keys.slice(off, len);
-                writer.append_bounded_opt(&sub_batch, Some(&sub_keys), None)?;
-            }
+            writer.append_bounded_range(&mem_run.batch, Some(&mem_run.keys), off, len, None)?;
             off += len;
         }
         drop(mem_run);

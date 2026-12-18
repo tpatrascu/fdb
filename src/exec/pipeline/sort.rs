@@ -7,13 +7,15 @@ use std::mem::size_of;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, LockResult, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-use arrow_array::{Array, BinaryViewArray, RecordBatch, StringViewArray, UInt32Array};
+use arrow_array::{Array, BinaryViewArray, Int64Array, RecordBatch, StringViewArray, UInt32Array};
 use arrow_schema::{DataType as ArrowDataType, SchemaRef};
+use arrow_select::interleave::interleave;
 
 use crate::cdc::codec::EncodedKeys;
 use crate::error::{Error, Result};
 use crate::exec::batch::{
-    BatchRowSizer, ExecBatch, PrepareStage, StagedBatch, zero_col_record_batch,
+    BatchRowSizer, ExecBatch, PrepareStage, StagedBatch, compact_owned_byte_view_record_batch,
+    zero_col_record_batch,
 };
 use crate::exec::pipeline::agg::encode_columnar_sort_key;
 use crate::exec::pipeline::join::{checked_row_count_u32, concat_exec_batches};
@@ -1800,28 +1802,21 @@ impl TopKLocal {
                     .saturating_add(size_of::<i64>()),
             )
         });
-        let concat = if self.sort.batches.len() > 1 {
-            self.sort.staged_bytes
-        } else {
-            0
-        };
         let metadata = self.sort.batches.first().map_or(0, |staged| {
             let batch = staged.batch();
             batch
                 .num_columns()
                 .saturating_add(usize::from(batch.weights.is_some()))
-                .saturating_mul(384)
+                // One array, and each input's reference and buffer list during `interleave`.
+                .saturating_mul(384 + 64 * self.sort.batches.len())
         });
         let _phase = crate::exec::spill::workspace::phase_scope("gather_survivors");
         memory.try_grow_optional(
-            concat
-                .saturating_add(selected)
-                .saturating_add(metadata)
-                .saturating_add(
-                    self.heap
-                        .len()
-                        .saturating_mul(size_of::<TopKEntry>() + 2 * size_of::<u32>()),
-                ),
+            selected.saturating_add(metadata).saturating_add(
+                self.heap
+                    .len()
+                    .saturating_mul(size_of::<TopKEntry>() + size_of::<(usize, usize)>()),
+            ),
         )?;
         Ok(memory)
     }
@@ -1931,32 +1926,44 @@ fn gather_entries_into_batch(
         };
         return ExecBatch::from_parts(rb, taken.weights, taken.ownership).compact_sparse_views();
     }
-    // Group rows by batch index (preserving `entries` order via a single concat + take).
-    let mut offsets = Vec::with_capacity(batches.len());
-    let mut total = 0u32;
-    for b in batches {
-        offsets.push(total);
-        let rows_u32 = checked_row_count_u32(b.num_rows(), "top-k gather")?;
-        total = total.checked_add(rows_u32).ok_or_else(|| {
-            Error::SqlExec("top-k gather: combined row count exceeds u32::MAX".into())
-        })?;
+    // Copy only the survivors. Concatenating first would copy every dead row as well.
+    let picks = entries
+        .iter()
+        .map(|entry| (entry.batch_idx as usize, entry.row_idx as usize))
+        .collect::<Vec<_>>();
+    let gather = |arrays: Vec<&dyn Array>| interleave(&arrays, &picks);
+    let columns = (0..schema.fields().len())
+        .map(|column| {
+            gather(
+                batches
+                    .iter()
+                    .map(|b| b.batch().batch.column(column).as_ref())
+                    .collect(),
+            )
+        })
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let rb = if columns.is_empty() {
+        zero_col_record_batch(Arc::clone(schema), picks.len())?
+    } else {
+        RecordBatch::try_new(Arc::clone(schema), columns)?
+    };
+    let weights = if batches.iter().any(|b| b.batch().weights.is_some()) {
+        Some(Int64Array::from_iter_values(picks.iter().map(
+            |&(batch, row)| {
+                let weights = batches[batch].batch().weights.as_ref();
+                weights.map_or(1, |weights| weights.value(row))
+            },
+        )))
+    } else {
+        None
+    };
+    // `interleave` points views at the input payload, whose charge ends with `batches`.
+    // Detach the survivors however dense they are.
+    let rb = compact_owned_byte_view_record_batch(rb)?;
+    match weights {
+        Some(weights) => ExecBatch::with_weights(rb, weights),
+        None => Ok(ExecBatch::new(rb)),
     }
-    let full = concat_staged_batches(schema, batches)?;
-    let mut global_idx = Vec::with_capacity(entries.len());
-    for e in entries {
-        let base = *offsets.get(e.batch_idx as usize).ok_or_else(|| {
-            Error::SqlExec(format!(
-                "top-k gather: batch index {} out of bounds",
-                e.batch_idx
-            ))
-        })?;
-        let idx = base
-            .checked_add(e.row_idx)
-            .ok_or_else(|| Error::SqlExec("top-k gather: global row index overflow".into()))?;
-        global_idx.push(idx);
-    }
-    let idx_arr = UInt32Array::from(global_idx);
-    full.take(&idx_arr)?.compact_sparse_views()
 }
 
 /// Fused `ORDER BY ... LIMIT k [OFFSET o]` breaker keeping strictly O(k + o) surviving rows
@@ -2485,6 +2492,86 @@ mod tests {
             worker_threads: 1,
             ..ExecutionConfig::default()
         }
+    }
+
+    /// A gather over several batches copies the survivors' payload only, keeps their order,
+    /// nulls and weights, and leaves no view pointing into a staged batch.
+    #[test]
+    fn topk_gather_copies_only_the_surviving_rows() {
+        use crate::exec::profile::measure;
+        let schema = crate::exec::batch::arrow_schema_from_types(&[
+            ("id", crate::types::DataType::Int64, true),
+            ("pad", crate::types::DataType::VarChar, true),
+        ]);
+        let cfg = crate::exec::ExecutionConfig::default();
+        let stats = crate::exec::AtomicExecutionStats::default();
+        let cancelled = std::sync::atomic::AtomicBool::new(false);
+        let ctx = ExecContext::for_test(&[], &cfg, &stats, &cancelled);
+        let pad = |batch: i64, row: i64| format!("{batch}-{row}-{}", "p".repeat(1_000));
+        let batches: Vec<StagedBatch> = (0..4i64)
+            .map(|b| {
+                let rb = RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![
+                        Arc::new(Int64Array::from_iter(
+                            (0..50).map(|r| (r != 7).then_some(b * 100 + r)),
+                        )),
+                        Arc::new(StringViewArray::from_iter(
+                            (0..50).map(|r| (r != 7).then(|| pad(b, r))),
+                        )),
+                    ],
+                )
+                .unwrap();
+                let batch = if b == 2 {
+                    ExecBatch::with_weights(rb, Int64Array::from_iter_values(1..=50)).unwrap()
+                } else {
+                    ExecBatch::new(rb)
+                };
+                let mut memory = ctx.reserve_memory("test_topk_batch");
+                memory.try_grow(exec_batch_memory_bytes(&batch)).unwrap();
+                StagedBatch::from_parts(batch, memory)
+            })
+            .collect();
+        let picks = [(0u32, 3u32), (0, 7), (2, 0), (2, 49), (3, 12)];
+        let entries: Vec<TopKEntry> = picks
+            .iter()
+            .map(|&(batch_idx, row_idx)| TopKEntry {
+                key: Vec::new(),
+                batch_idx,
+                row_idx,
+            })
+            .collect();
+        let (gathered, profile) = measure(false, || {
+            gather_entries_into_batch(&schema, &batches, &entries).unwrap()
+        });
+        let payload: usize = [(0, 3), (2, 0), (2, 49), (3, 12)]
+            .iter()
+            .map(|&(b, r)| pad(b, r).len())
+            .sum();
+        assert_eq!(profile.bytes["view_detach"], payload);
+        drop(batches);
+        assert_eq!(ctx.memory_manager().used_bytes(), 0);
+        let mut rows = Vec::new();
+        gathered.append_rows(&mut rows).unwrap();
+        let expected: Vec<Vec<Value>> = picks
+            .iter()
+            .map(|&(b, r)| {
+                if r == 7 {
+                    return vec![Value::Null, Value::Null];
+                }
+                let (b, r) = (i64::from(b), i64::from(r));
+                vec![Value::Int64(b * 100 + r), Value::VarChar(pad(b, r))]
+            })
+            .collect();
+        assert_eq!(rows, expected);
+        assert_eq!(gathered.weights.unwrap().values(), &[1, 1, 1, 50, 1]);
+        let views = gathered
+            .batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringViewArray>();
+        let held: usize = views.unwrap().data_buffers().iter().map(|b| b.len()).sum();
+        assert_eq!(held, payload);
     }
 
     #[test]

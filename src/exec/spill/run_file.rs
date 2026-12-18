@@ -1768,8 +1768,23 @@ impl RunFileWriter {
         keys: Option<&EncodedKeys>,
         stats: Option<&AtomicExecutionStats>,
     ) -> Result<()> {
+        self.append_bounded_range(batch, keys, 0, batch.num_rows(), stats)
+    }
+
+    /// [`Self::append_bounded_opt`] of rows `offset..offset + len`. Blocks are encoded from the
+    /// borrowed range: the encoder copies only the payload its rows use, so a sparse slice
+    /// needs no compaction first.
+    pub(crate) fn append_bounded_range(
+        &mut self,
+        batch: &ExecBatch,
+        keys: Option<&EncodedKeys>,
+        offset: usize,
+        len: usize,
+        stats: Option<&AtomicExecutionStats>,
+    ) -> Result<()> {
         let divisor = if self.options.sorted { 8 } else { 16 };
-        self.append_sized_blocks(batch, keys, stats, divisor, |batch, row| {
+        let rows = offset..offset + len;
+        self.append_sized_blocks(batch, keys, rows, stats, divisor, |batch, row| {
             spill_gather_row_bytes(&batch.batch, row)
         })
     }
@@ -1826,7 +1841,14 @@ impl RunFileWriter {
         batch: &ExecBatch,
         stats: &AtomicExecutionStats,
     ) -> Result<()> {
-        self.append_sized_blocks(batch, None, Some(stats), 32, spool_block_row_bytes)
+        self.append_sized_blocks(
+            batch,
+            None,
+            0..batch.num_rows(),
+            Some(stats),
+            32,
+            spool_block_row_bytes,
+        )
     }
 
     /// Append `batch` in blocks of at most `block_target` encoded bytes (a single wider row
@@ -1841,7 +1863,14 @@ impl RunFileWriter {
             .reservation
             .as_ref()
             .map_or(1, |r| (r.limit_bytes() / block_target.max(1)).max(1));
-        self.append_sized_blocks(batch, None, Some(stats), divisor, spool_block_row_bytes)
+        self.append_sized_blocks(
+            batch,
+            None,
+            0..batch.num_rows(),
+            Some(stats),
+            divisor,
+            spool_block_row_bytes,
+        )
     }
 
     /// Encode a borrowed row without making a gathered Arrow copy first.
@@ -1861,6 +1890,7 @@ impl RunFileWriter {
         &mut self,
         batch: &ExecBatch,
         keys: Option<&EncodedKeys>,
+        rows: std::ops::Range<usize>,
         stats: Option<&AtomicExecutionStats>,
         divisor: usize,
         row_size: impl Fn(&ExecBatch, usize) -> usize,
@@ -1871,15 +1901,15 @@ impl RunFileWriter {
             ));
         }
         let Some(reservation) = &self.reservation else {
-            return self.append_block(batch, keys, stats);
+            return self.append_range(batch, keys, rows.start, rows.len(), stats);
         };
         let block_target = reservation.limit_bytes() / divisor;
         if let Some(keys) = keys {
             keys.validate_for_rows(batch.num_rows())?;
         }
         let mut bytes = 0usize;
-        let mut offset = 0;
-        for row in 0..batch.num_rows() {
+        let mut offset = rows.start;
+        for row in rows.clone() {
             let row_bytes = row_size(batch, row)
                 .saturating_add(keys.map_or(0, |keys| keys.key_at(row).len().saturating_add(4)));
             if row > offset && bytes.saturating_add(row_bytes) > block_target {
@@ -1889,7 +1919,7 @@ impl RunFileWriter {
             }
             bytes = bytes.saturating_add(row_bytes);
         }
-        self.append_range(batch, keys, offset, batch.num_rows() - offset, stats)
+        self.append_range(batch, keys, offset, rows.end - offset, stats)
     }
 
     fn append_range(

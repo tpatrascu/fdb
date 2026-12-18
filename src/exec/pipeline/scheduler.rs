@@ -1,4 +1,4 @@
-//! Synchronous single-thread and `std::thread::scope` morsel-driven pipeline scheduler,
+//! Synchronous single-thread and pooled multi-thread morsel-driven pipeline scheduler,
 //! plus lazy streaming iteration (`PipelineBatchIter`).
 
 use std::any::Any;
@@ -428,7 +428,7 @@ fn drive_worker(
 }
 
 /// Execute a single `Pipeline` to completion using inline single-thread execution when
-/// `effective_workers == 1` or `std::thread::scope` morsel workers when `effective_workers > 1`.
+/// `effective_workers == 1` or morsel workers from the context's `ExecThreadPool` otherwise.
 ///
 /// Query-wide cancellation (`ctx.is_cancelled()`) aborts the pipeline with `Err(Error::Cancelled)`
 /// without calling `combine` or `finalize`, whereas pipeline-local early stop (`Ok(false)` from an
@@ -465,70 +465,40 @@ pub fn execute_pipeline(pipeline: &Pipeline, ctx: &ExecContext<'_>) -> Result<()
         return Ok(());
     }
 
-    // Spawn up to `workers - 1` helper threads (degrading gracefully if OS thread spawn fails)
-    // and execute worker 0 inline on the calling thread.
-    type WorkerOutcome = Result<Option<LocalStateBox>>;
-    type PanicPayload = Box<dyn Any + Send>;
+    // Worker 0 runs inline on this thread. The pool runs as many of the others as it has threads
+    // for, and drops the startup tickets of the rest before worker 0 starts.
     let startup = (std::sync::Mutex::new(workers), std::sync::Condvar::new());
-    let (results, panicked): (Vec<WorkerOutcome>, Option<PanicPayload>) =
-        std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(workers - 1);
-            let mut tickets = (0..workers)
-                .map(|idx| (idx, StartupTicket(&startup)))
-                .collect::<Vec<_>>()
-                .into_iter();
-            let inline_ticket = tickets.next();
-            for (idx, ticket) in tickets {
-                let builder = std::thread::Builder::new().name(format!("fdb-pipe-{idx}"));
-                let pipeline_stop = &pipeline_stop;
-                match builder.spawn_scoped(scope, move || {
-                    crate::exec::spill::workspace::set_trace_worker(idx as u32);
-                    let mut guard = StopOnDrop::new(pipeline_stop);
-                    let res = run_worker(pipeline, ctx, pipeline_stop, Some((idx, ticket)));
-                    if res.is_ok() {
-                        guard.disarm();
-                    }
-                    res
-                }) {
-                    Ok(handle) => handles.push(handle),
-                    Err(_) => break,
-                }
-            }
-
-            let inline_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                crate::exec::spill::workspace::set_trace_worker(0);
-                let mut guard = StopOnDrop::new(&pipeline_stop);
-                let res = run_worker(pipeline, ctx, &pipeline_stop, inline_ticket);
-                if res.is_ok() {
-                    guard.disarm();
-                }
-                res
-            }));
-
-            let mut panicked: Option<Box<dyn Any + Send>> = None;
-            let mut all_results = Vec::with_capacity(handles.len() + 1);
-            match inline_res {
-                Ok(res) => all_results.push(res),
-                Err(payload) => {
-                    pipeline_stop.abort();
-                    panicked = Some(payload);
-                }
-            }
-
-            for handle in handles {
-                match handle.join() {
-                    Ok(res) => all_results.push(res),
-                    Err(payload) => {
-                        pipeline_stop.abort();
-                        if panicked.is_none() {
-                            panicked = Some(payload);
-                        }
-                    }
-                }
-            }
-
-            (all_results, panicked)
+    let run = |(idx, ticket): (usize, StartupTicket<'_>)| {
+        crate::exec::spill::workspace::set_trace_worker(idx as u32);
+        // Stays armed on an error or an unwind.
+        let mut guard = StopOnDrop::new(&pipeline_stop);
+        let res = run_worker(pipeline, ctx, &pipeline_stop, Some((idx, ticket)));
+        if res.is_ok() {
+            guard.disarm();
+        }
+        res
+    };
+    let run = &run;
+    let mut tickets = (0..workers)
+        .map(|idx| (idx, StartupTicket(&startup)))
+        .collect::<Vec<_>>()
+        .into_iter();
+    let inline_ticket = tickets.next().expect("a parallel stage has workers");
+    let (inline, helpers) = ctx
+        .exec_pool()
+        .scope(tickets.map(|ticket| move || run(ticket)), || {
+            run(inline_ticket)
         });
+    let mut results = Vec::with_capacity(helpers.len() + 1);
+    let mut panicked = None;
+    for outcome in std::iter::once(inline).chain(helpers) {
+        match outcome {
+            Ok(res) => results.push(res),
+            Err(payload) => {
+                panicked.get_or_insert(payload);
+            }
+        }
+    }
 
     if let Some(payload) = panicked {
         let msg = panic_payload_message(payload.as_ref());

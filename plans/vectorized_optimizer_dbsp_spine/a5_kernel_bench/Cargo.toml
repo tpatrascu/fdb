@@ -1,0 +1,17 @@
+# Kernel measurements behind the A5 decisions. Run with
+#   CARGO_TARGET_DIR=target/a5/kernels cargo run --release --offline \
+#     --manifest-path plans/vectorized_optimizer_dbsp_spine/a5_kernel_bench/Cargo.toml
+[package]
+name = "fdb-a5-kernel-bench"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+arrow-arith = "60.2"
+arrow-array = "60.2"
+arrow-buffer = "60.2"
+arrow-select = "60.2"
+
+# Standalone: never part of the repository's own workspace.
+[workspace]

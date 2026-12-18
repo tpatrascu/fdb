@@ -686,3 +686,83 @@ fn overlapping_column_arrays_are_rejected_without_a_schema() {
         "overlapping column arrays were accepted"
     );
 }
+
+/// Overflow in one text column leaves the views of the others in the page. A column with its own
+/// overflow references still resolves them, next to inline, heap and NULL values.
+#[test]
+fn overflow_in_another_column_keeps_views_in_the_page() {
+    use fdb::page::pax_leaf::{OverflowReader, OverflowWriter};
+
+    struct Store(Vec<Vec<u8>>);
+    impl OverflowWriter for Store {
+        fn write_overflow(&mut self, _: TableId, data: &[u8]) -> fdb::Result<PageId> {
+            self.0.push(data.to_vec());
+            Ok(PageId(self.0.len() as u32))
+        }
+    }
+    impl OverflowReader for Store {
+        fn read_overflow(&self, page: PageId, len: usize) -> fdb::Result<Vec<u8>> {
+            assert_eq!(self.0[page.0 as usize - 1].len(), len);
+            Ok(self.0[page.0 as usize - 1].clone())
+        }
+    }
+
+    let schema = TableSchema {
+        table_id: TableId(1),
+        name: "docs".into(),
+        version: 1,
+        columns: vec![
+            ColumnDef::new("tag", DataType::VarChar, true),
+            ColumnDef::new("doc", DataType::VarChar, true),
+        ],
+    };
+    let layout = PaxLayout::compute(8192, &schema, 32).unwrap();
+    let doc = "d".repeat(overflow_threshold(8192) * 3);
+    let text = |s: &str| Value::VarChar(s.into());
+    let rows = [
+        [text("short"), text(&doc)],
+        [Value::Null, text(&doc)],
+        [text("a tag that lives in the page heap"), Value::Null],
+        [text(""), text("an ordinary heap document")],
+    ];
+    let mut store = Store(Vec::new());
+    let mut page = PageBuf::new(8192);
+    page.with_mut(|buf| {
+        let mut leaf = PaxLeafMut::init(
+            buf,
+            PageId(2),
+            &schema,
+            &layout,
+            PageId::NONE,
+            PageId::NONE,
+            RowId(0),
+            RowId(u64::MAX),
+            Lsn(1),
+        );
+        for (i, row) in rows.iter().enumerate() {
+            leaf.insert_row(&schema, RowId(i as u64 + 1), TxnId(1), row, &mut store)
+                .unwrap();
+        }
+    });
+    let buffer = page.arrow_buffer();
+    let in_page = buffer.as_ptr_range();
+    let leaf = PaxLeafRef::new(&page).unwrap();
+    assert_eq!(leaf.overflow_ref_count(), 2);
+    for (col, overflowed) in [(0, 0), (1, 2)] {
+        let batch = leaf
+            .to_arrow_record_batch(&buffer, &schema, Some(&[col]), false, &store)
+            .unwrap();
+        let array = batch.column(0).as_any().downcast_ref::<StringViewArray>();
+        let array = array.unwrap();
+        array.to_data().validate_full().unwrap();
+        for (slot, row) in rows.iter().enumerate() {
+            match &row[col] {
+                Value::VarChar(want) => assert_eq!(array.value(slot), want),
+                _ => assert!(array.is_null(slot)),
+            }
+        }
+        assert_eq!(array.data_buffers().len(), 1 + overflowed);
+        let views = array.views().inner().as_ptr();
+        assert_eq!(in_page.contains(&views), overflowed == 0);
+    }
+}

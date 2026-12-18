@@ -1,30 +1,39 @@
 //! A RAM lookup strategy belongs to the build and every one of its probes.
 //! Grace routes canonical bytes on both sides with the same PartitionHasher.
-//! A typed RAM slot still compares its original i64 on collisions. Neither
+//! A typed RAM slot still compares its original integer on collisions. Neither
 //! representation supplies index ordering or full-row DISTINCT equality.
 use super::VecExpr;
 use super::pipeline::plan::{OpDesc, PipelinePlan, SourceDesc, StreamingStageDesc};
-use crate::sql::binder::JoinKind;
 use crate::types::DataType;
 use arrow_schema::{DataType as ArrowType, SchemaRef};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum JoinKeys {
     Encoded,
-    Int64 { build: usize },
+    /// One Int32, Int64 or UInt64 build column, compared as integers.
+    Fixed {
+        build: usize,
+    },
 }
 
-pub(crate) fn direct_i64(keys: &[VecExpr]) -> Option<usize> {
+/// The slot of a key that is one plain Int32, Int64 or UInt64 column.
+pub(crate) fn direct_fixed(keys: &[VecExpr]) -> Option<usize> {
     match keys {
         [
             VecExpr::Column {
                 index,
-                data_type: DataType::Int64,
+                data_type: DataType::Int32 | DataType::Int64 | DataType::UInt64,
                 ..
             },
         ] => Some(*index),
         _ => None,
     }
+}
+
+/// Whether 64-bit widening of these column types preserves SQL equality between them.
+fn same_fixed_class(a: &ArrowType, b: &ArrowType) -> bool {
+    let signed = |ty: &ArrowType| matches!(ty, ArrowType::Int32 | ArrowType::Int64);
+    (signed(a) && signed(b)) || (a == &ArrowType::UInt64 && b == &ArrowType::UInt64)
 }
 
 impl JoinKeys {
@@ -39,15 +48,13 @@ impl JoinKeys {
         if super::profile::reference() {
             return Self::Encoded;
         }
-        let Some(build) = direct_i64(keys) else {
+        let Some(build) = direct_fixed(keys) else {
             return Self::Encoded;
         };
-        if null_safe != [false]
-            || !schema
-                .fields()
-                .get(build)
-                .is_some_and(|f| f.data_type() == &ArrowType::Int64)
-        {
+        let Some(build_type) = schema.fields().get(build).map(|f| f.data_type()) else {
+            return Self::Encoded;
+        };
+        if null_safe != [false] || !same_fixed_class(build_type, build_type) {
             return Self::Encoded;
         }
 
@@ -55,17 +62,19 @@ impl JoinKeys {
             stage: &StreamingStageDesc,
             id: usize,
             right: &SchemaRef,
+            build_type: &ArrowType,
             seen: &mut bool,
         ) -> bool {
             if let SourceDesc::Concat { branches } = &stage.source
-                && !branches.iter().all(|b| compatible(b, id, right, seen))
+                && !branches
+                    .iter()
+                    .all(|b| compatible(b, id, right, build_type, seen))
             {
                 return false;
             }
             for op in &stage.ops {
                 if let OpDesc::HashJoinProbe {
                     join_id,
-                    kind,
                     left_keys,
                     combined_schema,
                     ..
@@ -73,7 +82,7 @@ impl JoinKeys {
                     && *join_id == id
                 {
                     *seen = true;
-                    let Some(i) = direct_i64(left_keys) else {
+                    let Some(i) = direct_fixed(left_keys) else {
                         return false;
                     };
                     let Some(width) = combined_schema
@@ -83,9 +92,8 @@ impl JoinKeys {
                     else {
                         return false;
                     };
-                    if !matches!(kind, JoinKind::Inner)
-                        || i >= width
-                        || combined_schema.field(i).data_type() != &ArrowType::Int64
+                    if i >= width
+                        || !same_fixed_class(combined_schema.field(i).data_type(), build_type)
                         || combined_schema.fields()[width..]
                             .iter()
                             .zip(right.fields())
@@ -103,10 +111,10 @@ impl JoinKeys {
             .iter()
             .map(|s| &s.stage)
             .chain([&plan.final_stage])
-            .all(|s| compatible(s, id, schema, &mut seen))
+            .all(|s| compatible(s, id, schema, build_type, &mut seen))
             && seen
         {
-            Self::Int64 { build }
+            Self::Fixed { build }
         } else {
             Self::Encoded
         }

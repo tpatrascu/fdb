@@ -28,7 +28,11 @@ use crate::sql::ir::lower::lower_query;
 use crate::sql::ir::{
     ColId, JoinEqKey, MirExpr, MirRowIdBounds, NodeId, PlanGraph, RelNode, TableColRef,
 };
-use crate::sql::opt::access_path::extract_row_id_point_lookup as mir_extract_row_id_point_lookup;
+use crate::sql::opt::access_path::{
+    IndexCandidate, extract_row_id_point_lookup as mir_extract_row_id_point_lookup, pick_index,
+    scan_score,
+};
+use crate::sql::opt::stats::TableStatsProvider;
 use crate::sql::opt::{self, stats};
 use crate::sql::types::ColumnMeta;
 use crate::sql::views::{explain_dbsp_query, view_columns};
@@ -100,6 +104,9 @@ pub enum PhysicalPlan {
         scan: Box<PipelinePlan>,
         assignments: Vec<(usize, BoundExpr)>,
         returning: Option<BoundReturning>,
+        /// Table columns of each scanned row, which ends with `_row_id`. `assignments` and
+        /// `returning` are bound to these slots.
+        cols: Vec<usize>,
     },
     /// OLTP fast path: single-row point delete via `Transaction::delete`.
     PointDelete {
@@ -116,6 +123,9 @@ pub enum PhysicalPlan {
         schema: TableSchema,
         scan: Box<PipelinePlan>,
         returning: Option<BoundReturning>,
+        /// Table columns of each scanned row, which ends with `_row_id`. `returning` is bound to
+        /// these slots.
+        cols: Vec<usize>,
     },
     CreateTable {
         name: String,
@@ -253,8 +263,8 @@ fn plan_stmt_inner(
         BoundStatement::Insert(ins) => {
             plan_insert(db, ins, optimize_enabled, stamps, view_stamps, index_stamps)
         }
-        BoundStatement::Update(upd) => plan_update(upd, stamps, index_stamps),
-        BoundStatement::Delete(del) => plan_delete(del, stamps, index_stamps),
+        BoundStatement::Update(upd) => plan_update(db, upd, stamps, index_stamps),
+        BoundStatement::Delete(del) => plan_delete(db, del, stamps, index_stamps),
         BoundStatement::CreateTable {
             name,
             columns,
@@ -722,6 +732,45 @@ impl<'a> PhysicalLowerer<'a> {
         id
     }
 
+    /// Drop the columns that only the last filter of `stage` read. A filter gathers its output
+    /// columns, so a consumer that needs fewer says so, and a bare count gathers none.
+    fn narrow_filtered(
+        &self,
+        stage: &mut StreamingStageDesc,
+        cols: Vec<ColId>,
+        live: &BTreeSet<ColId>,
+    ) -> Vec<ColId> {
+        let filtered = match stage.ops.last() {
+            Some(op) => matches!(op, OpDesc::Filter { .. }),
+            None => {
+                matches!(&stage.source, SourceDesc::PaxScan { filters, .. } if !filters.is_empty())
+            }
+        };
+        if !filtered || cols.iter().all(|c| live.contains(c)) {
+            return cols;
+        }
+        let (exprs, kept): (Vec<VecExpr>, Vec<ColId>) = cols
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| live.contains(c))
+            .map(|(index, &c)| {
+                let info = self.graph.col_info(c);
+                let expr = VecExpr::Column {
+                    index,
+                    name: info.name.clone(),
+                    data_type: info.data_type,
+                };
+                (expr, c)
+            })
+            .unzip();
+        stage.ops.push(OpDesc::Project {
+            exprs,
+            output_schema: self.schema_for_cols(&kept),
+            output_types: self.types_for_cols(&kept),
+        });
+        kept
+    }
+
     fn schema_for_cols(&self, cols: &[ColId]) -> SchemaRef {
         let fields: Vec<Field> = cols
             .iter()
@@ -848,6 +897,7 @@ impl<'a> PhysicalLowerer<'a> {
                 // and the inner-scan destructure in `try_build_inlj`.
                 let source = if self.optimize_enabled
                     && let Some(idx) = index_hint
+                    && idx.is_chosen()
                 {
                     push_index_stamp(self.index_stamps, idx.index_id, *table_id);
                     let eq_prefix = idx
@@ -891,6 +941,7 @@ impl<'a> PhysicalLowerer<'a> {
                         output_schema,
                         filters,
                         limit_hint,
+                        cost: idx.cost,
                     }
                 } else {
                     let row_id_bounds = match row_id_range {
@@ -906,6 +957,10 @@ impl<'a> PhysicalLowerer<'a> {
                         row_id_bounds,
                         filters,
                         limit_hint,
+                        rejected_index: index_hint
+                            .as_ref()
+                            .filter(|_| self.optimize_enabled)
+                            .and_then(|idx| Some((idx.index_name.clone(), idx.cost?))),
                     }
                 };
 
@@ -1077,7 +1132,14 @@ impl<'a> PhysicalLowerer<'a> {
                 group_by,
                 aggs,
             } => {
-                let (in_stage, in_cols) = self.lower_node(*input, None)?;
+                let (mut in_stage, in_cols) = self.lower_node(*input, None)?;
+                let mut live: BTreeSet<ColId> = group_by.iter().copied().collect();
+                for (_, a) in aggs {
+                    if let Some(arg) = &a.arg {
+                        arg.collect_cols(&mut live);
+                    }
+                }
+                let in_cols = self.narrow_filtered(&mut in_stage, in_cols, &live);
                 let slots = cols_to_slot_map(&in_cols);
                 let vec_gb = group_by
                     .iter()
@@ -1903,6 +1965,7 @@ fn plan_insert(
 }
 
 fn plan_update(
+    db: &Database,
     upd: BoundUpdate,
     stamps: &mut Vec<(TableId, u32)>,
     index_stamps: &mut Vec<(IndexId, TableId)>,
@@ -1923,10 +1986,15 @@ fn plan_update(
         });
     }
 
-    let scan = build_full_table_scan_for_dml(
+    let row_id_slot = upd.relation.user_col_count;
+    let exprs = upd.assignments.iter().map(|(_, rhs)| rhs);
+    let layout = DmlRowLayout::new(row_id_slot, exprs, upd.returning.as_ref());
+    let scan = build_mapped_scan_for_dml(
+        db,
         &upd.relation,
         upd.table_id,
         upd.filter.as_ref(),
+        &layout.cols,
         index_stamps,
     )?;
     Ok(PhysicalPlan::ScanUpdate {
@@ -1934,12 +2002,18 @@ fn plan_update(
         table_name: upd.table_name,
         schema: upd.schema,
         scan: Box::new(scan),
-        assignments: upd.assignments,
-        returning: upd.returning,
+        assignments: upd
+            .assignments
+            .iter()
+            .map(|(col, rhs)| Ok((*col, layout.remap(rhs)?)))
+            .collect::<Result<_>>()?,
+        returning: layout.remap_returning(upd.returning)?,
+        cols: layout.cols,
     })
 }
 
 fn plan_delete(
+    db: &Database,
     del: BoundDelete,
     stamps: &mut Vec<(TableId, u32)>,
     index_stamps: &mut Vec<(IndexId, TableId)>,
@@ -1959,10 +2033,13 @@ fn plan_delete(
         });
     }
 
-    let scan = build_full_table_scan_for_dml(
+    let layout = DmlRowLayout::new(row_id_slot, std::iter::empty(), del.returning.as_ref());
+    let scan = build_mapped_scan_for_dml(
+        db,
         &del.relation,
         del.table_id,
         del.filter.as_ref(),
+        &layout.cols,
         index_stamps,
     )?;
     Ok(PhysicalPlan::ScanDelete {
@@ -1970,65 +2047,139 @@ fn plan_delete(
         table_name: del.table_name,
         schema: del.schema,
         scan: Box::new(scan),
-        returning: del.returning,
+        returning: layout.remap_returning(del.returning)?,
+        cols: layout.cols,
     })
 }
 
-fn build_full_table_scan_for_dml(
+/// Row shape a scanned UPDATE or DELETE hands to the executor: the table columns its
+/// assignments and RETURNING list read, in table order, then `_row_id`.
+///
+/// Storage reads the complete old image itself when it applies a change, so indexes,
+/// constraints, conflict checks and CDC never depend on what this scan projects.
+struct DmlRowLayout {
+    cols: Vec<usize>,
+    /// Slot of every bound column (the user columns, then `_row_id`) in that row.
+    slots: Vec<Option<usize>>,
+}
+
+impl DmlRowLayout {
+    fn new<'a>(
+        row_id_slot: usize,
+        exprs: impl Iterator<Item = &'a BoundExpr>,
+        returning: Option<&'a BoundReturning>,
+    ) -> Self {
+        let mut refs = BTreeSet::new();
+        for expr in exprs.chain(returning.iter().flat_map(|r| &r.exprs)) {
+            expr.collect_col_refs(&mut refs);
+        }
+        let cols: Vec<usize> = refs.into_iter().filter(|&c| c < row_id_slot).collect();
+        let mut slots = vec![None; row_id_slot + 1];
+        for (slot, &col) in cols.iter().enumerate() {
+            slots[col] = Some(slot);
+        }
+        slots[row_id_slot] = Some(cols.len());
+        Self { cols, slots }
+    }
+
+    fn remap(&self, expr: &BoundExpr) -> Result<BoundExpr> {
+        expr.remap_columns(&self.slots)
+            .ok_or_else(|| Error::SqlExec("DML expression reads an unmapped column".into()))
+    }
+
+    fn remap_returning(&self, returning: Option<BoundReturning>) -> Result<Option<BoundReturning>> {
+        returning
+            .map(|r| {
+                Ok(BoundReturning {
+                    exprs: r
+                        .exprs
+                        .iter()
+                        .map(|e| self.remap(e))
+                        .collect::<Result<_>>()?,
+                    columns: r.columns,
+                })
+            })
+            .transpose()
+    }
+}
+
+/// Scan `cols` and `_row_id` of the rows that match `filter`. Columns that only the filter reads
+/// are scanned but not returned.
+fn build_mapped_scan_for_dml(
+    db: &Database,
     rel: &BoundRelation,
     table_id: TableId,
     filter: Option<&BoundExpr>,
+    cols: &[usize],
     index_stamps: &mut Vec<(IndexId, TableId)>,
 ) -> Result<PipelinePlan> {
     let n_user = rel.user_col_count;
-    let projection: Vec<usize> = (0..n_user).collect();
-    let mut remap = vec![None; rel.width];
-    for (u, slot) in remap.iter_mut().enumerate().take(n_user) {
-        *slot = Some(1 + u);
+    let conjuncts: Vec<BoundExpr> = filter.map(split_conjuncts).unwrap_or_default();
+    let mut scanned: BTreeSet<usize> = cols.iter().copied().collect();
+    for conj in &conjuncts {
+        conj.collect_col_refs(&mut scanned);
     }
-    remap[n_user] = Some(0);
+    scanned.remove(&n_user);
+    let projection: Vec<usize> = scanned.into_iter().collect();
 
-    let mut batch_col_types = Vec::with_capacity(n_user + 1);
-    let mut scan_fields = Vec::with_capacity(n_user + 1);
-    batch_col_types.push(DataType::UInt64);
-    scan_fields.push(Field::new(
+    // The scan emits `_row_id` first, then `projection`.
+    let mut remap = vec![None; rel.width];
+    let mut batch_col_types = vec![DataType::UInt64];
+    let mut scan_fields = vec![Field::new(
         "_row_id",
         DataType::UInt64.to_arrow_type(),
         true,
-    ));
-    for c in &rel.columns[..n_user] {
+    )];
+    for (slot, &col) in projection.iter().enumerate() {
+        let c = &rel.columns[col];
+        remap[col] = Some(1 + slot);
         batch_col_types.push(c.data_type);
         scan_fields.push(Field::new(&c.name, c.data_type.to_arrow_type(), true));
     }
+    remap[n_user] = Some(0);
     let scan_schema = Arc::new(Schema::new(scan_fields));
 
-    let conjuncts: Vec<BoundExpr> = filter.map(split_conjuncts).unwrap_or_default();
     let mut bounds = RowIdBounds::default();
-    let mut filters = Vec::new();
+    let mut filters = Vec::with_capacity(conjuncts.len());
     for conj in &conjuncts {
         extract_row_id_bound(conj, n_user, &mut bounds);
-        if let Some(remapped) = conj.remap_columns(&remap) {
-            filters.push(remapped);
-        }
+        filters.push(conj.remap_columns(&remap).ok_or_else(|| {
+            Error::SqlExec("DML predicate reads a column outside its table".into())
+        })?);
     }
 
-    let source = if let Some(choice) = choose_best_index_scan_dml(rel, &conjuncts) {
+    let projected_bytes = batch_col_types
+        .iter()
+        .map(|&ty| stats::estimate_type_bytes(ty))
+        .sum();
+    let row_id_bounds = usize::from(bounds.lower.is_some()) + usize::from(bounds.upper.is_some());
+    let picked = (!rel.indexes.is_empty() && !conjuncts.is_empty())
+        .then(|| db.table_stats(table_id))
+        .flatten()
+        .and_then(|tstats| {
+            let candidates = dml_index_candidates(db, rel, &conjuncts);
+            pick_index(candidates, &tstats, projected_bytes, row_id_bounds)
+        });
+    let (choice, cost) = picked.map_or((None, None), |(path, cost)| (Some(path), cost));
+    let use_index = cost.is_none_or(|cost| cost.prefers_index());
+    let source = if let Some(choice) = choice.as_ref().filter(|_| use_index) {
         push_index_stamp(index_stamps, choice.index_id, table_id);
         SourceDesc::IndexScan {
             table_id,
             table_name: rel.name.clone(),
             index_id: choice.index_id,
-            index_name: choice.index_name,
+            index_name: choice.index_name.clone(),
             is_unique: choice.is_unique,
-            key_col_types: choice.key_col_types,
-            eq_prefix: choice.eq_prefix,
-            range_lower: choice.range_lower,
-            range_upper: choice.range_upper,
+            key_col_types: choice.key_col_types.clone(),
+            eq_prefix: choice.eq_prefix.clone(),
+            range_lower: choice.range_lower.clone(),
+            range_upper: choice.range_upper.clone(),
             projection,
             include_row_id: true,
             output_schema: scan_schema,
             filters,
             limit_hint: None,
+            cost,
         }
     } else {
         SourceDesc::PaxScan {
@@ -2040,15 +2191,17 @@ fn build_full_table_scan_for_dml(
             row_id_bounds: bounds,
             filters,
             limit_hint: None,
+            rejected_index: choice.zip(cost).map(|(path, cost)| (path.index_name, cost)),
         }
     };
 
-    let mut reorder_exprs = Vec::with_capacity(rel.width);
-    let mut out_fields = Vec::with_capacity(rel.width);
-    let mut output_types = Vec::with_capacity(rel.width);
-    for (u, c) in rel.columns[..n_user].iter().enumerate() {
+    let mut reorder_exprs = Vec::with_capacity(cols.len() + 1);
+    let mut out_fields = Vec::with_capacity(cols.len() + 1);
+    let mut output_types = Vec::with_capacity(cols.len() + 1);
+    for &col in cols {
+        let c = &rel.columns[col];
         reorder_exprs.push(VecExpr::Column {
-            index: 1 + u,
+            index: remap[col].expect("returned columns are scanned"),
             name: c.name.clone(),
             data_type: c.data_type,
         });
@@ -2122,13 +2275,12 @@ fn expr_compatible_with_index_col(expr: &BoundExpr, col_type: DataType) -> bool 
     }
 }
 
-fn choose_best_index_scan_dml(
+/// Every index whose leading key columns are constrained by `local_filters`.
+fn dml_index_candidates(
+    db: &Database,
     rel: &BoundRelation,
     local_filters: &[BoundExpr],
-) -> Option<IndexScanChoice> {
-    if rel.indexes.is_empty() || local_filters.is_empty() {
-        return None;
-    }
+) -> Vec<IndexCandidate<IndexScanChoice>> {
     let n_user = rel.user_col_count;
     let mut eq_map: std::collections::HashMap<usize, BoundExpr> = std::collections::HashMap::new();
     let mut lower_map: std::collections::HashMap<usize, (BoundExpr, bool)> =
@@ -2211,8 +2363,7 @@ fn choose_best_index_scan_dml(
         }
     }
 
-    type ScanScore = (u8, usize, u8, u8, u8, usize, u32);
-    let mut best: Option<(ScanScore, IndexScanChoice)> = None;
+    let mut candidates = Vec::new();
     for idx in &rel.indexes {
         let mut eq_prefix = Vec::new();
         let mut key_col_types = Vec::new();
@@ -2237,32 +2388,36 @@ fn choose_best_index_scan_dml(
         if eq_prefix.is_empty() && range_lower.is_none() && range_upper.is_none() {
             continue;
         }
-        let exact_unique = idx.unique && eq_prefix.len() == idx.column_indices.len();
-        let has_both = range_lower.is_some() && range_upper.is_some();
-        let has_range = range_lower.is_some() || range_upper.is_some();
-        let score = (
-            u8::from(exact_unique),
+        let score = scan_score(
+            idx,
             eq_prefix.len(),
-            u8::from(has_both),
-            u8::from(has_range),
-            u8::from(idx.unique),
-            usize::MAX - idx.column_indices.len(),
-            u32::MAX - idx.index_id.0,
+            range_lower.is_some(),
+            range_upper.is_some(),
         );
-        let choice = IndexScanChoice {
-            index_id: idx.index_id,
-            index_name: idx.name.clone(),
-            is_unique: idx.unique,
-            key_col_types,
-            eq_prefix,
-            range_lower,
-            range_upper,
-        };
-        if best.as_ref().is_none_or(|(s, _)| score > *s) {
-            best = Some((score, choice));
-        }
+        let matches = db.index_matches(
+            idx,
+            &stats::IndexProbe {
+                key_col_types: &key_col_types,
+                eq_prefix: &eq_prefix,
+                range_lower: range_lower.as_ref(),
+                range_upper: range_upper.as_ref(),
+            },
+        );
+        candidates.push(IndexCandidate {
+            path: IndexScanChoice {
+                index_id: idx.index_id,
+                index_name: idx.name.clone(),
+                is_unique: idx.unique,
+                key_col_types,
+                eq_prefix,
+                range_lower,
+                range_upper,
+            },
+            score,
+            matches,
+        });
     }
-    best.map(|(_, c)| c)
+    candidates
 }
 
 fn extract_row_id_point_lookup(

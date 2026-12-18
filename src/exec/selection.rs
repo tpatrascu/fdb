@@ -405,20 +405,34 @@ pub(crate) fn sql_filter_project(
     projection: Option<(&[usize], &SchemaRef)>,
     ctx: &super::ExecContext<'_>,
 ) -> Result<ExecBatch> {
+    sql_scan_filter_project(input, None, predicates, projection, ctx)
+}
+
+/// [`sql_filter_project`] after a predicate pushed to the scan. Its mask seeds the selection, so
+/// only rows that pass every predicate are gathered, once, and only the projected columns.
+pub(crate) fn sql_scan_filter_project(
+    input: &ExecBatch,
+    pushed: Option<&super::ColumnPredicate>,
+    predicates: &[VecExpr],
+    projection: Option<(&[usize], &SchemaRef)>,
+    ctx: &super::ExecContext<'_>,
+) -> Result<ExecBatch> {
     super::pipeline::pressure::admit_with_relief(
         ctx,
         "selection",
         input.num_rows().div_ceil(8),
         || {
-            filter_project(
+            let ops = ctx.op_context();
+            filter_view(
                 input,
+                pushed,
                 predicates,
-                projection,
                 ctx.params,
-                &ctx.op_context(),
+                &ops,
                 ReservationKind::Olap,
                 FreshOutput::Uncharged,
-            )
+            )?
+            .dense(projection)
         },
     )
 }
@@ -432,6 +446,19 @@ pub(crate) fn filter_project(
     kind: ReservationKind,
     fresh: FreshOutput,
 ) -> Result<ExecBatch> {
+    filter_view(input, None, predicates, params, ctx, kind, fresh)?.dense(projection)
+}
+
+/// Evaluate `pushed`, then `predicates` in order, over the borrowed input.
+pub(crate) fn filter_view<'a>(
+    input: &'a ExecBatch,
+    pushed: Option<&super::ColumnPredicate>,
+    predicates: &[VecExpr],
+    params: &[Value],
+    ctx: &OpContext<'_>,
+    kind: ReservationKind,
+    fresh: FreshOutput,
+) -> Result<BatchView<'a>> {
     let n = input.num_rows();
     let mut scratch = ctx.reserve_memory("selection_mask", kind);
     // Current predicate and its validity, normalized mask, previous and
@@ -439,6 +466,19 @@ pub(crate) fn filter_project(
     let mask_bytes = n.div_ceil(8).saturating_add(63) & !63;
     scratch.try_grow(mask_bytes.saturating_mul(5))?;
     let mut view = BatchView::new(input, scratch).with_fresh_output(fresh);
+    if let Some(pred) = pushed {
+        let mask = pred.eval(&input.batch)?;
+        view.restrict(if mask.null_count() == 0 {
+            mask
+        } else {
+            arrow_select::filter::prep_null_mask_filter(&mask)
+        })?;
+        #[cfg(test)]
+        super::profile::observe(|p| {
+            p.input += n;
+            p.active += view.len();
+        });
+    }
     for pred in predicates {
         ctx.check_cancelled()?;
         if view.len() == 0 {
@@ -484,7 +524,7 @@ pub(crate) fn filter_project(
             };
         });
     }
-    view.dense(projection)
+    Ok(view)
 }
 
 #[cfg(test)]

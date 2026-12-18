@@ -391,6 +391,8 @@ fn grace_join_fixture_matches_in_memory(limit_bytes: usize) {
     let mut s_ram = SqlSession::new(Arc::clone(&db_ram));
     let mut s_spill = SqlSession::new(Arc::clone(&db_spill));
 
+    let narrow_in =
+        "SELECT a.id FROM a WHERE a.k IN (SELECT b.k FROM b WHERE b.tag <= 3 AND b.pad > '')";
     let queries = [
         // INNER + cross-table residual so build side is never pruned before HashJoinBuildSink
         "SELECT a.id, b.id, b.tag, b.pad FROM a INNER JOIN b ON a.k = b.k AND b.tag < 3 AND (a.id + b.id) >= 0",
@@ -400,8 +402,10 @@ fn grace_join_fixture_matches_in_memory(limit_bytes: usize) {
         "SELECT a.id FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.k = a.k AND b.tag <= 3 AND (a.id + b.id) >= 0 AND b.pad > '')",
         // ANTI (NOT EXISTS) with cross-table residual touching `b.pad`
         "SELECT a.id FROM a WHERE NOT EXISTS (SELECT 1 FROM b WHERE b.k = a.k AND b.tag <= 3 AND (a.id + b.id) >= 0 AND b.pad > '')",
-        // WHERE IN is lowered to a semi join.
-        "SELECT a.id FROM a WHERE a.k IN (SELECT b.k FROM b WHERE b.tag <= 3 AND b.pad > '')",
+        // WHERE IN is lowered to a semi join. Its build keeps only the key, so the integer key
+        // fits in a typed RAM table and the wide one needs Grace.
+        narrow_in,
+        "SELECT b.id FROM b WHERE b.pad IN (SELECT x.pad FROM b x WHERE x.tag <= 3)",
         // SINGLE (scalar subquery against unique `c`)
         "SELECT a.id, (SELECT c.label FROM c WHERE c.k = a.k) AS lbl FROM a WHERE a.id < 400",
         // Spilled non-equi NestedLoopJoin (LEFT JOIN keeps ~800 KiB `c` on the right build side)
@@ -413,7 +417,7 @@ fn grace_join_fixture_matches_in_memory(limit_bytes: usize) {
         let actual = query_rows(&mut s_spill, q);
         assert_rows_exact_unordered(&actual, &expected, q);
         let st = s_spill.last_exec_stats();
-        if limit_bytes == 128 * 1024 {
+        if limit_bytes == 128 * 1024 && q != narrow_in {
             assert!(
                 st.bytes_spilled > 0 && st.spill_files_created > 0,
                 "expected spill for `{q}`, got stats={st:?}"
@@ -741,6 +745,8 @@ fn grace_hash_join_extreme_single_key_skew_succeeds_across_join_kinds() {
         }
     )));
 
+    // Pruned to one integer key, this build fits in a typed RAM table.
+    let narrow_in = "SELECT l.id FROM l WHERE l.k IN (SELECT r.k FROM r WHERE r.pad > '')";
     let queries = [
         // Use cross-table residual `(r.id + l.id * 0)` and reference `r.pad` + `l.lpad` so
         // optimizer pushdown & ColId pruning keep skewed payloads in HashJoinBuildSink!
@@ -748,7 +754,7 @@ fn grace_hash_join_extreme_single_key_skew_succeeds_across_join_kinds() {
         "SELECT l.id, r.id, r.pad FROM l LEFT JOIN r ON l.k = r.k AND (r.id + l.id * 0) = 1195",
         "SELECT l.id FROM l WHERE EXISTS (SELECT 1 FROM r WHERE r.k = l.k AND ((r.id + l.id * 0) = 1195 OR r.pad = 'never'))",
         "SELECT l.id FROM l WHERE NOT EXISTS (SELECT 1 FROM r WHERE r.k = l.k AND ((r.id + l.id * 0) = 1195 OR r.pad = 'never'))",
-        "SELECT l.id FROM l WHERE l.k IN (SELECT r.k FROM r WHERE r.pad > '')",
+        narrow_in,
         "SELECT l.id, (SELECT r.pad FROM r WHERE r.k = l.k AND (r.id + l.id * 0) = 1195) FROM l WHERE l.id < 60",
         mark_exists,
     ];
@@ -756,7 +762,9 @@ fn grace_hash_join_extreme_single_key_skew_succeeds_across_join_kinds() {
         let expected = query_rows(&mut s_ram, q);
         let actual = query_rows(&mut s_spill, q);
         assert_rows_exact_unordered(&actual, &expected, q);
-        assert!(s_spill.last_exec_stats().bytes_spilled > 0, "{q}");
+        if q != narrow_in {
+            assert!(s_spill.last_exec_stats().bytes_spilled > 0, "{q}");
+        }
         assert_eq!(s_ram.last_exec_stats().bytes_spilled, 0, "{q}");
         assert_clean_resources(&db_spill);
         assert_clean_resources(&db_ram);

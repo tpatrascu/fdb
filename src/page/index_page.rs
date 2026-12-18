@@ -608,9 +608,13 @@ impl<'a> IndexInternalRef<'a> {
 
     /// Binary search for the child page responsible for `target`.
     pub fn find_child(&self, target: &[u8]) -> PageId {
-        let count = self.entry_count();
+        self.nth_child(self.child_index(target))
+    }
+
+    /// Position of the child responsible for `target` among the `entry_count() + 1` children.
+    pub fn child_index(&self, target: &[u8]) -> usize {
         let mut lo = 0usize;
-        let mut hi = count;
+        let mut hi = self.entry_count();
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
             if self.key_at(mid) <= target {
@@ -619,10 +623,15 @@ impl<'a> IndexInternalRef<'a> {
                 hi = mid;
             }
         }
-        if lo == 0 {
-            self.leftmost_child()
-        } else {
-            self.child_at(lo - 1)
+        lo
+    }
+
+    /// Child at `position`, where 0 is the leftmost child.
+    #[inline]
+    pub fn nth_child(&self, position: usize) -> PageId {
+        match position.checked_sub(1) {
+            None => self.leftmost_child(),
+            Some(slot) => self.child_at(slot),
         }
     }
 

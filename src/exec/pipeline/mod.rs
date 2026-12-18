@@ -1,11 +1,12 @@
 //! Synchronous morsel-driven vectorized push-pipeline runtime (`Source -> VectorizedOp* -> Sink`).
 //!
 //! Zero `tokio` or async runtime: pipelines run inline on the caller's thread when single-threaded
-//! or single-morsel, and fan out across `std::thread::scope` workers when multiple morsels exist.
+//! or single-morsel, and fan out across the database's [`ExecThreadPool`] when multiple morsels exist.
 
 pub mod agg;
 pub mod join;
 pub mod plan;
+pub mod pool;
 pub(crate) mod pressure;
 pub mod scan;
 pub mod scheduler;
@@ -35,6 +36,7 @@ pub use plan::{
     OpDesc, PipelinePlan, PipelineStageDesc, SinkDesc, SourceDesc, StreamingStageDesc,
     execute_pipeline_plan, open_pipeline_plan_stream,
 };
+pub use pool::ExecThreadPool;
 pub use scan::{
     ConcatSource, EmptySource, IndexScanSource, PaxMorselSource, SpineScanSource, ValuesSource,
 };
@@ -56,6 +58,7 @@ pub struct ExecContext<'a> {
     pub cancelled: &'a AtomicBool,
     memory: Arc<MemoryManager>,
     spill: Arc<SpillManager>,
+    pool: Arc<ExecThreadPool>,
     query_id: u64,
     relief: OnceLock<Arc<pressure::ReliefRegistry>>,
 }
@@ -86,6 +89,7 @@ impl<'a> ExecContext<'a> {
     ) -> Self {
         let memory = Arc::clone(db.memory_manager());
         let spill = Arc::clone(db.spill_manager());
+        let pool = Arc::clone(db.exec_pool());
         Self {
             db: Some(db),
             txn: Some(txn),
@@ -95,6 +99,7 @@ impl<'a> ExecContext<'a> {
             cancelled,
             memory,
             spill,
+            pool,
             query_id,
             relief: OnceLock::new(),
         }
@@ -119,6 +124,7 @@ impl<'a> ExecContext<'a> {
             cancelled,
             memory,
             spill,
+            pool: Arc::new(ExecThreadPool::new(config.worker_threads)),
             query_id,
             relief: OnceLock::new(),
         }
@@ -144,6 +150,7 @@ impl<'a> ExecContext<'a> {
             cancelled,
             memory,
             spill,
+            pool: Arc::new(ExecThreadPool::new(config.worker_threads)),
             query_id,
             relief: OnceLock::new(),
         }
@@ -169,6 +176,7 @@ impl<'a> ExecContext<'a> {
             cancelled,
             memory,
             spill,
+            pool: Arc::new(ExecThreadPool::new(config.worker_threads)),
             query_id,
             relief: OnceLock::new(),
         }
@@ -182,6 +190,13 @@ impl<'a> ExecContext<'a> {
     #[inline]
     pub fn spill_manager(&self) -> &Arc<SpillManager> {
         &self.spill
+    }
+
+    /// Helper threads for parallel stages: the database's pool, or a private one for a
+    /// standalone context.
+    #[inline]
+    pub fn exec_pool(&self) -> &ExecThreadPool {
+        &self.pool
     }
 
     #[inline]

@@ -226,7 +226,7 @@ Bootstrap page at `PageId::META` (`PageId(0)`) storing file identity (`FILE_MAGI
 - **Docs:** [STORAGE_FORMAT.md](STORAGE_FORMAT.md), [OPERATIONS.md](OPERATIONS.md)
 
 ### Morsel (`TableMorselPlan`)
-Disjoint, contiguous half-open `Range<RowId>` work partition scheduled across worker threads in `fdb`'s morsel-driven push pipelines. `TableMorselPlan` partitions a table's `RowId` range using internal B+ tree separator keys (also returning lightweight `est_leaf_count`, `est_row_count`, and `tree_height` estimates without leaf I/O for trees of height $\ge 2$), allowing `PaxMorselSource` and the pipeline scheduler to fan out across `std::thread::scope` workers with no async runtime.
+Disjoint, contiguous half-open `Range<RowId>` work partition scheduled across worker threads in `fdb`'s morsel-driven push pipelines. `TableMorselPlan` partitions a table's `RowId` range using internal B+ tree separator keys (also returning lightweight `est_leaf_count`, `est_row_count`, and `tree_height` estimates without leaf I/O for trees of height $\ge 2$), allowing `PaxMorselSource` and the pipeline scheduler to fan out across `ExecThreadPool` workers with no async runtime.
 - **Code:** [src/btree/mod.rs](../src/btree/mod.rs) (`TableMorselPlan`), [src/exec/pipeline/scan.rs](../src/exec/pipeline/scan.rs) (`PaxMorselSource`), [src/exec/pipeline/scheduler.rs](../src/exec/pipeline/scheduler.rs)
 - **Docs:** [EXECUTION.md](EXECUTION.md), [ARCHITECTURE.md](ARCHITECTURE.md)
 

@@ -1177,21 +1177,24 @@ fn execute_write_plan(
             scan,
             assignments,
             returning,
+            cols,
             ..
         } => {
             // Collect all matched rows first (Halloween-problem protection & releases smo_lock before writing).
             let (matched, stats) = run_pipeline_to_rows(db, txn, scan, params)?;
             *last_stats = stats;
-            let n_user = schema.columns.len();
             let mut planned_updates = Vec::with_capacity(matched.len());
-            for full_row in matched {
-                let row_id = dml_scan_row_id(&full_row, n_user)?;
-                let updates = eval_assignments(schema, assignments, &full_row, params)?;
-                let mut new_vals = full_row[..n_user].to_vec();
-                for (cidx, val) in &updates {
-                    new_vals[*cidx] = val.clone();
+            for mut row in matched {
+                let row_id = dml_scan_row_id(&row, cols.len())?;
+                let updates = eval_assignments(schema, assignments, &row, params)?;
+                // RETURNING reads the new image of every column it names.
+                row.truncate(cols.len());
+                for (col, val) in &updates {
+                    if let Ok(slot) = cols.binary_search(col) {
+                        row[slot] = val.clone();
+                    }
                 }
-                planned_updates.push((row_id, updates, new_vals));
+                planned_updates.push((row_id, updates, row));
             }
 
             let mut updated_count = 0u64;
@@ -1250,27 +1253,22 @@ fn execute_write_plan(
         }
         PhysicalPlan::ScanDelete {
             table_id,
-            schema,
             scan,
             returning,
+            cols,
             ..
         } => {
             let (matched, stats) = run_pipeline_to_rows(db, txn, scan, params)?;
             *last_stats = stats;
-            let n_user = schema.columns.len();
             let mut deleted_count = 0u64;
             let mut ret_rows = Vec::new();
-            for full_row in matched {
-                let row_id = dml_scan_row_id(&full_row, n_user)?;
+            for mut row in matched {
+                let row_id = dml_scan_row_id(&row, cols.len())?;
                 if txn.delete(*table_id, row_id)? {
                     deleted_count += 1;
                     if let Some(ret) = returning {
-                        ret_rows.push(eval_returning_row(
-                            ret,
-                            full_row[..n_user].to_vec(),
-                            row_id,
-                            params,
-                        )?);
+                        row.truncate(cols.len());
+                        ret_rows.push(eval_returning_row(ret, row, row_id, params)?);
                     }
                 }
             }
@@ -1389,8 +1387,7 @@ fn execute_insert_or_upsert_row(
 
 /// Extract `_row_id` from a DML scan row.
 ///
-/// `build_full_table_scan_for_dml` always emits `[user columns.., _row_id]` with
-/// `include_row_id` set.
+/// `build_mapped_scan_for_dml` emits the `n_user` mapped columns, then `_row_id`.
 fn dml_scan_row_id(full_row: &[Value], n_user: usize) -> Result<RowId> {
     let expected = n_user + 1;
     if full_row.len() < expected {

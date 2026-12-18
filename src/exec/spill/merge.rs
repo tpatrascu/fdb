@@ -13,6 +13,7 @@ use arrow_array::{
     RecordBatch, StringViewArray, TimestampMicrosecondArray, UInt64Array,
 };
 use arrow_schema::SchemaRef;
+use arrow_select::concat::concat;
 use arrow_select::interleave::interleave;
 
 use crate::cdc::codec::EncodedKeys;
@@ -328,7 +329,7 @@ impl RunCursor {
                     row_readers: None,
                 };
                 if let Some(target) = initial_seek {
-                    cur.seek(target, upper_bound, None, reservation)?;
+                    cur.seek(target, upper_bound, None, reservation, 0)?;
                 } else {
                     cur.load_next_block(upper_bound, reservation)?;
                 }
@@ -386,8 +387,23 @@ impl RunCursor {
         }
     }
 
-    fn exhaust_disk(&mut self) {
-        self.clear_disk_block();
+    /// Charge of the decoded block this cursor can read again. Zero for an in-memory run, whose
+    /// rows exist only here.
+    fn disk_block_bytes(&self) -> usize {
+        match (&self.source, &self.block_reservation) {
+            (RunCursorSource::OnDisk { .. }, Some(charge)) => charge.reserved(),
+            _ => 0,
+        }
+    }
+
+    /// Leave this run without an active row. A decoded block of at most `park_bytes` stays
+    /// loaded: sorted lookups often skip a run and then return to the same block.
+    fn exhaust_disk(&mut self, park_bytes: usize) {
+        let bytes = self.disk_block_bytes();
+        match &self.current_keys {
+            Some(keys) if bytes > 0 && bytes <= park_bytes => self.row_idx = keys.len(),
+            _ => self.clear_disk_block(),
+        }
         if let RunCursorSource::OnDisk {
             reader,
             next_block_idx,
@@ -466,6 +482,8 @@ impl RunCursor {
             path: reader.path().to_path_buf(),
             reason: format!("sorted merge block {idx} missing encoded keys"),
         })?;
+        #[cfg(test)]
+        crate::exec::profile::event("merge_block_load", charge.reserved());
         let charge = Arc::new(charge);
         self.current_batch = Some(batch.attach_shared_reservation(Arc::clone(&charge), false));
         self.current_keys = Some(Arc::new(keys));
@@ -503,6 +521,7 @@ impl RunCursor {
         upper_bound: Option<&[u8]>,
         bloom_prefix: Option<&[u8]>,
         reservation: &MemoryReservation,
+        park_bytes: usize,
     ) -> Result<()> {
         if let Some(hi) = upper_bound
             && target_key >= hi
@@ -513,7 +532,7 @@ impl RunCursor {
                         self.row_idx = keys.len();
                     }
                 }
-                RunCursorSource::OnDisk { .. } => self.exhaust_disk(),
+                RunCursorSource::OnDisk { .. } => self.exhaust_disk(park_bytes),
             }
             return Ok(());
         }
@@ -532,7 +551,7 @@ impl RunCursor {
                 if let Some(pfx) = bloom_prefix
                     && !reader.may_contain_prefix(pfx)
                 {
-                    self.exhaust_disk();
+                    self.exhaust_disk(park_bytes);
                     return Ok(());
                 }
                 if let Some(block_idx) = reader.seek_block(target_key)? {
@@ -545,7 +564,7 @@ impl RunCursor {
                             if let Some(hi) = upper_bound
                                 && keys.key_at(pos) >= hi
                             {
-                                self.exhaust_disk();
+                                self.exhaust_disk(park_bytes);
                             } else {
                                 self.row_idx = pos;
                                 *next_block_idx = block_idx + 1;
@@ -563,7 +582,7 @@ impl RunCursor {
                                 if let Some(hi) = upper_bound
                                     && keys.key_at(pos) >= hi
                                 {
-                                    self.exhaust_disk();
+                                    self.exhaust_disk(park_bytes);
                                 } else {
                                     self.row_idx = pos;
                                 }
@@ -572,7 +591,7 @@ impl RunCursor {
                         }
                     }
                 } else {
-                    self.exhaust_disk();
+                    self.exhaust_disk(park_bytes);
                 }
                 Ok(())
             }
@@ -761,6 +780,8 @@ pub struct MergeCursor {
     spine_pending: Option<Box<PendingSpineKey>>,
     /// Number of cancelled keys (net weight 0) skipped in `SpineConsolidate` since creation/seek.
     skipped_cancelled_keys: u64,
+    /// Largest block a run keeps after a prefix lookup leaves it. Zero for other scans.
+    park_bytes: usize,
     #[cfg(test)]
     test_before_raw_gather_hook: Option<Box<dyn FnMut() + Send>>,
 }
@@ -902,6 +923,7 @@ impl MergeCursor {
             zset_group: None,
             spine_pending: None,
             skipped_cancelled_keys: 0,
+            park_bytes: 0,
             #[cfg(test)]
             test_before_raw_gather_hook: None,
         })
@@ -967,8 +989,20 @@ impl MergeCursor {
         self.heap.clear();
         self.pending_run = None;
         let upper = self.upper_bound.as_deref();
+        // Blocks kept for later lookups use at most about a quarter of the memory that is free
+        // without them.
+        let park_bytes = match bloom_prefix {
+            Some(_) => {
+                let kept: usize = (self.runs.iter()).map(RunCursor::disk_block_bytes).sum();
+                let free = self.reservation.available_bytes().saturating_add(kept);
+                (free / 4).saturating_sub(kept)
+            }
+            None => 0,
+        };
+        self.park_bytes = park_bytes;
         // Release any loaded disk blocks that will NOT be reused by this seek BEFORE reading
-        // replacement blocks so tight memory caps never experience double-block overlap.
+        // replacement blocks so tight memory caps never experience double-block overlap. A run
+        // this seek skips keeps its block within `park_bytes`.
         for cur in &mut self.runs {
             let keep = match &cur.source {
                 RunCursorSource::InMemory => true,
@@ -979,9 +1013,8 @@ impl MergeCursor {
                 } => {
                     let excluded = upper.is_some_and(|hi| target_key >= hi)
                         || bloom_prefix.is_some_and(|pfx| !reader.may_contain_prefix(pfx));
-                    !excluded
-                        && loaded_block_idx.is_some()
-                        && *loaded_block_idx == reader.seek_block(target_key)?
+                    loaded_block_idx.is_some()
+                        && (excluded || *loaded_block_idx == reader.seek_block(target_key)?)
                 }
             };
             if !keep {
@@ -990,7 +1023,25 @@ impl MergeCursor {
         }
         for run_idx in 0..self.runs.len() {
             check_cancelled()?;
-            self.runs[run_idx].seek(target_key, upper, bloom_prefix, &self.reservation)?;
+            let res = &self.reservation;
+            match self.runs[run_idx].seek(target_key, upper, bloom_prefix, res, park_bytes) {
+                // Blocks kept for later lookups never cost a mandatory read its memory.
+                Err(error @ Error::MemoryLimitExceeded { .. }) => {
+                    let mut released = false;
+                    for (idx, cur) in self.runs.iter_mut().enumerate() {
+                        let later = idx > run_idx || !cur.has_active_row(upper);
+                        if idx != run_idx && later && cur.disk_block_bytes() > 0 {
+                            cur.clear_disk_block();
+                            released = true;
+                        }
+                    }
+                    if !released {
+                        return Err(error);
+                    }
+                    self.runs[run_idx].seek(target_key, upper, bloom_prefix, res, 0)?;
+                }
+                sought => sought?,
+            }
             if self.runs[run_idx].has_active_row(upper) {
                 self.heap.push(run_idx, &self.runs);
             }
@@ -1120,7 +1171,7 @@ impl MergeCursor {
             && keys.key_at(cur.row_idx) >= hi
         {
             if matches!(cur.source, RunCursorSource::OnDisk { .. }) {
-                cur.exhaust_disk();
+                cur.exhaust_disk(self.park_bytes);
             } else {
                 cur.row_idx = keys.len();
             }
@@ -1128,7 +1179,7 @@ impl MergeCursor {
         }
         if matches!(cur.source, RunCursorSource::OnDisk { .. }) {
             if cur.next_disk_block_reaches_bound(upper) {
-                cur.exhaust_disk();
+                cur.exhaust_disk(self.park_bytes);
                 return false;
             }
             cur.clear_disk_block();
@@ -2312,6 +2363,38 @@ fn view_selection_scratch(batch: &RecordBatch) -> usize {
         .saturating_mul(size_of::<u32>())
 }
 
+/// Rows below which a range copy saves nothing over `interleave`.
+const MIN_RANGE_WINNERS: usize = 64;
+/// Ranges a gather may copy. It also bounds the slices and buffer lists that `concat` holds.
+const MAX_WINNER_RANGES: usize = 8;
+
+/// Split `picks` into `(batch, start, len)` ranges when a few long ranges cover them, as when
+/// runs barely overlap or one run is left. The rows are then copied as blocks. The output is
+/// still owned, so a decoded block is never kept alive by a slice of it.
+fn contiguous_winners(picks: &[(usize, usize)]) -> Option<Vec<(usize, usize, usize)>> {
+    #[cfg(test)]
+    if crate::exec::profile::reference() {
+        return None;
+    }
+    if picks.len() < MIN_RANGE_WINNERS {
+        return None;
+    }
+    let mut ranges: Vec<(usize, usize, usize)> = Vec::with_capacity(MAX_WINNER_RANGES);
+    for &(batch, row) in picks {
+        if let Some((b, start, len)) = ranges.last_mut()
+            && *b == batch
+            && *start + *len == row
+        {
+            *len += 1;
+        } else if ranges.len() == MAX_WINNER_RANGES {
+            return None;
+        } else {
+            ranges.push((batch, row, 1));
+        }
+    }
+    Some(ranges)
+}
+
 /// Interleave rows `(batch_idx, row_idx)` from `batches` into a single compact `RecordBatch`.
 fn gather_interleaved(
     schema: &SchemaRef,
@@ -2323,6 +2406,27 @@ fn gather_interleaved(
     }
     let num_cols = schema.fields().len();
     let mut cols = Vec::with_capacity(num_cols);
+    if let Some(ranges) = contiguous_winners(picks) {
+        #[cfg(test)]
+        crate::exec::profile::event("merge_ranges", picks.len());
+        // `concat` of one array returns a slice of it, which would keep the decoded block alive
+        // after its charge is gone.
+        if let [(b, start, len)] = ranges[..] {
+            let rows = ExecBatch::new(batches[b].clone()).detach_rows_direct(start, len)?;
+            let cols = rows.batch.columns().to_vec();
+            return Ok(RecordBatch::try_new(Arc::clone(schema), cols)?);
+        }
+        for c in 0..num_cols {
+            let parts = ranges
+                .iter()
+                .map(|&(b, start, len)| batches[b].column(c).slice(start, len))
+                .collect::<Vec<_>>();
+            let parts = parts.iter().map(|a| a.as_ref()).collect::<Vec<_>>();
+            cols.push(concat(&parts)?);
+        }
+        let rb = RecordBatch::try_new(Arc::clone(schema), cols)?;
+        return compact_owned_byte_view_record_batch(rb);
+    }
     let mut col_refs: Vec<&dyn Array> = Vec::with_capacity(batches.len());
     for c in 0..num_cols {
         col_refs.clear();
@@ -2634,6 +2738,59 @@ mod tests {
 
     use super::*;
     use crate::index::key::encode_sort_key_column;
+
+    /// Block copies of contiguous winners equal the row-by-row gather, at both range limits, and
+    /// keep no decoded block alive.
+    #[test]
+    fn contiguous_winners_match_interleaved_rows() {
+        let batch = |base: i64| {
+            let text =
+                |i: i64| (i % 4 != 0).then(|| format!("{i}-{}", "t".repeat(i as usize % 40)));
+            let keys = Int64Array::from_iter((0..200).map(|i| (i % 3 != 0).then_some(base + i)));
+            let texts = StringViewArray::from_iter((0..200).map(|i| text(base + i)));
+            RecordBatch::try_from_iter_with_nullable([
+                ("k", Arc::new(keys) as Arc<dyn Array>, true),
+                ("s", Arc::new(texts) as Arc<dyn Array>, true),
+            ])
+            .unwrap()
+        };
+        let batches = [batch(0), batch(1_000)];
+        let schema = batches[0].schema();
+        let picks = |ranges: &[(usize, usize, usize)]| -> Vec<(usize, usize)> {
+            let rows = |&(b, start, len): &(usize, usize, usize)| {
+                (start..start + len).map(move |row| (b, row))
+            };
+            ranges.iter().flat_map(rows).collect()
+        };
+        let spread = |n: usize| (0..n).map(|i| (i % 2, i * 11 + 1, 9)).collect::<Vec<_>>();
+        for (ranges, blocks) in [
+            (vec![(0, 0, 200)], true),
+            (vec![(1, 17, 64)], true),
+            (vec![(0, 3, 63)], false),
+            (vec![(0, 190, 10), (1, 0, 150), (0, 0, 5)], true),
+            (spread(8), true),
+            (spread(9), false),
+        ] {
+            let picks = picks(&ranges);
+            let found = contiguous_winners(&picks);
+            assert_eq!(found, blocks.then(|| ranges.clone()), "{ranges:?}");
+            let got = gather_interleaved(&schema, &batches, &picks).unwrap();
+            let (want, _) = crate::exec::profile::measure(true, || {
+                gather_interleaved(&schema, &batches, &picks).unwrap()
+            });
+            assert_eq!(got, want, "{ranges:?}");
+            let values = |b: &RecordBatch| b.column(0).to_data().buffers()[0].as_ptr();
+            assert!(batches.iter().all(|b| {
+                let block = values(b) as usize;
+                !(block..block + 1_600).contains(&(values(&got) as usize))
+            }));
+            let texts = got.column(1).as_any().downcast_ref::<StringViewArray>();
+            assert!(
+                texts.unwrap().data_buffers().len() <= 1,
+                "payload is compacted"
+            );
+        }
+    }
 
     fn make_sorted_batch(
         schema: &SchemaRef,
@@ -4523,6 +4680,131 @@ mod tests {
         }
         assert_eq!(mem.used_bytes(), baseline_used);
         drop(cursor);
+        assert_eq!(mem.used_bytes(), 0);
+    }
+
+    /// Sorted lookups over runs that each hold every fourth key decode each block once. Under a
+    /// limit with no room for kept blocks, every lookup still succeeds.
+    #[test]
+    fn sorted_lookups_keep_the_blocks_of_skipped_runs() {
+        let schema: SchemaRef = Arc::new(Schema::new(vec![
+            Field::new("id", ArrowDataType::Int64, false),
+            Field::new("val", ArrowDataType::Utf8View, false),
+        ]));
+        let lookups = |limit: usize| {
+            let spill = Arc::new(SpillManager::ephemeral());
+            let stats = AtomicExecutionStats::default();
+            let mem = Arc::new(MemoryManager::new(limit, 0.75));
+            let mut block_bytes = 0;
+            let runs: Vec<_> = (0..4i64)
+                .map(|run| {
+                    let ids: Vec<i64> = (0..100).map(|i| i * 4 + run).collect();
+                    let vals = vec!["x"; ids.len()];
+                    let reader = make_sorted_run(&spill, &stats, &schema, &ids, &vals, None);
+                    assert_eq!(reader.block_count(), 1);
+                    block_bytes = block_bytes.max(reader.max_retained_block_read_bytes());
+                    MergeRunSource::OnDisk(reader)
+                })
+                .collect();
+            let mode = MergeMode::SpineConsolidate {
+                split_overflow_pieces: false,
+            };
+            let res = mem.reserve("lookup_cursor", None);
+            let mut cursor = MergeCursor::new(Arc::clone(&schema), runs, mode, 16, res).unwrap();
+            let cancelled = AtomicBool::new(false);
+            let (_, profile) = crate::exec::profile::measure(false, || {
+                for id in 0..400i64 {
+                    let (_, keys) = make_sorted_batch(&schema, &[id], &["x"], None);
+                    cursor.seek_prefix(keys.key_at(0)).unwrap();
+                    let found = cursor.next_payload_batch(&cancelled).unwrap().unwrap();
+                    let ids = found.batch.column(0).as_any().downcast_ref::<Int64Array>();
+                    assert_eq!(ids.unwrap().values().as_ref(), &[id]);
+                }
+            });
+            drop(cursor);
+            assert_eq!(mem.used_bytes(), 0);
+            let loads = profile.calls.get("merge_block_load").copied();
+            (loads.unwrap_or(0), block_bytes)
+        };
+        // Opening the cursor loads the first block of every run.
+        let (loads, block_bytes) = lookups(64 * 1024 * 1024);
+        assert_eq!(loads, 0);
+        let (loads, _) = lookups(block_bytes * 5);
+        assert!(loads >= 100, "{loads} block loads");
+    }
+
+    /// A refused block read releases the blocks kept for later lookups and tries once more. The
+    /// rows of a shared in-memory run exist only in the cursor, so they must survive that.
+    #[test]
+    fn refused_lookup_releases_kept_blocks_but_no_in_memory_run() {
+        use crate::exec::spill::memory::{record_admission_sites, refuse_nth_admission};
+        let schema: SchemaRef = Arc::new(Schema::new(vec![
+            Field::new("id", ArrowDataType::Int64, false),
+            Field::new("val", ArrowDataType::Utf8View, false),
+        ]));
+        let spill = Arc::new(SpillManager::ephemeral());
+        let stats = AtomicExecutionStats::default();
+        let mem = Arc::new(MemoryManager::new(64 * 1024 * 1024, 0.75));
+        let batch_of = |run: i64, rows: std::ops::Range<i64>| {
+            let ids: Vec<i64> = rows.map(|i| i * 3 + run).collect();
+            make_sorted_batch(&schema, &ids, &vec!["x"; ids.len()], None)
+        };
+        // Run 0 is on disk in two blocks, run 1 on disk in one, and run 2 in memory. Reading the
+        // second block of run 0 finds the block of run 1 kept.
+        let open = || {
+            let mut runs: Vec<_> = (0..2)
+                .map(|run| {
+                    let key = SortKeyDir {
+                        asc: true,
+                        nulls_first: false,
+                    };
+                    let opts = RunWriteOptions::sorted(vec![key], false);
+                    let schema = Arc::clone(&schema);
+                    let mut w =
+                        RunFileWriter::create_spill(&spill, 1, schema, opts, &stats).unwrap();
+                    let rows_per_block = if run == 0 { 50 } else { 100 };
+                    for from in (0..100).step_by(rows_per_block) {
+                        let rows = from..from + rows_per_block as i64;
+                        let (batch, keys) = batch_of(run, rows);
+                        w.append_block(&batch, Some(&keys), None).unwrap();
+                    }
+                    MergeRunSource::OnDisk(w.finish(None).unwrap())
+                })
+                .collect();
+            let (batch, keys) = batch_of(2, 0..100);
+            let mut owner = mem.reserve("shared_run", None);
+            owner.try_grow(1024).unwrap();
+            runs.push(MergeRunSource::InMemoryShared {
+                batch,
+                keys: Arc::new(keys),
+                owner: Arc::new(owner),
+            });
+            let mode = MergeMode::SpineConsolidate {
+                split_overflow_pieces: false,
+            };
+            let res = mem.reserve("lookup_cursor", None);
+            MergeCursor::new(Arc::clone(&schema), runs, mode, 16, res).unwrap()
+        };
+        let cancelled = AtomicBool::new(false);
+        let lookups = |mut cursor: MergeCursor| {
+            for id in 0..300i64 {
+                let (_, keys) = make_sorted_batch(&schema, &[id], &["x"], None);
+                cursor.seek_prefix(keys.key_at(0)).unwrap();
+                let found = cursor.next_payload_batch(&cancelled).unwrap();
+                let found = found.unwrap_or_else(|| panic!("row {id} is missing"));
+                let ids = found.batch.column(0).as_any().downcast_ref::<Int64Array>();
+                assert_eq!(ids.unwrap().values().as_ref(), &[id]);
+            }
+        };
+        let cursor = open();
+        let ((), sites) = record_admission_sites(|| lookups(cursor));
+        let reads: Vec<usize> = (0..sites.len())
+            .filter(|&nth| sites[nth].label == "merge_disk_block")
+            .collect();
+        assert_eq!(reads.len(), 1, "the second block of run 0");
+        let cursor = open();
+        let ((), fired) = refuse_nth_admission(reads[0], || lookups(cursor));
+        assert_eq!(fired, Some("merge_disk_block"));
         assert_eq!(mem.used_bytes(), 0);
     }
 

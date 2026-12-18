@@ -6,6 +6,7 @@ use crate::index::key::encode_value;
 use crate::sql::expr::sql_compare;
 use crate::sql::types::{SqlNumber, value_data_type};
 use crate::types::{DataType, Value};
+use arrow_array::{Array, Int32Array, Int64Array, UInt64Array};
 use std::cmp::Ordering;
 
 pub(crate) fn conjuncts(mut terms: Vec<VecExpr>) -> Option<VecExpr> {
@@ -123,6 +124,104 @@ impl JoinLayout<'_> {
     }
 }
 
+/// The single Int32, Int64 or UInt64 key column of a join.
+enum FixedJoinKeys<'a> {
+    Int32(&'a Int32Array),
+    Int64(&'a Int64Array),
+    UInt64(&'a UInt64Array),
+}
+
+impl<'a> FixedJoinKeys<'a> {
+    fn new(key_cols: &'a [ColumnarValue]) -> Option<Self> {
+        #[cfg(test)]
+        if crate::exec::profile::reference() {
+            return None;
+        }
+        let [ColumnarValue::Array(array)] = key_cols else {
+            return None;
+        };
+        let any = array.as_any();
+        any.downcast_ref()
+            .map(Self::Int64)
+            .or_else(|| any.downcast_ref().map(Self::Int32))
+            .or_else(|| any.downcast_ref().map(Self::UInt64))
+    }
+
+    /// The tag and big-endian payload that [`encode_join_key_value`] writes for this row.
+    #[inline]
+    fn canonical(&self, row: usize) -> Option<(u8, u64)> {
+        let signed = |value: i64| (0x10, value as u64);
+        match self {
+            Self::Int32(a) => a.is_valid(row).then(|| signed(i64::from(a.value(row)))),
+            Self::Int64(a) => a.is_valid(row).then(|| signed(a.value(row))),
+            Self::UInt64(a) => a.is_valid(row).then(|| {
+                let value = a.value(row);
+                (
+                    if i64::try_from(value).is_ok() {
+                        0x10
+                    } else {
+                        0x11
+                    },
+                    value,
+                )
+            }),
+        }
+    }
+}
+
+/// Canonical key bytes of one batch, for routing rows to Grace partitions. A single
+/// fixed-width integer column is read straight from its Arrow values. Its bytes are identical
+/// to the general encoding, so both sides and every depth agree whatever their column types.
+pub(crate) struct JoinRowEncoder<'a> {
+    key_cols: &'a [ColumnarValue],
+    null_safe: &'a [bool],
+    fixed: Option<FixedJoinKeys<'a>>,
+    buf: &'a mut Vec<u8>,
+}
+
+impl<'a> JoinRowEncoder<'a> {
+    pub(crate) fn new(
+        key_cols: &'a [ColumnarValue],
+        null_safe: &'a [bool],
+        buf: &'a mut Vec<u8>,
+    ) -> Self {
+        Self {
+            key_cols,
+            null_safe,
+            fixed: FixedJoinKeys::new(key_cols),
+            buf,
+        }
+    }
+
+    /// Key bytes of `row`, or `None` when an ordinary NULL keeps it from matching.
+    #[inline]
+    pub(crate) fn encode(
+        &mut self,
+        row: usize,
+        families: Option<&mut Vec<Option<KeyFamily>>>,
+    ) -> Result<Option<&[u8]>> {
+        let Some(fixed) = &self.fixed else {
+            let encoded =
+                encode_join_row_key(self.key_cols, self.null_safe, row, self.buf, families)?;
+            return Ok(encoded.then_some(self.buf.as_slice()));
+        };
+        self.buf.clear();
+        let key = fixed.canonical(row);
+        match key {
+            Some((tag, payload)) => {
+                self.buf.push(tag);
+                self.buf.extend_from_slice(&payload.to_be_bytes());
+            }
+            None if self.null_safe.first() == Some(&true) => self.buf.push(0x00),
+            None => return Ok(None),
+        }
+        if let Some(families) = families {
+            families.push(key.map(|_| KeyFamily::Numeric));
+        }
+        Ok(Some(self.buf))
+    }
+}
+
 pub(crate) fn fallback_keys_equal(
     probe: &[Value],
     build: &[ColumnarValue],
@@ -179,5 +278,47 @@ pub(crate) fn resolve_join_key_pair(l: Option<DataType>, r: Option<DataType>) ->
         (Some(Timestamp), _) | (_, Some(Timestamp)) => Comparison::Deferred,
         (None, _) | (_, None) => Comparison::Tagged,
         _ => Comparison::Deferred,
+    }
+}
+
+#[test]
+fn fixed_join_keys_route_with_the_general_encoding() {
+    use std::sync::Arc;
+    let columns: [arrow_array::ArrayRef; 3] = [
+        Arc::new(Int32Array::from(vec![
+            Some(i32::MIN),
+            None,
+            Some(-1),
+            Some(7),
+        ])),
+        Arc::new(Int64Array::from(vec![
+            Some(i64::MIN),
+            None,
+            Some(-1),
+            Some(7),
+        ])),
+        Arc::new(UInt64Array::from(vec![
+            Some(u64::MAX),
+            None,
+            Some(i64::MAX as u64 + 1),
+            Some(7),
+        ])),
+    ];
+    for column in columns {
+        let cols = [ColumnarValue::Array(column)];
+        for null_safe in [[false], [true]] {
+            let mut buf = Vec::new();
+            let mut encoder = JoinRowEncoder::new(&cols, &null_safe, &mut buf);
+            assert!(encoder.fixed.is_some());
+            for row in 0..4 {
+                let (mut general, mut expected, mut actual) = (Vec::new(), Vec::new(), Vec::new());
+                let encoded =
+                    encode_join_row_key(&cols, &null_safe, row, &mut general, Some(&mut expected))
+                        .unwrap();
+                let key = encoder.encode(row, Some(&mut actual)).unwrap();
+                assert_eq!(key, encoded.then_some(general.as_slice()));
+                assert_eq!(actual, expected);
+            }
+        }
     }
 }

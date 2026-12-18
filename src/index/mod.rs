@@ -16,7 +16,7 @@ use crate::index::key::{decode_entry_row_id, max_index_key_len, prefix_successor
 use crate::page::index_page::{IndexInternalMut, IndexInternalRef, IndexLeafMut, IndexLeafRef};
 use crate::page::{PageBuf, PageHeader, PageType, stamp_page_checksum};
 use crate::storage::buffer_pool::BufferPool;
-use crate::types::{IndexDef, IndexId, Lsn, PageId, RowId, TableId, TxnId};
+use crate::types::{DataType, IndexDef, IndexId, Lsn, PageId, RowId, TableId, TxnId};
 use crate::wal::record::WalRecord;
 
 /// Live in-memory handle for a secondary B+ tree index.
@@ -506,6 +506,130 @@ impl IndexRangeCursor {
         }
         Ok(Some(keys))
     }
+}
+
+/// Position of one key in the tree: the chosen child and the child count of every internal
+/// level, then the entry slot and the entry count of the leaf.
+type KeyPosition = Vec<(usize, usize)>;
+
+/// Walk from the root to a leaf, choosing a child of every internal page, and pass the leaf to
+/// `at_leaf`, which returns the entry slot. Reads one page per level.
+fn locate(
+    bp: &BufferPool,
+    index: &IndexHandle,
+    mut child: impl FnMut(&IndexInternalRef<'_>) -> usize,
+    at_leaf: impl FnOnce(&IndexLeafRef<'_>) -> usize,
+) -> Result<KeyPosition> {
+    index.ensure_structure_ready()?;
+    let mut position = KeyPosition::new();
+    let mut page_id = index.root_page();
+    loop {
+        let guard = bp.fetch_read(page_id)?;
+        if PageHeader::read_from(&guard, Some(page_id))?.page_type == PageType::IndexLeaf {
+            let leaf = IndexLeafRef::new(&guard)?;
+            position.push((at_leaf(&leaf), leaf.entry_count()));
+            return Ok(position);
+        }
+        let node = IndexInternalRef::new(&guard)?;
+        let children = node.entry_count() + 1;
+        let chosen = child(&node);
+        position.push((chosen, children));
+        page_id = node.nth_child(chosen);
+    }
+}
+
+/// Entries before `position` inside the subtree rooted at its first level, and the entries of
+/// that subtree, assuming that siblings are as full as the pages on the path.
+fn entries_before(position: &[(usize, usize)]) -> (f64, f64) {
+    position
+        .iter()
+        .rev()
+        .fold((0.0, 1.0), |(before, size), &(slot, count)| {
+            (slot as f64 * size + before, count as f64 * size)
+        })
+}
+
+/// Estimate the entries in `[lower, upper)` from two descents, without reading the leaves
+/// between them. The count is exact when both keys fall on one leaf. Entries of old row
+/// versions are included, as an index scan visits them too.
+pub(crate) fn estimate_range_entries(
+    bp: &BufferPool,
+    index: &IndexHandle,
+    lower: &[u8],
+    upper: Option<&[u8]>,
+) -> Result<f64> {
+    let _smo = index.smo_lock.read().unwrap();
+    let find = |key: Option<&[u8]>| {
+        locate(
+            bp,
+            index,
+            |node| key.map_or(node.entry_count(), |key| node.child_index(key)),
+            |leaf| match key.map(|key| leaf.search(key)) {
+                Some(Ok(slot) | Err(slot)) => slot,
+                None => leaf.entry_count(),
+            },
+        )
+    };
+    let (low, high) = (find(Some(lower))?, find(upper)?);
+    let Some(fork) = low.iter().zip(&high).position(|(l, h)| l.0 != h.0) else {
+        return Ok(0.0);
+    };
+    let (low_before, low_size) = entries_before(&low[fork + 1..]);
+    let (high_before, high_size) = entries_before(&high[fork + 1..]);
+    let between = (high[fork].0 as f64 - low[fork].0 as f64 - 1.0).max(0.0);
+    let typical = (low_size + high_size) / 2.0;
+    Ok((low_size - low_before + between * typical + high_before).max(0.0))
+}
+
+/// Leaves read to estimate distinct keys, spread evenly over the key space.
+const NDV_SAMPLE_LEAVES: usize = 8;
+
+/// Estimate `(entries, distinct values)` of the first `types.len()` key columns.
+///
+/// Entries are sorted, so the share of neighbours on a leaf that differ is an estimate of
+/// distinct values per entry.
+pub(crate) fn estimate_prefix_ndv(
+    bp: &BufferPool,
+    index: &IndexHandle,
+    types: &[DataType],
+) -> Result<(f64, f64)> {
+    let _smo = index.smo_lock.read().unwrap();
+    let (mut entries, mut pairs, mut changes) = (0.0f64, 0usize, 0usize);
+    let mut leaf_prefixes = HashSet::new();
+    for sample in 0..NDV_SAMPLE_LEAVES {
+        // Descend to the leaf at this fraction of the key space.
+        let mut fraction = (sample as f64 + 0.5) / NDV_SAMPLE_LEAVES as f64;
+        let position = locate(
+            bp,
+            index,
+            |node| {
+                let children = node.entry_count() + 1;
+                let at = fraction * children as f64;
+                let chosen = (at as usize).min(children - 1);
+                fraction = at - chosen as f64;
+                chosen
+            },
+            |leaf| {
+                let prefix = |slot: usize| {
+                    let key = leaf.key_at(slot);
+                    &key[..key::encoded_prefix_len(key, types).unwrap_or(key.len())]
+                };
+                let count = leaf.entry_count();
+                pairs += count.saturating_sub(1);
+                changes += (1..count).filter(|&i| prefix(i) != prefix(i - 1)).count();
+                if count > 0 {
+                    leaf_prefixes.insert(prefix(count / 2).to_vec());
+                }
+                0
+            },
+        )?;
+        entries = entries.max(entries_before(&position).1);
+        if position.iter().all(|&(_, count)| count <= 1) || position.len() == 1 {
+            break;
+        }
+    }
+    let scaled = entries * changes as f64 / pairs.max(1) as f64;
+    Ok((entries, scaled.max(leaf_prefixes.len() as f64).max(1.0)))
 }
 
 /// Stream matching `RowId`s in the half-open byte range `[lower, upper)`.

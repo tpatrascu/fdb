@@ -404,6 +404,8 @@ fn run_suite_for_page_size(dir: &PathBuf, page_size: usize, num_rows: usize) -> 
         }
         txn.commit()?;
     }
+    // The view shares the database's spill directory, which stays locked while either is alive.
+    drop(view);
     drop(db);
 
     let rec_t0 = Instant::now();

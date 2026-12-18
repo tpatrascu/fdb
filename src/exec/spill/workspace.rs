@@ -489,9 +489,9 @@ impl SpillWorkspace {
     }
 
     /// Raise the protected target to `required`, first moving bytes `source` already holds
-    /// (for example a table about to be dropped) and then admitting any remainder from free
-    /// memory. The moved bytes stay protected even when the remainder is refused, which
-    /// returns `Ok(false)`.
+    /// (for example a table about to be dropped) and then admitting the remainder from free
+    /// memory. When the whole remainder is refused, the free part of it is taken, and the
+    /// result is `Ok(false)`. Everything moved or taken stays protected.
     pub(crate) fn fund_from(
         &mut self,
         source: &mut MemoryReservation,
@@ -499,7 +499,15 @@ impl SpillWorkspace {
     ) -> Result<bool> {
         self.pool.deposit_from(source, self.shortfall(required));
         self.pool.raise_target(required);
-        self.ensure(required)
+        if self.ensure(required)? {
+            return Ok(true);
+        }
+        let free = self.pool.manager().available_bytes();
+        match self.pool.fund(free.min(self.shortfall(required))) {
+            // A competitor may have taken the free bytes since.
+            Ok(()) | Err(Error::MemoryLimitExceeded { .. }) => Ok(false),
+            Err(err) => Err(err),
+        }
     }
 
     /// Run `drain` with this workspace lent to every refused admission on the current thread.

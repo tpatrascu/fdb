@@ -225,6 +225,67 @@ fn left_join_metadata_marks_null_padded_columns() {
     assert!(columns.iter().all(|column| !column.nullable));
 }
 
+/// `COUNT(x)` becomes `COUNT(*)` only for a column that is never NULL. A NOT NULL column that
+/// an outer join, a scalar subquery or another expression pads with NULLs keeps its argument.
+#[test]
+fn count_of_not_null_columns_still_skips_padded_nulls() {
+    let dir = TestDir::new();
+    let mut session = dir.session();
+    session
+        .execute("CREATE TABLE o (k BIGINT NOT NULL)")
+        .unwrap();
+    session
+        .execute("CREATE TABLE t (k BIGINT NOT NULL, p VARCHAR NOT NULL)")
+        .unwrap();
+    session
+        .execute("INSERT INTO o VALUES (1), (2), (3)")
+        .unwrap();
+    session.execute("INSERT INTO t VALUES (2, 'x')").unwrap();
+    for (sql, expected) in [
+        ("SELECT COUNT(k) FROM o", 3),
+        ("SELECT COUNT(k) FROM o WHERE k > 1", 2),
+        ("SELECT COUNT(DISTINCT k) FROM o", 3),
+        ("SELECT COUNT(7) FROM o", 3),
+        ("SELECT COUNT(NULL) FROM o", 0),
+        ("SELECT COUNT(t.p) FROM o LEFT JOIN t ON t.k = o.k", 1),
+        (
+            "SELECT COUNT(x) FROM (SELECT t.k AS x FROM o LEFT JOIN t ON t.k = o.k) d",
+            1,
+        ),
+        (
+            "WITH c AS (SELECT t.k AS x FROM o LEFT JOIN t ON t.k = o.k) SELECT COUNT(x) FROM c",
+            1,
+        ),
+        (
+            "SELECT COUNT((SELECT t.k FROM t WHERE t.k = o.k)) FROM o",
+            1,
+        ),
+        (
+            "SELECT COUNT(x) FROM (SELECT (SELECT t.p FROM t WHERE t.k = 9) AS x FROM o) d",
+            0,
+        ),
+        (
+            "SELECT COUNT(x) FROM (SELECT SUM(k) AS x FROM t WHERE k > 5) d",
+            0,
+        ),
+        (
+            "SELECT COUNT(x) FROM (SELECT k AS x FROM t UNION ALL SELECT NULL) d",
+            1,
+        ),
+        (
+            "SELECT COUNT(x) FROM (SELECT CASE WHEN k > 1 THEN k END AS x FROM o) d",
+            2,
+        ),
+        (
+            "SELECT COUNT(x) FROM (SELECT LAG(k) OVER (ORDER BY k) AS x FROM o) d",
+            2,
+        ),
+    ] {
+        let rows = query_rows(session.execute(sql).unwrap());
+        assert_eq!(rows, [vec![Value::Int64(expected)]], "{sql}");
+    }
+}
+
 #[test]
 fn avg_accumulates_integer_values_before_converting_to_float() {
     let dir = TestDir::new();

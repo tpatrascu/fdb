@@ -1422,3 +1422,139 @@ fn sql_upsert_multiple_constraints_nullable_composites_and_key_changes() {
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The cost comparison uses an index only while its matches are few, follows the current data and
+/// its skew, and never changes an answer. EXPLAIN states the numbers behind either choice.
+#[test]
+fn access_path_follows_selectivity_skew_and_table_growth() {
+    let dir = temp_dir("access_cost");
+    let db = Arc::new(
+        Database::open(
+            &dir,
+            DbConfig {
+                sync_on_commit: false,
+                ..DbConfig::default()
+            },
+        )
+        .unwrap(),
+    );
+    let mut s = SqlSession::new(Arc::clone(&db));
+    s.execute("CREATE TABLE a (id BIGINT NOT NULL UNIQUE, k BIGINT, skew INT, few INT, v BIGINT)")
+        .unwrap();
+    for sql in [
+        "CREATE INDEX a_k ON a (k)",
+        "CREATE INDEX a_skew ON a (skew)",
+        "CREATE INDEX a_few ON a (few, k)",
+    ] {
+        s.execute(sql).unwrap();
+    }
+    let tid = db.table_id("a").unwrap();
+    let load = |rows: std::ops::Range<i64>| {
+        let mut txn = db.begin_txn();
+        for i in rows {
+            let k = match i % 50 {
+                0 => Value::Null,
+                _ => Value::Int64(i * 7_919 % 20_000),
+            };
+            // Half of the rows share one value. The others are nearly unique.
+            let skew = if i % 2 == 0 { -1 } else { i as i32 };
+            txn.insert(
+                tid,
+                vec![
+                    Value::Int64(i),
+                    k,
+                    Value::Int32(skew),
+                    Value::Int32((i % 4) as i32),
+                    Value::Int64(i),
+                ],
+            )
+            .unwrap();
+        }
+        txn.commit().unwrap();
+    };
+
+    // A statement planned on the small table keeps its plan, and its answer, after growth.
+    load(0..20);
+    let stale = s.prepare("SELECT COUNT(*) FROM a WHERE few = $1").unwrap();
+    assert!(stale.plan.explain().contains("IndexScan"));
+    load(20..20_000);
+    assert_eq!(
+        query_rows(s.execute_prepared(&stale, &[Value::Int32(1)]).unwrap()),
+        [vec![Value::Int64(5_000)]]
+    );
+
+    for (pred, hidden, index) in [
+        ("id = 777", "id + 0 = 777", Some("a_id")),
+        ("k = 777", "k + 0 = 777", Some("a_k")),
+        ("k < 20", "k + 0 < 20", Some("a_k")),
+        ("k BETWEEN 5 AND 30", "k + 0 BETWEEN 5 AND 30", Some("a_k")),
+        ("k > 19990", "k + 0 > 19990", Some("a_k")),
+        ("k > 100000", "k + 0 > 100000", Some("a_k")),
+        (
+            "k < 9223372036854775807",
+            "k + 0 < 9223372036854775807",
+            None,
+        ),
+        (
+            "k >= -9223372036854775807",
+            "k + 0 >= -9223372036854775807",
+            None,
+        ),
+        ("k < 12000", "k + 0 < 12000", None),
+        ("skew = 4001", "skew + 0 = 4001", Some("a_skew")),
+        ("skew = -1", "skew + 0 = -1", None),
+        ("few = 2", "few + 0 = 2", None),
+        // The better of two indexes: few alone matches a quarter of the table.
+        (
+            "few = 2 AND k < 100",
+            "few + 0 = 2 AND k + 0 < 100",
+            Some("a_few"),
+        ),
+        (
+            "skew = 4001 AND k < 12000",
+            "skew + 0 = 4001 AND k + 0 < 12000",
+            Some("a_skew"),
+        ),
+    ] {
+        let sql = format!("SELECT id, v FROM a WHERE {pred} ORDER BY id");
+        let plan = explain_text(&mut s, &sql);
+        match index {
+            Some(name) => assert!(
+                plan.contains("IndexScan") && plan.contains(name),
+                "{pred}:\n{plan}"
+            ),
+            None => assert!(
+                !plan.contains("IndexScan") && plan.contains("rejected_index=a_"),
+                "{pred}:\n{plan}"
+            ),
+        }
+        assert!(
+            plan.contains("index_cost=") && plan.contains("scan_cost="),
+            "{pred}:\n{plan}"
+        );
+        assert_eq!(plan, explain_text(&mut s, &sql), "{pred}: plan must repeat");
+        let full = format!("SELECT id, v FROM a WHERE {hidden} ORDER BY id");
+        assert_eq!(
+            query_rows(s.execute(&sql).unwrap()),
+            query_rows(s.execute(&full).unwrap()),
+            "{pred}"
+        );
+        // DML makes the same choice.
+        let delete = explain_text(&mut s, &format!("DELETE FROM a WHERE {pred}"));
+        assert_eq!(delete.contains("IndexScan"), index.is_some(), "{delete}");
+    }
+
+    // Parameters have no value at planning time, so the sampled distinct values decide.
+    for (sql, indexed) in [
+        ("SELECT v FROM a WHERE k = $1", true),
+        ("SELECT v FROM a WHERE few = $1", false),
+        ("SELECT v FROM a WHERE few = $1 AND k = $2", true),
+        ("SELECT v FROM a WHERE k > $1", false),
+    ] {
+        let plan = s.prepare(sql).unwrap().plan.explain();
+        assert_eq!(plan.contains("IndexScan"), indexed, "{sql}:\n{plan}");
+    }
+    drop(s);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}

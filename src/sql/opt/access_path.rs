@@ -1,14 +1,138 @@
 //! Phase 4a: Access-path extraction on `RelNode::Scan` (`_row_id` range bounds and
 //! secondary B+ tree index prefix/range selection).
+//!
+//! An index scan reads the tree, then fetches each matching row from a page of its own and
+//! rechecks its visibility and key. A PAX scan reads every leaf of the projected columns. The
+//! index wins only for few matches, so [`pick_index`] compares both costs. Without an estimate
+//! it keeps the fixed ranking [`ScanScore`] and uses the best index.
 
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, HashMap};
+use std::fmt;
 
 use crate::sql::expr::BinaryOp;
+use crate::sql::expr::BoundExpr;
 use crate::sql::ir::{
     ColId, ColInfo, IndexAccessPath, MirExpr, MirRowIdBounds, PlanGraph, RelNode, TableColRef,
 };
-use crate::sql::opt::stats::TableStatsProvider;
+use crate::sql::opt::stats::{IndexProbe, TableStats, TableStatsProvider, estimate_type_bytes};
 use crate::types::{DataType, IndexDef};
+
+/// Cost units are microseconds of wall time, fitted with the `tiny` and `index_*` cells of
+/// `a1_2_bench` (see the A5 results). Only their ratios matter.
+///
+/// Starting the workers of a parallel scan.
+const SCAN_STARTUP: f64 = 50.0;
+/// Reading one PAX leaf from the buffer pool, and the extra cost when it is not resident.
+const LEAF_VISIT: f64 = 1.0;
+const LEAF_MISS: f64 = 13.0;
+/// Projected bytes per row that double the cost of a leaf visit.
+const LEAF_ROW_BYTES: f64 = 100.0;
+/// One index match: a tree descent, a visibility check and a key recheck, and the extra cost
+/// when its leaf is not resident. Matches are fetched one at a time, in key order.
+const ROW_FETCH: f64 = 1.0;
+const FETCH_MISS: f64 = 70.0;
+/// Share of the table left by `_row_id` bounds on one side, and on both.
+const ROW_ID_OPEN_SHARE: f64 = 1.0 / 3.0;
+const ROW_ID_CLOSED_SHARE: f64 = 0.1;
+
+/// Estimated cost of reading a table through an index and by a PAX scan.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AccessCost {
+    pub matches: f64,
+    pub table_rows: f64,
+    pub index: f64,
+    pub scan: f64,
+}
+
+impl AccessCost {
+    /// `projected_bytes` is the fixed width of the scanned columns. `row_id_bounds` counts the
+    /// `_row_id` bounds that narrow a PAX scan.
+    fn new(matches: f64, stats: &TableStats, projected_bytes: usize, row_id_bounds: usize) -> Self {
+        let missing = 1.0 - stats.cached_share;
+        let share = match row_id_bounds {
+            0 => 1.0,
+            1 => ROW_ID_OPEN_SHARE,
+            _ => ROW_ID_CLOSED_SHARE,
+        };
+        let visit = LEAF_VISIT * (1.0 + projected_bytes as f64 / LEAF_ROW_BYTES);
+        Self {
+            matches,
+            table_rows: stats.est_rows,
+            index: matches * (ROW_FETCH + missing * FETCH_MISS),
+            scan: SCAN_STARTUP + stats.est_leaves * share * (visit + missing * LEAF_MISS),
+        }
+    }
+
+    pub fn prefers_index(&self) -> bool {
+        self.index <= self.scan
+    }
+}
+
+impl fmt::Display for AccessCost {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "rows~{:.0}/{:.0}, index_cost={:.0}, scan_cost={:.0}",
+            self.matches, self.table_rows, self.index, self.scan
+        )
+    }
+}
+
+/// Fixed ranking of index candidates: exact unique key, equality columns, both range bounds, any
+/// range bound, unique index, fewer columns, lower id.
+pub(crate) type ScanScore = (u8, usize, u8, u8, u8, usize, u32);
+
+pub(crate) fn scan_score(index: &IndexDef, eq: usize, lower: bool, upper: bool) -> ScanScore {
+    (
+        u8::from(index.unique && eq == index.column_indices.len()),
+        eq,
+        u8::from(lower && upper),
+        u8::from(lower || upper),
+        u8::from(index.unique),
+        usize::MAX - index.column_indices.len(),
+        u32::MAX - index.index_id.0,
+    )
+}
+
+/// A usable index, its fixed rank, and the entries its scan would visit when that is known.
+pub(crate) struct IndexCandidate<P> {
+    pub path: P,
+    pub score: ScanScore,
+    pub matches: Option<f64>,
+}
+
+/// The candidate to use, with the cost comparison that says whether it beats a PAX scan. If any
+/// candidate has no estimate, the fixed ranking decides alone and no cost is returned, so the
+/// same catalog always gives the same plan.
+pub(crate) fn pick_index<P>(
+    candidates: Vec<IndexCandidate<P>>,
+    stats: &TableStats,
+    projected_bytes: usize,
+    row_id_bounds: usize,
+) -> Option<(P, Option<AccessCost>)> {
+    let ranked = candidates.into_iter().map(|c| {
+        let cost = c
+            .matches
+            .filter(|matches| matches.is_finite())
+            .map(|matches| AccessCost::new(matches, stats, projected_bytes, row_id_bounds));
+        (c.path, c.score, cost)
+    });
+    let ranked: Vec<_> = ranked.collect();
+    if ranked.iter().any(|(_, _, cost)| cost.is_none()) {
+        return ranked
+            .into_iter()
+            .max_by_key(|(_, score, _)| *score)
+            .map(|(path, _, _)| (path, None));
+    }
+    ranked
+        .into_iter()
+        .min_by(|(_, a, cost_a), (_, b, cost_b)| {
+            let index = |cost: &Option<AccessCost>| cost.map_or(f64::INFINITY, |c| c.index);
+            (index(cost_a).total_cmp(&index(cost_b))).then_with(|| Reverse(a).cmp(&Reverse(b)))
+        })
+        .map(|(path, _, cost)| (path, cost))
+}
 
 /// Populate `Scan::row_id_range` and `Scan::index_hint` from `Scan::pushed_filters`.
 pub fn extract_access_paths(graph: &mut PlanGraph, provider: &dyn TableStatsProvider) {
@@ -69,14 +193,17 @@ pub fn extract_access_paths(graph: &mut PlanGraph, provider: &dyn TableStatsProv
             }
         }
 
-        *index_hint = choose_best_index_path(
-            &tstats.indexes,
-            &tstats.col_types,
-            &col_to_user,
-            pushed_filters,
-            &col_infos,
-        )
-        .map(Box::new);
+        let projected_bytes = cols
+            .iter()
+            .map(|&(_, cid)| estimate_type_bytes(col_infos[cid.0 as usize].data_type))
+            .sum();
+        let row_id_bounds = row_id_range.as_ref().map_or(0, |r| {
+            usize::from(r.lower.is_some()) + usize::from(r.upper.is_some())
+        });
+        let candidates =
+            index_candidates(&tstats, &col_to_user, pushed_filters, &col_infos, provider);
+        *index_hint = pick_index(candidates, &tstats, projected_bytes, row_id_bounds)
+            .map(|(path, cost)| Box::new(IndexAccessPath { cost, ..path }));
     }
 }
 
@@ -178,13 +305,15 @@ pub fn mir_expr_compatible_with_index_col(
     }
 }
 
-fn choose_best_index_path(
-    indexes: &[IndexDef],
-    col_types: &[DataType],
+/// Every index whose leading key columns are constrained by `filters`.
+fn index_candidates(
+    tstats: &TableStats,
     col_to_user: &HashMap<ColId, usize>,
     filters: &[MirExpr],
     col_infos: &[ColInfo],
-) -> Option<IndexAccessPath> {
+    provider: &dyn TableStatsProvider,
+) -> Vec<IndexCandidate<IndexAccessPath>> {
+    let (indexes, col_types) = (&tstats.indexes, &tstats.col_types);
     let mut eq_map: HashMap<usize, MirExpr> = HashMap::new();
     let mut lower_map: HashMap<usize, (MirExpr, bool)> = HashMap::new();
     let mut upper_map: HashMap<usize, (MirExpr, bool)> = HashMap::new();
@@ -266,8 +395,7 @@ fn choose_best_index_path(
         }
     }
 
-    type ScanScore = (u8, usize, u8, u8, u8, usize, u32);
-    let mut best: Option<(ScanScore, IndexAccessPath)> = None;
+    let mut candidates = Vec::new();
     for idx in indexes {
         let mut eq_prefix = Vec::new();
         let mut key_col_types = Vec::new();
@@ -295,17 +423,11 @@ fn choose_best_index_path(
             continue;
         }
 
-        let exact_unique = idx.unique && eq_prefix.len() == idx.column_indices.len();
-        let has_both = range_lower.is_some() && range_upper.is_some();
-        let has_range = range_lower.is_some() || range_upper.is_some();
-        let score = (
-            u8::from(exact_unique),
+        let score = scan_score(
+            idx,
             eq_prefix.len(),
-            u8::from(has_both),
-            u8::from(has_range),
-            u8::from(idx.unique),
-            usize::MAX - idx.column_indices.len(),
-            u32::MAX - idx.index_id.0,
+            range_lower.is_some(),
+            range_upper.is_some(),
         );
         let path = IndexAccessPath {
             index_id: idx.index_id,
@@ -315,13 +437,50 @@ fn choose_best_index_path(
             eq_prefix,
             range_lower,
             range_upper,
+            cost: None,
         };
-        if best.as_ref().is_none_or(|(s, _)| score > *s) {
-            best = Some((score, path));
-        }
+        candidates.push(IndexCandidate {
+            matches: path_matches(idx, &path, col_infos, provider),
+            path,
+            score,
+        });
     }
+    candidates
+}
 
-    best.map(|(_, p)| p)
+fn path_matches(
+    idx: &IndexDef,
+    path: &IndexAccessPath,
+    col_infos: &[ColInfo],
+    provider: &dyn TableStatsProvider,
+) -> Option<f64> {
+    // Key expressions hold no column, so they bind without slots.
+    let slots = BTreeMap::new();
+    let bind = |e: &MirExpr| e.to_bound_expr(&slots, col_infos).ok();
+    let bind_range = |bound: &Option<(MirExpr, bool)>| -> Option<Option<(BoundExpr, bool)>> {
+        match bound {
+            None => Some(None),
+            Some((e, inclusive)) => Some(Some((bind(e)?, *inclusive))),
+        }
+    };
+    let eq_prefix = path
+        .eq_prefix
+        .iter()
+        .map(bind)
+        .collect::<Option<Vec<_>>>()?;
+    let (lower, upper) = (
+        bind_range(&path.range_lower)?,
+        bind_range(&path.range_upper)?,
+    );
+    provider.index_matches(
+        idx,
+        &IndexProbe {
+            key_col_types: &path.key_col_types,
+            eq_prefix: &eq_prefix,
+            range_lower: lower.as_ref(),
+            range_upper: upper.as_ref(),
+        },
+    )
 }
 
 #[cfg(test)]
@@ -368,6 +527,8 @@ mod tests {
             TableId(1),
             TableStats {
                 est_rows: 1000.0,
+                est_leaves: 10.0,
+                cached_share: 1.0,
                 avg_row_bytes: 32,
                 indexes: vec![
                     IndexDef {
@@ -414,6 +575,8 @@ mod tests {
             TableId(1),
             TableStats {
                 est_rows: 1000.0,
+                est_leaves: 10.0,
+                cached_share: 1.0,
                 avg_row_bytes: 16,
                 indexes: vec![IndexDef {
                     index_id: IndexId(1),
@@ -523,6 +686,8 @@ mod tests {
             TableId(1),
             TableStats {
                 est_rows: 10_000.0,
+                est_leaves: 10.0,
+                cached_share: 1.0,
                 avg_row_bytes: 24,
                 indexes: vec![IndexDef {
                     index_id: IndexId(10),
@@ -704,6 +869,8 @@ mod tests {
             TableId(1),
             TableStats {
                 est_rows: 10_000.0,
+                est_leaves: 10.0,
+                cached_share: 1.0,
                 avg_row_bytes: 24,
                 indexes: vec![
                     // Put non-unique 2-column index FIRST to ensure scoring (not ordering) selects PK.

@@ -220,7 +220,9 @@ impl RadixPartitionWriter {
                 let write_reserve = one_row_write
                     .saturating_sub(self.write_memory.reserved())
                     .saturating_add(routing_index_margin);
-                if bytes <= self.reservation.available_bytes() / 4
+                let free = self.reservation.available_bytes();
+                if bytes
+                    <= free.saturating_add(crate::exec::spill::workspace::active_loan_balance()) / 4
                     && routing
                         .try_grow(bytes.saturating_add(write_reserve))
                         .is_ok()

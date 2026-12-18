@@ -42,7 +42,7 @@ pub use spine::{
     RetiredSpineResources, SpineBacking, SpineKeySpec, SpinePositiveRangeIter, SpineRun,
     SpineRunList, SpineRuns, SpineScanIter, SpineSnapshot, SpineStats,
 };
-pub(crate) use spine::{SpinePrefixCursor, SpineWeightProbe};
+pub(crate) use spine::{SpinePrefixCursor, SpineRunStager, SpineWeightProbe};
 pub use workspace::{ADMISSION_TRACE_CAPACITY, AdmissionEvent, AdmissionOutcome, RefusalCause};
 
 /// Shared bounded-execution context threaded across spillable storage, pipeline operators,

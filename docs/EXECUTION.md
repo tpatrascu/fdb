@@ -1,6 +1,6 @@
 # Vectorized Execution Engine
 
-Every SQL query that does not take an OLTP point fast path (`PointGet`, `PointUpdate`, `PointDelete`, `ValuesInsert`) executes inside `fdb`'s synchronous, bounded-memory, morsel-driven vectorized execution engine ([src/exec/](../src/exec/mod.rs)). The engine operates column-at-a-time over Apache Arrow `RecordBatch`es wrapped in `ExecBatch`, fans out across OS worker threads with `std::thread::scope` (no async runtime), and enforces a shared database-wide RAM budget with out-of-core spill for every pipeline breaker.
+Every SQL query that does not take an OLTP point fast path (`PointGet`, `PointUpdate`, `PointDelete`, `ValuesInsert`) executes inside `fdb`'s synchronous, bounded-memory, morsel-driven vectorized execution engine ([src/exec/](../src/exec/mod.rs)). The engine operates column-at-a-time over Apache Arrow `RecordBatch`es wrapped in `ExecBatch`, fans out across the database's own worker threads (`ExecThreadPool`, no async runtime), and enforces a shared database-wide RAM budget with out-of-core spill for every pipeline breaker.
 
 | Audience | What to read first |
 | :--- | :--- |
@@ -62,6 +62,10 @@ Without compaction, slicing or filtering a batch (or scanning a PAX leaf page) w
 - **Unweighted fast path**: When the schema has at least one column and no weighted batch has arrived, it delegates to Arrow's `BatchCoalescer`. For `Utf8View`/`BinaryView` batches whose trailing slice would stay buffered across calls, it slices and compacts the tail before pushing so the buffered tail cannot pin the full upstream input buffer.
 - **Weighted or 0-column path**: As soon as a weighted batch arrives (or on 0-column schemas), any buffered unweighted Arrow rows are flushed into a `VecDeque<ExecBatch>` and subsequent chunks are assembled via `ExecBatch::concat`.
 - **State machine**: Transitions `Open -> Finished` on `finish()` (idempotent; pushing after finish errors) or `Open -> Failed` on internal error (poisoning further output and keeping the error visible on `finish()`).
+
+### Byte-bounded chunks (`BatchRowSizer`)
+
+Every operator that splits a batch by size uses `BatchRowSizer::next_chunk(offset, max_rows, max_bytes)`. It takes the first row, then every following row while the total fits, so one oversized row forms its own chunk. Fixed-width batches divide. Batches with text or binary columns add view lengths column by column over blocks of 64 rows and place the cut row by row inside the first block that does not fit.
 
 ### Low-Level Scan Primitives ([exec/mod.rs](../src/exec/mod.rs))
 
@@ -377,7 +381,7 @@ Each key column also records its `KeyFamily` (`Numeric` or `Other(DataType)`). I
 
 ### In-Memory Hash Join (`HashJoinBuildSink`, `HashJoinTable`, `HashJoinProbeOp`)
 
-[Join key selection](../src/exec/keys.rs) checks the build and every probe, including nested concat branches. A single direct Int64 column on both sides of an ordinary inner equijoin can use Arrow values and validity directly. NULL rows are skipped. Randomized hashing finds a bucket and typed equality resolves collisions. A forward chain preserves duplicate order. The owning batch keeps the array live. The table estimate includes buckets, temporary tails and links. Multiple build chunks also need concatenation space. A single batch reuses its columns. Contiguous dense matches can use slices and other matches use Arrow take.
+[Join key selection](../src/exec/keys.rs) checks the build and every probe, including nested concat branches. A single plain Int32, Int64 or UInt64 column on both sides of an ordinary equijoin of any kind uses Arrow values and validity directly. Int32 and Int64 sides can be mixed, signed and unsigned sides cannot. NULL rows are skipped. Randomized hashing finds a bucket and typed equality resolves collisions. A forward chain preserves duplicate order. The owning batch keeps the array live. The table estimate includes buckets, temporary tails and links. Multiple build chunks also need concatenation space. A single batch reuses its columns. Contiguous dense matches can use slices and other matches use Arrow take.
 
 A spill switches the entire build and all probes to canonical encoded keys. The protected Grace drain stays funded during staging and table construction. Mixed, composite, computed and null-safe keys use the generic path throughout.
 
@@ -462,7 +466,10 @@ Every breaker sink implements `PipelineSink` ([pipeline/mod.rs](../src/exec/pipe
 
 ### `HashAggregateSink` ([agg.rs](../src/exec/pipeline/agg.rs))
 
-- **Structure-of-Arrays (SoA) storage (`HashAggTable`)**: Maps order-encoded group keys (`encode_sort_key_column` with `asc = true, nulls_first = false`) to dense group IDs `0..num_groups`. Group keys live in typed `GroupKeyCol` vectors and accumulators live in `ColAggAcc` vectors (zero `Value` boxing for primitive accumulators).
+- **Key index ([`GroupIndex`](../src/exec/group_index.rs))**: Maps group keys to dense group IDs `0..num_groups`, in first-seen order. `DISTINCT` aggregate arguments use the same index.
+  - A single Int32, Int64 or UInt64 key keeps its native values. Lookups hash the value with a per-table seed and compare integers.
+  - Any other key is order-encoded (`encode_sort_key_column` with `asc = true, nulls_first = false`) and stored once, in an arena of append-only chunks with checked 32-bit offsets. Every growth is admitted before it is allocated.
+- **Structure-of-Arrays (SoA) storage (`HashAggTable`)**: Group keys live in typed `GroupKeyCol` vectors and accumulators live in `ColAggAcc` vectors (zero `Value` boxing for primitive accumulators).
 - **Supported aggregate functions (`VecAggSpec`)**:
 
 | `AggKind` | `distinct: false` State | `distinct: true` State | Output Type & Overflow / Precision Rules |
@@ -475,11 +482,13 @@ Every breaker sink implements `PipelineSink` ([pipeline/mod.rs](../src/exec/pipe
 | `Avg` | `int_sums: Vec<i128>`, optional exact floating subtotal per group, `counts: Vec<u64>` | Deduplicates typed arguments | `Float64`; converts each subtotal to `f64`, adds them, then divides by the count as `f64`; `NULL` if `count == 0` |
 | `Min` / `Max` | `ExtremeCol` (typed per `DataType`) | Same as non-distinct | Same as input; floats compared via `f32::total_cmp` / `f64::total_cmp` |
 
+- **Ungrouped input** skips group IDs. `COUNT(col)` reads the validity count, `COUNT(*)` the row count, and `MIN`/`MAX` use Arrow's kernels. Integer `SUM` and `AVG` use exact 128-bit partials, because Arrow's sums wrap or fail at 64 bits. A filtered `COUNT` counts the selection bitmap and gathers no payload.
 - Ungrouped aggregation produces one row on empty input. Counts return zero and the remaining aggregates return `NULL`. Grouped aggregation produces zero rows.
 - **Parallel pre-aggregation and partial-aggregate spilling**:
   - Workers pre-aggregate locally and spill under memory pressure. For queries with DISTINCT argument sets, worker state can also spill when the combined table cannot admit its growth.
   - Ordinary aggregate partials partition by group. The partial schema stores an `i128` subtotal as `(hi: Int64, lo: UInt64)` and an exact floating subtotal as a compact `BinaryView`. Group-presence partials preserve groups whose DISTINCT arguments are all `NULL`.
   - DISTINCT COUNT, SUM, and AVG keep one key per group, aggregate position, and non-NULL normalized argument. Spill partitions by that full key, so a hot group can span several partitions. Replay deduplicates each partition, reduces the unique arguments to ordinary partials, then merges all partials by group. Grouped and ungrouped queries can mix these DISTINCT aggregates with ordinary aggregates.
+  - A drain converts the whole table when the conversion fits, and otherwise one range of groups at a time. The memory of the dropped key index pays for the conversion before the drain asks for more. What is left over is lent to the gather and the radix writer, so competing workers cannot take it and cut the output into tiny blocks.
   - Unsorted aggregate spill streams retain a 16-byte location per block in memory. Their files use the same Format v1 index layout as other runs.
   - Oversized replay partitions use up to `MAX_AGG_SPILL_DEPTH` (4) radix splits, then isolate keys if needed to fit the budget. The replay table's charge funds each split: it moves into the split's workspace when the table is dropped, before the partition is read, so a competing query cannot take it in between.
 
@@ -487,10 +496,10 @@ Every breaker sink implements `PipelineSink` ([pipeline/mod.rs](../src/exec/pipe
 
 `DistinctSink` unifies `SELECT DISTINCT` and set difference (`EXCEPT`) using `ExecBatch.weights`:
 
-- Every row's full-row key is encoded via `encode_row_key_columns(&batch.batch)`.
-- Each row adds `i128::from(weight)` (or `+1` when `weights` is `None`) to `map[key] = (net_weight, stored_row_index)`. Only the first occurrence of a key is retained in `kept_batches`.
+- A `GroupIndex` maps each distinct row to an ID. One fixed-width column uses typed keys, and other rows their encoded full-row key.
+- Each row adds `i128::from(weight)` (or `+1` when `weights` is `None`) to the net weight of its ID. Only the first occurrence of a key is retained in `kept_batches`.
 - In `finalize()`, every unique key with `net_weight > 0` is emitted **once** (unweighted) into `output`. Keys whose net weight reaches `<= 0` (including zero-cancelled rows from `A EXCEPT B`) are dropped.
-- **Spill path**: When the reservation signals global spill pressure or the hard limit leaves too little room to gather rows, `drain_to_weighted_batches` emits non-zero entries as weighted `ExecBatch`es (splitting rare `|net_w| > i64::MAX` values into exact `i64` pieces) into a weighted `RadixPartitionWriter`. `finalize()` consolidates one partition at a time, recursively re-partitioning up to `MAX_AGG_SPILL_DEPTH = 4` if a partition overflows.
+- **Spill path**: When the reservation signals global spill pressure or the hard limit leaves too little room to gather rows, the worker's drain (`DistinctLocal::spill_weights`) emits non-zero entries as weighted `ExecBatch`es (splitting rare `|net_w| > i64::MAX` values into exact `i64` pieces) into a weighted `RadixPartitionWriter`. A drain gathers up to 4,096 rows at a time within `limit_bytes / 32`, and the writer keeps partitions staged up to its own cap, so blocks stay large. `finalize()` consolidates one partition at a time, recursively re-partitioning up to `MAX_AGG_SPILL_DEPTH = 4` if a partition overflows.
 
 Real `EXPLAIN` output from `fdb-sql` for `SELECT region FROM customers EXCEPT SELECT region FROM customers WHERE name = 'Bob';` illustrates how `ConcatSource` + `NegateOp` feed `DistinctSink`:
 
@@ -587,7 +596,7 @@ else                                                   -> min(ctx.worker_threads
 
 - **Zero-input shortcut**: If any operator reports `requires_input() == false` (such as `LimitOffsetOp` with `LIMIT 0`), the scheduler skips source/operator initialization and runs `init_local` -> `combine` -> `finalize` on the sink on 1 thread.
 - **Single-worker fast path (`workers <= 1`)**: Runs `run_worker` inline on the calling thread with zero thread-spawn overhead, then calls `sink.combine` and `sink.finalize`.
-- **Parallel fan-out (`workers > 1`)**: Uses `std::thread::scope` to spawn up to `workers - 1` scoped threads named `fdb-pipe-1` .. `fdb-pipe-<n-1>` (gracefully degrading to fewer threads if OS thread creation fails) and runs worker `0` inline on the calling thread inside `catch_unwind`.
+- **Parallel fan-out (`workers > 1`)**: Runs worker `0` inline on the calling thread inside `catch_unwind` and up to `workers - 1` helpers on the database's [`ExecThreadPool`](../src/exec/pipeline/pool.rs). The pool spawns its threads (`fdb-pipe-1` ..) on first use, at most `ExecutionConfig::worker_threads - 1` for all queries together, and parks them between stages. A helper is never queued behind another one: a stage claims threads that are parked or can be spawned right now and runs with as many as it got. Dropping the `Database` joins every pool thread.
 - **Worker loop (`run_worker`)**:
   1. Initializes `src_local`, each `op_locals[i]`, and `sink_local`.
   2. Pulls batches from `source.next_batch`, increments `stats.batches_processed`, strips zero-weight rows via `into_nonzero_weights()`, and pushes each batch recursively through `ops[0..k]` into `sink.consume`.
@@ -595,7 +604,7 @@ else                                                   -> min(ctx.worker_threads
 - **Early stop, errors, and panics**:
   - `PipelineStop` shares `first_flush_op: AtomicUsize` (for operator early stops like `LIMIT`) and `aborted: AtomicBool` (for sink stop, worker error, or panic).
   - Each worker holds a `StopOnDrop` guard disarmed only on `Ok(_)`; any error or panic aborts sibling workers immediately.
-  - After all scoped threads join, any panic is re-panicked with `"pipeline '<name>' worker thread panicked: <msg>"`; otherwise the first worker `Err` in deterministic worker order (`0, 1, ...`) propagates before `combine`.
+  - After all helpers finish, any panic is re-panicked with `"pipeline '<name>' worker thread panicked: <msg>"`; otherwise the first worker `Err` in deterministic worker order (`0, 1, ...`) propagates before `combine`.
   - On success, the coordinator calls `sink.combine(local, ctx)` sequentially in worker order (`0, 1, ...`), then `sink.finalize(ctx)`.
 
 ### Parallel-Safety Contract ([pipeline/mod.rs](../src/exec/pipeline/mod.rs))
@@ -761,9 +770,10 @@ For the exact `"FDBR"` Format v1 binary specification (64-byte header, schema/so
 - **`MergeCursor` and `reduce_sorted_runs`**:
   - Merges any mix of `MergeRunSource::InMemory { batch, keys }` and `MergeRunSource::OnDisk(Arc<RunFileReader>)` using a min-heap ordered by `(key, run_idx, row_idx)` for deterministic stability across runs.
   - Supports two modes:
-    - `MergeMode::RawSort`: Emits all rows in sorted key order via `arrow_select::interleave`, deferring exhausted block reloads until the next batch call so output buffers and replacement reads do not double-peak memory.
+    - `MergeMode::RawSort`: Emits all rows in sorted key order via `arrow_select::interleave`, or as block copies when at most 8 contiguous ranges cover an output of at least 64 rows (barely overlapping runs), deferring exhausted block reloads until the next batch call so output buffers and replacement reads do not double-peak memory.
     - `MergeMode::ZSetConsolidate`: Groups equal keys, consolidates matching full-row payloads with checked `i64` weight addition, and drops entries whose net weight becomes `0`.
   - `MergeCursor::seek(target_key)` repositions every run in O(log B + log rows_per_block).
+  - `MergeCursor::seek_prefix(prefix)` serves sorted point lookups, such as a grouped view reading the old state of each changed group. A run keeps its decoded block when a lookup leaves or skips it, so the next lookup in that block does not read, verify and decode it again. Kept blocks use at most about a quarter of the free memory. A refused read releases them and tries once more.
   - `reduce_sorted_runs` repeatedly merges groups of at most `max_fanin` (clamped `2..=64`) runs whose combined read budget fits within `memory.available_bytes() / 2` into new sorted `.run` files, dropping consumed child runs immediately until all remaining runs can be merged in one final pass.
 
 ---

@@ -393,7 +393,8 @@ Phase 4 ([`extract_access_paths`](../src/sql/opt/access_path.rs)) inspects each 
 3. **Secondary index selection (`choose_best_index_path`):**
    - Collects column-free equality (`=`) and range (`>=`, `>`, `<=`, `<`, non-negated `BETWEEN`) predicates on scanned user columns whose inferred expression type passes [`mir_expr_compatible_with_index_col`](../src/sql/opt/access_path.rs) (untyped parameter, identical type, any numeric-to-numeric pair, or `VarChar` against `Timestamp`). `IS NULL` is deliberately excluded because `IndexScan` uses non-null SQL equality semantics.
    - For each `IndexDef` on the table, matches the longest contiguous leading equality prefix (`eq_prefix`) across `idx.column_indices`, and if another key column follows, attaches any `range_lower` / `range_upper` on that next column.
-   - **Ranking model (`ScanScore`):** Every index with at least one matched equality or range bound is ranked lexicographically by the 7-tuple (higher wins):
+   - **Cost model (`AccessCost`):** [`pick_index`](../src/sql/opt/access_path.rs) estimates the entries each candidate would visit and takes the cheapest index, then compares it with a PAX scan (see below).
+   - **Fixed ranking (`ScanScore`):** Breaks cost ties, and decides alone when any candidate has no estimate. Indexes compare lexicographically by the 7-tuple (higher wins):
      1. `exact_unique` (`u8`: `1` if `idx.unique && eq_prefix.len() == idx.column_indices.len()`)
      2. `eq_prefix.len()` (`usize`: longer equality prefix preferred)
      3. `has_both` (`u8`: `1` if both lower and upper range bounds exist on the trailing column)
@@ -402,7 +403,18 @@ Phase 4 ([`extract_access_paths`](../src/sql/opt/access_path.rs)) inspects each 
      6. `usize::MAX - idx.column_indices.len()` (narrower index preferred)
      7. `u32::MAX - idx.index_id.0` (deterministic tie-breaker by lowest `IndexId`)
 
-`extract_access_paths` does not compare estimated random-I/O `IndexScan` cost against sequential `PaxScan` cost: whenever any secondary index matches a leading equality or range predicate (and there is no exact `_row_id` equality), the highest-scoring `IndexAccessPath` is attached.
+#### Index or PAX scan
+
+Costs are in microseconds of a resident read. `matches` comes from `TableStatsProvider::index_matches`: constant bounds descend the index tree twice and count the entries between them, so they follow skew and need no stored statistics. Bounds with parameters use the prefix NDV sampled from 8 index leaves, with 0.005 of the prefix for a closed range and one third for an open one.
+
+| Path | Estimate |
+| :--- | :--- |
+| Index | `matches * (1 + missing * 70)`: one tree descent, visibility check and key recheck per match |
+| PAX scan | `50 + leaves * row_id_share * (1 + projected_bytes / 100 + missing * 13)` |
+
+`missing` is the share of the table's leaves that the buffer pool has no room for. `row_id_share` is 1, 1/3 or 0.1 for zero, one or two `_row_id` bounds. An index that loses stays visible: `EXPLAIN` prints `rejected_index=<name>(rows~.., index_cost=.., scan_cost=..)` on the `PaxMorselSource`, and a chosen index prints the same numbers on its `IndexScan`.
+
+Without statistics the best-ranked index is used and no cost is printed, so plans stay deterministic. A prepared statement is planned once with its parameters unknown. An open range such as `k > $1` is assumed to match a third of the table, so it usually scans.
 
 ---
 
@@ -418,10 +430,10 @@ Four statements bypass the vectorized Arrow pipeline completely and invoke `Owne
 | :--- | :--- | :--- | :--- |
 | **`PointGet`** | `SELECT` | `optimize_enabled == true`; post-optimizer `graph.root` is `RelNode::Scan` or `RelNode::Project(RelNode::Scan)` (so no `Join`, `Aggregate`, `Distinct`, `Window`, `TopK`/`ORDER BY`/`LIMIT`/`OFFSET`, or `UnionAll` remains); `_row_id` is in `Scan::cols`; `pushed_filters` contains `_row_id = <no-col-expr>`. Minimal column projection (`projection` + optional `include_row_id`) is computed from `residual_filter` + `output_exprs`. | `PhysicalPlan::Query` (`PipelinePlan`) |
 | **`ValuesInsert`** | `INSERT ... VALUES` | Any `BoundInsertSource::Values` (with or without `ON CONFLICT` / `RETURNING`). Never constructs a `PlanGraph`. | `PhysicalPlan::InsertSelect` (for `INSERT ... SELECT`, pinned `serial = true`) |
-| **`PointUpdate`** | `UPDATE` | `WHERE` conjuncts (`split_conjuncts`) contain `_row_id = <no-col-expr>` (matched directly on `BoundExpr` via `extract_row_id_point_lookup`). Any other conjuncts become `residual_filter`. | `PhysicalPlan::ScanUpdate` (`build_full_table_scan_for_dml`, pinned `serial = true`) |
-| **`PointDelete`** | `DELETE` | Same `_row_id = <no-col-expr>` check on `BoundExpr`. Only fetches the row if `residual_filter.is_some()` or `returning.is_some()`. | `PhysicalPlan::ScanDelete` (`build_full_table_scan_for_dml`, pinned `serial = true`) |
+| **`PointUpdate`** | `UPDATE` | `WHERE` conjuncts (`split_conjuncts`) contain `_row_id = <no-col-expr>` (matched directly on `BoundExpr` via `extract_row_id_point_lookup`). Any other conjuncts become `residual_filter`. | `PhysicalPlan::ScanUpdate` (`build_mapped_scan_for_dml`, pinned `serial = true`) |
+| **`PointDelete`** | `DELETE` | Same `_row_id = <no-col-expr>` check on `BoundExpr`. Only fetches the row if `residual_filter.is_some()` or `returning.is_some()`. | `PhysicalPlan::ScanDelete` (`build_mapped_scan_for_dml`, pinned `serial = true`) |
 
-Note that `ScanUpdate` and `ScanDelete` do not run through `PlanGraph` or `opt::optimize`. Instead, `build_full_table_scan_for_dml` emits a single-stage `PipelinePlan` with `serial = true` (so mutations and `RETURNING` follow deterministic `RowId` / index scan order), choosing `SourceDesc::IndexScan` via [`choose_best_index_scan_dml`](../src/sql/planner.rs) (using the same 7-tuple `ScanScore` as `access_path.rs`) or `SourceDesc::PaxScan` with `RowIdBounds`.
+Note that `ScanUpdate` and `ScanDelete` do not run through `PlanGraph` or `opt::optimize`. Instead, `build_mapped_scan_for_dml` emits a single-stage `PipelinePlan` with `serial = true` (so mutations and `RETURNING` follow deterministic `RowId` / index scan order), choosing `SourceDesc::IndexScan` via [`dml_index_candidates`](../src/sql/planner.rs) and the same `pick_index` costing as queries or `SourceDesc::PaxScan` with `RowIdBounds`. The scan reads only the columns that the predicate, the assignments and `RETURNING` need, followed by `_row_id`. The transaction reads the complete old row itself when it writes, so indexes, constraints and CDC still see full old and new images.
 
 ### Lowering `PlanGraph` to `PipelinePlan` (`lower_graph_to_pipeline_plan`)
 
@@ -458,7 +470,7 @@ Every `PreparedStatement` ([`planner.rs`](../src/sql/planner.rs)) records four i
 | `database: Option<Weak<Database>>` | `SqlSession::prepare` | Executed on a different `Database` handle (including one reopened at the same directory). |
 | `schema_stamps: Vec<(TableId, u32)>` | `collect_graph_stamps` (on **both** raw and optimized `PlanGraph`s so even constant-folded/eliminated scans stay guarded) and DML/DDL planners | Table is dropped or altered (`ALTER TABLE ADD COLUMN` increments `schema.version`). |
 | `view_stamps: Vec<(String, u64)>` | `collect_graph_stamps` (`RelNode::ViewScan`) | Referenced materialized view is dropped or replaced with a new `registration_id`. |
-| `index_stamps: Vec<(IndexId, TableId)>` | `IndexScan`, `IndexNestedLoopJoin`, `choose_best_index_scan_dml`, `ON CONFLICT` index target | Referenced secondary index is dropped (or its `table_id` mismatches). |
+| `index_stamps: Vec<(IndexId, TableId)>` | `IndexScan`, `IndexNestedLoopJoin`, `dml_index_candidates`, `ON CONFLICT` index target | Referenced secondary index is dropped (or its `table_id` mismatches). |
 
 - **Materialized execution (`SqlSession::execute_prepared`):** Calls [`validate_prepared`](../src/sql/mod.rs) -> [`validate_stamps`](../src/sql/executor.rs) in place (zero allocations on the fast path) before invoking `execute_plan`.
 - **Streaming execution (`SqlSession::execute_prepared_stream`):** Validates once before opening the stream and clones the stamps into `PreparedStamps` inside [`SqlBatchStream`](../src/sql/executor.rs), which re-runs `self.stamps.validate(&self.db)` before **every** `Pipeline` batch in `SqlBatchStream::next_batch`. This per-batch check is required because while `drop_table` and `drop_index` refuse while a read transaction is active, `alter_table_add_column` and `drop_view` are not blocked by a read snapshot and can occur while a stream is open.

@@ -1693,6 +1693,50 @@ mod tests {
         assert!(decode_exec_batch(&mut bad_slice, None).is_err());
     }
 
+    /// A decoded run or CDC block owns its buffers, because the packed layout is unaligned. Every
+    /// later reader shares them: clones and slices copy no values, validity, payload or weights.
+    #[test]
+    fn a_decoded_block_is_independent_of_its_input_and_shared_by_its_readers() {
+        let text = |i: i64| Value::VarChar(format!("a payload past the inline limit {i}"));
+        let rows: Vec<Vec<Value>> = (0..40i64)
+            .map(|i| match i % 3 {
+                0 => vec![Value::Null, text(i)],
+                _ => vec![Value::Int64(i), text(i)],
+            })
+            .collect();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", arrow_schema::DataType::Int64, true),
+            Field::new("s", arrow_schema::DataType::Utf8View, true),
+        ]));
+        let batch = rows_to_record_batch(&schema, &rows).unwrap();
+        let weights = Int64Array::from_iter_values(1..=40);
+        let batch = ExecBatch::with_weights(batch, weights).unwrap();
+        let mut bytes = Vec::new();
+        encode_exec_batch(&batch, &mut bytes).unwrap();
+        let decoded = decode_exec_batch(&mut bytes.as_slice(), None).unwrap();
+        bytes.fill(0xFF);
+        assert_eq!(decoded.weights, batch.weights);
+        for (got, want) in decoded.batch.columns().iter().zip(batch.batch.columns()) {
+            assert_eq!(got, want);
+        }
+
+        let buffers = |batch: &ExecBatch| {
+            let keys = batch.batch.column(0).as_any().downcast_ref::<Int64Array>();
+            let texts = batch.batch.column(1).as_any();
+            let texts = texts.downcast_ref::<StringViewArray>().unwrap();
+            let keys = keys.unwrap();
+            [
+                keys.values().inner().data_ptr(),
+                keys.nulls().unwrap().buffer().data_ptr(),
+                texts.views().inner().data_ptr(),
+                texts.data_buffers()[0].data_ptr(),
+                batch.weights.as_ref().unwrap().values().inner().data_ptr(),
+            ]
+        };
+        assert_eq!(buffers(&decoded.clone()), buffers(&decoded));
+        assert_eq!(buffers(&decoded.slice(8, 20)), buffers(&decoded));
+    }
+
     #[test]
     fn sliced_boolean_and_null_bitmaps_roundtrip_cleanly() {
         let schema = Arc::new(Schema::new(vec![

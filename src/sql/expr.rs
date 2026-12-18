@@ -201,44 +201,59 @@ impl BoundExpr {
 
     /// Collect all referenced column indices in `self`.
     pub fn collect_col_refs(&self, out: &mut BTreeSet<usize>) {
-        match self {
-            BoundExpr::ColumnRef { index, .. } => {
+        self.visit_leaves(&mut |leaf| {
+            if let BoundExpr::ColumnRef { index, .. } = leaf {
                 out.insert(*index);
             }
-            BoundExpr::Param { .. } | BoundExpr::Literal(_) => {}
+        });
+    }
+
+    /// Whether the value of `self` depends on a statement parameter.
+    pub(crate) fn has_params(&self) -> bool {
+        let mut found = false;
+        self.visit_leaves(&mut |leaf| found |= matches!(leaf, BoundExpr::Param { .. }));
+        found
+    }
+
+    /// Call `visit` on every column reference, parameter and literal in `self`.
+    fn visit_leaves(&self, visit: &mut dyn FnMut(&BoundExpr)) {
+        match self {
+            BoundExpr::ColumnRef { .. } | BoundExpr::Param { .. } | BoundExpr::Literal(_) => {
+                visit(self);
+            }
             BoundExpr::Unary { expr, .. }
             | BoundExpr::IsNull(expr)
             | BoundExpr::IsNotNull(expr)
-            | BoundExpr::Cast { expr, .. } => expr.collect_col_refs(out),
+            | BoundExpr::Cast { expr, .. } => expr.visit_leaves(visit),
             BoundExpr::Binary {
                 left,
                 op: op @ (BinaryOp::And | BinaryOp::Or),
                 right,
             } => {
                 for item in collect_bound_chain(left, right, *op) {
-                    item.collect_col_refs(out);
+                    item.visit_leaves(visit);
                 }
             }
             BoundExpr::Binary { left, right, .. } => {
-                left.collect_col_refs(out);
-                right.collect_col_refs(out);
+                left.visit_leaves(visit);
+                right.visit_leaves(visit);
             }
             BoundExpr::Between {
                 expr, low, high, ..
             } => {
-                expr.collect_col_refs(out);
-                low.collect_col_refs(out);
-                high.collect_col_refs(out);
+                expr.visit_leaves(visit);
+                low.visit_leaves(visit);
+                high.visit_leaves(visit);
             }
             BoundExpr::InList { expr, list, .. } => {
-                expr.collect_col_refs(out);
+                expr.visit_leaves(visit);
                 for item in list {
-                    item.collect_col_refs(out);
+                    item.visit_leaves(visit);
                 }
             }
             BoundExpr::Like { expr, pattern, .. } => {
-                expr.collect_col_refs(out);
-                pattern.collect_col_refs(out);
+                expr.visit_leaves(visit);
+                pattern.visit_leaves(visit);
             }
             BoundExpr::Case {
                 operand,
@@ -246,19 +261,19 @@ impl BoundExpr {
                 else_expr,
             } => {
                 if let Some(op) = operand {
-                    op.collect_col_refs(out);
+                    op.visit_leaves(visit);
                 }
                 for (w, t) in when_then {
-                    w.collect_col_refs(out);
-                    t.collect_col_refs(out);
+                    w.visit_leaves(visit);
+                    t.visit_leaves(visit);
                 }
                 if let Some(e) = else_expr {
-                    e.collect_col_refs(out);
+                    e.visit_leaves(visit);
                 }
             }
             BoundExpr::ScalarFunc { args, .. } => {
                 for arg in args {
-                    arg.collect_col_refs(out);
+                    arg.visit_leaves(visit);
                 }
             }
         }

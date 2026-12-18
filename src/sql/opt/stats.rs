@@ -5,8 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::db::Database;
 use crate::error::Result;
+use crate::exec::pipeline::scan::index_key_bounds;
 use crate::sql::binder::JoinKind;
-use crate::sql::expr::BinaryOp;
+use crate::sql::expr::{BinaryOp, BoundExpr};
 use crate::sql::ir::lower::collect_subtree_col_refs;
 use crate::sql::ir::{
     ColId, DbspCompat, MirExpr, NodeId, PlanGraph, PlanMeta, PlanStats, RelNode, TableColRef,
@@ -17,6 +18,10 @@ use crate::types::{DataType, IndexDef, RowId, TableId};
 #[derive(Debug, Clone)]
 pub struct TableStats {
     pub est_rows: f64,
+    /// Estimated PAX leaves of the table.
+    pub est_leaves: f64,
+    /// Share of those leaves that the buffer pool can hold at once, in `[0, 1]`.
+    pub cached_share: f64,
     pub avg_row_bytes: usize,
     pub indexes: Vec<IndexDef>,
     pub col_types: Vec<DataType>,
@@ -26,16 +31,42 @@ pub struct TableStats {
 /// Source of table statistics and index metadata for the optimizer (mockable in unit tests).
 pub trait TableStatsProvider {
     fn table_stats(&self, table_id: TableId) -> Option<TableStats>;
+
+    /// Estimated entries that an index scan of `probe` visits. `None` when there is no usable
+    /// estimate, which makes the access path fall back to its fixed ranking.
+    fn index_matches(&self, _index: &IndexDef, _probe: &IndexProbe<'_>) -> Option<f64> {
+        None
+    }
 }
+
+/// Key predicate of a candidate index scan.
+#[derive(Debug, Clone, Copy)]
+pub struct IndexProbe<'a> {
+    pub key_col_types: &'a [DataType],
+    pub eq_prefix: &'a [BoundExpr],
+    pub range_lower: Option<&'a (BoundExpr, bool)>,
+    pub range_upper: Option<&'a (BoundExpr, bool)>,
+}
+
+/// Share of the key range assumed for a range over statement parameters, whose values are not
+/// known when the statement is planned: bounded on one side, and on both.
+const OPEN_RANGE_SHARE: f64 = 1.0 / 3.0;
+const CLOSED_RANGE_SHARE: f64 = 0.005;
 
 impl TableStatsProvider for Database {
     fn table_stats(&self, table_id: TableId) -> Option<TableStats> {
         let schema = self.table_schema(table_id).ok()?;
         let indexes = self.list_indexes(table_id).unwrap_or_default();
-        let est_rows = self
+        let (est_rows, est_leaves) = self
             .split_table_morsels(table_id, RowId(0)..RowId(u64::MAX), 1)
-            .map(|p| (p.est_row_count as f64).max(1.0))
-            .unwrap_or(100.0);
+            .map(|p| {
+                (
+                    (p.est_row_count as f64).max(1.0),
+                    (p.est_leaf_count as f64).max(1.0),
+                )
+            })
+            .unwrap_or((100.0, 1.0));
+        let pool_pages = self.stats().buffer_pool.capacity_pages as f64;
         let avg_row_bytes: usize = schema
             .columns
             .iter()
@@ -46,11 +77,49 @@ impl TableStatsProvider for Database {
         let col_nullable = schema.columns.iter().map(|c| c.nullable).collect();
         Some(TableStats {
             est_rows,
+            est_leaves,
+            cached_share: (pool_pages / est_leaves).min(1.0),
             avg_row_bytes,
             indexes,
             col_types,
             col_nullable,
         })
+    }
+
+    /// Constant keys are looked up in the index tree, so the estimate follows the current data.
+    /// Keys over parameters use the sampled number of distinct values instead.
+    fn index_matches(&self, index: &IndexDef, probe: &IndexProbe<'_>) -> Option<f64> {
+        let ranges = [probe.range_lower, probe.range_upper];
+        let mut exprs = probe
+            .eq_prefix
+            .iter()
+            .chain(ranges.iter().flatten().map(|(expr, _)| expr));
+        if index.unique && probe.eq_prefix.len() == index.column_indices.len() {
+            return Some(1.0);
+        }
+        if !exprs.any(BoundExpr::has_params) {
+            let bounds = index_key_bounds(
+                probe.key_col_types,
+                probe.eq_prefix,
+                probe.range_lower,
+                probe.range_upper,
+                &[],
+            );
+            return match bounds.ok()? {
+                None => Some(0.0),
+                Some((lower, upper)) => self
+                    .estimate_index_range(index.index_id, &lower, upper.as_deref())
+                    .ok(),
+            };
+        }
+        let eq_types = &probe.key_col_types[..probe.eq_prefix.len()];
+        let (entries, distinct) = self.estimate_index_ndv(index.index_id, eq_types).ok()?;
+        let share = match ranges.iter().flatten().count() {
+            0 => 1.0,
+            1 => OPEN_RANGE_SHARE,
+            _ => CLOSED_RANGE_SHARE,
+        };
+        Some(entries / distinct * share)
     }
 }
 
@@ -932,6 +1001,8 @@ mod tests {
             TableId(1),
             TableStats {
                 est_rows: 1000.0,
+                est_leaves: 10.0,
+                cached_share: 1.0,
                 avg_row_bytes: 24,
                 indexes: vec![
                     IndexDef {
@@ -993,6 +1064,8 @@ mod tests {
             TableId(2),
             TableStats {
                 est_rows: 200.0,
+                est_leaves: 10.0,
+                cached_share: 1.0,
                 avg_row_bytes: 16,
                 indexes: vec![IndexDef {
                     index_id: IndexId(4),

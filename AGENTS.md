@@ -27,7 +27,7 @@ Use four-space indentation and standard `rustfmt` formatting. Run `cargo fmt --a
 
 ## Testing
 
-Use Rust’s built-in `#[test]` harness. Put end-to-end cases in the matching `tests/*_tests.rs` suite and name each test for the behavior it checks. For example, run `cargo test --locked --test recovery_tests` for recovery changes. Add a regression test for behavior changes. For durability fixes, verify state after reopening the database. For concurrency changes, also run `cargo test --locked --release --test concurrency_tests`.
+Use Rust’s built-in `#[test]` harness. Put end-to-end cases in the matching `tests/*_tests.rs` suite and name each test for the behavior it checks. For example, run `cargo test --locked --test recovery_tests` for recovery changes. Add a regression test for behavior changes. For durability fixes, verify state after reopening the database. For concurrency changes, also run `cargo test --locked --release --test concurrency_tests`. Run the database instance with datafiles on local filesystem, not NFS or tmpfs.
 
 ## Commits and Pull Requests
 

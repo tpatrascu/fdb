@@ -3210,3 +3210,158 @@ fn cdc_config_validate_rejects_every_out_of_range_field() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A scanned UPDATE or DELETE reads only the columns its expressions name, yet storage still sees
+/// complete old and new rows: the CDC log rebuilds the table, the unique and secondary indexes and
+/// the view follow, RETURNING reports the new image, and a constraint violation changes nothing.
+#[test]
+fn mapped_dml_scans_keep_complete_row_images() {
+    use fdb::{SqlResult, SqlSession};
+
+    let dir = test_dir("mapped_dml");
+    let cfg = DbConfig {
+        cdc: CdcConfig {
+            enabled: true,
+            ..Default::default()
+        },
+        page_size: 8192,
+        sync_on_commit: false,
+        ..Default::default()
+    };
+    let db = Arc::new(Database::open(&dir, cfg.clone()).unwrap());
+    let mut s = SqlSession::new(Arc::clone(&db));
+    for sql in [
+        "CREATE TABLE m (id BIGINT NOT NULL UNIQUE, g INT, v BIGINT, doc VARCHAR NOT NULL, tag VARCHAR)",
+        "CREATE INDEX m_g ON m (g)",
+        "CREATE INDEX m_tag ON m (tag, v)",
+        "CREATE MATERIALIZED VIEW mv AS SELECT g, COUNT(*) AS n, SUM(v) AS total FROM m GROUP BY g",
+    ] {
+        s.execute(sql).unwrap();
+    }
+    let tid = db.table_id("m").unwrap();
+    let mut txn = db.begin_txn();
+    for i in 0..200i64 {
+        // Documents of every tenth row live in overflow pages.
+        let width = if i % 10 == 0 { 9_000 } else { 40 };
+        let tag = if i % 7 == 0 {
+            Value::Null
+        } else {
+            Value::VarChar(format!("tag{}", i % 5))
+        };
+        txn.insert(
+            tid,
+            vec![
+                Value::Int64(i),
+                Value::Int32((i % 10) as i32),
+                Value::Int64(i * 3),
+                Value::VarChar(format!("{i:04}{}", "d".repeat(width))),
+                tag,
+            ],
+        )
+        .unwrap();
+    }
+    txn.commit().unwrap();
+
+    let rows = |s: &mut SqlSession, sql: &str| match s.execute(sql).unwrap() {
+        SqlResult::Query { rows, .. } => rows,
+        other => panic!("{sql}: {other:?}"),
+    };
+    let affected = |s: &mut SqlSession, sql: &str| match s.execute(sql).unwrap() {
+        SqlResult::Mutation { rows_affected } => rows_affected,
+        other => panic!("{sql}: {other:?}"),
+    };
+    assert_eq!(affected(&mut s, "UPDATE m SET v = v + 1 WHERE g = 3"), 20);
+    assert_eq!(
+        affected(&mut s, "UPDATE m SET v = 7, g = g + 100 WHERE g = 4"),
+        20
+    );
+    // The predicate reads a column that neither the assignment nor RETURNING needs.
+    let mut returned = rows(
+        &mut s,
+        "UPDATE m SET v = v * 2, tag = 'new' WHERE length(doc) > 8000 AND id < 30 RETURNING tag, id + v, v, _row_id",
+    );
+    returned.sort_by_key(|r| match r[2] {
+        Value::Int64(v) => v,
+        _ => unreachable!(),
+    });
+    let summary: Vec<_> = returned.iter().map(|r| r[..3].to_vec()).collect();
+    let image = |id: i64| {
+        vec![
+            Value::VarChar("new".into()),
+            Value::Int64(id + id * 6),
+            Value::Int64(id * 6),
+        ]
+    };
+    assert_eq!(summary, [image(0), image(10), image(20)]);
+    assert_eq!(
+        affected(&mut s, "DELETE FROM m WHERE g = 5 AND v > 300"),
+        10
+    );
+    let gone = rows(
+        &mut s,
+        "DELETE FROM m WHERE g = 6 AND v < 100 RETURNING doc, id",
+    );
+    assert_eq!(gone.len(), 3);
+    assert!(gone.iter().all(
+        |r| matches!((&r[0], &r[1]), (Value::VarChar(d), Value::Int64(i)) if d.starts_with(&format!("{i:04}d")))
+    ));
+
+    // A unique violation on a later row undoes the whole statement.
+    let before = snapshot_table_zset(&db, tid);
+    assert!(s.execute("UPDATE m SET id = 1 WHERE g = 7").is_err());
+    assert_eq!(snapshot_table_zset(&db, tid), before);
+    // A NOT NULL column is validated even though its old value is not read.
+    assert!(s.execute("UPDATE m SET doc = NULL WHERE g = 7").is_err());
+    assert_eq!(snapshot_table_zset(&db, tid), before);
+
+    // Index lookups agree with a predicate the index cannot use.
+    for (indexed, scanned) in [
+        ("g = 3", "g + 0 = 3"),
+        ("g = 104", "g + 0 = 104"),
+        ("g = 4", "g + 0 = 4"),
+        ("tag = 'new'", "tag || '' = 'new'"),
+        (
+            "tag = 'tag1' AND v < 50",
+            "tag || '' = 'tag1' AND v + 0 < 50",
+        ),
+        ("id = 105", "id + 0 = 105"),
+    ] {
+        let select = |pred: &str| format!("SELECT * FROM m WHERE {pred} ORDER BY id");
+        assert_eq!(
+            rows(&mut s, &select(indexed)),
+            rows(&mut s, &select(scanned)),
+            "{indexed}"
+        );
+    }
+    assert_eq!(
+        rows(&mut s, "SELECT * FROM mv ORDER BY g"),
+        rows(
+            &mut s,
+            "SELECT g, COUNT(*), SUM(v) FROM m GROUP BY g ORDER BY g"
+        )
+    );
+
+    // Replaying the log from the empty table gives the current rows.
+    let mut replayed = ZSet::new();
+    let mut reader = db.open_cdc_reader(1, None).unwrap();
+    while let Some(batch) = reader.next_batch().unwrap() {
+        for entry in batch.entries {
+            if let CdcEntry::ZSetDelta {
+                table_id, delta, ..
+            } = entry
+                && table_id == tid
+            {
+                replayed.add_assign(&delta_to_zset(&delta));
+            }
+        }
+    }
+    let live = snapshot_table_zset(&db, tid);
+    assert_eq!(replayed, live);
+
+    drop((reader, s));
+    drop(db);
+    let reopened = Database::open(&dir, cfg).unwrap();
+    assert_eq!(snapshot_table_zset(&reopened, tid), live);
+    drop(reopened);
+    std::fs::remove_dir_all(dir).unwrap();
+}

@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::collections::HashSet;
 
 use super::*;
 use crate::exec::batch::extract_value_at;
@@ -66,7 +67,7 @@ impl DistinctAggregateKeys {
             .memory
             .get_or_insert_with(|| ctx.reserve_memory("hash_agg_distinct_keys"));
         let reallocating = self.keys.len() == self.keys.capacity();
-        let next = replay_slots(self.keys.len() + 1).saturating_mul(KEY_BUCKET_BYTES);
+        let next = id_capacity(self.keys.len() + 1).saturating_mul(KEY_BUCKET_BYTES);
         let growth = if reallocating {
             next
         } else {
@@ -104,7 +105,7 @@ impl DistinctAggregateKeys {
             return Ok(());
         }
         let total = self.keys.len().saturating_add(src.keys.len());
-        let next = replay_slots(total).saturating_mul(KEY_BUCKET_BYTES);
+        let next = id_capacity(total).saturating_mul(KEY_BUCKET_BYTES);
         let growth = if total > self.keys.capacity() {
             next
         } else {
@@ -124,9 +125,7 @@ impl DistinctAggregateKeys {
         }
         let dst = self.memory.as_mut().unwrap();
         let total = self.keys.len() + src.keys.len();
-        self.bucket_bytes = self
-            .bucket_bytes
-            .max(replay_slots(total) * KEY_BUCKET_BYTES);
+        self.bucket_bytes = self.bucket_bytes.max(id_capacity(total) * KEY_BUCKET_BYTES);
         let Self {
             keys,
             mut memory,

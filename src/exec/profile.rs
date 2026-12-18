@@ -416,6 +416,211 @@ fn vector_profile_i64_join_matches_nested_loop_in_ram_and_grace() {
     }
 }
 
+/// A filtered COUNT reads predicate columns and counts the selection. No payload column is
+/// decoded, gathered or copied, whether the predicate runs in the leaf or as an operator.
+#[test]
+fn vector_profile_filtered_count_gathers_no_payload() {
+    use crate::{Database, DbConfig, ExecutionConfig, SqlResult, SqlSession, Value};
+    let dir = std::env::temp_dir().join(format!("fdb-vector-count-{}", std::process::id()));
+    let db = std::sync::Arc::new(
+        Database::open(
+            &dir,
+            DbConfig {
+                page_size: 8192,
+                sync_on_commit: false,
+                exec: ExecutionConfig {
+                    worker_threads: 1,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
+    let mut session = SqlSession::new(db.clone());
+    session
+        .execute("CREATE TABLE t (k BIGINT NOT NULL, n BIGINT, payload VARCHAR NOT NULL)")
+        .unwrap();
+    let tid = db.table_id("t").unwrap();
+    let mut txn = db.begin_txn();
+    for i in 0..400i64 {
+        let n = if i % 3 == 0 {
+            Value::Null
+        } else {
+            Value::Int64(i)
+        };
+        // Every tenth payload lives in overflow pages.
+        let width = if i % 10 == 0 { 9_000 } else { 100 };
+        txn.insert(
+            tid,
+            vec![Value::Int64(i), n, Value::VarChar("x".repeat(width))],
+        )
+        .unwrap();
+    }
+    txn.commit().unwrap();
+    // The last field is the widest gather allowed: the counted column's fixed width, if any.
+    for (sql, expected, gathered) in [
+        ("SELECT COUNT(*) FROM t WHERE k < 101", 101, 0),
+        ("SELECT COUNT(*) FROM t WHERE k % 4 = 1", 100, 0),
+        ("SELECT COUNT(payload) FROM t WHERE k % 4 = 1", 100, 0),
+        (
+            "SELECT COUNT(payload) FROM t WHERE k < 101 AND k % 4 = 1",
+            25,
+            0,
+        ),
+        ("SELECT COUNT(n) FROM t WHERE k % 4 = 1", 67, 100 * 9),
+        (
+            "SELECT MAX(n) FROM t WHERE k % 4 = 1 AND n % 5 = 0",
+            385,
+            400 * 9,
+        ),
+        ("SELECT COUNT(payload) FROM t", 400, 0),
+    ] {
+        let (result, p) = measure(false, || session.execute(sql).unwrap());
+        let SqlResult::Query { rows, .. } = result else {
+            panic!()
+        };
+        assert_eq!(rows, [vec![Value::Int64(expected)]], "{sql}");
+        assert_eq!(p.overflow_reads, 0, "{sql}");
+        let output = p.bytes.get("selected_output").copied().unwrap_or(0);
+        assert!(output <= gathered, "{sql}: {p:?}");
+        assert!(!p.bytes.contains_key("scan_filter"), "{sql}: {p:?}");
+        assert!(!p.bytes.contains_key("view_detach"), "{sql}: {p:?}");
+    }
+    drop((session, db));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Every join kind and every fixed integer key type returns the rows of the encoded reference
+/// in the same order, in RAM and after Grace partitioning. Mixed signed widths stay typed. A
+/// signed/unsigned pair does not: equal 64-bit patterns are different numbers there.
+#[test]
+fn vector_profile_fixed_joins_match_the_reference_for_every_kind_and_type() {
+    use crate::{Database, DbConfig, ExecutionConfig, SqlResult, SqlSession, Value};
+    for spill in [false, true] {
+        let dir = std::env::temp_dir().join(format!(
+            "fdb-vector-join-kinds-{}-{spill}",
+            std::process::id()
+        ));
+        let db = std::sync::Arc::new(
+            Database::open(
+                &dir,
+                DbConfig {
+                    sync_on_commit: false,
+                    exec: ExecutionConfig {
+                        worker_threads: 1,
+                        target_batch_size: 128,
+                        memory_limit_bytes: if spill { 256 << 10 } else { 32 << 20 },
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        );
+        let mut session = SqlSession::new(db.clone());
+        for table in ["l", "r"] {
+            session
+                .execute(&format!(
+                    "CREATE TABLE {table} (id BIGINT NOT NULL, i INT, b BIGINT, u BIGINT UNSIGNED)"
+                ))
+                .unwrap();
+            let tid = db.table_id(table).unwrap();
+            let mut txn = db.begin_txn();
+            let (rows, step) = if table == "l" { (600i64, 3) } else { (3000, 2) };
+            for id in 0..rows {
+                let row = match id {
+                    0 => [Value::Null, Value::Null, Value::Null],
+                    1 | 2 => [
+                        Value::Int32(i32::MIN),
+                        Value::Int64(i64::MIN),
+                        Value::UInt64(u64::MAX),
+                    ],
+                    3..=5 => [
+                        Value::Int32(-1),
+                        Value::Int64(-1),
+                        Value::UInt64(i64::MAX as u64 + 1),
+                    ],
+                    _ => [
+                        Value::Int32((id * step) as i32),
+                        Value::Int64(id * step),
+                        Value::UInt64((id * step) as u64),
+                    ],
+                };
+                txn.insert(tid, [vec![Value::Int64(id)], row.to_vec()].concat())
+                    .unwrap();
+            }
+            txn.commit().unwrap();
+        }
+        for (left, right, typed) in [
+            ("i", "i", true),
+            ("b", "b", true),
+            ("u", "u", true),
+            ("i", "b", true),
+            ("b", "i", true),
+            ("b", "u", false),
+        ] {
+            for (kind, sql) in [
+                (
+                    "inner",
+                    format!("SELECT l.id, r.id FROM l JOIN r ON l.{left} = r.{right}"),
+                ),
+                (
+                    "left",
+                    format!(
+                        "SELECT l.id, r.id FROM l LEFT JOIN r ON l.{left} = r.{right} AND r.id <> 4"
+                    ),
+                ),
+                (
+                    "semi",
+                    format!(
+                        "SELECT id FROM l WHERE EXISTS (SELECT 1 FROM r WHERE r.{right} = l.{left})"
+                    ),
+                ),
+                (
+                    "anti",
+                    format!(
+                        "SELECT id FROM l WHERE NOT EXISTS (SELECT 1 FROM r WHERE r.{right} = l.{left})"
+                    ),
+                ),
+                (
+                    "mark",
+                    format!("SELECT id, {left} IN (SELECT {right} FROM r) FROM l"),
+                ),
+            ] {
+                let mut run = |reference| {
+                    let (result, p) = measure(reference, || session.execute(&sql).unwrap());
+                    let SqlResult::Query { rows, .. } = result else {
+                        panic!()
+                    };
+                    (rows, p.typed_rows, session.last_exec_stats().bytes_spilled)
+                };
+                let (expected, untyped, _) = run(true);
+                let (mut actual, typed_rows, spilled) = run(false);
+                let mut expected = expected;
+                assert_eq!(untyped, 0);
+                if spill {
+                    // The partition seed is random, so only the multiset is fixed.
+                    expected.sort_by_key(|row| format!("{row:?}"));
+                    actual.sort_by_key(|row| format!("{row:?}"));
+                }
+                assert_eq!(actual, expected, "{kind} {left}={right} spill={spill}");
+                assert!(!actual.is_empty());
+                if !spill {
+                    assert_eq!(spilled, 0);
+                    assert!(typed || typed_rows == 0, "{kind} {left}={right}");
+                    if kind != "mark" {
+                        assert_eq!(typed_rows > 0, typed, "{kind} {left}={right}");
+                    }
+                }
+            }
+        }
+        assert_eq!(db.memory_manager().used_bytes(), 0);
+        drop((session, db));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
 #[test]
 fn vector_profile_leaf_rebinds_defaults_and_range_before_split_binary_payloads() {
     use crate::{Database, DbConfig, ExecutionConfig, SqlResult, SqlSession, Value};

@@ -218,7 +218,7 @@ flowchart LR
 | 56     | 2    | `slot_capacity`       | `N`: maximum slots in this page's column arrays |
 | 58     | 2    | `occupied_count`      | Number of occupied slots (live + unvacuumed MVCC versions) |
 | 60     | 2    | `num_columns`         | Number of user columns stored on this page |
-| 62     | 2    | `overflow_ref_count`  | Number of live `VarSlot` entries referencing overflow pages (`0` => 100% zero-copy `StringViewArray`) |
+| 62     | 2    | `overflow_ref_count`  | Number of live `VarSlot` entries referencing overflow pages, over all columns (`0` => every text column is a zero-copy `StringViewArray`; otherwise a reader checks each projected column's own slots) |
 | 64     | 4    | `heap_lower`          | End of fixed column arrays (start of free space) |
 | 68     | 4    | `heap_upper`          | Current lowest byte offset of downward-growing varlen heap |
 | 72     | 4    | `heap_dead_bytes`     | Reclaimable bytes in varlen heap from deleted/overwritten slots |

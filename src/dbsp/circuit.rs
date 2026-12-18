@@ -3195,10 +3195,11 @@ mod tests {
         // Wide cached maxima make the persisted group states span several disk blocks.
         let value =
             |g: i64, tag: char| Value::VarChar(format!("{g:04}{}", tag.to_string().repeat(4096)));
-        let seed: Vec<_> = (0..64)
+        const GROUPS: i64 = 256;
+        let seed: Vec<_> = (0..GROUPS)
             .map(|g| (vec![Value::Int64(g), value(g, 'a')], 1))
             .collect();
-        let delta: Vec<_> = (0..64)
+        let delta: Vec<_> = (0..GROUPS)
             .map(|g| (vec![Value::Int64(g), value(g, 'b')], 1))
             .collect();
         let (_dir, factory) = make_factory(8 * 1024 * 1024, 64 * 1024);
@@ -3213,7 +3214,7 @@ mod tests {
         let d2 = batch_to_snap(&factory, &make_batch(&in_schema, &delta));
         let (step, sites) = record_admission_sites(|| reference.prepare_step(&d2, &factory));
         let expected = snap_to_multiset(step.unwrap().out_delta());
-        assert_eq!(expected.len(), 128);
+        assert_eq!(expected.len() as i64, 2 * GROUPS);
         for phase in ["old_state_lookup", "extremum_probe"] {
             let reads: Vec<usize> = sites
                 .iter()

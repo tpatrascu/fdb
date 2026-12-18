@@ -10,11 +10,13 @@ use arrow_schema::SchemaRef;
 use crate::db::OwnedIndexScan;
 use crate::dbsp::ops::{PositiveWeightExpander, align_batch_schema};
 use crate::error::{Error, Result};
+#[cfg(test)]
+use crate::exec::ArrowPaxBatch;
 use crate::exec::batch::{ExecBatch, rows_to_record_batch};
 use crate::exec::pipeline::{BoxedSource, ExecContext, LocalStateBox, PipelineSource};
 use crate::exec::spill::spine::OwnedSpineScanCursor;
 use crate::exec::vec_expr::VecExpr;
-use crate::exec::{ArrowPaxBatch, ColumnPredicate, OwnedPaxCursor};
+use crate::exec::{ColumnPredicate, OwnedPaxCursor};
 use crate::index::key::encode_scan_bounds;
 use crate::sql::executor::prepared_view;
 use crate::sql::expr::{BoundExpr, eval_expr, fold_balanced_col_pred, try_to_column_predicate};
@@ -221,11 +223,18 @@ pub struct PaxMorselLocal {
 }
 
 impl PaxMorselSource {
-    /// Prune only once the predicate has its own leaf slot mapping. Restore
-    /// aliases, duplicate columns and arbitrary RowId placement after detach.
-    pub(super) fn project_leaf(&mut self, slots: &[usize], schema: &SchemaRef) -> bool {
+    /// Absorb the projection `slots` that follows the scan, so a predicate column the output
+    /// omits is never gathered. A leaf predicate has its own slot mapping, so the scan also
+    /// stops reading those columns; any other predicate still reads them from the batch.
+    /// Aliases, duplicate columns and arbitrary RowId placement are restored after detach.
+    pub(super) fn project_output(&mut self, slots: &[usize], schema: &SchemaRef) -> bool {
         if self.leaf_filter.is_none() {
-            return false;
+            let width = self.projection.len() + usize::from(self.include_row_id);
+            if slots.iter().any(|&i| i >= width) {
+                return false;
+            }
+            self.output = Some((slots.to_vec(), schema.clone()));
+            return true;
         }
         let rid = self.include_row_id && slots.contains(&0);
         let mut projection = Vec::new();
@@ -388,20 +397,34 @@ impl PipelineSource for PaxMorselSource {
             if self.leaf_filter.is_none() {
                 ctx.stats.add_rows_scanned(rb.num_rows() as u64);
             }
-            let filtered_rb = match self
+            let pushed = self
                 .pushed_pred
                 .as_ref()
-                .filter(|_| self.leaf_filter.is_none())
-            {
-                Some(pred) => ArrowPaxBatch::new(rb).filter_with_predicate(pred)?,
-                None => rb,
+                .filter(|_| self.leaf_filter.is_none());
+            #[cfg(test)]
+            let (rb, pushed) = if crate::exec::profile::reference() {
+                match pushed {
+                    Some(pred) => (ArrowPaxBatch::new(rb).filter_with_predicate(pred)?, None),
+                    None => (rb, None),
+                }
+            } else {
+                (rb, pushed)
             };
-            if filtered_rb.num_rows() == 0 {
+            if rb.num_rows() == 0 {
                 continue;
             }
 
-            let mut exec_batch = ExecBatch::new(filtered_rb);
-            if let Some((cols, schema)) = &self.output {
+            let mut exec_batch = ExecBatch::new(rb);
+            let output = self.output.as_ref().map(|(cols, s)| (cols.as_slice(), s));
+            if pushed.is_some() || !self.residual_filters.is_empty() {
+                exec_batch = crate::exec::selection::sql_scan_filter_project(
+                    &exec_batch,
+                    pushed,
+                    &self.residual_filters,
+                    output,
+                    ctx,
+                )?;
+            } else if let Some((cols, schema)) = output {
                 let rb = if cols.is_empty() {
                     crate::exec::zero_col_record_batch(schema.clone(), exec_batch.num_rows())?
                 } else {
@@ -413,14 +436,6 @@ impl PipelineSource for PaxMorselSource {
                     )?
                 };
                 exec_batch = exec_batch.into_projected(rb);
-            }
-            if !self.residual_filters.is_empty() {
-                exec_batch = crate::exec::selection::sql_filter_project(
-                    &exec_batch,
-                    &self.residual_filters,
-                    None,
-                    ctx,
-                )?;
             }
             if exec_batch.is_empty() {
                 continue;
@@ -459,6 +474,37 @@ impl PipelineSource for PaxMorselSource {
             self.morsels.len().max(1)
         }
     }
+}
+
+/// Encoded `[lower, upper)` key range of an index scan, or `None` when no key can match.
+#[allow(clippy::type_complexity)]
+pub(crate) fn index_key_bounds(
+    key_col_types: &[DataType],
+    eq_prefix: &[BoundExpr],
+    range_lower: Option<&(BoundExpr, bool)>,
+    range_upper: Option<&(BoundExpr, bool)>,
+    params: &[Value],
+) -> Result<Option<(Vec<u8>, Option<Vec<u8>>)>> {
+    let mut eq_vals = Vec::with_capacity(eq_prefix.len());
+    for (expr, &col_type) in eq_prefix.iter().zip(key_col_types) {
+        match coerce_index_eq_value(eval_expr(expr, &[], params)?, col_type)? {
+            Some(v) => eq_vals.push(v),
+            None => return Ok(None),
+        }
+    }
+    let range_type = key_col_types.get(eq_prefix.len()).copied();
+    let mut range = [None, None];
+    for (slot, bound) in [range_lower, range_upper].into_iter().enumerate() {
+        if let (Some((expr, inclusive)), Some(col_type)) = (bound, range_type) {
+            let value = eval_expr(expr, &[], params)?;
+            match coerce_index_range_bound(value, *inclusive, slot == 0, col_type)? {
+                Some(bound) => range[slot] = Some(bound),
+                None => return Ok(None),
+            }
+        }
+    }
+    let [lower, upper] = range.each_ref().map(|b| b.as_ref().map(|(v, i)| (v, *i)));
+    Ok(encode_scan_bounds(&eq_vals, lower, upper))
 }
 
 // =========================================================================
@@ -522,62 +568,7 @@ impl IndexScanSource {
         let bounds = if limit_hint == Some(0) {
             None
         } else {
-            let mut eq_vals = Vec::with_capacity(eq_prefix.len());
-            let mut satisfiable = true;
-            for (expr, &col_type) in eq_prefix.iter().zip(key_col_types.iter()) {
-                let raw = eval_expr(expr, &[], params)?;
-                match coerce_index_eq_value(raw, col_type)? {
-                    Some(v) => eq_vals.push(v),
-                    None => {
-                        satisfiable = false;
-                        break;
-                    }
-                }
-            }
-            if !satisfiable {
-                None
-            } else {
-                let range_col_type = key_col_types.get(eq_prefix.len()).copied();
-                let lo_bound = match (range_lower, range_col_type) {
-                    (Some((expr, incl)), Some(col_type)) => {
-                        let raw = eval_expr(expr, &[], params)?;
-                        match coerce_index_range_bound(raw, *incl, true, col_type)? {
-                            Some(b) => Some(b),
-                            None => {
-                                satisfiable = false;
-                                None
-                            }
-                        }
-                    }
-                    _ => None,
-                };
-                let hi_bound = if satisfiable {
-                    match (range_upper, range_col_type) {
-                        (Some((expr, incl)), Some(col_type)) => {
-                            let raw = eval_expr(expr, &[], params)?;
-                            match coerce_index_range_bound(raw, *incl, false, col_type)? {
-                                Some(b) => Some(b),
-                                None => {
-                                    satisfiable = false;
-                                    None
-                                }
-                            }
-                        }
-                        _ => None,
-                    }
-                } else {
-                    None
-                };
-                if satisfiable {
-                    encode_scan_bounds(
-                        &eq_vals,
-                        lo_bound.as_ref().map(|(v, i)| (v, *i)),
-                        hi_bound.as_ref().map(|(v, i)| (v, *i)),
-                    )
-                } else {
-                    None
-                }
-            }
+            index_key_bounds(key_col_types, eq_prefix, range_lower, range_upper, params)?
         };
 
         let vec_filters = filters.iter().map(VecExpr::from_bound).collect();

@@ -2344,6 +2344,9 @@ fn detach_array_range_direct(col: &dyn Array, offset: usize, end: usize) -> Resu
     }
 }
 
+/// Rows that [`BatchRowSizer::next_chunk`] sizes at once.
+const SIZER_BLOCK: usize = 64;
+
 /// Exact per-row logical byte width sizer shared across PAX selection, coalescing, joins,
 /// expansion, DBSP stateless streaming, and spill chunking (F-014 / A1.1 unified chunking policy).
 ///
@@ -2473,18 +2476,50 @@ impl<'a> BatchRowSizer<'a> {
             let rows = (max_bytes / self.fixed_row_bytes).clamp(1, max_rows);
             return (rows, rows.saturating_mul(self.fixed_row_bytes));
         }
-        let first = self.row_bytes(offset);
-        let mut count = 1usize;
-        let mut bytes = first;
-        while count < max_rows {
-            let next = self.row_bytes(offset + count);
-            if bytes.saturating_add(next) > max_bytes {
+        let (mut count, mut bytes) = (0usize, 0usize);
+        // Whole blocks that fit are added column by column. The row loop then places the limit
+        // inside the first block that does not, so an offset never sizes more than one block that
+        // it cannot use.
+        while max_rows - count >= SIZER_BLOCK {
+            let next = bytes.saturating_add(self.block_bytes(offset + count));
+            if next > max_bytes {
                 break;
             }
-            bytes = bytes.saturating_add(next);
+            bytes = next;
+            count += SIZER_BLOCK;
+        }
+        while count < max_rows {
+            let next = bytes.saturating_add(self.row_bytes(offset + count));
+            if next > max_bytes && count > 0 {
+                break;
+            }
+            bytes = next;
             count += 1;
         }
         (count, bytes)
+    }
+
+    /// Sum of [`Self::row_bytes`] over the [`SIZER_BLOCK`] rows from `start`.
+    fn block_bytes(&self, start: usize) -> usize {
+        let mut bytes = self.fixed_row_bytes.saturating_mul(SIZER_BLOCK);
+        for &(views, nulls) in self.var_views.iter() {
+            let views = &views[start..start + SIZER_BLOCK];
+            let long = |view: u128| match view as u32 {
+                len @ 13.. => u64::from(len),
+                _ => 0,
+            };
+            let payload: u64 = match nulls {
+                None => views.iter().map(|&view| long(view)).sum(),
+                Some(nulls) => (views.iter().enumerate())
+                    .map(|(i, &view)| match nulls.is_valid(start + i) {
+                        true => long(view),
+                        false => 0,
+                    })
+                    .sum(),
+            };
+            bytes = bytes.saturating_add(payload as usize);
+        }
+        bytes
     }
 }
 
@@ -3659,5 +3694,60 @@ mod tests {
         );
         let total_rows: usize = chunks.iter().map(ExecBatch::num_rows).sum();
         assert_eq!(total_rows, batch.num_rows());
+    }
+
+    /// Block sizing cuts where the row-by-row rule cuts: take the first row, then every row that
+    /// still fits.
+    #[test]
+    fn next_chunk_cuts_where_single_rows_would() {
+        let rows = 700usize;
+        for wide_every in [usize::MAX, 97, 3] {
+            let text = |i: usize, salt: usize| {
+                let len = match (i + salt) % wide_every {
+                    0 if wide_every != usize::MAX => 3_000,
+                    _ => (i * 7 + salt) % 30,
+                };
+                (!(i + salt).is_multiple_of(5)).then(|| "x".repeat(len))
+            };
+            let plain = StringViewArray::from_iter_values((0..rows).map(|i| "y".repeat(i % 27)));
+            let batch = RecordBatch::try_from_iter_with_nullable([
+                (
+                    "n",
+                    Arc::new(Int64Array::from_iter_values(0..rows as i64)) as ArrayRef,
+                    true,
+                ),
+                ("p", Arc::new(plain) as ArrayRef, true),
+                (
+                    "a",
+                    Arc::new(StringViewArray::from_iter((0..rows).map(|i| text(i, 0)))),
+                    true,
+                ),
+                (
+                    "b",
+                    Arc::new(StringViewArray::from_iter((0..rows).map(|i| text(i, 1)))),
+                    true,
+                ),
+            ])
+            .unwrap();
+            let sizer = BatchRowSizer::from_record_batch(&batch, true);
+            for max_rows in [1, 63, 64, 65, 500, 10_000] {
+                for max_bytes in [1, 100, 5_000, 20_000, usize::MAX] {
+                    let mut offset = 0;
+                    while offset < rows {
+                        let (mut count, mut bytes) = (0, 0usize);
+                        while count < max_rows && offset + count < rows {
+                            let next = bytes.saturating_add(sizer.row_bytes(offset + count));
+                            if count > 0 && next > max_bytes {
+                                break;
+                            }
+                            (count, bytes) = (count + 1, next);
+                        }
+                        let got = sizer.next_chunk(offset, max_rows, max_bytes);
+                        assert_eq!(got, (count, bytes), "{wide_every} {max_rows} {max_bytes}");
+                        offset += count;
+                    }
+                }
+            }
+        }
     }
 }

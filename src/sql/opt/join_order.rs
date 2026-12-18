@@ -659,6 +659,8 @@ mod tests {
             TableId(tid),
             TableStats {
                 est_rows,
+                est_leaves: 10.0,
+                cached_share: 1.0,
                 avg_row_bytes: 16,
                 indexes: vec![],
                 col_types: vec![DataType::Int64],

@@ -24,7 +24,7 @@ use arrow_array::{
 use arrow_schema::{DataType as ArrowDataType, TimeUnit};
 
 use crate::error::{Error, Result};
-use crate::types::{RowId, Value};
+use crate::types::{DataType, RowId, Value};
 
 pub const TAG_NULL_FIRST: u8 = 0x00;
 pub const TAG_NON_NULL: u8 = 0x01;
@@ -772,6 +772,28 @@ pub fn encode_key_prefix(values: &[Value]) -> Vec<u8> {
     out
 }
 
+/// Length of the first `types.len()` encoded columns of `key`, or `None` if `key` is too short.
+pub(crate) fn encoded_prefix_len(key: &[u8], types: &[DataType]) -> Option<usize> {
+    let mut at = 0usize;
+    for ty in types {
+        let tag = *key.get(at)?;
+        at += 1;
+        if tag == TAG_NULL {
+            continue;
+        }
+        at += match ty {
+            DataType::Bool => 1,
+            DataType::Int32 | DataType::Float32 => 4,
+            DataType::Int64 | DataType::UInt64 | DataType::Float64 | DataType::Timestamp => 8,
+            // A zero byte inside the text is followed by 0xFF, so only the terminator is 00 00.
+            DataType::VarChar | DataType::VarBytes => {
+                key[at..].windows(2).position(|pair| pair == [0, 0])? + 2
+            }
+        };
+    }
+    (at <= key.len()).then_some(at)
+}
+
 /// Encode a full physical secondary index leaf entry `(values..., RowId)`.
 pub fn encode_index_entry(values: &[Value], row_id: RowId, page_size: usize) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(values.len() * 10 + ROW_ID_SUFFIX_LEN);
@@ -929,6 +951,35 @@ mod tests {
         let mut out = Vec::new();
         encode_value(&v, &mut out);
         out
+    }
+
+    #[test]
+    fn encoded_prefix_len_finds_every_column_boundary() {
+        let row = [
+            Value::Bool(true),
+            Value::Int32(-3),
+            Value::VarChar("a\0\0b".into()),
+            Value::Null,
+            Value::VarBytes(vec![0, 0xFF, 0]),
+            Value::VarChar(String::new()),
+            Value::Float64(1.5),
+        ];
+        let types = [
+            DataType::Bool,
+            DataType::Int32,
+            DataType::VarChar,
+            DataType::Int64,
+            DataType::VarBytes,
+            DataType::VarChar,
+            DataType::Float64,
+        ];
+        let key = encode_index_entry(&row, RowId(9), 8192).unwrap();
+        for n in 0..=row.len() {
+            let expected = encode_key_prefix(&row[..n]).len();
+            assert_eq!(encoded_prefix_len(&key, &types[..n]), Some(expected));
+        }
+        assert_eq!(encoded_prefix_len(&key[..3], &types), None);
+        assert_eq!(encoded_prefix_len(&[], &types), None);
     }
 
     /// The key codec is not allowed to have its own ordering policy: for every pair of values

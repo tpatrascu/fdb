@@ -2,6 +2,7 @@
 //! and universal columnar `ExecBatch` primitives.
 
 pub mod batch;
+pub(crate) mod group_index;
 pub(crate) mod join_core;
 pub(crate) mod keys;
 pub mod pipeline;

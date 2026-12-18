@@ -560,14 +560,15 @@ Without coordination between writers and `VACUUM`, a subtle data-loss race can h
 
 ### 8.1 How the optimizer chooses an `IndexScan`
 
-Access-path extraction runs in Phase 4a of the stratified optimizer (`extract_access_paths` in [`src/sql/opt/access_path.rs`](../src/sql/opt/access_path.rs)) for `SELECT` queries, and via the parallel `choose_best_index_scan_dml` helper ([`src/sql/planner.rs`](../src/sql/planner.rs)) for `UPDATE` and `DELETE`.
+Access-path extraction runs in Phase 4a of the stratified optimizer (`extract_access_paths` in [`src/sql/opt/access_path.rs`](../src/sql/opt/access_path.rs)) for `SELECT` queries, and via `dml_index_candidates` ([`src/sql/planner.rs`](../src/sql/planner.rs)) for `UPDATE` and `DELETE`.
 
 1. **Exact `_row_id` lookup takes precedence:** If `pushed_filters` contains `_row_id = <const/param>`, `extract_access_paths` suppresses secondary index hints (`index_hint = None`) so target lowering can use the zero-Arrow `PointGet` / `PointUpdate` / `PointDelete` OLTP fast path directly against the clustered B+ tree.
 2. **Predicate extraction:** The extractor inspects top-level CNF conjuncts for comparisons between a bare indexed column and a column-free expression (literal, constant expression, or `$n` parameter) whose inferred type is compatible (`mir_expr_compatible_with_index_col`: same type, any numeric-to-numeric pair, or `VarChar` against `Timestamp`).
    - Supported operators: `=`, `<`, `<=`, `>`, `>=` (both `col op expr` and flipped `expr op col`), and non-negated `col BETWEEN low AND high`.
    - For each column, the first encountered equality, lower bound, and upper bound are recorded (`or_insert`); all original conjuncts remain in `pushed_filters` so residual filtering always enforces the complete predicate set.
 3. **Leftmost-prefix matching:** For each index on the table, the optimizer matches a maximal contiguous equality prefix `col_0 = e_0 AND ... AND col_{m-1} = e_{m-1}`, plus optional lower/upper range bounds on the **immediately following** column `col_m` (when `m < index.column_indices.len()`).
-4. **Deterministic tie-breaking (`ScanScore`):** Every matching index is scored by a 7-tuple compared lexicographically (higher wins):
+4. **Cost comparison:** The optimizer estimates how many entries each matching index would visit and compares the cheapest index with a PAX scan of the projected columns. An index that matches much of a table that is not resident loses, because it fetches one row at a time. `EXPLAIN` shows both costs. See [SQL_INTERNALS.md](SQL_INTERNALS.md#index-or-pax-scan) for the estimates.
+5. **Deterministic ranking (`ScanScore`):** Cost ties, and tables without statistics, use a 7-tuple compared lexicographically (higher wins):
 
 | Priority | Tuple component | Meaning |
 | ---: | :--- | :--- |

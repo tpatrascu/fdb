@@ -5,13 +5,15 @@
 //! - `IndexNestedLoopJoinOp` (streaming secondary-index probe fast path)
 
 use std::collections::HashSet;
-use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
+use arrow_array::cast::AsArray;
+use arrow_array::types::{Int32Type, Int64Type, UInt64Type};
 use arrow_array::{
-    Array, ArrayRef, BooleanArray, Int64Array, RecordBatch, UInt32Array, new_null_array,
+    Array, ArrayRef, BooleanArray, Int64Array, PrimitiveArray, RecordBatch, UInt32Array,
+    new_null_array,
 };
 use arrow_buffer::BooleanBuffer;
 use arrow_schema::SchemaRef;
@@ -22,7 +24,8 @@ use crate::exec::batch::{
     BatchRowSizer, ExecBatch, PrepareStage, StagedBatch, compact_sparse_byte_view_record_batch,
     rows_to_record_batch, uncovered_batch_bytes, zero_col_record_batch,
 };
-use crate::exec::keys::{JoinKeys, direct_i64};
+use crate::exec::group_index::{FixedKey, KeyHash};
+use crate::exec::keys::{JoinKeys, direct_fixed};
 use crate::exec::pipeline::scan::coerce_index_eq_value;
 use crate::exec::pipeline::sort::{cloned_value_heap_bytes, owned_column_bytes};
 use crate::exec::pipeline::spool::SequentialSpillRuns;
@@ -64,11 +67,35 @@ pub(crate) fn checked_row_count_u32(n: usize, ctx: &str) -> Result<u32> {
     })
 }
 
-use crate::exec::join_core::{KeyFamily, encode_join_row_key, fallback_keys_equal};
+use crate::exec::join_core::{JoinRowEncoder, KeyFamily, encode_join_row_key, fallback_keys_equal};
 #[cfg(test)]
 fn encode_join_key_value(v: &Value, null_safe: bool, out: &mut Vec<u8>) -> bool {
     crate::exec::join_core::encode_join_key_value(v, null_safe, out, false)
 }
+
+/// Run `$body` with `$array` downcast to its fixed-width key type.
+macro_rules! with_fixed_keys {
+    ($array:expr, |$values:ident| $body:expr) => {
+        match $array.data_type() {
+            arrow_schema::DataType::Int32 => {
+                let $values = $array.as_primitive::<Int32Type>();
+                $body
+            }
+            arrow_schema::DataType::Int64 => {
+                let $values = $array.as_primitive::<Int64Type>();
+                $body
+            }
+            arrow_schema::DataType::UInt64 => {
+                let $values = $array.as_primitive::<UInt64Type>();
+                $body
+            }
+            other => Err(Error::InvalidSchema(format!(
+                "typed join key cannot read a {other} column"
+            ))),
+        }
+    };
+}
+
 /// Concatenated build-side batch + flat-chain hash table (lock-free & `Sync` during probe).
 pub struct HashJoinTable {
     strategy: JoinKeys,
@@ -78,7 +105,7 @@ pub struct HashJoinTable {
     /// buckets and keys drop (`F-003`).
     right_exec: ExecBatch,
     /// Per-table randomized hasher defending against deterministic hash-collision flooding.
-    hash_builder: RandomState,
+    hash_builder: KeyHash,
     /// Open-addressed hash table: slot -> head build row index (`EMPTY_SLOT` if empty).
     buckets: Vec<u32>,
     mask: usize,
@@ -162,32 +189,16 @@ impl HashJoinTable {
                 Error::SqlExec(format!("hash join bucket capacity overflow for {n} rows"))
             })?;
 
-        if let JoinKeys::Int64 { build } = strategy {
-            let values = i64_keys(&right_batch, build)?;
+        if let JoinKeys::Fixed { build } = strategy {
+            let values = fixed_keys(&right_batch, build)?;
             if let Some(res) = workspace.as_deref_mut() {
                 res.try_grow_protected((bucket_cap * 2 + n) * size_of::<u32>())?;
             }
-            let hash_builder = RandomState::new();
+            let hash_builder = KeyHash::random();
             let mask = bucket_cap - 1;
-            let mut buckets = vec![EMPTY_SLOT; bucket_cap];
-            let mut tails = vec![EMPTY_SLOT; bucket_cap];
-            let mut next = vec![EMPTY_SLOT; n];
-            for (row, key) in values.iter().enumerate() {
-                if row & 1023 == 0 && ctx.is_cancelled() {
-                    return Err(Error::Cancelled);
-                }
-                let Some(key) = key else {
-                    continue;
-                };
-                let slot = i64_slot(&hash_builder, &buckets, values, key);
-                if buckets[slot] == EMPTY_SLOT {
-                    buckets[slot] = row as u32;
-                } else {
-                    next[tails[slot] as usize] = row as u32;
-                }
-                tails[slot] = row as u32;
-            }
-            drop(tails);
+            let (buckets, next) = with_fixed_keys!(values, |values| {
+                build_fixed_chains(values, hash_builder, bucket_cap, ctx)
+            })?;
             if let Some(res) = workspace {
                 res.shrink(bucket_cap * size_of::<u32>());
             }
@@ -232,7 +243,7 @@ impl HashJoinTable {
             }
         }
 
-        let hash_builder = RandomState::new();
+        let hash_builder = KeyHash::random();
         let mask = bucket_cap - 1;
         let bucket_bytes = bucket_cap.saturating_mul(size_of::<u32>());
         let key_bytes_cap = n.min(1 << 20).saturating_mul(16);
@@ -519,24 +530,79 @@ impl Iterator for HashJoinMatchIter<'_> {
     }
 }
 
-fn i64_keys(batch: &RecordBatch, index: usize) -> Result<&Int64Array> {
+/// Rows between cancellation checks, and the batch of slots a typed probe resolves at once.
+const FIXED_PROBE_ROWS: usize = 1024;
+
+fn fixed_keys(batch: &RecordBatch, index: usize) -> Result<&dyn Array> {
     batch
         .columns()
         .get(index)
-        .and_then(|a| a.as_any().downcast_ref::<Int64Array>())
-        .ok_or_else(|| Error::InvalidSchema("Int64 join key does not match planned slot".into()))
+        .map(|a| a.as_ref())
+        .ok_or_else(|| Error::InvalidSchema("join key does not match its planned slot".into()))
+}
+
+/// Link equal non-null build keys in row order. Returns the bucket heads and the chains.
+fn build_fixed_chains<T: FixedKey>(
+    values: &PrimitiveArray<T>,
+    hash: KeyHash,
+    bucket_cap: usize,
+    ctx: &ExecContext<'_>,
+) -> Result<(Vec<u32>, Vec<u32>)> {
+    let mut buckets = vec![EMPTY_SLOT; bucket_cap];
+    let mut tails = vec![EMPTY_SLOT; bucket_cap];
+    let mut next = vec![EMPTY_SLOT; values.len()];
+    for (row, key) in values.iter().enumerate() {
+        if row % FIXED_PROBE_ROWS == 0 && ctx.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let Some(key) = key else {
+            continue;
+        };
+        let slot = fixed_slot(hash, &buckets, values, T::widen(key));
+        if buckets[slot] == EMPTY_SLOT {
+            buckets[slot] = row as u32;
+        } else {
+            next[tails[slot] as usize] = row as u32;
+        }
+        tails[slot] = row as u32;
+    }
+    Ok((buckets, next))
 }
 
 // The table has at least twice as many slots as rows. Empty slots terminate
 // probing. Only non-null build rows can become a chain head.
 #[inline]
-fn i64_slot(hash: &RandomState, buckets: &[u32], values: &Int64Array, key: i64) -> usize {
+fn fixed_slot<T: FixedKey>(
+    hash: KeyHash,
+    buckets: &[u32],
+    values: &PrimitiveArray<T>,
+    key: u64,
+) -> usize {
     let mask = buckets.len() - 1;
-    let mut slot = hash.hash_one(key) as usize & mask;
-    while buckets[slot] != EMPTY_SLOT && values.value(buckets[slot] as usize) != key {
+    let mut slot = hash.fixed(key) as usize & mask;
+    while buckets[slot] != EMPTY_SLOT && T::widen(values.value(buckets[slot] as usize)) != key {
         slot = (slot + 1) & mask;
     }
     slot
+}
+
+/// The first matching build row of probe rows `start..start + heads.len()`, or `EMPTY_SLOT`.
+fn fixed_heads<P: FixedKey, B: FixedKey>(
+    table: &HashJoinTable,
+    probe: &PrimitiveArray<P>,
+    build: &PrimitiveArray<B>,
+    start: usize,
+    heads: &mut [u32],
+) {
+    for (i, head) in heads.iter_mut().enumerate() {
+        let row = start + i;
+        *head = if probe.is_valid(row) {
+            let key = P::widen(probe.value(row));
+            table.buckets[fixed_slot(table.hash_builder, &table.buckets, build, key)]
+        } else {
+            EMPTY_SLOT
+        };
+    }
 }
 
 #[inline]
@@ -729,7 +795,7 @@ impl HashJoinState {
     fn ram_bytes(&self, raw: usize, rows: usize, batches: usize) -> usize {
         match self.strategy {
             JoinKeys::Encoded => estimate_hash_table_bytes(raw, rows, self.right_keys.len()),
-            JoinKeys::Int64 { .. } => {
+            JoinKeys::Fixed { .. } => {
                 let cap = rows
                     .saturating_mul(2)
                     .max(16)
@@ -878,17 +944,12 @@ impl HashJoinState {
                 } else {
                     vec![u16::MAX; n]
                 };
+                let mut encoder = JoinRowEncoder::new(&key_cols, &self.null_safe, &mut tmp_key);
                 for (r_idx, pid) in part_ids.iter_mut().enumerate().take(n) {
                     row_fams.clear();
-                    if !encode_join_row_key(
-                        &key_cols,
-                        &self.null_safe,
-                        r_idx,
-                        &mut tmp_key,
-                        Some(&mut row_fams),
-                    )? {
+                    let Some(key) = encoder.encode(r_idx, Some(&mut row_fams))? else {
                         continue;
-                    }
+                    };
                     for (slot, fam_opt) in row_fams.iter().enumerate() {
                         if let Some(fam) = *fam_opt {
                             match sp.right_families[slot] {
@@ -901,7 +962,7 @@ impl HashJoinState {
                     if sp.mixed_families {
                         break;
                     }
-                    *pid = self.hasher.partition_of(&tmp_key, num_parts) as u16;
+                    *pid = self.hasher.partition_of(key, num_parts) as u16;
                 }
                 let eb = ExecBatch::new(rb);
                 if sp.mixed_families {
@@ -1859,11 +1920,12 @@ impl HashJoinProbeOp {
         let right_batch = &tbl.right_exec;
         let chunk_size = ctx.target_batch_size().max(1);
 
-        if let JoinKeys::Int64 { build } = tbl.strategy {
-            let probe = direct_i64(&self.left_keys)
-                .ok_or_else(|| Error::InvalidSchema("missing Int64 probe slot".into()))?;
-            let keys = i64_keys(&left_batch.batch, probe)?;
-            let right = i64_keys(&right_batch.batch, build)?;
+        if let JoinKeys::Fixed { build } = tbl.strategy {
+            let probe = direct_fixed(&self.left_keys)
+                .ok_or_else(|| Error::InvalidSchema("missing typed probe slot".into()))?;
+            let keys = fixed_keys(&left_batch.batch, probe)?;
+            let right = fixed_keys(&right_batch.batch, build)?;
+            let mut heads = [EMPTY_SLOT; FIXED_PROBE_ROWS];
             for offset in (0..n_left).step_by(chunk_size) {
                 if ctx.is_cancelled() {
                     return Err(Error::Cancelled);
@@ -1884,23 +1946,26 @@ impl HashJoinProbeOp {
                     crate::exec::profile::event("typed_probe", 0);
                     crate::exec::profile::observe(|p| p.typed_rows += len);
                 }
-                for (i, key) in keys.slice(offset, len).iter().enumerate() {
-                    if i & 1023 == 0 && ctx.is_cancelled() {
+                for start in (0..len).step_by(FIXED_PROBE_ROWS) {
+                    if ctx.is_cancelled() {
                         return Err(Error::Cancelled);
                     }
-                    let Some(key) = key else {
-                        continue;
-                    };
-                    let slot = i64_slot(&tbl.hash_builder, &tbl.buckets, right, key);
-                    let matches = HashJoinMatchIter {
-                        next: &tbl.next,
-                        cur: tbl.buckets[slot],
-                    };
-                    for r in matches {
-                        match eval.push_candidate(i as u32, r, emit)? {
-                            ProbeAction::Continue => {}
-                            ProbeAction::SkipLeftRow => break,
-                            ProbeAction::StopPipeline => return Ok(false),
+                    let heads = &mut heads[..(len - start).min(FIXED_PROBE_ROWS)];
+                    with_fixed_keys!(keys, |keys| with_fixed_keys!(right, |right| {
+                        fixed_heads(tbl, keys, right, offset + start, heads);
+                        Ok(())
+                    }))?;
+                    for (i, &head) in heads.iter().enumerate() {
+                        let matches = HashJoinMatchIter {
+                            next: &tbl.next,
+                            cur: head,
+                        };
+                        for r in matches {
+                            match eval.push_candidate((start + i) as u32, r, emit)? {
+                                ProbeAction::Continue => {}
+                                ProbeAction::SkipLeftRow => break,
+                                ProbeAction::StopPipeline => return Ok(false),
+                            }
                         }
                     }
                 }
@@ -2475,10 +2540,11 @@ impl HashJoinProbeOp {
                     key_cols.push(k.eval(&eb.batch, ctx.params)?);
                 }
                 let mut pids = vec![u16::MAX; n];
+                let mut encoder =
+                    JoinRowEncoder::new(&key_cols, &self.state.null_safe, &mut tmp_key);
                 for (r, pid) in pids.iter_mut().enumerate().take(n) {
-                    if encode_join_row_key(&key_cols, &self.state.null_safe, r, &mut tmp_key, None)?
-                    {
-                        *pid = sub_hasher.partition_of(&tmp_key, p_count) as u16;
+                    if let Some(key) = encoder.encode(r, None)? {
+                        *pid = sub_hasher.partition_of(key, p_count) as u16;
                     }
                 }
                 build_pw.write_batch_by_partitions(&eb, &pids, ctx.stats)?;
@@ -2549,9 +2615,10 @@ impl HashJoinProbeOp {
             let mut partitions = vec![u16::MAX; batch.num_rows()];
             let mut unmatched = Vec::new();
             let mut tmp_key = Vec::with_capacity(self.left_keys.len().saturating_mul(10));
+            let mut encoder = JoinRowEncoder::new(&key_cols, &self.state.null_safe, &mut tmp_key);
             for (row, pid) in partitions.iter_mut().enumerate() {
-                if encode_join_row_key(&key_cols, &self.state.null_safe, row, &mut tmp_key, None)? {
-                    let p = task.hasher.partition_of(&tmp_key, task.child_builds.len());
+                if let Some(key) = encoder.encode(row, None)? {
+                    let p = task.hasher.partition_of(key, task.child_builds.len());
                     if task.child_builds[p].is_some() {
                         *pid = p as u16;
                         continue;
@@ -3078,23 +3145,19 @@ impl VectorizedOp for HashJoinProbeOp {
                     let mut unmatched_indices: Vec<u32> = Vec::new();
                     let mut fallback_indices: Vec<u32> = Vec::new();
 
+                    let mut encoder =
+                        JoinRowEncoder::new(&probe_cols, &self.state.null_safe, &mut tmp_key);
                     for (l_idx, pid) in part_ids.iter_mut().enumerate().take(n_left) {
                         probe_fams.clear();
-                        if !encode_join_row_key(
-                            &probe_cols,
-                            &self.state.null_safe,
-                            l_idx,
-                            &mut tmp_key,
-                            Some(&mut probe_fams),
-                        )? {
+                        let Some(key) = encoder.encode(l_idx, Some(&mut probe_fams))? else {
                             unmatched_indices.push(l_idx as u32);
                             continue;
-                        }
+                        };
                         if *mixed_families || !families_compatible(&probe_fams, right_families) {
                             fallback_indices.push(l_idx as u32);
                             continue;
                         }
-                        let p = hasher.partition_of(&tmp_key, num_partitions);
+                        let p = hasher.partition_of(key, num_partitions);
                         if build_readers.partitions[p].is_none() {
                             unmatched_indices.push(l_idx as u32);
                         } else {
@@ -6175,20 +6238,20 @@ mod tests {
     use std::cmp::Ordering;
     #[test]
     fn typed_slot_checks_equality_when_hash_buckets_collide() {
-        let hash = RandomState::new();
+        let hash = KeyHash::random();
         let mut buckets = [EMPTY_SLOT; 16];
         let first = i64::MIN;
-        let slot = hash.hash_one(first) as usize & 15;
+        let slot = hash.fixed(first as u64) as usize & 15;
         let second = (0i64..)
-            .find(|&v| hash.hash_one(v) as usize & 15 == slot)
+            .find(|&v| hash.fixed(v as u64) as usize & 15 == slot)
             .unwrap();
         let values = Int64Array::from(vec![first, second]);
         buckets[slot] = 0;
-        let next = i64_slot(&hash, &buckets, &values, second);
+        let next = fixed_slot(hash, &buckets, &values, second as u64);
         assert_eq!(next, (slot + 1) & 15);
         buckets[next] = 1;
-        assert_eq!(i64_slot(&hash, &buckets, &values, first), slot);
-        assert_eq!(i64_slot(&hash, &buckets, &values, second), next);
+        assert_eq!(fixed_slot(hash, &buckets, &values, first as u64), slot);
+        assert_eq!(fixed_slot(hash, &buckets, &values, second as u64), next);
     }
 
     use std::sync::atomic::AtomicBool;

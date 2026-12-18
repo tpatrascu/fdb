@@ -11,6 +11,7 @@ use crate::sql::binder::{AggKind, JoinKind, WindowFrameSpec, WindowFuncKind};
 use crate::sql::expr::{
     BinaryOp, BoundExpr, ScalarFunc, UnaryOp, collect_bound_chain, fold_balanced_bound,
 };
+use crate::sql::opt::access_path::AccessCost;
 use crate::sql::types::{
     format_value, infer_binary_type, infer_unary_type, unify_branch_types, value_data_type,
 };
@@ -936,6 +937,16 @@ pub struct IndexAccessPath {
     pub eq_prefix: Vec<MirExpr>,
     pub range_lower: Option<(MirExpr, bool)>,
     pub range_upper: Option<(MirExpr, bool)>,
+    /// Cost comparison with a PAX scan, when the statistics allow one.
+    pub cost: Option<AccessCost>,
+}
+
+impl IndexAccessPath {
+    /// Whether the scan should use this index. A costlier index stays on the node only to
+    /// explain the choice.
+    pub fn is_chosen(&self) -> bool {
+        self.cost.is_none_or(|cost| cost.prefers_index())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1437,7 +1448,12 @@ impl PlanGraph {
                 if let Some(idx) = index_hint {
                     let _ = write!(
                         out,
-                        ", index={}(eq={}, range=({},{}))",
+                        ", {}={}(eq={}, range=({},{}))",
+                        if idx.is_chosen() {
+                            "index"
+                        } else {
+                            "rejected_index"
+                        },
                         idx.index_name,
                         idx.eq_prefix.len(),
                         idx.range_lower.is_some(),

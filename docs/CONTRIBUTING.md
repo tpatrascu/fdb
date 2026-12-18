@@ -12,7 +12,7 @@ Direct runtime dependencies in [Cargo.toml](../Cargo.toml) are intentionally sma
 
 - Apache Arrow 60 (`arrow-array`, `arrow-arith`, `arrow-buffer`, `arrow-ord`, `arrow-schema`, `arrow-select`)
 - `sqlparser = "0.64"`
-- No async runtime (`tokio`, `async-std`, etc.) anywhere in the engine; concurrency uses `std::thread`, `std::thread::scope`, and `std::sync` primitives.
+- No async runtime (`tokio`, `async-std`, etc.) anywhere in the engine; concurrency uses `std::thread`, the database-owned `ExecThreadPool` for pipeline stages, and `std::sync` primitives.
 
 ### Repository map
 

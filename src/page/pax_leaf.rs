@@ -806,7 +806,7 @@ impl<'a> PaxLeafRef<'a> {
     /// `slot_capacity` backed directly by `page_buf`.
     ///
     /// Every primitive column, 1-bit `Bool` column, Arrow validity bitmap, `_row_id`, and
-    /// `StringView`/`BinaryView` column (when `overflow_ref_count == 0`) shares `page_buf`
+    /// `StringView`/`BinaryView` column without an overflow reference shares `page_buf`
     /// with zero heap copies.
     pub fn to_arrow_record_batch(
         &self,
@@ -940,7 +940,14 @@ impl<'a> PaxLeafRef<'a> {
                     ))
                 }
                 DataType::VarChar | DataType::VarBytes => {
-                    let (views, buffers) = if !has_overflows {
+                    let raw_slots = self.var_slots(c);
+                    // The page counts overflow references over all its columns, so ask this
+                    // column's own descriptors before rebuilding its views.
+                    let has_overflow = has_overflows
+                        && raw_slots.iter().enumerate().any(|(slot, vs)| {
+                            vs.kind() == VarKind::Overflow && !self.is_null(c, slot)
+                        });
+                    let (views, buffers) = if !has_overflow {
                         // 100% zero-copy path: views slice directly into page_buf, buffers[0] == page_buf!
                         let sliced = page_buf.slice_with_length(val_off, cap * 16);
                         let views = ScalarBuffer::<u128>::new(sliced, 0, cap);
@@ -948,7 +955,6 @@ impl<'a> PaxLeafRef<'a> {
                         (views, buffers)
                     } else {
                         // Resolve any overflow slots into buffers[1..], keeping inline/heap zero-copy in buffers[0].
-                        let raw_slots = self.var_slots(c);
                         let mut views_vec = Vec::with_capacity(cap);
                         let mut bufs: Vec<Buffer> = vec![page_buf.clone()];
                         for (slot, &vs) in raw_slots.iter().enumerate() {

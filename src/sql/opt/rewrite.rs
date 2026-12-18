@@ -7,15 +7,31 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::Result;
-use crate::sql::binder::JoinKind;
+use crate::sql::binder::{AggKind, JoinKind};
 use crate::sql::expr::{BinaryOp, ScalarFunc, UnaryOp, eval_expr};
 use crate::sql::ir::lower::try_extract_join_eq_key;
 use crate::sql::ir::{
-    ApplyKind, ColId, ColInfo, MirExpr, NodeId, PlanGraph, RelNode, collect_mir_chain,
+    ApplyKind, ColId, ColInfo, MirAggExpr, MirExpr, NodeId, PlanGraph, RelNode, collect_mir_chain,
     fold_balanced_mir,
 };
 use crate::sql::opt::stats::{TableStatsProvider, compute_meta, is_unique_on};
 use crate::types::{DataType, Value};
+
+/// `COUNT(x)` of a column that is never NULL counts rows, so it is `COUNT(*)`. The argument
+/// then leaves the live columns, and a count no longer decodes or gathers its payload.
+fn simplify_count(agg: &mut MirAggExpr, cols: &[ColInfo]) -> bool {
+    let never_null = match &agg.arg {
+        Some(MirExpr::Col(c)) => !cols[c.0 as usize].nullable,
+        Some(MirExpr::Literal(v)) => !matches!(v, Value::Null),
+        _ => false,
+    };
+    if agg.kind != AggKind::Count || agg.distinct || !never_null {
+        return false;
+    }
+    agg.kind = AggKind::CountStar;
+    agg.arg = None;
+    true
+}
 
 /// Pass 2a: Simplify expressions & fold pure constants (never folding expressions that error).
 pub fn simplify_exprs(graph: &mut PlanGraph) -> bool {
@@ -68,6 +84,7 @@ pub fn simplify_exprs(graph: &mut PlanGraph) -> bool {
                     if let Some(ref mut arg) = a.arg {
                         changed |= simplify_expr_in_place(arg, &cols);
                     }
+                    changed |= simplify_count(a, &cols);
                 }
             }
             RelNode::Window {
@@ -1616,8 +1633,8 @@ fn replace_node_uses(graph: &mut PlanGraph, old: NodeId, new: NodeId) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sql::ir::TableColRef;
     use crate::sql::ir::validate::validate;
-    use crate::sql::ir::{MirAggExpr, TableColRef};
     use crate::sql::opt::stats::{StaticStatsProvider, TableStats};
     use crate::types::{IndexDef, IndexId, TableId};
 
@@ -1857,6 +1874,8 @@ mod tests {
             TableId(1),
             TableStats {
                 est_rows: 100.0,
+                est_leaves: 10.0,
+                cached_share: 1.0,
                 avg_row_bytes: 16,
                 indexes: vec![IndexDef {
                     index_id: IndexId(1),

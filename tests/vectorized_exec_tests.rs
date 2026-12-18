@@ -1583,7 +1583,7 @@ fn planner_output_satisfies_pipeline_plan_id_invariants() {
         "SELECT k FROM t ORDER BY v LIMIT 2",
         // `INSERT ... SELECT` lowers its source query through the same path.
         "INSERT INTO u SELECT DISTINCT k, v FROM t",
-        // DML scan plans built by `build_full_table_scan_for_dml`.
+        // DML scan plans built by `build_mapped_scan_for_dml`.
         "UPDATE t SET v = v + 1 WHERE k > 1",
         "DELETE FROM t WHERE v > 100",
     ];
@@ -1909,9 +1909,10 @@ fn idle_stream_blocks_drop_table_then_releases() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Pins the DML scan row layout (`[user columns.., _row_id]`) emitted by the planner.
+/// Pins the DML scan row layout emitted by the planner: the columns that assignments and
+/// RETURNING read, in table order, then `_row_id`. The predicate's columns are not returned.
 #[test]
-fn dml_scan_plans_emit_user_columns_then_row_id() {
+fn dml_scan_plans_emit_mapped_columns_then_row_id() {
     let dir = temp_dir("dml_scan_layout");
     let db = open_db(&dir, 4, 64);
     let mut session = SqlSession::new(Arc::clone(&db));
@@ -1924,9 +1925,18 @@ fn dml_scan_plans_emit_user_columns_then_row_id() {
 
     for (sql, expected) in [
         ("UPDATE one SET a = a + 1 WHERE a > 0", vec!["a"]),
-        ("DELETE FROM one WHERE a > 0", vec!["a"]),
-        ("UPDATE three SET c = 1 WHERE a > 0", vec!["a", "b", "c"]),
-        ("DELETE FROM three WHERE a > 0", vec!["a", "b", "c"]),
+        ("DELETE FROM one WHERE a > 0", vec![]),
+        ("UPDATE three SET c = 1 WHERE a > 0", vec![]),
+        ("UPDATE three SET c = c + a, a = 2", vec!["a", "c"]),
+        (
+            "UPDATE three SET c = 1 WHERE a > 0 RETURNING c, _row_id, b",
+            vec!["b", "c"],
+        ),
+        ("DELETE FROM three WHERE a > 0", vec![]),
+        (
+            "DELETE FROM three WHERE a > 0 RETURNING *",
+            vec!["a", "b", "c"],
+        ),
     ] {
         let prepared = session.prepare(sql).unwrap();
         let scan = match &prepared.plan {
@@ -2843,14 +2853,16 @@ fn last_exec_stats_reports_the_last_materialized_statement_only() {
     );
 
     // A prepared statement reports through the same counter.
-    let prepared = session.prepare("SELECT v FROM st WHERE k > $1").unwrap();
+    let prepared = session
+        .prepare("SELECT v FROM st WHERE k > $1 AND k <= $2")
+        .unwrap();
     let _ = session
-        .execute_prepared(&prepared, &[Value::Int32(150)])
+        .execute_prepared(&prepared, &[Value::Int32(150), Value::Int32(200)])
         .unwrap();
     assert_eq!(
         session.last_exec_stats().rows_scanned,
         50,
-        "k is the primary key, so `k > 150` is pushed into the scan range and only the 50 \
+        "k is the primary key, so the range is pushed into the index scan and only the 50 \
          qualifying rows are ever scanned"
     );
 

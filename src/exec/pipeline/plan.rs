@@ -32,6 +32,7 @@ use crate::exec::pipeline::{
 use crate::exec::vec_expr::VecExpr;
 use crate::sql::binder::JoinKind;
 use crate::sql::expr::BoundExpr;
+use crate::sql::opt::access_path::AccessCost;
 use crate::sql::planner::RowIdBounds;
 use crate::types::{DataType, IndexId, TableId, Value};
 
@@ -99,6 +100,8 @@ pub enum SourceDesc {
         row_id_bounds: RowIdBounds,
         filters: Vec<BoundExpr>,
         limit_hint: Option<BoundExpr>,
+        /// Index that was usable but costs more than this scan.
+        rejected_index: Option<(String, AccessCost)>,
     },
     IndexScan {
         table_id: TableId,
@@ -115,6 +118,8 @@ pub enum SourceDesc {
         output_schema: SchemaRef,
         filters: Vec<BoundExpr>,
         limit_hint: Option<BoundExpr>,
+        /// Cost comparison that chose the index. `None` when the fixed ranking chose it.
+        cost: Option<AccessCost>,
     },
     ViewScan {
         view_name: String,
@@ -777,7 +782,7 @@ impl RuntimeState {
                     output_schema,
                 }) = remaining.first()
                     && let Some(cols) = crate::exec::selection::passthrough(exprs, output_types)
-                    && source.project_leaf(&cols, output_schema)
+                    && source.project_output(&cols, output_schema)
                 {
                     *remaining = &remaining[1..];
                 }
@@ -1246,6 +1251,7 @@ impl SourceDesc {
                 row_id_bounds,
                 filters,
                 limit_hint,
+                rejected_index,
                 ..
             } => {
                 let _ = write!(
@@ -1264,6 +1270,9 @@ impl SourceDesc {
                 if let Some(lim) = limit_hint {
                     let _ = write!(out, ", limit_hint={lim}");
                 }
+                if let Some((index, cost)) = rejected_index {
+                    let _ = write!(out, ", rejected_index={index}({cost})");
+                }
                 out.push(']');
             }
             SourceDesc::IndexScan {
@@ -1277,6 +1286,7 @@ impl SourceDesc {
                 include_row_id,
                 filters,
                 limit_hint,
+                cost,
                 ..
             } => {
                 let _ = write!(
@@ -1298,6 +1308,9 @@ impl SourceDesc {
                 }
                 if let Some(lim) = limit_hint {
                     let _ = write!(out, ", limit_hint={lim}");
+                }
+                if let Some(cost) = cost {
+                    let _ = write!(out, ", {cost}");
                 }
                 out.push(']');
             }
@@ -1793,7 +1806,7 @@ mod tests {
                 if uncertain {
                     crate::exec::keys::JoinKeys::Encoded
                 } else {
-                    crate::exec::keys::JoinKeys::Int64 { build: 0 }
+                    crate::exec::keys::JoinKeys::Fixed { build: 0 }
                 }
             );
             // The smaller typed table fits at 128 KiB. Force the original

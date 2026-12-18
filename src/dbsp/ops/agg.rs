@@ -30,7 +30,8 @@ use crate::exec::keys::OrderedPrefix;
 use crate::exec::pipeline::agg::{CANONICAL_NAN_BITS, RetractableFloatSum, VecAggSpec};
 use crate::exec::spill::{
     ColumnarSpine, MemoryReservation, PreparedSpineUpdate, ReservationKind, RetiredSpineResources,
-    SortKeyDir, SpineBacking, SpinePrefixCursor, SpineSnapshot, SpineStats, SpineWeightProbe,
+    SortKeyDir, SpineBacking, SpinePrefixCursor, SpineRunStager, SpineSnapshot, SpineStats,
+    SpineWeightProbe,
 };
 use crate::exec::vec_expr::{ColumnarValue, VecExpr};
 use crate::index::key::{encode_row_key_columns, encode_value_ordered};
@@ -1089,8 +1090,10 @@ impl SpineGroupByOp {
             .map(|opt| opt.as_ref().map(SpineSnapshot::weight_probe))
             .collect();
         let state_schema = Arc::clone(self.state_spine.schema());
-        let mut state_delta_consolidator =
-            factory.create_temp_consolidator(Arc::clone(&state_schema));
+        // Groups arrive in key order and each changes its state at most once, from one blob to a
+        // different one. The state delta is therefore consolidated and sorted as it is written,
+        // and goes to the state spine without a full-row consolidation in between.
+        let mut state_stager = self.state_spine.run_stager();
         let mut out_delta_consolidator =
             factory.create_temp_consolidator(Arc::clone(&self.output_schema));
 
@@ -1116,20 +1119,23 @@ impl SpineGroupByOp {
                                state_col1: &mut Vec<Vec<u8>>,
                                state_ws: &mut Vec<i64>,
                                state_res: &mut MemoryReservation,
-                               state_cons: &mut DeltaConsolidator|
+                               state_cons: &mut SpineRunStager<'_>|
          -> Result<()> {
             if state_ws.is_empty() {
                 state_res.release_all();
                 return Ok(());
             }
-            // The Arrow copy coexists with the buffered rows until they are cleared.
+            // The Arrow copy and then its spine keys coexist with the buffered rows.
             let _phase = crate::exec::spill::workspace::phase_scope("state_conversion");
-            let convert_res = state_res.split_off(state_res.reserved() / 2);
+            let convert_res = state_res.split_off(state_res.reserved() / 3 * 2);
             let eb = build_two_binary_batch(&state_schema, state_col0, state_col1, state_ws)?;
+            let keys = binary_state_keys(&eb.batch)?;
+            debug_assert!((1..keys.len()).all(|row| keys.key_at(row - 1) < keys.key_at(row)));
             state_col0.clear();
             state_col1.clear();
             state_ws.clear();
-            let res = state_cons.push_batch(&eb);
+            let res = state_cons.push(&eb, &keys);
+            drop(keys);
             drop(eb);
             drop(convert_res);
             state_res.release_all();
@@ -1187,7 +1193,7 @@ impl SpineGroupByOp {
                               out_rows: &mut Vec<Vec<Value>>,
                               out_ws: &mut Vec<i64>,
                               out_res: &mut MemoryReservation,
-                              state_cons: &mut DeltaConsolidator,
+                              state_cons: &mut SpineRunStager<'_>,
                               out_cons: &mut DeltaConsolidator|
          -> Result<()> {
             let mut new_state = active.new_state;
@@ -1334,7 +1340,7 @@ impl SpineGroupByOp {
             let mut state_transition = state_res.sibling("dbsp_agg_state_transition");
             let mut out_transition = out_res.sibling("dbsp_agg_out_transition");
             if state_transition
-                .try_grow(state_bytes.saturating_mul(2))
+                .try_grow(state_bytes.saturating_mul(3))
                 .is_err()
                 || out_transition
                     .try_grow(output_bytes.saturating_mul(2))
@@ -1344,7 +1350,7 @@ impl SpineGroupByOp {
                 out_transition.release_all();
                 flush_state_buf(state_col0, state_col1, state_ws, state_res, state_cons)?;
                 flush_out_buf(out_rows, out_ws, out_res, out_cons)?;
-                state_transition.try_grow(state_bytes.saturating_mul(2))?;
+                state_transition.try_grow(state_bytes.saturating_mul(3))?;
                 out_transition.try_grow(output_bytes.saturating_mul(2))?;
             }
 
@@ -1367,22 +1373,22 @@ impl SpineGroupByOp {
                 Some(new_state.encode())
             };
             if active.old_blob != new_blob_opt {
-                let retained = state_bytes.saturating_mul(2);
+                let retained = state_bytes.saturating_mul(3);
                 if !state_ws.is_empty()
                     && state_res.reserved().saturating_add(retained) > flush_bytes_cap
                 {
                     flush_state_buf(state_col0, state_col1, state_ws, state_res, state_cons)?;
                 }
                 state_res.absorb(&mut state_transition);
-                if let Some(old_blob) = active.old_blob {
+                let old = active.old_blob.map(|blob| (blob, -1));
+                let new = new_blob_opt.map(|blob| (blob, 1));
+                // The blob follows the group in the spine key, so it orders the two rows.
+                let mut rows = [old, new];
+                rows.sort_unstable();
+                for (blob, weight) in rows.into_iter().flatten() {
                     state_col0.push(active.raw_key.clone());
-                    state_col1.push(old_blob);
-                    state_ws.push(-1);
-                }
-                if let Some(new_blob) = new_blob_opt {
-                    state_col0.push(active.raw_key);
-                    state_col1.push(new_blob);
-                    state_ws.push(1);
+                    state_col1.push(blob);
+                    state_ws.push(weight);
                 }
                 if state_ws.len() >= flush_chunk
                     || state_res.reserved() >= flush_bytes_cap
@@ -1480,7 +1486,7 @@ impl SpineGroupByOp {
                             &mut out_rows_buf,
                             &mut out_w_buf,
                             &mut out_buf_res,
-                            &mut state_delta_consolidator,
+                            &mut state_stager,
                             &mut out_delta_consolidator,
                         )?;
                     }
@@ -1506,7 +1512,7 @@ impl SpineGroupByOp {
                                     &mut state_col1_buf,
                                     &mut state_w_buf,
                                     &mut state_buf_res,
-                                    &mut state_delta_consolidator,
+                                    &mut state_stager,
                                 )?;
                                 flush_out_buf(
                                     &mut out_rows_buf,
@@ -1600,7 +1606,7 @@ impl SpineGroupByOp {
                 &mut out_rows_buf,
                 &mut out_w_buf,
                 &mut out_buf_res,
-                &mut state_delta_consolidator,
+                &mut state_stager,
                 &mut out_delta_consolidator,
             )?;
         }
@@ -1629,7 +1635,7 @@ impl SpineGroupByOp {
             &mut state_col1_buf,
             &mut state_w_buf,
             &mut state_buf_res,
-            &mut state_delta_consolidator,
+            &mut state_stager,
         )?;
         flush_out_buf(
             &mut out_rows_buf,
@@ -1640,15 +1646,9 @@ impl SpineGroupByOp {
         drop(state_buf_res);
         drop(out_buf_res);
 
-        let state_delta_snap = state_delta_consolidator.finish()?;
-        let (runs, _) = self
-            .state_spine
-            .stage_snapshot_with_keys(&state_delta_snap, |eb| {
-                Ok(Some((eb.clone(), binary_state_keys(&eb.batch)?)))
-            })?;
         let state_update = self
             .state_spine
-            .prepare_from_staged_runs_inner(runs, true)?;
+            .prepare_from_staged_runs_inner(state_stager.finish()?, true)?;
         let out_delta = out_delta_consolidator.finish()?;
 
         Ok(PreparedGroupByStep {
