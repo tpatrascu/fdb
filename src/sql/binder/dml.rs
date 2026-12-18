@@ -75,12 +75,8 @@ pub(super) fn bind_insert(db: &Database, ins: ast::Insert) -> Result<BoundInsert
             }
             BoundInsertSource::Values(bound_rows)
         }
-        other => {
-            let q = ast::Query {
-                body: Box::new(other),
-                ..*query
-            };
-            let bound_q = bind_query(db, q)?;
+        _ => {
+            let bound_q = bind_query(db, &query)?;
             if bound_q.output_columns.len() != expected_arity {
                 return Err(Error::SqlPlan(format!(
                     "INSERT SELECT returns {} columns, expected {expected_arity}",

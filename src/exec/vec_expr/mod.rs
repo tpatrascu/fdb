@@ -620,7 +620,7 @@ impl VecExpr {
         col_slots: &BTreeMap<ColId, usize>,
         cols: &[ColInfo],
     ) -> Result<Self> {
-        crate::stack::guarded(|| Self::from_mir_node(expr, col_slots, cols))
+        crate::stack::try_guarded(|| Self::from_mir_node(expr, col_slots, cols))
     }
 
     fn from_mir_node(
@@ -1251,7 +1251,7 @@ impl VecExpr {
         params: &[Value],
         branch_types: BranchTypes,
     ) -> Result<ColumnarValue> {
-        crate::stack::guarded(|| self.eval_node(batch, params, branch_types))
+        crate::stack::try_guarded(|| self.eval_node(batch, params, branch_types))
     }
 
     fn eval_node(

@@ -159,7 +159,7 @@ fn push_through_ops(
     pipeline_stop: Option<&PipelineStop>,
     sink_fn: &mut dyn FnMut(ExecBatch) -> Result<bool>,
 ) -> Result<Option<StopPosition>> {
-    crate::stack::guarded(|| {
+    crate::stack::try_guarded(|| {
         push_through_op(batch, ops, op_locals, op_idx, ctx, pipeline_stop, sink_fn)
     })
 }

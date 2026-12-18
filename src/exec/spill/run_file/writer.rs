@@ -769,6 +769,10 @@ impl RunFileWriter {
 
     /// Admit index growth for one more block before any mutation. Returns the number of spare
     /// entries to reserve. Paged growth beyond the next mandatory entry is optional.
+    ///
+    /// Moving an index to disk is optional too, as the resident form is valid and charged. If
+    /// the memory to move it is refused, the index grows past its budget by this one entry and
+    /// the next block tries again.
     fn admit_index_entry(&mut self, fence_bytes: usize, max_key_len: usize) -> Result<usize> {
         if self.paged.is_none()
             && self.compact_index.is_none()
@@ -786,11 +790,10 @@ impl RunFileWriter {
                 .saturating_add(1)
                 .saturating_mul(size_of::<BlockLocation>())
                 > self.index_budget
+            && let Some(mut grant) = self.location_page_grant()?
         {
             // Compact unsorted blocks have no fences. Stream both directories
             // before relinquishing any of the original location charge.
-            let mut grant =
-                self.reserve_write_scratch("spill_location_page", Locations::PAGE_CHARGE)?;
             let compact = self.compact_index.as_ref().unwrap();
             let mut spool =
                 IndexSpool::create(self.spill_mgr.as_ref(), &self.write_path, &self.fd_pool)?;
@@ -817,9 +820,8 @@ impl RunFileWriter {
         if self.paged.as_ref().is_some_and(|p| {
             !p.locs.on_disk()
                 && (p.locs.len() + 1).saturating_mul(size_of::<PagedLoc>()) > self.index_budget
-        }) {
-            let mut grant =
-                self.reserve_write_scratch("spill_location_page", Locations::PAGE_CHARGE)?;
+        }) && let Some(mut grant) = self.location_page_grant()?
+        {
             let locs = &mut self.paged.as_mut().unwrap().locs;
             let old = locs.capacity() * size_of::<PagedLoc>();
             locs.page(self.spill_mgr.as_ref(), &self.write_path, &self.fd_pool)?;
@@ -834,8 +836,9 @@ impl RunFileWriter {
             let capacity = paged.locs.capacity();
             let key_growth = max_key_len.saturating_sub(self.prev_max_key.capacity());
             let mut extra = if len == capacity && !paged.locs.on_disk() {
-                len.max(1)
-                    .min(self.index_budget / size_of::<PagedLoc>() - len)
+                // At least the next entry, also past the budget while paging is postponed.
+                len.min((self.index_budget / size_of::<PagedLoc>()).saturating_sub(len))
+                    .max(1)
             } else {
                 0
             };
@@ -923,9 +926,20 @@ impl RunFileWriter {
         Ok(extra_entries)
     }
 
+    /// Memory to move the location directory to disk, or `None` if it is refused for now. The
+    /// inner option is empty for writers without a budget.
+    fn location_page_grant(&mut self) -> Result<Option<Option<MemoryReservation>>> {
+        match self.reserve_write_scratch("spill_location_page", Locations::PAGE_CHARGE) {
+            Ok(grant) => Ok(Some(grant)),
+            Err(Error::MemoryLimitExceeded { .. }) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Move the resident full entries to a temporary index file and keep only locations, the
     /// exact previous maximum and budgeted anchors. Funds the new locations before releasing
-    /// the old entries, so old and new storage briefly coexist under admission.
+    /// the old entries, so old and new storage briefly coexist under admission. Does nothing if
+    /// that funding is refused.
     fn page_index(&mut self) -> Result<()> {
         let n = self.index.len();
         let locs_bytes = n.saturating_add(1).saturating_mul(size_of::<PagedLoc>());
@@ -934,8 +948,12 @@ impl RunFileWriter {
         let mut grant = match &self.reservation {
             Some(reservation) => {
                 let mut grant = reservation.sibling("spill_index_paging");
-                grant.try_grow(new_bytes)?;
-                Some(grant)
+                match grant.try_grow(new_bytes) {
+                    Ok(_) => Some(grant),
+                    // Only this refusal is harmless. The entries have not moved yet.
+                    Err(Error::MemoryLimitExceeded { .. }) => return Ok(()),
+                    Err(error) => return Err(error),
+                }
             }
             None => None,
         };

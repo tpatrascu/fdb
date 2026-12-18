@@ -418,7 +418,7 @@ impl MirExpr {
         col_slots: &BTreeMap<ColId, usize>,
         cols: &[ColInfo],
     ) -> Result<BoundExpr> {
-        crate::stack::guarded(|| self.to_bound_node(col_slots, cols))
+        crate::stack::try_guarded(|| self.to_bound_node(col_slots, cols))
     }
 
     fn to_bound_node(
@@ -548,7 +548,7 @@ impl MirExpr {
     }
 
     pub fn from_bound_expr_no_cols(expr: &BoundExpr) -> Result<MirExpr> {
-        crate::stack::guarded(|| Self::from_bound_node(expr))
+        crate::stack::try_guarded(|| Self::from_bound_node(expr))
     }
 
     fn from_bound_node(expr: &BoundExpr) -> Result<MirExpr> {

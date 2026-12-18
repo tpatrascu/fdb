@@ -291,11 +291,11 @@ fn parse_and_bind_tokens(
 ) -> Result<BoundStatement> {
     let dialect = PostgreSqlDialect {};
     let (clean_tokens, mv_meta) = preprocess_create_mv_tokens(sql, tokens)?;
-    let levels = check_token_budget(clean_tokens.iter().map(|t| &t.token))?;
+    let depth = check_token_budget(clean_tokens.iter().map(|t| &t.token))?;
     // sqlparser grows the stack itself, but its debug frames can cross the 128 KiB
     // it keeps free. Reserve the stack up front, and bind inside so that the AST
-    // is cloned and dropped there as well.
-    let mut bound = crate::stack::with_syntax_headroom(levels, || {
+    // is dropped there as well.
+    let mut bound = crate::stack::with_syntax_headroom(depth.recursive, depth.levels, || {
         let mut stmts = Parser::new(&dialect)
             .with_recursion_limit(384)
             .with_tokens_with_locations(clean_tokens)

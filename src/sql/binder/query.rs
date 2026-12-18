@@ -30,26 +30,26 @@ impl ExprFlags {
     };
 }
 
-pub(super) fn bind_query(db: &Database, query: ast::Query) -> Result<BoundQuery> {
-    check_ast_query_budget(&query)?;
+pub(super) fn bind_query(db: &Database, query: &ast::Query) -> Result<BoundQuery> {
+    check_ast_query_budget(query)?;
     let mut ctx = BinderCtx::new(db);
     bind_query_ctx(&mut ctx, query, &[])
 }
 
 pub(super) fn bind_query_ctx(
     ctx: &mut BinderCtx<'_>,
-    query: ast::Query,
+    query: &ast::Query,
     outer_scopes: &[&Scope<'_>],
 ) -> Result<BoundQuery> {
-    crate::stack::guarded(|| bind_query_ctx_inner(ctx, query, outer_scopes))
+    crate::stack::try_guarded(|| bind_query_ctx_inner(ctx, query, outer_scopes))
 }
 
 fn bind_query_ctx_inner(
     ctx: &mut BinderCtx<'_>,
-    query: ast::Query,
+    query: &ast::Query,
     outer_scopes: &[&Scope<'_>],
 ) -> Result<BoundQuery> {
-    if let Some(with) = query.with {
+    if let Some(with) = &query.with {
         if with.recursive {
             return Err(Error::SqlPlan(
                 "WITH RECURSIVE is not yet supported (scheduled for Phase 7)".into(),
@@ -58,14 +58,14 @@ fn bind_query_ctx_inner(
         ctx.cte_scopes.push(HashMap::new());
         let result = (|| -> Result<BoundQuery> {
             let mut ctes = Vec::with_capacity(with.cte_tables.len());
-            for cte in with.cte_tables {
+            for cte in &with.cte_tables {
                 let cte_name = normalize_ident(&cte.alias.name);
                 if ctx.cte_scopes.last().unwrap().contains_key(&cte_name) {
                     return Err(Error::SqlPlan(format!(
                         "WITH query name '{cte_name}' specified more than once"
                     )));
                 }
-                let mut bound_cte_query = bind_query_ctx(ctx, *cte.query, outer_scopes)?;
+                let mut bound_cte_query = bind_query_ctx(ctx, &cte.query, outer_scopes)?;
                 if !cte.alias.columns.is_empty() {
                     if cte.alias.columns.len() != bound_cte_query.output_columns.len() {
                         return Err(Error::SqlPlan(format!(
@@ -97,48 +97,32 @@ fn bind_query_ctx_inner(
                     query: bound_cte_query,
                 });
             }
-            bind_query_body_and_tail(
-                ctx,
-                *query.body,
-                query.order_by,
-                query.limit_clause,
-                ctes,
-                outer_scopes,
-            )
+            bind_query_body_and_tail(ctx, query, ctes, outer_scopes)
         })();
         ctx.cte_scopes.pop();
         result
     } else {
-        bind_query_body_and_tail(
-            ctx,
-            *query.body,
-            query.order_by,
-            query.limit_clause,
-            Vec::new(),
-            outer_scopes,
-        )
+        bind_query_body_and_tail(ctx, query, Vec::new(), outer_scopes)
     }
 }
 
 fn bind_query_body_and_tail(
     ctx: &mut BinderCtx<'_>,
-    body: ast::SetExpr,
-    order_by_clause: Option<ast::OrderBy>,
-    limit_clause: Option<ast::LimitClause>,
+    query: &ast::Query,
     ctes: Vec<BoundCte>,
     outer_scopes: &[&Scope<'_>],
 ) -> Result<BoundQuery> {
-    let order_by_asts = match order_by_clause.map(|o| o.kind) {
+    let order_by_asts: &[_] = match query.order_by.as_ref().map(|o| &o.kind) {
         Some(ast::OrderByKind::Expressions(exprs)) => exprs,
         Some(ast::OrderByKind::All(_)) => {
             return Err(Error::SqlPlan("ORDER BY ALL is not supported".into()));
         }
-        None => Vec::new(),
+        None => &[],
     };
 
-    let (bound_body, order_by, output_columns) = match body {
+    let (bound_body, order_by, output_columns) = match &*query.body {
         ast::SetExpr::Select(s) => {
-            let (bound_sel, bound_ob) = bind_select(ctx, *s, &order_by_asts, outer_scopes)?;
+            let (bound_sel, bound_ob) = bind_select(ctx, s, order_by_asts, outer_scopes)?;
             let out_cols = bound_sel.output_columns.clone();
             (
                 BoundSetExpr::Select(Box::new(bound_sel)),
@@ -149,12 +133,12 @@ fn bind_query_body_and_tail(
         other => {
             let bound_body = bind_set_expr(ctx, other, outer_scopes)?;
             let out_cols = bound_body.output_columns().to_vec();
-            let bound_ob = bind_output_only_order_by(&order_by_asts, &out_cols)?;
+            let bound_ob = bind_output_only_order_by(order_by_asts, &out_cols)?;
             (bound_body, bound_ob, out_cols)
         }
     };
 
-    let (limit, offset) = match limit_clause {
+    let (limit, offset) = match &query.limit_clause {
         None => (None, None),
         Some(ast::LimitClause::LimitOffset { limit, offset, .. }) => {
             let lim = limit.as_ref().map(bind_expr_no_scope).transpose()?;
@@ -165,8 +149,8 @@ fn bind_query_body_and_tail(
             (lim, off)
         }
         Some(ast::LimitClause::OffsetCommaLimit { offset, limit }) => (
-            Some(bind_expr_no_scope(&limit)?),
-            Some(bind_expr_no_scope(&offset)?),
+            Some(bind_expr_no_scope(limit)?),
+            Some(bind_expr_no_scope(offset)?),
         ),
     };
 
@@ -245,24 +229,24 @@ fn bind_output_only_order_by(
 
 pub(super) fn bind_set_expr(
     ctx: &mut BinderCtx<'_>,
-    expr: ast::SetExpr,
+    expr: &ast::SetExpr,
     outer_scopes: &[&Scope<'_>],
 ) -> Result<BoundSetExpr> {
-    crate::stack::guarded(|| bind_set_expr_inner(ctx, expr, outer_scopes))
+    crate::stack::try_guarded(|| bind_set_expr_inner(ctx, expr, outer_scopes))
 }
 
 fn bind_set_expr_inner(
     ctx: &mut BinderCtx<'_>,
-    expr: ast::SetExpr,
+    expr: &ast::SetExpr,
     outer_scopes: &[&Scope<'_>],
 ) -> Result<BoundSetExpr> {
     match expr {
         ast::SetExpr::Select(s) => {
-            let (bound_sel, _) = bind_select(ctx, *s, &[], outer_scopes)?;
+            let (bound_sel, _) = bind_select(ctx, s, &[], outer_scopes)?;
             Ok(BoundSetExpr::Select(Box::new(bound_sel)))
         }
         ast::SetExpr::Query(q) => {
-            let bound_q = bind_query_ctx(ctx, *q, outer_scopes)?;
+            let bound_q = bind_query_ctx(ctx, q, outer_scopes)?;
             Ok(BoundSetExpr::Query(Box::new(bound_q)))
         }
         ast::SetExpr::SetOperation {
@@ -292,8 +276,8 @@ fn bind_set_expr_inner(
                     )));
                 }
             };
-            let bound_left = bind_set_expr(ctx, *left, outer_scopes)?;
-            let bound_right = bind_set_expr(ctx, *right, outer_scopes)?;
+            let bound_left = bind_set_expr(ctx, left, outer_scopes)?;
+            let bound_right = bind_set_expr(ctx, right, outer_scopes)?;
             let l_cols = bound_left.output_columns();
             let r_cols = bound_right.output_columns();
             if l_cols.len() != r_cols.len() {
@@ -338,8 +322,8 @@ fn bind_set_expr_inner(
             let mut col_types: Vec<Option<DataType>> = Vec::new();
             let mut col_nullable: Vec<bool> = Vec::new();
 
-            for row in values.rows {
-                let exprs = row.content;
+            for row in &values.rows {
+                let exprs = &row.content;
                 match width {
                     None => {
                         width = Some(exprs.len());
@@ -454,11 +438,11 @@ fn unify_column_types(
 
 pub(super) fn bind_select(
     ctx: &mut BinderCtx<'_>,
-    select: ast::Select,
+    select: &ast::Select,
     order_by_asts: &[ast::OrderByExpr],
     outer_scopes: &[&Scope<'_>],
 ) -> Result<(BoundSelect, Vec<HirOrderBy>)> {
-    let distinct = match select.distinct {
+    let distinct = match &select.distinct {
         None => false,
         Some(ast::Distinct::Distinct) => true,
         Some(other) => {
@@ -472,16 +456,16 @@ pub(super) fn bind_select(
     let bound_from = if select.from.is_empty() {
         None
     } else {
-        let mut from_iter = select.from.into_iter();
+        let mut from_iter = select.from.iter();
         let first = from_iter.next().unwrap();
-        let base = bind_table_factor_query(ctx, first.relation, 0, outer_scopes)?;
+        let base = bind_table_factor_query(ctx, &first.relation, 0, outer_scopes)?;
         let mut next_offset = base.width;
         let mut joins: Vec<BoundJoin> = Vec::new();
 
-        for j in first.joins {
-            let mut right = bind_table_factor_query(ctx, j.relation, next_offset, outer_scopes)?;
+        for j in &first.joins {
+            let mut right = bind_table_factor_query(ctx, &j.relation, next_offset, outer_scopes)?;
             next_offset += right.width;
-            let (kind, on_ast) = match j.join_operator {
+            let (kind, on_ast) = match &j.join_operator {
                 ast::JoinOperator::Inner(c) | ast::JoinOperator::Join(c) => {
                     (JoinKind::Inner, extract_join_on(c)?)
                 }
@@ -504,7 +488,6 @@ pub(super) fn bind_select(
                 unqualified_primary_only: false,
             };
             let on = on_ast
-                .as_ref()
                 .map(|e| bind_hir_expr(ctx, e, &join_scope, outer_scopes, ExprFlags::FILTER))
                 .transpose()?;
             if kind == JoinKind::Left {
@@ -522,7 +505,7 @@ pub(super) fn bind_select(
                     "mixing comma-joins with explicit JOINs is not supported".into(),
                 ));
             }
-            let right = bind_table_factor_query(ctx, extra.relation, next_offset, outer_scopes)?;
+            let right = bind_table_factor_query(ctx, &extra.relation, next_offset, outer_scopes)?;
             next_offset += right.width;
             joins.push(BoundJoin {
                 kind: JoinKind::Cross,
@@ -550,14 +533,14 @@ pub(super) fn bind_select(
         .transpose()?;
 
     // Bind GROUP BY
-    let group_by_asts = match select.group_by {
+    let group_by_asts = match &select.group_by {
         ast::GroupByExpr::Expressions(exprs, _) => exprs,
         ast::GroupByExpr::All(_) => {
             return Err(Error::SqlPlan("GROUP BY ALL is not supported".into()));
         }
     };
     let mut group_by = Vec::with_capacity(group_by_asts.len());
-    for g in &group_by_asts {
+    for g in group_by_asts {
         group_by.push(bind_hir_expr(
             ctx,
             g,
@@ -600,7 +583,7 @@ pub(super) fn bind_select(
     let mut select_exprs: Vec<HirExpr> = Vec::new();
     let mut output_columns: Vec<ColumnMeta> = Vec::new();
 
-    for item in select.projection {
+    for item in &select.projection {
         match item {
             ast::SelectItem::Wildcard(_) => {
                 if is_grouped {
@@ -634,7 +617,7 @@ pub(super) fn bind_select(
                 }
                 let qual = match kind {
                     ast::SelectItemQualifiedWildcardKind::ObjectName(obj) => {
-                        normalize_object_name(&obj)?
+                        normalize_object_name(obj)?
                     }
                     other => {
                         return Err(Error::SqlPlan(format!(
@@ -670,10 +653,10 @@ pub(super) fn bind_select(
                 }
             }
             ast::SelectItem::UnnamedExpr(e) => {
-                let alias = default_expr_name(&e);
+                let alias = default_expr_name(e);
                 bind_select_expr_item(
                     ctx,
-                    &e,
+                    e,
                     alias,
                     &scope,
                     outer_scopes,
@@ -687,8 +670,8 @@ pub(super) fn bind_select(
             ast::SelectItem::ExprWithAlias { expr, alias } => {
                 bind_select_expr_item(
                     ctx,
-                    &expr,
-                    normalize_ident(&alias),
+                    expr,
+                    normalize_ident(alias),
                     &scope,
                     outer_scopes,
                     is_grouped,
@@ -851,7 +834,7 @@ fn bind_select_expr_item(
     Ok(())
 }
 
-fn extract_join_on(constraint: ast::JoinConstraint) -> Result<Option<AstExpr>> {
+fn extract_join_on(constraint: &ast::JoinConstraint) -> Result<Option<&AstExpr>> {
     match constraint {
         ast::JoinConstraint::On(e) => Ok(Some(e)),
         ast::JoinConstraint::None => Ok(None),

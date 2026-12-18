@@ -77,7 +77,7 @@ Deeply nested or pathological queries fail with `Error::SqlPlan` instead of over
 The budgets do not fit every caller's stack, so two mechanisms cover the recursion that remains:
 
 - **Work lists.** Lowering schedules CTEs, derived tables, set operations and expression subqueries on an explicit stack, resolving correlations against the input or grouped columns as appropriate. Topological ordering, validation and dependent join expansion do the same.
-- **Stack segments ([src/stack.rs](../src/stack.rs)).** Parsing and binding run with headroom sized from the token bound. Recursive walks over expressions, subqueries in `JOIN ON` and `ORDER BY`, physical planning and the operator push loop check the remaining stack at every level, and continue on a temporary segment when less than 512 KiB is left. These segments are outside `memory_limit_bytes`.
+- **Stack segments ([src/stack.rs](../src/stack.rs)).** Parsing and binding run with headroom sized from the token bound, which counts nesting syntax separately from flat operator chains. Recursive walks over expressions, subqueries in `JOIN ON` and `ORDER BY`, physical planning and the operator push loop check the remaining stack at every level, and continue on a temporary 2 MiB segment when less than 512 KiB is left. Segments are charged to `memory_limit_bytes` while they are mapped, except for the first 4 MiB on each thread, which ordinary statements stay within. If the budget refuses a segment, the statement fails with `Error::MemoryLimitExceeded`. Walks that cannot return an error finish on an uncharged segment: during planning the statement then fails, during execution it continues, so a committed write is never reported as failed.
 
 ### Lexical Scopes, Relations, and `_row_id`
 

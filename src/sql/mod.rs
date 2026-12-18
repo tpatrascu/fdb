@@ -140,8 +140,10 @@ impl SqlSession {
 
     /// Parse, bind, optimize, and plan a SQL statement once for repeated zero-replan execution.
     pub fn prepare(&self, sql: &str) -> Result<PreparedStatement> {
-        let bound = crate::sql::binder::parse_and_bind(&self.db, sql)?;
-        let mut statement = plan_statement(&self.db, bound)?;
+        let mut statement = crate::stack::preparing(self.db.memory_manager(), || {
+            let bound = crate::sql::binder::parse_and_bind(&self.db, sql)?;
+            plan_statement(&self.db, bound)
+        })?;
         statement.database = Some(Arc::downgrade(&self.db));
         Ok(statement)
     }
@@ -150,8 +152,10 @@ impl SqlSession {
     /// (no rewrite/join-order optimizations), for equivalence testing against [`Self::prepare`].
     #[doc(hidden)]
     pub fn prepare_unoptimized(&self, sql: &str) -> Result<PreparedStatement> {
-        let bound = crate::sql::binder::parse_and_bind(&self.db, sql)?;
-        let mut statement = plan_statement_unoptimized(&self.db, bound)?;
+        let mut statement = crate::stack::preparing(self.db.memory_manager(), || {
+            let bound = crate::sql::binder::parse_and_bind(&self.db, sql)?;
+            plan_statement_unoptimized(&self.db, bound)
+        })?;
         statement.database = Some(Arc::downgrade(&self.db));
         Ok(statement)
     }
@@ -193,13 +197,15 @@ impl SqlSession {
         params: &[Value],
     ) -> Result<SqlResult> {
         self.validate_prepared(stmt)?;
-        execute_plan(
-            &self.db,
-            &mut self.active_txn,
-            &stmt.plan,
-            params,
-            &mut self.last_exec_stats,
-        )
+        crate::stack::charging(Some(Arc::clone(self.db.memory_manager())), || {
+            execute_plan(
+                &self.db,
+                &mut self.active_txn,
+                &stmt.plan,
+                params,
+                &mut self.last_exec_stats,
+            )
+        })
     }
 
     /// Execute a previously prepared read-only statement as a lazy vectorized [`SqlBatchStream`].
@@ -224,14 +230,16 @@ impl SqlSession {
         cancel: CancelToken,
     ) -> Result<SqlBatchStream<'_>> {
         self.validate_prepared(stmt)?;
-        execute_plan_stream(
-            &self.db,
-            &self.active_txn,
-            &stmt.plan,
-            Self::stamps_of(stmt),
-            params,
-            cancel,
-        )
+        crate::stack::charging(Some(Arc::clone(self.db.memory_manager())), || {
+            execute_plan_stream(
+                &self.db,
+                &self.active_txn,
+                &stmt.plan,
+                Self::stamps_of(stmt),
+                params,
+                cancel,
+            )
+        })
     }
 }
 

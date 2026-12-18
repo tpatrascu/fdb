@@ -573,3 +573,90 @@ fn lowered_subqueries_resolve_every_enclosing_scope() {
         }
     }
 }
+
+/// Stack segments count against `memory_limit_bytes` while a statement uses them, so a deep
+/// statement fails cleanly under a small limit. Long but flat statements are unaffected.
+#[test]
+fn stack_segments_are_charged_to_the_memory_limit() {
+    let dir = std::env::temp_dir().join(format!("fdb_zz_rec_charge_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut config = DbConfig::default();
+    config.exec.memory_limit_bytes = 1024 * 1024;
+    let db = Arc::new(Database::open(&dir, config).unwrap());
+    let session_db = db.clone();
+    std::thread::Builder::new()
+        .stack_size(MIN_SUPPORTED_STACK)
+        .spawn(move || {
+            let mut session = SqlSession::new(session_db);
+            session
+                .execute("CREATE TABLE t1(k INT PRIMARY KEY, g INT, v INT, w TEXT)")
+                .unwrap();
+            session
+                .execute("INSERT INTO t1 VALUES (1,1,10,'p'),(2,1,20,'q')")
+                .unwrap();
+            let used = session.db().memory_manager().used_bytes();
+
+            let deep = in_subquery_chain(60);
+            for attempt in [
+                session.execute(&deep).map(|_| ()),
+                session
+                    .execute(&format!("INSERT INTO t1(k) {deep}"))
+                    .map(|_| ()),
+                session.execute_stream(&deep).map(|_| ()),
+                session
+                    .db()
+                    .create_materialized_view("mv", &deep, Default::default())
+                    .map(|_| ()),
+            ] {
+                assert!(
+                    matches!(attempt, Err(fdb::Error::MemoryLimitExceeded { .. })),
+                    "{attempt:?}"
+                );
+                assert_eq!(session.db().memory_manager().used_bytes(), used);
+            }
+
+            let flat = vec!["v <> 5"; 120].join(" AND ");
+            let result = session
+                .execute(&format!("SELECT k FROM t1 WHERE {flat}"))
+                .unwrap();
+            assert_eq!(query_row_count(result), 2);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+
+    // The same statement runs under the default limit.
+    let result = run_on_stack("charge_ok", in_subquery_chain(60), MIN_SUPPORTED_STACK).unwrap();
+    assert!(query_row_count(result) > 0);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The parser's own stack check does not cover every frame, so each depth has to fit the
+/// headroom reserved for it. The cheapest text per level is the hardest case.
+#[test]
+fn parser_recursion_fits_its_reserved_stack_at_every_depth() {
+    let db = setup("parse_depths");
+    std::thread::Builder::new()
+        .stack_size(MIN_SUPPORTED_STACK)
+        .spawn(move || {
+            for depth in (1..60).chain([100, 200, 383, 400]) {
+                for (prefix, open, core, close) in [
+                    ("SELECT 1 FROM ", "(", "t1", ")"),
+                    ("", "(", "SELECT k FROM t1", ")"),
+                    ("SELECT ", "(", "1", ")"),
+                    ("SELECT ", "abs(", "1", ")"),
+                    ("SELECT ", "- ", "1", ""),
+                    ("SELECT k FROM t1 WHERE ", "NOT ", "k = 1", ""),
+                    ("SELECT ", "CASE WHEN true THEN ", "1", " END"),
+                ] {
+                    let (open, close) = (open.repeat(depth), close.repeat(depth));
+                    // Reaching the next statement is the assertion: an overflow aborts.
+                    let _ = parse_and_bind(&db, &format!("{prefix}{open}{core}{close}"));
+                }
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

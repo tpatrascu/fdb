@@ -246,7 +246,7 @@ pub(super) fn bind_table_factor_dml(
 
 pub(super) fn bind_table_factor_query(
     ctx: &mut BinderCtx<'_>,
-    factor: ast::TableFactor,
+    factor: &ast::TableFactor,
     offset: usize,
     outer_scopes: &[&Scope<'_>],
 ) -> Result<BoundRelation> {
@@ -266,16 +266,16 @@ pub(super) fn bind_table_factor_query(
         } => {
             reject_unsupported_table_modifiers(
                 args.as_ref(),
-                &with_hints,
+                with_hints,
                 version.as_ref(),
-                with_ordinality,
-                &partitions,
+                *with_ordinality,
+                partitions,
                 json_path.as_ref(),
                 sample.as_ref(),
-                &index_directives,
+                index_directives,
                 inheritance.as_ref(),
             )?;
-            let tname = normalize_object_name(&name)?;
+            let tname = normalize_object_name(name)?;
             if let Some(cte) = ctx.lookup_cte(&tname).cloned() {
                 let rel_alias = alias
                     .as_ref()
@@ -321,7 +321,7 @@ pub(super) fn bind_table_factor_query(
             alias,
             sample,
         } => {
-            if lateral {
+            if *lateral {
                 return Err(Error::SqlPlan(
                     "LATERAL derived tables are not yet supported".into(),
                 ));
@@ -329,7 +329,7 @@ pub(super) fn bind_table_factor_query(
             if sample.is_some() {
                 return Err(Error::SqlPlan("TABLESAMPLE is not supported".into()));
             }
-            let bound_sub = bind_query_ctx(ctx, *subquery, outer_scopes)?;
+            let bound_sub = bind_query_ctx(ctx, subquery, outer_scopes)?;
             let rel_alias = alias
                 .as_ref()
                 .map(|a| normalize_ident(&a.name))

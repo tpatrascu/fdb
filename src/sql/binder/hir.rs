@@ -532,7 +532,7 @@ impl HirExpr {
 
     /// Convert a pure scalar, depth-0 `HirExpr` (no subqueries or windows) to `BoundExpr`.
     pub fn to_bound_expr(&self) -> Result<BoundExpr> {
-        crate::stack::guarded(|| self.to_bound_node())
+        crate::stack::try_guarded(|| self.to_bound_node())
     }
 
     fn to_bound_node(&self) -> Result<BoundExpr> {

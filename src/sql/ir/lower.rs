@@ -809,7 +809,7 @@ impl Lowerer {
         outer_scopes: &[&[ColId]],
         windows: &mut Vec<(Vec<MirExpr>, Vec<OrderKey>, ColId, MirWindowExpr)>,
     ) -> Result<MirExpr> {
-        crate::stack::guarded(|| {
+        crate::stack::try_guarded(|| {
             self.lower_select_node(expr, cur_node, cur_cols, outer_scopes, windows)
         })
     }
@@ -1101,7 +1101,7 @@ impl Lowerer {
         cur_cols: &mut Vec<ColId>,
         outer_scopes: &[&[ColId]],
     ) -> Result<MirExpr> {
-        crate::stack::guarded(|| self.lower_expr_node(expr, cur_node, cur_cols, outer_scopes))
+        crate::stack::try_guarded(|| self.lower_expr_node(expr, cur_node, cur_cols, outer_scopes))
     }
 
     fn lower_expr_node(
@@ -1396,7 +1396,7 @@ impl Lowerer {
         cur_cols: &[ColId],
         outer_scopes: &[&[ColId]],
     ) -> Result<MirExpr> {
-        crate::stack::guarded(|| self.lower_pure_node(expr, cur_cols, outer_scopes))
+        crate::stack::try_guarded(|| self.lower_pure_node(expr, cur_cols, outer_scopes))
     }
 
     fn lower_pure_node(

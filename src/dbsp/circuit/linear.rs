@@ -85,7 +85,9 @@ impl LinearCircuitEval {
         table_deltas: &HashMap<TableId, ExecBatch>,
         memory: &Arc<MemoryManager>,
     ) -> Result<LinearEvalOutcome> {
-        match self.eval_streams(table_deltas, memory) {
+        match crate::stack::charging(Some(Arc::clone(memory)), || {
+            self.eval_streams(table_deltas, memory)
+        }) {
             Ok(outcome) => Ok(outcome),
             Err(Error::MemoryLimitExceeded { .. }) => Ok(LinearEvalOutcome::NeedsExactFallback),
             Err(err) => Err(err),

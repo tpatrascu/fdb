@@ -22,7 +22,7 @@ use crate::types::{ColumnDef, DataType, IndexDef, IndexId, TableId, TableSchema,
 
 pub fn bind_statement(db: &Database, stmt: AstStmt) -> Result<BoundStatement> {
     match stmt {
-        AstStmt::Query(q) => Ok(BoundStatement::Query(bind_query(db, *q)?)),
+        AstStmt::Query(q) => Ok(BoundStatement::Query(bind_query(db, &q)?)),
         AstStmt::CreateTable(ct) => bind_create_table(ct),
         AstStmt::CreateIndex(ci) => bind_create_index(db, ci),
         AstStmt::AlterTable(at) => bind_alter_table(db, at),
@@ -54,7 +54,7 @@ pub fn bind_statement(db: &Database, stmt: AstStmt) -> Result<BoundStatement> {
                 ));
             }
             let name = normalize_object_name(&cv.name)?;
-            let mut query = bind_query(db, *cv.query).map_err(view_bind_error)?;
+            let mut query = bind_query(db, &cv.query).map_err(view_bind_error)?;
             if cv.columns.len() > query.output_columns.len() {
                 return Err(Error::SqlPlan(
                     "too many materialized view column aliases".into(),

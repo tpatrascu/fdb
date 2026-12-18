@@ -241,7 +241,8 @@ impl<'a> SqlBatchStream<'a> {
                     self.cancelled.flag(),
                     *query_id,
                 );
-                match iter.next_batch(&ctx) {
+                let account = Some(Arc::clone(self.db.memory_manager()));
+                match crate::stack::charging(account, || iter.next_batch(&ctx)) {
                     Ok(Some(batch)) => match align_batch_schema(batch, &self.schema) {
                         Ok(aligned) => Some(Ok(aligned)),
                         Err(e) => self.finish(Some(e)),

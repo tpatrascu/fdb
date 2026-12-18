@@ -593,3 +593,124 @@ fn failed_index_and_location_writes_leave_nothing_behind() {
     }
     assert!(location_run(&spill, &memory, blocks).is_ok());
 }
+
+/// Moving an index to disk only saves memory. While other workers hold the memory it takes to
+/// move, the writer keeps the index it already paid for and tries again at the next block.
+#[test]
+fn refused_index_paging_is_postponed_without_losing_entries() {
+    use crate::exec::spill::memory::refuse_nth_labelled;
+
+    const REFUSALS: usize = 5;
+    let location_blocks = resident_index_budget(Some(MIB)) / size_of::<PagedLoc>() + 40;
+    for (label, sorted, blocks, width) in [
+        // Full entries move to disk and leave their locations in memory.
+        ("spill_index_paging", true, 200, 2 * 1024),
+        // The locations of a paged index move as well.
+        ("spill_location_page", true, location_blocks, 64),
+        // Unsorted runs only hold locations.
+        ("spill_location_page", false, 2 * location_blocks, 0),
+    ] {
+        let spill = Arc::new(SpillManager::ephemeral());
+        let memory = Arc::new(MemoryManager::new(MIB, 0.75));
+        let stats = AtomicExecutionStats::default();
+        let schema = schema();
+        let options = if sorted {
+            RunWriteOptions::sorted(vec![], true)
+        } else {
+            RunWriteOptions::unsorted(true)
+        };
+        let mut writer = RunFileWriter::create_budgeted_spill(
+            &spill,
+            1,
+            Arc::clone(&schema),
+            options,
+            &stats,
+            memory.reserve("test_index", None),
+        )
+        .unwrap();
+        let fences = fences(blocks, 0, width.max(8));
+        let mut refused = Vec::new();
+        for (block, (min, max)) in fences.iter().enumerate() {
+            let (batch, keys) = keyed_block(&schema, &[min.clone(), max.clone()]);
+            let mut append = || writer.append_block(&batch, sorted.then_some(&keys), Some(&stats));
+            if refused.len() == REFUSALS {
+                append().unwrap();
+                continue;
+            }
+            let (appended, fired) = refuse_nth_labelled(label, 0, append);
+            appended.unwrap_or_else(|error| panic!("{label}, block {block}: {error}"));
+            if fired {
+                refused.push(block);
+            }
+        }
+        // Every block retried, and the first one without a refusal succeeded.
+        assert_eq!(refused.len(), REFUSALS, "{label}");
+        assert_eq!(refused[REFUSALS - 1] - refused[0], REFUSALS - 1, "{label}");
+        let paged = writer
+            .paged
+            .as_ref()
+            .expect("the index is paged in the end");
+        assert_eq!(paged.locs.on_disk(), label == "spill_location_page");
+        assert_eq!(paged.locs.len(), blocks);
+
+        let reader = writer.finish(Some(&stats)).unwrap();
+        let reopened =
+            RunFileReader::open_managed(reader.path().to_path_buf(), &memory, spill.fd_pool())
+                .unwrap();
+        for r in [&reader, &reopened] {
+            assert_eq!(r.block_count(), blocks);
+            for (block, (min, max)) in fences.iter().enumerate() {
+                let (batch, keys) = r.read_block(block).unwrap();
+                assert_eq!(batch.num_rows(), 2);
+                if sorted {
+                    let entry = r.block_index_entry(block).unwrap().unwrap();
+                    assert_eq!((&entry.min_key, &entry.max_key), (min, max));
+                    assert_eq!(keys.unwrap().key_at(1), max.as_slice());
+                    assert_eq!(r.seek_block(max).unwrap(), expected_seek(&fences, max));
+                }
+            }
+        }
+        drop((reader, reopened));
+        assert_eq!(memory.used_bytes(), 0, "{label}");
+        assert_eq!(spill.active_file_count(), 0, "{label}");
+    }
+}
+
+/// An index that stays resident past its budget until the run is sealed is still complete.
+#[test]
+fn a_run_sealed_while_paging_is_refused_keeps_its_whole_index() {
+    use crate::exec::spill::memory::refuse_nth_labelled;
+
+    let spill = Arc::new(SpillManager::ephemeral());
+    let memory = Arc::new(MemoryManager::new(MIB, 0.75));
+    let stats = AtomicExecutionStats::default();
+    let schema = schema();
+    let mut writer = RunFileWriter::create_budgeted_spill(
+        &spill,
+        1,
+        Arc::clone(&schema),
+        RunWriteOptions::sorted(vec![], true),
+        &stats,
+        memory.reserve("test_index", None),
+    )
+    .unwrap();
+    let fences = fences(60, 0, 1024);
+    for (min, max) in &fences {
+        let (batch, keys) = keyed_block(&schema, &[min.clone(), max.clone()]);
+        let (appended, _) = refuse_nth_labelled("spill_index_paging", 0, || {
+            writer.append_block(&batch, Some(&keys), Some(&stats))
+        });
+        appended.unwrap();
+    }
+    assert!(writer.paged.is_none());
+    assert_eq!(writer.index.len(), fences.len());
+    let reader = writer.finish(Some(&stats)).unwrap();
+    for (block, (min, max)) in fences.iter().enumerate() {
+        let entry = reader.block_index_entry(block).unwrap().unwrap();
+        assert_eq!((&entry.min_key, &entry.max_key), (min, max));
+        assert_eq!(reader.seek_block(max).unwrap(), expected_seek(&fences, max));
+    }
+    drop(reader);
+    assert_eq!(memory.used_bytes(), 0);
+    assert_eq!(spill.active_file_count(), 0);
+}

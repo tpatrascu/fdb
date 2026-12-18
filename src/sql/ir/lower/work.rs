@@ -30,7 +30,7 @@ impl Lowerer {
         if let Some(done) = self.ready.remove(&std::ptr::from_ref(query)) {
             return Ok(done);
         }
-        crate::stack::guarded(|| self.run(query, outer))
+        crate::stack::try_guarded(|| self.run(query, outer))
     }
 
     fn run(&mut self, query: &BoundQuery, outer: &[&[ColId]]) -> Result<Lowered> {

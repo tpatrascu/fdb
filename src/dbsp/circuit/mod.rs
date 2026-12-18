@@ -373,7 +373,9 @@ impl DbspCircuit {
                 "DBSP circuit requires snapshot bootstrap before its first delta".into(),
             ));
         }
-        self.prepare_inputs(table_deltas, view_deltas, self.factory.cancelled(), None)
+        crate::stack::charging(Some(Arc::clone(&self.factory.memory)), || {
+            self.prepare_inputs(table_deltas, view_deltas, self.factory.cancelled(), None)
+        })
     }
 
     /// The cancellation token shared by every operator and spine of this circuit.
@@ -740,7 +742,9 @@ impl DbspCircuit {
                 inputs.insert(idx, cons.finish()?);
             }
         }
-        let step = self.prepare_inputs(&HashMap::new(), views, &cancelled, Some(inputs))?;
+        let step = crate::stack::charging(Some(Arc::clone(&self.factory.memory)), || {
+            self.prepare_inputs(&HashMap::new(), views, &cancelled, Some(inputs))
+        })?;
         self.apply_prepared(step);
         self.bootstrapped = true;
         for op in &mut self.ops {

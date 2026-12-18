@@ -14,18 +14,49 @@ pub(super) const MAX_PATH_EXPR_DEPTH: usize = 512;
 const MAX_RELATION_NESTING_DEPTH: usize = 64;
 const MAX_SET_OP_BRANCHES: usize = 65;
 
-/// Limit for the bound returned by [`check_token_budget`]. The exact budgets below are
+/// Limit for [`SyntaxDepth::levels`]. The exact budgets below are
 /// much tighter but need an AST, and dropping the AST of a long enough flat chain already
 /// exhausts the stack.
 const MAX_SYNTAX_LEVELS: usize = 64 * 1024;
 
+/// Upper bounds for the AST the parser can build from a statement.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct SyntaxDepth {
+    /// Depth of the tree.
+    pub(crate) levels: usize,
+    /// The part of `levels` the parser reaches by recursion and not by a loop.
+    pub(crate) recursive: usize,
+}
+
+impl SyntaxDepth {
+    fn max(self, other: Self) -> Self {
+        Self {
+            levels: self.levels.max(other.levels),
+            recursive: self.recursive.max(other.recursive),
+        }
+    }
+
+    fn plus(self, other: Self) -> Self {
+        Self {
+            levels: self.levels + other.levels,
+            recursive: self.recursive + other.recursive,
+        }
+    }
+}
+
 /// Tokens of one open bracket group. A run is the part since the last comma.
 #[derive(Default)]
 struct Group {
-    run: usize,
+    /// Tokens the parser consumes in a loop, see [`is_flat`].
+    flat: usize,
+    /// Precedence classes of the binary operators in the run, as bits of [`precedence_class`].
+    /// The parser recurses only into an operator that binds tighter than the enclosing one,
+    /// so a chain nests at most once per class however long it is.
+    classes: u16,
+    recursive: usize,
     /// Deepest bracket group inside the current run.
-    run_child: usize,
-    deepest_run: usize,
+    run_child: SyntaxDepth,
+    deepest_run: SyntaxDepth,
     /// Set operations and statement separators, which chain across commas.
     chained: usize,
     /// Joins still waiting for their `ON` or `USING`.
@@ -34,13 +65,124 @@ struct Group {
 
 impl Group {
     fn end_run(&mut self) {
-        self.deepest_run = self.deepest_run.max(self.run + self.run_child);
-        (self.run, self.run_child) = (0, 0);
+        let run = SyntaxDepth {
+            levels: self.flat + self.recursive,
+            recursive: self.recursive + 1 + self.classes.count_ones() as usize,
+        };
+        self.deepest_run = self.deepest_run.max(run.plus(self.run_child));
+        (self.flat, self.classes, self.recursive) = (0, 0, 0);
+        self.run_child = SyntaxDepth::default();
     }
 
-    fn levels(mut self) -> usize {
+    fn depth(mut self) -> SyntaxDepth {
         self.end_run();
-        self.deepest_run + self.chained
+        self.deepest_run.plus(SyntaxDepth {
+            levels: self.chained,
+            recursive: 0,
+        })
+    }
+}
+
+/// Whether `token` ends an operand, so that an operator after it is binary.
+fn ends_operand(token: &Token) -> bool {
+    match token {
+        Token::Word(w) => matches!(
+            w.keyword,
+            Keyword::NoKeyword | Keyword::NULL | Keyword::TRUE | Keyword::FALSE | Keyword::END
+        ),
+        Token::Number(..)
+        | Token::SingleQuotedString(_)
+        | Token::Placeholder(_)
+        | Token::RParen
+        | Token::RBracket => true,
+        _ => false,
+    }
+}
+
+/// Bit of the precedence class of a flat binary operator, 0 for any other token. Operators
+/// share a bit only if the parser gives them the same precedence.
+fn precedence_class(token: &Token) -> u16 {
+    match token {
+        Token::Word(w) => match w.keyword {
+            Keyword::OR => 1 << 0,
+            Keyword::AND => 1 << 1,
+            Keyword::IS => 1 << 2,
+            Keyword::IN => 1 << 3,
+            Keyword::LIKE => 1 << 4,
+            Keyword::BETWEEN => 1 << 5,
+            _ => 0,
+        },
+        Token::Eq | Token::Neq | Token::Lt | Token::LtEq | Token::Gt | Token::GtEq => 1 << 6,
+        Token::StringConcat => 1 << 7,
+        Token::Plus | Token::Minus => 1 << 8,
+        Token::Mul | Token::Div | Token::Mod => 1 << 9,
+        Token::DoubleColon => 1 << 10,
+        Token::Period => 1 << 11,
+        _ => 0,
+    }
+}
+
+/// Whether the parser handles `token` without nesting what follows it. Anything unknown
+/// counts as nesting: prefix operators, `NOT`, `CASE`, `INTERVAL`, joins, brackets.
+fn is_flat(token: &Token, after_operand: bool) -> bool {
+    match token {
+        Token::Word(w) => matches!(
+            w.keyword,
+            Keyword::NoKeyword
+                | Keyword::NULL
+                | Keyword::TRUE
+                | Keyword::FALSE
+                | Keyword::END
+                | Keyword::AND
+                | Keyword::OR
+                | Keyword::IS
+                | Keyword::IN
+                | Keyword::LIKE
+                | Keyword::BETWEEN
+                | Keyword::SELECT
+                | Keyword::DISTINCT
+                | Keyword::AS
+                | Keyword::FROM
+                | Keyword::INNER
+                | Keyword::LEFT
+                | Keyword::OUTER
+                | Keyword::ON
+                | Keyword::WHERE
+                | Keyword::GROUP
+                | Keyword::HAVING
+                | Keyword::ORDER
+                | Keyword::BY
+                | Keyword::ASC
+                | Keyword::DESC
+                | Keyword::LIMIT
+                | Keyword::OFFSET
+                | Keyword::INSERT
+                | Keyword::INTO
+                | Keyword::VALUES
+                | Keyword::UPDATE
+                | Keyword::SET
+                | Keyword::DELETE
+        ),
+        Token::Number(..)
+        | Token::SingleQuotedString(_)
+        | Token::Placeholder(_)
+        | Token::Period
+        | Token::RParen
+        | Token::RBracket => true,
+        Token::Plus
+        | Token::Minus
+        | Token::Mul
+        | Token::Div
+        | Token::Mod
+        | Token::StringConcat
+        | Token::DoubleColon
+        | Token::Eq
+        | Token::Neq
+        | Token::Lt
+        | Token::LtEq
+        | Token::Gt
+        | Token::GtEq => after_operand,
+        _ => false,
     }
 }
 
@@ -52,10 +194,13 @@ impl Group {
 ///
 /// Also limits `a JOIN b JOIN c ON .. ON ..`. The parser nests those joins without
 /// counting them against its own recursion limit.
-pub(super) fn check_token_budget<'a>(tokens: impl Iterator<Item = &'a Token>) -> Result<usize> {
+pub(super) fn check_token_budget<'a>(
+    tokens: impl Iterator<Item = &'a Token>,
+) -> Result<SyntaxDepth> {
     let mut groups = vec![Group::default()];
     let mut open_joins = 0usize;
     let mut unconditional_join = false;
+    let mut after_operand = false;
     for token in tokens {
         if matches!(token, Token::Whitespace(_)) {
             continue;
@@ -77,10 +222,15 @@ pub(super) fn check_token_budget<'a>(tokens: impl Iterator<Item = &'a Token>) ->
                 let closed = groups.pop().expect("more than one group is open");
                 open_joins -= closed.open_joins;
                 let parent = groups.last_mut().expect("the outermost group stays open");
-                parent.run_child = parent.run_child.max(closed.levels());
+                parent.run_child = parent.run_child.max(closed.depth());
             }
             _ => {
-                group.run += 1;
+                if is_flat(token, after_operand) {
+                    group.flat += 1;
+                    group.classes |= precedence_class(token);
+                } else {
+                    group.recursive += 1;
+                }
                 if keyword == Keyword::JOIN && !unconditional_join {
                     group.open_joins += 1;
                     open_joins += 1;
@@ -93,20 +243,23 @@ pub(super) fn check_token_budget<'a>(tokens: impl Iterator<Item = &'a Token>) ->
                 }
             }
         }
+        after_operand = ends_operand(token);
         unconditional_join = matches!(keyword, Keyword::CROSS | Keyword::NATURAL);
         if open_joins > MAX_RELATION_NESTING_DEPTH {
             return Err(Error::SqlPlan("query nesting too deep".into()));
         }
     }
     // Unclosed groups are a syntax error, but the parser recurses into them first.
-    let levels = groups
+    let depth = groups
         .into_iter()
         .rev()
-        .fold(0, |child, group| group.levels() + child);
-    if levels > MAX_SYNTAX_LEVELS {
+        .fold(SyntaxDepth::default(), |child, group| {
+            group.depth().plus(child)
+        });
+    if depth.levels > MAX_SYNTAX_LEVELS {
         return Err(Error::SqlPlan("statement syntax too deep".into()));
     }
-    Ok(levels)
+    Ok(depth)
 }
 
 /// One node of the relational AST, for the iterative [`check_ast_query_budget`] walk.
@@ -363,4 +516,52 @@ pub(super) fn collect_ast_chain<'a>(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn depth(sql: &str) -> SyntaxDepth {
+        let tokens = Tokenizer::new(&PostgreSqlDialect {}, sql)
+            .tokenize()
+            .unwrap();
+        check_token_budget(tokens.iter()).unwrap()
+    }
+
+    #[test]
+    fn flat_chains_add_levels_but_no_recursion() {
+        for op in ["AND", "+", "= 1 OR", "|| 'x' ||"] {
+            let short = depth(&format!("SELECT a{}", format!(" {op} a").repeat(50)));
+            let long = depth(&format!("SELECT a{}", format!(" {op} a").repeat(500)));
+            assert!(long.levels >= short.levels + 900, "{op}");
+            assert_eq!(long.recursive, short.recursive, "{op}");
+        }
+    }
+
+    #[test]
+    fn precedence_climbing_counts_once_per_operator_class() {
+        let one = depth("SELECT a + a + a").recursive;
+        assert_eq!(depth("SELECT a + a - a").recursive, one);
+        assert_eq!(depth("SELECT a + a * a + a * a").recursive, one + 1);
+        assert_eq!(depth("SELECT a OR a AND a = a + a * a").recursive, one + 4);
+    }
+
+    #[test]
+    fn every_kind_of_nesting_counts_as_recursion() {
+        for (open, close) in [
+            ("(", ")"),
+            ("NOT ", ""),
+            ("- ", ""),
+            ("1 - - ", ""),
+            ("a * + ", ""),
+            ("abs(", ")"),
+            ("CASE WHEN a THEN ", " END"),
+            ("a IN (SELECT ", ")"),
+            ("a + (b * ", ")"),
+        ] {
+            let sql = format!("SELECT {}a{}", open.repeat(100), close.repeat(100));
+            assert!(depth(&sql).recursive >= 100, "{open}");
+        }
+    }
 }

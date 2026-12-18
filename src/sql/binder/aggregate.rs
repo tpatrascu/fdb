@@ -249,7 +249,7 @@ fn remap_post_agg_hir_expr(
     group_by: &[HirExpr],
     target_depth: usize,
 ) -> Result<()> {
-    crate::stack::guarded(|| remap_post_agg_hir_node(expr, group_by, target_depth))
+    crate::stack::try_guarded(|| remap_post_agg_hir_node(expr, group_by, target_depth))
 }
 
 fn remap_post_agg_hir_node(
@@ -415,7 +415,7 @@ fn bind_post_agg_expr_inner(
     allow_windows: bool,
 ) -> Result<HirExpr> {
     ctx.enter_expr()?;
-    let bound = crate::stack::guarded(|| {
+    let bound = crate::stack::try_guarded(|| {
         bind_post_agg_expr_node(
             ctx,
             expr,
@@ -692,7 +692,7 @@ fn bind_post_agg_expr_node(
                 ast::InTarget::Subquery(sub) => {
                     let mut child_outers = outer_scopes.to_vec();
                     child_outers.push(scope);
-                    let mut bound_sub = bind_query_ctx(ctx, (**sub).clone(), &child_outers)?;
+                    let mut bound_sub = bind_query_ctx(ctx, sub, &child_outers)?;
                     if bound_sub.output_columns.len() != 1 {
                         return Err(Error::SqlPlan(format!(
                             "IN subquery must return exactly 1 column, got {}",
@@ -712,7 +712,7 @@ fn bind_post_agg_expr_node(
         AstExpr::Exists { subquery, negated } => {
             let mut child_outers = outer_scopes.to_vec();
             child_outers.push(scope);
-            let mut bound_sub = bind_query_ctx(ctx, (**subquery).clone(), &child_outers)?;
+            let mut bound_sub = bind_query_ctx(ctx, subquery, &child_outers)?;
             remap_post_agg_subquery_depth1(&mut bound_sub, group_by, 1)?;
             Ok(HirExpr::Exists {
                 subquery: Box::new(bound_sub),
@@ -722,7 +722,7 @@ fn bind_post_agg_expr_node(
         AstExpr::Subquery(sub) => {
             let mut child_outers = outer_scopes.to_vec();
             child_outers.push(scope);
-            let mut bound_sub = bind_query_ctx(ctx, (**sub).clone(), &child_outers)?;
+            let mut bound_sub = bind_query_ctx(ctx, sub, &child_outers)?;
             if bound_sub.output_columns.len() != 1 {
                 return Err(Error::SqlPlan(format!(
                     "scalar subquery must return exactly 1 column, got {}",

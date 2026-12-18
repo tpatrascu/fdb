@@ -46,17 +46,16 @@ impl Database {
         sql_query: &str,
         refresh_mode: ViewRefreshMode,
     ) -> Result<Arc<MaterializedView>> {
-        let stmt = crate::sql::binder::parse_and_bind(self, sql_query)
-            .map_err(crate::sql::binder::view_bind_error)?;
-        let query = match stmt {
-            crate::sql::binder::BoundStatement::Query(q) => q,
-            _ => {
+        let graph = crate::stack::preparing(self.memory_manager(), || {
+            let stmt = crate::sql::binder::parse_and_bind(self, sql_query)
+                .map_err(crate::sql::binder::view_bind_error)?;
+            let crate::sql::binder::BoundStatement::Query(query) = stmt else {
                 return Err(Error::SqlPlan(
                     "create_materialized_view requires a SQL SELECT/query".into(),
                 ));
-            }
-        };
-        let graph = BoundViewPlan::bind(self, &query, refresh_mode)?;
+            };
+            BoundViewPlan::bind(self, &query, refresh_mode)
+        })?;
         self.create_materialized_view_from_graph(
             name,
             sql_query.trim().trim_end_matches(';').trim().to_string(),

@@ -33,7 +33,8 @@ pub(super) fn bind_hir_expr_inner(
     if let Some(ctx) = ctx {
         ctx.enter_expr()?;
     }
-    let bound = crate::stack::guarded(|| bind_hir_expr_node(ctx, expr, scope, outer_scopes, flags));
+    let bound =
+        crate::stack::try_guarded(|| bind_hir_expr_node(ctx, expr, scope, outer_scopes, flags));
     if let Some(ctx) = ctx {
         ctx.leave_expr();
     }
@@ -173,7 +174,7 @@ fn bind_hir_expr_node(
                     .ok_or_else(|| Error::SqlPlan("subquery not allowed here".into()))?;
                 let mut child_outers = outer_scopes.to_vec();
                 child_outers.push(scope);
-                let bound_sub = bind_query_ctx(binder_ctx, (**sub).clone(), &child_outers)?;
+                let bound_sub = bind_query_ctx(binder_ctx, sub, &child_outers)?;
                 if bound_sub.output_columns.len() != 1 {
                     return Err(Error::SqlPlan(format!(
                         "IN subquery must return exactly 1 column, got {}",
@@ -200,7 +201,7 @@ fn bind_hir_expr_node(
                 .ok_or_else(|| Error::SqlPlan("subquery not allowed here".into()))?;
             let mut child_outers = outer_scopes.to_vec();
             child_outers.push(scope);
-            let bound_sub = bind_query_ctx(binder_ctx, (**subquery).clone(), &child_outers)?;
+            let bound_sub = bind_query_ctx(binder_ctx, subquery, &child_outers)?;
             Ok(HirExpr::Exists {
                 subquery: Box::new(bound_sub),
                 negated: *negated,
@@ -218,7 +219,7 @@ fn bind_hir_expr_node(
                 .ok_or_else(|| Error::SqlPlan("subquery not allowed here".into()))?;
             let mut child_outers = outer_scopes.to_vec();
             child_outers.push(scope);
-            let bound_sub = bind_query_ctx(binder_ctx, (**sub).clone(), &child_outers)?;
+            let bound_sub = bind_query_ctx(binder_ctx, sub, &child_outers)?;
             if bound_sub.output_columns.len() != 1 {
                 return Err(Error::SqlPlan(format!(
                     "scalar subquery must return exactly 1 column, got {}",
