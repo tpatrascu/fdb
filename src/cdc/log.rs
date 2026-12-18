@@ -1,5 +1,6 @@
 //! Thread-safe logical CDC log coordinator (`CdcLog`) managing `<db_dir>/cdc/`.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -39,21 +40,23 @@ struct CdcLogInner {
     /// `observed_commit_ts` (F-002). Commits strictly between the two bounds that are *not*
     /// lost cannot be told apart from lost ones, which is why the resolution is conservative.
     lost_frames: Option<(u64, u64)>,
-    /// `commit_ts` `A` at which a consumer armed recording while the log had never recorded a
-    /// frame (`min_available_commit_ts == 0`), with recording continuously on since.
-    ///
-    /// Invariant: every commit `> A` either appended its frame, or had no logical delta and so
-    /// legitimately has none (or is a lost frame, which degrades the log and blocks appends for
-    /// the rest of the session). The arm point is taken under `commit_ddl_gate.write()`, so no
-    /// commit is in flight, and a transaction that began before the arm and dropped its deltas
-    /// fails closed with `CdcConsumerRaced`. Hence when the first frame ever is appended at
-    /// `F`, the history is complete from `min(F, A + 1)` -- not only from `F`: a frameless
-    /// commit in `(A, F)` is not lost history and must not expire a consumer enrolled at `A + 1`
-    /// (F-003). It is cleared as soon as recording turns off (the last consumer goes away with
-    /// `cdc.enabled = false`), because commits after that may carry deltas without frames, which
-    /// is exactly the F-038 case `min_available_commit_ts` must keep reporting as expired.
-    /// In-memory only: a reopen falls back to the first-frame rule.
-    recording_complete_since: Option<u64>,
+    /// Frame bytes promised by outstanding [`CdcAppendTicket`]s. `prepare_append` rotates the
+    /// active segment when the frame would not fit beside these promises, so a ticketed Stage 3
+    /// append never rotates.
+    reserved_bytes: u64,
+    // The F-003 arming floor lives in `manifest.recording_complete_from` (`0` = unset): `A + 1`
+    // for a consumer that armed recording at commit `A`.
+    //
+    // Invariant: every commit `> A` either appended its frame, or had no logical delta and so
+    // legitimately has none (or is a lost frame, which degrades the log and blocks appends for
+    // the rest of the session). The arm point is taken under `commit_ddl_gate.write()`, so no
+    // commit is in flight, and a transaction that began before the arm and dropped its deltas
+    // fails closed with `CdcConsumerRaced`. Hence when the first frame ever is appended at
+    // `F`, the history is complete from `min(F, A + 1)` -- not only from `F`: a frameless
+    // commit in `(A, F)` is not lost history and must not expire a consumer enrolled at `A + 1`.
+    // The floor is cleared, and the clearing persisted, as soon as recording turns off, because
+    // commits after that may carry deltas without frames (F-038). It is persisted when set, so
+    // a reopen before the first frame keeps it; `CdcLog::open` clears it when nothing records.
     total_batches_appended: u64,
     segments_gc_deleted: u64,
     /// Segments GC unlinked from the manifest whose file could not actually be removed. The log
@@ -125,6 +128,35 @@ impl ObservedFrontier {
     }
 }
 
+/// Space in the active `.clog` segment promised to one commit's frame by
+/// [`CdcLog::prepare_append`]. Consumed by [`CdcLog::append_committed_ticketed`]; dropping an
+/// unconsumed ticket (an aborted commit) withdraws the promise.
+///
+/// Used only on the committing thread, hence the `Cell`.
+pub(crate) struct CdcAppendTicket<'a> {
+    log: &'a CdcLog,
+    bytes: Cell<u64>,
+}
+
+impl CdcAppendTicket<'_> {
+    /// Withdraw the promise under `inner`, returning the promised bytes (`0` once consumed or if
+    /// nothing was promised).
+    fn take_locked(&self, guard: &mut CdcLogInner) -> u64 {
+        let bytes = self.bytes.replace(0);
+        guard.reserved_bytes = guard.reserved_bytes.saturating_sub(bytes);
+        bytes
+    }
+}
+
+impl Drop for CdcAppendTicket<'_> {
+    fn drop(&mut self) {
+        if self.bytes.get() > 0 {
+            let mut guard = self.log.lock_inner();
+            self.take_locked(&mut guard);
+        }
+    }
+}
+
 /// One-shot test fault injected into the `manifest.current` write.
 #[cfg(test)]
 type ManifestWriteHook = Box<dyn FnOnce() -> Result<()> + Send>;
@@ -134,6 +166,9 @@ pub struct CdcLog {
     cdc_dir: PathBuf,
     config: CdcConfig,
     inner: Mutex<CdcLogInner>,
+    /// Serializes `prepare_append`, so concurrent committers decide segment rotation one at a
+    /// time against the same promised-byte total.
+    rotate_lock: Mutex<()>,
     notify_cv: Condvar,
     closed: AtomicBool,
     view_watermark_count: AtomicUsize,
@@ -397,7 +432,10 @@ impl CdcLog {
         if manifest.min_available_commit_ts == 0
             && let Some(first) = manifest.segments.iter().find(|s| s.frame_count > 0)
         {
-            manifest.min_available_commit_ts = first.min_commit_ts;
+            manifest.min_available_commit_ts = match manifest.recording_complete_from {
+                0 => first.min_commit_ts,
+                from => first.min_commit_ts.min(from),
+            };
             manifest_dirty = true;
         }
 
@@ -416,6 +454,13 @@ impl CdcLog {
         } else {
             seg_max_ts.max(manifest.flushed_commit_ts)
         };
+        // View watermarks are in-memory only, so at open only the configuration and durable
+        // slots can keep recording on. With neither, commits of this session may carry deltas
+        // without frames, so a floor left by an earlier session no longer holds.
+        if manifest.recording_complete_from != 0 && !config.enabled && manifest.slots.is_empty() {
+            manifest.recording_complete_from = 0;
+            manifest_dirty = true;
+        }
         if manifest_dirty {
             manifest.flushed_commit_ts = last_commit_ts;
             write_manifest_atomic(&cdc_dir, &mut manifest)?;
@@ -431,7 +476,7 @@ impl CdcLog {
                 last_commit_ts,
                 observed_commit_ts: last_commit_ts,
                 lost_frames: None,
-                recording_complete_since: None,
+                reserved_bytes: 0,
                 total_batches_appended: 0,
                 segments_gc_deleted: 0,
                 segments_gc_unlink_failures: 0,
@@ -441,6 +486,7 @@ impl CdcLog {
                 appends_blocked,
             }),
             notify_cv: Condvar::new(),
+            rotate_lock: Mutex::new(()),
             closed: AtomicBool::new(false),
             view_watermark_count: AtomicUsize::new(0),
             #[cfg(test)]
@@ -525,28 +571,65 @@ impl CdcLog {
         self.config.enabled || !guard.manifest.slots.is_empty() || !guard.view_watermarks.is_empty()
     }
 
-    /// Clear `recording_complete_since` once nothing makes commits record frames any more.
-    fn reset_recording_floor_if_idle_locked(&self, guard: &mut CdcLogInner) {
-        if !self.should_record_locked(guard) {
-            guard.recording_complete_since = None;
+    /// Clear the arming floor once nothing makes commits record frames any more, and persist
+    /// the clearing.
+    ///
+    /// The in-memory manifest is cleared first, so this session is correct even if the write
+    /// fails; every later manifest write then carries the cleared floor.
+    fn reset_recording_floor_if_idle_locked(&self, guard: &mut CdcLogInner) -> Result<()> {
+        if self.should_record_locked(guard) || guard.manifest.recording_complete_from == 0 {
+            return Ok(());
         }
+        guard.manifest.recording_complete_from = 0;
+        let mut candidate = guard.manifest.clone();
+        self.write_manifest_checked(&mut candidate)?;
+        guard.manifest.seq = candidate.seq;
+        Ok(())
     }
 
-    /// Record that a consumer has just armed frame recording at `commit_ts` (F-003).
+    /// Record that a consumer has just armed frame recording at `commit_ts` (F-003), and
+    /// persist the floor so a reopen before the first frame still honours it.
     ///
     /// Must be called with `commit_ddl_gate.write()` held, after the consumer is registered (so
     /// `should_record()` is already true) and with `commit_ts` equal to the latest published
     /// commit: then no commit is in flight and every later commit records its deltas. See
-    /// `CdcLogInner::recording_complete_since` for the invariant. A no-op once the log has
-    /// recorded a frame, because `min_available_commit_ts` is then already authoritative.
-    pub(crate) fn note_recording_armed_at(&self, commit_ts: u64) {
+    /// `CdcLogInner` for the invariant. A no-op once the log has recorded a frame, because
+    /// `min_available_commit_ts` is then already authoritative.
+    pub(crate) fn note_recording_armed_at(&self, commit_ts: u64) -> Result<()> {
         let mut guard = self.lock_inner();
         if guard.manifest.min_available_commit_ts != 0 || !self.should_record_locked(&guard) {
-            return;
+            return Ok(());
         }
         // An existing floor stays valid: it is cleared whenever recording turns off, so its
         // presence proves recording has been on continuously since that earlier arm point.
-        guard.recording_complete_since.get_or_insert(commit_ts);
+        if guard.manifest.recording_complete_from != 0 {
+            return Ok(());
+        }
+        let mut candidate = guard.manifest.clone();
+        candidate.recording_complete_from = commit_ts.saturating_add(1);
+        self.write_manifest_checked(&mut candidate)?;
+        guard.manifest = candidate;
+        Ok(())
+    }
+
+    /// The lowest `commit_ts` this log can serve to a consumer created now, given that every
+    /// commit up to `latest_commit_ts` is published. `latest_commit_ts + 1` means no history
+    /// is available. Call with `commit_ddl_gate.write()` held.
+    pub(crate) fn history_available_from(&self, latest_commit_ts: u64) -> u64 {
+        let guard = self.lock_inner();
+        match (
+            guard.manifest.min_available_commit_ts,
+            guard.manifest.recording_complete_from,
+        ) {
+            (0, 0) => latest_commit_ts.saturating_add(1),
+            (0, from) => from,
+            (min_available, _) => min_available,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_recording_floor(&self) -> u64 {
+        self.lock_inner().manifest.recording_complete_from
     }
 
     /// Record or update a table's column names so `CdcReader` produces named Arrow fields.
@@ -583,7 +666,21 @@ impl CdcLog {
     /// order. Pre-fix a failed append at `T` let `T+1` land cleanly, which advanced
     /// `last_commit_ts` past `T` and made `T` a permanent, silent mid-stream hole.
     pub fn append_committed(&self, commit_ts: u64, txn_id: TxnId, payload: &[u8]) -> Result<()> {
-        self.append_frame_locking(commit_ts, txn_id, payload, true)
+        self.append_frame_locking(commit_ts, txn_id, payload, true, None)
+    }
+
+    /// [`Self::append_committed`] for a frame whose space `prepare_append` promised. The frame
+    /// goes into the active segment even past `segment_size_bytes`, so Stage 3 never performs
+    /// the rotation fsyncs and GC itself. A ticket without a promise (its preparation failed)
+    /// falls back to the inline rotation check.
+    pub(crate) fn append_committed_ticketed(
+        &self,
+        commit_ts: u64,
+        txn_id: TxnId,
+        payload: &[u8],
+        ticket: &CdcAppendTicket<'_>,
+    ) -> Result<()> {
+        self.append_frame_locking(commit_ts, txn_id, payload, true, Some(ticket))
     }
 
     /// Append a frame re-derived from the `wal.log` logical tail during `Database::open`.
@@ -598,7 +695,7 @@ impl CdcLog {
         txn_id: TxnId,
         payload: &[u8],
     ) -> Result<()> {
-        self.append_frame_locking(commit_ts, txn_id, payload, false)
+        self.append_frame_locking(commit_ts, txn_id, payload, false, None)
     }
 
     /// Record an externally detected Stage 3 append failure for `commit_ts` with exactly the
@@ -663,8 +760,11 @@ impl CdcLog {
         txn_id: TxnId,
         payload: &[u8],
         live_commit: bool,
+        ticket: Option<&CdcAppendTicket<'_>>,
     ) -> Result<()> {
         let mut guard = self.lock_inner();
+        // Release the promise under the same lock as the append, whatever its outcome.
+        let promised = ticket.is_some_and(|t| t.take_locked(&mut guard) > 0);
         if live_commit
             && guard.appends_blocked
             && let Some(d) = guard.degradation.as_ref()
@@ -685,7 +785,7 @@ impl CdcLog {
             self.notify_cv.notify_all();
             return Err(err);
         }
-        match self.append_locked(&mut guard, commit_ts, txn_id, payload) {
+        match self.append_locked(&mut guard, commit_ts, txn_id, payload, promised) {
             Ok(()) => {
                 self.notify_cv.notify_all();
                 Ok(())
@@ -741,9 +841,13 @@ impl CdcLog {
     /// `append_locked` runs under the commit sequencer, so when its rotation predicate fires it
     /// performs `seal_and_sync()` + `SegmentWriter::create` + `sync_dir` + a manifest write plus
     /// a GC pass that persists the manifest again -- three to four fsyncs -- while every
-    /// concurrent commit waits to publish (F-017). This applies exactly the same predicate from
-    /// the commit path before any `commit_ts` is reserved, so the rotation I/O happens off the
-    /// sequencer and `append_locked` typically finds a fresh segment already installed.
+    /// concurrent commit waits to publish (F-017). This runs from the commit path before any
+    /// `commit_ts` is reserved and promises the frame's bytes in the active segment
+    /// (`reserved_bytes`). Preparers serialize on `rotate_lock` and rotate when the frame does
+    /// not fit beside the earlier promises, so committers racing at a segment boundary rotate
+    /// here, one at a time. The returned ticket makes `append_committed_ticketed` skip the
+    /// rotation check: a promised frame never rotates inside Stage 3. Concurrent promises may
+    /// carry a segment past `segment_size_bytes` by at most their total.
     ///
     /// It must be called with no commit lock held (`CdcLog::inner` is a leaf below
     /// `commit_publish_state`, `commit_assign_lock` and the WAL locks); calling it under one of
@@ -762,29 +866,64 @@ impl CdcLog {
     /// and before anything of this transaction is durable, so a failure here has nothing to
     /// degrade and no committed state to protect. `rotate_active_segment_locked` already leaves
     /// a partial failure in the consistent "no active writer + sealed meta" state that
-    /// `append_locked` recovers from via `open_new_active_segment_locked`, so the caller simply
-    /// proceeds to the inline path -- which stays in place as the correctness backstop (another
-    /// committer may fill the segment in between, and the rotation must still happen then).
-    /// Turning a failed *optimization* into a commit failure would reject work that would
+    /// `append_locked` recovers from via `open_new_active_segment_locked`. A failed preparation
+    /// returns a ticket that promises nothing, and the append falls back to the inline rotation
+    /// check. Turning a failed optimization into a commit failure would reject work that would
     /// otherwise have succeeded, so the error is dropped rather than reported.
-    pub(crate) fn prepare_append(&self, frame_payload_len: usize) -> Result<()> {
+    pub(crate) fn prepare_append(&self, frame_payload_len: usize) -> CdcAppendTicket<'_> {
+        let _rotating = self
+            .rotate_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut guard = self.lock_inner();
+        let unbacked = CdcAppendTicket {
+            log: self,
+            bytes: Cell::new(0),
+        };
         // A degraded log refuses live appends anyway; rotating for a commit that is about to be
         // rejected would only move bytes around.
         if guard.appends_blocked {
-            return Ok(());
+            return unbacked;
         }
         let frame_bytes = (FRAME_HEADER_LEN + frame_payload_len) as u64;
+        if guard.active_writer.is_none() {
+            let first_ts = guard.last_commit_ts.saturating_add(1);
+            if self
+                .open_new_active_segment_locked(&mut guard, first_ts)
+                .is_err()
+            {
+                return unbacked;
+            }
+        }
+        let reserved = guard.reserved_bytes;
         let needs_rotate = guard.active_writer.as_ref().is_some_and(|w| {
-            w.frame_count() > 0
-                && w.write_offset().saturating_add(frame_bytes)
+            (w.frame_count() > 0 || reserved > 0)
+                && w.write_offset()
+                    .saturating_add(reserved)
+                    .saturating_add(frame_bytes)
                     > self.config.segment_size_bytes as u64
         });
         if needs_rotate {
+            // Frames promised before the rotation land in the new segment. They stay counted,
+            // so the new segment's limit accounts for them as well.
             let placeholder_first_ts = guard.last_commit_ts.saturating_add(1);
-            self.rotate_active_segment_locked(&mut guard, placeholder_first_ts)?;
+            if self
+                .rotate_active_segment_locked(&mut guard, placeholder_first_ts)
+                .is_err()
+            {
+                return unbacked;
+            }
         }
-        Ok(())
+        guard.reserved_bytes = guard.reserved_bytes.saturating_add(frame_bytes);
+        CdcAppendTicket {
+            log: self,
+            bytes: Cell::new(frame_bytes),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_reserved_bytes(&self) -> u64 {
+        self.lock_inner().reserved_bytes
     }
 
     fn append_locked(
@@ -793,6 +932,7 @@ impl CdcLog {
         commit_ts: u64,
         txn_id: TxnId,
         payload: &[u8],
+        promised: bool,
     ) -> Result<()> {
         if commit_ts <= guard.last_commit_ts {
             return Err(Error::CdcCorrupt {
@@ -808,12 +948,15 @@ impl CdcLog {
         let frame_bytes = (FRAME_HEADER_LEN + payload.len()) as u64;
 
         // Rotate active segment if it already has at least 1 frame and adding this frame would
-        // exceed `segment_size_bytes`.
-        let needs_rotate = guard.active_writer.as_ref().is_some_and(|w| {
-            w.frame_count() > 0
-                && w.write_offset().saturating_add(frame_bytes)
-                    > self.config.segment_size_bytes as u64
-        });
+        // exceed `segment_size_bytes`. A promised frame never rotates here: `prepare_append`
+        // already rotated for it, and only concurrent promises can push the segment past the
+        // limit, by at most their total.
+        let needs_rotate = !promised
+            && guard.active_writer.as_ref().is_some_and(|w| {
+                w.frame_count() > 0
+                    && w.write_offset().saturating_add(frame_bytes)
+                        > self.config.segment_size_bytes as u64
+            });
 
         if needs_rotate {
             self.rotate_active_segment_locked(guard, commit_ts)?;
@@ -848,13 +991,13 @@ impl CdcLog {
         // began hundreds of commits late instead of `CdcSlotExpired` (F-038). The first frame
         // ever recorded is that lower bound. `commit_ts` is always >= 1, so this fires once.
         //
-        // A consumer that armed recording before this first frame (`recording_complete_since`)
+        // A consumer that armed recording before this first frame (`recording_complete_from`)
         // proves the commits between its arm point and this frame were frameless rather than
         // lost, so the floor is the arm point + 1 in that case (F-003).
         if guard.manifest.min_available_commit_ts == 0 {
-            guard.manifest.min_available_commit_ts = match guard.recording_complete_since {
-                Some(armed_at) => commit_ts.min(armed_at.saturating_add(1)),
-                None => commit_ts,
+            guard.manifest.min_available_commit_ts = match guard.manifest.recording_complete_from {
+                0 => commit_ts,
+                from => commit_ts.min(from),
             };
         }
         guard.total_batches_appended += 1;
@@ -953,16 +1096,21 @@ impl CdcLog {
         table_filter: Option<Vec<TableId>>,
     ) -> Result<CdcSlot> {
         let acked = from_commit_ts.saturating_sub(1);
-        self.create_slot_acked(name, acked, table_filter)
+        self.create_slot_acked(name, acked, table_filter, None)
     }
 
     /// Create a durable CDC slot with an exact `acked_commit_ts` (used by
     /// `Database::create_cdc_slot_with_snapshot` where `acked_commit_ts == snap.read_ts`).
+    ///
+    /// `armed_at`, when given, is the latest published `commit_ts` with `commit_ddl_gate.write()`
+    /// held: the slot arms recording there, and the F-003 floor is persisted in the same manifest
+    /// write as the slot, so neither can survive a failure without the other.
     pub fn create_slot_acked(
         &self,
         name: &str,
         acked_commit_ts: u64,
         table_filter: Option<Vec<TableId>>,
+        armed_at: Option<u64>,
     ) -> Result<CdcSlot> {
         if name.is_empty() {
             return Err(Error::InvalidConfig(
@@ -992,6 +1140,12 @@ impl CdcLog {
         // silently un-create it.
         let mut candidate = guard.manifest.clone();
         candidate.slots.push(slot.clone());
+        if let Some(armed_at) = armed_at
+            && candidate.min_available_commit_ts == 0
+            && candidate.recording_complete_from == 0
+        {
+            candidate.recording_complete_from = armed_at.saturating_add(1);
+        }
         self.write_manifest_checked(&mut candidate)?;
         guard.manifest = candidate;
         Ok(slot)
@@ -1030,8 +1184,8 @@ impl CdcLog {
         candidate.slots.remove(pos);
         let plan = self.plan_gc(candidate, &guard.view_watermarks);
         let outcome = self.commit_gc_plan_locked(&mut guard, plan);
-        self.reset_recording_floor_if_idle_locked(&mut guard);
-        outcome
+        let reset = self.reset_recording_floor_if_idle_locked(&mut guard);
+        outcome.and(reset)
     }
 
     pub fn get_slot(&self, name: &str) -> Result<CdcSlot> {
@@ -1068,7 +1222,9 @@ impl CdcLog {
     pub fn remove_view_watermark(&self, view_id: ViewId) {
         let mut guard = self.lock_inner();
         guard.view_watermarks.remove(&view_id);
-        self.reset_recording_floor_if_idle_locked(&mut guard);
+        // A failed write leaves the cleared floor in the in-memory manifest, which the next
+        // successful manifest write persists.
+        let _ = self.reset_recording_floor_if_idle_locked(&mut guard);
         self.view_watermark_count
             .store(guard.view_watermarks.len(), Ordering::Release);
     }
@@ -2128,5 +2284,127 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    fn a4_log_dir(label: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir()
+            .join(format!("fdb_cdc_a4_{label}_{}", std::process::id()))
+            .join("cdc");
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Segments ever opened; rotation is the only thing that advances it after the first.
+    fn segments_opened(log: &CdcLog) -> u64 {
+        log.lock_inner().manifest.next_seg_id
+    }
+
+    /// A4: segment rotation (seal, fsyncs, manifest write, GC) happens in `prepare_append`,
+    /// before Stage 1, so a ticketed Stage 3 append never rotates, even when its frame would
+    /// overflow the active segment.
+    #[test]
+    fn ticketed_appends_never_rotate_because_prepare_append_rotates_first() {
+        let dir = a4_log_dir("ticket_rotation");
+        let config = CdcConfig {
+            enabled: true,
+            segment_size_bytes: 512,
+            ..CdcConfig::default()
+        };
+        let log = CdcLog::open(dir.clone(), config).unwrap();
+        let payload = [5u8; 300];
+        for ts in 1..=6u64 {
+            let ticket = log.prepare_append(payload.len());
+            assert!(
+                log.test_reserved_bytes() > 0,
+                "commit {ts} reserved no space"
+            );
+            let segments = segments_opened(&log);
+            log.append_committed_ticketed(ts, TxnId(ts), &payload, &ticket)
+                .unwrap();
+            assert_eq!(
+                segments_opened(&log),
+                segments,
+                "the Stage 3 append of commit {ts} rotated the active segment"
+            );
+            assert_eq!(
+                log.test_reserved_bytes(),
+                0,
+                "the append consumed the promise"
+            );
+            drop(ticket);
+        }
+        assert!(
+            segments_opened(&log) >= 6,
+            "300-byte frames in 512-byte segments must have rotated in prepare_append"
+        );
+        assert_eq!(log.lock_inner().last_commit_ts, 6);
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    /// A4: an aborted commit drops its ticket unconsumed; the promised space is withdrawn so it
+    /// cannot force later rotations.
+    #[test]
+    fn dropping_an_unconsumed_append_ticket_releases_its_reservation() {
+        let dir = a4_log_dir("ticket_release");
+        let config = CdcConfig {
+            enabled: true,
+            ..CdcConfig::default()
+        };
+        let log = CdcLog::open(dir.clone(), config).unwrap();
+        let a = log.prepare_append(100);
+        let b = log.prepare_append(200);
+        let both = log.test_reserved_bytes();
+        assert!(both > 0);
+        drop(a);
+        assert!(log.test_reserved_bytes() < both);
+        drop(b);
+        assert_eq!(log.test_reserved_bytes(), 0);
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    /// A4 (`recording_complete_since` reopen gap): the arming floor is persisted in the
+    /// manifest, so a reopen before the first frame still treats a frameless commit right after
+    /// the arm point as available history.
+    #[test]
+    fn recording_floor_survives_reopen_before_the_first_frame() {
+        let dir = a4_log_dir("floor_reopen");
+        let config = CdcConfig {
+            enabled: true,
+            ..CdcConfig::default()
+        };
+        {
+            let log = CdcLog::open(dir.clone(), config.clone()).unwrap();
+            log.note_recording_armed_at(5).unwrap();
+            assert_eq!(log.test_recording_floor(), 6);
+            assert_eq!(log.history_available_from(7), 6);
+        }
+        let log = CdcLog::open(dir.clone(), config.clone()).unwrap();
+        assert_eq!(
+            log.test_recording_floor(),
+            6,
+            "the floor was lost on reopen"
+        );
+        // Commit 6 was frameless; the first frame is commit 7.
+        log.append_committed(7, TxnId(7), &[1u8; 16]).unwrap();
+        assert_eq!(log.min_available_commit_ts(), 6);
+        drop(log);
+
+        // With recording off and no slots, a reopen clears the floor: this session's commits
+        // may carry deltas without frames.
+        let off = CdcConfig {
+            enabled: false,
+            ..CdcConfig::default()
+        };
+        let dir2 = a4_log_dir("floor_cleared");
+        {
+            let log = CdcLog::open(dir2.clone(), config).unwrap();
+            log.note_recording_armed_at(3).unwrap();
+        }
+        let log = CdcLog::open(dir2.clone(), off).unwrap();
+        assert_eq!(log.test_recording_floor(), 0);
+        drop(log);
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+        let _ = std::fs::remove_dir_all(dir2.parent().unwrap());
     }
 }

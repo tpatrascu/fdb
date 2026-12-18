@@ -19,6 +19,7 @@ use arrow_select::take::take_record_batch;
 
 use crate::cdc::codec::EncodedKeys;
 use crate::dbsp::ops::{DeltaConsolidator, SpineFactory, take_rows_compact};
+use crate::dbsp::retire::RetireSlots;
 use crate::error::{Error, Result};
 use crate::exec::batch::{ExecBatch, compact_owned_byte_view_record_batch, zero_col_record_batch};
 use crate::exec::join_core::conjuncts;
@@ -334,6 +335,7 @@ fn emit_bilinear(
         factory.target_batch_size,
         &factory.memory,
         target,
+        factory.cancelled(),
     )?;
     emit_inner_join_probe(
         dr,
@@ -345,14 +347,15 @@ fn emit_bilinear(
         factory.target_batch_size,
         &factory.memory,
         target,
+        factory.cancelled(),
     )?;
     if let Some(pending) = pending {
-        let cancelled = AtomicBool::new(false);
+        let cancelled = factory.cancelled();
         let pred = conjuncts(residual.to_vec()).unwrap();
         let snap = pending.finish_candidates(&pred)?;
-        let mut iter = snap.scan_all(&cancelled)?;
+        let mut iter = snap.scan_all(cancelled)?;
         while let Some(eb) = iter.next_payload_batch()? {
-            crate::dbsp::circuit::filter_into(&eb, &pred, &factory.op_context(&cancelled), out)?;
+            crate::dbsp::circuit::filter_into(&eb, &pred, &factory.op_context(cancelled), out)?;
         }
     }
     Ok(())
@@ -369,12 +372,12 @@ fn emit_inner_join_probe(
     target_batch_size: usize,
     memory: &Arc<MemoryManager>,
     consolidator: &mut DeltaConsolidator,
+    cancelled: &AtomicBool,
 ) -> Result<()> {
     if probe_snap.is_physically_empty() || build_snap.is_physically_empty() {
         return Ok(());
     }
-    let cancelled = AtomicBool::new(false);
-    let mut probe_iter = probe_snap.scan_all(&cancelled)?;
+    let mut probe_iter = probe_snap.scan_all(cancelled)?;
     let tile_limit = target_batch_size.max(1);
     let tile_byte_cap = (memory.limit_bytes() / 16)
         .clamp(16 * 1024, 256 * 1024)
@@ -418,9 +421,9 @@ fn emit_inner_join_probe(
             }
 
             let mut build_iter = if keys.is_empty() {
-                build_snap.scan_all(&cancelled)?
+                build_snap.scan_all(cancelled)?
             } else {
-                build_snap.seek_prefix_iter(prefix, &cancelled)?
+                build_snap.seek_prefix_iter(prefix, cancelled)?
             };
             while let Some(bb) = build_iter.next_payload_batch()? {
                 let bn = bb.num_rows();
@@ -707,12 +710,12 @@ fn prepare_right_count_update(
     staged_right_snap: &SpineSnapshot,
     keys: &JoinKeySpec,
     target_batch_size: usize,
+    cancelled: &AtomicBool,
 ) -> Result<PreparedSpineUpdate> {
     if staged_right_snap.is_physically_empty() {
         return rc_spine.prepare_delta(&ExecBatch::empty(Arc::clone(rc_spine.schema())));
     }
-    let cancelled = AtomicBool::new(false);
-    let mut iter = staged_right_snap.scan_all(&cancelled)?;
+    let mut iter = staged_right_snap.scan_all(cancelled)?;
     let mut mem_runs: Vec<SpineRun> = Vec::new();
     let mut disk_runs: Vec<SpineRun> = Vec::new();
     let mut staged_mem_bytes = 0usize;
@@ -930,18 +933,18 @@ fn compute_left_batch_residual_matches(
     joined_schema: &SchemaRef,
     target_batch_size: usize,
     memory: &Arc<MemoryManager>,
+    cancelled: &AtomicBool,
 ) -> Result<Vec<bool>> {
     let ln = left_rb.num_rows();
     let mut matched = vec![false; ln];
     if ln == 0 || right_snap.is_physically_empty() {
         return Ok(matched);
     }
-    let cancelled = AtomicBool::new(false);
     let mut remaining = ln;
     let mut right_iter = if is_empty_keys {
-        right_snap.scan_all(&cancelled)?
+        right_snap.scan_all(cancelled)?
     } else {
-        right_snap.seek_prefix_iter(prefix, &cancelled)?
+        right_snap.seek_prefix_iter(prefix, cancelled)?
     };
     let tile_limit = target_batch_size.max(1);
     let tile_byte_cap = (memory.limit_bytes() / 16)
@@ -1189,8 +1192,8 @@ impl SpineBilinearJoinOp {
     pub fn apply_prepared(
         &mut self,
         step: PreparedJoinStep,
-    ) -> (SpineSnapshot, Vec<RetiredSpineResources>) {
-        let mut retired = Vec::with_capacity(PreparedJoinStep::RETIRED_SPINE_COUNT);
+    ) -> (SpineSnapshot, RetireSlots<RetiredSpineResources>) {
+        let mut retired = RetireSlots::with_capacity(PreparedJoinStep::RETIRED_SPINE_COUNT);
         let out = self.apply_prepared_into(step, &mut retired);
         (out, retired)
     }
@@ -1200,7 +1203,7 @@ impl SpineBilinearJoinOp {
     pub fn apply_prepared_into(
         &mut self,
         step: PreparedJoinStep,
-        retired: &mut Vec<RetiredSpineResources>,
+        retired: &mut RetireSlots<RetiredSpineResources>,
     ) -> SpineSnapshot {
         retired.push(self.left_spine.apply_prepared(step.left_update));
         retired.push(self.right_spine.apply_prepared(step.right_update));
@@ -1318,6 +1321,7 @@ fn prepare_match_transition_join(
                 &staged_right_snap,
                 keys,
                 factory.target_batch_size,
+                factory.cancelled(),
             )?;
             let new_rc = upd.snapshot();
             (Some(old_rc), Some(upd), Some(new_rc))
@@ -1345,9 +1349,9 @@ fn prepare_match_transition_join(
     }
 
     // Merge-walk distinct touched join-key prefixes across `staged_left_snap` and `staged_right_snap`.
-    let cancelled = AtomicBool::new(false);
-    let mut left_prefixes = DistinctPrefixIter::new(&staged_left_snap, keys, &cancelled)?;
-    let mut right_prefixes = DistinctPrefixIter::new(&staged_right_snap, keys, &cancelled)?;
+    let cancelled = factory.cancelled();
+    let mut left_prefixes = DistinctPrefixIter::new(&staged_left_snap, keys, cancelled)?;
+    let mut right_prefixes = DistinctPrefixIter::new(&staged_right_snap, keys, cancelled)?;
     let mut next_lp = left_prefixes.next_prefix()?;
     let mut next_rp = right_prefixes.next_prefix()?;
 
@@ -1390,6 +1394,7 @@ fn prepare_match_transition_join(
                     output_schema,
                     right_schema,
                     &mut consolidator,
+                    factory.cancelled(),
                 )?;
             }
             continue;
@@ -1425,6 +1430,7 @@ fn prepare_match_transition_join(
                         output_schema,
                         right_schema,
                         &mut consolidator,
+                        factory.cancelled(),
                     )?;
                 }
             } else if new_matched == emit_when_matched {
@@ -1438,6 +1444,7 @@ fn prepare_match_transition_join(
                     output_schema,
                     right_schema,
                     &mut consolidator,
+                    factory.cancelled(),
                 )?;
             } else {
                 // Transitioned from emitting -> not-emitting: emit -w for all positive rows in old_left[prefix].
@@ -1450,6 +1457,7 @@ fn prepare_match_transition_join(
                     output_schema,
                     right_schema,
                     &mut consolidator,
+                    factory.cancelled(),
                 )?;
             }
         } else {
@@ -1457,9 +1465,9 @@ fn prepare_match_transition_join(
             if !right_touched {
                 // Only `staged_left[prefix]` rows changed; right state is unchanged (`old_right_snap`).
                 let mut iter = if keys.is_empty() {
-                    staged_left_snap.scan_all(&cancelled)?
+                    staged_left_snap.scan_all(cancelled)?
                 } else {
-                    staged_left_snap.seek_prefix_iter(&prefix, &cancelled)?
+                    staged_left_snap.seek_prefix_iter(&prefix, cancelled)?
                 };
                 while let Some((eb, enc)) = iter.next_batch()? {
                     let n = eb.num_rows();
@@ -1475,6 +1483,7 @@ fn prepare_match_transition_join(
                         joined_schema,
                         factory.target_batch_size,
                         &factory.memory,
+                        factory.cancelled(),
                     )?;
                     let ws = eb.weights_slice();
                     let mut out_ws = Vec::with_capacity(n);
@@ -1516,9 +1525,9 @@ fn prepare_match_transition_join(
                         continue;
                     }
                     let mut iter = if keys.is_empty() {
-                        left_snap.scan_all(&cancelled)?
+                        left_snap.scan_all(cancelled)?
                     } else {
-                        left_snap.seek_prefix_iter(&prefix, &cancelled)?
+                        left_snap.seek_prefix_iter(&prefix, cancelled)?
                     };
                     while let Some(eb) = iter.next_payload_batch()? {
                         let n = eb.num_rows();
@@ -1534,6 +1543,7 @@ fn prepare_match_transition_join(
                             joined_schema,
                             factory.target_batch_size,
                             &factory.memory,
+                            factory.cancelled(),
                         )?;
                         let ws = eb.weights_slice();
                         let mut out_ws = Vec::with_capacity(n);
@@ -1588,12 +1598,12 @@ fn emit_left_delta_exact_positive_change(
     output_schema: &SchemaRef,
     right_schema: &SchemaRef,
     consolidator: &mut DeltaConsolidator,
+    cancelled: &AtomicBool,
 ) -> Result<()> {
-    let cancelled = AtomicBool::new(false);
     let mut iter = if is_empty_keys {
-        staged_left_snap.scan_all(&cancelled)?
+        staged_left_snap.scan_all(cancelled)?
     } else {
-        staged_left_snap.seek_prefix_iter(prefix, &cancelled)?
+        staged_left_snap.seek_prefix_iter(prefix, cancelled)?
     };
     while let Some((eb, enc)) = iter.next_batch()? {
         let n = eb.num_rows();
@@ -1639,15 +1649,15 @@ fn emit_all_positive_left_under_prefix(
     output_schema: &SchemaRef,
     right_schema: &SchemaRef,
     consolidator: &mut DeltaConsolidator,
+    cancelled: &AtomicBool,
 ) -> Result<()> {
     if left_snap.is_physically_empty() {
         return Ok(());
     }
-    let cancelled = AtomicBool::new(false);
     let mut iter = if is_empty_keys {
-        left_snap.scan_all(&cancelled)?
+        left_snap.scan_all(cancelled)?
     } else {
-        left_snap.seek_prefix_iter(prefix, &cancelled)?
+        left_snap.seek_prefix_iter(prefix, cancelled)?
     };
     while let Some(eb) = iter.next_payload_batch()? {
         let n = eb.num_rows();
@@ -1760,8 +1770,8 @@ impl SpineOuterJoinOp {
     pub fn apply_prepared(
         &mut self,
         step: PreparedJoinStep,
-    ) -> (SpineSnapshot, Vec<RetiredSpineResources>) {
-        let mut retired = Vec::with_capacity(PreparedJoinStep::RETIRED_SPINE_COUNT);
+    ) -> (SpineSnapshot, RetireSlots<RetiredSpineResources>) {
+        let mut retired = RetireSlots::with_capacity(PreparedJoinStep::RETIRED_SPINE_COUNT);
         let out = self.apply_prepared_into(step, &mut retired);
         (out, retired)
     }
@@ -1771,7 +1781,7 @@ impl SpineOuterJoinOp {
     pub fn apply_prepared_into(
         &mut self,
         step: PreparedJoinStep,
-        retired: &mut Vec<RetiredSpineResources>,
+        retired: &mut RetireSlots<RetiredSpineResources>,
     ) -> SpineSnapshot {
         retired.push(self.left_spine.apply_prepared(step.left_update));
         retired.push(self.right_spine.apply_prepared(step.right_update));
@@ -1886,8 +1896,8 @@ impl SpineSemiJoinOp {
     pub fn apply_prepared(
         &mut self,
         step: PreparedJoinStep,
-    ) -> (SpineSnapshot, Vec<RetiredSpineResources>) {
-        let mut retired = Vec::with_capacity(PreparedJoinStep::RETIRED_SPINE_COUNT);
+    ) -> (SpineSnapshot, RetireSlots<RetiredSpineResources>) {
+        let mut retired = RetireSlots::with_capacity(PreparedJoinStep::RETIRED_SPINE_COUNT);
         let out = self.apply_prepared_into(step, &mut retired);
         (out, retired)
     }
@@ -1897,7 +1907,7 @@ impl SpineSemiJoinOp {
     pub fn apply_prepared_into(
         &mut self,
         step: PreparedJoinStep,
-        retired: &mut Vec<RetiredSpineResources>,
+        retired: &mut RetireSlots<RetiredSpineResources>,
     ) -> SpineSnapshot {
         retired.push(self.left_spine.apply_prepared(step.left_update));
         retired.push(self.right_spine.apply_prepared(step.right_update));

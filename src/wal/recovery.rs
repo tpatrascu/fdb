@@ -109,37 +109,17 @@ pub fn recover(
 
     // Any other failure (torn page, checksum mismatch, missing page) stays recoverable: a
     // checkpointed WAL may still carry a usable page-0 image.
-    let (mut frames, valid_len, had_corrupt_tail) = wal.read_all_frames()?;
-    if had_corrupt_tail {
-        wal.truncate_to(valid_len)?;
-    }
-
-    let (meta, restore_meta) = match checkpoint_meta(&frames)? {
-        Some((image, backup))
-            if disk_meta
-                .as_ref()
-                .map_or(true, |meta| meta.lsn < backup.lsn) =>
-        {
-            if image.len() != disk.page_size() {
-                return Err(Error::CorruptPage {
-                    page_id: PageId::META,
-                    reason: "checkpoint page size differs from the database".into(),
-                });
-            }
-            // Copy this one page out of `frames` so the logical-tail assembly below can *move*
-            // chunk payloads out of their frames rather than clone them: borrowing the image
-            // would pin `frames` immutably until the restore write far below.
-            (backup, Some(image.to_vec()))
-        }
-        _ => (disk_meta?, None),
-    };
-    let mut next_txn_id = meta.next_txn_id.0;
-    let mut next_commit_ts = meta.next_commit_ts;
-    let mut next_table_id = meta.next_table_id;
-    let mut next_index_id = meta.next_index_id;
-    let mut next_view_id = meta.next_view_id;
-    let mut cdc_flushed_commit_ts = meta.cdc_flushed_commit_ts;
-    let mut max_lsn = meta.lsn.0.max(meta.checkpoint_lsn.0);
+    //
+    // Recovery streams `wal.log` in passes instead of loading it (`e82b170/F-043`). This first
+    // pass keeps only per-frame metadata, the newest checkpoint meta image and the outcome
+    // maxima; payloads needed later are re-read by offset or by the redo passes.
+    let mut frames = wal.frame_iter()?;
+    // Newest `PageImage(META)`: `(lsn, image)`. Validated after the pass, as before.
+    let mut last_meta_image: Option<(Lsn, Vec<u8>)> = None;
+    let mut max_lsn = 0u64;
+    let mut next_txn_id = 0u64;
+    let mut next_commit_ts = 0u64;
+    let mut cdc_flushed_commit_ts = 0u64;
 
     // --- Phase 1: Analysis ---
     // Locate the latest Checkpoint record (if any) and reconstruct transaction outcomes.
@@ -147,13 +127,30 @@ pub fn recover(
     let mut seen_txns: HashSet<TxnId> = HashSet::new();
     // Where each committed transaction's logical chunks live, *not* their payloads: the owning
     // `commit_ts` is only known once this scan reaches the `TxnCommit` record, and
-    // `cdc_projected_through` cannot be applied before then. Recording `(seq, is_last, frame)`
+    // `cdc_projected_through` cannot be applied before then. Recording `(seq, is_last, offset)`
     // keeps the analysis pass allocation-free in payload bytes while still letting the assembly
     // pass below validate every committed transaction's chunk sequence.
-    let mut chunk_frames: HashMap<TxnId, Vec<(u32, bool, usize)>> = HashMap::new();
-    let mut recovered_ddls: Vec<(u64, usize)> = Vec::new();
+    let mut chunk_frames: HashMap<TxnId, Vec<(u32, bool, u64)>> = HashMap::new();
+    let mut recovered_ddls: Vec<(u64, u64)> = Vec::new();
+    // A `LogicalDdl` counts only if the very next frame is its committing catalog record.
+    let mut pending_ddl: Option<(u64, u64)> = None;
 
-    for (frame_idx, frame) in frames.iter().enumerate() {
+    while let Some(frame) = frames.next_frame()? {
+        if let Some((commit_ts, offset)) = pending_ddl.take() {
+            // `LogicalDdl` is always appended atomically immediately BEFORE its committing
+            // `PageImage(CATALOG)` or `DropTable` frame in `append_batch`. If that committing
+            // frame was torn/missing, discard this `LogicalDdl`.
+            if matches!(
+                &frame.record,
+                WalRecord::PageImage {
+                    page_id: PageId::CATALOG,
+                    ..
+                } | WalRecord::DropTable { .. }
+            ) {
+                next_commit_ts = next_commit_ts.max(commit_ts + 1);
+                recovered_ddls.push((commit_ts, offset));
+            }
+        }
         if frame.lsn.0 > max_lsn {
             max_lsn = frame.lsn.0;
         }
@@ -163,7 +160,13 @@ pub fn recover(
                 next_txn_id = frame.txn_id.0 + 1;
             }
         }
-        match &frame.record {
+        match frame.record {
+            WalRecord::PageImage {
+                page_id: PageId::META,
+                image,
+            } => {
+                last_meta_image = Some((frame.lsn, image));
+            }
             WalRecord::Checkpoint {
                 checkpoint_lsn,
                 next_txn_id: ck_txn,
@@ -176,51 +179,71 @@ pub fn recover(
                     max_lsn = checkpoint_lsn.0;
                 }
                 next_txn_id = next_txn_id.max(ck_txn.0);
-                next_commit_ts = next_commit_ts.max(*ck_ts);
-                cdc_flushed_commit_ts = cdc_flushed_commit_ts.max(*ck_cdc_ts);
-                for &(tid, ts) in committed_txns {
+                next_commit_ts = next_commit_ts.max(ck_ts);
+                cdc_flushed_commit_ts = cdc_flushed_commit_ts.max(ck_cdc_ts);
+                for (tid, ts) in committed_txns {
                     txn_statuses.insert(tid, RecoveredTxnStatus::Committed(ts));
                 }
-                for &tid in aborted_txns {
+                for tid in aborted_txns {
                     txn_statuses.insert(tid, RecoveredTxnStatus::Aborted);
                 }
             }
             WalRecord::LogicalDeltaChunk { seq, is_last, .. } => {
-                chunk_frames
-                    .entry(frame.txn_id)
-                    .or_default()
-                    .push((*seq, *is_last, frame_idx));
+                chunk_frames.entry(frame.txn_id).or_default().push((
+                    seq,
+                    is_last,
+                    frame.byte_offset,
+                ));
             }
             WalRecord::LogicalDdl { commit_ts, .. } => {
-                // `LogicalDdl` is always appended atomically immediately BEFORE its
-                // committing `PageImage(CATALOG)` or `DropTable` frame in `append_batch`.
-                // If that committing frame was torn/missing, discard this `LogicalDdl`.
-                let ddl_committed = frames.get(frame_idx + 1).is_some_and(|next| {
-                    matches!(
-                        &next.record,
-                        WalRecord::PageImage {
-                            page_id: PageId::CATALOG,
-                            ..
-                        } | WalRecord::DropTable { .. }
-                    )
-                });
-                if ddl_committed {
-                    next_commit_ts = next_commit_ts.max(*commit_ts + 1);
-                    recovered_ddls.push((*commit_ts, frame_idx));
-                }
+                pending_ddl = Some((commit_ts, frame.byte_offset));
             }
             WalRecord::TxnCommit { txn_id, commit_ts } => {
-                txn_statuses.insert(*txn_id, RecoveredTxnStatus::Committed(*commit_ts));
+                txn_statuses.insert(txn_id, RecoveredTxnStatus::Committed(commit_ts));
                 next_txn_id = next_txn_id.max(txn_id.0 + 1);
-                next_commit_ts = next_commit_ts.max(*commit_ts + 1);
+                next_commit_ts = next_commit_ts.max(commit_ts + 1);
             }
             WalRecord::TxnAbort { txn_id } => {
-                txn_statuses.insert(*txn_id, RecoveredTxnStatus::Aborted);
+                txn_statuses.insert(txn_id, RecoveredTxnStatus::Aborted);
                 next_txn_id = next_txn_id.max(txn_id.0 + 1);
             }
             _ => {}
         }
     }
+    let valid_len = frames.valid_len();
+    let had_corrupt_tail = frames.had_corrupt_tail();
+    if had_corrupt_tail {
+        wal.truncate_to(valid_len)?;
+    }
+
+    let checkpoint = match &last_meta_image {
+        Some((lsn, image)) => Some((image.as_slice(), validate_checkpoint_meta(image, *lsn)?)),
+        None => None,
+    };
+    let (meta, restore_meta) = match checkpoint {
+        Some((image, backup))
+            if disk_meta
+                .as_ref()
+                .map_or(true, |meta| meta.lsn < backup.lsn) =>
+        {
+            if image.len() != disk.page_size() {
+                return Err(Error::CorruptPage {
+                    page_id: PageId::META,
+                    reason: "checkpoint page size differs from the database".into(),
+                });
+            }
+            (backup, Some(image.to_vec()))
+        }
+        _ => (disk_meta?, None),
+    };
+    drop(last_meta_image);
+    let next_txn_id = next_txn_id.max(meta.next_txn_id.0);
+    let next_commit_ts = next_commit_ts.max(meta.next_commit_ts);
+    let mut next_table_id = meta.next_table_id;
+    let mut next_index_id = meta.next_index_id;
+    let mut next_view_id = meta.next_view_id;
+    let cdc_flushed_commit_ts = cdc_flushed_commit_ts.max(meta.cdc_flushed_commit_ts);
+    let max_lsn = max_lsn.max(meta.lsn.0.max(meta.checkpoint_lsn.0));
 
     // Any transaction that wrote WAL records without a Commit/Abort record crashed in-flight.
     let mut uncommitted_txns: HashSet<TxnId> = HashSet::new();
@@ -254,8 +277,8 @@ pub fn recover(
         // `chunk_frames` entries are only ever created by pushing, so `chunks` is never empty
         // and this is always overwritten before either error below can fire.
         let mut chunk_offset = 0u64;
-        for (expected_seq, (seq, is_last, frame_idx)) in chunks.into_iter().enumerate() {
-            chunk_offset = frames[frame_idx].byte_offset;
+        for (expected_seq, (seq, is_last, offset)) in chunks.into_iter().enumerate() {
+            chunk_offset = offset;
             if seq != expected_seq as u32 || saw_last {
                 return Err(Error::CorruptWal {
                     offset: chunk_offset,
@@ -274,11 +297,14 @@ pub fn recover(
             }
             saw_last = is_last;
             if project {
-                let WalRecord::LogicalDeltaChunk { payload, .. } = &mut frames[frame_idx].record
+                let WalRecord::LogicalDeltaChunk { payload, .. } = frames.frame_at(offset)?.record
                 else {
-                    unreachable!("chunk_frames only records LogicalDeltaChunk frame indices");
+                    return Err(Error::CorruptWal {
+                        offset,
+                        reason: "LogicalDeltaChunk frame changed between recovery passes".into(),
+                    });
                 };
-                payloads.push(std::mem::take(payload));
+                payloads.push(payload);
             }
         }
         if !saw_last {
@@ -299,18 +325,19 @@ pub fn recover(
             });
         }
     }
-    for (commit_ts, frame_idx) in recovered_ddls {
+    for (commit_ts, offset) in recovered_ddls {
         if commit_ts <= cdc_projected_through {
             continue;
         }
-        let WalRecord::LogicalDdl { payload, .. } = &mut frames[frame_idx].record else {
-            unreachable!("recovered_ddls only records LogicalDdl frame indices");
+        let WalRecord::LogicalDdl { payload, .. } = frames.frame_at(offset)?.record else {
+            return Err(Error::CorruptWal {
+                offset,
+                reason: "LogicalDdl frame changed between recovery passes".into(),
+            });
         };
-        recovered_cdc_frames.push(RecoveredCdcFrame::Ddl {
-            commit_ts,
-            payload: std::mem::take(payload),
-        });
+        recovered_cdc_frames.push(RecoveredCdcFrame::Ddl { commit_ts, payload });
     }
+    drop(frames);
     recovered_cdc_frames.sort_unstable_by_key(RecoveredCdcFrame::commit_ts);
 
     let mut page_cache = HashMap::new();
@@ -331,7 +358,12 @@ pub fn recover(
 
     // A later full image includes all earlier changes to its page. Install images first
     // so slot records only replay against the page layout that originally received them.
-    for frame in &frames {
+    let mut frames = wal.frame_iter()?;
+    while let Some(frame) = frames.next_frame()? {
+        if frame.byte_offset >= valid_len {
+            break;
+        }
+        let frame = &frame;
         let images: &[(_, _)] = match &frame.record {
             WalRecord::PageImage {
                 page_id: PageId::META,
@@ -577,7 +609,12 @@ pub fn recover(
         .map(|entry| (entry.schema.table_id, entry.schema))
         .collect();
 
-    for frame in &frames {
+    let mut frames = wal.frame_iter()?;
+    while let Some(frame) = frames.next_frame()? {
+        if frame.byte_offset >= valid_len {
+            break;
+        }
+        let frame = &frame;
         match &frame.record {
             WalRecord::IndexInsert {
                 table_id,
@@ -928,18 +965,23 @@ pub(crate) fn checkpoint_meta(frames: &[WalFrame]) -> Result<Option<(&[u8], Meta
             image,
         } = &frame.record
         {
-            validate_page_size(image.len())?;
-            let meta = MetaPageData::read_from(image)?;
-            if meta.page_size as usize != image.len() || meta.lsn != frame.lsn {
-                return Err(Error::CorruptPage {
-                    page_id: PageId::META,
-                    reason: "invalid checkpoint meta image".into(),
-                });
-            }
-            return Ok(Some((image, meta)));
+            return Ok(Some((image, validate_checkpoint_meta(image, frame.lsn)?)));
         }
     }
     Ok(None)
+}
+
+/// Decode a checkpoint's `PageImage(META)` logged at `lsn`.
+fn validate_checkpoint_meta(image: &[u8], lsn: Lsn) -> Result<MetaPageData> {
+    validate_page_size(image.len())?;
+    let meta = MetaPageData::read_from(image)?;
+    if meta.page_size as usize != image.len() || meta.lsn != lsn {
+        return Err(Error::CorruptPage {
+            page_id: PageId::META,
+            reason: "invalid checkpoint meta image".into(),
+        });
+    }
+    Ok(meta)
 }
 
 fn load_page<'a>(

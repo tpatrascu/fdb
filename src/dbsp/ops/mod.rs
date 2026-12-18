@@ -50,6 +50,79 @@ pub struct SpineFactory {
     pub exec_stats: Option<Arc<AtomicExecutionStats>>,
     next_dir_spine_idx: Arc<AtomicU64>,
     consolidator_staged_rows: Arc<AtomicU64>,
+    /// Cancellation token shared by every spine, consolidator and operator step this factory
+    /// creates. A materialized view sets it on DROP or database shutdown, so in-flight
+    /// preparation, compaction and replay return [`Error::Cancelled`] at the next batch,
+    /// prefix or block boundary.
+    cancel: Arc<AtomicBool>,
+    /// Per-operator test hooks of the circuit this factory belongs to.
+    #[cfg(test)]
+    pub(crate) test_op_hooks: Option<Arc<TestOpHooks>>,
+}
+
+/// A one-shot hook run at the start of the next step of a stateful operator kind, and the
+/// outcome of that step (cfg(test)).
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct TestOpHooks {
+    armed: std::sync::Mutex<Option<(&'static str, TestOpHook)>>,
+    /// `Some(cancelled)` once the hooked step returned: whether it returned `Error::Cancelled`.
+    outcome: std::sync::Mutex<Option<bool>>,
+    outcome_cv: std::sync::Condvar,
+}
+
+/// Receives the circuit's cancellation token.
+#[cfg(test)]
+pub(crate) type TestOpHook = Box<dyn FnOnce(&AtomicBool) + Send>;
+
+#[cfg(test)]
+impl TestOpHooks {
+    /// Run `hook` at the start of the next step of an operator labelled `label`: `"distinct"`,
+    /// `"join"`, `"group_by"`, `"window"` or `"top_k"`.
+    pub(crate) fn arm(&self, label: &'static str, hook: TestOpHook) {
+        *self.outcome.lock().unwrap() = None;
+        *self.armed.lock().unwrap() = Some((label, hook));
+    }
+
+    /// Wait for the hooked step to return; `Some(true)` if it returned `Error::Cancelled`.
+    pub(crate) fn wait_outcome(&self, timeout: std::time::Duration) -> Option<bool> {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut out = self.outcome.lock().unwrap();
+        while out.is_none() {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            out = self.outcome_cv.wait_timeout(out, deadline - now).unwrap().0;
+        }
+        *out
+    }
+
+    /// Run the hook if it is armed for `label`; returns whether it ran.
+    fn run(&self, label: &'static str, cancelled: &AtomicBool) -> bool {
+        let hook = {
+            let mut armed = self.armed.lock().unwrap();
+            match armed.take() {
+                Some((l, hook)) if l == label => Some(hook),
+                other => {
+                    *armed = other;
+                    None
+                }
+            }
+        };
+        match hook {
+            Some(hook) => {
+                hook(cancelled);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn finish(&self, cancelled: bool) {
+        *self.outcome.lock().unwrap() = Some(cancelled);
+        self.outcome_cv.notify_all();
+    }
 }
 
 impl SpineFactory {
@@ -71,7 +144,62 @@ impl SpineFactory {
             exec_stats: None,
             next_dir_spine_idx: Arc::new(AtomicU64::new(0)),
             consolidator_staged_rows: Arc::new(AtomicU64::new(0)),
+            cancel: Arc::new(AtomicBool::new(false)),
+            #[cfg(test)]
+            test_op_hooks: None,
         }
+    }
+
+    /// Run one stateful operator step labelled `label`, through the test hook if armed.
+    #[inline]
+    pub(crate) fn run_op_step<T>(
+        &self,
+        label: &'static str,
+        step: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        #[cfg(test)]
+        let hooked = self
+            .test_op_hooks
+            .as_ref()
+            .is_some_and(|h| h.run(label, &self.cancel));
+        #[cfg(not(test))]
+        let _ = label;
+        let out = step();
+        #[cfg(test)]
+        if hooked {
+            self.test_op_hooks
+                .as_ref()
+                .unwrap()
+                .finish(matches!(out, Err(Error::Cancelled)));
+        }
+        out
+    }
+
+    /// Use `cancel` as the cancellation token of everything this factory creates.
+    pub fn with_cancellation(mut self, cancel: Arc<AtomicBool>) -> Self {
+        self.cancel = cancel;
+        self
+    }
+
+    /// The shared cancellation token (see [`Self::with_cancellation`]).
+    #[inline]
+    pub fn cancelled(&self) -> &AtomicBool {
+        &self.cancel
+    }
+
+    /// A shared handle to the cancellation token.
+    #[inline]
+    pub fn cancellation(&self) -> &Arc<AtomicBool> {
+        &self.cancel
+    }
+
+    /// Return [`Error::Cancelled`] once the token is set.
+    #[inline]
+    pub fn check_cancelled(&self) -> Result<()> {
+        if self.cancel.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
+        Ok(())
     }
 
     /// Use `bytes` (clamped to at least `MIN_TARGET_BATCH_BYTES`) as the per-chunk byte target.
@@ -135,6 +263,7 @@ impl SpineFactory {
             self.global_compactions.clone(),
         )?;
         spine.set_exec_stats(self.exec_stats.clone());
+        spine.set_cancellation(Arc::clone(&self.cancel));
         Ok(spine)
     }
 
@@ -474,6 +603,7 @@ impl DeltaConsolidator {
         )
         .expect("FullRow SpineKeySpec is always valid");
         spine.set_enable_bloom(false);
+        spine.set_cancellation(Arc::clone(&factory.cancel));
         Self {
             spine,
             schema,
@@ -822,7 +952,7 @@ impl DeltaConsolidator {
         mut self,
         overflow_filter: Option<&crate::exec::vec_expr::VecExpr>,
     ) -> Result<SpineSnapshot> {
-        let cancelled = AtomicBool::new(false);
+        let cancelled = self.spine.cancellation();
         let wide_schema = self.wide_schema();
         let payload_cols = self.schema.fields().len();
 
@@ -1215,7 +1345,7 @@ impl DeltaConsolidator {
                 self.target_batch_size,
             ));
         }
-        let cancelled = AtomicBool::new(false);
+        let cancelled = self.spine.cancellation();
         let mut cursor = MergeCursor::new(
             Arc::clone(&self.schema),
             sources,
@@ -1602,6 +1732,60 @@ mod tests {
         )
         .unwrap();
         ExecBatch::with_weights(rb, Int64Array::from(vec![weight])).unwrap()
+    }
+
+    fn int_rows(values: &[i64]) -> ExecBatch {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "n",
+            ArrowDataType::Int64,
+            false,
+        )]));
+        let rb = RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(values.to_vec()))])
+            .unwrap();
+        ExecBatch::new(rb)
+    }
+
+    /// A4: a factory's cancellation token reaches every spine and consolidator it creates.
+    /// Once set, spine compaction (in memory and to disk), the flush-to-disk path and
+    /// consolidation return `Error::Cancelled` instead of running to completion.
+    #[test]
+    fn cancellation_token_stops_spine_compaction_flush_and_consolidation() {
+        let memory = Arc::new(MemoryManager::new(64 * 1024 * 1024, 0.75));
+        let spill = Arc::new(SpillManager::ephemeral());
+        let token = Arc::new(AtomicBool::new(false));
+        let factory =
+            SpineFactory::ephemeral(Arc::clone(&memory), Arc::clone(&spill), 1 << 20, 64, None)
+                .with_cancellation(Arc::clone(&token));
+        let schema = int_rows(&[]).schema();
+
+        let mut spine = factory
+            .create_spine(Arc::clone(&schema), SpineKeySpec::FullRow)
+            .unwrap();
+        for chunk in 0..3i64 {
+            let values: Vec<i64> = (0..100).map(|i| (i * 3 + chunk) % 150).collect();
+            spine.insert_delta(&int_rows(&values)).unwrap();
+        }
+        let mut consolidator = factory.create_temp_consolidator(Arc::clone(&schema));
+        for chunk in 0..3i64 {
+            let values: Vec<i64> = (0..100).map(|i| (i * 5 + chunk) % 120).collect();
+            consolidator.push_batch(&int_rows(&values)).unwrap();
+        }
+
+        token.store(true, Ordering::Release);
+        // Staging a delta that merges with existing runs.
+        assert!(matches!(
+            spine.insert_delta(&int_rows(&(0..100).collect::<Vec<_>>())),
+            Err(Error::Cancelled)
+        ));
+        assert!(matches!(
+            spine.flush_all_to_disk(false),
+            Err(Error::Cancelled)
+        ));
+        assert!(matches!(
+            spine.compact_into_single_disk_run(false),
+            Err(Error::Cancelled)
+        ));
+        assert!(matches!(consolidator.finish(), Err(Error::Cancelled)));
     }
 
     #[test]

@@ -922,9 +922,12 @@ impl<'a> PhysicalLowerer<'a> {
                 // past the source width, surfacing as "column index N out of bounds" instead
                 // of naming the real problem. Fail loudly instead: the view genuinely is not
                 // available at plan time (e.g. dropped between bind and plan).
+                // The registration stamp distinguishes the bound view from a dropped and
+                // recreated one with the same name (F-011).
                 let full_metas = self
                     .db
                     .get_view(view_name)
+                    .filter(|v| v.registration_id() == *registration_id)
                     .map(|v| view_columns(&v))
                     .ok_or_else(|| {
                         Error::SqlPlan(format!(

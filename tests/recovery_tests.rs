@@ -1772,3 +1772,78 @@ fn recovery_does_not_materialise_cdc_chunks_already_in_the_cdc_log() {
     drop(db2);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// A4 (`e82b170/F-043`): recovery streams the WAL frame by frame instead of reading the whole
+/// file into memory. A multi-MB WAL with a torn tail recovers every committed row and drops the
+/// torn frame.
+#[test]
+fn streaming_recovery_of_a_multi_megabyte_wal_with_a_torn_tail() {
+    let dir = test_dir("a4_streaming_wal");
+    let cfg = DbConfig {
+        sync_on_commit: false,
+        ..Default::default()
+    };
+    let memo = "x".repeat(160);
+    {
+        let db = Database::open(&dir, cfg.clone()).unwrap();
+        let tid = db
+            .create_table(
+                "big",
+                vec![
+                    ColumnDef::new("seq", DataType::Int64, false),
+                    ColumnDef::new("memo", DataType::VarChar, false),
+                ],
+            )
+            .unwrap();
+        for batch in 0..30i64 {
+            let mut txn = db.begin_txn();
+            for i in 0..1_000i64 {
+                txn.insert(
+                    tid,
+                    vec![
+                        Value::Int64(batch * 1_000 + i),
+                        Value::VarChar(memo.clone()),
+                    ],
+                )
+                .unwrap();
+            }
+            txn.commit().unwrap();
+        }
+        // Drop without a checkpoint: the WAL is the only copy of these rows.
+    }
+    let wal = dir.join("wal.log");
+    let wal_len = std::fs::metadata(&wal).unwrap().len();
+    assert!(
+        wal_len > 4 * 1024 * 1024,
+        "the WAL is only {wal_len} bytes; the test needs a multi-MB log"
+    );
+    {
+        let mut f = OpenOptions::new().append(true).open(&wal).unwrap();
+        f.write_all(b"torn partial frame header").unwrap();
+        f.sync_all().unwrap();
+    }
+
+    let db = std::sync::Arc::new(Database::open(&dir, cfg).unwrap());
+    let mut session = fdb::SqlSession::new(std::sync::Arc::clone(&db));
+    let fdb::SqlResult::Query { rows, .. } = session
+        .execute("SELECT COUNT(*), MIN(seq), MAX(seq) FROM big")
+        .unwrap()
+    else {
+        panic!("expected rows");
+    };
+    assert_eq!(
+        rows,
+        vec![vec![
+            Value::Int64(30_000),
+            Value::Int64(0),
+            Value::Int64(29_999)
+        ]]
+    );
+    assert!(
+        std::fs::metadata(&wal).unwrap().len() <= wal_len,
+        "the torn tail survived recovery"
+    );
+    drop(session);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}

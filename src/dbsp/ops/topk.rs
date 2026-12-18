@@ -5,7 +5,6 @@
 //! post-update snapshots with opposite signs into a bounded [`DeltaConsolidator`].
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 
 use arrow_schema::SchemaRef;
 
@@ -137,11 +136,11 @@ impl SpineTopKOp {
             .prepare_from_staged_runs_inner(staged_runs, true)?;
         let new_snap = spine_update.snapshot();
 
-        let cancelled = AtomicBool::new(false);
+        let cancelled = factory.cancelled();
         let mut consolidator = factory.create_temp_consolidator(Arc::clone(&self.schema));
 
         // Retract old top-K slice `[offset, offset + limit)`.
-        let mut old_iter = old_snap.positive_range_iter(self.offset, self.limit, &cancelled)?;
+        let mut old_iter = old_snap.positive_range_iter(self.offset, self.limit, cancelled)?;
         while let Some(eb) = old_iter.next_payload_batch()? {
             if eb.is_empty() {
                 continue;
@@ -157,7 +156,7 @@ impl SpineTopKOp {
         }
 
         // Insert new top-K slice `[offset, offset + limit)`.
-        let mut new_iter = new_snap.positive_range_iter(self.offset, self.limit, &cancelled)?;
+        let mut new_iter = new_snap.positive_range_iter(self.offset, self.limit, cancelled)?;
         while let Some(eb) = new_iter.next_payload_batch()? {
             if eb.is_empty() {
                 continue;

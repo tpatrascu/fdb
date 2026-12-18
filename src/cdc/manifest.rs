@@ -47,6 +47,11 @@ pub struct CdcManifest {
     /// Lower bound (inclusive) of commit_ts available in `cdc/` after any segment eviction/GC.
     /// `0` means no committed segments have been pruned from the start of history.
     pub min_available_commit_ts: u64,
+    /// `A + 1`, where `A` is the `commit_ts` at which a consumer armed frame recording while the
+    /// log had never recorded a frame, with recording on continuously since; `0` when unset.
+    /// While `min_available_commit_ts == 0`, the first frame `F` makes history available from
+    /// `min(F, A + 1)` (F-003). Persisted so a reopen before the first frame keeps the floor.
+    pub recording_complete_from: u64,
     pub segments: Vec<CdcSegmentMeta>,
     pub slots: Vec<CdcSlot>,
 }
@@ -59,6 +64,7 @@ impl CdcManifest {
             next_seg_id: 1,
             flushed_commit_ts: 0,
             min_available_commit_ts: 0,
+            recording_complete_from: 0,
             segments: Vec::new(),
             slots: Vec::new(),
         }
@@ -70,6 +76,7 @@ impl CdcManifest {
         body.extend_from_slice(&self.next_seg_id.to_le_bytes());
         body.extend_from_slice(&self.flushed_commit_ts.to_le_bytes());
         body.extend_from_slice(&self.min_available_commit_ts.to_le_bytes());
+        body.extend_from_slice(&self.recording_complete_from.to_le_bytes());
 
         body.extend_from_slice(&(self.segments.len() as u32).to_le_bytes());
         for seg in &self.segments {
@@ -155,6 +162,8 @@ impl CdcManifest {
         let next_seg_id = read_u64(&mut cur).map_err(|e| corrupt(cur, e.to_string()))?;
         let flushed_commit_ts = read_u64(&mut cur).map_err(|e| corrupt(cur, e.to_string()))?;
         let min_available_commit_ts =
+            read_u64(&mut cur).map_err(|e| corrupt(cur, e.to_string()))?;
+        let recording_complete_from =
             read_u64(&mut cur).map_err(|e| corrupt(cur, e.to_string()))?;
 
         let seg_count_at = cur;
@@ -267,6 +276,7 @@ impl CdcManifest {
             next_seg_id,
             flushed_commit_ts,
             min_available_commit_ts,
+            recording_complete_from,
             segments,
             slots,
         })
@@ -431,10 +441,10 @@ mod tests {
         out
     }
 
-    /// The four fixed u64 header fields every manifest body starts with.
+    /// The five fixed u64 header fields every manifest body starts with.
     fn manifest_body_prefix() -> Vec<u8> {
         let mut body = Vec::new();
-        for v in [1u64, 1, 0, 0] {
+        for v in [1u64, 1, 0, 0, 0] {
             body.extend_from_slice(&v.to_le_bytes());
         }
         body
@@ -517,18 +527,19 @@ mod tests {
         let good = m.encode();
 
         // Layout, by hand: 12-byte header (magic 4 + version 4 + crc 4), then the body --
-        // seq/next_seg_id/flushed_commit_ts/min_available_commit_ts (4 * 8 = 32), seg_count (4),
+        // seq/next_seg_id/flushed_commit_ts/min_available_commit_ts/recording_complete_from
+        // (5 * 8 = 40), seg_count (4),
         // one 45-byte segment (5 * 8 + 4 + 1), slot_count (4), then one slot: a length-prefixed
         // one-character name (4 + 1), acked_commit_ts (8) and the has_filter tag (1).
         const HEADER: usize = 12;
-        const SEG_COUNT_AT: usize = HEADER + 32;
+        const SEG_COUNT_AT: usize = HEADER + 40;
         const SEGMENT_AT: usize = SEG_COUNT_AT + 4;
         const SEALED_AT: usize = SEGMENT_AT + 5 * 8 + 4;
         const SLOT_COUNT_AT: usize = SEGMENT_AT + ENCODED_SEGMENT_META_LEN;
         const SLOT_AT: usize = SLOT_COUNT_AT + 4;
         const HAS_FILTER_AT: usize = SLOT_AT + 4 + 1 + 8;
         assert_eq!(good.len(), HAS_FILTER_AT + 1, "wire layout moved");
-        assert_eq!((SEG_COUNT_AT, SEALED_AT, HAS_FILTER_AT), (44, 92, 110));
+        assert_eq!((SEG_COUNT_AT, SEALED_AT, HAS_FILTER_AT), (52, 100, 118));
         assert_eq!(good[SEALED_AT], 1, "the sealed flag is not where expected");
         // Decoding the pristine image must succeed, so each case below isolates one corruption.
         assert_eq!(CdcManifest::decode(&good, path).unwrap(), m);
@@ -537,7 +548,7 @@ mod tests {
         // structural check whose offset is under test.
         let restamp = |body: Vec<u8>| crafted_manifest(&body);
 
-        // (1) A bad `sealed` flag inside the only segment: byte 92.
+        // (1) A bad `sealed` flag inside the only segment: byte 100.
         let mut body = good[HEADER..].to_vec();
         body[SEALED_AT - HEADER] = 7;
         match CdcManifest::decode(&restamp(body), path) {
@@ -548,7 +559,7 @@ mod tests {
             other => panic!("expected a sealed-flag error, got {other:?}"),
         }
 
-        // (2) A bad `has_filter` tag on the only slot: byte 110.
+        // (2) A bad `has_filter` tag on the only slot: byte 118.
         let mut body = good[HEADER..].to_vec();
         body[HAS_FILTER_AT - HEADER] = 9;
         match CdcManifest::decode(&restamp(body), path) {
@@ -561,7 +572,7 @@ mod tests {
 
         // (3) Truncated so the slot's `has_filter` tag is missing. The slot-count bound still
         // passes (13 bytes remain and `MIN_ENCODED_SLOT_LEN` is 13), so the failing read is the
-        // tag itself, starting at byte 110.
+        // tag itself, starting at byte 118.
         let truncated = restamp(good[HEADER..HAS_FILTER_AT].to_vec());
         assert_eq!(truncated.len(), HAS_FILTER_AT);
         match CdcManifest::decode(&truncated, path) {

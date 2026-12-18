@@ -16,7 +16,10 @@ use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result};
 use crate::types::{Lsn, PageId, TxnId};
-use crate::wal::record::{WalFrame, WalRecord, decode_wal_frame, encode_wal_frame};
+use crate::wal::record::{
+    WAL_FRAME_HEADER_SIZE, WalFrame, WalRecord, decode_wal_frame_body, decode_wal_frame_header,
+    encode_wal_frame, truncated_wal_payload,
+};
 
 const MAX_RETAINED_SPARE_CAP: usize = 256 * 1024;
 
@@ -765,30 +768,22 @@ impl WalManager {
         Ok(Lsn::ZERO)
     }
 
-    /// Read all valid WAL frames from disk, stopping gracefully at any torn/corrupted tail.
+    /// Stream the valid frames of `wal.log` one at a time. See [`WalFrameIter`].
+    pub fn frame_iter(&self) -> Result<WalFrameIter> {
+        WalFrameIter::open(&self.path)
+    }
+
+    /// Collect all valid WAL frames, stopping gracefully at any torn/corrupted tail.
     /// Returns `(frames, valid_byte_len, had_corrupt_tail)`.
+    ///
+    /// Holds every decoded frame in memory; recovery uses [`Self::frame_iter`] instead.
     pub fn read_all_frames(&self) -> Result<(Vec<WalFrame>, u64, bool)> {
-        let bytes = std::fs::read(&self.path)?;
+        let mut iter = self.frame_iter()?;
         let mut frames = Vec::new();
-        let mut offset = 0usize;
-        let mut had_corrupt_tail = false;
-
-        while offset < bytes.len() {
-            match decode_wal_frame(&bytes, offset) {
-                Ok(Some((frame, next))) => {
-                    frames.push(frame);
-                    offset = next;
-                }
-                Ok(None) => break,
-                Err(_) => {
-                    // Torn or corrupted tail from crash; truncate everything from `offset` onward.
-                    had_corrupt_tail = true;
-                    break;
-                }
-            }
+        while let Some(frame) = iter.next_frame()? {
+            frames.push(frame);
         }
-
-        Ok((frames, offset as u64, had_corrupt_tail))
+        Ok((frames, iter.valid_len(), iter.had_corrupt_tail()))
     }
 
     /// Truncate `wal.log` to `valid_len` bytes (used to remove torn tail after crash recovery).
@@ -881,26 +876,119 @@ impl WalManager {
 
     /// Read WAL file frames from a path without modifying it (used by `pax-inspect`).
     pub fn inspect_file(path: impl AsRef<Path>) -> Result<(Vec<WalFrame>, Option<(u64, String)>)> {
-        let mut f = OpenOptions::new().read(true).open(path)?;
-        let mut bytes = Vec::new();
-        f.read_to_end(&mut bytes)?;
+        let mut iter = WalFrameIter::open(path)?;
         let mut frames = Vec::new();
-        let mut offset = 0usize;
-        let mut tail_err = None;
-        while offset < bytes.len() {
-            match decode_wal_frame(&bytes, offset) {
-                Ok(Some((frame, next))) => {
-                    frames.push(frame);
-                    offset = next;
-                }
-                Ok(None) => break,
-                Err(e) => {
-                    tail_err = Some((offset as u64, e.to_string()));
-                    break;
-                }
-            }
+        while let Some(frame) = iter.next_frame()? {
+            frames.push(frame);
         }
-        Ok((frames, tail_err))
+        Ok((frames, iter.tail_error().cloned()))
+    }
+}
+
+/// Read-buffer size for [`WalFrameIter`].
+const WAL_READ_BUFFER_BYTES: usize = 64 * 1024;
+
+/// Streaming reader over the valid prefix of a `wal.log` file.
+///
+/// Holds a fixed read buffer plus the bytes of one frame, so recovery memory does not grow with
+/// the size of the log (`e82b170/F-043`). A torn or corrupt frame ends the stream like the end
+/// of the file does: [`Self::next_frame`] returns `Ok(None)`, [`Self::valid_len`] is the offset
+/// of the first invalid byte and [`Self::tail_error`] describes it. I/O errors are returned.
+pub struct WalFrameIter {
+    reader: std::io::BufReader<File>,
+    file_len: u64,
+    offset: u64,
+    payload: Vec<u8>,
+    tail_error: Option<(u64, String)>,
+    finished: bool,
+}
+
+impl WalFrameIter {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let file = OpenOptions::new().read(true).open(path)?;
+        let file_len = file.metadata()?.len();
+        Ok(Self {
+            reader: std::io::BufReader::with_capacity(WAL_READ_BUFFER_BYTES, file),
+            file_len,
+            offset: 0,
+            payload: Vec::new(),
+            tail_error: None,
+            finished: false,
+        })
+    }
+
+    /// Byte length of the valid prefix read so far (the whole valid prefix once the stream ended).
+    #[inline]
+    pub fn valid_len(&self) -> u64 {
+        self.offset
+    }
+
+    /// Offset and description of the torn or corrupt frame that ended the stream, if any.
+    #[inline]
+    pub fn tail_error(&self) -> Option<&(u64, String)> {
+        self.tail_error.as_ref()
+    }
+
+    #[inline]
+    pub fn had_corrupt_tail(&self) -> bool {
+        self.tail_error.is_some()
+    }
+
+    /// Decode the next frame, or return `Ok(None)` at the end of the valid prefix.
+    pub fn next_frame(&mut self) -> Result<Option<WalFrame>> {
+        if self.finished || self.offset >= self.file_len {
+            self.finished = true;
+            return Ok(None);
+        }
+        let at = self.offset;
+        let remaining = self.file_len - at;
+        let mut header = [0u8; WAL_FRAME_HEADER_SIZE];
+        let header_len = remaining.min(WAL_FRAME_HEADER_SIZE as u64) as usize;
+        self.reader.read_exact(&mut header[..header_len])?;
+        let parsed = match decode_wal_frame_header(&header[..header_len], at) {
+            Ok(parsed) => parsed,
+            Err(err) => return Ok(self.end_with(at, err)),
+        };
+        let payload_len = parsed.payload_len();
+        let have = remaining - WAL_FRAME_HEADER_SIZE as u64;
+        if payload_len as u64 > have {
+            // Checked against the file length before allocating: a corrupt length field must
+            // not turn into a multi-gigabyte buffer.
+            return Ok(self.end_with(at, truncated_wal_payload(at, payload_len, have as usize)));
+        }
+        self.payload.clear();
+        self.payload.resize(payload_len, 0);
+        self.reader.read_exact(&mut self.payload)?;
+        let frame = match decode_wal_frame_body(&header, &parsed, &self.payload, at) {
+            Ok(frame) => frame,
+            Err(err) => return Ok(self.end_with(at, err)),
+        };
+        // Keep the reusable buffer from pinning one unusually large frame for the whole pass.
+        if self.payload.capacity() > 4 * WAL_READ_BUFFER_BYTES {
+            self.payload = Vec::new();
+        }
+        self.offset = at + (WAL_FRAME_HEADER_SIZE + payload_len) as u64;
+        Ok(Some(frame))
+    }
+
+    /// Decode the frame starting at `offset`, a position an earlier pass returned as
+    /// [`WalFrame::byte_offset`]. Later calls to [`Self::next_frame`] continue after it.
+    pub fn frame_at(&mut self, offset: u64) -> Result<WalFrame> {
+        self.reader.seek(SeekFrom::Start(offset))?;
+        self.offset = offset;
+        self.finished = false;
+        self.tail_error = None;
+        self.next_frame()?.ok_or_else(|| Error::CorruptWal {
+            offset,
+            reason: "WAL frame vanished between recovery passes".into(),
+        })
+    }
+
+    fn end_with(&mut self, at: u64, err: Error) -> Option<WalFrame> {
+        self.finished = true;
+        self.offset = at;
+        self.tail_error = Some((at, err.to_string()));
+        None
     }
 }
 
@@ -915,6 +1003,58 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// A4 (`e82b170/F-043`): `WalFrameIter` reads one frame at a time through a bounded buffer.
+    /// A corrupt tail header announcing a 4 GiB payload is rejected against the file length
+    /// before anything is allocated, and the valid prefix is returned in order.
+    #[test]
+    fn frame_iter_streams_frames_and_rejects_an_oversized_tail_without_allocating_it() {
+        let dir = temp_wal_dir("frame_iter_stream");
+        let path = dir.join("wal.log");
+        {
+            let wal = WalManager::open_or_create(path.clone(), true).unwrap();
+            for t in 1..=200u64 {
+                wal.append(
+                    TxnId(t),
+                    WalRecord::PageImage {
+                        page_id: PageId(t as u32),
+                        image: vec![t as u8; 16 * 1024],
+                    },
+                )
+                .unwrap();
+            }
+            wal.flush_sync().unwrap();
+        }
+        let valid_len = std::fs::metadata(&path).unwrap().len();
+        assert!(valid_len > 3 * 1024 * 1024);
+        {
+            use std::io::Write;
+            let bytes = std::fs::read(&path).unwrap();
+            let mut header = bytes[..WAL_FRAME_HEADER_SIZE].to_vec();
+            header[28..32].copy_from_slice(&u32::MAX.to_le_bytes());
+            let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+            f.write_all(&header).unwrap();
+        }
+
+        let mut iter = WalFrameIter::open(&path).unwrap();
+        let mut count = 0u64;
+        let mut max_capacity = 0usize;
+        while let Some(frame) = iter.next_frame().unwrap() {
+            count += 1;
+            assert_eq!(frame.txn_id, TxnId(count));
+            max_capacity = max_capacity.max(iter.payload.capacity());
+        }
+        assert_eq!(count, 200);
+        assert_eq!(iter.valid_len(), valid_len);
+        assert!(iter.had_corrupt_tail());
+        assert!(
+            max_capacity <= 4 * WAL_READ_BUFFER_BYTES,
+            "the iterator buffered {max_capacity} bytes for 16 KiB frames"
+        );
+        let frame = iter.frame_at(0).unwrap();
+        assert_eq!(frame.txn_id, TxnId(1));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn wait_for_syncers(wal: &WalManager, count: usize) {

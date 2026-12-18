@@ -22,6 +22,7 @@ use crate::dbsp::ops::join::{
 use crate::dbsp::ops::topk::{PreparedTopKStep, SpineTopKOp};
 use crate::dbsp::ops::window::{PreparedWindowStep, SpineWindowOp};
 use crate::dbsp::ops::{SpineFactory, align_batch_schema, with_uniform_weight};
+use crate::dbsp::retire::RetireSlots;
 use crate::error::{Error, Result};
 use crate::exec::batch::{
     BatchRowSizer, ExecBatch, compact_owned_byte_view_record_batch, rows_to_record_batch,
@@ -1111,7 +1112,7 @@ pub struct PreparedCircuitStep {
     out_delta: SpineSnapshot,
     /// Retirement storage sized pre-WAL for every spine this step installs, so
     /// [`DbspCircuit::apply_prepared`] never allocates at Stage 3.
-    retired: Vec<RetiredSpineResources>,
+    retired: RetireSlots<RetiredSpineResources>,
 }
 
 impl PreparedCircuitStep {
@@ -1173,19 +1174,12 @@ impl PreparedOpStep {
 
 /// Retired run/file owners from all updated spines in one [`DbspCircuit`] step.
 /// Drop AFTER releasing Stage-3 publication locks!
+///
+/// Storage is a [`RetireSlots`] sized by [`DbspCircuit::prepare_step`] before WAL, so installing
+/// a step never allocates.
 #[derive(Default)]
 pub struct RetiredCircuitResources {
-    _retired: Vec<RetiredSpineResources>,
-}
-
-impl RetiredCircuitResources {
-    pub fn push(&mut self, r: RetiredSpineResources) {
-        self._retired.push(r);
-    }
-
-    pub fn extend(&mut self, rs: Vec<RetiredSpineResources>) {
-        self._retired.extend(rs);
-    }
+    _retired: RetireSlots<RetiredSpineResources>,
 }
 
 /// Composable topological DBSP circuit maintaining a SQL materialized view incrementally.
@@ -1270,29 +1264,28 @@ impl DbspCircuit {
 
     /// Evaluate the entire circuit DAG without mutating any live spine, returning a pre-admitted
     /// [`PreparedCircuitStep`] ready for infallible Stage-3 publication.
+    ///
+    /// Every operator, spine scan, compaction and window replay polls the circuit's
+    /// cancellation token ([`Self::cancellation`]) and returns [`Error::Cancelled`] once it is
+    /// set. Preparation mutates no live spine, so a cancelled step leaves the circuit exactly as
+    /// it was.
     pub fn prepare_step(
         &self,
         table_deltas: &HashMap<TableId, ExecBatch>,
         view_deltas: &HashMap<ViewId, SpineSnapshot>,
-    ) -> Result<PreparedCircuitStep> {
-        self.prepare_step_cancellable(table_deltas, view_deltas, &AtomicBool::new(false))
-    }
-
-    /// [`Self::prepare_step`] that polls `cancelled` between operators and inside spine scans and
-    /// window partition replays, returning [`Error::Cancelled`] once it is set. Preparation
-    /// mutates no live spine, so a cancelled step leaves the circuit exactly as it was.
-    pub fn prepare_step_cancellable(
-        &self,
-        table_deltas: &HashMap<TableId, ExecBatch>,
-        view_deltas: &HashMap<ViewId, SpineSnapshot>,
-        cancelled: &AtomicBool,
     ) -> Result<PreparedCircuitStep> {
         if !self.bootstrapped {
             return Err(Error::InvalidSchema(
                 "DBSP circuit requires snapshot bootstrap before its first delta".into(),
             ));
         }
-        self.prepare_inputs(table_deltas, view_deltas, cancelled, None)
+        self.prepare_inputs(table_deltas, view_deltas, self.factory.cancelled(), None)
+    }
+
+    /// The cancellation token shared by every operator and spine of this circuit.
+    #[inline]
+    pub fn cancellation(&self) -> &Arc<AtomicBool> {
+        self.factory.cancellation()
     }
 
     fn prepare_inputs(
@@ -1400,63 +1393,70 @@ impl DbspCircuit {
                     )?
                 }
                 CircuitOp::Distinct { input, op } => {
-                    let step = op.prepare_step(&stream_deltas[input.0], &self.factory)?;
+                    let step = self.factory.run_op_step("distinct", || {
+                        op.prepare_step(&stream_deltas[input.0], &self.factory)
+                    })?;
                     let out = step.out_delta().clone();
                     op_steps.push(PreparedOpStep::Distinct(sid, step));
                     out
                 }
                 CircuitOp::BilinearJoin { left, right, op } => {
-                    let step = op.prepare_step(
-                        &stream_deltas[left.0],
-                        &stream_deltas[right.0],
-                        &self.factory,
-                    )?;
+                    let step = self.factory.run_op_step("join", || {
+                        op.prepare_step(
+                            &stream_deltas[left.0],
+                            &stream_deltas[right.0],
+                            &self.factory,
+                        )
+                    })?;
                     let out = step.out_delta().clone();
                     op_steps.push(PreparedOpStep::BilinearJoin(sid, step));
                     out
                 }
                 CircuitOp::OuterJoin { left, right, op } => {
-                    let step = op.prepare_step(
-                        &stream_deltas[left.0],
-                        &stream_deltas[right.0],
-                        &self.factory,
-                    )?;
+                    let step = self.factory.run_op_step("join", || {
+                        op.prepare_step(
+                            &stream_deltas[left.0],
+                            &stream_deltas[right.0],
+                            &self.factory,
+                        )
+                    })?;
                     let out = step.out_delta().clone();
                     op_steps.push(PreparedOpStep::OuterJoin(sid, step));
                     out
                 }
                 CircuitOp::SemiJoin { left, right, op } => {
-                    let step = op.prepare_step(
-                        &stream_deltas[left.0],
-                        &stream_deltas[right.0],
-                        &self.factory,
-                    )?;
+                    let step = self.factory.run_op_step("join", || {
+                        op.prepare_step(
+                            &stream_deltas[left.0],
+                            &stream_deltas[right.0],
+                            &self.factory,
+                        )
+                    })?;
                     let out = step.out_delta().clone();
                     op_steps.push(PreparedOpStep::SemiJoin(sid, step));
                     out
                 }
                 CircuitOp::GroupBy { input, op } => {
-                    let step = op.prepare_group_step(
-                        &stream_deltas[input.0],
-                        &self.factory,
-                        bootstrap.is_some(),
-                    )?;
+                    let bootstrapping = bootstrap.is_some();
+                    let step = self.factory.run_op_step("group_by", || {
+                        op.prepare_group_step(&stream_deltas[input.0], &self.factory, bootstrapping)
+                    })?;
                     let out = step.out_delta().clone();
                     op_steps.push(PreparedOpStep::GroupBy(sid, step));
                     out
                 }
                 CircuitOp::Window { input, op } => {
-                    let step = op.prepare_step_cancellable(
-                        &stream_deltas[input.0],
-                        &self.factory,
-                        cancelled,
-                    )?;
+                    let step = self.factory.run_op_step("window", || {
+                        op.prepare_step(&stream_deltas[input.0], &self.factory)
+                    })?;
                     let out = step.out_delta().clone();
                     op_steps.push(PreparedOpStep::Window(sid, step));
                     out
                 }
                 CircuitOp::TopK { input, op } => {
-                    let step = op.prepare_step(&stream_deltas[input.0], &self.factory)?;
+                    let step = self.factory.run_op_step("top_k", || {
+                        op.prepare_step(&stream_deltas[input.0], &self.factory)
+                    })?;
                     let out = step.out_delta().clone();
                     op_steps.push(PreparedOpStep::TopK(sid, step));
                     out
@@ -1494,7 +1494,7 @@ impl DbspCircuit {
             op_steps,
             output_update,
             out_delta: root_delta,
-            retired: Vec::with_capacity(retired_cap),
+            retired: RetireSlots::with_capacity(retired_cap),
         })
     }
 
@@ -1504,7 +1504,7 @@ impl DbspCircuit {
         &mut self,
         step: PreparedCircuitStep,
     ) -> (SpineSnapshot, RetiredCircuitResources) {
-        // Pre-sized in `prepare_step_cancellable`: every push below stays within capacity.
+        // Pre-sized in `prepare_step`: every push below stays within capacity.
         let mut retired = step.retired;
         for op_step in step.op_steps {
             match op_step {
@@ -1566,7 +1566,9 @@ impl DbspCircuit {
         mut scan: impl FnMut(TableId, &[usize], &mut dyn FnMut(RecordBatch) -> Result<()>) -> Result<()>,
         views: &HashMap<ViewId, SpineSnapshot>,
     ) -> Result<()> {
-        let cancelled = AtomicBool::new(false);
+        // Seeding observes the same token as later steps, so dropping the database or the
+        // view under construction stops a long snapshot scan at the next batch.
+        let cancelled = Arc::clone(self.factory.cancellation());
         if self.bootstrapped {
             return Err(Error::InvalidSchema(
                 "DBSP circuit already bootstrapped".into(),
@@ -1615,6 +1617,9 @@ impl DbspCircuit {
                 }
             }
             scan(id, &projection, &mut |batch| {
+                if cancelled.load(Ordering::Acquire) {
+                    return Err(Error::Cancelled);
+                }
                 if batch.num_rows() == 0 {
                     return Ok(());
                 }

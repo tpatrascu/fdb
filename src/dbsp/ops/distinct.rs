@@ -5,7 +5,6 @@
 //! `old > 0 && new <= 0`.
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 
 use arrow_array::Int64Array;
 use arrow_schema::SchemaRef;
@@ -78,8 +77,8 @@ impl SpineDistinctOp {
         let old_snap = self.spine.snapshot();
         let mut old_probe = old_snap.weight_probe();
         let mut consolidator = factory.create_temp_consolidator(Arc::clone(&self.schema));
-        let cancelled = AtomicBool::new(false);
-        let mut iter = normalized.scan_all(&cancelled)?;
+        let cancelled = factory.cancelled();
+        let mut iter = normalized.scan_all(cancelled)?;
 
         while let Some((eb, keys)) = iter.next_batch()? {
             let n = eb.num_rows();

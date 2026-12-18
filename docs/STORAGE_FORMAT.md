@@ -593,6 +593,7 @@ Captured with `xxd -s 0x88 -l 72 cdc/seg_0000000000000001.clog` from the referen
 | 8 | `next_seg_id: u64` |
 | 8 | `flushed_commit_ts: u64` |
 | 8 | `min_available_commit_ts: u64` — oldest `commit_ts` this log can still serve (`0` = nothing pruned) |
+| 8 | `recording_complete_from: u64` — F-003 arming floor: `A + 1` for a consumer that armed frame recording at commit `A` before the log recorded any frame, with recording on ever since (`0` = unset). The first frame `F` then makes history available from `min(F, A + 1)`. Persisted so a reopen before the first frame keeps it; cleared (and the clearing persisted) once nothing records frames |
 | 4 | `segment_count: u32` |
 | `45 * segment_count` | `CdcSegmentMeta` records, oldest first |
 | 4 | `slot_count: u32` |

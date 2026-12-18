@@ -1,6 +1,6 @@
 //! Write-Ahead Log (WAL) record definitions and CRC32C binary framing.
 
-use crate::checksum::crc32c;
+use crate::checksum::{crc32c, crc32c_update};
 use crate::error::{Error, Result};
 use crate::types::{
     IndexId, Lsn, PageId, RowId, TableId, TxnId, Value, decode_bytes, decode_values, encode_bytes,
@@ -837,72 +837,101 @@ pub fn encode_wal_frame(
     Ok(())
 }
 
+/// Fields of a WAL frame header whose magic and record type have been validated.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct WalFrameHeader {
+    stored_csum: u32,
+    lsn: Lsn,
+    txn_id: TxnId,
+    rtype: WalRecordType,
+    payload_len: usize,
+}
+
+impl WalFrameHeader {
+    #[inline]
+    pub(crate) fn payload_len(&self) -> usize {
+        self.payload_len
+    }
+}
+
+/// Validate and parse a [`WAL_FRAME_HEADER_SIZE`]-byte header found at file offset `at`.
+pub(crate) fn decode_wal_frame_header(header: &[u8], at: u64) -> Result<WalFrameHeader> {
+    if header.len() < WAL_FRAME_HEADER_SIZE {
+        return Err(Error::CorruptWal {
+            offset: at,
+            reason: "truncated WAL frame header".into(),
+        });
+    }
+    let magic = u32::from_le_bytes(header[0..4].try_into().unwrap());
+    if magic != WAL_MAGIC {
+        return Err(Error::CorruptWal {
+            offset: at,
+            reason: format!("invalid WAL magic 0x{magic:08x}"),
+        });
+    }
+    Ok(WalFrameHeader {
+        stored_csum: u32::from_le_bytes(header[4..8].try_into().unwrap()),
+        lsn: Lsn(u64::from_le_bytes(header[8..16].try_into().unwrap())),
+        txn_id: TxnId(u64::from_le_bytes(header[16..24].try_into().unwrap())),
+        rtype: WalRecordType::from_u8(header[24], at)?,
+        payload_len: u32::from_le_bytes(header[28..32].try_into().unwrap()) as usize,
+    })
+}
+
+/// The error for a frame at `at` whose payload extends `have` bytes short of `payload_len`.
+pub(crate) fn truncated_wal_payload(at: u64, payload_len: usize, have: usize) -> Error {
+    Error::CorruptWal {
+        offset: at,
+        reason: format!("truncated WAL payload: need {payload_len} bytes, have {have}"),
+    }
+}
+
+/// Check the CRC over `header[8..] || payload` and decode the record of a frame at `at`.
+pub(crate) fn decode_wal_frame_body(
+    header: &[u8],
+    parsed: &WalFrameHeader,
+    payload: &[u8],
+    at: u64,
+) -> Result<WalFrame> {
+    let computed_csum = crc32c_update(crc32c(&header[8..WAL_FRAME_HEADER_SIZE]), payload);
+    if computed_csum != parsed.stored_csum {
+        return Err(Error::CorruptWal {
+            offset: at,
+            reason: format!(
+                "WAL CRC32C mismatch: stored 0x{:08x}, computed 0x{computed_csum:08x}",
+                parsed.stored_csum
+            ),
+        });
+    }
+    let record = WalRecord::decode_payload(parsed.rtype, payload, at)?;
+    Ok(WalFrame {
+        lsn: parsed.lsn,
+        txn_id: parsed.txn_id,
+        record,
+        byte_offset: at,
+    })
+}
+
 /// Decode one WAL frame from `bytes` starting at `offset`, returning `(frame, next_offset)`.
 /// Returns `Ok(None)` if `offset == bytes.len()`.
 pub fn decode_wal_frame(bytes: &[u8], offset: usize) -> Result<Option<(WalFrame, usize)>> {
     if offset >= bytes.len() {
         return Ok(None);
     }
-    if bytes.len() - offset < WAL_FRAME_HEADER_SIZE {
-        return Err(Error::CorruptWal {
-            offset: offset as u64,
-            reason: "truncated WAL frame header".into(),
-        });
-    }
-    let magic = u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
-    if magic != WAL_MAGIC {
-        return Err(Error::CorruptWal {
-            offset: offset as u64,
-            reason: format!("invalid WAL magic 0x{magic:08x}"),
-        });
-    }
-    let stored_csum = u32::from_le_bytes(bytes[offset + 4..offset + 8].try_into().unwrap());
-    let lsn = Lsn(u64::from_le_bytes(
-        bytes[offset + 8..offset + 16].try_into().unwrap(),
-    ));
-    let txn_id = TxnId(u64::from_le_bytes(
-        bytes[offset + 16..offset + 24].try_into().unwrap(),
-    ));
-    let rtype = WalRecordType::from_u8(bytes[offset + 24], offset as u64)?;
-    let payload_len =
-        u32::from_le_bytes(bytes[offset + 28..offset + 32].try_into().unwrap()) as usize;
-
-    let frame_end = offset + WAL_FRAME_HEADER_SIZE + payload_len;
+    let at = offset as u64;
+    let header = &bytes[offset..bytes.len().min(offset + WAL_FRAME_HEADER_SIZE)];
+    let parsed = decode_wal_frame_header(header, at)?;
+    let payload_start = offset + WAL_FRAME_HEADER_SIZE;
+    let frame_end = payload_start + parsed.payload_len;
     if frame_end > bytes.len() {
-        return Err(Error::CorruptWal {
-            offset: offset as u64,
-            reason: format!(
-                "truncated WAL payload: need {payload_len} bytes, have {}",
-                bytes.len() - offset - WAL_FRAME_HEADER_SIZE
-            ),
-        });
+        return Err(truncated_wal_payload(
+            at,
+            parsed.payload_len,
+            bytes.len() - payload_start,
+        ));
     }
-
-    let computed_csum = crc32c(&bytes[offset + 8..frame_end]);
-    if computed_csum != stored_csum {
-        return Err(Error::CorruptWal {
-            offset: offset as u64,
-            reason: format!(
-                "WAL CRC32C mismatch: stored 0x{stored_csum:08x}, computed 0x{computed_csum:08x}"
-            ),
-        });
-    }
-
-    let record = WalRecord::decode_payload(
-        rtype,
-        &bytes[offset + WAL_FRAME_HEADER_SIZE..frame_end],
-        offset as u64,
-    )?;
-
-    Ok(Some((
-        WalFrame {
-            lsn,
-            txn_id,
-            record,
-            byte_offset: offset as u64,
-        },
-        frame_end,
-    )))
+    let frame = decode_wal_frame_body(header, &parsed, &bytes[payload_start..frame_end], at)?;
+    Ok(Some((frame, frame_end)))
 }
 
 #[cfg(test)]

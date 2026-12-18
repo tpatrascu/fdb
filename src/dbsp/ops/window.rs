@@ -372,22 +372,14 @@ impl SpineWindowOp {
         )
     }
 
+    /// Prepare one step. Partition enumeration and replays poll the factory's cancellation
+    /// token and return [`Error::Cancelled`] once it is set.
     pub fn prepare_step(
         &self,
         delta: &SpineSnapshot,
         factory: &SpineFactory,
     ) -> Result<PreparedWindowStep> {
-        self.prepare_step_cancellable(delta, factory, &AtomicBool::new(false))
-    }
-
-    /// [`Self::prepare_step`] whose partition enumeration and replays poll `cancelled`,
-    /// returning [`Error::Cancelled`] once it is set.
-    pub fn prepare_step_cancellable(
-        &self,
-        delta: &SpineSnapshot,
-        factory: &SpineFactory,
-        cancelled: &AtomicBool,
-    ) -> Result<PreparedWindowStep> {
+        let cancelled = factory.cancelled();
         if delta.is_physically_empty() {
             return Ok(PreparedWindowStep {
                 spine_update: self

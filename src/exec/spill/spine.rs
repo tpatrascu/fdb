@@ -1713,7 +1713,11 @@ impl SpinePrefixCursor {
     pub(crate) fn first_positive_under_prefix(
         &mut self,
         prefix: &[u8],
+        cancelled: &AtomicBool,
     ) -> Result<(Option<FirstPositiveHit>, u64)> {
+        if cancelled.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
         match self {
             SpinePrefixCursor::Empty => Ok((None, 0)),
             SpinePrefixCursor::SingleMem { run } => {
@@ -1733,8 +1737,7 @@ impl SpinePrefixCursor {
             }
             SpinePrefixCursor::Merge(cursor) => {
                 cursor.seek_prefix(prefix)?;
-                let cancelled = AtomicBool::new(false);
-                while let Some(eb) = cursor.next_payload_batch(&cancelled)? {
+                while let Some(eb) = cursor.next_payload_batch(cancelled)? {
                     if let Some(ws) = eb.weights_slice() {
                         for (i, &w) in ws.iter().enumerate() {
                             if w > 0 {
@@ -1778,6 +1781,9 @@ pub struct ColumnarSpine {
     compactions: u64,
     global_compactions: Option<Arc<AtomicU64>>,
     exec_stats: Option<Arc<AtomicExecutionStats>>,
+    /// Cancellation token of the owning operation (a materialized view's circuit), polled by
+    /// staging, validation, compaction and flush scans. Never set for a standalone spine.
+    cancel: Arc<AtomicBool>,
 }
 
 impl ColumnarSpine {
@@ -1809,7 +1815,20 @@ impl ColumnarSpine {
             compactions: 0,
             global_compactions,
             exec_stats: None,
+            cancel: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    /// Share `cancel` as this spine's cancellation token. Every merge, staging and compaction
+    /// scan of this spine then returns [`Error::Cancelled`] once it is set.
+    pub(crate) fn set_cancellation(&mut self, cancel: Arc<AtomicBool>) {
+        self.cancel = cancel;
+    }
+
+    /// A shared handle to this spine's cancellation token.
+    #[inline]
+    pub(crate) fn cancellation(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancel)
     }
 
     /// Attach per-execution telemetry so compactions applied to this spine also increment
@@ -2134,7 +2153,7 @@ impl ColumnarSpine {
                 ),
             ));
         }
-        let cancelled = AtomicBool::new(false);
+        let cancelled = Arc::clone(&self.cancel);
         let mut iter = delta.scan_all(&cancelled)?;
         let mut mem_runs: Vec<SpineRun> = Vec::new();
         let mut disk_runs: Vec<SpineRun> = Vec::new();
@@ -2554,7 +2573,7 @@ impl ColumnarSpine {
         }
         // Keep delta sums wide (`split_overflow_pieces: true`) so a delta summing to `i64::MAX + 1`
         // that cancels against `old_w = -1` validates in exact `i128` BEFORE narrowing (F-020).
-        let cancelled = AtomicBool::new(false);
+        let cancelled = Arc::clone(&self.cancel);
         let mut cursor = MergeCursor::new(
             Arc::clone(&self.schema),
             sources,
@@ -3199,7 +3218,7 @@ impl ColumnarSpine {
         if sources.is_empty() {
             return Ok(None);
         }
-        let cancelled = AtomicBool::new(false);
+        let cancelled = Arc::clone(&self.cancel);
         let mut cursor = MergeCursor::new(
             Arc::clone(&self.schema),
             sources,
@@ -3346,7 +3365,7 @@ impl ColumnarSpine {
         if runs.is_empty() {
             return Ok(None);
         }
-        let cancelled = AtomicBool::new(false);
+        let cancelled = Arc::clone(&self.cancel);
 
         // Multi-pass fan-in reduction if simultaneous disk block reads would exceed available budget.
         let read_budget = |run: &SpineRun| match run {

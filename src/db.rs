@@ -20,16 +20,18 @@ use crate::btree::{
     undo_row, update_row, vacuum_table_with_sweeper,
 };
 use crate::cdc::codec::{encode_cdc_entry, pack_frame_entries};
+use crate::cdc::log::CdcAppendTicket;
 use crate::cdc::{
     CdcConfig, CdcDdlEvent, CdcDegradation, CdcEntry, CdcLog, CdcReader, CdcSlot, CdcStats,
     MAX_FRAME_PAYLOAD_LEN, consolidate_pending_deltas,
 };
 use crate::dbsp::circuit::{
-    CircuitCatalog, ViewLookupInfo, lower_plan_graph_to_circuit, validate_dbsp_plan,
+    CircuitCatalog, DbspCircuit, ViewLookupInfo, lower_plan_graph_to_circuit, validate_dbsp_plan,
 };
 use crate::dbsp::ops::SpineFactory;
 use crate::dbsp::view::{
-    MaterializedView, RetiredViewResources, ViewRegistry, spawn_async_view_worker,
+    MaterializedView, RetiredViewResources, ViewRegistry, concat_table_deltas,
+    spawn_async_view_worker,
 };
 use crate::error::{Error, Result};
 use crate::exec::batch::ExecBatch;
@@ -185,8 +187,6 @@ pub struct Database {
     /// barrier never waits behind an in-progress Stage 3.
     published_frontier: Mutex<u64>,
     published_frontier_cv: Condvar,
-    /// Serializes exact view overflow validation when optimistic bounds are insufficient.
-    view_fallback_lock: Mutex<()>,
     views: ViewRegistry,
     spine_compactions: Arc<AtomicU64>,
     /// Monotonic latch: `true` once anything in this process could ever consume logical Z-set
@@ -223,6 +223,16 @@ pub struct Database {
     /// runs once before its first CDC read (see `MaterializedView::set_test_async_start_hook`).
     #[cfg(test)]
     test_async_worker_start_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Runs once in the next view creation, after Phase A released `commit_ddl_gate` and before
+    /// the snapshot scan.
+    #[cfg(test)]
+    test_view_seed_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Runs once before the next DDL CDC append with `(published_frontier, ddl_ts)`.
+    #[cfg(test)]
+    test_before_ddl_cdc_append_hook: Mutex<Option<BeforeDdlCdcAppendHook>>,
+    /// Operator step hooks attached to every view circuit lowered from now on.
+    #[cfg(test)]
+    test_op_hooks: Mutex<Option<Arc<crate::dbsp::ops::TestOpHooks>>>,
     /// One-shot test hook fired in Stage 3 right before `cdc.append_committed`.
     ///
     /// * `Ok(false)` skips the CDC append without degrading the log (simulating a crash between
@@ -261,13 +271,75 @@ impl Drop for Database {
 #[cfg(test)]
 type VacuumPruneHook = Box<dyn Fn() + Send + Sync>;
 
+/// A commit's encoded CDC frame with the segment space `CdcLog::prepare_append` promised it.
+#[derive(Clone, Copy)]
+struct CdcFrameRef<'a> {
+    payload: &'a [u8],
+    ticket: &'a CdcAppendTicket<'a>,
+}
+
 #[cfg(test)]
 type BeforeCdcAppendHook = Box<dyn FnOnce(u64) -> Result<bool> + Send>;
 
 #[cfg(test)]
 type BeforePublishHook = Box<dyn FnOnce(u64) + Send>;
 
-type PendingDdlFrame = (u64, Vec<u8>);
+/// Receives `(published_frontier, ddl_ts)`.
+#[cfg(test)]
+type BeforeDdlCdcAppendHook = Box<dyn FnOnce(u64, u64) + Send>;
+
+/// A DDL event whose `commit_ts` is reserved and visible in MVCC but whose CDC frame is not yet
+/// appended. `published_frontier` moves past `ddl_ts` only when this drops: after the WAL write
+/// and the CDC append, or on any error path. A view barrier or catch-up reader that observes
+/// the frontier therefore never runs ahead of the frame.
+struct PendingDdlFrame<'a> {
+    db: &'a Database,
+    ddl_ts: u64,
+    payload: Vec<u8>,
+}
+
+impl Drop for PendingDdlFrame<'_> {
+    fn drop(&mut self) {
+        self.db
+            .advance_published_frontier(self.ddl_ts.saturating_add(1));
+    }
+}
+
+/// Rounds of unlocked CDC replay a seeding `Sync` view runs before taking the gate for the
+/// final tail.
+const VIEW_SEED_CATCH_UP_ROUNDS: usize = 8;
+/// A round that replays at most this many frames ends unlocked replay: the rest is replayed
+/// under the gate.
+const VIEW_SEED_GATED_TAIL_FRAMES: usize = 16;
+/// Frames coalesced into one seeding replay step.
+const VIEW_SEED_STEP_FRAMES: usize = 256;
+
+/// History a view under construction pins while it seeds without `commit_ddl_gate`: the
+/// read-only MVCC transaction its snapshot belongs to, and the CDC view watermark that keeps
+/// the tail after `seed_ts` recorded and readable. Releases whatever is still held on drop, so
+/// every failure path unpins.
+struct ViewSeedPin<'a> {
+    db: &'a Database,
+    txn: Option<TxnId>,
+    watermark: Option<ViewId>,
+}
+
+impl ViewSeedPin<'_> {
+    fn finish_txn(&mut self) {
+        if let Some(txn) = self.txn.take() {
+            self.db.txn_mgr.finish_readonly(txn);
+        }
+    }
+}
+
+impl Drop for ViewSeedPin<'_> {
+    fn drop(&mut self) {
+        self.finish_txn();
+        if let Some(view_id) = self.watermark.take() {
+            self.db.cdc.remove_view_watermark(view_id);
+        }
+    }
+}
 
 struct PreparedCommitDeltas {
     view_deltas: HashMap<TableId, ExecBatch>,
@@ -492,6 +564,13 @@ impl Database {
 
         let next_publish_ts = txn_mgr.watermarks().1;
 
+        // Every commit of this session records a frame when recording is on at open (the
+        // configuration or a durable slot). If the log has never recorded one, history is
+        // therefore complete from the next commit, which a slot created later relies on (F-003).
+        if cdc.should_record() {
+            cdc.note_recording_armed_at(txn_mgr.latest_commit_ts())?;
+        }
+
         // `CdcLog::should_record()` already covers `cdc.enabled`, the persisted manifest slots
         // and the in-memory view watermarks; the registry is freshly built here, but check it
         // anyway so the initialisation stays correct if views are ever re-registered during
@@ -530,7 +609,6 @@ impl Database {
             commit_publish_cv: Condvar::new(),
             published_frontier: Mutex::new(next_publish_ts.saturating_sub(1)),
             published_frontier_cv: Condvar::new(),
-            view_fallback_lock: Mutex::new(()),
             views,
             spine_compactions: Arc::new(AtomicU64::new(0)),
             delta_recording_armed,
@@ -541,6 +619,12 @@ impl Database {
             test_apply_views_hook: Mutex::new(None),
             #[cfg(test)]
             test_async_worker_start_hook: Mutex::new(None),
+            #[cfg(test)]
+            test_view_seed_hook: Mutex::new(None),
+            #[cfg(test)]
+            test_before_ddl_cdc_append_hook: Mutex::new(None),
+            #[cfg(test)]
+            test_op_hooks: Mutex::new(None),
             #[cfg(test)]
             test_before_cdc_append_hook: Mutex::new(None),
             #[cfg(test)]
@@ -670,12 +754,27 @@ impl Database {
     ) -> Result<CdcSlot> {
         let _checkpoint = self.checkpoint_gate.read().unwrap();
         let _commit_order = self.commit_ddl_gate.write().unwrap();
+        // Requested history must be in the log. Without a recorded frame or an arming floor,
+        // commits up to `latest` may have carried deltas that nothing recorded, so a slot
+        // starting there would silently miss them.
+        let latest = self.latest_commit_ts();
+        let available_from = self.cdc.history_available_from(latest);
+        if from_commit_ts.max(1) <= latest && from_commit_ts.max(1) < available_from {
+            return Err(Error::CdcSlotExpired {
+                slot: name.to_string(),
+                requested_ts: from_commit_ts.max(1),
+                min_available_ts: available_from,
+            });
+        }
         self.arm_delta_recording();
-        let slot = self.cdc.create_slot(name, from_commit_ts, table_filter)?;
         // No commit is in flight under the exclusive gate, so every commit after the latest
         // published one now records its deltas (F-003).
-        self.cdc.note_recording_armed_at(self.latest_commit_ts());
-        Ok(slot)
+        self.cdc.create_slot_acked(
+            name,
+            from_commit_ts.saturating_sub(1),
+            table_filter,
+            Some(latest),
+        )
     }
 
     /// Atomically create a durable CDC slot aligned with a consistent MVCC snapshot transaction.
@@ -729,20 +828,19 @@ impl Database {
             self.arm_delta_recording();
             self.txn_mgr.begin()
         };
-        match self
-            .cdc
-            .create_slot_acked(name, snapshot.read_ts, table_filter)
-        {
-            Ok(slot) => {
-                self.cdc.note_recording_armed_at(snapshot.read_ts);
-                Ok((
-                    slot,
-                    OwnedTransaction {
-                        db: Arc::clone(self),
-                        inner: TxnState::new(snapshot, self.records_deltas()),
-                    },
-                ))
-            }
+        match self.cdc.create_slot_acked(
+            name,
+            snapshot.read_ts,
+            table_filter,
+            Some(snapshot.read_ts),
+        ) {
+            Ok(slot) => Ok((
+                slot,
+                OwnedTransaction {
+                    db: Arc::clone(self),
+                    inner: TxnState::new(snapshot, self.records_deltas()),
+                },
+            )),
             Err(err) => {
                 self.txn_mgr.finish_readonly(snapshot.own_txn_id);
                 Err(err)
@@ -1472,7 +1570,7 @@ impl Database {
         pages.sort_unstable();
         pages.dedup();
         let catalog_page = self.catalog_page(Some(table_id), None)?;
-        let mut pending_ddl: Option<(u64, Vec<u8>)> = None;
+        let mut pending_ddl: Option<PendingDdlFrame<'_>> = None;
         let lsn = self.bp.free_pages_with_wal(&pages, || {
             {
                 let mut cat = self.catalog.write().unwrap();
@@ -1503,7 +1601,11 @@ impl Database {
                 )?;
                 let frame_payload = pack_frame_entries(std::slice::from_ref(&entry_bytes))?;
                 let ddl_ts = self.reserve_ddl_commit_ts_locked()?;
-                pending_ddl = Some((ddl_ts, frame_payload));
+                pending_ddl = Some(PendingDdlFrame {
+                    db: self,
+                    ddl_ts,
+                    payload: frame_payload,
+                });
                 self.wal.append_batch(
                     TxnId::NONE,
                     &[
@@ -1540,6 +1642,13 @@ impl Database {
     /// another materialized view depends on it. Stops and joins any background `Async` worker
     /// outside DDL and registry locks.
     pub fn drop_view(&self, name: &str) -> Result<bool> {
+        // A `Sync` view steps inside commits that hold `commit_ddl_gate.read()`, and an `Async`
+        // worker may be deep in a step. Commit to the drop and cancel the view first, so the
+        // exclusive gate below does not wait for a long step: in-flight commits skip the view
+        // and the worker abandons its step unpublished.
+        if self.views.begin_drop(name)?.is_none() {
+            return Ok(false);
+        }
         let removed = {
             let _commit_order = self.commit_ddl_gate.write().unwrap();
             self.views.drop_view(name)?
@@ -1754,6 +1863,24 @@ impl Database {
         Ok(graph)
     }
 
+    /// Create, seed and register a materialized view without holding `commit_ddl_gate` across the
+    /// snapshot scan (A4: OLTP commits are not stalled by view creation).
+    ///
+    /// * **Phase A** (`commit_ddl_gate.write()`, brief): validate the name and plan stamps, lower
+    ///   the circuit, arm delta recording, open a read-only MVCC transaction at the latest
+    ///   published commit `seed_ts` (it pins MVCC history and makes `drop_table` and index DDL
+    ///   refuse until the scan ends), and pin the CDC log at `seed_ts` with a view watermark, so
+    ///   every later commit over a source table records a frame that GC cannot reclaim.
+    /// * **Phase B** (no gate): bootstrap the circuit from the `seed_ts` snapshot. A `Sync`
+    ///   view then replays the CDC frames committed meanwhile, in a few bounded rounds, so the
+    ///   final gated tail stays short.
+    /// * **Phase C** (`commit_ddl_gate.write()`): re-validate the name and stamps, replay the
+    ///   last frames up to the latest commit (a `Sync` view) or start the worker from
+    ///   `seed_ts + 1` (an `Async` view), and register. If the CDC tail cannot be proven
+    ///   gap-free (a lost frame or a degraded log), the view is re-seeded here, under the gate.
+    ///
+    /// A `Sync` view over other `Sync` views is seeded entirely under the gate: its upstream
+    /// views publish inside commits and have no replayable history.
     pub(crate) fn create_materialized_view_from_graph(
         &self,
         name: &str,
@@ -1763,9 +1890,179 @@ impl Database {
         if_not_exists: bool,
         stats: Option<&AtomicExecutionStats>,
     ) -> Result<Arc<MaterializedView>> {
+        let BoundViewPlan {
+            graph,
+            tables: table_stamps,
+            views: view_stamps,
+        } = plan;
+        let direct_source_view_ids = view_stamps.keys().copied().collect::<Vec<_>>();
+
+        // ---- Phase A ----
+        let checkpoint = self.checkpoint_gate.read().unwrap();
+        let commit_lock = self.commit_ddl_gate.write().unwrap();
+        if let Some(existing) = self.check_new_view_name(name, if_not_exists)? {
+            return Ok(existing);
+        }
+        self.validate_view_plan_stamps(&table_stamps, &view_stamps)?;
+        let effective_graph = if refresh_mode == ViewRefreshMode::Async {
+            self.inline_async_view_scans(graph)?
+        } else {
+            graph
+        };
+        let meta = crate::sql::opt::stats::compute_meta(&effective_graph, self)?;
+        validate_dbsp_plan(&effective_graph, &meta, self, refresh_mode)?;
+        let mut circuit =
+            self.lower_view_circuit(&effective_graph, &meta, refresh_mode, &table_stamps)?;
+        let view_id = self.allocate_view_id()?;
+
+        if refresh_mode == ViewRefreshMode::Sync && !circuit.source_view_ids().is_empty() {
+            let seed_ts = self.seed_view_circuit_locked(&mut circuit)?;
+            let view = self.new_materialized_view(
+                view_id,
+                name,
+                sql_definition,
+                refresh_mode,
+                direct_source_view_ids,
+                effective_graph,
+                circuit,
+                seed_ts,
+                stats,
+            );
+            self.arm_delta_recording();
+            self.views.register(Arc::clone(&view))?;
+            return Ok(view);
+        }
+
+        self.arm_delta_recording();
+        let snapshot = {
+            let _pub_st = self.lock_commit_publish_state();
+            self.txn_mgr.begin()
+        };
+        let seed_ts = snapshot.read_ts;
+        let mut pin = ViewSeedPin {
+            db: self,
+            txn: Some(snapshot.own_txn_id),
+            watermark: Some(view_id),
+        };
+        self.cdc.update_view_watermark(view_id, seed_ts);
+        // `commit_ddl_gate.write()` is held and `seed_ts` is the latest published commit, so a
+        // frameless commit right after the seed is not lost history (F-003).
+        self.cdc.note_recording_armed_at(seed_ts)?;
+        let source_tables = circuit.source_table_ids().to_vec();
+        let mut reader = CdcReader::new(
+            Arc::clone(&self.cdc),
+            seed_ts.saturating_add(1),
+            Some(format!("view:{name}")),
+            Some(source_tables),
+        )?;
+        drop(commit_lock);
+        drop(checkpoint);
+
+        // ---- Phase B ----
+        #[cfg(test)]
+        {
+            // Bound first: the guard must not be held while the hook re-enters `self`.
+            let hook = self.test_view_seed_hook.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        self.bootstrap_view_circuit(&mut circuit, &snapshot, &HashMap::new())?;
+        // The scan is done: let DDL that refuses while transactions are active proceed. The CDC
+        // watermark keeps pinning the tail.
+        pin.finish_txn();
+        if refresh_mode == ViewRefreshMode::Sync {
+            for _ in 0..VIEW_SEED_CATCH_UP_ROUNDS {
+                let applied =
+                    self.replay_view_seed_tail(&mut circuit, &mut reader, &table_stamps)?;
+                if applied <= VIEW_SEED_GATED_TAIL_FRAMES {
+                    break;
+                }
+            }
+        }
+
+        // ---- Phase C ----
         let _checkpoint = self.checkpoint_gate.read().unwrap();
         let _commit_lock = self.commit_ddl_gate.write().unwrap();
+        if let Some(existing) = self.check_new_view_name(name, if_not_exists)? {
+            return Ok(existing);
+        }
+        self.validate_view_plan_stamps(&table_stamps, &view_stamps)?;
 
+        if refresh_mode == ViewRefreshMode::Async {
+            let view = self.new_materialized_view(
+                view_id,
+                name,
+                sql_definition,
+                refresh_mode,
+                direct_source_view_ids,
+                effective_graph,
+                circuit,
+                seed_ts,
+                stats,
+            );
+            // The watermark pinned at `seed_ts` now belongs to the worker.
+            pin.watermark = None;
+            #[cfg(test)]
+            if let Some(hook) = self.test_async_worker_start_hook.lock().unwrap().take() {
+                view.set_test_async_start_hook(hook);
+            }
+            if let Err(e) =
+                spawn_async_view_worker(Arc::clone(&view), Arc::clone(&self.cdc), reader)
+            {
+                self.cdc.remove_view_watermark(view_id);
+                return Err(e);
+            }
+            if let Err(e) = self.views.register(Arc::clone(&view)) {
+                view.mark_dropped_and_close_cdc();
+                view.stop_and_join_async_worker(&self.cdc);
+                self.cdc.remove_view_watermark(view_id);
+                return Err(e);
+            }
+            return Ok(view);
+        }
+
+        // Every commit is published and has appended its frame: replay the rest, then prove the
+        // replayed tail gap-free up to the latest commit.
+        self.replay_view_seed_tail(&mut circuit, &mut reader, &table_stamps)?;
+        let latest = self.latest_commit_ts();
+        let (caught_up, gap) = self.cdc.observed_frontier().resolve(reader.position());
+        // A degraded log may have refused frames without recording them as lost: re-seed.
+        let complete =
+            gap.is_none() && caught_up.max(reader.position()) >= latest && !self.cdc.is_degraded();
+        let seeded_at = if complete {
+            latest
+        } else {
+            circuit =
+                self.lower_view_circuit(&effective_graph, &meta, refresh_mode, &table_stamps)?;
+            self.seed_view_circuit_locked(&mut circuit)?
+        };
+        drop(reader);
+        let view = self.new_materialized_view(
+            view_id,
+            name,
+            sql_definition,
+            refresh_mode,
+            direct_source_view_ids,
+            effective_graph,
+            circuit,
+            seeded_at,
+            stats,
+        );
+        self.views.register(Arc::clone(&view))?;
+        // Registered: later commits step the view synchronously. `pin` drops the temporary
+        // watermark while the gate is still held.
+        drop(pin);
+        Ok(view)
+    }
+
+    /// `Some(existing)` when `if_not_exists` and a view named `name` already exists; an error
+    /// when the name is taken otherwise.
+    fn check_new_view_name(
+        &self,
+        name: &str,
+        if_not_exists: bool,
+    ) -> Result<Option<Arc<MaterializedView>>> {
         if self.table_exists(name) {
             return Err(Error::SqlPlan(format!(
                 "cannot create materialized view '{name}': a table with that name already exists"
@@ -1773,21 +2070,28 @@ impl Database {
         }
         if let Some(existing) = self.views.get_view(name) {
             if if_not_exists {
-                return Ok(existing);
+                return Ok(Some(existing));
             }
             return Err(Error::SqlPlan(format!(
                 "materialized view '{name}' already exists"
             )));
         }
+        Ok(None)
+    }
 
-        for (&id, &version) in &plan.tables {
+    fn validate_view_plan_stamps(
+        &self,
+        tables: &BTreeMap<TableId, u32>,
+        views: &BTreeMap<ViewId, u64>,
+    ) -> Result<()> {
+        for (&id, &version) in tables {
             if self.table_schema_version(id)? != version {
                 return Err(Error::SqlPlan(
                     "stale materialized view table schema".into(),
                 ));
             }
         }
-        for (&id, &registration) in &plan.views {
+        for (&id, &registration) in views {
             if self
                 .views
                 .get_view_by_id(id)
@@ -1796,15 +2100,16 @@ impl Database {
                 return Err(Error::SqlPlan("stale upstream materialized view".into()));
             }
         }
-        let direct_source_view_ids = plan.views.into_keys().collect::<Vec<_>>();
-        let effective_graph = if refresh_mode == ViewRefreshMode::Async {
-            self.inline_async_view_scans(plan.graph)?
-        } else {
-            plan.graph
-        };
-        let meta = crate::sql::opt::stats::compute_meta(&effective_graph, self)?;
-        validate_dbsp_plan(&effective_graph, &meta, self, refresh_mode)?;
+        Ok(())
+    }
 
+    fn lower_view_circuit(
+        &self,
+        graph: &PlanGraph,
+        meta: &crate::sql::ir::PlanMeta,
+        refresh_mode: ViewRefreshMode,
+        tables: &BTreeMap<TableId, u32>,
+    ) -> Result<DbspCircuit> {
         let factory = SpineFactory::ephemeral(
             Arc::clone(&self.memory_mgr),
             Arc::clone(&self.spill_mgr),
@@ -1813,114 +2118,161 @@ impl Database {
             Some(Arc::clone(&self.spine_compactions)),
         )
         .with_target_batch_bytes(self.config.exec.target_batch_bytes);
-        let mut circuit =
-            lower_plan_graph_to_circuit(&effective_graph, &meta, self, refresh_mode, factory)?;
+        #[cfg(test)]
+        let factory = {
+            let mut factory = factory;
+            factory.test_op_hooks = self.test_op_hooks.lock().unwrap().clone();
+            factory
+        };
+        let mut circuit = lower_plan_graph_to_circuit(graph, meta, self, refresh_mode, factory)?;
+        circuit.retain_dependencies(tables.keys().copied());
+        Ok(circuit)
+    }
 
-        circuit.retain_dependencies(plan.tables.into_keys());
+    fn allocate_view_id(&self) -> Result<ViewId> {
+        let mut cat = self.catalog.write().unwrap();
+        let id = ViewId(cat.next_view_id);
+        cat.next_view_id = cat
+            .next_view_id
+            .checked_add(1)
+            .ok_or_else(|| Error::InvalidSchema("materialized view ID space exhausted".into()))?;
+        Ok(id)
+    }
+
+    /// Seed `circuit` at the latest commit with `commit_ddl_gate.write()` held by the caller,
+    /// reading upstream `Sync` views' published outputs. Returns the seed `commit_ts`.
+    fn seed_view_circuit_locked(&self, circuit: &mut DbspCircuit) -> Result<u64> {
         let seed_ts = self.latest_commit_ts();
         let mut upstream = HashMap::new();
-        if refresh_mode == ViewRefreshMode::Sync {
-            for id in circuit.source_view_ids() {
-                let v = self
-                    .views
-                    .get_view_by_id(*id)
-                    .ok_or_else(|| Error::SqlPlan("missing upstream materialized view".into()))?;
-                upstream.insert(*id, v.snapshot_output());
+        for id in circuit.source_view_ids() {
+            let v = self
+                .views
+                .get_view_by_id(*id)
+                .ok_or_else(|| Error::SqlPlan("missing upstream materialized view".into()))?;
+            upstream.insert(*id, v.snapshot_output());
+        }
+        let snap = self.txn_mgr.snapshot_at(seed_ts);
+        self.bootstrap_view_circuit(circuit, &snap, &upstream)?;
+        Ok(seed_ts)
+    }
+
+    fn bootstrap_view_circuit(
+        &self,
+        circuit: &mut DbspCircuit,
+        snap: &Snapshot,
+        upstream: &HashMap<ViewId, SpineSnapshot>,
+    ) -> Result<()> {
+        circuit.bootstrap_from_snapshot(
+            |id, projection, emit| {
+                let handle = self.get_table_handle(id)?;
+                scan_arrow_batches_streaming_with_sweeper(
+                    &self.bp,
+                    &self.txn_mgr,
+                    &handle,
+                    RowId(0)..RowId(u64::MAX),
+                    Some(projection),
+                    false,
+                    snap,
+                    None,
+                    self.config.exec.pax_scan_config(),
+                    None,
+                    |pax| {
+                        emit(pax.filter_visible()?)?;
+                        Ok(true)
+                    },
+                )
+            },
+            upstream,
+        )
+    }
+
+    /// Apply every CDC frame `reader` can return now to a seeding `circuit`, coalescing frames
+    /// into bounded steps. Returns the number of frames applied. A frame stamped with another
+    /// schema version of a source table makes the view stale.
+    fn replay_view_seed_tail(
+        &self,
+        circuit: &mut DbspCircuit,
+        reader: &mut CdcReader,
+        tables: &BTreeMap<TableId, u32>,
+    ) -> Result<usize> {
+        let mut applied = 0usize;
+        let mut pending: HashMap<TableId, Vec<ExecBatch>> = HashMap::new();
+        let mut pending_rows = 0usize;
+        let mut pending_frames = 0usize;
+        let row_cap = self.config.exec.target_batch_size.max(1).saturating_mul(16);
+        loop {
+            let batch = reader.next_batch()?;
+            let end = batch.is_none();
+            if let Some(batch) = batch {
+                applied += 1;
+                pending_frames += 1;
+                for entry in batch.entries {
+                    let CdcEntry::ZSetDelta {
+                        table_id,
+                        schema_version,
+                        delta,
+                    } = entry
+                    else {
+                        continue;
+                    };
+                    if tables.get(&table_id) != Some(&schema_version) {
+                        return Err(Error::SqlPlan(
+                            "stale materialized view table schema".into(),
+                        ));
+                    }
+                    if !delta.is_empty() {
+                        pending_rows = pending_rows.saturating_add(delta.num_rows());
+                        pending.entry(table_id).or_default().push(delta);
+                    }
+                }
+            }
+            if !pending.is_empty()
+                && (end || pending_rows >= row_cap || pending_frames >= VIEW_SEED_STEP_FRAMES)
+            {
+                let deltas = concat_table_deltas(std::mem::take(&mut pending))?;
+                let step = circuit.prepare_step(&deltas, &HashMap::new())?;
+                drop(deltas);
+                let (out_delta, retired) = circuit.apply_prepared(step);
+                drop(out_delta);
+                drop(retired);
+                pending_rows = 0;
+                pending_frames = 0;
+            }
+            if end {
+                return Ok(applied);
             }
         }
-        {
-            let snap = self.txn_mgr.snapshot_at(seed_ts);
-            circuit.bootstrap_from_snapshot(
-                |id, projection, emit| {
-                    let handle = self.get_table_handle(id)?;
-                    scan_arrow_batches_streaming_with_sweeper(
-                        &self.bp,
-                        &self.txn_mgr,
-                        &handle,
-                        RowId(0)..RowId(u64::MAX),
-                        Some(projection),
-                        false,
-                        &snap,
-                        None,
-                        self.config.exec.pax_scan_config(),
-                        None,
-                        |pax| {
-                            emit(pax.filter_visible()?)?;
-                            Ok(true)
-                        },
-                    )
-                },
-                &upstream,
-            )?;
-        }
+    }
 
-        let view_id = {
-            let mut cat = self.catalog.write().unwrap();
-            let id = ViewId(cat.next_view_id);
-            cat.next_view_id = cat.next_view_id.checked_add(1).ok_or_else(|| {
-                Error::InvalidSchema("materialized view ID space exhausted".into())
-            })?;
-            id
-        };
-
+    #[allow(clippy::too_many_arguments)]
+    fn new_materialized_view(
+        &self,
+        view_id: ViewId,
+        name: &str,
+        sql_definition: String,
+        refresh_mode: ViewRefreshMode,
+        direct_source_view_ids: Vec<ViewId>,
+        graph: PlanGraph,
+        circuit: DbspCircuit,
+        seed_ts: u64,
+        stats: Option<&AtomicExecutionStats>,
+    ) -> Arc<MaterializedView> {
         let view = Arc::new(MaterializedView::new(
             view_id,
             name.to_string(),
             sql_definition,
             refresh_mode,
             direct_source_view_ids,
-            Arc::new(effective_graph),
+            Arc::new(graph),
             circuit,
             Arc::clone(&self.memory_mgr),
             self.config.exec.target_batch_size,
         ));
-
         view.finish_seeding(seed_ts);
         if let Some(st) = stats {
             st.add_spine_compactions(view.spine_stats().compactions);
         }
-
-        // Arm logical-delta recording BEFORE making the view visible or pinning CDC watermarks.
-        self.arm_delta_recording();
-
-        if refresh_mode == ViewRefreshMode::Async {
-            self.cdc.update_view_watermark(view_id, seed_ts);
-            // `commit_ddl_gate.write()` is held and `seed_ts` is the latest published commit, so
-            // a frameless commit right after the seed is not lost history (F-003).
-            self.cdc.note_recording_armed_at(seed_ts);
-            #[cfg(test)]
-            if let Some(hook) = self.test_async_worker_start_hook.lock().unwrap().take() {
-                view.set_test_async_start_hook(hook);
-            }
-            let reader = match CdcReader::new(
-                Arc::clone(&self.cdc),
-                seed_ts.saturating_add(1),
-                Some(format!("view:{name}")),
-                Some(view.source_table_ids().to_vec()),
-            ) {
-                Ok(r) => r,
-                Err(e) => {
-                    self.cdc.remove_view_watermark(view_id);
-                    return Err(e);
-                }
-            };
-            if let Err(e) =
-                spawn_async_view_worker(Arc::clone(&view), Arc::clone(&self.cdc), reader)
-            {
-                self.cdc.remove_view_watermark(view_id);
-                return Err(e);
-            }
-        }
-
-        if let Err(e) = self.views.register(Arc::clone(&view)) {
-            if refresh_mode == ViewRefreshMode::Async {
-                view.mark_dropped_and_close_cdc();
-                view.stop_and_join_async_worker(&self.cdc);
-                self.cdc.remove_view_watermark(view_id);
-            }
-            return Err(e);
-        }
-        Ok(view)
+        view
     }
 
     fn get_table_handle(&self, table_id: TableId) -> Result<Arc<TableHandle>> {
@@ -2152,7 +2504,8 @@ impl Database {
         // because `ddl_ts` is already reserved and published at this point.
         debug_assert_eq!(pub_st.next_publish_ts, ddl_ts);
         pub_st.next_publish_ts = pub_st.next_publish_ts.max(ddl_ts + 1);
-        self.advance_published_frontier(pub_st.next_publish_ts);
+        // `published_frontier` deliberately stays below `ddl_ts` here: the caller's
+        // `PendingDdlFrame` advances it once the WAL write and the CDC append are done.
         self.commit_publish_cv.notify_all();
         Ok(ddl_ts)
     }
@@ -2165,12 +2518,22 @@ impl Database {
     /// `CommittedWithDegradedCdc`, which says plainly that the schema change stands and only the
     /// CDC stream is degraded. `CdcLog::append_committed` has already marked the log degraded, so
     /// a reopen re-projects this frame from `wal.log`.
-    fn append_ddl_cdc_frame(&self, pending_ddl: Option<PendingDdlFrame>) -> Result<()> {
-        let Some((ddl_ts, frame_payload)) = pending_ddl else {
+    fn append_ddl_cdc_frame(&self, pending_ddl: Option<PendingDdlFrame<'_>>) -> Result<()> {
+        let Some(pending) = pending_ddl else {
             return Ok(());
         };
+        let ddl_ts = pending.ddl_ts;
+        #[cfg(test)]
+        {
+            let hook = self.test_before_ddl_cdc_append_hook.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook(self.published_view_frontier(), ddl_ts);
+            }
+        }
+        // `pending` drops at the end of this function, after the append, and only then advances
+        // `published_frontier` past `ddl_ts`.
         self.cdc
-            .append_committed(ddl_ts, TxnId::NONE, &frame_payload)
+            .append_committed(ddl_ts, TxnId::NONE, &pending.payload)
             .map_err(|err| Error::CommittedWithDegradedCdc {
                 txn_id: TxnId::NONE,
                 commit_ts: ddl_ts,
@@ -2184,7 +2547,7 @@ impl Database {
         &self,
         buf: &PageBuf,
         ddl: Option<CdcDdlEvent>,
-    ) -> Result<(Lsn, Option<PendingDdlFrame>)> {
+    ) -> Result<(Lsn, Option<PendingDdlFrame<'_>>)> {
         let page_rec = WalRecord::PageImage {
             page_id: PageId::CATALOG,
             image: buf.as_slice().to_vec(),
@@ -2196,6 +2559,12 @@ impl Database {
             encode_cdc_entry(&CdcEntry::Ddl(event), &mut entry_bytes)?;
             let frame_payload = pack_frame_entries(std::slice::from_ref(&entry_bytes))?;
             let ddl_ts = self.reserve_ddl_commit_ts_locked()?;
+            // Constructed before the WAL append so an append error still advances the frontier.
+            let pending = PendingDdlFrame {
+                db: self,
+                ddl_ts,
+                payload: frame_payload,
+            };
             let lsn = self.wal.append_batch_buffered(
                 TxnId::NONE,
                 &[
@@ -2206,7 +2575,7 @@ impl Database {
                     page_rec,
                 ],
             )?;
-            Ok((lsn, Some((ddl_ts, frame_payload))))
+            Ok((lsn, Some(pending)))
         } else {
             Ok((self.wal.append_buffered(TxnId::NONE, page_rec)?, None))
         }
@@ -2238,10 +2607,10 @@ impl Database {
     /// re-projects from the `LogicalDdl` record. The install error is returned unchanged.
     fn degrade_cdc_for_failed_ddl_install(
         &self,
-        pending_ddl: Option<&PendingDdlFrame>,
+        pending_ddl: Option<&PendingDdlFrame<'_>>,
         err: Error,
     ) -> Error {
-        if let Some((ddl_ts, _)) = pending_ddl {
+        if let Some(PendingDdlFrame { ddl_ts, .. }) = pending_ddl {
             self.cdc.mark_degraded(CdcDegradation {
                 reason: format!(
                     "DDL catalog install failed after publishing CDC commit_ts {ddl_ts}: {err}"
@@ -2484,7 +2853,7 @@ impl Database {
         txn_id: TxnId,
         serialize_sync: bool,
         wal_delta_chunks: &[WalRecord],
-        cdc_frame_payload: Option<&[u8]>,
+        cdc_frame_payload: Option<CdcFrameRef<'_>>,
         finished: &mut bool,
         apply_views: impl FnOnce(u64, TxnId) -> RetiredViewResources,
     ) -> Result<CommitStagesOk> {
@@ -2845,8 +3214,12 @@ impl CommitSlotGuard<'_> {
     /// Factored out of [`CommitSlotGuard::finish_ok`] purely so it can run inside that
     /// function's `catch_unwind` (F-021) without nesting the `#[cfg(test)]` hook inside a
     /// closure inside a `match`. The behaviour is unchanged.
-    fn append_stage3_cdc_frame(&self, cdc_frame_payload: Option<&[u8]>) -> Result<()> {
-        let Some(frame_payload) = cdc_frame_payload else {
+    fn append_stage3_cdc_frame(&self, cdc_frame_payload: Option<CdcFrameRef<'_>>) -> Result<()> {
+        let Some(CdcFrameRef {
+            payload: frame_payload,
+            ticket,
+        }) = cdc_frame_payload
+        else {
             self.db.cdc.note_empty_commit(self.commit_ts);
             return Ok(());
         };
@@ -2862,10 +3235,12 @@ impl CommitSlotGuard<'_> {
         let should_append: Result<bool> = Ok(true);
 
         match should_append {
-            Ok(true) => self
-                .db
-                .cdc
-                .append_committed(self.commit_ts, self.txn_id, frame_payload),
+            Ok(true) => self.db.cdc.append_committed_ticketed(
+                self.commit_ts,
+                self.txn_id,
+                frame_payload,
+                ticket,
+            ),
             // A skipped append models a crash *before* Stage 3 wrote anything, so the log
             // stays healthy and the reopen's WAL-tail projection restores the frame.
             Ok(false) => Ok(()),
@@ -2882,7 +3257,7 @@ impl CommitSlotGuard<'_> {
     fn finish_ok(
         &mut self,
         lsn: Lsn,
-        cdc_frame_payload: Option<&[u8]>,
+        cdc_frame_payload: Option<CdcFrameRef<'_>>,
         finished: &mut bool,
         apply_views: impl FnOnce(u64, TxnId) -> RetiredViewResources,
     ) -> (std::thread::Result<()>, Result<()>) {
@@ -3859,9 +4234,15 @@ impl TxnState {
         // intentionally discarded: it is an optimization whose failure must not fail a
         // transaction that would otherwise commit, and `CdcLog::append_locked` keeps its own
         // rotation check as the backstop. See `CdcLog::prepare_append`.
-        if let Some(frame) = cdc_frame.as_deref() {
-            let _ = db.cdc.prepare_append(frame.len());
-        }
+        // The ticket promises this frame's space in the active segment, so concurrent committers
+        // racing at a segment boundary rotate here, one at a time, and never in Stage 3.
+        let cdc_ticket = cdc_frame
+            .as_deref()
+            .map(|frame| db.cdc.prepare_append(frame.len()));
+        let cdc_frame_ref = cdc_frame
+            .as_deref()
+            .zip(cdc_ticket.as_ref())
+            .map(|(payload, ticket)| CdcFrameRef { payload, ticket });
 
         let CommitStagesOk {
             commit_ts,
@@ -3872,19 +4253,18 @@ impl TxnState {
                 txn_id,
                 serialize_sync,
                 &wal_chunks,
-                cdc_frame.as_deref(),
+                cdc_frame_ref,
                 &mut self.finished,
                 |_, _| RetiredViewResources::default(),
             )?
         } else if serialize_sync {
-            let _fallback = db.view_fallback_lock.lock().unwrap();
             db.views
                 .commit_deltas_with_publish(&view_deltas, stats, |apply_views| {
                     db.execute_commit_stages(
                         txn_id,
                         true,
                         &wal_chunks,
-                        cdc_frame.as_deref(),
+                        cdc_frame_ref,
                         &mut self.finished,
                         apply_views,
                     )
@@ -3901,20 +4281,19 @@ impl TxnState {
                 txn_id,
                 false,
                 &wal_chunks,
-                cdc_frame.as_deref(),
+                cdc_frame_ref,
                 &mut self.finished,
                 |ts, tid| prepared.apply(ts, tid),
             )?
         } else {
-            // Serialize exact view validation and topological preparation before appending TxnCommit.
-            let _fallback = db.view_fallback_lock.lock().unwrap();
+            // Exact validation and topological preparation, serialized per view before TxnCommit.
             db.views
                 .commit_deltas_with_publish(&view_deltas, stats, |apply_views| {
                     db.execute_commit_stages(
                         txn_id,
                         false,
                         &wal_chunks,
-                        cdc_frame.as_deref(),
+                        cdc_frame_ref,
                         &mut self.finished,
                         apply_views,
                     )
@@ -7655,7 +8034,7 @@ mod tests {
             assert_eq!(lin.steps(), 0);
 
             // W2 is an optimistic candidate for `lin` only; the marker forces it onto the
-            // exact path, where it waits on `view_fallback_lock` behind W1.
+            // exact path, where it waits on the view's fallback lock behind W1.
             let w2 = scope.spawn(|| {
                 let mut w2 = db.begin_txn();
                 w2.insert(t, vec![Value::Int64(2)]).unwrap();
@@ -8258,5 +8637,576 @@ mod tests {
 
         drop((first_evicted, full_evicted, view, db));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    // ------------------------------------------------------------------------------------
+    // A4: off-gate seeding, per-view locking, flush coordination, cancellation, CDC floors.
+    // ------------------------------------------------------------------------------------
+
+    fn a4_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("fdb_a4_{label}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    /// Two tables `a(k, v)` and `b(k, w)` with a few rows each.
+    fn a4_db(label: &str) -> (PathBuf, Arc<Database>, TableId, TableId) {
+        let dir = a4_dir(label);
+        let db = Arc::new(Database::open(&dir, DbConfig::default()).unwrap());
+        let a = db
+            .create_table(
+                "a",
+                vec![
+                    ColumnDef::new("k", crate::DataType::Int64, false),
+                    ColumnDef::new("v", crate::DataType::Int64, false),
+                ],
+            )
+            .unwrap();
+        let b = db
+            .create_table(
+                "b",
+                vec![
+                    ColumnDef::new("k", crate::DataType::Int64, false),
+                    ColumnDef::new("w", crate::DataType::Int64, false),
+                ],
+            )
+            .unwrap();
+        let mut txn = db.begin_txn();
+        for i in 0..40i64 {
+            txn.insert(a, vec![Value::Int64(i % 4), Value::Int64(i)])
+                .unwrap();
+        }
+        for k in 0..4i64 {
+            txn.insert(b, vec![Value::Int64(k), Value::Int64(k * 100)])
+                .unwrap();
+        }
+        txn.commit().unwrap();
+        (dir, db, a, b)
+    }
+
+    fn a4_cleanup(dir: PathBuf, db: Arc<Database>) {
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn assert_commit_lands_while_view_seeds(mode: ViewRefreshMode) {
+        let (dir, db, a, _) = a4_db(&format!("seed_unlocked_{mode:?}"));
+        let landed = Arc::new(Mutex::new(None::<u64>));
+        {
+            let db2 = Arc::clone(&db);
+            let landed = Arc::clone(&landed);
+            *db.test_view_seed_hook.lock().unwrap() = Some(Box::new(move || {
+                let (tx, rx) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    let mut txn = db2.begin_txn();
+                    txn.insert(a, vec![Value::Int64(9), Value::Int64(1000)])
+                        .unwrap();
+                    tx.send(txn.commit().unwrap()).unwrap();
+                });
+                // With the gate held across seeding this commit could not finish.
+                let ts = rx
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("a commit blocked behind view seeding");
+                *landed.lock().unwrap() = Some(ts);
+            }));
+        }
+        let view = db
+            .create_materialized_view("v", "SELECT k, v FROM a", mode)
+            .unwrap();
+        let ts = landed.lock().unwrap().expect("the seed hook did not run");
+        assert!(
+            db.wait_for_view_commit_ts("v", ts, Some(Duration::from_secs(10)))
+                .unwrap()
+        );
+        // The commit that landed mid-seed is in the view exactly once.
+        assert_eq!(snapshot_weight_total(&view.snapshot_output()), 41);
+        assert!(!db.txn_mgr.has_active_txns(), "the seeding snapshot leaked");
+        if mode == ViewRefreshMode::Sync {
+            assert_eq!(
+                db.cdc.test_view_watermark(view.view_id()),
+                None,
+                "the temporary seeding watermark leaked"
+            );
+        }
+        drop(view);
+        a4_cleanup(dir, db);
+    }
+
+    /// A4: view creation does not hold `commit_ddl_gate` across the snapshot scan; a commit
+    /// that lands during seeding is caught up exactly once.
+    #[test]
+    fn sync_view_seeding_lets_commits_through_and_catches_them_up() {
+        assert_commit_lands_while_view_seeds(ViewRefreshMode::Sync);
+    }
+
+    #[test]
+    fn async_view_seeding_lets_commits_through_and_catches_them_up() {
+        assert_commit_lands_while_view_seeds(ViewRefreshMode::Async);
+    }
+
+    /// A4: Phase C re-validates under the gate. A schema change during the unlocked scan makes
+    /// the view stale, and every pin (MVCC snapshot, CDC watermark) is released.
+    #[test]
+    fn view_seeding_rejects_a_schema_change_made_during_the_unlocked_scan() {
+        for mode in [ViewRefreshMode::Sync, ViewRefreshMode::Async] {
+            let (dir, db, a, _) = a4_db(&format!("seed_stale_{mode:?}"));
+            {
+                let db2 = Arc::clone(&db);
+                *db.test_view_seed_hook.lock().unwrap() = Some(Box::new(move || {
+                    db2.alter_table_add_column(
+                        a,
+                        ColumnDef::new("x", crate::DataType::Int64, false)
+                            .with_default(Value::Int64(0)),
+                    )
+                    .unwrap();
+                }));
+            }
+            let err = db
+                .create_materialized_view("v", "SELECT k, v FROM a", mode)
+                .err()
+                .expect("a view over a table altered mid-seed must be stale");
+            assert!(err.to_string().contains("stale"), "{err}");
+            assert!(db.views.get_view("v").is_none());
+            assert!(!db.txn_mgr.has_active_txns(), "the seeding snapshot leaked");
+            assert!(!db.cdc.should_record(), "the seeding watermark leaked");
+            a4_cleanup(dir, db);
+        }
+    }
+
+    /// A4: a view of the same name registered while this one seeded wins; `IF NOT EXISTS`
+    /// returns it.
+    #[test]
+    fn view_seeding_rechecks_the_name_under_the_gate() {
+        let (dir, db, _, _) = a4_db("seed_name");
+        let db2 = Arc::clone(&db);
+        *db.test_view_seed_hook.lock().unwrap() = Some(Box::new(move || {
+            db2.create_materialized_view("v", "SELECT k FROM a", ViewRefreshMode::Sync)
+                .unwrap();
+        }));
+        let err = db
+            .create_materialized_view("v", "SELECT k, v FROM a", ViewRefreshMode::Sync)
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("already exists"), "{err}");
+        assert_eq!(
+            db.views
+                .get_view("v")
+                .unwrap()
+                .output_schema()
+                .fields()
+                .len(),
+            1
+        );
+        assert!(!db.txn_mgr.has_active_txns());
+        a4_cleanup(dir, db);
+    }
+
+    /// F-011: a plan bound against upstream view `u` must not be created over a different
+    /// registration of `u` (dropped and recreated with the same shape after binding).
+    #[test]
+    fn view_creation_rejects_a_plan_bound_to_a_replaced_upstream_registration() {
+        for mode in [ViewRefreshMode::Sync, ViewRefreshMode::Async] {
+            let (dir, db, _, _) = a4_db(&format!("f011_{mode:?}"));
+            db.create_materialized_view("u", "SELECT k, v FROM a", ViewRefreshMode::Sync)
+                .unwrap();
+            let sql = "SELECT k FROM u";
+            let crate::sql::binder::BoundStatement::Query(query) =
+                crate::sql::binder::parse_and_bind(&db, sql).unwrap()
+            else {
+                unreachable!()
+            };
+            let plan = BoundViewPlan::bind(&db, &query, mode).unwrap();
+            assert!(db.drop_view("u").unwrap());
+            db.create_materialized_view("u", "SELECT k, v FROM a", ViewRefreshMode::Sync)
+                .unwrap();
+            let err = db
+                .create_materialized_view_from_graph("w", sql.into(), plan, mode, false, None)
+                .err()
+                .expect("a stale upstream registration must be rejected");
+            assert!(err.to_string().contains("stale"), "{mode:?}: {err}");
+            assert!(db.views.get_view("w").is_none());
+            a4_cleanup(dir, db);
+        }
+    }
+
+    /// F-034: a second view with an already registered `ViewId` is rejected and leaves the
+    /// registry unchanged.
+    #[test]
+    fn registry_rejects_a_duplicate_view_id() {
+        let (dir, db, _, _) = a4_db("f034_a");
+        let (dir2, db2, _, _) = a4_db("f034_b");
+        let v = db
+            .create_materialized_view("v", "SELECT k FROM a", ViewRefreshMode::Sync)
+            .unwrap();
+        let w = db2
+            .create_materialized_view("w", "SELECT k FROM a", ViewRefreshMode::Sync)
+            .unwrap();
+        assert_eq!(v.view_id(), w.view_id());
+        let err = db.views.register(Arc::clone(&w)).unwrap_err();
+        assert!(err.to_string().contains("already registered"), "{err}");
+        assert!(db.views.get_view("w").is_none());
+        assert!(Arc::ptr_eq(
+            &db.views.get_view_by_id(v.view_id()).unwrap(),
+            &v
+        ));
+        drop((v, w));
+        a4_cleanup(dir, db);
+        a4_cleanup(dir2, db2);
+    }
+
+    /// A4: an enrollment that unwinds between announcing itself and subscribing must not leave
+    /// `pending_enrollments` raised, or every later publication would wait on it forever.
+    #[test]
+    fn panicking_cdc_enrollment_releases_its_pending_count() {
+        let (dir, db, a, _) = a4_db("enroll_panic");
+        let view = db
+            .create_materialized_view("v", "SELECT k FROM a", ViewRefreshMode::Sync)
+            .unwrap();
+        view.set_test_enrollment_hook(Box::new(|| panic!("injected enrollment panic")));
+        let unwound = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            let _ = view.open_cdc_subscription();
+        }));
+        assert!(unwound.is_err());
+        assert_eq!(view.test_pending_enrollments(), 0);
+        // Publication still proceeds.
+        let mut txn = db.begin_txn();
+        txn.insert(a, vec![Value::Int64(1), Value::Int64(1)])
+            .unwrap();
+        txn.commit().unwrap();
+        let mut reader = db.open_view_cdc_reader("v").unwrap();
+        let mut txn = db.begin_txn();
+        txn.insert(a, vec![Value::Int64(2), Value::Int64(2)])
+            .unwrap();
+        let ts = txn.commit().unwrap();
+        let batch = reader
+            .next_batch_blocking(Some(Duration::from_secs(10)))
+            .unwrap()
+            .expect("the view CDC tail stalled");
+        assert_eq!(batch.commit_ts, ts);
+        drop((reader, view));
+        a4_cleanup(dir, db);
+    }
+
+    /// A4: a DDL's `commit_ts` is visible before its CDC frame exists, but the published
+    /// frontier only passes it once the frame is appended.
+    #[test]
+    fn ddl_frontier_does_not_pass_the_ddl_before_its_cdc_frame() {
+        let dir = a4_dir("ddl_frontier");
+        let mut cfg = DbConfig::default();
+        cfg.cdc.enabled = true;
+        let db = Arc::new(Database::open(&dir, cfg).unwrap());
+        let seen = Arc::new(Mutex::new(None));
+        {
+            let seen = Arc::clone(&seen);
+            *db.test_before_ddl_cdc_append_hook.lock().unwrap() =
+                Some(Box::new(move |frontier, ddl_ts| {
+                    *seen.lock().unwrap() = Some((frontier, ddl_ts));
+                }));
+        }
+        db.create_table(
+            "t",
+            vec![ColumnDef::new("n", crate::DataType::Int64, false)],
+        )
+        .unwrap();
+        let (frontier, ddl_ts) = seen.lock().unwrap().expect("the DDL appended no frame");
+        assert!(
+            frontier < ddl_ts,
+            "published frontier {frontier} passed DDL {ddl_ts} before its CDC frame"
+        );
+        assert!(db.published_view_frontier() >= ddl_ts);
+        a4_cleanup(dir, db);
+    }
+
+    /// A4: on a log with nothing recorded, `create_cdc_slot` refuses history it cannot serve
+    /// up front instead of handing out a stream with a silent hole.
+    #[test]
+    fn cdc_slot_creation_refuses_unrecorded_history_up_front() {
+        let (dir, db, a, _) = a4_db("slot_upfront");
+        assert!(db.latest_commit_ts() >= 1);
+        match db.create_cdc_slot("s", 1, None) {
+            Err(Error::CdcSlotExpired { requested_ts, .. }) => assert_eq!(requested_ts, 1),
+            other => panic!("expected CdcSlotExpired, got {other:?}"),
+        }
+        let from = db.latest_commit_ts() + 1;
+        db.create_cdc_slot("s", from, None).unwrap();
+        let mut txn = db.begin_txn();
+        txn.insert(a, vec![Value::Int64(1), Value::Int64(1)])
+            .unwrap();
+        let ts = txn.commit().unwrap();
+        let mut reader = db.open_cdc_slot("s").unwrap();
+        assert_eq!(reader.next_batch().unwrap().unwrap().commit_ts, ts);
+        drop(reader);
+        a4_cleanup(dir, db);
+    }
+
+    /// A4 CDC reopen floor: arm a slot at `seed_ts`, commit a frameless transaction, reopen
+    /// before any frame exists, then commit a real row: the slot must stream it without a false
+    /// `CdcSlotExpired`.
+    #[test]
+    fn cdc_arming_floor_survives_reopen_before_the_first_frame() {
+        let (dir, db, a, _) = a4_db("floor_reopen");
+        let (slot, snapshot_txn) = db.create_cdc_slot_with_snapshot("s", None).unwrap();
+        let seed_ts = slot.acked_commit_ts;
+        drop(snapshot_txn);
+        let mut txn = db.begin_txn();
+        let row = txn
+            .insert(a, vec![Value::Int64(-1), Value::Int64(-1)])
+            .unwrap();
+        assert!(txn.delete(a, row).unwrap());
+        let empty = txn.commit().unwrap();
+        assert_eq!(empty, seed_ts + 1);
+        assert_eq!(db.cdc.min_available_commit_ts(), 0, "no frame recorded yet");
+        drop(db);
+
+        let db = Arc::new(Database::open(&dir, DbConfig::default()).unwrap());
+        let mut txn = db.begin_txn();
+        txn.insert(a, vec![Value::Int64(7), Value::Int64(7)])
+            .unwrap();
+        let real = txn.commit().unwrap();
+        assert!(db.cdc.min_available_commit_ts() <= empty);
+        let mut reader = db
+            .open_cdc_slot("s")
+            .expect("false CdcSlotExpired after reopen");
+        let batch = reader
+            .next_batch()
+            .unwrap()
+            .expect("the real row is missing");
+        assert_eq!(batch.commit_ts, real);
+        drop(reader);
+        a4_cleanup(dir, db);
+    }
+
+    /// F-025: a flush waits for a Tier-2 commit paused between WAL sync and publication, then
+    /// flushes the published state; nothing the commit installed is lost, and the pre-flush
+    /// in-memory runs are released by the flush itself.
+    #[test]
+    fn view_flush_waits_for_an_in_flight_exact_commit() {
+        let (dir, db, a, _) = a4_db("f025_flush");
+        let view = db
+            .create_materialized_view(
+                "g",
+                "SELECT k, COUNT(*), SUM(v) FROM a GROUP BY k",
+                ViewRefreshMode::Sync,
+            )
+            .unwrap();
+        let (paused_tx, paused_rx) = std::sync::mpsc::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel::<()>();
+        *db.test_before_publish_hook.lock().unwrap() = Some(Box::new(move |_ts| {
+            paused_tx.send(()).unwrap();
+            resume_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        }));
+        std::thread::scope(|scope| {
+            let committer = scope.spawn(|| {
+                let mut txn = db.begin_txn();
+                for i in 0..20i64 {
+                    txn.insert(a, vec![Value::Int64(i % 4), Value::Int64(1000 + i)])
+                        .unwrap();
+                }
+                txn.commit().unwrap()
+            });
+            paused_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert!(
+                view.exact_in_progress(),
+                "the commit should hold the exact marker"
+            );
+            let (flushed_tx, flushed_rx) = std::sync::mpsc::channel();
+            let view = &view;
+            let flusher = scope.spawn(move || {
+                view.flush_all_spines_to_disk(false).unwrap();
+                flushed_tx.send(()).unwrap();
+            });
+            assert!(
+                flushed_rx.recv_timeout(Duration::from_millis(200)).is_err(),
+                "flush ran while an exact step sat between preparation and publication"
+            );
+            resume_tx.send(()).unwrap();
+            committer.join().unwrap();
+            flushed_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            flusher.join().unwrap();
+        });
+        assert_eq!(view.spine_stats().mem_runs, 0, "flush left in-memory runs");
+        // The flush republished the output: readers no longer pin the pre-flush runs.
+        let published = view.snapshot_output();
+        assert!(
+            published
+                .runs()
+                .iter()
+                .all(|r| matches!(r, crate::exec::spill::SpineRun::OnDisk(_))),
+            "the published output snapshot still references pre-flush in-memory runs"
+        );
+        drop(published);
+        // 60 rows in 4 groups, 15 per group; SUM over the original and new values.
+        let mut totals: BTreeMap<i64, (i64, i64)> = BTreeMap::new();
+        for i in 0..40i64 {
+            let e = totals.entry(i % 4).or_default();
+            e.0 += 1;
+            e.1 += i;
+        }
+        for i in 0..20i64 {
+            let e = totals.entry(i % 4).or_default();
+            e.0 += 1;
+            e.1 += 1000 + i;
+        }
+        let mut seen = BTreeMap::new();
+        let cancelled = AtomicBool::new(false);
+        let snap = view.snapshot_output();
+        let mut iter = snap.scan_all(&cancelled).unwrap();
+        while let Some((eb, _)) = iter.next_batch().unwrap() {
+            let cols: Vec<&arrow_array::Int64Array> = (0..3)
+                .map(|c| eb.batch.column(c).as_any().downcast_ref().unwrap())
+                .collect();
+            for r in 0..eb.num_rows() {
+                assert_eq!(eb.weights_slice().map_or(1, |w| w[r]), 1);
+                seen.insert(cols[0].value(r), (cols[1].value(r), cols[2].value(r)));
+            }
+        }
+        assert_eq!(seen, totals);
+        // A commit after the flush still applies on top of the flushed runs.
+        let mut txn = db.begin_txn();
+        txn.insert(a, vec![Value::Int64(0), Value::Int64(5)])
+            .unwrap();
+        txn.commit().unwrap();
+        assert_eq!(snapshot_weight_total(&view.snapshot_output()), 4);
+        drop((iter, snap, view));
+        a4_cleanup(dir, db);
+    }
+
+    /// A4: Tier-2 commits on disjoint views no longer serialize on one global lock across WAL
+    /// sync: while one commit holds view `x`'s fallback lock, a commit that only steps view `y`
+    /// completes.
+    #[test]
+    fn tier2_commits_on_disjoint_views_do_not_serialize() {
+        let (dir, db, a, b) = a4_db("tier2_disjoint");
+        let _x = db
+            .create_materialized_view("x", "SELECT DISTINCT k FROM a", ViewRefreshMode::Sync)
+            .unwrap();
+        let _y = db
+            .create_materialized_view("y", "SELECT DISTINCT k FROM b", ViewRefreshMode::Sync)
+            .unwrap();
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        db.views
+            .set_test_after_fallback_locks_hook(Box::new(move || {
+                held_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            }));
+        std::thread::scope(|scope| {
+            let db = &db;
+            let slow = scope.spawn(move || {
+                let mut txn = db.begin_txn();
+                txn.insert(a, vec![Value::Int64(50), Value::Int64(0)])
+                    .unwrap();
+                txn.commit().unwrap()
+            });
+            held_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                let mut txn = db.begin_txn();
+                txn.insert(b, vec![Value::Int64(60), Value::Int64(0)])
+                    .unwrap();
+                done_tx.send(txn.commit().unwrap()).unwrap();
+            });
+            let fast = done_rx.recv_timeout(Duration::from_secs(10));
+            release_tx.send(()).unwrap();
+            fast.expect("a commit on view y waited for the commit holding view x");
+            slow.join().unwrap();
+        });
+        a4_cleanup(dir, db);
+    }
+
+    /// A4 cancellation: pause the step of the operator labelled `label`, then DROP the view:
+    /// the drop returns promptly, the paused step observes the token and returns
+    /// `Error::Cancelled` from inside the operator, and (Sync) the commit that ran it succeeds.
+    fn assert_drop_cancels_operator(label: &'static str, sql: &str, mode: ViewRefreshMode) {
+        let (dir, db, a, b) = a4_db(&format!("cancel_{label}_{mode:?}"));
+        let hooks = Arc::new(crate::dbsp::ops::TestOpHooks::default());
+        *db.test_op_hooks.lock().unwrap() = Some(Arc::clone(&hooks));
+        let view = db.create_materialized_view("v", sql, mode).unwrap();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        hooks.arm(
+            label,
+            Box::new(move |token: &AtomicBool| {
+                entered_tx.send(()).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !token.load(AtomicOrdering::Acquire) && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }),
+        );
+        std::thread::scope(|scope| {
+            let committer = scope.spawn(|| {
+                let mut txn = db.begin_txn();
+                txn.insert(a, vec![Value::Int64(1), Value::Int64(77)])
+                    .unwrap();
+                txn.insert(b, vec![Value::Int64(1), Value::Int64(88)])
+                    .unwrap();
+                txn.commit()
+            });
+            entered_rx
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap_or_else(|_| panic!("{label}/{mode:?}: the operator step never ran"));
+            let started = Instant::now();
+            assert!(db.drop_view("v").unwrap());
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "{label}/{mode:?}: drop_view waited for the step"
+            );
+            assert_eq!(
+                hooks.wait_outcome(Duration::from_secs(10)),
+                Some(true),
+                "{label}/{mode:?}: the operator did not observe the cancellation"
+            );
+            committer
+                .join()
+                .unwrap()
+                .unwrap_or_else(|e| panic!("{label}/{mode:?}: the commit failed: {e:?}"));
+        });
+        assert!(view.is_dropped());
+        drop(view);
+        a4_cleanup(dir, db);
+    }
+
+    const A4_OPERATOR_QUERIES: [(&str, &str); 5] = [
+        ("distinct", "SELECT DISTINCT k FROM a"),
+        ("join", "SELECT a.k, a.v, b.w FROM a JOIN b ON a.k = b.k"),
+        ("group_by", "SELECT k, COUNT(*), SUM(v) FROM a GROUP BY k"),
+        (
+            "window",
+            "SELECT k, v, ROW_NUMBER() OVER (PARTITION BY k ORDER BY v) AS rn FROM a",
+        ),
+        ("top_k", "SELECT k, v FROM a ORDER BY v DESC LIMIT 3"),
+    ];
+
+    #[test]
+    fn drop_view_cancels_every_stateful_operator_in_a_sync_commit() {
+        for (label, sql) in A4_OPERATOR_QUERIES {
+            assert_drop_cancels_operator(label, sql, ViewRefreshMode::Sync);
+        }
+    }
+
+    #[test]
+    fn drop_view_cancels_every_stateful_operator_in_an_async_worker() {
+        for (label, sql) in A4_OPERATOR_QUERIES {
+            assert_drop_cancels_operator(label, sql, ViewRefreshMode::Async);
+        }
+    }
+
+    /// A4: a view whose DROP has begun accepts no new dependents, so the drop can never be
+    /// refused after it cancelled the view.
+    #[test]
+    fn a_view_being_dropped_accepts_no_dependents() {
+        let (dir, db, _, _) = a4_db("drop_dependents");
+        let u = db
+            .create_materialized_view("u", "SELECT k, v FROM a", ViewRefreshMode::Sync)
+            .unwrap();
+        db.views.begin_drop("u").unwrap().unwrap();
+        let err = db
+            .create_materialized_view("w", "SELECT k FROM u", ViewRefreshMode::Sync)
+            .err()
+            .expect("a dependent of a view being dropped was registered");
+        assert!(err.to_string().contains("being dropped"), "{err}");
+        assert!(db.drop_view("u").unwrap());
+        drop(u);
+        a4_cleanup(dir, db);
     }
 }

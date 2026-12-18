@@ -23,6 +23,7 @@ use arrow_schema::{DataType as ArrowDataType, Field, Schema, SchemaRef};
 
 use crate::cdc::codec::EncodedKeys;
 use crate::dbsp::ops::{DeltaConsolidator, SpineFactory};
+use crate::dbsp::retire::RetireSlots;
 use crate::error::{Error, Result};
 use crate::exec::batch::{ExecBatch, extract_value_at, rows_to_record_batch};
 use crate::exec::keys::OrderedPrefix;
@@ -848,8 +849,10 @@ impl SpineGroupByOp {
     fn lookup_old_state(
         state_cursor: &mut SpinePrefixCursor,
         group_key_prefix: &[u8],
+        cancelled: &AtomicBool,
     ) -> Result<Option<(Vec<u8>, GroupState)>> {
-        let (first_pos, _) = state_cursor.first_positive_under_prefix(group_key_prefix)?;
+        let (first_pos, _) =
+            state_cursor.first_positive_under_prefix(group_key_prefix, cancelled)?;
         let Some((eb, row, _)) = first_pos else {
             return Ok(None);
         };
@@ -1194,8 +1197,8 @@ impl SpineGroupByOp {
                 if let (Some(old_dist_probe), Some(staged_dist)) =
                     (&mut old_dist_probes[i], &staged_dist_snaps[i])
                 {
-                    let cancelled = AtomicBool::new(false);
-                    let mut d_iter = staged_dist.seek_prefix_iter(&active.raw_key, &cancelled)?;
+                    let mut d_iter =
+                        staged_dist.seek_prefix_iter(&active.raw_key, factory.cancelled())?;
                     while let Some((deb, dkeys)) = d_iter.next_batch()? {
                         let dws = deb.weights_slice();
                         let val_col = deb
@@ -1270,21 +1273,25 @@ impl SpineGroupByOp {
                             "extremum_probe",
                         );
                         let cursor = new_ext_cursors[i].as_mut().unwrap();
-                        let (first_pos, skipped) =
-                            match cursor.first_positive_under_prefix(&active.raw_key) {
-                                // As for the old-state read: release this step's buffered
-                                // transitions, then re-seek once.
-                                Err(Error::MemoryLimitExceeded { .. })
-                                    if !state_ws.is_empty() || !out_ws.is_empty() =>
-                                {
-                                    flush_state_buf(
-                                        state_col0, state_col1, state_ws, state_res, state_cons,
-                                    )?;
-                                    flush_out_buf(out_rows, out_ws, out_res, out_cons)?;
-                                    cursor.first_positive_under_prefix(&active.raw_key)?
-                                }
-                                probe => probe?,
-                            };
+                        let (first_pos, skipped) = match cursor
+                            .first_positive_under_prefix(&active.raw_key, factory.cancelled())
+                        {
+                            // As for the old-state read: release this step's buffered
+                            // transitions, then re-seek once.
+                            Err(Error::MemoryLimitExceeded { .. })
+                                if !state_ws.is_empty() || !out_ws.is_empty() =>
+                            {
+                                flush_state_buf(
+                                    state_col0, state_col1, state_ws, state_res, state_cons,
+                                )?;
+                                flush_out_buf(out_rows, out_ws, out_res, out_cons)?;
+                                cursor.first_positive_under_prefix(
+                                    &active.raw_key,
+                                    factory.cancelled(),
+                                )?
+                            }
+                            probe => probe?,
+                        };
                         if skipped >= EXTREMUM_TOMBSTONE_COMPACT_THRESHOLD {
                             ext_needs_compaction[i] = true;
                         }
@@ -1423,8 +1430,7 @@ impl SpineGroupByOp {
             Ok(())
         };
 
-        let cancelled = AtomicBool::new(false);
-        let mut iter = grouped_delta_snap.scan_all(&cancelled)?;
+        let mut iter = grouped_delta_snap.scan_all(factory.cancelled())?;
         let mut active: Option<ActiveGroup> = None;
 
         while let Some((eb, keys)) = iter.next_batch()? {
@@ -1484,7 +1490,11 @@ impl SpineGroupByOp {
                             "dbsp_aggregate",
                             "old_state_lookup",
                         );
-                        match Self::lookup_old_state(&mut old_state_cursor, raw_key) {
+                        match Self::lookup_old_state(
+                            &mut old_state_cursor,
+                            raw_key,
+                            factory.cancelled(),
+                        ) {
                             // The read is mandatory and has no workspace. Release this step's
                             // own buffered transitions and retry once: the cursor re-seeks
                             // from scratch. A second refusal is the hard limit.
@@ -1504,7 +1514,11 @@ impl SpineGroupByOp {
                                     &mut out_buf_res,
                                     &mut out_delta_consolidator,
                                 )?;
-                                Self::lookup_old_state(&mut old_state_cursor, raw_key)?
+                                Self::lookup_old_state(
+                                    &mut old_state_cursor,
+                                    raw_key,
+                                    factory.cancelled(),
+                                )?
                             }
                             found => found?,
                         }
@@ -1648,8 +1662,8 @@ impl SpineGroupByOp {
     pub fn apply_prepared(
         &mut self,
         step: PreparedGroupByStep,
-    ) -> (SpineSnapshot, Vec<RetiredSpineResources>) {
-        let mut retired = Vec::with_capacity(self.spine_count());
+    ) -> (SpineSnapshot, RetireSlots<RetiredSpineResources>) {
+        let mut retired = RetireSlots::with_capacity(self.spine_count());
         let out = self.apply_prepared_into(step, &mut retired);
         (out, retired)
     }
@@ -1660,7 +1674,7 @@ impl SpineGroupByOp {
     pub fn apply_prepared_into(
         &mut self,
         step: PreparedGroupByStep,
-        retired: &mut Vec<RetiredSpineResources>,
+        retired: &mut RetireSlots<RetiredSpineResources>,
     ) -> SpineSnapshot {
         retired.push(self.state_spine.apply_prepared(step.state_update));
         for (spine_opt, upd_opt) in self.extremum_spines.iter_mut().zip(step.extremum_updates) {

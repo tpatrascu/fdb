@@ -1178,3 +1178,159 @@ fn leaf_predicate_sql_scans_see_one_snapshot_during_splits_and_payload_rewrites(
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn view_zset(view: &fdb::MaterializedView) -> fdb::ZSet<RowTuple> {
+    use fdb::dbsp::AbelianGroup;
+    let cancel = AtomicBool::new(false);
+    let snap = view.snapshot_output();
+    let mut iter = snap.scan_all(&cancel).unwrap();
+    let mut out = fdb::ZSet::new();
+    while let Some((eb, _)) = iter.next_batch().unwrap() {
+        let az = fdb::ArrowZSetBatch::new(eb.batch, eb.weights.unwrap()).unwrap();
+        out.add_assign(&az.to_zset().unwrap());
+    }
+    out
+}
+
+fn sql_oracle_zset(db: &Arc<Database>, sql: &str) -> fdb::ZSet<RowTuple> {
+    let mut session = fdb::SqlSession::new(Arc::clone(db));
+    let fdb::SqlResult::Query { rows, .. } = session.execute(sql).unwrap() else {
+        panic!("oracle query returned no rows");
+    };
+    let mut out = fdb::ZSet::new();
+    for row in rows {
+        out.insert(row.into_iter().map(OrdValue).collect::<RowTuple>(), 1);
+    }
+    out
+}
+
+/// A4 off-gate seeding: views created over 50k rows while an OLTP writer commits inserts and
+/// deletes throughout must equal the SQL oracle afterwards. Seeding no longer holds
+/// `commit_ddl_gate` across the snapshot scan, so the writer's commits land during seeding and
+/// must be caught up exactly once (Sync: CDC replay; Async: the worker from `seed_ts + 1`).
+#[test]
+fn off_gate_view_seeding_under_concurrent_oltp_matches_sql_oracle() {
+    let dir = test_dir("a4_off_gate_seeding");
+    let db = Arc::new(Database::open(&dir, DbConfig::default()).unwrap());
+    let t = db
+        .create_table(
+            "t",
+            vec![
+                ColumnDef::new("k", DataType::Int64, false),
+                ColumnDef::new("v", DataType::Int64, false),
+            ],
+        )
+        .unwrap();
+    let d = db
+        .create_table(
+            "d",
+            vec![
+                ColumnDef::new("k", DataType::Int64, false),
+                ColumnDef::new("label", DataType::Int64, false),
+            ],
+        )
+        .unwrap();
+    for chunk in 0..10i64 {
+        let mut txn = db.begin_txn();
+        for i in 0..5_000i64 {
+            let n = chunk * 5_000 + i;
+            txn.insert(t, vec![Value::Int64(n % 97), Value::Int64(n)])
+                .unwrap();
+        }
+        txn.commit().unwrap();
+    }
+    let mut txn = db.begin_txn();
+    for k in 0..97i64 {
+        txn.insert(d, vec![Value::Int64(k), Value::Int64(k * 10)])
+            .unwrap();
+    }
+    txn.commit().unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let commits = Arc::new(AtomicUsize::new(0));
+    let writer = {
+        let db = Arc::clone(&db);
+        let stop = Arc::clone(&stop);
+        let commits = Arc::clone(&commits);
+        thread::spawn(move || {
+            let mut session = fdb::SqlSession::new(Arc::clone(&db));
+            let mut i = 0i64;
+            while !stop.load(Ordering::Acquire) {
+                let n = 1_000_000 + i;
+                // A transaction that began before the first view armed delta recording fails
+                // closed with `CdcConsumerRaced`; the documented response is to retry.
+                loop {
+                    let res = if i % 5 == 4 {
+                        session
+                            .execute(&format!("DELETE FROM t WHERE v = {}", (i * 7919) % 50_000))
+                            .map(|_| ())
+                    } else {
+                        let mut txn = db.begin_txn();
+                        txn.insert(t, vec![Value::Int64(n % 97), Value::Int64(n)])
+                            .unwrap();
+                        txn.insert(t, vec![Value::Int64((n + 1) % 97), Value::Int64(-n)])
+                            .unwrap();
+                        txn.commit().map(|_| ())
+                    };
+                    match res {
+                        Ok(()) => break,
+                        Err(fdb::Error::CdcConsumerRaced { .. }) => continue,
+                        Err(e) => panic!("writer commit failed: {e:?}"),
+                    }
+                }
+                commits.fetch_add(1, Ordering::Relaxed);
+                i += 1;
+            }
+        })
+    };
+    while commits.load(Ordering::Relaxed) < 20 {
+        thread::yield_now();
+    }
+
+    let group_sql = "SELECT k, COUNT(*), SUM(v) FROM t GROUP BY k";
+    let join_sql = "SELECT t.k, t.v, d.label FROM t JOIN d ON t.k = d.k";
+    let before = commits.load(Ordering::Relaxed);
+    let sync_group = db
+        .create_materialized_view("sync_group", group_sql, ViewRefreshMode::Sync)
+        .unwrap();
+    let sync_join = db
+        .create_materialized_view("sync_join", join_sql, ViewRefreshMode::Sync)
+        .unwrap();
+    let async_group = db
+        .create_materialized_view("async_group", group_sql, ViewRefreshMode::Async)
+        .unwrap();
+    let during = commits.load(Ordering::Relaxed) - before;
+    for _ in 0..50 {
+        if commits.load(Ordering::Relaxed) - before > during + 50 {
+            break;
+        }
+        thread::sleep(std::time::Duration::from_millis(5));
+    }
+    stop.store(true, Ordering::Release);
+    writer.join().unwrap();
+    assert!(
+        during > 0,
+        "no OLTP commit completed while three views were seeded"
+    );
+
+    let last = db.latest_commit_ts();
+    assert!(
+        db.wait_for_view_commit_ts(
+            "async_group",
+            last,
+            Some(std::time::Duration::from_secs(60))
+        )
+        .unwrap()
+    );
+    let group_oracle = sql_oracle_zset(&db, group_sql);
+    assert_eq!(view_zset(&sync_group), group_oracle, "sync GROUP BY");
+    assert_eq!(view_zset(&async_group), group_oracle, "async GROUP BY");
+    assert_eq!(
+        view_zset(&sync_join),
+        sql_oracle_zset(&db, join_sql),
+        "sync JOIN"
+    );
+    drop((sync_group, sync_join, async_group));
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}

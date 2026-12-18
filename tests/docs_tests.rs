@@ -131,6 +131,18 @@ const FORBIDDEN_IDENTIFIERS: &[(&str, &str)] = &[
         "register_join_view",
         "removed in Phase 5: use Database::create_materialized_view instead",
     ),
+    (
+        "view_fallback_lock",
+        "A4 replaced the global Tier-2 lock with per-view MaterializedView::fallback_lock",
+    ),
+    (
+        "prepare_step_cancellable",
+        "A4: DbspCircuit::prepare_step polls the circuit's own cancellation token",
+    ),
+    (
+        "recording_complete_since",
+        "A4 persists the F-003 floor as CdcManifest::recording_complete_from",
+    ),
 ];
 
 /// Repo-root Markdown files that are part of the gate alongside `docs/*.md`.

@@ -4,6 +4,7 @@
 pub mod circuit;
 pub mod operator;
 pub mod ops;
+pub mod retire;
 pub mod view;
 pub mod zset;
 
