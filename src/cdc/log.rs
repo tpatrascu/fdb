@@ -3,7 +3,7 @@
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -12,8 +12,9 @@ use crate::cdc::manifest::{
     write_manifest_atomic,
 };
 use crate::cdc::segment::{
-    FRAME_HEADER_LEN, SEGMENT_HEADER_LEN, SegmentWriter, parse_segment_filename,
-    sanitize_active_segment, segment_filename, segment_has_no_valid_frame,
+    FRAME_HEADER_LEN, SEGMENT_HEADER_LEN, SanitizedSegment, SegmentWriter, parse_segment_filename,
+    sanitize_active_segment, segment_filename, segment_has_no_valid_frame, segment_prefix_through,
+    truncate_segment,
 };
 use crate::cdc::{CdcConfig, CdcDegradation, CdcSlot, CdcStats};
 use crate::error::{Error, Result};
@@ -129,6 +130,13 @@ impl ObservedFrontier {
     }
 }
 
+/// See [`CdcLog::slot_head`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SlotHead {
+    pub(crate) head: u64,
+    pub(crate) last_frame: u64,
+}
+
 /// Space in the active `.clog` segment promised to one commit's frame by
 /// [`CdcLog::prepare_append`]. Consumed by [`CdcLog::append_committed_ticketed`]; dropping an
 /// unconsumed ticket (an aborted commit) withdraws the promise.
@@ -172,7 +180,7 @@ pub struct CdcLog {
     rotate_lock: Mutex<()>,
     notify_cv: Condvar,
     closed: AtomicBool,
-    view_watermark_count: AtomicUsize,
+
     /// One-shot hook failing the next `manifest.current` write, so the transactional-GC
     /// guarantee (nothing evicted in memory, nothing unlinked) is testable deterministically.
     #[cfg(test)]
@@ -215,12 +223,17 @@ impl CdcLog {
 
         let mut manifest_dirty = false;
         let mut degradation: Option<CdcDegradation> = None;
+        // Only `manifest.current` itself proves which generations were published.
+        let mut allocator_verified = false;
         let mut manifest = match load_manifest(&cdc_dir)? {
             ManifestLoad::Verified {
                 manifest,
                 adopted_tmp_seq: None,
                 ..
-            } => manifest,
+            } => {
+                allocator_verified = true;
+                manifest
+            }
             ManifestLoad::Verified {
                 mut manifest,
                 adopted_tmp_seq: Some(seq),
@@ -239,7 +252,7 @@ impl CdcLog {
                 degradation = Some(CdcDegradation {
                     reason: format!(
                         "CDC {}; adopted and promoted the verified manifest.{seq}.tmp in its \
-                         place, so durable slot state may be stale by one manifest write",
+                         place, so durable slots must be recreated",
                         reason.unwrap_or_else(|| MANIFEST_CURRENT_FILE.to_string())
                     ),
                     at_commit_ts: manifest.flushed_commit_ts,
@@ -267,6 +280,20 @@ impl CdcLog {
             },
         };
 
+        let floor = match super::manifest::generation_floor(&cdc_dir) {
+            // The manifest's own allocator covers every published generation, so a damaged
+            // floor is redundant here. Rewrite it for a later manifest loss. Without a verified
+            // manifest the damage stays fatal, because a destination receipt could be reused.
+            Err(Error::CdcCorrupt { .. }) if allocator_verified => {
+                super::manifest::reserve_generation(&cdc_dir, manifest.next_generation)?;
+                manifest.next_generation
+            }
+            floor => floor?,
+        };
+        if manifest.next_generation < floor {
+            manifest.next_generation = floor;
+            manifest_dirty = true;
+        }
         // Sweep unreferenced orphan `.clog` files (left behind by a crash mid-rotation or GC),
         // but only ones that are provably not live data.
         //
@@ -362,11 +389,15 @@ impl CdcLog {
             let recorded_data_end = seg.data_end_offset;
             let mut info = sanitized;
 
+            if is_last && info.max_commit_ts < seg.max_commit_ts {
+                truncated_tail = true;
+            }
             if !is_last && !info.sealed {
                 // Finish the rotation that failed: truncating a mid-stream segment's torn tail
                 // drops frames no later reopen can refill (every later segment already holds a
                 // strictly larger `commit_ts`), so that case is a real gap and must fail safe.
                 if info.data_end_offset < recorded_data_end {
+                    manifest.pending_gap = true;
                     degradation = degradation.or(Some(CdcDegradation {
                         reason: format!(
                             "CDC segment {} lost a torn tail that later segments make \
@@ -489,7 +520,7 @@ impl CdcLog {
             notify_cv: Condvar::new(),
             rotate_lock: Mutex::new(()),
             closed: AtomicBool::new(false),
-            view_watermark_count: AtomicUsize::new(0),
+
             #[cfg(test)]
             test_manifest_write_hook: Mutex::new(None),
         })
@@ -594,11 +625,10 @@ impl CdcLog {
     /// Must be called with `commit_ddl_gate.write()` held, after the consumer is registered (so
     /// `should_record()` is already true) and with `commit_ts` equal to the latest published
     /// commit: then no commit is in flight and every later commit records its deltas. See
-    /// `CdcLogInner` for the invariant. A no-op once the log has recorded a frame, because
-    /// `min_available_commit_ts` is then already authoritative.
+    /// `CdcLogInner` for the invariant. Retained files may predate an idle interval.
     pub(crate) fn note_recording_armed_at(&self, commit_ts: u64) -> Result<()> {
         let mut guard = self.lock_inner();
-        if guard.manifest.min_available_commit_ts != 0 || !self.should_record_locked(&guard) {
+        if !self.should_record_locked(&guard) {
             return Ok(());
         }
         // An existing floor stays valid: it is cleared whenever recording turns off, so its
@@ -613,19 +643,147 @@ impl CdcLog {
         Ok(())
     }
 
+    /// Discard everything the log recorded above `head`, the last commit that WAL recovery
+    /// restored. Must run before [`Self::resolve_history`] and any append of the new session.
+    ///
+    /// Segments are written back independently of the WAL. With relaxed commit durability a
+    /// rotation or checkpoint can fsync frames whose `TxnCommit` records a power loss then
+    /// destroys. The database no longer holds those commits and hands out their timestamps
+    /// again, so keeping the frames would deliver changes that never happened and refuse the
+    /// commits that replace them.
+    ///
+    /// A slot acknowledged above `head` belongs to a destination that applied discarded
+    /// commits. Readers fence the WAL before delivery, so this takes the loss of WAL bytes that
+    /// were already synced. No tail can reconcile such a destination: the slot is removed, and
+    /// the degradation says so.
+    ///
+    /// Whole files go first, newest first, then the manifest, then the cut of the last file. A
+    /// crash at any point leaves a state from which the next open repeats the rest.
+    pub(crate) fn discard_after(&self, head: u64) -> Result<()> {
+        let mut guard = self.lock_inner();
+        let mut m = guard.manifest.clone();
+        let lost_slots: Vec<String> = m
+            .slots
+            .iter()
+            .filter(|s| s.acked_commit_ts > head)
+            .map(|s| s.name.clone())
+            .collect();
+        m.slots.retain(|s| s.acked_commit_ts <= head);
+        // Timestamps above `head` start over, so no bound may lie past the next commit.
+        m.flushed_commit_ts = m.flushed_commit_ts.min(head);
+        m.min_available_commit_ts = m.min_available_commit_ts.min(head.saturating_add(1));
+        m.recording_complete_from = m.recording_complete_from.min(head.saturating_add(1));
+        m.reseed_through = m.reseed_through.min(head);
+        if !self.config.enabled && m.slots.is_empty() && guard.view_watermarks.is_empty() {
+            m.recording_complete_from = 0;
+        }
+
+        let mut tail: Option<(PathBuf, SanitizedSegment)> = None;
+        if guard.last_commit_ts > head {
+            guard.active_writer = None;
+            let mut unlinked = false;
+            while let Some(seg) = m.segments.last() {
+                if seg.frame_count > 0 && seg.min_commit_ts <= head {
+                    break;
+                }
+                match std::fs::remove_file(self.cdc_dir.join(segment_filename(seg.seg_id))) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(err.into()),
+                }
+                unlinked = true;
+                m.segments.pop();
+            }
+            if unlinked {
+                sync_dir(&self.cdc_dir)?;
+            }
+            if let Some(seg) = m.segments.last_mut()
+                && (seg.max_commit_ts > head || !seg.sealed)
+            {
+                let path = self.cdc_dir.join(segment_filename(seg.seg_id));
+                let info = segment_prefix_through(&path, seg.seg_id, seg.data_end_offset, head)?;
+                seg.min_commit_ts = info.min_commit_ts;
+                seg.max_commit_ts = info.max_commit_ts;
+                seg.data_end_offset = info.data_end_offset;
+                seg.byte_len = info.byte_len;
+                seg.frame_count = info.frame_count;
+                seg.sealed = false;
+                tail = Some((path, info));
+            }
+        }
+        if m != guard.manifest {
+            self.write_manifest_checked(&mut m)?;
+            guard.manifest = m;
+        }
+        if let Some((path, info)) = tail {
+            truncate_segment(&path, info.byte_len)?;
+            guard.active_writer = Some(SegmentWriter::open_existing(path, info)?);
+        }
+        guard.last_commit_ts = guard.last_commit_ts.min(head);
+        guard.observed_commit_ts = guard.observed_commit_ts.min(head);
+        if !lost_slots.is_empty() && guard.degradation.is_none() {
+            guard.degradation = Some(CdcDegradation {
+                reason: format!(
+                    "wal.log recovered only through commit_ts {head}, behind the durable \
+                     acknowledgements of CDC slots {lost_slots:?}; they were removed and must be \
+                     recreated from a new snapshot"
+                ),
+                at_commit_ts: head.saturating_add(1),
+                retryable: false,
+            });
+        }
+        Ok(())
+    }
+
+    /// Persist loss before allowing projection to append past it. A durable
+    /// checkpoint's flushed frames cannot be assumed to remain in the WAL.
+    pub(crate) fn resolve_history(&self, head: u64, checkpoint_frame: u64) -> Result<()> {
+        let mut guard = self.lock_inner();
+        let m = &guard.manifest;
+        let survived = guard
+            .last_commit_ts
+            .max(m.min_available_commit_ts.saturating_sub(1));
+        if !m.pending_gap && survived >= checkpoint_frame {
+            return Ok(());
+        }
+        let mut candidate = m.clone();
+        let lost_through = if candidate.pending_gap {
+            head
+        } else {
+            checkpoint_frame
+        };
+        candidate.reseed_through = candidate.reseed_through.max(lost_through);
+        candidate.pending_gap = false;
+        self.write_manifest_checked(&mut candidate)?;
+        guard.manifest = candidate;
+        Ok(())
+    }
+
+    pub(crate) fn record_permanent_gap(&self, ts: u64) -> Result<()> {
+        let mut guard = self.lock_inner();
+        let mut candidate = guard.manifest.clone();
+        candidate.reseed_through = candidate.reseed_through.max(ts);
+        self.write_manifest_checked(&mut candidate)?;
+        guard.manifest = candidate;
+        Ok(())
+    }
+
+    pub(crate) fn requires_wal_repair(&self) -> bool {
+        self.lock_inner().appends_blocked
+    }
+
     /// The lowest `commit_ts` this log can serve to a consumer created now, given that every
     /// commit up to `latest_commit_ts` is published. `latest_commit_ts + 1` means no history
     /// is available. Call with `commit_ddl_gate.write()` held.
     pub(crate) fn history_available_from(&self, latest_commit_ts: u64) -> u64 {
         let guard = self.lock_inner();
-        match (
-            guard.manifest.min_available_commit_ts,
-            guard.manifest.recording_complete_from,
-        ) {
-            (0, 0) => latest_commit_ts.saturating_add(1),
-            (0, from) => from,
-            (min_available, _) => min_available,
+        let m = &guard.manifest;
+        if m.recording_complete_from == 0 || m.pending_gap {
+            return latest_commit_ts.saturating_add(1);
         }
+        m.min_available_commit_ts
+            .max(m.recording_complete_from)
+            .max(m.reseed_through.saturating_add(1))
     }
 
     #[cfg(test)]
@@ -1089,105 +1247,188 @@ impl CdcLog {
         Ok(guard.last_commit_ts)
     }
 
-    /// Create a durable CDC slot starting from `from_commit_ts` (inclusive).
-    /// Sets `acked_commit_ts = from_commit_ts.saturating_sub(1)`.
-    pub fn create_slot(
-        &self,
-        name: &str,
-        from_commit_ts: u64,
-        table_filter: Option<Vec<TableId>>,
-    ) -> Result<CdcSlot> {
-        let acked = from_commit_ts.saturating_sub(1);
-        self.create_slot_acked(name, acked, table_filter, None)
-    }
-
-    /// Create a durable CDC slot with an exact `acked_commit_ts` (used by
-    /// `Database::create_cdc_slot_with_snapshot` where `acked_commit_ts == snap.read_ts`).
-    ///
-    /// `armed_at`, when given, is the latest published `commit_ts` with `commit_ddl_gate.write()`
-    /// held: the slot arms recording there, and the F-003 floor is persisted in the same manifest
-    /// write as the slot, so neither can survive a failure without the other.
-    pub fn create_slot_acked(
-        &self,
-        name: &str,
-        acked_commit_ts: u64,
-        table_filter: Option<Vec<TableId>>,
-        armed_at: Option<u64>,
-    ) -> Result<CdcSlot> {
-        if name.is_empty() {
-            return Err(Error::InvalidConfig(
-                "CDC slot name must not be empty".into(),
+    pub(crate) fn create_slot_acked(&self, mut slot: CdcSlot, latest: u64) -> Result<CdcSlot> {
+        let mut guard = self.lock_inner();
+        if slot.name.is_empty()
+            || slot.name.len() > super::manifest::MAX_SLOT_NAME_LEN
+            || slot.acked_commit_ts > latest
+            || slot.acked_commit_ts == u64::MAX
+        {
+            return Err(Error::CdcInvalidSubscription(
+                "invalid name or future start".into(),
             ));
         }
-        let mut guard = self.lock_inner();
-        if guard.manifest.slots.iter().any(|s| s.name == name) {
-            return Err(Error::CdcSlotAlreadyExists(name.to_string()));
-        }
-        let next_ts = acked_commit_ts.saturating_add(1);
-        if guard.manifest.min_available_commit_ts > 0
-            && next_ts < guard.manifest.min_available_commit_ts
-        {
-            return Err(Error::CdcSlotExpired {
-                slot: name.to_string(),
-                requested_ts: next_ts,
-                min_available_ts: guard.manifest.min_available_commit_ts,
-            });
-        }
-        let slot = CdcSlot {
-            name: name.to_string(),
-            acked_commit_ts,
-            table_filter,
-        };
-        // Staged on a candidate: an unpersisted slot must not become visible, or a reopen would
-        // silently un-create it.
         let mut candidate = guard.manifest.clone();
-        candidate.slots.push(slot.clone());
-        if let Some(armed_at) = armed_at
-            && candidate.min_available_commit_ts == 0
-            && candidate.recording_complete_from == 0
-        {
-            candidate.recording_complete_from = armed_at.saturating_add(1);
+        if candidate.slots.iter().any(|s| s.name == slot.name) {
+            return Err(Error::CdcSlotAlreadyExists(slot.name));
         }
+        if candidate.recording_complete_from == 0 {
+            candidate.recording_complete_from = latest.saturating_add(1);
+        }
+        Self::check_coverage(&candidate, &slot.name, slot.acked_commit_ts + 1)?;
+        slot.generation = candidate.next_generation;
+        candidate.next_generation = slot
+            .generation
+            .checked_add(1)
+            .ok_or_else(|| Error::CdcInvalidSubscription("generation exhausted".into()))?;
+        candidate.slots.push(slot.clone());
+        super::manifest::reserve_generation(&self.cdc_dir, candidate.next_generation)?;
+        // The reservation stands even if the write below fails. Its outcome can be uncertain,
+        // so a retry must not publish a different subscription under the same generation.
+        guard.manifest.next_generation = candidate.next_generation;
         self.write_manifest_checked(&mut candidate)?;
         guard.manifest = candidate;
         Ok(slot)
     }
 
-    /// Advance a slot's durable `acked_commit_ts` watermark and trigger segment GC.
-    pub fn ack_slot(&self, name: &str, commit_ts: u64) -> Result<()> {
+    fn check_coverage(m: &CdcManifest, name: &str, next: u64) -> Result<()> {
+        let floor = m
+            .min_available_commit_ts
+            .max(m.recording_complete_from)
+            .max(m.reseed_through.saturating_add(1));
+        if next < floor || m.pending_gap {
+            return Err(Error::CdcSlotExpired {
+                slot: name.into(),
+                requested_ts: next,
+                min_available_ts: floor,
+            });
+        }
+        Ok(())
+    }
+
+    fn validate_slot<'a>(&self, guard: &'a CdcLogInner, handle: &CdcSlot) -> Result<&'a CdcSlot> {
+        let slot = guard
+            .manifest
+            .slots
+            .iter()
+            .find(|s| s.name == handle.name && s.generation == handle.generation)
+            .ok_or_else(|| Error::CdcStaleGeneration(handle.name.clone()))?;
+        Self::check_coverage(&guard.manifest, &slot.name, slot.acked_commit_ts + 1)?;
+        Ok(slot)
+    }
+
+    pub(crate) fn check_slot(&self, slot: &CdcSlot) -> Result<()> {
+        self.validate_slot(&self.lock_inner(), slot).map(|_| ())
+    }
+
+    pub(crate) fn complete_bootstrap(&self, handle: &CdcSlot) -> Result<()> {
         let mut guard = self.lock_inner();
-        // Stage the ack on a candidate manifest alongside the GC it unblocks, so a failed
-        // manifest write leaves neither visible: an in-memory-only ack would be lost on reopen
-        // and re-deliver already-acked batches, and the eviction it authorises must not outlive
-        // the ack that justified it.
+        self.check_projection(&guard)?;
+        self.validate_slot(&guard, handle)?;
+        if self.is_closed() {
+            return Err(Error::CdcStaleGeneration(handle.name.clone()));
+        }
         let mut candidate = guard.manifest.clone();
-        let slot = candidate
+        candidate
             .slots
             .iter_mut()
-            .find(|s| s.name == name)
-            .ok_or_else(|| Error::CdcSlotNotFound(name.to_string()))?;
-        if commit_ts > slot.acked_commit_ts {
-            slot.acked_commit_ts = commit_ts;
+            .find(|s| s.generation == handle.generation)
+            .unwrap()
+            .bootstrap_pending = false;
+        self.write_manifest_checked(&mut candidate)?;
+        guard.manifest = candidate;
+        Ok(())
+    }
+
+    pub(crate) fn ack_slot(&self, handle: &CdcSlot, commit_ts: u64, delivered: u64) -> Result<()> {
+        let mut guard = self.lock_inner();
+        let slot = self.validate_slot(&guard, handle)?;
+        if self.is_closed() {
+            return Err(Error::CdcStaleGeneration(slot.name.clone()));
         }
+        if slot.bootstrap_pending {
+            return Err(Error::CdcBootstrapPending(slot.name.clone()));
+        }
+        if slot.acked_commit_ts == commit_ts {
+            return Ok(());
+        }
+        if commit_ts < slot.acked_commit_ts || commit_ts != delivered {
+            return Err(Error::CdcInvalidAck {
+                slot: slot.name.clone(),
+                requested: commit_ts,
+                delivered,
+            });
+        }
+        let mut candidate = guard.manifest.clone();
+        candidate
+            .slots
+            .iter_mut()
+            .find(|s| s.generation == handle.generation)
+            .unwrap()
+            .acked_commit_ts = commit_ts;
         let plan = self.plan_gc(candidate, &guard.view_watermarks);
         self.commit_gc_plan_locked(&mut guard, plan)
     }
 
-    /// Delete a durable CDC slot and trigger segment GC.
-    pub fn drop_slot(&self, name: &str) -> Result<()> {
+    pub(crate) fn drop_slot(&self, name: &str, generation: u64) -> Result<()> {
         let mut guard = self.lock_inner();
-        let pos = guard
-            .manifest
+        let mut candidate = guard.manifest.clone();
+        let pos = candidate
             .slots
             .iter()
             .position(|s| s.name == name)
-            .ok_or_else(|| Error::CdcSlotNotFound(name.to_string()))?;
-        let mut candidate = guard.manifest.clone();
+            .ok_or_else(|| Error::CdcSlotNotFound(name.into()))?;
+        if candidate.slots[pos].generation != generation {
+            return Err(Error::CdcStaleGeneration(name.into()));
+        }
         candidate.slots.remove(pos);
+        if !self.config.enabled && candidate.slots.is_empty() && guard.view_watermarks.is_empty() {
+            candidate.recording_complete_from = 0;
+        }
         let plan = self.plan_gc(candidate, &guard.view_watermarks);
-        let outcome = self.commit_gc_plan_locked(&mut guard, plan);
-        let reset = self.reset_recording_floor_if_idle_locked(&mut guard);
-        outcome.and(reset)
+        let result = self.commit_gc_plan_locked(&mut guard, plan);
+        self.notify_cv.notify_all();
+        result
+    }
+
+    pub(crate) fn wait_slot(
+        &self,
+        slot: &CdcSlot,
+        next: u64,
+        deadline: Option<Instant>,
+    ) -> Result<bool> {
+        let mut guard = self.lock_inner();
+        loop {
+            self.validate_slot(&guard, slot)?;
+            if self.is_closed() {
+                return Ok(false);
+            }
+            if guard.appends_blocked || guard.observed_commit_ts.max(guard.last_commit_ts) >= next {
+                return Ok(true);
+            }
+            if let Some(end) = deadline {
+                let Some(left) = end.checked_duration_since(Instant::now()) else {
+                    return Ok(false);
+                };
+                guard = self.notify_cv.wait_timeout(guard, left).unwrap().0;
+            } else {
+                guard = self.notify_cv.wait(guard).unwrap();
+            }
+        }
+    }
+
+    /// The published head and the last frame at or below it, sampled together. A reader that
+    /// finds no frame in `next..=head` may certify the interval only if `last_frame < next`.
+    pub(crate) fn slot_head(&self, slot: &CdcSlot, next: u64) -> Result<SlotHead> {
+        let guard = self.lock_inner();
+        self.validate_slot(&guard, slot)?;
+        Self::check_coverage(&guard.manifest, &slot.name, next)?;
+        self.check_projection(&guard)?;
+        Ok(SlotHead {
+            head: guard.last_commit_ts.max(guard.observed_commit_ts),
+            last_frame: guard.last_commit_ts,
+        })
+    }
+
+    fn check_projection(&self, guard: &CdcLogInner) -> Result<()> {
+        if guard.appends_blocked {
+            let cause = guard.degradation.as_ref();
+            return Err(Error::CdcRepairRequired {
+                at_commit_ts: cause.map_or(guard.last_commit_ts, |d| d.at_commit_ts),
+                reason: cause.map_or_else(String::new, |d| d.reason.clone()),
+            });
+        }
+        Ok(())
     }
 
     pub fn get_slot(&self, name: &str) -> Result<CdcSlot> {
@@ -1217,8 +1458,6 @@ impl CdcLog {
         // a worker's progress) is not commit activity, and raising the observed head from it
         // would let another async worker skip a lost frame below it (F-002).
         guard.view_watermarks.insert(view_id, commit_ts);
-        self.view_watermark_count
-            .store(guard.view_watermarks.len(), Ordering::Release);
     }
 
     pub fn remove_view_watermark(&self, view_id: ViewId) {
@@ -1227,17 +1466,12 @@ impl CdcLog {
         // A failed write leaves the cleared floor in the in-memory manifest, which the next
         // successful manifest write persists.
         let _ = self.reset_recording_floor_if_idle_locked(&mut guard);
-        self.view_watermark_count
-            .store(guard.view_watermarks.len(), Ordering::Release);
     }
 
     /// Record a Stage-3 commit that emitted no CDC frame (e.g. read-only or cancelling deltas)
-    /// when async materialized views are registered, waking workers so their watermarks advance.
+    /// and wake consumers waiting for verified progress.
     #[inline]
     pub(crate) fn note_empty_commit(&self, commit_ts: u64) {
-        if self.view_watermark_count.load(Ordering::Acquire) == 0 {
-            return;
-        }
         let mut guard = self.lock_inner();
         if commit_ts > guard.observed_commit_ts {
             guard.observed_commit_ts = commit_ts;
@@ -1658,6 +1892,7 @@ fn rebuild_manifest_from_segments(cdc_dir: &Path) -> Result<Option<CdcManifest>>
     };
 
     let mut manifest = CdcManifest::initial();
+    manifest.pending_gap = true;
     // Past the highest id *present*, not merely the highest recovered: an id whose file this
     // scan could not verify must never be reused, or a rotation would overwrite it -- and
     // keeping `next_seg_id` above every existing file is also what stops the orphan sweep from
@@ -2078,6 +2313,17 @@ mod tests {
         CdcLog::open(dir.to_path_buf(), CdcConfig::default()).unwrap()
     }
 
+    fn test_slot(acked_commit_ts: u64) -> CdcSlot {
+        CdcSlot {
+            name: "c".into(),
+            generation: 0,
+            acked_commit_ts,
+            subscription: crate::CdcSubscription::AllTables,
+            schemas: vec![],
+            bootstrap_pending: false,
+        }
+    }
+
     /// Regression for F-014: segment GC used to evict from the in-memory manifest and persist
     /// afterwards, so a failed `manifest.current` write left the eviction applied in memory --
     /// readers got spurious `CdcSlotExpired` for data still on disk -- and the `to_unlink` list
@@ -2089,7 +2335,7 @@ mod tests {
             .join(format!("fdb_cdc_gc_rollback_{}", std::process::id()))
             .join("cdc");
         let log = open_log_with_one_sealed_segment(&dir);
-        log.create_slot("c", 1, None).unwrap();
+        let slot = log.create_slot_acked(test_slot(0), 0).unwrap();
 
         let before = log.stats();
         assert_eq!(before.segments, 2);
@@ -2103,7 +2349,7 @@ mod tests {
         // Acking past sealed segment 1 would evict it; the manifest write fails instead.
         log.test_fail_next_manifest_write(Error::Io(std::io::Error::other("injected")));
         let err = log
-            .ack_slot("c", 4)
+            .ack_slot(&slot, 4, 4)
             .expect_err("the injected manifest write failure must surface");
         assert!(matches!(err, Error::Io(_)), "{err:?}");
 
@@ -2143,7 +2389,7 @@ mod tests {
             .expect("a reader at the unchanged watermark must still open");
 
         // Retried without the fault, the same ack now applies and evicts segment 1.
-        log.ack_slot("c", 4).unwrap();
+        log.ack_slot(&slot, 4, 4).unwrap();
         let retried = log.stats();
         assert_eq!(retried.segments, 1);
         assert_eq!(retried.min_available_commit_ts, 5);
@@ -2199,8 +2445,11 @@ mod tests {
         );
 
         // A slot makes the pin explicit and observable.
-        log.create_slot("c", stats.min_available_commit_ts, None)
-            .unwrap();
+        log.create_slot_acked(
+            test_slot(stats.min_available_commit_ts - 1),
+            stats.min_available_commit_ts - 1,
+        )
+        .unwrap();
         assert_eq!(
             log.stats().min_pinned_commit_ts,
             Some(stats.min_available_commit_ts - 1),
@@ -2414,5 +2663,193 @@ mod tests {
         drop(log);
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
         let _ = std::fs::remove_dir_all(dir2.parent().unwrap());
+    }
+
+    fn injected() -> Error {
+        Error::Io(std::io::Error::other("injected"))
+    }
+
+    /// Generations key destination receipts, so none may be handed out twice: not after a create
+    /// whose manifest write failed, not after DROP, and not after losing the manifest.
+    #[test]
+    fn slot_generations_are_never_reused_across_failed_creates_and_manifest_loss() {
+        let dir = a4_log_dir("generations");
+        let log = CdcLog::open(dir.clone(), CdcConfig::default()).unwrap();
+        log.test_fail_next_manifest_write(injected());
+        assert!(matches!(
+            log.create_slot_acked(test_slot(0), 0),
+            Err(Error::Io(_))
+        ));
+        assert!(log.list_slots().is_empty(), "a failed create is invisible");
+        assert!(!log.should_record());
+        let second = log.create_slot_acked(test_slot(0), 0).unwrap();
+        assert_eq!(second.generation, 2, "the failed attempt used generation 1");
+        log.append_committed(1, TxnId(1), &[1u8; 16]).unwrap();
+
+        // A failed DROP leaves the slot in place, and a failed completion leaves it pending.
+        log.test_fail_next_manifest_write(injected());
+        assert!(log.drop_slot("c", 2).is_err());
+        assert_eq!(log.get_slot("c").unwrap(), second);
+        log.drop_slot("c", 2).unwrap();
+        let mut pending = test_slot(1);
+        pending.bootstrap_pending = true;
+        let third = log.create_slot_acked(pending, 1).unwrap();
+        assert_eq!(third.generation, 3);
+        log.test_fail_next_manifest_write(injected());
+        assert!(log.complete_bootstrap(&third).is_err());
+        assert!(log.get_slot("c").unwrap().bootstrap_pending);
+        log.complete_bootstrap(&third).unwrap();
+        assert!(!log.get_slot("c").unwrap().bootstrap_pending);
+        // One more attempt that only the floor file remembers.
+        log.test_fail_next_manifest_write(injected());
+        let mut other = test_slot(1);
+        other.name = "d".into();
+        assert!(log.create_slot_acked(other.clone(), 1).is_err());
+        log.flush_and_sync().unwrap();
+        drop(log);
+
+        // Only the segments and the floor survive.
+        std::fs::remove_file(dir.join(MANIFEST_CURRENT_FILE)).unwrap();
+        let log = CdcLog::open(dir.clone(), CdcConfig::default()).unwrap();
+        assert!(log.list_slots().is_empty());
+        log.resolve_history(1, 0).unwrap();
+        log.note_recording_armed_at(1).unwrap();
+        assert_eq!(log.create_slot_acked(other, 1).unwrap().generation, 5);
+        assert!(matches!(
+            log.check_slot(&third),
+            Err(Error::CdcStaleGeneration(_))
+        ));
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    #[test]
+    fn an_exhausted_generation_counter_refuses_new_slots_and_keeps_existing_ones() {
+        let dir = a4_log_dir("generation_exhausted");
+        let log = CdcLog::open(dir.clone(), CdcConfig::default()).unwrap();
+        log.lock_inner().manifest.next_generation = u64::MAX - 1;
+        let last = log.create_slot_acked(test_slot(0), 0).unwrap();
+        assert_eq!(last.generation, u64::MAX - 1);
+        let mut extra = test_slot(0);
+        extra.name = "extra".into();
+        let refuse = |log: &CdcLog| {
+            assert!(matches!(
+                log.create_slot_acked(extra.clone(), 0),
+                Err(Error::CdcInvalidSubscription(_))
+            ));
+            assert_eq!(log.list_slots(), std::slice::from_ref(&last));
+        };
+        refuse(&log);
+        drop(log);
+        let log = CdcLog::open(dir.clone(), CdcConfig::default()).unwrap();
+        refuse(&log);
+        log.check_slot(&last).unwrap();
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    /// The floor backs up the manifest's allocator. Damage to the backup alone must not take the
+    /// database offline, but damage to both leaves no proof that a generation is unused.
+    #[test]
+    fn a_corrupt_generation_floor_is_fatal_only_without_a_verified_manifest() {
+        let dir = a4_log_dir("generation_floor");
+        let log = CdcLog::open(dir.clone(), CdcConfig::default()).unwrap();
+        log.create_slot_acked(test_slot(0), 0).unwrap();
+        log.append_committed(1, TxnId(1), &[1u8; 16]).unwrap();
+        drop(log);
+        let floor = dir.join("generation.floor");
+        std::fs::write(&floor, [7u8; 12]).unwrap();
+        let log = CdcLog::open(dir.clone(), CdcConfig::default()).unwrap();
+        assert_eq!(crate::cdc::manifest::generation_floor(&dir).unwrap(), 2);
+        let mut next = test_slot(1);
+        next.name = "d".into();
+        assert_eq!(log.create_slot_acked(next, 1).unwrap().generation, 2);
+        drop(log);
+        std::fs::write(&floor, [7u8; 12]).unwrap();
+        std::fs::remove_file(dir.join(MANIFEST_CURRENT_FILE)).unwrap();
+        assert!(matches!(
+            CdcLog::open(dir.clone(), CdcConfig::default()),
+            Err(Error::CdcCorrupt { .. })
+        ));
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    /// `discard_after` must finish after a crash between any two of its steps.
+    #[test]
+    fn discarding_frames_ahead_of_the_wal_resumes_after_an_interruption() {
+        let timestamps = |dir: &std::path::Path, log: CdcLog| {
+            let mut raw = Vec::new();
+            for seg in log.lock_inner().manifest.segments.clone() {
+                let path = dir.join(segment_filename(seg.seg_id));
+                let mut r = crate::cdc::segment::SegmentReader::open(
+                    path,
+                    seg.seg_id,
+                    seg.sealed,
+                    seg.data_end_offset,
+                )
+                .unwrap();
+                while let Some(frame) = r.next_frame().unwrap() {
+                    raw.push(frame.commit_ts);
+                }
+            }
+            raw
+        };
+        for interruption in ["none", "before manifest", "before truncation"] {
+            let dir = std::env::temp_dir()
+                .join(format!("fdb_cdc_discard_{}", std::process::id()))
+                .join("cdc");
+            let log = open_log_with_one_sealed_segment(&dir);
+            log.create_slot_acked(test_slot(0), 0).unwrap();
+            let first = dir.join(segment_filename(1));
+            let sealed = std::fs::read(&first).unwrap();
+            let log = match interruption {
+                "before manifest" => {
+                    log.test_fail_next_manifest_write(injected());
+                    assert!(log.discard_after(3).is_err());
+                    drop(log);
+                    CdcLog::open(dir.clone(), CdcConfig::default()).unwrap()
+                }
+                "before truncation" => {
+                    log.discard_after(3).unwrap();
+                    drop(log);
+                    std::fs::write(&first, &sealed).unwrap();
+                    CdcLog::open(dir.clone(), CdcConfig::default()).unwrap()
+                }
+                _ => log,
+            };
+            log.discard_after(3).unwrap();
+            assert_eq!(log.last_commit_ts(), 3, "{interruption}");
+            assert!(!dir.join(segment_filename(2)).exists());
+            log.append_committed(4, TxnId(40), &[9u8; 16]).unwrap();
+            assert_eq!(log.list_slots().len(), 1);
+            log.flush_and_sync().unwrap();
+            drop(log);
+            let log = CdcLog::open(dir.clone(), CdcConfig::default()).unwrap();
+            assert_eq!(timestamps(&dir, log), [1, 2, 3, 4], "{interruption}");
+            let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+        }
+    }
+
+    /// Bounds that describe discarded commits must not outlive them, or the replacements would
+    /// be reported as evicted.
+    #[test]
+    fn discarding_frames_lowers_every_bound_past_the_recovered_head() {
+        let dir = a4_log_dir("discard_bounds");
+        let config = CdcConfig {
+            enabled: true,
+            ..CdcConfig::default()
+        };
+        let log = CdcLog::open(dir.clone(), config).unwrap();
+        {
+            let mut guard = log.lock_inner();
+            guard.manifest.recording_complete_from = 9;
+            guard.manifest.min_available_commit_ts = 9;
+            guard.manifest.reseed_through = 8;
+            guard.manifest.flushed_commit_ts = 8;
+            guard.last_commit_ts = 8;
+        }
+        log.discard_after(3).unwrap();
+        assert_eq!(log.history_available_from(3), 4);
+        log.create_slot_acked(test_slot(3), 3).unwrap();
+        log.append_committed(4, TxnId(4), &[1u8; 16]).unwrap();
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
 }

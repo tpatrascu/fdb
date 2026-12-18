@@ -408,6 +408,9 @@ impl TableSchema {
         let version = read_u32(input)?;
         let name = decode_str(input)?;
         let col_count = read_u16(input)? as usize;
+        if col_count > input.len() / 7 {
+            return Err(Error::InvalidSchema("truncated column definitions".into()));
+        }
         let mut columns = Vec::with_capacity(col_count);
         for _ in 0..col_count {
             columns.push(ColumnDef::decode(input)?);

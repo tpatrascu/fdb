@@ -480,6 +480,8 @@ impl Database {
             for entry in &cat.tables {
                 cdc.register_table_schema(&entry.schema);
             }
+            cdc.discard_after(rec.committed_head)?;
+            cdc.resolve_history(rec.committed_head, rec.cdc_flushed_commit_ts)?;
             // Project the WAL logical tail `(cdc_last_ts, wal_latest_ts]` into `CdcLog`.
             //
             // A projection failure must never escape `open()`: the transactions involved are
@@ -534,6 +536,9 @@ impl Database {
                         // acknowledged gap that later frames have already been appended past,
                         // so refusing every subsequent commit would wedge writes for the rest
                         // of the session without protecting anything.
+                        if !retryable {
+                            cdc.record_permanent_gap(commit_ts)?;
+                        }
                         cdc.mark_degraded_with_blocking(
                             CdcDegradation {
                                 reason: format!(
@@ -565,11 +570,13 @@ impl Database {
 
         let txn_mgr = match &recovery_opt {
             Some(rec) => Arc::new(TxnManager::new_for_database(
+                rec.committed_head,
                 rec.next_txn_id,
                 rec.next_commit_ts,
                 rec.txn_statuses.clone(),
             )),
             None => Arc::new(TxnManager::new_for_database(
+                meta.committed_head,
                 meta.next_txn_id,
                 meta.next_commit_ts,
                 HashMap::new(),
@@ -638,6 +645,8 @@ impl Database {
         // Every commit of this session records a frame when recording is on at open (the
         // configuration or a durable slot). If the log has never recorded one, history is
         // therefore complete from the next commit, which a slot created later relies on (F-003).
+        let committed_head = txn_mgr.latest_commit_ts();
+        cdc.note_empty_commit(committed_head);
         if cdc.should_record() {
             cdc.note_recording_armed_at(txn_mgr.latest_commit_ts())?;
         }
@@ -685,7 +694,7 @@ impl Database {
             commit_assign_lock: Mutex::new(()),
             commit_publish_state: Mutex::new(CommitPublishState { next_publish_ts }),
             commit_publish_cv: Condvar::new(),
-            published_frontier: Mutex::new(next_publish_ts.saturating_sub(1)),
+            published_frontier: Mutex::new(committed_head),
             published_frontier_cv: Condvar::new(),
             views,
             spine_compactions: Arc::new(AtomicU64::new(0)),

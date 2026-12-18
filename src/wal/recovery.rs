@@ -51,6 +51,7 @@ pub struct RecoveryResult {
     pub next_lsn: Lsn,
     pub next_txn_id: TxnId,
     pub next_commit_ts: u64,
+    pub committed_head: u64,
     pub next_table_id: u32,
     pub next_index_id: u32,
     pub next_view_id: u32,
@@ -119,6 +120,7 @@ pub fn recover(
     let mut max_lsn = 0u64;
     let mut next_txn_id = 0u64;
     let mut next_commit_ts = 0u64;
+    let mut committed_head = 0u64;
     let mut cdc_flushed_commit_ts = 0u64;
 
     // --- Phase 1: Analysis ---
@@ -171,6 +173,7 @@ pub fn recover(
                 checkpoint_lsn,
                 next_txn_id: ck_txn,
                 next_commit_ts: ck_ts,
+                committed_head: ck_head,
                 cdc_flushed_commit_ts: ck_cdc_ts,
                 committed_txns,
                 aborted_txns,
@@ -180,6 +183,7 @@ pub fn recover(
                 }
                 next_txn_id = next_txn_id.max(ck_txn.0);
                 next_commit_ts = next_commit_ts.max(ck_ts);
+                committed_head = committed_head.max(ck_head);
                 cdc_flushed_commit_ts = cdc_flushed_commit_ts.max(ck_cdc_ts);
                 for (tid, ts) in committed_txns {
                     txn_statuses.insert(tid, RecoveredTxnStatus::Committed(ts));
@@ -325,7 +329,16 @@ pub fn recover(
             });
         }
     }
+    // Resolve cancellations before considering TxnCommit. Allocation can end
+    // above publication, and a paired DDL can be newer than every user commit.
+    committed_head = committed_head.max(meta.committed_head);
+    for status in txn_statuses.values() {
+        if let RecoveredTxnStatus::Committed(ts) = status {
+            committed_head = committed_head.max(*ts);
+        }
+    }
     for (commit_ts, offset) in recovered_ddls {
+        committed_head = committed_head.max(commit_ts);
         if commit_ts <= cdc_projected_through {
             continue;
         }
@@ -841,6 +854,7 @@ pub fn recover(
         next_lsn,
         next_txn_id: TxnId(next_txn_id),
         next_commit_ts,
+        committed_head,
         next_table_id,
         next_index_id,
         next_view_id,

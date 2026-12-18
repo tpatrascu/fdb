@@ -9,7 +9,7 @@
 //! 4. Concurrent group-commit writers + blocking `CdcReader::next_batch_blocking` tailers
 //!    + clean wakeup on `Database` drop
 //! 5. Gap-free `create_cdc_slot_with_snapshot` + live tail equivalence under concurrent writers
-//! 6. Segment rotation, sparse timestamp seek, GC decoupled from `VACUUM`, `ack_cdc_slot`
+//! 6. Segment rotation, sparse timestamp seek, GC decoupled from `VACUUM`, `reader.ack`
 //!    reclamation, and `max_retention_bytes` eviction -> `Error::CdcSlotExpired`
 
 use std::path::{Path, PathBuf};
@@ -937,21 +937,22 @@ fn gap_free_snapshot_plus_cdc_slot_tail_under_live_writes() {
     // traffic must arrive through the tail.
     pre_gate.wait();
     let (slot, snap_txn) = db
-        .create_cdc_slot_with_snapshot("sync_consumer", Some(vec![tid]))
+        .create_cdc_slot_with_snapshot("sync_consumer", fdb::CdcSubscription::tables([tid]))
         .unwrap();
     assert_eq!(slot.acked_commit_ts, snap_txn.read_ts());
     post_gate.wait();
 
     // Scan the consistent MVCC snapshot while writers keep mutating the table.
     let mut reconstructed = ZSet::new();
-    for b in snap_txn.scan_all_arrow(tid, None).unwrap() {
-        reconstructed.add_assign(
-            &ArrowZSetBatch::from_unweighted(b.into_record_batch())
-                .to_zset()
-                .unwrap(),
-        );
-    }
-    snap_txn.finish_readonly().unwrap();
+    snap_txn
+        .scan(|id, b| {
+            assert_eq!(id, tid);
+            reconstructed.add_assign(&delta_to_zset(&b));
+            Ok(())
+        })
+        .unwrap()
+        .complete()
+        .unwrap();
     let snapshot_only = reconstructed.clone();
 
     // Wait for all live writers to complete, then drain the CDC slot from `snap.read_ts() + 1`.
@@ -961,7 +962,7 @@ fn gap_free_snapshot_plus_cdc_slot_tail_under_live_writes() {
 
     let mut reader = db.open_cdc_slot("sync_consumer").unwrap();
     let mut tailed_deltas = 0usize;
-    while let Some(batch) = reader.next_batch().unwrap() {
+    while let Some(batch) = reader.next_matching().unwrap() {
         assert!(batch.commit_ts > slot.acked_commit_ts);
         for entry in &batch.entries {
             if let CdcEntry::ZSetDelta { delta, .. } = entry {
@@ -1017,7 +1018,7 @@ fn segment_rotation_sparse_seek_vacuum_decoupling_gc_and_slot_expiration() {
         cdc: CdcConfig {
             enabled: true,
             segment_size_bytes: 2048,
-            max_retention_bytes: 20_480,
+            max_retention_bytes: 40_960,
             wal_chunk_rows: 4096,
             wal_chunk_bytes: fdb::DEFAULT_CDC_WAL_CHUNK_BYTES,
             max_txn_frame_bytes: fdb::MAX_FRAME_PAYLOAD_LEN,
@@ -1039,7 +1040,9 @@ fn segment_rotation_sparse_seek_vacuum_decoupling_gc_and_slot_expiration() {
         .unwrap();
 
     // Register a pinning slot before writing so we can test GC decoupling from VACUUM!
-    let slot = db.create_cdc_slot("pin", 1, Some(vec![tid])).unwrap();
+    let slot = db
+        .create_cdc_slot("pin", 1, fdb::CdcSubscription::tables([tid]))
+        .unwrap();
     assert_eq!(slot.acked_commit_ts, 0);
 
     // Write enough commits to force multiple segment rotations, and delete half of them.
@@ -1108,15 +1111,17 @@ fn segment_rotation_sparse_seek_vacuum_decoupling_gc_and_slot_expiration() {
     }
     assert_eq!(seen_ts, commit_timestamps[mid_idx..]);
 
-    // 3. Advancing `ack_cdc_slot` deletes sealed segments <= acked_commit_ts!
+    // 3. Advancing `reader.ack` deletes sealed segments <= acked_commit_ts!
     let disk_before_ack = on_disk_segments(&dir);
     let gc_deleted_before_ack = db.cdc_stats().segments_gc_deleted;
     let last_ts = *commit_timestamps.last().unwrap();
-    db.ack_cdc_slot("pin", last_ts).unwrap();
+    let mut pin = db.open_cdc_slot("pin").unwrap();
+    while pin.next_event().unwrap().is_some() {}
+    pin.ack(last_ts).unwrap();
     let stats_after_ack = db.cdc_stats();
     assert!(
         stats_after_ack.segments < stats_before_vacuum.segments,
-        "ack_cdc_slot must GC sealed segments"
+        "reader.ack must GC sealed segments"
     );
     assert!(stats_after_ack.segments_gc_deleted > 0);
     // The counters above are in-memory and advance even if every unlink failed, so name the
@@ -1128,7 +1133,7 @@ fn segment_rotation_sparse_seek_vacuum_decoupling_gc_and_slot_expiration() {
         .collect();
     assert!(
         !unlinked.is_empty(),
-        "ack_cdc_slot must remove .clog files from disk, not just advance a counter \
+        "reader.ack must remove .clog files from disk, not just advance a counter \
          (before {disk_before_ack:?}, after {disk_after_ack:?})"
     );
     for name in &unlinked {
@@ -1150,9 +1155,15 @@ fn segment_rotation_sparse_seek_vacuum_decoupling_gc_and_slot_expiration() {
 
     // 4. Test `max_retention_bytes` eviction -> abandoned slot receives `Error::CdcSlotExpired`!
     let abandoned_ts = db.latest_commit_ts() + 1;
-    db.create_cdc_slot("abandoned", abandoned_ts, Some(vec![tid]))
+    let abandoned = db
+        .create_cdc_slot(
+            "abandoned",
+            abandoned_ts,
+            fdb::CdcSubscription::tables([tid]),
+        )
         .unwrap();
-    // Write far more than `max_retention_bytes` (20 KiB) without acking "abandoned".
+    let expired = db.open_cdc_slot("abandoned").unwrap();
+    // Write far more than `max_retention_bytes` (40 KiB) without acking "abandoned".
     for i in 100..220i64 {
         let mut tx = db.begin_txn();
         tx.insert(tid, vec![Value::Int64(i), Value::VarChar("z".repeat(400))])
@@ -1181,10 +1192,14 @@ fn segment_rotation_sparse_seek_vacuum_decoupling_gc_and_slot_expiration() {
         Err(Error::CdcSlotExpired { slot, .. }) if slot == "abandoned"
     ));
 
+    assert!(matches!(
+        expired.ack(db.latest_commit_ts()),
+        Err(Error::CdcSlotExpired { .. })
+    ));
     // Dropping both slots leaves the manifest and the filesystem in agreement. (Slot
     // durability across a reopen is covered by `a_durable_slot_and_its_ack_survive_a_reopen`.)
-    db.drop_cdc_slot("abandoned").unwrap();
-    db.drop_cdc_slot("pin").unwrap();
+    db.drop_cdc_slot("abandoned", abandoned.generation).unwrap();
+    db.drop_cdc_slot("pin", slot.generation).unwrap();
     assert!(db.list_cdc_slots().is_empty());
     assert_eq!(
         db.cdc_stats().segments_gc_unlink_failures,
@@ -1647,7 +1662,7 @@ fn cdc_history_fixture(dir: &Path, rows: i64) -> (DbConfig, TableId, CdcHistory)
             ],
         )
         .unwrap();
-    db.create_cdc_slot("history_pin", 1, Some(vec![tid]))
+    db.create_cdc_slot("history_pin", 1, fdb::CdcSubscription::tables([tid]))
         .unwrap();
     for i in 0..rows {
         let mut tx = db.begin_txn();
@@ -2002,7 +2017,7 @@ fn a_slot_below_the_first_recorded_commit_is_refused_not_silently_started_late()
     );
 
     // A slot that asks for the whole history must be refused, not quietly started late.
-    match db.create_cdc_slot("from_the_top", 1, Some(vec![tid])) {
+    match db.create_cdc_slot("from_the_top", 1, fdb::CdcSubscription::tables([tid])) {
         Err(Error::CdcSlotExpired {
             slot,
             requested_ts,
@@ -2017,12 +2032,16 @@ fn a_slot_below_the_first_recorded_commit_is_refused_not_silently_started_late()
 
     // A slot at the real floor succeeds and delivers every recorded commit from there.
     let slot = db
-        .create_cdc_slot("from_the_floor", first_available, Some(vec![tid]))
+        .create_cdc_slot(
+            "from_the_floor",
+            first_available,
+            fdb::CdcSubscription::tables([tid]),
+        )
         .unwrap();
     assert_eq!(slot.acked_commit_ts, first_available - 1);
     let mut reader = db.open_cdc_slot("from_the_floor").unwrap();
     let mut seen = Vec::new();
-    while let Some(batch) = reader.next_batch().unwrap() {
+    while let Some(batch) = reader.next_matching().unwrap() {
         seen.push(batch.commit_ts);
     }
     assert_eq!(
@@ -2062,7 +2081,8 @@ fn a_durable_slot_arms_delta_recording_for_later_transactions() {
     early.commit().unwrap();
 
     let from_ts = db.latest_commit_ts() + 1;
-    db.create_cdc_slot("s", from_ts, Some(vec![tid])).unwrap();
+    db.create_cdc_slot("s", from_ts, fdb::CdcSubscription::tables([tid]))
+        .unwrap();
 
     // Begins strictly after the slot was published, so its deltas must be recorded.
     let mut late = db.begin_txn();
@@ -2081,7 +2101,7 @@ fn a_durable_slot_arms_delta_recording_for_later_transactions() {
 
     let mut reader = db.open_cdc_slot("s").unwrap();
     let first = reader
-        .next_batch()
+        .next_matching()
         .unwrap()
         .expect("the insert-only transaction must be delivered");
     assert_eq!(first.commit_ts, ts_late);
@@ -2095,7 +2115,7 @@ fn a_durable_slot_arms_delta_recording_for_later_transactions() {
     assert_eq!(inserted.weight(&values_to_tuple(&[Value::Int64(3)])), 1);
 
     let second = reader
-        .next_batch()
+        .next_matching()
         .unwrap()
         .expect("the update + delete transaction must be delivered");
     assert_eq!(second.commit_ts, ts_mut);
@@ -2108,7 +2128,7 @@ fn a_durable_slot_arms_delta_recording_for_later_transactions() {
     assert_eq!(changed.weight(&values_to_tuple(&[Value::Int64(3)])), -1);
     assert_eq!(changed.weight(&values_to_tuple(&[Value::Int64(4)])), 1);
     assert_eq!(changed.weight(&values_to_tuple(&[Value::Int64(2)])), -1);
-    assert!(reader.next_batch().unwrap().is_none());
+    assert!(reader.next_matching().unwrap().is_none());
 
     drop(reader);
     drop(db);
@@ -2200,7 +2220,7 @@ fn a_consumer_registered_mid_transaction_fails_the_commit_closed() {
     assert!(racer.update(tid, seeded, &[(0, Value::Int64(3))]).unwrap());
 
     // The consumer appears while the transaction is still open.
-    db.create_cdc_slot("late", base_ts + 1, Some(vec![tid]))
+    db.create_cdc_slot("late", base_ts + 1, fdb::CdcSubscription::tables([tid]))
         .unwrap();
 
     match racer.commit() {
@@ -2224,7 +2244,7 @@ fn a_consumer_registered_mid_transaction_fails_the_commit_closed() {
     {
         let mut reader = db.open_cdc_slot("late").unwrap();
         assert!(
-            reader.next_batch().unwrap().is_none(),
+            reader.next_matching().unwrap().is_none(),
             "the rejected transaction must not have emitted a frame"
         );
     }
@@ -2237,7 +2257,7 @@ fn a_consumer_registered_mid_transaction_fails_the_commit_closed() {
 
     let mut reader = db.open_cdc_slot("late").unwrap();
     let batch = reader
-        .next_batch()
+        .next_matching()
         .unwrap()
         .expect("the retry must be delivered by the slot tail");
     assert_eq!(batch.commit_ts, ts_retry);
@@ -2250,7 +2270,7 @@ fn a_consumer_registered_mid_transaction_fails_the_commit_closed() {
     assert_eq!(z.weight(&values_to_tuple(&[Value::Int64(2)])), 1);
     assert_eq!(z.weight(&values_to_tuple(&[Value::Int64(3)])), 1);
     assert_eq!(z.weight(&values_to_tuple(&[Value::Int64(1)])), -1);
-    assert!(reader.next_batch().unwrap().is_none());
+    assert!(reader.next_matching().unwrap().is_none());
     drop(reader);
 
     let snap = db.begin_txn();
@@ -2658,18 +2678,19 @@ fn slot_creation_under_live_commits_stays_gap_free_without_the_sequencer_held() 
     for i in 0..SLOTS {
         let name = format!("consumer_{i}");
         let (slot, snap_txn) = db
-            .create_cdc_slot_with_snapshot(&name, Some(vec![tid]))
+            .create_cdc_slot_with_snapshot(&name, fdb::CdcSubscription::tables([tid]))
             .unwrap();
         assert_eq!(slot.acked_commit_ts, snap_txn.read_ts());
         let mut reconstructed = ZSet::new();
-        for b in snap_txn.scan_all_arrow(tid, None).unwrap() {
-            reconstructed.add_assign(
-                &ArrowZSetBatch::from_unweighted(b.into_record_batch())
-                    .to_zset()
-                    .unwrap(),
-            );
-        }
-        snap_txn.finish_readonly().unwrap();
+        snap_txn
+            .scan(|id, b| {
+                assert_eq!(id, tid);
+                reconstructed.add_assign(&delta_to_zset(&b));
+                Ok(())
+            })
+            .unwrap()
+            .complete()
+            .unwrap();
         taken.push((name, slot, reconstructed));
     }
     stop.store(true, Ordering::Release);
@@ -2681,7 +2702,7 @@ fn slot_creation_under_live_commits_stays_gap_free_without_the_sequencer_held() 
     for (name, slot, mut reconstructed) in taken {
         let mut reader = db.open_cdc_slot(&name).unwrap();
         let mut prev = slot.acked_commit_ts;
-        while let Some(batch) = reader.next_batch().unwrap() {
+        while let Some(batch) = reader.next_matching().unwrap() {
             assert!(
                 batch.commit_ts > prev,
                 "{name}: tail must be strictly ordered above the slot watermark"
@@ -2746,7 +2767,8 @@ fn concurrent_commits_across_many_rotations_stay_ordered_and_gap_free() {
         )
         .unwrap();
     // A durable slot pins the history so GC cannot reclaim the rotated segments mid-test.
-    db.create_cdc_slot("keeper", 1, None).unwrap();
+    db.create_cdc_slot("keeper", 1, fdb::CdcSubscription::AllTables)
+        .unwrap();
 
     let start = Arc::new(Barrier::new(WRITERS));
     let mut writers = Vec::new();
@@ -2945,7 +2967,7 @@ fn same_transaction_nan_rows_fold_to_one_key_at_weight_two() {
 }
 
 /// A durable slot is manifest state, so it must survive a `Database` reopen with its
-/// `acked_commit_ts` and `table_filter` intact, and `open_cdc_slot` must resume at
+/// `acked_commit_ts` and `subscription` intact, and `open_cdc_slot` must resume at
 /// `acked_commit_ts + 1` -- never re-delivering the acked prefix.
 #[test]
 fn a_durable_slot_and_its_ack_survive_a_reopen() {
@@ -2966,7 +2988,7 @@ fn a_durable_slot_and_its_ack_survive_a_reopen() {
             .unwrap();
         let from_ts = db.latest_commit_ts() + 1;
         let slot = db
-            .create_cdc_slot("durable", from_ts, Some(vec![tid]))
+            .create_cdc_slot("durable", from_ts, fdb::CdcSubscription::tables([tid]))
             .unwrap();
         assert_eq!(slot.acked_commit_ts, from_ts - 1);
 
@@ -2977,7 +2999,11 @@ fn a_durable_slot_and_its_ack_survive_a_reopen() {
             tss.push(tx.commit().unwrap());
         }
         let acked_ts = tss[2];
-        db.ack_cdc_slot("durable", acked_ts).unwrap();
+        let mut reader = db.open_cdc_slot("durable").unwrap();
+        for _ in 0..3 {
+            reader.next_event().unwrap().unwrap();
+        }
+        reader.ack(acked_ts).unwrap();
         assert_eq!(db.list_cdc_slots()[0].acked_commit_ts, acked_ts);
         drop(db);
         (tid, acked_ts, tss[3..].to_vec())
@@ -2991,14 +3017,14 @@ fn a_durable_slot_and_its_ack_survive_a_reopen() {
         slots[0].acked_commit_ts, acked_ts,
         "the acknowledged watermark must survive the reopen, not reset"
     );
-    assert_eq!(slots[0].table_filter.as_deref(), Some(&[tid][..]));
+    assert_eq!(slots[0].subscription, fdb::CdcSubscription::tables([tid]));
     assert_eq!(db.cdc_stats().min_available_commit_ts, 1);
 
     // Reading resumes exactly at `acked_commit_ts + 1`.
     let mut reader = db.open_cdc_slot("durable").unwrap();
     let mut seen = Vec::new();
     let mut z = ZSet::new();
-    while let Some(b) = reader.next_batch().unwrap() {
+    while let Some(b) = reader.next_matching().unwrap() {
         seen.push(b.commit_ts);
         for entry in &b.entries {
             if let CdcEntry::ZSetDelta { delta, .. } = entry {
@@ -3018,7 +3044,7 @@ fn a_durable_slot_and_its_ack_survive_a_reopen() {
 
     // Acking past the end still works after the reopen and stays durable.
     let last = *unacked_tss.last().unwrap();
-    db.ack_cdc_slot("durable", last).unwrap();
+    reader.ack(last).unwrap();
     drop(reader);
     drop(db);
     let db = Database::open(&dir, DbConfig::default()).unwrap();
@@ -3026,7 +3052,7 @@ fn a_durable_slot_and_its_ack_survive_a_reopen() {
     assert!(
         db.open_cdc_slot("durable")
             .unwrap()
-            .next_batch()
+            .next_event()
             .unwrap()
             .is_none(),
         "a fully acked slot resumes past the end of the stream"
@@ -3066,8 +3092,7 @@ fn missing_and_duplicate_cdc_slot_names_report_their_own_errors() {
 
     for err in [
         db.open_cdc_slot("ghost").err(),
-        db.ack_cdc_slot("ghost", 1).err(),
-        db.drop_cdc_slot("ghost").err(),
+        db.drop_cdc_slot("ghost", 1).err(),
     ] {
         assert!(
             matches!(&err, Some(Error::CdcSlotNotFound(name)) if name == "ghost"),
@@ -3076,11 +3101,16 @@ fn missing_and_duplicate_cdc_slot_names_report_their_own_errors() {
     }
 
     let from_ts = db.latest_commit_ts() + 1;
-    let slot = db.create_cdc_slot("dup", from_ts, Some(vec![tid])).unwrap();
+    let slot = db
+        .create_cdc_slot("dup", from_ts, fdb::CdcSubscription::tables([tid]))
+        .unwrap();
     for err in [
-        db.create_cdc_slot("dup", from_ts, None).err(),
-        db.create_cdc_slot("dup", 1, Some(vec![tid])).err(),
-        db.create_cdc_slot_with_snapshot("dup", None).err(),
+        db.create_cdc_slot("dup", from_ts, fdb::CdcSubscription::AllTables)
+            .err(),
+        db.create_cdc_slot("dup", 1, fdb::CdcSubscription::tables([tid]))
+            .err(),
+        db.create_cdc_slot_with_snapshot("dup", fdb::CdcSubscription::AllTables)
+            .err(),
     ] {
         assert!(
             matches!(&err, Some(Error::CdcSlotAlreadyExists(name)) if name == "dup"),
@@ -3091,18 +3121,19 @@ fn missing_and_duplicate_cdc_slot_names_report_their_own_errors() {
     assert_eq!(db.list_cdc_slots().len(), 1);
     assert_eq!(db.list_cdc_slots()[0].acked_commit_ts, slot.acked_commit_ts);
     assert_eq!(
-        db.list_cdc_slots()[0].table_filter.as_deref(),
-        Some(&[tid][..])
+        db.list_cdc_slots()[0].subscription,
+        fdb::CdcSubscription::tables([tid])
     );
 
     // Dropping frees the name (so the error was about the live binding, not a reserved word),
     // and the drop itself is not idempotent.
-    db.drop_cdc_slot("dup").unwrap();
+    db.drop_cdc_slot("dup", slot.generation).unwrap();
     assert!(matches!(
-        db.drop_cdc_slot("dup"),
+        db.drop_cdc_slot("dup",slot.generation),
         Err(Error::CdcSlotNotFound(name)) if name == "dup"
     ));
-    db.create_cdc_slot("dup", from_ts, None).unwrap();
+    db.create_cdc_slot("dup", from_ts, fdb::CdcSubscription::AllTables)
+        .unwrap();
     assert_eq!(db.list_cdc_slots().len(), 1);
 
     drop(db);
@@ -3361,5 +3392,684 @@ fn mapped_dml_scans_keep_complete_row_images() {
     let reopened = Database::open(&dir, cfg).unwrap();
     assert_eq!(snapshot_table_zset(&reopened, tid), live);
     drop(reopened);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+trait MatchingEvents {
+    fn next_matching(&mut self) -> fdb::Result<Option<fdb::CdcBatch>>;
+}
+impl MatchingEvents for fdb::CdcSlotReader {
+    fn next_matching(&mut self) -> fdb::Result<Option<fdb::CdcBatch>> {
+        while let Some(event) = self.next_event()? {
+            if let fdb::CdcReadEvent::Batch(b) = event {
+                return Ok(Some(b));
+            }
+        }
+        Ok(None)
+    }
+}
+
+fn scoped(table_id: TableId, predicate: &str) -> fdb::CdcSubscription {
+    fdb::CdcSubscription::Tables(vec![fdb::CdcTableSubscription {
+        table_id,
+        predicate: Some(predicate.into()),
+    }])
+}
+
+fn assert_no_sentinel(delta: &fdb::ExecBatch) {
+    for col in delta.batch.columns() {
+        let data = col.to_data();
+        for buf in data.buffers() {
+            assert!(
+                !buf.windows(b"EXCLUDED".len()).any(|x| x == b"EXCLUDED"),
+                "excluded row retained in public buffer"
+            );
+        }
+    }
+}
+
+#[test]
+fn scoped_snapshot_and_signed_crossings_survive_restart_and_keep_dbsp_unfiltered() {
+    use fdb::{CdcReadEvent, CdcSubscription, CdcTableSubscription};
+    let dir = test_dir("scoped_replicas");
+    let cfg = DbConfig {
+        cdc: CdcConfig {
+            wal_chunk_rows: 1,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let db = Arc::new(Database::open(&dir, cfg.clone()).unwrap());
+    let tenant = || ColumnDef::new("tenant_id", DataType::Int64, false);
+    let orders = db
+        .create_table(
+            "orders",
+            vec![tenant(), ColumnDef::new("status", DataType::VarChar, true)],
+        )
+        .unwrap();
+    let customers = db.create_table("customers", vec![tenant()]).unwrap();
+    let currencies = db
+        .create_table(
+            "currencies",
+            vec![ColumnDef::new("code", DataType::Int64, false)],
+        )
+        .unwrap();
+    let other = db.create_table("other", vec![tenant()]).unwrap();
+    let order = |t, status: &str| vec![Value::Int64(t), Value::VarChar(status.into())];
+    let mut tx = db.begin_txn();
+    let old = order(42, "paid and ready to ship");
+    let id = tx.insert(orders, old.clone()).unwrap();
+    tx.insert(orders, order(17, "EXCLUDED large backing bytes"))
+        .unwrap();
+    let draft = tx.insert(orders, order(42, "draft")).unwrap();
+    tx.insert(orders, vec![Value::Int64(42), Value::Null])
+        .unwrap();
+    let customer = tx.insert(customers, vec![Value::Int64(42)]).unwrap();
+    tx.insert(currencies, vec![Value::Int64(99)]).unwrap();
+    tx.commit().unwrap();
+    let scope = CdcSubscription::Tables(vec![
+        CdcTableSubscription {
+            table_id: currencies,
+            predicate: None,
+        },
+        CdcTableSubscription {
+            table_id: orders,
+            predicate: Some("tenant_id = 42 AND status <> 'draft'".into()),
+        },
+        CdcTableSubscription {
+            table_id: customers,
+            predicate: Some("tenant_id IN (42,43) AND tenant_id BETWEEN 42 AND 42".into()),
+        },
+    ]);
+    let (a, snap) = db.create_cdc_slot_with_snapshot("a", scope).unwrap();
+    let (b, snap_b) = db
+        .create_cdc_slot_with_snapshot("b", scoped(orders, "tenant_id=17"))
+        .unwrap();
+    assert_eq!(snap.schemas().len(), 3);
+    assert!(matches!(
+        db.open_cdc_slot("a"),
+        Err(Error::CdcBootstrapPending(_))
+    ));
+    let mut replica = std::collections::HashMap::<TableId, ZSet<RowTuple>>::new();
+    let done = snap
+        .scan(|id, delta| {
+            assert_no_sentinel(&delta);
+            replica
+                .entry(id)
+                .or_default()
+                .add_assign(&delta_to_zset(&delta));
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        replica[&orders],
+        ZSet::from_pairs([(values_to_tuple(&old), 1)])
+    );
+    assert_eq!(
+        replica[&currencies].weight(&values_to_tuple(&[Value::Int64(99)])),
+        1
+    );
+    done.complete().unwrap();
+    let mut second = ZSet::new();
+    snap_b
+        .scan(|_, delta| {
+            second.add_assign(&delta_to_zset(&delta));
+            Ok(())
+        })
+        .unwrap()
+        .complete()
+        .unwrap();
+    assert_eq!(a.acked_commit_ts, b.acked_commit_ts);
+    for (name, mode) in [
+        ("sv", ViewRefreshMode::Sync),
+        ("av", ViewRefreshMode::Async),
+    ] {
+        db.create_materialized_view(name, "SELECT tenant_id, status FROM orders", mode)
+            .unwrap();
+    }
+    let mut live = db.open_view_cdc_reader("av").unwrap();
+    let mut raw = db.open_cdc_reader(a.acked_commit_ts + 1, None).unwrap();
+    let mut tx = db.begin_txn();
+    tx.update(orders, id, &[(0, Value::Int64(17))]).unwrap();
+    tx.update(orders, draft, &[(1, Value::VarChar("released".into()))])
+        .unwrap();
+    tx.delete(customers, customer).unwrap();
+    tx.insert(other, vec![Value::Int64(42)]).unwrap();
+    tx.insert(orders, order(5, "EXCLUDED long unrelated data"))
+        .unwrap();
+    let changed = tx.commit().unwrap();
+    assert!(
+        db.wait_for_view_commit_ts("av", changed, Some(Duration::from_secs(5)))
+            .unwrap()
+    );
+    assert_eq!(live.next_batch().unwrap().unwrap().commit_ts, changed);
+    assert_eq!(raw.next_batch().unwrap().unwrap().entries.len(), 3);
+    let mut first = db.open_cdc_slot("a").unwrap();
+    let batch = first.next_matching().unwrap().unwrap();
+    assert_eq!(batch.commit_ts, changed);
+    assert_eq!(batch.entries.len(), 2);
+    for e in batch.entries {
+        let CdcEntry::ZSetDelta {
+            table_id, delta, ..
+        } = e
+        else {
+            panic!()
+        };
+        assert_no_sentinel(&delta);
+        replica
+            .get_mut(&table_id)
+            .unwrap()
+            .add_assign(&delta_to_zset(&delta));
+    }
+    assert_eq!(
+        replica[&orders],
+        ZSet::from_pairs([(values_to_tuple(&order(42, "released")), 1)])
+    );
+    assert_eq!(replica[&customers], ZSet::new());
+    assert!(first.ack(changed + 1).is_err());
+    let receipt = (a.name.clone(), a.generation, changed);
+    // Destination committed, source acknowledgement lost.
+    drop((first, raw, live, db));
+    let db = Database::open(&dir, cfg).unwrap();
+    let mut first = db.open_cdc_slot("a").unwrap();
+    let replay = first.next_matching().unwrap().unwrap();
+    assert_eq!(
+        receipt,
+        ("a".to_string(), first.generation(), replay.commit_ts)
+    );
+    first.ack(changed).unwrap();
+    first.ack(changed).unwrap();
+    assert!(first.ack(changed - 1).is_err());
+    let mut second_reader = db.open_cdc_slot("b").unwrap();
+    let tail = second_reader.next_matching().unwrap().unwrap();
+    assert_eq!(tail.entries.len(), 1);
+    let CdcEntry::ZSetDelta { delta, .. } = &tail.entries[0] else {
+        panic!()
+    };
+    second.add_assign(&delta_to_zset(delta));
+    assert_eq!(
+        second,
+        ZSet::from_pairs([
+            (
+                values_to_tuple(&order(17, "EXCLUDED large backing bytes")),
+                1
+            ),
+            (values_to_tuple(&order(17, "paid and ready to ship")), 1)
+        ])
+    );
+    for _ in 0..70 {
+        let mut tx = db.begin_txn();
+        tx.insert(other, vec![Value::Int64(5)]).unwrap();
+        tx.commit().unwrap();
+    }
+    for r in [&mut first, &mut second_reader] {
+        let mut count = 0;
+        while let Some(event) = r
+            .next_event_blocking(Some(Duration::from_millis(100)))
+            .unwrap()
+        {
+            let CdcReadEvent::Progress { through_commit_ts } = event else {
+                panic!()
+            };
+            r.ack(through_commit_ts).unwrap();
+            count += 1;
+            if through_commit_ts == db.latest_commit_ts() {
+                break;
+            }
+        }
+        assert_eq!(count, 2);
+        assert!(r.next_event().unwrap().is_none());
+    }
+    drop((first, second_reader, db));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn scoped_slots_reject_invalid_bindings_and_stale_generations() {
+    let dir = test_dir("bad_scope");
+    let db = Arc::new(Database::open(&dir, DbConfig::default()).unwrap());
+    let t = db
+        .create_table("t", vec![ColumnDef::new("id", DataType::Int64, false)])
+        .unwrap();
+    for sql in [
+        "",
+        "id",
+        "id = $1",
+        "_row_id=5",
+        "other.id=1",
+        "random() = 0",
+        "sum(id)>1",
+        "id in (select id from t)",
+        "id in (id)",
+        "id=1; true",
+        "id=1 garbage",
+        "row_number() over () = 1",
+    ] {
+        assert!(
+            db.create_cdc_slot_with_snapshot("s", scoped(t, sql))
+                .is_err(),
+            "{sql}"
+        );
+    }
+    for ids in [vec![], vec![t, t], vec![TableId(999)]] {
+        assert!(
+            db.create_cdc_slot_with_snapshot("s", fdb::CdcSubscription::tables(ids))
+                .is_err()
+        );
+    }
+    assert!(db.list_cdc_slots().is_empty());
+    assert!(
+        db.create_cdc_slot(
+            "s",
+            db.latest_commit_ts() + 2,
+            fdb::CdcSubscription::AllTables
+        )
+        .is_err()
+    );
+    let (old, snap) = db
+        .create_cdc_slot_with_snapshot("s", scoped(t, "false"))
+        .unwrap();
+    let done = snap.scan(|_, _| Ok(())).unwrap();
+    db.drop_cdc_slot("s", old.generation).unwrap();
+    let slot = db
+        .create_cdc_slot(
+            "s",
+            db.latest_commit_ts() + 1,
+            fdb::CdcSubscription::AllTables,
+        )
+        .unwrap();
+    assert!(done.complete().is_err());
+    assert!(db.drop_cdc_slot("s", old.generation).is_err());
+    let mut reader = db.open_cdc_slot("s").unwrap();
+    let blocked = thread::spawn(move || {
+        assert!(matches!(
+            reader.next_event_blocking(None),
+            Err(Error::CdcStaleGeneration(_))
+        ));
+        assert!(reader.ack(slot.acked_commit_ts).is_err());
+    });
+    db.drop_cdc_slot("s", slot.generation).unwrap();
+    blocked.join().unwrap();
+    drop(db);
+    let db = Database::open(&dir, DbConfig::default()).unwrap();
+    let new = db
+        .create_cdc_slot(
+            "s",
+            db.latest_commit_ts() + 1,
+            fdb::CdcSubscription::AllTables,
+        )
+        .unwrap();
+    assert!(new.generation > slot.generation);
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn scoped_historical_defaults_ddl_and_reused_table_identity() {
+    let dir = test_dir("history_scope");
+    let cfg = DbConfig {
+        cdc: CdcConfig {
+            enabled: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let db = Database::open(&dir, cfg.clone()).unwrap();
+    let col = ColumnDef::new("id", DataType::Int64, false);
+    let t = db.create_table("t", vec![col.clone()]).unwrap();
+    let mut tx = db.begin_txn();
+    tx.insert(t, vec![Value::Int64(8)]).unwrap();
+    tx.commit().unwrap();
+    db.alter_table_add_column(
+        t,
+        ColumnDef::new("code", DataType::Int64, false).with_default(Value::Int64(17)),
+    )
+    .unwrap();
+    db.create_cdc_slot("fixed", 1, scoped(t, "code=17"))
+        .unwrap();
+    db.drop_table("t").unwrap();
+    db.create_table("t", vec![col]).unwrap();
+    db.checkpoint().unwrap();
+    let last = db.latest_commit_ts();
+    drop(db);
+    let db = Database::open(&dir, cfg).unwrap();
+    assert_eq!(db.latest_commit_ts(), last);
+    let mut reader = db.open_cdc_slot("fixed").unwrap();
+    let mut count = 0;
+    while let Some(b) = reader.next_matching().unwrap() {
+        match &b.entries[0] {
+            CdcEntry::Ddl(ddl) => assert_eq!(ddl.table_id(), t),
+            CdcEntry::ZSetDelta {
+                schema_version,
+                delta,
+                ..
+            } => {
+                assert_eq!(*schema_version, 1);
+                assert_eq!(delta.num_columns(), 1);
+            }
+            _ => panic!(),
+        }
+        count += 1;
+    }
+    assert_eq!(count, 4);
+    assert_eq!(reader.position(), last);
+    reader.ack(last).unwrap();
+    drop((reader, db));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn scoped_pressure_and_late_errors_are_retryable_at_the_same_commit() {
+    let dir = test_dir("scoped_pressure");
+    let db = Database::open(&dir, DbConfig::default()).unwrap();
+    let col = ColumnDef::new("x", DataType::Int64, false);
+    let t = db.create_table("t", vec![col.clone()]).unwrap();
+    let u = db.create_table("u", vec![col]).unwrap();
+    db.create_cdc_slot("safe", 1, scoped(t, "x = 0 OR 10 / x > 0"))
+        .unwrap();
+    db.create_cdc_slot(
+        "bad",
+        1,
+        fdb::CdcSubscription::Tables(vec![
+            fdb::CdcTableSubscription {
+                table_id: t,
+                predicate: None,
+            },
+            fdb::CdcTableSubscription {
+                table_id: u,
+                predicate: Some("10 / x > 0".into()),
+            },
+        ]),
+    )
+    .unwrap();
+    let mut tx = db.begin_txn();
+    for x in [0, 0, 1, -1] {
+        tx.insert(t, vec![Value::Int64(x)]).unwrap();
+    }
+    tx.insert(u, vec![Value::Int64(0)]).unwrap();
+    let ts = tx.commit().unwrap();
+    let mut safe = db.open_cdc_slot("safe").unwrap();
+    let mut bad = db.open_cdc_slot("bad").unwrap();
+    let mut pressure = db.memory_manager().reserve("test", None);
+    pressure
+        .try_grow(db.memory_manager().available_bytes())
+        .unwrap();
+    assert!(matches!(
+        safe.next_event(),
+        Err(Error::MemoryLimitExceeded { .. })
+    ));
+    assert_eq!(safe.position(), 0);
+    drop(pressure);
+    let batch = safe.next_matching().unwrap().unwrap();
+    assert_eq!(batch.commit_ts, ts);
+    let CdcEntry::ZSetDelta { delta, .. } = &batch.entries[0] else {
+        panic!()
+    };
+    assert_eq!(delta.num_rows(), 2);
+    assert_eq!(
+        delta_to_zset(delta).weight(&values_to_tuple(&[Value::Int64(0)])),
+        2
+    );
+    let alias = delta.batch.column(0).clone();
+    drop(batch);
+    assert!(db.memory_manager().view_cdc_used_bytes() > 0);
+    drop(alias);
+    for _ in 0..2 {
+        assert!(bad.next_event().is_err());
+        assert_eq!(bad.position(), 0);
+        assert!(bad.ack(ts).is_err());
+        assert_eq!(db.memory_manager().view_cdc_used_bytes(), 0);
+    }
+    drop((bad, safe, db));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Nanoseconds this thread has spent on a CPU, which excludes waiting for I/O.
+fn thread_cpu_ns() -> u64 {
+    std::fs::read_to_string("/proc/thread-self/schedstat")
+        .ok()
+        .and_then(|s| s.split_whitespace().next()?.parse().ok())
+        .unwrap_or(0)
+}
+
+/// Writes the same mutations with zero, one and three slots, then reads them back. Each reader
+/// gets a fresh `Database`, so the memory high-water mark is that reader's own scratch.
+#[test]
+#[ignore = "local timing comparison for Phase 6A"]
+fn scoped_reader_costs() {
+    const PREDICATES: [&str; 3] = ["k = 0", "false", "k BETWEEN 0 AND 15"];
+    let cfg = DbConfig {
+        cdc: CdcConfig {
+            enabled: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    // Interleave the configurations, so drift in the machine's load affects all of them.
+    let mut latencies: [Vec<Duration>; 3] = Default::default();
+    for round in 0..5 {
+        for (config, slots) in [0, 1, 3].into_iter().enumerate() {
+            let dir = test_dir("slot_costs");
+            let db = Database::open(&dir, cfg.clone()).unwrap();
+            let t = db
+                .create_table("t", vec![ColumnDef::new("k", DataType::Int64, false)])
+                .unwrap();
+            for p in &PREDICATES[..slots] {
+                db.create_cdc_slot(p, db.latest_commit_ts() + 1, scoped(t, p))
+                    .unwrap();
+            }
+            let syncs = db.wal_stats().sync_epochs;
+            for _ in 0..200 {
+                let mut tx = db.begin_txn();
+                for k in 0..32 {
+                    tx.insert(t, vec![Value::Int64(k)]).unwrap();
+                }
+                let start = std::time::Instant::now();
+                tx.commit().unwrap();
+                latencies[config].push(start.elapsed());
+            }
+            let stats = db.cdc_stats();
+            if round == 0 {
+                eprintln!(
+                    "slots={slots} syncs={} log={} retained={}",
+                    db.wal_stats().sync_epochs - syncs,
+                    stats.total_bytes_appended,
+                    stats.bytes_retained
+                );
+            }
+            drop(db);
+            if round == 0 {
+                for p in &PREDICATES[..slots] {
+                    let db = Database::open(&dir, cfg.clone()).unwrap();
+                    let mut reader = db.open_cdc_slot(p).unwrap();
+                    while reader.next_event().unwrap().is_some() {}
+                    let scratch = db.memory_manager().peak_bytes();
+                    // The CPU clock advances in ticks of about 1 ms, so repeat the read.
+                    const PASSES: u32 = 300;
+                    let (start, cpu) = (std::time::Instant::now(), thread_cpu_ns());
+                    for _ in 0..PASSES {
+                        let mut again = db.open_cdc_slot(p).unwrap();
+                        while again.next_event().unwrap().is_some() {}
+                    }
+                    eprintln!(
+                        "  {p:?} elapsed={:?} cpu={:?} scratch={scratch} {:?}",
+                        start.elapsed() / PASSES,
+                        Duration::from_nanos(thread_cpu_ns() - cpu) / PASSES,
+                        reader.stats()
+                    );
+                }
+            }
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+    for (slots, mut times) in [0, 1, 3].into_iter().zip(latencies) {
+        times.sort_unstable();
+        eprintln!(
+            "slots={slots} commits={} p50={:?} p95={:?}",
+            times.len(),
+            times[times.len() / 2],
+            times[times.len() * 95 / 100]
+        );
+    }
+}
+
+/// The snapshot callback runs with no lock held, so anything may happen to the slot meanwhile.
+/// Each way of losing it must stop the scan and release the MVCC pin.
+#[test]
+fn scoped_snapshot_scan_stops_when_its_slot_expires_is_dropped_or_is_cancelled() {
+    let dir = test_dir("snapshot_lost");
+    let cfg = DbConfig {
+        cdc: CdcConfig {
+            segment_size_bytes: 1024,
+            max_retention_bytes: 4096,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let db = Arc::new(Database::open(&dir, cfg).unwrap());
+    let t = db
+        .create_table("t", vec![ColumnDef::new("x", DataType::Int64, false)])
+        .unwrap();
+    let insert = || {
+        let mut tx = db.begin_txn();
+        let id = tx.insert(t, vec![Value::Int64(8)]).unwrap();
+        tx.commit().unwrap();
+        id
+    };
+    for case in ["expired", "dropped", "cancelled"] {
+        let victim = insert();
+        let (slot, snap) = db
+            .create_cdc_slot_with_snapshot("s", scoped(t, "x = 8"))
+            .unwrap();
+        let mut tx = db.begin_txn();
+        tx.delete(t, victim).unwrap();
+        tx.commit().unwrap();
+        let result = snap.scan(|_, _| {
+            assert_eq!(
+                db.vacuum(t).unwrap().slots_reclaimed,
+                0,
+                "the snapshot must pin the deleted row"
+            );
+            match case {
+                "expired" => {
+                    while db.cdc_stats().min_available_commit_ts <= slot.acked_commit_ts + 1 {
+                        insert();
+                    }
+                }
+                "dropped" => db.drop_cdc_slot("s", slot.generation).unwrap(),
+                _ => return Err(Error::Unsupported("cancelled".into())),
+            }
+            Ok(())
+        });
+        match (case, result.err().expect(case)) {
+            ("expired", Error::CdcSlotExpired { .. })
+            | ("dropped", Error::CdcStaleGeneration(_))
+            | ("cancelled", Error::Unsupported(_)) => {}
+            (_, err) => panic!("{case}: {err:?}"),
+        }
+        assert!(db.vacuum(t).unwrap().slots_reclaimed > 0, "{case}");
+        if case != "dropped" {
+            assert!(matches!(
+                db.open_cdc_slot("s"),
+                Err(Error::CdcBootstrapPending(_))
+            ));
+            db.drop_cdc_slot("s", slot.generation).unwrap();
+        }
+        // A replacement generation bootstraps normally.
+        let (fresh, snap) = db
+            .create_cdc_slot_with_snapshot("s", scoped(t, "x = 8"))
+            .unwrap();
+        assert!(fresh.generation > slot.generation);
+        snap.scan(|_, _| Ok(())).unwrap().complete().unwrap();
+        db.open_cdc_slot("s").unwrap();
+        db.drop_cdc_slot("s", fresh.generation).unwrap();
+    }
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A frame older than an added column gets that column's default only if the predicate reads
+/// it. The default here would need far more memory than the database has.
+#[test]
+fn scoped_historical_frames_skip_defaults_the_predicate_does_not_read() {
+    let dir = test_dir("history_operands");
+    let mut cfg = DbConfig::default();
+    cfg.cdc.enabled = true;
+    cfg.exec.memory_limit_bytes = 8 * 1024 * 1024;
+    let db = Database::open(&dir, cfg).unwrap();
+    let t = db
+        .create_table("t", vec![ColumnDef::new("id", DataType::Int64, false)])
+        .unwrap();
+    let mut tx = db.begin_txn();
+    for id in 0..4096 {
+        tx.insert(t, vec![Value::Int64(id)]).unwrap();
+    }
+    let ts = tx.commit().unwrap();
+    db.alter_table_add_column(
+        t,
+        ColumnDef::new("note", DataType::VarChar, false)
+            .with_default(Value::VarChar("d".repeat(4096))),
+    )
+    .unwrap();
+    db.create_cdc_slot("id", ts, scoped(t, "id < 3")).unwrap();
+    db.create_cdc_slot("note", ts, scoped(t, "note = 'd'"))
+        .unwrap();
+    let mut reader = db.open_cdc_slot("id").unwrap();
+    let batch = reader.next_matching().unwrap().unwrap();
+    let CdcEntry::ZSetDelta { delta, .. } = &batch.entries[0] else {
+        panic!()
+    };
+    assert_eq!((delta.num_rows(), delta.num_columns()), (3, 1));
+    assert!(matches!(
+        db.open_cdc_slot("note").unwrap().next_event(),
+        Err(Error::MemoryLimitExceeded { .. })
+    ));
+    drop((batch, reader, db));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Acknowledging progress alone must release segments, and must survive a reopen.
+#[test]
+fn a_slot_that_never_matches_releases_segments_by_acknowledging_progress() {
+    let dir = test_dir("no_match_gc");
+    let cfg = DbConfig {
+        cdc: CdcConfig {
+            segment_size_bytes: 1024,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let db = Database::open(&dir, cfg.clone()).unwrap();
+    let t = db
+        .create_table("t", vec![ColumnDef::new("x", DataType::Int64, false)])
+        .unwrap();
+    let start = db.latest_commit_ts() + 1;
+    db.create_cdc_slot("s", start, scoped(t, "false")).unwrap();
+    for x in 0..150 {
+        let mut tx = db.begin_txn();
+        tx.insert(t, vec![Value::Int64(x)]).unwrap();
+        tx.commit().unwrap();
+    }
+    let retained = db.cdc_stats();
+    assert!(retained.segments > 10);
+    assert_eq!(retained.segments_gc_deleted, 0, "unmatched history is kept");
+    let mut reader = db.open_cdc_slot("s").unwrap();
+    let mut acked = start - 1;
+    while let Some(event) = reader.next_event().unwrap() {
+        let fdb::CdcReadEvent::Progress { through_commit_ts } = event else {
+            panic!("nothing matches")
+        };
+        assert!(through_commit_ts > acked);
+        acked = through_commit_ts;
+        reader.ack(acked).unwrap();
+    }
+    assert_eq!(acked, db.latest_commit_ts());
+    assert_eq!(db.cdc_stats().segments, 1);
+    drop((reader, db));
+    let db = Database::open(&dir, cfg).unwrap();
+    let mut reader = db.open_cdc_slot("s").unwrap();
+    assert_eq!(reader.position(), acked);
+    assert!(reader.next_event().unwrap().is_none());
+    drop((reader, db));
     std::fs::remove_dir_all(dir).unwrap();
 }

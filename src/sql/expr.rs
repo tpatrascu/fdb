@@ -201,7 +201,7 @@ impl BoundExpr {
 
     /// Collect all referenced column indices in `self`.
     pub fn collect_col_refs(&self, out: &mut BTreeSet<usize>) {
-        self.visit_leaves(&mut |leaf| {
+        self.visit_nodes(&mut |leaf| {
             if let BoundExpr::ColumnRef { index, .. } = leaf {
                 out.insert(*index);
             }
@@ -211,49 +211,48 @@ impl BoundExpr {
     /// Whether the value of `self` depends on a statement parameter.
     pub(crate) fn has_params(&self) -> bool {
         let mut found = false;
-        self.visit_leaves(&mut |leaf| found |= matches!(leaf, BoundExpr::Param { .. }));
+        self.visit_nodes(&mut |leaf| found |= matches!(leaf, BoundExpr::Param { .. }));
         found
     }
 
-    /// Call `visit` on every column reference, parameter and literal in `self`.
-    fn visit_leaves(&self, visit: &mut dyn FnMut(&BoundExpr)) {
+    /// Visit scalar nodes, flattening AND/OR chains to avoid recursive descent.
+    pub(crate) fn visit_nodes(&self, visit: &mut dyn FnMut(&BoundExpr)) {
+        visit(self);
         match self {
-            BoundExpr::ColumnRef { .. } | BoundExpr::Param { .. } | BoundExpr::Literal(_) => {
-                visit(self);
-            }
+            BoundExpr::ColumnRef { .. } | BoundExpr::Param { .. } | BoundExpr::Literal(_) => {}
             BoundExpr::Unary { expr, .. }
             | BoundExpr::IsNull(expr)
             | BoundExpr::IsNotNull(expr)
-            | BoundExpr::Cast { expr, .. } => expr.visit_leaves(visit),
+            | BoundExpr::Cast { expr, .. } => expr.visit_nodes(visit),
             BoundExpr::Binary {
                 left,
                 op: op @ (BinaryOp::And | BinaryOp::Or),
                 right,
             } => {
                 for item in collect_bound_chain(left, right, *op) {
-                    item.visit_leaves(visit);
+                    item.visit_nodes(visit);
                 }
             }
             BoundExpr::Binary { left, right, .. } => {
-                left.visit_leaves(visit);
-                right.visit_leaves(visit);
+                left.visit_nodes(visit);
+                right.visit_nodes(visit);
             }
             BoundExpr::Between {
                 expr, low, high, ..
             } => {
-                expr.visit_leaves(visit);
-                low.visit_leaves(visit);
-                high.visit_leaves(visit);
+                expr.visit_nodes(visit);
+                low.visit_nodes(visit);
+                high.visit_nodes(visit);
             }
             BoundExpr::InList { expr, list, .. } => {
-                expr.visit_leaves(visit);
+                expr.visit_nodes(visit);
                 for item in list {
-                    item.visit_leaves(visit);
+                    item.visit_nodes(visit);
                 }
             }
             BoundExpr::Like { expr, pattern, .. } => {
-                expr.visit_leaves(visit);
-                pattern.visit_leaves(visit);
+                expr.visit_nodes(visit);
+                pattern.visit_nodes(visit);
             }
             BoundExpr::Case {
                 operand,
@@ -261,19 +260,19 @@ impl BoundExpr {
                 else_expr,
             } => {
                 if let Some(op) = operand {
-                    op.visit_leaves(visit);
+                    op.visit_nodes(visit);
                 }
                 for (w, t) in when_then {
-                    w.visit_leaves(visit);
-                    t.visit_leaves(visit);
+                    w.visit_nodes(visit);
+                    t.visit_nodes(visit);
                 }
                 if let Some(e) = else_expr {
-                    e.visit_leaves(visit);
+                    e.visit_nodes(visit);
                 }
             }
             BoundExpr::ScalarFunc { args, .. } => {
                 for arg in args {
-                    arg.visit_leaves(visit);
+                    arg.visit_nodes(visit);
                 }
             }
         }

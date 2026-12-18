@@ -17,6 +17,11 @@ pub mod log;
 pub mod manifest;
 pub mod reader;
 pub mod segment;
+pub(crate) mod subscription;
+pub use reader::{CdcSlotReader, CdcSlotReaderStats};
+pub use subscription::{
+    CdcBootstrap, CdcReadEvent, CdcSnapshot, CdcSubscription, CdcTableSubscription,
+};
 
 use std::collections::BTreeMap;
 
@@ -241,11 +246,14 @@ impl CdcDdlEvent {
 }
 
 /// Durable named CDC consumer slot persisted in `cdc/manifest.current`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct CdcSlot {
     pub name: String,
     pub acked_commit_ts: u64,
-    pub table_filter: Option<Vec<TableId>>,
+    pub generation: u64,
+    pub subscription: CdcSubscription,
+    pub bootstrap_pending: bool,
+    pub(crate) schemas: Vec<TableSchema>,
 }
 
 /// Operational telemetry snapshot for the logical CDC log.

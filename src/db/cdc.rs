@@ -1,4 +1,5 @@
 use super::*;
+use crate::cdc::{CdcSlotReader, CdcSnapshot, CdcSubscription};
 
 impl Database {
     pub fn cdc_stats(&self) -> CdcStats {
@@ -43,31 +44,27 @@ impl Database {
         &self,
         name: &str,
         from_commit_ts: u64,
-        table_filter: Option<Vec<TableId>>,
+        subscription: CdcSubscription,
     ) -> Result<CdcSlot> {
+        let (mut slot, _) = subscription.prepare(self, name)?;
         let _checkpoint = self.checkpoint_gate.read().unwrap();
         let _commit_order = self.commit_ddl_gate.write().unwrap();
-        // Requested history must be in the log. Without a recorded frame or an arming floor,
-        // commits up to `latest` may have carried deltas that nothing recorded, so a slot
-        // starting there would silently miss them.
+        slot.verify_schema(self)?;
         let latest = self.latest_commit_ts();
-        let available_from = self.cdc.history_available_from(latest);
-        if from_commit_ts.max(1) <= latest && from_commit_ts.max(1) < available_from {
+        let floor = self.cdc.history_available_from(latest);
+        if from_commit_ts.max(1) < floor {
             return Err(Error::CdcSlotExpired {
-                slot: name.to_string(),
+                slot: name.into(),
                 requested_ts: from_commit_ts.max(1),
-                min_available_ts: available_from,
+                min_available_ts: floor,
             });
         }
+        slot.acked_commit_ts = from_commit_ts.saturating_sub(1);
         self.arm_delta_recording();
-        // No commit is in flight under the exclusive gate, so every commit after the latest
-        // published one now records its deltas (F-003).
-        self.cdc.create_slot_acked(
-            name,
-            from_commit_ts.saturating_sub(1),
-            table_filter,
-            Some(latest),
-        )
+        if !self.config.sync_on_commit {
+            self.wal.flush_sync()?;
+        }
+        self.cdc.create_slot_acked(slot, latest)
     }
 
     /// Atomically create a durable CDC slot aligned with a consistent MVCC snapshot transaction.
@@ -99,10 +96,24 @@ impl Database {
     pub fn create_cdc_slot_with_snapshot(
         self: &Arc<Self>,
         name: &str,
-        table_filter: Option<Vec<TableId>>,
-    ) -> Result<(CdcSlot, OwnedTransaction)> {
+        subscription: CdcSubscription,
+    ) -> Result<(CdcSlot, CdcSnapshot)> {
+        let (mut slot, predicates) = subscription.prepare(self, name)?;
         let _checkpoint = self.checkpoint_gate.read().unwrap();
         let _ddl_gate = self.commit_ddl_gate.write().unwrap();
+        slot.verify_schema(self)?;
+        let mut tables = match slot.subscription {
+            CdcSubscription::Tables(_) => slot.schemas.clone(),
+            CdcSubscription::AllTables => self
+                .list_tables()
+                .iter()
+                .map(|name| self.table_schema(self.table_id(name)?))
+                .collect::<Result<Vec<_>>>()?,
+        };
+        tables.sort_by_key(|s| s.table_id);
+        if !self.config.sync_on_commit {
+            self.wal.flush_sync()?;
+        }
         // The commit sequencer is taken only long enough to read a snapshot that coincides with
         // a quiescent publish cursor, then released *before* `create_slot_acked` -- which calls
         // `write_manifest_atomic` and therefore fsyncs twice. Holding `commit_publish_state`
@@ -121,24 +132,24 @@ impl Database {
             self.arm_delta_recording();
             self.txn_mgr.begin()
         };
-        match self.cdc.create_slot_acked(
-            name,
-            snapshot.read_ts,
-            table_filter,
-            Some(snapshot.read_ts),
-        ) {
-            Ok(slot) => Ok((
+        slot.acked_commit_ts = snapshot.read_ts;
+        slot.bootstrap_pending = true;
+        let txn = OwnedTransaction {
+            db: self.clone(),
+            inner: TxnState::new(snapshot, self.records_deltas()),
+        };
+        let slot = self.cdc.create_slot_acked(slot, txn.read_ts())?;
+        Ok((
+            slot.clone(),
+            CdcSnapshot {
+                txn,
+                tables,
+                predicates,
                 slot,
-                OwnedTransaction {
-                    db: Arc::clone(self),
-                    inner: TxnState::new(snapshot, self.records_deltas()),
-                },
-            )),
-            Err(err) => {
-                self.txn_mgr.finish_readonly(snapshot.own_txn_id);
-                Err(err)
-            }
-        }
+                log: self.cdc.clone(),
+                memory: self.memory_mgr.clone(),
+            },
+        ))
     }
 
     /// Open an ad-hoc logical Z-set CDC reader starting at `from_commit_ts` (inclusive).
@@ -151,24 +162,25 @@ impl Database {
     }
 
     /// Open a logical Z-set CDC reader resuming from a durable slot's `acked_commit_ts + 1`.
-    pub fn open_cdc_slot(&self, name: &str) -> Result<CdcReader> {
+    pub fn open_cdc_slot(&self, name: &str) -> Result<CdcSlotReader> {
         let slot = self.cdc.get_slot(name)?;
-        CdcReader::new(
-            Arc::clone(&self.cdc),
-            slot.acked_commit_ts.saturating_add(1),
-            Some(slot.name),
-            slot.table_filter,
+        for original in &slot.schemas {
+            // A dropped ID can still be decoded from its saved binding.
+            if let Ok(current) = self.table_schema(original.table_id) {
+                original.check_prefix(&current)?;
+            }
+        }
+        CdcSlotReader::open(
+            self.cdc.clone(),
+            self.memory_mgr.clone(),
+            slot,
+            (!self.config.sync_on_commit).then(|| Arc::downgrade(&self.wal)),
         )
     }
 
-    /// Advance a durable CDC slot's acknowledged `commit_ts` watermark and trigger segment GC.
-    pub fn ack_cdc_slot(&self, name: &str, commit_ts: u64) -> Result<()> {
-        self.cdc.ack_slot(name, commit_ts)
-    }
-
-    /// Drop a durable CDC slot and trigger segment GC.
-    pub fn drop_cdc_slot(&self, name: &str) -> Result<()> {
-        self.cdc.drop_slot(name)
+    /// Remove exactly one durable generation and wake blocked readers.
+    pub fn drop_cdc_slot(&self, name: &str, generation: u64) -> Result<()> {
+        self.cdc.drop_slot(name, generation)
     }
 
     /// List all durable CDC slots.

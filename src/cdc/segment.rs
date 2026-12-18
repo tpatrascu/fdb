@@ -535,6 +535,62 @@ pub fn sanitize_active_segment(
     })
 }
 
+/// Describe the prefix of an already verified segment that holds only frames at or below
+/// `through`, as an unsealed segment. Read-only: the caller truncates the file with
+/// [`truncate_segment`] once its manifest agrees.
+pub(super) fn segment_prefix_through(
+    path: &Path,
+    seg_id: u64,
+    data_end_offset: u64,
+    through: u64,
+) -> Result<SanitizedSegment> {
+    let mut file = File::open(path)?;
+    let mut info = SanitizedSegment {
+        seg_id,
+        min_commit_ts: 0,
+        max_commit_ts: 0,
+        data_end_offset: SEGMENT_HEADER_LEN,
+        byte_len: SEGMENT_HEADER_LEN,
+        frame_count: 0,
+        sealed: false,
+    };
+    let mut hdr = [0u8; FRAME_HEADER_LEN];
+    while info.data_end_offset < data_end_offset {
+        let pos = info.data_end_offset;
+        file.seek(SeekFrom::Start(pos))?;
+        file.read_exact(&mut hdr)?;
+        let commit_ts = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
+        let payload_len = u32::from_le_bytes(hdr[24..28].try_into().unwrap()) as u64;
+        let end = pos + FRAME_HEADER_LEN as u64 + payload_len;
+        if hdr[0..4] != FRAME_MAGIC || end > data_end_offset {
+            return Err(Error::CdcCorrupt {
+                path: path.to_path_buf(),
+                offset: pos,
+                reason: "invalid frame header inside the verified data range".into(),
+            });
+        }
+        if commit_ts > through {
+            break;
+        }
+        if info.frame_count == 0 {
+            info.min_commit_ts = commit_ts;
+        }
+        info.max_commit_ts = commit_ts;
+        info.frame_count += 1;
+        info.data_end_offset = end;
+        info.byte_len = end;
+    }
+    Ok(info)
+}
+
+/// Durably cut a segment file to `len` bytes.
+pub(super) fn truncate_segment(path: &Path, len: u64) -> Result<()> {
+    let file = OpenOptions::new().write(true).open(path)?;
+    file.set_len(len)?;
+    file.sync_data()?;
+    Ok(())
+}
+
 /// Read-only probe: does `path` *provably* hold no valid CDC frame at all?
 ///
 /// `CdcLog::open`'s orphan sweep may only unlink an unreferenced `.clog` file it can prove is

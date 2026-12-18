@@ -24,6 +24,22 @@ use std::path::Path;
 /// Describe a removed design in prose instead (see the banner in `docs/IMPLEMENTATION_PLAN.md`).
 const FORBIDDEN_IDENTIFIERS: &[(&str, &str)] = &[
     (
+        "ack_cdc_slot",
+        "durable acknowledgement requires CdcSlotReader::ack",
+    ),
+    (
+        "CdcLog::create_slot",
+        "enroll subscriptions through Database",
+    ),
+    (
+        "CdcLog::ack_slot",
+        "acknowledgements require a generation-bound reader",
+    ),
+    (
+        "CdcLog::drop_slot",
+        "remove slots through Database with the generation",
+    ),
+    (
         "scan_arrow_streaming_with_limit",
         "both transaction handles stream through TxnState",
     ),

@@ -196,7 +196,7 @@ and read-only completion:
 | Lifetime | Borrows `Database` for `'db` | `'static` (clones `Arc<Database>`) |
 | Access database handle | *(borrow already held by caller)* | `txn.db() -> &Arc<Database>` |
 | Zero-WAL read-only finish | **Not available** (dropping logs `TxnAbort`, committing logs `TxnCommit`) | `txn.finish_readonly() -> Result<()>` (no WAL write when no rows were written) |
-| Typical use | Short-lived lexical write transactions | Stateful sessions (`SqlSession`), CDC snapshot bootstrap (`create_cdc_slot_with_snapshot`), zero-WAL read snapshots, moving a handle across threads |
+| Typical use | Short-lived lexical write transactions | Stateful sessions (`SqlSession`), zero-WAL read snapshots, moving a handle across threads |
 
 ```mermaid
 stateDiagram-v2
@@ -578,12 +578,11 @@ retention model, degradation semantics, and on-disk segment lifecycle.
 
 | Method | Signature | Behavior |
 | --- | --- | --- |
-| `create_cdc_slot` | `(&self, name: &str, from_commit_ts: u64, table_filter: Option<Vec<TableId>>) -> Result<CdcSlot>` | Creates a durable slot persisted in `cdc/manifest.current` starting at `from_commit_ts` (inclusive). Arms delta recording if `cdc.enabled` was `false`. |
-| `create_cdc_slot_with_snapshot` | `(self: &Arc<Self>, name: &str, table_filter: Option<Vec<TableId>>) -> Result<(CdcSlot, OwnedTransaction)>` | Drains in-flight commits and atomically creates a durable slot aligned with an MVCC `OwnedTransaction` such that `snap.read_ts() == slot.acked_commit_ts`. Guarantees zero gaps and zero duplicates between scanning `snap` and tailing `open_cdc_slot(name)`. |
-| `open_cdc_slot` | `(&self, name: &str) -> Result<CdcReader>` | Opens a `CdcReader` starting at `slot.acked_commit_ts + 1` with the slot's `table_filter`. |
+| `create_cdc_slot` | `(&self, name: &str, from_commit_ts: u64, subscription: CdcSubscription) -> Result<CdcSlot>` | Inclusive covered start for an initialized replica. |
+| `create_cdc_slot_with_snapshot` | `(self: &Arc<Self>, name: &str, subscription: CdcSubscription) -> Result<(CdcSlot, CdcSnapshot)>` | Freeze selected schemas and visible rows at the pending slot cut. |
+| `open_cdc_slot` | `(&self, name: &str) -> Result<CdcSlotReader>` | Resume a ready generation after the durable cut. |
 | `open_cdc_reader` | `(&self, from_commit_ts: u64, table_filter: Option<Vec<TableId>>) -> Result<CdcReader>` | Opens an ad-hoc `CdcReader` starting at `from_commit_ts` (inclusive). **Pins nothing** — sealed segments can be reclaimed under it, causing `Error::CdcSlotExpired`. |
-| `ack_cdc_slot` | `(&self, name: &str, commit_ts: u64) -> Result<()>` | Advances a durable slot's acknowledged watermark and triggers sealed segment GC. |
-| `drop_cdc_slot` | `(&self, name: &str) -> Result<()>` | Removes a durable slot and triggers segment GC. |
+| `drop_cdc_slot` | `(&self, name: &str, generation: u64) -> Result<()>` | Remove one generation and trigger GC. |
 | `list_cdc_slots` | `(&self) -> Vec<CdcSlot>` | Lists all durable slots persisted in the CDC manifest. |
 | `cdc_stats` | `(&self) -> CdcStats` | Operational counters for retained segments, watermarks, GC, and degradation. |
 | `cdc_degradation` | `(&self) -> Option<CdcDegradation>` | Details of the first CDC stream failure (`reason`, `at_commit_ts`, `retryable`), if any. |
@@ -598,7 +597,8 @@ retention model, degradation semantics, and on-disk segment lifecycle.
 | `CdcBatch` | `{ commit_ts: u64, txn_id: TxnId, entries: Vec<CdcEntry> }` — one atomic committed transaction or DDL event. |
 | `CdcEntry` | `ZSetDelta { table_id: TableId, schema_version: u32, delta: ExecBatch }` or `Ddl(CdcDdlEvent)`. |
 | `CdcDdlEvent` | `CreateTable { table_id, schema }`, `AddColumn { table_id, schema_version, column }`, or `DropTable { table_id }`. Provides `table_id(&self) -> TableId`. |
-| `CdcSlot` | `{ name: String, acked_commit_ts: u64, table_filter: Option<Vec<TableId>> }`. |
+| `CdcSlot` | Public fields are `name`, `acked_commit_ts`, `generation`, `subscription` and `bootstrap_pending`. |
+| `CdcSlotReader` | `next_event()` and `next_event_blocking(timeout)` yield `CdcReadEvent::Batch` or `Progress`. Use `generation()`, `position()`, `stats()` and `ack(ts)`. See [scoping and receipts](CDC.md#scope-and-durable-events). |
 
 ### Gap-free CDC bootstrap and tail example
 
@@ -625,11 +625,16 @@ fn main() -> fdb::Result<()> {
     t1.commit()?;
 
     // Atomically capture a consistent snapshot and a durable slot aligned to it.
-    let (slot, snap) = db.create_cdc_slot_with_snapshot("warehouse_sync", Some(vec![orders]))?;
+    let scope = fdb::CdcSubscription::Tables(vec![fdb::CdcTableSubscription {
+        table_id: orders, predicate: Some("qty > 0".into()),
+    }]);
+    let (slot, snap) = db.create_cdc_slot_with_snapshot("warehouse_sync", scope)?;
     assert_eq!(snap.read_ts(), slot.acked_commit_ts);
-    let initial_batches = snap.scan_all_arrow(orders, None)?;
-    snap.finish_readonly()?;
-    assert_eq!(initial_batches.iter().map(|b| b.visible_count()).sum::<usize>(), 1);
+    let mut rows = 0;
+    let done = snap.scan(|_, batch| { rows += batch.num_rows(); Ok(()) })?;
+    assert_eq!(rows, 1);
+    // In production, commit the snapshot at the destination here.
+    done.complete()?;
 
     // Apply a subsequent update after the snapshot.
     let mut t2 = db.begin_txn();
@@ -638,9 +643,9 @@ fn main() -> fdb::Result<()> {
 
     // Tail from the slot starting strictly after the snapshot watermark.
     let mut reader = db.open_cdc_slot("warehouse_sync")?;
-    let batch = reader
-        .next_batch_blocking(Some(Duration::from_secs(1)))?
-        .expect("committed update delta");
+    let Some(fdb::CdcReadEvent::Batch(batch)) =
+        reader.next_event_blocking(Some(Duration::from_secs(1)))?
+    else { panic!("expected committed update delta") };
     assert_eq!(batch.commit_ts, update_ts);
     match &batch.entries[0] {
         CdcEntry::ZSetDelta { table_id, delta, .. } => {
@@ -652,7 +657,7 @@ fn main() -> fdb::Result<()> {
         other => panic!("expected ZSetDelta, got {other:?}"),
     }
 
-    db.ack_cdc_slot("warehouse_sync", batch.commit_ts)?;
+    reader.ack(batch.commit_ts)?;
     assert_eq!(reader.position(), update_ts);
     Ok(())
 }
@@ -796,7 +801,7 @@ unnecessary recovery work:
 | `SqlSession` ([sql/mod.rs](../src/sql/mod.rs)) | Drops `active_txn: Option<OwnedTransaction>`, rolling back any uncommitted explicit `BEGIN` transaction. | Issue explicit `COMMIT` or `ROLLBACK` before dropping a session in a transaction. |
 | `SqlBatchStream<'a>` ([executor.rs](../src/sql/executor.rs)) | Drops its `StreamInner` (releasing PAX cursors and buffers) **before** dropping `StreamTxn`, which drops any owned `ReadOnlyGuard` and unpins the autocommit snapshot. | Drain, `cancel()`, or drop streams promptly so GC and DDL are not blocked. |
 | `PaxRangeCursor<'a>` ([exec/mod.rs](../src/exec/mod.rs)) | Drops buffered leaf `Buffer` handles and releases any internal historical read guard. | Drop promptly when stopping a scan early. |
-| `CdcReader` ([cdc/reader.rs](../src/cdc/reader.rs)) | Closes its open segment file handle. Does **not** acknowledge or drop any CDC slot. | Persist progress explicitly with `db.ack_cdc_slot(name, commit_ts)?`. |
+| `CdcReader` ([cdc/reader.rs](../src/cdc/reader.rs)) | Closes its open segment file handle. Does **not** acknowledge or drop any CDC slot. | For durable delivery use `CdcSlotReader::ack` after destination commit. |
 | `MemoryReservation` ([memory.rs](../src/exec/spill/memory.rs)) | Atomically returns all reserved bytes to `MemoryManager` and the query's `QueryMemoryAccount`. | Let RAII release memory automatically on scope exit or error. |
 
 ## Error handling and retry patterns

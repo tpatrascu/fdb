@@ -993,17 +993,30 @@ fn verify_cdc_log(db_dir: &Path) -> fdb::Result<()> {
     // exactly while that is at or above `min_available_commit_ts`. A slot below the floor is
     // not corruption: `plan_gc` phase 2 enforces `max_retention_bytes` without consulting any
     // slot, so retention pressure alone can legitimately expire one.
+    let floor = manifest
+        .min_available_commit_ts
+        .max(manifest.recording_complete_from)
+        .max(manifest.reseed_through.saturating_add(1));
     for slot in &manifest.slots {
-        if manifest.min_available_commit_ts > 0
-            && slot.acked_commit_ts.saturating_add(1) < manifest.min_available_commit_ts
-        {
+        println!(
+            "  CDC slot {:?} generation {} through {} pending={} scope={}",
+            slot.name,
+            slot.generation,
+            slot.acked_commit_ts,
+            slot.bootstrap_pending,
+            match &slot.subscription {
+                fdb::CdcSubscription::AllTables => "all tables".to_string(),
+                fdb::CdcSubscription::Tables(t) => format!("{} tables", t.len()),
+            }
+        );
+        if manifest.pending_gap || slot.acked_commit_ts.saturating_add(1) < floor {
             println!(
                 "  [WARN] {}: slot '{}' is acked through {} but history below \
-                 min_available_commit_ts {} has been evicted; it will report CdcSlotExpired.",
+                 coverage floor {} is unavailable; it will report CdcSlotExpired.",
                 manifest_path.display(),
                 slot.name,
                 slot.acked_commit_ts,
-                manifest.min_available_commit_ts
+                floor
             );
         }
     }

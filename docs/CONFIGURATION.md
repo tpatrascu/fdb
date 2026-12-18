@@ -165,6 +165,8 @@ Defined in [`exec/mod.rs`](../src/exec/mod.rs) and re-exported as `fdb::Executio
 
 Defined in [`cdc/mod.rs`](../src/cdc/mod.rs) and re-exported as `fdb::CdcConfig` along with its constants ([`lib.rs`](../src/lib.rs)). Controls `<db_dir>/cdc/` `.clog` segments, retention GC, WAL logical delta chunking, and per-transaction buffering caps. See [`CDC.md`](CDC.md) for consumer slots, bootstrap alignment, and degradation recovery.
 
+Durable base subscriptions force recording even for predicates that never match. Scopes are persisted per generation. All slots share the same full log, rotation policy and hard cap. Selectivity reduces output bytes. It does not reduce logging or the history pinned by a lagging slot. Filtering and retained Arrow aliases use the database execution memory budget. With relaxed commit sync the durable reader flushes WAL before exporting a sampled prefix.
+
 | Field | Type | Default (Constant) | Exact Validation (`CdcConfig::validate`) & Limits | Scope |
 | --- | --- | --- | --- | --- |
 | `enabled` | `bool` | `false` | Any `bool`. No validation error. | Per-open (persisted durable slots or subscribed view watermarks still enable recording; see below) |

@@ -1334,3 +1334,208 @@ fn off_gate_view_seeding_under_concurrent_oltp_matches_sql_oracle() {
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn scoped_snapshot_freezes_width_and_does_not_hold_commit_gates_during_delivery() {
+    let dir = test_dir("scoped_snapshot_off_gate");
+    let db = Arc::new(Database::open(&dir, DbConfig::default()).unwrap());
+    let t = db
+        .create_table("x", vec![ColumnDef::new("x", DataType::Int64, false)])
+        .unwrap();
+    let mut tx = db.begin_txn();
+    tx.insert(t, vec![Value::Int64(8)]).unwrap();
+    tx.commit().unwrap();
+    let (_, snap) = db
+        .create_cdc_slot_with_snapshot("s", fdb::CdcSubscription::tables([t]))
+        .unwrap();
+    db.alter_table_add_column(t, ColumnDef::new("y", DataType::Int64, true))
+        .unwrap();
+    let (send, recv) = std::sync::mpsc::channel();
+    let (resume, wait) = std::sync::mpsc::channel();
+    let h = thread::spawn(move || {
+        snap.scan(|_, b| {
+            assert_eq!(b.num_columns(), 1);
+            assert_eq!(b.num_rows(), 1);
+            send.send(()).unwrap();
+            wait.recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap();
+            Ok(())
+        })
+        .unwrap()
+        .complete()
+        .unwrap()
+    });
+    recv.recv_timeout(std::time::Duration::from_secs(10))
+        .unwrap();
+    let mut tx = db.begin_txn();
+    tx.insert(t, vec![Value::Int64(9), Value::Int64(10)])
+        .unwrap();
+    let last = tx.commit().unwrap();
+    db.vacuum(t).unwrap();
+    resume.send(()).unwrap();
+    h.join().unwrap();
+    let mut r = db.open_cdc_slot("s").unwrap();
+    let Some(fdb::CdcReadEvent::Batch(ddl)) = r.next_event().unwrap() else {
+        panic!()
+    };
+    assert!(matches!(ddl.entries[0], fdb::CdcEntry::Ddl(_)));
+    let Some(fdb::CdcReadEvent::Batch(b)) = r.next_event().unwrap() else {
+        panic!()
+    };
+    assert_eq!(b.commit_ts, last);
+    assert!(matches!(&b.entries[0],fdb::CdcEntry::ZSetDelta{delta,..} if delta.num_columns()==2));
+    drop(db);
+    assert!(r.next_event_blocking(None).unwrap().is_none());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Two overlapping scoped replicas bootstrap and tail under concurrent writers while segments
+/// rotate, acknowledgements reclaim them, checkpoints truncate the WAL and a third slot is
+/// dropped and recreated under the same name. Both replicas must end equal to filtered SQL.
+#[test]
+fn scoped_replicas_stay_exact_under_rotation_gc_checkpoints_and_slot_churn() {
+    use fdb::dbsp::AbelianGroup;
+    use fdb::{CdcEntry, CdcReadEvent, CdcSubscription, CdcTableSubscription, Error};
+    const WRITERS: i64 = 3;
+    const COMMITS: i64 = 120;
+    let dir = test_dir("scoped_churn");
+    let mut cfg = DbConfig::default();
+    cfg.cdc.segment_size_bytes = 4096;
+    let db = Arc::new(Database::open(&dir, cfg).unwrap());
+    let t = db
+        .create_table(
+            "t",
+            vec![
+                ColumnDef::new("tenant", DataType::Int64, false),
+                ColumnDef::new("v", DataType::Int64, false),
+            ],
+        )
+        .unwrap();
+    let scope = move |predicate: &str| {
+        CdcSubscription::Tables(vec![CdcTableSubscription {
+            table_id: t,
+            predicate: Some(predicate.into()),
+        }])
+    };
+    let add = |replica: &mut fdb::ZSet<RowTuple>, delta: fdb::ExecBatch| {
+        let batch = fdb::ArrowZSetBatch::new(delta.batch, delta.weights.unwrap()).unwrap();
+        replica.add_assign(&batch.to_zset().unwrap());
+    };
+    // Keeps recording armed before the first writer begins.
+    let anchor = db
+        .create_cdc_slot("anchor", 1, CdcSubscription::AllTables)
+        .unwrap();
+    let done = AtomicBool::new(false);
+    thread::scope(|s| {
+        let writers: Vec<_> = (0..WRITERS)
+            .map(|w| {
+                let db = &db;
+                s.spawn(move || {
+                    let mut rows = Vec::new();
+                    for i in 0..COMMITS {
+                        let mut tx = db.begin_txn();
+                        for k in 0..4 {
+                            let row = vec![Value::Int64((i + k) % 3), Value::Int64(w * 1000 + i)];
+                            rows.push(tx.insert(t, row).unwrap());
+                        }
+                        let moved = rows[(i as usize * 7) % rows.len()];
+                        tx.update(t, moved, &[(0, Value::Int64((i + w) % 3))])
+                            .unwrap();
+                        if i % 3 == 0 {
+                            let gone = rows.swap_remove((i as usize * 5) % rows.len());
+                            tx.delete(t, gone).unwrap();
+                        }
+                        tx.commit().unwrap();
+                    }
+                })
+            })
+            .collect();
+        let replicas: Vec<_> = ["tenant = 0", "tenant <> 1"]
+            .into_iter()
+            .map(|predicate| {
+                let (db, done) = (&db, &done);
+                s.spawn(move || {
+                    let mut replica = fdb::ZSet::new();
+                    let (_, snap) = db
+                        .create_cdc_slot_with_snapshot(predicate, scope(predicate))
+                        .unwrap();
+                    snap.scan(|_, b| {
+                        add(&mut replica, b);
+                        Ok(())
+                    })
+                    .unwrap()
+                    .complete()
+                    .unwrap();
+                    let mut events = 0;
+                    let mut reader = db.open_cdc_slot(predicate).unwrap();
+                    loop {
+                        let finished = done.load(Ordering::Acquire);
+                        let wait = std::time::Duration::from_millis(20);
+                        let Some(event) = reader.next_event_blocking(Some(wait)).unwrap() else {
+                            if finished && reader.position() == db.latest_commit_ts() {
+                                return replica;
+                            }
+                            continue;
+                        };
+                        if let CdcReadEvent::Batch(batch) = event {
+                            for entry in batch.entries {
+                                let CdcEntry::ZSetDelta { delta, .. } = entry else {
+                                    panic!("the slot starts after the DDL")
+                                };
+                                add(&mut replica, delta);
+                            }
+                        }
+                        reader.ack(reader.position()).unwrap();
+                        events += 1;
+                        if events % 25 == 0 {
+                            reader = db.open_cdc_slot(predicate).unwrap();
+                        }
+                    }
+                })
+            })
+            .collect();
+        let churn = s.spawn(|| {
+            let mut last = 0;
+            while !done.load(Ordering::Acquire) {
+                let (slot, snap) = db
+                    .create_cdc_slot_with_snapshot("churn", scope("false"))
+                    .unwrap();
+                assert!(slot.generation > last);
+                last = slot.generation;
+                snap.scan(|_, _| panic!("no row qualifies"))
+                    .unwrap()
+                    .complete()
+                    .unwrap();
+                let mut stale = db.open_cdc_slot("churn").unwrap();
+                let _ = stale.next_event().unwrap();
+                db.drop_cdc_slot("churn", slot.generation).unwrap();
+                assert!(matches!(
+                    stale.ack(stale.position()),
+                    Err(Error::CdcStaleGeneration(_))
+                ));
+                db.checkpoint().unwrap();
+                db.vacuum(t).unwrap();
+            }
+            last
+        });
+        for w in writers {
+            w.join().unwrap();
+        }
+        done.store(true, Ordering::Release);
+        assert!(churn.join().unwrap() > 0);
+        for (predicate, replica) in ["tenant = 0", "tenant <> 1"].iter().zip(replicas) {
+            let oracle = sql_oracle_zset(&db, &format!("SELECT * FROM t WHERE {predicate}"));
+            assert_eq!(replica.join().unwrap(), oracle, "{predicate}");
+        }
+    });
+    // Only the idle anchor held the history back.
+    let before = db.cdc_stats();
+    assert_eq!(before.segments_gc_deleted, 0);
+    assert!(before.segments > 4);
+    db.drop_cdc_slot("anchor", anchor.generation).unwrap();
+    let after = db.cdc_stats();
+    assert_eq!(after.segments, 1, "{after:?}");
+    assert_eq!(after.min_pinned_commit_ts, Some(db.latest_commit_ts()));
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}

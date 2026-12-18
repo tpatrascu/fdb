@@ -4,12 +4,12 @@ use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use crate::cdc::CdcSlot;
+use crate::cdc::{CdcSlot, CdcSubscription, CdcTableSubscription};
 use crate::checksum::crc32c;
 use crate::error::{Error, Result};
-use crate::types::{TableId, decode_str, encode_str, read_slice, read_u8, read_u32, read_u64};
+use crate::types::{TableSchema, decode_str, encode_str, read_slice, read_u8, read_u32, read_u64};
 
-pub const MANIFEST_MAGIC: [u8; 4] = *b"FDBM";
+pub const MANIFEST_MAGIC: [u8; 4] = *b"FDSM";
 pub const MANIFEST_FORMAT_VERSION: u32 = 1;
 
 /// On-disk size of one encoded `CdcSegmentMeta`, used to bound an untrusted segment count
@@ -17,10 +17,8 @@ pub const MANIFEST_FORMAT_VERSION: u32 = 1;
 /// `byte_len` (5 * u64) + `frame_count` (u32) + `sealed` (u8). Fixed size, so the bound is exact.
 const ENCODED_SEGMENT_META_LEN: usize = 5 * 8 + 4 + 1;
 
-/// Smallest on-disk size of one encoded `CdcSlot`: an empty `name` (its u32 length prefix
-/// alone), `acked_commit_ts` (u64) and the `has_filter` tag (u8). A real slot is larger, so
-/// this is a true lower bound.
-const MIN_ENCODED_SLOT_LEN: usize = 4 + 8 + 1;
+// Name prefix, bookmark, generation, pending flag and scope tag.
+const MIN_ENCODED_SLOT_LEN: usize = 4 + 8 + 8 + 1 + 1;
 pub const MANIFEST_CURRENT_FILE: &str = "manifest.current";
 
 /// Persistent metadata for a single `.clog` segment in `manifest.current`.
@@ -38,7 +36,7 @@ pub struct CdcSegmentMeta {
 }
 
 /// Persistent state of the `cdc/` directory.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct CdcManifest {
     pub format_version: u32,
     pub seq: u64,
@@ -47,11 +45,12 @@ pub struct CdcManifest {
     /// Lower bound (inclusive) of commit_ts available in `cdc/` after any segment eviction/GC.
     /// `0` means no committed segments have been pruned from the start of history.
     pub min_available_commit_ts: u64,
-    /// `A + 1`, where `A` is the `commit_ts` at which a consumer armed frame recording while the
-    /// log had never recorded a frame, with recording on continuously since; `0` when unset.
-    /// While `min_available_commit_ts == 0`, the first frame `F` makes history available from
-    /// `min(F, A + 1)` (F-003). Persisted so a reopen before the first frame keeps the floor.
+    /// First cut continuously recorded since enrollment, or zero when idle.
+    /// Independent of physical retention and durable history loss.
     pub recording_complete_from: u64,
+    pub next_generation: u64,
+    pub reseed_through: u64,
+    pub pending_gap: bool,
     pub segments: Vec<CdcSegmentMeta>,
     pub slots: Vec<CdcSlot>,
 }
@@ -65,6 +64,9 @@ impl CdcManifest {
             flushed_commit_ts: 0,
             min_available_commit_ts: 0,
             recording_complete_from: 0,
+            next_generation: 1,
+            reseed_through: 0,
+            pending_gap: false,
             segments: Vec::new(),
             slots: Vec::new(),
         }
@@ -78,6 +80,9 @@ impl CdcManifest {
         body.extend_from_slice(&self.min_available_commit_ts.to_le_bytes());
         body.extend_from_slice(&self.recording_complete_from.to_le_bytes());
 
+        body.extend_from_slice(&self.next_generation.to_le_bytes());
+        body.extend_from_slice(&self.reseed_through.to_le_bytes());
+        body.push(self.pending_gap as u8);
         body.extend_from_slice(&(self.segments.len() as u32).to_le_bytes());
         for seg in &self.segments {
             body.extend_from_slice(&seg.seg_id.to_le_bytes());
@@ -93,13 +98,19 @@ impl CdcManifest {
         for slot in &self.slots {
             encode_str(&slot.name, &mut body);
             body.extend_from_slice(&slot.acked_commit_ts.to_le_bytes());
-            match &slot.table_filter {
-                None => body.push(0),
-                Some(tables) => {
+            body.extend_from_slice(&slot.generation.to_le_bytes());
+            body.push(slot.bootstrap_pending as u8);
+            match &slot.subscription {
+                CdcSubscription::AllTables => body.push(0),
+                CdcSubscription::Tables(tables) => {
                     body.push(1);
                     body.extend_from_slice(&(tables.len() as u32).to_le_bytes());
-                    for tid in tables {
-                        body.extend_from_slice(&tid.0.to_le_bytes());
+                    for (table, schema) in tables.iter().zip(&slot.schemas) {
+                        schema.encode(&mut body);
+                        body.push(table.predicate.is_some() as u8);
+                        if let Some(sql) = &table.predicate {
+                            encode_str(sql, &mut body);
+                        }
                     }
                 }
             }
@@ -166,6 +177,13 @@ impl CdcManifest {
         let recording_complete_from =
             read_u64(&mut cur).map_err(|e| corrupt(cur, e.to_string()))?;
 
+        let next_generation = read_u64(&mut cur).map_err(|e| corrupt(cur, e.to_string()))?;
+        let reseed_through = read_u64(&mut cur).map_err(|e| corrupt(cur, e.to_string()))?;
+        let pending_gap = read_u8(&mut cur).map_err(|e| corrupt(cur, e.to_string()))?;
+        if pending_gap > 1 || next_generation == 0 {
+            return Err(corrupt(cur, "invalid CDC generation or gap marker".into()));
+        }
+        let pending_gap = pending_gap != 0;
         let seg_count_at = cur;
         let seg_count = read_u32(&mut cur).map_err(|e| corrupt(cur, e.to_string()))? as usize;
         // Bound the untrusted count against the bytes that remain before reserving for it: a
@@ -221,48 +239,84 @@ impl CdcManifest {
         }
         let mut slots = Vec::with_capacity(slot_count);
         for _ in 0..slot_count {
-            let name = decode_str(&mut cur).map_err(|e| corrupt(cur, e.to_string()))?;
+            let name = decode_bounded_str(&mut cur, MAX_SLOT_NAME_LEN)
+                .map_err(|e| corrupt(cur, e.to_string()))?;
             let acked_commit_ts = read_u64(&mut cur).map_err(|e| corrupt(cur, e.to_string()))?;
-            let has_filter_at = cur;
-            let has_filter = read_u8(&mut cur).map_err(|e| corrupt(cur, e.to_string()))?;
-            let table_filter = match has_filter {
-                0 => None,
+            let generation = read_u64(&mut cur).map_err(|e| corrupt(cur, e.to_string()))?;
+            let pending = read_u8(&mut cur).map_err(|e| corrupt(cur, e.to_string()))?;
+            if pending > 1
+                || generation == 0
+                || generation >= next_generation
+                || name.is_empty()
+                || acked_commit_ts == u64::MAX
+                || slots
+                    .iter()
+                    .any(|s: &CdcSlot| s.name == name || s.generation == generation)
+            {
+                return Err(corrupt(cur, "invalid or duplicate slot metadata".into()));
+            }
+            let mut schemas = Vec::new();
+            let at = cur;
+            let subscription = match read_u8(&mut cur).map_err(|e| corrupt(cur, e.to_string()))? {
+                0 => CdcSubscription::AllTables,
                 1 => {
-                    let count_at = cur;
+                    let at = cur;
                     let count =
                         read_u32(&mut cur).map_err(|e| corrupt(cur, e.to_string()))? as usize;
-                    // Each entry is a `u32` read inside the loop below.
-                    if count > cur.len() / 4 {
-                        return Err(corrupt(
-                            count_at,
-                            format!(
-                                "table filter count {count} exceeds the {} bytes remaining",
-                                cur.len()
-                            ),
-                        ));
+                    if count == 0 || count > cur.len() / 15 {
+                        return Err(corrupt(at, format!("invalid table filter count {count}")));
                     }
-                    let mut tables = Vec::with_capacity(count);
+                    let mut tables = Vec::new();
                     for _ in 0..count {
-                        tables.push(TableId(
-                            read_u32(&mut cur).map_err(|e| corrupt(cur, e.to_string()))?,
-                        ));
+                        let at = cur;
+                        let schema = TableSchema::decode(&mut cur)
+                            .map_err(|e| corrupt(at, e.to_string()))?;
+                        schema.validate().map_err(|e| corrupt(at, e.to_string()))?;
+                        let mut canonical = Vec::new();
+                        schema.encode(&mut canonical);
+                        if !at.starts_with(&canonical)
+                            || schema.table_id.0 == 0
+                            || schema.version as usize > schema.columns.len()
+                            || schema.version == 0
+                            || schemas
+                                .last()
+                                .is_some_and(|s: &TableSchema| s.table_id >= schema.table_id)
+                        {
+                            return Err(corrupt(at, "invalid table binding".into()));
+                        }
+                        let at = cur;
+                        let predicate =
+                            match read_u8(&mut cur).map_err(|e| corrupt(cur, e.to_string()))? {
+                                0 => None,
+                                1 => {
+                                    let sql = decode_bounded_str(&mut cur, MAX_PREDICATE_LEN)
+                                        .map_err(|e| corrupt(cur, e.to_string()))?;
+                                    if sql.trim().is_empty() {
+                                        return Err(corrupt(at, "invalid predicate length".into()));
+                                    }
+                                    Some(sql)
+                                }
+                                _ => return Err(corrupt(at, "invalid predicate tag".into())),
+                            };
+                        tables.push(CdcTableSubscription {
+                            table_id: schema.table_id,
+                            predicate,
+                        });
+                        schemas.push(schema);
                     }
-                    Some(tables)
+                    CdcSubscription::Tables(tables)
                 }
-                other => {
-                    return Err(corrupt(
-                        has_filter_at,
-                        format!("invalid table_filter tag {other}"),
-                    ));
-                }
+                tag => return Err(corrupt(at, format!("invalid subscription tag {tag}"))),
             };
             slots.push(CdcSlot {
                 name,
                 acked_commit_ts,
-                table_filter,
+                generation,
+                bootstrap_pending: pending != 0,
+                subscription,
+                schemas,
             });
         }
-
         if !cur.is_empty() {
             return Err(corrupt(
                 cur,
@@ -277,10 +331,57 @@ impl CdcManifest {
             flushed_commit_ts,
             min_available_commit_ts,
             recording_complete_from,
+            next_generation,
+            reseed_through,
+            pending_gap,
             segments,
             slots,
         })
     }
+}
+
+pub(super) const MAX_SLOT_NAME_LEN: usize = 1024;
+pub(super) const MAX_PREDICATE_LEN: usize = 1 << 20;
+
+/// Decode a string after checking its length prefix against `max`, before allocating for it.
+fn decode_bounded_str(cur: &mut &[u8], max: usize) -> Result<String> {
+    let len = read_u32(&mut &**cur)? as usize;
+    if len > max {
+        return Err(Error::InvalidSchema(format!(
+            "string of {len} bytes exceeds the {max} byte limit"
+        )));
+    }
+    decode_str(cur)
+}
+
+/// A segment rebuild loses the manifest allocator. Reserve a lower bound before
+/// publishing a generation so even that fallback cannot reuse a destination receipt.
+pub(super) fn reserve_generation(dir: &Path, next: u64) -> Result<()> {
+    let path = dir.join("generation.tmp");
+    let mut f = File::create(&path)?;
+    let bytes = next.to_le_bytes();
+    f.write_all(&bytes)?;
+    f.write_all(&crc32c(&bytes).to_le_bytes())?;
+    f.sync_all()?;
+    std::fs::rename(path, dir.join("generation.floor"))?;
+    sync_dir(dir)
+}
+
+pub(super) fn generation_floor(dir: &Path) -> Result<u64> {
+    let path = dir.join("generation.floor");
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(1),
+        Err(e) => return Err(e.into()),
+    };
+    if bytes.len() != 12 || crc32c(&bytes[..8]).to_le_bytes() != bytes[8..] {
+        return Err(Error::CdcCorrupt {
+            path,
+            offset: 0,
+            reason: "invalid slot generation floor".into(),
+        });
+    }
+    Ok(u64::from_le_bytes(bytes[..8].try_into().unwrap()))
 }
 
 /// Atomically persist `manifest.current` via temp file + `sync_all` + `rename` + directory `fsync`.
@@ -305,7 +406,7 @@ pub fn write_manifest_atomic(cdc_dir: &Path, manifest: &mut CdcManifest) -> Resu
 }
 
 /// Outcome of [`load_manifest`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ManifestLoad {
     /// A CRC-verified manifest.
     ///
@@ -364,6 +465,10 @@ pub fn load_manifest(cdc_dir: &Path) -> Result<ManifestLoad> {
         let Ok(mut manifest) = CdcManifest::decode(&bytes, &path) else {
             continue;
         };
+        // A temporary manifest may include a failed create, DROP or ack. Only
+        // salvage its segment index. Never revive a superseded generation.
+        manifest.slots.clear();
+        manifest.pending_gap = true;
         write_manifest_atomic(cdc_dir, &mut manifest)?;
         sweep_tmp_manifests(cdc_dir);
         return Ok(ManifestLoad::Verified {
@@ -441,12 +546,13 @@ mod tests {
         out
     }
 
-    /// The five fixed u64 header fields every manifest body starts with.
+    /// The fixed header fields every manifest body starts with.
     fn manifest_body_prefix() -> Vec<u8> {
         let mut body = Vec::new();
-        for v in [1u64, 1, 0, 0, 0] {
+        for v in [1u64, 1, 0, 0, 0, 2, 0] {
             body.extend_from_slice(&v.to_le_bytes());
         }
+        body.push(0);
         body
     }
 
@@ -484,9 +590,11 @@ mod tests {
         let mut body = manifest_body_prefix();
         body.extend_from_slice(&0u32.to_le_bytes()); // seg_count
         body.extend_from_slice(&1u32.to_le_bytes()); // slot_count
-        body.extend_from_slice(&0u32.to_le_bytes()); // empty name
+        encode_str("s", &mut body);
         body.extend_from_slice(&7u64.to_le_bytes()); // acked_commit_ts
-        body.push(1); // has_filter
+        body.extend_from_slice(&1u64.to_le_bytes());
+        body.push(0);
+        body.push(1);
         body.extend_from_slice(&u32::MAX.to_le_bytes());
         match CdcManifest::decode(&crafted_manifest(&body), path) {
             Err(Error::CdcCorrupt { reason, .. }) => {
@@ -519,27 +627,31 @@ mod tests {
             frame_count: 9,
             sealed: true,
         });
+        m.next_generation = 2;
         m.slots.push(CdcSlot {
+            generation: 1,
+            bootstrap_pending: false,
+            schemas: vec![],
             name: "s".into(),
             acked_commit_ts: 4,
-            table_filter: None,
+            subscription: CdcSubscription::AllTables,
         });
         let good = m.encode();
 
         // Layout, by hand: 12-byte header (magic 4 + version 4 + crc 4), then the body --
         // seq/next_seg_id/flushed_commit_ts/min_available_commit_ts/recording_complete_from
-        // (5 * 8 = 40), seg_count (4),
+        // (7 * 8 + gap flag = 57), seg_count (4),
         // one 45-byte segment (5 * 8 + 4 + 1), slot_count (4), then one slot: a length-prefixed
-        // one-character name (4 + 1), acked_commit_ts (8) and the has_filter tag (1).
+        // one-character name (4 + 1), acked_commit_ts (8) generation, pending flag and scope tag (1).
         const HEADER: usize = 12;
-        const SEG_COUNT_AT: usize = HEADER + 40;
+        const SEG_COUNT_AT: usize = HEADER + 57;
         const SEGMENT_AT: usize = SEG_COUNT_AT + 4;
         const SEALED_AT: usize = SEGMENT_AT + 5 * 8 + 4;
         const SLOT_COUNT_AT: usize = SEGMENT_AT + ENCODED_SEGMENT_META_LEN;
         const SLOT_AT: usize = SLOT_COUNT_AT + 4;
-        const HAS_FILTER_AT: usize = SLOT_AT + 4 + 1 + 8;
+        const HAS_FILTER_AT: usize = SLOT_AT + 4 + 1 + 8 + 8 + 1;
         assert_eq!(good.len(), HAS_FILTER_AT + 1, "wire layout moved");
-        assert_eq!((SEG_COUNT_AT, SEALED_AT, HAS_FILTER_AT), (52, 100, 118));
+        assert_eq!((SEG_COUNT_AT, SEALED_AT, HAS_FILTER_AT), (69, 117, 144));
         assert_eq!(good[SEALED_AT], 1, "the sealed flag is not where expected");
         // Decoding the pristine image must succeed, so each case below isolates one corruption.
         assert_eq!(CdcManifest::decode(&good, path).unwrap(), m);
@@ -548,7 +660,7 @@ mod tests {
         // structural check whose offset is under test.
         let restamp = |body: Vec<u8>| crafted_manifest(&body);
 
-        // (1) A bad `sealed` flag inside the only segment: byte 100.
+        // (1) A bad `sealed` flag inside the only segment: byte 117.
         let mut body = good[HEADER..].to_vec();
         body[SEALED_AT - HEADER] = 7;
         match CdcManifest::decode(&restamp(body), path) {
@@ -559,20 +671,20 @@ mod tests {
             other => panic!("expected a sealed-flag error, got {other:?}"),
         }
 
-        // (2) A bad `has_filter` tag on the only slot: byte 118.
+        // (2) A bad `has_filter` tag on the only slot: byte 144.
         let mut body = good[HEADER..].to_vec();
         body[HAS_FILTER_AT - HEADER] = 9;
         match CdcManifest::decode(&restamp(body), path) {
             Err(Error::CdcCorrupt { offset, reason, .. }) => {
-                assert!(reason.contains("invalid table_filter tag 9"), "{reason}");
+                assert!(reason.contains("invalid subscription tag 9"), "{reason}");
                 assert_eq!(offset, HAS_FILTER_AT as u64, "{reason}");
             }
             other => panic!("expected a table_filter tag error, got {other:?}"),
         }
 
         // (3) Truncated so the slot's `has_filter` tag is missing. The slot-count bound still
-        // passes (13 bytes remain and `MIN_ENCODED_SLOT_LEN` is 13), so the failing read is the
-        // tag itself, starting at byte 118.
+        // passes (22 bytes remain and `MIN_ENCODED_SLOT_LEN` is 22), so the failing read is the
+        // tag itself, starting at byte 144.
         let truncated = restamp(good[HEADER..HAS_FILTER_AT].to_vec());
         assert_eq!(truncated.len(), HAS_FILTER_AT);
         match CdcManifest::decode(&truncated, path) {
@@ -644,18 +756,28 @@ mod tests {
             frame_count: 9,
             sealed: true,
         });
+        m.next_generation = 2;
         m.slots.push(CdcSlot {
+            generation: 1,
+            bootstrap_pending: false,
+            schemas: vec![],
             name: "s".into(),
             acked_commit_ts: 4,
-            table_filter: Some(vec![TableId(1), TableId(2)]),
+            subscription: CdcSubscription::Tables(vec![CdcTableSubscription {
+                table_id: crate::TableId(1),
+                predicate: Some("id > 0".into()),
+            }]),
+        });
+        m.slots[0].schemas.push(TableSchema {
+            table_id: crate::TableId(1),
+            name: "orders".into(),
+            version: 1,
+            columns: vec![crate::ColumnDef::new("id", crate::DataType::Int64, false)],
         });
         let encoded = m.encode();
         let back = CdcManifest::decode(&encoded, std::path::Path::new("m")).unwrap();
         assert_eq!(back.segments.len(), 1);
-        assert_eq!(
-            back.slots[0].table_filter.as_deref(),
-            Some(&[TableId(1), TableId(2)][..])
-        );
+        assert_eq!(back.slots, m.slots);
     }
 
     #[test]
@@ -677,10 +799,14 @@ mod tests {
             frame_count: 33,
             sealed: true,
         });
+        m.next_generation = 2;
         m.slots.push(CdcSlot {
+            generation: 1,
+            bootstrap_pending: false,
+            schemas: vec![],
             name: "downstream".into(),
             acked_commit_ts: 25,
-            table_filter: Some(vec![TableId(1), TableId(3)]),
+            subscription: CdcSubscription::AllTables,
         });
 
         write_manifest_atomic(&dir, &mut m).unwrap();
@@ -807,5 +933,77 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Every tag and length in a slot record is validated, and text lengths are checked against
+    /// their limit before anything is allocated for them.
+    #[test]
+    fn decode_rejects_malformed_slot_records() {
+        let path = std::path::Path::new("crafted/manifest.current");
+        let schema = TableSchema {
+            table_id: crate::TableId(1),
+            version: 1,
+            name: "t".into(),
+            columns: vec![crate::ColumnDef::new("v", crate::DataType::Int64, false)],
+        };
+        let slot = |name: &[u8], generation: u64, pending: u8, tail: &[u8]| {
+            let mut body = manifest_body_prefix();
+            body.extend_from_slice(&0u32.to_le_bytes());
+            body.extend_from_slice(&1u32.to_le_bytes());
+            body.extend_from_slice(&(name.len() as u32).to_le_bytes());
+            body.extend_from_slice(name);
+            body.extend_from_slice(&7u64.to_le_bytes());
+            body.extend_from_slice(&generation.to_le_bytes());
+            body.push(pending);
+            body.extend_from_slice(tail);
+            CdcManifest::decode(&crafted_manifest(&body), path)
+        };
+        let table = |predicate: &[u8]| {
+            let mut tail = vec![1];
+            tail.extend_from_slice(&1u32.to_le_bytes());
+            schema.encode(&mut tail);
+            tail.extend_from_slice(predicate);
+            tail
+        };
+        let text = |sql: &[u8]| {
+            let mut out = vec![1];
+            out.extend_from_slice(&(sql.len() as u32).to_le_bytes());
+            out.extend_from_slice(sql);
+            out
+        };
+        // The prefix declares next_generation = 2, so 1 is the only valid generation.
+        slot(b"s", 1, 0, &[0]).unwrap();
+        slot(&[b'n'; MAX_SLOT_NAME_LEN], 1, 1, &[0]).unwrap();
+        let ok = slot(b"s", 1, 0, &table(&text(b"v = 1"))).unwrap();
+        assert_eq!(ok.slots[0].schemas, std::slice::from_ref(&schema));
+
+        let long_name = vec![b'n'; MAX_SLOT_NAME_LEN + 1];
+        let long_sql = text(&vec![b' '; MAX_PREDICATE_LEN + 1]);
+        let mut empty_scope = vec![1];
+        empty_scope.extend_from_slice(&0u32.to_le_bytes());
+        for (result, want) in [
+            (slot(b"", 1, 0, &[0]), "slot metadata"),
+            (slot(&long_name, 1, 0, &[0]), "exceeds the 1024 byte limit"),
+            (slot(b"s", 0, 0, &[0]), "slot metadata"),
+            (slot(b"s", 2, 0, &[0]), "slot metadata"),
+            (slot(b"s", 1, 2, &[0]), "slot metadata"),
+            // Tag 2 is reserved for view output slots, which this version does not support.
+            (slot(b"s", 1, 0, &[2]), "invalid subscription tag 2"),
+            (slot(b"s", 1, 0, &empty_scope), "table filter count 0"),
+            (slot(b"s", 1, 0, &table(&[2])), "invalid predicate tag"),
+            (slot(b"s", 1, 0, &table(&text(b" "))), "predicate length"),
+            (
+                slot(b"s", 1, 0, &table(&long_sql)),
+                "exceeds the 1048576 byte limit",
+            ),
+        ] {
+            match result {
+                Err(Error::CdcCorrupt { reason, offset, .. }) => {
+                    assert!(reason.contains(want), "{reason}, expected {want}");
+                    assert!(offset > 0, "{reason}");
+                }
+                other => panic!("expected {want}, got {other:?}"),
+            }
+        }
     }
 }

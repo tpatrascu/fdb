@@ -1865,3 +1865,275 @@ fn streaming_recovery_of_a_multi_megabyte_wal_with_a_torn_tail() {
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn scoped_pending_bootstrap_and_frameless_progress_survive_reopen() {
+    use fdb::{CdcReadEvent, CdcSubscription, Error};
+    let dir = test_dir("pending_cdc");
+    let db = std::sync::Arc::new(Database::open(&dir, DbConfig::default()).unwrap());
+    let t = db
+        .create_table("t", vec![ColumnDef::new("v", DataType::Int64, false)])
+        .unwrap();
+    let (slot, snap) = db
+        .create_cdc_slot_with_snapshot("pending", CdcSubscription::AllTables)
+        .unwrap();
+    drop(snap);
+    db.create_cdc_slot("s", slot.acked_commit_ts + 1, CdcSubscription::tables([t]))
+        .unwrap();
+    let mut tx = db.begin_txn();
+    let id = tx.insert(t, vec![Value::Int64(1)]).unwrap();
+    tx.delete(t, id).unwrap();
+    let empty = tx.commit().unwrap();
+    drop(db);
+    let db = Database::open(&dir, DbConfig::default()).unwrap();
+    assert!(matches!(
+        db.open_cdc_slot("pending"),
+        Err(Error::CdcBootstrapPending(_))
+    ));
+    assert!(
+        db.list_cdc_slots()
+            .iter()
+            .any(|s| s.bootstrap_pending && s.generation == slot.generation)
+    );
+    db.drop_cdc_slot("pending", slot.generation).unwrap();
+    let mut reader = db.open_cdc_slot("s").unwrap();
+    assert!(
+        matches!(reader.next_event().unwrap(),Some(CdcReadEvent::Progress{through_commit_ts}) if through_commit_ts==empty)
+    );
+    reader.ack(empty).unwrap();
+    db.checkpoint().unwrap();
+    drop((db, reader));
+    let db = Database::open(&dir, DbConfig::default()).unwrap();
+    assert_eq!(db.open_cdc_slot("s").unwrap().position(), empty);
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn scoped_slot_never_certifies_checkpointed_segment_loss_or_an_idle_interval() {
+    use fdb::{CdcSubscription, Error};
+    let dir = test_dir("cdc_coverage");
+    let db = Database::open(&dir, DbConfig::default()).unwrap();
+    let t = db
+        .create_table("t", vec![ColumnDef::new("v", DataType::Int64, false)])
+        .unwrap();
+    let old = db
+        .create_cdc_slot("old", 1, CdcSubscription::AllTables)
+        .unwrap();
+    let insert = |db: &Database| {
+        let mut tx = db.begin_txn();
+        tx.insert(t, vec![Value::Int64(1)]).unwrap();
+        tx.commit().unwrap()
+    };
+    insert(&db);
+    db.checkpoint().unwrap();
+    drop(db);
+    for f in std::fs::read_dir(dir.join("cdc")).unwrap() {
+        let path = f.unwrap().path();
+        if path.extension().is_some_and(|ext| ext == "clog") {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+    for _ in 0..2 {
+        let db = Database::open(&dir, DbConfig::default()).unwrap();
+        assert!(matches!(
+            db.open_cdc_slot("old"),
+            Err(Error::CdcSlotExpired { .. })
+        ));
+    }
+    let db = Database::open(&dir, DbConfig::default()).unwrap();
+    let recorded = insert(&db);
+    db.drop_cdc_slot("old", old.generation).unwrap();
+    let idle = insert(&db);
+    assert!(matches!(
+        db.create_cdc_slot("gap", recorded, CdcSubscription::AllTables),
+        Err(Error::CdcSlotExpired { .. })
+    ));
+    db.create_cdc_slot("new", idle + 1, CdcSubscription::AllTables)
+        .unwrap();
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Copy a live database directory, as a power loss would leave it, without its last WAL bytes.
+fn copy_with_wal_prefix(from: &std::path::Path, to: &std::path::Path, wal_len: u64) {
+    let _ = std::fs::remove_dir_all(to);
+    std::fs::create_dir_all(to.join("cdc")).unwrap();
+    for sub in ["", "cdc"] {
+        for entry in std::fs::read_dir(from.join(sub)).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_file() {
+                std::fs::copy(&path, to.join(sub).join(path.file_name().unwrap())).unwrap();
+            }
+        }
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(to.join("wal.log"))
+        .unwrap()
+        .set_len(wal_len)
+        .unwrap();
+}
+
+/// With `sync_on_commit = false` a rotation or checkpoint can make `.clog` frames durable before
+/// the WAL records of the same commits. After a power loss the database no longer has those
+/// commits, so neither may the log: their timestamps are handed out again.
+#[test]
+fn cdc_frames_ahead_of_the_recovered_wal_are_discarded_before_their_timestamps_are_reused() {
+    use fdb::{CdcReadEvent, CdcSubscription};
+    let dir = test_dir("cdc_ahead_live");
+    let crashed = test_dir("cdc_ahead_crashed");
+    for segment_size_bytes in [4096, 64 * 1024 * 1024] {
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg = DbConfig {
+            sync_on_commit: false,
+            ..Default::default()
+        };
+        cfg.cdc.segment_size_bytes = segment_size_bytes;
+        let db = Database::open(&dir, cfg.clone()).unwrap();
+        let t = db
+            .create_table("t", vec![ColumnDef::new("v", DataType::Int64, false)])
+            .unwrap();
+        db.create_cdc_slot("s", db.latest_commit_ts() + 1, CdcSubscription::tables([t]))
+            .unwrap();
+        let insert = |db: &Database, v: i64| {
+            let mut tx = db.begin_txn();
+            for _ in 0..16 {
+                tx.insert(t, vec![Value::Int64(v)]).unwrap();
+            }
+            tx.commit().unwrap()
+        };
+        let mut kept = 0;
+        for v in 0..20 {
+            kept = insert(&db, v);
+        }
+        let wal_len = std::fs::metadata(dir.join("wal.log")).unwrap().len();
+        for v in 100..140 {
+            insert(&db, v);
+        }
+        copy_with_wal_prefix(&dir, &crashed, wal_len);
+        drop(db);
+
+        for reopen in 0..2 {
+            let db = Database::open(&crashed, cfg.clone()).unwrap();
+            assert_eq!(db.latest_commit_ts(), kept + reopen);
+            assert_eq!(db.cdc_stats().last_commit_ts, kept + reopen);
+            assert!(db.cdc_degradation().is_none());
+            let reused = insert(&db, 7);
+            assert_eq!(reused, kept + reopen + 1);
+            let mut reader = db.open_cdc_slot("s").unwrap();
+            let mut seen = Vec::new();
+            while let Some(event) = reader.next_event().unwrap() {
+                let CdcReadEvent::Batch(batch) = event else {
+                    panic!("every commit matches the slot")
+                };
+                let fdb::CdcEntry::ZSetDelta { delta, .. } = &batch.entries[0] else {
+                    panic!()
+                };
+                let col = delta.batch.column(0);
+                let col: &arrow_array::Int64Array = col.as_any().downcast_ref().unwrap();
+                seen.push((batch.commit_ts, col.value(0)));
+            }
+            let mut want: Vec<_> = (0..20).map(|v| (kept - 19 + v as u64, v)).collect();
+            want.extend((0..=reopen).map(|i| (kept + 1 + i, 7)));
+            assert_eq!(seen, want);
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&crashed);
+}
+
+/// A destination that acknowledged commits the database lost cannot be continued by any tail.
+#[test]
+fn a_slot_acknowledged_past_the_recovered_wal_is_removed_and_reported() {
+    use fdb::{CdcSubscription, Error};
+    let dir = test_dir("cdc_ack_ahead_live");
+    let crashed = test_dir("cdc_ack_ahead_crashed");
+    let db = Database::open(&dir, DbConfig::default()).unwrap();
+    let t = db
+        .create_table("t", vec![ColumnDef::new("v", DataType::Int64, false)])
+        .unwrap();
+    for name in ["ahead", "behind"] {
+        db.create_cdc_slot(name, 1, CdcSubscription::AllTables)
+            .unwrap();
+    }
+    let insert = |db: &Database| {
+        let mut tx = db.begin_txn();
+        tx.insert(t, vec![Value::Int64(1)]).unwrap();
+        tx.commit().unwrap()
+    };
+    let kept = insert(&db);
+    let wal_len = std::fs::metadata(dir.join("wal.log")).unwrap().len();
+    insert(&db);
+    let mut ahead = db.open_cdc_slot("ahead").unwrap();
+    while ahead.next_event().unwrap().is_some() {}
+    ahead.ack(kept + 1).unwrap();
+    copy_with_wal_prefix(&dir, &crashed, wal_len);
+    drop((ahead, db));
+
+    let db = std::sync::Arc::new(Database::open(&crashed, DbConfig::default()).unwrap());
+    assert_eq!(db.latest_commit_ts(), kept);
+    assert!(matches!(
+        db.open_cdc_slot("ahead"),
+        Err(Error::CdcSlotNotFound(_))
+    ));
+    let degradation = db.cdc_degradation().unwrap();
+    assert!(!degradation.retryable);
+    assert!(degradation.reason.contains("ahead"), "{degradation:?}");
+    // Commits are still recorded, and the other slot sees the replacement commit.
+    assert_eq!(insert(&db), kept + 1);
+    let mut behind = db.open_cdc_slot("behind").unwrap();
+    while behind.next_event().unwrap().is_some() {}
+    assert_eq!(behind.position(), kept + 1);
+    let (slot, _) = db
+        .create_cdc_slot_with_snapshot("ahead", CdcSubscription::AllTables)
+        .unwrap();
+    assert!(slot.generation > 2);
+    drop((behind, db));
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&crashed);
+}
+
+/// A permanently skipped frame stays lost for every slot below it, even after further crashes,
+/// while a slot created past it works.
+#[test]
+fn scoped_slots_never_cross_a_permanently_skipped_frame() {
+    use fdb::{CdcSubscription, Error};
+    let dir = test_dir("cdc_permanent_gap");
+    let mut cfg = DbConfig::default();
+    cfg.cdc.enabled = true;
+    let db = Database::open(&dir, cfg.clone()).unwrap();
+    let t = db
+        .create_table("t", vec![ColumnDef::new("v", DataType::VarBytes, false)])
+        .unwrap();
+    let mut tx = db.begin_txn();
+    for _ in 0..32 {
+        tx.insert(t, vec![Value::VarBytes(vec![1; 4096])]).unwrap();
+    }
+    let big = tx.commit().unwrap();
+    drop(db);
+    // The frame never reached `cdc/`, and the new limit refuses to project it.
+    std::fs::remove_dir_all(dir.join("cdc")).unwrap();
+    cfg.cdc.max_txn_frame_bytes = 64 * 1024;
+    for _ in 0..3 {
+        let db = Database::open(&dir, cfg.clone()).unwrap();
+        for from in [1, big] {
+            assert!(matches!(
+                db.create_cdc_slot("s", from, CdcSubscription::AllTables),
+                Err(Error::CdcSlotExpired { .. })
+            ));
+        }
+        let slot = db
+            .create_cdc_slot("s", big + 1, CdcSubscription::AllTables)
+            .unwrap();
+        assert!(
+            db.open_cdc_slot("s")
+                .unwrap()
+                .next_event()
+                .unwrap()
+                .is_none()
+        );
+        db.drop_cdc_slot("s", slot.generation).unwrap();
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

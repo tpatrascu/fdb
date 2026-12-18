@@ -870,46 +870,16 @@ See [RUST_API.md](RUST_API.md) for direct `Transaction` / `OwnedTransaction` CRU
 
 ### Consume commit-ordered Z-set changes with CDC
 
-Logical CDC is disabled by default (`CdcConfig::enabled = false` in [cdc/mod.rs](../src/cdc/mod.rs)),
-which is why `pax-inspect verify` above reported no CDC log. Use
-`Database::create_cdc_slot_with_snapshot` ([db.rs](../src/db/mod.rs)) to align an initial MVCC
-snapshot with a durable slot (`snap.read_ts() == slot.acked_commit_ts`), then tail every
-subsequent commit without gaps or duplicates using `CdcReader` ([reader.rs](../src/cdc/reader.rs)):
+A durable subscription activates recording automatically. On an `Arc<Database>`, call
+`db.create_cdc_slot_with_snapshot("warehouse_sync", fdb::CdcSubscription::AllTables)`.
+Read `snapshot.schemas()`, consume `snapshot.scan` and call `complete()` after committing
+the snapshot at your destination. Resume with `db.open_cdc_slot("warehouse_sync")`.
 
-```rust
-use std::sync::Arc;
-
-use fdb::{CdcEntry, Database};
-
-fn tail_changes(db: &Arc<Database>) -> fdb::Result<()> {
-    // 1. Atomically align an MVCC snapshot with a durable slot (zero gaps, zero duplicates).
-    let (slot, snap) = db.create_cdc_slot_with_snapshot("warehouse_sync", None)?;
-    let _bootstrap_ts = snap.read_ts();
-    // ...scan any tables you need via `snap`, then release the snapshot promptly...
-    snap.finish_readonly()?;
-
-    // 2. Resume tailing from `slot.acked_commit_ts + 1` (survives restarts).
-    let mut reader = db.open_cdc_slot(&slot.name)?;
-    while let Some(batch) = reader.next_batch()? {
-        for entry in &batch.entries {
-            match entry {
-                CdcEntry::ZSetDelta { table_id, delta, .. } => {
-                    println!("ts={} table={} delta_rows={}", batch.commit_ts, table_id.0, delta.num_rows());
-                }
-                CdcEntry::Ddl(ev) => {
-                    println!("ts={} ddl={:?}", batch.commit_ts, ev);
-                }
-            }
-        }
-        // Acknowledge progress so sealed .clog segments can be garbage-collected.
-        db.ack_cdc_slot(&slot.name, batch.commit_ts)?;
-    }
-    Ok(())
-}
-```
-
-See [CDC.md](CDC.md) for blocking tailing (`next_batch_blocking`), table filters, retention and
-segment GC, and recovery from CDC degradation.
+Use `reader.next_event_blocking(None)` for batches and verified progress. Record a receipt
+for each applied commit using the slot name, generation and timestamp. Only then call
+`reader.ack(ts)`. The [full example](CDC.md#build-a-crash-safe-cdc-consumer-end-to-end)
+demonstrates restart and redelivery. See [row filters](CDC.md#scope-and-durable-events)
+for a tenant-scoped subscription.
 
 ---
 

@@ -179,6 +179,7 @@ pub enum WalRecord {
         checkpoint_lsn: Lsn,
         next_txn_id: TxnId,
         next_commit_ts: u64,
+        committed_head: u64,
         cdc_flushed_commit_ts: u64,
         committed_txns: Vec<(TxnId, u64)>,
         aborted_txns: Vec<TxnId>,
@@ -406,6 +407,7 @@ impl WalRecord {
                 checkpoint_lsn,
                 next_txn_id,
                 next_commit_ts,
+                committed_head,
                 cdc_flushed_commit_ts,
                 committed_txns,
                 aborted_txns,
@@ -413,6 +415,7 @@ impl WalRecord {
                 out.extend_from_slice(&checkpoint_lsn.0.to_le_bytes());
                 out.extend_from_slice(&next_txn_id.0.to_le_bytes());
                 out.extend_from_slice(&next_commit_ts.to_le_bytes());
+                out.extend_from_slice(&committed_head.to_le_bytes());
                 out.extend_from_slice(&cdc_flushed_commit_ts.to_le_bytes());
                 out.extend_from_slice(&(committed_txns.len() as u32).to_le_bytes());
                 for &(tid, ts) in committed_txns {
@@ -670,6 +673,7 @@ impl WalRecord {
                 let checkpoint_lsn = Lsn(read_u64(&mut input).map_err(map_err)?);
                 let next_txn_id = TxnId(read_u64(&mut input).map_err(map_err)?);
                 let next_commit_ts = read_u64(&mut input).map_err(map_err)?;
+                let committed_head = read_u64(&mut input).map_err(map_err)?;
                 let cdc_flushed_commit_ts = read_u64(&mut input).map_err(map_err)?;
                 let c_len = read_u32(&mut input).map_err(map_err)? as usize;
                 let mut committed_txns = Vec::with_capacity(c_len);
@@ -687,6 +691,7 @@ impl WalRecord {
                     checkpoint_lsn,
                     next_txn_id,
                     next_commit_ts,
+                    committed_head,
                     cdc_flushed_commit_ts,
                     committed_txns,
                     aborted_txns,

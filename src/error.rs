@@ -51,6 +51,20 @@ pub enum Error {
     },
     CdcSlotNotFound(String),
     CdcSlotAlreadyExists(String),
+    CdcInvalidSubscription(String),
+    CdcBootstrapPending(String),
+    CdcStaleGeneration(String),
+    /// Committed changes are missing from the log but still in `wal.log`. Nothing is lost:
+    /// reopening the database projects them again.
+    CdcRepairRequired {
+        at_commit_ts: u64,
+        reason: String,
+    },
+    CdcInvalidAck {
+        slot: String,
+        requested: u64,
+        delivered: u64,
+    },
     InvalidSchema(String),
     TypeMismatch {
         column: String,
@@ -174,6 +188,28 @@ impl fmt::Display for Error {
                 "CDC slot '{slot}' requested commit_ts {requested_ts}, which was evicted (min available: {min_available_ts})"
             ),
             Error::CdcSlotNotFound(name) => write!(f, "CDC slot '{name}' not found"),
+            Error::CdcInvalidSubscription(reason) => {
+                write!(f, "invalid CDC subscription: {reason}")
+            }
+            Error::CdcBootstrapPending(name) => {
+                write!(f, "CDC slot '{name}' bootstrap is incomplete")
+            }
+            Error::CdcStaleGeneration(name) => write!(f, "stale CDC slot generation for '{name}'"),
+            Error::CdcRepairRequired {
+                at_commit_ts,
+                reason,
+            } => write!(
+                f,
+                "CDC log is incomplete from commit_ts {at_commit_ts}, reopen the database to repair it from the WAL: {reason}"
+            ),
+            Error::CdcInvalidAck {
+                slot,
+                requested,
+                delivered,
+            } => write!(
+                f,
+                "invalid CDC acknowledgement {requested} for '{slot}' (delivered through {delivered})"
+            ),
             Error::CdcSlotAlreadyExists(name) => write!(f, "CDC slot '{name}' already exists"),
             Error::UnsupportedFileFormat { found, expected } => write!(
                 f,

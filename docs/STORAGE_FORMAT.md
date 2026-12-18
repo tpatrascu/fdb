@@ -23,7 +23,7 @@ first query spill. Nothing else belongs in the directory:
 | `fdb.lock` | Advisory exclusive open lock (`File::try_lock`). Acquired first; a second process opening the same directory fails with `WouldBlock` rather than corrupting it. Holds no payload (0 bytes). | — |
 | `data.pax` | The paged heap: meta page, catalog page, PAX leaves, B+ tree internals, overflow pages, free pages, and secondary index pages. | [§1](#1-common-page-header-32-bytes-offset-032)–[§6](#6-secondary-index-b-tree-pages-pagetypeindexinternal--6-pagetypeindexleaf--7) |
 | `wal.log` | Write-ahead log; the source of truth for both page state and logical deltas. Replaced atomically via transient `wal.checkpoint.<pid>.<id>` during truncating checkpoints ([`wal/manager.rs`](../src/wal/manager.rs)). | [§7](#7-write-ahead-log-wallog-framing) |
-| `cdc/` | Logical Z-set CDC log: `seg_<16-digit-id>.clog` segments plus `manifest.current` (atomically staged via `manifest.<seq>.tmp`). Frames are recorded when `cdc.enabled` is set or a durable slot or subscribed view watermark exists. | [§8](#8-logical-z-set-cdc-log-db_dircdc) |
+| `cdc/` | Logical Z-set CDC log: `seg_<16-digit-id>.clog` segments plus `generation.floor` and `manifest.current` (atomically staged via `manifest.<seq>.tmp`). Frames are recorded when `cdc.enabled` is set or a durable slot or subscribed view watermark exists. | [§8](#8-logical-z-set-cdc-log-db_dircdc) |
 | `tmp_spill/` | Default namespace for ephemeral query spill files (`q_<query_id>_<seq>.run`), temporary paged run indexes (`x_<seq>.idx`) and their advisory lock (`.fdb-spill.lock`). `exec.spill_dir` selects a configured root instead. | [§8.5](#85-columnar-run-files-run--spine-fdbr-format-v1) |
 
 Only `data.pax`, `wal.log`, and `cdc/` carry durable state. See [`docs/CDC.md`](CDC.md) for how
@@ -131,28 +131,29 @@ Implemented by `MetaPageData` in [`page/meta.rs`](../src/page/meta.rs). Starts i
 | 88     | 4    | `next_index_id`         | Next `IndexId` to allocate |
 | 92     | 4    | `next_view_id`          | Next `ViewId` to allocate |
 | 96     | 8    | `cdc_flushed_commit_ts` | Highest `commit_ts` durably flushed in `<db_dir>/cdc/` at checkpoint |
+| 104 | 8 | `committed_head` | Highest committed timestamp including paired logical DDL |
 
-Bytes `104..page_size` are zero-filled.
+Bytes `112..page_size` are zero-filled.
 
 ### Annotated Hex Dump: Meta Page (`data.pax`, offset `0x0000..0x0070`)
 
-Captured with `xxd -l 112 data.pax` from the reference database after `CHECKPOINT;`:
+Example v1 checkpoint image with committed head 3.
 
 ```text
-00000000: 5000 0000 19a8 a403 0000 0000 0000 0000  P...............
+00000000: 5000 0000 1601 7870 0000 0000 0000 0000  P.....xp........
 00000010: 1e00 0000 0000 0000 0100 0000 0000 0000  ................
 00000020: 5041 5844 4230 3032 0100 0000 0020 0000  PAXDB002..... ..
 00000030: 0500 0000 0000 0000 0100 0000 0200 0000  ................
 00000040: 1d00 0000 0000 0000 0300 0000 0000 0000  ................
 00000050: 0400 0000 0000 0000 0300 0000 0100 0000  ................
-00000060: 0300 0000 0000 0000 0000 0000 0000 0000  ................
+00000060: 0300 0000 0000 0000 0300 0000 0000 0000  ................
 ```
 
 | Offset | Hex bytes (LE) | Field | Decoded value |
 | ---: | --- | --- | --- |
 | `0..2` | `50 00` | `page_magic_type` | `0x50` (`'P'`), `PageType::Meta` (`0`) |
 | `2..4` | `00 00` | `flags` | `0` |
-| `4..8` | `19 a8 a4 03` | `checksum` | `0x03a4a819` (verified CRC32C of 8192 B page with `4..8` zeroed) |
+| `4..8` | `16 01 78 70` | `checksum` | `0x70780116` (verified CRC32C of 8192 B page with `4..8` zeroed) |
 | `8..12` | `00 00 00 00` | `page_id` | `PageId(0)` |
 | `12..16` | `00 00 00 00` | `table_id` | `TableId(0)` |
 | `16..24` | `1e 00 00 00 00 00 00 00` | `lsn` | `Lsn(30)` (LSN of checkpoint's `PageImage(META)` frame) |
@@ -171,7 +172,7 @@ Captured with `xxd -l 112 data.pax` from the reference database after `CHECKPOIN
 | `88..92` | `03 00 00 00` | `next_index_id` | `3` (`items_pkey` = 1, `idx_cat_price` = 2) |
 | `92..96` | `01 00 00 00` | `next_view_id` | `1` |
 | `96..104` | `03 00 00 00 00 00 00 00` | `cdc_flushed_commit_ts` | `3` |
-| `104..112` | `00 00 00 00 00 00 00 00` | (unused) | Zero-filled through byte `8191` |
+| `104..112` | `03 00 00 00 00 00 00 00` | `committed_head` | `3` |
 
 ### Catalog Page (`PageId(1)`, `PageType::Catalog`)
 
@@ -410,7 +411,7 @@ Sequential stream of CRC32C-checksummed frames:
 | 32     | `payload_len` | `payload` | Record-specific binary payload |
 
 > **Byte-order note on `WAL_MAGIC`:** Unlike `FILE_MAGIC` (`b"PAXDB002"`) and the CDC/Run byte-array
-> magics (`b"FDBC"`, `b"CFRM"`, `b"FDBB"`, `b"FDBM"`, `b"FDBR"`), `WAL_MAGIC` is defined as the
+> magics (`b"FDBC"`, `b"CFRM"`, `b"FDBB"`, `b"FDSM"`, `b"FDBR"`), `WAL_MAGIC` is defined as the
 > `u32` constant `0x5741_4C32` and written with `.to_le_bytes()`. In a hex dump, every WAL frame
 > therefore starts with `32 4c 41 57` (`"2LAW"`).
 
@@ -433,7 +434,7 @@ Sequential stream of CRC32C-checksummed frames:
 | 15 | `LogicalDdl` | `commit_ts: u64`, `payload_len: u32`, encoded `CdcEntry::Ddl` bytes (appended atomically immediately before its committing `PageImage(CATALOG)` or `DropTable` record) |
 | 16 | `TxnCommit` | `txn_id: u64`, `commit_ts: u64` |
 | 17 | `TxnAbort` | `txn_id: u64` |
-| 18 | `Checkpoint` | `checkpoint_lsn: u64`, `next_txn_id: u64`, `next_commit_ts: u64`, `cdc_flushed_commit_ts: u64`, `committed_count: u32`, `[(txn_id: u64, commit_ts: u64); committed_count]`, `aborted_count: u32`, `[txn_id: u64; aborted_count]` |
+| 18 | `Checkpoint` | `checkpoint_lsn: u64`, `next_txn_id: u64`, `next_commit_ts: u64`, `committed_head: u64`, `cdc_flushed_commit_ts: u64`, `committed_count: u32`, `[(txn_id: u64, commit_ts: u64); committed_count]`, `aborted_count: u32`, `[txn_id: u64; aborted_count]` |
 
 Records 6, 8 and 12 share one **retired-page list** encoding (`encode_drop_page_list` /
 `decode_drop_page_list` in [`wal/record.rs`](../src/wal/record.rs)). A leading `page_encoding: u8`
@@ -456,39 +457,38 @@ A `DropTable` frame atomically records catalog removal and retired tree/overflow
 interrupted builds reclaim cleanly. Checkpoint WALs also retain a checksummed `PageImage` for
 `PageId(0)` so recovery can restore the meta page.
 
-### Annotated Hex Dump: WAL Frame (`wal.log`, offset `0x0000..0x0068`)
+### Annotated Hex Dump: WAL Frame (`wal.log`, offset `0x0000..0x0070`)
 
-Captured with `xxd -l 104 wal.log` from the reference database after `CHECKPOINT;` (Frame 0:
-`WalRecord::Checkpoint`, 32-byte header + 72-byte payload = 104 bytes total; immediately followed
-at `0x0068` by Frame 1, the `PageImage` backup of `PageId(0)`):
+Example checkpoint frame with a 32-byte header and an 80-byte payload. The meta image follows at `0x0070`.
 
 ```text
-00000000: 324c 4157 7a95 560f 1d00 0000 0000 0000  2LAWz.V.........
-00000010: 0000 0000 0000 0000 1200 0000 4800 0000  ............H...
+00000000: 324c 4157 786d b7a9 1d00 0000 0000 0000  2LAWxm..........
+00000010: 0000 0000 0000 0000 1200 0000 5000 0000  ............P...
 00000020: 1d00 0000 0000 0000 0300 0000 0000 0000  ................
 00000030: 0400 0000 0000 0000 0300 0000 0000 0000  ................
-00000040: 0200 0000 0200 0000 0000 0000 0300 0000  ................
-00000050: 0000 0000 0100 0000 0000 0000 0200 0000  ................
-00000060: 0000 0000 0000 0000                      ........
+00000040: 0300 0000 0000 0000 0200 0000 0200 0000  ................
+00000050: 0000 0000 0300 0000 0000 0000 0100 0000  ................
+00000060: 0000 0000 0200 0000 0000 0000 0000 0000  ................
 ```
 
 | Offset | Hex bytes (LE) | Field | Decoded value |
 | ---: | --- | --- | --- |
 | `0..4` | `32 4c 41 57` | `magic` | `0x57414C32` (`"WAL2"` stored LE -> raw ASCII `"2LAW"`) |
-| `4..8` | `7a 95 56 0f` | `crc32c` | `0x0f56957a` (verified CRC32C over bytes `8..104`) |
+| `4..8` | `78 6d b7 a9` | `crc32c` | `0xa9b76d78` (verified CRC32C over bytes `8..112`) |
 | `8..16` | `1d 00 00 00 00 00 00 00` | `lsn` | `Lsn(29)` |
 | `16..24` | `00 00 00 00 00 00 00 00` | `txn_id` | `TxnId(0)` (`TxnId::NONE`) |
 | `24` | `12` | `record_type` | `18` (`WalRecordType::Checkpoint`) |
 | `25..28` | `00 00 00` | `reserved` | `0` |
-| `28..32` | `48 00 00 00` | `payload_len` | `72` (`0x48`) |
+| `28..32` | `50 00 00 00` | `payload_len` | `80` (`0x50`) |
 | `32..40` | `1d 00 00 00 00 00 00 00` | `checkpoint_lsn` | `Lsn(29)` |
 | `40..48` | `03 00 00 00 00 00 00 00` | `next_txn_id` | `TxnId(3)` |
 | `48..56` | `04 00 00 00 00 00 00 00` | `next_commit_ts` | `4` |
-| `56..64` | `03 00 00 00 00 00 00 00` | `cdc_flushed_commit_ts` | `3` |
-| `64..68` | `02 00 00 00` | `committed_count` | `2` |
-| `68..84` | `02 00 00 00 00 00 00 00 03 00 00 00 00 00 00 00` | `committed_txns[0]` | `(TxnId(2), commit_ts = 3)` |
-| `84..100` | `01 00 00 00 00 00 00 00 02 00 00 00 00 00 00 00` | `committed_txns[1]` | `(TxnId(1), commit_ts = 2)` |
-| `100..104` | `00 00 00 00` | `aborted_count` | `0` |
+| `56..64` | `03 00 00 00 00 00 00 00` | `committed_head` | `3` |
+| `64..72` | `03 00 00 00 00 00 00 00` | `cdc_flushed_commit_ts` | `3` |
+| `72..76` | `02 00 00 00` | `committed_count` | `2` |
+| `76..92` | `02 00 00 00 00 00 00 00 03 00 00 00 00 00 00 00` | `committed_txns[0]` | `(TxnId(2), commit_ts = 3)` |
+| `92..108` | `01 00 00 00 00 00 00 00 02 00 00 00 00 00 00 00` | `committed_txns[1]` | `(TxnId(1), commit_ts = 2)` |
+| `108..112` | `00 00 00 00` | `aborted_count` | `0` |
 
 ---
 
@@ -581,7 +581,7 @@ Captured with `xxd -s 0x88 -l 72 cdc/seg_0000000000000001.clog` from the referen
 
 | Range | Field |
 | :-- | :-- |
-| `[0..4]` | `magic` = `"FDBM"` |
+| `[0..4]` | `magic` = `"FDSM"` |
 | `[4..8]` | `format_version` = `1u32` — checked for **exact equality**; a mismatch is `Error::UnsupportedFormatVersion` |
 | `[8..12]` | `body_crc32c: u32` — CRC32C over **every byte from offset 12 to EOF** (the header's own fields are not covered; the magic and version are validated by direct comparison) |
 
@@ -593,7 +593,10 @@ Captured with `xxd -s 0x88 -l 72 cdc/seg_0000000000000001.clog` from the referen
 | 8 | `next_seg_id: u64` |
 | 8 | `flushed_commit_ts: u64` |
 | 8 | `min_available_commit_ts: u64` — oldest `commit_ts` this log can still serve (`0` = nothing pruned) |
-| 8 | `recording_complete_from: u64` — F-003 arming floor: `A + 1` for a consumer that armed frame recording at commit `A` before the log recorded any frame, with recording on ever since (`0` = unset). The first frame `F` then makes history available from `min(F, A + 1)`. Persisted so a reopen before the first frame keeps it; cleared (and the clearing persisted) once nothing records frames |
+| 8 | `recording_complete_from: u64` — inclusive start of continuous recording, zero when idle |
+| 8 | `next_generation: u64` — nonzero, checked allocator shared by all slots |
+| 8 | `reseed_through: u64` — a cut below this boundary cannot prove continuous coverage |
+| 1 | `pending_gap: u8` — resolve unknown history loss against the recovered head before projecting |
 | 4 | `segment_count: u32` |
 | `45 * segment_count` | `CdcSegmentMeta` records, oldest first |
 | 4 | `slot_count: u32` |
@@ -618,9 +621,13 @@ Each **`CdcSlot`** is variable-length:
 | 4 | `name_len: u32` |
 | `name_len` | `name` UTF-8 bytes |
 | 8 | `acked_commit_ts: u64` |
-| 1 | `has_table_filter: u8` — `0` = no filter (all tables), `1` = a filter follows; any other value is rejected as corruption |
-| 4 | `table_count: u32` — **present only when `has_table_filter == 1`** |
-| `4 * table_count` | one `table_id: u32` per filtered table — **present only when `has_table_filter == 1`** |
+| 8 | `generation: u64` — unique, nonzero and below `next_generation` |
+| 1 | `bootstrap_pending: u8` — zero or one |
+| 1 | `scope: u8` — zero for all base tables or one for a fixed set |
+| 4 | Fixed set only, nonzero `table_count: u32` |
+| variable | Per selected ID in ascending order, a full `TableSchema` with ID, version, name and ordered column definitions including defaults, then `has_predicate: u8` and, if set, a length-prefixed UTF-8 expression |
+
+Slot names are limited to 1024 bytes and predicates to 1 MiB. Before publishing a new generation the engine syncs `cdc/generation.tmp`, renames it to `cdc/generation.floor` and syncs the directory. This file holds a little-endian u64 next-generation floor followed by its CRC32C. It prevents ID reuse when the manifest must be rebuilt from segments. If only the floor is damaged, it is rewritten from the verified manifest. If the manifest is lost too, the open fails, because unused generations can no longer be told apart. A temporary manifest supplies only segment metadata during salvage. Recreate subscriptions after loss of the authoritative directory.
 
 - Every `u32` count (`segment_count`, `slot_count`, `name_len`, `table_count`) is bounded against the bytes that remain *before* anything is reserved for it, so a corrupt count reports `Error::CdcCorrupt` with the offending field's offset instead of attempting a huge allocation. Decoding also rejects **trailing bytes** after the last slot.
 - Atomically written via `manifest.<seq>.tmp` -> `sync_all` -> `rename` -> directory `fsync`. `manifest.current` is read and CRC-verified **before** any leftover `manifest.*.tmp` is swept; if it is missing or undecodable, a CRC-verified `manifest.<seq>.tmp` is adopted and promoted in its place. If nothing decodes, the caller rebuilds state by scanning the `.clog` files rather than assuming empty history.
@@ -629,7 +636,7 @@ Each **`CdcSlot`** is variable-length:
 1. Stage 1 logs `[LogicalDeltaChunk..., TxnCommit]` atomically into `wal.log`; Stage 2 runs one group `fdatasync`.
 2. Stage 3 appends the committed frame to `cdc/seg_*.clog` in strict `commit_ts` order.
 3. `checkpoint()` calls `cdc.flush_and_sync()` **before** truncating `wal.log`.
-4. `Database::open()` sanitizes/truncates any torn `.clog` tail, runs WAL recovery, and projects all committed frames with `commit_ts > cdc_last_ts` into `cdc/` before `sync`. A frame that cannot be projected never fails `open()`: the CDC log is marked degraded (`CdcStats::degraded`), an I/O-class failure stops projection and keeps the remaining frames in `wal.log` (`degraded_retryable`, so `checkpoint()` will not truncate it), and any other failure skips just that frame.
+4. `Database::open()` sanitizes/truncates any torn `.clog` tail, runs WAL recovery, discards frames above the recovered committed head (whole segment files, then the manifest, then the cut of the last file), and projects all committed frames with `commit_ts > cdc_last_ts` into `cdc/` before `sync`. A frame that cannot be projected never fails `open()`: the CDC log is marked degraded (`CdcStats::degraded`), an I/O-class failure stops projection and keeps the remaining frames in `wal.log` (appends stay blocked, so `checkpoint()` will not truncate it), and any other failure skips just that frame.
 
 ### 8.4 Size limits
 - One `.clog` frame payload — i.e. one whole transaction's CDC frame — is capped at **256 MiB** (`MAX_FRAME_PAYLOAD_LEN`, tunable downward via `cdc.max_txn_frame_bytes`). The cap is enforced **before** the transaction is appended to `wal.log`, so an oversized transaction fails cleanly pre-commit with `Error::Unsupported` instead of committing durably with a CDC frame that can never be written. `Database::open()`'s WAL-tail projection applies the identical cap.

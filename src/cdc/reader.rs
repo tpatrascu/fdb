@@ -1,13 +1,18 @@
 //! Sequential and blocking-tail reader over the logical Z-set CDC log or live materialized
 //! view delta stream (`CdcReader`).
 
+use super::{CdcReadEvent, CdcSlot, CdcSubscription, subscription::Predicates};
+use crate::exec::spill::run_file::{batch_reservation_overhead, retain_shared_batch_reservation};
+use crate::wal::manager::WalManager;
+use std::sync::Weak;
+
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::cdc::codec::{unpack_frame_entries, unpack_frame_entries_admitted};
-use crate::cdc::log::CdcLog;
+use crate::cdc::log::{CdcLog, SlotHead};
 use crate::cdc::segment::{RawFrameHeader, SegmentReader, segment_filename};
 use crate::cdc::{CdcBatch, CdcDdlEvent, CdcEntry};
 use crate::dbsp::view::ViewCdcSubscription;
@@ -145,6 +150,8 @@ struct LogCdcReader {
     slot_name: Option<String>,
     table_filter: Option<HashSet<TableId>>,
     current_seg: Option<SegmentReader>,
+    frame_bytes: usize,
+    decoded_blocks: usize,
     /// Local schema column names discovered from `CreateTable`/`AddColumn` DDL events in the stream
     /// (ensures readable column names even if a table was subsequently dropped before reopen).
     local_col_names: HashMap<TableId, Vec<String>>,
@@ -175,6 +182,8 @@ impl LogCdcReader {
             slot_name,
             table_filter: table_filter.map(|v| v.into_iter().collect()),
             current_seg: None,
+            frame_bytes: 0,
+            decoded_blocks: 0,
             local_col_names: HashMap::new(),
             last_ddl_commit_ts: 0,
         })
@@ -206,7 +215,9 @@ impl LogCdcReader {
                     CdcDdlEvent::AddColumn {
                         table_id, column, ..
                     } => {
-                        if let Some(names) = self.local_col_names.get_mut(table_id) {
+                        if let Some(names) = self.local_col_names.get_mut(table_id)
+                            && !names.contains(&column.name)
+                        {
                             names.push(column.name.clone());
                         }
                     }
@@ -237,6 +248,26 @@ impl LogCdcReader {
         through: u64,
     ) -> Result<AdmittedReadOutcome> {
         loop {
+            let outcome = self.read_admitted_frame(memory, through)?;
+            if let AdmittedReadOutcome::Batch(b) = &outcome {
+                self.observe_ddl_entries(b.batch.commit_ts, &b.batch.entries);
+                self.next_commit_ts = b.batch.commit_ts + 1;
+                if b.batch.entries.is_empty() {
+                    continue;
+                }
+            }
+            return Ok(outcome);
+        }
+    }
+
+    /// Read one complete frame, including a frame pruned to zero entries.
+    /// The caller commits DDL and logical position after its own fallible work.
+    fn read_admitted_frame(
+        &mut self,
+        memory: &Arc<MemoryManager>,
+        through: u64,
+    ) -> Result<AdmittedReadOutcome> {
+        loop {
             let Some(hdr) = self.peek_next_frame_header()? else {
                 return Ok(AdmittedReadOutcome::Empty);
             };
@@ -250,6 +281,7 @@ impl LogCdcReader {
                 continue;
             }
 
+            self.frame_bytes = hdr.payload_len;
             let mut frame_res =
                 memory.reserve_with_kind("async_view_cdc_decode", ReservationKind::ViewCdc, None);
             let mut peak_needed = hdr.payload_len;
@@ -280,12 +312,14 @@ impl LogCdcReader {
                 seg.read_frame_body(&hdr)?
             };
 
+            self.decoded_blocks = 0;
             let entries = match unpack_frame_entries_admitted(
                 &frame.payload,
                 self.table_filter.as_ref(),
                 &mut frame_res,
                 &mut peak_needed,
                 |tid, _ver| {
+                    self.decoded_blocks += 1;
                     self.local_col_names
                         .get(&tid)
                         .cloned()
@@ -327,14 +361,7 @@ impl LogCdcReader {
             // retained Arrow delta footprint.
             drop(frame);
 
-            self.observe_ddl_entries(commit_ts, &entries);
             let filtered = self.filter_entries(entries);
-            self.next_commit_ts = commit_ts + 1;
-
-            if filtered.is_empty() {
-                drop(frame_res);
-                continue;
-            }
 
             let retained_bytes = filtered
                 .iter()
@@ -346,8 +373,11 @@ impl LogCdcReader {
                 .saturating_add(filtered.capacity().saturating_mul(size_of::<CdcEntry>()));
             if frame_res.reserved() > retained_bytes {
                 frame_res.shrink(frame_res.reserved() - retained_bytes);
-            } else if retained_bytes > frame_res.reserved() {
-                frame_res.try_grow(retained_bytes - frame_res.reserved())?;
+            } else if retained_bytes > frame_res.reserved()
+                && let Err(e) = frame_res.try_grow(retained_bytes - frame_res.reserved())
+            {
+                self.rewind_to(self.next_commit_ts);
+                return Err(e);
             }
             return Ok(AdmittedReadOutcome::Batch(AdmittedCdcBatch {
                 batch: CdcBatch {
@@ -368,15 +398,15 @@ impl LogCdcReader {
             if frame.commit_ts < self.next_commit_ts {
                 continue;
             }
-            self.next_commit_ts = frame.commit_ts + 1;
 
             let entries = unpack_frame_entries(&frame.payload, |tid, _ver| {
                 self.local_col_names
                     .get(&tid)
                     .cloned()
                     .or_else(|| self.log.table_column_names(tid))
-            })?;
-
+            })
+            .inspect_err(|_| self.rewind_to(self.next_commit_ts))?;
+            self.next_commit_ts = frame.commit_ts + 1;
             self.observe_ddl_entries(frame.commit_ts, &entries);
             let filtered = self.filter_entries(entries);
 
@@ -520,5 +550,238 @@ impl LogCdcReader {
             .as_mut()
             .expect("peek_next_frame_header leaves current_seg open");
         seg.read_frame_body(&hdr).map(Some)
+    }
+}
+
+/// Per-reader work counters. Byte counts exclude frame headers.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CdcSlotReaderStats {
+    pub frames_examined: u64,
+    pub payload_bytes: u64,
+    pub blocks_decoded: u64,
+    pub rows_decoded: u64,
+    pub rows_selected: u64,
+    pub identity_batches: u64,
+    pub gathered_batches: u64,
+    pub progress_events: u64,
+    pub output_bytes: u64,
+}
+
+/// A generation-bound durable cursor. Only returned event boundaries can be acknowledged.
+pub struct CdcSlotReader {
+    cursor: LogCdcReader,
+    slot: CdcSlot,
+    memory: Arc<MemoryManager>,
+    predicates: Predicates,
+    delivered: u64,
+    stats: CdcSlotReaderStats,
+    wal: Option<Weak<WalManager>>,
+}
+
+impl CdcSlotReader {
+    pub(crate) fn open(
+        log: Arc<CdcLog>,
+        memory: Arc<MemoryManager>,
+        slot: CdcSlot,
+        wal: Option<Weak<WalManager>>,
+    ) -> Result<Self> {
+        if slot.bootstrap_pending {
+            return Err(Error::CdcBootstrapPending(slot.name));
+        }
+        let selected = match &slot.subscription {
+            CdcSubscription::AllTables => None,
+            CdcSubscription::Tables(tables) => Some(tables.iter().map(|t| t.table_id).collect()),
+        };
+        let predicates = crate::stack::preparing(&memory, || Predicates::compile(&slot))?;
+        log.check_slot(&slot)?;
+        let delivered = slot.acked_commit_ts;
+        let mut cursor = LogCdcReader::new(log, delivered + 1, Some(slot.name.clone()), selected)?;
+        for s in &slot.schemas {
+            cursor.local_col_names.insert(
+                s.table_id,
+                s.columns.iter().map(|c| c.name.clone()).collect(),
+            );
+        }
+        Ok(Self {
+            cursor,
+            slot,
+            memory,
+            predicates,
+            delivered,
+            wal,
+            stats: Default::default(),
+        })
+    }
+
+    pub fn stats(&self) -> CdcSlotReaderStats {
+        self.stats
+    }
+    pub fn generation(&self) -> u64 {
+        self.slot.generation
+    }
+    pub fn position(&self) -> u64 {
+        self.delivered
+    }
+
+    pub fn ack(&self, through_commit_ts: u64) -> Result<()> {
+        self.cursor
+            .log
+            .ack_slot(&self.slot, through_commit_ts, self.delivered)
+    }
+
+    pub fn next_event(&mut self) -> Result<Option<CdcReadEvent>> {
+        self.poll(None)
+    }
+
+    pub fn next_event_blocking(
+        &mut self,
+        timeout: Option<Duration>,
+    ) -> Result<Option<CdcReadEvent>> {
+        let deadline = timeout.and_then(|t| Instant::now().checked_add(t));
+        loop {
+            if let Some(event) = self.poll(deadline)? {
+                return Ok(Some(event));
+            }
+            if !self
+                .cursor
+                .log
+                .wait_slot(&self.slot, self.cursor.next_commit_ts, deadline)?
+            {
+                return Ok(None);
+            }
+        }
+    }
+
+    fn poll(&mut self, deadline: Option<Instant>) -> Result<Option<CdcReadEvent>> {
+        let first = self.cursor.next_commit_ts;
+        let SlotHead { head, last_frame } = self.cursor.log.slot_head(&self.slot, first)?;
+        if head < first || self.cursor.log.is_closed() {
+            return Ok(None);
+        }
+        // A relaxed-sync database must fence the sampled prefix before exporting it.
+        if let Some(wal) = &self.wal {
+            let Some(wal) = wal.upgrade() else {
+                return Ok(None);
+            };
+            wal.flush_sync()?;
+        }
+        for i in 0..64 {
+            let next = self.cursor.next_commit_ts;
+            if next > head || (i > 0 && deadline.is_some_and(|d| Instant::now() >= d)) {
+                break;
+            }
+            let result = self.read_one(head);
+            let batch = match result {
+                Err(e) => {
+                    self.cursor.rewind_to(next);
+                    return Err(e);
+                }
+                Ok(None) => {
+                    // Both bounds come from one sample, so concurrent appends cannot hide a
+                    // frame that was recorded by then and is unreadable now.
+                    if last_frame >= next {
+                        return Err(Error::CdcCorrupt {
+                            path: self.cursor.log.cdc_dir().clone(),
+                            offset: 0,
+                            reason: "missing committed CDC frame".into(),
+                        });
+                    }
+                    self.cursor.next_commit_ts = head.saturating_add(1);
+                    break;
+                }
+                Ok(Some(b)) => b,
+            };
+            if let Err(err) = self.cursor.log.slot_head(&self.slot, next) {
+                self.cursor.rewind_to(next);
+                return Err(err);
+            }
+            self.cursor
+                .observe_ddl_entries(batch.commit_ts, &batch.entries);
+            self.cursor.next_commit_ts = batch.commit_ts + 1;
+            if !batch.entries.is_empty() {
+                self.delivered = batch.commit_ts;
+                return Ok(Some(CdcReadEvent::Batch(batch)));
+            }
+        }
+        self.cursor.log.slot_head(&self.slot, first)?;
+        self.stats.progress_events += 1;
+        self.delivered = self.cursor.position();
+        Ok(Some(CdcReadEvent::Progress {
+            through_commit_ts: self.delivered,
+        }))
+    }
+
+    fn read_one(&mut self, head: u64) -> Result<Option<CdcBatch>> {
+        let AdmittedCdcBatch {
+            mut batch,
+            mut reservation,
+        } = match self.cursor.read_admitted_frame(&self.memory, head)? {
+            AdmittedReadOutcome::Empty => return Ok(None),
+            AdmittedReadOutcome::TemporaryPressure { needed, .. }
+            | AdmittedReadOutcome::PermanentlyOversized { needed, .. } => {
+                return Err(Error::MemoryLimitExceeded {
+                    requested: needed,
+                    limit: self.memory.limit_bytes(),
+                });
+            }
+            AdmittedReadOutcome::Batch(b) => b,
+        };
+        let mut stats = self.stats;
+        stats.frames_examined += 1;
+        stats.blocks_decoded += self.cursor.decoded_blocks as u64;
+        stats.payload_bytes += self.cursor.frame_bytes as u64;
+        let mut retained = 0usize;
+        reservation.try_grow(batch.entries.len().saturating_mul(size_of::<CdcEntry>()))?;
+        let mut kept = Vec::with_capacity(batch.entries.len());
+        for entry in batch.entries {
+            if let CdcEntry::ZSetDelta {
+                table_id,
+                schema_version,
+                delta,
+            } = entry
+            {
+                stats.rows_decoded += delta.num_rows() as u64;
+                let Some(delta) =
+                    self.predicates
+                        .select(table_id, schema_version, &delta, &self.memory)?
+                else {
+                    continue;
+                };
+                stats.rows_selected += delta.num_rows() as u64;
+                let bytes = exec_batch_memory_bytes(&delta);
+                stats.output_bytes += bytes as u64;
+                if !delta.is_charged_or_pinned() {
+                    stats.identity_batches += 1;
+                    retained = retained
+                        .saturating_add(bytes)
+                        .saturating_add(batch_reservation_overhead(delta.num_columns(), true));
+                } else {
+                    stats.gathered_batches += 1;
+                }
+                kept.push(CdcEntry::ZSetDelta {
+                    table_id,
+                    schema_version,
+                    delta,
+                });
+            } else {
+                kept.push(entry)
+            }
+        }
+        if retained > reservation.reserved() {
+            reservation.try_grow(retained - reservation.reserved())?;
+        } else {
+            reservation.shrink(reservation.reserved() - retained);
+        }
+        let owner = Arc::new(reservation);
+        for entry in &mut kept {
+            if let CdcEntry::ZSetDelta { delta, .. } = entry
+                && !delta.is_charged_or_pinned()
+            {
+                *delta = retain_shared_batch_reservation(delta.clone(), owner.clone())?;
+            }
+        }
+        self.stats = stats;
+        batch.entries = kept;
+        Ok(Some(batch))
     }
 }

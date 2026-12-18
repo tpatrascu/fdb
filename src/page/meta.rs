@@ -51,6 +51,7 @@ pub struct MetaPageData {
     pub checkpoint_lsn: Lsn,
     pub next_txn_id: TxnId,
     pub next_commit_ts: u64,
+    pub committed_head: u64,
     pub cdc_flushed_commit_ts: u64,
     pub lsn: Lsn,
 }
@@ -68,6 +69,7 @@ impl MetaPageData {
             checkpoint_lsn: Lsn::ZERO,
             next_txn_id: TxnId(1),
             next_commit_ts: 1,
+            committed_head: 0,
             cdc_flushed_commit_ts: 0,
             lsn: Lsn::ZERO,
         }
@@ -97,6 +99,7 @@ impl MetaPageData {
         buf[80..88].copy_from_slice(&self.next_commit_ts.to_le_bytes());
         buf[88..92].copy_from_slice(&self.next_index_id.to_le_bytes());
         buf[92..96].copy_from_slice(&self.next_view_id.to_le_bytes());
+        buf[104..112].copy_from_slice(&self.committed_head.to_le_bytes());
         buf[96..104].copy_from_slice(&self.cdc_flushed_commit_ts.to_le_bytes());
         stamp_page_checksum(buf);
     }
@@ -142,6 +145,7 @@ impl MetaPageData {
             checkpoint_lsn: Lsn(u64::from_le_bytes(buf[64..72].try_into().unwrap())),
             next_txn_id: TxnId(u64::from_le_bytes(buf[72..80].try_into().unwrap())),
             next_commit_ts: u64::from_le_bytes(buf[80..88].try_into().unwrap()),
+            committed_head: u64::from_le_bytes(buf[104..112].try_into().unwrap()),
             cdc_flushed_commit_ts: u64::from_le_bytes(buf[96..104].try_into().unwrap()),
             lsn: hdr.lsn,
         })

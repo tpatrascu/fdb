@@ -135,15 +135,22 @@ impl TxnManager {
         next_commit_ts: u64,
         recovered: HashMap<TxnId, RecoveredTxnStatus>,
     ) -> Self {
-        Self::with_commit_lock(next_txn_id, next_commit_ts, recovered, Some(Mutex::new(())))
+        Self::with_commit_lock(
+            next_txn_id,
+            next_commit_ts,
+            recovered,
+            Some(Mutex::new(())),
+            0,
+        )
     }
 
     pub(crate) fn new_for_database(
+        committed_head: u64,
         next_txn_id: TxnId,
         next_commit_ts: u64,
         recovered: HashMap<TxnId, RecoveredTxnStatus>,
     ) -> Self {
-        Self::with_commit_lock(next_txn_id, next_commit_ts, recovered, None)
+        Self::with_commit_lock(next_txn_id, next_commit_ts, recovered, None, committed_head)
     }
 
     fn with_commit_lock(
@@ -151,9 +158,10 @@ impl TxnManager {
         next_commit_ts: u64,
         recovered: HashMap<TxnId, RecoveredTxnStatus>,
         standalone_commit_lock: Option<Mutex<()>>,
+        committed_head: u64,
     ) -> Self {
         let mut statuses = HashMap::with_capacity(recovered.len());
-        let mut published_commit_ts = 0;
+        let mut published_commit_ts = committed_head;
         for (tid, st) in recovered {
             match st {
                 RecoveredTxnStatus::Committed(ts) => {

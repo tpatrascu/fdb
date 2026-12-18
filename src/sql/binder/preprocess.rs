@@ -384,3 +384,79 @@ pub fn statement_buffer_complete(sql: &str) -> bool {
                 .is_none_or(|token| matches!(token, Token::SemiColon))
         })
 }
+
+/// Bind against the enrollment schema even if the table has since been dropped.
+/// Also returns how many leading columns the expression needs.
+pub(crate) fn bind_cdc_predicate(
+    schema: &TableSchema,
+    sql: &str,
+) -> Result<(crate::exec::vec_expr::VecExpr, usize)> {
+    let dialect = PostgreSqlDialect {};
+    let tokens = Tokenizer::new(&dialect, sql)
+        .tokenize_with_location()
+        .map_err(|e| Error::SqlParse(e.to_string()))?;
+    let depth = check_token_budget(tokens.iter().map(|t| &t.token))?;
+    crate::stack::with_syntax_headroom(depth.recursive, depth.levels, || {
+        let mut parser = Parser::new(&dialect)
+            .with_recursion_limit(384)
+            .with_tokens_with_locations(tokens);
+        let ast = parser
+            .parse_expr()
+            .map_err(|e| Error::SqlParse(e.to_string()))?;
+        if parser.peek_token().token != Token::EOF {
+            return Err(Error::SqlParse(
+                "expected exactly one CDC expression".into(),
+            ));
+        }
+        let width = schema.columns.len();
+        let relation = BoundRelation {
+            source: BoundSource::Table(schema.table_id),
+            name: schema.name.clone(),
+            alias: schema.name.clone(),
+            offset: 0,
+            width,
+            user_col_count: width,
+            columns: schema
+                .columns
+                .iter()
+                .map(|c| ScopeColumn {
+                    name: c.name.clone(),
+                    data_type: c.data_type,
+                    nullable: c.nullable,
+                    is_system: false,
+                })
+                .collect(),
+            schema_version: Some(schema.version),
+            indexes: vec![],
+        };
+        let expr = bind_scalar_expr(&ast, &Scope::from_single(&relation))?;
+        if expr.inferred_type() != Some(DataType::Bool) || expr.has_params() {
+            return Err(Error::SqlPlan(
+                "CDC requires a Boolean expression without parameters".into(),
+            ));
+        }
+        let mut invalid = false;
+        expr.visit_nodes(&mut |node| match node {
+            BoundExpr::ColumnRef { name, .. } if name == "_row_id" => invalid = true,
+            BoundExpr::InList { list, .. } => {
+                for item in list {
+                    let mut refs = std::collections::BTreeSet::new();
+                    item.collect_col_refs(&mut refs);
+                    invalid |= !refs.is_empty();
+                }
+            }
+            _ => {}
+        });
+        if invalid {
+            return Err(Error::SqlPlan(
+                "CDC excludes _row_id and nonconstant IN lists".into(),
+            ));
+        }
+        let mut operands = std::collections::BTreeSet::new();
+        expr.collect_col_refs(&mut operands);
+        Ok((
+            crate::exec::vec_expr::VecExpr::from_bound(&expr).compile(),
+            operands.last().map_or(0, |index| index + 1),
+        ))
+    })
+}

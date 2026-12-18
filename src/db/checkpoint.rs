@@ -121,11 +121,13 @@ impl Database {
         let oldest_active = self.txn_mgr.oldest_active_read_ts();
         let no_active_txns = oldest_active >= next_commit_ts;
 
+        let committed_head = self.latest_commit_ts();
         let approx_lsn = Lsn(self.wal.current_lsn().0 + 1);
         let ck_record = WalRecord::Checkpoint {
             checkpoint_lsn: approx_lsn,
             next_txn_id,
             next_commit_ts,
+            committed_head,
             cdc_flushed_commit_ts,
             committed_txns,
             aborted_txns,
@@ -147,6 +149,7 @@ impl Database {
             checkpoint_lsn: approx_lsn,
             next_txn_id,
             next_commit_ts,
+            committed_head,
             cdc_flushed_commit_ts,
             lsn: Lsn(approx_lsn.0 + 1),
         };
@@ -161,7 +164,7 @@ impl Database {
         // `wal.log` keeps growing while retryably degraded; the condition is observable through
         // `CdcStats::degraded` / `CdcStats::degraded_retryable`. A permanent (non-retryable)
         // degradation is an already-acknowledged gap, so it must not block truncation.
-        let cdc_retryably_degraded = self.cdc.degradation().is_some_and(|d| d.retryable);
+        let cdc_retryably_degraded = self.cdc.requires_wal_repair();
         let ck_lsn = if no_active_txns && !cdc_retryably_degraded {
             self.wal.reset_with_checkpoint(ck_record, image)?
         } else {

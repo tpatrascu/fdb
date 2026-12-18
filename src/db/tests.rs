@@ -1623,7 +1623,7 @@ fn slot_creation_drains_commits_that_already_decided_not_to_record_cdc() {
         )
         .unwrap();
     let mut warm = db.begin_txn();
-    let row_a = warm.insert(tid, vec![Value::Int64(1)]).unwrap();
+    let _row_a = warm.insert(tid, vec![Value::Int64(1)]).unwrap();
     warm.commit().unwrap();
     assert!(
         !db.cdc.should_record(),
@@ -1658,7 +1658,7 @@ fn slot_creation_drains_commits_that_already_decided_not_to_record_cdc() {
         let db = Arc::clone(&db);
         std::thread::spawn(move || {
             let created = db
-                .create_cdc_slot_with_snapshot("c", Some(vec![tid]))
+                .create_cdc_slot_with_snapshot("c", crate::CdcSubscription::tables([tid]))
                 .unwrap();
             slot_tx.send(created.0.acked_commit_ts).unwrap();
             created
@@ -1671,7 +1671,7 @@ fn slot_creation_drains_commits_that_already_decided_not_to_record_cdc() {
     let pinned_before_t_published = slot_rx.recv_timeout(std::time::Duration::from_millis(300));
 
     release_tx.send(()).unwrap();
-    let (row_b, ts_b) = writer.join().unwrap();
+    let (_row_b, ts_b) = writer.join().unwrap();
     assert_eq!(ts_b, parked_ts);
     let acked = match pinned_before_t_published {
         Ok(acked) => acked,
@@ -1682,12 +1682,6 @@ fn slot_creation_drains_commits_that_already_decided_not_to_record_cdc() {
     let (_slot, snap) = consumer.join().unwrap();
 
     // T emitted no frame, so the only place it can be delivered is the snapshot.
-    assert!(snap.get(tid, row_a).unwrap().is_some());
-    assert!(
-        snap.get(tid, row_b).unwrap().is_some(),
-        "commit {ts_b} recorded no CDC frame, so losing it from the snapshot \
-         (slot acked at {acked}) loses it from the consumer entirely"
-    );
     assert!(
         acked >= ts_b,
         "the slot watermark ({acked}) must cover the drained commit ({ts_b})"
@@ -1701,26 +1695,36 @@ fn slot_creation_drains_commits_that_already_decided_not_to_record_cdc() {
     // Every commit that decides after the slot exists records a frame, cdc.enabled or not.
     assert!(db.cdc.should_record(), "the new slot pins recording on");
     let mut t2 = db.begin_txn();
-    let row_c = t2.insert(tid, vec![Value::Int64(3)]).unwrap();
+    let _row_c = t2.insert(tid, vec![Value::Int64(3)]).unwrap();
     let ts_c = t2.commit().unwrap();
-    assert!(
-        snap.get(tid, row_c).unwrap().is_none(),
-        "C commits after the snapshot, so only the tail may deliver it"
+    let mut values = Vec::new();
+    snap.scan(|_, b| {
+        values.extend_from_slice(
+            b.batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<arrow_array::Int64Array>()
+                .unwrap()
+                .values(),
+        );
+        Ok(())
+    })
+    .unwrap()
+    .complete()
+    .unwrap();
+    values.sort();
+    assert_eq!(
+        values,
+        vec![1, 2],
+        "snapshot must cover drained commits and exclude the later commit"
     );
-
     let mut reader = db.open_cdc_slot("c").unwrap();
-    let batch = reader
-        .next_batch()
-        .unwrap()
-        .expect("C must be delivered by the slot tail");
+    let Some(crate::CdcReadEvent::Batch(batch)) = reader.next_event().unwrap() else {
+        panic!("missing C")
+    };
     assert_eq!(batch.commit_ts, ts_c);
-    assert!(
-        reader.next_batch().unwrap().is_none(),
-        "nothing may be delivered twice"
-    );
-
+    assert!(reader.next_event().unwrap().is_none());
     drop(reader);
-    drop(snap);
     drop(db);
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -4825,18 +4829,27 @@ fn ddl_frontier_does_not_pass_the_ddl_before_its_cdc_frame() {
 fn cdc_slot_creation_refuses_unrecorded_history_up_front() {
     let (dir, db, a, _) = a4_db("slot_upfront");
     assert!(db.latest_commit_ts() >= 1);
-    match db.create_cdc_slot("s", 1, None) {
+    match db.create_cdc_slot("s", 1, crate::CdcSubscription::AllTables) {
         Err(Error::CdcSlotExpired { requested_ts, .. }) => assert_eq!(requested_ts, 1),
         other => panic!("expected CdcSlotExpired, got {other:?}"),
     }
     let from = db.latest_commit_ts() + 1;
-    db.create_cdc_slot("s", from, None).unwrap();
+    db.create_cdc_slot("s", from, crate::CdcSubscription::AllTables)
+        .unwrap();
     let mut txn = db.begin_txn();
     txn.insert(a, vec![Value::Int64(1), Value::Int64(1)])
         .unwrap();
     let ts = txn.commit().unwrap();
     let mut reader = db.open_cdc_slot("s").unwrap();
-    assert_eq!(reader.next_batch().unwrap().unwrap().commit_ts, ts);
+    assert_eq!(
+        {
+            let Some(crate::CdcReadEvent::Batch(b)) = reader.next_event().unwrap() else {
+                panic!()
+            };
+            b.commit_ts
+        },
+        ts
+    );
     drop(reader);
     a4_cleanup(dir, db);
 }
@@ -4847,9 +4860,15 @@ fn cdc_slot_creation_refuses_unrecorded_history_up_front() {
 #[test]
 fn cdc_arming_floor_survives_reopen_before_the_first_frame() {
     let (dir, db, a, _) = a4_db("floor_reopen");
-    let (slot, snapshot_txn) = db.create_cdc_slot_with_snapshot("s", None).unwrap();
+    let (slot, snapshot_txn) = db
+        .create_cdc_slot_with_snapshot("s", crate::CdcSubscription::AllTables)
+        .unwrap();
     let seed_ts = slot.acked_commit_ts;
-    drop(snapshot_txn);
+    snapshot_txn
+        .scan(|_, _| Ok(()))
+        .unwrap()
+        .complete()
+        .unwrap();
     let mut txn = db.begin_txn();
     let row = txn
         .insert(a, vec![Value::Int64(-1), Value::Int64(-1)])
@@ -4869,10 +4888,9 @@ fn cdc_arming_floor_survives_reopen_before_the_first_frame() {
     let mut reader = db
         .open_cdc_slot("s")
         .expect("false CdcSlotExpired after reopen");
-    let batch = reader
-        .next_batch()
-        .unwrap()
-        .expect("the real row is missing");
+    let Some(crate::CdcReadEvent::Batch(batch)) = reader.next_event().unwrap() else {
+        panic!("the real row is missing")
+    };
     assert_eq!(batch.commit_ts, real);
     drop(reader);
     a4_cleanup(dir, db);
@@ -5505,4 +5523,60 @@ fn a_view_being_dropped_accepts_no_dependents() {
     assert!(db.drop_view("u").unwrap());
     drop(u);
     a4_cleanup(dir, db);
+}
+
+/// A failed append is not corruption and nothing is lost: the slot must say that a reopen repairs
+/// it, certify nothing meanwhile, and deliver the commit afterwards.
+#[test]
+fn scoped_slot_reports_a_repairable_projection_gap_and_resumes_after_reopen() {
+    let dir = std::env::temp_dir().join(format!("fdb_slot_repair_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db = Arc::new(Database::open(&dir, DbConfig::default()).unwrap());
+    let t = db
+        .create_table(
+            "t",
+            vec![ColumnDef::new("v", crate::DataType::Int64, false)],
+        )
+        .unwrap();
+    let start = db.latest_commit_ts() + 1;
+    db.create_cdc_slot("s", start, crate::CdcSubscription::AllTables)
+        .unwrap();
+    let (_, snapshot) = db
+        .create_cdc_slot_with_snapshot("pending", crate::CdcSubscription::AllTables)
+        .unwrap();
+    let mut reader = db.open_cdc_slot("s").unwrap();
+    *db.test_before_cdc_append_hook.lock().unwrap() = Some(Box::new(|_| {
+        Err(Error::Io(std::io::Error::other("injected")))
+    }));
+    let mut tx = db.begin_txn();
+    tx.insert(t, vec![Value::Int64(1)]).unwrap();
+    let Err(Error::CommittedWithDegradedCdc { commit_ts, .. }) = tx.commit() else {
+        panic!("the injected append failure must surface")
+    };
+    let refused = |err: Error| {
+        assert!(
+            matches!(err, Error::CdcRepairRequired { at_commit_ts, .. } if at_commit_ts == commit_ts),
+            "{err:?}"
+        )
+    };
+    for _ in 0..2 {
+        refused(reader.next_event().unwrap_err());
+        refused(reader.next_event_blocking(None).unwrap_err());
+        assert_eq!(reader.position(), start - 1);
+        assert!(reader.ack(commit_ts).is_err());
+    }
+    let bootstrap = snapshot.scan(|_, _| Ok(())).unwrap();
+    refused(bootstrap.complete().unwrap_err());
+    // A checkpoint must keep the WAL that the repair needs.
+    db.checkpoint().unwrap();
+    drop((reader, db));
+    let db = Database::open(&dir, DbConfig::default()).unwrap();
+    let mut reader = db.open_cdc_slot("s").unwrap();
+    let Some(crate::CdcReadEvent::Batch(batch)) = reader.next_event().unwrap() else {
+        panic!("the repaired commit must be delivered")
+    };
+    assert_eq!(batch.commit_ts, commit_ts);
+    reader.ack(commit_ts).unwrap();
+    drop((reader, db));
+    std::fs::remove_dir_all(dir).unwrap();
 }

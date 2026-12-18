@@ -58,7 +58,7 @@ pub(crate) fn batch_reservation_overhead(columns: usize, has_weights: bool) -> u
 /// Pin `reservation` inside every Arrow buffer of `batch` AND tag `batch` as
 /// [`crate::exec::batch::BatchOwnership::PinnedExternal`].
 ///
-/// Reserved exclusively for immutable `MemSpineRun` snapshot aliases whose buffers may outlive
+/// Used for immutable `MemSpineRun` and exported CDC aliases whose buffers may outlive
 /// `ExecBatch`. Anchoring `reservation` on `ExecBatch` as well ensures 0-column / bufferless
 /// batches never drop their charge silently.
 pub(crate) fn retain_shared_batch_reservation(

@@ -44,7 +44,7 @@ flowchart TB
     subgraph Durability["Layer 3 — Arrow CoW Buffer Pool & Durability"]
         BP["Arrow CoW Buffer Pool (src/storage/buffer_pool.rs)\n64B-aligned arrow_buffer::Buffer Frames, RwLock, Clock-Sweep + Bulk Ring"]
         WAL["WAL & Recovery (src/wal/)\nCRC32C Framing, Analysis -> Redo -> Undo, Group Commit, Checkpointing"]
-        CDC["Logical Z-Set CDC Log (src/cdc/)\n.clog Segments, manifest.current, Durable Slots, CdcReader"]
+        CDC["Logical Z-Set CDC Log (src/cdc/)\n.clog Segments, manifest.current, Scoped CdcSlotReader, raw CdcReader"]
         DISK["DiskManager (src/storage/disk.rs)\nPositional pread/pwrite, Free Page List, fsync"]
     end
 

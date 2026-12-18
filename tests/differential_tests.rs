@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use fdb::cdc::{CdcEntry, CdcReader};
+use fdb::cdc::{CdcEntry, CdcSlotReader};
 use fdb::{Database, DbConfig, Error, SqlResult, SqlSession, TableId, Value};
 
 /// Rendered row -> multiplicity.
@@ -153,9 +153,17 @@ fn bag(session: &mut SqlSession, sql: &str) -> Bag {
 
 /// Apply every frame the log holds to the two tables and count those with a delta. Weights
 /// may only cancel to zero.
-fn replay(reader: &mut CdcReader, ids: (TableId, TableId), a: &mut RowsA, b: &mut RowsB) -> usize {
+fn replay(
+    reader: &mut CdcSlotReader,
+    ids: (TableId, TableId),
+    a: &mut RowsA,
+    b: &mut RowsB,
+) -> usize {
     let mut frames = 0;
-    while let Some(batch) = reader.next_batch().unwrap() {
+    while let Some(event) = reader.next_event().unwrap() {
+        let fdb::CdcReadEvent::Batch(batch) = event else {
+            continue;
+        };
         frames += usize::from(
             batch
                 .entries
@@ -249,7 +257,9 @@ fn run(seed: u64) {
     let (ample_dir, ample, mut ample_sql) = open(&format!("{seed}_ample"), 1 << 30);
     let (tight_dir, tight, mut tight_sql) = open(&format!("{seed}_tight"), 512 * 1024);
     let ids = (ample.table_id("a").unwrap(), ample.table_id("b").unwrap());
-    ample.create_cdc_slot("model", 1, None).unwrap();
+    ample
+        .create_cdc_slot("model", 1, fdb::CdcSubscription::AllTables)
+        .unwrap();
     let mut reader = ample.open_cdc_slot("model").unwrap();
     let (mut a, mut b) = (RowsA::new(), RowsB::new());
     for _ in 0..8 {

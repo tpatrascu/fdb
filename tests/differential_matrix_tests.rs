@@ -394,3 +394,88 @@ fn overflow_class_matches_at_commit_and_async_barrier() {
             .unwrap_err(),
     );
 }
+
+#[test]
+fn scoped_replica_matches_sql_after_every_signed_mutation() {
+    use fdb::{CdcReadEvent, CdcSubscription, CdcTableSubscription, ColumnDef, DataType};
+    let temp = Temp(std::env::temp_dir().join(format!("fdb_matrix_cdc_{}", std::process::id())));
+    let _ = std::fs::remove_dir_all(&temp.0);
+    let db = Arc::new(Database::open(&temp.0, DbConfig::default()).unwrap());
+    let t = db
+        .create_table(
+            "measurements",
+            vec![
+                ColumnDef::new("x", DataType::Float64, true),
+                ColumnDef::new("label", DataType::VarChar, true),
+                ColumnDef::new("payload", DataType::VarBytes, true),
+            ],
+        )
+        .unwrap();
+    let mut sql = SqlSession::new(db.clone());
+    let predicate = "(x IS NULL OR x >= 0.0) AND (label IS NULL OR lower(label) = 'keep')";
+    let query = format!("SELECT * FROM measurements WHERE {predicate}");
+    let row = |x: Value, label: &str| {
+        vec![
+            x,
+            Value::VarChar(label.into()),
+            Value::VarBytes(label.as_bytes().repeat(40)),
+        ]
+    };
+    let mut tx = db.begin_txn();
+    let mut ids = Vec::new();
+    for x in [0.0, -0.0, f64::NAN, 1.0, -2.0] {
+        ids.push(tx.insert(t, row(Value::Float64(x), "KEEP")).unwrap());
+    }
+    tx.insert(t, row(Value::Null, "EXCLUDED")).unwrap();
+    tx.commit().unwrap();
+    let (_, snap) = db
+        .create_cdc_slot_with_snapshot(
+            "s",
+            CdcSubscription::Tables(vec![CdcTableSubscription {
+                table_id: t,
+                predicate: Some(predicate.into()),
+            }]),
+        )
+        .unwrap();
+    let mut replica = Bag::new();
+    let merge = |replica: &mut Bag, b: &fdb::ExecBatch| {
+        let mut data = Vec::new();
+        append_record_batch_rows(&b.batch, &mut data).unwrap();
+        for (row, w) in data.iter().zip(b.weights_slice().unwrap()) {
+            add(replica, row, *w);
+        }
+    };
+    snap.scan(|_, b| {
+        merge(&mut replica, &b);
+        Ok(())
+    })
+    .unwrap()
+    .complete()
+    .unwrap();
+    assert_eq!(replica, rows(sql.execute(&query).unwrap()));
+    let mut reader = db.open_cdc_slot("s").unwrap();
+    for (i, id) in ids.into_iter().enumerate() {
+        let mut tx = db.begin_txn();
+        tx.update(t, id, &[(1, Value::VarChar("discard".into()))])
+            .unwrap();
+        if i % 2 == 0 {
+            tx.update(t, id, &[(1, Value::Null), (0, Value::Null)])
+                .unwrap();
+        }
+        if i == 3 {
+            tx.delete(t, id).unwrap();
+        }
+        let ts = tx.commit().unwrap();
+        if let Some(CdcReadEvent::Batch(b)) = reader.next_event().unwrap() {
+            for entry in b.entries {
+                let CdcEntry::ZSetDelta { delta, .. } = entry else {
+                    panic!()
+                };
+                merge(&mut replica, &delta);
+            }
+        }
+        assert_eq!(reader.position(), ts);
+        assert_eq!(replica, rows(sql.execute(&query).unwrap()), "commit {ts}");
+        reader.ack(ts).unwrap();
+    }
+}
